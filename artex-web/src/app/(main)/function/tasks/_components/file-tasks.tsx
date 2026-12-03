@@ -10,6 +10,7 @@ type Task = { file: string; error: true } | {
   provider: { file: string; model: string } | null;
   planner_provider?: { file: string; model: string } | null;
   worker_provider?: { file: string; model: string } | null;
+  worker_profile_providers?: Record<string, { file: string; model: string } | null>;
 };
 
 function providerLabels(task: Extract<Task, { name: string }>) {
@@ -18,6 +19,10 @@ function providerLabels(task: Extract<Task, { name: string }>) {
     return { model: `플래너 ${p.model} / 워커 ${w.model}`, file: `플래너 ${p.file} / 워커 ${w.file}` };
   }
   return { model: task.provider?.model ?? "제공자 미확인", file: task.provider?.file ?? "연결된 providers 파일 없음" };
+}
+
+function profileProviderEntries(task: Extract<Task, { name: string }>) {
+  return Object.entries(task.worker_profile_providers ?? {});
 }
 
 export function FileTasks({ onImport }: { onImport: (jobId: string) => void }) {
@@ -75,12 +80,19 @@ export function FileTasks({ onImport }: { onImport: (jobId: string) => void }) {
       {tasks?.map((task) => "error" in task
         ? <p key={task.file}>{task.file} · 실험 설정을 읽을 수 없습니다.</p>
         : <details key={task.file} className="rounded-md border p-3">
-            <summary className="cursor-pointer">{task.name} · {providerLabels(task).model}</summary>
+            <summary className="cursor-pointer">{task.name} · {providerLabels(task).model}
+              {profileProviderEntries(task).length > 0 && ` (+프로필 ${profileProviderEntries(task).length}개)`}
+            </summary>
             <dl className="mt-3 grid gap-1 text-sm">
               <dt>작업 파일</dt><dd>{task.file}</dd>
               <dt>목표</dt><dd>{task.objective}</dd>
               <dt>대상 서버</dt><dd>{task.target}</dd>
               <dt>모델 제공자 파일</dt><dd>{providerLabels(task).file}</dd>
+              {profileProviderEntries(task).length > 0 && <>
+                <dt>프로필별 제공자</dt>
+                <dd>{profileProviderEntries(task).map(([id, p]) =>
+                  <div key={id}>{id}: {p ? `${p.model} (${p.file})` : "제공자 미확인"}</div>)}</dd>
+              </>}
             </dl>
             <Button
               type="button"

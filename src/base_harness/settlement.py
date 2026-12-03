@@ -8,7 +8,7 @@ import io
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +30,16 @@ _XSS_VERIFIER_NAMES = frozenset({
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
 })
+# Reflected form POST proof, in the exact order `xss_verify_reflected` (form_body) writes
+# its evidence and `AgentLoop._verified_xss_execution` attests it: baseline POST, probe
+# POST, baseline browser POST, probe browser POST.
+_XSS_POST_BROWSER_NAME = "xss_browser_probe_post"
+_XSS_POST_REFLECTED_ROLES = (
+    frozenset({"http_send", "xss_send_marker_post"}),
+    frozenset({"http_send", "xss_send_planned_post"}),
+    frozenset({_XSS_POST_BROWSER_NAME}),
+    frozenset({_XSS_POST_BROWSER_NAME}),
+)
 
 
 # Rejected before policy/network dispatch: no side effect, so a later OK call of the
@@ -93,6 +103,174 @@ def _unique_fields(pairs):
     return result
 
 
+# --- Coverage ledger contract (stage 1a) -------------------------------------------------------
+# One ledger CSV per check lists every unit the engine found in the declared scope. The receipt
+# is valid only when every row is closed; nothing in this module computes a ledger, so a run that
+# declares the rule settles incomplete until an engine supplies one.
+COVERAGE_PRODUCER = "coverage_ledger"
+COVERAGE_CRITERIA_UNSUPPORTED = (
+    "coverage_ledger criteria cannot be declared in an experiment config"
+)
+COVERAGE_HTTP_UNSUPPORTED = (
+    "coverage cannot be declared on a run start request; "
+    "declare coverage_checks in an experiment config"
+)
+COVERAGE_ARTIFACTS = ("coverage_bola", "coverage_file_download", "coverage_sqli", "coverage_xss")
+COVERAGE_COLUMNS = ("unit_id", "state", "reason", "worker_run_id", "verifier_call_id")
+COVERAGE_SCOPE_METADATA_KEY = "coverage_scope"
+COVERAGE_CLOSED_STATES = frozenset({"pass", "fail", "review", "out_of_scope"})
+COVERAGE_OPEN_STATES = frozenset({"unassessed", "gap"})
+# Reasons under which a `review` row counts as closed. Fixed in code, not configurable: a review
+# the verifier never reached (permission denied, budget, worker stopped) is not a closed unit.
+COVERAGE_REVIEW_REASONS = {
+    "coverage_bola": frozenset({"verifier_review"}),
+    "coverage_file_download": frozenset(),
+    "coverage_sqli": frozenset(),
+    "coverage_xss": frozenset(),
+}
+COVERAGE_COUNT_KEYS = ("pass", "fail", "review_verifier", "unassessed", "gaps", "out_of_scope")
+# Scope grammar accepted so far: the check and its exact value.
+_COVERAGE_SCOPE_GRAMMAR = {"bola": {"methods": ["GET"]}}
+# A check may not be declared both as a coverage ledger and through its verifier producer.
+_VERIFIER_PRODUCER_OF_CHECK = {
+    "xss": "xss_verifier", "file_download": "file_download_verifier",
+}
+# Producers whose unverified rule blocks a correction to complete. Extending the guard to the
+# verifier producers is one entry here (pending an operator decision).
+_CORRECTION_GUARDED_PRODUCERS = frozenset({COVERAGE_PRODUCER})
+_COVERAGE_ATTEMPT_RE = re.compile(r"scope:[0-9a-f]{64}")
+_COVERAGE_GAP_ID_RE = re.compile(r"gap_[a-z_]*[a-z](_[0-9a-f]{16})?")
+_COVERAGE_REASON_RE = re.compile(r"[a-z_]*")
+_COVERAGE_DETAIL_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
+
+
+def coverage_check(artifact: str) -> str:
+    """The check a coverage artifact settles: `coverage_bola` -> `bola`."""
+    return artifact.removeprefix("coverage_")
+
+
+def coverage_scope_attempt(scope_text: str) -> str:
+    """Receipt attempt name binding a ledger to the canonical scope text it was computed for."""
+    return "scope:" + digest(scope_text.encode())
+
+
+def coverage_unit_id(check: str, key) -> str:
+    """Public unit ID. The key (URLs, paths, parameters) is hashed and never written to the
+    receipt: the public-output filter rewrites path and token shapes and would void the bytes."""
+    return f"{check}_{identity(key)[:16]}"
+
+
+def check_coverage_declaration(criteria, metadata) -> None:
+    """Bind coverage_ledger rules to the scope pinned in the objective metadata."""
+    ledger = [r for r in criteria.rules if r.producer == COVERAGE_PRODUCER]
+    if not ledger:
+        # Both directions: a pinned scope without a ledger rule would publish a scope that
+        # nothing settles.
+        if COVERAGE_SCOPE_METADATA_KEY in metadata:
+            raise ValueError("coverage_scope metadata requires a coverage_ledger criterion")
+        return
+    text = metadata.get(COVERAGE_SCOPE_METADATA_KEY)
+    if not isinstance(text, str):
+        raise ValueError("coverage_ledger criteria require coverage_scope metadata")
+    try:
+        scope = json.loads(text, object_pairs_hook=_unique_fields)
+        if not isinstance(scope, dict) or not scope or canonical(scope) != text:
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise ValueError("coverage_scope must be a nonempty canonical JSON object") from None
+    for check, value in scope.items():
+        if check not in _COVERAGE_SCOPE_GRAMMAR:
+            raise ValueError(f"coverage check {check!r} is not supported yet")
+        if canonical(value) != canonical(_COVERAGE_SCOPE_GRAMMAR[check]):
+            raise ValueError(
+                f"coverage scope for {check!r} must be exactly "
+                f"{canonical(_COVERAGE_SCOPE_GRAMMAR[check])}"
+            )
+    attempt = coverage_scope_attempt(text)
+    if any(r.attempts != (attempt,) for r in ledger):
+        raise ValueError("coverage_ledger attempts must name the coverage_scope hash")
+    if {f"coverage_{check}" for check in scope} != {r.artifact for r in ledger}:
+        raise ValueError(
+            "coverage_scope checks and coverage_ledger artifacts must match one to one"
+        )
+    if metadata.get("goal_kind") == "xss_execution":
+        raise ValueError("coverage_ledger criteria cannot join an xss_execution goal")
+    producers = {r.producer for r in criteria.rules}
+    if any(_VERIFIER_PRODUCER_OF_CHECK.get(check) in producers for check in scope):
+        raise ValueError("a check cannot be both a coverage ledger and a verifier criterion")
+
+
+def coverage_ledger_status(rule, rows) -> str:
+    """`malformed`, `open` or `closed` for the data rows of one coverage ledger CSV."""
+    check = coverage_check(rule.artifact)
+    unit_re = re.compile(re.escape(check) + r"_[0-9a-f]{16}")
+    review_reasons = COVERAGE_REVIEW_REASONS[rule.artifact]
+    seen, is_open = set(), False
+    for row in rows:
+        if len(row) != len(COVERAGE_COLUMNS):
+            return "malformed"
+        unit, state, reason, worker, call = row
+        if unit in seen or state not in COVERAGE_CLOSED_STATES | COVERAGE_OPEN_STATES:
+            return "malformed"
+        seen.add(unit)
+        if not (_COVERAGE_GAP_ID_RE if state == "gap" else unit_re).fullmatch(unit):
+            return "malformed"
+        if not _COVERAGE_REASON_RE.fullmatch(reason):
+            return "malformed"
+        if state == "review" and reason not in review_reasons:
+            return "malformed"
+        if state in ("pass", "fail", "review") and not (worker.strip() and call.strip()):
+            return "malformed"
+        is_open = is_open or state in COVERAGE_OPEN_STATES
+    return "open" if is_open else "closed"
+
+
+def unverified_guarded_rules(frozen_criteria: str, settlement: Mapping) -> list[str]:
+    """Guarded rules of the pinned criteria that the given settlement body did not verify."""
+    validations = settlement.get("validations") or {}
+    selected = settlement.get("selected") or {}
+    return [
+        rule.artifact
+        for rule in Criteria.parse(json.loads(frozen_criteria)).rules
+        if rule.producer in _CORRECTION_GUARDED_PRODUCERS
+        and (
+            validations.get(rule.artifact) not in ("valid", "valid_empty")
+            or rule.artifact not in selected
+        )
+    ]
+
+
+def _coverage_counts(counts, ledger) -> dict:
+    """Validate engine-supplied per-check counts into the fixed public shape."""
+    checks = {coverage_check(rule.artifact) for rule in ledger}
+    if not isinstance(counts, Mapping) or not set(counts) <= checks:
+        raise ValueError("coverage_counts must map declared coverage checks to counts")
+    public = {}
+    for check, value in counts.items():
+        if not isinstance(value, Mapping) or set(value) - {"details"} != set(COVERAGE_COUNT_KEYS):
+            raise ValueError("coverage counts need exactly the fixed count keys")
+        if any(type(value[key]) is not int or value[key] < 0 for key in COVERAGE_COUNT_KEYS):
+            raise ValueError("coverage counts must be nonnegative integers")
+        details = value.get("details", ())
+        if not isinstance(details, (list, tuple)) or any(
+            not isinstance(pair, (list, tuple))
+            or len(pair) != 2
+            or not isinstance(pair[0], str)
+            or not _COVERAGE_DETAIL_NAME_RE.fullmatch(pair[0])
+            or type(pair[1]) is not int
+            or pair[1] < 0
+            for pair in details
+        ):
+            raise ValueError("coverage count details must be [name, count] pairs")
+        public[check] = {
+            **{key: value[key] for key in COVERAGE_COUNT_KEYS},
+            # Names stay array values: the public-output filter blanks values under object keys
+            # that look sensitive, and a reason or evaluation code may look like one.
+            "details": [[name, count] for name, count in details],
+        }
+    return public
+
+
 @dataclass(frozen=True)
 class Rule:
     artifact: str
@@ -123,7 +301,7 @@ class Rule:
         object.__setattr__(self, "attempts", tuple(sorted(set(self.attempts))))
         if self.producer not in (
             "receipt", "worker_output", "evidence_inventory", "xss_verifier",
-            "file_download_verifier",
+            "file_download_verifier", COVERAGE_PRODUCER,
         ):
             raise ValueError("unknown public artifact producer")
         if self.producer == "worker_output" and not self.attempts:
@@ -150,6 +328,19 @@ class Rule:
             or self.attempts
         ):
             raise ValueError("file_download_verifier requires a required nonempty verifier CSV")
+        if self.producer == COVERAGE_PRODUCER and (
+            self.artifact not in COVERAGE_ARTIFACTS
+            or self.kind != "csv"
+            or self.columns != COVERAGE_COLUMNS
+            or not self.allow_empty
+            or not self.required
+            or self.source != ""
+            or len(self.attempts) != 1
+            or not _COVERAGE_ATTEMPT_RE.fullmatch(self.attempts[0])
+        ):
+            raise ValueError(
+                "coverage_ledger requires a required coverage CSV bound to one scope hash"
+            )
         if (
             self.kind == "csv"
             and self.columns
@@ -233,9 +424,16 @@ def evaluate(criteria, receipts):
                 if tuple(next(reader, ())) != rule.columns:
                     continue
                 count = 0
+                ledger_rows = []
                 for count, row in enumerate((r for r in reader if r), start=1):
                     if len(row) != len(rule.columns):
                         raise ValueError(f"wrong width in data row {count}")
+                    ledger_rows.append(row)
+                if (
+                    rule.producer == COVERAGE_PRODUCER
+                    and coverage_ledger_status(rule, ledger_rows) != "closed"
+                ):
+                    continue  # an open or malformed ledger never verifies the rule
                 source = ""
             else:
                 obj = json.loads(data.decode(), object_pairs_hook=_unique_fields)
@@ -356,11 +554,11 @@ def verified_xss_rows(run, workers, snapshots):
             or summary.intent_id != artifact.intent_id
         ):
             continue
-        activities = {
-            item.call_id: item
-            for item in summary.tool_activities
-            if item.status.value == "ok"
-        }
+        ok_activities = [
+            item for item in summary.tool_activities if item.status.value == "ok"
+        ]
+        activities = {item.call_id: item for item in ok_activities}
+        positions = {item.call_id: index for index, item in enumerate(ok_activities)}
         evidence_ids = set(summary.evidence_ids)
         for proof in result.verified_xss_executions:
             index = proof.finding_index
@@ -387,21 +585,60 @@ def verified_xss_rows(run, workers, snapshots):
                 or not set(refs).issubset(evidence_ids)
             ):
                 continue
-            browser_ids = [
-                call_id for call_id in refs
-                if (activity := activities.get(call_id)) is not None
-                and activity.tool_name in _XSS_BROWSER_NAMES
-            ]
-            if len(browser_ids) != 1:
-                continue
-            http_ids = set(refs) - set(browser_ids)
+            post_reflected = any(
+                (activity := activities.get(call_id)) is not None
+                and activity.tool_name == _XSS_POST_BROWSER_NAME
+                for call_id in refs
+            )
+            if post_reflected:
+                # Exactly the verifier's four-call form POST shape, each call in its role
+                # and in execution order before the verifier; nothing looser.
+                if (
+                    proof.verifier_tool_name != "xss_verify_reflected"
+                    or len(refs) != len(_XSS_POST_REFLECTED_ROLES)
+                    or not all(
+                        (activity := activities.get(call_id)) is not None
+                        and activity.tool_name in allowed
+                        for call_id, allowed in zip(refs, _XSS_POST_REFLECTED_ROLES, strict=True)
+                    )
+                    or not all(
+                        positions[left] < positions[right]
+                        for left, right in zip(
+                            (*refs, proof.verifier_call_id)[:-1],
+                            (*refs, proof.verifier_call_id)[1:],
+                            strict=True,
+                        )
+                    )
+                ):
+                    continue
+                http_ids = {refs[0]: _XSS_POST_REFLECTED_ROLES[0],
+                            refs[1]: _XSS_POST_REFLECTED_ROLES[1]}
+                method = "POST"
+            else:
+                browser_ids = [
+                    call_id for call_id in refs
+                    if (activity := activities.get(call_id)) is not None
+                    and activity.tool_name in _XSS_BROWSER_NAMES
+                ]
+                if len(browser_ids) != 1:
+                    continue
+                http_ids = {
+                    call_id: frozenset({"http_request", "http_send"})
+                    for call_id in refs if call_id not in browser_ids
+                }
+                method = None
             if not all(
                 (activity := activities.get(call_id)) is not None
-                and activity.tool_name in {"http_request", "http_send"}
+                and activity.tool_name in allowed
                 and (record := artifact.masked_transactions.get(call_id)) is not None
                 and record.get("run_id") == artifact.worker_run_id
                 and record.get("transaction_id") == call_id
-                for call_id in http_ids
+                and (
+                    method is None
+                    or isinstance(request := record.get("request"), Mapping)
+                    and request.get("method") == method
+                )
+                for call_id, allowed in http_ids.items()
             ):
                 continue
             if not all(
@@ -512,6 +749,29 @@ def verified_file_download_rows(run, workers, snapshots):
     return sorted(rows)
 
 
+def settled_objective_outcome(status, assessment, stop_reason):
+    """The objective outcome a settlement records for its status, assessment and stop reason.
+
+    One rule for `settle` and for every published correction: a run that did not complete keeps
+    its status as outcome; a completed run is achieved only when assessed complete and not stopped
+    by the planner round budget. `correct` keeps status and stop reason and refuses a complete
+    assessment of a planner round budget stop, so its decisions satisfy the same rule.
+    """
+    from base_harness.types import EngineStopReason
+
+    if status not in ("completed", "cancelled", "failed"):
+        raise ValueError("terminal status required")
+    if assessment not in ("complete", "incomplete"):
+        raise ValueError("assessment must be complete or incomplete")
+    if status != "completed":
+        return status
+    return (
+        "achieved"
+        if assessment == "complete" and stop_reason != EngineStopReason.PLANNER_ROUND_BUDGET
+        else "incomplete"
+    )
+
+
 class SettlementStore:
     """One SQLite transaction serializes receipt, cutoff, publication and pointer changes."""
 
@@ -591,12 +851,20 @@ class SettlementStore:
                         raise ValueError("non-public input")
                     if rule.kind == "csv":
                         rows = csv.reader(io.StringIO(text, newline=""), strict=True)
+                        header, body_rows = tuple(next(rows, ())), [r for r in rows if r]
                         if (
-                            tuple(next(rows, ())) != rule.columns
+                            header != rule.columns
                             or any(is_sensitive_name(c) for c in rule.columns)
-                            or any(len(r) != len(rule.columns) for r in rows if r)
+                            or any(len(r) != len(rule.columns) for r in body_rows)
                         ):
                             raise ValueError("not a declared public CSV")
+                        if (
+                            rule.producer == COVERAGE_PRODUCER
+                            and coverage_ledger_status(rule, body_rows) == "malformed"
+                        ):
+                            # An open ledger is kept as the record of what stayed open; a
+                            # malformed one (raw paths as unit IDs, unknown states) is not.
+                            raise ValueError("not a coverage ledger")
                     else:
                         value = json.loads(text, object_pairs_hook=_unique_fields)
                         if (
@@ -622,8 +890,15 @@ class SettlementStore:
             )
             return seq, disposition
 
-    def collect_outputs(self, run, criteria, workers, snapshots):
-        """Only explicitly declared public producers; never read a worker path or model log."""
+    def collect_outputs(self, run, criteria, workers, snapshots, coverage=None):
+        """Only explicitly declared public producers; never read a worker path or model log.
+
+        `coverage` maps a coverage artifact to `(scope_hash, rows)` as computed by the engine.
+        A coverage_ledger rule without an entry gets no receipt."""
+        coverage = dict(coverage or {})
+        declared = {r.artifact for r in criteria.rules if r.producer == COVERAGE_PRODUCER}
+        if not set(coverage) <= declared:
+            raise ValueError("coverage result without a declared coverage_ledger rule")
         for rule in criteria.rules:
             if rule.producer == "worker_output":
                 for attempt in rule.attempts:
@@ -681,15 +956,36 @@ class SettlementStore:
                     run, rule.artifact, origin=run, attempt="verifier", sha256=digest(data),
                     completed=True, data=data,
                 )
+            elif rule.producer == COVERAGE_PRODUCER and rule.artifact in coverage:
+                scope_hash, ledger_rows = coverage[rule.artifact]
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(rule.columns)
+                writer.writerows(ledger_rows)
+                data = out.getvalue().encode()
+                # The attempt names the scope the engine applied; a ledger computed for another
+                # scope than the pinned one is refused by the rule's declared attempt.
+                self.receive(
+                    run, rule.artifact, origin=run, attempt=f"scope:{scope_hash}",
+                    sha256=digest(data), completed=True, data=data,
+                )
 
     def settle(
         self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=(),
-        planner_outcome=None,
+        file_download_unfinished=(), planner_outcome=None, coverage_counts=None,
     ):
         """Settle once. `planner_outcome` is the terminal planner's own proposed outcome; an
-        explicit "incomplete" can only lower a complete assessment, never raise one."""
-        from base_harness.types import EngineStopReason
+        explicit "incomplete" can only lower a complete assessment, never raise one.
 
+        `unfinished` holds unconfirmed required_work IDs, `file_download_unfinished` the
+        incomplete work of a file-download goal and `coverage_unfinished` unassessed coverage.
+        Any of them lowers the assessment; the reason names the first in that order.
+
+        A coverage_ledger rule lowers the assessment on its own: without a verified ledger
+        receipt and without an open item of that check in `coverage_unfinished`, the settlement
+        adds `coverage:<artifact>:unverified`. No caller has to pass anything for an unverified
+        coverage rule to end incomplete with a nonempty `unfinished` list. `coverage_counts`
+        are the engine's per-check counts, published as given for such runs only."""
         if planner_outcome not in (None, "achieved", "incomplete"):
             raise ValueError("planner_outcome must be achieved, incomplete or None")
 
@@ -713,14 +1009,38 @@ class SettlementStore:
                 "WHERE run=? AND seq<=? ORDER BY seq",
                 (run, cutoff),
             )
-            body = evaluate(Criteria.parse(json.loads(frozen)), rows)
-            if unfinished or coverage_unfinished:
+            criteria = Criteria.parse(json.loads(frozen))
+            body = evaluate(criteria, rows)
+            ledger = [r for r in criteria.rules if r.producer == COVERAGE_PRODUCER]
+            if coverage_counts is not None and not ledger:
+                raise ValueError("coverage_counts requires a coverage_ledger criterion")
+            if ledger:
+                coverage_unfinished = list(coverage_unfinished)
+                for artifact in unverified_guarded_rules(frozen, body):
+                    if artifact not in COVERAGE_ARTIFACTS:
+                        continue
+                    prefix = coverage_check(artifact) + ":"
+                    if not any(str(item).startswith(prefix) for item in coverage_unfinished):
+                        coverage_unfinished.append(f"coverage:{artifact}:unverified")
+                # Per-source subsets of `unfinished`, written only for coverage runs so that
+                # the decision bytes of every other run stay as they were.
+                body.update(
+                    coverage=_coverage_counts(coverage_counts or {}, ledger),
+                    coverage_unfinished=sorted(set(coverage_unfinished)),
+                    file_download_unfinished=sorted(set(file_download_unfinished)),
+                )
+            if unfinished or file_download_unfinished or coverage_unfinished:
                 body.update(
                     assessment="incomplete",
                     reason=(
-                        "required_work_unfinished" if unfinished else "coverage_unfinished"
+                        "required_work_unfinished" if unfinished
+                        else "file_download_unfinished" if file_download_unfinished
+                        else "coverage_unfinished"
                     ),
-                    unfinished=sorted(set(unfinished) | set(coverage_unfinished)),
+                    unfinished=sorted(
+                        set(unfinished) | set(file_download_unfinished)
+                        | set(coverage_unfinished)
+                    ),
                 )
             if (
                 status == "completed"
@@ -730,14 +1050,7 @@ class SettlementStore:
                 # The planner gave up or reported a missing deliverable: its COMPLETE ends the
                 # run but does not establish the objective (no mechanical evidence says so).
                 body.update(assessment="incomplete", reason="planner_reported_incomplete")
-            outcome = status
-            if status == "completed":
-                outcome = (
-                    "achieved"
-                    if body["assessment"] == "complete"
-                    and stop_reason != EngineStopReason.PLANNER_ROUND_BUDGET
-                    else "incomplete"
-                )
+            outcome = settled_objective_outcome(status, body["assessment"], stop_reason)
             body.update(
                 id=key,
                 run=run,
@@ -829,6 +1142,10 @@ class SettlementStore:
             )
             if assessment == "complete" and body.get("unfinished"):
                 raise ValueError("cannot mark unfinished mandatory work complete")
+            if assessment == "complete" and unverified_guarded_rules(
+                db.execute("SELECT criteria FROM runs WHERE run=?", (run,)).fetchone()[0], body
+            ):
+                raise ValueError("cannot mark unverified coverage complete")
             if (
                 assessment == "complete"
                 and body["stop_reason"] == EngineStopReason.PLANNER_ROUND_BUDGET

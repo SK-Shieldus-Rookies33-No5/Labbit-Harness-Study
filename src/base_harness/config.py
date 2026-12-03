@@ -25,12 +25,14 @@ from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
+from base_harness.types import REVIEW_PROFILE_ID, WORKER_PROFILE_ID_RE
 
 logger = logging.getLogger(__name__)
 
 _CREDENTIAL_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*")
 _CREDENTIAL_RESERVED_SUFFIXES = ("_USER", "_ORIGIN")
 _MIN_CREDENTIAL_PASSWORD_LEN = 8
+_WEAK_OVERMASK_PASSWORD_RE = re.compile(r"[a-z0-9]{1,11}\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,22 +45,35 @@ class CredentialReference:
     origin: str | None = None
 
 
-def _normalize_credential_origin(raw_origin: str) -> str | None:
+def normalize_origin_from_url(url: str, *, require_origin_only: bool = False) -> str | None:
+    """Normalize an HTTP(S) URL or origin to lowercase scheme://host[:port] without default port."""
     try:
-        parsed = urlsplit(raw_origin)
+        parsed = urlsplit(url)
     except ValueError:
         return None
+    scheme = parsed.scheme.lower()
     if (
-        parsed.scheme not in {"http", "https"}
+        scheme not in {"http", "https"}
         or not parsed.hostname
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in {"", "/"}
     ):
         return None
-    return f"{parsed.scheme}://{parsed.netloc}"
+    if require_origin_only and (parsed.query or parsed.fragment or parsed.path not in {"", "/"}):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        port = None
+    host = parsed.hostname.lower()
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host_fmt}:{port}" if port is not None else f"{scheme}://{host_fmt}"
+
+
+def _normalize_credential_origin(raw_origin: str) -> str | None:
+    return normalize_origin_from_url(raw_origin, require_origin_only=True)
 
 
 def read_experiment_env(name: str) -> str | None:
@@ -279,11 +294,41 @@ class HarnessConfig:
     # Planner-only override. `None` means the planner uses `model`, which is always the
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
+    # Per-worker-profile model overrides (`{profile_id: ModelConfig}`); a profile without a
+    # key uses `model`. Normalized to a key-sorted read-only mapping. `hash=False` keeps
+    # `hash(HarnessConfig(...))` working; equality still compares the contents. Note that
+    # `copy.deepcopy` / `dataclasses.asdict` cannot copy a `mappingproxy`. Kept last for
+    # positional compatibility.
+    worker_profile_models: Mapping[str, ModelConfig] = field(
+        default_factory=lambda: MappingProxyType({}), hash=False
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.login_credentials, MappingProxyType):
+            object.__setattr__(
+                self, "login_credentials", MappingProxyType(dict(self.login_credentials))
+            )
+        if not isinstance(self.worker_profile_models, Mapping):
+            raise ConfigError("worker_profile_models must be a mapping")
+        normalized: dict[str, ModelConfig] = {}
+        for profile_id in sorted(self.worker_profile_models, key=str):
+            cfg = self.worker_profile_models[profile_id]
+            _check_worker_profile_id(profile_id)
+            if not isinstance(cfg, ModelConfig):
+                raise ConfigError(
+                    f"worker_profile_models[{profile_id!r}] must be a ModelConfig"
+                )
+            normalized[profile_id] = cfg
+        object.__setattr__(self, "worker_profile_models", MappingProxyType(normalized))
 
     @property
     def effective_planner_model(self) -> ModelConfig:
         """The model configuration the planner role uses (`planner_model` or `model`)."""
         return self.planner_model if self.planner_model is not None else self.model
+
+    def worker_model_for(self, profile_id: str) -> ModelConfig:
+        """The model configuration worker profile `profile_id` uses (override or `model`)."""
+        return self.worker_profile_models.get(profile_id, self.model)
 
     @classmethod
     def from_env(
@@ -298,6 +343,8 @@ class HarnessConfig:
         planner_api_key_override: str | None = None,
         worker_api_key_override: str | None = None,
         role: ProviderRole = "both",
+        worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
+        worker_profile_api_key_overrides: Mapping[str, str] | None = None,
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
@@ -312,6 +359,13 @@ class HarnessConfig:
         `model` with `planner_model=None`.
         API key overrides are in-memory for this run only. Role-specific overrides take
         precedence over the shared `api_key_override`; environment variables are unchanged.
+
+        `worker_profile_provider_files` (`{profile_id: provider file}`, `role="both"` only)
+        loads one provider per worker profile into `worker_profile_models`. Every declared
+        profile is kept with its own `provider_file`, even when its configuration equals the
+        worker's. Profile ids are validated before any provider file is opened.
+        `worker_profile_api_key_overrides` supplies in-memory keys for selected profile
+        providers; the keys are not stored in the resulting provider selection records.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -323,7 +377,7 @@ class HarnessConfig:
                 "model settings are read only from the provider-1 JSON file; move them into the "
                 "JSON and remove them from the environment/.env"
             )
-        model, planner_model = _load_role_models(
+        model, planner_model, profile_models = _load_role_models(
             env,
             provider_file=provider_file,
             planner_provider_file=planner_provider_file,
@@ -332,6 +386,8 @@ class HarnessConfig:
             planner_api_key_override=planner_api_key_override,
             worker_api_key_override=worker_api_key_override,
             role=role,
+            worker_profile_provider_files=worker_profile_provider_files,
+            worker_profile_api_key_overrides=worker_profile_api_key_overrides,
         )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
@@ -371,16 +427,28 @@ class HarnessConfig:
         if not xss_fire_db:
             raise ConfigError("LABBIT_XSS_FIRE_DB must not be blank")
         raw_credentials: dict[str, tuple[str, str]] = {}
+        reserved_suffix_ids: list[str] = []
         for name, value in env.items():
             if not name.startswith("HARNESS_CREDENTIAL_") or not value:
                 continue
             raw_id = name.removeprefix("HARNESS_CREDENTIAL_")
-            if (
-                not _CREDENTIAL_ID_RE.fullmatch(raw_id)
-                or raw_id.endswith(_CREDENTIAL_RESERVED_SUFFIXES)
-            ):
+            if not _CREDENTIAL_ID_RE.fullmatch(raw_id):
+                continue
+            if raw_id.endswith(_CREDENTIAL_RESERVED_SUFFIXES):
+                reserved_suffix_ids.append(raw_id)
                 continue
             raw_credentials[raw_id.lower()] = (raw_id, value)
+        for raw_id in sorted(reserved_suffix_ids):
+            for suffix in _CREDENTIAL_RESERVED_SUFFIXES:
+                if raw_id.endswith(suffix):
+                    base_raw_id = raw_id[: -len(suffix)]
+                    if base_raw_id.lower() not in raw_credentials:
+                        logger.warning(
+                            "ignoring unpaired login credential variable %r: "
+                            "no matching base credential",
+                            raw_id.lower(),
+                        )
+                    break
         credentials = MappingProxyType(
             {cred_id: value for cred_id, (_, value) in raw_credentials.items()}
         )
@@ -406,6 +474,12 @@ class HarnessConfig:
                         "skipping login credential reference %r: invalid _ORIGIN", cred_id
                     )
                     continue
+            if _WEAK_OVERMASK_PASSWORD_RE.fullmatch(password):
+                logger.warning(
+                    "login credential reference %r uses a short lowercase/digit password "
+                    "that may cause over-masking in tool outputs",
+                    cred_id,
+                )
             login_credentials[cred_id] = CredentialReference(
                 credential_id=cred_id,
                 user_id=user_id,
@@ -454,6 +528,7 @@ class HarnessConfig:
             enable_labbit_e2e_login=enable_labbit_e2e == "1",
             xss_fire_public_base_url=xss_fire_base,
             xss_fire_db_path=Path(xss_fire_db),
+            worker_profile_models=profile_models,
         )
 
 
@@ -490,13 +565,27 @@ _ROLE_ENV = {"planner": "LLM_PLANNER_PROVIDER_FILE", "worker": "LLM_WORKER_PROVI
 class RoleProviderConfigError(ConfigError):
     """A provider selection/load failure attributed to a role.
 
-    `role` is `"planner"`, `"worker"` or `"both"` (both roles failed on the same
-    selection, reported once). The message names the role and the provider path.
+    `role` is `"planner"`, `"worker"`, `"both"` (both roles failed on the same
+    selection, reported once) or `"worker_profile"` (a per-worker-profile provider failed;
+    `profile_id` names the profile). The message names the role and the provider path.
     """
 
-    def __init__(self, role: str, message: str) -> None:
+    def __init__(self, role: str, message: str, *, profile_id: str | None = None) -> None:
         super().__init__(message)
         self.role = role
+        self.profile_id = profile_id
+
+
+def _check_worker_profile_id(profile_id: object) -> str:
+    """Return a valid, non-reserved worker profile id or raise ConfigError."""
+    if not isinstance(profile_id, str) or not WORKER_PROFILE_ID_RE.fullmatch(profile_id):
+        shown = profile_id[:64] if isinstance(profile_id, str) else profile_id
+        raise ConfigError(f"invalid worker profile id {shown!r}")
+    if profile_id == REVIEW_PROFILE_ID:
+        raise ConfigError(
+            f"worker profile id {profile_id!r} is reserved for private retrospective review"
+        )
+    return profile_id
 
 
 def _selected(value: str | os.PathLike[str] | None) -> str | None:
@@ -594,8 +683,32 @@ def _load_role_models(
     planner_api_key_override: str | None,
     worker_api_key_override: str | None,
     role: ProviderRole,
-) -> tuple[ModelConfig, ModelConfig | None]:
-    """Return `(model, planner_model)` for `HarnessConfig` (see `from_env`)."""
+    worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
+    worker_profile_api_key_overrides: Mapping[str, str] | None = None,
+) -> tuple[ModelConfig, ModelConfig | None, dict[str, ModelConfig]]:
+    """Return `(model, planner_model, worker_profile_models)` for `HarnessConfig`.
+
+    See `from_env`. Profile ids are checked before any provider file is opened; profiles
+    are never dropped by value equality (each keeps its own `provider_file`).
+    """
+    profile_files = dict(worker_profile_provider_files or {})
+    if profile_files and role != "both":
+        raise ConfigError("worker_profile_provider_files requires role='both'")
+    if worker_profile_api_key_overrides is not None and not isinstance(
+        worker_profile_api_key_overrides, Mapping
+    ):
+        raise ConfigError("worker_profile_api_key_overrides must be a mapping")
+    profile_keys = dict(worker_profile_api_key_overrides or {})
+    if profile_keys and role != "both":
+        raise ConfigError("worker_profile_api_key_overrides requires role='both'")
+    for profile_id in profile_files:
+        _check_worker_profile_id(profile_id)
+    for profile_id, key in profile_keys.items():
+        _check_worker_profile_id(profile_id)
+        if profile_id not in profile_files:
+            raise ConfigError("worker_profile_api_key_overrides has an unselected profile")
+        if not isinstance(key, str) or not key:
+            raise ConfigError("worker_profile_api_key_overrides requires non-empty keys")
     selections = resolve_role_provider_files(
         env,
         provider_file=provider_file,
@@ -612,15 +725,47 @@ def _load_role_models(
     )
     if role != "both":
         key = planner_key if role == "planner" else worker_key
-        return _load_role(selections[role][0], env, role, api_key_override=key), None
+        return _load_role(selections[role][0], env, role, api_key_override=key), None, {}
     planner_path, worker_path = selections["planner"][0], selections["worker"][0]
     if planner_path == worker_path and planner_key == worker_key:
         # Same selection: load once and report a failure once, without a role prefix.
-        return _load_role(worker_path, env, "both", api_key_override=worker_key), None
-    planner_cfg = _load_role(planner_path, env, "planner", api_key_override=planner_key)
-    worker_cfg = _load_role(worker_path, env, "worker", api_key_override=worker_key)
-    # Value equality (wire-relevant fields only) decides whether the roles really differ.
-    return worker_cfg, (None if planner_cfg == worker_cfg else planner_cfg)
+        worker_cfg = _load_role(worker_path, env, "both", api_key_override=worker_key)
+        planner_cfg = None
+    else:
+        loaded_planner = _load_role(
+            planner_path, env, "planner", api_key_override=planner_key
+        )
+        worker_cfg = _load_role(worker_path, env, "worker", api_key_override=worker_key)
+        # Value equality (wire-relevant fields only) decides whether the roles really differ.
+        planner_cfg = None if loaded_planner == worker_cfg else loaded_planner
+    return worker_cfg, planner_cfg, _load_profile_models(profile_files, env, profile_keys)
+
+
+def _load_profile_models(
+    profile_files: Mapping[str, str | os.PathLike[str]],
+    env: Mapping[str, str],
+    api_key_overrides: Mapping[str, str],
+) -> dict[str, ModelConfig]:
+    """Load profile providers in sorted id order, caching by path and temporary key."""
+    loaded: dict[str, ModelConfig] = {}
+    cache: dict[tuple[str, str | None], ModelConfig] = {}
+    for profile_id in sorted(profile_files):
+        path = os.fspath(profile_files[profile_id])
+        key_override = api_key_overrides.get(profile_id)
+        cache_key = (path, key_override)
+        if cache_key not in cache:
+            try:
+                cache[cache_key] = load_model_config(
+                    path, env, api_key_override=key_override
+                )
+            except ConfigError as exc:
+                raise RoleProviderConfigError(
+                    "worker_profile",
+                    f"worker profile {profile_id!r} provider: {exc}",
+                    profile_id=profile_id,
+                ) from exc
+        loaded[profile_id] = cache[cache_key]
+    return loaded
 
 
 _PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})

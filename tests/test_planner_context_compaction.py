@@ -242,7 +242,8 @@ def test_final_synthesis_and_public_revision_restore_from_detached_database(
 _ROUND_ERROR = "synthetic provider context limit"
 _ROUND_INPUT_BUDGET = 15_000
 _ROUND_DONE = ModelResponse(
-    Message("assistant", '{"action":"complete","summary":"Reviewed notes","intents":[]}'),
+    Message("assistant", '{"action":"complete","proposed_outcome":"achieved",'
+        '"summary":"Reviewed notes","intents":[]}'),
     FinishReason.STOP,
 )
 
@@ -353,6 +354,37 @@ def test_decide_proactive_projection_keeps_required_state_and_denial(monkeypatch
     _assert_round_projection(json.loads(messages[1].content), spec, state)
     assert observed_states[0] is state
     assert to_jsonable(state) == before
+
+
+def test_decide_with_every_domain_guidance_fits_round_budget():
+    # Every conditional *_guidance key is a fixed cost that compaction never shrinks; with all
+    # four domain keys on, the same heavy round state must still fit the same input budget.
+    # Adding login_guidance on top needs about 16.2k tokens here and is reported, not hidden
+    # by raising the budget (prompts/CHANGELOG.md, 2026-12-02 domain guidance split).
+    from base_harness.types import XssInputCandidate
+
+    state = replace(
+        _round_state(),
+        input_candidates=(
+            XssInputCandidate("xss-1", "GET", "https://t.test/s?q=x", "query", "q", True),
+        ),
+    )
+    spec = ObjectiveSpec(
+        "BOLA, SQLi and file download review. " + _OBJECTIVE,
+        required_work={"document": ("unread",)}, metadata={"file_download": "configured"},
+    )
+    audit = _RoundAudit()
+    model = _RoundModel([_ROUND_DONE], audit, budget=_ROUND_INPUT_BUDGET)
+    decision = Planner(model, ToolRegistry()).decide(spec, state, event_sink=audit)
+
+    assert decision.action is PlannerAction.COMPLETE
+    [(messages, tools)] = model.requests
+    payload = json.loads(messages[1].content)
+    for key in (
+        "bola_guidance", "xss_guidance", "sqli_guidance", "file_download_guidance",
+    ):
+        assert key in payload, key
+    assert estimate_client_input_tokens(model, messages, tools) <= _ROUND_INPUT_BUDGET
 
 
 def test_decide_rejects_oversized_required_input_without_sending():

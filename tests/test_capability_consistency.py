@@ -189,7 +189,8 @@ def test_skill_tool_mentions_subset_of_profile(snapshot, registered):
 def test_iterative_system_prompt_renders_permission_tools():
     rendered = load_prompt(
         "planner/iterative_system.md",
-        sqli_guidance="", permission_tools=permission_tools_text(), planner_instruction="",
+        permission_tools=permission_tools_text(), planner_instruction="",
+        required_work_terminal="", required_work_decision="",
         schema="{}", worker_tool_schemas="[]",
     )
     assert f"Permission requests are only for {permission_tools_text()}." in rendered

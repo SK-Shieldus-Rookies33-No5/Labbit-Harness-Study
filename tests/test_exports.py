@@ -539,7 +539,8 @@ def test_revision_seam_and_run_manager_integration(tmp_path: Path):
         plain_exporter.export(base, ExportFormat.CSV, out_dir, revised_result=mismatched)
 
     # Wire DefaultRunExporter into RunManager directly.
-    decision = json.dumps({"action": "complete", "summary": "done", "intents": []})
+    decision = json.dumps({"action": "complete", "proposed_outcome": "achieved",
+        "summary": "done", "intents": []})
     harness = Harness(
         HarnessConfig(log_dir=tmp_path / "mgr"),
         model=ScriptedClient([ModelResponse(Message("assistant", decision), FinishReason.STOP)]),

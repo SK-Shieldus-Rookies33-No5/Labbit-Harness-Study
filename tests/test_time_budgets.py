@@ -326,7 +326,8 @@ def test_planner_can_make_more_than_two_tool_calls_in_one_round():
         )
 
     done = ModelResponse(
-        Message("assistant", json.dumps({"action": "complete", "summary": "ok", "intents": []})),
+        Message("assistant", json.dumps({"action": "complete", "proposed_outcome": "achieved",
+            "summary": "ok", "intents": []})),
         FinishReason.STOP,
     )
     model = ScriptedClient([calls(1), calls(2), calls(3), calls(4), done])

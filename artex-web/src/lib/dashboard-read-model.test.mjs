@@ -63,6 +63,22 @@ test("split-provider experiments with a resolved worker provider are not unknown
   });
 });
 
+test("optional worker_profile_providers is validated and leaves unknownProvider unchanged", () => {
+  const model = { file: "fixture.json", model: "fixture" };
+  const result = summarizeDashboardSource("files", [
+    { ...file, file: "a.json", worker_profile_providers: { sqli_proof: model, other: null } },
+    { ...file, file: "b.json", provider: null, worker_profile_providers: { sqli_proof: model } },
+    { ...file, file: "c.json", worker_profile_providers: [model] },
+    { ...file, file: "d.json", worker_profile_providers: { x: { file: 1 } } },
+  ]);
+  assert.deepEqual(result, {
+    state: "partial",
+    summary: { source: "files", regular: 2, examples: 0, unknownProvider: 1 },
+    rowErrors: 2,
+    totalMismatch: false,
+  });
+});
+
 test("example suffix matches case and removes exactly one file extension", () => {
   const result = summarizeDashboardSource("files", [
     { ...file, file: "fixture.example.json.json" },

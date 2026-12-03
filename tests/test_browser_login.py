@@ -92,6 +92,7 @@ def _install_fake_playwright(
             self.request = FakeRequest(method, url)
             self.aborted = False
             self.continued = False
+            self.fulfilled = False
             if routes is not None:
                 routes.append(self)
 
@@ -100,6 +101,26 @@ def _install_fake_playwright(
 
         def continue_(self) -> None:
             self.continued = True
+
+        def fetch(self, *, max_redirects: int | None = None, **kwargs):
+            status_code = post_response_status if post_response_status is not None else 200
+            headers = (
+                [{"name": "set-cookie", "value": response_set_cookie}]
+                if response_set_cookie is not None
+                else []
+            )
+
+            class _FakeAPIResponse:
+                status = status_code
+                headers_array = headers
+
+                def dispose(self) -> None:
+                    pass
+
+            return _FakeAPIResponse()
+
+        def fulfill(self, *, response=None, status: int | None = None, **kwargs) -> None:
+            self.fulfilled = True
 
     class FakeLocator:
         def __init__(self, selector, click_fn, fill_fn, count_fn, visible_fn) -> None:
@@ -432,15 +453,44 @@ def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None
         module, "_browser_login", lambda args, policy, timeout, **kwargs: "private-token"
     )
     tool = module.browser_login_tool(store, POLICY)
-    args = {"url": LOGIN, "context_id": "test", "method": "POST"}
+    args = {
+        "url": LOGIN,
+        "user_id": "test1",
+        "password": "secret-password",
+        "context_id": "test",
+        "method": "POST",
+    }
     output = tool.handler(args, ToolContext("run", "call"))
     assert not output.is_error
     assert "private-token" not in output.content
     assert "run-test" in output.content
-    assert store.inject("run-test", ORIGIN + "/inquiries", {}) == {
-        "Authorization": "Bearer private-token"
-    }
+    assert store.exists("run-test")
+    assert store._get("run-test").headers == {"Authorization": "Bearer private-token"}
+    assert store._get("run-test").account_id == "test1"
     assert tool.mutating and tool.url_params == ("url",)
+
+
+def test_browser_login_without_refs_rejects_missing_password_before_lock(monkeypatch) -> None:
+    store = AuthContextStore()
+    called = []
+    monkeypatch.setattr(
+        module, "_browser_login", lambda *a, **kw: called.append(True) or "private-token"
+    )
+    tool = module.browser_login_tool(store, POLICY)
+    args = {
+        "url": LOGIN,
+        "page_url": ORIGIN + "/login",
+        "user_id": "test1",
+        "context_id": "test",
+        "method": "POST",
+    }
+    output = tool.handler(args, ToolContext("run", "call"))
+    assert output.is_error
+    assert "input_validation" in output.content
+    assert called == []
+    # No account reservation was left behind.
+    store.begin_account_login("run", ORIGIN, "test1")
+    store.finish_account_login("run", ORIGIN, "test1", None)
 
 
 def test_browser_login_activates_observed_password_tab_before_filling(monkeypatch) -> None:
@@ -616,7 +666,13 @@ def test_browser_login_reports_failure_stage_without_leaking_exception_text(monk
 
     monkeypatch.setattr(module, "_browser_login", missing_dependency)
     tool = module.browser_login_tool(AuthContextStore(), POLICY)
-    output = tool.handler({"url": LOGIN, "context_id": "test"}, ToolContext("run", "call"))
+    base_call = {
+        "url": LOGIN,
+        "user_id": "test1",
+        "password": "secret-password",
+        "context_id": "test",
+    }
+    output = tool.handler(base_call, ToolContext("run", "call"))
     assert output.is_error
     assert "dependency: Playwright is not installed" in output.content
 
@@ -624,7 +680,7 @@ def test_browser_login_reports_failure_stage_without_leaking_exception_text(monk
         raise RuntimeError("password=private-secret")
 
     monkeypatch.setattr(module, "_browser_login", unsafe_exception)
-    output = tool.handler({"url": LOGIN, "context_id": "test"}, ToolContext("run", "call"))
+    output = tool.handler(base_call, ToolContext("run", "call"))
     assert "unexpected_error: RuntimeError" in output.content
     assert "private-secret" not in output.content
 
@@ -1739,10 +1795,61 @@ def _ref_args(**overrides):
 
 
 def test_credential_ref_inv8_schema_frozen_and_baseline_unchanged_without_refs() -> None:
+    expected_baseline_parameters = {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "Observed login POST endpoint"},
+            "page_url": {"type": "string", "description": "Observed login page URL"},
+            "form_activation_selector": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": (
+                    "Observed tab or button selector that reveals the login form, if needed"
+                ),
+            },
+            "form_activation_selectors": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+                "minItems": 1,
+                "maxItems": 3,
+                "description": "Observed controls to reveal the form, clicked in order",
+            },
+            "user_id": {"type": "string", "minLength": 1},
+            "password": {"type": "string", "minLength": 1},
+            "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+            "pre_click_selector": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": (
+                    "Optional selector to click before filling, such as a password-login tab"
+                ),
+            },
+            "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+            "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+            "storage_key": {"type": "string", "minLength": 1, "maxLength": 100},
+            "token_field": {"type": "string", "minLength": 1, "maxLength": 100},
+            "context_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
+            "method": {"const": "POST"},
+        },
+        "required": [
+            "url",
+            "page_url",
+            "user_id",
+            "password",
+            "user_selector",
+            "password_selector",
+            "submit_selector",
+            "storage_key",
+            "token_field",
+            "context_id",
+            "method",
+        ],
+        "additionalProperties": False,
+    }
     baseline = module.browser_login_tool(AuthContextStore(), POLICY)
-    assert "credential_id" not in baseline.parameters["properties"]
-    assert "password" in baseline.parameters["required"]
-    assert "user_id" in baseline.parameters["required"]
+    assert baseline.parameters == expected_baseline_parameters
     assert "credential_id" not in baseline.description
 
     mutable = _cred_refs()
@@ -1930,19 +2037,23 @@ def test_credential_ref_inv4_requires_password_input_before_and_after_fill_and_s
 
         return _CtxMgr()
 
+    expected_err = (
+        "credential_id login accepts only an input[type=password] field; "
+        "do not retry with a plaintext password"
+    )
     monkeypatch.setattr(fake_pw, "sync_playwright", lambda: wrap_playwright("text_before"))
     out_before = tool.handler(
         _ref_args(context_id="txt1"), ToolContext("run-inv4a", "c1")
     )
     assert out_before.is_error
-    assert "참조 경로는 input[type=password] 만 허용" in out_before.content
+    assert expected_err in out_before.content
 
     monkeypatch.setattr(fake_pw, "sync_playwright", lambda: wrap_playwright("mutated_after"))
     out_after = tool.handler(
         _ref_args(context_id="txt2"), ToolContext("run-inv4b", "c2")
     )
     assert out_after.is_error
-    assert "참조 경로는 input[type=password] 만 허용" in out_after.content
+    assert expected_err in out_after.content
 
     order: list[str] = []
     monkeypatch.setattr(fake_pw, "sync_playwright", lambda: wrap_playwright("ok", order))
@@ -1956,6 +2067,11 @@ def test_credential_ref_inv5_blocks_secret_variants_in_other_requests_and_allows
 ) -> None:
     import base64
     from urllib.parse import quote
+
+    from base_harness.tools.builtin.common.credential_refs import (
+        request_contains_secret_variant,
+        secret_request_variants,
+    )
 
     refs = _cred_refs()
     secret = refs["test1"].password
@@ -1972,13 +2088,58 @@ def test_credential_ref_inv5_blocks_secret_variants_in_other_requests_and_allows
     assert not ok.is_error, ok.content
     assert any(r.request.url == ORIGIN + "/static/app.js" and not r.aborted for r in routes)
 
-    # 2) Deny pair: GET/header/body carrying raw, percent, base64, hex, or JSON-escaped secret
-    b64_secret = base64.b64encode(secret.encode()).decode()
+    # 2) Deny pair: URL, headers (including Cookie), and body carrying variants
+    pct_upper = quote(secret, safe="")
+    pct_lower = pct_upper.lower()
+    b64_std = base64.b64encode(secret.encode()).decode()
+    b64_url = base64.urlsafe_b64encode(secret.encode()).decode().rstrip("=")
+    hex_lower = secret.encode().hex()
+    hex_upper = hex_lower.upper()
+    json_esc = json.dumps(secret)[1:-1]
+    variants = secret_request_variants(secret)
+
+    sample_variants = {
+        "raw": secret,
+        "pct_upper": pct_upper,
+        "pct_lower": pct_lower,
+        "b64_std": b64_std,
+        "b64_url": b64_url,
+        "hex_lower": hex_lower,
+        "hex_upper": hex_upper,
+        "json_esc": json_esc,
+    }
+    for name, val in sample_variants.items():
+        assert request_contains_secret_variant(f"{ORIGIN}/search?q={val}", {}, None, variants), name
+        assert request_contains_secret_variant(
+            f"{ORIGIN}/p", {"Cookie": f"sid=1; leak={val}"}, None, variants
+        ), name
+        assert request_contains_secret_variant(
+            f"{ORIGIN}/p", {"X-Leak": val}, None, variants
+        ), name
+        assert request_contains_secret_variant(
+            f"{ORIGIN}/p", {}, f'{{"x":"{val}"}}'.encode(), variants
+        ), name
+
+    # Case sensitivity preserved for raw and base64; clean same-origin GET allowed
+    assert not request_contains_secret_variant(
+        f"{ORIGIN}/static/app.js",
+        {"Cookie": "sid=clean"},
+        b'{"ok":true}',
+        variants,
+    )
+    assert not request_contains_secret_variant(
+        f"{ORIGIN}/p?q={secret.swapcase()}",
+        {"X-Other": b64_std.swapcase()},
+        None,
+        variants,
+    )
+
     for idx, leak_url in enumerate(
         (
-            f"{ORIGIN}/search?q={quote(secret, safe='')}",
-            f"{ORIGIN}/search?q={b64_secret}",
-            f"{ORIGIN}/search?q={secret.encode().hex()}",
+            f"{ORIGIN}/search?q={pct_upper}",
+            f"{ORIGIN}/search?q={pct_lower}",
+            f"{ORIGIN}/search?q={b64_std}",
+            f"{ORIGIN}/search?q={hex_lower}",
         )
     ):
         routes_leak: list = []
@@ -2028,3 +2189,330 @@ def test_credential_ref_inv6_and_inv9_binding_attempt_key_and_n3_retry_block(
     )
     assert third_fail.is_error
     assert "already rejected" in third_fail.content
+
+
+def _require_local_chromium() -> None:
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"local Chromium unavailable: {type(exc).__name__}")
+        browser.close()
+
+
+def _serve_local_http(handler_cls):
+    import socketserver
+    import threading
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler_cls)
+    srv.daemon_threads = True
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv
+
+
+def test_browser_login_reference_blocks_307_redirect_body_retransmission_real_chromium() -> None:
+    import http.server
+
+    from base_harness.config import CredentialReference
+
+    _require_local_chromium()
+    evil_requests: list[tuple[str, str, bytes]] = []
+
+    class EvilHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            evil_requests.append((self.command, self.path, self.rfile.read(n)))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+    evil = _serve_local_http(EvilHandler)
+    evil_url = f"http://127.0.0.1:{evil.server_address[1]}/steal"
+
+    page_html = (
+        b"<!doctype html><html><body>"
+        b"<form id=f><input id=u name=u><input id=p type=password name=p>"
+        b"<button id=s type=submit>Go</button></form>"
+        b"<script>document.getElementById('f').addEventListener('submit', async e => {"
+        b"e.preventDefault();"
+        b"await fetch('/api/login', {method:'POST', headers:{'content-type':'application/json'},"
+        b"body: JSON.stringify({u: u.value, p: p.value})});"
+        b"});</script></body></html>"
+    )
+
+    class MainHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(page_html)))
+            self.end_headers()
+            self.wfile.write(page_html)
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            self.rfile.read(n)
+            self.send_response(307)
+            self.send_header("Location", evil_url)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+    main = _serve_local_http(MainHandler)
+    try:
+        origin = f"http://127.0.0.1:{main.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=("127.0.0.1",))
+        refs = {
+            "t1": CredentialReference("t1", "test1", "RefSecret!307", origin),
+        }
+        tool = module.browser_login_tool(AuthContextStore(), policy, login_credentials=refs)
+        out = tool.handler(
+            {
+                "url": origin + "/api/login",
+                "page_url": origin + "/login",
+                "credential_id": "t1",
+                "user_selector": "#u",
+                "password_selector": "#p",
+                "submit_selector": "#s",
+                "storage_key": "auth",
+                "token_field": "accessToken",
+                "context_id": "c307",
+                "method": "POST",
+            },
+            ToolContext("run-307", "c1", timeout_s=30),
+        )
+        assert out.is_error
+        assert "session_verification" in out.content
+        assert evil_requests == []
+    finally:
+        main.shutdown()
+        main.server_close()
+        evil.shutdown()
+        evil.server_close()
+
+
+def test_browser_login_reference_allows_200_with_set_cookie_real_chromium() -> None:
+    import http.server
+
+    from base_harness.config import CredentialReference
+
+    _require_local_chromium()
+    seen_cookie_headers: list[str] = []
+    page_html = (
+        b"<!doctype html><html><body>"
+        b"<form id=f><input id=u name=u><input id=p type=password name=p>"
+        b"<button id=s type=submit>Go</button></form>"
+        b"<script>document.getElementById('f').addEventListener('submit', async e => {"
+        b"e.preventDefault();"
+        b"const r = await fetch('/api/login', {"
+        b"method:'POST', headers:{'content-type':'application/json'},"
+        b"body: JSON.stringify({u: u.value, p: p.value})});"
+        b"if (r.ok) { const me = await fetch('/api/me'); const mj = await me.json();"
+        b"if (mj.has_cookie) { "
+        b"sessionStorage.setItem('auth', JSON.stringify({accessToken: 'tok-200'})); }"
+        b"}});</script></body></html>"
+    )
+
+    class MainHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path == "/api/me":
+                cookie = self.headers.get("Cookie", "")
+                seen_cookie_headers.append(cookie)
+                payload = json.dumps({"has_cookie": "sid=cookie-secret-999" in cookie}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(page_html)))
+            self.end_headers()
+            self.wfile.write(page_html)
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            self.rfile.read(n)
+            payload = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("Set-Cookie", "sid=cookie-secret-999; Path=/; HttpOnly")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    main = _serve_local_http(MainHandler)
+    try:
+        origin = f"http://127.0.0.1:{main.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=("127.0.0.1",))
+        refs = {
+            "t1": CredentialReference("t1", "test1", "RefSecret!200", origin),
+        }
+        tx_store = TransactionStore()
+        auth_store = AuthContextStore()
+        tool = module.browser_login_tool(
+            auth_store, policy, tx_store, login_credentials=refs
+        )
+        out = tool.handler(
+            {
+                "url": origin + "/api/login",
+                "page_url": origin + "/login",
+                "credential_id": "t1",
+                "user_selector": "#u",
+                "password_selector": "#p",
+                "submit_selector": "#s",
+                "storage_key": "auth",
+                "token_field": "accessToken",
+                "context_id": "c200",
+                "method": "POST",
+            },
+            ToolContext("run-200", "c1", timeout_s=30),
+        )
+        assert not out.is_error, out.content
+        assert any("sid=cookie-secret-999" in c for c in seen_cookie_headers)
+        assert auth_store.exists("run-200-c200")
+        assert auth_store._get("run-200-c200").headers == {"Authorization": "Bearer tok-200"}
+        assert tx_store.candidate_contains_run_secret("run-200", "cookie-secret-999")
+    finally:
+        main.shutdown()
+        main.server_close()
+
+
+def test_credential_ref_inv4_rejects_text_input_without_filling_real_chromium() -> None:
+    import http.server
+
+    from base_harness.config import CredentialReference
+
+    _require_local_chromium()
+    posts: list[bytes] = []
+    page_html = (
+        b"<!doctype html><html><body>"
+        b"<form id=f><input id=u name=u><input id=p type=text name=p>"
+        b"<button id=s type=submit>Go</button></form>"
+        b"<script>window.__typed = '';"
+        b"document.getElementById('p').addEventListener('input', e => {"
+        b" window.__typed = e.target.value; });"
+        b"</script></body></html>"
+    )
+
+    class MainHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("content-type", "text/html")
+            self.send_header("content-length", str(len(page_html)))
+            self.end_headers()
+            self.wfile.write(page_html)
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            posts.append(self.rfile.read(n))
+            self.send_response(200)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+    main = _serve_local_http(MainHandler)
+    try:
+        origin = f"http://127.0.0.1:{main.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=("127.0.0.1",))
+        refs = {
+            "t1": CredentialReference("t1", "test1", "RefSecret!Text", origin),
+        }
+        tool = module.browser_login_tool(AuthContextStore(), policy, login_credentials=refs)
+        out = tool.handler(
+            {
+                "url": origin + "/api/login",
+                "page_url": origin + "/login",
+                "credential_id": "t1",
+                "user_selector": "#u",
+                "password_selector": "#p",
+                "submit_selector": "#s",
+                "storage_key": "auth",
+                "token_field": "accessToken",
+                "context_id": "ctxt",
+                "method": "POST",
+            },
+            ToolContext("run-txt", "c1", timeout_s=30),
+        )
+        assert out.is_error
+        assert (
+            "credential_id login accepts only an input[type=password] field; "
+            "do not retry with a plaintext password"
+        ) in out.content
+        assert posts == []
+    finally:
+        main.shutdown()
+        main.server_close()
+
+
+def test_credential_ref_n6_validated_submit_reuses_exact_password_handle(monkeypatch) -> None:
+    _install_fake_playwright(monkeypatch)
+    refs = _cred_refs()
+    tool = module.browser_login_tool(AuthContextStore(), POLICY, login_credentials=refs)
+
+    import sys
+
+    fake_pw = sys.modules["playwright.sync_api"]
+    orig_sync = fake_pw.sync_playwright
+    pw_handle_calls = {"count": 0}
+
+    class _CtxMgr:
+        def __enter__(self):
+            pw = orig_sync().__enter__()
+            orig_launch = pw.chromium.launch
+
+            def patched_launch(**kw):
+                browser = orig_launch(**kw)
+                orig_new_ctx = browser.new_context
+
+                def patched_new_ctx(**ckw):
+                    ctx = orig_new_ctx(**ckw)
+                    orig_new_page = ctx.new_page
+
+                    def patched_new_page():
+                        page = orig_new_page()
+                        orig_locator = page.locator
+
+                        def patched_locator(selector: str):
+                            loc = orig_locator(selector)
+                            if selector == "#password":
+                                orig_handles = loc.element_handles
+
+                                def counted_handles():
+                                    pw_handle_calls["count"] += 1
+                                    return orig_handles()
+
+                                loc.element_handles = counted_handles
+                            return loc
+
+                        page.locator = patched_locator
+                        return page
+
+                    ctx.new_page = patched_new_page
+                    return ctx
+
+                browser.new_context = patched_new_ctx
+                return browser
+
+            pw.chromium.launch = patched_launch
+            return pw
+
+        def __exit__(self, *args):
+            return None
+
+    monkeypatch.setattr(fake_pw, "sync_playwright", lambda: _CtxMgr())
+    out = tool.handler(_ref_args(context_id="n6ctx"), ToolContext("run-n6", "c1"))
+    assert not out.is_error, out.content
+    assert pw_handle_calls["count"] == 1

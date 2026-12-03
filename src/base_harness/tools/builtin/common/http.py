@@ -210,9 +210,9 @@ def _request_tool(
             "reuse cookies within this planner run; omit it for an anonymous request. When "
             "interactive approval is active, each read needs an operator approval mapped to "
             "this worker and spends one approved call when it passes policy, including calls "
-            "that time out; spent calls are not returned. A planner-approved GET matches only "
-            "its exact approved URL (RUN-GET-EXACT), so a GET with a query string runs only "
-            "under a separate operator pre-approval that covers it. Check your approved list "
+            "that time out; spent calls are not returned. A planner-approved GET covers its "
+            "approved scheme, host and path with any query values, and each such GET spends "
+            "one approved call. Check your approved list "
             "before sending and do not repeat a request to re-read it; use http_extract."
         ),
         parameters={

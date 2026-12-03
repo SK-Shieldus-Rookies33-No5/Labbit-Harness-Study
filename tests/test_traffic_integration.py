@@ -148,6 +148,15 @@ def _decision_json(
                     "summary": summary,
                     "stop_reason": "" if action == "continue" else summary,
                     "intents": intents or [],
+                    **(
+                        {}
+                        if action == "continue"
+                        else {
+                            "proposed_outcome": (
+                                "achieved" if action == "complete" else "incomplete"
+                            )
+                        }
+                    ),
                 }
             ),
         ),

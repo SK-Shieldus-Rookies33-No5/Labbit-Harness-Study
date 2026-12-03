@@ -1,6 +1,6 @@
 # experiments/ — 실험 설정(입력 전용)
 
-수정 일시: 2026-12-02 15:34 KST (UTC+09:00)
+수정 일시: 2026-12-03 01:14 KST (UTC+09:00)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
@@ -31,6 +31,8 @@
 | `provider_file` | | 플래너·워커가 함께 쓰는 기본 provider JSON 경로(아래 경로 규칙) |
 | `planner_provider_file` | | 플래너 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
 | `worker_provider_file` | | 워커 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
+| `worker_profile_provider_files` | | `{profile_id: provider-1 경로}`. 워커 프로필별로 모델을 달리 쓴다(아래 「프로필별 워커 모델」). 최대 32개, id는 `[A-Za-z0-9_-]{1,64}`, `reporting_audit`는 예약어. 경로는 JSON 기준 상대 경로 |
+| `coverage_checks` | | 커버리지 정산 선언. 받는 값은 `{"bola": {"methods": ["GET"]}}` 하나다(아래 「커버리지 점검 선언」) |
 | `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 
@@ -73,6 +75,28 @@
 - `timeouts.request_s`는 두 역할이 공유하는 상한 하나다. 역할별 차이는 provider의 `timeout_s`로 둔다(실제 타임아웃 = min(provider `timeout_s`, `request_s`, 남은 마감)).
 - `profiles/workers/*.json`은 모델 설정을 담지 않는다(능력 계약). 런타임 `WorkerProfile.model`은 워커 모델을 쓴다.
 - `check`는 모델·네트워크·API 키·`.env`를 읽지 않는다.
+
+## 프로필별 워커 모델 (`worker_profile_provider_files`)
+
+선택 필드다. 워커 프로필 id마다 다른 provider-1 파일을 지정하면 그 프로필의 intent만 해당 모델로 실행한다.
+
+```json
+{
+  "provider_file": "../providers/basalt.json",
+  "worker_profile_provider_files": {
+    "http_security_headers": "../providers/openai-gpt-6-luna.json",
+    "general": "../providers/basalt.json"
+  }
+}
+```
+
+- 키는 `[A-Za-z0-9_-]{1,64}`, 최대 32개, `reporting_audit`는 예약어(오류). `general`은 허용되며 general 프로필만 덮어쓴다.
+- 항목이 없는 프로필은 기본 워커 provider(`worker_provider_file`/`provider_file`/환경)를 쓴다. **기본 워커 provider는 여전히 필수**다.
+- 우선순위: CLI > JSON > ENV. CLI 워커 override(`--provider-file` 또는 `--worker-provider-file`)가 있으면 JSON의 `worker_profile_provider_files`는 **전부 무효**가 된다(파일을 열지 않고 stderr에 알림 한 줄, `effective.json`에 `worker_profile_provider_overridden_by_cli` 기록). Phase 2에는 프로필별 환경 변수와 `--worker-profile-provider-file` CLI 플래그가 없다.
+- 알 수 없는 프로필 id: `load`/`check`는 문법만 검사한다(`check`는 stderr 경고, 종료 코드 0). `run_experiment`와 UI 시작은 아무것도 만들기 전에 거부한다.
+- `experiment.effective.json` 키: `worker_profile_provider_files`, `worker_profile_provider_selections`(`{id: {source, file, exists, note}}`, run 후 `model` 추가; `base_url`·API 키 이름은 기록하지 않음), `worker_profile_provider_overridden_by_cli`.
+- **개인정보 주의(P2-9)**: `document_summary`/`document_comparison`은 사용자가 첨부한 비공개 문서를 다룬다. 이 프로필에 다른 provider를 지정하면 첨부 문서 내용이 그 provider로 전송된다.
+- **프로필 삭제 복구**: `delete_worker_profile`은 job 참조를 검사하지 않는다. 삭제된 id를 참조하는 job은 목록에 남고, 시작하면 해당 id를 명시한 `invalid_job_config`로 거부된다. job 편집 시트에서 그 행의 값을 비우고 저장하거나(또는 JSON에서 키를 제거) 하면 복구된다.
 
 ## 실행
 
@@ -120,12 +144,36 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 
 프로그램에서만 다루는 것(JSON 아님): 사전 승인 파일(approvals)·`planner_tools`·reporter/search 옵션
 (해당 공개 API가 JSON 설정을 받지 않음). 모델 재시도·타임아웃은 provider JSON이 정한다. live 실행은 모델 비용이 든다.
-### 필수 작업 종료 검토 (선택)
 
-실험 JSON의 `required_work`는 필수 작업 ID별로 **각각 단독으로 그 작업을 완료할 수 있는**
-intent ID를 나열한다. 예: `"required_work": {"report": ["report", "report_followup"]}`.
-서로 다른 두 단계가 모두 필요하면 별도 필수 작업으로 선언한다. 이름 접미사나 자유문에서
-연결을 추측하지 않는다. 플래너는 이 매핑을 설정에서 직접 받으므로 목표 문구에 ID를 반복하지 않는다.
-정상 종료 시 해당 ID의 정상 완료 기록이 없거나 오류·미완료 기록만 있으면
-`incomplete_work`에 `required_work_unfinished`가 남고 결과는 `incomplete`가 된다.
-이는 실행 기록에 대한 검사이며 증거의 내용 검증이나 재시도 예약이 아니다.
+### 커버리지 점검 선언 (`coverage_checks`)
+
+`coverage_checks` 를 적은 실험은 "점검을 다 했는가"로 정산한다. 지금 받는 값은 BOLA 읽기 하나다.
+
+```json
+"coverage_checks": {"bola": {"methods": ["GET"]}}
+```
+
+- **뜻:** 실행 중 관찰된 GET 객체 경로(같은 origin·경로 형태·쿼리 키)마다, 두 계정이 소유자 기준·요청자 기준·교차 조회 세 요청을 한 워커에서 보내고 `bola_verify_case` 가 교차 응답까지 평가한 기록이 있어야 `achieved` 다. 권한 거부, 경로 불일치, 예산 소진, 워커 중단, 모델이 적은 REVIEW 는 경로를 닫지 않는다. 발견 공백(인벤토리가 성공 응답을 하나도 검사하지 않음, 받은 HTML 문서나 JavaScript 를 인벤토리하지 않음, 부분 분석, 후보 상한)과 계정 공백(유효한 사례가 하나도 없는데 `browser_login` 에 성공한 계정이 둘 미만)도 미완료다. POST 후보는 범위 밖으로 장부에 남는다.
+- **성공의 뜻:** "관찰된 GET 객체 경로 전부에 두 계정 교차 요청을 보내 응답을 평가했다"이다. 방문하지 않은 페이지의 경로는 장부에 없다. 검증기의 공개 판정은 여전히 REVIEW 이며, 교차 응답 평가(읽기 확인, 차단 등)는 결정의 `coverage.bola.details` 건수로 본다.
+- **검증:** `methods` 는 필수이고 정확히 `["GET"]` 이어야 한다. 빈 배열, 다른 메서드, 다른 키, `bola` 이외의 점검은 설정 오류다. `auto_criteria: true`, 같은 산출물(`coverage_bola`)을 적은 `criteria`, `private_tools.sqlmap_sqli_scan` 과 함께 쓸 수 없다(sqlmap 실행 뒤에는 인벤토리가 부분 분석이 되어 장부가 닫히지 않는다). `criteria` 에 `coverage_ledger` 규칙을 직접 적는 것과 HTTP API 로 선언하는 것은 거부한다.
+- **기록:** 유효 설정과 목표 메타데이터의 `criteria_approval` 은 `auto_proposed:coverage-ledger-v1` 이고, 결정에는 `coverage`(건수)와 `coverage_unfinished`(`bola:<단위 ID>`)가 실린다. 문자열 목록은 [README 의 1b단계 표](../README.md#커버리지-정산-bola-읽기-장부와-선언-1b단계)에 있다.
+- **한계:** `browser_login` 을 쓰지 않는 인증으로 후보가 0개인 실행은 미완료다. 경로에 객체 자리가 둘 이상이거나 쿼리에 객체 자리가 있는 단서는 닫을 수 없어 미완료로 남는다.
+- **예:** `bank-idor-bola-coverage.json` 은 `bank-idor-bola.json` 에 이 선언만 더한 설정이다(이름과 출력 폴더는 따로). 기존 `bank-idor-bola.json` 은 선언이 없어 계속 `criteria_unspecified` 로 끝난다. 이 선언으로 실제 대상을 돌린 기록은 아직 없다.
+
+### 필수 작업 종료 검토 (`required_work`, 지원 중단)
+
+`required_work`는 더 이상 설정으로 받지 않는다(2026-12-03). 실험 JSON, Artex UI 작업 저장,
+HTTP API `POST /api/v1/runs` 모두 이 키가 있으면 빈 객체여도 오류로 거부한다. 오류 문구는
+`required_work is no longer supported; declare the success condition with criteria instead`다.
+성공 조건은 판정 기준 `criteria`(또는 지원 목표의 `auto_criteria`)로 적는다. 이 키가 남은 작업 파일은
+UI 작업 목록과 파일 카탈로그 양쪽에서 오류(목록 제외 또는 오류 행)로 보이므로 키를 지우고 저장한다.
+
+이 키는 작업 ID와 intent ID의 이름 대응만 보고 워커가 깨끗이 끝났는지를 검사해 판정력이 약했고,
+저장소의 설정과 실행 기록 어디에서도 값이 채워진 적이 없다. 근거와 결정은
+[결함 원장 12월 3일 항목](../docs/reviews/defect-register.md)에 있다. 프로그램에서
+`ObjectiveSpec(required_work=...)`를 직접 만드는 호출과 과거 실행 기록 조회는 그대로 동작하며,
+그 경우 미확인 작업은 여전히 `required_work_unfinished`로 정산된다.
+
+`file_download` 검증기 기준(`file_download_verifier`)이 붙은 실행에서 미완료 작업이 남으면 정산 사유는
+`file_download_unfinished`이고 결과는 `incomplete`다. 이전 실행 기록에는 같은 경우가
+`required_work_unfinished`로 남아 있으며 두 사유 모두 운영자 정정으로 `complete`가 될 수 없다.

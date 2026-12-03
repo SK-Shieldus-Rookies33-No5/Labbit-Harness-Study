@@ -1794,10 +1794,27 @@ def test_provider_and_full_experiment_crud_roundtrip(tmp_path: Path, monkeypatch
                         "max_depth": 4,
                         "expected_markers": ["root:"],
                     },
-                    "required_work": {"intent-1": ["http_request"]},
                 },
             )
             assert st_j1 == 201
+            # required_work is no longer accepted from the UI: rejected, nothing written.
+            st_rw, rw = _http_json(
+                f"{srv.url}/jobs",
+                method="POST",
+                body={
+                    "job_id": "ui-rw-job",
+                    "objective": "Inspect {base_url}.",
+                    "target": {
+                        "base_url": "http://127.0.0.1:18080/",
+                        "allowed_hosts": ["127.0.0.1:18080"],
+                    },
+                    "required_work": {"intent-1": ["http_request"]},
+                },
+            )
+            assert (st_rw, rw["error"]["code"]) == (400, "invalid_job_config")
+            assert "no longer supported" in rw["error"]["message"]
+            assert "criteria" in rw["error"]["message"]
+            assert not (exp_dir / "ui-rw-job.json").exists()
             assert j1["provider_id"] == "custom-prov"
             assert j1["output_subdir"] == "ui-full-out"
             assert j1["budgets"]["stop_on_worker_failure"] is True
@@ -1942,7 +1959,8 @@ def test_run_state_live_and_persisted_and_authz(tmp_path: Path) -> None:
             yield ModelResponse(
                 Message(
                     "assistant",
-                    json.dumps({"action": "complete", "summary": "done", "intents": []}),
+                    json.dumps({"action": "complete", "proposed_outcome": "achieved",
+                        "summary": "done", "intents": []}),
                 ),
                 FinishReason.STOP,
             )
@@ -2321,3 +2339,286 @@ def test_t18_provider_id_fields_share_validation(tmp_path: Path, field: str) -> 
         ]
     finally:
         service.close()
+
+
+# --- Phase 2: per-worker-profile provider overrides -------------------------------------
+
+
+def _profile_root(tmp_path: Path, monkeypatch, ids: tuple[str, ...]) -> Path:
+    from base_harness import worker_profiles
+
+    root = tmp_path / "capabilities"
+    profiles = root / "profiles" / "workers"
+    (root / "skills").mkdir(parents=True)
+    profiles.mkdir(parents=True)
+    for pid in ("general", *ids):
+        (profiles / f"{pid}.json").write_text(
+            json.dumps(
+                {"schema_version": 1, "id": pid, "allowed_tools": None, "skill_paths": []}
+            ),
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    return root
+
+
+def _job_body(**extra: Any) -> dict[str, Any]:
+    return {
+        "name": "wp-job",
+        "objective": "Audit {base_url}/",
+        "target": _SPLIT_TARGET,
+        **extra,
+    }
+
+
+def _job_doc(tmp_path: Path, job_id: str = "wp-job") -> dict[str, Any]:
+    return json.loads((tmp_path / "experiments" / f"{job_id}.json").read_text())
+
+
+def test_p2_t17_profile_provider_ids_save_and_summary_roundtrip(tmp_path, monkeypatch) -> None:
+    _profile_root(tmp_path, monkeypatch, ("bola_idor", "custom"))
+    providers = tmp_path / "providers"
+    _write_provider(providers, "prov-a", "UI_P2_KEY")
+    _write_provider(providers, "prov-b", "UI_P2_KEY")
+    outside = tmp_path / "outside.json"
+    outside.write_text((providers / "prov-a.json").read_text(), encoding="utf-8")
+    (providers / "link.json").symlink_to(outside)
+    service = _split_service(tmp_path)
+    try:
+        # no overrides: key omitted, no snapshot needed
+        summary = _save(service, "plain", _job_body())
+        assert summary["worker_profile_provider_ids"] == {}
+        assert summary["worker_profile_providers"] == {}
+        assert "worker_profile_provider_files" not in _job_doc(tmp_path, "plain")
+        service.update_job("plain", _job_body())
+        assert "worker_profile_provider_files" not in _job_doc(tmp_path, "plain")
+
+        summary = _save(
+            service,
+            "wp-job",
+            _job_body(worker_profile_provider_ids={"custom": "prov-b", "bola_idor": "prov-a"}),
+        )
+        assert summary["worker_profile_provider_ids"] == {
+            "custom": "prov-b",
+            "bola_idor": "prov-a",
+        }
+        assert summary["worker_profile_providers"]["custom"] == {
+            "source": "config",
+            "file_name": "prov-b.json",
+            "exists": True,
+        }
+        doc = _job_doc(tmp_path)
+        assert list(doc["worker_profile_provider_files"]) == ["bola_idor", "custom"]
+        assert doc["worker_profile_provider_files"]["custom"].endswith("prov-b.json")
+        before = doc["worker_profile_provider_files"]
+
+        # blank values are dropped
+        summary = service.update_job(
+            "wp-job",
+            _job_body(worker_profile_provider_ids={"custom": "prov-b", "bola_idor": "  "}),
+        )
+        assert summary["worker_profile_provider_ids"] == {"custom": "prov-b"}
+        assert list(_job_doc(tmp_path)["worker_profile_provider_files"]) == ["custom"]
+        service.update_job("wp-job", _job_body(worker_profile_provider_ids={"custom": None}))
+        assert "worker_profile_provider_files" not in _job_doc(tmp_path)
+        assert before  # sanity
+
+        bad_cases = (
+            {"custom": "../x"},
+            {"custom": "link"},
+            {"custom": "missing"},
+            {"nope": "prov-a"},
+            {"reporting_audit": "prov-a"},
+            {"bad id!": "prov-a"},
+            {f"p{i}": "prov-a" for i in range(33)},
+        )
+        for bad in bad_cases:
+            with pytest.raises(ui_jobs.UiJobApiError) as info:
+                service.update_job("wp-job", _job_body(worker_profile_provider_ids=bad))
+            assert info.value.status == 400, bad
+            assert info.value.code in {"invalid_job_config", "invalid_identifier"}
+        with pytest.raises(ui_jobs.UiJobApiError) as info:
+            service.update_job("wp-job", _job_body(worker_profile_provider_ids=["custom"]))
+        assert info.value.status == 400
+        assert "worker_profile_provider_files" not in _job_doc(tmp_path)
+    finally:
+        service.close()
+
+
+def test_p2_t18_start_job_profile_provider_errors_and_backfill(tmp_path, monkeypatch) -> None:
+    _profile_root(tmp_path, monkeypatch, ("custom",))
+    monkeypatch.setenv("UI_P2_MAIN_KEY", "main-secret")
+    monkeypatch.delenv("UI_P2_PROFILE_MISSING", raising=False)
+    providers = tmp_path / "providers"
+    _write_provider(providers, "main-p", "UI_P2_MAIN_KEY")
+    _write_provider(providers, "prof-p", "UI_P2_PROFILE_MISSING")
+    service = _split_service(tmp_path)
+    try:
+        _save(
+            service,
+            "wp-job",
+            _job_body(
+                provider_id="main-p", worker_profile_provider_ids={"custom": "prof-p"}
+            ),
+        )
+        with pytest.raises(ui_jobs.UiJobApiError) as info:
+            service.start_job("alice", "wp-job", "req-p2-t18-0001")
+        assert info.value.status == 400
+        assert info.value.code == "provider_config_error"
+        message = info.value.message
+        assert "worker profile 'custom'" in message
+        for hidden in (str(tmp_path), "UI_P2_PROFILE_MISSING", "LLM_", "prof-p", ".json"):
+            assert hidden not in message
+    finally:
+        service.close()
+
+    monkeypatch.setenv("UI_P2_PROFILE_MISSING", "profile-secret")
+    service = _split_service(tmp_path)
+    try:
+        status, body = service.start_job("alice", "wp-job", "req-p2-t18-0002")
+        assert status == 201
+        manager = service._managers.get(body["run_id"])
+        if manager is not None:
+            manager.cancel_run(body["run_id"], reason="test")
+        record = json.loads(
+            (tmp_path / "runs" / body["run_id"] / "experiment.effective.json").read_text()
+        )
+        selection = record["worker_profile_provider_selections"]["custom"]
+        assert selection["source"] == "config"
+        assert selection["file"].endswith("prof-p.json")
+        assert selection.get("model") == "m"
+        assert "profile-secret" not in json.dumps(record)
+    finally:
+        service.close()
+
+
+def test_p2_t21_profile_ids_are_not_masked_and_roundtrip(tmp_path, monkeypatch) -> None:
+    ids = ("session_fixation", "auth_bypass", "jwt_token")
+    _profile_root(tmp_path, monkeypatch, ids)
+    _write_provider(tmp_path / "providers", "prov-a", "UI_P2_KEY")
+    service = _split_service(tmp_path)
+    try:
+        with UiJobServer(service, port=0) as srv:
+            status, created = _http_json(
+                f"{srv.url}/jobs",
+                method="POST",
+                body={
+                    "job_id": "wp-job",
+                    **_job_body(worker_profile_provider_ids={pid: "prov-a" for pid in ids}),
+                },
+            )
+            assert status == 201
+            assert created["worker_profile_provider_ids"] == {pid: "prov-a" for pid in ids}
+            assert "[masked]" not in json.dumps(created["worker_profile_provider_ids"])
+            for pid in ids:
+                assert isinstance(created["worker_profile_providers"][pid], dict)
+            before = _job_doc(tmp_path)["worker_profile_provider_files"]
+            keys = (
+                "name", "objective", "target", "budgets", "loop", "timeouts", "provider_id",
+                "planner_provider_id", "worker_provider_id", "output_subdir", "auto_criteria",
+                "worker_profile_provider_ids",
+            )
+            status, _ = _http_json(
+                f"{srv.url}/jobs/wp-job", method="PUT", body={k: created[k] for k in keys}
+            )
+            assert status == 200
+            assert _job_doc(tmp_path)["worker_profile_provider_files"] == before
+    finally:
+        service.close()
+
+
+def test_p2_t29_deleted_profile_keeps_job_listed_and_cleanable(tmp_path, monkeypatch) -> None:
+    from base_harness import worker_profiles
+
+    root = _profile_root(tmp_path, monkeypatch, ("custom",))
+    _write_provider(tmp_path / "providers", "prov-a", "UI_P2_KEY")
+    service = _split_service(tmp_path)
+    try:
+        _save(service, "wp-job", _job_body(worker_profile_provider_ids={"custom": "prov-a"}))
+        (root / "profiles" / "workers" / "custom.json").unlink()
+
+        def boom() -> None:
+            raise AssertionError("list_jobs must not load the snapshot")
+
+        monkeypatch.setattr(worker_profiles, "load_snapshot", boom)
+        listed = service.list_jobs()
+        assert [j["job_id"] for j in listed["jobs"]] == ["wp-job"]
+        monkeypatch.undo()
+        monkeypatch.setattr(worker_profiles, "ROOT", root)
+
+        with pytest.raises(ui_jobs.UiJobApiError) as info:
+            service.start_job("alice", "wp-job", "req-p2-t29-0001")
+        assert info.value.status == 400
+        assert info.value.code == "invalid_job_config"
+        assert "custom" in info.value.message
+        runs = tmp_path / "runs"
+        assert not runs.exists() or not [d for d in runs.iterdir() if d.is_dir()]
+
+        summary = service.update_job(
+            "wp-job", _job_body(worker_profile_provider_ids={"custom": ""})
+        )
+        assert summary["worker_profile_provider_ids"] == {}
+        assert "worker_profile_provider_files" not in _job_doc(tmp_path)
+    finally:
+        service.close()
+
+
+def test_p2_t30_snapshot_only_loaded_when_overrides_present(tmp_path, monkeypatch) -> None:
+    root = _profile_root(tmp_path, monkeypatch, ("custom",))
+    _write_provider(tmp_path / "providers", "prov-a", "UI_P2_KEY")
+    (root / "profiles" / "workers" / "general.json").write_text("{not json", encoding="utf-8")
+    service = _split_service(tmp_path)
+    try:
+        summary = _save(service, "wp-job", _job_body())
+        assert summary["worker_profile_provider_ids"] == {}
+        with pytest.raises(ui_jobs.UiJobApiError) as info:
+            service.update_job(
+                "wp-job", _job_body(worker_profile_provider_ids={"custom": "prov-a"})
+            )
+        assert info.value.status == 422
+        assert info.value.code == "invalid_worker_profiles"
+        assert "worker_profile_provider_files" not in _job_doc(tmp_path)
+    finally:
+        service.close()
+
+
+def test_ui_file_download_auto_criteria_records_file_download_label(tmp_path: Path) -> None:
+    """NB-7: the UI start path labels an auto file-download criterion like run_plan does."""
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    (exp_dir / "fd-auto-job.json").write_text(json.dumps({
+        "schema_version": "experiment-1", "name": "fd-auto-job", "auto_criteria": True,
+        "objective": "Inspect {base_url} with the declared capability.",
+        "target": {"base_url": "http://127.0.0.1:18080/", "allowed_hosts": ["127.0.0.1:18080"]},
+        "file_download": {
+            "target_path": "/etc/passwd", "max_depth": 2, "expected_markers": ["root:"],
+        },
+    }), encoding="utf-8")
+    out_dir = tmp_path / "runs"
+    svc = UiJobService(
+        experiments_dir=exp_dir,
+        providers_dir=tmp_path / "providers",
+        out_dir=out_dir,
+        model_factory=lambda _cfg: _ScriptedModel(),
+    )
+    try:
+        with UiJobServer(svc, port=0) as srv:
+            st_start, started = _http_json(
+                f"{srv.url}/jobs/fd-auto-job/start",
+                method="POST",
+                body={"start_request_id": "req-fdauto-0001"},
+            )
+            assert st_start == 201
+            run_id = started["run_id"]
+            svc.wait_run(run_id, timeout_s=5.0)
+        effective = json.loads((out_dir / run_id / "experiment.effective.json").read_text())
+        assert effective["criteria_approval"] == "auto_proposed:file-download-verification-v1"
+        assert [rule["producer"] for rule in effective["criteria"]["rules"]] == [
+            "file_download_verifier"
+        ]
+        report = json.loads(RunDB(out_dir / run_id / RUN_DB_NAME).report(run_id, "json"))
+        metadata = report["objective"]["metadata"]
+        assert metadata["criteria_approval"] == "auto_proposed:file-download-verification-v1"
+        assert metadata["file_download"] == "configured"
+    finally:
+        svc.close()

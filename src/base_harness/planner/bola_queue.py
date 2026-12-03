@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.bola_coverage import (
@@ -34,16 +35,22 @@ def rejected_same_source_ids(state: ExplorationState) -> frozenset[str]:
 
 
 def distinct_bola_candidates(
-    state: ExplorationState, *, limit: int = 3,
+    state: ExplorationState, *, limit: int = 3, ledger: Any | None = None,
 ) -> tuple[BolaApiCandidate, ...]:
     """Prefer captured sources and exclude already represented JS route leads.
 
     This is scheduling only. It does not establish executable HTTP requests,
     object ownership, a safe restoration request, or a verifier result.
+
+    `ledger` is the BOLA coverage ledger of a run that declares coverage. With it a candidate
+    leaves the queue only when its route unit is closed; an object GET that was merely sent,
+    or a verifier record that does not qualify, keeps the route in the queue.
     """
     if limit < 1:
         return ()
-    attempted = candidate_attempts(state)
+    attempted: Any = (
+        candidate_attempts(state) if ledger is None else ledger.closed_candidate_ids()
+    )
     rejected = rejected_same_source_ids(state)
     ordered = sorted(
         state.bola_candidates,
@@ -67,7 +74,8 @@ def distinct_bola_candidates(
             continue
         if candidate.source_kind == "javascript" and route in represented:
             continue
-        if candidate.method == "GET" and get_read_investigated(candidate, state):
+        if (ledger is None and candidate.method == "GET"
+                and get_read_investigated(candidate, state)):
             continue
         if candidate.method == "POST" and (
             post_lead_skip_reason(candidate)

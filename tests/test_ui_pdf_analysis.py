@@ -1001,7 +1001,7 @@ def test_real_manager_planner_worker_capture_is_identical_with_pdf(tmp_path, mon
         ],
     }
     complete = {
-        "action": "complete",
+        "action": "complete", "proposed_outcome": "achieved",
         "summary": "done",
         "intents": [],
     }

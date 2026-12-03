@@ -45,8 +45,14 @@ from base_harness.redaction import (
     sanitize_output_text,
 )
 from base_harness.run_db import validate_published_verdict
+from base_harness.settlement import (
+    COVERAGE_HTTP_UNSUPPORTED,
+    COVERAGE_PRODUCER,
+    COVERAGE_SCOPE_METADATA_KEY,
+)
 from base_harness.types import (
     CSV_COLUMNS,
+    REQUIRED_WORK_UNSUPPORTED,
     EngineEvent,
     EngineRunResult,
     EventPage,
@@ -552,7 +558,12 @@ def _parse_constraints(raw: Any) -> RunConstraints:
 
 
 def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None, bool]:
-    spec_keys = {"objective", "scope", "constraints", "metadata", "required_work", "criteria"}
+    spec_keys = {"objective", "scope", "constraints", "metadata", "criteria"}
+    nested = payload.get("spec")
+    if "required_work" in payload or (
+        isinstance(nested, dict) and "required_work" in nested
+    ):
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "unknown_field", REQUIRED_WORK_UNSUPPORTED)
     _check_keys(
         payload,
         spec_keys | {"spec", "run_id", "background"},
@@ -602,11 +613,16 @@ def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None
             scope=_parse_scope_spec(src.get("scope")),
             constraints=_parse_constraints(src.get("constraints")),
             metadata=meta,
-            required_work=src.get("required_work", {}),
             criteria=src.get("criteria", {}),
         )
     except ValueError as exc:
         raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", str(exc)) from None
+    if COVERAGE_SCOPE_METADATA_KEY in spec.metadata or any(
+        rule.producer == COVERAGE_PRODUCER for rule in spec.criteria.rules
+    ):
+        # Coverage is declared through an experiment's `coverage_checks` (file or UI job),
+        # where the tool configuration is checked with it. A run start cannot declare it.
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", COVERAGE_HTTP_UNSUPPORTED)
     return spec, run_id, bg
 
 

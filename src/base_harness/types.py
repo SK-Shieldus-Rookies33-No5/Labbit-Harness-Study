@@ -22,10 +22,13 @@ from base_harness.settlement import (
     XSS_EXECUTION_COLUMNS,
     Criteria,
     Rule,
+    check_coverage_declaration,
 )
 
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
+# Worker profile identifiers (capability profiles and per-profile provider overrides).
+WORKER_PROFILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read", "capture_graph")
 # Tools a planner may request operator HTTP permission for (single source of truth).
 PERMISSION_REQUEST_TOOLS: frozenset[str] = frozenset({
@@ -649,6 +652,13 @@ class RunConstraints:
         object.__setattr__(self, "planner_tools", tools)
 
 
+# Operator input surfaces (experiment JSON, UI job writes, HTTP run start) reject this key.
+# ObjectiveSpec.required_work stays for programmatic callers and for reading stored runs.
+REQUIRED_WORK_UNSUPPORTED = (
+    "required_work is no longer supported; declare the success condition with criteria instead"
+)
+
+
 def normalize_required_work(value: Mapping[str, Sequence[str]]) -> Mapping[str, tuple[str, ...]]:
     """Operator-defined work IDs and the alternative intent IDs that may finish each one."""
     if not isinstance(value, Mapping):
@@ -714,6 +724,7 @@ class ObjectiveSpec:
                     rules=(*criteria.rules, proof_rule),
                     selection=criteria.selection,
                 )
+        check_coverage_declaration(criteria, self.metadata)
         object.__setattr__(self, "criteria", criteria)
         if not isinstance(self.document_hashes, Mapping) or any(
             not isinstance(k, str)
@@ -854,6 +865,37 @@ class BolaReadVerification:
     transaction_ids: tuple[str, ...]
     request_urls: tuple[str, ...]
     case_id: str = ""
+    # Coverage ledger inputs (stage 1b). Filled by the worker summarizer from the verifier's own
+    # finding event and the masked transactions; the defaults mean "not recorded".
+    verdict: str = ""
+    reason_code: str = ""
+    # How far the verifier evaluated the request chain, independent of the public verdict.
+    chain_evaluation: str = ""
+    # Evidence call IDs of the finding without the operator policy reference, deduplicated.
+    evidence_call_ids: tuple[str, ...] = ()
+    # Response status per cited transaction; 0 for a missing response, error or timeout.
+    response_statuses: tuple[int, ...] = ()
+    # Opaque public context reference per cited transaction; "" when the request had none.
+    context_refs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class BolaHtmlDocument:
+    """One untruncated 2xx text/html response of the target, identified without its query."""
+
+    transaction_id: str
+    url: str  # scheme://host/path
+    body_sha256: str
+    # True when the document holds a reference that resolves against its own path.
+    relative_references: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LoginResult:
+    """Outcome of one browser login. The account is an opaque hash of origin and user."""
+
+    account_ref: str
+    ok: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -971,6 +1013,15 @@ class IntentExecutionSummary:
     # Exact request URLs backed by a complete inventory of the captured JS body.
     bola_completed_script_urls: tuple[str, ...] = ()
     e2e_observations: tuple[E2EObservation, ...] = ()
+    # Coverage ledger inputs (stage 1b). Each list is capped at 50; the omitted counts say how
+    # many entries did not fit and count as a coverage gap.
+    # Complete inventory attempts that examined at least one 2xx response of their origin.
+    bola_inventory_examined_ok_count: int = 0
+    observed_html_documents: tuple[BolaHtmlDocument, ...] = ()
+    observed_html_omitted_count: int = 0
+    inventoried_html_documents: tuple[BolaHtmlDocument, ...] = ()
+    inventoried_html_omitted_count: int = 0
+    login_results: tuple[LoginResult, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

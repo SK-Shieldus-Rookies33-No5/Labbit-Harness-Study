@@ -121,7 +121,8 @@ def test_family_case_needs_exact_reviewed_pair_and_binds_claim_inputs():
 
 def test_family_without_trusted_roles_or_with_js_lead_never_arms_case():
     candidate = _candidate()
-    complete = {"action": "complete", "summary": "REVIEW missing operator roles", "intents": []}
+    complete = {"action": "complete", "proposed_outcome": "achieved",
+        "summary": "REVIEW missing operator roles", "intents": []}
     planner, registry = _planner([complete], candidate, roles=False)
     assert planner.decide(
         ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=(candidate,)),
@@ -140,7 +141,8 @@ def test_family_without_trusted_roles_or_with_js_lead_never_arms_case():
 
 def test_family_without_roles_rejects_model_requested_cross_case():
     candidate = _candidate()
-    complete = {"action": "complete", "summary": "REVIEW missing operator roles", "intents": []}
+    complete = {"action": "complete", "proposed_outcome": "achieved",
+        "summary": "REVIEW missing operator roles", "intents": []}
     planner, _registry = _planner([_plan(candidate), complete], candidate, roles=False)
     decision = planner.decide(
         ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=(candidate,)),

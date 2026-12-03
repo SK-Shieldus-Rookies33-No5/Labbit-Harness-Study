@@ -56,10 +56,16 @@ function summarizeFiles(rows: unknown[]) {
       return typeof item?.file === "string" && typeof item.model === "string";
     };
     const optionalModel = (value: unknown) => value === undefined || value === null || validModel(value);
+    const profileProviders = row?.worker_profile_providers;
+    const validProfileProviders =
+      profileProviders === undefined ||
+      (record(profileProviders) !== undefined &&
+        Object.values(record(profileProviders) ?? {}).every((item) => item === null || validModel(item)));
     const validProvider =
       (row?.provider === null || validModel(provider)) &&
       optionalModel(row?.planner_provider) &&
-      optionalModel(row?.worker_provider);
+      optionalModel(row?.worker_provider) &&
+      validProfileProviders;
     if (
       typeof row?.file !== "string" ||
       !row.file.endsWith(".json") ||

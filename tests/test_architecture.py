@@ -1,6 +1,9 @@
 """README의 의존 규칙을 강제한다. 모듈이 서로를 import하면 여기서 실패한다."""
 
 import ast
+import os
+import subprocess
+import sys
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -30,6 +33,7 @@ SHARED = {
     "xss_workflow",
     "xss_browser_evidence",
     "context_compaction",
+    "bola_routes",
 }
 MODULES = [
     "model",
@@ -99,3 +103,15 @@ def test_only_config_reads_environment():
         if path.name != "config.py" and "os.environ" in path.read_text(encoding="utf-8")
     ]
     assert offenders == []
+
+
+def test_types_import_does_not_pull_config():
+    code = (
+        "import sys, base_harness.types; "
+        "assert 'base_harness.config' not in sys.modules, 'types imported config'"
+    )
+    env = {**os.environ, "PYTHONPATH": str(SRC.parent), "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 0, done.stderr

@@ -45,6 +45,7 @@ import {
   type StartFlowState,
 } from "@/lib/harness-jobs";
 import { SCAN_PROFILES, selectedScanProfiles } from "@/lib/scan-profiles";
+import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
@@ -100,6 +101,14 @@ function writePendingStart(pending: { jobId: string; startRequestId: string } | 
   }
 }
 
+function profileOverrideSummary(job: HarnessJobSummary): string {
+  const raw = job.worker_profile_providers;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+  return Object.entries(raw)
+    .map(([id, p]) => `${id} → ${p?.file_name ?? p?.source ?? "?"}`)
+    .join(", ");
+}
+
 export function HarnessJobsPanel({
   requestedJobId,
   requestedCreate = false,
@@ -109,6 +118,7 @@ export function HarnessJobsPanel({
 }) {
   const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
+  const [workerProfiles, setWorkerProfiles] = React.useState<WorkerProfile[] | null>(null);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
   const [now, setNow] = React.useState(() => Date.now());
@@ -153,6 +163,9 @@ export function HarnessJobsPanel({
     setLoading(true);
     setLoadError(null);
     try {
+      const profilesPromise = fetch("/api/harness/worker-profiles", { credentials: "omit" })
+        .then(async (res) => (res.ok ? parseWorkerProfileList(await res.json()) : null))
+        .catch(() => null);
       const [jobsRes, runsRes, provRes] = await Promise.all([
         fetch("/api/harness/jobs", { credentials: "omit" }),
         fetch("/api/harness/runs", { credentials: "omit" }),
@@ -177,6 +190,7 @@ export function HarnessJobsPanel({
       setJobs(validJobs);
       setRuns(validRuns);
       setProviders(validProviders);
+      setWorkerProfiles(await profilesPromise);
       setSelectedJobId((prev) =>
         prev && validJobs.some((j) => j.job_id === prev) ? prev :
           (validJobs.find((j) => j.job_id === requestedJobId)?.job_id ?? validJobs[0]?.job_id ?? ""),
@@ -368,6 +382,7 @@ export function HarnessJobsPanel({
             <ExperimentConfigSheet
               startOpen={requestedCreate}
               providers={providers}
+              workerProfiles={workerProfiles}
               onSaved={(savedId) => {
                 setSelectedJobId(savedId);
                 void loadCatalogAndRuns();
@@ -377,6 +392,7 @@ export function HarnessJobsPanel({
               <ExperimentConfigSheet
                 job={selectedJob}
                 providers={providers}
+                workerProfiles={workerProfiles}
                 onSaved={(savedId) => {
                   setSelectedJobId(savedId);
                   void loadCatalogAndRuns();
@@ -513,6 +529,12 @@ export function HarnessJobsPanel({
                           : (selectedJob.provider.file_name ?? selectedJob.provider.source)}
                       </dd>
                     </div>
+                    {profileOverrideSummary(selectedJob) && (
+                      <div className="sm:col-span-2">
+                        <dt className="inline font-medium">프로필 오버라이드: </dt>
+                        <dd className="inline font-mono">{profileOverrideSummary(selectedJob)}</dd>
+                      </div>
+                    )}
                     {selectedJob.auth_header && (
                       <div className="sm:col-span-2">
                         <dt className="font-medium inline">인증 헤더 선언: </dt>

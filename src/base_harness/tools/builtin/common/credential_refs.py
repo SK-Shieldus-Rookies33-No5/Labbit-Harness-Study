@@ -6,9 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, quote_plus
 
-from base_harness.config import CredentialReference
+from base_harness.config import CredentialReference, normalize_origin_from_url
 
 from .e2e_verdict import _value_encoding_variants
 
@@ -16,7 +16,10 @@ CREDENTIAL_GUIDANCE_SUFFIX = (
     " Use credential_id for operator-provided accounts; use password only for values "
     "created or observed during this run; never pass both."
 )
-PASSWORD_INPUT_ONLY_ERROR = "참조 경로는 input[type=password] 만 허용"
+PASSWORD_INPUT_ONLY_ERROR = (
+    "credential_id login accepts only an input[type=password] field; "
+    "do not retry with a plaintext password"
+)
 
 
 class CredentialResolutionError(ValueError):
@@ -68,13 +71,7 @@ def build_credential_schema(
 def _origin_for_check(url: str) -> str | None:
     if not isinstance(url, str) or not url:
         return None
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
-        return None
-    return f"{parsed.scheme}://{parsed.netloc}"
+    return normalize_origin_from_url(url, require_origin_only=False)
 
 
 def resolve_login_credentials(
@@ -135,38 +132,90 @@ def resolve_login_credentials(
     )
 
 
-def secret_request_variants(secret: str) -> tuple[str, ...]:
+@dataclass(frozen=True, slots=True)
+class SecretRequestVariants:
+    """Case-sensitive and case-insensitive (percent/hex) secret variants for request blocking."""
+
+    exact: tuple[str, ...]
+    case_insensitive_lower: tuple[str, ...]
+
+    def __bool__(self) -> bool:
+        return bool(self.exact or self.case_insensitive_lower)
+
+
+def secret_request_variants(secret: str) -> SecretRequestVariants:
     """Return plaintext and non-cryptographic encoding variants via e2e_verdict."""
-    return _value_encoding_variants(secret)
+    if not secret:
+        return SecretRequestVariants((), ())
+    all_variants = _value_encoding_variants(secret)
+    raw_bytes = secret.encode("utf-8")
+    hex_lower = raw_bytes.hex()
+    pct_q = quote(secret, safe="")
+    pct_qp = quote_plus(secret)
+
+    ci_list: list[str] = [hex_lower]
+    ci_skip_exact: set[str] = {hex_lower, hex_lower.upper()}
+    if "%" in pct_q:
+        ci_list.append(pct_q.lower())
+        ci_skip_exact.add(pct_q)
+    if "%" in pct_qp:
+        ci_list.append(pct_qp.lower())
+        ci_skip_exact.add(pct_qp)
+
+    ci_deduped = tuple(dict.fromkeys(v for v in ci_list if v))
+    exact = tuple(v for v in all_variants if v and v not in ci_skip_exact)
+    return SecretRequestVariants(exact=exact, case_insensitive_lower=ci_deduped)
+
+
+def _text_contains_variants(text: str, variants: SecretRequestVariants) -> bool:
+    if not text:
+        return False
+    if any(variant in text for variant in variants.exact):
+        return True
+    if variants.case_insensitive_lower:
+        lowered = text.lower()
+        if any(variant in lowered for variant in variants.case_insensitive_lower):
+            return True
+    return False
 
 
 def request_contains_secret_variant(
     url: str,
     headers: Mapping[str, str] | Sequence[tuple[str, str]],
     body_bytes: bytes | None,
-    variants: tuple[str, ...],
+    variants: SecretRequestVariants | tuple[str, ...],
 ) -> bool:
     """Check whether URL, headers, or request body contain any encoded secret variant."""
     if not variants:
         return False
-    if isinstance(url, str) and url and any(variant in url for variant in variants):
+    normalized = (
+        variants
+        if isinstance(variants, SecretRequestVariants)
+        else SecretRequestVariants(exact=variants, case_insensitive_lower=())
+    )
+    if isinstance(url, str) and _text_contains_variants(url, normalized):
         return True
     items = headers.items() if isinstance(headers, Mapping) else headers
     for name, value in items:
-        if isinstance(name, str) and any(variant in name for variant in variants):
+        if isinstance(name, str) and _text_contains_variants(name, normalized):
             return True
-        if isinstance(value, str) and any(variant in value for variant in variants):
+        if isinstance(value, str) and _text_contains_variants(value, normalized):
             return True
     if body_bytes:
-        for variant in variants:
+        for variant in normalized.exact:
             if variant.encode("utf-8") in body_bytes:
                 return True
+        if normalized.case_insensitive_lower:
+            lowered_bytes = body_bytes.lower()
+            for variant in normalized.case_insensitive_lower:
+                if variant.encode("utf-8") in lowered_bytes:
+                    return True
         for encoding in ("utf-8", "latin-1"):
             try:
                 body_text = body_bytes.decode(encoding)
             except UnicodeDecodeError:
                 continue
-            if any(variant in body_text for variant in variants):
+            if _text_contains_variants(body_text, normalized):
                 return True
     return False
 

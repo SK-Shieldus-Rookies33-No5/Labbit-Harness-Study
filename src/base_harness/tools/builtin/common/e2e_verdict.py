@@ -35,6 +35,9 @@ _MAX_DECODE_TOTAL = 1024
 _MAX_ZLIB_BYTES = 65_536
 _MIN_B64_TOKEN_LEN = 8
 _MIN_SPLIT_TOKEN_LEN = 8
+_DECODE_FOUND = "found"
+_DECODE_NOT_FOUND = "not_found"
+_DECODE_INCOMPLETE = "incomplete"
 _TOKEN_SPLIT_RE = re.compile(r"[.:$|\s]+")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+\Z")
 _B64_RE = re.compile(r"^[A-Za-z0-9+/_-]+=*\Z")
@@ -507,27 +510,91 @@ def _is_mostly_printable_ascii(buf: bytes) -> bool:
     return (printable / len(buf)) >= 0.90
 
 
-def _decodes_to_printable_ascii(text: str) -> bool:
-    """Return True if bounded multi-layer decoding yields mostly printable ASCII."""
-    if not text or len(text) > _MAX_DECODE_TEXT_LEN:
+def _byte_shannon_entropy(buf: bytes) -> float:
+    if not buf:
+        return 0.0
+    counts = Counter(buf)
+    total = len(buf)
+    return -sum((count / total) * math.log2(count / total) for count in counts.values())
+
+
+def _decodes_to_high_entropy_bytes(buf: bytes) -> bool:
+    """Return True if printable-ASCII ciphertext decodes one layer further to high-entropy bytes."""
+    try:
+        text = buf.decode("utf-8")
+    except UnicodeDecodeError:
         return False
+    if not is_high_entropy_ciphertext(text):
+        return False
+    for inner in _decode_one_layer(text):
+        if (
+            len(inner) >= 16
+            and not _is_mostly_printable_ascii(inner)
+            and _byte_shannon_entropy(inner) >= 3.8
+        ):
+            return True
+    return False
+
+
+def _is_jwe_compact(text: str) -> bool:
+    """Return True for a 5-part JWE compact serialization with high-entropy ciphertext parts."""
+    parts = text.split(".")
+    if len(parts) != 5 or not parts[0]:
+        return False
+    header_ok = False
+    for buf in _decode_b64_candidate(parts[0]):
+        try:
+            hdr = json.loads(buf.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            continue
+        if (
+            isinstance(hdr, dict)
+            and isinstance(hdr.get("alg"), str)
+            and isinstance(hdr.get("enc"), str)
+        ):
+            header_ok = True
+            break
+    if not header_ok:
+        return False
+    has_high_entropy = False
+    for part in parts[1:]:
+        if not part:
+            continue
+        if not _B64_RE.fullmatch(part):
+            return False
+        for buf in _decode_b64_candidate(part):
+            if _is_mostly_printable_ascii(buf):
+                return False
+            if len(buf) >= 16 and _byte_shannon_entropy(buf) >= 3.8:
+                has_high_entropy = True
+    return has_high_entropy
+
+
+def _decodes_to_printable_ascii(text: str) -> str:
+    """Return found/not_found/incomplete for bounded multi-layer printable-ASCII decoding."""
+    if not text:
+        return _DECODE_NOT_FOUND
+    if len(text) > _MAX_DECODE_TEXT_LEN:
+        return _DECODE_INCOMPLETE
+    if _is_jwe_compact(text):
+        return _DECODE_NOT_FOUND
     queue: deque[tuple[str, int]] = deque([(text, 0)])
     seen: set[str] = {text}
     candidates_checked = 0
+    truncated = False
     while queue:
         current, depth = queue.popleft()
         if depth >= _MAX_DECODE_DEPTH:
             continue
         for tok in _TOKEN_SPLIT_RE.split(current):
-            if (
-                len(tok) >= _MIN_SPLIT_TOKEN_LEN
-                and tok != current
-                and tok not in seen
-                and candidates_checked < _MAX_DECODE_CANDIDATES
-            ):
+            if len(tok) < _MIN_SPLIT_TOKEN_LEN or tok == current or tok in seen:
+                continue
+            if candidates_checked < _MAX_DECODE_CANDIDATES:
                 seen.add(tok)
                 candidates_checked += 1
                 queue.append((tok, depth))
+            else:
+                truncated = True
         for raw_bytes in _decode_one_layer(current):
             buffers = [raw_bytes]
             decompressed = _try_zlib_decompress(raw_bytes)
@@ -535,30 +602,43 @@ def _decodes_to_printable_ascii(text: str) -> bool:
                 buffers.append(decompressed)
             for buf in buffers:
                 if _is_mostly_printable_ascii(buf):
-                    return True
-                if depth + 1 >= _MAX_DECODE_DEPTH or len(buf) > _MAX_DECODE_TEXT_LEN:
+                    if _decodes_to_high_entropy_bytes(buf):
+                        continue
+                    return _DECODE_FOUND
+                if depth + 1 >= _MAX_DECODE_DEPTH:
+                    continue
+                if len(buf) > _MAX_DECODE_TEXT_LEN:
+                    truncated = True
                     continue
                 for next_text in _bytes_to_candidate_texts(buf):
-                    if next_text not in seen and candidates_checked < _MAX_DECODE_CANDIDATES:
+                    if next_text in seen:
+                        continue
+                    if candidates_checked < _MAX_DECODE_CANDIDATES:
                         seen.add(next_text)
                         candidates_checked += 1
                         queue.append((next_text, depth + 1))
-    return False
+                    else:
+                        truncated = True
+    return _DECODE_INCOMPLETE if truncated else _DECODE_NOT_FOUND
 
 
 def _decoded_texts_contain_plain(
     texts: Iterable[str],
     value: str,
     variants: tuple[str, ...] | None = None,
-) -> bool:
-    """Check if decoding up to 3 layers reveals value or any encoding variant."""
+) -> str:
+    """Return found/not_found/incomplete after checking up to 3 decode layers for value."""
     if not value:
-        return False
+        return _DECODE_NOT_FOUND
     variant_strs = tuple(v for v in (variants or _value_encoding_variants(value)) if v)
     variant_bytes = tuple(v.encode("utf-8") for v in variant_strs)
     total_checked = 0
+    truncated = False
     for initial in texts:
-        if not initial or len(initial) > _MAX_DECODE_TEXT_LEN or total_checked >= _MAX_DECODE_TOTAL:
+        if not initial:
+            continue
+        if len(initial) > _MAX_DECODE_TEXT_LEN or total_checked >= _MAX_DECODE_TOTAL:
+            truncated = True
             continue
         queue: deque[tuple[str, int]] = deque([(initial, 0)])
         seen: set[str] = {initial}
@@ -571,16 +651,16 @@ def _decoded_texts_contain_plain(
                 if len(tok) < _MIN_SPLIT_TOKEN_LEN or tok == current:
                     continue
                 if any(v in tok for v in variant_strs):
-                    return True
-                if (
-                    tok not in seen
-                    and leaf_checked < _MAX_DECODE_CANDIDATES
-                    and total_checked < _MAX_DECODE_TOTAL
-                ):
+                    return _DECODE_FOUND
+                if tok in seen:
+                    continue
+                if leaf_checked < _MAX_DECODE_CANDIDATES and total_checked < _MAX_DECODE_TOTAL:
                     seen.add(tok)
                     leaf_checked += 1
                     total_checked += 1
                     queue.append((tok, depth))
+                else:
+                    truncated = True
             for raw_bytes in _decode_one_layer(current):
                 buffers = [raw_bytes]
                 decompressed = _try_zlib_decompress(raw_bytes)
@@ -588,22 +668,28 @@ def _decoded_texts_contain_plain(
                     buffers.append(decompressed)
                 for buf in buffers:
                     if any(vb in buf for vb in variant_bytes):
-                        return True
+                        return _DECODE_FOUND
                     for next_text in _bytes_to_candidate_texts(buf):
                         if any(v in next_text for v in variant_strs):
-                            return True
+                            return _DECODE_FOUND
+                        if depth + 1 >= _MAX_DECODE_DEPTH:
+                            continue
+                        if len(next_text) > _MAX_DECODE_TEXT_LEN:
+                            truncated = True
+                            continue
+                        if next_text in seen:
+                            continue
                         if (
-                            depth + 1 < _MAX_DECODE_DEPTH
-                            and len(next_text) <= _MAX_DECODE_TEXT_LEN
-                            and next_text not in seen
-                            and leaf_checked < _MAX_DECODE_CANDIDATES
+                            leaf_checked < _MAX_DECODE_CANDIDATES
                             and total_checked < _MAX_DECODE_TOTAL
                         ):
                             seen.add(next_text)
                             leaf_checked += 1
                             total_checked += 1
                             queue.append((next_text, depth + 1))
-    return False
+                        else:
+                            truncated = True
+    return _DECODE_INCOMPLETE if truncated else _DECODE_NOT_FOUND
 
 
 def unknown_e2e_verdict(
@@ -679,12 +765,18 @@ def evaluate_e2e_verdict(
                 verdicts.append(FieldVerdict(field.selector, VERDICT_PLAIN))
                 withhold_overrides.append(True)
                 continue
-            if len(field.value) >= _SHORT_VALUE_THRESHOLD and _decoded_texts_contain_plain(
-                (leaf.text for leaf in attributed), field.value, variants
-            ):
-                verdicts.append(FieldVerdict(field.selector, VERDICT_PLAIN))
-                withhold_overrides.append(True)
-                continue
+            if len(field.value) >= _SHORT_VALUE_THRESHOLD:
+                attr_decode = _decoded_texts_contain_plain(
+                    (leaf.text for leaf in attributed), field.value, variants
+                )
+                if attr_decode == _DECODE_FOUND:
+                    verdicts.append(FieldVerdict(field.selector, VERDICT_PLAIN))
+                    withhold_overrides.append(True)
+                    continue
+                if attr_decode == _DECODE_INCOMPLETE:
+                    verdicts.append(FieldVerdict(field.selector, VERDICT_UNKNOWN))
+                    withhold_overrides.append(True)
+                    continue
             # Check outside attributed leaves (other fields, JSON keys, raw body):
             # if found there, withhold body but report UNKNOWN instead of false PLAIN.
             if _matches_plain_variant(
@@ -696,7 +788,10 @@ def evaluate_e2e_verdict(
             if len(field.value) >= _SHORT_VALUE_THRESHOLD:
                 if all_decoded_texts is None:
                     all_decoded_texts = (*(leaf.text for leaf in leaves), *key_texts)
-                if _decoded_texts_contain_plain(all_decoded_texts, field.value, variants):
+                if (
+                    _decoded_texts_contain_plain(all_decoded_texts, field.value, variants)
+                    != _DECODE_NOT_FOUND
+                ):
                     verdicts.append(FieldVerdict(field.selector, VERDICT_UNKNOWN))
                     withhold_overrides.append(True)
                     continue
@@ -723,7 +818,7 @@ def evaluate_e2e_verdict(
             if any(
                 leaf.is_string
                 and is_high_entropy_ciphertext(leaf.text, ignored_set)
-                and not _decodes_to_printable_ascii(leaf.text)
+                and _decodes_to_printable_ascii(leaf.text) == _DECODE_NOT_FOUND
                 for leaf in attributed
             ):
                 verdicts.append(FieldVerdict(field.selector, VERDICT_TRANSFORMED))

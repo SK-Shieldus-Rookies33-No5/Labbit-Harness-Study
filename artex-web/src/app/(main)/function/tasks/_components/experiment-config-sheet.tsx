@@ -21,7 +21,12 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import type { HarnessJobSummary, HarnessProviderSummary } from "@/lib/harness-jobs";
+import {
+  buildWorkerProfileProviderIds,
+  type HarnessJobSummary,
+  type HarnessProviderSummary,
+  profileOverrideRows,
+} from "@/lib/harness-jobs";
 import {
   allowedHostFromUrl,
   defaultScanObjective,
@@ -30,6 +35,10 @@ import {
   selectedScanProfiles,
   type ScanProfileId,
 } from "@/lib/scan-profiles";
+import type { WorkerProfile } from "@/lib/worker-profiles";
+
+const PROFILE_FIELD_PREFIX = "wpp:";
+const DOCUMENT_PROFILES = new Set(["document_summary", "document_comparison"]);
 
 const budgetLabels: Record<string, string> = {
   max_rounds: "최대 탐색 회차",
@@ -66,18 +75,20 @@ const timeoutLabels: Record<string, string> = {
 export function ExperimentConfigSheet({
   job,
   providers,
+  workerProfiles,
   onSaved,
   startOpen = false,
 }: {
   job?: HarnessJobSummary;
   providers: HarnessProviderSummary[];
+  workerProfiles: WorkerProfile[] | null;
   onSaved: (savedJobId: string) => void;
   startOpen?: boolean;
 }) {
   const isEdit = Boolean(job);
   const legacyUnrestricted = isEdit && job?.scan_profiles == null;
   const hasCustomCompletionRules = Boolean(job && (
-    (job.has_criteria && !job.auto_criteria) || Object.keys(job.required_work ?? {}).length > 0
+    job.has_criteria && !job.auto_criteria
   ));
   const [open, setOpen] = React.useState(startOpen);
   const [saving, setSaving] = React.useState(false);
@@ -91,6 +102,7 @@ export function ExperimentConfigSheet({
   const [useSqlmap, setUseSqlmap] = React.useState(Boolean(job?.private_tools?.sqlmap_sqli_scan));
   const [stopOnWorkerFailure, setStopOnWorkerFailure] = React.useState(Boolean(job?.budgets?.stop_on_worker_failure));
   const [autoCriteria, setAutoCriteria] = React.useState(Boolean(job?.auto_criteria));
+  const [coverageBola, setCoverageBola] = React.useState(Boolean(job?.coverage_checks?.bola));
   const [sqlmapGet, setSqlmapGet] = React.useState(true);
   const [sqlmapPost, setSqlmapPost] = React.useState(false);
 
@@ -115,6 +127,7 @@ export function ExperimentConfigSheet({
     setAutoCriteria(Boolean(job?.auto_criteria));
     setScanProfiles(selectedScanProfiles(job?.scan_profiles));
     setScanProfilesTouched(false);
+    setCoverageBola(Boolean(job?.coverage_checks?.bola));
   }, [open, job?.job_id]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -194,17 +207,6 @@ export function ExperimentConfigSheet({
       if (v !== undefined && !Number.isNaN(v)) timeouts[k] = v;
     }
 
-    let requiredWork: Record<string, unknown> | undefined;
-    const rawReqWork = str("required_work");
-    if (rawReqWork) {
-      try {
-        requiredWork = JSON.parse(rawReqWork) as Record<string, unknown>;
-      } catch {
-        setError("필수 작업 조건은 올바른 JSON 객체여야 합니다.");
-        return;
-      }
-    }
-
     let criteria: Record<string, unknown> | undefined;
     const rawCriteria = str("criteria");
     if (!autoCriteria && rawCriteria) {
@@ -239,11 +241,24 @@ export function ExperimentConfigSheet({
     if (plannerProviderId) payload.planner_provider_id = plannerProviderId;
     const workerProviderId = str("worker_provider_id");
     if (workerProviderId) payload.worker_provider_id = workerProviderId;
+    const profileProviderIds = buildWorkerProfileProviderIds(
+      [...fd.entries()]
+        .filter(([key]) => key.startsWith(PROFILE_FIELD_PREFIX))
+        .map(([key, value]) => [key.slice(PROFILE_FIELD_PREFIX.length), String(value)] as const),
+    );
+    if (profileProviderIds) payload.worker_profile_provider_ids = profileProviderIds;
     const outputSubdir = str("output_subdir");
     if (outputSubdir) payload.output_subdir = outputSubdir;
-    if (requiredWork && Object.keys(requiredWork).length > 0) payload.required_work = requiredWork;
     payload.auto_criteria = autoCriteria;
     if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
+    if (coverageBola) {
+      if (autoCriteria || useSqlmap) {
+        setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
+        return;
+      }
+      // 1b 단계가 받는 값은 이것 하나다(BOLA 읽기, GET 전용).
+      payload.coverage_checks = { bola: { methods: ["GET"] } };
+    }
 
     if (useAuthHeader) {
       payload.auth_header = {
@@ -299,6 +314,7 @@ export function ExperimentConfigSheet({
   }
 
   const fd = job?.file_download as { target_path?: string; max_depth?: number; expected_markers?: string[] } | null;
+  const overrideRows = profileOverrideRows(job, workerProfiles, providers);
   const sm = job?.private_tools?.sqlmap_sqli_scan as
     | { approval_url?: string; max_requests?: number; timeout_s?: number; max_calls?: number }
     | undefined;
@@ -384,6 +400,47 @@ export function ExperimentConfigSheet({
                 />
               </Field>
             </div>
+
+            <details className="rounded-md border p-3" open={overrideRows.some((row) => row.current !== "")}>
+              <summary className="cursor-pointer font-medium text-sm">워커 프로필별 제공자 오버라이드 (선택)</summary>
+              <div className="mt-3 grid gap-3">
+                {workerProfiles === null && (
+                  <p className="text-muted-foreground text-xs">프로필 목록을 불러오지 못했습니다.</p>
+                )}
+                {overrideRows.length === 0 && workerProfiles !== null && (
+                  <p className="text-muted-foreground text-xs">워커 프로필이 없습니다.</p>
+                )}
+                {overrideRows.map((row) => (
+                  <Field key={row.profileId}>
+                    <FieldLabel htmlFor={`${formId}-wpp-${row.profileId}`}>
+                      {row.profileId}
+                      {row.deleted && " (삭제된 프로필 — 해제 필요)"}
+                    </FieldLabel>
+                    <NativeSelect
+                      id={`${formId}-wpp-${row.profileId}`}
+                      name={`${PROFILE_FIELD_PREFIX}${row.profileId}`}
+                      defaultValue={row.current}
+                    >
+                      <NativeSelectOption value="">기본 워커 제공자 사용</NativeSelectOption>
+                      {row.missingOption && (
+                        <NativeSelectOption value={row.missingOption.value}>
+                          {row.missingOption.label}
+                        </NativeSelectOption>
+                      )}
+                      {providers.map((p) => (
+                        <NativeSelectOption key={p.provider_id} value={p.provider_id}>
+                          {p.provider_id} ({p.model})
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                    {row.external && <FieldDescription>외부 경로 — 저장하면 제거됨</FieldDescription>}
+                    {DOCUMENT_PROFILES.has(row.profileId) && (
+                      <FieldDescription>첨부 문서 내용이 이 제공자로 전송됩니다</FieldDescription>
+                    )}
+                  </Field>
+                ))}
+              </div>
+            </details>
 
             <Field>
               <FieldLabel htmlFor={`${formId}-url`}>대상 URL</FieldLabel>
@@ -744,21 +801,7 @@ export function ExperimentConfigSheet({
               )}
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field>
-                <FieldLabel htmlFor={`${formId}-reqwork`}>필수 작업 조건 (JSON, 선택)</FieldLabel>
-                <Textarea
-                  id={`${formId}-reqwork`}
-                  name="required_work"
-                  rows={2}
-                  defaultValue={
-                    job?.required_work && Object.keys(job.required_work).length > 0
-                      ? JSON.stringify(job.required_work, null, 2)
-                      : ""
-                  }
-                  placeholder='{"intent-id": ["tool_name"]}'
-                />
-              </Field>
+            <div className="grid grid-cols-1 gap-3">
               <Field>
                 <FieldLabel htmlFor={`${formId}-criteria`}>완료 판정 기준 (JSON, 선택)</FieldLabel>
                 <label className="flex items-center gap-2 text-xs mb-1">
@@ -775,6 +818,16 @@ export function ExperimentConfigSheet({
                 />
                 <FieldDescription>
                   자동 생성을 켜면 실행 시 기본 완료 판정 기준을 적용합니다. 직접 입력한 기준과 함께 사용할 수 없습니다.
+                </FieldDescription>
+              </Field>
+              <Field>
+                <label className="flex items-center gap-2 text-xs">
+                  <Checkbox checked={coverageBola} onCheckedChange={(checked) => setCoverageBola(checked === true)} />
+                  <span>BOLA 읽기 커버리지 정산 (coverage_checks: bola, GET)</span>
+                </label>
+                <FieldDescription>
+                  켜면 관찰된 GET 객체 경로마다 두 계정의 교차 조회와 검증기 기록이 있어야 달성으로 정산합니다.
+                  `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
                 </FieldDescription>
               </Field>
             </div>

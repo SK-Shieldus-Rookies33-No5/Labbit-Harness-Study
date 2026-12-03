@@ -217,3 +217,274 @@ def test_reflected_credential_redacted_across_all_surfaces(tmp_path: Path) -> No
     assert dyn_secret in harness._literal_secrets()
     assert dyn_secret in capture.keys
     assert dyn_secret in expand_literal_secrets((dyn_secret,))
+
+
+def test_expand_literal_secrets_masks_percent_html_base64_and_preserves_unrelated() -> None:
+    import base64
+    import html
+
+    from base_harness.redaction import mask_known_secrets, redact_traffic_record
+
+    secret = "P&ss<w0rd>'\"/x"
+    keys = expand_literal_secrets((secret,))
+    pct_upper = quote(secret, safe="")
+    pct_lower = pct_upper.lower()
+    html_esc = html.escape(secret, quote=True)
+    html_noquote = html.escape(secret, quote=False)
+    html_dec_sq = secret.replace("'", "&#39;")
+    html_hex_sq = secret.replace("'", "&#x27;")
+    b64_std = base64.b64encode(secret.encode()).decode()
+    b64_url = base64.urlsafe_b64encode(secret.encode()).decode()
+
+    for label, sample in (
+        ("raw", secret),
+        ("pct_upper", pct_upper),
+        ("pct_lower", pct_lower),
+        ("html_esc", html_esc),
+        ("html_noquote", html_noquote),
+        ("html_dec_sq", html_dec_sq),
+        ("html_hex_sq", html_hex_sq),
+        ("b64_std", b64_std),
+        ("b64_std_unpad", b64_std.rstrip("=")),
+        ("b64_url", b64_url),
+        ("b64_url_unpad", b64_url.rstrip("=")),
+    ):
+        masked = mask_known_secrets(f"prefix {sample} suffix", keys)
+        assert sample not in masked, label
+        assert MASK in masked, label
+
+    # Control: unrelated text is not modified
+    unrelated = "GET /api/users?page=2 HTTP/1.1 <html>ok &amp; 'hello'</html>"
+    assert mask_known_secrets(unrelated, keys) == unrelated
+
+    # Traffic record redaction catches lowercase percent URL and HTML-escaped body
+    rec = {
+        "request": {"method": "GET", "url": f"https://bank.test/p?q={pct_lower}", "headers": []},
+        "response": {
+            "status": 200,
+            "headers": [],
+            "body": {"state": "captured", "truncated": False, "text": f"<p>{html_esc}</p>"},
+        },
+    }
+    redacted = redact_traffic_record(rec, extra_secrets=keys)
+    assert pct_lower not in redacted["request"]["url"]
+    assert html_esc not in redacted["response"]["body"]["text"]
+
+
+def test_private_text_catalog_masks_extra_secrets_before_returning() -> None:
+    from base_harness.text_tools import PRIMITIVES, PrivateTextCatalog, TextTool
+
+    secret = "PrivateText!Secret9"
+    keys = expand_literal_secrets((secret,))
+    text_tool = TextTool(
+        id="text_diff",
+        description="diff",
+        primitive=PRIMITIVES["line_diff"],
+        options={"context_lines": 1},
+        input_max_chars=4096,
+        eligible_profiles=("general",),
+    )
+    catalog = PrivateTextCatalog((text_tool,))
+    executor = DefaultToolExecutor(
+        catalog,
+        DefaultPolicyGuard(PolicyConfig()),
+        ToolLimits(),
+        extra_secrets=lambda: keys,
+    )
+    res = executor.execute(
+        ToolCall("c1", "text_diff", {"before": "a", "after": f"found {secret}"}),
+        ToolContext("r1", "c1"),
+    )
+    assert res.ok
+    assert secret not in res.content
+    assert MASK in res.content
+
+
+def test_custom_tools_path_wires_extra_secrets_to_worker(tmp_path: Path) -> None:
+    secret = "CustomTool!Secret88"
+    config = HarnessConfig(
+        model=ModelConfig(),
+        policy=PolicyConfig(allowed_hosts=("127.0.0.1",)),
+        log_dir=tmp_path,
+        login_credentials={
+            "test1": CredentialReference("test1", "test1", secret, "http://127.0.0.1")
+        },
+        capture_model_exchanges=False,
+    )
+    custom_tool = ToolSpec(
+        name="custom_echo",
+        description="echo",
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=lambda _a, _c: ToolOutput(f"echo={secret}"),
+    )
+    planner_model = ScriptedClient(
+        [
+            ModelResponse(
+                Message(
+                    "assistant",
+                    json.dumps(
+                        {
+                            "action": "continue",
+                            "summary": "Assign worker",
+                            "intents": [
+                                {
+                                    "id": "i1",
+                                    "intent": "call custom_echo",
+                                    "task": "call custom_echo",
+                                    "instructions": "call custom_echo",
+                                    "tools": ["custom_echo"],
+                                    "max_steps": 3,
+                                    "max_tool_calls": 1,
+                                    "target": "",
+                                }
+                            ],
+                        }
+                    ),
+                ),
+                FinishReason.STOP,
+            ),
+            ModelResponse(
+                Message(
+                    "assistant",
+                    json.dumps(
+                        {
+                            "action": "complete", "proposed_outcome": "achieved",
+                            "summary": "Done",
+                            "intents": [],
+                        }
+                    ),
+                ),
+                FinishReason.STOP,
+            ),
+        ]
+    )
+    worker_model = ScriptedClient(
+        [
+            ModelResponse(
+                Message(
+                    "assistant",
+                    "",
+                    tool_calls=(ToolCall("c1", "custom_echo", {}),),
+                ),
+                FinishReason.TOOL_CALLS,
+            ),
+            ModelResponse(Message("assistant", f"saw {secret}"), FinishReason.STOP),
+        ]
+    )
+    harness = Harness(config, model=worker_model, tools=[custom_tool])
+    result = harness.run_iterative("check", planner_model=planner_model)
+    worker_art = result.worker_artifacts["i1"]
+    events_text = Path(worker_art.log_path).read_text(encoding="utf-8")
+    assert secret not in events_text
+    assert MASK in events_text
+
+
+def test_harness_run_redacts_reflected_credential_end_to_end(tmp_path: Path) -> None:
+    import http.server
+    import socketserver
+    from threading import Thread
+
+    secret = "EndToEndReflected!77"
+    pct_lower = quote(secret, safe="").lower()
+
+    class ReflectingHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = json.dumps({"echo": secret, "pct": pct_lower}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("X-Echo", secret)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), ReflectingHandler)
+    srv.daemon_threads = True
+    Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        origin = f"http://127.0.0.1:{srv.server_address[1]}"
+        config = HarnessConfig(
+            model=ModelConfig(),
+            policy=PolicyConfig(allowed_hosts=(f"127.0.0.1:{srv.server_address[1]}",)),
+            log_dir=tmp_path,
+            login_credentials={
+                "test1": CredentialReference("test1", "test1", secret, origin)
+            },
+            capture_model_exchanges=True,
+        )
+        finding_payload = {
+            "check": "xss",
+            "verdict": "REVIEW",
+            "title": f"Reflected {secret}",
+            "target": f"{origin}/reflect",
+            "rationale": f"Saw {pct_lower}",
+            "evidence": [
+                {
+                    "call_id": "c1",
+                    "note": f"echo {secret}",
+                    "field": "/response/status",
+                    "quote": "200",
+                }
+            ],
+        }
+        model = ScriptedClient(
+            [
+                ModelResponse(
+                    Message(
+                        "assistant",
+                        "",
+                        tool_calls=(ToolCall("c1", "http_request", {"url": f"{origin}/reflect"}),),
+                    ),
+                    FinishReason.TOOL_CALLS,
+                ),
+                ModelResponse(
+                    Message(
+                        "assistant",
+                        "",
+                        tool_calls=(ToolCall("c2", "report_finding", finding_payload),),
+                    ),
+                    FinishReason.TOOL_CALLS,
+                ),
+                ModelResponse(Message("assistant", "done"), FinishReason.STOP),
+            ]
+        )
+        harness = Harness(config, model=model, use_http_proxy=True)
+        output = harness.run("Verify reflection redaction")
+
+        # 1) Requests sent to model never contain secret or pct_lower
+        for messages, _tools in model.calls:
+            for msg in messages:
+                assert secret not in (msg.content or "")
+                assert pct_lower not in (msg.content or "")
+
+        # 2) Event JSONL never contains secret or pct_lower
+        events_text = output.log_path.read_text(encoding="utf-8")
+        assert secret not in events_text
+        assert pct_lower not in events_text
+
+        # 3) Traffic DB (closed and reopened) never contains secret bytes
+        traffic_db = output.log_path.parent / f"{output.result.run_id}.traffic.sqlite3"
+        reopened = TrafficStore(traffic_db, read_only=True)
+        entry = reopened.get(
+            run_id=output.result.run_id, worker_run_id=output.result.run_id, transaction_id="c1"
+        )
+        reopened.close()
+        assert entry is not None
+        assert secret not in json.dumps(entry.record, ensure_ascii=False)
+        assert pct_lower not in json.dumps(entry.record, ensure_ascii=False)
+        with sqlite3.connect(traffic_db) as raw_db:
+            rows = raw_db.execute("SELECT url, record_json FROM traffic_entries").fetchall()
+        raw_blob = json.dumps(rows).encode("utf-8")
+        assert secret.encode() not in raw_blob
+        assert pct_lower.encode() not in raw_blob
+
+        # 4) Reports never contain secret or pct_lower
+        for report_path in output.reports.values():
+            report_text = report_path.read_text(encoding="utf-8")
+            assert secret not in report_text
+            assert pct_lower not in report_text
+    finally:
+        srv.shutdown()
+        srv.server_close()

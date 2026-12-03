@@ -401,7 +401,8 @@ def test_mutating_grants_are_bound_to_worker_intent(
     assert not guard.check(send, arguments, worker_run_id="worker-b").allowed
 
 
-def test_dynamic_get_grant_matches_raw_query_and_static_grant_keeps_path_scope() -> None:
+def test_planner_get_grant_covers_its_path_with_any_query_and_spends_each_call() -> None:
+    """A planner-approved GET binds scheme, host and path; query values may vary."""
     guard = DefaultPolicyGuard(
         PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
     )
@@ -409,17 +410,27 @@ def test_dynamic_get_grant_matches_raw_query_and_static_grant_keeps_path_scope()
         "http_request", "read", {"type": "object"}, lambda args, ctx: "",
         url_params=("url",),
     )
-    url = "http://localhost/api/items/1?view=private"
+    path = "http://localhost/api/items/1"
     guard.grant_http_permission(Approval(
-        "RUN-GET-EXACT-1", "http_request", "GET", url,
+        "RUN-1", "http_request", "GET", path, max_calls=3,
     ))
-    assert guard.check(read, {"url": url, "method": "GET"}).allowed
-    assert not guard.check(read, {
-        "url": url + "&extra=1", "method": "GET",
-    }).allowed
-    assert not guard.check(read, {
-        "url": "http://localhost/api/items/1", "method": "GET",
-    }).allowed
+    # Other paths, hosts and methods never match the grant and spend nothing.
+    other_path = guard.check(read, {"url": path + "/edit?q=1", "method": "GET"})
+    assert (other_path.rule, other_path.code) == ("permission", "PERMISSION_NOT_GRANTED")
+    other_host = guard.check(read, {"url": "http://other.test/api/items/1?q=1", "method": "GET"})
+    assert (other_host.rule, other_host.code) == ("url_scope", "SCOPE_URL_DENIED")
+    other_method = guard.check(read, {"url": path + "?q=1", "method": "HEAD"})
+    assert (other_method.rule, other_method.code) == ("permission", "PERMISSION_NOT_GRANTED")
+    # Same path: differing query values pass, and each call spends one approved call.
+    remaining = []
+    for url in (path + "?view=private", path + "?view=private&extra=1", path):
+        decision = guard.check(read, {"url": url, "method": "GET"})
+        assert decision.allowed and decision.approval_ref == "RUN-1"
+        remaining.append(decision.approval_remaining)
+    assert remaining == [2, 1, 0]
+    spent = guard.check(read, {"url": path + "?view=other", "method": "GET"})
+    assert (spent.rule, spent.code) == ("permission", "PERMISSION_BUDGET_EXHAUSTED")
+    url = path + "?view=private"
     static = DefaultPolicyGuard(
         PolicyConfig(allowed_hosts=("localhost",)), require_http_permissions=True,
     )
@@ -563,11 +574,11 @@ def test_block_codes_distinguish_other_intent_exact_mismatch_budget() -> None:
     exact = "http://localhost/search"
     other = "http://localhost/private/b-only"
     guard.grant_http_permission(
-        Approval("RUN-GET-EXACT-a", "http_request", "GET", exact, max_calls=1),
+        Approval("RUN-a", "http_request", "GET", exact, max_calls=1),
         intent_id="intent-a",
     )
     guard.grant_http_permission(
-        Approval("RUN-GET-EXACT-b", "http_request", "GET", other, max_calls=1),
+        Approval("RUN-b", "http_request", "GET", other, max_calls=1),
         intent_id="intent-b",
     )
 
@@ -581,19 +592,50 @@ def test_block_codes_distinguish_other_intent_exact_mismatch_budget() -> None:
     foreign = check(other)
     assert (foreign.rule, foreign.code) == ("permission", "PERMISSION_OTHER_INTENT")
     # The denial never echoes the other intent's grant.
-    assert "RUN-GET-EXACT-b" not in foreign.reason and other not in foreign.reason
+    assert "RUN-b" not in foreign.reason and other not in foreign.reason
+    # Another intent's same-path grant still belongs to that intent, whatever the query.
+    foreign_query = check(other + "?q=1")
+    assert (foreign_query.rule, foreign_query.code) == ("permission", "PERMISSION_OTHER_INTENT")
+    assert "RUN-b" not in foreign_query.reason and other not in foreign_query.reason
+    # A query-varying GET to the approved path passes and spends the one approved call.
     query = check(exact + "?q=m1")
-    assert (query.rule, query.code) == ("permission", "PERMISSION_EXACT_URL_MISMATCH")
-    # Another intent's same-path exact grant is not disclosed as an exact-URL mismatch.
-    assert check(other + "?q=1").code == "PERMISSION_NOT_GRANTED"
-    assert check(exact).allowed
+    assert query.allowed and query.approval_ref == "RUN-a"
     spent = check(exact)
     assert (spent.rule, spent.code) == ("permission", "PERMISSION_BUDGET_EXHAUSTED")
     assert "budget exhausted" in spent.reason
 
+    # A query-bearing http_send POST stays bound to its own exact reviewed URL.
+    own_post = "http://localhost/api/comments?view=one"
+    foreign_post = "http://localhost/api/b-comments?view=one"
+    guard.grant_approval(
+        Approval("RUN-POST-EXACT-a", "http_send", "POST", own_post, max_calls=1),
+        intent_id="intent-a",
+    )
+    guard.grant_approval(
+        Approval("RUN-POST-EXACT-b", "http_send", "POST", foreign_post, max_calls=1),
+        intent_id="intent-b",
+    )
+
+    def post(url: str, worker: str = "worker-a") -> PolicyDecision:
+        return guard.check(SEND, {"url": url, "method": "POST"}, worker_run_id=worker)
+
+    mismatch = post("http://localhost/api/comments?view=two")
+    assert (mismatch.rule, mismatch.code) == ("permission", "PERMISSION_EXACT_URL_MISMATCH")
+    assert "covers only its exact URL (query string included)" in mismatch.reason
+    assert "POST approval" not in mismatch.reason  # the same branch serves PUT/PATCH/DELETE
+    assert own_post not in mismatch.reason
+    # Another intent's same-path exact POST grant is not disclosed as an exact-URL mismatch.
+    hidden = post("http://localhost/api/b-comments?view=two")
+    assert (hidden.rule, hidden.code) == ("permission", "PERMISSION_NOT_GRANTED")
+    assert "RUN-POST-EXACT-b" not in hidden.reason and foreign_post not in hidden.reason
+    # Paired allow cases: each intent still sends its own exact URL once.
+    assert post(own_post).allowed
+    assert post(foreign_post, worker="worker-b").allowed
+    assert post(own_post).code == "PERMISSION_BUDGET_EXHAUSTED"
+
     guard.grant_http_permission(
         Approval(
-            "RUN-GET-EXACT-c", "http_request", "GET", "http://localhost/old",
+            "RUN-c", "http_request", "GET", "http://localhost/old",
             expires_at=(NOW + timedelta(seconds=1)).isoformat(),
         ),
         intent_id="intent-a",
@@ -635,7 +677,7 @@ def test_timeout_after_policy_does_not_refund_read_permission() -> None:
     )
     url = "http://localhost/slow"
     guard.grant_http_permission(
-        Approval("RUN-GET-EXACT-slow", "http_request", "GET", url, max_calls=1),
+        Approval("RUN-slow", "http_request", "GET", url, max_calls=1),
     )
     executor = DefaultToolExecutor(registry, guard, ToolLimits())
     try:
@@ -644,7 +686,7 @@ def test_timeout_after_policy_does_not_refund_read_permission() -> None:
             ToolContext("run", "c1"),
         )
         assert first.status is ToolStatus.TIMEOUT
-        assert first.approval_ref == "RUN-GET-EXACT-slow"
+        assert first.approval_ref == "RUN-slow"
         retry = executor.execute(
             ToolCall("c2", "http_request", {"url": url, "method": "GET"}),
             ToolContext("run", "c2"),
@@ -722,16 +764,16 @@ def test_approval_remaining_decrements_for_read_and_mutating_without_exposing_re
     read_url = "http://localhost/items"
     write_url = "http://localhost/submit"
     guard.grant_http_permission(
-        Approval("RUN-GET-EXACT-SECRET-R", "http_request", "GET", read_url, max_calls=3)
+        Approval("RUN-SECRET-R", "http_request", "GET", read_url, max_calls=3)
     )
     guard.grant_approval(
         Approval("WRITE-SECRET-REF", "http_send", "POST", write_url, max_calls=2)
     )
     executor = DefaultToolExecutor(registry, guard, ToolLimits())
 
-    # G-1 Option B stays strict: query mismatch on RUN-GET-EXACT- is still rejected.
+    # Another path is still rejected and spends nothing.
     mismatch = executor.execute(
-        ToolCall("r0", "http_request", {"url": read_url + "?q=1", "method": "GET"}),
+        ToolCall("r0", "http_request", {"url": read_url + "/2?q=1", "method": "GET"}),
         ToolContext("run", "r0"),
     )
     assert mismatch.status is ToolStatus.BLOCKED
@@ -746,10 +788,12 @@ def test_approval_remaining_decrements_for_read_and_mutating_without_exposing_re
     state = _State()
     read_remaining = []
     for index in range(3):
-        call = ToolCall(f"r{index + 1}", "http_request", {"url": read_url, "method": "GET"})
+        # A query-varying GET to the approved path spends the same approval.
+        url = read_url + f"?q={index}" if index else read_url
+        call = ToolCall(f"r{index + 1}", "http_request", {"url": url, "method": "GET"})
         res = executor.execute(call, ToolContext("run", call.id))
         assert res.status is ToolStatus.OK
-        assert res.approval_ref == "RUN-GET-EXACT-SECRET-R"
+        assert res.approval_ref == "RUN-SECRET-R"
         read_remaining.append(res.approval_remaining)
         AgentLoop._append_result(state, call, res)
         rendered = state.messages[-1].content
@@ -757,7 +801,7 @@ def test_approval_remaining_decrements_for_read_and_mutating_without_exposing_re
         assert lines[0] == f"[call_id={call.id} status=ok]"
         assert lines[1] == f"[warning: approval_remaining={res.approval_remaining}]"
         assert lines[2] == "<<<UNTRUSTED_TOOL_OUTPUT B0UNDARY>>>"
-        assert "RUN-GET-EXACT-SECRET-R" not in rendered
+        assert "RUN-SECRET-R" not in rendered
     assert read_remaining == [2, 1, 0]
     exhausted_read = executor.execute(
         ToolCall("r4", "http_request", {"url": read_url, "method": "GET"}),

@@ -17,6 +17,21 @@ from base_harness.bola_coverage import (
     get_read_investigated,
     observed_get_source_ready,
 )
+from base_harness.bola_routes import (
+    ACCOUNT_DETAIL_LEAD,
+    ACCOUNT_LIST_PATH,
+    ACCOUNT_OBJECT_ROUTE,
+    ACCOUNT_TRANSACTIONS_LEAD,
+    DISCOVERY_STAGE_TOOLS,
+    IDENTITY_PATH,
+    INQUIRY_DETAIL_LEAD,
+    INQUIRY_LIST_PATH,
+    account_list_grants,
+    account_list_url,
+    identity_url,
+    inquiry_family_grants,
+    inquiry_list_grants,
+)
 from base_harness.config import LoopLimits
 from base_harness.context_compaction import (
     PayloadCompactionResult,
@@ -24,6 +39,7 @@ from base_harness.context_compaction import (
     estimate_tokens,
     input_token_budget,
 )
+from base_harness.coverage import planner_ledger
 from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
     ModelError,
@@ -114,18 +130,25 @@ def _missing_selected_scan_profiles(
 def _unfinished_selected_get(
     state: ExplorationState, budgets: tuple[int, int, int, int],
     discovery_registry: Any | None = None,
+    ledger: Any | None = None,
 ):
-    """Find one selected read lead eligible for a single case-specific continuation."""
+    """Find one selected read lead eligible for a single case-specific continuation.
+
+    With the coverage `ledger` of a declared run, only a closed route unit ends a lead: a sent
+    object GET or a verifier record that is not a valid attempt leaves it eligible, bounded
+    by two completed case rounds per candidate."""
     intents, steps, calls, round_intents = budgets
     if min(intents, round_intents) < 1 or steps < 8 or calls < 8:
         return None
-    attempted = candidate_attempts(state)
+    attempted: Any = (
+        candidate_attempts(state) if ledger is None else ledger.closed_candidate_ids()
+    )
     summaries = {summary.intent_id: summary for summary in state.summaries}
     for candidate in state.bola_candidates:
         if (not (observed_get_source_ready(candidate)
                  or approved_discovery_get_source_ready(candidate, discovery_registry))
                 or candidate.candidate_id in attempted
-                or get_read_investigated(candidate, state)):
+                or (ledger is None and get_read_investigated(candidate, state))):
             continue
         selected = [
             summaries[intent.id]
@@ -134,7 +157,15 @@ def _unfinished_selected_get(
         ]
         if not selected:
             continue
-        if any(summary.bola_read_verifications for summary in selected):
+        if ledger is not None:
+            case_rounds = sum(
+                intent.bola_candidate_id == candidate.candidate_id
+                and "bola_verify_case" in intent.tools and intent.id in summaries
+                for decision in state.decisions for intent in decision.intents
+            )
+            if case_rounds >= 2:
+                continue
+        elif any(summary.bola_read_verifications for summary in selected):
             continue  # a verifier already ran; its result, including REVIEW, is the evidence
         if any(
             activity.tool_name in {"http_request", "http_send"}
@@ -149,8 +180,7 @@ def _account_read_candidate(candidate: Any, discovery_registry: Any | None = Non
     return bool(
         (observed_get_source_ready(candidate)
          or approved_discovery_get_source_ready(candidate, discovery_registry))
-        and re.fullmatch(r"/api/accounts/\{object\}(?:/[^{}]*)?",
-                         urlsplit(candidate.url).path) is not None
+        and ACCOUNT_OBJECT_ROUTE.fullmatch(urlsplit(candidate.url).path) is not None
     )
 
 
@@ -230,6 +260,27 @@ def _selected_get_issue(
     return ""
 
 
+_LIST_COLLECTION_TOOLS = ("http_request", "auth_context_handoff", "bola_pin_account_list")
+_LIST_COLLECTION_BUDGET = (8, 8)
+
+
+def _list_collection_brief(candidate: Any) -> str:
+    """Pre-decision facts that _list_collection_issue checks for a first collection."""
+    origin = urlsplit(candidate.url)
+    grants = account_list_grants(f"{origin.scheme}://{origin.netloc}")
+    min_steps, min_calls = _LIST_COLLECTION_BUDGET
+    return (
+        "Assign one bola_idor intent bound to this candidate as the first intent, using "
+        f"{', '.join(_LIST_COLLECTION_TOOLS[:-1])} and {_LIST_COLLECTION_TOOLS[-1]} "
+        f"with max_steps >= {min_steps} and max_tool_calls >= {min_calls}, and no "
+        "http_send. Request only exact GET grants "
+        + " and ".join(f"{url} ({count})" for url, count in grants.items())
+        + ". In this worker acquire both account contexts, capture identity and "
+        "account list for each, then pin each with bola_pin_account_list. Do not "
+        "request an object or cross GET in this collection round."
+    )
+
+
 def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
     """The first selected worker may collect only exact identity and list GETs."""
     matching = [intent for intent in decision.intents
@@ -237,14 +288,15 @@ def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
     if len(matching) != 1 or decision.action is not PlannerAction.CONTINUE:
         return "selected GET needs one account-list collection intent"
     intent = matching[0]
-    required = {"http_request", "auth_context_handoff", "bola_pin_account_list"}
+    required = set(_LIST_COLLECTION_TOOLS)
+    min_steps, min_calls = _LIST_COLLECTION_BUDGET
     if (decision.intents[0].id != intent.id or intent.profile_id != "bola_idor"
         or not required.issubset(intent.tools) or "http_send" in intent.tools
-        or intent.max_steps < 8 or intent.max_tool_calls < 8):
+        or intent.max_steps < min_steps or intent.max_tool_calls < min_calls):
         return "selected GET list collection needs bounded bola_idor and pin tools"
     origin = urlsplit(candidate.url)
     root = f"{origin.scheme}://{origin.netloc}"
-    expected = {root + "/api/accounts": 2, root + "/api/users/me": 2}
+    expected = account_list_grants(root)
     selected_requests = [
         request for index, request in enumerate(decision.permission_requests)
         if intent.id in decision.permission_intents.get(index, ())
@@ -257,7 +309,8 @@ def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
             return "selected GET list collection has non-read permission"
         grants[request["url"]] = request["max_calls"]
     if grants != expected:
-        return "selected GET list collection needs exact /api/accounts and /api/users/me GET grants"
+        return (f"selected GET list collection needs exact {ACCOUNT_LIST_PATH} "
+                f"and {IDENTITY_PATH} GET grants")
     return ""
 
 
@@ -280,13 +333,7 @@ def _discovery_issue(
     if len(matching) != 1 or decision.intents[0].id != matching[0].id:
         return "discovery must select the exact JS lead once as the first intent"
     intent = matching[0]
-    tool = {
-        "list": "bola_seed_account_list",
-        "detail": "bola_seed_account_detail",
-        "transactions": "bola_seed_account_transactions",
-        "inquiry_list": "bola_seed_inquiry_list",
-        "inquiry_family": "bola_pin_inquiry_family",
-    }[phase]
+    tool = DISCOVERY_STAGE_TOOLS[phase]
     min_steps, min_calls = _DISCOVERY_BUDGETS[phase]
     if (intent.profile_id != "bola_idor"
             or not {"http_request", "auth_context_handoff", tool}.issubset(intent.tools)
@@ -452,6 +499,7 @@ class Planner:
         self, decision: PlannerDecision, state: ExplorationState,
         budgets: tuple[int, int, int, int],
         *, exclude_candidate_ids: frozenset[str] = frozenset(),
+        ledger: Any | None = None,
     ) -> PlannerDecision:
         """Add independent reviewed GET cases with isolated exact approvals."""
         if "bola_idor" not in self.snapshot.profiles:
@@ -479,7 +527,9 @@ class Planner:
         requests = list(decision.permission_requests)
         mapping = dict(decision.permission_intents)
         rejected_ids = rejected_same_source_ids(state) | exclude_candidate_ids
-        for candidate in distinct_bola_candidates(state, limit=len(state.bola_candidates)):
+        for candidate in distinct_bola_candidates(
+            state, limit=len(state.bola_candidates), ledger=ledger,
+        ):
             if spare < 1 or steps_left < 8 or calls_left < 8:
                 break
             if candidate.candidate_id in rejected_ids:
@@ -737,14 +787,22 @@ class Planner:
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
+        # Declared BOLA coverage: "done" is a closed route unit of the ledger, the same function
+        # the engine settles on. None for every other run, which keeps the candidate-level rules.
+        coverage_ledger = planner_ledger(normalized_spec, normalized_state)
+        closed_bola = (
+            frozenset() if coverage_ledger is None else coverage_ledger.closed_candidate_ids()
+        )
         pending_get = _unfinished_selected_get(
-            normalized_state, budgets, self._bola_discovery_registry
+            normalized_state, budgets, self._bola_discovery_registry, coverage_ledger
         )
         self.pending_read_case = None
         self.pending_family_read_case = None
         self.pending_discovery_case = None
         self.pending_bola_cases = {}
-        attempted_bola = candidate_attempts(normalized_state)
+        attempted_bola: Any = (
+            candidate_attempts(normalized_state) if coverage_ledger is None else closed_bola
+        )
         rejected_bola = rejected_same_source_ids(normalized_state)
         completed_intents = {summary.intent_id for summary in normalized_state.summaries}
         # A complete normal GET source is actionable for bounded list collection.
@@ -769,7 +827,8 @@ class Planner:
             for candidate in normalized_state.bola_candidates:
                 if (candidate.candidate_id in attempted_bola
                         or candidate.candidate_id in rejected_bola
-                        or get_read_investigated(candidate, normalized_state)
+                        or (coverage_ledger is None
+                            and get_read_investigated(candidate, normalized_state))
                         or not (observed_get_source_ready(candidate)
                                 or approved_discovery_get_source_ready(
                                     candidate, self._bola_discovery_registry,
@@ -803,8 +862,8 @@ class Planner:
             registry = self._bola_discovery_registry
             for lead in normalized_state.bola_candidates:
                 if (lead.method != "GET" or lead.source_kind != "javascript"
-                        or re.fullmatch(r"/api/accounts/\{[A-Za-z_][A-Za-z0-9_]*\}",
-                                        urlsplit(lead.url).path) is None):
+                        or lead.candidate_id in closed_bola
+                        or ACCOUNT_DETAIL_LEAD.fullmatch(urlsplit(lead.url).path) is None):
                     continue
                 origin = urlsplit(lead.url)
                 root = f"{origin.scheme}://{origin.netloc}"
@@ -847,10 +906,7 @@ class Planner:
                         continue
                     discovery_case = {
                         "phase": "list", "lead": lead, "accounts": accounts[:2],
-                        "origin": root, "exact_urls": {
-                            root + "/api/users/me": 2,
-                            root + "/api/accounts": 2,
-                        },
+                        "origin": root, "exact_urls": account_list_grants(root),
                     }
                 else:
                     if "bola_seed_account_detail" in stages_done:
@@ -877,8 +933,8 @@ class Planner:
             registry = self._bola_discovery_registry
             for lead in normalized_state.bola_candidates:
                 if (lead.method != "GET" or lead.source_kind != "javascript"
-                        or re.fullmatch(
-                            r"/api/accounts/\{[A-Za-z_][A-Za-z0-9_]*\}/transactions",
+                        or lead.candidate_id in closed_bola
+                        or ACCOUNT_TRANSACTIONS_LEAD.fullmatch(
                             urlsplit(lead.url).path,
                         ) is None):
                     continue
@@ -945,8 +1001,8 @@ class Planner:
             registry = self._bola_discovery_registry
             for lead in normalized_state.bola_candidates:
                 if (lead.method != "GET" or lead.source_kind != "javascript"
-                        or re.fullmatch(
-                            r"/api/inquiries/\{[A-Za-z_][A-Za-z0-9_]*\}",
+                        or lead.candidate_id in closed_bola
+                        or INQUIRY_DETAIL_LEAD.fullmatch(
                             urlsplit(lead.url).path,
                         ) is None):
                     continue
@@ -985,10 +1041,7 @@ class Planner:
                     discovery_case = {
                         "phase": "inquiry_list", "lead": lead,
                         "accounts": accounts[:2], "origin": root,
-                        "exact_urls": {
-                            root + "/api/users/me": 2,
-                            root + "/api/inquiries": 2,
-                        },
+                        "exact_urls": inquiry_list_grants(root),
                     }
                 else:
                     source_id = registry.inquiry_family_candidate_id(
@@ -1014,11 +1067,7 @@ class Planner:
                         "accounts": tuple(item.account_id for item in receipts),
                         "origin": root, "receipt_id": receipt.receipt_id,
                         "object_id": receipt.object_id,
-                        "exact_urls": {
-                            root + "/api/users/me": 1,
-                            root + "/api/inquiries": 1,
-                            receipt.detail_url: 1,
-                        },
+                        "exact_urls": inquiry_family_grants(root, receipt.detail_url),
                     }
                 break
         receipt_case: dict[str, Any] | None = None
@@ -1060,7 +1109,7 @@ class Planner:
                     f"{pending_get.url} has no complete pinned owner/requester account-list "
                     "receipt pair. " + (
                         "Collect and pin exact identity and account lists in one bounded "
-                        "worker before the case round."
+                        "worker before the case round. " + _list_collection_brief(pending_get)
                         if list_collection_needed else
                         "A bounded collection was already attempted; give a specific "
                         "terminal REVIEW blocker."
@@ -1076,6 +1125,16 @@ class Planner:
                     "requester GET once. Acquire both account contexts and collect the "
                     "owner, own, cross sequence in one worker, then bola_verify_case."
                 ))
+        elif unselected_account_get is not None and family_candidate is None:
+            # First collection round: without this brief the first decision is
+            # rejected by _list_collection_issue and only the retry explains why.
+            messages.append(Message(
+                "user", f"GET BOLA candidate {unselected_account_get.candidate_id} at "
+                f"{unselected_account_get.url} has no pinned owner/requester account-list "
+                "receipt pair yet. Collect and pin exact identity and account lists in "
+                "one bounded worker before the case round. "
+                + _list_collection_brief(unselected_account_get)
+            ))
         if family_candidate is not None and family_receipt_case is not None:
             messages.append(Message(
                 "user", f"Reviewed normal GET candidate {family_candidate.candidate_id} "
@@ -1099,8 +1158,8 @@ class Planner:
                     "http_request, auth_context_handoff, bola_seed_account_list. "
                     f"Acquire contexts for {discovery_case['accounts'][0]} and "
                     f"{discovery_case['accounts'][1]}. Request only exact GET grants "
-                    f"{discovery_case['origin']}/api/users/me (2) and "
-                    f"{discovery_case['origin']}/api/accounts (2). In this worker "
+                    f"{identity_url(discovery_case['origin'])} (2) and "
+                    f"{account_list_url(discovery_case['origin'])} (2). In this worker "
                     "capture identity and singleton list for each context, then pin "
                     "each with bola_seed_account_list. Do not request a detail or cross GET."
                 ))
@@ -1111,7 +1170,7 @@ class Planner:
                     "discovery worker with http_request, auth_context_handoff, "
                     "bola_seed_inquiry_list. Request only exact GET grants "
                     f"{discovery_case['exact_urls']}. For each account acquire its "
-                    "context, capture /api/users/me and its own /api/inquiries "
+                    f"context, capture {IDENTITY_PATH} and its own {INQUIRY_LIST_PATH} "
                     "complete nonempty first page, then pin the two pairs. "
                     "A missing or empty list is REVIEW; do not invent an inquiry ID."
                 ))
@@ -1264,7 +1323,8 @@ class Planner:
                 )
             else:
                 initial_get = next((candidate for candidate in normalized_state.bola_candidates
-                    if _account_read_candidate(candidate, self._bola_discovery_registry) and any(
+                    if _account_read_candidate(candidate, self._bola_discovery_registry)
+                    and candidate.candidate_id not in closed_bola and any(
                         intent.bola_candidate_id == candidate.candidate_id
                         for intent in decision.intents)
                     and not any(intent.bola_candidate_id == candidate.candidate_id
@@ -1356,13 +1416,7 @@ class Planner:
                         if discovery_case is not None:
                             phase = discovery_case["phase"]
                             min_steps, min_calls = _DISCOVERY_BUDGETS[phase]
-                            seed_tool = {
-                                "list": "bola_seed_account_list",
-                                "detail": "bola_seed_account_detail",
-                                "transactions": "bola_seed_account_transactions",
-                                "inquiry_list": "bola_seed_inquiry_list",
-                                "inquiry_family": "bola_pin_inquiry_family",
-                            }[phase]
+                            seed_tool = DISCOVERY_STAGE_TOOLS[phase]
                             retry_instruction = (
                                 f"For this {phase} discovery stage, use only "
                                 "http_request, auth_context_handoff and "
@@ -1376,7 +1430,8 @@ class Planner:
                                 "Return one intent bound to this candidate with profile_id="
                                 "bola_idor and exact narrow GET permissions. For initial "
                                 "collection, use http_request, auth_context_handoff and "
-                                "bola_pin_account_list on exact /api/accounts and /api/users/me. "
+                                f"bola_pin_account_list on exact {ACCOUNT_LIST_PATH} and "
+                                f"{IDENTITY_PATH}. "
                                 "For a case, use the pinned receipt URLs, owner baseline, "
                                 "requester own baseline, cross GET and bola_verify_case."
                             )
@@ -1520,8 +1575,8 @@ class Planner:
                             intent.instructions + "\nSelected GET BOLA candidate "
                             f"{collection_candidate.candidate_id}; exact route "
                             f"{collection_candidate.url}. "
-                            "Collect exact GET /api/users/me and "
-                            "GET /api/accounts under each of the two separately acquired "
+                            f"Collect exact GET {IDENTITY_PATH} and "
+                            f"GET {ACCOUNT_LIST_PATH} under each of the two separately acquired "
                             "accounts. Call bola_pin_account_list for each account using "
                             "this worker's identity and list transaction IDs. Pin before "
                             "worker teardown. List collection does not complete object "
@@ -1537,6 +1592,7 @@ class Planner:
                 decision = self._append_ready_family_reads(
                     decision, normalized_state, budgets,
                     exclude_candidate_ids=excluded_round_ids,
+                    ledger=coverage_ledger,
                 )
                 if any(intent.profile_id not in self.snapshot.profiles
                        for intent in decision.intents):

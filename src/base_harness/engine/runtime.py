@@ -53,6 +53,8 @@ from base_harness.bola_coverage import (
     post_lead_matches_source,
     post_lead_skip_reason,
 )
+from base_harness.coverage import BOLA_ARTIFACT, BOLA_CHECK, BolaLedger, bola_scope, bola_units
+from base_harness.coverage import scope_hash as coverage_scope_hash
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
     Clock,
@@ -68,7 +70,6 @@ from base_harness.errors import (
     PlannerRoundBudgetExhausted,
     XssWorkflowPlanError,
 )
-from base_harness.scan_selection import decode_scan_profiles
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -80,6 +81,7 @@ from base_harness.protocols import (
 )
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
 from base_harness.run_db import publication
+from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.types import (
     EngineEvent,
@@ -486,6 +488,8 @@ class ExplorationEngine:
         bola_replans = 0
         blocked_bola_decisions = 0
         last_bola_pending: tuple[str, ...] = ()
+        # None for a run that declares no BOLA coverage; such a run takes none of the ledger paths.
+        coverage_scope = bola_scope(objective_spec)
 
         def capture_failed() -> bool:
             nonlocal final_status, final_reason, final_error
@@ -737,18 +741,25 @@ class ExplorationEngine:
                 break
 
             if decision.action is PlannerAction.COMPLETE:
-                bola_active = _selected_bola_assessment_active(
-                    objective_spec, acc.build_state()
-                )
-                pending = _pending_bola_candidates(acc) if bola_active else ()
-                inventory_pending = (
-                    inventory_gaps(acc.build_state(), objective_spec.objective)
-                    if bola_active else ()
-                )
-                open_work = pending + tuple(
-                    f"inventory:{worker_id}:{transaction_id}"
-                    for _intent_id, worker_id, transaction_id, _url in inventory_pending
-                )
+                if coverage_scope is not None:
+                    # Declared coverage: the ledger alone says what is left. Units out of
+                    # scope and closed units are not open work; the limits below are unchanged.
+                    ledger = _coverage_ledger(acc, coverage_scope)
+                    inventory_pending: tuple[Any, ...] = ledger.gaps
+                    open_work = ledger.open_items()
+                else:
+                    bola_active = _selected_bola_assessment_active(
+                        objective_spec, acc.build_state()
+                    )
+                    pending = _pending_bola_candidates(acc) if bola_active else ()
+                    inventory_pending = (
+                        inventory_gaps(acc.build_state(), objective_spec.objective)
+                        if bola_active else ()
+                    )
+                    open_work = pending + tuple(
+                        f"inventory:{worker_id}:{transaction_id}"
+                        for _intent_id, worker_id, transaction_id, _url in inventory_pending
+                    )
                 progress_signature = open_work + tuple(
                     f"attempt:{intent.bola_candidate_id}:{intent.id}"
                     for prior in acc.decisions
@@ -769,7 +780,10 @@ class ExplorationEngine:
                 if can_replan:
                     bola_replans += 1
                     last_bola_pending = progress_signature
-                    acc.record_decision(replace(decision, action=PlannerAction.CONTINUE))
+                    # A continue carries no proposed_outcome (planning.py keeps the same invariant).
+                    acc.record_decision(replace(
+                        decision, action=PlannerAction.CONTINUE, proposed_outcome=None,
+                    ))
                     notify_state()
                     continue
                 acc.record_decision(decision)
@@ -830,8 +844,11 @@ class ExplorationEngine:
                     blocked_bola_decisions += 1
                     acc.record_decision(decision)
                     if blocked_bola_decisions >= 2:
+                        # The engine ends the run because the only work left is blocked, so the
+                        # planner completion it records is an incomplete one.
                         final_status = RunLifecycleStatus.COMPLETED
                         final_reason = EngineStopReason.PLANNER_COMPLETED
+                        planner_terminal_outcome = "incomplete"
                         break
                     notify_state()
                     continue
@@ -1201,7 +1218,14 @@ class ExplorationEngine:
 
         if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
-        _record_bola_omissions(acc, objective_spec, acc.round_index, final_reason.value)
+        coverage_ledger: BolaLedger | None = None
+        if coverage_scope is None:
+            _record_bola_omissions(acc, objective_spec, acc.round_index, final_reason.value)
+        else:
+            # The legacy candidate-level gate is not consulted for a declared run: it knows no
+            # scope and would count an out-of-scope POST lead as unfinished.
+            coverage_ledger = _coverage_ledger(acc, coverage_scope)
+            _record_coverage_open(acc, coverage_ledger, acc.round_index, final_reason.value)
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
         if (
@@ -1246,7 +1270,12 @@ class ExplorationEngine:
         if permission_window is not None:
             permission_window.close()
         settlement_store.collect_outputs(
-            effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots
+            effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
+            coverage=(
+                None if coverage_ledger is None else {
+                    BOLA_ARTIFACT: (coverage_scope_hash(objective_spec), coverage_ledger.rows()),
+                }
+            ),
         )
         result = EngineRunResult(
             run_id=effective_run_id,
@@ -1284,9 +1313,19 @@ class ExplorationEngine:
                 unfinished=[
                     w.intent_id
                     for w in final_state.incomplete_work
-                    if w.reason == "required_work_unfinished" or file_download_goal
+                    if w.reason == "required_work_unfinished"
                 ],
-                coverage_unfinished=[
+                # A file-download goal is unmet while any work is incomplete; this is not
+                # required_work, so it settles under its own reason.
+                file_download_unfinished=[
+                    w.intent_id
+                    for w in final_state.incomplete_work
+                    if file_download_goal and w.reason != "required_work_unfinished"
+                ],
+                # Invariant of a declared run: the ledger receipt is closed exactly when this
+                # list holds no `bola:` entry. Both come from the same ledger.
+                coverage_unfinished=list(coverage_ledger.open_items())
+                if coverage_ledger is not None else [
                     w.intent_id
                     for w in final_state.incomplete_work
                     if _selected_bola_assessment_active(objective_spec, final_state)
@@ -1299,6 +1338,10 @@ class ExplorationEngine:
                         "bola_inventory_secret_blocked",
                     }
                 ],
+                coverage_counts=(
+                    None if coverage_ledger is None
+                    else {BOLA_CHECK: coverage_ledger.counts()}
+                ),
             )
             result = replace(result, settlement=decision)
             if publish_result is not None:
@@ -2335,6 +2378,32 @@ def _selected_bola_assessment_active(spec: ObjectiveSpec, state: ExplorationStat
     if selected is not None and "bola_idor" not in decode_scan_profiles(selected):
         return False
     return bola_assessment_active(state, spec.objective)
+
+
+def _coverage_ledger(acc: Any, scope: Any) -> BolaLedger:
+    """The BOLA ledger of a declared run, each record checked against its worker's captures."""
+    return bola_units(
+        acc.build_state(), scope,
+        artifacts={
+            artifact.worker_run_id: artifact for artifact in acc.worker_artifacts.values()
+        },
+    )
+
+
+def _record_coverage_open(acc: Any, ledger: BolaLedger, round_index: int, blocker: str) -> None:
+    """One incomplete-work record per open unit and per gap of a declared run."""
+    existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
+    for unit in ledger.open_units():
+        key = (f"{BOLA_CHECK}:{unit.unit_id}", "coverage_unit_open")
+        if key not in existing:
+            acc.add_incomplete(
+                key[0], round_index, key[1],
+                f"GET {unit.url}: read route unassessed ({unit.reason}; {blocker})",
+            )
+    for gap in ledger.gaps:
+        key = (f"{BOLA_CHECK}:{gap.unit_id}", "coverage_gap")
+        if key not in existing:
+            acc.add_incomplete(key[0], round_index, key[1], f"{gap.detail} ({blocker})")
 
 
 def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:

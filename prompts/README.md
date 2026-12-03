@@ -49,10 +49,14 @@
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
-| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `sqli_guidance`, `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `permission_tools`, `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/required_work_terminal.md` / `required_work_decision.md` | 위 (`spec.required_work` 가 있는 실행에만 `## Terminal reporting`·`## Decision format` 자리에 정적으로 넣음) | 없음 |
+| `planner/bola_guidance.md` | `planner/iterative.py` `build_decision_messages` (BOLA/IDOR 평가 활성·후보·인벤토리 공백 신호 시 `bola_guidance` 키로 전달) | 없음 |
+| `planner/xss_guidance.md` | 위 (XSS 입력 후보·평가 또는 이전 XSS 작업 신호 시 `xss_guidance` 키로 전달) | 없음 |
+| `planner/file_download_guidance.md` | 위 (`metadata.file_download=configured`, 파일 다운로드 검증 기준·작업, 목표 문구 신호 시 `file_download_guidance` 키로 전달) | 없음 |
 | `planner/login_guidance.md` | `planner/iterative.py` `build_decision_messages` (로그인·E2E 도구 호출/관찰 신호 시 `login_guidance` 키로 전달, `credential_id` 사용 지침 포함) | 없음 |
 | `planner/e2e_guidance.md` | `planner/iterative.py` `build_decision_messages` (`transformed` E2E 관찰 시 `e2e_guidance` 키로 전달) | 없음 |
-| `planner/sqli_guidance.md` | 두 플래너 시스템 프롬프트의 SQLi 계획 지침 | 없음 |
+| `planner/sqli_guidance.md` | 반복 플래너: SQLi 신호(목표 문구, SQLi 프로필·도구) 시 `sqli_guidance` 키로 전달. 단일 계획 `Planner.plan`: 시스템 프롬프트에 전문 | 없음 |
 | `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
 | `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |
 | `planner/capture_graph.md` | `planner/iterative.py` `build_decision_messages` (`planner_tool_names`에 `capture_graph`가 있을 때만 덧붙임) | 없음 |

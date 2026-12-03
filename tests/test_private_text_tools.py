@@ -100,6 +100,7 @@ def decision(*tasks):
                 action="continue" if tasks else "complete",
                 summary="Review",
                 intents=[dict(t, intent="compare") for t in tasks],
+                **({} if tasks else {"proposed_outcome": "achieved"}),
             )
         )
     )

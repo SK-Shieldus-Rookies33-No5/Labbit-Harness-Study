@@ -84,6 +84,50 @@ def test_query_post_operator_proposal_requires_exact_one_call(tmp_path):
     assert not guard.check(send, {"method": "POST", "url": ALIAS}).allowed
 
 
+def test_planner_get_proposal_covers_path_with_any_query_and_post_stays_exact(tmp_path):
+    reviewed = []
+
+    def reviewer(approvals):
+        reviewed.extend(approvals)
+        return True
+
+    engine = _engine(tmp_path, reviewer)
+    guard = engine._worker._executor.guard
+    read = ToolSpec(
+        name="http_request", description="test read", parameters={},
+        handler=lambda *_args: None, url_params=("url",),
+    )
+    item = "https://bank.test/api/items"
+    get = ({"tool": "http_request", "method": "GET", "url": item, "max_calls": 2},)
+    # Approval URLs still may not carry a query, fragment or wildcard.
+    for url in (item + "?q=1", item + "#top", item + "?q=*"):
+        with pytest.raises(PermissionRequestDenied, match="invalid_url"):
+            _approve(engine, ({**get[0], "url": url},))
+    assert reviewed == []
+    assert _approve(engine, get) is True
+    (approval,) = reviewed
+    assert approval.approval_ref.startswith("RUN-")
+    assert "EXACT" not in approval.approval_ref
+    assert approval.url == item and approval.max_calls == 2
+    # Other path, host and method stay denied without spending the grant.
+    assert not guard.check(read, {"method": "GET", "url": item + "/1?q=1"}).allowed
+    assert not guard.check(read, {"method": "GET", "url": "https://other.test/api/items?q=1"}).allowed
+    assert not guard.check(read, {"method": "HEAD", "url": item + "?q=1"}).allowed
+    # Query values may vary on the approved path; each call spends one approved call.
+    first = guard.check(read, {"method": "GET", "url": item + "?marker=m1"})
+    second = guard.check(read, {"method": "GET", "url": item + "?probe=p2&page=3"})
+    assert first.allowed and second.allowed
+    assert (first.approval_remaining, second.approval_remaining) == (1, 0)
+    assert not guard.check(read, {"method": "GET", "url": item}).allowed
+    # The query POST rule is unchanged: it needs its own exact one-call approval.
+    send = _spec("http_send")
+    assert not guard.check(send, {"method": "POST", "url": ALIAS}).allowed
+    assert _approve(engine, _proposal()) is True
+    assert reviewed[-1].approval_ref.startswith("RUN-POST-EXACT-")
+    assert not guard.check(send, {"method": "POST", "url": DELETE}).allowed
+    assert guard.check(send, {"method": "POST", "url": ALIAS}).allowed
+
+
 def test_query_post_reviewer_decline_leaves_no_send_permission(tmp_path):
     engine = _engine(tmp_path, lambda _approvals: False)
     with pytest.raises(PermissionRequestDenied, match="reviewer_declined"):
