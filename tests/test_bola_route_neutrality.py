@@ -14,6 +14,7 @@ from pathlib import Path
 from base_harness import bola_routes
 from base_harness.model import ScriptedClient
 from base_harness.planner import Planner
+from base_harness.planner.planning import _LIST_COLLECTION_TOOLS
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
     ExplorationState,
@@ -99,27 +100,24 @@ class BriefReadingClient(ScriptedClient):
                       and self._candidate_id in m.content), "")
         self.briefs.append(brief)
         profile = re.search(r"one (\w+) intent", brief)
-        tools_used = re.search(r"using ([a-z_, ]+?) with max_steps", brief)
         steps = re.search(r"max_steps >= (\d+)", brief)
         calls = re.search(r"max_tool_calls >= (\d+)", brief)
         grants = re.findall(r"(https?://\S+?) \((\d+)\)", brief)
-        if not (profile and tools_used and steps and calls and grants):
+        if not (profile and steps and calls and grants):
             guess = {
                 "action": "continue", "summary": "verify", "intents": [{
                     "id": "guess", "profile_id": "bola_idor", "intent": "verify",
                     "task": "Verify", "instructions": "verify object",
-                    "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
                     "max_steps": 8, "max_tool_calls": 8,
                     "bola_candidate_id": self._candidate_id,
                 }],
             }
             return text(json.dumps(guess))
-        names = re.split(r", | and ", tools_used.group(1))
         decision = {
             "action": "continue", "summary": "collect lists from brief", "intents": [{
                 "id": "from_brief", "profile_id": profile.group(1), "intent": "pin lists",
                 "task": "Pin account lists", "instructions": "Follow the brief",
-                "tools": names, "max_steps": int(steps.group(1)),
+                "max_steps": int(steps.group(1)),
                 "max_tool_calls": int(calls.group(1)),
                 "bola_candidate_id": self._candidate_id,
             }],
@@ -151,7 +149,6 @@ def _fallback(candidate_id):
         "action": "continue", "summary": "collect lists", "intents": [{
             "id": "fallback", "profile_id": "bola_idor", "intent": "pin lists",
             "task": "Pin lists", "instructions": "pin",
-            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
             "max_steps": 8, "max_tool_calls": 8, "bola_candidate_id": candidate_id,
         }],
         "permission_requests": [
@@ -180,8 +177,8 @@ def _assert_first_attempt_accepted(model, result, candidate_id):
     assert result.intents[0].id == "from_brief"
     assert result.intents[0].bola_candidate_id == candidate_id
     assert result.intents[0].profile_id == "bola_idor"
-    assert "bola_pin_account_list" in result.intents[0].tools
-    assert "http_send" not in result.intents[0].tools
+    # T11: the harness stamps exactly the collection tuple; the planner never chose it.
+    assert result.intents[0].tools == _LIST_COLLECTION_TOOLS
     assert result.permission_requests == EXPECTED_GRANTS
     # The worker still receives the unchanged collection appendix.
     assert "does not complete object" in result.intents[0].instructions

@@ -13,6 +13,7 @@ from jsonschema import Draft202012Validator
 
 from base_harness.bola_coverage import (
     approved_discovery_get_source_ready,
+    bola_case_mutates,
     candidate_attempts,
     get_read_investigated,
     observed_get_source_ready,
@@ -48,7 +49,6 @@ from base_harness.errors import (
     XssWorkflowPlanError,
 )
 from base_harness.prompts import load_prompt
-from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.protocols import (
     EventSink,
     ModelClient,
@@ -58,6 +58,7 @@ from base_harness.protocols import (
     complete_phase,
     decision_outcome,
 )
+from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.types import (
     EventType,
     ExplorationState,
@@ -199,7 +200,6 @@ def _selected_get_issue(
         if named and "review" in summary and blocked:
             return ""
         return "terminal lacks a specific REVIEW blocker"
-    required = {"http_request", "auth_context_handoff", "bola_verify_case"}
     matching = [intent for intent in decision.intents
                 if intent.bola_candidate_id == candidate.candidate_id]
     if len(matching) != 1:
@@ -207,10 +207,8 @@ def _selected_get_issue(
     intent = matching[0]
     if require_first and decision.intents[0].id != intent.id:
         return "selected GET intent must be first so aggregate budget fitting cannot drop it"
-    if intent.profile_id != "bola_idor" or not required.issubset(intent.tools):
-        return "selected GET intent needs bola_idor and required read tools"
-    if "http_send" in intent.tools:
-        return "selected GET intent cannot include http_send"
+    if intent.profile_id != "bola_idor":
+        return "selected GET intent needs a bola_idor profile worker"
     if intent.max_steps < 8 or intent.max_tool_calls < 8:
         return (
             "selected GET intent needs enough steps and calls for two contexts, "
@@ -262,6 +260,7 @@ def _selected_get_issue(
 
 _LIST_COLLECTION_TOOLS = ("http_request", "auth_context_handoff", "bola_pin_account_list")
 _LIST_COLLECTION_BUDGET = (8, 8)
+_READ_CASE_TOOLS = ("http_request", "auth_context_handoff", "bola_verify_case")
 
 
 def _list_collection_brief(candidate: Any) -> str:
@@ -270,10 +269,9 @@ def _list_collection_brief(candidate: Any) -> str:
     grants = account_list_grants(f"{origin.scheme}://{origin.netloc}")
     min_steps, min_calls = _LIST_COLLECTION_BUDGET
     return (
-        "Assign one bola_idor intent bound to this candidate as the first intent, using "
-        f"{', '.join(_LIST_COLLECTION_TOOLS[:-1])} and {_LIST_COLLECTION_TOOLS[-1]} "
-        f"with max_steps >= {min_steps} and max_tool_calls >= {min_calls}, and no "
-        "http_send. Request only exact GET grants "
+        "Assign one bola_idor intent bound to this candidate as the first intent, "
+        f"with max_steps >= {min_steps} and max_tool_calls >= {min_calls}; the harness "
+        "supplies the collection tools. Request only exact GET grants "
         + " and ".join(f"{url} ({count})" for url, count in grants.items())
         + ". In this worker acquire both account contexts, capture identity and "
         "account list for each, then pin each with bola_pin_account_list. Do not "
@@ -288,12 +286,10 @@ def _list_collection_issue(decision: PlannerDecision, candidate) -> str:
     if len(matching) != 1 or decision.action is not PlannerAction.CONTINUE:
         return "selected GET needs one account-list collection intent"
     intent = matching[0]
-    required = set(_LIST_COLLECTION_TOOLS)
     min_steps, min_calls = _LIST_COLLECTION_BUDGET
     if (decision.intents[0].id != intent.id or intent.profile_id != "bola_idor"
-        or not required.issubset(intent.tools) or "http_send" in intent.tools
         or intent.max_steps < min_steps or intent.max_tool_calls < min_calls):
-        return "selected GET list collection needs bounded bola_idor and pin tools"
+        return "selected GET list collection needs a bounded bola_idor worker"
     origin = urlsplit(candidate.url)
     root = f"{origin.scheme}://{origin.netloc}"
     expected = account_list_grants(root)
@@ -333,16 +329,12 @@ def _discovery_issue(
     if len(matching) != 1 or decision.intents[0].id != matching[0].id:
         return "discovery must select the exact JS lead once as the first intent"
     intent = matching[0]
-    tool = DISCOVERY_STAGE_TOOLS[phase]
     min_steps, min_calls = _DISCOVERY_BUDGETS[phase]
     if (intent.profile_id != "bola_idor"
-            or not {"http_request", "auth_context_handoff", tool}.issubset(intent.tools)
-            or "http_send" in intent.tools
             or intent.max_steps < min_steps
             or intent.max_tool_calls < min_calls):
-        return (f"{phase} discovery needs bola_idor with http_request, "
-                f"auth_context_handoff, {tool}, max_steps >= {min_steps}, "
-                f"max_tool_calls >= {min_calls}, and no http_send")
+        return (f"{phase} discovery needs a bola_idor worker with "
+                f"max_steps >= {min_steps} and max_tool_calls >= {min_calls}")
     selected = [request for index, request in enumerate(decision.permission_requests)
                 if intent.id in decision.permission_intents.get(index, ())]
     if len(selected) != len(exact_urls) or len(decision.permission_requests) != len(exact_urls):
@@ -450,6 +442,25 @@ class Planner:
             if type(value) is not int or value < minimum:
                 raise ValueError(f"loop {name} must be an integer >= {minimum}")
 
+    def _present(self, names: tuple[str, ...]) -> tuple[str, ...]:
+        """Stamp only tool names registered in this run's catalog."""
+        return tuple(name for name in names if self._catalog.get(name) is not None)
+
+    def _stamp_tools(
+        self, decision: PlannerDecision, candidate_id: str, names: tuple[str, ...],
+    ) -> PlannerDecision:
+        """Harness-owned narrowing: the bound BOLA intent gets exactly its stage's tools."""
+        tools = self._present(names)
+        return replace(decision, intents=tuple(
+            replace(intent, tools=tools) if intent.bola_candidate_id == candidate_id
+            else intent for intent in decision.intents
+        ))
+
+    @property
+    def catalog(self) -> ToolCatalog:
+        """The run's worker tool registry (engine resolves an intent's effective tools)."""
+        return self._catalog
+
     def _ready_family_case(self, run_id: str, candidate: Any) -> dict[str, Any] | None:
         """Read only reviewed source, explicit roles and a fresh A/B receipt pair."""
         registry = self._bola_family_registry
@@ -506,8 +517,14 @@ class Planner:
             return decision
         if decision.action is PlannerAction.ABORT:
             return decision
-        if any("http_send" in item.tools or "bola_observed_post_case" in item.tools
-               for item in decision.intents if item.bola_candidate_id):
+        by_id = {candidate.candidate_id: candidate for candidate in state.bola_candidates}
+        if any(
+            bola_case_mutates(
+                item.id, item.tools, by_id[item.bola_candidate_id],
+                decision.permission_requests, decision.permission_intents,
+            )
+            for item in decision.intents if item.bola_candidate_id in by_id
+        ):
             return decision
         spare = min(3, budgets[0], budgets[3]) - len(decision.intents)
         steps_left = budgets[1] - sum(intent.max_steps for intent in decision.intents)
@@ -571,7 +588,7 @@ class Planner:
                 intent=f"Verify GET {candidate.url}",
                 task="Compare one independently reviewed object read route",
                 instructions=source_note,
-                tools=("http_request", "auth_context_handoff", "bola_verify_case"),
+                tools=self._present(_READ_CASE_TOOLS),
                 max_steps=8, max_tool_calls=8,
             ))
             for url, count in ((owner_url, 2), (requester_url, 1)):
@@ -1416,12 +1433,11 @@ class Planner:
                         if discovery_case is not None:
                             phase = discovery_case["phase"]
                             min_steps, min_calls = _DISCOVERY_BUDGETS[phase]
-                            seed_tool = DISCOVERY_STAGE_TOOLS[phase]
                             retry_instruction = (
-                                f"For this {phase} discovery stage, use only "
-                                "http_request, auth_context_handoff and "
-                                f"{seed_tool}, with max_steps >= {min_steps} and "
-                                f"max_tool_calls >= {min_calls}. Request only the exact "
+                                f"For this {phase} discovery stage, the harness supplies "
+                                "the stage's tools; use max_steps >= "
+                                f"{min_steps} and max_tool_calls >= {min_calls}. "
+                                "Request only the exact "
                                 f"GET grants {discovery_case['exact_urls']}; do not "
                                 "send a cross request."
                             )
@@ -1429,11 +1445,11 @@ class Planner:
                             retry_instruction = (
                                 "Return one intent bound to this candidate with profile_id="
                                 "bola_idor and exact narrow GET permissions. For initial "
-                                "collection, use http_request, auth_context_handoff and "
-                                f"bola_pin_account_list on exact {ACCOUNT_LIST_PATH} and "
-                                f"{IDENTITY_PATH}. "
+                                "collection, request only exact "
+                                f"{ACCOUNT_LIST_PATH} and {IDENTITY_PATH} GET grants. "
                                 "For a case, use the pinned receipt URLs, owner baseline, "
-                                "requester own baseline, cross GET and bola_verify_case."
+                                "requester own baseline and cross GET; the harness "
+                                "supplies the verifier tool."
                             )
                         messages.extend((
                             Message("assistant", content),
@@ -1463,6 +1479,9 @@ class Planner:
                 elif (family_candidate is not None and family_receipt_case is not None
                       and decision.action is PlannerAction.CONTINUE):
                     decision = _bind_get_case(decision, family_candidate)
+                    decision = self._stamp_tools(
+                        decision, family_candidate.candidate_id, _READ_CASE_TOOLS,
+                    )
                     decision = replace(decision, intents=tuple(
                         replace(intent, instructions=(
                             intent.instructions + "\nReviewed normal GET source: "
@@ -1496,6 +1515,10 @@ class Planner:
                       and decision.action is PlannerAction.CONTINUE):
                     lead = discovery_case["lead"]
                     phase = discovery_case["phase"]
+                    decision = self._stamp_tools(decision, lead.candidate_id, (
+                        "http_request", "auth_context_handoff",
+                        DISCOVERY_STAGE_TOOLS[phase],
+                    ))
                     decision = replace(decision, intents=tuple(
                         replace(intent, instructions=(
                             intent.instructions + "\nApproved BOLA discovery stage "
@@ -1540,6 +1563,9 @@ class Planner:
                     }
                 elif pending_get and decision.action is PlannerAction.CONTINUE and receipt_case:
                     decision = _bind_get_case(decision, pending_get)
+                    decision = self._stamp_tools(
+                        decision, pending_get.candidate_id, _READ_CASE_TOOLS,
+                    )
                     decision = replace(decision, intents=tuple(
                             replace(intent, instructions=(
                                 intent.instructions + "\nPinned list receipts: "
@@ -1570,6 +1596,9 @@ class Planner:
                       (pending_get is not None and list_collection_needed)) and \
                         decision.action is PlannerAction.CONTINUE:
                     collection_candidate = initial_get or pending_get
+                    decision = self._stamp_tools(
+                        decision, collection_candidate.candidate_id, _LIST_COLLECTION_TOOLS,
+                    )
                     decision = replace(decision, intents=tuple(
                         replace(intent, instructions=(
                             intent.instructions + "\nSelected GET BOLA candidate "
@@ -1587,6 +1616,9 @@ class Planner:
                 elif (pending_get is not None and decision.action is PlannerAction.CONTINUE
                       and self._bola_list_registry is None):
                     decision = _bind_get_case(decision, pending_get)
+                    decision = self._stamp_tools(
+                        decision, pending_get.candidate_id, _READ_CASE_TOOLS,
+                    )
                 elif pending_get is not None and decision.action is not PlannerAction.CONTINUE:
                     decision = replace(decision, proposed_outcome="incomplete")
                 decision = self._append_ready_family_reads(
@@ -1794,7 +1826,7 @@ class Planner:
         remaining_tool_calls: int | None = None,
     ) -> PlannerDecision:
         """Revalidate a constructed PlannerDecision against catalog, IDs, and budgets."""
-        return self.parse_decision(
+        parsed = self.parse_decision(
             spec,
             decision_to_json(decision),
             state,
@@ -1805,6 +1837,14 @@ class Planner:
             planner_steps=decision.planner_steps,
             planner_tool_calls=decision.planner_tool_calls,
         )
+        # decision_to_json strips harness-stamped tools; restore them by intent id.
+        stamped = {item.id: item.tools for item in decision.intents if item.tools}
+        if not stamped:
+            return parsed
+        return replace(parsed, intents=tuple(
+            replace(item, tools=stamped[item.id]) if item.id in stamped else item
+            for item in parsed.intents
+        ))
 
     @staticmethod
     def _normalize_inputs(

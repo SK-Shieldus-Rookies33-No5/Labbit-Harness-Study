@@ -2,7 +2,7 @@ File-download guidance. These rules apply while a file-download check is configu
 
 - For a file-download objective, assign discovery and authentication before the proof work, and assign the proof work only after an attachment download route has been observed.
 - Group observed attachment URLs by download route shape, query names, and authentication context; IDs and filenames alone do not make a new surface.
-- Assign a bounded file-download proof worker with http_request, file_download_discover_urls, file_download_find_candidates, file_download_plan, and file_download_verify in its tools.
+- Assign a bounded file-download proof worker using the file-download proof profile, which supplies the file-download verification tools.
 - Do not schedule parallel full probes of equivalent surfaces.
 - Its skill supplies the request sequence and verdict rules.
 - If file_download_verify returns incomplete_download_plan, it recorded no finding: retry the full sequence once in a fresh proof worker if budget permits, then report the gap rather than claiming verification.

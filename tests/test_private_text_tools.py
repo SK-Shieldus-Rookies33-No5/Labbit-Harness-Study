@@ -93,13 +93,19 @@ def task(profile, **changes):
     )
 
 
-def decision(*tasks):
+def decision(*tasks, keep_tools=False):
     return text(
         json.dumps(
             dict(
                 action="continue" if tasks else "complete",
                 summary="Review",
-                intents=[dict(t, intent="compare") for t in tasks],
+                intents=[
+                    dict(
+                        {k: v for k, v in t.items() if keep_tools or k != "tools"},
+                        intent="compare",
+                    )
+                    for t in tasks
+                ],
                 **({} if tasks else {"proposed_outcome": "achieved"}),
             )
         )
@@ -127,7 +133,11 @@ def test_json_only_extension(extension, tmp_path, profile, tool, iterative):
     assert "-old\n+new" in messages[-1].content
     assert (" KEEP" in messages[-1].content) == (tool == BASE)
     prompts = " ".join(m.content for messages, _ in planner.calls for m in messages)
-    assert digest in prompts and BASE not in prompts and TIGHT not in prompts
+    if iterative:
+        # The profile card lists the profile's own (private) tool id; the planner selects none.
+        assert digest in prompts and tool in prompts
+    else:
+        assert digest in prompts and BASE not in prompts and TIGHT not in prompts
     assert schemas[0]["function"]["description"] not in prompts
     start = json.loads(Path(output.log_path).read_text().splitlines()[0])
     assert start["data"]["capability_digest"] == digest
@@ -319,10 +329,9 @@ def test_default_public_output_limit_unchanged(tmp_path):
     worker = ScriptedClient([call("public_echo", {}), text("done")])
     spec = ToolSpec("public_echo", "Synthetic output", {"type": "object"}, lambda *_: "x" * 20001)
     h = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[spec])
-    planner = ScriptedClient(
-        [text(json.dumps({"tasks": [task("general", tools=["public_echo"])]}))]
-    )
-    h.run_plan(h.plan("echo", planner_model=planner))
+    # Custom tools make the general worker unrestricted; the planner selects no tools.
+    planner = ScriptedClient([decision(task("general")), decision()])
+    h.run_iterative("echo", planner_model=planner)
     assert "\n" + "x" * 20000 + "\n[truncated: 1 chars dropped]\n" in worker.calls[1][0][-1].content
 
 
@@ -354,7 +363,7 @@ def test_forged_selections_and_stale_plan(extension, tmp_path):
     with pytest.raises(PlannerError):
         planner.parse("compare", json.dumps({"tasks": [forged]}))
     with pytest.raises(PlannerError):
-        planner.parse_decision("compare", decision(forged).message.content)
+        planner.parse_decision("compare", decision(forged, keep_tools=True).message.content)
     with pytest.raises(PlannerError):
         planner.decide(ObjectiveSpec("compare", constraints=RunConstraints(planner_tools=(TIGHT,))))
     plan = planner.parse("compare", json.dumps({"tasks": [task(PROFILE)]}))

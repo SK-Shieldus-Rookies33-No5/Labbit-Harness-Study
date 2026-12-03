@@ -6,7 +6,8 @@ from dataclasses import replace
 from threading import Event
 
 import pytest
-from test_engine import _calls, _decision_json, _intent_dict, _text
+from test_engine import _calls, _decision_json, _text
+from test_engine import _intent_dict as _engine_intent_dict
 
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig
@@ -29,6 +30,16 @@ from base_harness.types import (
     ToolSpec,
     to_jsonable,
 )
+
+
+def _intent_dict(intent_id, **kwargs):
+    """Engine intent fixture without harness-owned tools; profile selects the tools."""
+    kwargs.pop("tools", None)
+    item = _engine_intent_dict(intent_id, **kwargs)
+    item.pop("tools", None)
+    item.setdefault("profile_id", "general")
+    return item
+
 
 RUN = "synthetic-job"
 EXHAUSTED = "planner exceeded max_planner_steps_per_round without a final decision"

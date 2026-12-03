@@ -144,5 +144,11 @@ def test_tool_using_profile_selection_crud_and_xss_proof_is_runtime_immutable(
             assert request(url + "/xss_proof", "PUT", {**draft, "id": "xss_proof"})[0] == 409
             assert request(url + "/xss_proof", "DELETE")[0] == 409
             assert (profiles / "xss_proof.json").exists()
+            # P2-5: general cannot be put back to unrestricted from the UI.
+            assert listed["general"]["editable"] is False
+            assert listed["general"]["deletable"] is False
+            unrestricted = {**draft, "id": "general", "allowed_tools": None}
+            assert request(url + "/general", "PUT", unrestricted)[0] == 409
+            assert request(url + "/general", "DELETE")[0] == 409
     finally:
         svc.close()

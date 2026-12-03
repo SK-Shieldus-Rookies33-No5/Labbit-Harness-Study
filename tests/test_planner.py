@@ -42,6 +42,7 @@ from base_harness.types import (
     ToolStatus,
     XssInputCandidate,
 )
+from base_harness.worker_profiles import load_snapshot
 
 
 def text(value):
@@ -69,6 +70,15 @@ def task(id="first", tools=None, **changes):
     }
 
 
+def intent_item(id="first", **changes):
+    """An iterative decision intent: the profile, not the planner, supplies the tools."""
+    item = task(id, **changes)
+    item.pop("tools")
+    item.setdefault("profile_id", "general")
+    item.setdefault("intent", f"Inspect {id}")
+    return item
+
+
 def specs(executed):
     return [
         ToolSpec(
@@ -82,9 +92,19 @@ def specs(executed):
     ]
 
 
+def unrestricted_general_snapshot():
+    """Disk capability files with `general` unrestricted, as a Harness(tools=[...]) run has."""
+    snapshot = load_snapshot()
+    if "general" not in snapshot.profiles:
+        return snapshot
+    general = replace(snapshot.profiles["general"], allowed_tools=None)
+    return replace(snapshot, profiles={**snapshot.profiles, "general": general})
+
+
 def planner(responses=(), **kwargs):
     registry = ToolRegistry()
     registry.register_all(specs([]))
+    kwargs.setdefault("snapshot", unrestricted_general_snapshot())
     return Planner(ScriptedClient(responses), registry, **kwargs)
 
 
@@ -152,9 +172,6 @@ def test_js_transactions_discovery_uses_two_exact_own_get_grants():
             "id": "seed-transactions", "profile_id": "bola_idor",
             "intent": "seed transactions", "task": "Capture two own pages",
             "instructions": "Use exact approved GETs",
-            "tools": [
-                "http_request", "auth_context_handoff", "bola_seed_account_transactions",
-            ],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": lead.candidate_id,
         }],
@@ -250,7 +267,6 @@ def test_inquiry_list_discovery_uses_only_exact_identity_and_list_gets():
             "id": "seed-inquiries", "profile_id": "bola_idor",
             "intent": "seed inquiry lists", "task": "Capture two own inquiry lists",
             "instructions": "Use exact approved GETs",
-            "tools": ["http_request", "auth_context_handoff", "bola_seed_inquiry_list"],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": lead.candidate_id,
         }],
@@ -314,7 +330,6 @@ def test_inquiry_family_source_stage_requires_three_exact_own_gets():
             "id": "source-inquiry", "profile_id": "bola_idor",
             "intent": "review inquiry source", "task": "Capture same-worker own inquiry",
             "instructions": "Use exact approved GETs",
-            "tools": ["http_request", "auth_context_handoff", "bola_pin_inquiry_family"],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": lead.candidate_id,
         }],
@@ -374,7 +389,6 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         "action": "continue", "summary": "approved discovery list", "intents": [{
             "id": "seed-list", "profile_id": "bola_idor", "intent": "seed account list",
             "task": "Capture two account lists", "instructions": "Use exact approved GETs",
-            "tools": ["http_request", "auth_context_handoff", "bola_seed_account_list"],
             "max_steps": 10, "max_tool_calls": 10, "bola_candidate_id": lead.candidate_id,
         }],
         "permission_requests": [
@@ -413,7 +427,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         assert "list discovery" in retry_text
         assert "max_steps >= 8" in retry_text
         assert "max_tool_calls >= 8" in retry_text
-        assert "bola_seed_account_list" in retry_text
+        assert "harness supplies" in retry_text
+        assert "bola_seed_account_list" not in retry_text
     summary = IntentExecutionSummary(
         "seed-list", "w-list", 1, "seed account list", "", StopReason.COMPLETED,
         "Pinned lists", 10, 10,
@@ -430,7 +445,6 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         "action": "continue", "summary": "approved discovery detail", "intents": [{
             "id": "seed-detail", "profile_id": "bola_idor", "intent": "seed account detail",
             "task": "Capture own detail", "instructions": "Use exact approved GET",
-            "tools": ["http_request", "auth_context_handoff", "bola_seed_account_detail"],
             "max_steps": 5, "max_tool_calls": 4, "bola_candidate_id": lead.candidate_id,
         }],
         "permission_requests": [{"tool": "http_request", "method": "GET",
@@ -463,7 +477,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         assert "detail discovery" in retry_text
         assert "max_steps >= 5" in retry_text
         assert "max_tool_calls >= 4" in retry_text
-        assert "bola_seed_account_detail" in retry_text
+        assert "harness supplies" in retry_text
+        assert "bola_seed_account_detail" not in retry_text
         assert "https://bank.example/api/accounts/owner-id" in retry_text
 
     detail_template = "https://bank.example/api/accounts/{object}"
@@ -484,9 +499,6 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
     collection_plan = json.loads(json.dumps(list_plan))
     collection_plan["intents"][0]["id"] = "account-list-case"
     collection_plan["intents"][0]["bola_candidate_id"] = approved.candidate_id
-    collection_plan["intents"][0]["tools"] = [
-        "http_request", "auth_context_handoff", "bola_pin_account_list",
-    ]
     collection_plan["permission_intents"] = {
         "0": ["account-list-case"], "1": ["account-list-case"],
     }
@@ -611,7 +623,6 @@ def test_selected_get_two_round_list_then_receipt_urls():
         "action": "continue", "summary": "collect pinned lists", "intents": [{
             "id": "collect", "profile_id": "bola_idor", "intent": "collect lists",
             "task": "Collect lists", "instructions": "Use observed /api/accounts/{object} route",
-            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
             "max_steps": 8, "max_tool_calls": 8, "bola_candidate_id": route.candidate_id,
         }],
         "permission_requests": [
@@ -653,7 +664,6 @@ def test_selected_get_two_round_list_then_receipt_urls():
             "id": "case", "profile_id": "bola_idor", "intent": "verify object",
             "task": "Collect read case",
             "instructions": "Use observed /api/accounts/{object} route",
-            "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
             "max_steps": 8, "max_tool_calls": 8, "bola_candidate_id": route.candidate_id,
         }],
         "permission_requests": [
@@ -686,8 +696,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
     assert "REVIEW" in missing.summary
 
 
-@pytest.mark.parametrize("extra_inventory_tool", [False, True])
-def test_initial_get_replays_run08ce_list_plan_shape(extra_inventory_tool):
+def test_initial_get_replays_run08ce_list_plan_shape():
     """The saved planner plans named a candidate but copied only its relative route."""
     route = observed_account_route()
     names = ("http_request", "auth_context_handoff", "bola_pin_account_list",
@@ -703,14 +712,13 @@ def test_initial_get_replays_run08ce_list_plan_shape(extra_inventory_tool):
         def list_receipts(self, _run_id, _candidate_id):
             return ()
 
-    tools = list(names[:3]) + (["api_inventory"] if extra_inventory_tool else [])
     decision = {
         "action": "continue", "summary": "collect accounts for selected GET",
         "intents": [{
             "id": "collect", "profile_id": "bola_idor", "intent": "pin account lists",
             "task": "Collect owner and requester account lists",
             "instructions": "Use observed /api/accounts/{object}; pin both lists",
-            "tools": tools, "max_steps": 12, "max_tool_calls": 10,
+            "max_steps": 12, "max_tool_calls": 10,
             "bola_candidate_id": route.candidate_id,
         }],
         "permission_requests": [
@@ -736,7 +744,7 @@ def test_initial_get_replays_run08ce_list_plan_shape(extra_inventory_tool):
 
 
 @pytest.mark.parametrize("invalid", [
-    "unknown_candidate", "wrong_profile", "missing_pin_tool", "post",
+    "unknown_candidate", "wrong_profile", "post",
     "wildcard", "extra_grant", "duplicate_grant", "over_limit",
 ])
 def test_initial_get_relative_route_keeps_structured_permission_checks(invalid):
@@ -754,7 +762,6 @@ def test_initial_get_relative_route_keeps_structured_permission_checks(invalid):
         "action": "continue", "summary": "pin accounts", "intents": [{
             "id": "collect", "profile_id": "bola_idor", "intent": "pin lists",
             "task": "Collect lists", "instructions": "Use /api/accounts/{object}",
-            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
             "max_steps": 12, "max_tool_calls": 10,
             "bola_candidate_id": route.candidate_id,
         }],
@@ -771,8 +778,6 @@ def test_initial_get_relative_route_keeps_structured_permission_checks(invalid):
         bad["intents"][0]["bola_candidate_id"] = "bola_0000000000000000"
     elif invalid == "wrong_profile":
         bad["intents"][0]["profile_id"] = "general"
-    elif invalid == "missing_pin_tool":
-        bad["intents"][0]["tools"].remove("bola_pin_account_list")
     elif invalid == "post":
         bad["permission_requests"][0]["method"] = "POST"
     elif invalid == "wildcard":
@@ -923,7 +928,6 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
         "action": "continue", "summary": "collect pinned lists", "intents": [{
             "id": "pin_lists", "profile_id": "bola_idor", "intent": "pin lists",
             "task": "Pin lists", "instructions": route.url,
-            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
             "max_steps": 8, "max_tool_calls": 8, "bola_candidate_id": route.candidate_id,
         }],
         "permission_requests": [
@@ -1008,7 +1012,6 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
                             "and requester_list only; "
                             "acquire owner and requester, capture baselines and cross GET, "
                             "then call bola_verify_case or report REVIEW."),
-            "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": route.candidate_id,
         }],
@@ -1037,7 +1040,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
 
     unrelated = {"action": "continue", "summary": "browse more", "intents": [{
         "id": "unrelated", "intent": "browse", "task": "Browse", "instructions": "Browse",
-        "tools": [], "max_steps": 1, "max_tool_calls": 0,
+        "profile_id": "general", "max_steps": 1, "max_tool_calls": 0,
     }]}
     retry_model = ScriptedClient([text(json.dumps(unrelated)), text(json.dumps(continuation))])
     retry = Planner(retry_model, registry).decide(spec, state)
@@ -1198,7 +1201,7 @@ def test_worker_budget_floor_prevents_underallocated_tool_intent():
             {
                 "action": "continue",
                 "summary": "inspect page",
-                "intents": [task(intent="read page", max_steps=5, max_tool_calls=3)],
+                "intents": [intent_item(intent="read page", max_steps=5, max_tool_calls=3)],
             }
         ),
     )
@@ -1226,10 +1229,10 @@ def test_default_intent_floor_lifts_tiny_planner_budgets_within_loop_limits(loop
                 "action": "continue",
                 "summary": "read bundle",
                 "intents": [
-                    task(id="tiny", intent="read bundle", max_steps=2, max_tool_calls=3),
-                    task(id="big", intent="read more", max_steps=4,
+                    intent_item(id="tiny", intent="read bundle", max_steps=2, max_tool_calls=3),
+                    intent_item(id="big", intent="read more", max_steps=4,
                          max_tool_calls=min(40, loop.max_tool_calls)),
-                    task(id="free", intent="summarize", tools=[], max_steps=1,
+                    intent_item(id="free", intent="summarize", max_steps=1,
                          max_tool_calls=0),
                 ],
             }
@@ -1250,8 +1253,8 @@ def test_bola_candidate_selection_must_name_observed_ledger_entry():
     )
     base = {
         "action": "continue", "summary": "assess observed route",
-        "intents": [task(
-            intent="assess BOLA route", tools=[],
+        "intents": [intent_item(
+            intent="assess BOLA route",
             bola_candidate_id="bola_2222222222222222",
         )],
     }
@@ -1275,8 +1278,8 @@ def test_bola_id_misfiled_as_input_candidate_is_repaired_only_when_unambiguous()
         "https://bank.example/api/accounts/{object}",
         "javascript", "discover", "w-js", "inventory", "bundle",
     )
-    intent = task(
-        "collect_account_receipts", [], intent="collect observed account evidence",
+    intent = intent_item(
+        "collect_account_receipts", intent="collect observed account evidence",
         profile_id="bola_idor", candidate_id=candidate.candidate_id,
         bola_candidate_id=candidate.candidate_id,
     )
@@ -1342,7 +1345,6 @@ def test_unselected_observed_get_receives_bounded_collection_before_terminal():
         "action": "continue", "summary": "collect pinned lists", "intents": [{
             "id": "collect", "profile_id": "bola_idor", "intent": "collect lists",
             "task": "Collect lists", "instructions": route.url,
-            "tools": ["http_request", "auth_context_handoff", "bola_pin_account_list"],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": route.candidate_id,
         }],
@@ -1470,21 +1472,20 @@ def test_xss_proof_intent_selects_specialist_profile():
     ))
     base = {
         "action": "continue", "summary": "verify one XSS input",
-        "intents": [task(tools=["xss_verify_reflected"], intent="verify XSS")],
+        "intents": [intent_item(intent="verify XSS", profile_id="xss_proof")],
     }
     plan = Planner(ScriptedClient([]), registry)
-    with pytest.raises(PlannerError, match="requires profile xss_proof"):
-        plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
-    base["intents"][0]["profile_id"] = "xss_proof"
     proof = plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
     assert proof.intents[0].profile_id == "xss_proof"
-    base["intents"][0]["profile_id"] = "file_download_proof"
-    with pytest.raises(PlannerError, match="tools not allowed by profile"):
-        plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
+    assert proof.intents[0].tools == ()
+    # The profile, not the planner, supplies tools: a general intent needs no tool list.
     base["intents"][0]["profile_id"] = "general"
-    base["intents"][0]["tools"] = ["xss_discover_inputs"]
     discovery = plan.parse_decision(ObjectiveSpec("Discover XSS inputs"), json.dumps(base))
     assert discovery.intents[0].profile_id == "general"
+    assert discovery.intents[0].tools == ()
+    base["intents"][0]["tools"] = ["xss_verify_reflected"]
+    with pytest.raises(PlannerError, match="invalid decision at intents.0"):
+        plan.parse_decision(ObjectiveSpec("Check XSS"), json.dumps(base))
 
 
 def test_xss_stored_post_parser_checks_observed_candidate_write_path():
@@ -1506,8 +1507,8 @@ def test_xss_stored_post_parser_checks_observed_candidate_write_path():
     spec = ObjectiveSpec("Check stored XSS", metadata={"goal_kind": "xss_execution"})
     payload = {
         "action": "continue", "summary": "check one stored input",
-        "intents": [task(
-            id="stored", tools=list(names), profile_id="xss_proof",
+        "intents": [intent_item(
+            id="stored", profile_id="xss_proof", xss_chain="stored_post",
             candidate_id=candidate.candidate_id, target="https://site.test/ui/profile",
             max_steps=7, max_tool_calls=6, intent="verify stored XSS",
         )],
@@ -1532,7 +1533,7 @@ def test_xss_proof_task_selects_specialist_profile():
     registry.register(ToolSpec(
         "xss_verify_reflected", "Verify XSS", {"type": "object"}, lambda _a, _c: "ok"
     ))
-    plan = Planner(ScriptedClient([]), registry)
+    plan = Planner(ScriptedClient([]), registry, snapshot=unrestricted_general_snapshot())
     data = {"tasks": [task(tools=["xss_verify_reflected"])]}
     with pytest.raises(PlannerError, match="requires profile xss_proof"):
         plan.parse("Check XSS", json.dumps(data))
@@ -1674,7 +1675,9 @@ def test_planner_discovers_injected_tool_without_builtin_names():
         ]
     )
     model = ScriptedClient([text(json.dumps({"tasks": [task(tools=["custom_review"])]}))])
-    plan = Planner(model, registry).plan("custom check")
+    plan = Planner(model, registry, snapshot=unrestricted_general_snapshot()).plan(
+        "custom check"
+    )
     assert plan.tasks[0].tools == ("custom_review",)
     assert "Review custom evidence" in model.calls[0][0][0].content
     assert model.calls[0][1] == []
@@ -1734,7 +1737,7 @@ def test_invalid_decision_is_logged_and_corrected_within_planner_step_budget():
                             "intent": "inspect",
                             "task": "inspect",
                             "instructions": "inspect",
-                            "tools": ["read"],
+                            "profile_id": "general",
                             "max_steps": 2,
                             "max_tool_calls": 1,
                         }
@@ -2009,7 +2012,7 @@ def test_empty_capture_graph_bootstraps_worker_decision_within_existing_budget()
             {
                 "action": "continue",
                 "summary": "Inspect seed target",
-                "intents": [task(id="baseline", intent="Collect baseline", tools=["read"])],
+                "intents": [intent_item(id="baseline", intent="Collect baseline")],
             }
         )
     )
@@ -2895,3 +2898,159 @@ def test_bola_planner_guidance_activates_inventory_gaps_and_engine_gate():
         metadata={"planner_guidance": "bola", "scan_profiles": "sqli_proof"},
     )
     assert not _selected_bola_assessment_active(excluded_spec, state)
+
+
+# --- planner/tool decoupling: the profile, not the planner, supplies worker tools ----------
+
+
+def _registry_of(*names):
+    registry = ToolRegistry()
+    registry.register_all(
+        ToolSpec(name, name, {"type": "object"}, lambda _args, _ctx: "ok") for name in names
+    )
+    return registry
+
+
+def _decoupled_planner(*names, snapshot=None, **kwargs):
+    return Planner(
+        ScriptedClient([]),
+        _registry_of(*names),
+        snapshot=snapshot or unrestricted_general_snapshot(),
+        **kwargs,
+    )
+
+
+def _decision_text(*intents, **extra):
+    return json.dumps({"action": "continue", "summary": "go", "intents": list(intents), **extra})
+
+
+def test_decision_payload_rejects_tools_and_missing_profile_and_accepts_profile_only():
+    plan = _decoupled_planner("http_request")
+    spec = ObjectiveSpec("Check")
+    valid = intent_item(profile_id="general")
+    decision = plan.parse_decision(spec, _decision_text(valid))
+    assert decision.intents[0].tools == ()
+    assert decision.intents[0].xss_chain == ""
+
+    with_tools = {**valid, "tools": ["http_request"]}
+    with pytest.raises(PlannerError, match="Additional properties are not allowed"):
+        plan.parse_decision(spec, _decision_text(with_tools))
+
+    no_profile = {k: v for k, v in valid.items() if k != "profile_id"}
+    with pytest.raises(PlannerError, match="'profile_id' is a required property"):
+        plan.parse_decision(spec, _decision_text(no_profile))
+
+    # xss_chain belongs to an xss_proof intent only.
+    chained = {**valid, "xss_chain": "reflected_get"}
+    with pytest.raises(PlannerError, match="xss_chain is only valid on an xss_proof intent: first"):
+        plan.parse_decision(spec, _decision_text(chained))
+
+    # ...and is not a schema property at all when xss_proof is not in the run snapshot.
+    from base_harness.worker_profiles import restrict_snapshot
+
+    general_only = restrict_snapshot(unrestricted_general_snapshot(), ("general",))
+    assert "xss_proof" not in general_only.profiles
+    limited = _decoupled_planner("http_request", snapshot=general_only)
+    with pytest.raises(PlannerError, match="Additional properties are not allowed"):
+        limited.parse_decision(spec, _decision_text(chained))
+
+
+def test_validate_decision_accepts_empty_and_stamped_tools_and_keeps_stamped():
+    plan = _decoupled_planner("http_request", "read_file")
+    spec = ObjectiveSpec("Check")
+    bare = IntentTask("bare", "look", "Look", "Look", (), 3, 2)
+    stamped = IntentTask("stamped", "fetch", "Fetch", "Fetch", ("http_request",), 3, 2)
+    decision = PlannerDecision(1, PlannerAction.CONTINUE, "go", (bare, stamped))
+    result = plan.validate_decision(spec, decision)
+    by_id = {item.id: item for item in result.intents}
+    assert by_id["bare"].tools == ()
+    assert by_id["stamped"].tools == ("http_request",)
+
+
+def test_permission_mapping_requires_tool_using_intent_whose_profile_provides_tool():
+    # The shipped (restricted) general profile, not the custom-tool unrestricted one.
+    plan = _decoupled_planner("http_request", "xss_send_marker_post", snapshot=load_snapshot())
+    spec = ObjectiveSpec("Check")
+    assert "xss_proof" in plan.snapshot.profiles
+
+    def mapped(tool, intent, method="POST"):
+        return _decision_text(
+            intent,
+            permission_requests=[
+                {"tool": tool, "method": method, "url": "https://t.test/a", "max_calls": 1}
+            ],
+            permission_intents={"0": [intent["id"]]},
+        )
+
+    message = "permission request 0 ({}) must map only to tool-using intents whose profile"
+    # xss_send_marker_post is not a general-profile tool.
+    with pytest.raises(PlannerError, match=message.format("xss_send_marker_post").replace(
+        "(", r"\(").replace(")", r"\)"
+    )):
+        plan.parse_decision(spec, mapped("xss_send_marker_post", intent_item("g")))
+    # http_request mapped to a zero-tool-call intent is rejected.
+    with pytest.raises(PlannerError, match="permission request 0 .http_request. must map only"):
+        plan.parse_decision(
+            spec, mapped("http_request", intent_item("zero", max_tool_calls=0), "GET")
+        )
+    # A tool-free document profile never provides it either.
+    summary = intent_item("doc", profile_id="document_summary", max_steps=1, max_tool_calls=0)
+    with pytest.raises(PlannerError, match="permission request 0 .http_request. must map only"):
+        plan.parse_decision(spec, mapped("http_request", summary, "GET"))
+    # The positive control: a tool-using general intent provides http_request.
+    ok = plan.parse_decision(spec, mapped("http_request", intent_item("g"), "GET"))
+    assert ok.permission_intents == {0: ("g",)}
+
+
+def test_intent_floor_applies_to_tool_using_profile_intents_only():
+    plan = _decoupled_planner(
+        "http_request", "read_file", loop_limits=LoopLimits(max_steps=200, max_tool_calls=300)
+    )
+    spec = ObjectiveSpec(
+        "Floor", constraints=RunConstraints(min_intent_steps=40, min_intent_tool_calls=60)
+    )
+    content = _decision_text(
+        intent_item("gen", max_steps=5, max_tool_calls=3),
+        intent_item("sqli", profile_id="sqli_proof", max_steps=5, max_tool_calls=3),
+        intent_item("zero", max_steps=2, max_tool_calls=0),
+        intent_item("doc", profile_id="document_comparison", max_steps=2, max_tool_calls=1),
+    )
+    by_id = {item.id: item for item in plan.parse_decision(spec, content).intents}
+    for intent_id in ("gen", "sqli"):
+        assert (by_id[intent_id].max_steps, by_id[intent_id].max_tool_calls) == (40, 60)
+        assert by_id[intent_id].tools == ()
+    # No tool budget, or a profile with only private tools: never floored.
+    assert (by_id["zero"].max_steps, by_id["zero"].max_tool_calls) == (2, 0)
+    assert (by_id["doc"].max_steps, by_id["doc"].max_tool_calls) == (2, 1)
+
+
+def test_one_shot_task_tooling_is_unchanged_by_profile_derivation(tmp_path):
+    from base_harness.app import _task_tooling
+    from base_harness.config import ToolLimits
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor
+
+    public = _registry_of("read_file")
+    executor = DefaultToolExecutor(
+        public, DefaultPolicyGuard(PolicyConfig(allowed_hosts=())), ToolLimits()
+    )
+    snapshot = load_snapshot()
+    general = snapshot.profiles["general"]
+    # One-shot semantics: an empty task tool list means no public tools.
+    catalog, _ = _task_tooling(
+        snapshot, general, (), 3, public, executor, derive_from_profile=False
+    )
+    assert list(catalog.names()) == []
+    # ...and a listed tool is granted, exactly as before.
+    listed, _ = _task_tooling(
+        snapshot, general, ("read_file",), 3, public, executor, derive_from_profile=False
+    )
+    assert list(listed.names()) == ["read_file"]
+
+    # A Harness built with custom tools still runs one-shot tasks that list them.
+    executed = []
+    model = ScriptedClient([calls("read"), text("done")])
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=specs(executed))
+    plan = planner().parse("check", json.dumps({"tasks": [task(tools=["read"])]}))
+    assert harness.run_plan(plan).completed
+    assert [name for name, _ in executed] == ["read"]

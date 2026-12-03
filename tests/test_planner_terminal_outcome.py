@@ -13,7 +13,8 @@ import json
 from dataclasses import replace
 
 import pytest
-from test_engine import _intent_dict, _text
+from test_engine import _intent_dict as _engine_intent_dict
+from test_engine import _text
 from test_objective_settlement import CRITERIA, send, summary
 from test_planner_conditional_guidance import _BASE_SYSTEM, NEUTRAL, _messages, _state
 from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
@@ -32,6 +33,15 @@ from base_harness.types import (
 )
 
 MISSING = "a complete or abort decision requires proposed_outcome"
+
+
+def _intent_dict(intent_id, **kwargs):
+    """Engine intent fixture without harness-owned tools; profile selects the tools."""
+    kwargs.pop("tools", None)
+    item = _engine_intent_dict(intent_id, **kwargs)
+    item.pop("tools", None)
+    item.setdefault("profile_id", "general")
+    return item
 
 
 def _payload(action, outcome=None, intents=()):
@@ -266,7 +276,7 @@ def test_blocked_bola_route_mismatch_termination_settles_with_incomplete_planner
     def round_(intent_id, candidate_id=None):
         intent = {
             "id": intent_id, "intent": intent_id, "task": intent_id, "instructions": "do work",
-            "tools": ["bola_verify_observed_post"] if candidate_id else [],
+            "profile_id": "bola_idor" if candidate_id else "general",
             "max_steps": 8, "max_tool_calls": 16,
         }
         if candidate_id:

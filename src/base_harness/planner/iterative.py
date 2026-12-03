@@ -15,6 +15,7 @@ from base_harness.bola_coverage import (
     BOLA_OBJECTIVE_RE,
     approved_discovery_get_source_ready,
     bola_assessment_active,
+    bola_case_mutates,
     candidate_attempts,
     candidate_route_mismatches,
     effective_inventory_partial_counts,
@@ -79,11 +80,12 @@ from base_harness.types import (
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
-    disallowed_tools_message,
+    effective_tools,
     load_snapshot,
     planner_profile_field,
-    profile_disallowed_tools,
+    tool_free,
 )
+from base_harness.xss_workflow import CHAIN_TOOLS
 
 from .bola_queue import (
     distinct_bola_candidates,
@@ -174,55 +176,119 @@ def _schema_error_message(error: Any) -> str:
     )
 
 
-def permission_tools_text() -> str:
-    """Planner prose list of PERMISSION_REQUEST_TOOLS, sorted, for {{permission_tools}}."""
-    *head, last = sorted(PERMISSION_REQUEST_TOOLS)
+NO_PERMISSION_TOOLS_TEXT = (
+    "No HTTP permission tools are available in this run; do not include permission_requests."
+)
+
+
+def permission_tools_text(names: Iterable[str] | None = None) -> str:
+    """Planner prose list of permission tools, sorted, for {{permission_tools}}.
+
+    `names` defaults to every PERMISSION_REQUEST_TOOLS entry; the iterative planner passes the
+    run's profile-scoped set. One name renders alone, two as "a and b", three or more in
+    Oxford-comma form. Zero names render as "" (the caller replaces the whole bullet with
+    NO_PERMISSION_TOOLS_TEXT).
+    """
+    ordered = sorted(PERMISSION_REQUEST_TOOLS if names is None else set(names))
+    if not ordered:
+        return ""
+    if len(ordered) == 1:
+        return ordered[0]
+    if len(ordered) == 2:
+        return f"{ordered[0]} and {ordered[1]}"
+    *head, last = ordered
     return f"{', '.join(head)}, and {last}"
 
 
-# Worker argument names the planner's own prompts tell it to write into worker instructions
-# while the tool's description does not name them. Every other argument schema reaches only
-# the worker. page_url: "use the observed hash route in browser page_url"
-# (iterative_system.md) for browser_login and prepare_e2e_body. credential_id: login_guidance
-# tells the planner to have the login worker pass it, and its configured IDs exist only in
-# the schema enum. auth_context_id: "Never combine session_id with auth_context_id" and the
-# login/BOLA guidance hand it to later http_request/http_send calls. marker_call_id:
-# xss_guidance forbids reusing a prior worker's call ID as marker_call_id.
-_PLANNER_ARGUMENTS: Mapping[str, tuple[str, ...]] = {
-    "http_request": ("auth_context_id",),
-    "http_send": ("auth_context_id",),
-    "browser_login": ("page_url", "credential_id"),
-    "prepare_e2e_body": ("page_url",),
-    "xss_probe_plan": ("marker_call_id",),
-}
+_PERMISSION_TOOLS_BULLET_PREFIX = "- Permission requests are only for {{permission_tools}}."
 
 
-def planner_worker_tool_catalog(catalog: ToolCatalog) -> list[dict[str, Any]]:
-    """Worker tools as the planner sees them: name, full description, named arguments.
+def profile_tool_names(
+    snapshot: CapabilitySnapshot, catalog: ToolCatalog
+) -> dict[str, tuple[str, ...]]:
+    """Each run profile's public worker tools in this registry (names only, profile order)."""
+    available = tuple(catalog.names())
+    return {
+        profile_id: profile.resolve_tools((), available)
+        for profile_id, profile in snapshot.profiles.items()
+    }
 
-    The planner never calls worker tools; it picks tool names for intents and permission
-    requests. Argument JSON schemas stay with the worker (`catalog.schemas()` is untouched).
-    Only the argument names in `_PLANNER_ARGUMENTS` that the tool actually declares are kept,
-    with their enum values when the schema fixes them (configured credential IDs).
+
+def run_permission_tool_names(
+    snapshot: CapabilitySnapshot, catalog: ToolCatalog
+) -> tuple[str, ...]:
+    """PERMISSION_REQUEST_TOOLS that at least one run profile's worker actually receives."""
+    reachable = {name for names in profile_tool_names(snapshot, catalog).values() for name in names}
+    return tuple(sorted(reachable & PERMISSION_REQUEST_TOOLS))
+
+
+def configured_credential_ids(
+    catalog: ToolCatalog, snapshot: CapabilitySnapshot | None = None
+) -> tuple[str, ...]:
+    """Operator-configured credential reference IDs from registered tool schemas.
+
+    Only tools a run profile can reach are read (a run without browser_login in any profile
+    advertises none). The values are the keys of login_credentials, never user IDs or
+    passwords. Only `browser_login` carries the enum today; a free-string credential_id (for
+    example e2e_encrypt_login_password) has no enum and is ignored.
     """
-    entries: list[dict[str, Any]] = []
+    reachable = (
+        None
+        if snapshot is None
+        else {name for names in profile_tool_names(snapshot, catalog).values() for name in names}
+    )
+    seen: list[str] = []
     for schema in catalog.schemas():
-        function = schema["function"]
-        name = function["name"]
-        entry: dict[str, Any] = {"name": name, "description": function.get("description", "")}
+        function = schema.get("function") or {}
+        if reachable is not None and function.get("name") not in reachable:
+            continue
         properties = (function.get("parameters") or {}).get("properties") or {}
-        named = [arg for arg in _PLANNER_ARGUMENTS.get(name, ()) if arg in properties]
-        if named:
-            entry["instruction_arguments"] = named
-            values = {
-                arg: list(properties[arg]["enum"])
-                for arg in named
-                if isinstance(properties[arg], Mapping) and properties[arg].get("enum")
-            }
-            if values:
-                entry["argument_values"] = values
-        entries.append(entry)
-    return entries
+        credential = properties.get("credential_id")
+        if isinstance(credential, Mapping) and isinstance(credential.get("enum"), list):
+            for value in credential["enum"]:
+                if isinstance(value, str) and value and value not in seen:
+                    seen.append(value)
+    return tuple(seen)
+
+
+XSS_CHAINS = (
+    "reflected_get",
+    "dom_get",
+    "reflected_form_post",
+    "reflected_raw_post",
+    "stored_post",
+    "stored_nickname_post",
+    "stored_get",
+    "delayed_fire",
+)
+_XSS_CHAIN_DESCRIPTION = (
+    "xss_proof intents only: the XSS verification chain this worker runs (one chain per "
+    "worker). The harness supplies that chain's tools; omit it for discovery work."
+)
+_PROFILE_TOOLS_NOTE = (
+    " Each x-available_profiles card's tools lists what this profile's worker has in this "
+    "run; you do not select them."
+)
+
+
+def _planner_profile_field_with_tools(
+    snapshot: CapabilitySnapshot, catalog: ToolCatalog
+) -> dict[str, Any]:
+    """The shared profile field plus run-resolved tool names on each card (iterative only)."""
+    field_schema = planner_profile_field(snapshot)
+    tools = profile_tool_names(snapshot, catalog)
+    field_schema["description"] = field_schema["description"] + _PROFILE_TOOLS_NOTE
+    field_schema["x-available_profiles"] = [
+        {
+            **card,
+            "tools": [
+                *tools.get(card["id"], ()),
+                *snapshot.profiles[card["id"]].private_tools,
+            ],
+        }
+        for card in field_schema["x-available_profiles"]
+    ]
+    return field_schema
 
 
 def decision_schema(
@@ -241,15 +307,14 @@ def decision_schema(
     """
     del max_intents
     profile_snapshot = snapshot or load_snapshot()
-    tool_names = catalog.names()
-    if "general" not in profile_snapshot.profiles:
-        allowed_tools = {
-            name
-            for profile in profile_snapshot.profiles.values()
-            for name in (profile.allowed_tools or ())
-        }
-        tool_names = [name for name in tool_names if name in allowed_tools]
-    permission_tool_names = [name for name in tool_names if name in PERMISSION_REQUEST_TOOLS]
+    # The planner never selects worker tools: each worker gets its profile's tools. Permission
+    # tools are scoped to what the run's profiles can actually use.
+    permission_tool_names = list(run_permission_tool_names(profile_snapshot, catalog))
+    xss_chain_property = (
+        {"xss_chain": {"enum": list(XSS_CHAINS), "description": _XSS_CHAIN_DESCRIPTION}}
+        if "xss_proof" in profile_snapshot.profiles
+        else {}
+    )
     return {
         "type": "object",
         "additionalProperties": False,
@@ -298,27 +363,23 @@ def decision_schema(
                     "additionalProperties": False,
                     "required": [
                         "id",
-                        *([] if "general" in profile_snapshot.profiles else ["profile_id"]),
+                        "profile_id",
                         "intent",
                         "task",
                         "instructions",
-                        "tools",
                         "max_steps",
                         "max_tool_calls",
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
-                        "profile_id": planner_profile_field(profile_snapshot),
+                        "profile_id": _planner_profile_field_with_tools(
+                            profile_snapshot, catalog
+                        ),
                         "intent": {**_NONBLANK_TEXT, "description": _INTENT_DESCRIPTION},
                         "task": {**_NONBLANK_TEXT, "description": _TASK_DESCRIPTION},
                         "instructions": {
                             **_NONBLANK_TEXT,
                             "description": _INSTRUCTIONS_DESCRIPTION,
-                        },
-                        "tools": {
-                            "type": "array",
-                            "uniqueItems": True,
-                            "items": {"enum": tool_names} if tool_names else False,
                         },
                         "max_steps": {
                             "type": "integer",
@@ -351,6 +412,7 @@ def decision_schema(
                             "uniqueItems": True,
                             "items": {"type": "string", "pattern": DISCOVERY_ID_PATTERN},
                         },
+                        **xss_chain_property,
                     },
                 },
             },
@@ -392,8 +454,22 @@ def compute_budgets(
 _LOGIN_GUIDANCE_TOOLS = frozenset({"prepare_e2e_body", "browser_login", "auth_context_handoff"})
 
 
-def _login_guidance_active(state: ExplorationState) -> bool:
-    if state.e2e_observations:
+def _login_guidance_active(
+    state: ExplorationState, credential_ids: tuple[str, ...] = ()
+) -> bool:
+    """Whether login_guidance rides in this round's payload.
+
+    Run-constant trigger: operator-configured credential IDs (the planner cannot learn the
+    login procedure from a tool catalog any more). Otherwise prior login activity, a prior
+    browser_login permission request (even a denied one), or a harness-stamped login tool.
+    """
+    if credential_ids or state.e2e_observations:
+        return True
+    if any(
+        isinstance(request, Mapping) and request.get("tool") == "browser_login"
+        for decision in state.decisions
+        for request in decision.permission_requests
+    ):
         return True
     if any(
         act.tool_name in _LOGIN_GUIDANCE_TOOLS
@@ -620,6 +696,16 @@ def _domain_procedures_text(spec: ObjectiveSpec) -> str:
     return ("\n".join(parts) + "\n") if parts else ""
 
 
+def _without_permission_tools_bullet(system_prompt: str) -> str:
+    """Replace the rendered permission-tools bullet when no permission tool is reachable."""
+    prefix = _PERMISSION_TOOLS_BULLET_PREFIX.replace("{{permission_tools}}", "").rstrip(".")
+    lines = system_prompt.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith(prefix.rstrip()):
+            lines[index] = "- " + NO_PERMISSION_TOOLS_TEXT
+    return "\n".join(lines)
+
+
 def _has_transformed_e2e(state: ExplorationState) -> bool:
     return any(
         field.verdict == "transformed"
@@ -644,8 +730,11 @@ def build_decision_messages(
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
     schema = decision_schema(catalog, loop_limits, max_round_intents, snapshot)
-    tool_items = schema["properties"]["intents"]["items"]["properties"]["tools"]["items"]
-    worker_tool_names = set(tool_items.get("enum", ())) if isinstance(tool_items, dict) else set()
+    permission_enum = schema["properties"]["permission_requests"]["items"]["properties"]["tool"]
+    permission_names = (
+        tuple(permission_enum["enum"]) if isinstance(permission_enum, dict) else ()
+    )
+    credential_ids = configured_credential_ids(catalog, snapshot or load_snapshot())
     planner_tool_names = spec.constraints.planner_tools
     advertised_catalog = (
         RestrictedCatalog(catalog, planner_tool_names) if planner_tool_names else catalog
@@ -657,7 +746,7 @@ def build_decision_messages(
     )
     system_prompt = load_prompt(
         "planner/iterative_system.md",
-        permission_tools=permission_tools_text(),
+        permission_tools=permission_tools_text(permission_names),
         planner_instruction=planner_instruction,
         # Fixed for the whole run: required_work and domain_procedures depend only on spec.
         required_work_terminal=(
@@ -668,19 +757,17 @@ def build_decision_messages(
         ),
         domain_procedures=_domain_procedures_text(spec),
         schema=json.dumps(schema),
-        worker_tool_catalog=json.dumps([
-            entry for entry in planner_worker_tool_catalog(catalog)
-            if entry["name"] in worker_tool_names
-        ]),
     )
+    if not permission_names:
+        system_prompt = _without_permission_tools_bullet(system_prompt)
     if snapshot is not None and "general" not in snapshot.profiles:
         selected = ", ".join(sorted(snapshot.profiles))
         system_prompt = (
             f"This run permits only these specialist worker profiles: {selected}. "
-            "For each listed scan profile, run at least one category-specific scan tool "
-            "successfully. If a category cannot be assessed, abort with an incomplete "
+            "Have a worker of each listed scan profile produce a category scan result. "
+            "If a category cannot be assessed, abort with an incomplete "
             "outcome and name its blocker. "
-            "Do not complete before every selected category has a scan tool result. "
+            "Do not complete before every selected category has a scan result. "
             "Ignore category-specific guidance below for profiles absent from this list.\n"
             + system_prompt
         )
@@ -885,6 +972,9 @@ def build_decision_messages(
         "scope": to_jsonable(spec.scope),
         "metadata": to_jsonable(spec.metadata),
         "document_inputs": dict(spec.document_hashes),
+        **(
+            {"configured_credential_ids": list(credential_ids)} if credential_ids else {}
+        ),
         "round_index": round_index,
         "remaining_budgets": {
             "rounds": (
@@ -971,7 +1061,7 @@ def build_decision_messages(
         user_payload["file_download_guidance"] = load_prompt(
             "planner/file_download_guidance.md"
         )
-    if _login_guidance_active(state):
+    if _login_guidance_active(state, credential_ids):
         user_payload["login_guidance"] = load_prompt("planner/login_guidance.md")
     if state.e2e_observations:
         user_payload["e2e_observations"] = [
@@ -1865,6 +1955,32 @@ def _decision_errors_message(errors: list[str]) -> str:
     return text
 
 
+# Support tools every declared XSS chain keeps next to its chain set. xss_capability_plan /
+# xss_capability_summary are deliberately excluded: that is a separate bounded capability
+# flow (xss-prove skill), not part of any verification chain; a planner wanting it leaves
+# xss_chain undeclared and the worker receives the whole xss_proof profile.
+# http_request (read-only, approval-gated) is kept so a chain worker can make the GET reads the
+# planner maps to it (source page, display page) whatever the chain's own set lists.
+_XSS_CHAIN_SUPPORT_TOOLS = frozenset({
+    "xss_probe_feedback", "http_extract", "report_finding", "http_request",
+})
+
+
+def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask:
+    """Narrow a declared XSS chain intent to that chain's tools (harness-owned stamping).
+
+    delayed_fire stamps nothing so the worker keeps the whole xss_proof profile, including
+    the xss_fire_* tools.
+    """
+    chain_tools = CHAIN_TOOLS.get(item.xss_chain, frozenset())
+    if not chain_tools:
+        return item
+    names = set(catalog.names())
+    return replace(
+        item, tools=tuple(sorted((chain_tools | _XSS_CHAIN_SUPPORT_TOOLS) & names))
+    )
+
+
 def validate_decision_payload(
     spec: ObjectiveSpec,
     content: str,
@@ -1932,23 +2048,34 @@ def validate_decision_payload(
     requests = tuple(data.get("permission_requests", ()))
     if requests and action is not PlannerAction.CONTINUE:
         errors.append("permission requests require a continue decision")
-    selected_tools = {name for item in raw_intents for name in item["tools"]}
-    if any(request["tool"] not in selected_tools for request in requests):
-        errors.append("permission request tool must be selected by an intent")
     permission_intents = {
         int(index): tuple(ids) for index, ids in data.get("permission_intents", {}).items()
     }
     if set(permission_intents) != set(range(len(requests))):
         errors.append("every permission request needs an explicit intent mapping")
     ids_by_name = {item["id"]: item for item in raw_intents}
+    available_names = tuple(catalog.names())
+
+    def provides(identifier: str, tool_name: str) -> bool:
+        # A mapped intent must use tools and its profile must give its worker this tool.
+        item = ids_by_name.get(identifier)
+        if item is None or item["max_tool_calls"] <= 0:
+            return False
+        profile = snapshot.profiles.get(item["profile_id"])
+        return tool_name in effective_tools(profile, (), available_names)
+
     for index, ids in permission_intents.items():
         if index < len(requests) and any(
-            identifier not in ids_by_name
-            or requests[index]["tool"] not in ids_by_name[identifier]["tools"]
-            for identifier in ids
+            not provides(identifier, requests[index]["tool"]) for identifier in ids
         ):
-            errors.append("permission mapping must name intents selecting its tool")
+            errors.append(
+                f"permission request {index} ({requests[index]['tool']}) must map only to "
+                "tool-using intents whose profile provides that tool"
+            )
             break
+    for item in raw_intents:
+        if item.get("xss_chain") and item["profile_id"] != "xss_proof":
+            errors.append(f"xss_chain is only valid on an xss_proof intent: {item['id']}")
     for item in raw_intents:
         dependencies = item.get("depends_on", [])
         if item["id"] in dependencies or any(
@@ -1982,7 +2109,9 @@ def validate_decision_payload(
             intent=item["intent"],
             task=item["task"],
             instructions=item["instructions"],
-            tools=tuple(item["tools"]),
+            # The planner never selects tools; the worker derives them from its profile and
+            # the harness may stamp a narrower stage set later (BOLA stages, XSS chains).
+            tools=(),
             max_steps=item["max_steps"],
             max_tool_calls=item["max_tool_calls"],
             target=item.get("target", ""),
@@ -1993,9 +2122,35 @@ def validate_decision_payload(
             inputs=tuple(item.get("inputs", ())),
             depends_on=tuple(item.get("depends_on", ())),
             discovery_ids=tuple(item.get("discovery_ids", ())),
+            xss_chain=item.get("xss_chain", ""),
         )
         for item in raw_intents
     )
+    intents = tuple(_stamp_xss_chain_tools(item, catalog) for item in intents)
+    # A stamped chain narrows the worker below its profile: a permission mapped to it must use a
+    # tool the worker will actually hold, or the grant is unusable.
+    stamped_by_id = {item.id: item for item in intents if item.tools}
+    for index, ids in permission_intents.items():
+        if index >= len(requests):
+            continue
+        for identifier in ids:
+            stamped_item = stamped_by_id.get(identifier)
+            if stamped_item is not None and requests[index]["tool"] not in stamped_item.tools:
+                errors.append(
+                    f"permission request {index} ({requests[index]['tool']}) is outside the "
+                    f"tools of xss_chain {stamped_item.xss_chain} for intent {identifier}"
+                )
+
+    def floored(item: IntentTask) -> bool:
+        # Tool-using intents on a profile with public tools; private-tool-only profiles
+        # (document_comparison) and tool-free intents are not floored.
+        profile = snapshot.profiles.get(item.profile_id)
+        return (
+            item.max_tool_calls > 0
+            and profile is not None
+            and profile.allowed_tools != ()
+        )
+
     intents = tuple(
         replace(
             item,
@@ -2008,7 +2163,7 @@ def validate_decision_payload(
                 max(item.max_tool_calls, spec.constraints.min_intent_tool_calls),
             ),
         )
-        if item.tools
+        if floored(item)
         else item
         for item in intents
     )
@@ -2038,9 +2193,9 @@ def validate_decision_payload(
                 and requests[index]["method"] != "GET":
             errors.append("JavaScript POST lead cannot receive a mutation grant")
     mutating_bola = [item for item in bola_intents
-                     if bola_by_id[item.bola_candidate_id].method == "POST"
-                     and ("http_send" in item.tools
-                          or "bola_observed_post_case" in item.tools)]
+                     if bola_case_mutates(item.id, item.tools,
+                                          bola_by_id[item.bola_candidate_id],
+                                          requests, permission_intents)]
     if mutating_bola and len(bola_intents) > 1:
         errors.append("mutating BOLA POST case must run without parallel BOLA intents")
 
@@ -2062,17 +2217,10 @@ def validate_decision_payload(
         profile = snapshot.profiles.get(item.profile_id)
         if profile is None:
             errors.append("unknown worker profile")
-        elif item.tools and profile.allowed_tools == ():
-            errors.append("profile requires tools=[]")
-        elif disallowed := profile_disallowed_tools(profile, item.tools):
-            errors.append(disallowed_tools_message(f"intent {item.id}", profile, disallowed))
-        if any(name.startswith("xss_verify_") for name in item.tools) \
-                and item.profile_id != "xss_proof":
-            errors.append(f"XSS proof intent {item.id} requires profile xss_proof")
+        elif tool_free(profile) and item.max_tool_calls != 0:
+            errors.append(f"profile {item.profile_id} is tool-free; set max_tool_calls to 0")
         if any(type(v) is not int for v in (item.max_steps, item.max_tool_calls)):
             errors.append("intent budgets must be integers")
-        if any(catalog.get(name) is None for name in item.tools):
-            errors.append(f"unknown tool in intent {item.id}")
         if item.candidate_id and item.candidate_id not in input_candidate_ids:
             errors.append(
                 f"unknown input candidate in intent {item.id}: {item.candidate_id}"
@@ -2114,7 +2262,18 @@ def decision_to_json(decision: PlannerDecision) -> str:
             "action": decision.action.value,
             "summary": decision.summary,
             "stop_reason": decision.stop_reason,
-            "intents": [asdict(item) for item in decision.intents],
+            # `tools` is harness-owned (never in the planner schema). An empty xss_chain or
+            # bola_candidate_id means "absent"; both are omitted so the round trip validates
+            # (their schema patterns reject "", and xss_chain exists only with xss_proof).
+            "intents": [
+                {
+                    key: value
+                    for key, value in asdict(item).items()
+                    if key != "tools"
+                    and not (key in ("xss_chain", "bola_candidate_id") and not value)
+                }
+                for item in decision.intents
+            ],
             "permission_requests": list(decision.permission_requests),
             "permission_intents": {str(k): list(v) for k, v in decision.permission_intents.items()},
             **(

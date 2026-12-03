@@ -113,6 +113,7 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import xss_workflow_issue
 
 from .permissions import CancellationToken as CancellationToken
@@ -1407,6 +1408,23 @@ class ExplorationEngine:
         notify_state()
         return result
 
+    def _intent_can_use(self, item: IntentTask, tool_name: str) -> bool:
+        """Whether a mapped intent's worker would hold `tool_name` (permission recovery).
+
+        The planner never selects tools, so a mapped intent must use tools (max_tool_calls >
+        0) and its effective tools (harness-stamped narrowing, else the profile's tools in
+        this registry) must contain the request's tool. Without a planner snapshot/catalog,
+        legacy stamped tools still decide; otherwise the mapping is accepted.
+        """
+        if item.max_tool_calls <= 0:
+            return False
+        snapshot = getattr(self._planner, "snapshot", None)
+        catalog = getattr(self._planner, "catalog", None)
+        if snapshot is not None and catalog is not None and hasattr(catalog, "names"):
+            profile = snapshot.profiles.get(item.profile_id)
+            return tool_name in effective_tools(profile, item.tools, catalog.names())
+        return tool_name in item.tools if item.tools else True
+
     def _handle_permission_denial(
         self,
         *,
@@ -1433,7 +1451,9 @@ class ExplorationEngine:
             ids
             and all(
                 identifier in by_id
-                and decision.permission_requests[index]["tool"] in by_id[identifier].tools
+                and self._intent_can_use(
+                    by_id[identifier], decision.permission_requests[index]["tool"]
+                )
                 for identifier in ids
             )
             for index, ids in mapping.items()
@@ -1441,7 +1461,7 @@ class ExplorationEngine:
         blocked = (
             {identifier for ids in mapping.values() for identifier in ids}
             if valid_mapping
-            else {item.id for item in decision.intents if item.tools}
+            else {item.id for item in decision.intents if item.max_tool_calls > 0}
         )
         changed = True
         while changed:
@@ -2110,6 +2130,9 @@ class ExplorationEngine:
                 intent_id=item.id,
                 intent=item.intent,
                 target=item.target,
+                profile_id=item.profile_id,
+                # Harness-stamped narrowing only (BOLA stages, XSS chains); otherwise empty,
+                # and the worker receives its profile's tools.
                 tools=item.tools,
             )
 
@@ -2568,6 +2591,7 @@ def _round_candidate_key(intents: tuple[IntentTask, ...]) -> tuple[tuple[Any, ..
             _candidate_text(item.instructions, item.id),
             item.target.strip(),
             item.candidate_id,
+            item.profile_id,
             tuple(item.tools),
         )
         for item in intents

@@ -77,7 +77,6 @@ def _decision_json(action: str, summary: str, intents: list[dict[str, Any]] | No
 def _intent_dict(
     intent_id: str,
     *,
-    tools: list[str] | None = None,
     target: str = "http://127.0.0.1:18081/items",
 ) -> dict[str, Any]:
     return {
@@ -85,7 +84,7 @@ def _intent_dict(
         "intent": f"Explore {intent_id}",
         "task": f"Inspect {intent_id}",
         "instructions": "Inspect target safely",
-        "tools": ["http_request", "report_finding"] if tools is None else tools,
+        "profile_id": "general",
         "max_steps": 4,
         "max_tool_calls": 4,
         "target": target,
@@ -346,7 +345,7 @@ def test_sse_streaming_cursor_resume_terminal_finish_timeout_and_disconnect_clea
                 return _decision_json(
                     "continue",
                     "Run slow probe",
-                    [_intent_dict("slow_1", tools=["slow"])],
+                    [_intent_dict("slow_1")],
                 )
             return _decision_json("complete", "done")
         if messages[-1].role == "user":
@@ -465,8 +464,8 @@ def test_cancel_via_http_and_concurrent_run_isolation(tmp_path: Path):
                     "continue",
                     "Schedule two steps",
                     [
-                        _intent_dict("step_1", tools=["block"]),
-                        _intent_dict("step_2", tools=["block"]),
+                        _intent_dict("step_1"),
+                        _intent_dict("step_2"),
                     ],
                 )
             return _decision_json("complete", "done")

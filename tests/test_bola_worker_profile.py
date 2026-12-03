@@ -5,6 +5,7 @@ import json
 import pytest
 
 from base_harness.app import _profile_instructions, _task_tooling
+from base_harness.bola_routes import DISCOVERY_STAGE_TOOLS
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.errors import PlannerError
 from base_harness.planner.iterative import decision_schema
@@ -90,3 +91,27 @@ def test_planned_multiworker_bola_catalog_includes_account_handoff():
             task.max_tool_calls, catalog, executor,
         )
         assert worker_catalog.get("auth_context_handoff") is not None
+
+
+def test_stamped_discovery_worker_catalog_is_exactly_the_stage_tools():
+    """T17: a harness-stamped stage intent gets its tuple and no other stage's seed tool."""
+    stage_names = {"http_request", "http_send", "auth_context_handoff", "bola_verify_case",
+                   *DISCOVERY_STAGE_TOOLS.values()}
+    catalog = ToolRegistry()
+    catalog.register_all(
+        ToolSpec(name, name, {"type": "object"}, lambda *_: None) for name in sorted(stage_names)
+    )
+    executor = DefaultToolExecutor(
+        catalog, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("bank.test",))), ToolLimits()
+    )
+    snapshot = load_snapshot()
+    profile = snapshot.profiles["bola_idor"]
+    for phase, seed_tool in DISCOVERY_STAGE_TOOLS.items():
+        stamped = ("http_request", "auth_context_handoff", seed_tool)
+        worker_catalog, _ = _task_tooling(
+            snapshot, profile, stamped, 10, catalog, executor, derive_from_profile=True,
+        )
+        assert set(worker_catalog.names()) == set(stamped) & set(catalog.names()), phase
+        assert "http_send" not in worker_catalog.names()
+        for other in set(DISCOVERY_STAGE_TOOLS.values()) - {seed_tool}:
+            assert other not in worker_catalog.names(), (phase, other)

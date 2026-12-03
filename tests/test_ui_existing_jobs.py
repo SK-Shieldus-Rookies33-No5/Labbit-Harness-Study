@@ -1942,7 +1942,7 @@ def test_run_state_live_and_persisted_and_authz(tmp_path: Path) -> None:
                                     "intent": "Inspect headers",
                                     "task": "Inspect headers on target",
                                     "instructions": "Inspect security headers.",
-                                    "tools": [],
+                                    "profile_id": "general",
                                     "max_steps": 1,
                                     "max_tool_calls": 0,
                                     "target": "http://127.0.0.1:18080/",

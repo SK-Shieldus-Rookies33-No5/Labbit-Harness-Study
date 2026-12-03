@@ -101,7 +101,7 @@ def _intent_dict(
     *,
     intent: str = "",
     task: str = "",
-    tools: list[str] | None = None,
+    profile_id: str = "general",
     max_steps: int = 3,
     max_tool_calls: int = 2,
     target: str = "",
@@ -111,7 +111,7 @@ def _intent_dict(
         "intent": intent or f"Explore {intent_id}",
         "task": task or f"Execute {intent_id}",
         "instructions": f"Specialist instructions for {intent_id}",
-        "tools": ["read"] if tools is None else tools,
+        "profile_id": profile_id,
         "max_steps": max_steps,
         "max_tool_calls": max_tool_calls,
         "target": target,
@@ -171,14 +171,14 @@ def _basic_tools(executed: list[tuple[str, str, dict[str, Any]]]) -> list[ToolSp
 
 
 def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path):
-    intent = _intent_dict("worker", tools=[], max_steps=2, max_tool_calls=1)
+    intent = _intent_dict("worker", max_steps=9, max_tool_calls=17)
     planner_model = ScriptedClient(
         [_decision_json("continue", "Assign worker", [intent]), _decision_json("complete", "Done")]
     )
     worker_model = ScriptedClient([_text("Worker response")])
     limits = LoopLimits(
-        max_steps=9,
-        max_tool_calls=8,
+        max_steps=12,
+        max_tool_calls=20,
         repeat_call_limit=5,
         max_truncated_retries=4,
         stop_after_findings=2,
@@ -187,7 +187,7 @@ def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path
 
     result = harness.run_iterative("Run a synthetic task", planner_model=planner_model)
 
-    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
+    assert result.status is RunLifecycleStatus.COMPLETED and not result.completed, result.error
     worker = result.worker_artifacts["worker"]
     assert worker.result.final_text == "Worker response"
     assert len(worker_model.calls) == 1
@@ -196,8 +196,8 @@ def test_iterative_worker_uses_its_model_and_inherits_loop_limits(tmp_path: Path
         start = json.loads(log.readline())
     assert start["event"] == EventType.RUN_START.value
     assert start["data"]["limits"] == {
-        "max_steps": 2,
-        "max_tool_calls": 1,
+        "max_steps": 9,
+        "max_tool_calls": 17,
         "repeat_call_limit": 5,
         "max_truncated_retries": 4,
         "stop_after_findings": 2,
@@ -217,7 +217,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
                 return _decision_json(
                     "continue",
                     "Start initial discovery",
-                    [_intent_dict("r1_probe", tools=["read"], target="http://127.0.0.1/root")],
+                    [_intent_dict("r1_probe", target="http://127.0.0.1/root")],
                 )
             if state["round_index"] == 2:
                 prev_preview = state["prior_summaries"][0]["tool_activities"][0]["preview"]
@@ -225,7 +225,7 @@ def test_iterative_feedback_drives_round2_decision_and_graph(tmp_path: Path):
                 return _decision_json(
                     "continue",
                     "Follow up on observed alpha-secret",
-                    [_intent_dict("r2_follow", task=f"Verify {prev_preview}", tools=["other"])],
+                    [_intent_dict("r2_follow", task=f"Verify {prev_preview}")],
                 )
             return _decision_json("complete", "All rounds finished")
 
@@ -312,7 +312,7 @@ def test_opt_in_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure:
             state = json.loads(next(m.content for m in messages if m.role == "user"))
             if state["round_index"] == 1:
                 return _decision_json("continue", "Capture page", [
-                    _intent_dict("first", tools=["capture"], max_steps=2, max_tool_calls=1)
+                    _intent_dict("first", max_steps=2, max_tool_calls=1)
                 ])
             if state["round_index"] == 2 and not any(m.role == "tool" for m in messages):
                 return _calls(("graph", "capture_graph", {"after": 0, "limit": 1}))
@@ -325,7 +325,7 @@ def test_opt_in_capture_graph_guides_next_scoped_worker(tmp_path: Path, failure:
                 if failure == "cancel":
                     token.cancel("stop after graph")
                 return _decision_json("continue", "Check observed script lead", [
-                    _intent_dict("second", tools=["follow"], max_steps=2, max_tool_calls=2)
+                    _intent_dict("second", max_steps=2, max_tool_calls=2)
                 ])
             return _decision_json("complete", "Done")
         if messages[-1].role == "user":
@@ -399,7 +399,7 @@ def test_empty_graph_duplicate_is_skipped_and_sqli_work_continues(tmp_path: Path
                 return _calls(("duplicate-graph", "capture_graph", {"after": 3, "limit": 5}))
             assert "already exhausted: no new capture data" in graph_results[-1].content
             return _decision_json("continue", "Inspect another SQLi path", [
-                _intent_dict("sqli_source_review", tools=["read"], max_steps=2,
+                _intent_dict("sqli_source_review", max_steps=2,
                              max_tool_calls=1),
             ])
         if messages[-1].role == "user":
@@ -487,7 +487,7 @@ def test_capture_graph_is_read_again_after_new_capture_in_a_later_round(
             )
             if round_index == 1:
                 return _decision_json("continue", "Capture a baseline page", [
-                    _intent_dict("first", tools=["capture"], max_steps=2, max_tool_calls=1)
+                    _intent_dict("first", max_steps=2, max_tool_calls=1)
                 ])
             return _decision_json("complete", "Done")
         if messages[-1].role == "user":
@@ -585,7 +585,7 @@ def test_default_planner_cannot_authorize_denied_followup(tmp_path: Path):
             state = json.loads(next(m.content for m in messages if m.role == "user"))
             if state["round_index"] == 1:
                 decision = json.loads(_decision_json("continue", "Request follow-up", [
-                    _intent_dict("followup", tools=["http_request"])
+                    _intent_dict("followup")
                 ]).message.content)
                 decision["permission_requests"] = [{
                     "tool": "http_request", "method": "GET",
@@ -653,7 +653,7 @@ def test_finite_total_budgets_and_max_rounds_terminate_run(
             return _decision_json(
                 "continue",
                 f"Round {r}",
-                [_intent_dict(f"intent_{r}", tools=["read"], max_steps=2, max_tool_calls=1)],
+                [_intent_dict(f"intent_{r}", max_steps=2, max_tool_calls=1)],
             )
         if messages[-1].role == "user":
             return _calls(("c1", "read", {"target": f"item_{messages[-1].content}"}))
@@ -695,7 +695,7 @@ def test_no_progress_protection_stops_stalled_rounds(tmp_path: Path):
             return _decision_json(
                 "continue",
                 f"Try round {r}",
-                [_intent_dict(f"try_{r}", tools=[], max_steps=1, max_tool_calls=0)],
+                [_intent_dict(f"try_{r}", max_steps=1, max_tool_calls=0)],
             )
         return _text("same unchanged observation")
 
@@ -717,6 +717,36 @@ def test_no_progress_protection_stops_stalled_rounds(tmp_path: Path):
     assert result.state.no_progress_rounds == 2
 
 
+def test_round_candidate_key_distinguishes_profile_and_schedule_event_carries_it(tmp_path: Path):
+    from base_harness.engine import runtime
+    from base_harness.run_db import RunDB
+
+    def intent(profile_id: str) -> IntentTask:
+        return IntentTask(
+            "i1", "same intent", "same task", "same instructions", (), 3, 2, profile_id=profile_id
+        )
+
+    general_key = runtime._round_candidate_key((intent("general"),))
+    assert general_key == runtime._round_candidate_key((intent("general"),))
+    assert general_key != runtime._round_candidate_key((intent("sqli_proof"),))
+
+    model = ScriptedClient(
+        [
+            _decision_json("continue", "r1", [_intent_dict("sched")]),
+            _text("worker done"),
+            _decision_json("complete", "done"),
+        ]
+    )
+    result = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=[]).run_iterative("check")
+    scheduled = [
+        e
+        for e in RunDB(result.events_path).events(result.run_id)
+        if e["event"] == EngineEventType.INTENT_SCHEDULED.value
+    ]
+    assert [e["intent_id"] for e in scheduled] == ["sched"]
+    assert scheduled[0]["data"]["profile_id"] == "general"
+
+
 def test_worker_failure_can_be_recovered_or_fail_fast(tmp_path: Path):
     def make_model():
         def fn(_idx: int, messages: Sequence[Message], _tools):
@@ -727,8 +757,8 @@ def test_worker_failure_can_be_recovered_or_fail_fast(tmp_path: Path):
                         "continue",
                         "Run two intents",
                         [
-                            _intent_dict("failing_worker", tools=[]),
-                            _intent_dict("second_worker", tools=[]),
+                            _intent_dict("failing_worker"),
+                            _intent_dict("second_worker"),
                         ],
                     )
                 assert state["prior_summaries"][0]["stop_reason"] == "model_error"
@@ -793,7 +823,7 @@ def test_bounded_concurrency_cap_and_order_preservation(tmp_path: Path):
                 return _decision_json(
                     "continue",
                     "Schedule 4 concurrent intents",
-                    [_intent_dict(f"w{i}", tools=["slow_probe"]) for i in range(1, 5)],
+                    [_intent_dict(f"w{i}") for i in range(1, 5)],
                 )
             return _decision_json("complete", "Done")
         if messages[-1].role == "user":
@@ -854,8 +884,8 @@ def test_midrun_cancel_and_terminal_status_preservation(tmp_path: Path):
                 "continue",
                 "Two sequential intents",
                 [
-                    _intent_dict("first", tools=["trigger"]),
-                    _intent_dict("second", tools=["trigger"]),
+                    _intent_dict("first"),
+                    _intent_dict("second"),
                 ],
             )
         if messages[-1].role == "user":
@@ -937,18 +967,17 @@ def test_cancel_preserves_completed_and_failed_terminal_statuses(tmp_path: Path)
         _calls(("c1", "read", {})),
         ModelError("planner offline"),
         _decision_json("continue", "no intents", []),
-        _decision_json("complete", "has intents", [_intent_dict("x", tools=[])]),
-        _decision_json("abort", "has intents", [_intent_dict("x", tools=[])]),
+        _decision_json("complete", "has intents", [_intent_dict("x")]),
+        _decision_json("abort", "has intents", [_intent_dict("x")]),
         _decision_json(
             "continue",
             "dup ids",
-            [_intent_dict("dup", tools=[]), _intent_dict("dup", tools=[])],
+            [_intent_dict("dup"), _intent_dict("dup")],
         ),
-        _decision_json("continue", "unknown tool", [_intent_dict("x", tools=["missing_tool"])]),
         _decision_json(
             "continue",
             "bool budget",
-            [_intent_dict("x", tools=[], max_steps=True)],  # type: ignore[arg-type]
+            [_intent_dict("x", max_steps=True)],  # type: ignore[arg-type]
         ),
     ],
 )
@@ -971,9 +1000,9 @@ def test_malformed_planner_decisions_raise_and_fail_cleanly(tmp_path: Path, resp
 def test_planner_rejects_reused_intent_id_across_rounds(tmp_path: Path):
     model = ScriptedClient(
         [
-            _decision_json("continue", "r1", [_intent_dict("same_id", tools=[])]),
+            _decision_json("continue", "r1", [_intent_dict("same_id")]),
             _text("r1 done"),
-            _decision_json("continue", "r2", [_intent_dict("same_id", tools=[])]),
+            _decision_json("continue", "r2", [_intent_dict("same_id")]),
         ]
     )
     harness = Harness(HarnessConfig(log_dir=tmp_path), model=model, tools=[])
@@ -986,10 +1015,10 @@ def test_planner_rejects_reused_intent_id_across_rounds(tmp_path: Path):
 def test_planner_corrects_reused_id_and_records_rejection(tmp_path: Path):
     model = ScriptedClient(
         [
-            _decision_json("continue", "r1", [_intent_dict("same_id", tools=[])]),
+            _decision_json("continue", "r1", [_intent_dict("same_id")]),
             _text("r1 done"),
-            _decision_json("continue", "r2 invalid", [_intent_dict("same_id", tools=[])]),
-            _decision_json("continue", "r2 corrected", [_intent_dict("new_id", tools=[])]),
+            _decision_json("continue", "r2 invalid", [_intent_dict("same_id")]),
+            _decision_json("continue", "r2 corrected", [_intent_dict("new_id")]),
             _text("r2 done"),
             _decision_json("complete", "done", []),
         ]
@@ -1035,7 +1064,7 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
                 return _decision_json(
                     "continue",
                     "Spawn worker",
-                    [_intent_dict("w1", tools=["read", "write"], max_tool_calls=3)],
+                    [_intent_dict("w1", max_tool_calls=3)],
                 )
             return _decision_json("complete", "Done")
 
@@ -1046,7 +1075,8 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
                 ("w_ok", "read", {"target": "worker-ctx"}),
             )
         worker_tools_seen = [m.content for m in messages if m.role == "tool"]
-        assert "not allowed for this planned task" in worker_tools_seen[0]
+        # The general worker is unrestricted when custom tools are injected, so "other" runs.
+        assert "other-ok" in worker_tools_seen[0]
         assert "blocked by policy" in worker_tools_seen[1]
         assert "observed:worker-ctx" in worker_tools_seen[2]
         return _text("worker verified")
@@ -1070,7 +1100,7 @@ def test_worker_and_planner_tools_enforce_restrictions_and_policy(tmp_path: Path
     )
     result = harness.run_iterative(spec)
     assert result.status is RunLifecycleStatus.COMPLETED and not result.completed
-    assert [name for name, _, _ in executed] == ["read", "read"]
+    assert [name for name, _, _ in executed] == ["read", "other", "read"]
     assert result.state.planner_steps_used == 3
     assert result.state.planner_tool_calls_used == 3
     assert result.state.tool_calls_used == 6
@@ -1092,7 +1122,7 @@ def test_synthetic_fixture_is_activity_only_for_planner_and_worker(tmp_path: Pat
     model = ScriptedClient(
         [
             _calls(("lookup", fixture.name, args), ("report", report.name, finding)),
-            _decision_json("continue", "Check fixture", [_intent_dict("sample", tools=tool_names)]),
+            _decision_json("continue", "Check fixture", [_intent_dict("sample")]),
             _calls(
                 ("lookup", fixture.name, args),
                 ("report", report.name, {**finding, "verdict": "PASS"}),
@@ -1162,7 +1192,7 @@ def test_scope_narrows_policy_and_rejects_widening(tmp_path: Path):
     # Narrow via target_urls alone when allowed_hosts is omitted: localhost:8080 must be blocked.
     model = ScriptedClient(
         [
-            _decision_json("continue", "probe", [_intent_dict("w1", tools=["other"])]),
+            _decision_json("continue", "probe", [_intent_dict("w1")]),
             _calls(("c1", "other", {"url": "http://localhost:8080/api"})),
             _text("blocked as expected"),
             _decision_json("complete", "done"),
@@ -1185,13 +1215,15 @@ def test_dynamic_tool_discovery_from_injected_catalog():
     model = ScriptedClient(
         [
             _decision_json(
-                "continue", "use injected", [_intent_dict("i1", tools=["injected_scanner"])]
+                "continue", "use injected", [_intent_dict("i1")]
             )
         ]
     )
     decision = Planner(model, registry).decide("Scan custom asset")
-    assert decision.intents[0].tools == ("injected_scanner",)
-    assert "Scan custom asset" in model.calls[0][0][0].content
+    # The planner no longer selects or sees worker tools; the harness derives them per profile.
+    assert decision.intents[0].tools == ()
+    assert decision.intents[0].profile_id == "general"
+    assert "injected_scanner" not in model.calls[0][0][0].content
 
 
 # ----------------------------------------------------------------- Isolation, snapshots, events
@@ -1230,7 +1262,7 @@ def test_evidence_isolation_snapshots_and_concurrent_runs(tmp_path: Path):
                 return _decision_json(
                     "continue",
                     "Fetch baseline",
-                    [_intent_dict("w_fetch", tools=["http_request"])],
+                    [_intent_dict("w_fetch")],
                 )
             if state["round_index"] == 2:
                 r1_call = state["prior_summaries"][0]["evidence_ids"][0]
@@ -1241,7 +1273,6 @@ def test_evidence_isolation_snapshots_and_concurrent_runs(tmp_path: Path):
                         _intent_dict(
                             "w_report",
                             task=f"Use {r1_call}",
-                            tools=["http_request", "report_finding"],
                             max_steps=4,
                             max_tool_calls=4,
                         )
@@ -1337,7 +1368,7 @@ def test_run_manager_concurrent_runs_cursor_events_and_extensions(tmp_path: Path
                 return _decision_json(
                     "continue",
                     "Run probe",
-                    [_intent_dict("p1", tools=["read"])],
+                    [_intent_dict("p1")],
                 )
             return _decision_json("complete", "Done")
         if messages[-1].role == "user":
@@ -1492,7 +1523,7 @@ def test_concurrent_runs_isolate_approval_ledger_and_builtin_exports(tmp_path: P
         if "iterative exploration planner" in messages[0].content:
             state = json.loads(messages[-1].content)
             if state["round_index"] == 1:
-                return _decision_json("continue", "mutate", [_intent_dict("m1", tools=["write"])])
+                return _decision_json("continue", "mutate", [_intent_dict("m1")])
             return _decision_json("complete", "done")
         if messages[-1].role == "user":
             return _calls(("c1", "write", {"url": "http://127.0.0.1/act", "method": "POST"}))
@@ -1561,9 +1592,9 @@ def test_contract_validation_planner_guards_and_manager_error_paths(tmp_path: Pa
         1,
         PlannerAction.CONTINUE,
         "bad",
-        (IntentTask("i1", "intent", "task", "inst", ("missing",), 2, 1),),
+        (IntentTask("i1", "intent", "task", "inst", (), 2, 1, profile_id="no_such_profile"),),
     )
-    with pytest.raises(PlannerError, match=r"intents\.0\.tools\.0"):
+    with pytest.raises(PlannerError, match=r"intents\.0\.profile_id"):
         Planner(ScriptedClient([]), registry).validate_decision("obj", bad_decision)
 
     # Manager error paths and background scope failure settle cleanly.
@@ -1637,7 +1668,7 @@ def test_no_progress_with_repeated_ok_tool_observations(tmp_path: Path):
             return _decision_json(
                 "continue",
                 f"Round {r}",
-                [_intent_dict(f"repeat_{r}", tools=["read"], target="same")],
+                [_intent_dict(f"repeat_{r}", target="same")],
             )
         if messages[-1].role == "user":
             return _calls((f"c_{messages[0].content[:10]}", "read", {"target": "same"}))
@@ -1677,7 +1708,7 @@ def test_ui_events_redact_secrets_and_manager_returns_defensive_copies(tmp_path:
                 return _decision_json(
                     "continue",
                     "Fetch endpoint",
-                    [_intent_dict("w_http", tools=["http_request"])],
+                    [_intent_dict("w_http")],
                 )
             return _decision_json("complete", "done")
         if messages[-1].role == "user":

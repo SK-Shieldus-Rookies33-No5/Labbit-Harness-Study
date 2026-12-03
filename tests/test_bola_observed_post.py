@@ -954,6 +954,14 @@ def test_observed_post_verifies_only_after_exact_execution(
         assert "parent" not in store._pinned_observed_posts
 
 
+def _custom_tool_snapshot():
+    """Like Harness(tools=[...]): the general profile is unrestricted for caller tools."""
+    snapshot = worker_profiles.load_snapshot()
+    profiles = {**snapshot.profiles,
+                "general": replace(snapshot.profiles["general"], allowed_tools=None)}
+    return replace(snapshot, profiles=profiles)
+
+
 @pytest.mark.parametrize("mode", [
     "missing_case", "missing_owner", "missing_restore", "untrusted_audit", "restored",
 ])
@@ -1145,7 +1153,7 @@ def test_planner_selected_post_capsule_reaches_worker_and_missing_case_stays_rev
     ])
     config = HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path, policy=policy)
     worker = _LoopIntentWorker(
-        model=model, registry=tools, snapshot=worker_profiles.load_snapshot(),
+        model=model, registry=tools, snapshot=_custom_tool_snapshot(),
         executor=DefaultToolExecutor(tools, DefaultPolicyGuard(policy), config.tools),
         store=store, config=config, system_prompt="mock", output_guard=PatternOutputGuard(),
         run_dir=tmp_path, candidate_policy=policy, source_pin_callback=pin,

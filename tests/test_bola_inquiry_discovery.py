@@ -20,13 +20,17 @@ from base_harness.tools.builtin.bola.discovery_seed import ApprovedSeedDetail, A
 from base_harness.tools.builtin.bola.family_receipts import BolaFamilyReceiptRegistry
 from base_harness.tools.builtin.bola.inquiry_discovery import InquiryDiscoverySeedRegistry
 from base_harness.types import (
+    BolaApiCandidate,
     ExplorationState,
     FinishReason,
+    IntentExecutionSummary,
     IntentTask,
     Message,
     ModelResponse,
     ObjectiveSpec,
     PlannerAction,
+    RunConstraints,
+    StopReason,
     ToolSpec,
 )
 
@@ -368,7 +372,6 @@ def test_same_worker_family_source_requires_operator_review_and_exact_gets(
             "id": "inquiry-case", "profile_id": "bola_idor",
             "intent": "read inquiry", "task": "Compare inquiry authorization",
             "instructions": "Use reviewed receipts and three exact GETs",
-            "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": candidate_id,
         }],
@@ -393,6 +396,173 @@ def test_same_worker_family_source_requires_operator_review_and_exact_gets(
     assert decision.action is PlannerAction.CONTINUE
     assert len(decision.intents) == 1
     assert decision.intents[0].bola_candidate_id == candidate_id
+    # T11: a read stage carries exactly the harness-stamped verifier tuple.
+    assert decision.intents[0].tools == (
+        "http_request", "auth_context_handoff", "bola_verify_case",
+    )
     assert planner.pending_family_read_case is not None
     assert planner.pending_family_read_case["owner_receipt_id"] == family_receipt_id
     assert planner.pending_family_read_case["requester_receipt_id"] == second_family_receipt
+
+
+# --- T11: harness-stamped BOLA stage tools -------------------------------------------------
+
+_STAGE_REGISTRY_TOOLS = (
+    "http_request", "http_send", "auth_context_handoff", "bola_seed_account_list",
+    "bola_seed_account_detail", "bola_pin_account_list", "bola_verify_case",
+)
+
+
+def _stage_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in _STAGE_REGISTRY_TOOLS)
+    return registry
+
+
+def _response(value: dict) -> ModelResponse:
+    return ModelResponse(Message("assistant", json.dumps(value)), FinishReason.STOP)
+
+
+class _StageAuth:
+    def verified_accounts(self, run, origin):
+        return ("A", "B")
+
+
+class _StageSeeds:
+    def list_route_lead(self, run, worker, transaction, origin):
+        return True
+
+    def list_receipts(self, run):
+        return ()
+
+    def eligible(self, worker, transaction):
+        return None
+
+
+def _lead():
+
+    return BolaApiCandidate(
+        "bola_1111111111111111", "GET", "https://bank.example/api/accounts/{object}",
+        "javascript", "source", "js-worker", "inventory-call", "js-transaction",
+    )
+
+
+def _list_stage_plan(lead):
+    return {
+        "action": "continue", "summary": "approved discovery list", "intents": [{
+            "id": "seed-list", "profile_id": "bola_idor", "intent": "seed account list",
+            "task": "Capture two account lists", "instructions": "Use exact approved GETs",
+            "max_steps": 10, "max_tool_calls": 10, "bola_candidate_id": lead.candidate_id,
+        }],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/users/me", "max_calls": 2},
+            {"tool": "http_request", "method": "GET",
+             "url": "https://bank.example/api/accounts", "max_calls": 2},
+        ],
+        "permission_intents": {"0": ["seed-list"], "1": ["seed-list"]},
+    }
+
+
+def _stage_planner(plans):
+    return Planner(
+        ScriptedClient([_response(plan) for plan in plans]), _stage_registry(),
+        bola_list_registry=object(), bola_discovery_registry=_StageSeeds(),
+        auth_store=_StageAuth(),
+    )
+
+
+_STAGE_SPEC = ObjectiveSpec("Check BOLA", constraints=RunConstraints(
+    max_planner_steps_per_round=3, min_intent_steps=0, min_intent_tool_calls=0,
+))
+_LIST_STAGE_TOOLS = ("http_request", "auth_context_handoff", "bola_seed_account_list")
+
+
+def _completed(intent_id: str) -> IntentExecutionSummary:
+    return IntentExecutionSummary(
+        intent_id, "w-" + intent_id, 1, "seed", "", StopReason.COMPLETED, "done", 10, 10,
+    )
+
+
+def test_discovery_stage_intent_is_stamped_with_exactly_the_stage_tools():
+    lead = _lead()
+    planner = _stage_planner([_list_stage_plan(lead)])
+    decision = planner.decide(_STAGE_SPEC, ExplorationState("run", bola_candidates=(lead,)))
+    assert decision.action is PlannerAction.CONTINUE
+    assert decision.intents[0].tools == _LIST_STAGE_TOOLS
+    assert "http_send" not in decision.intents[0].tools
+    assert "bola_seed_account_detail" not in decision.intents[0].tools
+
+
+def test_stamping_skips_tools_missing_from_the_catalog():
+    lead = _lead()
+    registry = ToolRegistry()
+    registry.register_all(ToolSpec(
+        name, name, {"type": "object"}, lambda _args, _ctx: "ok",
+    ) for name in ("http_request", "auth_context_handoff", "bola_seed_account_list"))
+    planner = Planner(
+        ScriptedClient([_response(_list_stage_plan(lead))]), registry,
+        bola_list_registry=object(), bola_discovery_registry=_StageSeeds(),
+        auth_store=_StageAuth(),
+    )
+    decision = planner.decide(_STAGE_SPEC, ExplorationState("run", bola_candidates=(lead,)))
+    assert decision.intents[0].tools == _LIST_STAGE_TOOLS
+    assert planner._present(("http_request", "bola_verify_case")) == ("http_request",)
+
+
+def test_completed_stage_without_seed_call_is_still_counted_in_stages_done():
+    """A stamped stage whose worker never called the seed tool must not be retried forever."""
+    lead = _lead()
+    first = _stage_planner([_list_stage_plan(lead)]).decide(
+        _STAGE_SPEC, ExplorationState("run", bola_candidates=(lead,)),
+    )
+    state = ExplorationState(
+        "run", round_index=1, decisions=(first,), summaries=(_completed("seed-list"),),
+        bola_candidates=(lead,),
+    )
+    blocker = {
+        "action": "complete", "proposed_outcome": "incomplete",
+        "summary": f"REVIEW {lead.candidate_id}: missing complete approved identity/list "
+                   "receipts", "intents": [],
+    }
+    decision = _stage_planner([blocker]).decide(_STAGE_SPEC, state)
+    assert decision.action is PlannerAction.COMPLETE
+
+
+def test_state_with_planner_authored_tools_yields_the_same_next_stage():
+    """A pre-change archive (planner-chosen tools) and a stamped one count the same stage."""
+    lead = _lead()
+    stamped = _stage_planner([_list_stage_plan(lead)]).decide(
+        _STAGE_SPEC, ExplorationState("run", bola_candidates=(lead,)),
+    )
+    legacy_intent = replace(
+        stamped.intents[0],
+        tools=("bola_seed_account_list", "http_request", "auth_context_handoff"),
+    )
+    legacy = replace(stamped, intents=(legacy_intent,))
+    blocker = {
+        "action": "complete", "proposed_outcome": "incomplete",
+        "summary": f"REVIEW {lead.candidate_id}: missing complete approved identity/list "
+                   "receipts", "intents": [],
+    }
+    for decisions in ((stamped,), (legacy,)):
+        state = ExplorationState(
+            "run", round_index=1, decisions=decisions,
+            summaries=(_completed("seed-list"),), bola_candidates=(lead,),
+        )
+        assert _stage_planner([blocker]).decide(_STAGE_SPEC, state).action is (
+            PlannerAction.COMPLETE
+        )
+
+
+def test_validate_decision_preserves_stamped_tools():
+    lead = _lead()
+    planner = _stage_planner([_list_stage_plan(lead)])
+    state = ExplorationState("run", bola_candidates=(lead,))
+    decision = planner.decide(_STAGE_SPEC, state)
+    assert decision.intents[0].tools == _LIST_STAGE_TOOLS
+    validated = planner.validate_decision(_STAGE_SPEC, decision, state)
+    assert validated.intents[0].tools == _LIST_STAGE_TOOLS
+    assert validated.intents[0].id == decision.intents[0].id

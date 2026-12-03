@@ -332,7 +332,7 @@ def test_provider_inspection_masks_secrets_and_blocks_external_tool_targets(
                                                 "target": "https://external.example.invalid/",
                                                 "task": "Attempt external fetch",
                                                 "instructions": "Call http_request.",
-                                                "tools": ["http_request"],
+                                                "profile_id": "general",
                                                 "max_steps": 2,
                                                 "max_tool_calls": 1,
                                             }
@@ -792,7 +792,7 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                                         "target": f"{base}/",
                                         "task": f"Fetch {base}/",
                                         "instructions": "Call http_request.",
-                                        "tools": ["http_request"],
+                                        "profile_id": "general",
                                         "max_steps": 3,
                                         "max_tool_calls": 2,
                                     }
@@ -877,7 +877,7 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                                             "target": f"{base}/",
                                             "task": f"Fetch {base}/",
                                             "instructions": "Call http_request on /.",
-                                            "tools": ["http_request"],
+                                            "profile_id": "general",
                                             "max_steps": 3,
                                             "max_tool_calls": 2,
                                         }
@@ -903,7 +903,7 @@ def test_run_live_smoke_rejects_budget_stop_and_requires_multi_round_completion(
                                             "target": f"{base}/api/items?id=1",
                                             "task": f"Fetch {base}/api/items?id=1",
                                             "instructions": "Call http_request on /api/items?id=1.",
-                                            "tools": ["http_request"],
+                                            "profile_id": "general",
                                             "max_steps": 3,
                                             "max_tool_calls": 2,
                                         }
@@ -1001,7 +1001,7 @@ def test_live_shape_cookie_echo_in_finding_is_masked_in_every_output(
             "target": url,
             "task": f"Fetch {url}",
             "instructions": "Inspect the endpoint.",
-            "tools": tools,
+            "profile_id": "general",
             "max_steps": 5,
             "max_tool_calls": 4,
         }

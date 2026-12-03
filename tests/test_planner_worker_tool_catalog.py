@@ -1,18 +1,19 @@
-"""플래너는 워커 도구의 이름·설명·지정 인자만 받고, 인자 스키마는 워커만 받는다."""
+"""플래너는 워커 도구 카탈로그를 받지 않는다: 프로필 카드와 run 상수 payload 만 본다."""
 
 import copy
 import json
-import re
 from pathlib import Path
 
 from base_harness.config import CredentialReference, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.context_compaction import compact_planner_payload
 from base_harness.planner.iterative import (
-    _PLANNER_ARGUMENTS,
     build_decision_messages,
     compute_budgets,
-    planner_worker_tool_catalog,
+    configured_credential_ids,
+    decision_schema,
 )
 from base_harness.planner.restricted import RestrictedCatalog
+from base_harness.scan_selection import scoped_snapshot
 from base_harness.tools import ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools
@@ -26,13 +27,21 @@ from base_harness.types import (
     ToolActivitySummary,
     ToolStatus,
 )
+from base_harness.worker_profiles import load_snapshot, restrict_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
-CATALOG_LINE = "Worker tool catalog (data; workers receive each tool's full argument schema): "
-# Default 37 tools: the planner system prompt was 61,112 chars with full schemas (41,321) and
-# is 37,505 with this catalog (17,664). The caps leave room for small description edits only.
-SYSTEM_PROMPT_CAP = 41_000
-CATALOG_CAP = 20_000
+# T21: with tool descriptions gone from the planner prompt, the wide registry's system prompt
+# (schema with profile cards included) for a run's selected profiles stays under this size
+# (main@5d81c4a sent about 45 K chars, 29 K of them the worker tool catalog).
+SYSTEM_PROMPT_CAP = 20_000
+# Every shipped profile at once (no worker_profiles selection): the nine selection cards
+# (about 4.5 K chars of card text that predate this change, plus about 1.7 K of tool-name
+# lists) push the prompt past SYSTEM_PROMPT_CAP. Measured 21,957 at implementation time.
+ALL_PROFILES_SYSTEM_PROMPT_CAP = 23_000
+CREDENTIALS = {
+    "user_a": CredentialReference("user_a", "alice", "Secret!1", "https://example.test"),
+    "user_b": CredentialReference("user_b", "bob", "Secret!2", None),
+}
 
 
 def _default_registry(**kwargs) -> ToolRegistry:
@@ -55,51 +64,49 @@ def _wide_registry(login_credentials=None) -> ToolRegistry:
     )
 
 
-def _system(registry, spec=None, state=None, round_index=1) -> str:
+def _messages(registry, spec=None, state=None, round_index=1, snapshot=None, **kwargs):
     spec = spec or ObjectiveSpec("check")
     state = state or ExplorationState(run_id="r1")
     budgets = compute_budgets(spec, state, None, None, None)
     return build_decision_messages(
-        spec, state, registry, LoopLimits(), round_index, budgets
-    )[0].content
+        spec, state, registry, LoopLimits(), round_index, budgets, snapshot, **kwargs
+    )
 
 
-def _catalog_in(system: str) -> list[dict]:
-    line = next(item for item in system.splitlines() if item.startswith(CATALOG_LINE))
-    return json.loads(line[len(CATALOG_LINE):])
+def _system(registry, spec=None, state=None, round_index=1, snapshot=None) -> str:
+    return _messages(registry, spec, state, round_index, snapshot)[0].content
 
 
-def test_planner_catalog_has_every_tool_and_no_argument_schema():
-    registry = _default_registry()
+def _first_sentence(text: str) -> str:
+    return text.split(". ")[0].rstrip(".") + "."
+
+
+# T1
+def test_planner_system_prompt_omits_worker_tool_catalog():
+    registry = _wide_registry(CREDENTIALS)
     system = _system(registry)
-    catalog = _catalog_in(system)
-    assert catalog == planner_worker_tool_catalog(registry)
-    assert [entry["name"] for entry in catalog] == registry.names()
-    for entry in catalog:
-        spec = registry.get(entry["name"])
-        # The description is the tool's own text, unshortened.
-        assert entry["description"] == spec.description
-        assert set(entry) <= {"name", "description", "instruction_arguments", "argument_values"}
-        assert set(entry.get("instruction_arguments", ())) <= set(
-            _PLANNER_ARGUMENTS.get(entry["name"], ())
-        )
-    # No argument JSON schema anywhere in the planner's copy of the catalog.
-    rendered = json.dumps(catalog)
-    for key in ('"parameters"', '"properties"', '"required"', '"additionalProperties"'):
-        assert key not in rendered
-    # The full schemas are not in the planner system prompt either.
+    assert "Worker tool catalog" not in system
+    assert "{{worker_tool_catalog}}" not in system
+    for name in ("sqli_verify", "xss_verify_reflected", "bola_verify_case"):
+        description = registry.get(name).description
+        assert description not in system, name
+        assert _first_sentence(description) not in system, name
+    # The full schemas of the worker tools are not in the planner system prompt either.
     assert json.dumps(registry.schemas()) not in system
     assert json.dumps(registry.get("http_extract").parameters) not in system
+    # The planner no longer selects tools: the intent schema has no tools property.
+    schema = decision_schema(registry, LoopLimits(), 1)
+    properties = schema["properties"]["intents"]["items"]["properties"]
+    assert "tools" not in properties
+    assert "tools" not in schema["properties"]["intents"]["items"]["required"]
+    assert "profile_id" in schema["properties"]["intents"]["items"]["required"]
 
 
-def test_worker_schemas_are_unchanged_by_the_planner_catalog():
-    registry = _wide_registry(
-        {"acct": CredentialReference("acct", "user1", "Secret!1", "https://example.test")}
-    )
+def test_worker_schemas_are_unchanged_by_the_planner_prompt():
+    registry = _wide_registry(CREDENTIALS)
     expected = [spec.function_schema() for spec in map(registry.get, registry.names())]
     before = copy.deepcopy(registry.schemas())
     _system(registry)
-    planner_worker_tool_catalog(registry)
     assert registry.schemas() == before == expected
     # A worker's restricted catalog still advertises each assigned tool's full schema.
     names = ["http_request", "browser_login", "xss_probe_plan"]
@@ -109,15 +116,22 @@ def test_worker_schemas_are_unchanged_by_the_planner_catalog():
     assert "credential_id" in registry.get("browser_login").parameters["properties"]
 
 
-def test_default_planner_system_prompt_size_cap():
-    registry = _default_registry()
-    assert len(registry.names()) == 41
+# T21
+def test_wide_registry_system_prompt_size_and_content_ceiling():
+    registry = _wide_registry(CREDENTIALS)
+    selected = restrict_snapshot(load_snapshot(), ("general", "sqli_proof"))
+    assert len(_system(registry, snapshot=selected)) < SYSTEM_PROMPT_CAP
     system = _system(registry)
-    catalog_text = json.dumps(planner_worker_tool_catalog(registry))
-    full_text = json.dumps(registry.schemas())
-    assert len(catalog_text) <= CATALOG_CAP
-    assert len(system) <= SYSTEM_PROMPT_CAP
-    assert len(full_text) - len(catalog_text) >= 20_000
+    assert len(system) < ALL_PROFILES_SYSTEM_PROMPT_CAP, len(system)
+    # Three distinctive description sentences from the sqli, xss and bola verifiers.
+    for name in ("sqli_verify", "xss_verify_reflected", "bola_verify_case"):
+        description = registry.get(name).description
+        sentences = [part.strip() for part in description.split(". ") if len(part) > 40]
+        assert sentences, name
+        assert sentences[0] not in system, name
+    assert "Generic captures without trustworthy sent-auth provenance yield at most REVIEW" \
+        not in system
+    assert "Verify one reflected XSS path from linked baseline and probe calls" not in system
 
 
 def test_planner_system_prompt_stays_fixed_across_rounds():
@@ -145,65 +159,67 @@ def test_planner_tools_keep_their_full_schemas():
         RestrictedCatalog(registry, ("http_extract",)).schemas()
     )
     assert planner_line in system.splitlines()
-    # The worker catalog line is the same short form whether or not planner tools are on.
-    assert _catalog_in(system) == planner_worker_tool_catalog(registry)
+    assert "Worker tool catalog" not in system
 
 
-def test_instruction_arguments_follow_the_tool_schema():
-    plain = {entry["name"]: entry for entry in planner_worker_tool_catalog(_wide_registry())}
-    assert plain["browser_login"]["instruction_arguments"] == ["page_url"]
-    assert "argument_values" not in plain["browser_login"]
-    assert plain["prepare_e2e_body"]["instruction_arguments"] == ["page_url"]
-    assert plain["http_request"]["instruction_arguments"] == ["auth_context_id"]
-    assert plain["http_send"]["instruction_arguments"] == ["auth_context_id"]
-    assert plain["xss_probe_plan"]["instruction_arguments"] == ["marker_call_id"]
-    assert "instruction_arguments" not in plain["http_extract"]
+# T2
+def test_configured_credential_ids_ride_in_the_user_payload():
+    registry = _wide_registry(CREDENTIALS)
+    snapshot = load_snapshot()
+    assert configured_credential_ids(registry, snapshot) == ("user_a", "user_b")
+    payload = json.loads(_messages(registry, snapshot=snapshot)[1].content)
+    assert payload["configured_credential_ids"] == ["user_a", "user_b"]
+    # IDs only: never the user IDs or passwords.
+    assert "Secret!" not in json.dumps(payload)
+    assert "alice" not in json.dumps(payload)
+    # Default snapshot (no explicit snapshot argument) behaves the same.
+    default = json.loads(_messages(registry)[1].content)
+    assert default["configured_credential_ids"] == ["user_a", "user_b"]
 
-    configured = {
-        "acct1": CredentialReference("acct1", "user1", "Secret!1", "https://example.test"),
-        "acct2": CredentialReference("acct2", "user2", "Secret!2", None),
+
+def test_configured_credential_ids_absent_without_credentials():
+    registry = _wide_registry(None)
+    assert configured_credential_ids(registry, load_snapshot()) == ()
+    payload = json.loads(_messages(registry)[1].content)
+    assert "configured_credential_ids" not in payload
+
+
+def test_configured_credential_ids_absent_when_no_run_profile_reaches_browser_login():
+    """P2-1: a scan-only run whose profiles lack browser_login advertises no credential IDs."""
+    registry = _wide_registry(CREDENTIALS)
+    snapshot = scoped_snapshot(load_snapshot(), ("file_download_proof",))
+    assert "browser_login" not in {
+        name for profile in snapshot.profiles.values() for name in profile.allowed_tools or ()
     }
-    with_refs = {
-        entry["name"]: entry
-        for entry in planner_worker_tool_catalog(_wide_registry(configured))
-    }
-    login = with_refs["browser_login"]
-    assert login["instruction_arguments"] == ["page_url", "credential_id"]
-    # The configured credential IDs exist only in the schema enum; passwords never appear.
-    assert sorted(login["argument_values"]["credential_id"]) == ["acct1", "acct2"]
-    assert "Secret!" not in json.dumps(login)
+    assert configured_credential_ids(registry, snapshot) == ()
+    payload = json.loads(_messages(registry, snapshot=snapshot)[1].content)
+    assert "configured_credential_ids" not in payload
 
 
-def test_every_kept_argument_is_declared_and_named_by_a_planner_prompt():
-    configured = {"a": CredentialReference("a", "u", "Secret!1", None)}
-    registry = _wide_registry(configured)
-    prompts = "\n".join(
-        path.read_text("utf-8") for path in (ROOT / "prompts" / "planner").glob("*.md")
-    )
-    for tool, arguments in _PLANNER_ARGUMENTS.items():
-        properties = registry.get(tool).parameters["properties"]
-        for argument in arguments:
-            assert argument in properties, (tool, argument)
-            # The reason to keep the name is a planner prompt that names it.
-            assert re.search(rf"\b{argument}\b", prompts), argument
-            # ...and the tool's own description does not already carry it, unless the
-            # schema fixes values the description cannot (configured credential IDs).
-            if not properties[argument].get("enum"):
-                assert not re.search(rf"\b{argument}\b", registry.get(tool).description), (
-                    tool, argument,
-                )
+def test_configured_credential_ids_survive_compaction():
+    registry = _wide_registry(CREDENTIALS)
+    raw: dict = {}
+    _messages(registry, snapshot=load_snapshot(), payload_out=raw)
+    assert raw["configured_credential_ids"] == ["user_a", "user_b"]
+    for aggressive in (False, True):
+        projection = compact_planner_payload(
+            raw, target_tokens=12_000, system_tokens=200, tool_tokens=100,
+            aggressive=aggressive, mode="reactive",
+        )
+        compacted = json.loads(projection.serialized)
+        assert compacted["configured_credential_ids"] == ["user_a", "user_b"]
 
 
 def test_description_sentences_the_planner_relies_on_survive():
     """83a4985 dropped API check sentences from the system prompt because the tool
-    descriptions carry them; the planner still has to read them there."""
+    descriptions carried them; with the catalog gone the planner prompt carries them again."""
     system = _system(_default_registry())
     for sentence in (
         "next_fetches lists same-origin JavaScript referenced by captured HTML",
         "Declared or JavaScript paths are unverified candidates; completeness is never "
         "guaranteed.",
         "The policy reference must identify an authoritative requirement; a model guess is "
-        "not a policy.",
+        "not a policy",
         "This tool sends no requests and cannot safely generate bulk traffic.",
         "supplied inventories must come from authoritative operational records.",
     ):

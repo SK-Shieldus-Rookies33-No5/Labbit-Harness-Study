@@ -7,6 +7,22 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-03 플래너의 도구 선택 제거(프로필 카드가 도구 이름을 나열)
+
+근거: `reports/planner-tool-decoupling-design.md` 및 Mythos 검토. 플래너가 인텐트마다 도구를 고르던 방식은 도구 이름 누락(검증 체인 일부 빠짐)을 낳았다. 워커의 도구는 프로필이 정한다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` | 워커 도구 카탈로그(`{{worker_tool_catalog}}`) 자리와 플레이스홀더를 삭제. 인텐트 `tools` 선택 문장을 "각 워커는 프로필 카드가 나열한 도구를 받으며 플래너가 도구를 고르지 않는다"로 교체. `record_discovery` 는 "발견 워커에게 호출하라고 지시"로 바꿈 | 플래너는 프로필만 고른다 |
+| 같은 파일의 API 점검 문장 | 83a4985 의 문장 복원(`next_fetches` 는 캡처한 HTML 이 참조하는 동일 출처 JavaScript, 선언·JavaScript 경로는 미검증 후보이며 완전성 보장 없음, 정책 기준은 권위 있는 요구사항, 인벤토리는 권위 있는 운영 기록, 요청을 보내지 않으며 대량 트래픽 생성 불가) | 도구 설명이 플래너에게 가지 않으므로 시스템 프롬프트가 직접 전달 |
+| 스키마(코드) | 프로필 카드(`x-available_profiles`)에 `tools` 이름 목록 추가, `xss_proof` 실행에서만 선택 가능한 `xss_chain` 열거형 추가, `permission_requests[].tool` 은 실행 프로필이 접근 가능한 도구로 제한 | 도구 선택 대신 프로필·체인 선택 |
+| 사용자 페이로드(코드) | 설정된 `credential_id` 를 `configured_credential_ids` 로 전달 | 로그인 워커에게 `credential_id` 사용을 지시하기 위해서다 |
+| `prompts/planner/login_guidance.md`, `sqli_guidance.md`, `file_download_guidance.md` | "도구 목록에 넣어라" 지시를 "해당 프로필의 워커에게 지시하라"로 교체, `credential_id` 는 `configured_credential_ids` 에서 | 플래너가 도구를 나열하지 않는다 |
+| `prompts/planner/plan_system.md` | "This plan format still lists tools per task." 추가 | 단일 계획 형식은 그대로 작업별 도구를 나열한다 |
+| `experiments/lab-sqli-one-api-general.json` | 삭제 | `general` 은 더 이상 SQLi 도구를 갖지 않아 `sqli` 안내에 `sqli_proof` 프로필이 필요하다 |
+
+실제 모델로 실행해 확인하지 않았다.
+
 ## 2026-12-03 과잉 거부 대응을 위한 실행 맥락 문구 보강
 
 근거: 사용자 지시(보안 점검 에이전트의 과잉 거부 대응). 미검증 소유권 단정이나 탈옥식 거부 억제 문구는 넣지 않고, 하네스가 실제로 수행하는 방어적 점검·개선방안 보고 목적과 정책·승인·예산 경계만 명시한다.

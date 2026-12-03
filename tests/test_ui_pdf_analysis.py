@@ -993,7 +993,7 @@ def test_real_manager_planner_worker_capture_is_identical_with_pdf(tmp_path, mon
                 "intent": "Write a greeting",
                 "task": "Write hello",
                 "instructions": "Write hello without any tools.",
-                "tools": [],
+                "profile_id": "general",
                 "max_steps": 1,
                 "max_tool_calls": 0,
                 "target": "http://127.0.0.1:18080/",

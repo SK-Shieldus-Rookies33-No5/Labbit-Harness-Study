@@ -174,9 +174,11 @@ def test_scoped_planner_schema_requires_profile_and_hides_other_scan_tools() -> 
     intent = schema["properties"]["intents"]["items"]
     assert "profile_id" in intent["required"]
     assert intent["properties"]["profile_id"]["enum"] == ["xss_proof"]
-    assert intent["properties"]["tools"]["items"]["enum"] == [
-        "http_request", "xss_verify_dom"
-    ]
+    # The planner selects no tools; each profile card lists what its worker has in this run.
+    assert "tools" not in intent["properties"]
+    cards = intent["properties"]["profile_id"]["x-available_profiles"]
+    assert [card["id"] for card in cards] == ["xss_proof"]
+    assert cards[0]["tools"] == ["http_request", "xss_verify_dom"]
 
 
 def test_multi_scan_auto_criteria_does_not_claim_download_only_completion(tmp_path: Path) -> None:

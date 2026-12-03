@@ -70,7 +70,6 @@ def _plan(candidate, *, owner_url="https://bank.example/api/orders/order-a"):
             "id": "order-case", "profile_id": "bola_idor",
             "intent": "read order", "task": "Compare order authorization",
             "instructions": "Use the reviewed family receipts and three exact GETs",
-            "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
             "max_steps": 8, "max_tool_calls": 8,
             "bola_candidate_id": candidate.candidate_id,
         }],

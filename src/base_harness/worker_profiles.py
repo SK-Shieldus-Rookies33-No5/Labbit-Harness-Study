@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -54,6 +54,24 @@ class WorkerProfileDefinition:
         if self.allowed_tools is None:
             return task_tools
         return tuple(name for name in task_tools if name in self.allowed_tools)
+
+    def resolve_tools(
+        self, requested_tools: tuple[str, ...], available: Iterable[str]
+    ) -> tuple[str, ...]:
+        """Public tools a worker of this profile gets in a run with `available` registered.
+
+        Empty `requested_tools` (the planner path: the planner never selects tools) derives
+        the profile's `allowed_tools` intersected with the registry, in profile order; an
+        unrestricted profile gets every available name. Non-empty `requested_tools` (harness-
+        stamped narrowing, or direct callers) is intersected with both.
+        """
+        available_names = tuple(available)
+        available_set = set(available_names)
+        if requested_tools:
+            return tuple(name for name in self.tools_for(requested_tools) if name in available_set)
+        if self.allowed_tools is None:
+            return available_names
+        return tuple(name for name in self.allowed_tools if name in available_set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,10 +265,35 @@ def profile_disallowed_tools(
     return tuple(name for name in tools if name not in profile.allowed_tools)
 
 
+def effective_tools(
+    profile: WorkerProfileDefinition | None,
+    intent_tools: tuple[str, ...],
+    available: Iterable[str],
+) -> tuple[str, ...]:
+    """The public tools an intent's worker actually receives (planner, engine and app share it).
+
+    Harness-stamped `intent_tools` narrow the profile; empty `intent_tools` mean the whole
+    profile intersected with the registry. Private text tools are not public tools and are
+    never included. An unknown profile yields no tools.
+    """
+    if profile is None:
+        return ()
+    return profile.resolve_tools(tuple(intent_tools), available)
+
+
+def tool_free(profile: WorkerProfileDefinition) -> bool:
+    """A profile whose worker has neither public nor private tools (max_tool_calls must be 0)."""
+    return profile.allowed_tools == () and not profile.private_tools
+
+
 def disallowed_tools_message(
     subject: str, profile: WorkerProfileDefinition, disallowed: tuple[str, ...]
 ) -> str:
-    """Planner-facing rejection that names the dropped tools and how to reassign them."""
+    """Rejection for a one-shot plan task listing tools its profile does not allow.
+
+    The iterative planner never selects tools, so this message is only reachable from the
+    one-shot `Planner.parse` path, whose schema still carries per-task tools.
+    """
     allowed = ", ".join(profile.allowed_tools or ()) or "none (tools=[])"
     return (
         f"{subject}: tools not allowed by profile {profile.id}: {', '.join(disallowed)}. "
@@ -304,14 +347,14 @@ def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
         "x-capability-digest": snapshot.digest,
         "enum": sorted(profiles),
         "description": (
-            "For work on supplied material, choose the profile whose x-available_profiles card matches the intent's "
-            "deliverable; use not_for to rule out neighbours. Select a specialist profile "
-            "only when its prerequisites are met for this worker, and state the choice in "
-            "the instructions. The profile limits the worker to its tools and adds its "
-            "skill: list only tools the profile allows, and request tools=[] for tool-free "
-            "document profiles. A profile never grants HTTP approval. If prerequisites are "
-            "missing, assign the work that supplies them or report the gap. Use general when "
-            "no card matches."
+            "For work on supplied material, choose the profile whose x-available_profiles "
+            "card matches the intent's deliverable; use not_for to rule out neighbours. "
+            "Select a specialist profile only when its prerequisites are met for this worker, "
+            "and state the choice in the instructions. The profile supplies the worker's "
+            "allowed tools and skill automatically; do not select tools per intent. Use "
+            "max_tool_calls=0 for tool-free document profiles. A profile never grants HTTP "
+            "approval. If prerequisites are missing, assign the work that supplies them or "
+            "report the gap. Use general when no card matches."
         ),
         "x-available_profiles": [
             {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection

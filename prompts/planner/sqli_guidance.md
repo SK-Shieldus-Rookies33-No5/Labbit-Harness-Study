@@ -4,9 +4,9 @@ review procedure.
 Ask workers to record 양호 / 결함 / 미확인 with file:line evidence for each path. Do not plan
 time-based SQLi tests without a separate explicit request. Use HTTP SQLi verifier tools only
 when live testing is explicitly assigned and permitted.
-List the tool names a live HTTP SQLi task needs in tools.
-For an assigned Boolean blind-oracle path, include blind_sqli_plan and
-blind_sqli_verify in that task's tools list.
+Assign live HTTP SQLi verification to the SQLi proof profile.
+For an assigned Boolean blind-oracle path, instruct the SQLi proof worker to use the Boolean
+blind-oracle verifier.
 Before assigning a live HTTP SQLi task, compare the verifier profile's response contract with
 the target's observed normal responses: sqli_plan/sqli_verify decides only when responses are
 JSON objects with a non-empty rows array and one of its supported mutation answers, and
@@ -15,7 +15,7 @@ context were observed. If no built-in profile's contract matches, assign a task 
 REVIEW naming the observed response shape instead of
 reassigning the same profile with different sample values.
 A worker that already has its own normal feature captures can review them with
-sqli_review_captures; list that tool for it.
+sqli_review_captures (supplied by the SQLi proof profile).
 Check the route's side effects in source or configuration before considering any live replay,
 including GET requests. Do not assume an HTTP method establishes that a route is read-only.
 

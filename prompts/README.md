@@ -49,7 +49,7 @@
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
-| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `domain_procedures`, `permission_tools`, `planner_instruction`, `schema`, `worker_tool_catalog` |
+| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `domain_procedures`, `permission_tools`, `planner_instruction`, `schema` |
 | `planner/required_work_terminal.md` / `required_work_decision.md` | 위 (`spec.required_work` 가 있는 실행에만 `## Terminal reporting`·`## Decision format` 자리에 정적으로 넣음) | 없음 |
 | `planner/domain_bola.md` / `domain_file_download.md` / `domain_xss.md` / `domain_sqli.md` | 위 (`spec`의 `planner_guidance`·`scan_profiles`·메타데이터·목표 신호로 활성화된 도메인만 `## Domain procedures` 자리에 실행 고정으로 넣음; 선언·키워드 없는 일반 탐색 실행에서는 생략되고 해당 도메인 후보·작업 발생 후 `*_guidance`로 전달) | 없음 |
 | `planner/bola_guidance.md` | `planner/iterative.py` `build_decision_messages` (`metadata.planner_guidance`에 `bola` 선언 또는 BOLA/IDOR 평가 활성·후보·인벤토리 공백 신호 시 `bola_guidance` 키로 전달) | 없음 |

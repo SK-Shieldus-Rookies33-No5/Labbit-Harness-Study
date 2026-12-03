@@ -167,8 +167,8 @@ def _decision_json(
 def _intent_dict(
     intent_id: str,
     *,
-    tools: list[str],
     target: str,
+    profile_id: str = "general",
     max_steps: int = 5,
     max_tool_calls: int = 6,
 ) -> dict[str, Any]:
@@ -177,7 +177,7 @@ def _intent_dict(
         "intent": f"Inspect {target}",
         "task": f"Probe {target}",
         "instructions": "Use assigned tools and report findings with exact quotes.",
-        "tools": tools,
+        "profile_id": profile_id,
         "max_steps": max_steps,
         "max_tool_calls": max_tool_calls,
         "target": target,
@@ -208,7 +208,6 @@ def test_harness_run_iterative_with_opt_in_http_proxy_end_to_end(tmp_path: Path)
                         [
                             _intent_dict(
                                 "w_proxy",
-                                tools=["http_request", "http_send", "report_finding"],
                                 target=base_url,
                             )
                         ],
@@ -339,7 +338,7 @@ def test_harness_run_iterative_default_tools_persist_durable_traffic_without_pro
                     return _decision_json(
                         "continue",
                         "Direct HTTP check",
-                        [_intent_dict("w_direct", tools=["http_request"], target=base_url)],
+                        [_intent_dict("w_direct", target=base_url)],
                     )
                 return _decision_json("complete", "done")
             if not any(m.role == "tool" for m in messages):
@@ -388,7 +387,7 @@ def test_run_manager_background_proxy_runs_isolate_and_close_resources(tmp_path:
                     return _decision_json(
                         "continue",
                         "Manager probe",
-                        [_intent_dict("w_mgr", tools=["http_request"], target=base_url)],
+                        [_intent_dict("w_mgr", target=base_url)],
                     )
                 return _decision_json("complete", "done")
             if not any(m.role == "tool" for m in messages):
@@ -452,7 +451,7 @@ def test_custom_tools_preserve_prior_behavior(tmp_path: Path) -> None:
                 return _decision_json(
                     "continue",
                     "Use custom tool",
-                    [_intent_dict("w_cust", tools=["echo_custom"], target="custom")],
+                    [_intent_dict("w_cust", target="custom")],
                 )
             return _decision_json("complete", "done")
         if not any(m.role == "tool" for m in messages):
@@ -487,7 +486,6 @@ def test_initial_engine_reports_redact_objective_and_finding_secrets(tmp_path: P
                         [
                             _intent_dict(
                                 "w_red",
-                                tools=["http_request", "report_finding"],
                                 target=base_url,
                             )
                         ],
@@ -573,7 +571,6 @@ def test_run_manager_search_update_report_revalidate_and_exports(tmp_path: Path)
                         [
                             _intent_dict(
                                 "w_hdr",
-                                tools=["http_request", "report_finding"],
                                 target=base_url,
                             )
                         ],

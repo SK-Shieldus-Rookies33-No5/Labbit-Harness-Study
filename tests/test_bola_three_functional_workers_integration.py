@@ -98,7 +98,6 @@ def test_two_reviewed_gets_run_while_alias_post_lead_stays_unassessed():
             "intent": "verify transfer detail", "task": "compare transfer objects",
             "instructions": "Use reviewed transfer source", "max_steps": 8,
             "max_tool_calls": 8,
-            "tools": ["http_request", "auth_context_handoff", "bola_verify_case"],
         }],
         "permission_requests": [
             {"tool": "http_request", "method": "GET",

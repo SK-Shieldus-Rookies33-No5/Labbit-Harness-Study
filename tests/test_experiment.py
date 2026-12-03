@@ -74,6 +74,45 @@ def mutated(**changes):
     return data
 
 
+def test_general_only_worker_profiles_reject_specialist_guidance(tmp_path):
+    # T20: general no longer carries sqli tools, so sqli guidance needs sqli_proof.
+    with pytest.raises(ExperimentError, match=r"\$\.worker_profiles.*must include sqli_proof"):
+        load_experiment(
+            write(tmp_path, mutated(worker_profiles=["general"], planner_guidance=["sqli"]))
+        )
+    cfg = load_experiment(write(tmp_path, mutated(planner_guidance=["sqli"]), "omitted.json"))
+    assert cfg.worker_profiles is None
+    assert cfg.planner_guidance == ("sqli",)
+
+
+_GUIDANCE_PROFILE = {
+    "bola": "bola_idor",
+    "sqli": "sqli_proof",
+    "xss": "xss_proof",
+    "file_download": "file_download_proof",
+}
+
+
+@pytest.mark.parametrize(
+    "path", sorted((ROOT / "experiments").glob("*.json")), ids=lambda p: p.name
+)
+def test_every_shipped_experiment_loads_with_guidance_profiles(path):
+    # T22
+    try:
+        cfg = load_experiment(path)
+    except ExperimentError as exc:
+        if "existing sqlmap.py" not in str(exc):
+            raise
+        # private sqlmap path is machine-specific; check the declared pair from the raw JSON
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for family in raw.get("planner_guidance", []):
+            assert _GUIDANCE_PROFILE[family] in raw["worker_profiles"]
+        return
+    if cfg.worker_profiles is not None:
+        for family in cfg.planner_guidance:
+            assert _GUIDANCE_PROFILE[family] in cfg.worker_profiles
+
+
 def test_bola_coverage_requires_selected_bola_profile(tmp_path):
     coverage = {"bola": {"methods": ["GET"]}}
     with pytest.raises(ExperimentError, match=r"\$\.worker_profiles.*bola_idor"):
@@ -151,6 +190,9 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
     class Model:
         worker_tools = None
 
+        def __init__(self, profile_id="sqli_proof"):
+            self.profile_id = profile_id
+
         def complete(self, messages, tools):
             try:
                 state = json.loads(messages[-1].content)
@@ -160,9 +202,9 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
                 answer = {"summary": "No scan performed", "objective_outcome": "incomplete"}
             elif isinstance(state, dict) and state.get("round_index") == 1:
                 answer = {"action": "continue", "summary": "proof", "intents": [{
-                    "id": "proof", "profile_id": "sqli_proof", "intent": "proof",
+                    "id": "proof", "profile_id": self.profile_id, "intent": "proof",
                     "task": "inspect available tools", "instructions": "no scan",
-                    "tools": [], "max_steps": 2, "max_tool_calls": 1,
+                    "max_steps": 2, "max_tool_calls": 1,
                 }]}
             elif isinstance(state, dict) and "round_index" in state:
                 answer = {"action": "complete", "proposed_outcome": "achieved",
@@ -173,10 +215,14 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
             return ModelResponse(Message("assistant", json.dumps(answer) if isinstance(answer, dict)
                                          else answer), FinishReason.STOP)
 
-    model = Model()
+    model = Model("sqli_proof")
     run_experiment(load_experiment(write(tmp_path, data)), model=model,
                    auto_approve_in_scope=True, capture_model_exchanges=False)
-    assert model.worker_tools == {"sqlmap_sqli_scan"}
+    assert "sqlmap_sqli_scan" in model.worker_tools
+    general = Model("general")
+    run_experiment(load_experiment(write(tmp_path, data, "general.json")), model=general,
+                   auto_approve_in_scope=True, capture_model_exchanges=False)
+    assert "sqlmap_sqli_scan" not in (general.worker_tools or set())
 
 
 def test_objective_env_values_reach_model_but_not_effective_config(tmp_path, monkeypatch):
@@ -242,11 +288,11 @@ class Scripted:
                     "intents": [
                         {
                             "id": "probe",
+                            "profile_id": "general",
                             "intent": "probe",
                             "target": f"{self.base}/",
                             "task": "look",
                             "instructions": "answer without tools",
-                            "tools": ["http_request"],
                             "max_steps": 2,
                             "max_tool_calls": 1,
                         }
@@ -388,12 +434,13 @@ def test_shipped_run_path_resumes_A_B_C_with_pinned_documents(tmp_path):
                 decision = json.loads(response.message.content)
                 decision["intents"].extend([
                     {"id": "B", "intent": "compare", "task": "compare pinned inputs",
-                     "instructions": "compare", "tools": [], "max_steps": 2,
+                     "instructions": "compare", "max_steps": 2,
                      "max_tool_calls": 0, "profile_id": "document_comparison",
                      "inputs": ["before", "after"]},
                     {"id": "C", "intent": "summarize A", "task": "summarize A",
-                     "instructions": "summarize", "tools": [], "max_steps": 2,
-                     "max_tool_calls": 0, "depends_on": ["probe"]},
+                     "instructions": "summarize", "max_steps": 2,
+                     "max_tool_calls": 0, "profile_id": "general",
+                     "depends_on": ["probe"]},
                 ])
                 return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
             response = super().complete(messages, tools)
@@ -1494,11 +1541,15 @@ def test_planner_guidance_schema_validation_and_propagation(tmp_path):
             load_experiment(write(tmp_path, mutated(planner_guidance=bad_value), f"bad{idx}.json"))
         assert "$.planner_guidance" in str(caught.value)
 
-    # Cross-validation against narrowed worker_profiles (general-only still allows any family).
-    general_only = load_experiment(
-        write(tmp_path, mutated(worker_profiles=["general"], planner_guidance=["sqli"]), "gen.json")
-    )
-    assert general_only.planner_guidance == ("sqli",)
+    # Cross-validation against worker_profiles: general alone no longer permits specialist families.
+    with pytest.raises(ExperimentError, match=r"\$\.worker_profiles.*sqli_proof"):
+        load_experiment(
+            write(
+                tmp_path,
+                mutated(worker_profiles=["general"], planner_guidance=["sqli"]),
+                "gen.json",
+            )
+        )
     for idx, profiles in enumerate([["xss_proof"], ["general", "sqli_proof"]]):
         with pytest.raises(ExperimentError, match=r"\$\.worker_profiles.*bola_idor"):
             load_experiment(
@@ -1532,7 +1583,7 @@ def test_planner_guidance_schema_validation_and_propagation(tmp_path):
             tmp_path,
             mutated(
                 objective="Run the configured read-only check on {base_url}/api/items.",
-                worker_profiles=["general"],
+                worker_profiles=["general", "sqli_proof"],
                 planner_guidance=["sqli"],
             ),
             "neutral.json",
@@ -1551,7 +1602,7 @@ def test_planner_guidance_schema_validation_and_propagation(tmp_path):
 def test_lab_sqli_one_api_general_uses_planner_guidance_without_sqli_objective_keywords():
     from base_harness.planner.iterative import _SQLI_OBJECTIVE
 
-    for filename in ("lab-sqli-one-api-general.json", "lab-sqli-one-api.json"):
+    for filename in ("lab-sqli-one-api.json",):
         cfg = load_experiment(ROOT / "experiments" / filename)
         assert cfg.planner_guidance == ("sqli",)
         assert _SQLI_OBJECTIVE.search(cfg.objective) is None

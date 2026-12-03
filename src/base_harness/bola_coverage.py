@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
+from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.types import (
@@ -39,6 +41,38 @@ def observed_get_candidate_id(
         ensure_ascii=False, separators=(",", ":"),
     )
     return "bola_" + hashlib.sha256(material.encode()).hexdigest()[:16]
+
+
+_NON_MUTATING_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def bola_case_mutates(
+    intent_id: str,
+    intent_tools: tuple[str, ...],
+    candidate: BolaApiCandidate,
+    permission_requests: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]],
+    permission_intents: Mapping[int, tuple[str, ...]],
+) -> bool:
+    """Whether a BOLA intent bound to `candidate` is a mutating POST case.
+
+    The planner no longer selects tools, so this reads the candidate and the permissions
+    mapped to the intent: a POST candidate that is an observed POST (authorised through the
+    operator registry, not necessarily a planner permission) or that has a mapped non-read
+    permission. Harness-stamped tools (http_send, bola_observed_post_case) still count.
+    """
+    if candidate.method != "POST":
+        return False
+    if "http_send" in intent_tools or "bola_observed_post_case" in intent_tools:
+        return True
+    if candidate.source_kind == "observed_post":
+        return True
+    return any(
+        intent_id in ids
+        and index < len(permission_requests)
+        and str(permission_requests[index].get("method", "")).upper()
+        not in _NON_MUTATING_METHODS
+        for index, ids in permission_intents.items()
+    )
 
 
 def observed_get_source_ready(candidate: BolaApiCandidate) -> bool:
@@ -108,8 +142,12 @@ def get_read_investigated(
     summaries = {summary.intent_id: summary for summary in state.summaries}
     for decision in state.decisions:
         for intent in decision.intents:
+            # Harness-stamped read stages carry bola_verify_case; an unstamped bola_idor
+            # intent (a first free selection no stage branch stamped) gets the whole
+            # profile, which includes it.
             if (intent.bola_candidate_id != candidate.candidate_id
-                    or "bola_verify_case" not in intent.tools):
+                    or ("bola_verify_case" not in intent.tools
+                        and not (not intent.tools and intent.profile_id == "bola_idor"))):
                 continue
             summary = summaries.get(intent.id)
             if summary is None:

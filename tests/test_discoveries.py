@@ -7,7 +7,6 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from test_engine import _intent_dict
 from test_planner_conditional_guidance import NEUTRAL, _decision, _payload, _state, _summary
 from test_planner_worker_tool_catalog import _default_registry
 
@@ -53,6 +52,19 @@ def test_tool_returns_a_stable_id_and_is_in_the_default_catalog():
     assert out.content == f"discovery recorded: {IN.discovery_id}"
     assert _call(args).content == out.content
     assert "record_discovery" in _default_registry().names()
+
+
+def test_planner_prompt_tells_it_to_instruct_workers_to_record_discoveries():
+    from test_planner_conditional_guidance import _BASE_SYSTEM
+
+    assert (
+        "Instruct a discovery worker to call record_discovery when it surfaces hosts, paths "
+        "or parameters beyond its assignment." in _BASE_SYSTEM
+    )
+    # The general worker profile actually carries the tool the planner is told to rely on.
+    from base_harness.worker_profiles import load_snapshot
+
+    assert "record_discovery" in load_snapshot().profiles["general"].allowed_tools
 
 
 @pytest.mark.parametrize(
@@ -140,7 +152,11 @@ def _parse(state, *ids):
         name="read", description="read", parameters={"type": "object", "properties": {}},
         handler=lambda args: None,
     ))
-    intent = {**_intent_dict("i2"), "discovery_ids": list(ids)}
+    intent = {
+        "id": "i2", "profile_id": "general", "intent": "Explore i2", "task": "Execute i2",
+        "instructions": "Specialist instructions for i2", "max_steps": 3, "max_tool_calls": 2,
+        "target": "", "discovery_ids": list(ids),
+    }
     content = json.dumps({"action": "continue", "summary": "next", "intents": [intent]})
     return Planner(ScriptedClient([]), registry).parse_decision(
         ObjectiveSpec("offline"), content, state

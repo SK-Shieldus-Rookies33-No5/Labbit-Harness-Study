@@ -55,7 +55,7 @@ class Planner:
         self.revision_calls = 0
 
     def decide(self, *_args, **_kwargs):
-        a = IntentTask("A", "do A", "A task", "A instructions", ("http_request",), 2, 1)
+        a = IntentTask("A", "do A", "A task", "A instructions", (), 2, 1)
         b = IntentTask(
             "B",
             "compare B",
@@ -396,7 +396,7 @@ def test_permission_mapping_without_requests_is_planner_error():
     decision = {
         "action": "continue", "summary": "x",
         "intents": [{"id": "x", "intent": "x", "task": "x", "instructions": "x",
-                     "tools": [], "max_steps": 1, "max_tool_calls": 0}],
+                     "profile_id": "general", "max_steps": 1, "max_tool_calls": 0}],
         "permission_intents": {"0": ["x"]},
     }
     with pytest.raises(PlanningError, match="permission request"):
@@ -871,6 +871,36 @@ def test_unmapped_tool_free_intent_resumes_after_approval(tmp_path):
         assert worker.calls == ["B", "A", "C", "D"] or worker.calls == ["B", "A", "D", "C"]
         assert result.stop_reason.value == "permission_recovery_completed"
         assert "D" not in result.skipped_intent_ids
+    finally:
+        manager.shutdown()
+
+
+def test_denial_blocks_mapped_and_dependent_intents_without_planner_selected_tools(tmp_path):
+    # Intents carry no planner-selected tools; the mapping alone decides what is blocked.
+    manager, spec, docs, planner, worker = setup(tmp_path)
+    decide = planner.decide
+
+    def with_unmapped_tool_user(*args, **kwargs):
+        decision = decide(*args, **kwargs)
+        assert all(item.tools == () for item in decision.intents)
+        extra = IntentTask("E", "do E", "E task", "E instructions", (), 2, 1)
+        return replace(decision, intents=(*decision.intents, extra))
+
+    planner.decide = with_unmapped_tool_user
+    spec = replace(spec, constraints=replace(spec.constraints, max_intents_per_round=4))
+    try:
+        manager.start_run(spec, run_id="run", documents=docs)
+        result = manager.get_result("run")
+        # A (mapped) and C (depends on A) wait for the revised approval and then run in
+        # order; the unmapped tool-using E is not blocked and still runs.
+        assert worker.calls[0] == "B"
+        assert worker.calls.index("A") < worker.calls.index("C")
+        assert sorted(worker.calls) == ["A", "B", "C", "E"]
+        assert planner.revision_calls == 1
+        assert result.stop_reason.value == "permission_recovery_completed"
+        _receipts, events, _decision = public_evidence(tmp_path, "run")
+        permissions = [item["data"] for item in events if item["event"] == "permission_decision"]
+        assert [item["approved"] for item in permissions] == [False, True]
     finally:
         manager.shutdown()
 

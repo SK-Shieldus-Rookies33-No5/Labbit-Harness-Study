@@ -240,7 +240,11 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
-from base_harness.worker_profiles import CapabilitySnapshot, WorkerProfileDefinition
+from base_harness.worker_profiles import (
+    CapabilitySnapshot,
+    WorkerProfileDefinition,
+    effective_tools,
+)
 from base_harness.xss_fire import XssFireStore
 
 
@@ -775,7 +779,20 @@ def _task_tooling(
     public: ToolCatalog,
     executor: DefaultToolExecutor,
     private_sqlmap_tool: ToolSpec | None = None,
+    *,
+    derive_from_profile: bool = False,
 ) -> tuple[ToolCatalog, ToolExecutor]:
+    """Worker catalog and executor for one task.
+
+    `derive_from_profile=True` (iterative workers): the planner never selects tools, so
+    `names` is empty unless the harness stamped a narrower stage set; a zero tool budget gives
+    an empty catalog and otherwise the profile's tools (narrowed by `names`) intersected with
+    the registry. `False` (one-shot `_run_plan`) keeps the original semantics: `names` is
+    the task's own list and an empty list means no public tools.
+    """
+    if derive_from_profile and budget <= 0:
+        empty = RestrictedCatalog(public, ())
+        return empty, RestrictedExecutor(executor, empty)
     if budget > 0 and profile.private_tools:
         if names or not isinstance(executor, DefaultToolExecutor):
             raise ValueError("private tools require empty public tools and the scoped executor")
@@ -788,7 +805,11 @@ def _task_tooling(
             raise ValueError("private tool is not eligible for this profile")
         catalog = PrivateTextCatalog(tools)
         return catalog, executor.with_catalog(catalog)
-    assigned = profile.tools_for(names)
+    assigned = (
+        effective_tools(profile, names, public.names())
+        if derive_from_profile
+        else profile.tools_for(names)
+    )
     if (profile.id == "bola_idor" and "auth_context_handoff" in public.names()
         and "auth_context_handoff" in (profile.allowed_tools or ())
         and "auth_context_handoff" not in assigned):
@@ -1460,6 +1481,8 @@ class Harness:
             self._registry,
             limits=limits,
             loop_limits=self._config.loop,
+            # Same run snapshot as _run_plan (custom-tools harnesses get unrestricted general).
+            snapshot=self._capability_snapshot(),
             output_guard=self._output_guard,
         ).plan(objective)
 
@@ -1485,9 +1508,26 @@ class Harness:
         return merged
 
     def _capability_snapshot(self) -> CapabilitySnapshot:
-        """Capability files on disk, limited to the profiles selected for this run."""
-        return worker_profiles.restrict_snapshot(
+        """Capability files on disk, limited to the profiles selected for this run.
+
+        A harness built with caller-supplied `tools` runs those tools under `general`, which
+        the shipped general.json would filter out. For such harnesses only, `general` is
+        made unrestricted (allowed_tools=None) in this run's copy. Planner, worker and
+        one-shot path all read this one snapshot, so permission scoping, mapping validation
+        and worker catalogs agree. The digest still names the files on disk (as with
+        restrict_snapshot); production harnesses (`tools=None`) always enforce general.json.
+        """
+        snapshot = worker_profiles.restrict_snapshot(
             worker_profiles.load_snapshot(), self._worker_profile_ids
+        )
+        if self._custom_tools is None or "general" not in snapshot.profiles:
+            return snapshot
+        return replace(
+            snapshot,
+            profiles=MappingProxyType({
+                **snapshot.profiles,
+                "general": replace(snapshot.profiles["general"], allowed_tools=None),
+            }),
         )
 
     @staticmethod
@@ -1534,6 +1574,8 @@ class Harness:
                     artifact_root=directory / "sqlmap", max_request_cap=self._private_sqlmap[1],
                     timeout_s=self._private_sqlmap[2],
                 ) if self._private_sqlmap else None),
+                # One-shot plans still list tools per task (plan_system.md); unchanged.
+                derive_from_profile=False,
             )
             output = self._run(
                 task.task,
@@ -4047,6 +4089,7 @@ class _LoopIntentWorker:
             self._registry,
             self._executor,
             self._private_sqlmap_tool,
+            derive_from_profile=True,
         )
         pinned_texts: tuple[str, ...] = ()
         if intent.inputs:

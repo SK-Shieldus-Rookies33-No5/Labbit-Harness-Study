@@ -360,7 +360,7 @@ def test_planner_validator_accepts_more_intents_than_per_round_cap():
             "intent": "x",
             "task": "t",
             "instructions": "i",
-            "tools": [],
+            "profile_id": "general",
             "max_steps": 1,
             "max_tool_calls": 0,
         }
@@ -773,13 +773,15 @@ def _tool_calls(call_id: str, name: str, args: dict[str, Any]) -> ModelResponse:
     )
 
 
-def _intent_json(intent_id: str, *, tools: list[str], steps: int = 3, calls: int = 0) -> dict:
+def _intent_json(
+    intent_id: str, *, profile_id: str = "general", steps: int = 3, calls: int = 0
+) -> dict:
     return {
         "id": intent_id,
         "intent": f"Explore {intent_id}",
         "task": f"Do {intent_id}",
         "instructions": "inspect",
-        "tools": tools,
+        "profile_id": profile_id,
         "max_steps": steps,
         "max_tool_calls": calls,
     }
@@ -792,7 +794,7 @@ def _stalled_planner(payload: dict[str, Any]) -> ModelResponse:
             {
                 "action": "continue",
                 "summary": f"round {r}",
-                "intents": [_intent_json(f"try_{r}", tools=[], steps=1, calls=0)],
+                "intents": [_intent_json(f"try_{r}", steps=1, calls=0)],
             }
         )
     )
@@ -954,7 +956,7 @@ def test_terminal_assessment_is_tool_free_after_tool_budget_exhaustion(tmp_path:
     decision = {
         "action": "continue",
         "summary": "Read the fixture",
-        "intents": [_intent_json("fixture", tools=["record"], steps=2, calls=1)],
+        "intents": [_intent_json("fixture", steps=2, calls=1)],
     }
     model = _Model(
         lambda _: _text(json.dumps(decision)),
@@ -983,7 +985,7 @@ def test_plan003_tool_errors_are_visible_to_planner_and_not_counted_as_progress(
                 {
                     "action": "continue",
                     "summary": f"retry {r}",
-                    "intents": [_intent_json(f"probe_{r}", tools=["probe"], steps=3, calls=2)],
+                    "intents": [_intent_json(f"probe_{r}", steps=3, calls=2)],
                 }
             )
         )
@@ -1624,9 +1626,9 @@ def test_plan001_end_to_end_decision_exceeding_remaining_total_steps_no_longer_f
         r = payload["round_index"]
         if r == 1:
             intents = [
-                _intent_json("probe_a", tools=[], steps=4, calls=0),
-                _intent_json("probe_b", tools=[], steps=4, calls=0),
-                _intent_json("probe_c", tools=[], steps=4, calls=0),
+                _intent_json("probe_a", steps=4, calls=0),
+                _intent_json("probe_b", steps=4, calls=0),
+                _intent_json("probe_c", steps=4, calls=0),
             ]
             return _text(json.dumps({"action": "continue", "summary": "wide", "intents": intents}))
         return _text(json.dumps({"action": "complete", "proposed_outcome": "achieved",
@@ -1781,7 +1783,7 @@ def test_finalize_payload_includes_required_work_status():
 def _intent_item(intent_id: str, **overrides: Any) -> dict[str, Any]:
     return {
         "id": intent_id, "intent": "x", "task": "t", "instructions": "i",
-        "tools": [], "max_steps": 1, "max_tool_calls": 0, **overrides,
+        "profile_id": "general", "max_steps": 1, "max_tool_calls": 0, **overrides,
     }
 
 
@@ -1869,10 +1871,7 @@ def test_validate_decision_reports_multiple_errors_at_once():
         "summary": "s",
         "proposed_outcome": "achieved",
         "intents": [
-            _intent_item(
-                "dl", profile_id="file_download_proof",
-                tools=["http_request", "browser_login"], max_tool_calls=2,
-            ),
+            _intent_item("dl", profile_id="file_download_proof", max_tool_calls=2),
             _intent_item("dl"),
         ],
         "permission_requests": [
@@ -1883,12 +1882,12 @@ def test_validate_decision_reports_multiple_errors_at_once():
     with pytest.raises(PlannerError) as caught:
         planner.parse_decision(spec, json.dumps(bad))
     message = str(caught.value)
-    assert message.startswith("4 decision errors: (1) ")
+    assert message.startswith("3 decision errors: (1) ")
     for expected in (
         "only a terminal decision proposes an outcome",
-        "permission mapping must name intents selecting its tool",
+        "permission request 0 (http_request) must map only to tool-using intents "
+        "whose profile provides that tool",
         "duplicate intent IDs in decision",
-        "intent dl: tools not allowed by profile file_download_proof: browser_login.",
     ):
         assert expected in message, expected
 
@@ -1916,7 +1915,7 @@ def test_validate_decision_reports_multiple_errors_at_once():
     assert decision.action is PlannerAction.COMPLETE
     correction = model.calls[1][0][-1]
     assert correction.role == "user"
-    assert "4 decision errors" in correction.content
+    assert "3 decision errors" in correction.content
     assert "Fix every listed error; keep valid fields unchanged." in correction.content
     assert "preserve the objective and scope" not in correction.content
 

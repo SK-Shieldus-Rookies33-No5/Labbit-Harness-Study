@@ -56,7 +56,6 @@ def _decision(
     action: str,
     *,
     intent_id: str = "",
-    tools: tuple[str, ...] = (),
     candidate_id: str = "",
     target: str = "",
     max_tool_calls: int = 2,
@@ -68,7 +67,7 @@ def _decision(
             "intent": f"Check {intent_id}",
             "task": f"Execute {intent_id}",
             "instructions": "Use only the named tools and record their actual results.",
-            "tools": list(tools),
+            "profile_id": "general",
             "max_steps": 3,
             "max_tool_calls": max_tool_calls,
             "target": target or (SEED_URL if intent_id == "discover" else ""),
@@ -264,7 +263,7 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
             round_index = state["round_index"]
             if round_index == 1:
                 return _decision(
-                    "continue", intent_id="discover", tools=("http_request", "xss_surface_map")
+                    "continue", intent_id="discover"
                 )
             rows = {item["candidate_id"]: item for item in state["input_candidates"]}
             assert set(rows) == {item["candidate_id"] for item in candidates}
@@ -288,7 +287,6 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
                 return _decision(
                     "continue",
                     intent_id="keyword",
-                    tools=("inspect_candidate",),
                     candidate_id=candidates[0]["candidate_id"],
                     target=SEARCH_URL,
                 )
@@ -306,7 +304,6 @@ def test_surface_map_candidates_reach_next_planner_round_and_both_get_checked(
                 return _decision(
                     "continue",
                     intent_id="board_id",
-                    tools=("inspect_candidate",),
                     candidate_id=candidates[1]["candidate_id"],
                     target=DETAIL_URL,
                 )
@@ -389,7 +386,7 @@ def test_candidate_assessment_requires_a_probe_of_the_selected_parameter(
             assert state is not None
             if state["round_index"] == 1:
                 return _decision(
-                    "continue", intent_id="discover", tools=("http_request", "xss_surface_map")
+                    "continue", intent_id="discover"
                 )
             if state["round_index"] == 2:
                 assert {item["candidate_id"] for item in state["input_candidates"]} == {
@@ -399,7 +396,6 @@ def test_candidate_assessment_requires_a_probe_of_the_selected_parameter(
                 return _decision(
                     "continue",
                     intent_id="keyword",
-                    tools=("http_request", "inspect_candidate"),
                     candidate_id=candidate["candidate_id"],
                     target=SEARCH_URL,
                     max_tool_calls=3,
@@ -493,7 +489,7 @@ def test_invalid_surface_map_candidate_is_not_promoted(tmp_path: Path, failure: 
             assert state is not None
             if state["round_index"] == 1:
                 return _decision(
-                    "continue", intent_id="discover", tools=("http_request", "xss_surface_map")
+                    "continue", intent_id="discover"
                 )
             assert state["input_candidates"] == []
             return _decision("complete")

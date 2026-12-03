@@ -729,7 +729,7 @@ def _routing_models(sent):
         intents = [
             {
                 "id": pid, "profile_id": pid, "task": f"Do {pid} {leak}",
-                "instructions": "Report.", "tools": [], "max_steps": 2,
+                "instructions": "Report.", "max_steps": 2,
                 "max_tool_calls": 0, "intent": "check",
             }
             for pid in ("sqli_proof", "document_summary", "general")

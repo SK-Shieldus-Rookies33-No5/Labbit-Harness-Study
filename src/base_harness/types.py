@@ -774,6 +774,8 @@ class IntentTask:
     depends_on: tuple[str, ...] = ()
     bola_candidate_id: str = ""  # 선택한 관찰 API 후보; 실행 승인이나 검증 판정이 아니다.
     discovery_ids: tuple[str, ...] = ()  # 이 intent가 이어받는 워커 발견 기록.
+    # Declared XSS verification chain (xss_proof only); empty when none was declared.
+    xss_chain: str = ""
 
 
 class PlannerAction(StrEnum):

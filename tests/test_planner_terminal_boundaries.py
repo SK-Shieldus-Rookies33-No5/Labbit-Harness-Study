@@ -6,7 +6,8 @@ from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 
 import pytest
-from test_engine import _decision_json, _intent_dict, _text
+from test_engine import _decision_json, _text
+from test_engine import _intent_dict as _engine_intent_dict
 from test_planner_round_diagnostics import _call, _manager, _spec, _terminal
 from test_time_budgets import TIMED, FakeClock, FakeWorker
 
@@ -27,6 +28,16 @@ from base_harness.types import (
     ObjectiveSpec,
     RunLifecycleStatus,
 )
+
+
+def _intent_dict(intent_id, **kwargs):
+    """Engine intent fixture without harness-owned tools; profile selects the tools."""
+    kwargs.pop("tools", None)
+    item = _engine_intent_dict(intent_id, **kwargs)
+    item.pop("tools", None)
+    item.setdefault("profile_id", "general")
+    return item
+
 
 COMPLETE = _decision_json("complete", "done")
 CONTINUE = _decision_json("continue", "go", [_intent_dict("write", tools=[], max_steps=1)])

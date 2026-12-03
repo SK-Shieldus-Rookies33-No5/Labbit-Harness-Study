@@ -107,7 +107,27 @@ _POST_STORED_REQUIRED = frozenset({
     "http_request", "http_send", "xss_probe_plan",
     "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
 })
+_NICKNAME_STORED_REQUIRED = frozenset({
+    "http_request", "http_send", "xss_browser_observe", "xss_verify_stored",
+})
 _VERIFIERS = frozenset({"xss_verify_reflected", "xss_verify_dom"})
+# Tools each planner-declared xss_chain needs. The planner only names the chain; the harness
+# stamps these (plus support tools) on the intent. Keys mirror planner.iterative.XSS_CHAINS
+# (a test pins the equality; this module may import only base_harness.types).
+# delayed_fire maps to nothing: the worker keeps the whole xss_proof profile (xss_fire_*).
+CHAIN_TOOLS: dict[str, frozenset[str]] = {
+    "reflected_get": _REQUIRED_TOOLS | {"xss_verify_reflected"},
+    "dom_get": _REQUIRED_TOOLS | {"xss_verify_dom"},
+    "reflected_form_post": _POST_FORM_REQUIRED,
+    "reflected_raw_post": _POST_RAW_REQUIRED,
+    "stored_post": _POST_STORED_REQUIRED,
+    "stored_nickname_post": _NICKNAME_STORED_REQUIRED,
+    "stored_get": _POST_STORED_REQUIRED - {"http_send"},
+    "delayed_fire": frozenset(),
+}
+_UNDECLARED_POST_TOOLS = frozenset({
+    "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
+})
 _REFLECTED_DOM_PROOF_TOOLS = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_verify_reflected",
     "xss_verify_dom", "xss_send_marker_post", "xss_send_planned_post",
@@ -203,7 +223,20 @@ def xss_workflow_issue(
         return None
     fitted = {item.id: item for item in fitted_intents} if fitted_intents is not None else None
     for original in decision.intents:
-        selected = set(original.tools)
+        selected = set(original.tools) or set(CHAIN_TOOLS.get(original.xss_chain, ()))
+        if (
+            not selected and not original.xss_chain and original.profile_id == "xss_proof"
+            and any(
+                request.get("tool") in _UNDECLARED_POST_TOOLS
+                and original.id in decision.permission_intents.get(index, ())
+                for index, request in enumerate(decision.permission_requests)
+            )
+        ):
+            return original.id, "xss_workflow_plan", (
+                "XSS POST permissions are mapped to this intent but it has no xss_chain; "
+                "declare xss_chain (reflected_form_post, reflected_raw_post, stored_post, "
+                "or stored_nickname_post) so the worker receives that chain's tools."
+            )
         if not selected.intersection(_VERIFICATION_TOOLS):
             continue
         if original.profile_id != "xss_proof":
@@ -272,9 +305,7 @@ def xss_workflow_issue(
                 )
             form_marker = "xss_send_marker_post" in selected
             if nickname_stored:
-                required = {
-                    "http_request", "http_send", "xss_browser_observe", "xss_verify_stored",
-                }
+                required = _NICKNAME_STORED_REQUIRED
             elif generic_stored:
                 required = _POST_STORED_REQUIRED
             else:

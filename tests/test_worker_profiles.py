@@ -4,14 +4,17 @@ import json
 from pathlib import Path
 
 import pytest
+from test_planner_worker_tool_catalog import _default_registry, _wide_registry
 
 from base_harness import worker_profiles
 from base_harness.app import _profile_instructions
-from base_harness.config import LoopLimits
+from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.model import ScriptedClient
 from base_harness.planner import Planner
-from base_harness.planner.iterative import decision_schema
+from base_harness.planner.iterative import build_decision_messages, compute_budgets, decision_schema
+from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import ToolRegistry
+from base_harness.tools.executor import DefaultToolExecutor
 
 
 @pytest.fixture
@@ -47,14 +50,33 @@ def test_planners_share_selection_cards():
     task = Planner(ScriptedClient([]), registry)._schema()["properties"]["tasks"]["items"]
     intent = decision_schema(registry, LoopLimits(), 1)["properties"]["intents"]["items"]
     field = task["properties"]["profile_id"]
-    assert field == intent["properties"]["profile_id"]
+    iterative = intent["properties"]["profile_id"]
+    snapshot = worker_profiles.load_snapshot()
+    # The one-shot field is the shared field itself; the iterative field adds what each
+    # profile's worker has in this run to the same cards (and a note saying so).
+    assert field == worker_profiles.planner_profile_field(snapshot)
+    varying = ("description", "x-available_profiles")
+    assert {k: v for k, v in iterative.items() if k not in varying} == {
+        k: v for k, v in field.items() if k not in varying
+    }
+    bare_cards = [
+        {k: v for k, v in card.items() if k != "tools"}
+        for card in iterative["x-available_profiles"]
+    ]
+    assert bare_cards == field["x-available_profiles"]
+    assert all("tools" in c for c in iterative["x-available_profiles"])
+    assert all("tools" not in c for c in field["x-available_profiles"])
+    assert iterative["description"].startswith(field["description"])
+    assert "you do not select them" in iterative["description"]
     cards = {c["id"]: c for c in field["x-available_profiles"]}
     assert "reporting_audit" not in field["enum"]
     assert cards.keys() == set(field["enum"])
     assert cards["document_summary"]["deliverable"] != cards["document_comparison"]["deliverable"]
     for name in ("document_summary", "document_comparison", "capture_graph_review"):
         assert worker_profiles.select_profile(name).tools_for(("read_file",)) == ()
-    assert "list only tools the profile allows" in field["description"]
+    assert "do not select tools per intent" in field["description"]
+    assert "Use max_tool_calls=0 for tool-free document profiles." in field["description"]
+    assert "list only tools the profile allows" not in field["description"]
     assert "A profile never grants HTTP approval." in field["description"]
 
 
@@ -239,6 +261,10 @@ def test_snapshot_records_referenced_skill_hashes(roots: tuple[Path, Path]) -> N
 
 
 def test_profile_disallowed_tool_is_rejected_not_dropped():
+    """One-shot plans still carry per-task tools, so their profile limit rejects, not drops.
+
+    The iterative planner never selects tools: a `tools` key is a schema error there.
+    """
     from base_harness.planner import PlannerError
     from base_harness.types import ObjectiveSpec, ToolResult, ToolSpec
 
@@ -255,23 +281,186 @@ def test_profile_disallowed_tool_is_rejected_not_dropped():
         "tools": ["http_request", "browser_login", "file_download_verify"],
         "max_steps": 5, "max_tool_calls": 5,
     }
-    decision = {"action": "continue", "summary": "verify", "intents": [item]}
-    with pytest.raises(PlannerError) as caught:
-        planner.parse_decision(ObjectiveSpec("download"), json.dumps(decision))
+    task = {k: v for k, v in item.items() if k != "intent"}
+    with pytest.raises(PlannerError, match="task dl: tools not allowed by profile") as caught:
+        planner.parse("download", json.dumps({"tasks": [task]}))
     message = str(caught.value)
-    assert "intent dl: tools not allowed by profile file_download_proof: browser_login." in message
+    assert "tools not allowed by profile file_download_proof: browser_login." in message
     assert "allows only: http_request, http_extract" in message
     assert "use profile general" in message
-    task = {k: v for k, v in item.items() if k != "intent"}
-    with pytest.raises(PlannerError, match="task dl: tools not allowed by profile"):
-        planner.parse("download", json.dumps({"tasks": [task]}))
     # Within the profile, or under general (allowed_tools=null), nothing is rejected.
-    ok = {**item, "tools": ["http_request", "file_download_verify"]}
-    parsed = planner.parse_decision(
-        ObjectiveSpec("download"), json.dumps({**decision, "intents": [ok]})
+    ok = {**task, "tools": ["http_request", "file_download_verify"]}
+    assert planner.parse("download", json.dumps({"tasks": [ok]})).tasks[0].tools == (
+        "http_request", "file_download_verify",
     )
-    assert parsed.intents[0].tools == ("http_request", "file_download_verify")
-    general = {**item, "profile_id": "general"}
-    assert planner.parse_decision(
-        ObjectiveSpec("download"), json.dumps({**decision, "intents": [general]})
-    ).intents[0].tools == tuple(item["tools"])
+    # The iterative decision schema has no tools property at all.
+    decision = {"action": "continue", "summary": "verify", "intents": [item]}
+    with pytest.raises(PlannerError, match="'tools' was unexpected"):
+        planner.parse_decision(ObjectiveSpec("download"), json.dumps(decision))
+    clean = {k: v for k, v in item.items() if k != "tools"}
+    parsed = planner.parse_decision(
+        ObjectiveSpec("download"), json.dumps({**decision, "intents": [clean]})
+    )
+    assert parsed.intents[0].tools == ()
+    assert parsed.intents[0].profile_id == "file_download_proof"
+
+
+def test_tool_free_profile_rejects_tool_budget_in_iterative_decisions():
+    from base_harness.planner import PlannerError
+    from base_harness.types import ObjectiveSpec
+
+    planner = Planner(ScriptedClient([]), ToolRegistry())
+    item = {
+        "id": "doc", "profile_id": "document_summary", "intent": "summarize",
+        "task": "summarize", "instructions": "summarize the document",
+        "max_steps": 3, "max_tool_calls": 2,
+    }
+    decision = {"action": "continue", "summary": "doc", "intents": [item]}
+    with pytest.raises(PlannerError, match="profile document_summary is tool-free"):
+        planner.parse_decision(ObjectiveSpec("doc"), json.dumps(decision))
+    ok = {**item, "max_tool_calls": 0}
+    parsed = planner.parse_decision(
+        ObjectiveSpec("doc"), json.dumps({**decision, "intents": [ok]})
+    )
+    assert parsed.intents[0].max_tool_calls == 0
+
+
+def test_resolve_tools_derives_the_profile_intersected_with_the_registry(
+    roots: tuple[Path, Path],
+) -> None:
+    profiles, _ = roots
+    write_profile(profiles, "narrow", allowed_tools=["a", "b", "c"])
+    write_profile(profiles, "open")
+    write_profile(profiles, "none", allowed_tools=[])
+    loaded = worker_profiles.load_profiles()
+    narrow, open_, none = loaded["narrow"], loaded["open"], loaded["none"]
+    available = ("c", "a", "z")
+    # Empty request: the whole profile, in profile order, limited to what is registered.
+    assert narrow.resolve_tools((), available) == ("a", "c")
+    assert narrow.resolve_tools((), iter(available)) == ("a", "c")
+    # Non-empty request (harness narrowing): within the profile and the registry.
+    assert narrow.resolve_tools(("c", "z", "b"), available) == ("c",)
+    # An unrestricted profile gets everything registered; a request still narrows it.
+    assert open_.resolve_tools((), available) == available
+    assert open_.resolve_tools(("a", "x"), available) == ("a",)
+    # A tool-free profile gets nothing.
+    assert none.resolve_tools((), available) == ()
+    assert none.resolve_tools(("a",), available) == ()
+    # effective_tools is the shared entry point and an unknown profile has no tools.
+    assert worker_profiles.effective_tools(narrow, (), available) == ("a", "c")
+    assert worker_profiles.effective_tools(narrow, ("a",), available) == ("a",)
+    assert worker_profiles.effective_tools(None, ("a",), available) == ()
+    assert worker_profiles.tool_free(none)
+    assert not worker_profiles.tool_free(narrow)
+    assert not worker_profiles.tool_free(open_)
+
+
+def test_tool_free_covers_documents_but_not_private_only_profiles():
+    snapshot = worker_profiles.load_snapshot()
+    assert worker_profiles.tool_free(snapshot.profiles["document_summary"])
+    assert worker_profiles.tool_free(snapshot.profiles["capture_graph_review"])
+    # document_comparison has only a private text tool: not tool-free, no public tools.
+    comparison = snapshot.profiles["document_comparison"]
+    assert comparison.allowed_tools == () and comparison.private_tools
+    assert not worker_profiles.tool_free(comparison)
+    assert not worker_profiles.tool_free(snapshot.profiles["general"])
+
+
+def _worker_names(registry, profile_id, budget=5):
+    from base_harness.app import _task_tooling
+
+    snapshot = worker_profiles.load_snapshot()
+    executor = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("t.test",))), ToolLimits()
+    )
+    catalog, _ = _task_tooling(
+        snapshot, snapshot.profiles[profile_id], (), budget, registry, executor,
+        derive_from_profile=True,
+    )
+    return snapshot, catalog.names()
+
+
+# T8
+@pytest.mark.parametrize("with_login", [True, False])
+def test_worker_resolves_tools_from_profile_intersected_with_catalog(with_login):
+    registry = _wide_registry() if with_login else _default_registry()
+    assert ("browser_login" in registry.names()) is with_login
+    snapshot, sqli = _worker_names(registry, "sqli_proof")
+    expected = [
+        name for name in snapshot.profiles["sqli_proof"].allowed_tools if name in registry.names()
+    ]
+    assert sorted(sqli) == sorted(expected)
+    assert len(sqli) == 10
+
+    snapshot, general = _worker_names(registry, "general")
+    general_json = json.loads(
+        (Path(worker_profiles.__file__).resolve().parents[2] / "profiles" / "workers"
+         / "general.json").read_text(encoding="utf-8")
+    )["allowed_tools"]
+    assert len(general_json) == 21
+    assert sorted(general) == sorted(name for name in general_json if name in registry.names())
+    assert ("browser_login" in general) is with_login
+    assert not [n for n in general if n.startswith(("sqli_", "blind_sqli_", "bola_"))]
+    assert not [n for n in general if n.startswith("xss_verify_")]
+    assert "xss_surface_map" in general and "file_download_discover_urls" in general
+
+    # A zero tool budget never gets tools, whatever the profile allows.
+    for profile_id in ("general", "sqli_proof"):
+        assert _worker_names(registry, profile_id, budget=0)[1] == []
+
+
+# T18
+def _cards(schema):
+    field = schema["properties"]["intents"]["items"]["properties"]["profile_id"]
+    return {card["id"]: card for card in field["x-available_profiles"]}
+
+
+def test_profile_cards_carry_run_resolved_tool_names():
+    limits = LoopLimits()
+    plain = _cards(decision_schema(_default_registry(), limits, 1))
+    wide = _cards(decision_schema(_wide_registry(), limits, 1))
+    assert "xss_browser_probe" not in plain["xss_proof"]["tools"]
+    assert "xss_browser_probe" in wide["xss_proof"]["tools"]
+    assert "xss_browser_probe" not in plain["general"]["tools"]
+    assert "browser_login" in wide["general"]["tools"]
+    assert "browser_login" not in plain["general"]["tools"]
+    # Names only, in the profile's own order, limited to this registry; private tools last.
+    snapshot = worker_profiles.load_snapshot()
+    registered = set(_wide_registry().names())
+    for profile_id, card in wide.items():
+        profile = snapshot.profiles[profile_id]
+        public = [name for name in profile.allowed_tools or () if name in registered]
+        assert card["tools"] == [*public, *profile.private_tools], profile_id
+    assert wide["document_comparison"]["tools"] == ["text_compare_documents"]
+    assert wide["document_summary"]["tools"] == []
+    # Cards do not depend on the round or the intent budget.
+    assert _cards(decision_schema(_wide_registry(), limits, 4)) == wide
+
+
+def test_profile_cards_in_the_system_prompt_are_identical_across_rounds():
+    from base_harness.types import ExplorationState, ObjectiveSpec
+
+    registry = _wide_registry()
+    spec = ObjectiveSpec("check")
+
+    def cards_in_system(round_index: int):
+        state = ExplorationState(run_id="r1", round_index=round_index - 1)
+        budgets = compute_budgets(spec, state, None, None, None)
+        system = build_decision_messages(
+            spec, state, registry, LoopLimits(), round_index, budgets
+        )[0].content
+        schema, _ = json.JSONDecoder().raw_decode(system.split("Schema: ", 1)[1])
+        return _cards(schema)
+
+    first = cards_in_system(1)
+    assert cards_in_system(3) == first
+    assert "xss_browser_probe" in first["xss_proof"]["tools"]
+
+
+def test_one_shot_schema_profile_field_has_no_tools_in_cards():
+    registry = _wide_registry()
+    task = Planner(ScriptedClient([]), registry)._schema()["properties"]["tasks"]["items"]
+    cards = task["properties"]["profile_id"]["x-available_profiles"]
+    assert cards and all("tools" not in card for card in cards)
+    # The one-shot task still selects tools itself.
+    assert "tools" in task["properties"]

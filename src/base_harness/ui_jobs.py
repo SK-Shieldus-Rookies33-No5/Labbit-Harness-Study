@@ -153,7 +153,7 @@ _PROFILE_PAYLOAD_KEYS = frozenset(
 )
 _IMMUTABLE_PROFILE_IDS = frozenset({
     "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
-    "xss_proof",
+    "xss_proof", "general",
 })
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")

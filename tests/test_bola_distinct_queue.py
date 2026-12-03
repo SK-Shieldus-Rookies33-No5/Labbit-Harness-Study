@@ -97,8 +97,7 @@ def test_three_reviewed_get_routes_receive_separate_intents_and_grants():
                      "bola_candidate_id": first.candidate_id,
                      "intent": "read transfer", "task": "verify transfer read",
                      "instructions": "Use exact reviewed source", "max_steps": 8,
-                     "max_tool_calls": 8,
-                     "tools": ["http_request", "auth_context_handoff", "bola_verify_case"]}],
+                     "max_tool_calls": 8}],
         "permission_requests": [
             {"tool": "http_request", "method": "GET", "url": owner, "max_calls": 2},
             {"tool": "http_request", "method": "GET", "url": requester, "max_calls": 1},
@@ -144,7 +143,7 @@ def test_unready_js_leads_do_not_consume_login_or_discovery_intent_budget():
             "id": "collect-auth-source", "profile_id": "bola_idor",
             "intent": "collect authenticated source", "task": "inspect current source",
             "instructions": "Continue login and source collection", "max_steps": 5,
-            "max_tool_calls": 4, "tools": ["api_inventory"],
+            "max_tool_calls": 4,
         }],
     }
     planner = Planner(ScriptedClient([_response(plan)]), _catalog())
@@ -244,7 +243,7 @@ def test_duplicate_functional_route_is_rejected_before_dispatch():
     plan = {"action": "continue", "summary": "two routes", "intents": [
         {"id": f"intent_{index}", "profile_id": "bola_idor",
          "bola_candidate_id": candidate.candidate_id, "intent": "investigate",
-         "task": "investigate", "instructions": "inspect", "tools": [],
+         "task": "investigate", "instructions": "inspect",
          "max_steps": 1, "max_tool_calls": 0}
         for index, candidate in enumerate((first, duplicate))
     ]}
@@ -355,8 +354,7 @@ def test_invalid_first_read_does_not_end_other_ready_routes():
                      "bola_candidate_id": first.candidate_id,
                      "intent": "read transfer", "task": "verify transfer read",
                      "instructions": "Use reviewed source", "max_steps": 8,
-                     "max_tool_calls": 8,
-                     "tools": ["http_request", "auth_context_handoff", "bola_verify_case"]}],
+                     "max_tool_calls": 8}],
         "permission_requests": [
             {"tool": "http_request", "method": "GET",
              "url": "https://bank.example/api/transfers/unobserved", "max_calls": 2},

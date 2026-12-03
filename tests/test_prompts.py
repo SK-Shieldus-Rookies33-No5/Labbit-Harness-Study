@@ -111,7 +111,7 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     assert "assign a stable session_id" in prompt
     assert "Before assigning an HTTP tool, include permission_requests" in prompt
     assert "within the configured allowed_hosts" in prompt
-    schema = json.loads(prompt.split("Schema: ", 1)[1].split("\nWorker tool catalog", 1)[0])
+    schema, _ = json.JSONDecoder().raw_decode(prompt.split("Schema: ", 1)[1])
     requests = schema["properties"]["permission_requests"]
     assert requests["items"]["properties"]["method"]["enum"] == [
         "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"
@@ -311,8 +311,9 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
         assert all(f"`{field}`" in skill_text for field in (
             "intent_id", "worker_run_id", "transaction_id",
         ))
-    assert "List the tool names a live HTTP SQLi task needs in tools." in guidance
-    assert "include blind_sqli_plan and\nblind_sqli_verify" in guidance
+    assert "Assign live HTTP SQLi verification to the SQLi proof profile." in guidance
+    assert "include blind_sqli_plan" not in guidance
+    assert "in tools" not in guidance
     spec = ObjectiveSpec("check SQL injection")
     state = ExplorationState(run_id="r1")
     budgets = compute_budgets(spec, state, None, None, None)
@@ -354,7 +355,10 @@ def test_planner_guides_login_gate_reinspection_before_authentication():
     assert "exact `로그인` button" in login_guidance
     assert "Preserve an independently observed login POST URL" in login_guidance
     assert "Do not dispatch `browser_login` until the activated inspection" in login_guidance
-    assert "pass `credential_id` instead of a plaintext `password`" in login_guidance
+    assert (
+        "pass a `credential_id` from `configured_credential_ids` instead of a plaintext `password`"
+        in login_guidance
+    )
     prior = payload["prior_summaries"][0]
     preview = prior["tool_activities"][0]["preview"]
     assert '"text":"로그인"' in preview
@@ -603,10 +607,8 @@ def test_iterative_system_prompt_is_sectioned_with_rules_before_schema():
         "## Domain procedures",
     ]
     schema_at = raw.index("\nSchema: {{schema}}")
-    assert raw.rstrip("\n").endswith(
-        "Worker tool catalog (data; workers receive each tool's full argument schema): "
-        "{{worker_tool_catalog}}"
-    )
+    assert "{{worker_tool_catalog}}" not in raw
+    assert raw.rstrip("\n").endswith("Schema: {{schema}}")
     decision = raw[raw.index("## Decision format"):raw.index("## Budgets and retries")]
     for rule in (
         "set permission_intents with every zero-based request index",
@@ -623,7 +625,7 @@ def test_iterative_system_prompt_is_sectioned_with_rules_before_schema():
         assert decision.count(rule) == 1, rule
         assert raw.index(rule) < schema_at, rule
     # Nothing but the two data lines follows the schema.
-    assert raw[schema_at:].strip().count("\n") == 1
+    assert raw[schema_at:].strip().count("\n") == 0
     terminal = raw[raw.index("## Terminal reporting"):raw.index("## Decision format")]
     assert "{{required_work_terminal}}" in terminal
     assert "{{required_work_decision}}" in decision

@@ -27,7 +27,7 @@ from base_harness.types import ObjectiveSpec
 def scripted(tmp, output="name\nAda\n"):
     planner = ScriptedClient(
         [
-            _decision_json("continue", "write", [_intent_dict("write", tools=[])]),
+            _decision_json("continue", "write", [_intent_dict("write")]),
             _decision_json("complete", "finished"),
         ]
     )

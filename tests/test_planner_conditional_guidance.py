@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from test_planner_worker_tool_catalog import CREDENTIALS, _wide_registry
 
 from base_harness.config import LoopLimits
 from base_harness.context_compaction import compact_planner_payload
@@ -234,8 +235,8 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
         _state(),
     )[0].content
     gates = (
-        "include api_inventory with the worker that captures the relevant JavaScript or HTTP "
-        "traffic",
+        "instruct the worker that captures the relevant JavaScript or HTTP traffic to run "
+        "api_inventory on its own saved responses",
         "assign discovery and authentication first, and assign the proof work only after an "
         "attachment download route has been observed",
         "Separate XSS discovery and probing into different planner rounds: assign XSS probe, "
@@ -274,11 +275,12 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
 def test_gate_wording_matches_sqli_guidance_meaning():
     guidance = load_prompt("planner/sqli_guidance.md")
     assert "Assign source/config review before any live probe" in guidance
-    assert "List the tool names a live HTTP SQLi task needs in tools." in guidance
+    assert "Assign live HTTP SQLi verification to the SQLi proof profile." in guidance
+    assert "List the tool names" not in guidance
     assert "Assign a data-exposure check only when exposure is explicitly in scope." in guidance
     card = load_snapshot().profiles["sqli_proof"].selection
     assert "attach only to this profile" in card.purpose
-    assert "every tool the task needs listed in tools" in card.prerequisites
+    assert "listed in tools" not in card.prerequisites  # the planner no longer selects tools
     assert "exposure explicitly in scope" in (
         load_snapshot().profiles["sqli_exposure"].selection.prerequisites
     )
@@ -304,7 +306,7 @@ def test_bola_guidance_keeps_fixed_rules_and_engine_constraints():
         "`bola_pin_account_list` twice",
         "Request operator approval for owner URL twice and requester URL once",
         "Never guess IDs, request an origin wildcard, or use POST to fill the gap.",
-        "include auth_context_handoff in every worker's tools",
+        "receive auth_context_handoff and the BOLA tools from their profile",
         # L44 now matches the parser's supported Q(...) request-call shape.
         'supported Q("GET", `...`) request-call shape',
         # Matches api_inventory._has_unsupported_js_get: only a "GET"-first call marks partial.
@@ -356,8 +358,8 @@ def test_file_download_guidance_keeps_planner_rules_only():
     for phrase in (
         "assign discovery and authentication before the proof work",
         "IDs and filenames alone do not make a new surface",
-        "http_request, file_download_discover_urls, file_download_find_candidates, "
-        "file_download_plan, and file_download_verify",
+        "using the file-download proof profile, which supplies the file-download verification "
+        "tools",
         "Do not schedule parallel full probes of equivalent surfaces.",
         "retry the full sequence once in a fresh proof worker if budget permits",
         "record other observed attachments as untested examples",
@@ -441,7 +443,9 @@ def test_file_download_experiment_marks_metadata_and_loads_guidance_in_first_rou
         assert "file_download_guidance" not in payload
 
 
-def test_api_lines_keep_only_what_tool_descriptions_do_not_cover():
+def test_api_lines_carry_the_sentences_the_tool_catalog_no_longer_supplies():
+    """D-5: the planner no longer sees tool descriptions, so the API-check sentences that
+    83a4985 left to them are restored in the system prompt itself."""
     system = _BASE_SYSTEM
     for kept in (
         "For API discovery, use api_inventory after collecting HTTP responses, and do not claim "
@@ -450,20 +454,22 @@ def test_api_lines_keep_only_what_tool_descriptions_do_not_cover():
         "rules, allowed response fields, rate thresholds, or lifecycle records.",
         "For field-rule checks, plan a controlled mutation and follow-up state observation "
         "within approved scope.",
-        "For rate checks, cap any planned requests.",
+        "For rate checks, cap any planned requests",
+        "Its next_fetches lists same-origin JavaScript referenced by captured HTML",
+        "Declared or JavaScript paths are unverified candidates; completeness is never "
+        "guaranteed.",
+        "The policy reference must identify an authoritative requirement; a model guess is not "
+        "a policy",
+        "supplied inventories must come from authoritative operational records.",
+        "This tool sends no requests and cannot safely generate bulk traffic.",
     ):
         assert system.count(kept) == 1, kept
-    for dropped, covered_by, cover in (
-        ("Its next_fetches are candidates for separately approved GET requests",
-         "api_inventory", "request it separately through the approved HTTP tool"),
-        ("Treat JavaScript and declared routes as unverified",
-         "api_inventory", "Declared or JavaScript paths are unverified candidates"),
-        ("use the dedicated api_verify_* tools only with captured HTTP transaction IDs",
-         "api_verify_public_access", "a model guess is not a policy"),
-        ("use the verifier on existing captures only",
-         "api_verify_rate_limit", "Review 2-50 already captured GET requests"),
+    # The tool descriptions keep their own copy for the worker.
+    for covered_by, cover in (
+        ("api_inventory", "Declared or JavaScript paths are unverified candidates"),
+        ("api_verify_public_access", "a model guess is not a policy"),
+        ("api_verify_rate_limit", "Review 2-50 already captured GET requests"),
     ):
-        assert dropped not in system, dropped
         assert cover in load_prompt(f"tools/{covered_by}/description.md"), covered_by
 
 
@@ -563,3 +569,51 @@ def test_xss_goal_kind_loads_guidance_in_round_one_without_changing_system_promp
     assert first[0].content.encode("utf-8") == later[0].content.encode("utf-8")
     assert load_prompt("planner/domain_xss.md") in first[0].content
     assert guidance not in first[0].content
+
+
+def _round_one(registry, state=None):
+    spec = ObjectiveSpec(NEUTRAL)
+    state = state or _state()
+    return build_decision_messages(
+        spec, state, registry, LoopLimits(), 1, compute_budgets(spec, state, None, None, None)
+    )
+
+
+# T19
+def test_configured_credentials_load_login_guidance_in_round_one():
+    with_credentials = _round_one(_wide_registry(CREDENTIALS))
+    without = _round_one(_wide_registry(None))
+    payload = json.loads(with_credentials[1].content)
+    assert payload["configured_credential_ids"] == ["user_a", "user_b"]
+    assert payload["login_guidance"] == load_prompt("planner/login_guidance.md")
+    plain = json.loads(without[1].content)
+    assert "configured_credential_ids" not in plain
+    assert "login_guidance" not in plain
+    # The credential signal rides only in the user payload: the cached prefix is identical.
+    assert with_credentials[0].content.encode("utf-8") == without[0].content.encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("tool", "active"), [("browser_login", True), ("http_request", False)]
+)
+def test_prior_browser_login_permission_request_activates_login_guidance(tool, active):
+    """D-6: a denied or unanswered login request leaves no worker activity, yet the planner
+    still needs the login procedure when it retries."""
+    request = {
+        "tool": tool, "method": "POST", "url": "https://t.test/api/login", "max_calls": 1,
+        "reason": "login",
+    }
+    decision = PlannerDecision(
+        round_index=1, action=PlannerAction.CONTINUE, summary="assigned",
+        intents=(IntentTask(
+            id="i1", intent="work", task="work", instructions="do", tools=(), max_steps=4,
+            max_tool_calls=4, profile_id="general",
+        ),),
+        permission_requests=(request,), permission_intents={0: ("i1",)},
+    )
+    state = _state(decisions=(decision,))
+    messages = _round_one(_wide_registry(None), state)
+    payload = json.loads(messages[1].content)
+    assert ("login_guidance" in payload) is active
+    assert "configured_credential_ids" not in payload
+    assert messages[0].content == _round_one(_wide_registry(None))[0].content

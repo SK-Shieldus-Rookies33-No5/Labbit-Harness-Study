@@ -1062,7 +1062,7 @@ def test_no_response_format_client_serves_workers(monkeypatch, tmp_path):
 def _intent(profile):
     return dict(
         id=profile, profile_id=profile, task=f"Do {profile}", instructions="Report.",
-        tools=[], max_steps=2, max_tool_calls=0, intent="check",
+        max_steps=2, max_tool_calls=0, intent="check",
     )
 
 
@@ -1107,6 +1107,55 @@ def test_run_iterative_unlisted_profile_falls_back_to_default_model(tmp_path):
     assert len(sqli.calls) == 1 and len(default.calls) == 1
 
 
+def test_custom_tools_reach_general_worker_without_planner_selection(tmp_path):
+    from base_harness.types import ToolSpec
+
+    ping = ToolSpec(
+        "custom_ping", "Synthetic ping", {"type": "object"}, lambda *_: "pong-from-custom"
+    )
+    worker = ScriptedClient([_calls(ToolCall("c1", "custom_ping", {})), _text("done")])
+    item = dict(_intent("general"), max_tool_calls=2)
+    planner = ScriptedClient(
+        [
+            _text(json.dumps(dict(action="continue", summary="s", intents=[item]))),
+            _decision(),
+        ]
+    )
+    harness = Harness(HarnessConfig(log_dir=tmp_path), model=worker, tools=[ping])
+    result = harness.run_iterative("ping", planner_model=planner)
+    assert result.worker_artifacts["general"].result.stop_reason is StopReason.COMPLETED
+    # The intent carries no tools, yet the unrestricted general worker exposes custom_ping.
+    assert "custom_ping" in [s["function"]["name"] for s in worker.calls[0][1]]
+    assert "pong-from-custom" in worker.calls[1][0][-1].content
+
+
+def test_task_tooling_derived_from_profile_gives_empty_catalog_for_zero_budget():
+    from base_harness.app import _task_tooling
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor, ToolRegistry
+    from base_harness.types import ToolSpec
+    from base_harness.worker_profiles import load_snapshot
+
+    registry = ToolRegistry()
+    registry.register_all(
+        ToolSpec(name, name, {"type": "object"}, lambda *_: "ok")
+        for name in ("http_request", "sqli_verify")
+    )
+    executor = DefaultToolExecutor(registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    snapshot = load_snapshot()
+    general = snapshot.profiles["general"]
+
+    empty, _ = _task_tooling(
+        snapshot, general, (), 0, registry, executor, derive_from_profile=True
+    )
+    assert tuple(empty.names()) == ()
+    derived, _ = _task_tooling(
+        snapshot, general, (), 3, registry, executor, derive_from_profile=True
+    )
+    # general's explicit allowlist excludes sqli_verify; only the intersection remains.
+    assert set(derived.names()) == {"http_request"}
+
+
 def test_run_plan_routes_tasks_by_profile_id(tmp_path):
     default = ScriptedClient([_text("default done")])
     sqli = ScriptedClient([_text("sqli done")])
@@ -1116,6 +1165,7 @@ def test_run_plan_routes_tasks_by_profile_id(tmp_path):
     ]
     for t in tasks:
         t.pop("intent")
+        t["tools"] = []  # one-shot plans still carry planner-selected tools
     planner = ScriptedClient([_text(json.dumps({"tasks": tasks}))])
     harness = Harness(HarnessConfig(log_dir=tmp_path), model=default, tools=[])
     result = harness.run_planned(

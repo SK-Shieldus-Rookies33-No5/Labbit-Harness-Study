@@ -259,7 +259,7 @@ class BackendAcceptanceOfflineModel:
                         "target": f"{self._base_url}/",
                         "task": f"Fetch {self._base_url}/ and report endpoints.",
                         "instructions": "Use http_request on the root index URL.",
-                        "tools": ["http_request"],
+                        "profile_id": "general",
                         "max_steps": 3,
                         "max_tool_calls": 2,
                     }
@@ -286,7 +286,7 @@ class BackendAcceptanceOfflineModel:
                         "instructions": (
                             "Call http_request on both endpoints, then call report_finding."
                         ),
-                        "tools": ["http_request", "report_finding"],
+                        "profile_id": "general",
                         "max_steps": 6,
                         "max_tool_calls": 5,
                     }

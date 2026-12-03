@@ -724,9 +724,9 @@ def _load_planner_guidance(
             )
     if len(set(selected)) != len(selected):
         raise r.fail(path, "must not repeat a guidance family")
-    # Omitted worker_profiles or ["general"] alone permits any family; once specialist profiles
-    # are narrowed, each declared guidance family requires its matching profile.
-    if selected_profiles is not None and selected_profiles != ("general",):
+    # Omitted worker_profiles permits any family. Once worker_profiles is given, each declared
+    # guidance family requires its matching profile: general no longer carries specialist tools.
+    if selected_profiles is not None:
         for family in selected:
             needed = _GUIDANCE_REQUIRED_PROFILE[family]
             if needed not in selected_profiles:

@@ -332,7 +332,7 @@ def test_custom_tools_path_wires_extra_secrets_to_worker(tmp_path: Path) -> None
                                     "intent": "call custom_echo",
                                     "task": "call custom_echo",
                                     "instructions": "call custom_echo",
-                                    "tools": ["custom_echo"],
+                                    "profile_id": "general",
                                     "max_steps": 3,
                                     "max_tool_calls": 1,
                                     "target": "",

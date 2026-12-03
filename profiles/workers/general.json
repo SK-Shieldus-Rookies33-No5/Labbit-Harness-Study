@@ -1,12 +1,34 @@
 {
   "schema_version": 1,
   "id": "general",
-  "allowed_tools": null,
+  "allowed_tools": [
+    "http_request",
+    "http_send",
+    "http_extract",
+    "http_compare",
+    "read_file",
+    "discover_endpoints",
+    "api_inventory",
+    "record_discovery",
+    "report_finding",
+    "prepare_e2e_body",
+    "browser_login",
+    "auth_context_handoff",
+    "e2e_encrypt_login_password",
+    "xss_surface_map",
+    "file_download_discover_urls",
+    "cve_applicability",
+    "api_verify_public_access",
+    "api_verify_field_rule",
+    "api_verify_rate_limit",
+    "api_verify_response_fields",
+    "api_verify_lifecycle"
+  ],
   "skill_paths": [],
   "selection": {
-    "purpose": "Discovery, authentication, crawling and any work no specialist profile covers.",
+    "purpose": "Discovery, authentication, crawling, API policy checks and any work no specialist profile covers.",
     "deliverable": "Observed pages, routes, inputs, auth contexts and blockers for later specialist workers.",
-    "prerequisites": "None beyond the assigned tools and approved HTTP permissions.",
+    "prerequisites": "None beyond approved HTTP permissions.",
     "not_for": "Final BOLA, XSS, SQLi or file-download verdicts when the matching proof profile exists; summarizing supplied documents."
   }
 }
