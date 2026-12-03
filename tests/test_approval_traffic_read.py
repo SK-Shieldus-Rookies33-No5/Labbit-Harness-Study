@@ -76,7 +76,8 @@ def closed_archive(
             db.execute("INSERT INTO runs(run) VALUES (?)", (RUN,))
         else:
             db.execute(
-                "CREATE TABLE runs(run TEXT PRIMARY KEY, current TEXT, criteria TEXT, version TEXT)"
+                "CREATE TABLE runs(run TEXT PRIMARY KEY, current TEXT, cutoff INTEGER, "
+                "criteria TEXT, version TEXT)"
             )
             db.execute("INSERT INTO runs(run,version) VALUES (?,?)", (RUN, mode))
         db.execute("CREATE TABLE decisions(id TEXT PRIMARY KEY, run TEXT, body TEXT)")
@@ -744,8 +745,11 @@ def test_approval_traffic_reads_detached_bytes_and_refs(tmp_path, populated):
     }
     assert archive.report(RUN, "json", 0) == report
     assert archive.report(RUN, "markdown", 0) == MARKDOWN
-    assert archive.summary(RUN)["latest_revision"] == 0
     # This fixture declares approval storage but has a legacy report envelope.
+    # A summary cannot publish a verdict from that unsupported envelope either.
+    with pytest.raises(RevisionReadError) as exc:
+        archive.summary(RUN)
+    assert (exc.value.status, exc.value.code) == (422, "revision_schema_unsupported")
     with pytest.raises(RevisionReadError) as exc:
         load_revision_view(archive.path.parent, RUN, 0, None, False)
     assert (exc.value.status, exc.value.code) == (422, "revision_schema_unsupported")
