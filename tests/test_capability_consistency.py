@@ -191,6 +191,6 @@ def test_iterative_system_prompt_renders_permission_tools():
         "planner/iterative_system.md",
         permission_tools=permission_tools_text(), planner_instruction="",
         required_work_terminal="", required_work_decision="",
-        schema="{}", worker_tool_schemas="[]",
+        schema="{}", worker_tool_catalog="[]",
     )
     assert f"Permission requests are only for {permission_tools_text()}." in rendered

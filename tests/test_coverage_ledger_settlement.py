@@ -897,3 +897,23 @@ def test_record_written_before_this_stage_still_reads_and_corrects(tmp_path):
                          assessment="incomplete")["decision"]
     assert store.read("job") == note
     assert _head_json(store.path)["settlement"]["id"] == note["id"]
+
+
+def test_coverage_run_cannot_forge_ledger_verdicts_in_an_incomplete_correction(tmp_path):
+    # Q3 review B-1 (neon) for the coverage producer: the unfinished list already blocked the
+    # later complete correction, but a direct incomplete correction could still publish the
+    # ledger as valid. It is refused now, and a record that lost its unfinished list is still
+    # judged on its first settlement.
+    result, store = _managed_run(tmp_path, _LedgerEngine())
+    parent = result.settlement["id"]
+    head = _head_json(store.path)
+    forged = dict(
+        validations={**result.settlement["validations"], "coverage_bola": "valid"},
+        selected={**result.settlement["selected"], "coverage_bola": "0" * 64},
+    )
+    with pytest.raises(ValueError, match="correction validations differs from its parent"):
+        _publish_complete(store.path, parent, assessment="incomplete",
+                          objective_outcome="incomplete",
+                          unfinished=list(result.settlement["unfinished"]), **forged)
+    _assert_still_incomplete(store, head)
+    assert store.read("job")["id"] == parent

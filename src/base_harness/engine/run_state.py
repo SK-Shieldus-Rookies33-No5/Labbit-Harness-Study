@@ -527,7 +527,11 @@ class _RunAccumulator:
 
         novel_text = False
         text_sig = (summary.target.strip(), summary.final_text.strip())
-        if text_sig[1] and text_sig not in self._seen_text_signatures:
+        if (
+            summary.stop_reason is not StopReason.MODEL_REFUSED
+            and text_sig[1]
+            and text_sig not in self._seen_text_signatures
+        ):
             self._seen_text_signatures.add(text_sig)
             novel_text = True
 
@@ -542,10 +546,14 @@ class _RunAccumulator:
                 )
             return False
         if summary.stop_reason is not StopReason.COMPLETED:
+            stop_incomplete_reason = {
+                StopReason.TIMEOUT: "timeout",
+                StopReason.MODEL_REFUSED: "model_refused",
+            }.get(summary.stop_reason, "worker_stopped")
             self.add_incomplete(
                 intent.id,
                 summary.round_index,
-                "timeout" if summary.stop_reason is StopReason.TIMEOUT else "worker_stopped",
+                stop_incomplete_reason,
                 summary.error or summary.stop_reason.value,
                 summary.tool_error_count,
             )

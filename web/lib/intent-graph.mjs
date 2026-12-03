@@ -12,6 +12,7 @@ const workerStopReasons = new Set([
   "max_steps",
   "max_tool_calls",
   "model_error",
+  "model_refused",
   "model_exchange_capture_failed",
   "output_truncated",
   "timeout",

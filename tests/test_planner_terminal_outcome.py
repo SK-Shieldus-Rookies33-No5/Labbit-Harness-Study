@@ -77,7 +77,7 @@ def test_continue_is_unaffected_and_still_may_not_propose_an_outcome():
 def test_system_prompt_states_the_terminal_requirement_and_stays_fixed():
     system = _messages(ObjectiveSpec(NEUTRAL), _state())[0].content
     assert "On `complete` or `abort`, `proposed_outcome` is required" in system
-    schema = json.loads(system.split("Schema: ", 1)[1].split("\nWorker tool schemas", 1)[0])
+    schema = json.loads(system.split("Schema: ", 1)[1].split("\nWorker tool catalog", 1)[0])
     rule = schema["allOf"][0]
     assert rule["if"]["properties"]["action"]["enum"] == ["complete", "abort"]
     assert rule["then"] == {"required": ["proposed_outcome"]}

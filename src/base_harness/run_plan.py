@@ -276,9 +276,13 @@ class _Reader:
             raise self.fail(path, f"{value!r} must match {pattern.pattern}")
         return value
 
-    def integer(self, value: Any, path: str, lo: int, hi: int) -> int:
+    def integer(self, value: Any, path: str, lo: int, hi: int | None) -> int:
         if type(value) is not int:  # bool은 int의 하위 클래스이므로 type()으로 비교한다
             raise self.fail(path, f"must be an integer, got {_kind(value)}")
+        if hi is None:  # 하한만 있는 항목
+            if value < lo:
+                raise self.fail(path, f"{value} is out of range (must be >= {lo})")
+            return value
         if not lo <= value <= hi:
             raise self.fail(path, f"{value} is out of range [{lo}, {hi}]")
         return value
@@ -319,10 +323,12 @@ def _reject_constant(name: str) -> Any:
 
 
 # --------------------------------------------------------------------------- 로더
-_BUDGET_RANGES: dict[str, tuple[int, int]] = {
+# 상한이 None 인 항목은 하한만 검사한다. 인텐트 개수는 실험 작성자가 정하는 값이라
+# 코드가 상한으로 막지 않는다(사용자 결정, 2026-12-03).
+_BUDGET_RANGES: dict[str, tuple[int, int | None]] = {
     "max_rounds": (1, 100),
-    "max_intents_per_round": (1, 50),
-    "max_total_intents": (1, 1000),
+    "max_intents_per_round": (1, None),
+    "max_total_intents": (1, None),
     "max_total_steps": (1, 10_000),
     "max_total_tool_calls": (1, 10_000),
     "min_intent_steps": (0, 200),

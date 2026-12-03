@@ -869,6 +869,26 @@ _UNFINISHED_SETTLEMENT_REASONS = frozenset(
 )
 
 
+def _first_settlement(db, run, decision_id):
+    """The ledger row `settle` wrote for this run, reached through the correction parents.
+
+    None when the chain is broken (a row is missing) or does not end at a settlement row."""
+    seen = set()
+    current = decision_id
+    while current not in seen and len(seen) <= 10000:
+        seen.add(current)
+        row = db.execute(
+            "SELECT parent,body FROM decisions WHERE run=? AND id=?", (run, current)
+        ).fetchone()
+        if row is None:
+            return None
+        parent, body = row
+        if parent == "":
+            return json.loads(body)
+        current = parent
+    return None
+
+
 def publish_correction(db, run, decision):
     """Advance the published report and settlement pointers in the writer's same transaction."""
     if not db.in_transaction:
@@ -915,34 +935,53 @@ def publish_correction(db, run, decision):
         )
     ):
         raise ValueError("cannot mark unfinished mandatory work complete")
-    # Same rule as SettlementStore.correct, read from this transaction's pinned criteria and the
-    # head report's settlement, not from the report's objective: a minimal report carries none.
-    # A file without settlement rows has no pinned criteria and keeps the checks above only.
-    if public["assessment"] == "complete" and db.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runs'"
-    ).fetchone():
-        pinned = db.execute("SELECT criteria FROM runs WHERE run=?", (run,)).fetchone()
-        if pinned is not None and unverified_guarded_rules(
-            pinned[0], doc.get("settlement") or {}
-        ):
-            raise ValueError("cannot mark unverified coverage complete")
-    # Same rule as SettlementStore.correct, which copies the parent body: a correction keeps the
-    # parent's status and stop reason and changes only the assessment, and its outcome is the one
-    # settle derives from them. Without this a decision assessed incomplete but stating achieved
-    # (or a status the run did not end with) skips the complete-only guards above and publishes
-    # achieved with exit code 0.
     # The parent is the ledger row when this file holds one, else the head report's settlement
     # or report fields; a minimal report that states neither leaves only the outcome rule below.
+    # The first settlement is the root of the ledger chain (the row settle wrote, parent "").
     parent_body = doc.get("settlement") or {}
+    first_body = None
+    stored = None
     if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='decisions'").fetchone():
         stored = db.execute(
             "SELECT body FROM decisions WHERE run=? AND id=?", (run, public["parent"])
         ).fetchone()
         if stored is not None:
             parent_body = json.loads(stored[0])
+            first_body = _first_settlement(db, run, public["parent"])
+    # Same rule as SettlementStore.correct, read from this transaction's pinned criteria, not from
+    # the report's objective: a minimal report carries none. A file without settlement rows has no
+    # pinned criteria and keeps the checks above only. The guarded rules are judged on the head
+    # report, the parent ledger row and the first settlement together: a correction never
+    # verifies a rule, so a rule the first settlement left unverified stays unverified in every
+    # revision, whatever validations an earlier direct correction wrote.
+    if public["assessment"] == "complete" and db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runs'"
+    ).fetchone():
+        pinned = db.execute("SELECT criteria FROM runs WHERE run=?", (run,)).fetchone()
+        if pinned is not None and any(
+            unverified_guarded_rules(pinned[0], body)
+            for body in (doc.get("settlement") or {}, parent_body, first_body)
+            if body is not None
+        ):
+            raise ValueError("cannot mark unverified coverage complete")
+    # Same rule as SettlementStore.correct, which copies the parent body: a correction keeps the
+    # parent's status, stop reason and receipt verdicts (validations, selected) and changes only
+    # the assessment, and its outcome is the one settle derives from them. Without this a
+    # decision assessed incomplete but stating achieved, a status the run did not end with, or
+    # verdicts the settlement never reached skips the complete-only guards above and publishes
+    # achieved with exit code 0, at once or in a later revision.
+    # Compare like with like: the ledger row holds the unmasked decision the writer stored, so it
+    # is compared with the unmasked decision; the head report's settlement was masked on
+    # publication, so the fallback compares it with the masked one. Comparing the masked decision
+    # with the ledger row refused every lawful correction of a run whose artifact name is a
+    # sensitive word (`auth_check`, `token_table`: their verdicts publish as "[masked]").
+    candidate = decision if stored is not None else public
+    for field in ("validations", "selected"):
+        if field in parent_body and candidate.get(field) != parent_body[field]:
+            raise ValueError(f"correction {field} differs from its parent")
     for field in ("status", "stop_reason"):
         expected = parent_body.get(field, doc.get(field))
-        if expected is not None and public.get(field) != expected:
+        if expected is not None and candidate.get(field) != expected:
             raise ValueError(f"correction {field} differs from its parent")
     if public.get("objective_outcome") != settled_objective_outcome(
         public.get("status"), public.get("assessment"), public.get("stop_reason")

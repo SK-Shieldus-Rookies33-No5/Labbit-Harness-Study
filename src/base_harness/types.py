@@ -98,6 +98,7 @@ class FinishReason(StrEnum):
     STOP = "stop"
     TOOL_CALLS = "tool_calls"
     LENGTH = "length"  # 출력 토큰 한도로 잘림. 도구 인자가 불완전할 수 있다.
+    REFUSAL = "refusal"  # 모델/제공자 안전 정책 거부 또는 콘텐츠 필터 차단
     OTHER = "other"
 
 
@@ -304,6 +305,7 @@ class StopReason(StrEnum):
     MAX_STEPS = "max_steps"
     MAX_TOOL_CALLS = "max_tool_calls"
     MODEL_ERROR = "model_error"
+    MODEL_REFUSED = "model_refused"  # 모델/제공자가 안전 정책 등으로 응답을 거부함
     MODEL_EXCHANGE_CAPTURE_FAILED = "model_exchange_capture_failed"
     OUTPUT_TRUNCATED = "output_truncated"  # 잘린 응답이 한도를 넘겨 반복됨
     TIMEOUT = "timeout"  # 주입된 시간 예산(deadline)이 소진되어 다음 단계를 시작하지 않음
@@ -1073,9 +1075,9 @@ class IncompleteWork:
     """Work the run could not finish: tool-error-only intents, budget-dropped or cancelled intents.
 
     `reason` is one of: tool_errors, no_progress (candidate produced no new evidence), budget,
-    cancelled, worker_error, worker_stopped, skipped, timeout (time budget exhausted before/while
-    the intent ran), round_timeout (the planner round did not produce a decision in time;
-    `intent_id` is `planner-round-<n>`).
+    cancelled, worker_error, worker_stopped, model_refused, skipped, timeout (time budget
+    exhausted before/while the intent ran), round_timeout (the planner round did not produce
+    a decision in time; `intent_id` is `planner-round-<n>`).
     """
 
     intent_id: str

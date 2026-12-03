@@ -1411,3 +1411,39 @@ def test_p2_t28_check_warns_on_unknown_profile_without_changing_output(
     monkeypatch.setattr(worker_profiles, "load_snapshot", broken)
     assert exp.main(["check", str(cfg_path)]) == 0
     assert "run-plan: warning: cannot load worker profiles" in capsys.readouterr().err
+
+
+def test_intent_count_budgets_have_no_code_upper_bound(tmp_path):
+    """Intent counts are the experiment author's setting: only >= 1 integers are enforced."""
+    cfg = load_experiment(
+        write(tmp_path, mutated(budgets={"max_intents_per_round": 200, "max_total_intents": 5000}))
+    )
+    assert cfg.constraints.max_intents_per_round == 200
+    assert cfg.constraints.max_total_intents == 5000
+    assert cfg.to_dict()["budgets"]["max_intents_per_round"] == 200
+    assert cfg.to_dict()["budgets"]["max_total_intents"] == 5000
+
+
+@pytest.mark.parametrize("key", ["max_intents_per_round", "max_total_intents"])
+@pytest.mark.parametrize(
+    ("value", "needle"),
+    [
+        (0, "out of range"),
+        (-1, "out of range"),
+        (1.5, "must be an integer"),
+        (True, "must be an integer"),
+        ("3", "must be an integer"),
+        (None, "must be an integer"),
+    ],
+)
+def test_intent_count_budgets_still_reject_non_positive_or_non_integer(
+    tmp_path, key, value, needle
+):
+    with pytest.raises(ExperimentError, match=needle) as caught:
+        load_experiment(write(tmp_path, mutated(budgets={key: value})))
+    assert f"$.budgets.{key}" in str(caught.value)
+
+
+def test_other_budget_upper_bounds_are_unchanged(tmp_path):
+    with pytest.raises(ExperimentError, match=r"out of range \[1, 16\]"):
+        load_experiment(write(tmp_path, mutated(budgets={"max_concurrency": 17})))

@@ -169,9 +169,9 @@
 - 진행 중에는 목표 결과가 없다. 실패 정산마저 저장하지 못한 경우 매니저는 메모리 상태를 `failed`로 닫고 목표 결과를 비워 둔다. 결과 없음의 종료 코드는 1이다.
 - **합성 상태** (`synthesis_status`): `not_attempted`(합성 조건 아님: 플래너 완료, 실패, 취소 등), `completed`, `unavailable`(플래너에 합성 기능이 없거나 단계 예산이 없음), `failed`(호출 실패, 시간 초과, 빈 텍스트).
 
-**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `permission_denied`(권한 요청 거부), `input_unavailable`(고정 문서 또는 선행 작업 결과 없음), `cancelled`, `worker_error`, `worker_stopped`, `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
+**IncompleteWork.reason**: `tool_errors`(도구 오류만 남은 intent), `budget`(예산에 맞추려고 버림), `permission_denied`(권한 요청 거부), `input_unavailable`(고정 문서 또는 선행 작업 결과 없음), `cancelled`, `worker_error`, `worker_stopped`, `model_refused`(모델/제공자 안전 정책 거부), `skipped`(워커 실패 뒤 건너뜀), `timeout`(시간 예산 소진 전·중), `round_timeout`(라운드가 시간 안에 결정을 내지 못함; `intent_id`는 `planner-round-<n>`).
 
-**워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `output_truncated`, `timeout`.
+**워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `model_refused`, `model_exchange_capture_failed`, `output_truncated`, `timeout`.
 
 **이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
 

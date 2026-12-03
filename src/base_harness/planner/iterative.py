@@ -175,6 +175,51 @@ def permission_tools_text() -> str:
     return f"{', '.join(head)}, and {last}"
 
 
+# Worker argument names the planner's own prompts tell it to write into worker instructions
+# while the tool's description does not name them. Every other argument schema reaches only
+# the worker. page_url: "use the observed hash route in browser page_url"
+# (iterative_system.md) for browser_login and prepare_e2e_body. credential_id: login_guidance
+# tells the planner to have the login worker pass it, and its configured IDs exist only in
+# the schema enum. auth_context_id: "Never combine session_id with auth_context_id" and the
+# login/BOLA guidance hand it to later http_request/http_send calls. marker_call_id:
+# xss_guidance forbids reusing a prior worker's call ID as marker_call_id.
+_PLANNER_ARGUMENTS: Mapping[str, tuple[str, ...]] = {
+    "http_request": ("auth_context_id",),
+    "http_send": ("auth_context_id",),
+    "browser_login": ("page_url", "credential_id"),
+    "prepare_e2e_body": ("page_url",),
+    "xss_probe_plan": ("marker_call_id",),
+}
+
+
+def planner_worker_tool_catalog(catalog: ToolCatalog) -> list[dict[str, Any]]:
+    """Worker tools as the planner sees them: name, full description, named arguments.
+
+    The planner never calls worker tools; it picks tool names for intents and permission
+    requests. Argument JSON schemas stay with the worker (`catalog.schemas()` is untouched).
+    Only the argument names in `_PLANNER_ARGUMENTS` that the tool actually declares are kept,
+    with their enum values when the schema fixes them (configured credential IDs).
+    """
+    entries: list[dict[str, Any]] = []
+    for schema in catalog.schemas():
+        function = schema["function"]
+        name = function["name"]
+        entry: dict[str, Any] = {"name": name, "description": function.get("description", "")}
+        properties = (function.get("parameters") or {}).get("properties") or {}
+        named = [arg for arg in _PLANNER_ARGUMENTS.get(name, ()) if arg in properties]
+        if named:
+            entry["instruction_arguments"] = named
+            values = {
+                arg: list(properties[arg]["enum"])
+                for arg in named
+                if isinstance(properties[arg], Mapping) and properties[arg].get("enum")
+            }
+            if values:
+                entry["argument_values"] = values
+        entries.append(entry)
+    return entries
+
+
 def decision_schema(
     catalog: ToolCatalog,
     loop_limits: LoopLimits,
@@ -543,7 +588,7 @@ def build_decision_messages(
             load_prompt("planner/required_work_decision.md") + "\n" if spec.required_work else ""
         ),
         schema=json.dumps(schema),
-        worker_tool_schemas=json.dumps(catalog.schemas()),
+        worker_tool_catalog=json.dumps(planner_worker_tool_catalog(catalog)),
     )
     planner_schemas = advertised_catalog.schemas() if planner_tool_names else []
     if planner_tool_names:
@@ -1319,7 +1364,7 @@ def run_planner_conversation(
         if response.message.role != "assistant":
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner response must have assistant role")
-        if response.finish_reason is FinishReason.OTHER:
+        if response.finish_reason in {FinishReason.REFUSAL, FinishReason.OTHER}:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
         if not response.message.tool_calls:

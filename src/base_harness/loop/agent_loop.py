@@ -285,6 +285,16 @@ class AgentLoop:
                 break
             self._record_response(state, response)
             state.reactive_compacted_this_turn = False
+            if response.finish_reason is FinishReason.REFUSAL:
+                state.error = "model refused request"
+                self._sink.emit(
+                    EventType.GUARD,
+                    kind="model_refusal",
+                    step=state.steps,
+                    finish_reason=response.finish_reason,
+                )
+                reason = StopReason.MODEL_REFUSED
+                break
             if response.finish_reason is FinishReason.LENGTH:
                 if self._handle_truncation(state, response):
                     text_truncated = not response.message.tool_calls

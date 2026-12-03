@@ -183,7 +183,8 @@ def test_invalid_arguments_preserve_tool_error_contract(raw: str) -> None:
     [
         ("completed", None, FinishReason.TOOL_CALLS),
         ("incomplete", "max_output_tokens", FinishReason.LENGTH),
-        ("incomplete", "content_filter", FinishReason.OTHER),
+        ("incomplete", "content_filter", FinishReason.REFUSAL),
+        ("incomplete", "max_messages", FinishReason.OTHER),
     ],
 )
 def test_status_normalization_with_calls(status, detail, expected) -> None:
@@ -207,7 +208,7 @@ def test_empty_truncated_output_and_refusal() -> None:
     assert client.complete([], []).finish_reason is FinishReason.LENGTH
     result = client.complete([], [])
     assert result.message.content == "cannot comply"
-    assert result.finish_reason is FinishReason.OTHER
+    assert result.finish_reason is FinishReason.REFUSAL
 
 
 @pytest.mark.parametrize(

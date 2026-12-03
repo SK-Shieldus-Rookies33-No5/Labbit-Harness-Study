@@ -49,7 +49,7 @@
 | `worker/intent_header.md` | `app.py` `_LoopIntentWorker.execute_intent` | `intent_id`, `intent` |
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
-| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `permission_tools`, `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `permission_tools`, `planner_instruction`, `schema`, `worker_tool_catalog` |
 | `planner/required_work_terminal.md` / `required_work_decision.md` | 위 (`spec.required_work` 가 있는 실행에만 `## Terminal reporting`·`## Decision format` 자리에 정적으로 넣음) | 없음 |
 | `planner/bola_guidance.md` | `planner/iterative.py` `build_decision_messages` (BOLA/IDOR 평가 활성·후보·인벤토리 공백 신호 시 `bola_guidance` 키로 전달) | 없음 |
 | `planner/xss_guidance.md` | 위 (XSS 입력 후보·평가 또는 이전 XSS 작업 신호 시 `xss_guidance` 키로 전달) | 없음 |

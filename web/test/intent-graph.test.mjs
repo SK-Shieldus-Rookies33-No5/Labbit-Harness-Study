@@ -165,6 +165,7 @@ test("only allowed worker stop reasons and safe rounds are shown, without guessi
     summaries: [
       record("invalid", "https://fixture.invalid/", Number.MAX_SAFE_INTEGER + 1),
       record("partial", "output_truncated", -1),
+      record("refused", "model_refused", 2),
       record("duplicate", "model_exchange_capture_failed", 3),
       record("duplicate", "model_exchange_capture_failed", 3),
       record("conflict", "completed", 17),
@@ -177,6 +178,7 @@ test("only allowed worker stop reasons and safe rounds are shown, without guessi
   assert.deepEqual(summaries, {
     invalid: { stopReason: null, roundIndex: null },
     partial: { stopReason: "output_truncated", roundIndex: null },
+    refused: { stopReason: "model_refused", roundIndex: 2 },
     duplicate: { stopReason: "model_exchange_capture_failed", roundIndex: 3 },
     conflict: null,
   });

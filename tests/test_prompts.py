@@ -111,7 +111,7 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     assert "assign a stable session_id" in prompt
     assert "Before assigning an HTTP tool, include permission_requests" in prompt
     assert "within the configured allowed_hosts" in prompt
-    schema = json.loads(prompt.split("Schema: ", 1)[1].split("\nWorker tool schemas", 1)[0])
+    schema = json.loads(prompt.split("Schema: ", 1)[1].split("\nWorker tool catalog", 1)[0])
     requests = schema["properties"]["permission_requests"]
     assert requests["items"]["properties"]["method"]["enum"] == [
         "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"
@@ -158,7 +158,7 @@ def test_capture_graph_instructions_follow_planner_tools(planner_tools):
     instructions = "\n".join(
         line for line in prompt.splitlines()
         if not line.startswith((
-            "Schema: ", "Worker tool schemas (data): ", "Planner tool schemas: "
+            "Schema: ", "Worker tool catalog (data; ", "Planner tool schemas: "
         ))
     )
     if "capture_graph" not in planner_tools:
@@ -589,6 +589,7 @@ def test_iterative_system_prompt_is_sectioned_with_rules_before_schema():
     raw = (ROOT / "prompts" / "planner" / "iterative_system.md").read_text("utf-8")
     headings = [line for line in raw.splitlines() if line.startswith("## ")]
     assert headings == [
+        "## Engagement context",
         "## Terminal reporting",
         "## Decision format",
         "## Budgets and retries",
@@ -597,7 +598,10 @@ def test_iterative_system_prompt_is_sectioned_with_rules_before_schema():
         "## Domain procedures",
     ]
     schema_at = raw.index("\nSchema: {{schema}}")
-    assert raw.rstrip("\n").endswith("Worker tool schemas (data): {{worker_tool_schemas}}")
+    assert raw.rstrip("\n").endswith(
+        "Worker tool catalog (data; workers receive each tool's full argument schema): "
+        "{{worker_tool_catalog}}"
+    )
     decision = raw[raw.index("## Decision format"):raw.index("## Budgets and retries")]
     for rule in (
         "set permission_intents with every zero-based request index",
@@ -1000,3 +1004,22 @@ def test_required_work_rules_render_only_for_required_work_runs(required):
     assert terminal.count(_CLEAN_SIGNAL) == 1 and prompt.count(_CLEAN_SIGNAL) == 1
     assert terminal.index(_CLEAN_SIGNAL) < terminal.index(_SKIPPED_RULE)
     assert "{{" not in prompt[: prompt.index("\nSchema: ")]
+
+
+def test_engagement_context_states_defensive_assessment_without_ownership_disclaimer():
+    base_head = load_prompt("worker/layers/base_head.md")
+    iterative = load_prompt(
+        "planner/iterative_system.md",
+        **{name: "" for name in _iterative_placeholders()},
+    )
+    plan = load_prompt(
+        "planner/plan_system.md",
+        sqli_guidance="",
+        schema="{}",
+        limits="{}",
+        tool_schemas="[]",
+    )
+    for text in (base_head, iterative, plan):
+        assert "defensive security assessment and remediation" in text
+        assert "does not check who owns a host" not in text
+        assert "allowlist" in text and "approval" in text and "budgets" in text

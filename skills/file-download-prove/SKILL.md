@@ -1,6 +1,6 @@
 ---
 name: file-download-prove
-description: Verify an authorized file-download path traversal candidate from an observed attachment using the repository's bounded candidate finder, planner, and verifier.
+description: Verify an assigned file-download path traversal candidate from an observed attachment using the repository's bounded candidate finder, planner, and verifier.
 ---
 
 # 파일 다운로드 경로 변형 검증

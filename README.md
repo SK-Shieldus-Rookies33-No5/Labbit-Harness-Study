@@ -631,7 +631,8 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 | 목표 메타데이터 키 | `coverage_scope` | 범위의 정규 JSON 문자열. `ObjectiveSpec` 이 기준의 해시·산출물과 대조한다. 지금 받는 값은 `{"bola":{"methods":["GET"]}}` 뿐이다. |
 | 미완료 항목 | `coverage:<artifact>:unverified` | 유효한 장부 영수증이 없고 그 점검의 열린 항목(`<점검>:…`)도 없을 때 정산이 `unfinished` 에 스스로 더한다. 정산 사유는 기존 `coverage_unfinished` 다. |
 | 결정 본문의 추가 키 | `coverage`, `coverage_unfinished`, `file_download_unfinished` | 커버리지 규칙이 있는 실행의 결정에만 쓴다. `coverage` 는 점검별 건수(`pass`, `fail`, `review_verifier`, `unassessed`, `gaps`, `out_of_scope`, `details` 는 `[이름, 수]` 배열)다. 다른 실행의 결정 본문은 바뀌지 않는다. |
-| 정정 거부 문구 | `cannot mark unverified coverage complete` | `SettlementStore.correct` 와 `run_db.publish_correction` 이 커버리지 규칙의 영수증이 유효하지 않은 실행의 `complete` 정정을 거부한다. |
+| 정정 거부 문구 | `cannot mark unverified coverage complete` | `SettlementStore.correct` 와 `run_db.publish_correction` 이 보호 생산자(`coverage_ledger`, `xss_verifier`, `file_download_verifier`) 기준 중 하나라도 영수증이 정산에서 유효(`valid`·`valid_empty`)하지 않거나 선택(`selected`)되지 않은 실행의 `complete` 정정을 거부한다. `publish_correction` 은 이 판단을 보고서 head 의 정산, 부모 원장 행, 첫 정산(원장 사슬의 뿌리) 모두에 대해 하므로 첫 정산이 미검증으로 남긴 기준은 어느 리비전에서도 미검증이다. 검증기 두 생산자는 2026-12-03 사용자 결정으로 더했고, 문구는 그대로 쓴다(이 문구의 "coverage" 는 세 보호 생산자 전체를 뜻한다). 첫 정산(`settle`)이 스스로 더하는 미완료 항목은 커버리지 산출물에만 해당한다. |
+| 정정 거부 문구 | `correction validations differs from its parent`, `correction selected differs from its parent` | `run_db.publish_correction` 이 부모 원장 행의 영수증 판정(`validations`, `selected`)을 바꾼 정정을 판정과 무관하게 거부한다. `SettlementStore.correct` 는 부모 본문을 복사하므로 이 문구를 내지 않는다. 원장 부모 행과는 마스킹 전 결정을 대조한다(공개 보고서에서는 `auth_check` 처럼 민감 단어가 든 산출물의 판정이 `[masked]` 로 보인다). |
 
 ### 커버리지 정산: BOLA 읽기 장부와 선언 (1b단계)
 

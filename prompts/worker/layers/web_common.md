@@ -10,3 +10,7 @@
 - An XSS input candidate or ranked surface-map entry never authorizes a probe. GET endpoints may
   change state. Check repeat safety before a GET probe; use an exact approved write Tool for a
   state-changing GET. If this cannot be established, keep the finding at REVIEW.
+- Keep request content neutral. In the values you choose for a request to the target (header
+  values, parameter values, markers, payload text, account or file names), do not put the name
+  of this harness, a tool, a model or the operator. Traceability lives in the harness record
+  (call_id, transaction ID), not in the request.

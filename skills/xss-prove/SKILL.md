@@ -1,6 +1,6 @@
 ---
 name: xss-prove
-description: Discover XSS input candidates on an authorized web target and verify one reflected, DOM, or stored XSS path with same-worker HTTP evidence, a program-owned browser observation, and the repository's deterministic XSS verifiers. Use for XSS candidate discovery and execution proof, not for cookie theft, session reuse, or flag retrieval.
+description: Discover XSS input candidates on the assigned web target and verify one reflected, DOM, or stored XSS path with same-worker HTTP evidence, a program-owned browser observation, and the repository's deterministic XSS verifiers. Use for XSS candidate discovery and execution proof, not for cookie theft, session reuse, or flag retrieval.
 ---
 
 # XSS 후보 탐색과 실행 입증

@@ -1,6 +1,6 @@
 ---
 name: sqli-prove
-description: Review an authorized web/API SQL injection candidate and prove or bound the SQLi defect with source, captured traffic, and the repository's deterministic SQLi verifiers. Use for SQLi detection and defect proof, not table-data exposure assessment.
+description: Review an assigned web/API SQL injection candidate and prove or bound the SQLi defect with source, captured traffic, and the repository's deterministic SQLi verifiers. Use for SQLi detection and defect proof, not table-data exposure assessment.
 ---
 
 # SQLi 탐지와 결함 입증

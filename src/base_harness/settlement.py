@@ -135,9 +135,13 @@ _COVERAGE_SCOPE_GRAMMAR = {"bola": {"methods": ["GET"]}}
 _VERIFIER_PRODUCER_OF_CHECK = {
     "xss": "xss_verifier", "file_download": "file_download_verifier",
 }
-# Producers whose unverified rule blocks a correction to complete. Extending the guard to the
-# verifier producers is one entry here (pending an operator decision).
-_CORRECTION_GUARDED_PRODUCERS = frozenset({COVERAGE_PRODUCER})
+# Producers whose unverified rule blocks a correction to complete: a rule is verified when the
+# settlement's own evaluation validated and selected its receipt (`unverified_guarded_rules`).
+# The verifier producers were added by the user decision of 2026-12-03 (design Q3); `settle`
+# reads only the coverage artifacts among them, so first settlements do not change.
+_CORRECTION_GUARDED_PRODUCERS = frozenset({
+    COVERAGE_PRODUCER, "xss_verifier", "file_download_verifier",
+})
 _COVERAGE_ATTEMPT_RE = re.compile(r"scope:[0-9a-f]{64}")
 _COVERAGE_GAP_ID_RE = re.compile(r"gap_[a-z_]*[a-z](_[0-9a-f]{16})?")
 _COVERAGE_REASON_RE = re.compile(r"[a-z_]*")

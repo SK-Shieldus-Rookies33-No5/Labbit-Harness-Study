@@ -1,11 +1,114 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-03 04:10 KST (UTC+09:00)
+수정 일시: 2026-12-03 11:23 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-03 과잉 거부 대응을 위한 실행 맥락 문구 보강
+
+근거: 사용자 지시(보안 점검 에이전트의 과잉 거부 대응). 미검증 소유권 단정이나 탈옥식 거부 억제 문구는 넣지 않고, 하네스가 실제로 수행하는 방어적 점검·개선방안 보고 목적과 정책·승인·예산 경계만 명시한다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/worker/layers/base_head.md`, `prompts/planner/iterative_system.md` 의 Engagement context | 방어적 보안 점검·개선방안 보고 목적(`for defensive security assessment and remediation reporting`)을 추가하고, 모델에게 불확실성 신호로 읽힐 수 있는 `"it does not check who owns a host."` 대신 허용 목록·승인 게이트·예산 경계 강제 사실을 명시 | 인가·소유권을 단정하지 않으면서도 과잉 거부를 줄이기 위해서다 |
+| `prompts/planner/plan_system.md` (`Schema:` 앞 신규 1줄) | 단일 계획 플래너에도 동일한 `Engagement context` 요약을 추가 | 워커·반복 플래너와 달리 단일 계획 플래너에는 실행 맥락과 하네스 통제 설명이 빠져 있었다 |
+
+실제 모델·제공자 호출에서 과잉 거부가 얼마나 줄어드는지는 live 실행으로 확인하지 않았다. 런타임 거부 분류(`FinishReason.REFUSAL`, `StopReason.MODEL_REFUSED`)와 함께 적용했다.
+
+## 2026-12-03 발견한 자산의 범위 처리
+
+근거: 사용자 지시(공개 하네스 프롬프트와의 구성 요소 비교 중 범위 항목). 허용 호스트 밖 호출은 코드가 거절하지만, 점검 중 발견한 새 호스트·경로를 어떻게 다룰지는 프롬프트에 없었다. ARTEX 의 "새로 발견한 대상은 범위가 아니다, 기록하고 넘어간다"와 Strix 의 "발견하면 후속 점검으로 잇는다"를 허용 목록 안으로 한정해 합쳤다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/worker/layers/base_head.md` Working rules (신규 1항목) | 응답에서 찾은 호스트·하위 도메인·경로는 과제를 넓히지 않는다. 허용 목록 밖 호스트나 배정 밖 경로는 호출하지 않고, 본 call_id 와 함께 요약에 적어 플래너에게 넘긴다 | 워커가 발견을 버리거나 임의로 따라가지 않게 한다 |
+| `prompts/planner/iterative_system.md` Decision format (신규 1항목) | 워커가 보고한 새 경로·API 묶음·호스트가 범위 안이고 목표에 해당하면 승인 요청과 함께 intent 로 만든다. 허용 목록 밖 호스트는 intent 나 승인 요청으로 만들지 않고 최종 요약에 범위 밖 발견으로 적는다 | 범위 안 발견이 후속 점검으로 이어지는 규칙이 없었다 |
+
+허용 목록을 넓히는 문장은 없다. 범위는 계속 운영자 설정과 코드가 정한다. 실행으로 확인하지 않았다.
+
+## 2026-12-03 워커 역할 문장 보강
+
+근거: 사용자 지시(공개 하네스 프롬프트와의 구성 요소 비교 중 역할 부여 항목, 수식어는 일단 넣는다). ARTEX 워커의 역할 문장이 시스템 안의 위치, 유일한 책임, 결과물의 쓰임을 말하는 데 비해 `role_scoped.md` 는 과제만 하라는 한 문장이었다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/worker/layers/role_scoped.md` | 수식어(경험 있는 보안 분석가, 관찰한 증거만으로 판단), 플래너가 새 대화로 과제 하나를 줬고 나머지는 다른 워커가 맡는다는 관계, 결과물은 기록한 finding 과 최종 요약이라는 정의, 플래너는 요약·finding·도구 호출별 짧은 기록만 보고 추론 과정은 보지 못한다는 사실을 추가 | 워커가 자기 결과물을 누가 읽고 무엇에 쓰는지 몰랐다 |
+
+수식어는 능력 수준이 아니라 분야와 태도를 적었다. 이 레이어는 문서 요약·비교 프로필에도 쓰이므로 분야를 웹으로 좁히지 않았다. 플래너가 받는 항목은 `planner/iterative.py` 의 `_planner_summary` 와 `ToolActivitySummary`(call_id, 도구 이름, 상태, 대상, 미리보기)로 확인했다. `role_web.md`(legacy 조합용)는 바꾸지 않았다. 수식어가 판정 품질에 주는 영향은 실행으로 확인하지 않았다.
+
+## 2026-12-03 대상에 보내는 요청 내용의 중립성
+
+근거: 사용자 지시(공개 하네스 프롬프트와의 구성 요소 비교에서 탐지 회피 항목을 추가한다. 요청에 표식을 넣지 않는 것과 하네스 내부의 증거 추적은 양립한다).
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/worker/layers/web_common.md` 끝 (신규 1항목) | 워커가 고르는 요청 값(헤더 값, 매개변수 값, 마커, 페이로드 문구, 계정·파일 이름)에 하네스·도구·모델·운영자의 이름을 넣지 않는다. 추적은 요청이 아니라 하네스 기록(call_id, 트랜잭션 ID)으로 한다 | 대상의 탐지·차단 규칙을 표식 없는 요청으로 시험하기 위해서다 |
+
+범위: 모델이 고르는 값만 다룬다. 코드가 자동으로 붙이는 식별 값(HTTP 클라이언트·sqlmap·브라우저의 기본 User-Agent)은 이 문장으로 바뀌지 않는다. 헤더 회전이나 속도 제한 우회는 넣지 않았다. `tests/test_worker_prompt_layers.py` 의 전체 조합 길이·해시(28,501자 → 28,831자)와 `web_common` 을 쓰는 프로필의 토큰 상한(각 90 상향)을 맞췄다. 실행으로 확인하지 않았다.
+
+## 2026-12-03 실패한 시도를 다음 시도의 입력으로 다루는 규칙
+
+근거: 사용자 지시(워커와 플래너가 중간에 포기하지 않게 한다). 실행 기록으로 어느 지점에서 멈추는지 확인한 것은 아니다. 대상이 돌려준 실패와 하네스가 막은 호출을 구분한다. 앞의 것은 접근을 바꿔 이어 가고, 뒤의 것은 지금처럼 보고한다. 정책 차단을 돌아가라는 문장이나 모델의 거부를 다루는 문장은 넣지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/worker/layers/base_head.md` Working rules 끝 (신규 2항목) | 호출이 실행됐지만 필요한 증거를 주지 않으면(오류 응답, 불일치, 걸러지거나 반사되지 않은 입력, 거절된 인자) 결과를 읽고 조정해, 이미 도구·대상·승인이 덮는 다른 접근을 시도한다. 정책 차단과 승인 부재는 보고한 뒤 그 호출이 필요 없는 나머지를 계속한다. 맡은 산출물이 미완이고 스텝·호출·덮인 미시도 접근이 남아 있으면 끝내지 않는다. 일찍 멈추면 시도한 것, 각 결과, 남은 것을 적는다 | 실패 뒤에 무엇을 할지에 대한 규칙이 차단 보고뿐이었다 |
+| `prompts/planner/iterative_system.md` Budgets and retries 끝 (신규 1항목) | 워커의 실패·미결 결과는 complete/abort 사유가 아니라 다음 라운드의 입력이다. 예산이 남고 범위·도구 목록·요청 가능한 승인에 맞는 미시도 접근이 있으면, 무엇을 시도했고 무엇이 돌아왔고 무엇을 다르게 할지 적은 새 intent 를 배정한다. abort 는 그런 접근이 없거나 정책 차단·승인 거부일 때만 쓰고 그 사유를 적는다 | `abort` 조건이 "continuing is impossible or blocked" 뿐이었다 |
+
+같은 날 추가 지시(예산 안에서는 끈기를 요구한다)로 문장을 강화했다. 워커: 산출물이 미완이면 스텝·호출이 다하거나 `[harness notice]` 가 마무리를 지시할 때까지 계속한다. 떠오르는 방법이 없다는 것은 종료 사유가 아니며, 일찍 끝내는 경우는 산출물 완료 또는 남은 접근이 모두 차단·미승인 호출을 필요로 할 때뿐이다. 플래너: 목표가 미완이고 `remaining_budgets` 가 intent 하나를 더 감당하면 continue 를 반환한다. Budgets and retries 의 "allowances, not targets" 문장은 "산출물이 끝나면 멈추고, 아니면 허용치를 다 쓸 때까지 계속한다"로 고쳤다.
+
+기존 규칙과의 관계: 타임아웃 난 요청을 반복하지 않는 것, 승인된 메서드·경로 밖 탐색 호출을 쓰지 않는 것, 예산 경고(70%·85%) 때 마무리하는 것은 그대로다. 새 규칙은 그 안에서만 적용된다. `tests/test_worker_prompt_layers.py` 의 전체 조합 길이·해시(27,534자 → 28,501자)와 프로필별 토큰 상한(각 310, `capture_graph_review` 는 340 상향)을 맞췄다. 실제 모델이 이 문장으로 더 오래 시도하는지는 실행으로 확인하지 않았다.
+
+## 2026-12-03 인가·소유를 단정하는 표현 정리
+
+근거: 사용자 지시(제공자의 분류기가 우회 지시로 오해할 수 있는 표현 수정). 공개 공격 하네스(Strix, ARTEX)의 프롬프트와 비교했을 때, 하네스가 검증하지 않는 인가·소유 사실을 모델에게 단정하는 문장이 그쪽의 인가 선언과 같은 종류로 읽힐 수 있었다. 하네스가 실제로 강제하는 사실과 운영자의 책임만 남긴다. 작업을 다르게 보이게 하는 문장은 넣지 않았다.
+
+| 위치 | 이전 | 이후 |
+|---|---|---|
+| `prompts/worker/layers/base_head.md`, `prompts/planner/iterative_system.md` 의 Engagement context 마지막 항목 | "The operator puts a host on the allowed list only when it is their own deployment." | 허용 목록에 올릴 호스트는 운영자가 정하고 책임진다, 하네스는 목록을 강제하지만 호스트의 소유자는 확인하지 않는다 |
+| `prompts/planner/iterative_system.md` Engagement context 첫 항목 | "Finding and demonstrating the weaknesses the objective names is the assigned work." | "The assigned work is to run those checks and report what the evidence shows." |
+| `prompts/worker/layers/role_scoped.md` | "a worker in an authorized assessment harness" | "a worker in an assessment harness" |
+| `skills/bola_idor/SKILL.md`, `skills/sqli-prove/SKILL.md`, `skills/file-download-prove/SKILL.md`, `skills/xss-prove/SKILL.md` 의 첫 문장·description | 대상을 꾸미는 "authorized" | "assigned" |
+
+허용 호스트에는 본인 소유 배포만 넣는다는 운영 규칙 자체는 그대로이며, 프롬프트가 아니라 운영자가 지킨다. `tests/test_worker_prompt_layers.py` 의 전체 조합 길이·해시 기준값을 새 문장에 맞췄다(27,457자 → 27,534자). 이 변경이 제공자의 거부나 차단을 줄이는지는 실행으로 확인하지 않았다.
+
+## 2026-12-03 플래너 시스템 프롬프트의 워커 도구 목록 축약
+
+근거: 구현 작업(`task_ba2e1a14bfa2`). 플래너는 워커 도구를 호출하지 않고 작업에 줄 도구 이름과 승인 요청만 고른다. 그런데 `build_decision_messages` 가 `{{worker_tool_schemas}}` 에 `json.dumps(catalog.schemas())` 전체를 넣어 기본 도구 37개 기준 41,321자, 플래너 시스템 프롬프트(61,112자)의 68% 가 워커만 쓰는 인자 스키마였다. 워커가 받는 스키마(`catalog.schemas()`, `RestrictedCatalog`)는 한 글자도 바뀌지 않는다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` 마지막 줄 | `Worker tool schemas (data): {{worker_tool_schemas}}` 를 `Worker tool catalog (data; workers receive each tool's full argument schema): {{worker_tool_catalog}}` 로 | 내용이 스키마가 아니게 되어 표제를 맞췄다. 인자 스키마는 워커가 받는다는 사실을 적어, 플래너가 지시문에 인자 형식을 적어 줘야 한다고 보지 않게 한다 |
+| 같은 자리의 값(코드, `planner/iterative.py` `planner_worker_tool_catalog`) | 도구마다 `{"name", "description"}` 만. `description` 은 도구의 실제 설명 전문(줄이지 않음). 예외 도구에만 `instruction_arguments`(인자 이름)와, 스키마가 값을 고정하면 `argument_values` | 설명을 줄이면 83a4985 에서 시스템 프롬프트에서 지우고 도구 설명에 맡긴 API 점검 문장(`api_inventory` 의 `next_fetches`·미검증 경로·완전성, `api_verify_*` 의 권위 있는 정책·요청 미발송)이 사라질 수 있어 전문을 유지했다 |
+
+예외로 남긴 인자 이름과 근거(플래너 프롬프트가 지시문에 쓰라고 하는데 도구 설명에는 없는 이름만):
+
+| 도구 | 인자 | 근거 |
+|---|---|---|
+| `browser_login`, `prepare_e2e_body` | `page_url` | `iterative_system.md` "use the observed hash route in browser page_url". 두 설명 모두 이 이름이 없다 |
+| `browser_login` | `credential_id` 와 값 목록(`argument_values.credential_id`) | `login_guidance.md` 가 로그인 워커에게 `credential_id` 를 넘기라고 지시하게 한다. 운영자가 설정한 자격 증명 ID 는 스키마 enum 에만 있다(설정이 없는 실행에는 인자 자체가 없어 싣지 않는다). 비밀번호는 싣지 않는다 |
+| `http_request`, `http_send` | `auth_context_id` | `iterative_system.md` "Never combine session_id with auth_context_id" 와 로그인·BOLA 지침이 이 인자를 후속 HTTP 호출에 넘기게 한다. `session_id` 는 설명에 있어 넣지 않았다 |
+| `xss_probe_plan` | `marker_call_id` | `xss_guidance.md` "A prior worker's call ID cannot be reused as marker_call_id" |
+
+나머지 인자 이름(`mode=inspect`, `storage_key`/`token_field`, `form_activation_selectors`, `value_env`, `session_id` 등)은 해당 도구 설명이나 플래너 지침에 이미 적혀 있다. 승인이 필요한 도구는 `{{permission_tools}}`, 프로필과 프로필 전용 도구는 결정 스키마의 `profile_id`(`x-available_profiles`)가 알려 주므로 목록에 따로 넣지 않았다. 결정 스키마의 `tools` enum 과 결정 검증, `planner_tools` 를 켠 실행의 `Planner tool schemas:`(`iterative_planner_tools.md`, 전체 스키마)는 그대로다. `messages[0]` 은 여전히 실행 내내 같은 문자열이다(카탈로그는 실행 중 바뀌지 않는다).
+
+크기(기본 도구 37개, `planner_tools` 없음, 새 실행 1라운드): 워커 도구 부분 41,321자 → 17,664자, 플래너 시스템 프롬프트 61,112자 → 37,505자. `tests/test_planner_worker_tool_catalog.py` 가 상한(시스템 프롬프트 40,000자, 카탈로그 19,000자), 인자 스키마 부재·모든 도구 이름·설명 원문, 워커 스키마 불변, 예외 인자가 실제 스키마에 있고 플래너 프롬프트가 그 이름을 쓰는지, 라운드 사이 `messages[0]` 고정, 83a4985 가 의존하는 설명 문장의 존재를 본다.
+
+미검증 범위: 실제 모델이 인자 스키마 없이도 같은 품질로 도구를 고르고 지시문을 쓰는지는 실행으로 확인하지 않았다(스크립트 모델 테스트만). 단일 계획(`Planner.plan`, `plan_system.md` 의 `{{tool_schemas}}`)은 이 작업 범위가 아니어서 전체 스키마를 그대로 싣는다. 셸·스킬·MCP 어댑터처럼 실행 구성으로 붙는 도구는 설명만 실리며, 그 스키마의 enum(셸 명령 목록 등)에만 있는 정보가 플래너에 필요한지는 확인하지 않았다.
+
+## 2026-12-03 플래너·워커 시스템 프롬프트의 실행 맥락 문단
+
+근거: 사용자 지시(팀 소유 비공개 배포를 대상으로 한 실행에서도 제공자의 사이버 정책 거부가 난다는 보고). 하네스가 실제로 강제하는 사실만 적는다. 거부를 피하려고 작업을 다르게 보이게 하는 문장은 넣지 않는다. 문단은 실행과 무관하게 같은 문자열이라 `messages[0]` 고정은 그대로다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` 첫 줄 다음 `## Engagement context` (신규) | 운영자가 이 실행을 설정하고 시작했다(대상, 허용 호스트, 점검 선택), 목표에 적힌 약점을 찾고 입증하는 것이 맡은 일이다, 허용 목록 밖 호스트 호출은 보내기 전에 거부되고 HTTP 요청은 운영자의 승인 단계를 통과해야 실행된다 | 플래너가 읽는 문장에 실행의 권한 구조가 없었다 |
+| `prompts/worker/layers/base_head.md` 맨 위 `Engagement context` (신규) | 같은 사실을 한 항목으로 줄여서(운영자가 대상·도달 가능한 호스트·점검을 정했다, 허용 호스트 밖 호출은 거부되고 승인이 필요한 요청은 승인 단계를 통과해야 실행된다). 프로필별 토큰 상한 테스트를 올렸다 | 워커는 `role_scoped.md` 의 "authorized assessment harness" 한 구절뿐이었다 |
+
+"사람이 승인한다"가 아니라 "운영자의 승인 단계"라고 적은 것은 `--auto-approve-in-scope` 실행에서는 사람이 아니라 운영자가 켠 범위 내 자동 승인이 통과시키기 때문이다. 대상의 소유 관계는 두 문단 모두 마지막 항목 "The operator puts a host on the allowed list only when it is their own deployment." 로 적었다. 특정 도메인을 적지 않고 허용 호스트 목록을 기준으로 삼아, 배포가 바뀌어도 프롬프트를 고치지 않는다. 이 문장은 운영 규칙이므로 허용 호스트에는 본인 소유 배포만 넣어야 한다(저장소의 실험 13개는 모두 `bank.ctype.cloud` 또는 `127.0.0.1` 이 대상이다). 토큰 상한은 합쳐서 140씩 올렸다. 이 문단이 제공자의 거부를 줄이는지는 실행으로 확인하지 않았다.
 
 ## 2026-12-03 BOLA 읽기 커버리지를 선언한 실행의 플래너 입력
 

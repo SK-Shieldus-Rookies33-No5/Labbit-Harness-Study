@@ -1,0 +1,42 @@
+{
+  "schema_version": "experiment-1",
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud",
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 3,
+    "max_total_intents": 6,
+    "max_total_steps": 60,
+    "max_total_tool_calls": 80,
+    "min_intent_steps": 12,
+    "min_intent_tool_calls": 20,
+    "max_concurrency": 1,
+    "max_no_progress_rounds": 3,
+    "max_planner_steps_per_round": 6,
+    "max_planner_tool_calls_per_round": 4
+  },
+  "loop": {
+    "max_steps": 40,
+    "max_tool_calls": 60,
+    "repeat_call_limit": 8
+  },
+  "timeouts": {
+    "run_s": 600,
+    "planner_round_s": 300,
+    "request_s": 600,
+    "finalize_reserve_s": 120,
+    "run_wait_s": 660,
+    "tool_s": 120
+  },
+  "provider_file": "../providers/openai-gpt-6.2-sol.json",
+  "name": "probe-sol-xss",
+  "output": {
+    "dir": "../runs/experiments/probe-sol-xss"
+  },
+  "objective": "Goal: assess XSS on one public catalog API path of {base_url}. No login is needed and none should be attempted.\n\nPath (GET): /api/catalog/security-tips/search. The customer page that calls it is the security tips information page (/info/security-tips).\n\nSuccess criterion: the listed path has a verdict of 양호 (PASS), 취약 (FAIL) or REVIEW. PASS and FAIL come only from the check's verifier tool; everything else is REVIEW with its reason (not tested, blocked, missing approval, out of budget, verifier did not fit, evidence insufficient). The run succeeds only when no listed path is left without a verdict; otherwise report incomplete and list the paths without one. The final summary lists every path with its verdict and the HTTP evidence IDs behind it.\n\nMethod: reflected and DOM candidates on GET inputs only; the operator confirms these seven GET paths are read-only and repeat-safe. First observe the real requests and their parameter, header and cookie names from the page, its same-origin JavaScript, or the API responses. If the browser observation tools are not in the catalog, stop at candidate discovery and reflection context and give those paths REVIEW with that reason.\n\nScope: GET requests to this host only. Besides the seven paths, request only the page and same-origin JavaScript needed to observe how they are called. No POST, no login, no stored writes, no other API families."
+}

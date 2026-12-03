@@ -406,6 +406,8 @@ def test_run_end_emitted_once_for_every_stop_reason(reason: StopReason) -> None:
     limits = LoopLimits(max_steps=1, max_tool_calls=0)
     if reason is StopReason.MODEL_ERROR:
         script = [ModelError("failed")]
+    elif reason is StopReason.MODEL_REFUSED:
+        script = [response(finish=FinishReason.REFUSAL)]
     elif reason is StopReason.MODEL_EXCHANGE_CAPTURE_FAILED:
         script = [ModelExchangeCaptureError()]
     elif reason is StopReason.OUTPUT_TRUNCATED:
@@ -722,3 +724,64 @@ def test_d21_and_d25_preserve_compaction_skip_reason_codes() -> None:
     assert "Tool 'probe'" in d25_lines[2] and "Do not tweak arguments trivially" in d25_lines[2]
     assert _tool_metadata(call("t1"), d21_msg)["reason_code"] == "truncated_output"
     assert _tool_metadata(call("r2", x=1), d25_msg)["reason_code"] == "repeated_call"
+
+
+def test_model_refusal_stops_with_model_refused_without_executing_tools_or_wrapup() -> None:
+    model = ScriptedModel(
+        [response(call("c1"), text="cannot assist", finish=FinishReason.REFUSAL)]
+    )
+    executor = Executor()
+    sink = Sink()
+    loop = AgentLoop(
+        model,
+        Catalog(),
+        executor,
+        sink,
+        LoopLimits(max_steps=4, max_tool_calls=5),
+        enable_wrapup=True,
+    )
+    result = loop.run("check target")
+    assert result.stop_reason is StopReason.MODEL_REFUSED
+    assert result.error == "model refused request"
+    assert result.final_text == "cannot assist"
+    assert result.steps == 1
+    assert result.tool_calls == 0
+    assert not executor.calls
+    assert len(model.requests) == 1
+    assert sink.data(EventType.GUARD) == [
+        {"kind": "model_refusal", "step": 1, "finish_reason": FinishReason.REFUSAL}
+    ]
+    assert sink.data(EventType.RUN_END)[0]["stop_reason"] is StopReason.MODEL_REFUSED
+
+
+def test_run_accumulator_records_model_refused_without_counting_progress() -> None:
+    from base_harness.engine.run_state import _RunAccumulator
+    from base_harness.types import IntentExecutionSummary, IntentTask, ObjectiveSpec
+
+    acc = _RunAccumulator("r1", ObjectiveSpec("check"))
+    intent = IntentTask(
+        id="i1",
+        intent="check",
+        task="check",
+        instructions="check",
+        tools=("probe",),
+        max_steps=2,
+        max_tool_calls=2,
+    )
+    summary = IntentExecutionSummary(
+        intent_id="i1",
+        worker_run_id="w1",
+        round_index=1,
+        intent="check",
+        target="https://example.test",
+        stop_reason=StopReason.MODEL_REFUSED,
+        final_text="I cannot help with that request.",
+        steps=1,
+        tool_calls=0,
+        error="model refused request",
+    )
+    progressed = acc.record_summary(intent, summary, {})
+    assert progressed is False
+    assert len(acc.incomplete_work) == 1
+    assert acc.incomplete_work[0].reason == "model_refused"
+    assert acc.incomplete_work[0].detail == "model refused request"

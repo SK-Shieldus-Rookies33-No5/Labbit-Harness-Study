@@ -191,13 +191,15 @@ class ResponsesAdapter:
         reason = FinishReason.TOOL_CALLS if calls else FinishReason.STOP
         if status == "incomplete":
             details = getattr(response, "incomplete_details", None)
-            reason = (
-                FinishReason.LENGTH
-                if getattr(details, "reason", None) == "max_output_tokens"
-                else FinishReason.OTHER
-            )
+            incomplete_reason = getattr(details, "reason", None)
+            if incomplete_reason == "max_output_tokens":
+                reason = FinishReason.LENGTH
+            elif incomplete_reason == "content_filter" or refused:
+                reason = FinishReason.REFUSAL
+            else:
+                reason = FinishReason.OTHER
         elif refused:
-            reason = FinishReason.OTHER
+            reason = FinishReason.REFUSAL
         if calls and reasoning_items:
             with self._lock:
                 self._reasoning_items[tuple(call.id for call in calls)] = reasoning_items
