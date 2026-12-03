@@ -182,7 +182,10 @@ def test_selected_complete_requires_a_tool_using_worker_for_each_profile() -> No
 
     planner = Planner(None, Catalog(), snapshot=scoped_snapshot(load_snapshot(), ["xss_proof"]))
     spec = ObjectiveSpec("Check XSS", metadata={"scan_profiles": "xss_proof"})
-    completed = json.dumps({"action": "complete", "summary": "done", "intents": []})
+    completed = json.dumps({
+        "action": "complete", "proposed_outcome": "achieved",
+        "summary": "done", "intents": [],
+    })
     with pytest.raises(ValueError, match="no successful category scan tool activity"):
         planner.parse_decision(spec, completed, ExplorationState("run"))
 
@@ -237,7 +240,10 @@ def test_run_reaches_planner_with_expected_profile_scope(
                         "profile_id"
                     ]
                     self.profile_enums.append(set(field["enum"]))
-                content = {"action": "complete", "summary": "done", "intents": []}
+                content = {
+                    "action": "complete", "proposed_outcome": "achieved",
+                    "summary": "done", "intents": [],
+                }
             return ModelResponse(Message("assistant", json.dumps(content)), FinishReason.STOP)
 
     model = RecordingModel()
