@@ -1150,7 +1150,7 @@ def test_declared_experiment_gets_one_bound_rule_and_the_pinned_scope(tmp_path):
      "coverage_checks.bola"),
     ({"coverage_checks": {"bola": ["GET"]}}, "coverage_checks.bola"),
     ({"coverage_checks": {"xss": {}}}, "not supported yet"),
-    ({"coverage_checks": {"bola": {"methods": ["GET"]}, "sqli": {}}}, "not supported yet"),
+    ({"coverage_checks": {"bola": {"methods": ["GET"]}, "ssrf": {}}}, "not supported yet"),
     ({"coverage_checks": {}}, "nonempty object"),
     ({"coverage_checks": ["bola"]}, "nonempty object"),
     ({"coverage_checks": CHECKS, "auto_criteria": True}, "auto_criteria"),

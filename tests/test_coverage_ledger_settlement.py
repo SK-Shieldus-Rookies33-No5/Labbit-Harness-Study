@@ -170,7 +170,7 @@ def scoped(scope_text, artifact="coverage_bola", attempt=None):
     (scoped('{"bola":{"methods":["GET"],"paths":["/a"]}}'), "must be exactly"),
     (scoped('{"bola":{"methods":"GET"}}'), "must be exactly"),
     (scoped('{"xss":{}}', "coverage_xss"), "not supported yet"),
-    (scoped('{"bola":{"methods":["GET"]},"sqli":{}}'), "not supported yet"),
+    (scoped('{"bola":{"methods":["GET"]},"ssrf":{}}'), "not supported yet"),
     (scoped(SCOPE, attempt="scope:" + "0" * 64), "coverage_scope hash"),
     (scoped(SCOPE, "coverage_xss"), "one to one"),
     (dict(criteria=CRITERIA, metadata={**META, "goal_kind": "xss_execution"}), "xss_execution"),

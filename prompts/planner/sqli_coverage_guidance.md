@@ -1,0 +1,10 @@
+SQLi query-parameter coverage guidance. These rules apply because this run declares SQLi coverage (GET query parameters, verifier sqli_verify). They take precedence over the SQLi guidance where the two differ.
+
+- The engine computes the result from its coverage ledger, not from your summary. sqli_coverage_status lists every declared (path, parameter) unit that is still open. The run is achieved only when open_units and gaps are both empty. A clean target is achieved too: a unit closes on a PASS or a FAIL, not only on a vulnerability.
+- A unit closes only when sqli_verify returned a PASS or a FAIL for that exact parameter of that exact path, after the worker sent the nine planned requests (baseline, one-quote mutation, restoration, three times) with identical headers and every response was complete. A REVIEW, a blocked or interrupted worker, a 403, 429 or redirect, a truncated body, a verdict you write yourself, and another tool such as blind_sqli_verify or sqlmap close nothing.
+- Use one worker per open unit. sqli_verify requires every request that worker sent to the path, in collection order, so that worker must not request the same path for any other purpose than the nine planned requests. Discover a real, nonempty value of the parameter with an earlier, separate worker, and pass it to the verification worker.
+- Send the requests with http_request and call sqli_verify once, immediately after the ninth response. Do not retry inside the same worker after a REVIEW; schedule a new worker for the unit instead.
+- If the value of the parameter would be masked as a secret in the archive, the unit cannot close; report it as unassessed.
+- Placeholders in a path are out of scope for this run and appear only as out_of_scope counts. Do not assign work for them.
+- A later REVIEW (CONFLICTING or SUSPECTED_UNCONFIRMED) from sqli_verify on the same parameter reopens a unit that had passed; assign a new verification worker for it.
+- A PASS covers only this input and technique (single-quote error and input validation). It does not mean the target has no SQL injection.

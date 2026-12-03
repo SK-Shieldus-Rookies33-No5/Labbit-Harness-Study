@@ -7,6 +7,17 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-03 SQLi 커버리지 선언 실행의 플래너 입력 추가
+
+근거: `reports/defect-review-4-sqli-bola-settlement-mythos-v2.md` 7.3절, Astra 3차 검토. `coverage_checks.sqli` 를 선언한 실행은 선언한 (경로, 쿼리 파라미터) 단위가 `sqli_verify` 의 PASS/FAIL 로만 닫힌다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/sqli_coverage_guidance.md` (새 파일) | SQLi 커버리지 선언 실행의 사용자 페이로드에만 `sqli_coverage_guidance` 로 실린다. 단위는 PASS 또는 FAIL 로만 닫히고 REVIEW·차단·중단·다른 도구는 닫지 않는다는 것, 단위마다 워커 하나를 쓰고 그 워커는 같은 경로로 계획한 9건 외에 요청하지 않는다는 것, 마스킹되는 값은 닫히지 않는다는 것, 깨끗한 대상도 달성이라는 것 | 검증기가 워커가 그 경로로 보낸 모든 요청을 순서대로 요구한다 |
+| 사용자 페이로드(코드) | SQLi 선언 실행에만 `sqli_coverage_status`(열린 단위의 경로·파라미터·사유, 공백)를 더한다. 선언하지 않은 실행과 BOLA 만 선언한 실행의 페이로드, `messages[0]` 은 그대로다. 워커 요약에서 `sqli_chain_records`, `sqli_review_records` 를 뺀다 | 플래너는 원장을 통해서만 본다 |
+
+실제 모델로 실행해 확인하지 않았다.
+
 ## 2026-12-03 플래너의 도구 선택 제거(프로필 카드가 도구 이름을 나열)
 
 근거: `reports/planner-tool-decoupling-design.md` 및 Mythos 검토. 플래너가 인텐트마다 도구를 고르던 방식은 도구 이름 누락(검증 체인 일부 빠짐)을 낳았다. 워커의 도구는 프로필이 정한다.

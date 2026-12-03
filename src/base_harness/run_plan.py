@@ -84,6 +84,8 @@ from base_harness.settlement import (
     canonical,
     coverage_scope_attempt,
     digest,
+    normalize_coverage_scope,
+    validate_coverage_scope,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
@@ -764,6 +766,8 @@ def _load_worker_profiles(
     needed = (
         ("bola_idor", coverage_checks is not None and "bola" in coverage_checks,
          "coverage_checks.bola"),
+        ("sqli_proof", coverage_checks is not None and "sqli" in coverage_checks,
+         "coverage_checks.sqli"),
         # A scan-only run may declare these and leave the family unselected: they stay unused.
         ("sqli_proof", private_sqlmap and not scan_only, "private_tools.sqlmap_sqli_scan"),
         ("file_download_proof", file_download and not scan_only, "file_download"),
@@ -790,6 +794,7 @@ def unknown_selected_profile_ids(cfg: ExperimentConfig) -> tuple[str, ...]:
 # The coverage checks an experiment can declare, each with its only accepted value. BOLA is
 # read-only: `methods` is required so that leaving POST candidates out is written down.
 _COVERAGE_CHECKS = {"bola": {"methods": ["GET"]}}
+_SQLI_COVERAGE_CHECK = "sqli"
 COVERAGE_CHECKS_APPROVAL = "auto_proposed:coverage-ledger-v1"
 
 
@@ -803,6 +808,14 @@ def _load_coverage_checks(
     if not isinstance(raw, dict) or not raw:
         raise r.fail("$.coverage_checks", "must be a nonempty object of coverage checks")
     for check, value in raw.items():
+        if check == _SQLI_COVERAGE_CHECK:
+            # Validated against the settlement grammar after sorting into canonical order, so
+            # the order of a config file does not change the pinned scope hash.
+            try:
+                validate_coverage_scope(check, normalize_coverage_scope(check, value))
+            except ValueError as exc:
+                raise r.fail(f"$.coverage_checks.{check}", str(exc)) from None
+            continue
         if check not in _COVERAGE_CHECKS:
             raise r.fail(f"$.coverage_checks.{check}", "coverage check is not supported yet")
         expected = _COVERAGE_CHECKS[check]
@@ -831,7 +844,9 @@ def _load_coverage_checks(
         raise r.fail(
             "$.coverage_checks", "cannot be combined with private_tools.sqlmap_sqli_scan"
         )
-    return json.loads(canonical(raw))
+    return json.loads(canonical({
+        check: normalize_coverage_scope(check, value) for check, value in raw.items()
+    }))
 
 
 def apply_coverage_checks(cfg: ExperimentConfig) -> ExperimentConfig:

@@ -129,8 +129,143 @@ COVERAGE_REVIEW_REASONS = {
     "coverage_xss": frozenset(),
 }
 COVERAGE_COUNT_KEYS = ("pass", "fail", "review_verifier", "unassessed", "gaps", "out_of_scope")
-# Scope grammar accepted so far: the check and its exact value.
+# Scope grammar accepted so far. BOLA takes one exact value; SQLi has a structured grammar
+# (`validate_coverage_scope`).
 _COVERAGE_SCOPE_GRAMMAR = {"bola": {"methods": ["GET"]}}
+SQLI_SCOPE_LIMITS = {
+    "targets": 16, "parameters": 8, "units": 64, "scope_bytes": 4096, "path_bytes": 200,
+}
+_SQLI_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9._~-]+")
+_SQLI_PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SQLI_PARAMETER_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def sqli_path_segments(path: str) -> tuple[str, ...]:
+    """Segments of a declared SQLi target path; raises ValueError outside the path grammar."""
+    if (
+        type(path) is not str or not path.isascii() or not 1 <= len(path.encode()) <= 200
+        or not path.startswith("/")
+    ):
+        raise ValueError("path must be ASCII, 1 to 200 bytes and start with '/'")
+    segments = tuple(path[1:].split("/"))
+    names = []
+    for index, segment in enumerate(segments):
+        match = _SQLI_PLACEHOLDER_RE.fullmatch(segment)
+        if match is not None:
+            names.append(match.group(1))
+        elif segment == "" and index == len(segments) - 1:
+            # A trailing '/' (or the root path) is kept as written, never normalised: the
+            # empty last segment is compared byte for byte with the request path.
+            continue
+        elif segment in ("", ".", "..") or not _SQLI_PATH_SEGMENT_RE.fullmatch(segment):
+            raise ValueError(
+                "path segments must be non-empty, not '.' or '..', and use "
+                "[A-Za-z0-9._~-] or {name}"
+            )
+    if len(set(names)) != len(names):
+        raise ValueError("path must not repeat a placeholder name")
+    return segments
+
+
+def sqli_paths_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    """Two target templates overlap when some request path could match both."""
+    def matches(a: str, b: str) -> bool:
+        # A placeholder stands for one non-empty segment, so it never matches a trailing '/'.
+        return a == b or (_SQLI_PLACEHOLDER_RE.fullmatch(a) is not None and b != "")
+
+    return len(left) == len(right) and all(
+        matches(a, b) or matches(b, a) for a, b in zip(left, right, strict=True)
+    )
+
+
+def normalize_coverage_scope(check: str, value):
+    """The canonical (sorted) form of a declared scope value; other shapes pass through.
+
+    SQLi targets are ordered by path and parameters by name. Duplicates are kept so that
+    `validate_coverage_scope` can reject them instead of the sort silently dropping them."""
+    if check != "sqli" or not isinstance(value, dict):
+        return value
+    targets = value.get("targets")
+    if not isinstance(targets, list) or not all(isinstance(t, dict) for t in targets):
+        return value
+    try:
+        fixed = []
+        for target in targets:
+            item = dict(target)
+            if isinstance(item.get("parameters"), list):
+                item["parameters"] = sorted(item["parameters"])
+            fixed.append(item)
+        return {**value, "targets": sorted(fixed, key=lambda t: t["path"])}
+    except (KeyError, TypeError):
+        return value
+
+
+def _validate_sqli_scope(value) -> None:
+    if not isinstance(value, dict) or set(value) != {"locations", "verifiers", "targets"}:
+        raise ValueError(
+            "scope for 'sqli' must have exactly the keys locations, verifiers and targets"
+        )
+    if value["locations"] != ["query"] or value["verifiers"] != ["sqli_verify"]:
+        raise ValueError(
+            "sqli scope requires locations [\"query\"] and verifiers [\"sqli_verify\"]"
+        )
+    targets = value["targets"]
+    if not isinstance(targets, list) or not 1 <= len(targets) <= SQLI_SCOPE_LIMITS["targets"]:
+        raise ValueError("sqli targets must be a list of 1 to 16 objects")
+    units, templates, paths = 0, [], []
+    for index, target in enumerate(targets):
+        where = f"sqli targets[{index}]"
+        if not isinstance(target, dict) or set(target) != {"method", "path", "parameters"}:
+            raise ValueError(f"{where} must have exactly the keys method, path and parameters")
+        if target["method"] != "GET" or type(target["method"]) is not str:
+            raise ValueError(f"{where}.method must be \"GET\"")
+        try:
+            segments = sqli_path_segments(target["path"])
+        except ValueError as exc:
+            raise ValueError(f"{where}.path: {exc}") from None
+        parameters = target["parameters"]
+        if not isinstance(parameters, list) or not 1 <= len(parameters) <= 8:
+            raise ValueError(f"{where}.parameters must be a list of 1 to 8 names")
+        if any(type(name) is not str or not _SQLI_PARAMETER_RE.fullmatch(name)
+               for name in parameters):
+            raise ValueError(f"{where}.parameters names must match [A-Za-z0-9_.-]{{1,64}}")
+        if len(set(parameters)) != len(parameters):
+            raise ValueError(f"{where}.parameters must not repeat a name")
+        if parameters != sorted(parameters):
+            raise ValueError(f"{where}.parameters must be ordered by name")
+        for other_index, other in enumerate(templates):
+            if sqli_paths_overlap(segments, other):
+                raise ValueError(
+                    f"{where}.path overlaps sqli targets[{other_index}]; list one path once"
+                )
+        templates.append(segments)
+        paths.append(target["path"])
+        units += len(parameters)
+    if paths != sorted(paths):
+        raise ValueError("sqli targets must be ordered by path")
+    if units > SQLI_SCOPE_LIMITS["units"]:
+        raise ValueError("sqli scope may declare at most 64 parameter units")
+    if len(canonical(value).encode()) > SQLI_SCOPE_LIMITS["scope_bytes"]:
+        raise ValueError("sqli scope must be at most 4096 bytes in canonical form")
+
+
+def validate_coverage_scope(check: str, value) -> None:
+    """Raise ValueError unless `value` is an accepted pinned scope for `check`.
+
+    BOLA accepts one exact value. SQLi accepts the structured grammar in canonical order only;
+    callers normalise with `normalize_coverage_scope` before pinning."""
+    if check != "sqli" and check not in _COVERAGE_SCOPE_GRAMMAR:
+        raise ValueError(f"coverage check {check!r} is not supported yet")
+    if check == "sqli":
+        _validate_sqli_scope(value)
+        return
+    if canonical(value) != canonical(_COVERAGE_SCOPE_GRAMMAR[check]):
+        raise ValueError(
+            f"coverage scope for {check!r} must be exactly "
+            f"{canonical(_COVERAGE_SCOPE_GRAMMAR[check])}"
+        )
+
+
 # A check may not be declared both as a coverage ledger and through its verifier producer.
 _VERIFIER_PRODUCER_OF_CHECK = {
     "xss": "xss_verifier", "file_download": "file_download_verifier",
@@ -183,13 +318,7 @@ def check_coverage_declaration(criteria, metadata) -> None:
     except (ValueError, RecursionError):
         raise ValueError("coverage_scope must be a nonempty canonical JSON object") from None
     for check, value in scope.items():
-        if check not in _COVERAGE_SCOPE_GRAMMAR:
-            raise ValueError(f"coverage check {check!r} is not supported yet")
-        if canonical(value) != canonical(_COVERAGE_SCOPE_GRAMMAR[check]):
-            raise ValueError(
-                f"coverage scope for {check!r} must be exactly "
-                f"{canonical(_COVERAGE_SCOPE_GRAMMAR[check])}"
-            )
+        validate_coverage_scope(check, value)
     attempt = coverage_scope_attempt(text)
     if any(r.attempts != (attempt,) for r in ledger):
         raise ValueError("coverage_ledger attempts must name the coverage_scope hash")

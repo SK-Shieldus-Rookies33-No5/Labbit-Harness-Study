@@ -35,7 +35,7 @@ from base_harness.context_compaction import (
     input_token_budget,
     project_conversation,
 )
-from base_harness.coverage import bola_scope, planner_ledger
+from base_harness.coverage import bola_scope, planner_ledger, planner_sqli_ledger
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import (
     ModelContextLimitError,
@@ -546,6 +546,29 @@ def _coverage_status(ledger: Any, state: ExplorationState) -> dict[str, Any]:
     }
 
 
+def _sqli_coverage_status(ledger: Any) -> dict[str, Any]:
+    """What the SQLi coverage ledger still holds open (at most 64 units, all shown)."""
+    open_units = ledger.open_units()
+    return {
+        "check": "sqli",
+        "locations": ["query"],
+        "verifiers": ["sqli_verify"],
+        "closed_unit_count": sum(unit.state in {"pass", "fail"} for unit in ledger.units),
+        "out_of_scope_count": sum(unit.state == "out_of_scope" for unit in ledger.units),
+        "open_units": [
+            {
+                "unit_id": unit.unit_id,
+                "method": unit.method,
+                "path": unit.path,
+                "parameter": unit.name,
+                "reason": unit.reason,
+            }
+            for unit in open_units
+        ],
+        "gaps": [{"gap_id": gap.unit_id, "reason": gap.reason} for gap in ledger.gaps],
+    }
+
+
 def _declared_planner_guidance(spec: ObjectiveSpec) -> frozenset[str]:
     return declared_planner_guidance(spec.metadata)
 
@@ -1046,12 +1069,19 @@ def build_decision_messages(
     }
     if coverage_ledger is not None:
         user_payload["coverage_status"] = _coverage_status(coverage_ledger, state)
+    sqli_ledger = planner_sqli_ledger(spec, state)
+    if sqli_ledger is not None:
+        user_payload["sqli_coverage_status"] = _sqli_coverage_status(sqli_ledger)
     # Domain guidance rides in the user payload so messages[0] stays fixed for the run.
     if _bola_guidance_active(spec, state):
         user_payload["bola_guidance"] = load_prompt("planner/bola_guidance.md")
     if coverage_ledger is not None:
         user_payload["bola_coverage_guidance"] = load_prompt(
             "planner/bola_coverage_guidance.md"
+        )
+    if sqli_ledger is not None:
+        user_payload["sqli_coverage_guidance"] = load_prompt(
+            "planner/sqli_coverage_guidance.md"
         )
     if _xss_guidance_active(spec, state):
         user_payload["xss_guidance"] = load_prompt("planner/xss_guidance.md")
@@ -1183,6 +1213,9 @@ def _planner_discoveries(state: ExplorationState) -> dict[str, Any]:
 def _planner_summary(summary, incomplete_ids=frozenset()):
     data = to_jsonable(summary)
     data.pop("discoveries", None)
+    # The SQLi ledger reads these records itself; the planner sees only sqli_coverage_status.
+    data.pop("sqli_chain_records", None)
+    data.pop("sqli_review_records", None)
     for key in _LEDGER_SUMMARY_FIELDS:
         data.pop(key, None)
     for record in data.get("bola_read_verifications") or ():

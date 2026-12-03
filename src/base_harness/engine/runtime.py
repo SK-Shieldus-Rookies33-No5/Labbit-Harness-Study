@@ -54,7 +54,19 @@ from base_harness.bola_coverage import (
     post_lead_matches_source,
     post_lead_skip_reason,
 )
-from base_harness.coverage import BOLA_ARTIFACT, BOLA_CHECK, BolaLedger, bola_scope, bola_units
+from base_harness.coverage import (
+    BOLA_ARTIFACT,
+    BOLA_CHECK,
+    SQLI_ARTIFACT,
+    SQLI_CHECK,
+    BolaLedger,
+    SqliLedger,
+    bola_scope,
+    bola_units,
+    sqli_scope,
+    sqli_units,
+    target_origins,
+)
 from base_harness.coverage import scope_hash as coverage_scope_hash
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
@@ -521,6 +533,8 @@ class ExplorationEngine:
         last_bola_pending: tuple[str, ...] = ()
         # None for a run that declares no BOLA coverage; such a run takes none of the ledger paths.
         coverage_scope = bola_scope(objective_spec)
+        # The SQLi query-parameter ledger is independent of the BOLA variables above.
+        sqli_declared_scope = sqli_scope(objective_spec)
 
         def capture_failed() -> bool:
             nonlocal final_status, final_reason, final_error
@@ -1267,6 +1281,12 @@ class ExplorationEngine:
             # scope and would count an out-of-scope POST lead as unfinished.
             coverage_ledger = _coverage_ledger(acc, coverage_scope)
             _record_coverage_open(acc, coverage_ledger, acc.round_index, final_reason.value)
+        sqli_ledger: SqliLedger | None = None
+        if sqli_declared_scope is not None:
+            sqli_ledger = _sqli_ledger(acc, sqli_declared_scope, objective_spec)
+            _record_coverage_open(
+                acc, sqli_ledger, acc.round_index, final_reason.value, SQLI_CHECK
+            )
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
         if (
@@ -1313,8 +1333,21 @@ class ExplorationEngine:
         settlement_store.collect_outputs(
             effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
             coverage=(
-                None if coverage_ledger is None else {
-                    BOLA_ARTIFACT: (coverage_scope_hash(objective_spec), coverage_ledger.rows()),
+                None if coverage_ledger is None and sqli_ledger is None else {
+                    **(
+                        {} if coverage_ledger is None else {
+                            BOLA_ARTIFACT: (
+                                coverage_scope_hash(objective_spec), coverage_ledger.rows()
+                            ),
+                        }
+                    ),
+                    **(
+                        {} if sqli_ledger is None else {
+                            SQLI_ARTIFACT: (
+                                coverage_scope_hash(objective_spec), sqli_ledger.rows()
+                            ),
+                        }
+                    ),
                 }
             ),
         )
@@ -1365,7 +1398,7 @@ class ExplorationEngine:
                 ],
                 # Invariant of a declared run: the ledger receipt is closed exactly when this
                 # list holds no `bola:` entry. Both come from the same ledger.
-                coverage_unfinished=list(coverage_ledger.open_items())
+                coverage_unfinished=[*(list(coverage_ledger.open_items())
                 if coverage_ledger is not None else [
                     w.intent_id
                     for w in final_state.incomplete_work
@@ -1378,10 +1411,15 @@ class ExplorationEngine:
                         "bola_candidate_limit",
                         "bola_inventory_secret_blocked",
                     }
-                ],
+                ]), *(() if sqli_ledger is None else sqli_ledger.open_items())],
                 coverage_counts=(
-                    None if coverage_ledger is None
-                    else {BOLA_CHECK: coverage_ledger.counts()}
+                    None if coverage_ledger is None and sqli_ledger is None else {
+                        **(
+                            {} if coverage_ledger is None
+                            else {BOLA_CHECK: coverage_ledger.counts()}
+                        ),
+                        **({} if sqli_ledger is None else {SQLI_CHECK: sqli_ledger.counts()}),
+                    }
                 ),
             )
             result = replace(result, settlement=decision)
@@ -2456,18 +2494,34 @@ def _coverage_ledger(acc: Any, scope: Any) -> BolaLedger:
     )
 
 
-def _record_coverage_open(acc: Any, ledger: BolaLedger, round_index: int, blocker: str) -> None:
+def _sqli_ledger(acc: Any, scope: Any, spec: Any) -> SqliLedger:
+    """The SQLi ledger of a declared run, each record checked against its worker's archive."""
+    return sqli_units(
+        acc.build_state(), scope, target_origins(spec),
+        artifacts={
+            artifact.worker_run_id: artifact for artifact in acc.worker_artifacts.values()
+        },
+    )
+
+
+def _record_coverage_open(
+    acc: Any, ledger: BolaLedger | SqliLedger, round_index: int, blocker: str,
+    check: str = BOLA_CHECK,
+) -> None:
     """One incomplete-work record per open unit and per gap of a declared run."""
     existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
     for unit in ledger.open_units():
-        key = (f"{BOLA_CHECK}:{unit.unit_id}", "coverage_unit_open")
+        key = (f"{check}:{unit.unit_id}", "coverage_unit_open")
         if key not in existing:
-            acc.add_incomplete(
-                key[0], round_index, key[1],
-                f"GET {unit.url}: read route unassessed ({unit.reason}; {blocker})",
+            what = (
+                f"GET {unit.url}: read route unassessed ({unit.reason}; {blocker})"
+                if check == BOLA_CHECK else
+                f"GET {unit.url} query parameter {unit.name}: SQLi unassessed "
+                f"({unit.reason}; {blocker})"
             )
+            acc.add_incomplete(key[0], round_index, key[1], what)
     for gap in ledger.gaps:
-        key = (f"{BOLA_CHECK}:{gap.unit_id}", "coverage_gap")
+        key = (f"{check}:{gap.unit_id}", "coverage_gap")
         if key not in existing:
             acc.add_incomplete(key[0], round_index, key[1], f"{gap.detail} ({blocker})")
 
