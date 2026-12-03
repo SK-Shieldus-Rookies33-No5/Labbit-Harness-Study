@@ -413,9 +413,36 @@ def test_guidance_appears_when_only_one_of_several_summaries_omitted():
 def test_guidance_text_is_neutral_about_completion_and_repetition():
     text = load_prompt("planner/prior_summaries_guidance.md")
     assert "An omission does not establish whether the work succeeded" in text
+    assert 'ends with "[harness:' not in text
     lowered = text.lower()
     for word in ("complete", "are complete", "repeat", "re-run", "rerun", "reassign"):
         assert word not in lowered, word
+
+
+def test_guidance_stays_accurate_when_historical_compaction_replaces_harness_marker():
+    from base_harness.context_compaction import compact_planner_payload
+
+    state = _state(*(
+        _summary(
+            intent_id=f"i{n}",
+            worker_run_id=f"w{n}",
+            round_index=n + 1,
+            final_text=_QUOTE_HEAVY * 200,
+            error=_QUOTE_HEAVY * 50,
+            tool_activities=(_act(f"c{n}", status=ToolStatus.ERROR, preview=_QUOTE_HEAVY * 20),),
+        )
+        for n in range(8)
+    ))
+    payload = _decision_payload(state)
+    assert GUIDANCE_KEY in payload
+    compacted = compact_planner_payload(
+        payload, target_tokens=8500, system_tokens=200, tool_tokens=100,
+    ).payload
+    assert GUIDANCE_KEY in compacted
+    i0_text = compacted["prior_summaries"][0]["final_text"]
+    assert "[compacted: omitted " in i0_text
+    assert "[harness:" not in i0_text
+    assert 'ends with "[harness:' not in compacted[GUIDANCE_KEY]
 
 
 def test_decision_and_finalize_share_the_projection():
