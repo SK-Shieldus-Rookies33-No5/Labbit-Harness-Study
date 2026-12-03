@@ -1,6 +1,7 @@
 {
   "schema_version": "experiment-1",
   "name": "local-baseline",
+  "worker_profiles": ["general"],
   "objective": "Discover endpoints on {base_url} and audit their response security headers. Record confirmed missing headers with report_finding. In the final summary, identify the endpoints checked and any discovered endpoints whose headers could not be assessed.",
   "target": {
     "base_url": "http://127.0.0.1:8080/",

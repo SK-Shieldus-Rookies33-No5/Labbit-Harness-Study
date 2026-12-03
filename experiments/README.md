@@ -33,6 +33,7 @@
 | `worker_provider_file` | | 워커 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
 | `worker_profile_provider_files` | | `{profile_id: provider-1 경로}`. 워커 프로필별로 모델을 달리 쓴다(아래 「프로필별 워커 모델」). 최대 32개, id는 `[A-Za-z0-9_-]{1,64}`, `reporting_audit`는 예약어. 경로는 JSON 기준 상대 경로 |
 | `coverage_checks` | | 커버리지 정산 선언. 받는 값은 `{"bola": {"methods": ["GET"]}}` 하나다(아래 「커버리지 점검 선언」) |
+| `worker_profiles` | | 이 실행이 쓸 워커 프로필 ID 목록(예: `["general", "sqli_proof"]`). 플래너에 실리는 프로필 카드와 `profile_id` 허용 값이 이 목록으로 줄고, 목록 밖 프로필을 고른 결정은 거절된다. `general`은 반드시 넣는다. `coverage_checks.bola`는 `bola_idor`, `private_tools.sqlmap_sqli_scan`은 `sqli_proof`, `file_download`는 `file_download_proof`, `worker_profile_provider_files`의 키는 그 프로필을 목록에 요구한다. 생략하면 `profiles/workers/`의 모든 프로필을 쓴다. 도구 목록은 줄이지 않는다 |
 | `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 

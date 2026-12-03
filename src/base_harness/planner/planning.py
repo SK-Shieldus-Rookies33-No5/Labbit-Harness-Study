@@ -478,7 +478,7 @@ class Planner:
         ledger: Any | None = None,
     ) -> PlannerDecision:
         """Add independent reviewed GET cases with isolated exact approvals."""
-        if decision.action is PlannerAction.ABORT:
+        if decision.action is PlannerAction.ABORT or "bola_idor" not in self.snapshot.profiles:
             return decision
         if any("http_send" in item.tools or "bola_observed_post_case" in item.tools
                for item in decision.intents if item.bola_candidate_id):

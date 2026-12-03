@@ -1201,7 +1201,7 @@ def test_ui_job_declares_coverage_and_refuses_what_the_file_refuses(tmp_path):
 
 def test_new_experiment_file_is_the_bola_experiment_plus_the_declaration():
     original = (ROOT / "experiments" / "bank-idor-bola.json").read_bytes()
-    # The existing file is not edited: its bytes as committed at 83a4985.
+    # The existing file differs from 83a4985 only by its worker_profiles declaration.
     assert hashlib.sha256(original).hexdigest() == ORIGINAL_SHA256
     old = json.loads(original)
     new = json.loads((ROOT / "experiments" / "bank-idor-bola-coverage.json").read_text("utf-8"))
@@ -1219,7 +1219,7 @@ def test_new_experiment_file_is_the_bola_experiment_plus_the_declaration():
     assert load_experiment(ROOT / "experiments" / "bank-idor-bola.json").coverage_checks is None
 
 
-ORIGINAL_SHA256 = "58cef694689ba0931350bb99a8cc895bd4051ee0403222c450f60ec5017cfceb"
+ORIGINAL_SHA256 = "9d94c136e487aba40d81ad3c18a110f2a70d83df777c7a31196584de8c24627c"
 
 
 # ---------------------------------------------- A-N1: repeated HTML captures count once

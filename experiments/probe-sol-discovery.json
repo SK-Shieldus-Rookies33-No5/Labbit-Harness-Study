@@ -38,5 +38,6 @@
   "output": {
     "dir": "../runs/experiments/probe-sol-discovery"
   },
+  "worker_profiles": ["general"],
   "objective": "List the pages and API endpoints that the branches information page (/info/branches) of {base_url} uses. Fetch the page and its same-origin JavaScript, run api_inventory on the saved responses, and report each observed API path with its method and the evidence ID where it was seen. Scope: GET requests to this host only. No login, no input testing, no vulnerability checks."
 }

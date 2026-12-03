@@ -992,6 +992,7 @@ class Harness:
         proxy_config: ProxyConfig | None = None,
         original_receipt_public_key: bytes | None = None,
         private_sqlmap: tuple[Path, int, float] | None = None,
+        worker_profile_ids: tuple[str, ...] | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
         xss_browser_observer: BrowserObserver | None = None,
         bola_post_gate: BolaPostGate | None = None,
@@ -1079,6 +1080,8 @@ class Harness:
             raise ValueError("operator POST review book must be supplied by a run provider")
         self._original_receipt_public_key = original_receipt_public_key
         self._private_sqlmap = private_sqlmap
+        # Worker profiles this run may use; None means every profile on disk.
+        self._worker_profile_ids = worker_profile_ids
         self._traffic_pages = TrafficPageSnapshots()
         self._custom_tools = tuple(tools) if tools is not None else None
         self._worker_auth_header = worker_auth_header
@@ -1471,6 +1474,12 @@ class Harness:
         merged.update(worker_profile_models or {})
         return merged
 
+    def _capability_snapshot(self) -> CapabilitySnapshot:
+        """Capability files on disk, limited to the profiles selected for this run."""
+        return worker_profiles.restrict_snapshot(
+            worker_profiles.load_snapshot(), self._worker_profile_ids
+        )
+
     @staticmethod
     def _require_known_profiles(
         profile_models: Mapping[str, ModelClient], snapshot: CapabilitySnapshot
@@ -1493,7 +1502,7 @@ class Harness:
         *,
         worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> PlanOutput:
-        snapshot = worker_profiles.load_snapshot()
+        snapshot = self._capability_snapshot()
         profile_models = self._effective_profile_models(worker_profile_models)
         self._require_known_profiles(profile_models, snapshot)
         extra_key_models = tuple(dict.fromkeys((self._model, *profile_models.values())))
@@ -1555,7 +1564,7 @@ class Harness:
         profile_models = self._effective_profile_models(worker_profile_models)
         # Fail before spending a planner call (the plan stage itself creates run files).
         if profile_models:
-            self._require_known_profiles(profile_models, worker_profiles.load_snapshot())
+            self._require_known_profiles(profile_models, self._capability_snapshot())
         if self._config.capture_model_exchanges and not all(
             ExchangeCapture.supports(m) for m in (self._model, *profile_models.values())
         ):
@@ -1648,7 +1657,7 @@ class Harness:
         worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> EngineRunResult:
         """Run iterative Planner -> Intent Workers -> State Feedback -> Planner exploration."""
-        snapshot = worker_profiles.load_snapshot()
+        snapshot = self._capability_snapshot()
         self._require_known_profiles(
             self._effective_profile_models(worker_profile_models), snapshot
         )
@@ -1980,7 +1989,7 @@ class Harness:
         snapshot: CapabilitySnapshot | None = None,
         worker_profile_models: Mapping[str, ModelClient] | None = None,
     ) -> ExplorationEngine:
-        snapshot = snapshot or worker_profiles.load_snapshot()
+        snapshot = snapshot or self._capability_snapshot()
         profile_models = self._effective_profile_models(worker_profile_models)
         self._require_known_profiles(profile_models, snapshot)
         planning_model = planner_model if planner_model is not None else self._planner_model

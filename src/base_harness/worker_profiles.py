@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
 from base_harness.prompts import (
     LEGACY_FULL,
@@ -261,6 +262,40 @@ def disallowed_tools_message(
 
 def load_profiles() -> dict[str, WorkerProfileDefinition]:
     return dict(load_snapshot().profiles)
+
+
+def restrict_snapshot(
+    snapshot: CapabilitySnapshot, profile_ids: tuple[str, ...] | None
+) -> CapabilitySnapshot:
+    """Keep only the named profiles for one run; None keeps every profile.
+
+    The digest still identifies the capability files on disk, not this selection.
+    """
+    if profile_ids is None:
+        return snapshot
+    problem = profile_selection_problem(profile_ids, snapshot.profiles)
+    if problem:
+        raise ValueError(problem)
+    return replace(
+        snapshot,
+        profiles=MappingProxyType(
+            {pid: profile for pid, profile in snapshot.profiles.items() if pid in profile_ids}
+        ),
+    )
+
+
+def profile_selection_problem(profile_ids: tuple[str, ...], known: Mapping[str, Any]) -> str:
+    """Why this run-level profile selection cannot be used; empty when it can."""
+    if not profile_ids:
+        return "must list at least one profile"
+    if len(set(profile_ids)) != len(profile_ids):
+        return "must not repeat a profile"
+    unknown = sorted(set(profile_ids) - set(known))
+    if unknown:
+        return f"unknown worker profile: {', '.join(unknown)}; known: {', '.join(sorted(known))}"
+    if "general" not in profile_ids:
+        return "must include general, the profile for work no specialist profile covers"
+    return ""
 
 
 def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:

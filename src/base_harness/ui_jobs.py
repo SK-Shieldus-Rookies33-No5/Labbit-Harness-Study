@@ -2002,6 +2002,7 @@ class UiJobService:
                     if cfg.private_sqlmap is not None
                     else None
                 ),
+                worker_profile_ids=cfg.worker_profiles,
                 worker_auth_header=worker_auth,
             )
             spec = ObjectiveSpec(

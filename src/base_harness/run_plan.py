@@ -149,6 +149,8 @@ class ExperimentConfig:
     auth_header: AuthHeaderDeclaration | None = None
     # Declared coverage checks, e.g. {"bola": {"methods": ["GET"]}}; None when not declared.
     coverage_checks: Mapping[str, Any] | None = None
+    # Worker profiles the run may use; None (field omitted) means every profile.
+    worker_profiles: tuple[str, ...] | None = None
     planner_provider_file: Path | None = None
     worker_provider_file: Path | None = None
     # `{profile_id: provider-1 path}` (absolute, key-sorted, read-only); empty when unset.
@@ -181,6 +183,10 @@ class ExperimentConfig:
             **(
                 {"coverage_checks": json.loads(canonical(self.coverage_checks))}
                 if self.coverage_checks is not None else {}
+            ),
+            **(
+                {"worker_profiles": list(self.worker_profiles)}
+                if self.worker_profiles is not None else {}
             ),
             "target": target,
             "budgets": c,
@@ -403,6 +409,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "auto_criteria",
             "coverage_checks",
             "private_tools",
+            "worker_profiles",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -590,6 +597,10 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, criteria=criteria, auto_criteria=auto_criteria,
             private_sqlmap=private_sqlmap is not None,
         )
+        selected_profiles = _load_worker_profiles(
+            r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
+            file_download=file_download is not None, profile_files=worker_profile_files,
+        )
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -637,7 +648,49 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
         coverage_checks=coverage_checks,
+        worker_profiles=selected_profiles,
     )
+
+
+def _load_worker_profiles(
+    r: _Reader, top: dict[str, Any], *, coverage_checks: Mapping[str, Any] | None,
+    private_sqlmap: bool, file_download: bool, profile_files: Mapping[str, Path],
+) -> tuple[str, ...] | None:
+    """Syntax and cross-field check of `$.worker_profiles` (no profile snapshot I/O)."""
+    if "worker_profiles" not in top:
+        return None
+    path = "$.worker_profiles"
+    selected = r.strings(top["worker_profiles"], path)
+    for index, profile_id in enumerate(selected):
+        if not WORKER_PROFILE_ID_RE.fullmatch(profile_id):
+            raise r.fail(f"{path}[{index}]", "must be a worker profile id")
+    if len(set(selected)) != len(selected):
+        raise r.fail(path, "must not repeat a profile")
+    if "general" not in selected:
+        raise r.fail(path, "must include general")
+    needed = (
+        ("bola_idor", coverage_checks is not None and "bola" in coverage_checks,
+         "coverage_checks.bola"),
+        ("sqli_proof", private_sqlmap, "private_tools.sqlmap_sqli_scan"),
+        ("file_download_proof", file_download, "file_download"),
+    )
+    for profile_id, declared, field_name in needed:
+        if declared and profile_id not in selected:
+            raise r.fail(path, f"must include {profile_id} because {field_name} is declared")
+    extra = sorted(set(profile_files) - set(selected))
+    if extra:
+        raise r.fail(
+            path, f"must include the profiles of worker_profile_provider_files: {', '.join(extra)}"
+        )
+    return selected
+
+
+def unknown_selected_profile_ids(cfg: ExperimentConfig) -> tuple[str, ...]:
+    """Selected profile IDs that no profile file defines; reads the snapshot only if needed."""
+    if cfg.worker_profiles is None:
+        return ()
+    known = worker_profiles.load_snapshot().profiles
+    return tuple(sorted(set(cfg.worker_profiles) - set(known)))
 
 
 # The coverage checks an experiment can declare, each with its only accepted value. BOLA is
@@ -1092,6 +1145,17 @@ def run_experiment(
         planner_provider_file=planner_provider_file,
         worker_provider_file=worker_provider_file,
     )
+    try:
+        unknown_selected = unknown_selected_profile_ids(cfg)
+    except (OSError, ValueError) as exc:
+        raise ExperimentError(
+            f"{cfg.source}: $.worker_profiles: cannot load worker profiles: {exc}"
+        ) from exc
+    if unknown_selected:
+        raise ExperimentError(
+            f"{cfg.source}: $.worker_profiles: "
+            f"unknown worker profile id(s): {', '.join(unknown_selected)}"
+        )
     # 스냅샷에 없는 프로필 ID는 model 주입 여부와 무관하게, 어떤 디렉터리·설정 생성 전에 거부한다.
     try:
         unknown = unknown_worker_profile_ids(selections)
@@ -1240,6 +1304,7 @@ def run_experiment(
              cfg.private_sqlmap.timeout_s)
             if cfg.private_sqlmap is not None else None
         ),
+        worker_profile_ids=cfg.worker_profiles,
         worker_auth_header=worker_auth,
         operator_read_proof_provider=(
             review_session.read_proof if review_session is not None else None
@@ -1490,7 +1555,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _warn_unknown_worker_profiles(cfg: ExperimentConfig, **cli: Any) -> None:
     """check 전용 경고(종료 코드·stdout 불변). 프로필 맵이 없으면 스냅샷을 읽지 않는다."""
     try:
-        unknown = unknown_worker_profile_ids(resolve_provider_selections(cfg, **cli))
+        unknown = (
+            *unknown_worker_profile_ids(resolve_provider_selections(cfg, **cli)),
+            *unknown_selected_profile_ids(cfg),
+        )
     except (OSError, ValueError) as exc:
         print(f"run-plan: warning: cannot load worker profiles: {exc}", file=sys.stderr)
         return
