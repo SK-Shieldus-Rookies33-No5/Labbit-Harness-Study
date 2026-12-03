@@ -355,7 +355,36 @@ def coverage_ledger_status(rule, rows) -> str:
         if state in ("pass", "fail", "review") and not (worker.strip() and call.strip()):
             return "malformed"
         is_open = is_open or state in COVERAGE_OPEN_STATES
+    if rule.artifact == "coverage_sqli" and not _sqli_ledger_shape_ok(rows):
+        return "malformed"
     return "open" if is_open else "closed"
+
+
+# The only gap an SQLi ledger can hold, and only as the sole row of an unbound-origin ledger.
+SQLI_GAP_ORIGIN_UNBOUND = "gap_sqli_origin_unbound"
+_SQLI_ROW_REASONS = {
+    "pass": frozenset({""}),
+    "fail": frozenset({""}),
+    "unassessed": frozenset({
+        "not_attempted", "verifier_unattested", "evidence_unqualified", "contradicting_review",
+    }),
+    "out_of_scope": frozenset({"location_out_of_scope"}),
+}
+
+
+def _sqli_ledger_shape_ok(rows) -> bool:
+    """The two shapes a coverage_sqli receipt can have (design 4.2).
+
+    Bound scope: at least one declared query unit (`pass`, `fail` or `unassessed`), each
+    state with its own reasons, path placeholders as `out_of_scope`, no gap. Unbound scope:
+    exactly the one `gap_sqli_origin_unbound` row. A header-only or placeholder-only ledger
+    has no assessed query unit and is neither, so it can never close the rule."""
+    rows = [tuple(row) for row in rows]
+    if any(row[1] == "gap" for row in rows):
+        return rows == [(SQLI_GAP_ORIGIN_UNBOUND, "gap", "origin_unbound", "", "")]
+    if any(row[2] not in _SQLI_ROW_REASONS[row[1]] for row in rows):
+        return False
+    return any(row[1] in ("pass", "fail", "unassessed") for row in rows)
 
 
 def unverified_guarded_rules(frozen_criteria: str, settlement: Mapping) -> list[str]:

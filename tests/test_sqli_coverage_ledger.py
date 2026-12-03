@@ -524,9 +524,22 @@ def test_coverage_sqli_review_rows_are_malformed_whatever_the_reason():
     assert (
         coverage_ledger_status(RULE, [(CATEGORY, "unassessed", "not_attempted", "", "")]) == "open"
     )
+    # Astra impl review P1 (D-1/D-2): a placeholder-only or empty SQLi ledger has no assessed
+    # query unit and is not a ledger shape at all, so it can never close the rule.
     assert (
         coverage_ledger_status(
             RULE, [(PLACEHOLDER, "out_of_scope", "location_out_of_scope", "", "")]
+        )
+        == "malformed"
+    )
+    assert coverage_ledger_status(RULE, []) == "malformed"
+    assert (
+        coverage_ledger_status(
+            RULE,
+            [
+                (PLACEHOLDER, "out_of_scope", "location_out_of_scope", "", ""),
+                (CATEGORY, "pass", "", "worker", "call"),
+            ],
         )
         == "closed"
     )

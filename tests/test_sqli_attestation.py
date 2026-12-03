@@ -335,7 +335,7 @@ def _executor(*specs, guard=None, limits=None, extra_secrets=None):
 
 def _echo(output="ok", name="echo", **kwargs):
     return ToolSpec(
-        name, "d", {"type": "object", "properties": {"n": {"type": "integer"}}}, 
+        name, "d", {"type": "object", "properties": {"n": {"type": "integer"}}},
         lambda args, ctx: output, **kwargs,
     )
 
@@ -433,6 +433,12 @@ def _registry(store, binding, *, verify_spec=None):
     return registry
 
 
+# main's verifier contract: sqli_verify judges only attempts after this run's immutable plan.
+_PLAN_CALL = ToolCall(
+    "p0", "sqli_plan", {"url": "http://localhost/items?id=alpha", "parameter": "id"}
+)
+
+
 def _real_run(registry, anchor, store_run_id="w1"):
     executor = DefaultToolExecutor(
         registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits(timeout_s=5.0)
@@ -440,6 +446,7 @@ def _real_run(registry, anchor, store_run_id="w1"):
     urls = probe_urls("http://localhost/items?id=alpha", "id")
     http = tuple(ToolCall(f"h{i}", "http_request", {"url": u}) for i, u in enumerate(urls))
     model = ScriptedClient([
+        _calls(_PLAN_CALL),
         _calls(*http),
         _calls(ToolCall("v1", "sqli_verify", {"parameter": "id", "transaction_ids": IDS})),
         _stop(),
@@ -484,6 +491,10 @@ def test_a2b_same_factory_other_store_is_not_attested():
     # B's store holds a clean nine-sample chain; the worker's HTTP calls go to store A.
     specs_b = {s.name: s for s in default_tools(
         store_b, ToolLimits(), transport=_clean_transport(), sqli_binding=bind_b)}
+    # B's own immutable plan for the same worker run, taken before its nine samples.
+    assert not specs_b["sqli_plan"].handler(
+        _PLAN_CALL.arguments, ToolContext("w1", _PLAN_CALL.id)
+    ).is_error
     for cid, url in zip(IDS, probe_urls("http://localhost/items?id=alpha", "id"), strict=True):
         assert not specs_b["http_request"].handler({"url": url}, ToolContext("w1", cid)).is_error
 
@@ -517,6 +528,7 @@ def test_executor_without_dispatch_marker_yields_no_attestation():
     urls = probe_urls("http://localhost/items?id=alpha", "id")
     http = tuple(ToolCall(f"h{i}", "http_request", {"url": u}) for i, u in enumerate(urls))
     model = ScriptedClient([
+        _calls(_PLAN_CALL),
         _calls(*http),
         _calls(ToolCall("v1", "sqli_verify", {"parameter": "id", "transaction_ids": IDS})),
         _stop(),

@@ -44,6 +44,8 @@ ATTEMPT = coverage_scope_attempt('{"bola":{"methods":["GET"]},"sqli":{}}')
 OTHER_ATTEMPT = coverage_scope_attempt("another scope")
 U1, U2, U3 = "sqli_0123456789abcdef", "sqli_fedcba9876543210", "sqli_1111111111111111"
 PASS = "sqli_aaaaaaaaaaaaaaaa"
+# A second open query unit: a bound SQLi ledger never also holds the unbound-origin gap.
+U4 = "sqli_4444444444444444"
 B1, BPASS = "bola_0123456789abcdef", "bola_bbbbbbbbbbbbbbbb"
 GAP = "gap_sqli_origin_unbound"
 BGAP = "gap_discovery_not_run"
@@ -75,7 +77,7 @@ def ledger(*rows):
 
 
 def open_unit(unit):
-    return (unit, "unassessed", "", "", "")
+    return (unit, "unassessed", "not_attempted", "", "")
 
 
 def gap(name):
@@ -86,7 +88,7 @@ def closed_unit(unit):
     return (unit, "pass", "", "worker-1", "call-1")
 
 
-SQLI_OPEN = ledger(closed_unit(PASS), open_unit(U1), gap(GAP))
+SQLI_OPEN = ledger(closed_unit(PASS), open_unit(U1), open_unit(U4))
 SQLI_OPEN_2 = ledger(open_unit(U2))
 SQLI_CLOSED = ledger(closed_unit(PASS))
 SQLI_CLOSED_2 = ledger(closed_unit(PASS), closed_unit("sqli_cccccccccccccccc"))
@@ -228,11 +230,11 @@ def open_ids(path):
 
 
 def test_r1_sqli_run_with_open_units_reads_ids_and_withholds_nothing(tmp_path):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     path = built.copy(tmp_path)
     before = directory_snapshot(path.parent)
     source = _read(path, RUN, 0)
-    assert source.coverage_unfinished == tuple(sorted(items(U1, GAP)))
+    assert source.coverage_unfinished == tuple(sorted(items(U1, U4)))
     assert source.unfinished == () and source.required_work_ids == ()
     assert source.file_download_unfinished == () == source.coverage_identities_unverified
     assert (source.status, source.objective_outcome) == ("completed", "incomplete")
@@ -260,11 +262,11 @@ def test_r2_missing_ledger_receipt_reads_the_generic_marker(tmp_path):
 def test_r3_mixed_bola_and_sqli_read_both_prefixes(tmp_path):
     built = build(
         tmp_path, [bola(BOLA_OPEN), sqli(SQLI_OPEN)], (BOLA, SQLI),
-        coverage_unfinished=[*items(B1, BGAP, check="bola"), *items(U1, GAP)],
+        coverage_unfinished=[*items(B1, BGAP, check="bola"), *items(U1, U4)],
     )
     source = _read(built.copy(tmp_path), RUN, 0)
     assert source.coverage_unfinished == tuple(sorted(
-        [*items(B1, BGAP, check="bola"), *items(U1, GAP)]
+        [*items(B1, BGAP, check="bola"), *items(U1, U4)]
     ))
 
 
@@ -299,29 +301,29 @@ def test_r4_pre_change_reader_shape_refuses_the_same_archive(tmp_path, monkeypat
 def test_r6_required_work_and_coverage_branches_are_read_separately(tmp_path):
     built = build(
         tmp_path, [sqli(SQLI_OPEN)], status="failed", stop="planner_error",
-        unfinished=["review"], coverage_unfinished=items(U1, GAP),
+        unfinished=["review"], coverage_unfinished=items(U1, U4),
     )
     assert built.saved["reason"] == "required_work_unfinished"
     source = _read(built.copy(tmp_path), RUN, 0)
     assert source.unfinished == ("review",)
-    assert source.coverage_unfinished == tuple(sorted(items(U1, GAP)))
+    assert source.coverage_unfinished == tuple(sorted(items(U1, U4)))
     # Required work is not coverage: a key outside the declarations is refused.
     other = built.copy(tmp_path, "other")
-    rewrite(other, built.saved["id"], set_items(coverage=items(U1, GAP), required=["undeclared"]))
+    rewrite(other, built.saved["id"], set_items(coverage=items(U1, U4), required=["undeclared"]))
     _assert_invalid(other, RUN, 0)
 
 
 def test_r6_file_download_branch_needs_a_rule_and_a_non_required_record(tmp_path):
     built = build(
         tmp_path, [sqli(SQLI_OPEN)], (SQLI, DOWNLOAD), status="failed", stop="planner_error",
-        coverage_unfinished=items(U1, GAP), file_download_unfinished=["fd-intent"], full=False,
+        coverage_unfinished=items(U1, U4), file_download_unfinished=["fd-intent"], full=False,
     )
     assert built.saved["file_download_unfinished"] == ["fd-intent"]
     good = built.copy(tmp_path, "good")
     fullreport(good, [{"intent_id": "fd-intent", "reason": "download_incomplete"}])
     source = _read(good, RUN, 0)
     assert source.file_download_unfinished == ("fd-intent",)
-    assert source.coverage_unfinished == tuple(sorted(items(U1, GAP)))
+    assert source.coverage_unfinished == tuple(sorted(items(U1, U4)))
     for name, records in (
         ("required", [{"intent_id": "fd-intent", "reason": "required_work_unfinished"}]),
         ("other", [{"intent_id": "someone-else", "reason": "download_incomplete"}]),
@@ -337,11 +339,11 @@ def test_r6_file_download_branch_needs_a_rule_and_a_non_required_record(tmp_path
 def test_file_download_items_are_refused_when_the_rule_is_not_declared(tmp_path):
     built = build(
         tmp_path, [sqli(SQLI_OPEN)], status="failed", stop="planner_error",
-        coverage_unfinished=items(U1, GAP),
+        coverage_unfinished=items(U1, U4),
     )
     path = built.copy(tmp_path)
     fullreport(path, [{"intent_id": "fd-intent", "reason": "download_incomplete"}])
-    rewrite(path, built.saved["id"], set_items(coverage=items(U1, GAP), download=["fd-intent"]))
+    rewrite(path, built.saved["id"], set_items(coverage=items(U1, U4), download=["fd-intent"]))
     _assert_invalid(path, RUN, 0)
 
 
@@ -351,7 +353,7 @@ LEGACY = "bola-candidate-cap:worker"
 def test_legacy_bola_item_needs_a_record_and_an_undeclared_bola_check(tmp_path):
     built = build(
         tmp_path, [sqli(SQLI_OPEN)], status="failed", stop="planner_error",
-        coverage_unfinished=[*items(U1, GAP), LEGACY],
+        coverage_unfinished=[*items(U1, U4), LEGACY],
     )
     good = built.copy(tmp_path, "good")
     fullreport(good, [{"intent_id": LEGACY, "reason": "bola_candidate_limit"}])
@@ -366,7 +368,7 @@ def test_legacy_bola_item_needs_a_record_and_an_undeclared_bola_check(tmp_path):
     # With the bola ledger declared the legacy branch does not exist.
     declared = build(
         tmp_path / "declared", [bola(BOLA_CLOSED), sqli(SQLI_OPEN)], (BOLA, SQLI),
-        status="failed", stop="planner_error", coverage_unfinished=[*items(U1, GAP), LEGACY],
+        status="failed", stop="planner_error", coverage_unfinished=[*items(U1, U4), LEGACY],
     )
     path = declared.copy(tmp_path, "declared-copy")
     fullreport(path, [{"intent_id": LEGACY, "reason": "bola_candidate_limit"}])
@@ -394,7 +396,7 @@ def _forge(tmp_path, built, **change):
 ], ids=["arbitrary", "undeclared-check", "bad-shape", "no-record", "a-and-b",
         "undeclared-marker", "other-marker", "unverified-without-items"])
 def test_r7_unbacked_or_misshapen_items_are_refused(tmp_path, coverage):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     _assert_invalid(_forge(tmp_path, built, coverage=coverage), RUN, 0)
 
 
@@ -417,7 +419,7 @@ def test_r7_coverage_keys_without_a_ledger_rule_and_hash_mismatch_are_refused(tm
         path = built.copy(tmp_path, name)
         rewrite(path, built.saved["id"], lambda body, key=key: body.update({key: []}))
         _assert_invalid(path, RUN, 0)
-    covered = build(tmp_path / "c", [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    covered = build(tmp_path / "c", [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     path = covered.copy(tmp_path, "hash")
     rewrite(path, covered.saved["id"], lambda body: body.update(criteria_hash="0" * 64))
     _assert_invalid(path, RUN, 0)
@@ -428,8 +430,8 @@ def test_r7_coverage_keys_without_a_ledger_rule_and_hash_mismatch_are_refused(tm
 
 
 def test_r7_unsorted_or_duplicated_lists_are_refused(tmp_path):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
-    for lists in (items(GAP, U1)[::1], [*items(U1, GAP), "sqli:" + U1]):
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
+    for lists in (items(U4, U1)[::1], [*items(U1, U4), "sqli:" + U1]):
         path = built.copy(tmp_path, f"l{len(lists)}")
         rewrite(path, built.saved["id"], lambda body, lists=lists: body.update(
             coverage_unfinished=lists, unfinished=sorted(set(lists)),
@@ -446,7 +448,7 @@ def test_r7_unsorted_or_duplicated_lists_are_refused(tmp_path):
 def _mixed(tmp_path, **kwargs):
     return build(
         tmp_path, [bola(BOLA_OPEN), sqli(SQLI_OPEN)], (BOLA, SQLI),
-        coverage_unfinished=[*items(B1, BGAP, check="bola"), *items(U1, GAP)], **kwargs,
+        coverage_unfinished=[*items(B1, BGAP, check="bola"), *items(U1, U4)], **kwargs,
     )
 
 
@@ -455,15 +457,15 @@ def _mixed_items(*, sqli_items, bola_items=None):
 
 
 R7A = {
-    "i-same-shape": _mixed_items(sqli_items=items(U3, GAP)),
-    "ii-closed-id": _mixed_items(sqli_items=items(PASS, GAP)),
+    "i-same-shape": _mixed_items(sqli_items=items(U3, U4)),
+    "ii-closed-id": _mixed_items(sqli_items=items(PASS, U4)),
     "iii-gap-swap": _mixed_items(sqli_items=items(U1, BGAP)),
     "iii-gap-swap-back": _mixed_items(
-        sqli_items=items(U1, GAP), bola_items=items(B1, GAP, check="bola"),
+        sqli_items=items(U1, U4), bola_items=items(B1, GAP, check="bola"),
     ),
     "iv-missing": _mixed_items(sqli_items=items(U1)),
-    "v-extra": _mixed_items(sqli_items=items(U1, GAP, U3)),
-    "bola-missing": _mixed_items(sqli_items=items(U1, GAP), bola_items=items(B1, check="bola")),
+    "v-extra": _mixed_items(sqli_items=items(U1, U4, U3)),
+    "bola-missing": _mixed_items(sqli_items=items(U1, U4), bola_items=items(B1, check="bola")),
 }
 
 
@@ -481,7 +483,7 @@ def test_r7a_ids_from_another_scope_or_after_the_cutoff_are_refused(tmp_path):
     # (vi) a receipt of another scope attempt, (vii) a receipt that arrived after the cutoff.
     built = build(
         tmp_path, [sqli(SQLI_OPEN), sqli(foreign, OTHER_ATTEMPT)],
-        coverage_unfinished=items(U1, GAP),
+        coverage_unfinished=items(U1, U4),
         late=[sqli(foreign)],
     )
     history = built.store.receipt_history(RUN)
@@ -524,15 +526,30 @@ def _damage(path, how):
             db.execute("UPDATE receipts SET claimed=? WHERE artifact='coverage_sqli'", ("0" * 64,))
 
 
-@pytest.mark.parametrize("how", ["empty", "flip", "text", "delete", "attempt", "claimed"])
+@pytest.mark.parametrize("how", ["attempt", "claimed"])
+def test_stored_metadata_contradicting_the_decision_entry_is_refused(tmp_path, how):
+    # Astra impl review P1 (D-7): missing or altered bytes make a receipt unprovable (R7b);
+    # a stored row whose attempt or claimed digest contradicts the decision's own entry makes
+    # the archive inconsistent, open or closed, initial or historical revision.
+    for name, data, kwargs in (
+        ("open", SQLI_OPEN, {"coverage_unfinished": items(U1, U4)}),
+        ("closed", SQLI_CLOSED, {}),
+    ):
+        built = build(tmp_path / name, [sqli(data)], **kwargs)
+        path = built.copy(tmp_path / name)
+        _damage(path, how)
+        _assert_invalid(path, RUN, 0)
+
+
+@pytest.mark.parametrize("how", ["empty", "flip", "text", "delete"])
 def test_r7b_unprovable_receipt_downgrades_ids_to_the_generic_marker(tmp_path, how):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     path = built.copy(tmp_path)
     _damage(path, how)
     source = _read(path, RUN, 0)
     assert source.coverage_unfinished == (MARKER,)
     assert source.coverage_identities_unverified == ("sqli",)
-    assert not any(U1 in item or GAP in item for item in source.coverage_unfinished)
+    assert not any(U1 in item or U4 in item for item in source.coverage_unfinished)
     # The stored decision is not rewritten, and a decision that calls the rule verified is refused.
     assert json.loads(decision_row(path, built.saved["id"])[3]) == built.saved
     rewrite(path, built.saved["id"], lambda body: body["validations"].update(
@@ -570,6 +587,152 @@ def _with_history(tmp_path, built):
     return result["decision"]
 
 
+def _skew_selected(path, decision_ids, how):
+    """Change the selected receipt's row AND every decision entry, consistently."""
+    column, value, key, entry_value = {
+        "origin": ("origin", "other-run", "origin", "other-run"),
+        "attempt": ("attempt", "scope:" + "0" * 64, "attempt", "scope:" + "0" * 64),
+        "unperformed": ("completed", 0, "performed", False),
+    }[how]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(f"UPDATE receipts SET {column}=? WHERE artifact='coverage_sqli'", (value,))
+
+    def change(body):
+        for entry in body["receipts"]:
+            if entry["artifact"] == "coverage_sqli":
+                entry[key] = entry_value
+
+    for decision_id in decision_ids:
+        rewrite(path, decision_id, change)
+
+
+@pytest.mark.parametrize("how", ["origin", "attempt", "unperformed"])
+def test_selected_receipt_must_be_eligible_on_initial_and_historical_revisions(tmp_path, how):
+    # Astra impl review P1 (D-7): the stored row and its entry agree and the bytes are intact,
+    # but settlement.evaluate could never have selected this receipt (wrong origin, another
+    # scope attempt, unperformed). Before the fix both copies imported as achieved.
+    built = build(tmp_path, [sqli(SQLI_CLOSED)])
+    assert built.saved["objective_outcome"] == "achieved"
+    control = built.copy(tmp_path, "control")
+    assert _read(control, RUN, 0).coverage_unfinished == ()
+    initial = built.copy(tmp_path, "initial")
+    _skew_selected(initial, [built.saved["id"]], how)
+    _assert_invalid(initial, RUN, 0)
+    head = _with_history(tmp_path, built)
+    history = built.copy(tmp_path, "history")
+    for revision in (0, 1):
+        assert _read(history, RUN, revision).coverage_unfinished == ()
+    _skew_selected(history, [built.saved["id"], head["id"]], how)
+    for revision in (0, 1):
+        _assert_invalid(history, RUN, revision)
+
+
+def test_a_correction_cannot_conceal_an_invalid_root_settlement(tmp_path):
+    # Astra impl review P1 (D-7): the root keeps its open IDs and its precedence reason but
+    # claims complete/achieved. Before the fix revision 0 was refused and revision 1 accepted.
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
+    head = _with_history(tmp_path, built)
+    assert head["reason"] == "operator note" and built.saved["reason"] == "coverage_unfinished"
+    control = built.copy(tmp_path, "control")
+    for revision in (0, 1):
+        assert _read(control, RUN, revision).coverage_unfinished == tuple(sorted(items(U1, U4)))
+    corrupted = built.copy(tmp_path, "corrupted")
+
+    def promote(body):
+        body["assessment"], body["objective_outcome"] = "complete", "achieved"
+
+    rewrite(corrupted, built.saved["id"], promote)
+    for revision in (0, 1):
+        _assert_invalid(corrupted, RUN, revision)
+
+
+@pytest.mark.parametrize("change", ["outcome_only", "assessment_only"])
+def test_a_root_whose_outcome_contradicts_its_assessment_is_refused_from_every_revision(
+    tmp_path, change,
+):
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
+    head = _with_history(tmp_path, built)
+    path = built.copy(tmp_path)
+
+    def corrupt(body):
+        if change == "outcome_only":
+            body["objective_outcome"] = "achieved"
+        else:
+            body["assessment"] = "complete"
+
+    rewrite(path, built.saved["id"], corrupt)
+    for revision in (0, 1):
+        _assert_invalid(path, RUN, revision)
+    # The legitimate correction itself still reads with its own operator text.
+    assert head["reason"] == "operator note"
+
+
+SQLI_PLACEHOLDER = "sqli_5555555555555555"
+BAD_SQLI_LEDGERS = {
+    "header_only": ledger(),
+    "placeholder_only": ledger((SQLI_PLACEHOLDER, "out_of_scope", "location_out_of_scope", "", "")),
+    "gap_with_units": ledger(closed_unit(PASS), gap(GAP)),
+}
+
+
+def _stored_receipt(path):
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute(
+            "SELECT data,disposition FROM receipts WHERE artifact='coverage_sqli'"
+        ).fetchone()
+
+
+@pytest.mark.parametrize("shape", sorted(BAD_SQLI_LEDGERS))
+def test_an_unassessed_sqli_ledger_never_settles_achieved_from_receipt_to_import(tmp_path, shape):
+    # Astra impl review P1 (D-1/D-2): a header-only (formerly valid_empty) or placeholder-only
+    # (formerly valid) SQLi ledger closed the rule with zero assessed query units. Through
+    # SettlementStore.receive -> settle -> publish_summary -> offline import it now stays open.
+    built = build(tmp_path, [sqli(BAD_SQLI_LEDGERS[shape])])
+    assert built.saved["validations"].get("coverage_sqli") not in ("valid", "valid_empty")
+    assert "coverage_sqli" not in built.saved["selected"]
+    assert (built.saved["assessment"], built.saved["objective_outcome"]) == (
+        "incomplete", "incomplete",
+    )
+    assert built.saved["coverage_unfinished"] == [MARKER]
+    path = built.copy(tmp_path)
+    assert _stored_receipt(path)[0] == b""  # the writer does not archive a non-ledger
+    source = _read(path, RUN, 0)
+    assert source.coverage_unfinished == (MARKER,) and source.objective_outcome != "achieved"
+    with pytest.raises(ValueError, match="unfinished mandatory work|unverified coverage"):
+        built.store.correct(RUN, built.saved["id"], reason="promote", assessment="complete")
+
+
+@pytest.mark.parametrize("shape", sorted(BAD_SQLI_LEDGERS))
+def test_a_forged_archive_selecting_an_unassessed_sqli_ledger_is_refused(tmp_path, shape):
+    # The reader re-applies the shared shape check: an archive whose stored bytes, claimed
+    # digest, decision entry and selected digest all name such a ledger is inconsistent.
+    built = build(tmp_path, [sqli(SQLI_CLOSED)])
+    assert built.saved["objective_outcome"] == "achieved"
+    path = built.copy(tmp_path)
+    data = BAD_SQLI_LEDGERS[shape]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "UPDATE receipts SET data=?,claimed=? WHERE artifact='coverage_sqli'",
+            (data, digest(data)),
+        )
+
+    def change(body):
+        body["selected"]["coverage_sqli"] = digest(data)
+        for entry in body["receipts"]:
+            entry["sha256"] = digest(data)
+
+    rewrite(path, built.saved["id"], change)
+    _assert_invalid(path, RUN, 0)
+
+
+def test_the_bola_ledger_keeps_its_established_empty_and_closed_behaviour(tmp_path):
+    # The SQLi shape rule does not touch BOLA: a header-only BOLA ledger is still valid_empty.
+    built = build(tmp_path, [bola(ledger())], (BOLA,))
+    assert built.saved["validations"]["coverage_bola"] == "valid_empty"
+    assert built.saved["objective_outcome"] == "achieved"
+    assert _read(built.copy(tmp_path), RUN, 0).coverage_unfinished == ()
+
+
 def test_closed_then_open_receipts_use_the_selected_closed_hash(tmp_path):
     built = build(tmp_path, [sqli(SQLI_CLOSED), sqli(SQLI_OPEN)])
     assert built.saved["selected"] == {"coverage_sqli": digest(SQLI_CLOSED)}
@@ -583,7 +746,7 @@ def test_closed_then_open_receipts_use_the_selected_closed_hash(tmp_path):
         assert source.decision_id == identifier and source.coverage_unfinished == ()
     # Items on a selected closed ledger are refused even though a later open one exists.
     forced = build(
-        tmp_path / "f", [sqli(SQLI_CLOSED), sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP),
+        tmp_path / "f", [sqli(SQLI_CLOSED), sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4),
     )
     _assert_invalid(forced.copy(tmp_path, "forced"), RUN, 0)
 
@@ -620,10 +783,10 @@ def test_two_distinct_open_ledgers_withhold_identities(tmp_path):
     # One open ledger among invalid receipts is still attributable: its set must match.
     single = build(
         tmp_path / "s", [sqli(SQLI_OPEN), sqli(SQLI_OPEN_2, OTHER_ATTEMPT)],
-        coverage_unfinished=items(U1, GAP),
+        coverage_unfinished=items(U1, U4),
     )
     assert _read(single.copy(tmp_path, "single"), RUN, 0).coverage_unfinished == tuple(
-        sorted(items(U1, GAP))
+        sorted(items(U1, U4))
     )
     wrong = build(
         tmp_path / "w", [sqli(SQLI_OPEN), sqli(SQLI_OPEN_2, OTHER_ATTEMPT)],
@@ -633,7 +796,7 @@ def test_two_distinct_open_ledgers_withhold_identities(tmp_path):
 
 
 def test_one_open_ledger_refuses_a_marker_that_hides_its_rows(tmp_path):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     _assert_invalid(_forge(tmp_path, built, coverage=[MARKER]), RUN, 0)
 
 
@@ -643,7 +806,7 @@ def test_one_open_ledger_refuses_a_marker_that_hides_its_rows(tmp_path):
 @pytest.mark.parametrize("case", ["r1", "r4"])
 def test_r8_complete_correction_is_refused_and_ledger_rows_do_not_change(tmp_path, case):
     if case == "r1":
-        built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+        built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     else:
         built = build(
             tmp_path, [bola(BOLA_OPEN)], (BOLA,), coverage_unfinished=items(B1, BGAP, check="bola"),
@@ -662,7 +825,7 @@ def test_r8_complete_correction_is_refused_and_ledger_rows_do_not_change(tmp_pat
 
 
 def _corrected(tmp_path, levels=1):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     heads = [built.saved]
     for number in range(levels):
         result = built.store.correct(
@@ -681,7 +844,7 @@ def test_r10_both_revisions_read_with_distinct_reasons_and_identical_identities(
     assert (heads[0]["reason"], heads[1]["reason"]) == ("coverage_unfinished", "operator note 0")
     for field in ("unfinished", "coverage_unfinished", "file_download_unfinished"):
         assert getattr(root, field) == getattr(head, field)
-    assert root.coverage_unfinished == tuple(sorted(items(U1, GAP)))
+    assert root.coverage_unfinished == tuple(sorted(items(U1, U4)))
 
 
 def test_r10_three_level_chain_reads_every_revision(tmp_path):
@@ -794,7 +957,7 @@ def test_r10b_first_settlement_reason_is_never_free_text(tmp_path):
 def test_r10_precedence_follows_the_branches_of_a_first_settlement(tmp_path):
     built = build(
         tmp_path, [sqli(SQLI_OPEN)], (SQLI, DOWNLOAD), status="failed", stop="planner_error",
-        unfinished=["review"], coverage_unfinished=items(U1, GAP),
+        unfinished=["review"], coverage_unfinished=items(U1, U4),
         file_download_unfinished=["fd-intent"],
     )
     path = built.copy(tmp_path)
@@ -812,7 +975,7 @@ def test_r10_precedence_follows_the_branches_of_a_first_settlement(tmp_path):
 
 
 def test_new_fields_default_so_older_constructions_and_replace_keep_working(tmp_path):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     source = _read(built.copy(tmp_path), RUN, 0)
     copy = replace(source, evidence=())
     assert copy.coverage_unfinished == source.coverage_unfinished
@@ -824,7 +987,7 @@ def test_new_fields_default_so_older_constructions_and_replace_keep_working(tmp_
 
 
 def test_reading_does_not_touch_the_copy_and_rejects_a_wrong_hash(tmp_path):
-    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, GAP))
+    built = build(tmp_path, [sqli(SQLI_OPEN)], coverage_unfinished=items(U1, U4))
     path = built.copy(tmp_path)
     before = directory_snapshot(path.parent)
     with pytest.raises(AssessmentSourceError):
@@ -855,10 +1018,10 @@ def test_r9_terminal_facts_carry_coverage_keys_only_for_coverage_runs(tmp_path):
     assert text == '{"required_work":["review"],"status":"failed","stop_reason":"planner_error"}'
     plain = build(
         tmp_path / "p", [sqli(SQLI_OPEN)], status="failed", stop="planner_error",
-        coverage_unfinished=items(U1, GAP),
+        coverage_unfinished=items(U1, U4),
     )
     facts, _ = _terminal_facts(tmp_path, plain, "coverage")
     assert facts == {
-        "coverage_unfinished": sorted(items(U1, GAP)), "required_work": ["review"],
+        "coverage_unfinished": sorted(items(U1, U4)), "required_work": ["review"],
         "status": "failed", "stop_reason": "planner_error",
     }

@@ -19,6 +19,7 @@ from base_harness.settlement import (
     coverage_check,
     coverage_ledger_status,
     digest,
+    settled_objective_outcome,
     unverified_guarded_rules,
 )
 from base_harness.settlement import VERSION as V2_RULESET
@@ -284,10 +285,12 @@ def _receipt_entries(decision):
 
 
 def _ledger_receipt(db, run, entry, rule):
-    """(state, open items) of a stored ledger receipt, or None when it cannot be proven.
+    """(state, open items) of a stored ledger receipt, or None when its bytes cannot be proven.
 
     The row is trusted only when its stored seq, artifact, origin, attempt and claimed digest
-    equal the decision's own entry and the bytes hash to that digest."""
+    equal the decision's own entry and the bytes hash to that digest. Missing or altered bytes
+    (no row, no data, digest mismatch) only make the receipt unprovable; a stored row whose
+    metadata contradicts the decision's entry makes the archive inconsistent."""
     rows = db.execute(
         "SELECT artifact,origin,attempt,claimed,completed,"
         "CASE WHEN typeof(data)='blob' AND length(data)<=? THEN data END "
@@ -297,27 +300,37 @@ def _ledger_receipt(db, run, entry, rule):
     if len(rows) != 1:
         return None
     artifact, origin, attempt, claimed, completed, data = rows[0]
-    if (
+    _require(
         (artifact, origin, attempt, claimed, bool(completed))
-        != (
+        == (
             entry["artifact"], entry["origin"], entry["attempt"], entry["sha256"],
             entry["performed"],
         )
-        or not isinstance(data, bytes) or digest(data) != claimed
-    ):
+    )
+    if not isinstance(data, bytes) or digest(data) != claimed:
         return None
+    # From here the bytes are proven; bytes that are not a ledger of this check (for SQLi: not
+    # one of its two receipt shapes) are `malformed`, which settlement never validates.
     try:
         reader = csv.reader(io.StringIO(data.decode(), newline=""), strict=True)
         if tuple(next(reader, ())) != rule.columns:
-            return None
+            return "malformed", frozenset()
         ledger = [row for row in reader if row]
     except (ValueError, csv.Error):
-        return None
+        return "malformed", frozenset()
     state = coverage_ledger_status(rule, ledger)
     if state == "malformed":
-        return None
+        return "malformed", frozenset()
     check = coverage_check(rule.artifact)
     return state, frozenset(f"{check}:{row[0]}" for row in ledger if row[1] in COVERAGE_OPEN_STATES)
+
+
+def _eligible(entry, run, rule):
+    """`settlement.evaluate`'s receipt eligibility: own run, the pinned attempt, performed."""
+    return (
+        entry["origin"] == run and bool(entry["attempt"].strip())
+        and entry["attempt"] in rule.attempts and entry["performed"]
+    )
 
 
 def _ledger_items(db, run, decision, rule, entries, cu):
@@ -330,30 +343,28 @@ def _ledger_items(db, run, decision, rule, entries, cu):
     items = {item for item in cu if item.startswith(check + ":")}
     flagged = marker in cu
     mine = [entry for entry in entries if entry["artifact"] == artifact]
+    # Settlement never validates an ineligible receipt; an entry that claims so is inconsistent.
+    _require(all(_eligible(e, run, rule) or e["validation"] not in _VERIFIED for e in mine))
     chosen = selected.get(artifact)
     if chosen is not None:
         # The settlement verified a ledger: its selected receipt is closed and nothing is open.
         _require(validations.get(artifact) in _VERIFIED and isinstance(chosen, str))
         _require(not items and not flagged)
         picked = [e for e in mine if e["sha256"] == chosen and e["validation"] in _VERIFIED]
-        _require(picked)
+        _require(picked and all(_eligible(e, run, rule) for e in picked))
         for entry in picked:
             read = _ledger_receipt(db, run, entry, rule)
             _require(read is None or read[0] == "closed")
         return (), False
     _require(not (items and flagged) and (items or flagged))
-    eligible = [
-        e for e in mine
-        if e["origin"] == run and e["attempt"].strip() and e["attempt"] in rule.attempts
-        and e["performed"]
-    ]
+    eligible = [e for e in mine if _eligible(e, run, rule)]
     reads = [(entry, _ledger_receipt(db, run, entry, rule)) for entry in eligible]
     for entry, read in reads:
         if read is not None:
             _require(
                 entry["validation"] in _VERIFIED if read[0] == "closed"
                 else entry["validation"] == "invalid"
-            )
+            )  # open and malformed ledgers never verify the rule
     _require(
         validations.get(artifact) not in _VERIFIED
         or any(entry["validation"] in _VERIFIED for entry in eligible)
@@ -453,23 +464,36 @@ def _settlement_chain(db, run, decision, criteria_text):
                 (key in child) == (key in parent)
                 and canonical(child.get(key)) == canonical(parent.get(key))
             )
-    for body in bodies:
+    # The root is validated as the initial settlement it claims to be before any descendant is
+    # accepted: a correction copies the root's unfinished lists, so a root whose assessment or
+    # outcome contradicts them would otherwise be concealed by a well-formed correction.
+    for body in reversed(bodies):
         status = body.get("status")
         _decision_shape(body, status)
+        try:
+            expected_outcome = settled_objective_outcome(
+                status, body["assessment"], body.get("stop_reason"),
+            )
+        except ValueError:
+            raise AssessmentSourceError() from None
+        _require(body["objective_outcome"] == expected_outcome)
+        lists_empty = not any(
+            body.get(key) for key in ("unfinished", "coverage_unfinished",
+                                      "file_download_unfinished")
+        )
+        unverified = unverified_guarded_rules(criteria_text, body)
         if body is root:
+            # `settle` lowers the assessment for any unfinished item and for any unverified
+            # coverage ledger; the verifier producers are guarded on corrections only.
+            if body["assessment"] == "complete":
+                _require(lists_empty and not any(
+                    artifact.startswith("coverage_") for artifact in unverified
+                ))
             continue
         reason = body.get("reason")
         _require(_text(reason) and len(reason.encode()) <= _MAX_REASON)
-        if status == "completed":
-            _require(body["objective_outcome"] == (
-                "achieved" if body["assessment"] == "complete" else "incomplete"
-            ))
         if body["assessment"] == "complete":
-            _require(not any(
-                body.get(key) for key in ("unfinished", "coverage_unfinished",
-                                          "file_download_unfinished")
-            ))
-            _require(not unverified_guarded_rules(criteria_text, body))
+            _require(lists_empty and not unverified)
             _require(body.get("stop_reason") != "planner_round_budget")
 
 
