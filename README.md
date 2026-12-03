@@ -635,13 +635,13 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 | 계약 | 값 | 누가 쓰고 누가 읽는가 |
 | --- | --- | --- |
 | 기준 생산자 | `coverage_ledger` | 호출자가 기준(`Rule.producer`)에 적고 정산이 검사한다. `required=true`, `allow_empty=true`, `kind=csv`, 아래 다섯 열, 시도 이름 하나를 생성 시 강제한다. 실험 JSON 과 UI 작업 저장은 이 생산자가 든 `criteria` 를 거부한다. |
-| 산출물 ID | `coverage_bola`, `coverage_xss`, `coverage_sqli`, `coverage_file_download` | 기준과 영수증의 `artifact`. 범위 문법이 받는 점검은 지금 `bola` 하나다. |
+| 산출물 ID | `coverage_bola`, `coverage_xss`, `coverage_sqli`, `coverage_file_download` | 기준과 영수증의 `artifact`. 범위 문법이 받는 점검은 지금 `bola` 와 `sqli` 둘이다(`settlement.validate_coverage_scope`). |
 | CSV 열 | `unit_id`, `state`, `reason`, `worker_run_id`, `verifier_call_id` | 엔진이 `SettlementStore.collect_outputs(coverage=…)` 로 넘기면 정산이 영수증으로 기록한다. |
 | `unit_id` | `<점검>_<16자리 hex>`(단위), `gap_<이름>` 또는 `gap_<이름>_<16자리 hex>`(공백) | 원문 URL·경로를 넣지 않는다(공개 출력 가리개가 바꾸면 영수증 본문이 버려진다). 단위 키의 해시는 `coverage_unit_id` 가 만든다. |
 | `state` | 닫힘 `pass`, `fail`, `review`, `out_of_scope` · 열림 `unassessed`, `gap` | 열린 행이 하나라도 있거나 형식이 어긋나면 영수증은 `invalid` 다. `gap` 상태와 `gap_` ID 는 서로만 짝이 된다. |
 | 닫힌 `review` 사유 | `coverage_bola`: `verifier_review` · 나머지 셋: 없음 | 코드 상수(`COVERAGE_REVIEW_REASONS`). 설정으로 바꿀 수 없다. 검증기가 닿지 못한 후보의 REVIEW 는 닫힌 단위가 아니다. |
 | 영수증 시도 이름 | `scope:<sha256>` | 범위의 정규 JSON 문자열의 SHA-256. 기준의 `attempts` 와 영수증의 `attempt` 가 같아야 한다. |
-| 목표 메타데이터 키 | `coverage_scope` | 범위의 정규 JSON 문자열. `ObjectiveSpec` 이 기준의 해시·산출물과 대조한다. 지금 받는 값은 `{"bola":{"methods":["GET"]}}` 뿐이다. |
+| 목표 메타데이터 키 | `coverage_scope` | 범위의 정규 JSON 문자열. `ObjectiveSpec` 이 기준의 해시·산출물과 대조한다. 받는 값은 `{"bola":{"methods":["GET"]}}` 와 아래 2a단계 표의 `sqli` 선언(정규형으로 정렬된 것만)이다. |
 | 미완료 항목 | `coverage:<artifact>:unverified` | 유효한 장부 영수증이 없고 그 점검의 열린 항목(`<점검>:…`)도 없을 때 정산이 `unfinished` 에 스스로 더한다. 정산 사유는 기존 `coverage_unfinished` 다. |
 | 결정 본문의 추가 키 | `coverage`, `coverage_unfinished`, `file_download_unfinished` | 커버리지 규칙이 있는 실행의 결정에만 쓴다. `coverage` 는 점검별 건수(`pass`, `fail`, `review_verifier`, `unassessed`, `gaps`, `out_of_scope`, `details` 는 `[이름, 수]` 배열)다. 다른 실행의 결정 본문은 바뀌지 않는다. |
 | 정정 거부 문구 | `cannot mark unverified coverage complete` | `SettlementStore.correct` 와 `run_db.publish_correction` 이 보호 생산자(`coverage_ledger`, `xss_verifier`, `file_download_verifier`) 기준 중 하나라도 영수증이 정산에서 유효(`valid`·`valid_empty`)하지 않거나 선택(`selected`)되지 않은 실행의 `complete` 정정을 거부한다. `publish_correction` 은 이 판단을 보고서 head 의 정산, 부모 원장 행, 첫 정산(원장 사슬의 뿌리) 모두에 대해 하므로 첫 정산이 미검증으로 남긴 기준은 어느 리비전에서도 미검증이다. 검증기 두 생산자는 2026-12-03 사용자 결정으로 더했고, 문구는 그대로 쓴다(이 문구의 "coverage" 는 세 보호 생산자 전체를 뜻한다). 첫 정산(`settle`)이 스스로 더하는 미완료 항목은 커버리지 산출물에만 해당한다. |
@@ -665,6 +665,24 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 | 정산 게이트 항목 | `bola:<unit_id>` | 열린 단위와 공백마다 하나. 영수증이 닫힘 ⇔ 이 접두의 항목이 없다. 선언형 실행은 레거시 사유 여섯 개(`bola_candidate_unassessed` 등)를 쓰지 않는다. |
 | 미완료 기록의 사유 | `coverage_unit_open`, `coverage_gap` | 선언형 실행에서 엔진이 `incomplete_work` 에 남긴다(`intent_id` 는 위 게이트 항목). |
 | 플래너 입력 | 키 `coverage_status`, `bola_coverage_guidance` · 후보 `status` 의 `out_of_scope` | 선언형 실행의 user payload 에만 실린다. `messages[0]` 은 그대로다. |
+
+### 커버리지 정산: SQLi 쿼리 장부 (2a단계)
+
+`coverage_checks.sqli` 를 적은 실행은 운영자가 적은 (경로, 쿼리 파라미터) 쌍마다 장부 행 하나로 정산한다. 단위를 닫는 근거는 하나다: 조립 루트가 그 실행의 정본 거래 저장소로 만든 **바로 그 `sqli_verify` spec 객체**가 실제로 호출되어 낸 PASS 또는 FAIL 을 루프가 증명했고(`RunResult.verified_sqli_executions`), 엔진이 보관된 거래에서 9건 사슬의 양성 사실(F1~F10)을 모두 다시 확인한 경우. REVIEW 는 사유가 무엇이든 닫지 않는다(`COVERAGE_REVIEW_REASONS["coverage_sqli"]` 는 빈 집합). 성공의 뜻: "선언한 경로의 선언한 쿼리 파라미터마다 `sqli_verify` 의 9건 요청 사슬이 전송됐고 오류 기반 단일 따옴표 기법으로 PASS 또는 FAIL 판정을 받았다." **"SQLi 없음"으로 읽지 않는다.** 다른 기법·선언하지 않은 입력·다른 위치는 말하지 않으며, 다른 계열(`blind_sqli_verify`, sqlmap)의 의심 신호는 `path_review_unattributed` 건수와 finding·취약점 기록에서 따로 본다.
+
+| 항목 | 값 | 뜻 |
+|---|---|---|
+| 선언 | `{"sqli": {"locations": ["query"], "verifiers": ["sqli_verify"], "targets": [{"method": "GET", "path": "/…", "parameters": ["…"]}]}}` | 대상 1~16개, 대상마다 이름 1~8개(`[A-Za-z0-9_.-]{1,64}`), 단위 합계 64 이하, 정규형 4096바이트 이하. 경로는 ASCII 200바이트 이하, `/` 로 시작, 세그먼트 `[A-Za-z0-9._~-]+` 또는 `{name}`, 끝의 `/` 는 그대로 비교(정규화 안 함). 겹치는 템플릿·중복 이름·`?`·`%`·`#`·`.`·`..`·중간의 빈 세그먼트는 설정 오류. 로더가 `targets` 는 경로순, `parameters` 는 이름순으로 정렬해 고정한다. `auto_criteria`, 같은 산출물의 `criteria`, `private_tools.sqlmap_sqli_scan` 과 함께 쓸 수 없고 `worker_profiles` 를 적으면 `sqli_proof` 를 포함해야 한다 |
+| 신뢰 기준 | `bind_sqli_verifier(store)` → `SqliVerifierBinding`, `AgentLoop(trusted_sqli_verifier=…)`, `ToolResult.dispatched_spec` | 실행기는 핸들러를 실제로 호출한 결과에만 그 spec 객체를 싣고, 루프는 `is` 로 비교한다. 이름·코드 객체가 같아도 다른 저장소로 만든 인스턴스는 증명되지 않는다. 사용자 지정 도구 레지스트리는 기준을 받지 않으며, SQLi 선언 + 사용자 지정 도구는 `coverage_sqli requires the built-in verifier tools` 로 거부된다 |
+| 새 내부 필드 (공개 사본에서 제외) | `RunResult.verified_sqli_executions`, `RunResult.attested_sqli_reviews`, `IntentExecutionSummary.sqli_chain_records`, `IntentExecutionSummary.sqli_review_records` | 모두 기본값 `()`. JSON 보고서·API 결과는 앞의 둘을 빼고, 플래너 요약은 뒤의 둘을 뺀다 |
+| 단위 ID | 쿼리 `coverage_unit_id("sqli", ["GET", origin, path, "query", name, "sqli_verify"])` · 범위 밖 `coverage_unit_id("sqli", ["GET", origin, path, "path", placeholder])` | origin 은 `spec.scope.target_urls` 의 유일한 `scheme://netloc` |
+| 단위 행의 사유 | 닫힘 `pass`·`fail`(사유 빈 문자열) · 범위 밖 `location_out_of_scope` · 열림 `not_attempted`, `verifier_unattested`, `evidence_unqualified`, `contradicting_review` | 유효 FAIL 은 뒤의 PASS·반박 관찰로 덮이지 않는다. PASS 뒤에 **같은 단위(경로+이름)에 귀속된, 루프가 증명한** `sqli_verify` 의 `CONFLICTING`/`SUSPECTED_UNCONFIRMED` 가 오면 `contradicting_review` 로 다시 열린다. 다른 계열·다른 이름·증명 없는 REVIEW 는 열지 않는다 |
+| 공백 | ID `gap_sqli_origin_unbound`, 사유 `origin_unbound` | 대상 origin 이 하나로 정해지지 않을 때 장부는 이 행 하나뿐이다(단위 행 없음). 행 수 불변식(쿼리 행 수 = 선언 쌍 수)은 결속된 범위에만 적용 |
+| 건수 `details` 이름 | `unassessed_<사유>`, `gap_origin_unbound`, `declared_units_unmaterialized`, `observed_undeclared_query_names`, `path_review_unattributed` | 뒤의 둘은 진단이며 결과를 바꾸지 않는다. `review_verifier` 는 항상 0 |
+| 정산 게이트 항목 | `sqli:<unit_id>` | 열린 단위·공백마다 하나. BOLA 를 선언하지 않은 실행의 레거시 BOLA 미완료 항목은 그대로 함께 실린다 |
+| 플래너 입력 | 키 `sqli_coverage_status`, `sqli_coverage_guidance`(`prompts/planner/sqli_coverage_guidance.md`) | SQLi 선언 실행의 user payload 에만. `messages[0]` 과 다른 실행의 payload 는 그대로 |
+| 오프라인 판독 | `AssessmentSource.coverage_unfinished`, `file_download_unfinished`, `coverage_identities_unverified` | 결정의 `receipts`·`cutoff`·`selected` 로 정산이 검증한 영수증을 찾아 열린 행 집합과 정확히 대조한다. 어느 영수증이 ID 를 냈는지 입증할 수 없으면 `coverage:coverage_<check>:unverified` 표식 하나로 낮춘다. 사유 우선순위 검사는 최초 정산에만, 정정은 부모 사슬과 대조하고 운영자 사유를 보존한다. `terminal` 에는 두 목록이 비어 있지 않을 때만 같은 이름의 키가 붙는다 |
+| UI 작업 저장 | GET 의 `revision`(저장 파일 바이트의 SHA-256, 설정과 같은 스냅샷에서 계산), 갱신의 `expected_revision`, 오류 `job_conflict`(409)·`job_busy`(409, 작업 잠금 5초 초과)·`invalid_job_config`(가려진 `[path]`·`[masked]`·`[redacted]` 재저장) | `coverage_checks` 는 점검별 부분 갱신이다(키 없음 = 유지, `null` = 삭제). 작업별 `flock`(`<experiments>/.locks/<job_id>.lock`)이 읽기–병합–검증–교체를 직렬화한다. 잠금 밖에서 파일을 손으로 고치는 편집자는 이 보장 밖이다(잠금 안에서 다시 읽으므로 `expected_revision` 을 보낸 클라이언트는 409 로 막힌다) |
 
 ### 오프라인 회고 보고서의 인증 오류 기록
 

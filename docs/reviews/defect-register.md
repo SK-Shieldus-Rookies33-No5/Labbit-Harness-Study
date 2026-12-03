@@ -214,13 +214,25 @@
 
 실험 설정의 `criteria` 는 규칙마다 증거의 생산자를 지정하는데, 받는 생산자는 `receipt`, `worker_output`, `evidence_inventory`, `xss_verifier`, `file_download_verifier` 다섯 가지뿐이다(`src/base_harness/settlement.py` `Rule.__post_init__`). SQLi 검증기와 BOLA 검증기에 해당하는 생산자가 없다.
 
-- **상태:** **미해결.** 설정 파일만 고쳐서는 해결되지 않는다.
-- **원인:** XSS 와 파일 다운로드는 검증기 판정이 워커 루프에서 "검증된 실행" 기록으로 남고(`src/base_harness/loop/agent_loop.py` 의 `verified_xss_executions`, `verified_file_download_executions`), 정산이 그 기록을 워커의 호출 순서·거래 기록과 대조해 행으로 만든다(`settlement.py` `verified_xss_rows`, `verified_file_download_rows`). `sqli_verify`·`blind_sqli_verify`·`bola_verify_case` 에는 이 기록 형식과 대조 함수가 없다.
+- **상태:** **SQLi 쿼리 입력은 2a단계로 해결(12월 3일, 브랜치 `feat/sqli-coverage-settlement`, 아래 "SQLi 커버리지 정산 2a" 항목). BOLA 는 1b 선언형 장부로 해결.** 출고 실험 파일은 고치지 않았으므로 `bank-sqli.json`, `bank-idor-bola.json` 자체는 여전히 기준 미지정으로 끝난다. 생산자는 지금 여섯 가지(`receipt`, `worker_output`, `evidence_inventory`, `xss_verifier`, `file_download_verifier`, `coverage_ledger`)이고 `coverage_ledger` 는 `18200f8` 에서 도입됐다. SQLi 는 새 생산자 없이 `coverage_ledger` 위의 `coverage_sqli` 장부로 정산한다.
+- **원인(당시):** XSS 와 파일 다운로드는 검증기 판정이 워커 루프에서 "검증된 실행" 기록으로 남고(`src/base_harness/loop/agent_loop.py` 의 `verified_xss_executions`, `verified_file_download_executions`), 정산이 그 기록을 워커의 호출 순서·거래 기록과 대조해 행으로 만든다(`settlement.py` `verified_xss_rows`, `verified_file_download_rows`). `sqli_verify`·`blind_sqli_verify`·`bola_verify_case` 에는 이 기록 형식과 대조 함수가 없다.
 - **현재 동작:** `experiments/bank-sqli.json`, `bank-idor-bola.json` 에는 `criteria` 도 `auto_criteria` 도 없어 정산 사유가 `criteria_unspecified` 가 되고 결과는 `incomplete` 다(11월 26일 `bank-sqli-6cc02b90` 항목의 "목표 정산 문제"와 같은 현상). `auto_criteria` 를 켜면 `file_download` 블록이 없는 실험에는 인벤토리 기준(`run_plan.py` `_inventory_criteria`)이 붙는데, 이 기준은 실행에 증거 스냅샷 ID 가 하나라도 있으면 충족되므로 점검 수행을 보증하지 않는다. `worker_output` 기준은 작업 ID 를 미리 적어야 해서 `required_work` 와 같은 한계를 가진다.
 - **일부를 대신하는 장치:** BOLA 는 후보 장부에 미평가 항목이 남으면 `coverage_unfinished` 로 미완료 처리된다(`src/base_harness/engine/runtime.py` 정산 호출부). 빠뜨린 후보를 막을 뿐 검증된 판정이 있음을 요구하지는 않는다.
 - **같은 조사에서 확인한 것:** 파일 다운로드 실험의 `-basalt`, `-spark` 판에는 `file_download` 블록과 `auto_criteria` 가 없어 본판과 달리 검증기 기준이 붙지 않는다(미수정). XSS 는 생산자가 있지만 실험 스키마에 `goal_kind` 가 없어 XSS 목표 처리(`xss_workflow.py` 검사, 검증 후 종료)를 실험 설정으로 켤 수 없다.
 - **남은 일:** SQLi·BOLA 용 생산자와 정산 대조, 그리고 "충족"의 정의(건수 하나가 아니라 후보별 판정 또는 미시험 사유)를 설계한다. `required_work` 대체 방향 연구(`task_7afd682cffd4`)와 같은 질문이므로 그 결과와 함께 정한다.
 - **미검증 범위:** `criteria` 에 `xss_verifier` 규칙을 직접 적었을 때 `goal_kind` 없이 정산이 도는지 확인하지 않았다. UI 작업 경로(`ui_jobs.py`)의 기준 처리도 보지 않았다.
+
+### 12월 3일 — SQLi 커버리지 정산 2a (`coverage_sqli`) 구현
+
+- **설계·검토:** 설계 `LLM-Scanner/reports/defect-review-4-sqli-bola-settlement-mythos-v2.md`(Mythos 3차 개정, 기준 `main@3dcd473`), 독립 재검토 `…-astra-v2.md`(Codex Astra, 3차 개정에 **APPROVE WITH REVISIONS**, 남은 P1 세 건). 구현 기준 `main@d6ad7fe`, 브랜치 `feat/sqli-coverage-settlement`. 구현 보고서 `LLM-Scanner/reports/defect-4-sqli-settlement-impl-report.md`.
+- **반영한 재검토 P1 세 건:** (1) 같은 계열 다시 열기는 루프 증명이 정확히 하나이고 그 파라미터·인용 거래가 요약 기록과 같으며 첫 인용 거래의 origin·경로가 단위와 맞을 때만(`coverage._attributed_review`). (2) 오프라인 판독기는 "가장 늦은 영수증"이 아니라 결정의 `receipts`·`cutoff`·`selected` 로 정산이 검증한 영수증을 찾고, 선택 충돌과 경쟁하는 열린 장부는 일반 미검증 표식으로 낮춘다. (3) UI 작업 GET 은 설정과 `revision` 을 한 파일 스냅샷에서 만든다.
+- **설계와 다르게 정한 것:** 경로 문법에서 끝의 `/` 와 루트 `/` 는 받고 그대로 비교한다(설계 4.1 "끝의 `/` 는 정규화하지 않는다"). 자리표시자는 빈 세그먼트에 맞지 않으므로 `/a/` 와 `/a/{x}` 는 겹치지 않는다.
+- **보류:** 선언형 짝 실험 파일(`lab-sqli-one-api-coverage.json`, `stage-sqli-coverage.json`, `lab-sqli-branches` 짝)은 운영자가 경로별 쿼리 파라미터 이름을 확정할 때까지 만들지 않는다(설계 13절 U-5, 목표 문장에 이름이 없음). 다운로드 변형(U-4)과 XSS 목표 배선(U-6)도 그대로다.
+
+### 12월 3일 — 장부 규칙 없는 실행의 intent ID 미완료 항목을 오프라인 판독기가 거부할 수 있음 (미확인)
+
+- **증상(코드로만 읽음):** `report/assessment_source.py` 의 레거시 경로는 결정의 `unfinished` 항목이 모두 `required_work` 선언 키이기를 요구한다. 장부 규칙이 없는 실행에서 파일 다운로드 미완료·레거시 BOLA 미완료의 intent ID 가 `unfinished` 에 들어가면 같은 검사에서 거부될 것으로 읽힌다.
+- **상태:** 미확인·미수정. SQLi 2a 는 "장부 규칙이 없으면 현행 유지"이므로 이 경로를 바꾸지 않았다(설계 8.2 끝).
 
 ### 12월 3일 — `required_work` 는 쓰인 적이 없고 작업 ID 이름 대응이라 판정력이 약함: 입력에서만 막기로 결정
 

@@ -149,7 +149,7 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 
 ### 커버리지 점검 선언 (`coverage_checks`)
 
-`coverage_checks` 를 적은 실험은 "점검을 다 했는가"로 정산한다. 지금 받는 값은 BOLA 읽기 하나다.
+`coverage_checks` 를 적은 실험은 "점검을 다 했는가"로 정산한다. 지금 받는 점검은 BOLA 읽기와 SQLi 쿼리(아래 2a단계 절) 둘이다.
 
 ```json
 "coverage_checks": {"bola": {"methods": ["GET"]}}
@@ -157,10 +157,44 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 
 - **뜻:** 실행 중 관찰된 GET 객체 경로(같은 origin·경로 형태·쿼리 키)마다, 두 계정이 소유자 기준·요청자 기준·교차 조회 세 요청을 한 워커에서 보내고 `bola_verify_case` 가 교차 응답까지 평가한 기록이 있어야 `achieved` 다. 권한 거부, 경로 불일치, 예산 소진, 워커 중단, 모델이 적은 REVIEW 는 경로를 닫지 않는다. 발견 공백(인벤토리가 성공 응답을 하나도 검사하지 않음, 받은 HTML 문서나 JavaScript 를 인벤토리하지 않음, 부분 분석, 후보 상한)과 계정 공백(유효한 사례가 하나도 없는데 `browser_login` 에 성공한 계정이 둘 미만)도 미완료다. POST 후보는 범위 밖으로 장부에 남는다.
 - **성공의 뜻:** "관찰된 GET 객체 경로 전부에 두 계정 교차 요청을 보내 응답을 평가했다"이다. 방문하지 않은 페이지의 경로는 장부에 없다. 검증기의 공개 판정은 여전히 REVIEW 이며, 교차 응답 평가(읽기 확인, 차단 등)는 결정의 `coverage.bola.details` 건수로 본다.
-- **검증:** `methods` 는 필수이고 정확히 `["GET"]` 이어야 한다. 빈 배열, 다른 메서드, 다른 키, `bola` 이외의 점검은 설정 오류다. `auto_criteria: true`, 같은 산출물(`coverage_bola`)을 적은 `criteria`, `private_tools.sqlmap_sqli_scan` 과 함께 쓸 수 없다(sqlmap 실행 뒤에는 인벤토리가 부분 분석이 되어 장부가 닫히지 않는다). `criteria` 에 `coverage_ledger` 규칙을 직접 적는 것과 HTTP API 로 선언하는 것은 거부한다.
+- **검증:** `methods` 는 필수이고 정확히 `["GET"]` 이어야 한다. 빈 배열, 다른 메서드, 다른 키, `bola`·`sqli` 이외의 점검은 설정 오류다. `auto_criteria: true`, 같은 산출물(`coverage_bola`)을 적은 `criteria`, `private_tools.sqlmap_sqli_scan` 과 함께 쓸 수 없다(sqlmap 실행 뒤에는 인벤토리가 부분 분석이 되어 장부가 닫히지 않는다). `criteria` 에 `coverage_ledger` 규칙을 직접 적는 것과 HTTP API 로 선언하는 것은 거부한다.
 - **기록:** 유효 설정과 목표 메타데이터의 `criteria_approval` 은 `auto_proposed:coverage-ledger-v1` 이고, 결정에는 `coverage`(건수)와 `coverage_unfinished`(`bola:<단위 ID>`)가 실린다. 문자열 목록은 [README 의 1b단계 표](../README.md#커버리지-정산-bola-읽기-장부와-선언-1b단계)에 있다.
 - **한계:** `browser_login` 을 쓰지 않는 인증으로 후보가 0개인 실행은 미완료다. 경로에 객체 자리가 둘 이상이거나 쿼리에 객체 자리가 있는 단서는 닫을 수 없어 미완료로 남는다.
 - **예:** `bank-idor-bola-coverage.json` 은 `bank-idor-bola.json` 에 이 선언만 더한 설정이다(이름과 출력 폴더는 따로). 기존 `bank-idor-bola.json` 은 선언이 없어 계속 `criteria_unspecified` 로 끝난다. 이 선언으로 실제 대상을 돌린 기록은 아직 없다.
+
+#### SQLi 쿼리 선언 (`coverage_checks.sqli`, 2a단계)
+
+```json
+"coverage_checks": {
+  "sqli": {
+    "locations": ["query"],
+    "verifiers": ["sqli_verify"],
+    "targets": [
+      {"method": "GET", "path": "/api/catalog/branches/items", "parameters": ["category"]}
+    ]
+  }
+}
+```
+
+- **분모는 운영자가 적는다.** 대상 경로마다 쿼리 파라미터 이름이 필수이고, 관찰에서 이름을 추론하지 않는다. 아무도 요청하지 않은 대상도 `not_attempted` 행으로 장부에 있다. 경로 자리표시자(`{id}`)는 `out_of_scope` 행으로 보인다.
+- **성공의 뜻:** "선언한 경로의 선언한 쿼리 파라미터마다 `sqli_verify` 의 9건 요청 사슬이 전송됐고 오류 기반 단일 따옴표 기법으로 PASS 또는 FAIL 판정을 받았다." 취약 0건(전부 PASS)도 달성이고, FAIL 이 있어도 점검은 끝난 것이다. **REVIEW 는 미완료다.** "SQLi 없음"으로 읽지 않는다.
+- **닫히지 않는 경우:** 요청이 정책에 막힘·승인 없음, 대상이 403·429·401·407·3xx 응답, 응답 본문 잘림·응답 없음·타임아웃, 헤더·세션·다른 파라미터 변경, `no-store` 누락·JSON 계약 아님·세트 간 불일치(모두 검증기 REVIEW), 예산 소진·워커 중단, 모델이 글로 쓴 판정, 이름만 같은 대체 도구나 다른 저장소로 만든 같은 구현의 PASS, 대상 파라미터 값이 보관본에서 가려지는 경우(F9). 플래너가 열린 단위를 두고 끝내면 정산이 `coverage_unfinished` 로 낮춘다.
+- **엔진 제약:** `sqli_verify` 는 그 워커가 해당 경로로 보낸 모든 요청을 수집 순서대로 요구한다. 열린 단위 하나에 워커 하나를 쓰고, 그 워커는 계획한 9건 외에 같은 경로를 요청하지 않는다. 실제 값은 앞선 다른 워커가 관찰한다.
+- **함께 쓸 수 없는 것:** `auto_criteria`, 같은 산출물의 `criteria`, `private_tools.sqlmap_sqli_scan`. `worker_profiles` 를 적으면 `sqli_proof` 를 포함해야 한다. 그래서 `bank-sqli.json`, `bank-skill-checks.json` 은 이 선언으로 풀리지 않는다.
+- **출고 파일과 짝 파일:** 출고된 `lab-sqli-one-api.json`, `stage-sqli.json`, `lab-sqli-branches.json`, `bank-sqli.json` 은 바꾸지 않는다(원본의 성공 조건은 REVIEW 를 포함하므로 좁은 종결과 뜻이 다르다). 선언형 짝 파일은 운영자가 경로별 쿼리 파라미터 이름을 확정한 뒤에 새 파일(`*-coverage.json`)로 둔다. 지금 목표 문장들은 이름을 적지 않고 "관찰하라"고만 하므로 이 변경에서는 짝 파일을 만들지 않았다.
+
+#### 파일 다운로드 기준의 도달 가능한 결과
+
+출고 경로의 `file_download_verify` 는 관찰된 다운로드에 `evaluate_observed` 를 쓰고, 이 평가기는 FAIL 아니면 REVIEW 만 낸다.
+
+| 대상의 상태 | 검증기 판정 | 정산 |
+|---|---|---|
+| 변형 요청 응답에 마커가 모두 있고 정상·복원 응답에는 없음 | FAIL `TRAVERSAL_TARGET_CONTENT_OBSERVED` | 행 1건 → 기준 충족 → 다른 미완료가 없으면 `achieved` |
+| 경로 변형이 막힘(깨끗한 대상) 또는 응답 불안정 | REVIEW `TRAVERSAL_CONTENT_INCONCLUSIVE` | 행 없음 → `incomplete` |
+| `file_download` 블록 없음 | REVIEW `OBSERVED_DOWNLOAD_REQUIRES_CONTROLLED_FILE` | `incomplete` |
+| PASS `PATH_BLOCKED_IN_TESTED_SCOPE` | 운영자가 `TraversalCase` 를 준 다른 평가기에서만 | 실험 설정 경로로는 도달하지 않음 |
+
+따라서 이 기준은 취약한 대상에서만 달성되고 "0건 달성"은 불가능하다(`coverage_file_download` 장부의 몫). `bank-file-download-basalt.json`·`-spark.json` 은 운영자 결정 전까지 그대로 둔다(본판에 맞추면 실행 범위·기준·비교 가능성이 바뀐다).
 
 ### 필수 작업 종료 검토 (`required_work`, 지원 중단)
 
