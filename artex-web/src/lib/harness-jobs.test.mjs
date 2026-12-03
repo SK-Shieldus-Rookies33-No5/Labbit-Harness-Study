@@ -60,6 +60,7 @@ test("file drafts enforce count and wire-byte limits before sending", async () =
   const initial = Buffer.byteLength(buildStartBody(req, files));
   files[1].text = "x".repeat(requestLimit - initial);
   assert.equal(Buffer.byteLength(buildStartBody(req, files)), requestLimit);
+  assert.throws(() => buildStartBody(req, files, "temporary-key"), RangeError);
   files[1].text += "x";
   assert.throws(() => buildStartBody(req, files), RangeError);
   const empty = new File([], "empty.txt");
@@ -70,6 +71,17 @@ test("file drafts enforce count and wire-byte limits before sending", async () =
     name: "large.txt", size: fileLimit + 1, arrayBuffer: () => { reads++; },
   }]), RangeError);
   assert.equal(reads, 0);
+});
+
+test("run API key is optional, validated, and only included in the start request", () => {
+  const req = "req-000000000000000000000000";
+  const withoutKey = JSON.parse(buildStartBody(req, []));
+  assert.deepEqual(withoutKey, { start_request_id: req });
+  const withKey = JSON.parse(buildStartBody(req, [], "test-api-key"));
+  assert.deepEqual(withKey, { start_request_id: req, api_key: "test-api-key" });
+  for (const invalid of [" ", "line\nbreak", "한글", "x".repeat(4097)]) {
+    assert.throws(() => buildStartBody(req, [], invalid), RangeError);
+  }
 });
 
 test("definitive transport rejections allow editing, uncertain responses keep the fence", () => {

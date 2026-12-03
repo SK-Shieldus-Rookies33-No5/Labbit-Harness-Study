@@ -18,6 +18,17 @@
 
 실제 모델·제공자 호출에서 과잉 거부가 얼마나 줄어드는지는 live 실행으로 확인하지 않았다. 런타임 거부 분류(`FinishReason.REFUSAL`, `StopReason.MODEL_REFUSED`)와 함께 적용했다.
 
+## 2026-12-03 원격 main 병합에서 맞춘 문장
+
+근거: 사용자 지시(로컬 main 동기화). 원격 main 의 21개 커밋(스캔 선택 `scan_profiles`, XSS managed fire)을 합치면서 로컬 변경과 어긋난 곳을 맞췄다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system.md` | 원격이 넣은 "Select the `xss_proof` profile for an XSS verification intent … Discovery-only intents may use `general`." 를 "XSS 검증 intent 는 프로필 카드에서 XSS 입증 프로필을 고르고 그 프로필이 허용하는 도구만 요청한다"로 | 플래너 문장이 프로필을 이름으로 지정하지 않는다는 같은 날의 규칙 |
+| `skills/xss-prove/SKILL.md` | description 은 원격 것을 택함. 본문의 "별도 `xss_stored_get_write` 승인"을 "이 프로필에 없는 별도 쓰기 도구와 승인"으로 | 원격이 그 도구를 `xss_proof` 허용 목록에서 뺐고, 스킬이 프로필 밖 도구를 이름으로 언급하면 일관성 검사가 실패한다 |
+
+`worker_profiles`(로컬)와 `scan_profiles`(원격)는 둘 다 남겼고 함께 쓰면 오류가 난다. 플래너 도구 목록은 원격의 스캔 범위 제한을 따르되 로컬의 축약 형식으로 싣는다. 테스트 상한 두 개를 올렸다: 도구 목록 19,000자 → 20,000자(도구 41개), 네 가지 지침을 모두 실은 라운드의 입력 예산 15,000 → 15,400 토큰(원격의 XSS 지침이 약 340 토큰 늘었다).
+
 ## 2026-12-03 실행이 쓸 프로필을 실험 설정으로 선언
 
 근거: 사용자 지시(사용할 프로필을 설정에 담고 기존 실험 파일을 그 양식에 맞춘다). 플래너 결정 스키마는 등록된 프로필 9개의 카드를 실행 목표와 무관하게 전부 실었다(카드와 선택 안내 5,310자).

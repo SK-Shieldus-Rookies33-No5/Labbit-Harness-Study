@@ -41,12 +41,121 @@ function isProviderRow(value: unknown): value is HarnessProviderSummary {
   if (!isHarnessProviderSummary(value) || typeof value.env_configured !== "boolean") {
     return false;
   }
+  if (value.runtime_key_configured != null && typeof value.runtime_key_configured !== "boolean") return false;
   const { timeout_s, temperature, max_output_tokens, max_retries, reasoning_effort } = value;
   return (
     [timeout_s, temperature, max_output_tokens, max_retries].every(
       (field) => field == null || Number.isFinite(field),
     ) &&
     (reasoning_effort == null || typeof reasoning_effort === "string")
+  );
+}
+
+function ProviderKeySheet({ provider, onSaved }: { provider: HarnessProviderSummary; onSaved: () => void }) {
+  const [open, setOpen] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
+  const keyInput = React.useRef<HTMLInputElement>(null);
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const key = keyInput.current?.value;
+    if (!key) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const response = await fetch(`/api/harness/providers/${encodeURIComponent(provider.provider_id)}/key`, {
+        method: "PUT",
+        credentials: "omit",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ api_key: key }),
+      });
+      if (!response.ok) {
+        const result = (await response.json().catch(() => null)) as { error?: { code?: string } } | null;
+        setError(result?.error?.code === "invalid_api_key"
+          ? "API 키는 빈 값 없이 인쇄 가능한 영문 ASCII 문자로 입력하세요. 최대 4096바이트입니다."
+          : result?.error?.code === "not_found"
+            ? "UI 서버가 API 키 경로를 지원하지 않습니다. UI 서버를 다시 시작하세요."
+            : `API 키를 적용하지 못했습니다 (HTTP ${response.status}). 작업 서버 연결을 확인하세요.`);
+        return;
+      }
+      if (keyInput.current) keyInput.current.value = "";
+      setOpen(false);
+      onSaved();
+    } catch {
+      setError("작업 서버에 연결할 수 없습니다.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function clear() {
+    setSaving(true);
+    setError(null);
+    try {
+      const response = await fetch(`/api/harness/providers/${encodeURIComponent(provider.provider_id)}/key`, {
+        method: "DELETE", credentials: "omit", cache: "no-store",
+      });
+      if (!response.ok) {
+        setError(`서버에 입력한 API 키를 지우지 못했습니다 (HTTP ${response.status}).`);
+        return;
+      }
+      if (keyInput.current) keyInput.current.value = "";
+      setOpen(false);
+      onSaved();
+    } catch {
+      setError("작업 서버에 연결할 수 없습니다.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Sheet open={open} onOpenChange={(next) => {
+      if (saving) return;
+      if (!next && keyInput.current) keyInput.current.value = "";
+      setError(null);
+      setOpen(next);
+    }}>
+      <SheetTrigger asChild>
+        <Button type="button" size="sm" variant="outline">API 키 입력</Button>
+      </SheetTrigger>
+      <SheetContent className="w-full sm:max-w-lg">
+        <SheetHeader>
+          <SheetTitle>{provider.provider_id} API 키</SheetTitle>
+          <SheetDescription>
+            키는 작업 서버 메모리에만 보관합니다. 서버를 재시작하면 다시 입력해야 합니다.
+            제공자 JSON과 실행 기록에는 저장되지 않습니다.
+          </SheetDescription>
+        </SheetHeader>
+        <form onSubmit={submit} className="grid gap-4 px-4 py-2">
+          <Field>
+            <FieldLabel htmlFor={`provider-key-${provider.provider_id}`}>API 키</FieldLabel>
+            <Input
+              id={`provider-key-${provider.provider_id}`}
+              ref={keyInput}
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={4096}
+              placeholder={provider.runtime_key_configured ? "새 키를 입력하면 교체됩니다" : "API 키 입력"}
+              required
+            />
+            <FieldDescription>모델 {provider.model}의 점검 실행과 연결 확인에 사용합니다.</FieldDescription>
+          </Field>
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" disabled={saving}>{saving ? "적용 중…" : "키 적용"}</Button>
+            {provider.runtime_key_configured && (
+              <Button type="button" variant="outline" disabled={saving} onClick={() => void clear()}>
+                서버에 입력한 키 지우기
+              </Button>
+            )}
+          </div>
+        </form>
+      </SheetContent>
+    </Sheet>
   );
 }
 
@@ -322,7 +431,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
         <SheetHeader>
           <SheetTitle>{isEdit ? `제공자 편집 (${provider!.provider_id})` : "새 하네스 제공자 (provider-1)"}</SheetTitle>
           <SheetDescription>
-            API 키 평문은 저장하지 않고 환경변수 이름(`api_key_env`)만 `providers/*.json`에 저장합니다.
+            실제 키는 제공자 목록의 API 키 입력 버튼에서 설정합니다. 여기서는 환경변수 이름만 저장합니다.
           </SheetDescription>
         </SheetHeader>
         <form id={formId} onSubmit={save} className={approvalAction ? "hidden" : "grid gap-3 px-4 py-2"}>
@@ -409,7 +518,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
               </FieldDescription>
             </Field>
             <Field>
-              <FieldLabel htmlFor={`${formId}-env`}>API Key 환경변수 이름 (`api_key_env`)</FieldLabel>
+              <FieldLabel htmlFor={`${formId}-env`}>API 키 환경변수 이름 (`api_key_env`)</FieldLabel>
               <Input
                 id={`${formId}-env`}
                 name="api_key_env"
@@ -421,7 +530,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                 pattern="[A-Za-z_][A-Za-z0-9_]*"
                 required
               />
-              <FieldDescription>실제 키 값은 서버 환경변수(`.env`)에서만 읽습니다.</FieldDescription>
+              <FieldDescription>기존 방식대로 서버 환경변수나 .env에 키를 설정할 수 있습니다. 화면에서 입력할 키는 제공자 저장 후 목록에서 설정하세요.</FieldDescription>
             </Field>
             <div className="grid grid-cols-2 gap-3">
               <Field>
@@ -594,7 +703,7 @@ export function HarnessProvidersPanel() {
             하네스 LLM 제공자 (`providers/*.json`)
           </CardTitle>
           <CardDescription>
-            `provider-1` 설정을 조회·관리합니다. API 키는 환경변수 이름과 설정 여부만 표시합니다.
+            제공자별 API 키를 입력하거나 서버 환경변수를 사용할 수 있습니다. 화면에서 입력한 키는 서버 재시작 시 사라집니다.
           </CardDescription>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -641,7 +750,7 @@ export function HarnessProvidersPanel() {
                 <TableHead>ID</TableHead>
                 <TableHead>모델</TableHead>
                 <TableHead>Base URL</TableHead>
-                <TableHead>API Key 환경변수</TableHead>
+                <TableHead>API 키</TableHead>
                 <TableHead>작업</TableHead>
               </TableRow>
             </TableHeader>
@@ -654,13 +763,15 @@ export function HarnessProvidersPanel() {
                   <TableCell>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <code className="text-xs">{item.api_key_env}</code>
-                      <Badge variant={item.env_configured ? "default" : "secondary"}>
-                        {item.env_configured ? "환경변수 설정됨" : "환경변수 미설정"}
+                      <Badge variant={item.runtime_key_configured || item.env_configured ? "default" : "secondary"}>
+                        {item.runtime_key_configured ? "화면에서 입력한 키 적용됨" :
+                          item.env_configured ? "환경변수 키 확인됨" : "키 미설정"}
                       </Badge>
                     </div>
                   </TableCell>
                   <TableCell>
                     <div className="flex flex-wrap gap-2">
+                      <ProviderKeySheet provider={item} onSaved={() => void load()} />
                       <ProviderSheet provider={item} onSaved={() => void load()} />
                       <Button type="button" size="sm" variant="outline" onClick={() => void remove(item.provider_id)}>
                         <Trash2Icon />

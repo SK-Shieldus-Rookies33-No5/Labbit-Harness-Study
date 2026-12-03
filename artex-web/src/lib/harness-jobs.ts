@@ -3,6 +3,7 @@ import type { WorkerProfile } from "./worker-profiles";
 export type SafeId = string;
 
 const MAX_START_BYTES = 2 * 1024 * 1024;
+const MAX_API_KEY_BYTES = 4096;
 const MAX_ATTACHMENT_BYTES = 1024 * 1024;
 const START_SIZE_ERROR = "시작 요청 본문은 최대 2 MiB입니다.";
 const MAX_ATTACHMENTS = 20;
@@ -43,11 +44,16 @@ function wireAttachment(file: HarnessAttachment): AttachmentInput {
     : { name: file.name, media_type: file.media_type, data_base64: file.data_base64 };
 }
 
-export function buildStartBody(requestId: string, files: HarnessAttachment[]): string {
+export function buildStartBody(requestId: string, files: HarnessAttachment[], apiKey?: string): string {
+  if (apiKey !== undefined && (
+    !apiKey.trim() || !/^[\x20-\x7e]+$/.test(apiKey) || byteLength(apiKey) > MAX_API_KEY_BYTES
+  )) throw new RangeError("LLM API 키는 공백만 입력할 수 없으며 영문·숫자·기호로 최대 4096바이트입니다.");
   const attachments = files.map(wireAttachment);
-  const body = JSON.stringify(
-    attachments.length ? { start_request_id: requestId, attachments } : { start_request_id: requestId },
-  );
+  const body = JSON.stringify({
+    start_request_id: requestId,
+    ...(attachments.length ? { attachments } : {}),
+    ...(apiKey ? { api_key: apiKey } : {}),
+  });
   if (byteLength(body) > MAX_START_BYTES) throw new RangeError(START_SIZE_ERROR);
   return body;
 }
@@ -127,6 +133,7 @@ export interface HarnessProviderSummary {
   model: string;
   api_key_env: string;
   env_configured: boolean;
+  runtime_key_configured?: boolean;
   timeout_s?: number | null;
   temperature?: number | null;
   max_output_tokens?: number | null;
@@ -144,6 +151,7 @@ export interface HarnessJobSummary {
   job_id: string;
   name: string;
   schema_version: "experiment-1";
+  scan_profiles?: string[];
   objective: string;
   target: {
     base_url: string;

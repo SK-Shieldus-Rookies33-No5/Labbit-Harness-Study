@@ -35,7 +35,11 @@ function TasksTabs() {
         <HarnessArchiveLink />
       </div>
       <TabsContent value="harness">
-        <HarnessJobsPanel key={params.get("job") ?? "default"} requestedJobId={params.get("job")} />
+        <HarnessJobsPanel
+          key={params.get("job") ?? (params.get("create") === "1" ? "create" : "default")}
+          requestedJobId={params.get("job")}
+          requestedCreate={params.get("create") === "1"}
+        />
       </TabsContent>
       <TabsContent value="files">
         <FileTasks

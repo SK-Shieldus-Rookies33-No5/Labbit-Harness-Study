@@ -304,7 +304,7 @@ def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
         "x-capability-digest": snapshot.digest,
         "enum": sorted(profiles),
         "description": (
-            "Choose the profile whose x-available_profiles card matches the intent's "
+            "For work on supplied material, choose the profile whose x-available_profiles card matches the intent's "
             "deliverable; use not_for to rule out neighbours. Select a specialist profile "
             "only when its prerequisites are met for this worker, and state the choice in "
             "the instructions. The profile limits the worker to its tools and adds its "

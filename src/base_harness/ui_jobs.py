@@ -40,6 +40,7 @@ from base_harness.config import (
     RoleProviderConfigError,
     load_model_config,
     read_experiment_env,
+    read_xss_fire_public_base_url,
 )
 from base_harness.engine import RunManager
 from base_harness.errors import (
@@ -85,6 +86,7 @@ from base_harness.run_plan import (
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
+from base_harness.scan_selection import encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
@@ -123,6 +125,7 @@ _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = 10_485_760
 _MAX_PERMISSION_EVENTS = 5_000
 _MAX_PROVIDER_APPROVAL_BYTES = 65_536
+_MAX_RUN_API_KEY_BYTES = 4_096
 _PRIVATE_PROVIDER_NETWORKS = tuple(
     ipaddress.ip_network(network)
     # Tailscale IPv4 uses shared address space; an exact URL/key approval still applies.
@@ -137,6 +140,7 @@ _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 _PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
+_PROVIDER_KEY_RE = re.compile(r"^/providers/([^/]+)/key$")
 _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
 _RUNTIME_PROFILE_IDS = frozenset({
@@ -163,6 +167,15 @@ _RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
 _RUN_PUBLISHED_RE = re.compile(
     r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown)$"
 )
+_XSS_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_XSS_FIRE_ID = r"[a-f0-9]{32}"
+_XSS_PROBES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/probes$")
+_XSS_FIRES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires$")
+_XSS_FIRE_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})$")
+_XSS_ARTIFACT_RE = re.compile(
+    rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})/artifact/(dom|cookies|screenshot)$"
+)
+_MAX_XSS_ARTIFACT_RESPONSE = 16 * 1024 * 1024
 
 _RUNTIME_ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
 
@@ -513,7 +526,9 @@ def _approve_provider_probe(payload: Mapping[str, Any], path: Path) -> dict[str,
         ) from exc
 
 
-def _provider_models(payload: Mapping[str, Any], approvals_file: Path) -> dict[str, list[str]]:
+def _provider_models(
+    payload: Mapping[str, Any], approvals_file: Path, *, key_override: str | None = None,
+) -> dict[str, list[str]]:
     base_url, api_key_env = _provider_probe_pair(payload)
     if (
         _DEFAULT_PROVIDER_PROBES.get(base_url) != api_key_env
@@ -522,7 +537,7 @@ def _provider_models(payload: Mapping[str, Any], approvals_file: Path) -> dict[s
         raise UiJobApiError(
             HTTPStatus.FORBIDDEN, "provider_probe_not_allowed", "Base URL and key name are not enabled for probing."
         )
-    key = read_experiment_env(api_key_env) or dotenv_values(
+    key = key_override or read_experiment_env(api_key_env) or dotenv_values(
         approvals_file.parent / ".env", interpolate=False,
     ).get(api_key_env)
     if not key:
@@ -803,6 +818,7 @@ def public_job_summary(
         "has_criteria": bool(cfg.criteria.rules),
         "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
         "auto_criteria": cfg.auto_criteria,
+        **({"scan_profiles": list(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
         "coverage_checks": eff.get("coverage_checks"),
         "output_subdir": output_subdir,
         "provider_id": _declared_id(cfg.provider_file),
@@ -894,6 +910,7 @@ def save_job(
         "auto_criteria",
         "coverage_checks",
         "private_tools",
+        "scan_profiles",
         "worker_profile_provider_ids",
     }
     if "required_work" in payload:
@@ -924,10 +941,11 @@ def save_job(
         "auth_header",
         "criteria",
         "auto_criteria",
+        "scan_profiles",
         "coverage_checks",
     ):
         val = payload.get(key)
-        if val is not None:
+        if val is not None or (key == "scan_profiles" and key in payload):
             doc[key] = val
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
@@ -1412,7 +1430,10 @@ def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
             )
         return val
 
-    return _RUNTIME_ENV_PLACEHOLDER.sub(replace_env, cfg.objective.replace("{base_url}", base_url))
+    objective = _RUNTIME_ENV_PLACEHOLDER.sub(
+        replace_env, cfg.objective.replace("{base_url}", base_url)
+    )
+    return selected_objective(objective, cfg.scan_profiles)
 
 
 def _prepare_worker_auth(cfg: ExperimentConfig) -> tuple[str, str, str] | None:
@@ -1529,6 +1550,7 @@ class UiJobService:
         self._attachment_writers = threading.Condition(self._lock)
         self._active_attachment_writes = 0
         self._managers: dict[str, RunManager] = {}
+        self._provider_keys: dict[str, str] = {}
         self._harnesses: dict[str, Harness] = {}
         self._closed = False
 
@@ -1540,6 +1562,7 @@ class UiJobService:
             self._attachment_writers.wait_for(lambda: self._active_attachment_writes == 0)
             managers = list(self._managers.values())
             self._managers.clear()
+            self._provider_keys.clear()
             harnesses = list(self._harnesses.values())
             self._harnesses.clear()
             lock_fd = self._lock_fd
@@ -1626,14 +1649,59 @@ class UiJobService:
                 )
 
     def list_providers(self) -> dict[str, Any]:
-        providers = list_providers(self._providers_dir)
+        with self._lock:
+            providers = [self._key_status(provider) for provider in list_providers(self._providers_dir)]
         return {"providers": providers, "total": len(providers)}
 
     def get_provider(self, provider_id: str) -> dict[str, Any]:
-        return get_provider(self._providers_dir, provider_id)
+        with self._lock:
+            return self._key_status(get_provider(self._providers_dir, provider_id))
+
+    def _key_status(self, provider: dict[str, Any]) -> dict[str, Any]:
+        return {**provider, "runtime_key_configured": provider["provider_id"] in self._provider_keys}
+
+    def set_provider_key(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if set(payload) != {"api_key"}:
+            raise UiJobApiError(400, "invalid_api_key", "only api_key is allowed")
+        key = payload["api_key"]
+        if (
+            not isinstance(key, str) or not key.strip() or not key.isascii()
+            or not key.isprintable() or len(key.encode("utf-8")) > _MAX_RUN_API_KEY_BYTES
+        ):
+            raise UiJobApiError(400, "invalid_api_key", "api_key must be printable ASCII")
+        with self._lock:
+            provider = get_provider(self._providers_dir, provider_id)
+            self._provider_keys[provider["provider_id"]] = key
+            return self._key_status(provider)
+
+    def clear_provider_key(self, provider_id: str) -> dict[str, Any]:
+        with self._lock:
+            provider = get_provider(self._providers_dir, provider_id)
+            self._provider_keys.pop(provider["provider_id"], None)
+            return self._key_status(provider)
+
+    def _runtime_key_for(self, provider_file: Path | str | None) -> str | None:
+        if provider_file is None:
+            return None
+        path = Path(provider_file).resolve()
+        if path.parent != self._providers_dir:
+            return None
+        with self._lock:
+            return self._provider_keys.get(path.stem)
 
     def probe_provider_models(self, payload: Mapping[str, Any]) -> dict[str, list[str]]:
-        return _provider_models(payload, self._providers_dir.parent / ".provider-probes.json")
+        base_url, api_key_env = _provider_probe_pair(payload)
+        with self._lock:
+            key = next((
+                self._provider_keys.get(provider["provider_id"])
+                for provider in list_providers(self._providers_dir)
+                if provider["base_url"].rstrip("/") == base_url
+                and provider["api_key_env"] == api_key_env
+                and provider["provider_id"] in self._provider_keys
+            ), None)
+        return _provider_models(
+            payload, self._providers_dir.parent / ".provider-probes.json", key_override=key,
+        )
 
     def approve_provider_probe(self, payload: Mapping[str, Any]) -> dict[str, bool]:
         return _approve_provider_probe(payload, self._providers_dir.parent / ".provider-probes.json")
@@ -1646,16 +1714,21 @@ class UiJobService:
             )
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            return save_provider(self._providers_dir, pid, body, create_only=True)
+            return self._key_status(save_provider(self._providers_dir, pid, body, create_only=True))
 
     def update_provider(self, provider_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         body = {k: v for k, v in payload.items() if k != "provider_id"}
         with self._lock:
-            return save_provider(self._providers_dir, provider_id, body, create_only=False)
+            before = get_provider(self._providers_dir, provider_id)
+            updated = save_provider(self._providers_dir, provider_id, body, create_only=False)
+            if (before["base_url"], before["api_key_env"]) != (updated["base_url"], updated["api_key_env"]):
+                self._provider_keys.pop(updated["provider_id"], None)
+            return self._key_status(updated)
 
     def delete_provider(self, provider_id: str) -> dict[str, Any]:
         with self._lock:
             delete_provider(self._providers_dir, provider_id)
+            self._provider_keys.pop(provider_id, None)
         return {"deleted": provider_id}
 
     def list_jobs(self) -> dict[str, Any]:
@@ -1860,10 +1933,28 @@ class UiJobService:
         return save_job(self._experiments_dir, self._providers_dir, job_id, body, create_only=False)
 
     def start_job(
-        self, owner: str, job_id: str, start_request_id: str, attachments: Attachments | None = None
+        self,
+        owner: str,
+        job_id: str,
+        start_request_id: str,
+        attachments: Attachments | None = None,
+        *,
+        api_key: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         safe_job = _validate_id(job_id, _ID_RE, "job_id")
         safe_req = _validate_id(start_request_id, _START_REQ_RE, "start_request_id")
+        if api_key is not None and (
+            not isinstance(api_key, str)
+            or not api_key.strip()
+            or not api_key.isascii()
+            or not api_key.isprintable()
+            or len(api_key.encode("utf-8")) > _MAX_RUN_API_KEY_BYTES
+        ):
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_api_key",
+                "api_key must be a nonempty printable ASCII string",
+            )
         if attachments is not None and attachments.pins:
             if self._lock_fd is None:
                 row = self._store.get_start(owner, safe_req)
@@ -1872,11 +1963,16 @@ class UiJobService:
                 ):
                     return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
             with self._attachment_writer():
-                return self._start_job(owner, safe_job, safe_req, attachments)
-        return self._start_job(owner, safe_job, safe_req, None)
+                return self._start_job(owner, safe_job, safe_req, attachments, api_key)
+        return self._start_job(owner, safe_job, safe_req, None, api_key)
 
     def _start_job(
-        self, owner: str, safe_job: str, safe_req: str, attachments: Attachments | None
+        self,
+        owner: str,
+        safe_job: str,
+        safe_req: str,
+        attachments: Attachments | None,
+        api_key: str | None,
     ) -> tuple[int, dict[str, Any]]:
         prefix = safe_job[:55].rstrip("._-") or "run"
         provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
@@ -1917,7 +2013,7 @@ class UiJobService:
                     )
                     for method in cfg.private_sqlmap.methods
                 )
-                if cfg.private_sqlmap is not None
+                if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof")
                 else ()
             )
             if (
@@ -1957,10 +2053,38 @@ class UiJobService:
                 )
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
+                planner_key = (
+                    self._runtime_key_for(selections["planner"][1])
+                    if api_key is None else None
+                )
+                worker_key = (
+                    self._runtime_key_for(selections["worker"][1])
+                    if api_key is None else None
+                )
+                worker_provider_path = selections.worker[1]
+                profile_keys: dict[str, str] = {}
+                for profile_id, (_, profile_path) in selections.worker_profiles.items():
+                    same_worker_provider = (
+                        worker_provider_path is not None
+                        and profile_path.resolve() == worker_provider_path.resolve()
+                    )
+                    profile_key = (
+                        api_key
+                        if api_key is not None and same_worker_provider
+                        else self._runtime_key_for(profile_path)
+                    )
+                    if profile_key is not None:
+                        profile_keys[profile_id] = profile_key
                 base_config = (
                     HarnessConfig()
                     if model is not None
-                    else harness_config_for_selections(selections)
+                    else harness_config_for_selections(
+                        selections,
+                        api_key_override=api_key,
+                        planner_api_key_override=planner_key,
+                        worker_api_key_override=worker_key,
+                        worker_profile_api_key_overrides=profile_keys,
+                    )
                 )
             except ConfigError as exc:
                 failed_role = exc.role if isinstance(exc, RoleProviderConfigError) else None
@@ -1988,7 +2112,9 @@ class UiJobService:
                 tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
                 policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
                 log_dir=self._out_dir,
-                file_download_profile=cfg.file_download,
+                file_download_profile=(
+                    cfg.file_download if cfg.scan_enabled("file_download_proof") else None
+                ),
             )
             harness = Harness(
                 harness_config,
@@ -1999,7 +2125,7 @@ class UiJobService:
                         cfg.private_sqlmap.max_requests,
                         cfg.private_sqlmap.timeout_s,
                     )
-                    if cfg.private_sqlmap is not None
+                    if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof")
                     else None
                 ),
                 worker_profile_ids=cfg.worker_profiles,
@@ -2012,9 +2138,11 @@ class UiJobService:
                 metadata={
                     "experiment": cfg.name,
                     "ui_job_id": safe_job,
+                    **({"scan_profiles": encode_scan_profiles(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
                     **(
                         {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
                         if cfg.file_download is not None
+                        and cfg.scan_enabled("file_download_proof")
                         else {}
                     ),
                     **({"criteria_approval": criteria_approval} if criteria_approval else {}),
@@ -2427,6 +2555,63 @@ class UiJobService:
     def get_run(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
         return self._get_run_snapshot(rec)
+
+    def list_xss_probes(self, owner: str, run_id: str) -> dict[str, Any]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path, probe_script_url
+
+        probes = XssFireStore(default_db_path()).list_probes(run_id=run_id, limit=100)
+        public_base = read_xss_fire_public_base_url()
+        for probe in probes:
+            probe["script_url"] = None
+            if public_base:
+                with suppress(ValueError):
+                    probe["script_url"] = probe_script_url(probe["probe_id"], public_base)
+        return {"run_id": run_id, "probes": probes, "returned": len(probes)}
+
+    def list_xss_fires(self, owner: str, run_id: str) -> dict[str, Any]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path
+
+        fires = XssFireStore(default_db_path()).list_fires(run_id=run_id, limit=100)
+        return {"run_id": run_id, "fires": fires, "returned": len(fires)}
+
+    def get_xss_fire(self, owner: str, run_id: str, fire_id: str) -> dict[str, Any]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path
+
+        fire = XssFireStore(default_db_path()).get_fire(fire_id)
+        if fire is None or fire.get("run_id") != run_id:
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "xss_fire_not_found", "XSS fire not found")
+        return fire
+
+    def get_xss_fire_artifact(
+        self, owner: str, run_id: str, fire_id: str, kind: str
+    ) -> tuple[bytes, str, str]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path
+
+        store = XssFireStore(default_db_path())
+        fire = store.get_fire(fire_id)
+        if fire is None or fire.get("run_id") != run_id:
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "xss_fire_not_found", "XSS fire not found")
+        artifact = store.get_artifact(fire_id, kind)
+        if artifact is None:
+            raise UiJobApiError(
+                HTTPStatus.NOT_FOUND, "xss_artifact_not_found", "XSS artifact not found"
+            )
+        mime, content = artifact
+        if len(content) > _MAX_XSS_ARTIFACT_RESPONSE or (
+            kind == "screenshot" and mime != "image/png"
+        ):
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "xss_artifact_invalid",
+                "XSS artifact is unavailable",
+            )
+        if kind == "screenshot":
+            return content, "image/png", f"xss-fire-{fire_id}.png"
+        return content, "text/plain; charset=utf-8", f"xss-fire-{fire_id}-{kind}.txt"
 
     def asset_observations(self, owner: str, run_id: str) -> dict[str, Any]:
         record = self._authorize_run(owner, run_id)
@@ -2919,12 +3104,17 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             return
         super().send_error(code, message, explain)
 
-    def _send_attachment(self, content: bytes, content_type: str, filename: str) -> None:
+    def _send_attachment(
+        self, content: bytes, content_type: str, filename: str, *, sandbox: bool = False
+    ) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if sandbox:
+            self.send_header("Content-Security-Policy", "sandbox")
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(content)
@@ -2990,6 +3180,17 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_json", "JSON object required")
         return obj
 
+    def _require_empty_xss_get(self, path: str) -> None:
+        if (
+            self.requestline.split()[1] != path
+            or self.headers.get_all("Transfer-Encoding")
+            or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+        ):
+            self.close_connection = True
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "query and body are not allowed"
+            )
+
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_host():
             return
@@ -3029,6 +3230,23 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
                 return self._send_json(HTTPStatus.OK, svc.asset_observations(owner, m.group(1)))
+            if m := _XSS_PROBES_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(HTTPStatus.OK, svc.list_xss_probes(owner, m.group(1)))
+            if m := _XSS_FIRES_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(HTTPStatus.OK, svc.list_xss_fires(owner, m.group(1)))
+            if m := _XSS_FIRE_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(
+                    HTTPStatus.OK, svc.get_xss_fire(owner, m.group(1), m.group(2))
+                )
+            if m := _XSS_ARTIFACT_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                content, ctype, filename = svc.get_xss_fire_artifact(
+                    owner, m.group(1), m.group(2), m.group(3)
+                )
+                return self._send_attachment(content, ctype, filename, sandbox=True)
             if m := _RUN_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.get_run_detail(owner, m.group(1)))
             if m := _RUN_STATE_RE.fullmatch(path):
@@ -3117,13 +3335,15 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
                 return
             body = self._read_json_body(max_bytes=MAX_START_BYTES, unique_keys=True)
-            if set(body) - {"start_request_id", "attachments"} or not isinstance(
-                body.get("start_request_id"), str
+            if (
+                set(body) - {"start_request_id", "attachments", "api_key"}
+                or not isinstance(body.get("start_request_id"), str)
+                or ("api_key" in body and not isinstance(body["api_key"], str))
             ):
                 raise UiJobApiError(
                     HTTPStatus.BAD_REQUEST,
                     "invalid_request",
-                    "body must contain a string start_request_id and optional attachments",
+                    "string start_request_id is required; attachments and api_key are optional",
                 )
             try:
                 attachments = (
@@ -3134,7 +3354,8 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST, "invalid_attachments", "invalid attachments"
                 ) from exc
             status, payload = svc.start_job(
-                owner, m.group(1), body["start_request_id"], attachments
+                owner, m.group(1), body["start_request_id"], attachments,
+                api_key=body.get("api_key"),
             )
             self._send_json(status, payload)
         except PdfAnalysisError as exc:
@@ -3160,6 +3381,11 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     raise UiJobApiError(400, "invalid_query_param", "unexpected query")
                 body = self._read_json_body(unique_keys=True)
                 return self._send_json(HTTPStatus.OK, svc.save_worker_profile(m.group(1), body, create=False))
+            if m := _PROVIDER_KEY_RE.fullmatch(path):
+                if "?" in self.path:
+                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
+                body = self._read_json_body(max_bytes=8192, unique_keys=True)
+                return self._send_json(HTTPStatus.OK, svc.set_provider_key(m.group(1), body))
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 body = self._read_json_body()
                 return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
@@ -3187,6 +3413,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
                     raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
                 return self._send_json(HTTPStatus.OK, svc.delete_worker_profile(m.group(1)))
+            if m := _PROVIDER_KEY_RE.fullmatch(path):
+                if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
+                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
+                return self._send_json(HTTPStatus.OK, svc.clear_provider_key(m.group(1)))
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")

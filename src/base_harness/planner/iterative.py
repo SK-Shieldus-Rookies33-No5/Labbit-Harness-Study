@@ -238,7 +238,15 @@ def decision_schema(
     engine's intent fitting (`types.fit_intents_to_budget`).
     """
     del max_intents
+    profile_snapshot = snapshot or load_snapshot()
     tool_names = catalog.names()
+    if "general" not in profile_snapshot.profiles:
+        allowed_tools = {
+            name
+            for profile in profile_snapshot.profiles.values()
+            for name in (profile.allowed_tools or ())
+        }
+        tool_names = [name for name in tool_names if name in allowed_tools]
     permission_tool_names = [name for name in tool_names if name in PERMISSION_REQUEST_TOOLS]
     return {
         "type": "object",
@@ -288,6 +296,7 @@ def decision_schema(
                     "additionalProperties": False,
                     "required": [
                         "id",
+                        *([] if "general" in profile_snapshot.profiles else ["profile_id"]),
                         "intent",
                         "task",
                         "instructions",
@@ -297,7 +306,7 @@ def decision_schema(
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
-                        "profile_id": planner_profile_field(snapshot or load_snapshot()),
+                        "profile_id": planner_profile_field(profile_snapshot),
                         "intent": {**_NONBLANK_TEXT, "description": _INTENT_DESCRIPTION},
                         "task": {**_NONBLANK_TEXT, "description": _TASK_DESCRIPTION},
                         "instructions": {
@@ -576,6 +585,8 @@ def build_decision_messages(
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
     schema = decision_schema(catalog, loop_limits, max_round_intents, snapshot)
+    tool_items = schema["properties"]["intents"]["items"]["properties"]["tools"]["items"]
+    worker_tool_names = set(tool_items.get("enum", ())) if isinstance(tool_items, dict) else set()
     planner_tool_names = spec.constraints.planner_tools
     advertised_catalog = (
         RestrictedCatalog(catalog, planner_tool_names) if planner_tool_names else catalog
@@ -597,8 +608,22 @@ def build_decision_messages(
             load_prompt("planner/required_work_decision.md") + "\n" if spec.required_work else ""
         ),
         schema=json.dumps(schema),
-        worker_tool_catalog=json.dumps(planner_worker_tool_catalog(catalog)),
+        worker_tool_catalog=json.dumps([
+            entry for entry in planner_worker_tool_catalog(catalog)
+            if entry["name"] in worker_tool_names
+        ]),
     )
+    if snapshot is not None and "general" not in snapshot.profiles:
+        selected = ", ".join(sorted(snapshot.profiles))
+        system_prompt = (
+            f"This run permits only these specialist worker profiles: {selected}. "
+            "For each listed scan profile, run at least one category-specific scan tool "
+            "successfully. If a category cannot be assessed, abort with an incomplete "
+            "outcome and name its blocker. "
+            "Do not complete before every selected category has a scan tool result. "
+            "Ignore category-specific guidance below for profiles absent from this list.\n"
+            + system_prompt
+        )
     planner_schemas = advertised_catalog.schemas() if planner_tool_names else []
     if planner_tool_names:
         system_prompt += "\n" + load_prompt(
@@ -1974,6 +1999,9 @@ def validate_decision_payload(
             errors.append("profile requires tools=[]")
         elif disallowed := profile_disallowed_tools(profile, item.tools):
             errors.append(disallowed_tools_message(f"intent {item.id}", profile, disallowed))
+        if any(name.startswith("xss_verify_") for name in item.tools) \
+                and item.profile_id != "xss_proof":
+            errors.append(f"XSS proof intent {item.id} requires profile xss_proof")
         if any(type(v) is not int for v in (item.max_steps, item.max_tool_calls)):
             errors.append("intent budgets must be integers")
         if any(catalog.get(name) is None for name in item.tools):

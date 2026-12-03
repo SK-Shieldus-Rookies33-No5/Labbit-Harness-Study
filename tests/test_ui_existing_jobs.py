@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import urllib.error
@@ -1527,6 +1528,87 @@ def test_provider_edit_preserves_validated_environment_name(tmp_path: Path, monk
         service.close()
 
 
+def test_start_with_ephemeral_api_key_is_validated_and_not_persisted(
+    tmp_path: Path, monkeypatch
+) -> None:
+    exp_dir = tmp_path / "experiments"
+    out_dir = tmp_path / "runs"
+    provider_file = tmp_path / "provider.json"
+    provider_file.write_text(
+        json.dumps({
+            "schema_version": "provider-1",
+            "base_url": "http://127.0.0.1:18080/v1",
+            "model": "ephemeral-test-model",
+            "api_key_env": "TEST_EPHEMERAL_UI_KEY",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TEST_EPHEMERAL_UI_KEY", raising=False)
+    job_file = _write_cli_job(exp_dir, name="ephemeral-key-job")
+    job = json.loads(job_file.read_text(encoding="utf-8"))
+    job["provider_file"] = str(provider_file)
+    job_file.write_text(json.dumps(job), encoding="utf-8")
+
+    captured_keys: list[str] = []
+    real_harness = ui_jobs.Harness
+
+    def scripted_harness(config, *, model=None, **kwargs):  # noqa: ANN001
+        captured_keys.append(config.model.api_key)
+        return real_harness(config, model=_ScriptedModel(), **kwargs)
+
+    monkeypatch.setattr(ui_jobs, "Harness", scripted_harness)
+    svc = UiJobService(experiments_dir=exp_dir, out_dir=out_dir)
+    secret = "transient-only-secret-value"
+    try:
+        with UiJobServer(svc, port=0) as srv:
+            start_url = f"{srv.url}/jobs/ephemeral-key-job/start"
+            invalid_values = (None, 5, "", "  ", "line\nbreak", "x" * 4097)
+            for index, value in enumerate(invalid_values):
+                request_id = f"invalid-key-{index:08d}"
+                status, result = _http_json(
+                    start_url,
+                    method="POST",
+                    body={"start_request_id": request_id, "api_key": value},
+                )
+                assert status == 400
+                assert result["error"]["code"] in {"invalid_api_key", "invalid_request"}
+                assert svc._store.get_start("local", request_id) is None
+            assert captured_keys == []
+
+            request_id = "valid-key-00000001"
+            status, started = _http_json(
+                start_url,
+                method="POST",
+                body={"start_request_id": request_id, "api_key": secret},
+            )
+            assert status == 201
+            assert started["idempotent_replay"] is False
+            assert captured_keys == [secret]
+            assert secret not in json.dumps(started)
+            assert "TEST_EPHEMERAL_UI_KEY" not in os.environ
+
+            status, replay = _http_json(
+                start_url,
+                method="POST",
+                body={"start_request_id": request_id, "api_key": "different-valid-key"},
+            )
+            assert status == 200
+            assert replay["idempotent_replay"] is True
+            assert replay["run_id"] == started["run_id"]
+            assert captured_keys == [secret]
+            assert secret not in json.dumps(replay)
+            assert secret not in json.dumps(_http_json(f"{srv.url}/starts/{request_id}"))
+            assert secret not in json.dumps(_http_json(f"{srv.url}/jobs"))
+
+    finally:
+        svc.close()
+    for path in (job_file, provider_file, *out_dir.rglob("*")):
+        if path.is_file():
+            data = path.read_bytes()
+            assert secret.encode() not in data, str(path)
+            assert b"different-valid-key" not in data, str(path)
+
+
 def test_provider_context_budget_round_trips_and_survives_legacy_put(tmp_path: Path) -> None:
     providers = tmp_path / "providers"
     path = providers / "sample.json"
@@ -2144,7 +2226,7 @@ def test_t16_split_job_uses_job_providers_not_server_role_env(tmp_path, monkeypa
     monkeypatch.setenv("LLM_PROVIDER_FILE", str(tmp_path / "server-shared.json"))
     service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
     try:
-        _save(service, 
+        _save(service,
             "split-job",
             {
                 "name": "split-job",
@@ -2197,7 +2279,7 @@ def test_t17_planner_provider_failure_message_names_role_only(tmp_path, monkeypa
     _write_provider(tmp_path / "providers", "worker-p", "UI_T17_WORKER_KEY")
     service = _split_service(tmp_path)
     try:
-        _save(service, 
+        _save(service,
             "split-job",
             {
                 "name": "split-job",
@@ -2230,7 +2312,7 @@ def test_t18_provider_id_fields_share_validation(tmp_path: Path, field: str) -> 
     try:
         for bad in ("../x", "link", "missing"):
             with pytest.raises(ui_jobs.UiJobApiError) as info:
-                _save(service, 
+                _save(service,
                     "job-x",
                     {
                         "name": "job-x",
@@ -2241,7 +2323,7 @@ def test_t18_provider_id_fields_share_validation(tmp_path: Path, field: str) -> 
                 )
             assert info.value.status == 400
             assert not (tmp_path / "experiments" / "job-x.json").exists()
-        _save(service, 
+        _save(service,
             "job-x",
             {
                 "name": "job-x",
@@ -2410,6 +2492,64 @@ def test_p2_t18_start_job_profile_provider_errors_and_backfill(tmp_path, monkeyp
         service.close()
 
 
+def test_profile_runtime_keys_follow_selected_provider_without_persistence(
+    tmp_path, monkeypatch
+) -> None:
+    _profile_root(tmp_path, monkeypatch, ("custom", "second"))
+    providers = tmp_path / "providers"
+    for provider_id, key_env in (
+        ("main-p", "UI_RUNTIME_MAIN"),
+        ("prof-a", "UI_RUNTIME_A"),
+        ("prof-b", "UI_RUNTIME_B"),
+    ):
+        _write_provider(providers, provider_id, key_env)
+        monkeypatch.delenv(key_env, raising=False)
+    captured: list[ui_jobs.HarnessConfig] = []
+    real_harness = ui_jobs.Harness
+
+    def capture_harness(config, *, model=None, **kwargs):  # noqa: ANN001
+        captured.append(config)
+        return real_harness(config, model=_ScriptedModel(), **kwargs)
+
+    monkeypatch.setattr(ui_jobs, "Harness", capture_harness)
+    service = _split_service(tmp_path)
+    secrets = {"main-p": "runtime-main-secret", "prof-a": "runtime-a-secret",
+               "prof-b": "runtime-b-secret"}
+    try:
+        for provider_id, secret in secrets.items():
+            assert service.set_provider_key(provider_id, {"api_key": secret})[
+                "runtime_key_configured"
+            ] is True
+        _save(
+            service,
+            "wp-job",
+            _job_body(
+                provider_id="main-p",
+                worker_profile_provider_ids={"custom": "prof-a", "second": "prof-b"},
+            ),
+        )
+        status, started = service.start_job("alice", "wp-job", "req-profile-key-0001")
+        assert status == 201
+        assert len(captured) == 1
+        config = captured[0]
+        assert config.model.api_key == secrets["main-p"]
+        assert config.worker_model_for("custom").api_key == secrets["prof-a"]
+        assert config.worker_model_for("second").api_key == secrets["prof-b"]
+        for secret in secrets.values():
+            assert secret not in json.dumps(started)
+            assert secret not in json.dumps(_job_doc(tmp_path))
+        manager = service._managers.get(started["run_id"])
+        if manager is not None:
+            manager.cancel_run(started["run_id"], reason="test")
+    finally:
+        service.close()
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            for secret in secrets.values():
+                assert secret.encode() not in data, str(path)
+
+
 def test_p2_t21_profile_ids_are_not_masked_and_roundtrip(tmp_path, monkeypatch) -> None:
     ids = ("session_fixation", "auth_bypass", "jwt_token")
     _profile_root(tmp_path, monkeypatch, ids)
@@ -2540,3 +2680,40 @@ def test_ui_file_download_auto_criteria_records_file_download_label(tmp_path: Pa
         assert metadata["file_download"] == "configured"
     finally:
         svc.close()
+
+
+def test_ui_excludes_download_guidance_when_download_scan_is_unselected(tmp_path: Path) -> None:
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    (exp_dir / "xss-only-job.json").write_text(
+        json.dumps({
+            "schema_version": "experiment-1",
+            "name": "xss-only-job",
+            "auto_criteria": True,
+            "scan_profiles": ["xss_proof"],
+            "objective": "Inspect {base_url} for XSS.",
+            "target": _SPLIT_TARGET,
+            "file_download": {"target_path": "/etc/passwd", "max_depth": 2},
+        }),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "runs"
+    service = UiJobService(
+        experiments_dir=exp_dir,
+        providers_dir=tmp_path / "providers",
+        out_dir=out_dir,
+        model_factory=lambda _cfg: _ScriptedModel(),
+    )
+    try:
+        status, started = service.start_job("alice", "xss-only-job", "req-xss-only-0001")
+        assert status == 201
+        run_id = started["run_id"]
+        service.wait_run(run_id, timeout_s=5.0)
+        effective = json.loads((out_dir / run_id / "experiment.effective.json").read_text())
+        assert effective["criteria_approval"] == "auto_proposed:evidence-inventory-v1"
+        report = json.loads(RunDB(out_dir / run_id / RUN_DB_NAME).report(run_id, "json"))
+        metadata = report["objective"]["metadata"]
+        assert "file_download" not in metadata
+        assert metadata["scan_profiles"] == "xss_proof"
+    finally:
+        service.close()

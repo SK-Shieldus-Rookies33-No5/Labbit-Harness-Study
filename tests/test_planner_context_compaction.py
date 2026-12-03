@@ -373,8 +373,11 @@ def test_decide_with_every_domain_guidance_fits_round_budget():
         "BOLA, SQLi and file download review. " + _OBJECTIVE,
         required_work={"document": ("unread",)}, metadata={"file_download": "configured"},
     )
+    # 15,400 since the 2026-12-03 merge of origin/main: its managed-fire XSS guidance added
+    # about 340 tokens of fixed cost, which no longer fits the 15,000 used elsewhere here.
+    budget = 15_400
     audit = _RoundAudit()
-    model = _RoundModel([_ROUND_DONE], audit, budget=_ROUND_INPUT_BUDGET)
+    model = _RoundModel([_ROUND_DONE], audit, budget=budget)
     decision = Planner(model, ToolRegistry()).decide(spec, state, event_sink=audit)
 
     assert decision.action is PlannerAction.COMPLETE
@@ -384,7 +387,7 @@ def test_decide_with_every_domain_guidance_fits_round_budget():
         "bola_guidance", "xss_guidance", "sqli_guidance", "file_download_guidance",
     ):
         assert key in payload, key
-    assert estimate_client_input_tokens(model, messages, tools) <= _ROUND_INPUT_BUDGET
+    assert estimate_client_input_tokens(model, messages, tools) <= budget
 
 
 def test_decide_rejects_oversized_required_input_without_sending():

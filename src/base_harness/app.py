@@ -123,6 +123,7 @@ from base_harness.run_db import (
     review_object,
 )
 from base_harness.safety import PatternOutputGuard
+from base_harness.scan_selection import decode_scan_profiles, scoped_snapshot
 from base_harness.settlement import SettlementStore
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
@@ -240,6 +241,7 @@ from base_harness.types import (
     to_jsonable,
 )
 from base_harness.worker_profiles import CapabilitySnapshot, WorkerProfileDefinition
+from base_harness.xss_fire import XssFireStore
 
 
 @dataclass(frozen=True, eq=False, slots=True)
@@ -1174,6 +1176,10 @@ class Harness:
         self._xss_observations = (
             xss_observations if xss_observations is not None else XssObservationStore()
         )
+        self._xss_fire_store = (
+            XssFireStore(config.xss_fire_db_path)
+            if config.xss_fire_public_base_url else None
+        )
         self._registry = ToolRegistry()
         base_guard = DefaultPolicyGuard(config.policy)
         self._registry.register_all(
@@ -1187,6 +1193,8 @@ class Harness:
                 enable_labbit_e2e_login=config.enable_labbit_e2e_login,
                 secret_registrar=self._register_literal_secret,
                 xss_observations=self._xss_observations,
+                xss_fire_public_base_url=config.xss_fire_public_base_url,
+                xss_fire_store=self._xss_fire_store,
                 file_download_profile=config.file_download_profile,
                 bola_post_gate=self._bola_post_gate,
                 observed_post_registry=self._observed_post_registry,
@@ -1307,6 +1315,8 @@ class Harness:
                         secret_registrar=self._register_literal_secret,
                         proxy=proxy,
                         xss_observations=run_observations,
+                        xss_fire_public_base_url=self._config.xss_fire_public_base_url,
+                        xss_fire_store=self._xss_fire_store,
                         file_download_profile=self._config.file_download_profile,
                         bola_post_gate=self._bola_post_gate,
                     )
@@ -1943,6 +1953,8 @@ class Harness:
                         file_download_profile=self._config.file_download_profile,
                         bola_post_gate=self._bola_post_gate,
                         secret_registrar=self._register_literal_secret,
+                        xss_fire_public_base_url=self._config.xss_fire_public_base_url,
+                        xss_fire_store=self._xss_fire_store,
                     )
                 )
                 reval_guard = DefaultPolicyGuard(scoped_policy)
@@ -1992,6 +2004,12 @@ class Harness:
         snapshot = snapshot or self._capability_snapshot()
         profile_models = self._effective_profile_models(worker_profile_models)
         self._require_known_profiles(profile_models, snapshot)
+        if "scan_profiles" in spec.metadata:
+            if spec.constraints.planner_tools:
+                raise ValueError("selected scan runs cannot use unrestricted planner tools")
+            snapshot = scoped_snapshot(
+                snapshot, decode_scan_profiles(spec.metadata["scan_profiles"])
+            )
         planning_model = planner_model if planner_model is not None else self._planner_model
         unique_profile_clients = tuple(dict.fromkeys(profile_models.values()))
         capture = ExchangeCapture.for_models(
@@ -2957,6 +2975,8 @@ class Harness:
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
                 xss_observations=run_xss_observations,
+                xss_fire_public_base_url=self._config.xss_fire_public_base_url,
+                xss_fire_store=self._xss_fire_store,
                 xss_live_browser=xss_browser is not None,
                 xss_browser_policy=xss_browser[0] if xss_browser else None,
                 xss_browser_observer=xss_browser[1] if xss_browser else None,

@@ -48,6 +48,7 @@ from base_harness.errors import (
     XssWorkflowPlanError,
 )
 from base_harness.prompts import load_prompt
+from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.protocols import (
     EventSink,
     ModelClient,
@@ -68,6 +69,7 @@ from base_harness.types import (
     PlannerAction,
     PlannerDecision,
     PlannerFinalization,
+    ToolStatus,
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
@@ -101,6 +103,28 @@ _DISCOVERY_BUDGETS = {
     "list": (8, 8), "detail": (5, 4), "transactions": (8, 8),
     "inquiry_list": (8, 8), "inquiry_family": (8, 8),
 }
+
+
+def _missing_selected_scan_profiles(
+    spec: ObjectiveSpec, state: ExplorationState
+) -> tuple[str, ...]:
+    raw = spec.metadata.get("scan_profiles")
+    if raw is None:
+        return ()
+    selected = decode_scan_profiles(raw)
+    by_id = {summary.intent_id: summary for summary in state.summaries}
+    assessed = {
+        intent.profile_id
+        for prior in state.decisions
+        for intent in prior.intents
+        if (summary := by_id.get(intent.id)) is not None
+        and any(
+            activity.status is ToolStatus.OK
+            and is_category_scan_tool(intent.profile_id, activity.tool_name)
+            for activity in summary.tool_activities
+        )
+    }
+    return tuple(profile for profile in selected if profile not in assessed)
 
 
 def _unfinished_selected_get(
@@ -478,7 +502,9 @@ class Planner:
         ledger: Any | None = None,
     ) -> PlannerDecision:
         """Add independent reviewed GET cases with isolated exact approvals."""
-        if decision.action is PlannerAction.ABORT or "bola_idor" not in self.snapshot.profiles:
+        if "bola_idor" not in self.snapshot.profiles:
+            return decision
+        if decision.action is PlannerAction.ABORT:
             return decision
         if any("http_send" in item.tools or "bola_observed_post_case" in item.tools
                for item in decision.intents if item.bola_candidate_id):
@@ -669,7 +695,8 @@ class Planner:
         for task in tasks:
             if task.profile_id not in self.snapshot.profiles:
                 raise PlannerError("unknown worker profile")
-            if task.tools and self.snapshot.profiles[task.profile_id].allowed_tools == ():
+            profile = self.snapshot.profiles[task.profile_id]
+            if task.tools and profile.allowed_tools == ():
                 raise PlannerError("profile requires tools=[]")
             if disallowed := profile_disallowed_tools(
                 self.snapshot.profiles[task.profile_id], task.tools
@@ -681,6 +708,15 @@ class Planner:
                 raise PlannerError("task budgets must be integers")
             if any(self._catalog.get(name) is None for name in task.tools):
                 raise PlannerError(f"unknown tool in task {task.id}")
+            rejected = set(task.tools) - set(profile.tools_for(task.tools))
+            if rejected:
+                raise PlannerError(
+                    f"tools not allowed by profile {task.profile_id} in task {task.id}: "
+                    + ", ".join(sorted(rejected))
+                )
+            if any(name.startswith("xss_verify_") for name in task.tools) \
+                    and task.profile_id != "xss_proof":
+                raise PlannerError(f"XSS proof task {task.id} requires profile xss_proof")
         if sum(t.max_steps for t in tasks) > self._limits.max_total_steps:
             raise PlannerError("plan exceeds total step budget")
         if sum(t.max_tool_calls for t in tasks) > self._limits.max_total_tool_calls:
@@ -707,6 +743,8 @@ class Planner:
     ) -> PlannerDecision:
         """Plan one iterative round from objective, state, and remaining budgets."""
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
+        if "bola_idor" not in self.snapshot.profiles:
+            normalized_state = replace(normalized_state, bola_candidates=())
         if any(n.startswith("text_") for n in normalized_spec.constraints.planner_tools):
             raise PlannerError("planner_tools cannot select private supplied-text tools")
         round_index = normalized_state.round_index + 1
@@ -1556,6 +1594,21 @@ class Planner:
                     exclude_candidate_ids=excluded_round_ids,
                     ledger=coverage_ledger,
                 )
+                if any(intent.profile_id not in self.snapshot.profiles
+                       for intent in decision.intents):
+                    raise PlannerError("decision contains a profile outside the selected scan")
+                if decision.action is PlannerAction.COMPLETE:
+                    missing = _missing_selected_scan_profiles(normalized_spec, normalized_state)
+                    if missing:
+                        decision = replace(
+                            decision,
+                            action=PlannerAction.ABORT,
+                            permission_requests=(),
+                            permission_intents={},
+                            proposed_outcome="incomplete",
+                            summary=decision.summary + "; selected scan categories not assessed: "
+                            + ", ".join(missing),
+                        )
                 # JavaScript route hints cannot be inspected in a fresh worker:
                 # api_inventory/http_extract only see that worker's captures.
                 # Keep them as unresolved leads until a normal request is
@@ -1717,10 +1770,17 @@ class Planner:
             error_cls=PlannerError,
             snapshot=self.snapshot,
         )
-        issue = xss_workflow_issue(normalized_spec, decision)
+        issue = xss_workflow_issue(normalized_spec, decision, state=normalized_state)
         if issue is not None:
             _, reason, detail = issue
             raise XssWorkflowPlanError(f"{reason}: {detail}")
+        if decision.action is PlannerAction.COMPLETE:
+            missing = _missing_selected_scan_profiles(normalized_spec, normalized_state)
+            if missing:
+                raise PlannerError(
+                    "selected scan profiles have no successful category scan tool activity: "
+                    + ", ".join(missing)
+                )
         return decision
 
     def validate_decision(

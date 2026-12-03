@@ -191,7 +191,14 @@ def test_plan_system_prompt_adds_sqli_guidance_to_baseline():
     assert 'profile_id="' not in prompt
     prefix, schema = prompt.replace(guidance, "").split("\nSchema: ")
     baseline_prefix, baseline_schema = BASELINE["plan"].split("\nSchema: ")
-    assert prefix.startswith(baseline_prefix + "\nFor standards reporting,")
+    assert prefix.startswith(baseline_prefix + "\n")
+    bola_rule = "For an assigned BOLA/IDOR object-level authorization check,"
+    xss_rule = "For a task that uses an XSS verifier,"
+    standards_rule = "For standards reporting,"
+    assert all(prefix.count(rule) == 1 for rule in (bola_rule, xss_rule, standards_rule))
+    assert prefix.index(bola_rule) < prefix.index(xss_rule) < prefix.index(standards_rule)
+    assert "the profile does not grant HTTP approval" in prefix
+    assert "The profile does not grant HTTP or browser POST approval" in prefix
     assert "If no baseline was supplied, standards coverage is not assessed." in prefix
     schema_data, schema_end = json.JSONDecoder().raw_decode(schema)
     baseline_data, baseline_end = json.JSONDecoder().raw_decode(baseline_schema)

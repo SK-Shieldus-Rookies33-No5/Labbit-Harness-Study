@@ -27,27 +27,75 @@ import {
   type HarnessProviderSummary,
   profileOverrideRows,
 } from "@/lib/harness-jobs";
+import {
+  allowedHostFromUrl,
+  defaultScanObjective,
+  normalizeTargetUrl,
+  SCAN_PROFILES,
+  selectedScanProfiles,
+  type ScanProfileId,
+} from "@/lib/scan-profiles";
 import type { WorkerProfile } from "@/lib/worker-profiles";
 
 const PROFILE_FIELD_PREFIX = "wpp:";
 const DOCUMENT_PROFILES = new Set(["document_summary", "document_comparison"]);
+
+const budgetLabels: Record<string, string> = {
+  max_rounds: "최대 탐색 회차",
+  max_intents_per_round: "회차당 최대 작업 수",
+  max_total_intents: "전체 최대 작업 수",
+  max_total_steps: "전체 최대 단계 수",
+  max_total_tool_calls: "전체 최대 도구 호출 수",
+  min_intent_steps: "작업당 최소 단계 수",
+  min_intent_tool_calls: "작업당 최소 도구 호출 수",
+  max_concurrency: "동시 실행 작업 수",
+  max_no_progress_rounds: "진전 없을 때 중단 회차",
+  max_planner_steps_per_round: "회차당 계획 단계 수",
+  max_planner_tool_calls_per_round: "회차당 계획 도구 호출 수",
+  max_permission_revisions: "권한 요청 수정 횟수",
+};
+
+const loopLabels: Record<string, string> = {
+  max_steps: "워커당 최대 단계",
+  max_tool_calls: "워커당 최대 도구 호출",
+  repeat_call_limit: "동일 도구 호출 반복 제한",
+  max_truncated_retries: "응답 잘림 재시도 횟수",
+  stop_after_findings: "발견 건수 중단 기준 (0이면 사용 안 함)",
+};
+
+const timeoutLabels: Record<string, string> = {
+  run_s: "전체 점검 시간 (초)",
+  planner_round_s: "회차별 계획 시간 (초)",
+  request_s: "요청 처리 시간 (초)",
+  finalize_reserve_s: "최종 정리 예약 시간 (초)",
+  tool_s: "도구 호출 제한 시간 (초)",
+  run_wait_s: "실행 대기 제한 시간 (초)",
+};
 
 export function ExperimentConfigSheet({
   job,
   providers,
   workerProfiles,
   onSaved,
+  startOpen = false,
 }: {
   job?: HarnessJobSummary;
   providers: HarnessProviderSummary[];
   workerProfiles: WorkerProfile[] | null;
   onSaved: (savedJobId: string) => void;
+  startOpen?: boolean;
 }) {
   const isEdit = Boolean(job);
-  const [open, setOpen] = React.useState(false);
+  const legacyUnrestricted = isEdit && job?.scan_profiles == null;
+  const hasCustomCompletionRules = Boolean(job && (
+    job.has_criteria && !job.auto_criteria
+  ));
+  const [open, setOpen] = React.useState(startOpen);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const formId = React.useId();
+  const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => selectedScanProfiles(job?.scan_profiles));
+  const [scanProfilesTouched, setScanProfilesTouched] = React.useState(false);
 
   const [useAuthHeader, setUseAuthHeader] = React.useState(Boolean(job?.auth_header));
   const [useFileDownload, setUseFileDownload] = React.useState(Boolean(job?.file_download));
@@ -58,6 +106,14 @@ export function ExperimentConfigSheet({
   const [sqlmapGet, setSqlmapGet] = React.useState(true);
   const [sqlmapPost, setSqlmapPost] = React.useState(false);
 
+  function toggleScanProfile(id: ScanProfileId, checked: boolean) {
+    setScanProfilesTouched(true);
+    setScanProfiles((current) => SCAN_PROFILES
+      .filter((profile) => profile.id === id ? checked : current.includes(profile.id))
+      .map((profile) => profile.id));
+  }
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Catalog polling must not overwrite edits in an open sheet.
   React.useEffect(() => {
     if (!open) return;
     setError(null);
@@ -69,8 +125,10 @@ export function ExperimentConfigSheet({
     setSqlmapPost(sqlmap?.methods ? sqlmap.methods.includes("POST") : false);
     setStopOnWorkerFailure(Boolean(job?.budgets?.stop_on_worker_failure));
     setAutoCriteria(Boolean(job?.auto_criteria));
+    setScanProfiles(selectedScanProfiles(job?.scan_profiles));
+    setScanProfilesTouched(false);
     setCoverageBola(Boolean(job?.coverage_checks?.bola));
-  }, [open, job]);
+  }, [open, job?.job_id]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -90,10 +148,21 @@ export function ExperimentConfigSheet({
       return raw === "" ? null : Number(raw);
     };
 
+    if (scanProfiles.length === 0 && !(legacyUnrestricted && !scanProfilesTouched)) {
+      setError("점검할 취약점 유형을 하나 이상 선택해 주세요.");
+      return;
+    }
+    const targetUrl = normalizeTargetUrl(str("base_url"));
+    const targetHost = targetUrl && allowedHostFromUrl(targetUrl);
+    if (!targetHost) {
+      setError("대상 URL은 http:// 또는 https:// 주소여야 하며, 계정 정보와 ?검색 조건은 포함할 수 없습니다.");
+      return;
+    }
     const allowedHosts = str("allowed_hosts")
       .split(/[\n,]/)
       .map((s) => s.trim())
       .filter(Boolean);
+    if (!allowedHosts.includes(targetHost)) allowedHosts.unshift(targetHost);
 
     const budgets: Record<string, unknown> = {
       stop_on_worker_failure: stopOnWorkerFailure,
@@ -144,24 +213,27 @@ export function ExperimentConfigSheet({
       try {
         criteria = JSON.parse(rawCriteria) as Record<string, unknown>;
       } catch {
-        setError("criteria는 올바른 JSON 객체여야 합니다.");
+        setError("완료 판정 기준은 올바른 JSON 객체여야 합니다.");
         return;
       }
     }
 
-    const jobId = isEdit ? job!.job_id : str("job_id");
+    const jobId = isEdit ? job!.job_id : str("job_id") ||
+      `scan-${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint8Array(3)),
+        (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
     const payload: Record<string, unknown> = {
       schema_version: "experiment-1",
       name: str("name") || jobId,
-      objective: str("objective"),
+      objective: str("objective") || defaultScanObjective(scanProfiles),
       target: {
-        base_url: str("base_url"),
+        base_url: targetUrl,
         allowed_hosts: allowedHosts,
       },
       budgets,
       loop,
       timeouts,
     };
+    if (!legacyUnrestricted || scanProfilesTouched) payload.scan_profiles = scanProfiles;
     if (!isEdit) payload.job_id = jobId;
     const providerId = str("provider_id");
     if (providerId) payload.provider_id = providerId;
@@ -180,6 +252,10 @@ export function ExperimentConfigSheet({
     payload.auto_criteria = autoCriteria;
     if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
     if (coverageBola) {
+      if ((!legacyUnrestricted || scanProfilesTouched) && !scanProfiles.includes("bola_idor")) {
+        setError("BOLA 읽기 커버리지를 사용하려면 취약점 점검 유형에서 BOLA/IDOR를 선택해 주세요.");
+        return;
+      }
       if (autoCriteria || useSqlmap) {
         setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
         return;
@@ -205,7 +281,7 @@ export function ExperimentConfigSheet({
         expected_markers: markers,
       };
     }
-    if (useSqlmap) {
+    if (useSqlmap && scanProfiles.includes("sqli_proof")) {
       const methods = [sqlmapGet ? "GET" : "", sqlmapPost ? "POST" : ""].filter(Boolean);
       payload.private_tools = {
         sqlmap_sqli_scan: {
@@ -235,7 +311,7 @@ export function ExperimentConfigSheet({
       setOpen(false);
       onSaved(jobId);
     } catch {
-      setError("실험 설정을 저장하지 못했습니다.");
+      setError("점검 설정을 저장하지 못했습니다.");
     } finally {
       setSaving(false);
     }
@@ -252,16 +328,16 @@ export function ExperimentConfigSheet({
       <SheetTrigger asChild>
         <Button size="sm" variant={isEdit ? "outline" : "default"}>
           {isEdit ? <PencilIcon /> : <PlusIcon />}
-          {isEdit ? "선택 작업 편집" : "새 실험 설정"}
+          {isEdit ? "선택 설정 편집" : "새 점검 시작"}
         </Button>
       </SheetTrigger>
       <SheetContent className="overflow-y-auto data-[side=right]:w-full data-[side=right]:sm:max-w-2xl">
         <SheetHeader className="wrap-anywhere pr-14">
           <SheetTitle className="wrap-anywhere">
-            {isEdit ? `실험 설정 편집 (${job!.job_id})` : "새 실험 설정 (experiment-1)"}
+            {isEdit ? `점검 설정 편집 (${job!.job_id})` : "새 점검 설정"}
           </SheetTitle>
           <SheetDescription>
-            CLI `run-plan`과 동일한 `experiment-1` 스키마를 검증해 `experiments/*.json`에 저장합니다.
+            대상과 점검 유형을 선택해 저장하세요. 저장 후 작업 화면에서 점검 시작 버튼을 누르면 실행됩니다.
           </SheetDescription>
         </SheetHeader>
         <form id={formId} onSubmit={save} className="grid gap-4 px-4 py-2">
@@ -272,31 +348,22 @@ export function ExperimentConfigSheet({
             </Alert>
           )}
           <FieldGroup className="min-w-0 wrap-anywhere [&_[data-slot=field-label]]:block [&_[data-slot=field]]:min-w-0">
+            <p className="text-sm font-medium text-primary">1. 기본 정보</p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {!isEdit && (
-                <Field>
-                  <FieldLabel htmlFor={`${formId}-jid`}>작업 파일 ID (`experiments/&lt;id&gt;.json`)</FieldLabel>
-                  <Input
-                    id={`${formId}-jid`}
-                    name="job_id"
-                    placeholder="local-check"
-                    pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
-                    required
-                  />
-                </Field>
-              )}
               <Field>
-                <FieldLabel htmlFor={`${formId}-name`}>실험 이름 (`name`)</FieldLabel>
+                <FieldLabel htmlFor={`${formId}-name`}>점검 이름</FieldLabel>
                 <Input
                   id={`${formId}-name`}
                   name="name"
                   defaultValue={job?.name ?? ""}
-                  placeholder="local-check"
-                  required
+                  placeholder="bank-xss-check (비우면 자동 생성)"
+                  pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+                  maxLength={64}
                 />
+                <FieldDescription>영문·숫자로 시작하고 영문·숫자·점·밑줄·하이픈만 사용할 수 있습니다.</FieldDescription>
               </Field>
               <Field>
-                <FieldLabel htmlFor={`${formId}-pid`}>LLM 제공자 (`provider_file`)</FieldLabel>
+                <FieldLabel htmlFor={`${formId}-pid`}>LLM 제공자</FieldLabel>
                 <NativeSelect id={`${formId}-pid`} name="provider_id" defaultValue={job?.provider_id ?? ""}>
                   <NativeSelectOption value="">환경변수 (LLM_PROVIDER_FILE)</NativeSelectOption>
                   {providers.map((p) => (
@@ -305,6 +372,9 @@ export function ExperimentConfigSheet({
                     </NativeSelectOption>
                   ))}
                 </NativeSelect>
+                <FieldDescription>
+                  제공자 설정에서 모델과 주소를 선택합니다. API 키는 시스템 → LLM에서 제공자별로 입력합니다.
+                </FieldDescription>
               </Field>
               {(
                 [
@@ -377,40 +447,115 @@ export function ExperimentConfigSheet({
             </details>
 
             <Field>
-              <FieldLabel htmlFor={`${formId}-obj`}>목표 (`objective`)</FieldLabel>
-              <Textarea
-                id={`${formId}-obj`}
-                name="objective"
-                rows={3}
-                defaultValue={job?.objective ?? "Discover endpoints on {base_url} and audit security headers."}
+              <FieldLabel htmlFor={`${formId}-url`}>대상 URL</FieldLabel>
+              <Input
+                id={`${formId}-url`}
+                name="base_url"
+                type="url"
+                placeholder="https://bank.ctype.cloud/"
+                defaultValue={job?.target.base_url ?? ""}
                 required
               />
+              <FieldDescription>주소 끝의 #/ 경로는 자동으로 제거하고, 허용 호스트는 URL에서 설정합니다.</FieldDescription>
             </Field>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <Field>
-                <FieldLabel htmlFor={`${formId}-url`}>대상 URL (`target.base_url`)</FieldLabel>
-                <Input
-                  id={`${formId}-url`}
-                  name="base_url"
-                  defaultValue={job?.target.base_url ?? "http://127.0.0.1:8080/"}
-                  required
+            <div className="grid gap-3 rounded-lg border p-4">
+              <div>
+                <h3 className="font-medium text-sm">2. 취약점 점검 유형</h3>
+                <p className="text-muted-foreground text-xs">기본값은 4개 모두입니다. 선택한 유형의 워커만 실행합니다.</p>
+                {legacyUnrestricted && !scanProfilesTouched && (
+                  <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+                    기존 설정 · 유형 제한 없음. 체크를 변경하면 선택한 4개 도구 유형으로 실행 범위가 전환됩니다.
+                  </p>
+                )}
+                {hasCustomCompletionRules && (
+                  <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
+                    점검 유형을 변경한다면 고급 설정의 완료 판정 기준도 확인하세요. 기존 규칙은 그대로 유지됩니다.
+                  </p>
+                )}
+              </div>
+              <label className="flex cursor-pointer items-center gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm font-medium">
+                <Checkbox
+                  checked={scanProfiles.length === SCAN_PROFILES.length ? true : scanProfiles.length ? "indeterminate" : false}
+                  onCheckedChange={(checked) => {
+                    setScanProfilesTouched(true);
+                    setScanProfiles(checked === true ? SCAN_PROFILES.map(({ id }) => id) : []);
+                  }}
                 />
-              </Field>
-              <Field>
-                <FieldLabel htmlFor={`${formId}-hosts`}>허용 호스트 (`target.allowed_hosts`, 쉼표/줄바꿈)</FieldLabel>
-                <Textarea
-                  id={`${formId}-hosts`}
-                  name="allowed_hosts"
-                  rows={2}
-                  defaultValue={job?.target.allowed_hosts.join("\n") ?? "127.0.0.1:8080"}
-                  required
-                />
-              </Field>
+                <span>전체 선택 ({SCAN_PROFILES.length}개)</span>
+              </label>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {SCAN_PROFILES.map(({ id, label, description }) => (
+                  <label key={id} className="flex cursor-pointer items-start gap-2 rounded-md border p-3">
+                    <Checkbox
+                      className="mt-0.5"
+                      checked={scanProfiles.includes(id)}
+                      onCheckedChange={(checked) => toggleScanProfile(id, checked === true)}
+                    />
+                    <span className="grid gap-0.5 text-sm">
+                      <span className="font-medium">{label}</span>
+                      <span className="text-xs text-muted-foreground">{description}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+              <p className="text-muted-foreground text-xs">파일 다운로드의 검증 대상 경로는 필요한 경우 아래 고급 설정에서 지정할 수 있습니다.</p>
             </div>
 
+            <details className="rounded-lg border px-4 py-3">
+              <summary className="cursor-pointer font-medium text-sm">고급 설정 (선택)</summary>
+              <div className="mt-4 grid gap-3">
+                {hasCustomCompletionRules && (
+                  <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                    기존 완료 판정 기준과 필수 작업 조건이 선택한 점검 유형과 맞는지 확인하세요. 저장해도 자동으로 바뀌지 않습니다.
+                  </p>
+                )}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {!isEdit && (
+                    <Field>
+                      <FieldLabel htmlFor={`${formId}-jid`}>설정 파일 이름</FieldLabel>
+                      <Input
+                        id={`${formId}-jid`}
+                        name="job_id"
+                        placeholder="비워두면 자동 생성"
+                        pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+                      />
+                    </Field>
+                  )}
+                  <Field>
+                    <FieldLabel htmlFor={`${formId}-out`}>결과 저장 폴더 이름</FieldLabel>
+                    <Input
+                      id={`${formId}-out`}
+                      name="output_subdir"
+                      defaultValue={job?.output_subdir ?? ""}
+                      placeholder="비워두면 설정 이름 사용"
+                    />
+                  </Field>
+                </div>
+                <Field>
+                  <FieldLabel htmlFor={`${formId}-obj`}>점검 목표</FieldLabel>
+                  <Textarea
+                    id={`${formId}-obj`}
+                    name="objective"
+                    rows={3}
+                    defaultValue={job?.objective ?? ""}
+                    placeholder="비워두면 선택한 점검 유형에 맞춰 자동 생성"
+                  />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${formId}-hosts`}>추가 허용 호스트</FieldLabel>
+                  <Textarea
+                    id={`${formId}-hosts`}
+                    name="allowed_hosts"
+                    rows={2}
+                    defaultValue={job?.target.allowed_hosts.join("\n") ?? ""}
+                    placeholder="비워두면 대상 URL의 호스트 사용"
+                  />
+                  <FieldDescription>여러 호스트는 쉼표 또는 줄바꿈으로 구분합니다.</FieldDescription>
+                </Field>
+
             <div className="rounded-md border p-3 grid gap-2">
-              <h3 className="font-medium text-sm">예산 (`budgets`)</h3>
+              <h3 className="font-medium text-sm">점검 작업량 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {[
                   ["max_rounds", 4],
@@ -428,7 +573,7 @@ export function ExperimentConfigSheet({
                 ].map(([key, defVal]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-b-${key}`} className="text-xs">
-                      {key}
+                      {budgetLabels[String(key)]}
                     </FieldLabel>
                     <Input
                       id={`${formId}-b-${key}`}
@@ -444,12 +589,12 @@ export function ExperimentConfigSheet({
                   checked={stopOnWorkerFailure}
                   onCheckedChange={(checked) => setStopOnWorkerFailure(checked === true)}
                 />
-                <span>stop_on_worker_failure</span>
+                <span>워커 실패 시 점검 중단</span>
               </label>
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
-              <h3 className="font-medium text-sm">워커 루프 (`loop`)</h3>
+              <h3 className="font-medium text-sm">워커 실행 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {[
                   ["max_steps", 6],
@@ -460,7 +605,7 @@ export function ExperimentConfigSheet({
                 ].map(([key, defVal]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-l-${key}`} className="text-xs">
-                      {key}
+                      {loopLabels[String(key)]}
                     </FieldLabel>
                     <Input
                       id={`${formId}-l-${key}`}
@@ -474,7 +619,7 @@ export function ExperimentConfigSheet({
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
-              <h3 className="font-medium text-sm">시간 제한 (`timeouts`, 초)</h3>
+              <h3 className="font-medium text-sm">시간 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 {[
                   ["run_s", 600],
@@ -486,14 +631,16 @@ export function ExperimentConfigSheet({
                 ].map(([key, defVal]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-t-${key}`} className="text-xs">
-                      {key}
+                      {timeoutLabels[String(key)]}
                     </FieldLabel>
                     <Input
                       id={`${formId}-t-${key}`}
                       name={`t_${key}`}
                       type="number"
                       step="any"
-                      placeholder={key === "run_wait_s" ? "자동(run_s+60)" : "null"}
+                      placeholder={key === "run_wait_s" ? "자동 (전체 점검 시간 + 60초)" :
+                        ["run_s", "planner_round_s", "request_s"].includes(String(key)) ? "비워두면 제한 없음" :
+                        "비워두면 기본값 사용"}
                       defaultValue={
                         (key === "run_s" || key === "planner_round_s" || key === "request_s") &&
                         job?.timeouts?.[key] === null
@@ -509,13 +656,13 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <label className="flex items-center gap-2 font-medium text-sm">
                 <Checkbox checked={useAuthHeader} onCheckedChange={(checked) => setUseAuthHeader(checked === true)} />
-                <span>인증 헤더 선언 (`auth_header`)</span>
+                <span>인증 헤더 설정</span>
               </label>
               {useAuthHeader && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor={`${formId}-auth-name`} className="text-xs">
-                      헤더 이름 (`name`)
+                      인증 헤더 이름
                     </FieldLabel>
                     <Input
                       id={`${formId}-auth-name`}
@@ -526,7 +673,7 @@ export function ExperimentConfigSheet({
                   </Field>
                   <Field>
                     <FieldLabel htmlFor={`${formId}-auth-env`} className="text-xs">
-                      환경변수 이름 (`value_env`)
+                      인증 값의 환경변수 이름
                     </FieldLabel>
                     <Input
                       id={`${formId}-auth-env`}
@@ -545,13 +692,13 @@ export function ExperimentConfigSheet({
                   checked={useFileDownload}
                   onCheckedChange={(checked) => setUseFileDownload(checked === true)}
                 />
-                <span>파일 다운로드 탐색 프로필 (`file_download`)</span>
+                <span>파일 다운로드 검증 대상 지정</span>
               </label>
               {useFileDownload && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-path`} className="text-xs">
-                      target_path
+                      검증할 파일 경로
                     </FieldLabel>
                     <Input
                       id={`${formId}-fd-path`}
@@ -562,7 +709,7 @@ export function ExperimentConfigSheet({
                   </Field>
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-depth`} className="text-xs">
-                      max_depth (1..6)
+                      경로 이동 최대 깊이 (1~6)
                     </FieldLabel>
                     <Input
                       id={`${formId}-fd-depth`}
@@ -575,7 +722,7 @@ export function ExperimentConfigSheet({
                   </Field>
                   <Field className="sm:col-span-2">
                     <FieldLabel htmlFor={`${formId}-fd-markers`} className="text-xs">
-                      expected_markers (쉼표/줄바꿈)
+                      응답에서 확인할 문구 (쉼표/줄바꿈)
                     </FieldLabel>
                     <Textarea
                       id={`${formId}-fd-markers`}
@@ -591,14 +738,14 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <label className="flex items-center gap-2 font-medium text-sm">
                 <Checkbox checked={useSqlmap} onCheckedChange={(checked) => setUseSqlmap(checked === true)} />
-                <span>비공개 도구 (`private_tools.sqlmap_sqli_scan`)</span>
+                <span>SQLMap 추가 점검 사용</span>
               </label>
               {useSqlmap && (
                 <div className="grid gap-2">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-url`} className="text-xs">
-                        approval_url
+                        승인할 대상 URL 범위
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-url`}
@@ -610,18 +757,18 @@ export function ExperimentConfigSheet({
                     <div className="flex items-end gap-4 pb-2 text-xs">
                       <label className="flex items-center gap-1.5">
                         <Checkbox checked={sqlmapGet} onCheckedChange={(c) => setSqlmapGet(c === true)} />
-                        <span>GET</span>
+                        <span>조회 요청 (GET)</span>
                       </label>
                       <label className="flex items-center gap-1.5">
                         <Checkbox checked={sqlmapPost} onCheckedChange={(c) => setSqlmapPost(c === true)} />
-                        <span>POST</span>
+                        <span>전송 요청 (POST)</span>
                       </label>
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-requests`} className="text-xs">
-                        max_requests
+                        최대 요청 수
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-requests`}
@@ -632,7 +779,7 @@ export function ExperimentConfigSheet({
                     </Field>
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-timeout`} className="text-xs">
-                        timeout_s
+                        실행 제한 시간 (초)
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-timeout`}
@@ -644,7 +791,7 @@ export function ExperimentConfigSheet({
                     </Field>
                     <Field>
                       <FieldLabel htmlFor={`${formId}-sm-calls`} className="text-xs">
-                        max_calls
+                        최대 실행 횟수
                       </FieldLabel>
                       <Input
                         id={`${formId}-sm-calls`}
@@ -660,10 +807,10 @@ export function ExperimentConfigSheet({
 
             <div className="grid grid-cols-1 gap-3">
               <Field>
-                <FieldLabel htmlFor={`${formId}-criteria`}>criteria (JSON, 선택)</FieldLabel>
+                <FieldLabel htmlFor={`${formId}-criteria`}>완료 판정 기준 (JSON, 선택)</FieldLabel>
                 <label className="flex items-center gap-2 text-xs mb-1">
                   <Checkbox checked={autoCriteria} onCheckedChange={(checked) => setAutoCriteria(checked === true)} />
-                  <span>기준 자동 생성 (auto_criteria)</span>
+                  <span>완료 판정 기준 자동 생성</span>
                 </label>
                 <Textarea
                   id={`${formId}-criteria`}
@@ -674,8 +821,7 @@ export function ExperimentConfigSheet({
                   placeholder='{"rules": [...]}'
                 />
                 <FieldDescription>
-                  `auto_criteria`를 켜면 실행 시 `evidence-inventory-v1` 기준을 자동 적용하며, 명시적 `criteria`는 함께
-                  설정할 수 없습니다.
+                  자동 생성을 켜면 실행 시 기본 완료 판정 기준을 적용합니다. 직접 입력한 기준과 함께 사용할 수 없습니다.
                 </FieldDescription>
               </Field>
               <Field>
@@ -685,10 +831,12 @@ export function ExperimentConfigSheet({
                 </label>
                 <FieldDescription>
                   켜면 관찰된 GET 객체 경로마다 두 계정의 교차 조회와 검증기 기록이 있어야 달성으로 정산합니다.
-                  `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
+                  BOLA/IDOR 점검 유형을 선택해야 하며, `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
                 </FieldDescription>
               </Field>
             </div>
+              </div>
+            </details>
           </FieldGroup>
         </form>
         <SheetFooter className="flex-row justify-end">
@@ -698,7 +846,7 @@ export function ExperimentConfigSheet({
             </Button>
           </SheetClose>
           <Button form={formId} type="submit" disabled={saving}>
-            {saving ? "저장 중…" : "저장"}
+            {saving ? "저장 중…" : isEdit ? "변경사항 저장" : "설정 저장하고 실행 준비"}
           </Button>
         </SheetFooter>
       </SheetContent>

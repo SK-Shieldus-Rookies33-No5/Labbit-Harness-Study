@@ -66,6 +66,11 @@ from base_harness.planner.iterative import (
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
+from base_harness.scan_selection import (
+    encode_scan_profiles,
+    selected_objective,
+    validate_scan_profiles,
+)
 from base_harness.settlement import (
     COVERAGE_COLUMNS,
     COVERAGE_CRITERIA_UNSUPPORTED,
@@ -147,6 +152,7 @@ class ExperimentConfig:
     criteria_declared: bool = False
     auto_criteria: bool = False
     auth_header: AuthHeaderDeclaration | None = None
+    scan_profiles: tuple[str, ...] | None = None
     # Declared coverage checks, e.g. {"bola": {"methods": ["GET"]}}; None when not declared.
     coverage_checks: Mapping[str, Any] | None = None
     # Worker profiles the run may use; None (field omitted) means every profile.
@@ -157,6 +163,14 @@ class ExperimentConfig:
     worker_profile_provider_files: Mapping[str, Path] = dataclasses.field(
         default_factory=lambda: MappingProxyType({})
     )
+
+    def scan_enabled(self, profile_id: str) -> bool:
+        return self.scan_profiles is None or profile_id in self.scan_profiles
+
+    def uses_file_download_criterion(self) -> bool:
+        return self.file_download is not None and (
+            self.scan_profiles is None or self.scan_profiles == ("file_download_proof",)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """비밀이 없는 직렬화(스키마와 같은 모양)."""
@@ -178,6 +192,10 @@ class ExperimentConfig:
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
+            **(
+                {"scan_profiles": list(self.scan_profiles)}
+                if self.scan_profiles is not None else {}
+            ),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
             **({"auto_criteria": True} if self.auto_criteria else {}),
             **(
@@ -410,6 +428,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "coverage_checks",
             "private_tools",
             "worker_profiles",
+            "scan_profiles",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -418,6 +437,12 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         )
     name = r.string(top["name"], "$.name", max_len=64, pattern=_NAME_RE)
     objective = r.string(top["objective"], "$.objective")
+    scan_profiles = None
+    if "scan_profiles" in top:
+        try:
+            scan_profiles = validate_scan_profiles(top["scan_profiles"])
+        except ValueError as exc:
+            raise r.fail("$.scan_profiles", str(exc)) from None
 
     target = _load_target(r, top["target"])
     private_sqlmap = None
@@ -601,6 +626,14 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
             file_download=file_download is not None, profile_files=worker_profile_files,
         )
+        if selected_profiles is not None and scan_profiles is not None:
+            raise r.fail("$.worker_profiles", "cannot be combined with scan_profiles")
+        if (
+            coverage_checks is not None
+            and scan_profiles is not None
+            and "bola_idor" not in scan_profiles
+        ):
+            raise r.fail("$.coverage_checks", "requires bola_idor in scan_profiles")
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -647,6 +680,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         file_download=file_download,
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
+        scan_profiles=scan_profiles,
         coverage_checks=coverage_checks,
         worker_profiles=selected_profiles,
     )
@@ -804,7 +838,8 @@ def _runtime_objective(cfg: ExperimentConfig, base_url: str) -> str:
             raise ExperimentError(f"{cfg.source}: objective environment variable {name} is missing")
         return value
 
-    return _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
+    objective = _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
+    return selected_objective(objective, cfg.scan_profiles)
 
 
 def _load_target(r: _Reader, raw: Any) -> TargetConfig:
@@ -897,6 +932,14 @@ class ProviderSelections:
     # CLI 워커 오버라이드가 무효화한 JSON 프로필 ID(정렬). 그 외에는 빈 튜플.
     overridden_worker_profiles: tuple[str, ...] = ()
 
+    def __getitem__(self, role: str) -> tuple[str, Path | None]:
+        """Keep the role lookup used by the UI compatible with earlier selections."""
+        if role == "planner":
+            return self.planner
+        if role == "worker":
+            return self.worker
+        raise KeyError(role)
+
 
 def unknown_worker_profile_ids(selections: ProviderSelections) -> tuple[str, ...]:
     """스냅샷에 없는 활성 프로필 ID(정렬). 오버라이드가 없으면 스냅샷을 읽지 않는다.
@@ -909,25 +952,36 @@ def unknown_worker_profile_ids(selections: ProviderSelections) -> tuple[str, ...
     return tuple(sorted(set(selections.worker_profiles) - set(known)))
 
 
-def harness_config_for_selections(selections: ProviderSelections) -> HarnessConfig:
+def harness_config_for_selections(
+    selections: ProviderSelections,
+    *,
+    api_key_override: str | None = None,
+    planner_api_key_override: str | None = None,
+    worker_api_key_override: str | None = None,
+    worker_profile_api_key_overrides: Mapping[str, str] | None = None,
+) -> HarnessConfig:
     """역할별 선택으로 `HarnessConfig.from_env`를 호출한다(같은 경로면 단일 provider 호출)."""
     planner_path, worker_path = selections.planner[1], selections.worker[1]
     profile_files = {pid: path for pid, (_, path) in selections.worker_profiles.items()}
-    if not profile_files:
-        if planner_path == worker_path:
-            return HarnessConfig.from_env(provider_file=planner_path)
-        return HarnessConfig.from_env(
-            planner_provider_file=planner_path, worker_provider_file=worker_path
-        )
-    if planner_path == worker_path:
-        return HarnessConfig.from_env(
-            provider_file=planner_path, worker_profile_provider_files=profile_files
-        )
-    return HarnessConfig.from_env(
-        planner_provider_file=planner_path,
-        worker_provider_file=worker_path,
-        worker_profile_provider_files=profile_files,
+    provider_args: dict[str, Any] = (
+        {"provider_file": planner_path}
+        if planner_path == worker_path
+        else {"planner_provider_file": planner_path, "worker_provider_file": worker_path}
     )
+    if profile_files:
+        provider_args["worker_profile_provider_files"] = profile_files
+    if worker_profile_api_key_overrides:
+        provider_args["worker_profile_api_key_overrides"] = dict(
+            worker_profile_api_key_overrides
+        )
+    for name, value in (
+        ("api_key_override", api_key_override),
+        ("planner_api_key_override", planner_api_key_override),
+        ("worker_api_key_override", worker_api_key_override),
+    ):
+        if value is not None:
+            provider_args[name] = value
+    return HarnessConfig.from_env(**provider_args)
 
 
 def backfill_provider_models(record: dict[str, Any], base_config: HarnessConfig) -> None:
@@ -982,7 +1036,7 @@ def effective_config(
                 "is read at run time"
             )
             if source == "env"
-            else "api key is read from the env var named in the provider JSON at run time",
+            else "api key is resolved at run time from the provider env var or a one-time UI input",
         }
     data["provider_selections"] = entries
     data["provider_selection"] = dict(entries["worker"])
@@ -1079,7 +1133,8 @@ def apply_auto_criteria(cfg: ExperimentConfig) -> tuple[ExperimentConfig, bool]:
     """Choose the fixed criterion for the declared experiment capability."""
     if cfg.auto_criteria and not cfg.criteria_declared and not cfg.criteria.rules:
         template = (
-            _file_download_criteria() if cfg.file_download is not None else _inventory_criteria()
+            _file_download_criteria()
+            if cfg.uses_file_download_criterion() else _inventory_criteria()
         )
         return dataclasses.replace(cfg, criteria=Criteria.parse(template)), True
     return cfg, False
@@ -1091,7 +1146,7 @@ def auto_criteria_approval(cfg: ExperimentConfig, auto_criteria: bool) -> str:
         return COVERAGE_CHECKS_APPROVAL
     if not auto_criteria:
         return ""
-    if cfg.file_download is not None:
+    if cfg.uses_file_download_criterion():
         return "auto_proposed:file-download-verification-v1"
     return "auto_proposed:evidence-inventory-v1"
 
@@ -1238,7 +1293,7 @@ def run_experiment(
             method=method, url=cfg.private_sqlmap.approval_url,
             max_calls=cfg.private_sqlmap.max_calls,
         ) for method in cfg.private_sqlmap.methods
-    ) if cfg.private_sqlmap is not None else ()
+    ) if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof") else ()
     if (sqlmap_approvals and not auto_approve_in_scope
             and (permission_reviewer is None or not permission_reviewer(sqlmap_approvals))):
         raise ExperimentError("private sqlmap approval was not granted")
@@ -1293,7 +1348,9 @@ def run_experiment(
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
         policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
         log_dir=base_dir,
-        file_download_profile=cfg.file_download,
+        file_download_profile=(
+            cfg.file_download if cfg.scan_enabled("file_download_proof") else None
+        ),
     )
     harness = Harness(
         harness_config, model=model,
@@ -1302,7 +1359,7 @@ def run_experiment(
         private_sqlmap=(
             (cfg.private_sqlmap.executable, cfg.private_sqlmap.max_requests,
              cfg.private_sqlmap.timeout_s)
-            if cfg.private_sqlmap is not None else None
+            if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof") else None
         ),
         worker_profile_ids=cfg.worker_profiles,
         worker_auth_header=worker_auth,
@@ -1343,11 +1400,15 @@ def run_experiment(
         constraints=cfg.constraints,
         metadata={
             "experiment": cfg.name,
+            **(
+                {"scan_profiles": encode_scan_profiles(cfg.scan_profiles)}
+                if cfg.scan_profiles is not None else {}
+            ),
             **({"criteria_approval": criteria_approval} if criteria_approval else {}),
             **coverage_metadata(cfg),
             **(
                 {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
-                if cfg.file_download is not None
+                if cfg.file_download is not None and cfg.scan_enabled("file_download_proof")
                 else {}
             ),
             **({"declared_auth_header": cfg.auth_header.name,

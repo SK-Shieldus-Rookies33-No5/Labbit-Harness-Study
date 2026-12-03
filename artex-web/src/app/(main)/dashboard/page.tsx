@@ -1,6 +1,6 @@
 "use client";
 
-import { RefreshCwIcon } from "lucide-react";
+import { PlayIcon, RefreshCwIcon } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
 import { HarnessArchiveLink } from "@/components/harness-archive-link";
@@ -174,6 +174,17 @@ export default function DashboardPage() {
           새로고침
         </Button>
       </header>
+      <Card className="border-primary/30 bg-primary/5">
+        <CardContent className="flex flex-wrap items-center justify-between gap-4">
+          <div className="grid gap-1">
+            <h2 className="font-semibold text-lg">새 취약점 점검</h2>
+            <p className="text-muted-foreground text-sm">대상 URL과 점검할 유형을 고른 후 실행할 수 있습니다.</p>
+          </div>
+          <Button asChild>
+            <a href="/function/tasks/?create=1"><PlayIcon />새 점검 시작</a>
+          </Button>
+        </CardContent>
+      </Card>
       <div className="grid items-start gap-4 lg:grid-cols-3">
         <SourceCard
           title="파일 작업"

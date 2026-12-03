@@ -68,6 +68,39 @@ def test_empty_allowlist_is_explicit(tmp_path):
     assert config.policy.allowed_hosts == ()
 
 
+def test_xss_fire_collector_settings_are_explicit_and_shared(tmp_path):
+    db_path = tmp_path / "fire-events.sqlite3"
+    config = HarnessConfig.from_env(
+        _env(
+            tmp_path,
+            LABBIT_XSS_FIRE_PUBLIC_BASE_URL="http://127.0.0.1:8787/",
+            LABBIT_XSS_FIRE_DB=str(db_path),
+        )
+    )
+    assert config.xss_fire_public_base_url == "http://127.0.0.1:8787"
+    assert config.xss_fire_db_path == db_path
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://collector.example.invalid",
+        "https://collector.example.invalid/path",
+        "https://user:pass@collector.example.invalid",
+        "https://collector.example.invalid?x=1",
+        "https://collector.example.invalid\n.evil.invalid",
+    ],
+)
+def test_xss_fire_collector_rejects_non_origin_or_cleartext_remote_url(tmp_path, value):
+    with pytest.raises(ConfigError, match="LABBIT_XSS_FIRE_PUBLIC_BASE_URL"):
+        HarnessConfig.from_env(_env(tmp_path, LABBIT_XSS_FIRE_PUBLIC_BASE_URL=value))
+
+
+def test_xss_fire_collector_rejects_empty_database_path(tmp_path):
+    with pytest.raises(ConfigError, match="LABBIT_XSS_FIRE_DB"):
+        HarnessConfig.from_env(_env(tmp_path, LABBIT_XSS_FIRE_DB=""))
+
+
 def _provider_file(tmp_path: Path, payload: object = PROVIDER) -> Path:
     path = tmp_path / "provider.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
@@ -450,6 +483,25 @@ def test_llm_api_key_is_an_ordinary_secret_usable_via_api_key_env(tmp_path):
     config = HarnessConfig.from_env({"LLM_PROVIDER_FILE": str(path), "LLM_API_KEY": key})
     assert config.model.api_key == key
     assert config.model.api_key_env == "LLM_API_KEY"
+
+
+def test_run_api_key_override_uses_selected_provider_without_environment_mutation(
+    tmp_path, monkeypatch
+):
+    path = _provider_file(tmp_path)
+    monkeypatch.delenv("PROVIDER_API_KEY", raising=False)
+    key = secrets.token_urlsafe()
+    config = HarnessConfig.from_env(
+        {"LLM_PROVIDER_FILE": str(path)}, api_key_override=key
+    )
+    assert config.model.api_key == key
+    assert config.model.api_key_env == PROVIDER["api_key_env"]
+    assert config.model.model == PROVIDER["model"]
+    assert config.model.base_url == PROVIDER["base_url"]
+    assert "PROVIDER_API_KEY" not in os.environ
+    assert key not in repr(config)
+    with pytest.raises(ConfigError):
+        HarnessConfig.from_env({"LLM_PROVIDER_FILE": str(path)})
 
 
 def test_explicit_env_mapping_is_isolated_from_os_environ_and_dotenv(tmp_path, monkeypatch):
@@ -920,6 +972,41 @@ def test_from_env_loads_worker_profile_models_with_distinct_keys(tmp_path):
     assert cfg.worker_model_for("prof_b").api_key_env == "KEY_B"
     assert cfg.worker_model_for("unknown") is cfg.model
     assert cfg.model.model == "worker-model"
+
+
+def test_runtime_profile_key_is_scoped_and_not_persisted_in_config_repr(tmp_path):
+    worker, a, b, env = _profile_setup(tmp_path)
+    original_env = dict(env)
+    cfg = HarnessConfig.from_env(
+        env,
+        provider_file=worker,
+        worker_profile_provider_files={"prof_a": a, "prof_b": b},
+        worker_profile_api_key_overrides={"prof_a": "runtime-only-a"},
+    )
+    assert cfg.worker_model_for("prof_a").api_key == "runtime-only-a"
+    assert cfg.worker_model_for("prof_b").api_key == "kb"
+    assert cfg.model.api_key == "kw"
+    assert env == original_env
+    assert "runtime-only-a" not in repr(cfg)
+
+
+def test_same_profile_provider_file_keeps_distinct_runtime_keys(tmp_path):
+    worker, a, _, env = _profile_setup(tmp_path)
+    cfg = HarnessConfig.from_env(
+        env,
+        provider_file=worker,
+        worker_profile_provider_files={"prof_a": a, "prof_b": a},
+        worker_profile_api_key_overrides={"prof_a": "runtime-a", "prof_b": "runtime-b"},
+    )
+    assert cfg.worker_model_for("prof_a").api_key == "runtime-a"
+    assert cfg.worker_model_for("prof_b").api_key == "runtime-b"
+    with pytest.raises(ConfigError, match="unselected profile"):
+        HarnessConfig.from_env(
+            env,
+            provider_file=worker,
+            worker_profile_provider_files={"prof_a": a},
+            worker_profile_api_key_overrides={"prof_b": "must-not-be-used"},
+        )
 
 
 def test_identical_profile_provider_is_kept_with_its_own_provider_file(tmp_path):

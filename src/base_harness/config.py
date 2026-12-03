@@ -1,7 +1,8 @@
 """하네스 설정.
 
 모델 설정은 strict provider-1 JSON에서만 읽는다. 환경 변수(`.env` 지원)는 비밀값,
-HARNESS_* 설정, provider 선택자(`LLM_PROVIDER_FILE`, 역할별 `LLM_PLANNER_PROVIDER_FILE` /
+HARNESS_*·LABBIT_XSS_FIRE_* 설정, provider 선택자(`LLM_PROVIDER_FILE`,
+역할별 `LLM_PLANNER_PROVIDER_FILE` /
 `LLM_WORKER_PROVIDER_FILE`)만 제공한다. 기본값은 이 파일에만 둔다.
 다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정 객체를 주입받는다.
 """
@@ -85,6 +86,16 @@ def read_e2e_secret(name: str) -> str | None:
     return os.environ.get(name)
 
 
+def read_xss_fire_db_path() -> str:
+    """Read the collector, worker, and UI shared database setting."""
+    return os.environ.get("LABBIT_XSS_FIRE_DB", "runs/xss-fires.sqlite3")
+
+
+def read_xss_fire_public_base_url() -> str:
+    """Read the collector's advertised URL for displaying issued probes."""
+    return os.environ.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+
+
 def claude_code_environment() -> dict[str, str]:
     """Keep executable discovery, native sign-in paths, and OS keyring access."""
     names = (
@@ -136,7 +147,7 @@ class ModelConfig:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
             object.__setattr__(self, "max_output_tokens", None)
 
-        where = f"provider file {self.provider_file!r} " if self.provider_file else ""
+        where = f"provider file {self.provider_file} " if self.provider_file else ""
         if type(self.supports_tool_choice_none) is not bool:
             raise ConfigError(f"{where}supports_tool_choice_none must be a boolean")
         if self.prompt_cache_key is not None:
@@ -286,6 +297,10 @@ class HarnessConfig:
         default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
     )
     enable_labbit_e2e_login: bool = field(default=False, kw_only=True)
+    xss_fire_public_base_url: str = field(default="", kw_only=True)
+    xss_fire_db_path: Path = field(
+        default=Path("runs/xss-fires.sqlite3"), kw_only=True
+    )
     # Planner-only override. `None` means the planner uses `model`, which is always the
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
@@ -332,28 +347,35 @@ class HarnessConfig:
         *,
         dotenv_path: Path | None = None,
         provider_file: str | os.PathLike[str] | None = None,
+        api_key_override: str | None = None,
         planner_provider_file: str | os.PathLike[str] | None = None,
         worker_provider_file: str | os.PathLike[str] | None = None,
+        planner_api_key_override: str | None = None,
+        worker_api_key_override: str | None = None,
         role: ProviderRole = "both",
         worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
+        worker_profile_api_key_overrides: Mapping[str, str] | None = None,
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
         `env=None`이면 `.env`를 덮어쓰지 않고 읽은 뒤(프로세스 환경이 우선) `os.environ`을
         읽는다. `env`를 주면 그 매핑만 읽는다(`.env`와 `os.environ` 모두 무시). 모델 설정은
         provider JSON에서만 오며, 비어 있지 않은 레거시 LLM_* 모델 변수는 오류다.
-
         Provider files are chosen per role by `resolve_role_provider_files` (arguments are
         one layer above the environment: `arg_R > arg_shared > LLM_<R>_PROVIDER_FILE >
         LLM_PROVIDER_FILE`). `role="both"` loads both roles; `model` is the worker and
         `planner_model` is set only when the planner configuration differs by value.
         `role="planner"`/`"worker"` resolves and loads only that role and returns it as
         `model` with `planner_model=None`.
+        API key overrides are in-memory for this run only. Role-specific overrides take
+        precedence over the shared `api_key_override`; environment variables are unchanged.
 
         `worker_profile_provider_files` (`{profile_id: provider file}`, `role="both"` only)
         loads one provider per worker profile into `worker_profile_models`. Every declared
         profile is kept with its own `provider_file`, even when its configuration equals the
         worker's. Profile ids are validated before any provider file is opened.
+        `worker_profile_api_key_overrides` supplies in-memory keys for selected profile
+        providers; the keys are not stored in the resulting provider selection records.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -370,8 +392,12 @@ class HarnessConfig:
             provider_file=provider_file,
             planner_provider_file=planner_provider_file,
             worker_provider_file=worker_provider_file,
+            api_key_override=api_key_override,
+            planner_api_key_override=planner_api_key_override,
+            worker_api_key_override=worker_api_key_override,
             role=role,
             worker_profile_provider_files=worker_profile_provider_files,
+            worker_profile_api_key_overrides=worker_profile_api_key_overrides,
         )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
@@ -379,6 +405,37 @@ class HarnessConfig:
         enable_labbit_e2e = env.get("HARNESS_ENABLE_LABBIT_E2E_LOGIN", "0").strip()
         if enable_labbit_e2e not in {"0", "1"}:
             raise ConfigError("HARNESS_ENABLE_LABBIT_E2E_LOGIN must be 0 or 1")
+        xss_fire_base = env.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+        if xss_fire_base:
+            try:
+                fire_url = urlsplit(xss_fire_base)
+                valid_port = fire_url.port is None or fire_url.port > 0
+            except ValueError as exc:
+                raise ConfigError("LABBIT_XSS_FIRE_PUBLIC_BASE_URL is invalid") from exc
+            if (
+                any(ord(character) < 32 for character in xss_fire_base)
+                or any(character.isspace() for character in xss_fire_base)
+                or fire_url.scheme not in {"http", "https"}
+                or not fire_url.hostname
+                or not valid_port
+                or fire_url.username is not None
+                or fire_url.password is not None
+                or fire_url.path not in {"", "/"}
+                or fire_url.query
+                or fire_url.fragment
+                or (
+                    fire_url.scheme == "http"
+                    and fire_url.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+                )
+            ):
+                raise ConfigError(
+                    "LABBIT_XSS_FIRE_PUBLIC_BASE_URL must be an HTTPS origin "
+                    "or a local HTTP origin"
+                )
+            xss_fire_base = xss_fire_base.rstrip("/")
+        xss_fire_db = env.get("LABBIT_XSS_FIRE_DB", "runs/xss-fires.sqlite3").strip()
+        if not xss_fire_db:
+            raise ConfigError("LABBIT_XSS_FIRE_DB must not be blank")
         raw_credentials: dict[str, tuple[str, str]] = {}
         reserved_suffix_ids: list[str] = []
         for name, value in env.items():
@@ -479,6 +536,8 @@ class HarnessConfig:
             planner_model=planner_model,
             login_credentials=MappingProxyType(login_credentials),
             enable_labbit_e2e_login=enable_labbit_e2e == "1",
+            xss_fire_public_base_url=xss_fire_base,
+            xss_fire_db_path=Path(xss_fire_db),
             worker_profile_models=profile_models,
         )
 
@@ -612,9 +671,11 @@ def selected_role_provider_file(
     return selection[role]
 
 
-def _load_role(path: Path, env: Mapping[str, str], role: str) -> ModelConfig:
+def _load_role(
+    path: Path, env: Mapping[str, str], role: str, *, api_key_override: str | None = None
+) -> ModelConfig:
     try:
-        return load_model_config(path, env)
+        return load_model_config(path, env, api_key_override=api_key_override)
     except RoleProviderConfigError:
         raise
     except ConfigError as exc:
@@ -628,8 +689,12 @@ def _load_role_models(
     provider_file: str | os.PathLike[str] | None,
     planner_provider_file: str | os.PathLike[str] | None,
     worker_provider_file: str | os.PathLike[str] | None,
+    api_key_override: str | None,
+    planner_api_key_override: str | None,
+    worker_api_key_override: str | None,
     role: ProviderRole,
     worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
+    worker_profile_api_key_overrides: Mapping[str, str] | None = None,
 ) -> tuple[ModelConfig, ModelConfig | None, dict[str, ModelConfig]]:
     """Return `(model, planner_model, worker_profile_models)` for `HarnessConfig`.
 
@@ -639,8 +704,21 @@ def _load_role_models(
     profile_files = dict(worker_profile_provider_files or {})
     if profile_files and role != "both":
         raise ConfigError("worker_profile_provider_files requires role='both'")
+    if worker_profile_api_key_overrides is not None and not isinstance(
+        worker_profile_api_key_overrides, Mapping
+    ):
+        raise ConfigError("worker_profile_api_key_overrides must be a mapping")
+    profile_keys = dict(worker_profile_api_key_overrides or {})
+    if profile_keys and role != "both":
+        raise ConfigError("worker_profile_api_key_overrides requires role='both'")
     for profile_id in profile_files:
         _check_worker_profile_id(profile_id)
+    for profile_id, key in profile_keys.items():
+        _check_worker_profile_id(profile_id)
+        if profile_id not in profile_files:
+            raise ConfigError("worker_profile_api_key_overrides has an unselected profile")
+        if not isinstance(key, str) or not key:
+            raise ConfigError("worker_profile_api_key_overrides requires non-empty keys")
     selections = resolve_role_provider_files(
         env,
         provider_file=provider_file,
@@ -648,38 +726,55 @@ def _load_role_models(
         worker_provider_file=worker_provider_file,
         role=role,
     )
+    planner_key = (
+        planner_api_key_override if planner_api_key_override is not None else api_key_override
+    )
+    worker_key = (
+        worker_api_key_override
+        if worker_api_key_override is not None else api_key_override
+    )
     if role != "both":
-        return _load_role(selections[role][0], env, role), None, {}
+        key = planner_key if role == "planner" else worker_key
+        return _load_role(selections[role][0], env, role, api_key_override=key), None, {}
     planner_path, worker_path = selections["planner"][0], selections["worker"][0]
-    if planner_path == worker_path:
+    if planner_path == worker_path and planner_key == worker_key:
         # Same selection: load once and report a failure once, without a role prefix.
-        worker_cfg, planner_cfg = _load_role(worker_path, env, "both"), None
+        worker_cfg = _load_role(worker_path, env, "both", api_key_override=worker_key)
+        planner_cfg = None
     else:
-        loaded_planner = _load_role(planner_path, env, "planner")
-        worker_cfg = _load_role(worker_path, env, "worker")
+        loaded_planner = _load_role(
+            planner_path, env, "planner", api_key_override=planner_key
+        )
+        worker_cfg = _load_role(worker_path, env, "worker", api_key_override=worker_key)
         # Value equality (wire-relevant fields only) decides whether the roles really differ.
         planner_cfg = None if loaded_planner == worker_cfg else loaded_planner
-    return worker_cfg, planner_cfg, _load_profile_models(profile_files, env)
+    return worker_cfg, planner_cfg, _load_profile_models(profile_files, env, profile_keys)
 
 
 def _load_profile_models(
-    profile_files: Mapping[str, str | os.PathLike[str]], env: Mapping[str, str]
+    profile_files: Mapping[str, str | os.PathLike[str]],
+    env: Mapping[str, str],
+    api_key_overrides: Mapping[str, str],
 ) -> dict[str, ModelConfig]:
-    """Load each profile's provider in sorted id order (one read per distinct path)."""
+    """Load profile providers in sorted id order, caching by path and temporary key."""
     loaded: dict[str, ModelConfig] = {}
-    cache: dict[str, ModelConfig] = {}
+    cache: dict[tuple[str, str | None], ModelConfig] = {}
     for profile_id in sorted(profile_files):
         path = os.fspath(profile_files[profile_id])
-        if path not in cache:
+        key_override = api_key_overrides.get(profile_id)
+        cache_key = (path, key_override)
+        if cache_key not in cache:
             try:
-                cache[path] = load_model_config(path, env)
+                cache[cache_key] = load_model_config(
+                    path, env, api_key_override=key_override
+                )
             except ConfigError as exc:
                 raise RoleProviderConfigError(
                     "worker_profile",
                     f"worker profile {profile_id!r} provider: {exc}",
                     profile_id=profile_id,
                 ) from exc
-        loaded[profile_id] = cache[path]
+        loaded[profile_id] = cache[cache_key]
     return loaded
 
 
@@ -717,22 +812,33 @@ def _invalid_json_constant(value: str) -> object:
     raise _StrictJSONError(f"non-finite number {value!r} is not valid")
 
 
-def load_model_config(provider_file: str | os.PathLike[str], env: Mapping[str, str]) -> ModelConfig:
-    """유일한 strict provider-1 파서. 비밀값은 env[api_key_env]에서만 읽는다."""
+def load_model_config(
+    provider_file: str | os.PathLike[str],
+    env: Mapping[str, str],
+    *,
+    api_key_override: str | None = None,
+) -> ModelConfig:
+    """유일한 strict provider-1 파서. 비밀값은 실행 override 또는 env에서 읽는다."""
     path = str(provider_file)
-    where = f"provider file {path!r}"
+    where = f"provider file {path}"
     try:
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise ConfigError(f"{where} not found") from exc
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"{where} cannot be read: {exc}") from exc
-    return parse_model_config(text, env, source=path)
+    return parse_model_config(text, env, source=path, api_key_override=api_key_override)
 
 
-def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> ModelConfig:
+def parse_model_config(
+    text: str,
+    env: Mapping[str, str],
+    *,
+    source: str,
+    api_key_override: str | None = None,
+) -> ModelConfig:
     """Validate provider-1 contents already obtained by the caller."""
-    where = f"provider file {source!r}"
+    where = f"provider file {source}"
     try:
         document = json.loads(
             text,
@@ -770,7 +876,7 @@ def parse_model_config(text: str, env: Mapping[str, str], *, source: str) -> Mod
     api_key_env = _provider_string(document, where, "api_key_env")
     if not _ENV_NAME.fullmatch(api_key_env):
         raise ConfigError(f"{where} api_key_env must be an environment variable name")
-    api_key = env.get(api_key_env)
+    api_key = api_key_override if api_key_override is not None else env.get(api_key_env)
     if api_key is None or not api_key.strip():
         raise ConfigError(
             f"{where}: environment variable {api_key_env!r} named by api_key_env "

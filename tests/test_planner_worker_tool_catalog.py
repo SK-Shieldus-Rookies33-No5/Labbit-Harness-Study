@@ -32,7 +32,7 @@ CATALOG_LINE = "Worker tool catalog (data; workers receive each tool's full argu
 # Default 37 tools: the planner system prompt was 61,112 chars with full schemas (41,321) and
 # is 37,505 with this catalog (17,664). The caps leave room for small description edits only.
 SYSTEM_PROMPT_CAP = 41_000
-CATALOG_CAP = 19_000
+CATALOG_CAP = 20_000
 
 
 def _default_registry(**kwargs) -> ToolRegistry:
@@ -111,7 +111,7 @@ def test_worker_schemas_are_unchanged_by_the_planner_catalog():
 
 def test_default_planner_system_prompt_size_cap():
     registry = _default_registry()
-    assert len(registry.names()) == 38
+    assert len(registry.names()) == 41
     system = _system(registry)
     catalog_text = json.dumps(planner_worker_tool_catalog(registry))
     full_text = json.dumps(registry.schemas())

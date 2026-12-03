@@ -136,10 +136,16 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 전용 브라우저 로그인부터 시작하는 한 URL 실행기는
 `PYTHONPATH=src .venv/bin/python examples/check_xss_auto.py 'https://approved.example.test/search?q=test'`다.
 
+관리형 XSS 발화 기능은 별도 수집기에서 지연 실행 콜백과 화면 증거를 보존한다.
+워커의 `xss_fire_issue`·`xss_fire_bind`·`xss_fire_poll`, 수집기 실행법,
+DOM·쿠키·화면 증거의 조회와 한계는
+[`docs/xss/managed-fire-collector.md`](docs/xss/managed-fire-collector.md)를 본다.
+
 ### 모델 설정: provider JSON 전용
 
 모델 설정은 오직 strict `provider-1` JSON 파일에서만 읽는다. `.env`/환경 변수에는
-비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, 그리고 JSON 경로 선택자
+비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, `LABBIT_XSS_FIRE_*` 수집기 설정,
+그리고 JSON 경로 선택자
 `LLM_PROVIDER_FILE`(공통 기본), `LLM_PLANNER_PROVIDER_FILE`, `LLM_WORKER_PROVIDER_FILE`만 둔다.
 
 | 필드 | 필수 | 기본값/동작 |
@@ -196,6 +202,13 @@ python-dotenv `find_dotenv`로 찾는데(`base_harness/config.py` 디렉터리�
 CWD 기준이 아님), `dotenv_path=`로 파일을 직접 지정할 수 있다. 이미 설정된 프로세스
 환경이 `.env`보다 우선한다. `from_env(env_mapping)`처럼 명시 매핑을 넘기면 그
 매핑만 읽고 `.env`와 `os.environ`은 읽지 않는다(격리).
+
+UI 작업 서버에서는 `시스템 → LLM → 해당 제공자 → API 키 입력`으로 키를 적용할 수도 있다.
+이 키는 제공자 ID별로 작업 서버 메모리에만 보관하며 서버 재시작 시 사라진다. 해당
+제공자의 UI 점검 실행과 모델 목록 조회에는 화면에서 적용한 키가 환경변수 키보다
+우선한다. 제공자 주소나 키 환경변수 이름을 바꾸거나 제공자를 삭제하면 메모리 키도
+해제한다. `providers/*.json`, 실행 기록, 제공자 조회 응답에는 키 값이 기록되지 않는다.
+CLI 실행은 기존대로 환경변수 또는 `.env`의 키를 사용한다.
 
 ```dotenv
 LLM_PROVIDER_FILE=providers/basalt.json
