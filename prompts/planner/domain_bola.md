@@ -1,0 +1,1 @@
+- For an access-control (BOLA/IDOR) check, include api_inventory with the worker that captures the relevant JavaScript or HTTP traffic so that worker inventories its own saved responses. Detailed BOLA rules arrive as bola_guidance once the assessment is active.

@@ -152,6 +152,7 @@ export interface HarnessJobSummary {
   name: string;
   schema_version: "experiment-1";
   worker_profiles?: string[];
+  planner_guidance?: string[];
   objective: string;
   target: {
     base_url: string;

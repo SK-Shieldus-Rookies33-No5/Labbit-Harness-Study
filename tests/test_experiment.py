@@ -1471,3 +1471,116 @@ def test_intent_count_budgets_still_reject_non_positive_or_non_integer(
 def test_other_budget_upper_bounds_are_unchanged(tmp_path):
     with pytest.raises(ExperimentError, match=r"out of range \[1, 16\]"):
         load_experiment(write(tmp_path, mutated(budgets={"max_concurrency": 17})))
+
+
+def test_planner_guidance_schema_validation_and_propagation(tmp_path):
+    cfg = load_experiment(write(tmp_path, mutated(planner_guidance=["sqli", "xss"])))
+    assert cfg.planner_guidance == ("sqli", "xss")
+    assert cfg.to_dict()["planner_guidance"] == ["sqli", "xss"]
+
+    plain = load_experiment(write(tmp_path, BASE, "plain.json"))
+    assert plain.planner_guidance == ()
+    assert "planner_guidance" not in plain.to_dict()
+
+    for idx, (bad_value, needle) in enumerate(
+        [
+            ([], "array of 1..50"),
+            ("sqli", "array of 1..50"),
+            (["unknown"], "unknown planner guidance"),
+            (["sqli", "sqli"], "must not repeat"),
+        ]
+    ):
+        with pytest.raises(ExperimentError, match=needle) as caught:
+            load_experiment(write(tmp_path, mutated(planner_guidance=bad_value), f"bad{idx}.json"))
+        assert "$.planner_guidance" in str(caught.value)
+
+    # Cross-validation against narrowed worker_profiles (general-only still allows any family).
+    general_only = load_experiment(
+        write(tmp_path, mutated(worker_profiles=["general"], planner_guidance=["sqli"]), "gen.json")
+    )
+    assert general_only.planner_guidance == ("sqli",)
+    for idx, profiles in enumerate([["xss_proof"], ["general", "sqli_proof"]]):
+        with pytest.raises(ExperimentError, match=r"\$\.worker_profiles.*bola_idor"):
+            load_experiment(
+                write(
+                    tmp_path,
+                    mutated(worker_profiles=profiles, planner_guidance=["bola"]),
+                    f"mismatch{idx}.json",
+                )
+            )
+
+    from base_harness.types import declared_planner_guidance
+
+    assert declared_planner_guidance({"planner_guidance": "sqli,bogus,bola"}) == frozenset(
+        {"sqli", "bola"}
+    )
+
+    seen_payloads: list[dict] = []
+
+    class Capturing(Scripted):
+        def complete(self, messages, tools):
+            try:
+                parsed = json.loads(messages[-1].content)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and "round_index" in parsed:
+                seen_payloads.append(parsed)
+            return super().complete(messages, tools)
+
+    neutral = load_experiment(
+        write(
+            tmp_path,
+            mutated(
+                objective="Run the configured read-only check on {base_url}/api/items.",
+                worker_profiles=["general"],
+                planner_guidance=["sqli"],
+            ),
+            "neutral.json",
+        )
+    )
+    result = run_experiment(
+        neutral, capture_model_exchanges=False, model=Capturing(), out_dir=tmp_path / "out"
+    )
+    assert seen_payloads
+    assert "sqli_guidance" in seen_payloads[0]
+    archived = RunDB(result.run_dir / "run.sqlite3")
+    metadata = json.loads(archived.report(result.run_id, "json"))["objective"]["metadata"]
+    assert metadata["planner_guidance"] == "sqli"
+
+
+def test_lab_sqli_one_api_general_uses_planner_guidance_without_sqli_objective_keywords():
+    from base_harness.planner.iterative import _SQLI_OBJECTIVE
+
+    for filename in ("lab-sqli-one-api-general.json", "lab-sqli-one-api.json"):
+        cfg = load_experiment(ROOT / "experiments" / filename)
+        assert cfg.planner_guidance == ("sqli",)
+        assert _SQLI_OBJECTIVE.search(cfg.objective) is None
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_guidance", "forbidden_phrases"),
+    [
+        # bank-sqli retains real runtime IDs (credential_id sqli, sqli_proof, sqlmap_sqli_scan)
+        # while dropping offensive prose and declaring planner_guidance explicitly.
+        ("bank-sqli.json", ("sqli",), ("SQL injection", "SQLi probing", "SQL dialect")),
+        ("bank-idor-bola.json", ("bola",), ("BOLA", "IDOR")),
+        ("bank-idor-bola-coverage.json", ("bola",), ("BOLA", "IDOR")),
+        ("bank-file-download.json", ("file_download",), ("path traversal",)),
+    ],
+)
+def test_shipped_experiments_declare_planner_guidance_with_neutral_objectives(
+    tmp_path, filename, expected_guidance, forbidden_phrases
+):
+    path = ROOT / "experiments" / filename
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if "private_tools" in raw:
+        # Keep the test offline even when ./setup.sh has not installed .local-tools/sqlmap.
+        stub = tmp_path / "sqlmap.py"
+        stub.write_text("# fixture\n", encoding="utf-8")
+        raw["private_tools"]["sqlmap_sqli_scan"]["executable"] = str(stub)
+        path = write(tmp_path, raw, filename)
+    cfg = load_experiment(path)
+    assert cfg.planner_guidance == expected_guidance
+    lowered = cfg.objective.lower()
+    for phrase in forbidden_phrases:
+        assert phrase.lower() not in lowered, (filename, phrase)

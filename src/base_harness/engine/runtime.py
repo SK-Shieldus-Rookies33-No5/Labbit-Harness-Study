@@ -107,6 +107,7 @@ from base_harness.types import (
     ToolStatus,
     VulnerabilityRecord,
     WorkerExecutionArtifact,
+    declared_planner_guidance,
     fit_intents_to_budget,
     needs_auth_assessment,
     redact_event_data,
@@ -782,7 +783,9 @@ class ExplorationEngine:
                     )
                     pending = _pending_bola_candidates(acc) if bola_active else ()
                     inventory_pending = (
-                        inventory_gaps(acc.build_state(), objective_spec.objective)
+                        inventory_gaps(
+                            acc.build_state(), objective_spec.objective, declared=True
+                        )
                         if bola_active else ()
                     )
                     open_work = pending + tuple(
@@ -2414,7 +2417,10 @@ def _selected_bola_assessment_active(spec: ObjectiveSpec, state: ExplorationStat
     selected = spec.metadata.get("scan_profiles")
     if selected is not None and "bola_idor" not in decode_scan_profiles(selected):
         return False
-    return bola_assessment_active(state, spec.objective)
+    return (
+        "bola" in declared_planner_guidance(spec.metadata)
+        or bola_assessment_active(state, spec.objective)
+    )
 
 
 def _coverage_ledger(acc: Any, scope: Any) -> BolaLedger:
@@ -2518,7 +2524,7 @@ def _record_bola_omissions(
                 detail,
             )
     for intent_id, worker_id, transaction_id, url in inventory_gaps(
-        acc.build_state(), spec.objective
+        acc.build_state(), spec.objective, declared=True
     ):
         key = (f"{worker_id}:{transaction_id}", "bola_inventory_unfinished")
         if key not in existing:

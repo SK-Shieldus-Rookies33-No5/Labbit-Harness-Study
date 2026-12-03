@@ -12,6 +12,7 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 from base_harness.bola_coverage import (
+    BOLA_OBJECTIVE_RE,
     approved_discovery_get_source_ready,
     bola_assessment_active,
     candidate_attempts,
@@ -71,6 +72,7 @@ from base_harness.types import (
     ToolContext,
     ToolResult,
     ToolStatus,
+    declared_planner_guidance,
     discovery_followers,
     discovery_records,
     to_jsonable,
@@ -468,9 +470,14 @@ def _coverage_status(ledger: Any, state: ExplorationState) -> dict[str, Any]:
     }
 
 
+def _declared_planner_guidance(spec: ObjectiveSpec) -> frozenset[str]:
+    return declared_planner_guidance(spec.metadata)
+
+
 def _bola_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
     return bool(
-        bola_scope(spec) is not None
+        "bola" in _declared_planner_guidance(spec)
+        or bola_scope(spec) is not None
         or bola_assessment_active(state, spec.objective)
         or _prior_work_uses(
             state,
@@ -499,7 +506,8 @@ _XSS_OBJECTIVE = re.compile(
 
 def _xss_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
     return bool(
-        spec.metadata.get("goal_kind") == "xss_execution"
+        "xss" in _declared_planner_guidance(spec)
+        or spec.metadata.get("goal_kind") == "xss_execution"
         or spec.metadata.get("xss_browser") == "enabled"
         or any(rule.producer == "xss_verifier" for rule in spec.criteria.rules)
         or _XSS_OBJECTIVE.search(spec.objective)
@@ -531,8 +539,12 @@ def _sqli_tool(name: str) -> bool:
 
 
 def _sqli_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
-    return bool(_SQLI_OBJECTIVE.search(spec.objective)) or _prior_work_uses(
-        state, profiles=frozenset({"sqli_proof", "sqli_exposure"}), tool=_sqli_tool,
+    return (
+        "sqli" in _declared_planner_guidance(spec)
+        or bool(_SQLI_OBJECTIVE.search(spec.objective))
+        or _prior_work_uses(
+            state, profiles=frozenset({"sqli_proof", "sqli_exposure"}), tool=_sqli_tool,
+        )
     )
 
 
@@ -550,7 +562,8 @@ _FILE_DOWNLOAD_OBJECTIVE = re.compile(
 
 def _file_download_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
     return bool(
-        spec.metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
+        "file_download" in _declared_planner_guidance(spec)
+        or spec.metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
         or any(rule.producer == "file_download_verifier" for rule in spec.criteria.rules)
         or _FILE_DOWNLOAD_OBJECTIVE.search(spec.objective)
         or _prior_work_uses(
@@ -559,6 +572,52 @@ def _file_download_guidance_active(spec: ObjectiveSpec, state: ExplorationState)
             tool=lambda name: name.startswith("file_download_"),
         )
     )
+
+
+def _scan_profile_set(spec: ObjectiveSpec) -> frozenset[str]:
+    # Read comma-separated scan_profiles metadata directly without importing scan_selection.
+    raw = spec.metadata.get("scan_profiles", "")
+    if not raw:
+        return frozenset()
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _domain_procedures_text(spec: ObjectiveSpec) -> str:
+    """Run-fixed domain procedure bullets for messages[0] (never depends on mutable state)."""
+    declared = _declared_planner_guidance(spec)
+    scan_profiles = _scan_profile_set(spec)
+    parts: list[str] = []
+    if (
+        "bola" in declared
+        or "bola_idor" in scan_profiles
+        or bola_scope(spec) is not None
+        or BOLA_OBJECTIVE_RE.search(spec.objective)
+    ):
+        parts.append(load_prompt("planner/domain_bola.md"))
+    if (
+        "file_download" in declared
+        or "file_download_proof" in scan_profiles
+        or spec.metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
+        or any(rule.producer == "file_download_verifier" for rule in spec.criteria.rules)
+        or _FILE_DOWNLOAD_OBJECTIVE.search(spec.objective)
+    ):
+        parts.append(load_prompt("planner/domain_file_download.md"))
+    if (
+        "xss" in declared
+        or "xss_proof" in scan_profiles
+        or spec.metadata.get("goal_kind") == "xss_execution"
+        or spec.metadata.get("xss_browser") == "enabled"
+        or any(rule.producer == "xss_verifier" for rule in spec.criteria.rules)
+        or _XSS_OBJECTIVE.search(spec.objective)
+    ):
+        parts.append(load_prompt("planner/domain_xss.md"))
+    if (
+        "sqli" in declared
+        or "sqli_proof" in scan_profiles
+        or _SQLI_OBJECTIVE.search(spec.objective)
+    ):
+        parts.append(load_prompt("planner/domain_sqli.md"))
+    return ("\n".join(parts) + "\n") if parts else ""
 
 
 def _has_transformed_e2e(state: ExplorationState) -> bool:
@@ -600,13 +659,14 @@ def build_decision_messages(
         "planner/iterative_system.md",
         permission_tools=permission_tools_text(),
         planner_instruction=planner_instruction,
-        # Fixed for the whole run: required_work comes from the run's configuration.
+        # Fixed for the whole run: required_work and domain_procedures depend only on spec.
         required_work_terminal=(
             load_prompt("planner/required_work_terminal.md") + "\n" if spec.required_work else ""
         ),
         required_work_decision=(
             load_prompt("planner/required_work_decision.md") + "\n" if spec.required_work else ""
         ),
+        domain_procedures=_domain_procedures_text(spec),
         schema=json.dumps(schema),
         worker_tool_catalog=json.dumps([
             entry for entry in planner_worker_tool_catalog(catalog)
@@ -776,7 +836,14 @@ def build_decision_messages(
           or approved_discovery_get_source_ready(
               candidate, bola_discovery_registry
           )))[:3]
-    bola_js_gaps = inventory_gaps(state, spec.objective, declared=coverage_ledger is not None)
+    bola_js_gaps = inventory_gaps(
+        state,
+        spec.objective,
+        declared=(
+            coverage_ledger is not None
+            or "bola" in _declared_planner_guidance(spec)
+        ),
+    )
     prior_summaries = []
     incomplete_ids = frozenset(_blocking_incomplete(state))
     for summary, partial_count in zip(

@@ -237,6 +237,24 @@ export function ExperimentConfigSheet({
     if (!legacyUnrestricted || scanProfilesTouched) payload.worker_profiles = scanProfiles;
     // Keep a selection that includes general (set in the experiment file) when untouched.
     else if (job?.worker_profiles) payload.worker_profiles = job.worker_profiles;
+    if (job?.planner_guidance?.length) {
+      const effectiveProfiles = payload.worker_profiles as string[] | undefined;
+      const requiredProfile: Record<string, string> = {
+        bola: "bola_idor",
+        xss: "xss_proof",
+        sqli: "sqli_proof",
+        file_download: "file_download_proof",
+      };
+      const isGeneralOnly =
+        effectiveProfiles?.length === 1 && effectiveProfiles[0] === "general";
+      const keptGuidance =
+        !effectiveProfiles || isGeneralOnly
+          ? job.planner_guidance
+          : job.planner_guidance.filter((family) =>
+              effectiveProfiles.includes(requiredProfile[family] ?? ""),
+            );
+      if (keptGuidance.length > 0) payload.planner_guidance = keptGuidance;
+    }
     if (!isEdit) payload.job_id = jobId;
     const providerId = str("provider_id");
     if (providerId) payload.provider_id = providerId;

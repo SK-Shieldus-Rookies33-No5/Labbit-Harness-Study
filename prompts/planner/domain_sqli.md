@@ -1,0 +1,1 @@
+- When the objective concerns SQLi, assign source/config review before any live probe. Detailed SQLi rules arrive as sqli_guidance.

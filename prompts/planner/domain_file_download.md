@@ -1,0 +1,1 @@
+- For an attachment or file-download check, assign discovery and authentication first, and assign the proof work only after an attachment download route has been observed. Detailed rules arrive as file_download_guidance.

@@ -104,10 +104,10 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     budgets = compute_budgets(spec, state, None, None, None)
     messages = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)
     prompt = messages[0].content
-    # SQLi detail moved to the conditional user-payload key; the system prompt keeps the gate.
+    # Domain procedures are injected only for active domains; a generic run omits them.
     assert load_prompt("planner/sqli_guidance.md") not in prompt
     assert "sqli_guidance" not in json.loads(messages[1].content)
-    assert "When the objective concerns SQLi, assign source/config review" in prompt
+    assert "When the objective concerns SQLi, assign source/config review" not in prompt
     assert "assign a stable session_id" in prompt
     assert "Before assigning an HTTP tool, include permission_requests" in prompt
     assert "within the configured allowed_hosts" in prompt
@@ -116,7 +116,7 @@ def test_iterative_decision_system_prompt_includes_permission_contract(planner_t
     assert requests["items"]["properties"]["method"]["enum"] == [
         "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"
     ]
-    assert prompt.count(XSS_PLANNER_RULE) == 1
+    assert prompt.count(XSS_PLANNER_RULE) == 0
     assert schema["properties"]["intents"]["items"]["properties"]["candidate_id"]
 
 
@@ -640,13 +640,17 @@ def test_iterative_system_prompt_is_sectioned_with_rules_before_schema():
     assert "report the gap as REVIEW instead of assigning it" not in permissions
     assert "is approved only as its own exact-URL request with max_calls=1" in permissions
     assert "Permission requests are only for {{permission_tools}}." in permissions
-    # Domain detail is conditional user-payload guidance; no domain placeholder remains.
+    # Domain procedures and guidance are conditional; the raw template keeps only the slot.
     assert "{{sqli_guidance}}" not in raw
     domain = raw[raw.index("## Domain procedures"):schema_at]
-    assert "Detailed SQLi rules arrive as sqli_guidance." in domain
-    assert "Detailed BOLA rules arrive as bola_guidance" in domain
-    assert "Detailed XSS rules arrive as xss_guidance" in domain
-    assert "Detailed rules arrive as file_download_guidance." in domain
+    assert "{{domain_procedures}}" in domain
+    assert "Detailed SQLi rules arrive as sqli_guidance." in load_prompt("planner/domain_sqli.md")
+    assert "Detailed BOLA rules arrive as bola_guidance" in load_prompt("planner/domain_bola.md")
+    assert "Detailed XSS rules arrive as xss_guidance" in load_prompt("planner/domain_xss.md")
+    assert "Detailed rules arrive as file_download_guidance." in load_prompt(
+        "planner/domain_file_download.md"
+    )
+    assert (load_prompt("planner/domain_xss.md") + "\n").count(XSS_PLANNER_RULE) == 1
 
 
 def test_revise_permission_prompt_states_operation_choice_criteria():
@@ -1028,3 +1032,45 @@ def test_engagement_context_states_defensive_assessment_without_ownership_discla
         assert "defensive security assessment and remediation" in text
         assert "does not check who owns a host" not in text
         assert "allowlist" in text and "approval" in text and "budgets" in text
+
+
+@pytest.mark.parametrize(
+    ("family", "prompt_name"),
+    [
+        ("bola", "planner/domain_bola.md"),
+        ("file_download", "planner/domain_file_download.md"),
+        ("xss", "planner/domain_xss.md"),
+        ("sqli", "planner/domain_sqli.md"),
+    ],
+)
+def test_domain_procedures_render_only_for_active_domain_and_stay_run_fixed(family, prompt_name):
+    all_fragments = {
+        name: load_prompt(name)
+        for name in (
+            "planner/domain_bola.md",
+            "planner/domain_file_download.md",
+            "planner/domain_xss.md",
+            "planner/domain_sqli.md",
+        )
+    }
+    spec = ObjectiveSpec(
+        "Run the configured read-only check.",
+        metadata={"planner_guidance": family},
+    )
+    round1_state = ExplorationState(run_id="r1")
+    round2_state = ExplorationState(
+        run_id="r1",
+        round_index=1,
+        decisions=(PlannerDecision(1, PlannerAction.CONTINUE, "step", ()),),
+    )
+    sys1 = build_decision_messages(
+        spec, round1_state, _registry(), LoopLimits(), 1,
+        compute_budgets(spec, round1_state, None, None, None),
+    )[0].content
+    sys2 = build_decision_messages(
+        spec, round2_state, _registry(), LoopLimits(), 2,
+        compute_budgets(spec, round2_state, None, None, None),
+    )[0].content
+    assert sys1 == sys2
+    for name, fragment in all_fragments.items():
+        assert (fragment in sys1) is (name == prompt_name), (family, name)

@@ -89,6 +89,8 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
+    PLANNER_GUIDANCE_FAMILIES,
+    PLANNER_GUIDANCE_METADATA_KEY,
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
@@ -157,6 +159,8 @@ class ExperimentConfig:
     coverage_checks: Mapping[str, Any] | None = None
     # Worker profiles the run may use; None (field omitted) means every profile.
     worker_profiles: tuple[str, ...] | None = None
+    # Explicit domain guidance packs for the iterative planner (independent of objective wording).
+    planner_guidance: tuple[str, ...] = ()
     planner_provider_file: Path | None = None
     worker_provider_file: Path | None = None
     # `{profile_id: provider-1 path}` (absolute, key-sorted, read-only); empty when unset.
@@ -213,6 +217,10 @@ class ExperimentConfig:
             **(
                 {"worker_profiles": list(self.worker_profiles)}
                 if self.worker_profiles is not None else {}
+            ),
+            **(
+                {"planner_guidance": list(self.planner_guidance)}
+                if self.planner_guidance else {}
             ),
             "target": target,
             "budgets": c,
@@ -437,6 +445,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "private_tools",
             "worker_profiles",
             "scan_profiles",
+            "planner_guidance",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -633,6 +642,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
             file_download=file_download is not None, profile_files=worker_profile_files,
         )
+        planner_guidance = _load_planner_guidance(r, top, selected_profiles=selected_profiles)
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -681,7 +691,50 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         auth_header=auth_header,
         coverage_checks=coverage_checks,
         worker_profiles=selected_profiles,
+        planner_guidance=planner_guidance,
     )
+
+
+_GUIDANCE_REQUIRED_PROFILE = {
+    "bola": "bola_idor",
+    "xss": "xss_proof",
+    "sqli": "sqli_proof",
+    "file_download": "file_download_proof",
+}
+
+
+def _load_planner_guidance(
+    r: _Reader,
+    top: dict[str, Any],
+    *,
+    selected_profiles: tuple[str, ...] | None,
+) -> tuple[str, ...]:
+    """Validate optional `$.planner_guidance` family list against `worker_profiles`."""
+    if "planner_guidance" not in top:
+        return ()
+    path = "$.planner_guidance"
+    selected = r.strings(top["planner_guidance"], path)
+    allowed = set(PLANNER_GUIDANCE_FAMILIES)
+    for index, family in enumerate(selected):
+        if family not in allowed:
+            allowed_text = ", ".join(PLANNER_GUIDANCE_FAMILIES)
+            raise r.fail(
+                f"{path}[{index}]",
+                f"unknown planner guidance {family!r}; allowed: {allowed_text}",
+            )
+    if len(set(selected)) != len(selected):
+        raise r.fail(path, "must not repeat a guidance family")
+    # Omitted worker_profiles or ["general"] alone permits any family; once specialist profiles
+    # are narrowed, each declared guidance family requires its matching profile.
+    if selected_profiles is not None and selected_profiles != ("general",):
+        for family in selected:
+            needed = _GUIDANCE_REQUIRED_PROFILE[family]
+            if needed not in selected_profiles:
+                raise r.fail(
+                    "$.worker_profiles",
+                    f"must include {needed} because planner_guidance includes {family}",
+                )
+    return selected
 
 
 def _load_worker_profiles(
@@ -1411,6 +1464,10 @@ def run_experiment(
             **(
                 {"scan_profiles": encode_scan_profiles(cfg.scan_profiles)}
                 if cfg.scan_profiles is not None else {}
+            ),
+            **(
+                {PLANNER_GUIDANCE_METADATA_KEY: ",".join(cfg.planner_guidance)}
+                if cfg.planner_guidance else {}
             ),
             **({"criteria_approval": criteria_approval} if criteria_approval else {}),
             **coverage_metadata(cfg),

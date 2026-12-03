@@ -2784,3 +2784,114 @@ def test_withdrawn_tool_stays_withdrawn_after_validation_retry():
     assert executor.graph_reads() == [{}]
     # The retry attempt starts without capture_graph.
     assert [names for _m, names, _c in model.calls] == [["capture_graph"], [], []]
+
+
+@pytest.mark.parametrize(
+    ("family", "payload_key"),
+    [
+        ("bola", "bola_guidance"),
+        ("xss", "xss_guidance"),
+        ("sqli", "sqli_guidance"),
+        ("file_download", "file_download_guidance"),
+    ],
+)
+def test_planner_guidance_metadata_activates_without_objective_keywords(family, payload_key):
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    neutral_objective = "Run the configured read-only input-validation check on /api/catalog/items."
+    baseline_spec = ObjectiveSpec(neutral_objective)
+    baseline_state = ExplorationState("run")
+    baseline_payload = json.loads(
+        build_decision_messages(
+            baseline_spec,
+            baseline_state,
+            registry,
+            LoopLimits(),
+            1,
+            compute_budgets(baseline_spec, baseline_state, None, None, None),
+        )[1].content
+    )
+    assert payload_key not in baseline_payload
+
+    declared_spec = ObjectiveSpec(
+        neutral_objective, metadata={"planner_guidance": family}
+    )
+    declared_payload = json.loads(
+        build_decision_messages(
+            declared_spec,
+            baseline_state,
+            registry,
+            LoopLimits(),
+            1,
+            compute_budgets(declared_spec, baseline_state, None, None, None),
+        )[1].content
+    )
+    assert payload_key in declared_payload
+    assert declared_payload[payload_key]
+
+
+def test_bola_planner_guidance_activates_inventory_gaps_and_engine_gate():
+    from base_harness.engine.runtime import _selected_bola_assessment_active
+    from base_harness.types import BolaJsCapture
+
+    registry = ToolRegistry()
+    registry.register_all(specs([]))
+    neutral_objective = "Check account object access controls in the test environment."
+    js_summary = IntentExecutionSummary(
+        intent_id="discover",
+        worker_run_id="w-1",
+        round_index=1,
+        intent="discover",
+        target="https://bank.example/",
+        stop_reason=StopReason.COMPLETED,
+        final_text="fetched script",
+        steps=1,
+        tool_calls=1,
+        observed_js_captures=(
+            BolaJsCapture("tx-js-1", "https://bank.example/assets/app.js"),
+        ),
+    )
+    state = ExplorationState("run", round_index=1, summaries=(js_summary,))
+
+    plain_spec = ObjectiveSpec(neutral_objective)
+    plain_payload = json.loads(
+        build_decision_messages(
+            plain_spec,
+            state,
+            registry,
+            LoopLimits(),
+            2,
+            compute_budgets(plain_spec, state, None, None, None),
+        )[1].content
+    )
+    assert plain_payload["bola_inventory_gaps"] == []
+    assert not _selected_bola_assessment_active(plain_spec, state)
+
+    declared_spec = ObjectiveSpec(
+        neutral_objective, metadata={"planner_guidance": "bola"}
+    )
+    declared_payload = json.loads(
+        build_decision_messages(
+            declared_spec,
+            state,
+            registry,
+            LoopLimits(),
+            2,
+            compute_budgets(declared_spec, state, None, None, None),
+        )[1].content
+    )
+    assert declared_payload["bola_inventory_gaps"] == [
+        {
+            "source_intent_id": "discover",
+            "source_worker_run_id": "w-1",
+            "source_transaction_id": "tx-js-1",
+            "url": "https://bank.example/assets/app.js",
+        }
+    ]
+    assert _selected_bola_assessment_active(declared_spec, state)
+
+    excluded_spec = ObjectiveSpec(
+        neutral_objective,
+        metadata={"planner_guidance": "bola", "scan_profiles": "sqli_proof"},
+    )
+    assert not _selected_bola_assessment_active(excluded_spec, state)

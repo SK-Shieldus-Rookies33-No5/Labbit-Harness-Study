@@ -92,13 +92,14 @@ from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.types import (
+    PLANNER_GUIDANCE_METADATA_KEY,
+    REQUIRED_WORK_UNSUPPORTED,
+    REVIEW_PROFILE_ID,
+    WORKER_PROFILE_ID_RE,
     EngineStopReason,
     ExplorationState,
     ObjectiveOutcome,
     ObjectiveSpec,
-    REQUIRED_WORK_UNSUPPORTED,
-    REVIEW_PROFILE_ID,
-    WORKER_PROFILE_ID_RE,
     RunLifecycleStatus,
     RunSnapshot,
     ScopeSpec,
@@ -822,6 +823,10 @@ def public_job_summary(
             {"worker_profiles": list(cfg.worker_profiles)}
             if cfg.worker_profiles is not None else {}
         ),
+        **(
+            {"planner_guidance": list(cfg.planner_guidance)}
+            if cfg.planner_guidance else {}
+        ),
         "coverage_checks": eff.get("coverage_checks"),
         "output_subdir": output_subdir,
         "provider_id": _declared_id(cfg.provider_file),
@@ -915,6 +920,7 @@ def save_job(
         "private_tools",
         "worker_profiles",
         "scan_profiles",  # legacy name of worker_profiles
+        "planner_guidance",
         "worker_profile_provider_ids",
     }
     if "required_work" in payload:
@@ -947,6 +953,7 @@ def save_job(
         "auto_criteria",
         "worker_profiles",
         "scan_profiles",
+        "planner_guidance",
         "coverage_checks",
     ):
         val = payload.get(key)
@@ -2144,6 +2151,11 @@ class UiJobService:
                     "experiment": cfg.name,
                     "ui_job_id": safe_job,
                     **({"scan_profiles": encode_scan_profiles(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
+                    **(
+                        {PLANNER_GUIDANCE_METADATA_KEY: ",".join(cfg.planner_guidance)}
+                        if cfg.planner_guidance
+                        else {}
+                    ),
                     **(
                         {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
                         if cfg.file_download is not None

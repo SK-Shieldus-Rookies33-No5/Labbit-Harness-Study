@@ -683,6 +683,21 @@ def normalize_required_work(value: Mapping[str, Sequence[str]]) -> Mapping[str, 
     return freeze_mapping(normalized)
 
 
+PLANNER_GUIDANCE_METADATA_KEY = "planner_guidance"
+PLANNER_GUIDANCE_FAMILIES = ("bola", "xss", "sqli", "file_download")
+_PLANNER_GUIDANCE_FAMILY_SET = frozenset(PLANNER_GUIDANCE_FAMILIES)
+
+
+def declared_planner_guidance(metadata: Mapping[str, str]) -> frozenset[str]:
+    """Return known planner guidance families declared in ObjectiveSpec metadata."""
+    raw = metadata.get(PLANNER_GUIDANCE_METADATA_KEY, "")
+    if not raw:
+        return frozenset()
+    return frozenset(
+        item for part in raw.split(",") if (item := part.strip()) in _PLANNER_GUIDANCE_FAMILY_SET
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ObjectiveSpec:
     """엔진 실행의 목표·범위·제약·메타데이터 계약."""

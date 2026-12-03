@@ -6,6 +6,8 @@ Candidates
 - A PASS covers only that candidate, not the whole service. Continue with other in-scope candidates while budget permits, and leave candidates with missing evidence as REVIEW.
 
 Verification worker shape
+- For an XSS verification intent, select the XSS proof profile from the profile cards and request only tools that profile allows. A profile does not grant HTTP or POST approval or make a conditional browser tool available.
+- Separate XSS discovery and probing into different planner rounds: assign XSS probe, browser, or verifier tools only in a round after an earlier worker captured the target pages or scripts; before that, assign discovery that captures them and runs xss_surface_map.
 - Set a verification intent's target to the candidate's scheme, host and path without a query string or fragment, and request that chain's permissions for the same queryless path. A verification worker receives only the tools listed in its intent, so list every chain tool named below.
 - Minimum one-worker allowance for one planned probe: reflected or DOM GET 6 steps and 5 tool calls; raw http_send marker POST or stored POST 7 steps and 6 tool calls; HTML form POST with xss_send_marker_post 8 steps and 7 tool calls. The harness's XSS workflow check rejects a smaller verification intent. Each additional planned probe needs its own probe request, browser observation and verifier call on top of that minimum, plus one more approved call per extra request.
 

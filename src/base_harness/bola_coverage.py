@@ -378,10 +378,13 @@ def candidate_route_mismatches(state: ExplorationState) -> dict[str, int]:
     }
 
 
+BOLA_OBJECTIVE_RE = re.compile(r"(?<![A-Za-z0-9])(?:BOLA|IDOR)(?![A-Za-z0-9])", re.I)
+
+
 def bola_assessment_active(state: ExplorationState, objective: str) -> bool:
     """Activate BOLA coverage only when the run explicitly schedules or requests it."""
     return bool(
-        re.search(r"(?<![A-Za-z0-9])(?:BOLA|IDOR)(?![A-Za-z0-9])", objective, re.I)
+        BOLA_OBJECTIVE_RE.search(objective)
         or any(
             intent.profile_id == "bola_idor"
             for decision in state.decisions

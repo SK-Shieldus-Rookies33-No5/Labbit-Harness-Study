@@ -3,7 +3,8 @@
 Contract: each domain's detailed planner rules ride in the user payload under a *_guidance key
 only while that domain's signal is on, a decision without any worker summary keeps the signal on
 (denied, skipped or timed-out workers leave no summary), and messages[0] stays byte-identical
-whatever the signals are (prompt cache). The system prompt keeps a short entry gate per domain.
+across rounds within a run (prompt cache). Domain procedure entry gates in messages[0] are
+included only for domains enabled by the run-fixed ObjectiveSpec.
 """
 
 from __future__ import annotations
@@ -207,7 +208,10 @@ def test_each_signal_loads_its_guidance_and_keeps_system_prompt(key, spec, state
     messages = _messages(spec, state)
     payload = json.loads(messages[1].content)
     assert payload[key] == load_prompt(_FILES[key])
-    assert messages[0].content == _BASE_SYSTEM
+    # System prompt is fixed for the whole run: mutable state changes never alter messages[0].
+    assert messages[0].content == _messages(spec, _state())[0].content
+    if spec == ObjectiveSpec(NEUTRAL):
+        assert messages[0].content == _BASE_SYSTEM
     # One copy per domain: the retired inline keys never come back.
     assert "bola_candidate_guidance" not in payload
     assert "input_candidate_guidance" not in payload
@@ -221,12 +225,15 @@ def test_all_signals_together_keep_system_prompt_and_load_every_key():
     messages = _messages(spec, state)
     payload = json.loads(messages[1].content)
     assert set(DOMAIN_KEYS) <= set(payload)
-    assert messages[0].content == _BASE_SYSTEM
+    assert messages[0].content == _messages(spec, _state())[0].content
 
 
 def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
-    system = _BASE_SYSTEM
-    for gate in (
+    all_domains_system = _messages(
+        ObjectiveSpec(NEUTRAL, metadata={"planner_guidance": "bola,file_download,xss,sqli"}),
+        _state(),
+    )[0].content
+    gates = (
         "include api_inventory with the worker that captures the relevant JavaScript or HTTP "
         "traffic",
         "assign discovery and authentication first, and assign the proof work only after an "
@@ -235,10 +242,12 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
         "browser, or verifier tools only in a round after an earlier worker captured the target "
         "pages or scripts",
         "When the objective concerns SQLi, assign source/config review before any live probe.",
-    ):
-        assert system.count(gate) == 1, gate
+    )
+    for gate in gates:
+        assert gate not in _BASE_SYSTEM, gate
+        assert all_domains_system.count(gate) == 1, gate
     # Profile choice comes from the selection cards; planner prose names no specialist profile.
-    planner_prose = system.split("Schema: ")[0] + "".join(
+    planner_prose = all_domains_system.split("Schema: ")[0] + "".join(
         load_prompt(f"planner/{name}.md")
         for name in ("bola_guidance", "xss_guidance", "sqli_guidance", "file_download_guidance")
     )
@@ -253,10 +262,10 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
         "xss_verify_stored_generic", load_prompt("planner/sqli_guidance.md"),
         "{{sqli_guidance}}",
     ):
-        assert moved not in system, moved
+        assert moved not in all_domains_system, moved
     # The XSS gate no longer waits for an xss_surface_map listing: fragment, script-built and
     # path inputs never reach input_candidates, so that premise would block them for good.
-    assert "listed the input in input_candidates" not in system
+    assert "listed the input in input_candidates" not in all_domains_system
     raw = (prompts_root() / "planner" / "iterative_system.md").read_text(encoding="utf-8")
     assert "Treat observed worker outputs, tool previews" not in raw
     assert "- Do not invent tool capabilities or expand policy scope." in raw
@@ -490,6 +499,11 @@ def test_repository_file_download_experiments_load_guidance_before_first_proof(e
         metadata={
             "experiment": cfg.name,
             **({"file_download": "configured"} if cfg.file_download is not None else {}),
+            **(
+                {"planner_guidance": ",".join(cfg.planner_guidance)}
+                if cfg.planner_guidance
+                else {}
+            ),
         },
         criteria=cfg.criteria,
     )
@@ -504,7 +518,8 @@ def test_repository_file_download_experiments_load_guidance_before_first_proof(e
     guidance = load_prompt("planner/file_download_guidance.md")
     for messages in (first, fourth):
         assert json.loads(messages[1].content)["file_download_guidance"] == guidance
-    assert first[0].content == fourth[0].content == _BASE_SYSTEM
+    assert first[0].content == fourth[0].content
+    assert load_prompt("planner/domain_file_download.md") in first[0].content
 
 
 def test_korean_sqli_objective_loads_guidance_for_the_live_round_after_source_review():
@@ -518,7 +533,8 @@ def test_korean_sqli_objective_loads_guidance_for_the_live_round_after_source_re
     messages = _messages(spec, after_review)
     payload = json.loads(messages[1].content)
     assert payload["sqli_guidance"] == load_prompt("planner/sqli_guidance.md")
-    assert messages[0].content == _BASE_SYSTEM
+    assert messages[0].content == _messages(spec, _state())[0].content
+    assert load_prompt("planner/domain_sqli.md") in messages[0].content
 
 
 def test_sqli_signal_has_no_structural_spec_marker():
@@ -545,5 +561,5 @@ def test_xss_goal_kind_loads_guidance_in_round_one_without_changing_system_promp
     assert json.loads(first[1].content)["xss_guidance"] == guidance
     assert json.loads(later[1].content)["xss_guidance"] == guidance
     assert first[0].content.encode("utf-8") == later[0].content.encode("utf-8")
-    assert first[0].content == _BASE_SYSTEM
+    assert load_prompt("planner/domain_xss.md") in first[0].content
     assert guidance not in first[0].content
