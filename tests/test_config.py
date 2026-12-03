@@ -67,6 +67,39 @@ def test_empty_allowlist_is_explicit(tmp_path):
     assert config.policy.allowed_hosts == ()
 
 
+def test_xss_fire_collector_settings_are_explicit_and_shared(tmp_path):
+    db_path = tmp_path / "fire-events.sqlite3"
+    config = HarnessConfig.from_env(
+        _env(
+            tmp_path,
+            LABBIT_XSS_FIRE_PUBLIC_BASE_URL="http://127.0.0.1:8787/",
+            LABBIT_XSS_FIRE_DB=str(db_path),
+        )
+    )
+    assert config.xss_fire_public_base_url == "http://127.0.0.1:8787"
+    assert config.xss_fire_db_path == db_path
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http://collector.example.invalid",
+        "https://collector.example.invalid/path",
+        "https://user:pass@collector.example.invalid",
+        "https://collector.example.invalid?x=1",
+        "https://collector.example.invalid\n.evil.invalid",
+    ],
+)
+def test_xss_fire_collector_rejects_non_origin_or_cleartext_remote_url(tmp_path, value):
+    with pytest.raises(ConfigError, match="LABBIT_XSS_FIRE_PUBLIC_BASE_URL"):
+        HarnessConfig.from_env(_env(tmp_path, LABBIT_XSS_FIRE_PUBLIC_BASE_URL=value))
+
+
+def test_xss_fire_collector_rejects_empty_database_path(tmp_path):
+    with pytest.raises(ConfigError, match="LABBIT_XSS_FIRE_DB"):
+        HarnessConfig.from_env(_env(tmp_path, LABBIT_XSS_FIRE_DB=""))
+
+
 def _provider_file(tmp_path: Path, payload: object = PROVIDER) -> Path:
     path = tmp_path / "provider.json"
     path.write_text(json.dumps(payload), encoding="utf-8")

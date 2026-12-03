@@ -12,6 +12,7 @@ from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
+from base_harness.xss_fire import XssFireStore
 
 from .auth.e2e_login import e2e_encrypt_login_password_tool
 from .bola.access_plan import bola_plan_tool
@@ -61,6 +62,7 @@ from .xss.capability import xss_capability_tools
 from .xss.discovery import xss_discover_inputs_tool
 from .xss.filter_profile import xss_probe_feedback_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
+from .xss.managed_fire import xss_managed_fire_tools
 from .xss.marker_post import xss_send_marker_post_tool
 from .xss.planned_post import xss_send_planned_post_tool
 from .xss.probe_plan import xss_probe_plan_tool
@@ -116,6 +118,7 @@ __all__ = [
     "xss_send_marker_post_tool",
     "xss_send_planned_post_tool",
     "xss_probe_feedback_tool",
+    "xss_managed_fire_tools",
     "XssObservationStore",
     "BrowserObserver",
     "xss_browser_observe_tool",
@@ -147,6 +150,8 @@ def default_tools(
     xss_browser_observer: BrowserObserver | None = None,
     xss_repeat_safe_target_check: Callable[[str], bool] | None = None,
     xss_stored_write_target_check: Callable[[str, str, str], bool] | None = None,
+    xss_fire_public_base_url: str | None = None,
+    xss_fire_store: XssFireStore | None = None,
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
@@ -292,6 +297,9 @@ def default_tools(
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
         xss_surface_map_tool(store),
+        *xss_managed_fire_tools(
+            store, xss_fire_store, public_base_url=xss_fire_public_base_url
+        ),
         xss_probe_plan_tool(
             store,
             linked_repeat_safe_target_check=xss_repeat_safe_target_check,

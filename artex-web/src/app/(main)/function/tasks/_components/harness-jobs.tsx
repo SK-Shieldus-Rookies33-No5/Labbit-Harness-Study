@@ -13,6 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { createInFlightGuard, isLiveRunStatus } from "@/lib/harness-intent-graph";
 import {
   beginStart,
@@ -48,6 +49,7 @@ import { SCAN_PROFILES, selectedScanProfiles } from "@/lib/scan-profiles";
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
 import { PdfAnalysisControls, PdfAnalysisResult, type PdfSelection, usePdfAnalysis } from "./harness-pdf-analysis";
+import { XssFiresTab } from "../detail/_tabs/xss-fires-tab";
 
 const PENDING_START_STORAGE_KEY = "labbit-harness-pending-start-v1";
 
@@ -988,6 +990,13 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
               </CardContent>
             </Card>
 
+            <Tabs defaultValue="activity" className="grid gap-4">
+              <TabsList aria-label="실행 상세 보기">
+                <TabsTrigger value="activity">실행 및 보고서</TabsTrigger>
+                <TabsTrigger value="xss-fires">XSS 발화</TabsTrigger>
+              </TabsList>
+              <TabsContent value="activity" className="grid gap-4">
+
             {(attachments === null || attachments.length > 0) && (
               <Card>
                 <CardHeader><CardTitle>첨부 파일</CardTitle></CardHeader>
@@ -1123,6 +1132,11 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                 )}
               </CardContent>
             </Card>
+              </TabsContent>
+              <TabsContent value="xss-fires">
+                <XssFiresTab runId={runId} refreshToken={refreshToken} />
+              </TabsContent>
+            </Tabs>
           </>
         )}
       </div>

@@ -136,10 +136,16 @@ GET과 브라우저 재방문·새로고침이 대상 상태를 바꾸지 않음
 전용 브라우저 로그인부터 시작하는 한 URL 실행기는
 `PYTHONPATH=src .venv/bin/python examples/check_xss_auto.py 'https://approved.example.test/search?q=test'`다.
 
+관리형 XSS 발화 기능은 별도 수집기에서 지연 실행 콜백과 화면 증거를 보존한다.
+워커의 `xss_fire_issue`·`xss_fire_bind`·`xss_fire_poll`, 수집기 실행법,
+DOM·쿠키·화면 증거의 조회와 한계는
+[`docs/xss/managed-fire-collector.md`](docs/xss/managed-fire-collector.md)를 본다.
+
 ### 모델 설정: provider JSON 전용
 
 모델 설정은 오직 strict `provider-1` JSON 파일에서만 읽는다. `.env`/환경 변수에는
-비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, 그리고 JSON 경로 선택자
+비밀값, `HARNESS_*` 가드·예산·정책·로그 설정, `LABBIT_XSS_FIRE_*` 수집기 설정,
+그리고 JSON 경로 선택자
 `LLM_PROVIDER_FILE`(공통 기본), `LLM_PLANNER_PROVIDER_FILE`, `LLM_WORKER_PROVIDER_FILE`만 둔다.
 
 | 필드 | 필수 | 기본값/동작 |

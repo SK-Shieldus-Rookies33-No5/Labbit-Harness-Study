@@ -156,6 +156,15 @@ _RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
 _RUN_PUBLISHED_RE = re.compile(
     r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown)$"
 )
+_XSS_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_XSS_FIRE_ID = r"[a-f0-9]{32}"
+_XSS_PROBES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/probes$")
+_XSS_FIRES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires$")
+_XSS_FIRE_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})$")
+_XSS_ARTIFACT_RE = re.compile(
+    rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})/artifact/(dom|cookies|screenshot)$"
+)
+_MAX_XSS_ARTIFACT_RESPONSE = 16 * 1024 * 1024
 
 _RUNTIME_ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
 
@@ -2423,6 +2432,63 @@ class UiJobService:
         rec = self._authorize_run(owner, run_id)
         return self._get_run_snapshot(rec)
 
+    def list_xss_probes(self, owner: str, run_id: str) -> dict[str, Any]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path, probe_script_url
+
+        probes = XssFireStore(default_db_path()).list_probes(run_id=run_id, limit=100)
+        public_base = os.environ.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+        for probe in probes:
+            probe["script_url"] = None
+            if public_base:
+                with suppress(ValueError):
+                    probe["script_url"] = probe_script_url(probe["probe_id"], public_base)
+        return {"run_id": run_id, "probes": probes, "returned": len(probes)}
+
+    def list_xss_fires(self, owner: str, run_id: str) -> dict[str, Any]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path
+
+        fires = XssFireStore(default_db_path()).list_fires(run_id=run_id, limit=100)
+        return {"run_id": run_id, "fires": fires, "returned": len(fires)}
+
+    def get_xss_fire(self, owner: str, run_id: str, fire_id: str) -> dict[str, Any]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path
+
+        fire = XssFireStore(default_db_path()).get_fire(fire_id)
+        if fire is None or fire.get("run_id") != run_id:
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "xss_fire_not_found", "XSS fire not found")
+        return fire
+
+    def get_xss_fire_artifact(
+        self, owner: str, run_id: str, fire_id: str, kind: str
+    ) -> tuple[bytes, str, str]:
+        self._authorize_run(owner, run_id)
+        from base_harness.xss_fire import XssFireStore, default_db_path
+
+        store = XssFireStore(default_db_path())
+        fire = store.get_fire(fire_id)
+        if fire is None or fire.get("run_id") != run_id:
+            raise UiJobApiError(HTTPStatus.NOT_FOUND, "xss_fire_not_found", "XSS fire not found")
+        artifact = store.get_artifact(fire_id, kind)
+        if artifact is None:
+            raise UiJobApiError(
+                HTTPStatus.NOT_FOUND, "xss_artifact_not_found", "XSS artifact not found"
+            )
+        mime, content = artifact
+        if len(content) > _MAX_XSS_ARTIFACT_RESPONSE or (
+            kind == "screenshot" and mime != "image/png"
+        ):
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+                "xss_artifact_invalid",
+                "XSS artifact is unavailable",
+            )
+        if kind == "screenshot":
+            return content, "image/png", f"xss-fire-{fire_id}.png"
+        return content, "text/plain; charset=utf-8", f"xss-fire-{fire_id}-{kind}.txt"
+
     def asset_observations(self, owner: str, run_id: str) -> dict[str, Any]:
         record = self._authorize_run(owner, run_id)
         directory = self._out_dir / run_id
@@ -2914,12 +2980,17 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             return
         super().send_error(code, message, explain)
 
-    def _send_attachment(self, content: bytes, content_type: str, filename: str) -> None:
+    def _send_attachment(
+        self, content: bytes, content_type: str, filename: str, *, sandbox: bool = False
+    ) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if sandbox:
+            self.send_header("Content-Security-Policy", "sandbox")
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(content)
@@ -2985,6 +3056,17 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_json", "JSON object required")
         return obj
 
+    def _require_empty_xss_get(self, path: str) -> None:
+        if (
+            self.requestline.split()[1] != path
+            or self.headers.get_all("Transfer-Encoding")
+            or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+        ):
+            self.close_connection = True
+            raise UiJobApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_request", "query and body are not allowed"
+            )
+
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_host():
             return
@@ -3024,6 +3106,23 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
                 return self._send_json(HTTPStatus.OK, svc.asset_observations(owner, m.group(1)))
+            if m := _XSS_PROBES_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(HTTPStatus.OK, svc.list_xss_probes(owner, m.group(1)))
+            if m := _XSS_FIRES_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(HTTPStatus.OK, svc.list_xss_fires(owner, m.group(1)))
+            if m := _XSS_FIRE_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(
+                    HTTPStatus.OK, svc.get_xss_fire(owner, m.group(1), m.group(2))
+                )
+            if m := _XSS_ARTIFACT_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                content, ctype, filename = svc.get_xss_fire_artifact(
+                    owner, m.group(1), m.group(2), m.group(3)
+                )
+                return self._send_attachment(content, ctype, filename, sandbox=True)
             if m := _RUN_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.get_run_detail(owner, m.group(1)))
             if m := _RUN_STATE_RE.fullmatch(path):

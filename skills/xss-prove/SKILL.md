@@ -1,11 +1,18 @@
 ---
 name: xss-prove
-description: Discover XSS input candidates on an authorized web target and verify one reflected, DOM, or stored XSS path with same-worker HTTP evidence, a program-owned browser observation, and the repository's deterministic XSS verifiers. Use for XSS candidate discovery and execution proof, not for cookie theft, session reuse, or flag retrieval.
+description: Discover XSS input candidates and verify one reflected, DOM, or stored path with same-worker evidence. A configured collector can record delayed managed-probe fires. Use for execution proof and fire correlation, not session reuse or flag retrieval.
 ---
 
 # XSS 후보 탐색과 실행 입증
 
-작업에 지정된 대상, 계정, 실행 범위와 승인만 사용한다. 이 스킬은 **한 입력값과 한 표시 경로**에서 스크립트가 실행되는지를 입증한다. 후보 탐색과 구문 계획은 판정이 아니다. 실제 세션 쿠키 추출·외부 전송·세션 재사용·플래그 회수는 범위 밖이다.
+작업에 지정된 대상, 계정, 실행 범위와 승인만 사용한다. 이 스킬은 **한 입력값과 한 표시 경로**에서 스크립트가 실행되는지를 입증한다. 후보 탐색과 구문 계획은 판정이 아니다. 워커가 수집된 세션 정보를 꺼내 다른 요청에 쓰거나 플래그를 회수하는 작업은 범위 밖이다.
+
+## 관리형 지연 발화 프로브
+
+- 수집기가 설정된 실행에서는 같은 워커에서 관찰한 HTTP 호출 ID와 `candidate_id`로 `xss_fire_issue`를 호출할 수 있다. 도구는 고유 프로브와 스크립트 URL을 발급하지만 대상에 요청을 보내지 않는다.
+- 실제 입력은 기존 `http_request` 또는 승인된 `http_send` 경로로만 보낸다. 승인과 반복 안전성 판단은 발급된 프로브로 대체되지 않는다. 전송 뒤 `xss_fire_bind`에 실제 요청 호출 ID·입력 위치·파라미터를 전달한다. 선택 필드에 고유 프로브 ID가 없거나 다른 필드에도 같은 ID가 있으면 연결하지 않는다.
+- `xss_fire_poll`은 발화 시각·표시 경로 등의 제한된 요약을 조회한다. 관리자 화면에서 나중에 실행된 경우에는 실행 종료 후 관리 화면에서도 확인한다. 콜백은 브라우저가 보낸 관찰 자료이며 단독으로 `FAIL`을 선언하지 않는다. 기존 검증기의 HTTP·브라우저 증거와 구별해 보고한다.
+- 수집된 쿠키·DOM·스크린샷은 접근이 제한된 증거로 보관한다. 워커는 원문을 요청하거나 다른 세션 작업에 사용하지 않는다.
 
 ## 후보 탐색
 

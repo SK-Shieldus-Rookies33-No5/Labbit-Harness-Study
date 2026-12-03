@@ -1,7 +1,8 @@
 """하네스 설정.
 
 모델 설정은 strict provider-1 JSON에서만 읽는다. 환경 변수(`.env` 지원)는 비밀값,
-HARNESS_* 설정, provider 선택자(`LLM_PROVIDER_FILE`, 역할별 `LLM_PLANNER_PROVIDER_FILE` /
+HARNESS_*·LABBIT_XSS_FIRE_* 설정, provider 선택자(`LLM_PROVIDER_FILE`,
+역할별 `LLM_PLANNER_PROVIDER_FILE` /
 `LLM_WORKER_PROVIDER_FILE`)만 제공한다. 기본값은 이 파일에만 둔다.
 다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정 객체를 주입받는다.
 """
@@ -271,6 +272,10 @@ class HarnessConfig:
         default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
     )
     enable_labbit_e2e_login: bool = field(default=False, kw_only=True)
+    xss_fire_public_base_url: str = field(default="", kw_only=True)
+    xss_fire_db_path: Path = field(
+        default=Path("runs/xss-fires.sqlite3"), kw_only=True
+    )
     # Planner-only override. `None` means the planner uses `model`, which is always the
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
@@ -334,6 +339,37 @@ class HarnessConfig:
         enable_labbit_e2e = env.get("HARNESS_ENABLE_LABBIT_E2E_LOGIN", "0").strip()
         if enable_labbit_e2e not in {"0", "1"}:
             raise ConfigError("HARNESS_ENABLE_LABBIT_E2E_LOGIN must be 0 or 1")
+        xss_fire_base = env.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+        if xss_fire_base:
+            try:
+                fire_url = urlsplit(xss_fire_base)
+                valid_port = fire_url.port is None or fire_url.port > 0
+            except ValueError as exc:
+                raise ConfigError("LABBIT_XSS_FIRE_PUBLIC_BASE_URL is invalid") from exc
+            if (
+                any(ord(character) < 32 for character in xss_fire_base)
+                or any(character.isspace() for character in xss_fire_base)
+                or fire_url.scheme not in {"http", "https"}
+                or not fire_url.hostname
+                or not valid_port
+                or fire_url.username is not None
+                or fire_url.password is not None
+                or fire_url.path not in {"", "/"}
+                or fire_url.query
+                or fire_url.fragment
+                or (
+                    fire_url.scheme == "http"
+                    and fire_url.hostname.lower() not in {"localhost", "127.0.0.1", "::1"}
+                )
+            ):
+                raise ConfigError(
+                    "LABBIT_XSS_FIRE_PUBLIC_BASE_URL must be an HTTPS origin "
+                    "or a local HTTP origin"
+                )
+            xss_fire_base = xss_fire_base.rstrip("/")
+        xss_fire_db = env.get("LABBIT_XSS_FIRE_DB", "runs/xss-fires.sqlite3").strip()
+        if not xss_fire_db:
+            raise ConfigError("LABBIT_XSS_FIRE_DB must not be blank")
         raw_credentials: dict[str, tuple[str, str]] = {}
         for name, value in env.items():
             if not name.startswith("HARNESS_CREDENTIAL_") or not value:
@@ -416,6 +452,8 @@ class HarnessConfig:
             planner_model=planner_model,
             login_credentials=MappingProxyType(login_credentials),
             enable_labbit_e2e_login=enable_labbit_e2e == "1",
+            xss_fire_public_base_url=xss_fire_base,
+            xss_fire_db_path=Path(xss_fire_db),
         )
 
 
@@ -568,7 +606,10 @@ def _load_role_models(
     planner_key = (
         planner_api_key_override if planner_api_key_override is not None else api_key_override
     )
-    worker_key = worker_api_key_override if worker_api_key_override is not None else api_key_override
+    worker_key = (
+        worker_api_key_override
+        if worker_api_key_override is not None else api_key_override
+    )
     if role != "both":
         key = planner_key if role == "planner" else worker_key
         return _load_role(selections[role][0], env, role, api_key_override=key), None
