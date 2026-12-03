@@ -16,7 +16,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from base_harness.tools.transactions import Record, TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
-from base_harness.xss_fire import XssFireError, XssFireStore, probe_script_url
+from base_harness.xss_workflow import XssFireError, XssFireStoreProtocol, probe_script_url
 
 from .surface_map import _id, xss_surface_map_tool
 
@@ -171,7 +171,7 @@ def _captured_input(
 
 def xss_managed_fire_tools(
     transactions: TransactionStore,
-    fire_store: XssFireStore | None,
+    fire_store: XssFireStoreProtocol | None,
     *,
     public_base_url: str | None = None,
 ) -> tuple[ToolSpec, ToolSpec, ToolSpec]:

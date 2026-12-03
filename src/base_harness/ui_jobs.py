@@ -40,6 +40,7 @@ from base_harness.config import (
     RoleProviderConfigError,
     load_model_config,
     read_experiment_env,
+    read_xss_fire_public_base_url,
 )
 from base_harness.engine import RunManager
 from base_harness.errors import (
@@ -2559,7 +2560,7 @@ class UiJobService:
         from base_harness.xss_fire import XssFireStore, default_db_path, probe_script_url
 
         probes = XssFireStore(default_db_path()).list_probes(run_id=run_id, limit=100)
-        public_base = os.environ.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+        public_base = read_xss_fire_public_base_url()
         for probe in probes:
             probe["script_url"] = None
             if public_base:

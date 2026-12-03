@@ -2,57 +2,14 @@
 
 from __future__ import annotations
 
-import ipaddress
 import json
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
-from .store import _PROBE_RE, XssFireError
+from base_harness.xss_workflow import XSS_FIRE_PROBE_RE as _PROBE_RE
+from base_harness.xss_workflow import XssFireError
+from base_harness.xss_workflow import public_xss_fire_base_url as _public_base_url
 
 _HERE = Path(__file__).parent
-
-
-def _public_base_url(raw: str) -> str:
-    if (
-        not isinstance(raw, str)
-        or not raw
-        or len(raw) > 2048
-        or any(character.isspace() or ord(character) < 32 for character in raw)
-    ):
-        raise XssFireError("invalid_public_base_url", "collector public URL is required")
-    try:
-        parts = urlsplit(raw)
-        host = parts.hostname
-        port = parts.port
-    except ValueError as exc:
-        raise XssFireError("invalid_public_base_url", "invalid collector URL") from exc
-    if (
-        parts.scheme not in {"http", "https"}
-        or not host
-        or parts.username is not None
-        or parts.password is not None
-        or parts.query
-        or parts.fragment
-        or port == 0
-    ):
-        raise XssFireError("invalid_public_base_url", "invalid collector URL")
-    if parts.scheme == "http":
-        try:
-            local = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            local = host.lower() in {"localhost", "localhost."}
-        if not local:
-            raise XssFireError(
-                "collector_https_required", "non-local collector URL must use HTTPS"
-            )
-    normalized = urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
-    return normalized
-
-
-def probe_script_url(probe_id: str, public_base_url: str) -> str:
-    if not isinstance(probe_id, str) or _PROBE_RE.fullmatch(probe_id) is None:
-        raise XssFireError("invalid_probe_id", "invalid probe ID")
-    return f"{_public_base_url(public_base_url)}/probe/{probe_id}.js"
 
 
 def build_probe_script(probe_id: str, public_base_url: str) -> bytes:

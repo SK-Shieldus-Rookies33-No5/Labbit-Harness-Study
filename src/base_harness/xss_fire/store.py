@@ -22,9 +22,11 @@ from secrets import token_hex
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from base_harness.config import read_xss_fire_db_path
 from base_harness.redaction import sanitize_output_text
+from base_harness.xss_workflow import XSS_FIRE_PROBE_RE as _PROBE_RE
+from base_harness.xss_workflow import XssFireError
 
-_PROBE_RE = re.compile(r"__xss_fire_[0-9a-f]{32}\Z")
 _FIRE_RE = re.compile(r"[0-9a-f]{32}\Z")
 _EVENT_RE = re.compile(r"[A-Za-z0-9_-]{16,80}\Z")
 _RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -44,18 +46,9 @@ _DEFAULT_TTL_SECONDS = 30 * 86_400
 _PreparedArtifact = tuple[str, str, str, int, str | None, bytes | None, str]
 
 
-class XssFireError(ValueError):
-    """A bounded, public-safe error from a probe or fire operation."""
-
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status = status
-
-
 def default_db_path() -> Path:
     """Shared collector/worker/UI location, relative to their common cwd by default."""
-    configured = os.environ.get("LABBIT_XSS_FIRE_DB", "runs/xss-fires.sqlite3")
+    configured = read_xss_fire_db_path()
     if not configured.strip():
         raise XssFireError("invalid_db_path", "LABBIT_XSS_FIRE_DB must not be blank")
     return Path(configured).expanduser().resolve()

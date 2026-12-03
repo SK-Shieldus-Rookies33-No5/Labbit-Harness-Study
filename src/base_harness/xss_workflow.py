@@ -1,4 +1,4 @@
-"""Preflight the minimum same-worker XSS verification chain.
+"""Shared XSS workflow checks and managed fire contracts.
 
 This checks plans and aggregate fitting; it never enlarges a permission or a budget.
 Discovery-only workers remain valid with a single approved GET.
@@ -6,10 +6,90 @@ Discovery-only workers remain valid with a single approved GET.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import ipaddress
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from base_harness.types import ExplorationState, IntentTask, ObjectiveSpec, PlannerDecision
+
+XSS_FIRE_PROBE_RE = re.compile(r"__xss_fire_[0-9a-f]{32}\Z")
+
+
+class XssFireError(ValueError):
+    """A bounded, public-safe error from a probe or fire operation."""
+
+    def __init__(self, code: str, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+class XssFireStoreProtocol(Protocol):
+    """Operations that managed XSS tools need from durable fire storage."""
+
+    def issue_probe(
+        self, *, run_id: str, worker_run_id: str, candidate_id: str = "",
+        template_id: str = "", ttl_seconds: int = 30 * 86_400,
+    ) -> dict[str, Any]: ...
+
+    def get_probe(self, probe_id: str) -> dict[str, Any] | None: ...
+
+    def bind_request(
+        self, probe_id: str, *, request_call_id: str, method: str, url: str,
+        location: str, parameter: str, request_sha256: str | None = None,
+        delivery_state: str = "sent", request_snapshot: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def list_fires(
+        self, run_id: str | None = None, probe_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]: ...
+
+
+def public_xss_fire_base_url(raw: str) -> str:
+    """Validate and normalize the externally reachable collector URL."""
+    if (
+        not isinstance(raw, str)
+        or not raw
+        or len(raw) > 2048
+        or any(character.isspace() or ord(character) < 32 for character in raw)
+    ):
+        raise XssFireError("invalid_public_base_url", "collector public URL is required")
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise XssFireError("invalid_public_base_url", "invalid collector URL") from exc
+    if (
+        parts.scheme not in {"http", "https"}
+        or not host
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+        or port == 0
+    ):
+        raise XssFireError("invalid_public_base_url", "invalid collector URL")
+    if parts.scheme == "http":
+        try:
+            local = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            local = host.lower() in {"localhost", "localhost."}
+        if not local:
+            raise XssFireError(
+                "collector_https_required", "non-local collector URL must use HTTPS"
+            )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/"), "", ""))
+
+
+def probe_script_url(probe_id: str, public_base_url: str) -> str:
+    if not isinstance(probe_id, str) or XSS_FIRE_PROBE_RE.fullmatch(probe_id) is None:
+        raise XssFireError("invalid_probe_id", "invalid probe ID")
+    return f"{public_xss_fire_base_url(public_base_url)}/probe/{probe_id}.js"
+
 
 _VERIFICATION_TOOLS = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_verify_reflected",

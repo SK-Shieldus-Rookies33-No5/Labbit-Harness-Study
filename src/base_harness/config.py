@@ -86,6 +86,16 @@ def read_e2e_secret(name: str) -> str | None:
     return os.environ.get(name)
 
 
+def read_xss_fire_db_path() -> str:
+    """Read the collector, worker, and UI shared database setting."""
+    return os.environ.get("LABBIT_XSS_FIRE_DB", "runs/xss-fires.sqlite3")
+
+
+def read_xss_fire_public_base_url() -> str:
+    """Read the collector's advertised URL for displaying issued probes."""
+    return os.environ.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+
+
 def claude_code_environment() -> dict[str, str]:
     """Keep executable discovery, native sign-in paths, and OS keyring access."""
     names = (

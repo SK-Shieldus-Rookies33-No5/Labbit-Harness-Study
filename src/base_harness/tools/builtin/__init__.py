@@ -12,7 +12,7 @@ from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
-from base_harness.xss_fire import XssFireStore
+from base_harness.xss_workflow import XssFireStoreProtocol
 
 from .auth.e2e_login import e2e_encrypt_login_password_tool
 from .bola.access_plan import bola_plan_tool
@@ -151,7 +151,7 @@ def default_tools(
     xss_repeat_safe_target_check: Callable[[str], bool] | None = None,
     xss_stored_write_target_check: Callable[[str, str, str], bool] | None = None,
     xss_fire_public_base_url: str | None = None,
-    xss_fire_store: XssFireStore | None = None,
+    xss_fire_store: XssFireStoreProtocol | None = None,
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
