@@ -12,11 +12,19 @@ from base_harness.planner.planning import Planner
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.builtin.bola.target_routes import DISCOVERY_STAGE_TOOLS
 from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
 from base_harness.worker_profiles import ROOT, load_snapshot, select_profile
+
+# Expected stage -> pin tool assignment (planner-owned; independent literal, not imported).
+DISCOVERY_STAGE_TOOLS = {
+    "list": "bola_seed_account_list",
+    "detail": "bola_seed_account_detail",
+    "transactions": "bola_seed_account_transactions",
+    "inquiry_list": "bola_seed_inquiry_list",
+    "inquiry_family": "bola_pin_inquiry_family",
+}
 
 
 def _catalog() -> ToolRegistry:

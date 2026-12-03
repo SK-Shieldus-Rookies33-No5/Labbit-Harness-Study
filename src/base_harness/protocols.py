@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 import re
 import ssl
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.types import (
@@ -244,8 +244,9 @@ class Reporter(Protocol):
 class BolaRouteSet(Protocol):
     """Route definitions of one BOLA target, injected into the planner by `app`.
 
-    The planner's discovery stages read every target path, route pattern and stage pin
-    tool through this boundary; no target path lives in a shared module. The only
+    The planner's discovery stages read every target path and route pattern through this
+    boundary; no target path lives in a shared module. Route data never selects worker
+    tools: each stage's stamped tool tuple stays owned by the planner. The only
     implementation is the BOLA tools' `target_routes.BANK_ROUTES`. A planner without
     one runs no target-specific discovery or list-collection stage.
     """
@@ -270,9 +271,6 @@ class BolaRouteSet(Protocol):
 
     @property
     def inquiry_detail_lead(self) -> re.Pattern[str]: ...
-
-    @property
-    def discovery_stage_tools(self) -> Mapping[str, str]: ...
 
     def identity_url(self, origin: str) -> str: ...
 

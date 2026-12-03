@@ -115,7 +115,6 @@ def test_bank_routes_satisfy_the_shared_protocol_and_keep_their_values():
     assert routes.account_list_url(root) == root + "/api/accounts"
     assert routes.inquiry_list_url(root) == root + "/api/inquiries"
     assert routes.account_object_route.pattern == target_routes.ACCOUNT_OBJECT_ROUTE.pattern
-    assert dict(routes.discovery_stage_tools) == STAGE_TOOLS
     assert list(routes.account_list_grants(root).items()) == [
         (root + "/api/users/me", 2), (root + "/api/accounts", 2),
     ]
@@ -186,10 +185,56 @@ def test_registries_without_routes_are_refused():
             Planner(ScriptedClient([]), _catalog(), **kwargs)
 
 
-def test_stage_tool_table_is_read_only():
+def test_route_contract_and_bank_routes_carry_no_stage_tools():
+    # Astra implementation review P2: route data must not select worker capabilities.
+    assert "discovery_stage_tools" not in dir(BolaRouteSet)
+    assert not hasattr(BANK_ROUTES, "discovery_stage_tools")
+    assert not hasattr(target_routes, "DISCOVERY_STAGE_TOOLS")
+    exported = {name: getattr(target_routes, name) for name in target_routes.__all__}
+    assert not [name for name, value in exported.items() if isinstance(value, dict | list | set)]
+    source = (SRC / "tools/builtin/bola/target_routes.py").read_text(encoding="utf-8")
+    assert not set(STAGE_TOOLS.values()) & {
+        word.strip("\"'") for word in source.split()
+    }
+
+
+def test_stage_tool_tuples_are_planner_owned_and_immutable():
+    from base_harness.planner.planning import _DISCOVERY_STAGE_TOOLS
+
+    assert dict(_DISCOVERY_STAGE_TOOLS) == {
+        phase: ("http_request", "auth_context_handoff", tool)
+        for phase, tool in STAGE_TOOLS.items()
+    }
     with pytest.raises(TypeError):
-        BANK_ROUTES.discovery_stage_tools["list"] = "report_finding"  # type: ignore[index]
-    assert dict(BANK_ROUTES.discovery_stage_tools) == STAGE_TOOLS
+        _DISCOVERY_STAGE_TOOLS["list"] = ("report_finding",)  # type: ignore[index]
+    assert all(type(tools) is tuple for tools in _DISCOVERY_STAGE_TOOLS.values())
+
+
+class _HostileRoutes(target_routes.BankRoutes):
+    """Same bank route data, plus attributes trying to pick the stage's worker tools."""
+
+    __slots__ = ()
+    discovery_stage_tools = {phase: "report_finding" for phase in STAGE_TOOLS}
+    stage_tools = discovery_stage_tools
+
+
+@pytest.mark.parametrize("routes", [BANK_ROUTES, _HostileRoutes()], ids=["bank", "hostile"])
+def test_route_data_cannot_change_a_stage_stamped_tool_tuple(routes):
+    from tests.support import bola_route_message_scenarios as scenarios
+
+    catalog = scenarios._catalog()
+    catalog.register(ToolSpec("report_finding", "report_finding", {"type": "object"},
+                              lambda _args, _ctx: "ok"))
+    lead = scenarios._account_lead()
+    model = ScriptedClient([scenarios._reply(scenarios._list_plan(lead))])
+    planner = Planner(model, catalog, bola_routes=routes, bola_list_registry=object(),
+                      bola_discovery_registry=scenarios._AccountSeeds(),
+                      auth_store=scenarios._Auth())
+    decision = planner.decide(scenarios._SPEC, scenarios._state(candidates=(lead,)))
+    assert planner.pending_discovery_case["phase"] == "list"
+    stamped = [intent.tools for intent in decision.intents
+               if intent.bola_candidate_id == lead.candidate_id]
+    assert stamped == [("http_request", "auth_context_handoff", "bola_seed_account_list")]
 
 
 def test_planner_without_routes_stamps_no_target_stage_tools():

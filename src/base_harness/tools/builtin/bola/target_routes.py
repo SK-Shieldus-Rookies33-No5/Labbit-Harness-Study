@@ -6,13 +6,13 @@ test target. They moved here verbatim from the former shared module
 tests/test_architecture.py), so it no longer imports them. The composition root
 (`base_harness.app`) passes `BANK_ROUTES` to the planner as a
 `base_harness.protocols.BolaRouteSet`, and itself, like the operator CLI, imports
-the URL helpers from here.
+the URL helpers from here. Route data does not choose worker tools: the planner owns the
+fixed tool tuple each discovery stage is stamped with.
 """
 
 from __future__ import annotations
 
 import re
-from types import MappingProxyType
 
 IDENTITY_PATH = "/api/users/me"
 ACCOUNT_LIST_PATH = "/api/accounts"
@@ -31,14 +31,6 @@ ACCOUNT_TRANSACTIONS_LEAD = re.compile(
 )
 INQUIRY_DETAIL_LEAD = re.compile(re.escape(INQUIRY_LIST_PATH) + _PLACEHOLDER)
 
-# Discovery stage -> the pin tool that stage must call.
-DISCOVERY_STAGE_TOOLS = {
-    "list": "bola_seed_account_list",
-    "detail": "bola_seed_account_detail",
-    "transactions": "bola_seed_account_transactions",
-    "inquiry_list": "bola_seed_inquiry_list",
-    "inquiry_family": "bola_pin_inquiry_family",
-}
 
 
 def identity_url(origin: str) -> str:
@@ -85,7 +77,6 @@ class BankRoutes:
     account_detail_lead = ACCOUNT_DETAIL_LEAD
     account_transactions_lead = ACCOUNT_TRANSACTIONS_LEAD
     inquiry_detail_lead = INQUIRY_DETAIL_LEAD
-    discovery_stage_tools = MappingProxyType(DISCOVERY_STAGE_TOOLS)
     identity_url = staticmethod(identity_url)
     account_list_url = staticmethod(account_list_url)
     inquiry_list_url = staticmethod(inquiry_list_url)
@@ -104,7 +95,6 @@ __all__ = (
     "ACCOUNT_OBJECT_ROUTE",
     "ACCOUNT_TRANSACTIONS_LEAD",
     "BankRoutes",
-    "DISCOVERY_STAGE_TOOLS",
     "IDENTITY_PATH",
     "INQUIRY_DETAIL_LEAD",
     "INQUIRY_LIST_PATH",

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -90,6 +91,15 @@ _DISCOVERY_BUDGETS = {
     "list": (8, 8), "detail": (5, 4), "transactions": (8, 8),
     "inquiry_list": (8, 8), "inquiry_family": (8, 8),
 }
+# Discovery stage -> the complete tool tuple stamped onto its intent. A trusted planner
+# assignment: injected route data cannot select a stage's tools.
+_DISCOVERY_STAGE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "list": ("http_request", "auth_context_handoff", "bola_seed_account_list"),
+    "detail": ("http_request", "auth_context_handoff", "bola_seed_account_detail"),
+    "transactions": ("http_request", "auth_context_handoff", "bola_seed_account_transactions"),
+    "inquiry_list": ("http_request", "auth_context_handoff", "bola_seed_inquiry_list"),
+    "inquiry_family": ("http_request", "auth_context_handoff", "bola_pin_inquiry_family"),
+})
 
 
 def _missing_selected_scan_profiles(
@@ -1543,10 +1553,9 @@ class Planner:
                       and decision.action is PlannerAction.CONTINUE):
                     lead = discovery_case["lead"]
                     phase = discovery_case["phase"]
-                    decision = self._stamp_tools(decision, lead.candidate_id, (
-                        "http_request", "auth_context_handoff",
-                        _required(routes).discovery_stage_tools[phase],
-                    ))
+                    decision = self._stamp_tools(
+                        decision, lead.candidate_id, _DISCOVERY_STAGE_TOOLS[phase],
+                    )
                     decision = replace(decision, intents=tuple(
                         replace(intent, instructions=(
                             intent.instructions + "\nApproved BOLA discovery stage "

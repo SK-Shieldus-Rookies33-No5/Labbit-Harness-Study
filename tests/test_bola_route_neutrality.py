@@ -70,13 +70,8 @@ def test_route_definitions_match_the_former_engine_literals():
         (root + "/api/users/me", 1), (root + "/api/inquiries", 1),
         (root + "/api/inquiries/q1", 1),
     ]
-    assert bola_routes.DISCOVERY_STAGE_TOOLS == {
-        "list": "bola_seed_account_list",
-        "detail": "bola_seed_account_detail",
-        "transactions": "bola_seed_account_transactions",
-        "inquiry_list": "bola_seed_inquiry_list",
-        "inquiry_family": "bola_pin_inquiry_family",
-    }
+    # Stage tool assignment is planner-owned, not route data (tests/test_bola_route_ownership.py).
+    assert not hasattr(bola_routes, "DISCOVERY_STAGE_TOOLS")
 
 
 class BriefReadingClient(ScriptedClient):
