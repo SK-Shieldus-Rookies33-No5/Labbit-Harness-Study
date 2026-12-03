@@ -51,7 +51,7 @@ def test_selected_profiles_are_loaded_and_recorded(tmp_path):
     ("fields", "reason"),
     [
         ({"worker_profiles": []}, "must be an array of 1..50 strings"),
-        ({"worker_profiles": ["sqli_proof"]}, "must include general"),
+        ({"worker_profiles": ["sqli_exposure"]}, "without general"),
         ({"worker_profiles": ["general", "general"]}, "must not repeat a profile"),
         ({"worker_profiles": ["general", "Not An Id"]}, "must be a worker profile id"),
         (

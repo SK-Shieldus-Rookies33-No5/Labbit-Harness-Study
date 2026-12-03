@@ -76,18 +76,18 @@ def mutated(**changes):
 
 def test_bola_coverage_requires_selected_bola_profile(tmp_path):
     coverage = {"bola": {"methods": ["GET"]}}
-    with pytest.raises(ExperimentError, match=r"\$\.coverage_checks.*bola_idor"):
+    with pytest.raises(ExperimentError, match=r"\$\.worker_profiles.*bola_idor"):
         load_experiment(
             write(
                 tmp_path,
-                mutated(scan_profiles=["xss_proof"], coverage_checks=coverage),
+                mutated(worker_profiles=["xss_proof"], coverage_checks=coverage),
             )
         )
 
     selected = load_experiment(
         write(
             tmp_path,
-            mutated(scan_profiles=["xss_proof", "bola_idor"], coverage_checks=coverage),
+            mutated(worker_profiles=["xss_proof", "bola_idor"], coverage_checks=coverage),
         )
     )
     assert selected.scan_enabled("bola_idor")

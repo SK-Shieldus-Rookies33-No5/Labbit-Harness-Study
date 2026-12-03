@@ -32,6 +32,7 @@ import {
   defaultScanObjective,
   normalizeTargetUrl,
   SCAN_PROFILES,
+  scanSelectionOf,
   selectedScanProfiles,
   type ScanProfileId,
 } from "@/lib/scan-profiles";
@@ -86,7 +87,7 @@ export function ExperimentConfigSheet({
   startOpen?: boolean;
 }) {
   const isEdit = Boolean(job);
-  const legacyUnrestricted = isEdit && job?.scan_profiles == null;
+  const legacyUnrestricted = isEdit && scanSelectionOf(job?.worker_profiles) == null;
   const hasCustomCompletionRules = Boolean(job && (
     job.has_criteria && !job.auto_criteria
   ));
@@ -94,7 +95,7 @@ export function ExperimentConfigSheet({
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const formId = React.useId();
-  const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => selectedScanProfiles(job?.scan_profiles));
+  const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
   const [scanProfilesTouched, setScanProfilesTouched] = React.useState(false);
 
   const [useAuthHeader, setUseAuthHeader] = React.useState(Boolean(job?.auth_header));
@@ -125,7 +126,7 @@ export function ExperimentConfigSheet({
     setSqlmapPost(sqlmap?.methods ? sqlmap.methods.includes("POST") : false);
     setStopOnWorkerFailure(Boolean(job?.budgets?.stop_on_worker_failure));
     setAutoCriteria(Boolean(job?.auto_criteria));
-    setScanProfiles(selectedScanProfiles(job?.scan_profiles));
+    setScanProfiles(selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
     setScanProfilesTouched(false);
     setCoverageBola(Boolean(job?.coverage_checks?.bola));
   }, [open, job?.job_id]);
@@ -233,7 +234,9 @@ export function ExperimentConfigSheet({
       loop,
       timeouts,
     };
-    if (!legacyUnrestricted || scanProfilesTouched) payload.scan_profiles = scanProfiles;
+    if (!legacyUnrestricted || scanProfilesTouched) payload.worker_profiles = scanProfiles;
+    // Keep a selection that includes general (set in the experiment file) when untouched.
+    else if (job?.worker_profiles) payload.worker_profiles = job.worker_profiles;
     if (!isEdit) payload.job_id = jobId;
     const providerId = str("provider_id");
     if (providerId) payload.provider_id = providerId;

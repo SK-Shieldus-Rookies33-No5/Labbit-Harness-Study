@@ -44,7 +44,7 @@ import {
   resetForExplicitNewRun,
   type StartFlowState,
 } from "@/lib/harness-jobs";
-import { SCAN_PROFILES, selectedScanProfiles } from "@/lib/scan-profiles";
+import { SCAN_PROFILES, scanSelectionOf, selectedScanProfiles } from "@/lib/scan-profiles";
 import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
@@ -488,14 +488,14 @@ export function HarnessJobsPanel({
                     {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
                     {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
                   </div>
-                  {selectedJob.scan_profiles == null ? (
+                  {scanSelectionOf(selectedJob.worker_profiles) == null ? (
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <Badge variant="secondary">기존 설정 · 유형 제한 없음</Badge>
                       <span className="text-muted-foreground">기존 작업은 4개 도구 외의 워커도 실행될 수 있습니다.</span>
                     </div>
                   ) : (
                     <div className="flex flex-wrap gap-1.5" aria-label="선택한 취약점 점검 유형">
-                      {selectedScanProfiles(selectedJob.scan_profiles).map((id) => (
+                      {selectedScanProfiles(scanSelectionOf(selectedJob.worker_profiles)).map((id) => (
                         <Badge key={id} variant="outline">
                           {SCAN_PROFILES.find((profile) => profile.id === id)?.label}
                         </Badge>

@@ -67,6 +67,7 @@ from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
 from base_harness.scan_selection import (
+    SCAN_PROFILE_IDS,
     encode_scan_profiles,
     selected_objective,
     validate_scan_profiles,
@@ -152,7 +153,6 @@ class ExperimentConfig:
     criteria_declared: bool = False
     auto_criteria: bool = False
     auth_header: AuthHeaderDeclaration | None = None
-    scan_profiles: tuple[str, ...] | None = None
     # Declared coverage checks, e.g. {"bola": {"methods": ["GET"]}}; None when not declared.
     coverage_checks: Mapping[str, Any] | None = None
     # Worker profiles the run may use; None (field omitted) means every profile.
@@ -164,8 +164,20 @@ class ExperimentConfig:
         default_factory=lambda: MappingProxyType({})
     )
 
+    @property
+    def scan_profiles(self) -> tuple[str, ...] | None:
+        """The selected scan families of a scan-only run: worker_profiles without general.
+
+        A selection that includes general only limits which profiles the planner may choose.
+        One without general also scopes tools to the selected families and requires a scan
+        tool result for each of them.
+        """
+        if self.worker_profiles is None or "general" in self.worker_profiles:
+            return None
+        return self.worker_profiles
+
     def scan_enabled(self, profile_id: str) -> bool:
-        return self.scan_profiles is None or profile_id in self.scan_profiles
+        return self.worker_profiles is None or profile_id in self.worker_profiles
 
     def uses_file_download_criterion(self) -> bool:
         return self.file_download is not None and (
@@ -192,10 +204,6 @@ class ExperimentConfig:
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
-            **(
-                {"scan_profiles": list(self.scan_profiles)}
-                if self.scan_profiles is not None else {}
-            ),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
             **({"auto_criteria": True} if self.auto_criteria else {}),
             **(
@@ -437,12 +445,11 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         )
     name = r.string(top["name"], "$.name", max_len=64, pattern=_NAME_RE)
     objective = r.string(top["objective"], "$.objective")
-    scan_profiles = None
     if "scan_profiles" in top:
-        try:
-            scan_profiles = validate_scan_profiles(top["scan_profiles"])
-        except ValueError as exc:
-            raise r.fail("$.scan_profiles", str(exc)) from None
+        # Legacy name written by earlier scan-launch jobs: the same list, read as worker_profiles.
+        if "worker_profiles" in top:
+            raise r.fail("$.scan_profiles", "is the legacy name of worker_profiles; use one")
+        top = {**top, "worker_profiles": top["scan_profiles"]}
 
     target = _load_target(r, top["target"])
     private_sqlmap = None
@@ -626,14 +633,6 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
             file_download=file_download is not None, profile_files=worker_profile_files,
         )
-        if selected_profiles is not None and scan_profiles is not None:
-            raise r.fail("$.worker_profiles", "cannot be combined with scan_profiles")
-        if (
-            coverage_checks is not None
-            and scan_profiles is not None
-            and "bola_idor" not in scan_profiles
-        ):
-            raise r.fail("$.coverage_checks", "requires bola_idor in scan_profiles")
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -680,7 +679,6 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         file_download=file_download,
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
-        scan_profiles=scan_profiles,
         coverage_checks=coverage_checks,
         worker_profiles=selected_profiles,
     )
@@ -700,13 +698,22 @@ def _load_worker_profiles(
             raise r.fail(f"{path}[{index}]", "must be a worker profile id")
     if len(set(selected)) != len(selected):
         raise r.fail(path, "must not repeat a profile")
-    if "general" not in selected:
-        raise r.fail(path, "must include general")
+    scan_only = "general" not in selected
+    if scan_only:
+        # Without general the run is a scan-only run over the scan families.
+        try:
+            validate_scan_profiles(list(selected))
+        except ValueError as exc:
+            raise r.fail(
+                path,
+                f"without general, {exc}; scan profiles: {', '.join(SCAN_PROFILE_IDS)}",
+            ) from None
     needed = (
         ("bola_idor", coverage_checks is not None and "bola" in coverage_checks,
          "coverage_checks.bola"),
-        ("sqli_proof", private_sqlmap, "private_tools.sqlmap_sqli_scan"),
-        ("file_download_proof", file_download, "file_download"),
+        # A scan-only run may declare these and leave the family unselected: they stay unused.
+        ("sqli_proof", private_sqlmap and not scan_only, "private_tools.sqlmap_sqli_scan"),
+        ("file_download_proof", file_download and not scan_only, "file_download"),
     )
     for profile_id, declared, field_name in needed:
         if declared and profile_id not in selected:
@@ -1361,7 +1368,8 @@ def run_experiment(
              cfg.private_sqlmap.timeout_s)
             if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof") else None
         ),
-        worker_profile_ids=cfg.worker_profiles,
+        # A scan-only selection is applied through spec metadata (scoped snapshot) instead.
+        worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
         worker_auth_header=worker_auth,
         operator_read_proof_provider=(
             review_session.read_proof if review_session is not None else None

@@ -7,6 +7,13 @@ export const SCAN_PROFILES = [
 
 export type ScanProfileId = (typeof SCAN_PROFILES)[number]["id"];
 
+// worker_profiles without "general" is a scan-only selection; with "general" (or absent) the
+// run is not limited to the scan families, so the scan picker treats it as unrestricted.
+export function scanSelectionOf(workerProfiles: string[] | undefined | null): string[] | undefined {
+  if (!workerProfiles || workerProfiles.includes("general")) return undefined;
+  return workerProfiles;
+}
+
 export function selectedScanProfiles(value: unknown): ScanProfileId[] {
   if (value === undefined || value === null) return SCAN_PROFILES.map(({ id }) => id);
   if (!Array.isArray(value)) return [];

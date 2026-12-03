@@ -2690,7 +2690,7 @@ def test_ui_excludes_download_guidance_when_download_scan_is_unselected(tmp_path
             "schema_version": "experiment-1",
             "name": "xss-only-job",
             "auto_criteria": True,
-            "scan_profiles": ["xss_proof"],
+            "worker_profiles": ["xss_proof"],
             "objective": "Inspect {base_url} for XSS.",
             "target": _SPLIT_TARGET,
             "file_download": {"target_path": "/etc/passwd", "max_depth": 2},

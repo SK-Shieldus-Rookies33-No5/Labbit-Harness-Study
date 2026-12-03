@@ -818,7 +818,10 @@ def public_job_summary(
         "has_criteria": bool(cfg.criteria.rules),
         "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
         "auto_criteria": cfg.auto_criteria,
-        **({"scan_profiles": list(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
+        **(
+            {"worker_profiles": list(cfg.worker_profiles)}
+            if cfg.worker_profiles is not None else {}
+        ),
         "coverage_checks": eff.get("coverage_checks"),
         "output_subdir": output_subdir,
         "provider_id": _declared_id(cfg.provider_file),
@@ -910,7 +913,8 @@ def save_job(
         "auto_criteria",
         "coverage_checks",
         "private_tools",
-        "scan_profiles",
+        "worker_profiles",
+        "scan_profiles",  # legacy name of worker_profiles
         "worker_profile_provider_ids",
     }
     if "required_work" in payload:
@@ -941,11 +945,12 @@ def save_job(
         "auth_header",
         "criteria",
         "auto_criteria",
+        "worker_profiles",
         "scan_profiles",
         "coverage_checks",
     ):
         val = payload.get(key)
-        if val is not None or (key == "scan_profiles" and key in payload):
+        if val is not None or (key in {"worker_profiles", "scan_profiles"} and key in payload):
             doc[key] = val
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
@@ -2128,7 +2133,7 @@ class UiJobService:
                     if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof")
                     else None
                 ),
-                worker_profile_ids=cfg.worker_profiles,
+                worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
                 worker_auth_header=worker_auth,
             )
             spec = ObjectiveSpec(

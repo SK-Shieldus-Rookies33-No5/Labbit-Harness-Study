@@ -51,7 +51,7 @@ def _job() -> dict:
 def _load(tmp_path: Path, selection: object = None, *, include: bool = True):
     document = _job()
     if include:
-        document["scan_profiles"] = selection
+        document["worker_profiles"] = selection
     path = tmp_path / "experiment.json"
     path.write_text(json.dumps(document), encoding="utf-8")
     return load_experiment(path)
@@ -62,29 +62,49 @@ def _load(tmp_path: Path, selection: object = None, *, include: bool = True):
     [
         [],
         ["xss_proof", "xss_proof"],
-        ["general"],
         ["sqli_exposure"],
         ["unknown"],
         ["xss_proof", 1],
         "xss_proof",
         None,
-        [*SCAN_PROFILE_IDS, "general"],
     ],
 )
 def test_config_rejects_invalid_scan_selection(tmp_path: Path, selection: object) -> None:
-    with pytest.raises(ExperimentError, match=r"\$\.scan_profiles"):
+    with pytest.raises(ExperimentError, match=r"\$\.worker_profiles"):
         _load(tmp_path, selection)
+
+
+def test_selection_with_general_is_not_a_scan_only_run(tmp_path: Path) -> None:
+    for selection in (["general"], ["general", *SCAN_PROFILE_IDS]):
+        cfg = _load(tmp_path, selection)
+        assert cfg.worker_profiles == tuple(selection)
+        assert cfg.scan_profiles is None
+
+
+def test_legacy_scan_profiles_name_is_read_as_worker_profiles(tmp_path: Path) -> None:
+    document = _job()
+    document["scan_profiles"] = ["xss_proof"]
+    path = tmp_path / "experiment.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cfg = load_experiment(path)
+    assert cfg.worker_profiles == cfg.scan_profiles == ("xss_proof",)
+    assert cfg.to_dict()["worker_profiles"] == ["xss_proof"]
+    assert "scan_profiles" not in cfg.to_dict()
+    document["worker_profiles"] = ["xss_proof"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ExperimentError, match=r"\$\.scan_profiles"):
+        load_experiment(path)
 
 
 def test_config_round_trips_selected_and_legacy_jobs(tmp_path: Path) -> None:
     selected = ["file_download_proof", "xss_proof"]
     cfg = _load(tmp_path, selected)
     assert cfg.scan_profiles == tuple(selected)
-    assert cfg.to_dict()["scan_profiles"] == selected
+    assert cfg.to_dict()["worker_profiles"] == selected
 
     legacy = _load(tmp_path, include=False)
     assert legacy.scan_profiles is None
-    assert "scan_profiles" not in legacy.to_dict()
+    assert "worker_profiles" not in legacy.to_dict()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="ui_jobs uses POSIX file locking")
@@ -94,17 +114,17 @@ def test_ui_job_persists_selection_and_exposes_it_in_summary(tmp_path: Path) -> 
     experiments = tmp_path / "experiments"
     providers = tmp_path / "providers"
     payload = _job()
-    payload["scan_profiles"] = ["xss_proof", "bola_idor"]
+    payload["worker_profiles"] = ["xss_proof", "bola_idor"]
 
     summary = save_job(experiments, providers, "selected-scans", payload, create_only=True)
     saved = json.loads((experiments / "selected-scans.json").read_text(encoding="utf-8"))
-    assert saved["scan_profiles"] == payload["scan_profiles"]
-    assert summary["scan_profiles"] == payload["scan_profiles"]
+    assert saved["worker_profiles"] == payload["worker_profiles"]
+    assert summary["worker_profiles"] == payload["worker_profiles"]
     assert load_experiment(experiments / "selected-scans.json").scan_profiles == (
         "xss_proof", "bola_idor"
     )
 
-    invalid = dict(payload, scan_profiles=[])
+    invalid = dict(payload, worker_profiles=[])
     with pytest.raises(UiJobApiError):
         save_job(experiments, providers, "selected-scans", invalid, create_only=False)
     assert json.loads((experiments / "selected-scans.json").read_text(encoding="utf-8")) == saved
@@ -164,12 +184,12 @@ def test_multi_scan_auto_criteria_does_not_claim_download_only_completion(tmp_pa
     document.update(auto_criteria=True, file_download={"target_path": "/etc/passwd"})
     path = tmp_path / "auto.json"
 
-    document["scan_profiles"] = ["xss_proof", "file_download_proof"]
+    document["worker_profiles"] = ["xss_proof", "file_download_proof"]
     path.write_text(json.dumps(document), encoding="utf-8")
     combined, _ = apply_auto_criteria(load_experiment(path))
     assert all(rule.producer != "file_download_verifier" for rule in combined.criteria.rules)
 
-    document["scan_profiles"] = ["file_download_proof"]
+    document["worker_profiles"] = ["file_download_proof"]
     path.write_text(json.dumps(document), encoding="utf-8")
     download_only, _ = apply_auto_criteria(load_experiment(path))
     assert any(rule.producer == "file_download_verifier" for rule in download_only.criteria.rules)

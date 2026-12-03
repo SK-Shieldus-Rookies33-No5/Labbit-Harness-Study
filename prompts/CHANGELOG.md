@@ -18,6 +18,18 @@
 
 실제 모델·제공자 호출에서 과잉 거부가 얼마나 줄어드는지는 live 실행으로 확인하지 않았다. 런타임 거부 분류(`FinishReason.REFUSAL`, `StopReason.MODEL_REFUSED`)와 함께 적용했다.
 
+## 2026-12-03 `scan_profiles` 를 `worker_profiles` 로 통일
+
+근거: 사용자 지시(워커 프로필 설정으로 통일). 원격의 `scan_profiles`(스캔 실행 화면용)와 로컬의 `worker_profiles` 가 같은 날 따로 들어와 비슷한 설정이 둘이었다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| 실험 JSON | 설정 항목은 `worker_profiles` 하나. `general` 을 포함하면 프로필 카드와 선택지만 줄이고, `general` 없이 점검 프로필만 적으면 이전 `scan_profiles` 와 같은 스캔 전용 실행(선택한 점검의 프로필·도구만, 목표에 "선택한 점검만" 문장 추가, 점검마다 스캔 도구 결과 필요)이 된다 | 두 동작을 한 항목으로 표현한다 |
+| 이전 이름 `scan_profiles` | 읽을 때만 `worker_profiles` 로 받아들인다. 저장할 때는 `worker_profiles` 로 쓴다. 둘을 함께 적으면 오류 | 이미 저장된 스캔 작업 파일이 열리게 한다 |
+| 웹 UI(`artex-web`) | 작업 저장·조회의 필드 이름을 `worker_profiles` 로. 화면 동작은 그대로이고, `general` 을 포함한 목록은 "유형 제한 없음"으로 보이며 편집해도 건드리지 않으면 보존된다 | 백엔드와 같은 이름 |
+
+모델이 읽는 문장은 바뀌지 않았다. 스캔 전용 실행의 안쪽 표현(`spec.metadata["scan_profiles"]`, `scan_selection.py`)은 그대로 두었다. 웹 UI 변경은 타입 검사와 화면 확인을 하지 않은 상태로 커밋했다.
+
 ## 2026-12-03 원격 main 병합에서 맞춘 문장
 
 근거: 사용자 지시(로컬 main 동기화). 원격 main 의 21개 커밋(스캔 선택 `scan_profiles`, XSS managed fire)을 합치면서 로컬 변경과 어긋난 곳을 맞췄다.
