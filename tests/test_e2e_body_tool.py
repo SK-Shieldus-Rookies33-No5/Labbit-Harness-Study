@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.server
 import json
 import sys
@@ -43,13 +44,24 @@ def _fake_playwright(
     redirect_on_activation: str | None = None,
     hidden_selectors: frozenset[str] = frozenset(),
     disabled_selectors: frozenset[str] = frozenset(),
+    encoding_mode: str = "sha256",
+    custom_post_body: bytes | str | None = None,
+    custom_content_type: str = "application/json",
 ):
     state: dict = {"routes": [], "fields": {}, "grants": [], "clicks": []}
 
     class Request:
-        def __init__(self, method: str, url: str, body: str | None = None):
-            self.method, self.url, self.post_data = method, url, body
-            self.headers = {"content-type": "application/json"}
+        def __init__(self, method: str, url: str, body: bytes | str | None = None):
+            self.method, self.url = method, url
+            if isinstance(body, bytes):
+                self.post_data_buffer = body
+                self.post_data = None
+            else:
+                self.post_data = body
+            ct = custom_content_type if method == "POST" else "application/json"
+            self.headers = {"content-type": ct}
+            if encoding_mode == "gzip" and method == "POST":
+                self.headers["content-encoding"] = "gzip"
 
     class Route:
         def __init__(self, request: Request):
@@ -97,12 +109,22 @@ def _fake_playwright(
             if self.selector in activation_sequence and redirect_on_activation is not None:
                 page.url = redirect_on_activation
             if self.selector == "#submit":
-                secret = state["fields"]["#password"]
-                encrypted = base64.b64encode(secret.encode()).decode()
-                body = json.dumps({
-                    "username": state["fields"]["#user"],
-                    "encryptedPassword": secret if leak_plaintext else encrypted,
-                })
+                if custom_post_body is not None:
+                    body: bytes | str = custom_post_body
+                else:
+                    secret = state["fields"]["#password"]
+                    if encoding_mode == "b64":
+                        encrypted = base64.b64encode(secret.encode()).decode()
+                    elif encoding_mode == "b64_cipher":
+                        encrypted = base64.b64encode(
+                            hashlib.sha256(secret.encode()).digest()
+                        ).decode()
+                    else:
+                        encrypted = hashlib.sha256(secret.encode()).hexdigest()
+                    body = json.dumps({
+                        "username": state["fields"]["#user"],
+                        "encryptedPassword": secret if leak_plaintext else encrypted,
+                    })
                 state["handler"](Route(Request("POST", POST, body)))
 
         def evaluate_all(self, script: str):
@@ -325,12 +347,18 @@ def test_prepare_uses_app_body_and_aborts_post(monkeypatch):
     result = json.loads(output.content)
     assert result["post_sent"] is False
     assert result["url"] == POST
+    assert result["body_withheld"] is False
+    assert result["sensitive_inputs_absent"] is True
+    assert result["field_verdicts"] == [
+        {"selector": "#user", "verdict": "plain"},
+        {"selector": "#password", "verdict": "transformed"},
+    ]
     assert "private-value" not in result["body"]
     assert state["routes"][-1].action == "aborted"
     assert "private-value" not in json.dumps(args)
 
 
-def test_prepare_rejects_plaintext_sensitive_body(monkeypatch):
+def test_prepare_withholds_plaintext_sensitive_body_without_error(monkeypatch):
     state = _fake_playwright(monkeypatch, leak_plaintext=True)
     monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value")
     output = prepare_e2e_body_tool(POLICY).handler(
@@ -346,10 +374,264 @@ def test_prepare_rejects_plaintext_sensitive_body(monkeypatch):
         },
         CONTEXT,
     )
-    assert output.is_error
-    assert "plaintext_check" in output.content
+    assert not output.is_error
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+    assert "sensitive_inputs_absent" not in result
+    assert result["field_verdicts"] == [
+        {"selector": "#user", "verdict": "plain"},
+        {"selector": "#password", "verdict": "plain"},
+    ]
     assert "private-value" not in output.content
     assert state["routes"][-1].action == "aborted"
+
+
+@pytest.mark.parametrize(
+    ("encoding_mode", "expected_verdict"),
+    [("b64", "plain"), ("gzip", "unknown")],
+)
+def test_prepare_withholds_base64_and_gzip_sensitive_bodies(
+    monkeypatch, encoding_mode: str, expected_verdict: str
+):
+    _fake_playwright(monkeypatch, encoding_mode=encoding_mode)
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value")
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+    assert result["field_verdicts"][1]["verdict"] == expected_verdict
+
+
+@pytest.mark.parametrize(
+    ("case_name", "custom_body", "custom_ct", "expected_verdict"),
+    [
+        (
+            "dup_json_key",
+            '{"password":"private-value","password":"'
+            + base64.b64encode(hashlib.sha256(b"cipher").digest()).decode()
+            + '"}',
+            "application/json",
+            "plain",
+        ),
+        (
+            "form_without_eq",
+            "private-value&username=test1",
+            "application/x-www-form-urlencoded",
+            "unknown",
+        ),
+        (
+            "secret_in_json_key",
+            json.dumps({"private-value": "x", "username": "test1"}),
+            "application/json",
+            "unknown",
+        ),
+        (
+            "prefixed_b64_under_password",
+            json.dumps(
+                {"password": base64.b64encode(b"alice.smith@example.co:private-value").decode()}
+            ),
+            "application/json",
+            "plain",
+        ),
+    ],
+)
+def test_prepare_c1_rejects_and_withholds_leaking_bodies(
+    monkeypatch, case_name: str, custom_body: str, custom_ct: str, expected_verdict: str
+):
+    _fake_playwright(
+        monkeypatch, custom_post_body=custom_body, custom_content_type=custom_ct
+    )
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value")
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error, case_name
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+    assert result["field_verdicts"][1]["verdict"] == expected_verdict
+    assert "private-value" not in output.content
+
+
+def test_prepare_allows_genuine_sensitive_not_sent_and_real_b64_cipher(monkeypatch):
+    # 1) Genuine not_sent returns body (per design decision)
+    _fake_playwright(
+        monkeypatch,
+        custom_post_body=json.dumps({"username": "test1"}),
+        custom_content_type="application/json",
+    )
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value")
+    not_sent_out = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not not_sent_out.is_error
+    not_sent_res = json.loads(not_sent_out.content)
+    assert not_sent_res["body_withheld"] is False
+    assert "body" in not_sent_res
+    assert not_sent_res["field_verdicts"][1]["verdict"] == "not_sent"
+
+    # 2) Real 32B base64 ciphertext returns body with transformed
+    _fake_playwright(monkeypatch, encoding_mode="b64_cipher")
+    cipher_out = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not cipher_out.is_error
+    cipher_res = json.loads(cipher_out.content)
+    assert cipher_res["body_withheld"] is False
+    assert "body" in cipher_res
+    assert cipher_res["field_verdicts"][1]["verdict"] == "transformed"
+
+
+def test_prepare_n1_verdict_exception_falls_back_to_unknown_and_withholds(monkeypatch):
+    import base_harness.tools.builtin.common.e2e_body as e2e_body_mod
+
+    _fake_playwright(monkeypatch)
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value")
+    monkeypatch.setattr(
+        e2e_body_mod,
+        "evaluate_e2e_verdict",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+    assert result["field_verdicts"] == [
+        {"selector": "#user", "verdict": "unknown"},
+        {"selector": "#password", "verdict": "unknown"},
+    ]
+
+
+def test_prepare_n7_non_utf8_body_without_sensitive_fields_withholds_cleanly(monkeypatch):
+    _fake_playwright(
+        monkeypatch,
+        custom_post_body=b"\x80\xff\xfe",
+        custom_content_type="application/json",
+    )
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [{"selector": "#user", "value": "test1"}],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+    assert result["field_verdicts"] == [{"selector": "#user", "verdict": "unknown"}]
+
+
+def test_prepare_registers_run_secrets_with_transaction_store(monkeypatch):
+    from base_harness.tools.transactions import TransactionStore
+
+    _fake_playwright(monkeypatch)
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    store = TransactionStore()
+    output = prepare_e2e_body_tool(POLICY, store).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error
+    assert store.candidate_contains_run_secret("run", "/api/private-value-xyz") is True
+
+
+def test_prepare_plain_verdict_keeps_required_work_clean(monkeypatch):
+    from base_harness.settlement import clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    _fake_playwright(monkeypatch, leak_plaintext=True)
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value")
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error
+    activity = ToolActivitySummary(
+        call_id="c1",
+        tool_name="prepare_e2e_body",
+        status=ToolStatus.OK,
+        preview=output.content,
+    )
+    assert clean_tool_activities((activity,)) is True
 
 
 def test_live_local_app_prepares_async_body_without_sending_post(monkeypatch):
@@ -371,9 +653,12 @@ def test_live_local_app_prepares_async_body_without_sending_post(monkeypatch):
               const user = document.querySelector('#user').value;
               const secret = document.querySelector('#password').value;
               await new Promise(resolve => setTimeout(resolve, 100));
+              const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
+              const encryptedPassword = Array.from(new Uint8Array(buf))
+                .map(b => b.toString(16).padStart(2, '0')).join('');
               fetch('/auth/login/password', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({user, encryptedPassword: btoa(secret)})
+                body: JSON.stringify({user, encryptedPassword})
               });
             });
             </script></body></html>"""
@@ -424,11 +709,40 @@ def test_live_local_app_prepares_async_body_without_sending_post(monkeypatch):
         result = json.loads(output.content)
         assert json.loads(result["body"]) == {
             "user": "test1",
-            "encryptedPassword": base64.b64encode(b"private-value").decode(),
+            "encryptedPassword": hashlib.sha256(b"private-value").hexdigest(),
         }
+        assert result["body_withheld"] is False
+        assert result["field_verdicts"] == [
+            {"selector": "#user", "verdict": "plain"},
+            {"selector": "#password", "verdict": "transformed"},
+        ]
         assert result["post_sent"] is False
         assert posts == []
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_prepare_value_env_registers_literal_secret_on_resolution(monkeypatch):
+    _fake_playwright(monkeypatch)
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "env-secret-value-123")
+    registered: list[str] = []
+    output = prepare_e2e_body_tool(
+        POLICY,
+        secret_registrar=registered.append,
+    ).handler(
+        {
+            "mode": "prepare",
+            "page_url": ORIGIN + "/login",
+            "request_url": POST,
+            "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ],
+            "submit_selector": "#submit",
+        },
+        CONTEXT,
+    )
+    assert not output.is_error
+    assert registered == ["env-secret-value-123"]

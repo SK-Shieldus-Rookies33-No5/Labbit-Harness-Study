@@ -14,7 +14,8 @@
 
 | 파일 | 사용 코드 | 자리표시자 |
 |---|---|---|
-| `worker/system.md` | `base_harness.prompts.DEFAULT_SYSTEM_PROMPT` | `sqli_workflow`, `sqli_evidence`, `sqli_verdict`, `blind_sqli_verdict` |
+| `worker/system.md` | `base_harness.prompts.compose_worker_layers` 합성 템플릿 (legacy_full = `DEFAULT_SYSTEM_PROMPT`, 389a2ff 원문과 바이트 동일) | `role` + `worker/layers/` 조각 이름 (순서·단락 경계의 원천) |
+| `worker/layers/*.md` | 프로필 `prompt_layers` 레이어 조각 (`base`·`web_common`·`xss`·`file_download`·`sqli_core`·`sqli_source_review`·`sqli_live`; `role_web`=legacy 역할, `role_scoped`=레이어 조립 역할) | SQLi 조각만 `sqli_workflow`, `sqli_evidence`, `sqli_verdict`, `blind_sqli_verdict` |
 | `tools/sqli/workflow.md` | 위 `sqli_workflow` 값 (코드·설정 근거의 6단계 SQLi 점검 순서) | 없음 |
 | `tools/sqli/evidence.md` | 위 `sqli_evidence` 값 (허용된 테이블 개수·최소 샘플의 맥락 증거 수집) | 없음 |
 | `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (SQLi 판정 규칙) | 없음 |
@@ -49,6 +50,8 @@
 | `worker/intent_target.md` | 위와 동일 (target이 있을 때) | `target` |
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
 | `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `sqli_guidance`, `planner_instruction`, `schema`, `worker_tool_schemas` |
+| `planner/login_guidance.md` | `planner/iterative.py` `build_decision_messages` (로그인·E2E 도구 호출/관찰 신호 시 `login_guidance` 키로 전달, `credential_id` 사용 지침 포함) | 없음 |
+| `planner/e2e_guidance.md` | `planner/iterative.py` `build_decision_messages` (`transformed` E2E 관찰 시 `e2e_guidance` 키로 전달) | 없음 |
 | `planner/sqli_guidance.md` | 두 플래너 시스템 프롬프트의 SQLi 계획 지침 | 없음 |
 | `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
 | `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |

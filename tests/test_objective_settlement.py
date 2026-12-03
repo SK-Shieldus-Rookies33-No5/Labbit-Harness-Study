@@ -434,3 +434,189 @@ def test_queued_cancel_and_factory_failure_publish_once(tmp_path):
     finally:
         release.set()
         manager.shutdown()
+
+
+# --- Stage 2 P3: pre-dispatch typo exemption for required_work ---------------------
+
+
+def _p3_unconfirmed(*activities):
+    from base_harness.engine.run_state import unconfirmed_required_work
+    from base_harness.types import (
+        IntentExecutionSummary,
+        RunResult,
+        ToolActivitySummary,
+        WorkerExecutionArtifact,
+    )
+
+    acts = tuple(
+        ToolActivitySummary(f"c{n}", name, status) for n, (name, status) in enumerate(activities)
+    )
+    result = RunResult("w1", "task", StopReason.COMPLETED, "done", (), 1, len(acts), "t0", "t1")
+    summary = IntentExecutionSummary(
+        "a1", "w1", 1, "inspect", "target", StopReason.COMPLETED, "done", 1, len(acts),
+        tool_activities=acts, progressed=True,
+    )
+    artifact = WorkerExecutionArtifact("a1", "w1", result, "", "", summary=summary)
+    spec = ObjectiveSpec("Goal", required_work={"delivery": ("a1",)})
+    return unconfirmed_required_work(spec, {"a1": artifact}, ())
+
+
+def test_invalid_args_then_ok_same_tool_counts_clean():
+    from base_harness.settlement import blocking_tool_activities, clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    assert _p3_unconfirmed(
+        ("http_request", ToolStatus.INVALID_ARGS),
+        ("nope_tool", ToolStatus.UNKNOWN_TOOL),
+        ("nope_tool", ToolStatus.OK),
+        ("http_request", ToolStatus.OK),
+    ) == []
+    acts = (
+        ToolActivitySummary("c0", "http_request", ToolStatus.UNKNOWN_TOOL),
+        ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+    )
+    assert clean_tool_activities(acts) is True and blocking_tool_activities(acts) == ()
+    assert clean_tool_activities(()) is True
+    # settlement keeps raw StrEnum values (no runtime import of types): guard drift
+    from base_harness import settlement
+
+    pre_dispatch, tool_ok = settlement._PRE_DISPATCH, settlement._TOOL_OK
+    assert pre_dispatch == {ToolStatus.INVALID_ARGS, ToolStatus.UNKNOWN_TOOL}
+    assert tool_ok == ToolStatus.OK
+
+
+def test_invalid_args_without_later_ok_stays_unfinished():
+    from base_harness.settlement import clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    # the OK precedes the reject: no recovery AFTER the typo
+    assert _p3_unconfirmed(
+        ("http_request", ToolStatus.OK),
+        ("http_request", ToolStatus.INVALID_ARGS),
+    ) == ["delivery"]
+    assert clean_tool_activities(
+        (ToolActivitySummary("c0", "http_request", ToolStatus.UNKNOWN_TOOL),)
+    ) is False
+
+
+def test_invalid_args_followed_by_different_tool_ok_stays_unfinished():
+    from base_harness.types import ToolStatus
+
+    assert _p3_unconfirmed(
+        ("http_request", ToolStatus.INVALID_ARGS),
+        ("read_file", ToolStatus.OK),
+    ) == ["delivery"]
+
+
+@pytest.mark.parametrize("status", ["blocked", "timeout", "skipped", "error"])
+def test_blocked_call_followed_by_ok_stays_unfinished(status):
+    from base_harness.settlement import blocking_tool_activities, clean_tool_activities
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    failed = ToolStatus(status)
+    assert _p3_unconfirmed(
+        ("http_request", failed),
+        ("http_request", ToolStatus.OK),
+    ) == ["delivery"]
+    acts = (
+        ToolActivitySummary("c0", "http_request", failed),
+        ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+    )
+    assert clean_tool_activities(acts) is False
+    assert blocking_tool_activities(acts) == acts[:1]
+
+
+# --------------------------------------------------------------------------- planner give-up
+# Contract: the planner's own terminal claim (proposed_outcome) can only lower a mechanically
+# complete settlement. "incomplete" -> objective_outcome incomplete with a distinct reason;
+# "achieved" never raises an unverified settlement. Paired cases catch an always-incomplete fix.
+
+
+@pytest.mark.parametrize(
+    "planner_outcome,assessment,reason,outcome",
+    [
+        (None, "complete", "verified", "achieved"),
+        ("achieved", "complete", "verified", "achieved"),
+        ("incomplete", "incomplete", "planner_reported_incomplete", "incomplete"),
+    ],
+)
+def test_planner_incomplete_lowers_only_a_complete_settlement(
+    tmp_path, planner_outcome, assessment, reason, outcome
+):
+    store = start(tmp_path)
+    send(store, "table", CSV)
+    send(store, "summary", summary())
+    decision = store.settle(
+        "job", "completed", "planner_completed", planner_outcome=planner_outcome
+    )
+    assert (decision["assessment"], decision["reason"], decision["objective_outcome"]) == (
+        assessment, reason, outcome,
+    )
+
+
+def test_planner_achieved_cannot_raise_missing_evidence(tmp_path):
+    store = start(tmp_path)  # no receipts: required evidence is missing
+    decision = store.settle("job", "completed", "planner_completed", planner_outcome="achieved")
+    assert decision["reason"] == "required_evidence_unverified"
+    assert decision["objective_outcome"] == "incomplete"
+
+
+def test_planner_outcome_rejects_unknown_values_and_ignores_failed_runs(tmp_path):
+    store = start(tmp_path)
+    with pytest.raises(ValueError, match="planner_outcome"):
+        store.settle("job", "completed", "planner_completed", planner_outcome="partial")
+    assert store.read("job") is None  # the rejected call wrote no decision
+    send(store, "table", CSV)
+    send(store, "summary", summary())
+    failed = store.settle("job", "failed", "planner_error", planner_outcome="incomplete")
+    assert (failed["assessment"], failed["objective_outcome"]) == ("complete", "failed")
+
+
+@pytest.mark.parametrize(
+    "proposed,outcome,exit_code",
+    [("incomplete", "incomplete", 2), ("achieved", "achieved", 0)],
+)
+def test_engine_settles_planner_give_up_as_incomplete_and_reports_it(
+    tmp_path, proposed, outcome, exit_code
+):
+    from base_harness.report.exporter import render_report_json, render_report_markdown
+
+    store = SettlementStore(tmp_path / "db")
+    give_up = (
+        "No observed navigation or route evidence provided an actionable board entry point"
+    )
+
+    def produce(intent):
+        send(store, "table", CSV)
+        send(store, "summary", summary())
+
+    planner = FakePlanner([
+        _continue(_task("write")),
+        PlannerDecision(
+            2, PlannerAction.COMPLETE, "Exploration is incomplete",
+            stop_reason=give_up, proposed_outcome=proposed,
+        ),
+    ])
+    result = ExplorationEngine(planner, FakeWorker(produce)).run(
+        ObjectiveSpec("offline", criteria=CRITERIA), run_id="job", settlement_store=store,
+    )
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert result.objective_outcome.value == outcome
+    assert result.exit_code == exit_code
+    assert store.read("job")["objective_outcome"] == outcome
+    if proposed == "incomplete":
+        assert result.settlement["reason"] == "planner_reported_incomplete"
+
+    report = json.loads(render_report_json(result))
+    assert report["objective_outcome"] == outcome
+    assert report["planner_terminal"] == {
+        "round_index": 2,
+        "action": "complete",
+        "proposed_outcome": proposed,
+        "stop_reason": give_up,
+        "summary": "Exploration is incomplete",
+    }
+    markdown = render_report_markdown(result)
+    assert f"- **목표 결과:** `{outcome}`" in markdown
+    assert f"- **계획기 종료 결정:** `complete` · 계획기 판단 `{proposed}`" in markdown
+    assert f"- **계획기 종료 사유:** {give_up}" in markdown

@@ -16,8 +16,12 @@ CLI:
   * 비밀 없음: JSON에 비밀값을 쓰지 않는다. auth_header.value_env는 run에서만 읽고
     대상 origin에 묶인 워커 인증 컨텍스트에 전달한다. 유효 설정에는 이름만 남긴다.
   * 모든 검증은 스레드·서버·네트워크를 시작하기 전에 끝난다.
-  * 상대 경로(`provider_file`, `output.dir`)는 JSON 파일이 있는 디렉터리 기준이다.
-    provider 우선순위: CLI/인자 `provider_file` > JSON `provider_file` > 환경 `LLM_PROVIDER_FILE`.
+  * 상대 경로(`provider_file`, `planner_provider_file`, `worker_provider_file`, `output.dir`)는
+    JSON 파일이 있는 디렉터리 기준이다.
+    provider 우선순위(역할 R별): CLI(--R-provider-file > --provider-file) >
+    JSON(R_provider_file > provider_file) > 환경(LLM_R_PROVIDER_FILE > LLM_PROVIDER_FILE).
+    timeouts.request_s는 두 역할이 공유하는 상한이며,
+    역할별 타임아웃은 provider의 timeout_s로 정한다.
 """
 
 from __future__ import annotations
@@ -132,6 +136,8 @@ class ExperimentConfig:
     auto_criteria: bool = False
     auth_header: AuthHeaderDeclaration | None = None
     scan_profiles: tuple[str, ...] | None = None
+    planner_provider_file: Path | None = None
+    worker_provider_file: Path | None = None
 
     def scan_enabled(self, profile_id: str) -> bool:
         return self.scan_profiles is None or profile_id in self.scan_profiles
@@ -179,6 +185,10 @@ class ExperimentConfig:
             "provider_file": str(self.provider_file) if self.provider_file else None,
             "output": {"dir": str(self.output_dir)},
         }
+        for role_key in ("planner_provider_file", "worker_provider_file"):
+            role_path = getattr(self, role_key)
+            if role_path is not None:
+                result[role_key] = str(role_path)
         if self.file_download is not None:
             result["file_download"] = {
                 "target_path": self.file_download.target_path,
@@ -360,6 +370,8 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "loop",
             "timeouts",
             "provider_file",
+            "planner_provider_file",
+            "worker_provider_file",
             "output",
             "file_download",
             "auth_header",
@@ -526,6 +538,14 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     provider: Path | None = None
     if (raw := top.get("provider_file")) is not None:
         provider = _resolve(base, r.string(raw, "$.provider_file", max_len=1024))
+    role_providers: dict[str, Path | None] = {}
+    for role_key in ("planner_provider_file", "worker_provider_file"):
+        role_raw = top.get(role_key)
+        role_providers[role_key] = (
+            _resolve(base, r.string(role_raw, f"$.{role_key}", max_len=1024))
+            if role_raw is not None
+            else None
+        )
     out = r.obj(top.get("output", {}), "$.output", optional=("dir",))
     out_raw = out.get("dir")
     output_dir = (
@@ -551,6 +571,18 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             finalize_reserve_s=reserve_s,
         )
         loop = LoopLimits(**loop_kwargs)
+        # An omitted floor takes the RunConstraints default, bounded by this loop's per-worker
+        # limits; only an explicitly configured floor above them is a configuration error.
+        implicit_floors = {
+            key: min(getattr(constraints, key), getattr(loop, limit))
+            for key, limit in (
+                ("min_intent_steps", "max_steps"),
+                ("min_intent_tool_calls", "max_tool_calls"),
+            )
+            if key not in budget
+        }
+        if implicit_floors:
+            constraints = dataclasses.replace(constraints, **implicit_floors)
         if constraints.min_intent_steps > loop.max_steps:
             raise ValueError("min_intent_steps must not exceed loop.max_steps")
         if constraints.min_intent_tool_calls > loop.max_tool_calls:
@@ -571,6 +603,8 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         wait_timeout_s=wait_s,
         output_dir=output_dir,
         provider_file=provider,
+        planner_provider_file=role_providers["planner_provider_file"],
+        worker_provider_file=role_providers["worker_provider_file"],
         source=source,
         file_download=file_download,
         private_sqlmap=private_sqlmap,
@@ -617,15 +651,96 @@ def _load_target(r: _Reader, raw: Any) -> TargetConfig:
 
 
 # --------------------------------------------------------------------------- 유효 설정(비밀 없음)
+def _cli_path(value: str | Path | None) -> Path | None:
+    if value is None or not str(value).strip():
+        return None
+    return Path(value).expanduser().resolve()
+
+
+def resolve_provider_selections(
+    cfg: ExperimentConfig,
+    *,
+    provider_file: str | Path | None = None,
+    planner_provider_file: str | Path | None = None,
+    worker_provider_file: str | Path | None = None,
+) -> dict[str, tuple[str, Path | None]]:
+    """역할별 provider 선택의 유일한 해석기: `{"planner": (출처, 경로), "worker": (...)}`.
+
+    역할 R마다 계층 우선(CLI > JSON > ENV), 같은 계층 안에서는 역할 지정 우선:
+    `("cli", --R-provider-file) > ("cli", --provider-file) > ("config", $.R_provider_file)
+    > ("config", $.provider_file) > ("env", None)`. env는 실행 시점에
+    `HarnessConfig.from_env`가 `LLM_<R>_PROVIDER_FILE > LLM_PROVIDER_FILE` 순으로 읽는다.
+    순수 함수: 환경 변수·파일을 읽지 않는다.
+    """
+    shared_cli = _cli_path(provider_file)
+    role_cli = {
+        "planner": _cli_path(planner_provider_file),
+        "worker": _cli_path(worker_provider_file),
+    }
+    role_cfg = {"planner": cfg.planner_provider_file, "worker": cfg.worker_provider_file}
+    selections: dict[str, tuple[str, Path | None]] = {}
+    for role in ("planner", "worker"):
+        if role_cli[role] is not None:
+            selections[role] = ("cli", role_cli[role])
+        elif shared_cli is not None:
+            selections[role] = ("cli", shared_cli)
+        elif role_cfg[role] is not None:
+            selections[role] = ("config", role_cfg[role])
+        elif cfg.provider_file is not None:
+            selections[role] = ("config", cfg.provider_file)
+        else:
+            selections[role] = ("env", None)
+    return selections
+
+
 def _provider_selection(
     cfg: ExperimentConfig, provider_file: str | Path | None
 ) -> tuple[str, Path | None]:
-    """(출처, 경로). 우선순위: 인자 > JSON > 환경(LLM_PROVIDER_FILE, 실행 시점에 확인)."""
-    if provider_file is not None and str(provider_file) != "":
-        return "cli", Path(provider_file).expanduser().resolve()
-    if cfg.provider_file is not None:
-        return "config", cfg.provider_file
-    return "env", None
+    """레거시 단일 선택 = `resolve_provider_selections`의 worker 항목."""
+    return resolve_provider_selections(cfg, provider_file=provider_file)["worker"]
+
+
+def harness_config_for_selections(
+    selections: Mapping[str, tuple[str, Path | None]],
+    *,
+    api_key_override: str | None = None,
+    planner_api_key_override: str | None = None,
+    worker_api_key_override: str | None = None,
+) -> HarnessConfig:
+    """역할별 선택으로 `HarnessConfig.from_env`를 호출한다(같은 경로면 단일 provider 호출)."""
+    planner_path, worker_path = selections["planner"][1], selections["worker"][1]
+    key_overrides = {
+        name: value
+        for name, value in (
+            ("api_key_override", api_key_override),
+            ("planner_api_key_override", planner_api_key_override),
+            ("worker_api_key_override", worker_api_key_override),
+        )
+        if value is not None
+    }
+    if planner_path == worker_path:
+        return HarnessConfig.from_env(provider_file=planner_path, **key_overrides)
+    return HarnessConfig.from_env(
+        planner_provider_file=planner_path,
+        worker_provider_file=worker_path,
+        **key_overrides,
+    )
+
+
+def backfill_provider_models(record: dict[str, Any], base_config: HarnessConfig) -> None:
+    """실행 시점에 확정된 모델·파일을 두 역할 항목에 채우고 레거시 키를 worker와 맞춘다."""
+    selections = record["provider_selections"]
+    for role, model_cfg in (
+        ("planner", base_config.effective_planner_model),
+        ("worker", base_config.model),
+    ):
+        entry = selections[role]
+        entry["model"] = model_cfg.model
+        entry["file"] = model_cfg.provider_file or entry["file"]
+    record["provider_selection"] = dict(selections["worker"])
+    record["provider_file"] = selections["worker"]["file"]
+    record["planner_provider_file"] = selections["planner"]["file"]
+    record["worker_provider_file"] = selections["worker"]["file"]
 
 
 def effective_config(
@@ -633,21 +748,37 @@ def effective_config(
     *,
     out_dir: str | Path | None = None,
     provider_file: str | Path | None = None,
+    planner_provider_file: str | Path | None = None,
+    worker_provider_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """CLI 덮어쓰기를 반영한 설정. 키 값·.env는 읽지 않는다(provider는 경로만 기록)."""
     data = cfg.to_dict()
     if out_dir is not None:
         data["output"] = {"dir": str(Path(out_dir).expanduser().resolve())}
-    source, path = _provider_selection(cfg, provider_file)
-    data["provider_file"] = str(path) if path else None
-    data["provider_selection"] = {
-        "source": source,
-        "file": str(path) if path else None,
-        "exists": path.is_file() if path else None,
-        "note": "source=env: LLM_PROVIDER_FILE is read at run time"
-        if source == "env"
-        else "api key is resolved at run time from the provider env var or a one-time UI input",
-    }
+    chosen = resolve_provider_selections(
+        cfg,
+        provider_file=provider_file,
+        planner_provider_file=planner_provider_file,
+        worker_provider_file=worker_provider_file,
+    )
+    entries: dict[str, dict[str, Any]] = {}
+    for role, (source, path) in chosen.items():
+        entries[role] = {
+            "source": source,
+            "file": str(path) if path else None,
+            "exists": path.is_file() if path else None,
+            "note": (
+                f"source=env: LLM_{role.upper()}_PROVIDER_FILE / LLM_PROVIDER_FILE "
+                "is read at run time"
+            )
+            if source == "env"
+            else "api key is resolved at run time from the provider env var or a one-time UI input",
+        }
+    data["provider_selections"] = entries
+    data["provider_selection"] = dict(entries["worker"])
+    data["provider_file"] = entries["worker"]["file"]
+    data["planner_provider_file"] = entries["planner"]["file"]
+    data["worker_provider_file"] = entries["worker"]["file"]
     data["source"] = str(cfg.source)
     return data
 
@@ -736,6 +867,8 @@ def run_experiment(
     capture_model_exchanges: bool | None = None,
     out_dir: str | Path | None = None,
     provider_file: str | Path | None = None,
+    planner_provider_file: str | Path | None = None,
+    worker_provider_file: str | Path | None = None,
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     auto_approve_in_scope: bool = False,
     documents: Mapping[str, bytes] | None = None,
@@ -778,7 +911,27 @@ def run_experiment(
         except (OSError, ValueError, ssl.SSLError) as exc:
             raise ExperimentError(f"invalid BOLA upstream CA file: {exc}") from exc
     base_dir = Path(out_dir).expanduser().resolve() if out_dir is not None else cfg.output_dir
-    _, chosen = _provider_selection(cfg, provider_file)
+    selections = resolve_provider_selections(
+        cfg,
+        provider_file=provider_file,
+        planner_provider_file=planner_provider_file,
+        worker_provider_file=worker_provider_file,
+    )
+    if _cli_path(provider_file) is not None:
+        overridden = [
+            f"{role}_provider_file"
+            for role, cli_role in (
+                ("planner", planner_provider_file),
+                ("worker", worker_provider_file),
+            )
+            if getattr(cfg, f"{role}_provider_file") is not None and _cli_path(cli_role) is None
+        ]
+        if overridden:
+            print(
+                f"run-plan: --provider-file overrides {', '.join(overridden)} "
+                "from the experiment JSON",
+                file=sys.stderr,
+            )
 
     worker_auth: tuple[str, str, str] | None = None
     if cfg.auth_header is not None:
@@ -802,7 +955,7 @@ def run_experiment(
 
     # 1) 서버·스레드 이전에 모델/provider 선택을 확정한다(없으면 ConfigError, 대체 없음).
     base_config = (
-        HarnessConfig() if model is not None else HarnessConfig.from_env(provider_file=chosen)
+        HarnessConfig() if model is not None else harness_config_for_selections(selections)
     )
     if bola_use_http_proxy:
         try:
@@ -832,7 +985,13 @@ def run_experiment(
         raise ExperimentError("private sqlmap approval was not granted")
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
-    record = effective_config(cfg, out_dir=out_dir, provider_file=provider_file)
+    record = effective_config(
+        cfg,
+        out_dir=out_dir,
+        provider_file=provider_file,
+        planner_provider_file=planner_provider_file,
+        worker_provider_file=worker_provider_file,
+    )
     if bola_operator_review_dir is not None:
         record["bola_operator_review"] = "interactive_exact_manifest"
     if bola_use_http_proxy:
@@ -849,10 +1008,7 @@ def run_experiment(
     if criteria_approval:
         record["criteria_approval"] = criteria_approval
     if model is None:
-        record["provider_selection"]["model"] = base_config.model.model
-        record["provider_selection"]["file"] = (
-            base_config.model.provider_file or record["provider_selection"]["file"]
-        )
+        backfill_provider_models(record, base_config)
     run_dir.mkdir(parents=True, exist_ok=True)
     review_session = None
     if bola_operator_review_dir is not None:
@@ -960,7 +1116,10 @@ def run_experiment(
             settlement=result.settlement if result else None,
         )
     finally:
-        manager.shutdown()
+        try:
+            manager.shutdown()
+        finally:
+            harness.close()
 
 
 # --------------------------------------------------------------------------- Reporting criteria
@@ -1094,6 +1253,12 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=help_)
         p.add_argument("config", type=Path, help="experiments/*.json")
         p.add_argument("--provider-file", help="provider-1 JSON (JSON provider_file보다 우선)")
+        p.add_argument(
+            "--planner-provider-file", help="planner 전용 provider JSON (--provider-file보다 우선)"
+        )
+        p.add_argument(
+            "--worker-provider-file", help="worker 전용 provider JSON (--provider-file보다 우선)"
+        )
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
         if name == "run":
             p.add_argument(
@@ -1152,7 +1317,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "check":
             print(
                 json.dumps(
-                    effective_config(cfg, out_dir=args.out_dir, provider_file=args.provider_file),
+                    effective_config(
+                        cfg,
+                        out_dir=args.out_dir,
+                        provider_file=args.provider_file,
+                        planner_provider_file=args.planner_provider_file,
+                        worker_provider_file=args.worker_provider_file,
+                    ),
                     ensure_ascii=False,
                     indent=2,
                 )
@@ -1179,6 +1350,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cfg,
             out_dir=args.out_dir,
             provider_file=args.provider_file,
+            planner_provider_file=args.planner_provider_file,
+            worker_provider_file=args.worker_provider_file,
             permission_reviewer=_review_permissions,
             auto_approve_in_scope=args.auto_approve_in_scope,
             documents=documents or None,

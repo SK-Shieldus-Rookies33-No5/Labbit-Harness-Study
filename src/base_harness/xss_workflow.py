@@ -17,6 +17,16 @@ _VERIFICATION_TOOLS = frozenset({
     "xss_verify_stored_generic", "xss_browser_observe", "xss_verify_stored",
 })
 _REQUIRED_TOOLS = frozenset({"http_request", "xss_probe_plan", "xss_browser_probe"})
+_POST_REFLECTED_CORE = frozenset({
+    "xss_probe_plan", "xss_send_planned_post", "xss_browser_probe_post", "xss_verify_reflected",
+})
+# Reflected form POST with a tool-built marker, or with an approved raw http_send marker.
+_POST_FORM_REQUIRED = _POST_REFLECTED_CORE | {"http_request", "xss_send_marker_post"}
+_POST_RAW_REQUIRED = _POST_REFLECTED_CORE | {"http_send"}
+_POST_STORED_REQUIRED = frozenset({
+    "http_request", "http_send", "xss_probe_plan",
+    "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
+})
 _VERIFIERS = frozenset({"xss_verify_reflected", "xss_verify_dom"})
 _REFLECTED_DOM_PROOF_TOOLS = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_verify_reflected",
@@ -186,19 +196,9 @@ def xss_workflow_issue(
                     "http_request", "http_send", "xss_browser_observe", "xss_verify_stored",
                 }
             elif generic_stored:
-                required = {
-                    "http_request", "http_send", "xss_probe_plan",
-                    "xss_browser_observe_stored_generic", "xss_verify_stored_generic",
-                }
+                required = _POST_STORED_REQUIRED
             else:
-                required = {
-                    "xss_probe_plan", "xss_send_planned_post",
-                    "xss_browser_probe_post", "xss_verify_reflected",
-                }
-                required.update(
-                    {"http_request", "xss_send_marker_post"}
-                    if form_marker else {"http_send"}
-                )
+                required = _POST_FORM_REQUIRED if form_marker else _POST_RAW_REQUIRED
                 if candidate is not None and candidate.location != "form_body":
                     return original.id, "xss_post_browser_unsupported", (
                         "JSON POST cannot be replayed as an original browser document."

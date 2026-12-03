@@ -12,7 +12,7 @@ import hashlib
 import hmac
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.bola_post_gate import prepared_request_digest
-from base_harness.config import PolicyConfig
+from base_harness.config import CredentialReference, PolicyConfig
 from base_harness.redaction import mask_url
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.browser_login import (
@@ -33,6 +33,16 @@ from base_harness.tools.builtin.common.browser_login import (
     _validated_submit,
 )
 from base_harness.tools.builtin.common.browser_permissions import grant_scoped_loopback_access
+from base_harness.tools.builtin.common.credential_refs import (
+    PASSWORD_INPUT_ONLY_ERROR,
+    CredentialResolutionError,
+    build_credential_schema,
+    is_password_input_handle,
+    request_contains_secret_variant,
+    resolve_login_credentials,
+    secret_request_variants,
+    snapshot_login_credentials,
+)
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -443,12 +453,19 @@ def _playwright_observe(
     timeout_s: float,
     allowed_requests: ApprovalManifest,
     lease: NormalFlowLease,
+    *,
+    user_id: str | None = None,
+    password: str | None = None,
+    used_reference: bool = False,
 ) -> BrowserObservation:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise BrowserLoginError("dependency", "Playwright is not installed") from exc
 
+    effective_user_id = args["user_id"] if user_id is None else user_id
+    effective_password = args["password"] if password is None else password
+    secret_variants = secret_request_variants(effective_password) if used_reference else ()
     origin = _origin(args["login_url"])
     if not all(
         _same_origin_scoped(policy, origin, args[name])
@@ -475,6 +492,25 @@ def _playwright_observe(
         counts["all"] += 1
         method, url = request.method.upper(), request.url
         if counts["all"] > 60 or not _same_origin_scoped(policy, origin, url):
+            route.abort()
+            return
+        is_approved_login_post = (
+            method == "POST"
+            and url == args["login_url"]
+            and counts["login_started"]
+            and counts["login"] == 0
+        )
+        if (
+            used_reference
+            and secret_variants
+            and not is_approved_login_post
+            and request_contains_secret_variant(
+                url,
+                getattr(request, "headers", None) or {},
+                _request_bytes(request),
+                secret_variants,
+            )
+        ):
             route.abort()
             return
         key = (method, url)
@@ -546,15 +582,31 @@ def _playwright_observe(
                 locator.click(timeout=remaining_ms())
                 if _origin(page.url) != origin:
                     raise ValueError("form activation changed origin")
-            for selector, value in (
-                (args["user_selector"], args["user_id"]),
-                (args["password_selector"], args["password"]),
-            ):
-                locator = page.locator(selector)
-                if locator.count() != 1 or not locator.is_visible():
+            if used_reference:
+                user_locator = page.locator(args["user_selector"])
+                if user_locator.count() != 1 or not user_locator.is_visible():
                     raise ValueError("login input selector is not unique and visible")
-                locator.fill(value, timeout=remaining_ms())
-            submit = _validated_submit(page, args)
+                user_locator.fill(effective_user_id, timeout=remaining_ms())
+                submit = _validated_submit(page, args)
+                pw_handles = page.locator(args["password_selector"]).element_handles()
+                if len(pw_handles) != 1 or not pw_handles[0].is_visible():
+                    raise ValueError("login input selector is not unique and visible")
+                pw_handle = pw_handles[0]
+                if not is_password_input_handle(pw_handle):
+                    raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
+                pw_handle.fill(effective_password, timeout=remaining_ms())
+                if not is_password_input_handle(pw_handle):
+                    raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
+            else:
+                for selector, value in (
+                    (args["user_selector"], effective_user_id),
+                    (args["password_selector"], effective_password),
+                ):
+                    locator = page.locator(selector)
+                    if locator.count() != 1 or not locator.is_visible():
+                        raise ValueError("login input selector is not unique and visible")
+                    locator.fill(value, timeout=remaining_ms())
+                submit = _validated_submit(page, args)
             before = page.evaluate(_STORAGE_SNAPSHOT)
             if not isinstance(before, dict):
                 raise ValueError("invalid session storage snapshot")
@@ -663,15 +715,32 @@ def browser_observe_normal_request_tool(
     operator_review_provider: OperatorReviewProvider | None = None,
     previews: NormalRequestPreviewRegistry | None = None,
     runner: BrowserRunner = _playwright_observe,
+    login_credentials: Mapping[str, CredentialReference] | None = None,
 ) -> ToolSpec:
     """Factory for an exact-request preview with trusted scoped grants."""
     previews = previews or NormalRequestPreviewRegistry()
+    cred_map, cred_ids = snapshot_login_credentials(login_credentials)
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not run_id or context.run_id != worker_run_id or not intent_id:
             return ToolOutput(
                 "Trusted normal flow run/worker/intent binding required", is_error=True
             )
+        try:
+            login_url_arg = args.get("login_url", "")
+            page_url_arg = args.get("page_url", "")
+            resolved = resolve_login_credentials(
+                args,
+                cred_map,
+                login_url=login_url_arg if isinstance(login_url_arg, str) else "",
+                page_url=page_url_arg if isinstance(page_url_arg, str) else "",
+            )
+        except CredentialResolutionError as exc:
+            return ToolOutput(f"Invalid normal flow credentials: {exc}", is_error=True)
+        if not isinstance(args.get("approval_ref"), str) or not isinstance(
+            args.get("account_id"), str
+        ) or resolved.user_id != args["account_id"]:
+            return ToolOutput("Trusted approval and account binding required", is_error=True)
         try:
             method = args["expected_method"]
             login_parts = urlsplit(args["login_url"])
@@ -727,10 +796,6 @@ def browser_observe_normal_request_tool(
             allowed_requests[key] = allowed_requests.get(key, 0) + 1
         if store.get(context.run_id, context.call_id) is not None:
             return ToolOutput("duplicate normal request transaction ID", is_error=True)
-        if not isinstance(args.get("approval_ref"), str) or not isinstance(
-            args.get("account_id"), str
-        ):
-            return ToolOutput("Trusted approval and account binding required", is_error=True)
         context_id = f"{context.run_id}-{args['context_label']}"
         if auth_store.exists(context_id) or previews.get(context.run_id, context.call_id):
             return ToolOutput("normal flow context or preview already exists", is_error=True)
@@ -812,7 +877,24 @@ def browser_observe_normal_request_tool(
         try:
             auth_store.begin_account_login(run_id, origin, args["account_id"])
             login_reserved = True
-            result = runner(args, policy, context.timeout_s, allowed_requests, lease)
+            if runner is _playwright_observe:
+                result = _playwright_observe(
+                    args,
+                    policy,
+                    context.timeout_s,
+                    allowed_requests,
+                    lease,
+                    user_id=resolved.user_id,
+                    password=resolved.password,
+                    used_reference=resolved.used_reference,
+                )
+            else:
+                runner_args = (
+                    {**args, "user_id": resolved.user_id, "password": resolved.password}
+                    if resolved.used_reference
+                    else args
+                )
+                result = runner(runner_args, policy, context.timeout_s, allowed_requests, lease)
             if (
                 result.method != method
                 or result.url != args["expected_url"]
@@ -834,7 +916,7 @@ def browser_observe_normal_request_tool(
                 for name, value in result.headers
             ):
                 raise ValueError("browser request authentication did not match login token")
-            store.register_run_secrets(context.run_id, args["password"], result.token)
+            store.register_run_secrets(context.run_id, resolved.password, result.token)
             auth_store.register(
                 context_id,
                 origin=origin,
@@ -889,96 +971,108 @@ def browser_observe_normal_request_tool(
                 auth_store.invalidate(context_id)
             if login_reserved and not login_finished:
                 auth_store.finish_account_login(run_id, origin, args["account_id"], None)
+            detail = (
+                f"{type(exc).__name__}: {PASSWORD_INPUT_ONLY_ERROR}"
+                if isinstance(exc, BrowserLoginError) and PASSWORD_INPUT_ONLY_ERROR in str(exc)
+                else type(exc).__name__
+            )
             return ToolOutput(
                 "Normal flow observation failed: "
-                + type(exc).__name__
+                + detail
                 + "; no trusted source was registered",
                 is_error=True,
             )
         finally:
             lease.close()
 
+    base_description = (
+        "Run one explicitly approved browser login and one observed UI action in the "
+        "same browser session. Login and explicit page/resource GETs require exact grants. "
+        "The expected GET or POST is aborted and retained as a private preview, never a "
+        "source transaction. A later common HTTP send needs a separate exact approval. "
+        "Its generic auth context requires a trusted /me handoff before BOLA role use. "
+        "Requires observed page URLs and unique selectors. JavaScript leads are not inputs."
+    )
+    base_properties: dict[str, Any] = {
+        "login_url": {"type": "string"},
+        "page_url": {"type": "string"},
+        "action_page_url": {"type": "string"},
+        "expected_url": {"type": "string"},
+        "expected_method": {"type": "string", "enum": ["GET", "POST"]},
+        "user_id": {"type": "string", "minLength": 1},
+        "password": {"type": "string", "minLength": 1},
+        "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+        "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+        "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
+        "form_activation_selectors": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 200},
+            "maxItems": 3,
+        },
+        "action_selectors": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 200},
+            "minItems": 1,
+            "maxItems": 3,
+        },
+        "action_fills": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "selector": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "value": {"type": "string", "minLength": 1, "maxLength": 128},
+                },
+                "required": ["selector", "value"],
+                "additionalProperties": False,
+            },
+            "maxItems": 2,
+            "description": (
+                "Reviewed text fills before the final action click; "
+                "target request remains aborted"
+            ),
+        },
+        "resource_urls": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "maxItems": 20,
+            "description": "Exact observed browser resource GET URLs, each allowed once",
+        },
+        "storage_key": {"type": "string", "minLength": 1},
+        "token_field": {"type": "string", "minLength": 1},
+        "context_label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
+        "account_id": {"type": "string", "minLength": 1},
+        "approval_ref": {"type": "string", "minLength": 1},
+    }
+    base_required = [
+        "login_url",
+        "page_url",
+        "action_page_url",
+        "expected_url",
+        "expected_method",
+        "user_id",
+        "password",
+        "user_selector",
+        "password_selector",
+        "submit_selector",
+        "action_selectors",
+        "storage_key",
+        "token_field",
+        "context_label",
+        "account_id",
+        "approval_ref",
+    ]
+    properties, required, description = build_credential_schema(
+        cred_ids, base_properties, base_required, base_description
+    )
+
     return ToolSpec(
         name="bola_observe_normal_request",
-        description=(
-            "Run one explicitly approved browser login and one observed UI action in the "
-            "same browser session. Login and explicit page/resource GETs require exact grants. "
-            "The expected GET or POST is aborted and retained as a private preview, never a "
-            "source transaction. A later common HTTP send needs a separate exact approval. "
-            "Its generic auth context requires a trusted /me handoff before BOLA role use. "
-            "Requires observed page URLs and unique selectors. JavaScript leads are not inputs."
-        ),
+        description=description,
         parameters={
             "type": "object",
-            "properties": {
-                "login_url": {"type": "string"},
-                "page_url": {"type": "string"},
-                "action_page_url": {"type": "string"},
-                "expected_url": {"type": "string"},
-                "expected_method": {"type": "string", "enum": ["GET", "POST"]},
-                "user_id": {"type": "string", "minLength": 1},
-                "password": {"type": "string", "minLength": 1},
-                "user_selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                "password_selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                "submit_selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                "form_activation_selectors": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "maxItems": 3,
-                },
-                "action_selectors": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "minItems": 1,
-                    "maxItems": 3,
-                },
-                "action_fills": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "selector": {"type": "string", "minLength": 1, "maxLength": 200},
-                            "value": {"type": "string", "minLength": 1, "maxLength": 128},
-                        },
-                        "required": ["selector", "value"],
-                        "additionalProperties": False,
-                    },
-                    "maxItems": 2,
-                    "description": (
-                        "Reviewed text fills before the final action click; "
-                        "target request remains aborted"
-                    ),
-                },
-                "resource_urls": {
-                    "type": "array",
-                    "items": {"type": "string", "minLength": 1},
-                    "maxItems": 20,
-                    "description": "Exact observed browser resource GET URLs, each allowed once",
-                },
-                "storage_key": {"type": "string", "minLength": 1},
-                "token_field": {"type": "string", "minLength": 1},
-                "context_label": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,32}$"},
-                "account_id": {"type": "string", "minLength": 1},
-                "approval_ref": {"type": "string", "minLength": 1},
-            },
-            "required": [
-                "login_url",
-                "page_url",
-                "action_page_url",
-                "expected_url",
-                "expected_method",
-                "user_id",
-                "password",
-                "user_selector",
-                "password_selector",
-                "submit_selector",
-                "action_selectors",
-                "storage_key",
-                "token_field",
-                "context_label",
-                "account_id",
-                "approval_ref",
-            ],
+            "properties": properties,
+            "required": required,
             "additionalProperties": False,
         },
         handler=handler,

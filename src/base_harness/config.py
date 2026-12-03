@@ -1,13 +1,15 @@
 """하네스 설정.
 
 모델 설정은 strict provider-1 JSON에서만 읽는다. 환경 변수(`.env` 지원)는 비밀값,
-HARNESS_* 설정, `LLM_PROVIDER_FILE` 선택자만 제공한다. 기본값은 이 파일에만 둔다.
+HARNESS_* 설정, provider 선택자(`LLM_PROVIDER_FILE`, 역할별 `LLM_PLANNER_PROVIDER_FILE` /
+`LLM_WORKER_PROVIDER_FILE`)만 제공한다. 기본값은 이 파일에만 둔다.
 다른 모듈은 `os.environ`을 직접 읽지 않고 여기서 만든 설정 객체를 주입받는다.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -15,11 +17,47 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
+from typing import Literal
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
+
+logger = logging.getLogger(__name__)
+
+_CREDENTIAL_ID_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_CREDENTIAL_RESERVED_SUFFIXES = ("_USER", "_ORIGIN")
+_MIN_CREDENTIAL_PASSWORD_LEN = 8
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialReference:
+    """Operator-configured login credential bound to a user_id and optional origin."""
+
+    credential_id: str
+    user_id: str
+    password: str = field(repr=False)
+    origin: str | None = None
+
+
+def _normalize_credential_origin(raw_origin: str) -> str | None:
+    try:
+        parsed = urlsplit(raw_origin)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def read_experiment_env(name: str) -> str | None:
@@ -73,14 +111,26 @@ class ModelConfig:
     provider_file: str = field(default="", compare=False)
     context_window_tokens: int | None = None
     context_output_reserve_tokens: int | None = None
+    # 요청 프리픽스 캐시 라우팅 힌트. 비밀값이 아닌 안전 문자열만 허용한다(None이면 생략).
+    prompt_cache_key: str | None = None
+    # True인 제공자에서만 tool_choice="none" 요청이 tools 배열을 유지한다(캐시 프리픽스 보존).
+    # False(기본)이면 tool_choice="none" 요청은 기존처럼 도구 없는 요청으로 보낸다.
+    supports_tool_choice_none: bool = False
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
             object.__setattr__(self, "max_output_tokens", None)
 
+        where = f"provider file {self.provider_file} " if self.provider_file else ""
+        if type(self.supports_tool_choice_none) is not bool:
+            raise ConfigError(f"{where}supports_tool_choice_none must be a boolean")
+        if self.prompt_cache_key is not None:
+            validate_prompt_cache_key(self.prompt_cache_key, where=where)
+            if self.api_key and self.prompt_cache_key == self.api_key:
+                raise ConfigError(f"{where}prompt_cache_key must not be a secret")
+
         window = self.context_window_tokens
         reserve = self.context_output_reserve_tokens
-        where = f"provider file {self.provider_file!r} " if self.provider_file else ""
         for key, value in (
             ("context_window_tokens", window),
             ("context_output_reserve_tokens", reserve),
@@ -99,6 +149,24 @@ class ModelConfig:
                 f"{where}max(context_output_reserve_tokens, max_output_tokens) "
                 "must be less than context_window_tokens"
             )
+
+
+_PROMPT_CACHE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
+
+
+def validate_prompt_cache_key(value: object, *, where: str = "") -> str:
+    """Return a safe prompt_cache_key or raise ConfigError.
+
+    The key is sent to the provider verbatim and lands in exchange logs, so only short,
+    plain identifiers are allowed: 1-64 chars of letters, digits, '.', '_', ':' or '-',
+    starting with a letter or digit. Callers must never derive it from a secret.
+    """
+    if not isinstance(value, str) or not _PROMPT_CACHE_KEY.fullmatch(value):
+        raise ConfigError(
+            f"{where}prompt_cache_key must be 1-64 characters of letters, digits, "
+            "'.', '_', ':' or '-' starting with a letter or digit"
+        )
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +267,18 @@ class HarnessConfig:
     file_download_profile: object | None = None
     capture_model_exchanges: bool = True
     credentials: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    login_credentials: Mapping[str, CredentialReference] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
+    )
+    enable_labbit_e2e_login: bool = field(default=False, kw_only=True)
+    # Planner-only override. `None` means the planner uses `model`, which is always the
+    # worker model (and the shared default). Kept last for positional compatibility.
+    planner_model: ModelConfig | None = None
+
+    @property
+    def effective_planner_model(self) -> ModelConfig:
+        """The model configuration the planner role uses (`planner_model` or `model`)."""
+        return self.planner_model if self.planner_model is not None else self.model
 
     @classmethod
     def from_env(
@@ -208,13 +288,25 @@ class HarnessConfig:
         dotenv_path: Path | None = None,
         provider_file: str | os.PathLike[str] | None = None,
         api_key_override: str | None = None,
+        planner_provider_file: str | os.PathLike[str] | None = None,
+        worker_provider_file: str | os.PathLike[str] | None = None,
+        planner_api_key_override: str | None = None,
+        worker_api_key_override: str | None = None,
+        role: ProviderRole = "both",
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
         `env=None`이면 `.env`를 덮어쓰지 않고 읽은 뒤(프로세스 환경이 우선) `os.environ`을
         읽는다. `env`를 주면 그 매핑만 읽는다(`.env`와 `os.environ` 모두 무시). 모델 설정은
         provider JSON에서만 오며, 비어 있지 않은 레거시 LLM_* 모델 변수는 오류다.
-        `api_key_override`는 선택된 provider의 이번 실행에만 사용하고 환경에 쓰지 않는다.
+        Provider files are chosen per role by `resolve_role_provider_files` (arguments are
+        one layer above the environment: `arg_R > arg_shared > LLM_<R>_PROVIDER_FILE >
+        LLM_PROVIDER_FILE`). `role="both"` loads both roles; `model` is the worker and
+        `planner_model` is set only when the planner configuration differs by value.
+        `role="planner"`/`"worker"` resolves and loads only that role and returns it as
+        `model` with `planner_model=None`.
+        API key overrides are in-memory for this run only. Role-specific overrides take
+        precedence over the shared `api_key_override`; environment variables are unchanged.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -226,12 +318,64 @@ class HarnessConfig:
                 "model settings are read only from the provider-1 JSON file; move them into the "
                 "JSON and remove them from the environment/.env"
             )
-        model = load_model_config(
-            resolve_provider_file(env, provider_file), env, api_key_override=api_key_override
+        model, planner_model = _load_role_models(
+            env,
+            provider_file=provider_file,
+            planner_provider_file=planner_provider_file,
+            worker_provider_file=worker_provider_file,
+            api_key_override=api_key_override,
+            planner_api_key_override=planner_api_key_override,
+            worker_api_key_override=worker_api_key_override,
+            role=role,
         )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
             raise ConfigError("HARNESS_CAPTURE_MODEL_EXCHANGES must be 0 or 1")
+        enable_labbit_e2e = env.get("HARNESS_ENABLE_LABBIT_E2E_LOGIN", "0").strip()
+        if enable_labbit_e2e not in {"0", "1"}:
+            raise ConfigError("HARNESS_ENABLE_LABBIT_E2E_LOGIN must be 0 or 1")
+        raw_credentials: dict[str, tuple[str, str]] = {}
+        for name, value in env.items():
+            if not name.startswith("HARNESS_CREDENTIAL_") or not value:
+                continue
+            raw_id = name.removeprefix("HARNESS_CREDENTIAL_")
+            if (
+                not _CREDENTIAL_ID_RE.fullmatch(raw_id)
+                or raw_id.endswith(_CREDENTIAL_RESERVED_SUFFIXES)
+            ):
+                continue
+            raw_credentials[raw_id.lower()] = (raw_id, value)
+        credentials = MappingProxyType(
+            {cred_id: value for cred_id, (_, value) in raw_credentials.items()}
+        )
+        login_credentials: dict[str, CredentialReference] = {}
+        for cred_id in sorted(raw_credentials):
+            raw_id, password = raw_credentials[cred_id]
+            user_id = env.get(f"HARNESS_CREDENTIAL_{raw_id}_USER", "").strip()
+            if not user_id:
+                logger.warning("skipping login credential reference %r: missing _USER", cred_id)
+                continue
+            if len(password) < _MIN_CREDENTIAL_PASSWORD_LEN:
+                logger.warning(
+                    "skipping login credential reference %r: does not meet minimum length",
+                    cred_id,
+                )
+                continue
+            raw_origin = env.get(f"HARNESS_CREDENTIAL_{raw_id}_ORIGIN", "").strip()
+            normalized_origin: str | None = None
+            if raw_origin:
+                normalized_origin = _normalize_credential_origin(raw_origin)
+                if normalized_origin is None:
+                    logger.warning(
+                        "skipping login credential reference %r: invalid _ORIGIN", cred_id
+                    )
+                    continue
+            login_credentials[cred_id] = CredentialReference(
+                credential_id=cred_id,
+                user_id=user_id,
+                password=password,
+                origin=normalized_origin,
+            )
         d_loop, d_tools, d_policy = LoopLimits(), ToolLimits(), PolicyConfig()
         return cls(
             model=model,
@@ -268,13 +412,10 @@ class HarnessConfig:
             ),
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
             capture_model_exchanges=capture == "1",
-            credentials={
-                name.removeprefix("HARNESS_CREDENTIAL_").lower(): value
-                for name, value in env.items()
-                if name.startswith("HARNESS_CREDENTIAL_")
-                and re.fullmatch(r"[A-Z][A-Z0-9_]*", name.removeprefix("HARNESS_CREDENTIAL_"))
-                and value
-            },
+            credentials=credentials,
+            planner_model=planner_model,
+            login_credentials=MappingProxyType(login_credentials),
+            enable_labbit_e2e_login=enable_labbit_e2e == "1",
         )
 
 
@@ -304,6 +445,143 @@ def resolve_provider_file(
     )
 
 
+ProviderRole = Literal["both", "planner", "worker"]
+_ROLE_ENV = {"planner": "LLM_PLANNER_PROVIDER_FILE", "worker": "LLM_WORKER_PROVIDER_FILE"}
+
+
+class RoleProviderConfigError(ConfigError):
+    """A provider selection/load failure attributed to a role.
+
+    `role` is `"planner"`, `"worker"` or `"both"` (both roles failed on the same
+    selection, reported once). The message names the role and the provider path.
+    """
+
+    def __init__(self, role: str, message: str) -> None:
+        super().__init__(message)
+        self.role = role
+
+
+def _selected(value: str | os.PathLike[str] | None) -> str | None:
+    if value is None:
+        return None
+    text = os.fspath(value)
+    return text if text.strip() else None
+
+
+def resolve_role_provider_files(
+    env: Mapping[str, str],
+    *,
+    provider_file: str | os.PathLike[str] | None = None,
+    planner_provider_file: str | os.PathLike[str] | None = None,
+    worker_provider_file: str | os.PathLike[str] | None = None,
+    role: ProviderRole = "both",
+) -> dict[str, tuple[Path, str]]:
+    """Resolve the provider-1 file for each requested role as `{role: (path, source)}`.
+
+    Order for role R: `<R>_provider_file` argument > `provider_file` argument >
+    `env[LLM_<R>_PROVIDER_FILE]` > `env[LLM_PROVIDER_FILE]`. Empty or whitespace-only values
+    count as unset. `source` is `"argument"` or the name of the environment variable used.
+    Relative paths are opened relative to the CWD. Pure: no file I/O.
+    """
+    arguments = {"planner": planner_provider_file, "worker": worker_provider_file}
+    roles = ("planner", "worker") if role == "both" else (role,)
+    selections: dict[str, tuple[Path, str]] = {}
+    missing: list[str] = []
+    for name in roles:
+        chosen = _selected(arguments[name]) or _selected(provider_file)
+        if chosen is not None:
+            selections[name] = (Path(chosen), "argument")
+            continue
+        for env_name in (_ROLE_ENV[name], "LLM_PROVIDER_FILE"):
+            value = env.get(env_name, "").strip()
+            if value:
+                selections[name] = (Path(value), env_name)
+                break
+        else:
+            missing.append(name)
+    if missing:
+        label = missing[0] if len(missing) == 1 else "both"
+        prefix = "" if label == "both" or role != "both" else f"{label} provider: "
+        flags = (
+            "provider_file/--provider-file"
+            if label == "both" or role != "both"
+            else f"{label}_provider_file/--{label}-provider-file or provider_file/--provider-file"
+        )
+        env_names = " or ".join(
+            [_ROLE_ENV[name] for name in missing] + ["LLM_PROVIDER_FILE"]
+        )
+        raise RoleProviderConfigError(
+            label if role == "both" else role,
+            f"{prefix}no model provider file selected: pass {flags} "
+            f"or set {env_names} to a provider-1 JSON file",
+        )
+    return selections
+
+
+def selected_role_provider_file(
+    role: Literal["planner", "worker"],
+    env: Mapping[str, str] | None = None,
+    *,
+    provider_file: str | os.PathLike[str] | None = None,
+) -> tuple[Path, str]:
+    """`(path, source)` that `HarnessConfig.from_env(provider_file=..., role=role)` selects.
+
+    `env=None` reads `os.environ` (call after `from_env` has loaded `.env`).
+    """
+    selection = resolve_role_provider_files(
+        os.environ if env is None else env, provider_file=provider_file, role=role
+    )
+    return selection[role]
+
+
+def _load_role(
+    path: Path, env: Mapping[str, str], role: str, *, api_key_override: str | None = None
+) -> ModelConfig:
+    try:
+        return load_model_config(path, env, api_key_override=api_key_override)
+    except RoleProviderConfigError:
+        raise
+    except ConfigError as exc:
+        message = str(exc) if role == "both" else f"{role} provider: {exc}"
+        raise RoleProviderConfigError(role, message) from exc
+
+
+def _load_role_models(
+    env: Mapping[str, str],
+    *,
+    provider_file: str | os.PathLike[str] | None,
+    planner_provider_file: str | os.PathLike[str] | None,
+    worker_provider_file: str | os.PathLike[str] | None,
+    api_key_override: str | None,
+    planner_api_key_override: str | None,
+    worker_api_key_override: str | None,
+    role: ProviderRole,
+) -> tuple[ModelConfig, ModelConfig | None]:
+    """Return `(model, planner_model)` for `HarnessConfig` (see `from_env`)."""
+    selections = resolve_role_provider_files(
+        env,
+        provider_file=provider_file,
+        planner_provider_file=planner_provider_file,
+        worker_provider_file=worker_provider_file,
+        role=role,
+    )
+    planner_key = (
+        planner_api_key_override if planner_api_key_override is not None else api_key_override
+    )
+    worker_key = worker_api_key_override if worker_api_key_override is not None else api_key_override
+    if role != "both":
+        key = planner_key if role == "planner" else worker_key
+        return _load_role(selections[role][0], env, role, api_key_override=key), None
+    planner_path, worker_path = selections["planner"][0], selections["worker"][0]
+    if planner_path == worker_path and planner_key == worker_key:
+        # Same selection: load once and report a failure once, without a role prefix.
+        return _load_role(worker_path, env, "both", api_key_override=worker_key), None
+    planner_cfg = _load_role(planner_path, env, "planner", api_key_override=planner_key)
+    worker_cfg = _load_role(worker_path, env, "worker", api_key_override=worker_key)
+    # Value equality (wire-relevant fields only) decides whether the roles really differ.
+    return worker_cfg, (None if planner_cfg == worker_cfg else planner_cfg)
+
+
 _PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})
 _PROVIDER_OPTIONAL = frozenset(
     {
@@ -314,6 +592,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "context_output_reserve_tokens",
         "reasoning",
         "max_retries",
+        "prompt_cache_key",
+        "supports_tool_choice_none",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -344,7 +624,7 @@ def load_model_config(
 ) -> ModelConfig:
     """유일한 strict provider-1 파서. 비밀값은 실행 override 또는 env에서 읽는다."""
     path = str(provider_file)
-    where = f"provider file {path!r}"
+    where = f"provider file {path}"
     try:
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError as exc:
@@ -362,7 +642,7 @@ def parse_model_config(
     api_key_override: str | None = None,
 ) -> ModelConfig:
     """Validate provider-1 contents already obtained by the caller."""
-    where = f"provider file {source!r}"
+    where = f"provider file {source}"
     try:
         document = json.loads(
             text,
@@ -418,6 +698,16 @@ def parse_model_config(
         reasoning_effort = effort.strip()
     else:
         reasoning_effort = ""
+    prompt_cache_key = None
+    if "prompt_cache_key" in document:
+        prompt_cache_key = validate_prompt_cache_key(
+            document["prompt_cache_key"], where=f"{where} "
+        )
+    supports_tool_choice_none = document.get(
+        "supports_tool_choice_none", defaults.supports_tool_choice_none
+    )
+    if type(supports_tool_choice_none) is not bool:
+        raise ConfigError(f"{where} supports_tool_choice_none must be a boolean")
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -437,6 +727,8 @@ def parse_model_config(
         provider_file=source,
         context_window_tokens=document.get("context_window_tokens"),
         context_output_reserve_tokens=document.get("context_output_reserve_tokens"),
+        prompt_cache_key=prompt_cache_key,
+        supports_tool_choice_none=supports_tool_choice_none,
     )
 
 

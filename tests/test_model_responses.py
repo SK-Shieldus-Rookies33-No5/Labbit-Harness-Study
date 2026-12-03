@@ -562,3 +562,141 @@ def test_sdk_routes_to_responses_endpoint_without_network(
     payload = json.loads(seen[0].content)
     limit_keys = ("max_output_tokens", "max_tokens", "max_completion_tokens")
     assert {key: payload[key] for key in limit_keys if key in payload} == expected
+
+
+def _cache_client(
+    config: ModelConfig | None = None, **kwargs: Any
+) -> tuple[OpenAICompatClient, Mock]:
+    fake, create = fake_client(*(response(text()) for _ in range(4)))
+    return OpenAICompatClient(config or ModelConfig(), client=fake, **kwargs), create
+
+
+def test_default_options_keep_historical_request_bytes() -> None:
+    client, create = _cache_client(
+        ModelConfig(model="m", reasoning_effort="none", temperature=0.0),
+        response_format={"type": "json_object"},
+    )
+    messages = [Message("system", "규칙"), Message("user", "hi")]
+    client.complete(messages, [TOOL])
+    client.complete(messages, [TOOL], tool_choice=None, prompt_cache_key=None)
+    client.complete(messages, [])
+    with_tools, explicit_none, tool_free = (call.kwargs for call in create.call_args_list)
+    tool_wire = {"type": "function", "strict": False, **TOOL["function"]}
+    expected = (
+        '{"model": "m", "input": [{"role": "system", "content": "규칙"}, '
+        '{"role": "user", "content": "hi"}], "store": false, '
+        '"reasoning": {"effort": "none"}, "temperature": 0.0, '
+        f'"tools": [{json.dumps(tool_wire, ensure_ascii=False)}]}}'
+    )
+    assert json.dumps(with_tools, ensure_ascii=False) == expected
+    assert json.dumps(explicit_none, ensure_ascii=False) == expected
+    assert tool_free["text"] == {"format": {"type": "json_object"}}
+    for payload in (with_tools, explicit_none, tool_free):
+        assert not {"tool_choice", "prompt_cache_key"} & payload.keys()
+
+
+def test_tool_choice_none_keeps_tools_prefix_when_supported() -> None:
+    config = ModelConfig(supports_tool_choice_none=True)
+    client, create = _cache_client(config, response_format={"type": "json_object"})
+    messages = [Message("system", "규칙"), Message("user", "결정")]
+    estimate = client.estimate_payload_bytes(messages, [TOOL], tool_choice="none")
+    client.complete(messages, [TOOL])
+    client.complete(messages, [TOOL], tool_choice="none")
+    acting, deciding = (call.kwargs for call in create.call_args_list)
+    assert deciding["tools"] == acting["tools"] == [
+        {"type": "function", "strict": False, **TOOL["function"]}
+    ]
+    assert deciding["tool_choice"] == "none"
+    assert deciding["text"] == {"format": {"type": "json_object"}}
+    assert {k: v for k, v in deciding.items() if k not in {"tool_choice", "text"}} == acting
+    prefix = json.dumps(acting, ensure_ascii=False)
+    assert json.dumps(deciding, ensure_ascii=False).startswith(prefix[: prefix.index('"tools"')])
+    assert estimate == json_size(deciding)
+    assert "tool_choice" not in client._responses.payload(messages, [], tool_choice="none")
+
+
+def test_tool_choice_none_falls_back_to_tool_free_request_by_default() -> None:
+    client, create = _cache_client(response_format={"type": "json_object"})
+    messages = [Message("user", "결정")]
+    estimate = client.estimate_payload_bytes(messages, [TOOL], tool_choice="none")
+    client.complete(messages, [TOOL], tool_choice="none")
+    payload = create.call_args.kwargs
+    assert not {"tools", "tool_choice"} & payload.keys()
+    assert payload == client._responses.payload(messages, [])
+    assert estimate == json_size(payload)
+
+
+@pytest.mark.parametrize("choice", ["auto", "required"])
+def test_other_string_tool_choices_are_forwarded_with_tools(choice: str) -> None:
+    client, create = _cache_client()
+    client.complete([], [TOOL], tool_choice=choice)
+    assert create.call_args.kwargs["tool_choice"] == choice
+    assert create.call_args.kwargs["tools"]
+    assert "tool_choice" not in client._responses.payload([], [], tool_choice=choice)
+
+
+@pytest.mark.parametrize("choice", ["", "None", "function", "inspect"])
+def test_invalid_tool_choice_is_rejected_before_send(choice: str) -> None:
+    client, create = _cache_client(ModelConfig(supports_tool_choice_none=True))
+    with pytest.raises(ModelError, match="tool_choice"):
+        client.complete([], [TOOL], tool_choice=choice)
+    create.assert_not_called()
+
+
+def test_prompt_cache_key_from_config_and_per_call_override() -> None:
+    client, create = _cache_client(ModelConfig(prompt_cache_key="planner:run-1"))
+    messages = [Message("user", "hi")]
+    estimate = client.estimate_payload_bytes(messages, [TOOL])
+    client.complete(messages, [TOOL])
+    configured = create.call_args.kwargs
+    assert configured["prompt_cache_key"] == "planner:run-1"
+    assert estimate == json_size(configured)
+    override = client.estimate_payload_bytes(messages, [], prompt_cache_key="worker.7")
+    client.complete(messages, [], prompt_cache_key="worker.7")
+    assert create.call_args.kwargs["prompt_cache_key"] == "worker.7"
+    assert override == json_size(create.call_args.kwargs)
+    plain, plain_create = _cache_client()
+    plain.complete(messages, [], prompt_cache_key="only-this-call")
+    assert plain_create.call_args.kwargs["prompt_cache_key"] == "only-this-call"
+
+
+@pytest.mark.parametrize("key", ["", " key", "a/b", "x" * 65, "키", "sk test"])
+def test_invalid_prompt_cache_key_override_is_rejected_before_send(key: str) -> None:
+    client, create = _cache_client()
+    with pytest.raises(ModelError, match="prompt_cache_key"):
+        client.complete([], [], prompt_cache_key=key)
+    create.assert_not_called()
+
+
+def test_prompt_cache_key_never_echoes_the_api_key() -> None:
+    client, create = _cache_client(ModelConfig(api_key="sk-test-only-123"))
+    with pytest.raises(ModelError, match="secret"):
+        client.complete([], [], prompt_cache_key="sk-test-only-123")
+    create.assert_not_called()
+
+
+def test_tool_choice_and_cache_key_reach_responses_wire() -> None:
+    seen: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=response(text()).model_dump(mode="json"))
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(transport)) as http_client,
+        openai.OpenAI(
+            api_key="test-only",
+            base_url="https://provider.example.invalid/v1",
+            http_client=http_client,
+            max_retries=0,
+        ) as sdk,
+    ):
+        config = ModelConfig(supports_tool_choice_none=True, prompt_cache_key="cfg-key")
+        client = OpenAICompatClient(config, client=sdk)
+        client.complete([Message("user", "hi")], [TOOL])
+        client.complete([Message("user", "hi")], [TOOL], tool_choice="none", prompt_cache_key="k2")
+    first, second = (json.loads(request.content) for request in seen)
+    assert first["prompt_cache_key"] == "cfg-key" and "tool_choice" not in first
+    assert second["prompt_cache_key"] == "k2"
+    assert second["tool_choice"] == "none"
+    assert second["tools"] == first["tools"]

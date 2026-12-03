@@ -1,13 +1,13 @@
 """등록 시 정의를 검증하고 등록 순서대로 도구를 제공한다."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from jsonschema import Draft202012Validator
 
 from base_harness.errors import ToolRegistrationError
-from base_harness.types import REVIEW_TOOL_NAMES, ToolSpec
+from base_harness.types import REVIEW_TOOL_NAMES, CompactionPolicy, ToolSpec
 
 
 class ToolRegistry:
@@ -50,3 +50,11 @@ class ToolRegistry:
 
     def schemas(self) -> list[dict[str, Any]]:
         return [spec.function_schema() for spec in self._specs.values()]
+
+    def compaction_policies(self) -> Mapping[str, CompactionPolicy]:
+        """Non-standard context compaction policies by tool name (never model-visible)."""
+        return {
+            name: spec.compaction
+            for name, spec in self._specs.items()
+            if spec.compaction.mode != "standard"
+        }

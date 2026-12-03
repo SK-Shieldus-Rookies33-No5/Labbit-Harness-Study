@@ -1,9 +1,11 @@
 {
   "schema_version": 1,
   "id": "xss_proof",
+  "prompt_layers": ["base", "web_common"],
   "allowed_tools": [
     "http_request",
     "http_send",
+    "http_extract",
     "xss_discover_inputs",
     "xss_js_discover_inputs",
     "xss_surface_map",
@@ -21,7 +23,14 @@
     "xss_browser_observe_stored_generic",
     "xss_verify_stored_generic",
     "xss_capability_plan",
-    "xss_capability_summary"
+    "xss_capability_summary",
+    "report_finding"
   ],
-  "skill_paths": ["xss-prove/SKILL.md"]
+  "skill_paths": ["xss-prove/SKILL.md"],
+  "selection": {
+    "purpose": "Prove or bound one XSS input candidate (reflected GET/form POST, DOM, or stored) with same-worker HTTP and browser evidence.",
+    "deliverable": "A verifier-recorded XSS finding (PASS/FAIL/REVIEW) for one candidate and display path.",
+    "prerequisites": "A candidate_id, repeat-safety or an exact write approval, enough steps for the full chain, and a configured browser observer.",
+    "not_for": "Input discovery across a whole site, cookie/session use, BOLA or SQLi checks, or JSON POST browser proof."
+  }
 }

@@ -18,7 +18,7 @@ from base_harness.tools.transactions import (
     resolve_pointer,
 )
 from base_harness.tools.urls import resolve_http_url
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 from .candidates import FORBIDDEN_HEADERS, record_candidates
 
@@ -92,6 +92,14 @@ def bola_replay_plan_tool(store: TransactionStore, auth_store: AuthContextStore)
             "additionalProperties": False,
         },
         handler=replay,
+        compaction=CompactionPolicy(
+            mode="structured",
+            preserve_paths=(
+                "/tool",
+                "/arguments",
+                "/mutation",
+            ),
+        ),
     )
 
 

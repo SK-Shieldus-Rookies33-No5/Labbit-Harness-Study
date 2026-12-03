@@ -92,21 +92,76 @@ def test_e2e_login_rejects_untrusted_key_and_unknown_credential():
     assert spec.handler(args, ToolContext("run", "c", frozenset({"key-call"}))).is_error
 
 
-def test_default_tools_register_e2e_only_with_configured_credentials():
+def test_default_tools_register_e2e_only_with_flag_and_credentials():
     store = TransactionStore()
     assert "e2e_encrypt_login_password" not in [
         tool.name for tool in default_tools(store, ToolLimits())
     ]
-    assert "e2e_encrypt_login_password" in [
+    assert "e2e_encrypt_login_password" not in [
         tool.name for tool in default_tools(store, ToolLimits(), credentials={"test1": "secret"})
+    ]
+    assert "e2e_encrypt_login_password" not in [
+        tool.name
+        for tool in default_tools(store, ToolLimits(), enable_labbit_e2e_login=True)
+    ]
+    assert "e2e_encrypt_login_password" in [
+        tool.name
+        for tool in default_tools(
+            store,
+            ToolLimits(),
+            credentials={"test1": "secret"},
+            enable_labbit_e2e_login=True,
+        )
     ]
 
 
-def test_config_loads_credential_references_without_showing_password():
+def test_config_loads_credential_references_without_showing_password(caplog):
     config = HarnessConfig.from_env(
-        {"OPENAI_API_KEY": "dummy", "HARNESS_CREDENTIAL_TEST1": "private-test-password"},
+        {
+            "OPENAI_API_KEY": "dummy",
+            "HARNESS_CREDENTIAL_TEST1": "private-test-password",
+            "HARNESS_CREDENTIAL_TEST1_USER": "test1",
+            "HARNESS_CREDENTIAL_TEST1_ORIGIN": "https://bank.example",
+            "HARNESS_CREDENTIAL_PATHORIG": "long-enough-secret",
+            "HARNESS_CREDENTIAL_PATHORIG_USER": "path_user",
+            "HARNESS_CREDENTIAL_PATHORIG_ORIGIN": "https://bank.example/login",
+            "HARNESS_CREDENTIAL_SHORT": "1234567",
+            "HARNESS_CREDENTIAL_SHORT_USER": "short_user",
+            "HARNESS_CREDENTIAL_NOUSER": "long-enough-secret",
+            "HARNESS_CREDENTIAL_BADORIG": "long-enough-secret",
+            "HARNESS_CREDENTIAL_BADORIG_USER": "bad_user",
+            "HARNESS_CREDENTIAL_BADORIG_ORIGIN": "ftp://bank.example",
+        },
         provider_file="providers/openai-gpt-6-luna.json",
     )
-    assert config.credentials == {"test1": "private-test-password"}
+    assert dict(config.credentials) == {
+        "test1": "private-test-password",
+        "pathorig": "long-enough-secret",
+        "short": "1234567",
+        "nouser": "long-enough-secret",
+        "badorig": "long-enough-secret",
+    }
+    assert "test1_user" not in config.credentials
+    assert "test1_origin" not in config.credentials
+    assert list(config.login_credentials) == ["test1"]
+    assert config.login_credentials["test1"].user_id == "test1"
+    assert config.login_credentials["test1"].origin == "https://bank.example"
+    assert config.enable_labbit_e2e_login is False
     assert "private-test-password" not in repr(config)
-    assert "e2e_encrypt_login_password" in Harness(config)._registry.names()
+    assert "e2e_encrypt_login_password" not in Harness(config)._registry.names()
+    assert "1234567" not in caplog.text
+    assert "long-enough-secret" not in caplog.text
+    assert "short" in caplog.text
+    assert "nouser" in caplog.text
+    assert "pathorig" in caplog.text
+
+    enabled = HarnessConfig.from_env(
+        {
+            "OPENAI_API_KEY": "dummy",
+            "HARNESS_CREDENTIAL_TEST1": "private-test-password",
+            "HARNESS_ENABLE_LABBIT_E2E_LOGIN": "1",
+        },
+        provider_file="providers/openai-gpt-6-luna.json",
+    )
+    assert enabled.enable_labbit_e2e_login is True
+    assert "e2e_encrypt_login_password" in Harness(enabled)._registry.names()

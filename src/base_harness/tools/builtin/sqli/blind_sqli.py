@@ -11,7 +11,15 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    CompactionPolicy,
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+)
 
 __all__ = ["PROFILE", "blind_sqli_tools", "evaluate", "requests_for"]
 
@@ -572,6 +580,15 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             plan_schema,
             plan,
             url_params=("url",),
+            compaction=CompactionPolicy(
+                mode="structured",
+                preserve_paths=(
+                    "/profile",
+                    "/http_tool",
+                    "/requests",
+                ),
+                max_preserved_chars=8192,
+            ),
         ),
         ToolSpec(
             "blind_sqli_verify",

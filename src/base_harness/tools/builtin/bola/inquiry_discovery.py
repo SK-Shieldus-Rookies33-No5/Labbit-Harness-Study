@@ -34,7 +34,7 @@ from base_harness.tools.builtin.bola.discovery_seed import (
 )
 from base_harness.tools.builtin.bola.family_receipts import BolaFamilyReceiptRegistry
 from base_harness.tools.builtin.bola.provenance import attested_capture
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 _INQUIRY_ROUTE_PAIR = re.compile(
     r'''\binquiries:[\w$]+=>(?P<api>[\w$]+)\("GET","/inquiries",\{query:[\w$]+\}\)'''
@@ -503,6 +503,7 @@ def bola_inquiry_discovery_tools(
                         "list_transaction_id", "detail_transaction_id"],
             "additionalProperties": False},
         handler=family_handler,
+        compaction=CompactionPolicy(mode="pinned"),
     )
     return (
         replace(

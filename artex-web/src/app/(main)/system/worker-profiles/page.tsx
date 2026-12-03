@@ -8,65 +8,24 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  buildWorkerProfilePayload,
+  canonicalLayers,
+  draftFromProfile,
+  emptyDraft,
+  emptySelection,
+  LEGACY_FULL,
+  PROMPT_LAYER_IDS,
+  parseWorkerProfileList,
+  promptLayersLocked,
+  SELECTION_KEYS,
+  SELECTION_MAX_LENGTH,
+  type WorkerProfile,
+  type WorkerProfileDraft,
+} from "@/lib/worker-profiles";
 
-type Selection = { purpose: string; deliverable: string; prerequisites: string; not_for: string };
-type Profile = {
-  id: string;
-  allowed_tools: string[] | null;
-  private_tools: string[];
-  skill_paths: string[];
-  selection: Selection | null;
-  deletable: boolean;
-  editable: boolean;
-};
-type Draft = {
-  id: string;
-  unrestricted: boolean;
-  tools: string;
-  privateTools: string;
-  skills: string;
-  selection: Selection | null;
-};
-const emptyDraft = (): Draft => ({
-  id: "",
-  unrestricted: true,
-  tools: "",
-  privateTools: "",
-  skills: "",
-  selection: null,
-});
-const lines = (value: string) =>
-  value
-    .split(/\r?\n/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-const fromProfile = (p: Profile): Draft => ({
-  id: p.id,
-  unrestricted: p.allowed_tools === null,
-  tools: (p.allowed_tools ?? []).join("\n"),
-  privateTools: p.private_tools.join("\n"),
-  skills: p.skill_paths.join("\n"),
-  selection: p.selection,
-});
-function isProfile(value: unknown): value is Profile {
-  if (!value || typeof value !== "object") return false;
-  const p = value as Record<string, unknown>;
-  const list = (x: unknown) => Array.isArray(x) && x.every((item) => typeof item === "string");
-  return (
-    typeof p.id === "string" &&
-    typeof p.deletable === "boolean" &&
-    typeof p.editable === "boolean" &&
-    (p.allowed_tools === null || list(p.allowed_tools)) &&
-    list(p.private_tools) &&
-    list(p.skill_paths) &&
-    (p.selection === null ||
-      (typeof p.selection === "object" &&
-        p.selection !== null &&
-        ["purpose", "deliverable", "prerequisites", "not_for"].every(
-          (key) => typeof (p.selection as Record<string, unknown>)[key] === "string",
-        )))
-  );
-}
+type Profile = WorkerProfile;
+type Draft = WorkerProfileDraft;
 
 export default function WorkerProfilesPage() {
   const title = useTranslations("nav.item")("worker-profiles");
@@ -88,9 +47,9 @@ export default function WorkerProfilesPage() {
           signal: controller.signal,
         });
         if (!response.ok) throw new Error("Profile list unavailable");
-        const body = await response.json();
-        if (!Array.isArray(body?.profiles) || !body.profiles.every(isProfile)) throw new Error("Invalid profile list");
-        if (!controller.signal.aborted) setResult(body.profiles);
+        const profiles = parseWorkerProfileList(await response.json());
+        if (!profiles) throw new Error("Invalid profile list");
+        if (!controller.signal.aborted) setResult(profiles);
       } catch {
         if (!controller.signal.aborted) setResult("unavailable");
       }
@@ -106,16 +65,9 @@ export default function WorkerProfilesPage() {
   async function save() {
     if (!draft) return;
     setError("");
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(draft.id)) {
-      setError(t("invalidId"));
-      return;
-    }
-    const allowed = draft.unrestricted ? null : lines(draft.tools);
-    if (
-      draft.selection &&
-      (allowed === null || allowed.length !== 0 || Object.values(draft.selection).some((value) => !value.trim()))
-    ) {
-      setError(t("invalidSelection"));
+    const built = buildWorkerProfilePayload(draft);
+    if (!built.ok) {
+      setError(t(built.error));
       return;
     }
     setBusy(true);
@@ -126,13 +78,7 @@ export default function WorkerProfilesPage() {
           method: creating ? "POST" : "PUT",
           credentials: "omit",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id: draft.id,
-            allowed_tools: allowed,
-            private_tools: lines(draft.privateTools),
-            skill_paths: lines(draft.skills),
-            selection: draft.selection,
-          }),
+          body: JSON.stringify(built.payload),
         },
       );
       if (!response.ok) {
@@ -217,7 +163,7 @@ export default function WorkerProfilesPage() {
               <input
                 type="checkbox"
                 checked={draft.unrestricted}
-                disabled={busy || !!draft.selection}
+                disabled={busy}
                 onChange={(e) => setDraft({ ...draft, unrestricted: e.target.checked })}
               />
               {t("unrestricted")}
@@ -227,7 +173,7 @@ export default function WorkerProfilesPage() {
               <Textarea
                 id="profile-tools"
                 value={draft.tools}
-                disabled={busy || draft.unrestricted || !!draft.selection}
+                disabled={busy || draft.unrestricted}
                 onChange={(e) => setDraft({ ...draft, tools: e.target.value })}
                 placeholder={t("onePerLine")}
               />
@@ -257,27 +203,18 @@ export default function WorkerProfilesPage() {
                 type="checkbox"
                 checked={!!draft.selection}
                 disabled={busy}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    unrestricted: e.target.checked ? false : draft.unrestricted,
-                    tools: e.target.checked ? "" : draft.tools,
-                    selection: e.target.checked
-                      ? { purpose: "", deliverable: "", prerequisites: "", not_for: "" }
-                      : null,
-                  })
-                }
+                onChange={(e) => setDraft({ ...draft, selection: e.target.checked ? emptySelection() : null })}
               />
               {t("selectionCard")}
             </label>
             {draft.selection &&
-              (["purpose", "deliverable", "prerequisites", "not_for"] as const).map((key) => (
+              SELECTION_KEYS.map((key) => (
                 <label key={key} htmlFor={`profile-selection-${key}`} className="block space-y-1 text-sm">
                   <span>{t(key)}</span>
                   <Textarea
                     id={`profile-selection-${key}`}
                     value={draft.selection?.[key] ?? ""}
-                    maxLength={320}
+                    maxLength={SELECTION_MAX_LENGTH}
                     disabled={busy}
                     onChange={(e) =>
                       setDraft((current) =>
@@ -289,6 +226,7 @@ export default function WorkerProfilesPage() {
                   />
                 </label>
               ))}
+            <PromptLayersEditor draft={draft} busy={busy} onChange={setDraft} />
             <div className="flex gap-2">
               <Button disabled={busy} onClick={() => void save()}>
                 {t("save")}
@@ -311,6 +249,7 @@ export default function WorkerProfilesPage() {
                 <Card className="h-full">
                   <CardHeader>
                     <CardTitle className="wrap-anywhere">{profile.id}</CardTitle>
+                    {!profile.editable && <p className="text-muted-foreground text-xs">{t("readOnlyProfile")}</p>}
                   </CardHeader>
                   <CardContent className="space-y-4">
                     <dl className="space-y-3 text-sm">
@@ -330,11 +269,22 @@ export default function WorkerProfilesPage() {
                         <dt className="font-medium">{t("skills")}</dt>
                         <dd className="wrap-anywhere">{profile.skill_paths.join(", ") || t("none")}</dd>
                       </div>
+                      <div>
+                        <dt className="font-medium">{t("promptLayers")}</dt>
+                        <dd className="wrap-anywhere">
+                          {profile.prompt_layers === LEGACY_FULL
+                            ? t("promptLayersLegacy")
+                            : profile.prompt_layers.join(", ")}
+                          {promptLayersLocked(profile.id, profile.editable) && (
+                            <span className="ml-2 text-muted-foreground text-xs">({t("readOnly")})</span>
+                          )}
+                        </dd>
+                      </div>
                       {profile.selection && (
                         <div>
                           <dt className="font-medium">{t("selectionCard")}</dt>
                           <dd className="space-y-1">
-                            {(["purpose", "deliverable", "prerequisites", "not_for"] as const).map((key) => (
+                            {SELECTION_KEYS.map((key) => (
                               <p key={key} className="wrap-anywhere">
                                 <strong>{t(key)}:</strong> {profile.selection?.[key]}
                               </p>
@@ -350,7 +300,7 @@ export default function WorkerProfilesPage() {
                         disabled={busy || !profile.editable}
                         onClick={() => {
                           setCreating(false);
-                          setDraft(fromProfile(profile));
+                          setDraft(draftFromProfile(profile));
                           setError("");
                         }}
                       >
@@ -372,5 +322,81 @@ export default function WorkerProfilesPage() {
           </ul>
         ))}
     </section>
+  );
+}
+
+function PromptLayersEditor({
+  draft,
+  busy,
+  onChange,
+}: {
+  draft: Draft;
+  busy: boolean;
+  onChange: (draft: Draft) => void;
+}) {
+  const t = useTranslations("Aegis.workerProfiles");
+  const locked = promptLayersLocked(draft.id);
+  const custom = !locked && draft.layerMode === "custom";
+  return (
+    <fieldset className="space-y-2 text-sm">
+      <legend className="font-medium">{t("promptLayers")}</legend>
+      {locked ? (
+        <p className="text-muted-foreground">
+          {t("promptLayersLegacy")} — {t("promptLayersGeneralLocked")}
+        </p>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center gap-2">
+              <input
+                type="radio"
+                name="profile-layer-mode"
+                value="legacy_full"
+                checked={draft.layerMode === "legacy_full"}
+                disabled={busy}
+                onChange={() => onChange({ ...draft, layerMode: "legacy_full" })}
+              />
+              {t("promptLayersLegacy")}
+            </label>
+            <label className="flex items-center gap-2">
+              <input
+                type="radio"
+                name="profile-layer-mode"
+                value="custom"
+                checked={draft.layerMode === "custom"}
+                disabled={busy}
+                onChange={() => onChange({ ...draft, layerMode: "custom", layers: canonicalLayers(draft.layers) })}
+              />
+              {t("promptLayersCustom")}
+            </label>
+          </div>
+          {custom && (
+            <div className="grid gap-1 sm:grid-cols-2">
+              {PROMPT_LAYER_IDS.map((layer) => (
+                <label key={layer} className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={layer === "base" || draft.layers.includes(layer)}
+                    disabled={busy || layer === "base"}
+                    onChange={(e) =>
+                      onChange({
+                        ...draft,
+                        layers: canonicalLayers(
+                          e.target.checked ? [...draft.layers, layer] : draft.layers.filter((item) => item !== layer),
+                        ),
+                      })
+                    }
+                  />
+                  <code>{layer}</code>
+                  {layer === "base" && (
+                    <span className="text-muted-foreground text-xs">({t("promptLayerBaseRequired")})</span>
+                  )}
+                </label>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </fieldset>
   );
 }

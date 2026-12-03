@@ -11,7 +11,15 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    CompactionPolicy,
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+)
 
 from .dbms import DBMS_LABELS, fingerprint_dbms
 
@@ -94,6 +102,13 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             },
             plan,
             url_params=("url",),
+            compaction=CompactionPolicy(
+                mode="structured",
+                preserve_paths=(
+                    "/profile",
+                    "/requests",
+                ),
+            ),
         ),
         ToolSpec(
             "sqli_verify",

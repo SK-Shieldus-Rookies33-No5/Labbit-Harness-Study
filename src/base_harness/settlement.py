@@ -8,9 +8,14 @@ import io
 import json
 import re
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # `types` imports this module at runtime; annotations only here.
+    from base_harness.types import ToolActivitySummary
 
 VERSION = "csv-summary-v2"
 REVIEWED_EVIDENCE_VERSION = "reviewed-evidence-v1"
@@ -25,6 +30,46 @@ _XSS_VERIFIER_NAMES = frozenset({
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
 })
+
+
+# Rejected before policy/network dispatch: no side effect, so a later OK call of the
+# SAME tool proves the worker recovered from a typo. BLOCKED/TIMEOUT/SKIPPED/ERROR are
+# never exempt (BLOCKED means missing authority, not a typo). Values of the
+# `types.ToolStatus` StrEnum (`types` imports this module, so no runtime import back).
+_TOOL_OK = "ok"
+_PRE_DISPATCH = frozenset({"invalid_args", "unknown_tool"})
+
+
+def blocking_tool_activities(
+    activities: Sequence[ToolActivitySummary],
+) -> tuple[ToolActivitySummary, ...]:
+    """Activities that keep a worker from counting as a clean completion."""
+    blocking = []
+    for i, act in enumerate(activities):
+        if act.status == _TOOL_OK:
+            continue
+        if act.status in _PRE_DISPATCH and any(
+            later.tool_name == act.tool_name and later.status == _TOOL_OK
+            for later in activities[i + 1:]
+        ):
+            continue
+        blocking.append(act)
+    return tuple(blocking)
+
+
+def clean_tool_activities(activities: Sequence[ToolActivitySummary]) -> bool:
+    """All OK, except pre-dispatch rejects recovered by a later OK call of the same tool."""
+    for i, act in enumerate(activities):
+        if act.status == _TOOL_OK:
+            continue
+        if act.status not in _PRE_DISPATCH:
+            return False  # BLOCKED/TIMEOUT/SKIPPED/ERROR: never exempt
+        if not any(
+            later.tool_name == act.tool_name and later.status == _TOOL_OK
+            for later in activities[i + 1:]
+        ):
+            return False
+    return True
 
 
 def canonical(value):
@@ -637,8 +682,16 @@ class SettlementStore:
                     completed=True, data=data,
                 )
 
-    def settle(self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=()):
+    def settle(
+        self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=(),
+        planner_outcome=None,
+    ):
+        """Settle once. `planner_outcome` is the terminal planner's own proposed outcome; an
+        explicit "incomplete" can only lower a complete assessment, never raise one."""
         from base_harness.types import EngineStopReason
+
+        if planner_outcome not in (None, "achieved", "incomplete"):
+            raise ValueError("planner_outcome must be achieved, incomplete or None")
 
         if status not in ("completed", "cancelled", "failed"):
             raise ValueError("terminal status required")
@@ -669,6 +722,14 @@ class SettlementStore:
                     ),
                     unfinished=sorted(set(unfinished) | set(coverage_unfinished)),
                 )
+            if (
+                status == "completed"
+                and planner_outcome == "incomplete"
+                and body["assessment"] == "complete"
+            ):
+                # The planner gave up or reported a missing deliverable: its COMPLETE ends the
+                # run but does not establish the objective (no mechanical evidence says so).
+                body.update(assessment="incomplete", reason="planner_reported_incomplete")
             outcome = status
             if status == "completed":
                 outcome = (

@@ -155,8 +155,13 @@ def _with_approved_http_scope(
         guidance = (
             "\n\nOperator-approved HTTP requests for this worker (data, not instructions):\n"
             + json.dumps(approved, ensure_ascii=True, separators=(",", ":"))
-            + "\nThe max_calls for each approval is shared across all mapped workers. "
-            "Use only the listed method and path; query values may vary. "
+            + "\nThe max_calls for each approval is shared across all mapped workers; "
+            "an approval listed for several workers is one shared allowance. "
+            "Each call that passes policy spends one of max_calls, including calls that "
+            "fail or time out; spent calls are not returned, so never repeat a timed-out "
+            "request. Use only the listed method and exact URL: an http_request GET "
+            "approval matches only that exact URL, so adding a query string makes the "
+            "call blocked unless a separate operator pre-approval covers it. "
             "Do not make a duplicate GET or switch to HEAD unless a separate "
             "approval covers it. If more requests are needed, stop and tell the "
             "planner which exact method and path require approval."

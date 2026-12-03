@@ -1,7 +1,29 @@
-"""Concrete local Skill ToolSpec adapter composing configured ToolSpecs."""
+"""Concrete local Skill ToolSpec adapter composing configured ToolSpecs.
+
+Trust contract
+--------------
+Skill instructions are trusted harness assets; composed tool output is untrusted target data.
+The agent loop places every tool-channel result inside an ``UNTRUSTED_TOOL_OUTPUT`` fence, so
+anything this adapter returns from a ToolSpec handler is read by the model as data, never as
+instructions. Mixing the two in one payload would either demote the skill text to "data the
+model must not follow" or dress target output up as skill guidance (trust inversion).
+
+Therefore:
+
+* No ToolSpec handler produced here ever carries the skill instruction text. Handler payloads
+  carry only a ``harness_skill_guidance`` *reference* (skill name, digest, size, truncation,
+  ``delivery="system_prompt"``) so the model can tell which skill applies without the text being
+  re-delivered through the untrusted channel.
+* Target output is isolated from harness metadata: wrapped tools return it under
+  ``untrusted_output``; execute/pipeline modes return per-step tool results under
+  ``steps[*].content`` (every step record is untrusted tool output).
+* Callers obtain the trusted text with :meth:`SkillAdapter.system_guidance` and place
+  :meth:`SkillGuidance.as_system_block` in the system prompt, outside any fence.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections.abc import Mapping, Sequence
@@ -227,8 +249,47 @@ class SkillDefinition:
         )
 
 
+GUIDANCE_DELIVERY = "system_prompt"
+"""The only channel through which skill instruction text may reach the model."""
+
+
+@dataclass(frozen=True, slots=True)
+class SkillGuidance:
+    """Trusted, bounded skill instruction text for the system prompt (never the tool channel)."""
+
+    skill: str
+    text: str
+    truncated: bool
+    sha256: str
+    source_path: str = ""
+
+    def as_system_block(self) -> str:
+        """Render the guidance for appending to a system prompt, outside any untrusted fence."""
+        return f"## Skill: {self.skill}\n\n{self.text}"
+
+    def reference(self) -> dict[str, Any]:
+        """Text-free reference safe to embed in tool payloads (which are fenced as untrusted)."""
+        return {
+            "skill": self.skill,
+            "delivery": GUIDANCE_DELIVERY,
+            "sha256": self.sha256,
+            "chars": len(self.text),
+            "truncated": self.truncated,
+        }
+
+
+def _block_label(decision: PolicyDecision) -> str:
+    """Match DefaultToolExecutor: ``rule:code`` when a structured block code is present."""
+    return f"{decision.rule}:{decision.code}" if decision.code else decision.rule
+
+
 class SkillAdapter:
-    """Composes local SkillDefinition instructions with configured ToolSpecs via executor/guard."""
+    """Composes local SkillDefinition instructions with configured ToolSpecs via executor/guard.
+
+    Skill instruction text is exposed only through :meth:`system_guidance`; ToolSpec handlers
+    return target output (``untrusted_output`` / ``steps[*].content``) with a text-free
+    guidance reference.
+    """
 
     def __init__(
         self,
@@ -326,6 +387,16 @@ class SkillAdapter:
         self._mutating = False if mutating is None else bool(mutating)
         self._lock = Lock()
         self._closed = False
+        guidance_text, guidance_truncated = _truncate_text(
+            skill.instructions, max_instruction_chars
+        )
+        self._guidance = SkillGuidance(
+            skill=skill.name,
+            text=guidance_text,
+            truncated=guidance_truncated,
+            sha256=hashlib.sha256(skill.instructions.encode("utf-8")).hexdigest(),
+            source_path=str(skill.source_path) if skill.source_path else "",
+        )
 
     @property
     def skill(self) -> SkillDefinition:
@@ -350,24 +421,27 @@ class SkillAdapter:
         with self._lock:
             self._closed = True
 
-    def _bounded_instructions(self) -> tuple[str, bool]:
-        return _truncate_text(self._skill.instructions, self._max_instruction_chars)
+    def system_guidance(self) -> SkillGuidance:
+        """Return the trusted, bounded skill instructions for the system prompt.
+
+        This is the only accessor for skill instruction text. Do not forward it through a
+        ToolSpec handler: tool results are fenced as untrusted data by the agent loop.
+        """
+        return self._guidance
+
+    def _guidance_reference(self) -> dict[str, Any]:
+        return self.system_guidance().reference()
 
     def _serialize_payload(self, payload: dict[str, Any]) -> str:
         safe = redact_event_data(payload, max_str_chars=max(400, self._max_output_chars))
         encoded = json.dumps(safe, ensure_ascii=False)
         if len(encoded) <= self._max_output_chars:
             return encoded
-        if "instructions" in safe and isinstance(safe["instructions"], str):
-            safe["instructions"], _ = _truncate_text(
-                safe["instructions"], max(64, self._max_output_chars // 4)
+        if "untrusted_output" in safe and isinstance(safe["untrusted_output"], str):
+            safe["untrusted_output"], truncated = _truncate_text(
+                safe["untrusted_output"], max(64, self._max_output_chars // 2)
             )
-            safe["instructions_truncated"] = True
-        if "output" in safe and isinstance(safe["output"], str):
-            safe["output"], truncated = _truncate_text(
-                safe["output"], max(64, self._max_output_chars // 2)
-            )
-            safe["output_truncated"] = truncated
+            safe["untrusted_output_truncated"] = truncated
         if "steps" in safe and isinstance(safe["steps"], list):
             budget = max(64, self._max_output_chars // max(1, len(safe["steps"]) * 2))
             for item in safe["steps"]:
@@ -407,7 +481,7 @@ class SkillAdapter:
                     call_id,
                     tool_name,
                     ToolStatus.BLOCKED,
-                    f"blocked by policy [{decision.rule}]: {decision.reason}",
+                    f"blocked by policy [{_block_label(decision)}]: {decision.reason}",
                 )
         step_context = ToolContext(
             run_id=context.run_id,
@@ -441,9 +515,10 @@ class SkillAdapter:
             return ToolOutput("skill adapter is closed", is_error=True)
 
         mode = arguments.get("mode", "execute")
-        instructions, instr_truncated = self._bounded_instructions()
+        guidance_ref = self._guidance_reference()
 
         if mode == "instructions":
+            # Catalog only: the instruction text itself is delivered via system_guidance().
             tools_info = []
             for name in self._registry.names():
                 spec = self._registry.get(name)
@@ -463,8 +538,7 @@ class SkillAdapter:
                 "mode": "instructions",
                 "description": self._skill.description,
                 "source_path": str(self._skill.source_path) if self._skill.source_path else "",
-                "instructions": instructions,
-                "instructions_truncated": instr_truncated,
+                "harness_skill_guidance": guidance_ref,
                 "available_tools": tools_info,
             }
             return ToolOutput(self._serialize_payload(payload))
@@ -561,8 +635,7 @@ class SkillAdapter:
             "skill": self._skill.name,
             "mode": mode,
             "source_path": str(self._skill.source_path) if self._skill.source_path else "",
-            "instructions": instructions,
-            "instructions_truncated": instr_truncated,
+            "harness_skill_guidance": guidance_ref,
             "steps": step_records,
             "completed_steps": sum(
                 1 for item in step_records if item["status"] == ToolStatus.OK.value
@@ -623,7 +696,12 @@ class SkillAdapter:
         )
 
     def wrapped_tool_specs(self, *, prefix: str = "") -> tuple[ToolSpec, ...]:
-        """Expose each composed ToolSpec individually with skill instructions attached."""
+        """Expose each composed ToolSpec individually under the skill's name.
+
+        The wrapped result isolates the composed tool's content under ``untrusted_output`` and
+        carries only a text-free ``harness_skill_guidance`` reference; deliver the instruction
+        text itself through :meth:`system_guidance`.
+        """
         wrapped: list[ToolSpec] = []
         for name in self._registry.names():
             spec = self._registry.get(name)
@@ -640,13 +718,11 @@ class SkillAdapter:
                     output = (
                         raw_out if isinstance(raw_out, ToolOutput) else ToolOutput(str(raw_out))
                     )
-                    instructions, instr_truncated = self._bounded_instructions()
                     payload = {
                         "skill": self._skill.name,
                         "tool": bound_spec.name,
-                        "instructions": instructions,
-                        "instructions_truncated": instr_truncated,
-                        "output": output.content,
+                        "harness_skill_guidance": self._guidance_reference(),
+                        "untrusted_output": output.content,
                     }
                     return replace(output, content=self._serialize_payload(payload))
 

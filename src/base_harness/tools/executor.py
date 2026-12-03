@@ -15,10 +15,13 @@ from base_harness.config import ToolLimits
 from base_harness.deadline import DeadlineExceeded, effective_timeout
 from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import PolicyGuard, ToolCatalog
+from base_harness.redaction import mask_known_secrets
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolStatus
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
     from base_harness.bola_read_gate import BolaReadGate
 
 
@@ -27,16 +30,21 @@ class DefaultToolExecutor:
 
     def __init__(
         self, catalog: ToolCatalog, guard: PolicyGuard, limits: ToolLimits,
-        *, bola_read_gate: BolaReadGate | None = None,
+        *,
+        bola_read_gate: BolaReadGate | None = None,
+        extra_secrets: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.catalog = catalog
         self.guard = guard
         self.limits = limits
         self.bola_read_gate = bola_read_gate
+        self._extra_secrets = extra_secrets
 
     def with_catalog(self, catalog: ToolCatalog) -> DefaultToolExecutor:
         return DefaultToolExecutor(
-            catalog, self.guard, self.limits, bola_read_gate=self.bola_read_gate,
+            catalog, self.guard, self.limits,
+            bola_read_gate=self.bola_read_gate,
+            extra_secrets=self._extra_secrets,
         )
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
@@ -51,6 +59,11 @@ class DefaultToolExecutor:
             result = self.catalog.limit_output(result, self.limits.max_output_chars)
             return replace(result, duration_ms=int((monotonic() - started) * 1000))
         content = result.content
+        if self._extra_secrets is not None:
+            secrets = self._extra_secrets()
+            if secrets:
+                content = mask_known_secrets(content, secrets)
+                result = replace(result, content=content)
         if call.name == "api_inventory" and result.ok and not result.synthetic:
             # Keep the complete handler document in process for worker aggregation.
             # The public result below is still capped for the model and audit log.
@@ -141,13 +154,17 @@ class DefaultToolExecutor:
             if not decision.allowed:
                 if read_reserved:
                     self.bola_read_gate.cancel(context.run_id, context.call_id)
+                label = (
+                    f"{decision.rule}:{decision.code}" if decision.code else decision.rule
+                )
                 return result(
-                    ToolStatus.BLOCKED, f"blocked by policy [{decision.rule}]: {decision.reason}"
+                    ToolStatus.BLOCKED, f"blocked by policy [{label}]: {decision.reason}"
                 )
             allowed = True
         finally:
             policy_finished.set()
 
+        remaining = decision.approval_remaining
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:
@@ -160,8 +177,14 @@ class DefaultToolExecutor:
                 and decision.approval_ref
             ):
                 self.guard.refund_read_permission(decision.approval_ref)
+                if remaining is not None:
+                    remaining += 1
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
-        return replace(outcome, approval_ref=decision.approval_ref)
+        return replace(
+            outcome,
+            approval_ref=decision.approval_ref,
+            approval_remaining=remaining,
+        )
 
     @staticmethod
     def _normalise(call: ToolCall, output: object) -> ToolResult:

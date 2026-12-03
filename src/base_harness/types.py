@@ -27,6 +27,16 @@ from base_harness.settlement import (
 Role = Literal["system", "user", "assistant", "tool"]
 REVIEW_PROFILE_ID = "reporting_audit"
 REVIEW_TOOL_NAMES = ("capture_explorer", "run_db_read", "capture_graph")
+# Tools a planner may request operator HTTP permission for (single source of truth).
+PERMISSION_REQUEST_TOOLS: frozenset[str] = frozenset({
+    "http_request", "http_send", "bola_send_normal_post_preview",
+    "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
+    "browser_login",
+})
+# Tools whose calls the policy guard matches against interactive HTTP permissions.
+INTERACTIVE_HTTP_GUARD_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {"browser_login"}
+# Permission tools granted through the approval ledger (state-changing) instead of read grants.
+MUTATING_PERMISSION_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {"http_request"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +194,22 @@ ToolHandler = Callable[[dict[str, Any], ToolContext], "str | ToolOutput"]
 
 
 @dataclass(frozen=True, slots=True)
+class CompactionPolicy:
+    """How context compaction treats one tool's results. Never sent to the model.
+
+    `standard` truncates old bodies. `structured` keeps only `preserve_paths` (JSON
+    pointer-like paths, `*` matches every list item or object member) of a JSON body.
+    `pinned` leaves the body unchanged. The latest `keep_latest` results of a non-standard
+    tool are kept out of turn rollup until every other stage has failed.
+    """
+
+    mode: Literal["standard", "structured", "pinned"] = "standard"
+    preserve_paths: tuple[str, ...] = ()
+    keep_latest: int = 2
+    max_preserved_chars: int = 4096
+
+
+@dataclass(frozen=True, slots=True)
 class ToolSpec:
     """등록 가능한 도구 정의.
 
@@ -200,6 +226,7 @@ class ToolSpec:
     timeout_s: float | None = None  # None 이면 설정의 기본값
     url_params: tuple[str, ...] = ()
     path_params: tuple[str, ...] = ()
+    compaction: CompactionPolicy = CompactionPolicy()
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""
@@ -233,6 +260,7 @@ class ToolResult:
     internal_content_overflow: bool = dc_field(
         default=False, repr=False, compare=False, metadata={"serialize": False}
     )
+    approval_remaining: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -245,14 +273,24 @@ class PolicyDecision:
     rule: str = ""  # 결정을 내린 규칙 이름. 로그에 남는다.
     reason: str = ""  # 차단 시 모델과 로그에 전달할 사유
     approval_ref: str = ""  # 허용 근거가 된 승인 기록
+    # Structured block code (e.g. PERMISSION_OTHER_INTENT). Never carries another intent's
+    # approval URL or ref; empty for rules without a code.
+    code: str = ""
+    approval_remaining: int | None = None
 
     @classmethod
-    def allow(cls, approval_ref: str = "") -> PolicyDecision:
-        return cls(allowed=True, approval_ref=approval_ref)
+    def allow(
+        cls, approval_ref: str = "", *, approval_remaining: int | None = None
+    ) -> PolicyDecision:
+        return cls(
+            allowed=True,
+            approval_ref=approval_ref,
+            approval_remaining=approval_remaining,
+        )
 
     @classmethod
-    def deny(cls, rule: str, reason: str) -> PolicyDecision:
-        return cls(allowed=False, rule=rule, reason=reason)
+    def deny(cls, rule: str, reason: str, code: str = "") -> PolicyDecision:
+        return cls(allowed=False, rule=rule, reason=reason, code=code)
 
 
 # --------------------------------------------------------------------------- 실행 결과
@@ -516,8 +554,9 @@ class RunConstraints:
     기본 max_run_seconds=1800은 이전에 시간 제한이 없던 라이브러리 호출자에게 동작 변경이다
     (30분을 넘는 실행은 deadline_exceeded로 끝난다; 무제한이 필요하면 None).
     호출·토큰 예산(max_total_*, max_planner_*)은 비용 보호용 보조 한도다.
-    min_intent_*는 도구를 선택한 워커 intent의 계획 예산 하한이다. 전체 잔여 예산이
-    부족하면 엔진의 배정 단계에서 낮아질 수 있다.
+    min_intent_*는 도구를 선택한 워커 intent의 계획 예산 하한이다(기본 8단계·16호출).
+    플래너가 더 작은 값을 정해도 결정 검증에서 이 값까지 올리되 loop.max_*를 넘지 않고,
+    전체 잔여 예산이 부족하면 엔진의 배정 단계에서 낮아질 수 있다.
     max_total_steps가 2 이상이면 마지막 1단계를 선택적 종료 평가용으로 예약한다.
     max_total_steps=1이면 플래너 결정 1회만 허용하고 종료 평가는 생략한다.
     플래너 라운드당 상한(max_planner_steps_per_round / max_planner_tool_calls_per_round)의
@@ -535,8 +574,8 @@ class RunConstraints:
     max_total_intents: int = 8
     max_total_steps: int = 24
     max_total_tool_calls: int = 60
-    min_intent_steps: int = 0
-    min_intent_tool_calls: int = 0
+    min_intent_steps: int = 8
+    min_intent_tool_calls: int = 16
     max_concurrency: int = 2
     max_no_progress_rounds: int = 2
     stop_on_worker_failure: bool = False
@@ -834,6 +873,62 @@ class BolaPostVerification:
 
 
 @dataclass(frozen=True, slots=True)
+class E2EFieldVerdict:
+    """Per-field client-side transport verdict for one form input."""
+
+    selector: str
+    verdict: str
+
+
+@dataclass(frozen=True, slots=True)
+class E2EObservation:
+    """Sanitized per-request E2E transport observation."""
+
+    url: str
+    fields: tuple[E2EFieldVerdict, ...] = ()
+
+
+_E2E_VALID_VERDICTS = frozenset({"transformed", "plain", "not_sent", "unknown"})
+_E2E_DEFINITIVE_VERDICTS = frozenset({"transformed", "plain"})
+
+
+def merge_e2e_observations(
+    existing: Sequence[E2EObservation],
+    incoming: Sequence[E2EObservation],
+    *,
+    limit: int = 50,
+) -> tuple[E2EObservation, ...]:
+    """Deduplicate observations by (url, selector), keeping latest definitive verdicts."""
+    by_url: dict[str, dict[str, str]] = {}
+    for obs in (*existing, *incoming):
+        if not obs.url or not obs.fields:
+            continue
+        url_fields = by_url.pop(obs.url, {})
+        for field in obs.fields:
+            if field.selector and field.verdict in _E2E_VALID_VERDICTS:
+                prev = url_fields.get(field.selector)
+                if (
+                    prev in _E2E_DEFINITIVE_VERDICTS
+                    and field.verdict not in _E2E_DEFINITIVE_VERDICTS
+                ):
+                    continue
+                url_fields[field.selector] = field.verdict
+        if url_fields:
+            by_url[obs.url] = url_fields
+    items = list(by_url.items())
+    if limit > 0 and len(items) > limit:
+        items = items[-limit:]
+    return tuple(
+        E2EObservation(
+            url=url,
+            fields=tuple(E2EFieldVerdict(selector=s, verdict=v) for s, v in fields.items()),
+        )
+        for url, fields in items
+        if fields
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class BolaJsCapture:
     """Saved JavaScript source identified within one worker's transaction store."""
 
@@ -875,6 +970,7 @@ class IntentExecutionSummary:
     bola_inventory_pending_fetches: tuple[tuple[str, ...], ...] = ()
     # Exact request URLs backed by a complete inventory of the captured JS body.
     bola_completed_script_urls: tuple[str, ...] = ()
+    e2e_observations: tuple[E2EObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1048,6 +1144,7 @@ class ExplorationState:
     input_candidates: tuple[XssInputCandidate, ...] = ()
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
     bola_candidates: tuple[BolaApiCandidate, ...] = ()
+    e2e_observations: tuple[E2EObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

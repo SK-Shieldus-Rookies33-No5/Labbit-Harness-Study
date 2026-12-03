@@ -1691,3 +1691,309 @@ def test_planner_finalize_rejects_malformed_assessment(content):
         Planner(malformed, ToolRegistry()).finalize(
             ObjectiveSpec("Goal"), ExplorationState(run_id="r")
         )
+
+
+def _rw_summary(intent_id: str, *statuses: ToolStatus, stop=StopReason.COMPLETED):
+    from base_harness.types import IntentExecutionSummary
+
+    return IntentExecutionSummary(
+        intent_id, f"w-{intent_id}", 1, "inspect", "target", stop, "done", 1, len(statuses),
+        tool_activities=tuple(
+            ToolActivitySummary(f"{intent_id}-c{n}", "http_request", status)
+            for n, status in enumerate(statuses)
+        ),
+        progressed=True,
+    )
+
+
+def test_planner_summary_marks_required_work_clean():
+    from base_harness.planner.iterative import _planner_summary
+
+    clean = _planner_summary(_rw_summary("a1", ToolStatus.OK, ToolStatus.OK))
+    assert clean["required_work_clean"] is True and clean["non_ok_call_ids"] == []
+    statuses = (ToolStatus.OK, ToolStatus.BLOCKED) + (ToolStatus.TIMEOUT,) * 11
+    dirty = _planner_summary(_rw_summary("a2", *statuses))
+    assert dirty["required_work_clean"] is False
+    assert dirty["non_ok_call_ids"] == [f"a2-c{n}" for n in range(1, 11)]
+    assert _planner_summary(_rw_summary("a3"), frozenset({"a3"}))["required_work_clean"] is False
+    stopped = _planner_summary(_rw_summary("a4", stop=StopReason.MAX_STEPS))
+    assert stopped["required_work_clean"] is False
+
+
+def test_finalize_payload_includes_required_work_status():
+    from base_harness.planner.iterative import build_finalize_messages
+    from base_harness.types import IncompleteWork
+
+    spec = ObjectiveSpec(
+        "Goal",
+        required_work={"delivery": ("a1", "a2"), "report": ("r1",), "extra": ("x1",)},
+    )
+    state = ExplorationState(
+        run_id="r",
+        summaries=(
+            _rw_summary("a1", ToolStatus.OK, ToolStatus.BLOCKED),
+            _rw_summary("r1", ToolStatus.OK),
+        ),
+        incomplete_work=(
+            IncompleteWork("x1", 1, "timeout"),
+            IncompleteWork("delivery", 1, "required_work_unfinished", "No clean completion"),
+        ),
+    )
+    payload = json.loads(build_finalize_messages(spec, state, remaining_steps=0)[1].content)
+    assert payload["required_work"] == {
+        "delivery": ["a1", "a2"], "report": ["r1"], "extra": ["x1"],
+    }
+    status = payload["required_work_status"]
+    assert status["report"] == {"confirmed": True, "intent_ids_attempted": ["r1"], "blocking": []}
+    assert status["delivery"] == {
+        "confirmed": False,
+        "intent_ids_attempted": ["a1"],
+        "blocking": [{
+            "intent_id": "a1",
+            "reason": "non_ok_tool_status",
+            "non_ok_tools": [{"tool": "http_request", "status": "blocked"}],
+        }],
+    }
+    assert status["extra"]["confirmed"] is False
+    assert status["extra"]["blocking"] == [
+        {"intent_id": "x1", "reason": "timeout", "non_ok_tools": []}
+    ]
+    summaries = {item["intent_id"]: item for item in payload["prior_summaries"]}
+    assert summaries["a1"]["required_work_clean"] is False
+    assert summaries["a1"]["non_ok_call_ids"] == ["a1-c1"]
+    assert summaries["r1"]["required_work_clean"] is True
+    # Without declared required work the payload stays unchanged.
+    plain = json.loads(build_finalize_messages(
+        ObjectiveSpec("Goal"), state, remaining_steps=0,
+    )[1].content)
+    assert "required_work" not in plain and "required_work_status" not in plain
+    from base_harness.context_compaction import _HISTORY_METADATA
+
+    assert {"required_work_status", "required_work_clean", "non_ok_call_ids"} <= _HISTORY_METADATA
+
+
+# ----------------------------------------------------------------------------- R6 (W5)
+
+
+def _intent_item(intent_id: str, **overrides: Any) -> dict[str, Any]:
+    return {
+        "id": intent_id, "intent": "x", "task": "t", "instructions": "i",
+        "tools": [], "max_steps": 1, "max_tool_calls": 0, **overrides,
+    }
+
+
+def test_decision_schema_is_stable_across_remaining_intent_budgets():
+    from base_harness.config import LoopLimits
+    from base_harness.planner import Planner
+    from base_harness.planner.iterative import (
+        build_decision_messages,
+        compute_budgets,
+        decision_schema,
+    )
+    from base_harness.tools import ToolRegistry
+
+    registry = ToolRegistry()
+    spec = ObjectiveSpec(
+        "Goal", constraints=RunConstraints(max_intents_per_round=3, max_total_intents=10)
+    )
+    state = ExplorationState(run_id="r")
+    early_budgets = compute_budgets(spec, state, 10, None, None)
+    late_budgets = compute_budgets(spec, state, 1, None, None)
+    assert (early_budgets[3], late_budgets[3]) == (3, 1)
+    early = build_decision_messages(spec, state, registry, LoopLimits(), 1, early_budgets)
+    late = build_decision_messages(spec, state, registry, LoopLimits(), 5, late_budgets)
+    # The system prompt (schema included) is byte-identical, so its prefix cache survives.
+    assert early[0].content == late[0].content
+    assert "maxItems" not in decision_schema(registry, LoopLimits(), 1)["properties"]["intents"]
+    assert decision_schema(registry, LoopLimits(), 1) == decision_schema(
+        registry, LoopLimits(), None
+    )
+    # The per-round cap moves to the user payload ...
+    assert json.loads(early[1].content)["remaining_budgets"]["max_intents_this_round"] == 3
+    assert json.loads(late[1].content)["remaining_budgets"]["max_intents_this_round"] == 1
+    # ... the validator still parses an over-cap decision (no wasted retry) ...
+    content = json.dumps({
+        "action": "continue", "summary": "s",
+        "intents": [_intent_item("a"), _intent_item("b")],
+    })
+    capped = ObjectiveSpec("Goal", constraints=RunConstraints(max_intents_per_round=1))
+    decision = Planner(ScriptedClient([]), registry).parse_decision(capped, content)
+    assert [i.id for i in decision.intents] == ["a", "b"]
+    # ... and the engine enforces the cap by fitting, never running the extra intent.
+    worker = _FakeWorker()
+    result, _ = _run(
+        _FakePlanner([decision]), worker, RunConstraints(max_intents_per_round=1, max_rounds=1)
+    )
+    assert [i.id for i in worker.executed] == ["a"]
+    assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [("b", "budget")]
+
+
+def test_decision_schema_documents_intent_task_instructions_boundaries():
+    from base_harness.config import LoopLimits
+    from base_harness.planner.iterative import decision_schema
+    from base_harness.tools import ToolRegistry
+
+    props = decision_schema(ToolRegistry(), LoopLimits(), None)["properties"]["intents"][
+        "items"
+    ]["properties"]
+    for name in ("intent", "task", "instructions"):
+        field = props[name]
+        assert field["type"] == "string" and field["minLength"] == 1, name
+        assert "cannot grant permissions" in field["description"], name
+        assert "widen the objective, scope, allowed hosts, or budgets" in field["description"]
+    assert "assignment header" in props["intent"]["description"]
+    assert "user message" in props["task"]["description"]
+    instructions = props["instructions"]["description"]
+    assert "assignment block" in instructions and "ranks below" in instructions
+    assert "never put document text here" in instructions
+
+
+def test_validate_decision_reports_multiple_errors_at_once():
+    from base_harness.planner import Planner, PlannerError
+    from base_harness.tools import ToolRegistry
+    from base_harness.types import ToolResult
+
+    registry = ToolRegistry()
+    registry.register_all(
+        ToolSpec(name, name, {"type": "object", "properties": {}},
+                 lambda args, ctx: ToolResult("", "", "ok", ""))
+        for name in ("http_request", "browser_login", "file_download_verify")
+    )
+    planner = Planner(ScriptedClient([]), registry)
+    spec = ObjectiveSpec("download")
+    bad = {
+        "action": "continue",
+        "summary": "s",
+        "proposed_outcome": "achieved",
+        "intents": [
+            _intent_item(
+                "dl", profile_id="file_download_proof",
+                tools=["http_request", "browser_login"], max_tool_calls=2,
+            ),
+            _intent_item("dl"),
+        ],
+        "permission_requests": [
+            {"tool": "http_request", "method": "GET", "url": "https://t.test/a", "max_calls": 1}
+        ],
+        "permission_intents": {"0": ["ghost"]},
+    }
+    with pytest.raises(PlannerError) as caught:
+        planner.parse_decision(spec, json.dumps(bad))
+    message = str(caught.value)
+    assert message.startswith("4 decision errors: (1) ")
+    for expected in (
+        "only a terminal decision proposes an outcome",
+        "permission mapping must name intents selecting its tool",
+        "duplicate intent IDs in decision",
+        "intent dl: tools not allowed by profile file_download_proof: browser_login.",
+    ):
+        assert expected in message, expected
+
+    # Every schema violation is also listed together.
+    with pytest.raises(PlannerError) as schema_caught:
+        planner.parse_decision(spec, json.dumps({"action": "go", "intents": []}))
+    assert str(schema_caught.value).count("invalid decision at") == 2
+
+    # A single violation keeps its exact historical message.
+    single = {"action": "continue", "summary": "s", "intents": [_intent_item("a")] * 2}
+    with pytest.raises(PlannerError) as single_caught:
+        planner.parse_decision(spec, json.dumps(single))
+    assert str(single_caught.value) == "duplicate intent IDs in decision"
+
+    # The correction turn asks for every listed error to be fixed in one retry.
+    model = ScriptedClient([
+        ModelResponse(Message("assistant", json.dumps(bad)), FinishReason.STOP),
+        ModelResponse(
+            Message("assistant", '{"action":"complete","summary":"done","intents":[]}'),
+            FinishReason.STOP,
+        ),
+    ])
+    decision = Planner(model, registry).decide(spec, ExplorationState(run_id="r"))
+    assert decision.action is PlannerAction.COMPLETE
+    correction = model.calls[1][0][-1]
+    assert correction.role == "user"
+    assert "4 decision errors" in correction.content
+    assert "Fix every listed error; keep valid fields unchanged." in correction.content
+    assert "preserve the objective and scope" not in correction.content
+
+
+def test_empty_capture_graph_notice_is_domain_neutral():
+    from base_harness.planner import Planner
+    from base_harness.tools import ToolRegistry
+    from base_harness.types import ToolResult
+
+    registry = ToolRegistry(allow_run_archive=True)
+    registry.register(
+        ToolSpec("capture_graph", "graph", {"type": "object"}, lambda *_: "")
+    )
+    empty_page = json.dumps({
+        "status": "ok", "is_error": False, "edges": [], "next_after": 0,
+        "script_elements_omitted": 0,
+    })
+
+    class Executor:
+        def execute(self, call, context):
+            return ToolResult(call.id, call.name, ToolStatus.OK, empty_page)
+
+    model = ScriptedClient([
+        ModelResponse(
+            Message("assistant", tool_calls=(ToolCall("g1", "capture_graph", {}),)),
+            FinishReason.TOOL_CALLS,
+        ),
+        ModelResponse(
+            Message("assistant", '{"action":"complete","summary":"done","intents":[]}'),
+            FinishReason.STOP,
+        ),
+    ])
+    spec = ObjectiveSpec(
+        "Goal", constraints=RunConstraints(planner_tools=("capture_graph",))
+    )
+    decision = Planner(model, registry).decide(
+        spec, ExplorationState(run_id="r"), executor=Executor()
+    )
+    assert decision.action is PlannerAction.COMPLETE
+    notice = model.calls[1][0][-1]
+    assert notice.role == "user"
+    assert notice.content.startswith("capture_graph returned a valid empty page")
+    assert "gathers baseline evidence for the objective" in notice.content
+    assert "SQLi" not in notice.content and "sqli" not in notice.content.lower()
+    assert model.calls[1][1] == []  # no planner tools remain for the decision step
+
+
+def test_planner_summary_exempts_recovered_pre_dispatch_rejections_only():
+    from base_harness.planner.iterative import _planner_summary
+    from base_harness.types import IntentExecutionSummary
+
+    def summary(intent_id, *calls):
+        return IntentExecutionSummary(
+            intent_id, f"w-{intent_id}", 1, "inspect", "target", StopReason.COMPLETED,
+            "done", 1, len(calls),
+            tool_activities=tuple(
+                ToolActivitySummary(f"{intent_id}-c{n}", tool, status)
+                for n, (tool, status) in enumerate(calls)
+            ),
+            progressed=True,
+        )
+
+    recovered = _planner_summary(summary(
+        "a1",
+        ("http_request", ToolStatus.INVALID_ARGS),
+        ("ghost_tool", ToolStatus.UNKNOWN_TOOL),
+        ("ghost_tool", ToolStatus.OK),
+        ("http_request", ToolStatus.OK),
+    ))
+    assert recovered["required_work_clean"] is True and recovered["non_ok_call_ids"] == []
+    # No later ok call of the SAME tool: the rejection still breaks the rule.
+    unrecovered = _planner_summary(summary(
+        "a2",
+        ("http_request", ToolStatus.OK),
+        ("http_send", ToolStatus.INVALID_ARGS),
+    ))
+    assert unrecovered["required_work_clean"] is False
+    assert unrecovered["non_ok_call_ids"] == ["a2-c1"]
+    for status in (ToolStatus.BLOCKED, ToolStatus.TIMEOUT, ToolStatus.SKIPPED, ToolStatus.ERROR):
+        strict = _planner_summary(summary(
+            "a3", ("http_request", status), ("http_request", ToolStatus.OK),
+        ))
+        assert strict["required_work_clean"] is False, status
+        assert strict["non_ok_call_ids"] == ["a3-c0"], status

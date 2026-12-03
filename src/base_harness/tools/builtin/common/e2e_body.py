@@ -5,14 +5,25 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.config import PolicyConfig, read_e2e_secret
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_permissions import grant_scoped_loopback_access
+from .e2e_verdict import (
+    FieldInput,
+    collect_page_ignored_values,
+    evaluate_e2e_verdict,
+    read_locator_dom_attrs,
+    read_request_body_bytes,
+    sanitize_observation_url,
+    unknown_e2e_verdict,
+)
 from .login_activation import activation_selectors, unique_exact_password_tab
 
 _ENV_NAME = re.compile(r"HARNESS_E2E_[A-Z0-9_]{1,52}\Z")
@@ -47,7 +58,11 @@ def _browser(playwright: Any) -> Any:
             raise E2EPreparationError("browser_launch", type(exc).__name__) from exc
 
 
-def _field_value(field: dict[str, Any]) -> str:
+def _field_value(
+    field: dict[str, Any],
+    *,
+    secret_registrar: Callable[[str], None] | None = None,
+) -> str:
     if "value_env" in field:
         name = field["value_env"]
         if not _ENV_NAME.fullmatch(name):
@@ -55,13 +70,23 @@ def _field_value(field: dict[str, Any]) -> str:
         value = read_e2e_secret(name)
         if not value:
             raise E2EPreparationError("input_validation", f"environment variable {name} is unset")
+        if secret_registrar is not None:
+            secret_registrar(value)
         return value
     if field.get("sensitive", False) or _SECRET_SELECTOR.search(field["selector"]):
         raise E2EPreparationError("input_validation", "sensitive fields require value_env")
     return field["value"]
 
 
-def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -> dict[str, Any]:
+def _observe_app(
+    args: dict[str, Any],
+    policy: PolicyConfig,
+    timeout_s: float,
+    *,
+    transaction_store: TransactionStore | None = None,
+    run_id: str = "",
+    secret_registrar: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -109,12 +134,16 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                 if state["seen"] > 60 or not in_scope:
                     route.abort()
                 elif request.method == "POST" and request_url and request.url == request_url:
+                    body_bytes, decode_ok = read_request_body_bytes(request)
+                    headers = getattr(request, "headers", None) or {}
                     state["captured"].append(
                         {
                             "method": request.method,
                             "url": request.url,
-                            "content_type": request.headers.get("content-type", ""),
-                            "body": request.post_data,
+                            "content_type": headers.get("content-type", ""),
+                            "content_encoding": headers.get("content-encoding", ""),
+                            "body_bytes": body_bytes,
+                            "decode_ok": decode_ok,
                         }
                     )
                     route.abort()  # Observe the application-produced body without transmitting it.
@@ -245,12 +274,28 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                     "requests_seen": state["seen"],
                 }
 
-            secrets: list[str] = []
+            field_inputs: list[FieldInput] = []
+            ignored_values = collect_page_ignored_values(page)
             state["inputs_started"] = True
             for field in args["fields"]:
-                value = _field_value(field)
-                if field.get("sensitive", False) or "value_env" in field:
-                    secrets.append(value)
+                value = _field_value(field, secret_registrar=secret_registrar)
+                is_sensitive = bool(
+                    field.get("sensitive", False)
+                    or "value_env" in field
+                    or _SECRET_SELECTOR.search(field["selector"])
+                )
+                if is_sensitive and transaction_store is not None and run_id and value:
+                    transaction_store.register_run_secrets(run_id, value)
+                dom_name, dom_id = read_locator_dom_attrs(page, field["selector"])
+                field_inputs.append(
+                    FieldInput(
+                        selector=field["selector"],
+                        value=value,
+                        sensitive=is_sensitive,
+                        dom_name=dom_name,
+                        dom_id=dom_id,
+                    )
+                )
                 try:
                     page.locator(field["selector"]).fill(value, timeout=remaining_ms())
                 except Exception as exc:
@@ -270,19 +315,61 @@ def _observe_app(args: dict[str, Any], policy: PolicyConfig, timeout_s: float) -
                     "request_capture", "expected exactly one target POST and no other writes"
                 )
             captured = state["captured"][0]
-            body = captured["body"]
-            if not isinstance(body, str) or not body or len(body) > 65536:
+            body_bytes = captured["body_bytes"]
+            decode_ok = captured["decode_ok"]
+            if decode_ok and (not body_bytes or len(body_bytes) > 65536):
                 raise E2EPreparationError("request_capture", "request body is empty or too large")
-            if any(secret and secret in body for secret in secrets):
-                raise E2EPreparationError(
-                    "plaintext_check", "sensitive input remains in request body"
+            if body_bytes is not None and len(body_bytes) > 65536:
+                raise E2EPreparationError("request_capture", "request body is empty or too large")
+
+            verdict_error = ""
+            try:
+                verdict = evaluate_e2e_verdict(
+                    url=captured["url"],
+                    fields=field_inputs,
+                    body_bytes=body_bytes,
+                    decode_ok=decode_ok,
+                    content_type=captured["content_type"],
+                    content_encoding=captured["content_encoding"],
+                    ignored_values=ignored_values,
                 )
-            return {**captured, "post_sent": False, "sensitive_inputs_absent": True}
+            except Exception as exc:
+                verdict_error = type(exc).__name__
+                verdict = unknown_e2e_verdict(
+                    captured["url"],
+                    field_inputs,
+                    captured["content_type"],
+                    withhold_body=True,
+                )
+            output_payload: dict[str, Any] = {
+                "method": captured["method"],
+                "url": verdict.url or sanitize_observation_url(captured["url"]),
+                "content_type": captured["content_type"],
+                "post_sent": False,
+                "field_verdicts": [fv.to_dict() for fv in verdict.fields],
+                "body_withheld": verdict.body_withheld,
+            }
+            if verdict_error:
+                output_payload["e2e_verdict_error"] = verdict_error
+            if not verdict.body_withheld and body_bytes is not None:
+                try:
+                    decoded_body = body_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    output_payload["body_withheld"] = True
+                else:
+                    output_payload["body"] = decoded_body
+                    output_payload["sensitive_inputs_absent"] = True
+            return output_payload
         finally:
             browser.close()
 
 
-def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
+def prepare_e2e_body_tool(
+    policy: PolicyConfig,
+    transaction_store: TransactionStore | None = None,
+    *,
+    secret_registrar: Callable[[str], None] | None = None,
+) -> ToolSpec:
     """Expose app-driven inspection and request preparation to the planner."""
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
@@ -293,7 +380,14 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
                 "prepare requires request_url, fields, and submit_selector", is_error=True
             )
         try:
-            result = _observe_app(arguments, policy, context.timeout_s or 60)
+            result = _observe_app(
+                arguments,
+                policy,
+                context.timeout_s or 60,
+                transaction_store=transaction_store,
+                run_id=context.run_id,
+                secret_registrar=secret_registrar,
+            )
         except E2EPreparationError as exc:
             return ToolOutput(f"E2E preparation failed at {exc.stage}: {exc}", is_error=True)
         return ToolOutput(json.dumps(result, ensure_ascii=False))
@@ -318,15 +412,23 @@ def prepare_e2e_body_tool(policy: PolicyConfig) -> ToolSpec:
             "transmission; all other writes and out-of-scope requests are blocked. "
             "Use mode=inspect after form activation to discover inputs and a form-associated "
             "submit_selector with submit_match_count=1, then mode=prepare with observed "
-            "selectors and the exact "
-            "observed POST URL. Supply secrets through a HARNESS_E2E_* environment "
-            "variable named by value_env so they do not enter "
+            "selectors and the exact observed POST URL when the app is ready (it returns an "
+            "app-produced body, not an authenticated session). Supply secrets through a "
+            "HARNESS_E2E_* environment variable named by value_env, not in the objective or "
             "tool arguments. "
             "When inspect shows no inputs, activate only observed controls with selectors "
-            "that each match exactly one element. For multiple gates, replay the observed "
-            "selectors in order using form_activation_selectors (up to three) in one browser call, "
-            "then inspect again. "
-            "This observes an app-generated body; it does not independently prove encryption."
+            "that each match exactly one element (not broad selectors like [role=\"tab\"] or "
+            "button; e.g., target exact 로그인 rather than 로그인하고 시작하기). If no unique "
+            "activation control is supported by the evidence, report that gap. For multiple "
+            "gates, replay observed selectors in order using form_activation_selectors (up to "
+            "three) in one browser call, then inspect again. "
+            "A cryptographic AAD string such as POST /auth/login/password is not an HTTP "
+            "transport URL; trace the observed fetch/HTTP wrapper to its final URL. "
+            "The result reports a per-field transport verdict (transformed, plain, not_sent, "
+            "unknown) from comparing the typed values with the captured body. transformed means "
+            "the typed value was not sent as typed; it does not identify the algorithm or show "
+            "that the encryption is sound. If any sensitive field is plain or unknown, the body "
+            "is withheld."
         ),
         parameters={
             "type": "object",

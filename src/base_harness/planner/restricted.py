@@ -1,7 +1,16 @@
 """Task allowlists narrow both model advertisement and executor access."""
 
+from collections.abc import Mapping
+
 from base_harness.protocols import ToolCatalog, ToolExecutor
-from base_harness.types import ToolCall, ToolContext, ToolResult, ToolSpec, ToolStatus
+from base_harness.types import (
+    CompactionPolicy,
+    ToolCall,
+    ToolContext,
+    ToolResult,
+    ToolSpec,
+    ToolStatus,
+)
 
 
 class RestrictedCatalog:
@@ -19,6 +28,14 @@ class RestrictedCatalog:
 
     def schemas(self) -> list[dict]:
         return [s for s in self._catalog.schemas() if s["function"]["name"] in self._names]
+
+    def compaction_policies(self) -> Mapping[str, CompactionPolicy]:
+        policies = {}
+        for name in self._names:
+            spec = self._catalog.get(name)
+            if spec is not None and spec.compaction.mode != "standard":
+                policies[name] = spec.compaction
+        return policies
 
 
 class RestrictedExecutor:

@@ -12,7 +12,7 @@ from contextlib import suppress
 from html.parser import HTMLParser
 from pathlib import PureWindowsPath
 from typing import Any
-from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote_plus, urlsplit, urlunsplit
 
 from base_harness.types import EngineRunResult, to_jsonable
 
@@ -79,9 +79,12 @@ def projected_arguments(arguments: dict, run_id: str) -> dict:
 def public_transaction(
     record: Mapping[str, Any], run_id: str, *, max_body_bytes: int | None = None,
     reference_copy: bool = False,
+    extra_secrets: Sequence[str] = (),
 ) -> dict:
     """Project a raw transaction once, before either hashing or persistence."""
-    safe = redact_traffic_record(record, max_body_bytes=max_body_bytes)
+    safe = redact_traffic_record(
+        record, max_body_bytes=max_body_bytes, extra_secrets=extra_secrets
+    )
     if isinstance(safe.get("request"), dict):
         request = safe["request"]
         # A stored citation carries the original writer's opaque reference.
@@ -354,6 +357,28 @@ def harvest_record_secrets(
     return tuple(sorted(found, key=len, reverse=True))
 
 
+def expand_literal_secrets(
+    values: Iterable[str], *, min_length: int = 8
+) -> tuple[str, ...]:
+    """Return raw, percent-encoded, and JSON-escaped variants of configured secrets."""
+    found: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str) or len(raw) < min_length or raw == MASK:
+            continue
+        variants = (
+            raw,
+            quote(raw, safe=""),
+            quote_plus(raw),
+            json.dumps(raw, ensure_ascii=True)[1:-1],
+            json.dumps(raw, ensure_ascii=False)[1:-1],
+            raw.replace("/", r"\/"),
+        )
+        for item in variants:
+            if item and item != MASK:
+                found.add(item)
+    return tuple(sorted(found, key=len, reverse=True))
+
+
 def mask_known_secrets(value: Any, secrets: Sequence[str]) -> Any:
     """Replace exact occurrences of known secret values inside nested str/dict/list data.
 
@@ -556,7 +581,10 @@ def _bound_utf8_text(text: str, max_bytes: int) -> tuple[str, int, bool]:
 
 
 def redact_traffic_record(
-    record: Mapping[str, Any], *, max_body_bytes: int | None = DEFAULT_MAX_BODY_BYTES
+    record: Mapping[str, Any],
+    *,
+    max_body_bytes: int | None = DEFAULT_MAX_BODY_BYTES,
+    extra_secrets: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return a deep-copied, secret-redacted, optionally size-bounded HTTP transaction dict."""
     if not isinstance(record, Mapping):
@@ -568,7 +596,11 @@ def redact_traffic_record(
     if not isinstance(jsonable, dict):
         raise ValueError("record must serialize to a JSON object")
 
-    secrets = _harvest_secrets(jsonable)
+    secrets = sorted(
+        dict.fromkeys([*_harvest_secrets(jsonable), *(s for s in extra_secrets if s)]),
+        key=len,
+        reverse=True,
+    )
     for section_name in ("request", "response"):
         section = jsonable.get(section_name)
         if not isinstance(section, dict):
@@ -583,7 +615,8 @@ def redact_traffic_record(
                 header["value"] = mask_header_value(name, raw_val, secrets)
         if section_name == "request":
             if isinstance(section.get("url"), str):
-                section["url"] = mask_url(section["url"])
+                masked_url = mask_url(section["url"])
+                section["url"] = mask_known_secrets(masked_url, extra_secrets)
             query = section.get("query")
             if isinstance(query, list):
                 for q_item in query:
@@ -615,7 +648,10 @@ def redact_traffic_record(
         redirects = execution.get("redirects")
         if isinstance(redirects, list):
             execution["redirects"] = [
-                mask_url(item) if isinstance(item, str) else item for item in redirects
+                mask_known_secrets(mask_url(item), extra_secrets)
+                if isinstance(item, str)
+                else item
+                for item in redirects
             ]
     return jsonable
 
@@ -760,9 +796,54 @@ def sanitize_output(value: Any, *, redact_paths: bool = True) -> Any:
     return clean
 
 
+_FENCE_OPEN = "<<<"
+_FENCE_CLOSE = ">>>"
+_FENCE_OPEN_SAFE = "\u2039\u2039\u2039"  # ‹‹‹
+_FENCE_CLOSE_SAFE = "\u203a\u203a\u203a"  # ›››
+
+
+def escape_fence_delimiters(text: str) -> str:
+    """Neutralize forged fence markers inside untrusted text.
+
+    Every ``<<<``/``>>>`` run becomes a visible ``‹‹‹``/``›››`` sequence, so the
+    body can never open or close a fence. ``str.replace`` scans left to right
+    without overlap, so at most two raw angle brackets survive in any run.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+    return text.replace(_FENCE_OPEN, _FENCE_OPEN_SAFE).replace(_FENCE_CLOSE, _FENCE_CLOSE_SAFE)
+
+
+def _fence_token(value: object, name: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or ch in "<>" for ch in value)
+    ):
+        raise ValueError(f"{name} must be a nonempty token without whitespace or angle brackets")
+    return value
+
+
+def fence_untrusted(text: str, boundary: str, *, label: str = "UNTRUSTED_TOOL_OUTPUT") -> str:
+    """Wrap untrusted text in a boundary-tagged fence that only the same token closes.
+
+    The caller must declare the same ``boundary`` in its trusted (system) channel
+    so the model can tell the real END marker from a forged one.
+    """
+    boundary = _fence_token(boundary, "boundary")
+    label = _fence_token(label, "label")
+    return (
+        f"<<<{label} {boundary}>>>\n"
+        f"{escape_fence_delimiters(text)}\n"
+        f"<<<END_{label} {boundary}>>>"
+    )
+
+
 __all__ = [
     "DEFAULT_MAX_BODY_BYTES",
     "MASK",
+    "escape_fence_delimiters",
+    "fence_untrusted",
     "harvest_record_secrets",
     "is_sensitive_name",
     "mask_header_value",

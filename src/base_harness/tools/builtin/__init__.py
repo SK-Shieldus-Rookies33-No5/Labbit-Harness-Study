@@ -7,7 +7,7 @@ import httpx
 
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
-from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
 from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
@@ -136,6 +136,9 @@ def default_tools(
     *,
     auth_store: AuthContextStore | None = None,
     credentials: Mapping[str, str] | None = None,
+    login_credentials: Mapping[str, CredentialReference] | None = None,
+    enable_labbit_e2e_login: bool = False,
+    secret_registrar: Callable[[str], None] | None = None,
     transport: httpx.BaseTransport | None = None,
     proxy: ProxySource | None = None,
     xss_observations: XssObservationStore | None = None,
@@ -200,7 +203,14 @@ def default_tools(
             network_budget=xss_network_budget,
         ),
         *(
-            [browser_login_tool(auth_store, browser_login_policy, store)]
+            [
+                browser_login_tool(
+                    auth_store,
+                    browser_login_policy,
+                    store,
+                    login_credentials=login_credentials,
+                )
+            ]
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
@@ -210,10 +220,20 @@ def default_tools(
             if bola_list_registry is not None
             else []
         ),
-        *([e2e_encrypt_login_password_tool(store, credentials)] if credentials else []),
+        *(
+            [e2e_encrypt_login_password_tool(store, credentials)]
+            if enable_labbit_e2e_login and credentials
+            else []
+        ),
         read_file_tool(max_output_chars=limits.public_output_chars),
         *(
-            [prepare_e2e_body_tool(browser_login_policy)]
+            [
+                prepare_e2e_body_tool(
+                    browser_login_policy,
+                    store,
+                    secret_registrar=secret_registrar,
+                )
+            ]
             if browser_login_policy is not None
             else []
         ),

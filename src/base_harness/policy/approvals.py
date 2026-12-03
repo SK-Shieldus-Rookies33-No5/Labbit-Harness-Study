@@ -167,16 +167,27 @@ class ApprovalLedger:
                 RULE,
                 f"state-changing call {method} {url or spec.name} has no approval record; "
                 "do not retry — report that approval is required",
+                "APPROVAL_RECORD_MISSING",
             )
         with self._lock:
             now = self._clock()
             reasons: list[str] = []
+            exhausted = False
             for approval in matches:
                 if approval.expires_at and datetime.fromisoformat(approval.expires_at) <= now:
                     reasons.append(f"{approval.approval_ref} expired")
                 elif self._used.get(approval.approval_ref, 0) >= approval.max_calls:
                     reasons.append(f"{approval.approval_ref} call budget exhausted")
+                    exhausted = True
                 else:
-                    self._used[approval.approval_ref] = self._used.get(approval.approval_ref, 0) + 1
-                    return PolicyDecision.allow(approval_ref=approval.approval_ref)
-            return PolicyDecision.deny(RULE, "; ".join(reasons))
+                    used = self._used.get(approval.approval_ref, 0) + 1
+                    self._used[approval.approval_ref] = used
+                    return PolicyDecision.allow(
+                        approval_ref=approval.approval_ref,
+                        approval_remaining=max(0, approval.max_calls - used),
+                    )
+            return PolicyDecision.deny(
+                RULE,
+                "; ".join(reasons) + "; do not retry",
+                "PERMISSION_BUDGET_EXHAUSTED" if exhausted else "PERMISSION_EXPIRED",
+            )

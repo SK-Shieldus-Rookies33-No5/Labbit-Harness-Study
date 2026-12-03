@@ -40,7 +40,12 @@ runpy.run_path("app.py", run_name="__main__")
 
 @pytest.fixture
 def key(monkeypatch):
-    for name in ("LLM_PROVIDER_FILE", *LEGACY_MODEL_ENV):
+    for name in (
+        "LLM_PROVIDER_FILE",
+        "LLM_PLANNER_PROVIDER_FILE",
+        "LLM_WORKER_PROVIDER_FILE",
+        *LEGACY_MODEL_ENV,
+    ):
         monkeypatch.delenv(name, raising=False)
     value = secrets.token_urlsafe()
     monkeypatch.setenv("PROVIDER_API_KEY", value)
@@ -106,3 +111,68 @@ def test_legacy_env_exits_2_and_missing_file_exits_2(tmp_path, key, capsys, monk
     monkeypatch.delenv("LLM_MODEL")
     assert main(["--provider-file", str(tmp_path / "nope.json"), "--provider-preflight"]) == 2
     assert "not found" in capsys.readouterr().err
+
+
+@pytest.fixture
+def isolated(key, monkeypatch):
+    """No real .env and no inherited selectors: only what each test sets is visible."""
+    monkeypatch.setattr("base_harness.config.load_dotenv", lambda *a, **k: False)
+    for name in ("LLM_PLANNER_PROVIDER_FILE", "LLM_WORKER_PROVIDER_FILE", "LLM_PROVIDER_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    return key
+
+
+def _preflight(capsys, *argv):
+    assert main([*argv, "--provider-preflight"]) == 0
+    raw = capsys.readouterr().out
+    return json.loads(raw)["provider"], raw
+
+
+def test_preflight_selected_by_reports_each_worker_selection_source(
+    tmp_path, isolated, no_client, capsys, monkeypatch
+):
+    shared = _write(tmp_path, "shared.json")
+    worker = _write(tmp_path, "worker.json")
+    argument = _write(tmp_path, "argument.json")
+    monkeypatch.setenv("LLM_PROVIDER_FILE", str(shared))
+    provider, raw = _preflight(capsys)
+    assert provider["selected_by"] == "LLM_PROVIDER_FILE"
+    assert provider["provider_file"] == str(shared)
+    assert isolated not in raw
+
+    monkeypatch.setenv("LLM_WORKER_PROVIDER_FILE", str(worker))
+    provider, _ = _preflight(capsys)
+    assert provider["selected_by"] == "LLM_WORKER_PROVIDER_FILE"
+    assert provider["provider_file"] == str(worker)
+
+    provider, _ = _preflight(capsys, "--provider-file", str(argument))
+    assert provider["selected_by"] == "argument"
+    assert provider["provider_file"] == str(argument)
+
+
+def test_worker_preflight_needs_only_planner_and_worker_env_and_ignores_planner_file(
+    tmp_path, isolated, no_client, capsys, monkeypatch
+):
+    worker = _write(tmp_path, "worker.json")
+    monkeypatch.setenv("LLM_WORKER_PROVIDER_FILE", str(worker))
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(tmp_path / "missing-planner.json"))
+    provider, raw = _preflight(capsys)
+    assert provider["selected_by"] == "LLM_WORKER_PROVIDER_FILE"
+    assert provider["provider_file"] == str(worker)
+    assert isolated not in raw
+
+    (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(tmp_path / "broken.json"))
+    provider, _ = _preflight(capsys)
+    assert provider["provider_file"] == str(worker)
+
+
+def test_worker_preflight_with_only_a_planner_selector_exits_2(
+    tmp_path, isolated, capsys, monkeypatch
+):
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(_write(tmp_path)))
+    assert main(["--provider-preflight"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error: no model provider file selected")
+    assert "LLM_PROVIDER_FILE" in captured.err

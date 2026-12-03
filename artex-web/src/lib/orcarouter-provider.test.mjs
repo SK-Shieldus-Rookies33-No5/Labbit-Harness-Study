@@ -16,7 +16,6 @@ const schema = read("db/schema.sql");
 const types = read("web/src/lib/types.ts");
 const page = read("web/src/app/(main)/system/llm/page.tsx");
 const ko = JSON.parse(read("web/messages/ko.json"));
-const zh = JSON.parse(read("web/messages/zh.json"));
 
 test("the Go provider is registered as its own named format", () => {
   assert.match(orcarouter, /OrcaRouterProviderID\s+=\s+"orcarouter"/);
@@ -50,13 +49,7 @@ test("the UI offers the provider and its own default endpoint/model", () => {
   assert.match(page, /<OrcaRouterModelPicker/);
 });
 
-test("both locales name the provider and keep parity", () => {
+test("the ko locale names the provider", () => {
   assert.equal(ko.llmPage.profile.format.orcarouter, "OrcaRouter Cyber Inference");
-  assert.equal(zh.llmPage.profile.format.orcarouter, "orcaRouter Cyber Inference".replace("orcaRouter", "OrcaRouter"));
-  const flat = (value, prefix = "") =>
-    Object.entries(value).flatMap(([key, item]) =>
-      item && typeof item === "object" ? flat(item, `${prefix}${key}.`) : [`${prefix}${key}`],
-    );
-  assert.deepEqual(flat(ko).sort(), flat(zh).sort());
   assert.match(page, /t\("profile\.format\.orcarouter"\)/);
 });

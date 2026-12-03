@@ -2,8 +2,11 @@
 
 import json
 
+import pytest
+
 from base_harness.app import _profile_instructions, _task_tooling
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
+from base_harness.errors import PlannerError
 from base_harness.planner.iterative import decision_schema
 from base_harness.planner.planning import Planner
 from base_harness.policy import DefaultPolicyGuard
@@ -33,14 +36,16 @@ def test_bola_profile_is_selectable_by_both_planners_and_narrows_tools():
     intent_items = decision_schema(catalog, LoopLimits(), 1)["properties"]["intents"]["items"]
     assert "bola_idor" in plan_items["properties"]["profile_id"]["enum"]
     assert "bola_idor" in intent_items["properties"]["profile_id"]["enum"]
-    planned = Planner(None, catalog).parse(
-        "BOLA check",
-        json.dumps({"tasks": [{
-            "id": "case", "task": "Check object access", "instructions": "Use two accounts",
-            "tools": ["http_request", "bola_verify_case", "unrelated"],
-            "max_steps": 3, "max_tool_calls": 3, "profile_id": "bola_idor",
-        }]}),
-    )
+    item = {
+        "id": "case", "task": "Check object access", "instructions": "Use two accounts",
+        "tools": ["http_request", "bola_verify_case", "unrelated"],
+        "max_steps": 3, "max_tool_calls": 3, "profile_id": "bola_idor",
+    }
+    # G-2: tools outside the profile are rejected for reassignment, not silently dropped.
+    with pytest.raises(PlannerError, match="tools not allowed by profile bola_idor: unrelated"):
+        Planner(None, catalog).parse("BOLA check", json.dumps({"tasks": [item]}))
+    item["tools"] = ["http_request", "bola_verify_case"]
+    planned = Planner(None, catalog).parse("BOLA check", json.dumps({"tasks": [item]}))
     assert planned.tasks[0].profile_id == "bola_idor"
     assert profile.tools_for(planned.tasks[0].tools) == ("http_request", "bola_verify_case")
     assert profile.tools_for(("unrelated",)) == ()

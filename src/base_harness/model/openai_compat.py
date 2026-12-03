@@ -170,6 +170,7 @@ class OpenAICompatClient:
         ):
             raise ValueError("response_format must be a nonempty mapping")
         self._config = config
+        self._owns_client = client is None
         self._client = (
             client
             if client is not None
@@ -184,14 +185,30 @@ class OpenAICompatClient:
         self._sleep = sleep
         self._responses = ResponsesAdapter(config, copy.deepcopy(response_format))
 
+    def close(self) -> None:
+        """Close the SDK client only when this instance created it."""
+        if self._owns_client:
+            self._client.close()
+
     @property
     def model_config(self) -> ModelConfig:
         return self._config
 
+    @property
+    def supports_tool_choice_none(self) -> bool:
+        return self._config.supports_tool_choice_none
+
     def estimate_payload_bytes(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> int:
-        return self._responses.estimate_payload_bytes(messages, tools)
+        return self._responses.estimate_payload_bytes(
+            messages, tools, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+        )
 
     @property
     def can_capture_exchanges(self) -> bool:
@@ -206,9 +223,21 @@ class OpenAICompatClient:
         return self._client.api_key
 
     def complete(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> ModelResponse:
-        payload = self._responses.payload(messages, tools)
+        """Send one request; the keyword options default to the historical payload.
+
+        tool_choice="none" keeps `tools` on the wire only for providers configured with
+        supports_tool_choice_none. prompt_cache_key overrides config.prompt_cache_key.
+        """
+        payload = self._responses.payload(
+            messages, tools, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+        )
         started = time.monotonic()
         for attempt in range(self._config.max_retries + 1):
             try:

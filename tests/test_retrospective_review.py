@@ -145,14 +145,42 @@ def status(result, expected):
     assert not result.truncated and result.call_id == "" and not result.findings
 
 
+def _review_boundary(messages) -> str:
+    assert messages and messages[0].role == "system"
+    marker = "<<<UNTRUSTED_TOOL_OUTPUT "
+    start = messages[0].content.index(marker) + len(marker)
+    end = messages[0].content.index(">>>", start)
+    boundary = messages[0].content[start:end]
+    assert len(boundary) == 16 and int(boundary, 16) >= 0
+    assert f"<<<END_UNTRUSTED_TOOL_OUTPUT {boundary}>>>" in messages[0].content
+    return boundary
+
+
+def _unwrap_review_tool(message: Message, boundary: str) -> str:
+    header, opening, rest = message.content.split("\n", 2)
+    assert header.startswith(f"[call_id={message.tool_call_id} status=") and header.endswith("]")
+    assert opening == f"<<<UNTRUSTED_TOOL_OUTPUT {boundary}>>>"
+    closing = f"\n<<<END_UNTRUSTED_TOOL_OUTPUT {boundary}>>>"
+    assert rest.endswith(closing)
+    return rest[: -len(closing)]
+
+
 class Scripted(app.ReviewModelAdapter):
     def __init__(self, script):
         self.script = iter(script)
         self.results = []
+        self.boundary = None
 
     def complete(self, messages, tools, *, deadline=None):
         assert [tool["function"]["name"] for tool in tools] == ["capture_explorer", "run_db_read"]
-        self.results = [message.content for message in messages if message.role == "tool"]
+        boundary = _review_boundary(messages)
+        if self.boundary is None:
+            self.boundary = boundary
+        else:
+            assert boundary == self.boundary
+        self.results = [
+            _unwrap_review_tool(message, boundary) for message in messages if message.role == "tool"
+        ]
         action = next(self.script)
         message = action(self.results) if callable(action) else action
         return ModelResponse(message, FinishReason.TOOL_CALLS if message.tool_calls

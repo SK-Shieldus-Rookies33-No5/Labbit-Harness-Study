@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -19,7 +19,12 @@ from uuid import uuid4
 
 from base_harness.errors import ModelExchangeCaptureError
 from base_harness.model.scripted import ScriptedClient
-from base_harness.protocols import ModelClient
+from base_harness.protocols import (
+    ModelClient,
+    accepted_model_kwargs,
+    complete_model,
+    model_supports_tool_choice_none,
+)
 from base_harness.types import Message, ModelResponse, to_jsonable
 
 _DB_NAME = "model_exchanges.sqlite3"
@@ -98,7 +103,14 @@ class ExchangeCapture:
 
     @property
     def keys(self) -> tuple[str, ...]:
-        return tuple(sorted(self._keys, key=len, reverse=True))
+        with self._lock:
+            return tuple(sorted(self._keys, key=len, reverse=True))
+
+    def add_keys(self, keys: Iterable[str]) -> None:
+        with self._lock:
+            for key in keys:
+                if isinstance(key, str) and key:
+                    self._keys.add(key)
 
     @property
     def failed(self) -> bool:
@@ -348,26 +360,63 @@ class _AuditedModel:
     def model_config(self) -> Any:
         return getattr(self._model, "model_config", None)
 
+    @property
+    def supports_tool_choice_none(self) -> bool:
+        return model_supports_tool_choice_none(self._model)
+
     def estimate_payload_bytes(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> int | None:
         fn = getattr(self._model, "estimate_payload_bytes", None)
-        return fn(messages, tools) if callable(fn) else None
+        if not callable(fn):
+            return None
+        kwargs = accepted_model_kwargs(
+            fn, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+        )
+        return fn(messages, tools, **kwargs)
 
     def complete(
-        self, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> ModelResponse:
-        return self.complete_phase("worker", messages, tools)
+        return self.complete_phase(
+            "worker",
+            messages,
+            tools,
+            tool_choice=tool_choice,
+            prompt_cache_key=prompt_cache_key,
+        )
 
     def complete_phase(
-        self, phase: str, messages: Sequence[Message], tools: Sequence[dict[str, Any]]
+        self,
+        phase: str,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> ModelResponse:
         self._capture.prepare()
         call = LogicalCall(self._capture, phase, uuid4().hex)
         context = active_call.set(call)
         try:
             _decision_call.set(None)
-            result = self._model.complete(messages, tools)
+            result = complete_model(
+                self._model,
+                messages,
+                tools,
+                tool_choice=tool_choice,
+                prompt_cache_key=prompt_cache_key,
+            )
             try:
                 call.normalized(result)
             except (ValueError, TypeError, RecursionError):

@@ -556,3 +556,38 @@ def test_revision_seam_and_run_manager_integration(tmp_path: Path):
         assert Path(zip_export.path).is_file()
     finally:
         base_mgr.shutdown()
+
+
+def test_run_report_markdown_shows_budget_stop_handoff_summary(tmp_path: Path) -> None:
+    """A worker stopped by max_tool_calls hands its wrap-up text to run-report.md."""
+    result = _sample_result(tmp_path)
+    base = result.state.summaries[0]
+    handoff = (
+        "max_tool_calls 도달. 확인: call-1 번들에서 /board/list 경로 확인.\n"
+        "남은 일: /board/view 검색을 offset=8159 부터 계속."
+    )
+    stopped = replace(
+        base, intent_id="bundle_routes", stop_reason=StopReason.MAX_TOOL_CALLS,
+        final_text=handoff,
+    )
+    long_text = replace(base, intent_id="long", final_text="가" * 450)
+    empty = replace(base, intent_id="empty", final_text="  ")
+    result = replace(
+        result,
+        state=replace(result.state, summaries=(base, stopped, long_text, empty)),
+    )
+    markdown = render_report_markdown(result)
+    section = markdown.split("## 작업별 요약", 1)[1]
+    assert (
+        "- 라운드 1 `bundle_routes` (max_tool_calls): max_tool_calls 도달. 확인: call-1 번들에서 "
+        "/board/list 경로 확인.<br>남은 일: /board/view 검색을 offset=8159 부터 계속."
+    ) in section
+    assert "- 라운드 1 `intent-1` (completed): Found missing header" in section
+    assert f"`long` (completed): {'가' * 400}…" in section
+    assert "`empty` (completed): 요약 없음" in section
+    # The worker's free text still passes through output redaction.
+    secret = replace(stopped, final_text="token Authorization: Bearer worker-secret-xyz")
+    masked = render_report_markdown(
+        replace(result, state=replace(result.state, summaries=(secret,)))
+    )
+    assert "worker-secret-xyz" not in masked

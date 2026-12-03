@@ -24,7 +24,7 @@ from base_harness.redaction import mask_text
 from base_harness.tools.auth import AuthContextStore, canonical_http_origin
 from base_harness.tools.builtin.bola.provenance import attested_capture
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
 _API_ROUTE_PAIR = re.compile(
@@ -751,6 +751,7 @@ def bola_discovery_seed_tools(
                         "js_transaction_id", "identity_transaction_id", "list_transaction_id"],
             "additionalProperties": False},
         handler=list_handler,
+        compaction=CompactionPolicy(mode="pinned"),
     )
     detail_spec = ToolSpec(
         name="bola_seed_account_detail",
@@ -764,6 +765,7 @@ def bola_discovery_seed_tools(
         }, "required": ["receipt_id", "detail_transaction_id"],
             "additionalProperties": False},
         handler=detail_handler,
+        compaction=CompactionPolicy(mode="pinned"),
     )
     transactions_spec = ToolSpec(
         name="bola_seed_account_transactions",
@@ -777,5 +779,6 @@ def bola_discovery_seed_tools(
         }, "required": ["receipt_id", "detail_transaction_id"],
             "additionalProperties": False},
         handler=transactions_handler,
+        compaction=CompactionPolicy(mode="pinned"),
     )
     return list_spec, detail_spec, transactions_spec

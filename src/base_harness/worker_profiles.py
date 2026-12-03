@@ -10,6 +10,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+from base_harness.prompts import (
+    LEGACY_FULL,
+    PromptError,
+    normalize_prompt_layers,
+    prompts_root,
+    worker_layer_sources,
+)
 from base_harness.redaction import private_metadata_is_sensitive
 from base_harness.text_tools import TextTool
 from base_harness.types import REVIEW_PROFILE_ID
@@ -39,6 +46,8 @@ class WorkerProfileDefinition:
     source: Path
     selection: SelectionCard | None = None
     private_tools: tuple[str, ...] = ()
+    # Worker prompt layers in canonical order; None means legacy_full (DEFAULT_SYSTEM_PROMPT).
+    prompt_layers: tuple[str, ...] | None = None
 
     def tools_for(self, task_tools: tuple[str, ...]) -> tuple[str, ...]:
         if self.allowed_tools is None:
@@ -51,6 +60,8 @@ class CapabilitySnapshot:
     profiles: Mapping[str, WorkerProfileDefinition]
     tools: Mapping[str, TextTool]
     digest: str
+    # Relative path ("skills/..." or "prompts/...") -> SHA-256 of the bytes folded into digest.
+    prompt_assets: Mapping[str, str] = MappingProxyType({})
 
 
 def _unique(pairs):
@@ -96,7 +107,7 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
         if not isinstance(data, dict):
             raise ValueError(f"{path}: profile must be an object")
         required = {"schema_version", "id", "allowed_tools", "skill_paths"}
-        unknown = set(data) - required - {"selection", "private_tools"}
+        unknown = set(data) - required - {"selection", "private_tools", "prompt_layers"}
         if required - set(data) or unknown:
             raise ValueError(
                 f"{path}: missing {sorted(required - set(data))}, unknown {sorted(unknown)}"
@@ -140,24 +151,34 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
         if "selection" in data:
             item = data["selection"]
             if (
-                tools != []
-                or not isinstance(item, dict)
+                not isinstance(item, dict)
                 or set(item) != {"purpose", "deliverable", "prerequisites", "not_for"}
                 or any(
                     not isinstance(v, str) or not v.strip() or len(v) > 320 for v in item.values()
                 )
             ):
                 raise ValueError(
-                    f"{path}: selection requires a tool-free profile and four short texts"
+                    f"{path}: selection requires four short texts "
+                    "(purpose, deliverable, prerequisites, not_for)"
                 )
             card = SelectionCard(**item)
         private = data.get("private_tools", [])
         if (not isinstance(private, list) or any(not isinstance(i, str) for i in private)
                 or len(set(private)) != len(private)):
             raise ValueError(f"{path}: invalid private_tools")
+        layers = None
+        if "prompt_layers" in data:
+            if data["prompt_layers"] is None:
+                raise ValueError(f"{path}: prompt_layers must be {LEGACY_FULL!r} or a list")
+            try:
+                layers = normalize_prompt_layers(data["prompt_layers"])
+            except PromptError as exc:
+                raise ValueError(f"{path}: invalid prompt_layers: {exc}") from exc
+            if layers is not None and profile_id in ("general", REVIEW_PROFILE_ID):
+                raise ValueError(f"{path}: prompt_layers list is not allowed for {profile_id!r}")
         profiles[profile_id] = WorkerProfileDefinition(
             profile_id, None if tools is None else tuple(tools), tuple(paths), path, card,
-            tuple(private),
+            tuple(private), layers,
         )
     manifests = {}
     for path, data in _files("text_tools", digest, bounded=True, root=root):
@@ -179,8 +200,62 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
         for name in p.private_tools:
             if name not in manifests or p.id not in manifests[name].eligible_profiles:
                 raise ValueError(f"{p.source}: ineligible or unknown private_tools id {name!r}")
+    assets = _prompt_assets(root, profiles.values(), digest)
     return CapabilitySnapshot(
-        MappingProxyType(profiles), MappingProxyType(manifests), digest.hexdigest()
+        MappingProxyType(profiles), MappingProxyType(manifests), digest.hexdigest(),
+        MappingProxyType(assets),
+    )
+
+
+def skill_asset_key(skill_root: Path, raw: str) -> str:
+    """Stable `prompt_assets` key for one profile skill path."""
+    relative = (skill_root / raw).resolve().relative_to(skill_root.resolve())
+    return "skills/" + relative.as_posix()
+
+
+def _prompt_assets(root, profiles, digest) -> dict[str, str]:
+    """Fold referenced skill and worker prompt bytes into `digest`; return per-file hashes."""
+    skill_root = root / "skills"
+    skills = {skill_asset_key(skill_root, raw): skill_root / raw
+              for profile in profiles for raw in profile.skill_paths}
+    prompt_dir = root / "prompts" if (root / "prompts").is_dir() else prompts_root()
+    names = set(worker_layer_sources(LEGACY_FULL, prompts_dir=prompt_dir))
+    names.update(worker_layer_sources(("base",), prompts_dir=prompt_dir))
+    for profile in profiles:
+        names.update(worker_layer_sources(profile.prompt_layers, prompts_dir=prompt_dir))
+    entries = [(b"skill", key, path) for key, path in sorted(skills.items())]
+    entries += [(b"prompt", f"prompts/{name}", prompt_dir / name) for name in sorted(names)]
+    assets: dict[str, str] = {}
+    for kind, key, path in entries:
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"{path}: cannot read capability asset: {exc}") from exc
+        digest.update(kind + b"\0" + key.encode() + b"\0")
+        digest.update(len(raw).to_bytes(8, "big") + raw)
+        assets[key] = hashlib.sha256(raw).hexdigest()
+    return assets
+
+
+def profile_disallowed_tools(
+    profile: WorkerProfileDefinition, tools: tuple[str, ...] | list[str]
+) -> tuple[str, ...]:
+    """Assigned tools the profile would silently drop in `tools_for`."""
+    if profile.allowed_tools is None:
+        return ()
+    return tuple(name for name in tools if name not in profile.allowed_tools)
+
+
+def disallowed_tools_message(
+    subject: str, profile: WorkerProfileDefinition, disallowed: tuple[str, ...]
+) -> str:
+    """Planner-facing rejection that names the dropped tools and how to reassign them."""
+    allowed = ", ".join(profile.allowed_tools or ()) or "none (tools=[])"
+    return (
+        f"{subject}: tools not allowed by profile {profile.id}: {', '.join(disallowed)}. "
+        f"Profile {profile.id} allows only: {allowed}. Remove those tools, move that work to "
+        "a profile that allows them, or use profile general for work no specialist "
+        "profile covers."
     )
 
 
@@ -194,14 +269,14 @@ def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
         "x-capability-digest": snapshot.digest,
         "enum": sorted(profiles),
         "description": (
-            "For work on supplied material, compare available_profiles by the requested "
-            "deliverable. Choose a matching profile explicitly only if its prerequisites "
-            "are supplied to the worker; explain the choice in the task instructions. "
-            "Request no public tools (tools=[]) for document profiles; selected workers may "
-            "use internal tools within their assigned budget. If required material is missing, "
-            "report that limitation. "
-            + ("Choose general explicitly for general work."
-               if "general" in profiles else "Choose only a listed specialist profile.")
+            "For work on supplied material, choose the profile whose x-available_profiles card matches the intent's "
+            "deliverable; use not_for to rule out neighbours. Select a specialist profile "
+            "only when its prerequisites are met for this worker, and state the choice in "
+            "the instructions. The profile limits the worker to its tools and adds its "
+            "skill: list only tools the profile allows, and request tools=[] for tool-free "
+            "document profiles. A profile never grants HTTP approval. If prerequisites are "
+            "missing, assign the work that supplies them or report the gap. Use general when "
+            "no card matches."
         ),
         "x-available_profiles": [
             {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection

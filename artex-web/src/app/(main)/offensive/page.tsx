@@ -1,4 +1,4 @@
-import { getLocale, getTranslations } from "next-intl/server";
+import { getTranslations } from "next-intl/server";
 
 import { HarnessArchiveLink } from "@/components/harness-archive-link";
 
@@ -14,10 +14,9 @@ const destinations = [
 ] as const;
 
 export default async function OffensivePage() {
-  const locale = await getLocale();
   const tAegis = await getTranslations("Aegis.nav");
   const tItem = await getTranslations("nav.item");
-  const language = locale === "zh" ? "zh" : "ko";
+  const language = "ko" as const;
   const descriptions = overviewDescriptions[language];
 
   return (

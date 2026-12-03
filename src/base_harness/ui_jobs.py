@@ -37,6 +37,7 @@ from base_harness.config import (
     Approval,
     HarnessConfig,
     PolicyConfig,
+    RoleProviderConfigError,
     load_model_config,
     read_experiment_env,
 )
@@ -49,6 +50,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
     _CancellationClosed,
 )
+from base_harness.prompts import LEGACY_FULL, PromptError, normalize_prompt_layers
 from base_harness.protocols import ModelClient
 from base_harness.read_runs import _read_traffic
 from base_harness.redaction import sanitize_output, sanitize_output_text
@@ -69,8 +71,11 @@ from base_harness.run_plan import (
     EFFECTIVE_CONFIG_NAME,
     ExperimentConfig,
     apply_auto_criteria,
+    backfill_provider_models,
     effective_config,
+    harness_config_for_selections,
     load_experiment,
+    resolve_provider_selections,
 )
 from base_harness.scan_selection import encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
@@ -129,10 +134,14 @@ _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
 _RUNTIME_PROFILE_IDS = frozenset({
     "general", "bola_idor", "sqli_proof", "sqli_exposure", "capture_graph_review",
-    "document_summary", "document_comparison", "file_download_proof",
+    "document_summary", "document_comparison", "file_download_proof", "xss_proof",
 })
+_PROFILE_PAYLOAD_KEYS = frozenset(
+    {"id", "allowed_tools", "private_tools", "skill_paths", "selection", "prompt_layers"}
+)
 _IMMUTABLE_PROFILE_IDS = frozenset({
     "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
+    "xss_proof",
 })
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
@@ -319,6 +328,8 @@ def _provider_summary(
         "max_output_tokens": max_output_tokens,
         "context_window_tokens": raw.get("context_window_tokens"),
         "context_output_reserve_tokens": raw.get("context_output_reserve_tokens"),
+        "prompt_cache_key": raw.get("prompt_cache_key"),
+        "supports_tool_choice_none": bool(raw.get("supports_tool_choice_none", False)),
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
     }
@@ -573,7 +584,12 @@ def save_provider(
             "invalid_provider_config",
             "field 'api_key' is forbidden; use 'api_key_env' instead",
         )
-    context_keys = ("context_window_tokens", "context_output_reserve_tokens")
+    preserved_keys = (
+        "context_window_tokens",
+        "context_output_reserve_tokens",
+        "prompt_cache_key",
+        "supports_tool_choice_none",
+    )
     allowed_keys = {
         "schema_version",
         "base_url",
@@ -582,7 +598,7 @@ def save_provider(
         "timeout_s",
         "temperature",
         "max_output_tokens",
-        *context_keys,
+        *preserved_keys,
         "reasoning",
         "max_retries",
     }
@@ -615,8 +631,8 @@ def save_provider(
         doc["max_output_tokens"] = max_output_tokens
 
     # Older clients omit these keys. Explicit null or an empty string clears a field.
-    omitted_context_keys = [key for key in context_keys if key not in payload]
-    if not create_only and omitted_context_keys:
+    omitted_preserved_keys = [key for key in preserved_keys if key not in payload]
+    if not create_only and omitted_preserved_keys:
         try:
             existing = json.loads(target.read_text(encoding="utf-8"))
             if not isinstance(existing, dict):
@@ -627,8 +643,8 @@ def save_provider(
                 "invalid_provider_config",
                 "existing provider could not be read",
             ) from exc
-        doc.update({key: existing[key] for key in omitted_context_keys if key in existing})
-    for key in context_keys:
+        doc.update({key: existing[key] for key in omitted_preserved_keys if key in existing})
+    for key in preserved_keys:
         value = payload.get(key)
         if value is not None and value != "":
             doc[key] = value
@@ -659,6 +675,26 @@ def save_provider(
     return _provider_summary(safe_id, doc, validated.api_key_env, validated.max_output_tokens)
 
 
+def _resolve_ui_provider_relpath(
+    providers_dir: Path, exp_root: Path, raw_id: Any, field_name: str
+) -> str | None:
+    """Validate a UI provider id and return its path relative to the experiments root."""
+    if not (isinstance(raw_id, str) and raw_id.strip()):
+        return None
+    safe_pid = _validate_id(raw_id.strip(), _ID_RE, field_name)
+    prov_root = providers_dir.resolve()
+    prov_path = prov_root / f"{safe_pid}.json"
+    if (
+        prov_path.is_symlink()
+        or not prov_path.is_file()
+        or prov_path.parent.resolve() != prov_root
+    ):
+        raise UiJobApiError(
+            HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown {field_name}: {safe_pid}"
+        )
+    return os.path.relpath(prov_path, exp_root)
+
+
 def delete_provider(providers_dir: Path, provider_id: str) -> None:
     safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
     root = providers_dir.resolve()
@@ -675,14 +711,24 @@ def public_job_summary(
 ) -> dict[str, Any]:
     """Project an `ExperimentConfig` into a secret-free, host-path-free UI summary."""
     eff = effective_config(cfg)
-    provider_sel = eff.get("provider_selection") or {}
-    provider_file = provider_sel.get("file")
-    provider_id: str | None = None
-    if provider_file and providers_dir is not None:
-        resolved_p = Path(provider_file).resolve()
-        resolved_dir = providers_dir.resolve()
-        if resolved_p.parent == resolved_dir and resolved_p.suffix == ".json":
-            provider_id = resolved_p.stem
+
+    def _declared_id(declared: Path | None) -> str | None:
+        if declared is None or providers_dir is None:
+            return None
+        resolved_p = Path(declared).resolve()
+        if resolved_p.parent == providers_dir.resolve() and resolved_p.suffix == ".json":
+            return resolved_p.stem
+        return None
+
+    def _resolved_summary(role: str) -> dict[str, Any]:
+        source, path = resolved_selections[role]
+        return {
+            "source": source,
+            "file_name": path.name if path else None,
+            "exists": path.is_file() if path else None,
+        }
+
+    resolved_selections = resolve_provider_selections(cfg)
     output_subdir = cfg.output_dir.name if cfg.output_dir else cfg.name
     summary: dict[str, Any] = {
         "job_id": job_id,
@@ -699,12 +745,12 @@ def public_job_summary(
         "auto_criteria": cfg.auto_criteria,
         **({"scan_profiles": list(cfg.scan_profiles)} if cfg.scan_profiles is not None else {}),
         "output_subdir": output_subdir,
-        "provider_id": provider_id,
-        "provider": {
-            "source": provider_sel.get("source", "env"),
-            "file_name": Path(provider_file).name if provider_file else None,
-            "exists": provider_sel.get("exists"),
-        },
+        "provider_id": _declared_id(cfg.provider_file),
+        "planner_provider_id": _declared_id(cfg.planner_provider_file),
+        "worker_provider_id": _declared_id(cfg.worker_provider_file),
+        "provider": _resolved_summary("worker"),
+        "planner_provider": _resolved_summary("planner"),
+        "worker_provider": _resolved_summary("worker"),
         "auth_header": (
             {"name": cfg.auth_header.name, "value_env": cfg.auth_header.value_env}
             if cfg.auth_header is not None
@@ -764,6 +810,8 @@ def save_job(
         "loop",
         "timeouts",
         "provider_id",
+        "planner_provider_id",
+        "worker_provider_id",
         "output_subdir",
         "file_download",
         "auth_header",
@@ -804,20 +852,12 @@ def save_job(
         if val is not None or (key == "scan_profiles" and key in payload):
             doc[key] = val
 
-    raw_provider_id = payload.get("provider_id")
-    if isinstance(raw_provider_id, str) and raw_provider_id.strip():
-        safe_pid = _validate_id(raw_provider_id.strip(), _ID_RE, "provider_id")
-        prov_root = providers_dir.resolve()
-        prov_path = prov_root / f"{safe_pid}.json"
-        if (
-            prov_path.is_symlink()
-            or not prov_path.is_file()
-            or prov_path.parent.resolve() != prov_root
-        ):
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown provider_id: {safe_pid}"
-            )
-        doc["provider_file"] = os.path.relpath(prov_path, exp_root)
+    for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
+        relpath = _resolve_ui_provider_relpath(
+            providers_dir, exp_root, payload.get(field), field
+        )
+        if relpath is not None:
+            doc[field.replace("_id", "_file")] = relpath
 
     raw_out = payload.get("output_subdir")
     if isinstance(raw_out, str) and raw_out.strip():
@@ -1409,6 +1449,7 @@ class UiJobService:
         self._active_attachment_writes = 0
         self._managers: dict[str, RunManager] = {}
         self._provider_keys: dict[str, str] = {}
+        self._harnesses: dict[str, Harness] = {}
         self._closed = False
 
     def close(self) -> None:
@@ -1420,16 +1461,27 @@ class UiJobService:
             managers = list(self._managers.values())
             self._managers.clear()
             self._provider_keys.clear()
+            harnesses = list(self._harnesses.values())
+            self._harnesses.clear()
             lock_fd = self._lock_fd
             self._lock_fd = None
         for manager in managers:
             with suppress(Exception):
                 manager.shutdown(wait=True)
+        for harness in harnesses:
+            with suppress(Exception):
+                harness.close()
         if lock_fd is not None:
             with suppress(OSError):
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             with suppress(OSError):
                 os.close(lock_fd)
+
+    @staticmethod
+    def _close_unregistered_harness(harness: Harness | None) -> None:
+        if harness is not None:
+            with suppress(Exception):
+                harness.close()
 
     @contextmanager
     def _attachment_writer(self):
@@ -1625,6 +1677,9 @@ class UiJobService:
                     "allowed_tools": profile.allowed_tools,
                     "private_tools": profile.private_tools,
                     "skill_paths": profile.skill_paths,
+                    "prompt_layers": (
+                        LEGACY_FULL if profile.prompt_layers is None else profile.prompt_layers
+                    ),
                     "selection": dataclasses.asdict(profile.selection) if profile.selection else None,
                     "deletable": self._worker_profile_deletable(profile.id, snapshot),
                     "editable": profile.id not in _IMMUTABLE_PROFILE_IDS,
@@ -1642,7 +1697,7 @@ class UiJobService:
         """Validate the complete profile before replacing its repository JSON file."""
         if worker_profiles._ID.fullmatch(profile_id) is None or profile_id == REVIEW_PROFILE_ID:
             raise UiJobApiError(400, "invalid_profile", "Invalid worker profile id.")
-        if (set(payload) - {"id", "allowed_tools", "private_tools", "skill_paths", "selection"}
+        if (set(payload) - _PROFILE_PAYLOAD_KEYS
                 or not {"id", "allowed_tools", "skill_paths"}.issubset(payload)
                 or payload.get("id") != profile_id):
             raise UiJobApiError(400, "invalid_profile", "Profile id must match the requested id.")
@@ -1660,9 +1715,32 @@ class UiJobService:
             resolved = (skill_root / item).resolve()
             if not resolved.is_relative_to(skill_root) or not resolved.is_file():
                 raise UiJobApiError(400, "invalid_profile", f"Skill does not exist: {item}")
+        layers_given = "prompt_layers" in payload
+        try:
+            layers = normalize_prompt_layers(payload.get("prompt_layers"))
+        except PromptError as exc:
+            raise UiJobApiError(
+                400, "invalid_profile",
+                "Prompt layers must be 'legacy_full' or known layer ids including base.",
+            ) from exc
+        if layers is not None and profile_id == "general":
+            raise UiJobApiError(
+                400, "invalid_profile", "The general profile always uses the full worker prompt."
+            )
         selection = payload.get("selection")
-        if selection is not None and (tools != [] or not isinstance(selection, dict) or set(selection) != {"purpose", "deliverable", "prerequisites", "not_for"} or any(not isinstance(x, str) or not x.strip() or len(x) > 320 for x in selection.values())):
-            raise UiJobApiError(400, "invalid_profile", "Selection requires a tool-free profile and four short texts.")
+        if selection is not None and (
+            not isinstance(selection, dict)
+            or set(selection) != {"purpose", "deliverable", "prerequisites", "not_for"}
+            or any(
+                not isinstance(x, str) or not x.strip() or len(x) > 320
+                for x in selection.values()
+            )
+        ):
+            raise UiJobApiError(
+                400, "invalid_profile",
+                "Selection requires four short texts: purpose, deliverable, prerequisites "
+                "and not_for.",
+            )
         with self._lock:
             try:
                 snapshot = worker_profiles.load_snapshot()
@@ -1683,7 +1761,11 @@ class UiJobService:
             target = existing.source if existing else root / f"{profile_id}.json"
             if target.parent.resolve() != root or target.is_symlink() or (create and target.exists()):
                 raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
+            if not layers_given and existing is not None:
+                layers = existing.prompt_layers  # Editing without the key keeps the stored layers.
             document = {"schema_version": 1, "id": profile_id, "allowed_tools": tools, "skill_paths": paths}
+            if layers is not None:
+                document["prompt_layers"] = list(layers)
             if private:
                 document["private_tools"] = private
             if selection is not None:
@@ -1803,11 +1885,10 @@ class UiJobService:
         reservation = (
             AttachmentReservation.from_row(self._out_dir, row) if attachments is not None else None
         )
+        harness: Harness | None = None
         try:
             cfg = load_job(self._experiments_dir, safe_job)
             cfg, auto_criteria = apply_auto_criteria(cfg)
-            if api_key is None:
-                api_key = self._runtime_key_for(cfg.provider_file)
             if self._start_authorizer is not None:
                 allowed, reason_code = self._start_authorizer(owner, safe_job, cfg)
                 if not allowed:
@@ -1852,18 +1933,35 @@ class UiJobService:
 
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
+                selections = resolve_provider_selections(cfg)
+                planner_key = (
+                    self._runtime_key_for(selections["planner"][1])
+                    if api_key is None else None
+                )
+                worker_key = (
+                    self._runtime_key_for(selections["worker"][1])
+                    if api_key is None else None
+                )
                 base_config = (
                     HarnessConfig()
                     if model is not None
-                    else HarnessConfig.from_env(
-                        provider_file=cfg.provider_file, api_key_override=api_key
+                    else harness_config_for_selections(
+                        selections,
+                        api_key_override=api_key,
+                        planner_api_key_override=planner_key,
+                        worker_api_key_override=worker_key,
                     )
                 )
             except ConfigError as exc:
+                failed_role = (
+                    exc.role if isinstance(exc, RoleProviderConfigError) else None
+                )
                 raise UiJobApiError(
                     HTTPStatus.BAD_REQUEST,
                     "provider_config_error",
-                    "provider configuration is invalid or unavailable",
+                    f"{failed_role} provider configuration is invalid or unavailable"
+                    if failed_role in ("planner", "worker")
+                    else "provider configuration is invalid or unavailable",
                 ) from exc
 
             worker_auth = _prepare_worker_auth(cfg)
@@ -1926,7 +2024,7 @@ class UiJobService:
 
             run_dir = self._out_dir / run_id
             run_dir.mkdir(parents=True, exist_ok=False)
-            record = effective_config(cfg, out_dir=self._out_dir, provider_file=cfg.provider_file)
+            record = effective_config(cfg, out_dir=self._out_dir)
             if auto_criteria:
                 record["criteria_approval"] = (
                     "auto_proposed:file-download-verification-v1"
@@ -1941,7 +2039,7 @@ class UiJobService:
                 else "none"
             )
             if model is None:
-                record["provider_selection"]["model"] = base_config.model.model
+                backfill_provider_models(record, base_config)
             (run_dir / EFFECTIVE_CONFIG_NAME).write_text(
                 json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
@@ -1971,13 +2069,17 @@ class UiJobService:
                         "service is shutting down",
                     )
                 self._managers[run_id] = manager
+                self._harnesses[run_id] = harness
         except PdfAnalysisError as exc:
+            self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
             return exc.status, exc.payload()
         except UiJobApiError as exc:
+            self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
             raise
         except Exception as exc:
+            self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(
                 owner, safe_req, safe_job, "start_preparation_failed"
             )
@@ -1994,7 +2096,9 @@ class UiJobService:
         except Exception as exc:
             with self._lock:
                 self._managers.pop(run_id, None)
+                self._harnesses.pop(run_id, None)
             manager.shutdown(wait=False)
+            self._close_unregistered_harness(harness)
             if reservation is None:
                 self._store.mark_failed_before_start(owner, safe_req, safe_job, "start_failed")
             elif reservation.archive_status() == "absent":

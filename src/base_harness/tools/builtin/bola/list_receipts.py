@@ -21,7 +21,7 @@ from base_harness.bola_post_gate import prepared_request_digest
 from base_harness.tools.auth import AuthContextStore, canonical_http_origin
 from base_harness.tools.builtin.bola.provenance import attested_capture
 from base_harness.tools.transactions import SCHEMA_VERSION, TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z", re.ASCII)
 _MAX_BODY = 32_768
@@ -596,4 +596,5 @@ def bola_pin_account_list_tool(registry: BolaListReceiptRegistry) -> ToolSpec:
             "additionalProperties": False,
         },
         handler=handler,
+        compaction=CompactionPolicy(mode="pinned"),
     )

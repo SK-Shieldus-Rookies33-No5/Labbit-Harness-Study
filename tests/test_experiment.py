@@ -13,6 +13,7 @@ from threading import Event, Thread
 import pytest
 
 import base_harness.run_plan as exp
+from base_harness.config import HarnessConfig, ModelConfig
 from base_harness.errors import ConfigError
 from base_harness.run_db import RunDB
 from base_harness.run_plan import ExperimentError, load_experiment, run_experiment
@@ -892,3 +893,231 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
     )
     assert bad.returncode == exp.CONFIG_ERROR_EXIT
     assert "Traceback" not in bad.stderr and "not found" in bad.stderr
+
+
+def test_omitted_intent_floors_default_within_loop_and_explicit_overflow_fails(tmp_path):
+    # Omitted floors use the RunConstraints defaults (8 steps / 16 calls)...
+    cfg = load_experiment(write(tmp_path, BASE))
+    assert (cfg.constraints.min_intent_steps, cfg.constraints.min_intent_tool_calls) == (8, 16)
+    # ...lowered to a smaller per-worker loop instead of rejecting the config.
+    small = copy.deepcopy(BASE) | {"loop": {"max_steps": 4, "max_tool_calls": 6}}
+    cfg = load_experiment(write(tmp_path, small, "small.json"))
+    assert (cfg.constraints.min_intent_steps, cfg.constraints.min_intent_tool_calls) == (4, 6)
+    # Explicit values are kept, including an explicit 0 that disables the floor.
+    off = copy.deepcopy(BASE)
+    off["budgets"] |= {"min_intent_steps": 0, "min_intent_tool_calls": 0}
+    cfg = load_experiment(write(tmp_path, off, "off.json"))
+    assert (cfg.constraints.min_intent_steps, cfg.constraints.min_intent_tool_calls) == (0, 0)
+    # An explicit floor above the loop limit is still a configuration error.
+    bad = copy.deepcopy(small)
+    bad["budgets"] |= {"min_intent_steps": 5}
+    with pytest.raises(ExperimentError, match="min_intent_steps must not exceed loop.max_steps"):
+        load_experiment(write(tmp_path, bad, "bad.json"))
+
+
+def test_run_experiment_closes_harness_even_if_shutdown_raises(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(exp.Harness, "close", lambda self: calls.append("close"))
+
+    def boom(self, *a, **k):
+        calls.append("shutdown")
+        raise RuntimeError("shutdown failed")
+
+    monkeypatch.setattr(exp.RunManager, "shutdown", boom)
+    cfg = load_experiment(write(tmp_path, BASE))
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+        run_experiment(cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "o")
+    assert calls == ["shutdown", "close"]
+
+
+def test_run_experiment_closes_harness_on_success(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(exp.Harness, "close", lambda self: calls.append("close"))
+    cfg = load_experiment(write(tmp_path, BASE))
+    run_experiment(cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "o")
+    assert calls == ["close"]
+
+
+class _FromEnvStop(Exception):
+    pass
+
+
+def _capture_from_env(monkeypatch):
+    calls: list[dict] = []
+
+    def fake(cls, *a, **k):
+        calls.append(k)
+        raise ConfigError("stop")
+
+    monkeypatch.setattr(exp.HarnessConfig, "from_env", classmethod(fake))
+    return calls
+
+
+def _role_cfg(tmp_path, name="r.json", **extra):
+    data = mutated(**extra)
+    if extra.get("provider_file") is None and "provider_file" in extra:
+        del data["provider_file"]
+    return load_experiment(write(tmp_path, data, name))
+
+
+def test_role_provider_fields_parse_resolve_and_reject_wrong_type(tmp_path):
+    cfg = load_experiment(
+        write(tmp_path, mutated(planner_provider_file="a/p.json", worker_provider_file="w.json"))
+    )
+    assert cfg.planner_provider_file == (tmp_path / "a/p.json").resolve()
+    assert cfg.worker_provider_file == (tmp_path / "w.json").resolve()
+    assert cfg.to_dict()["planner_provider_file"] == str(cfg.planner_provider_file)
+    plain = load_experiment(write(tmp_path, BASE, "plain.json"))
+    assert plain.planner_provider_file is None and plain.worker_provider_file is None
+    for key in ("planner_provider_file", "worker_provider_file"):
+        with pytest.raises(ExperimentError, match=key):
+            load_experiment(write(tmp_path, mutated(**{key: 5}), f"bad-{key}.json"))
+
+
+def test_t1_json_shared_file_beats_env_role_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PLANNER_PROVIDER_FILE", str(tmp_path / "env-planner.json"))
+    cfg = load_experiment(write(tmp_path, BASE))
+    calls = _capture_from_env(monkeypatch)
+    with pytest.raises(ConfigError):
+        run_experiment(cfg)
+    assert calls == [{"provider_file": (tmp_path / "prov/p.json").resolve()}]
+
+
+def test_t2_cli_shared_file_overrides_json_role_fields_with_notice(
+    tmp_path, monkeypatch, capsys
+):
+    cfg = load_experiment(
+        write(tmp_path, mutated(planner_provider_file="pl.json", worker_provider_file="wk.json"))
+    )
+    cli = tmp_path / "x.json"
+    effective = exp.effective_config(cfg, provider_file=cli)
+    for role in ("planner", "worker"):
+        entry = effective["provider_selections"][role]
+        assert entry["source"] == "cli" and entry["file"] == str(cli.resolve())
+    calls = _capture_from_env(monkeypatch)
+    with pytest.raises(ConfigError):
+        run_experiment(cfg, provider_file=cli)
+    assert calls == [{"provider_file": cli.resolve()}]
+    err = capsys.readouterr().err
+    assert err.count("--provider-file overrides") == 1
+    assert "planner_provider_file" in err and "worker_provider_file" in err
+    with pytest.raises(ConfigError):
+        run_experiment(cfg)
+    assert "overrides" not in capsys.readouterr().err
+
+
+def test_t3_cli_role_flag_beats_cli_shared_file(tmp_path, monkeypatch):
+    cfg = load_experiment(write(tmp_path, BASE))
+    x, y = tmp_path / "x.json", tmp_path / "y.json"
+    calls = _capture_from_env(monkeypatch)
+    with pytest.raises(ConfigError):
+        run_experiment(cfg, provider_file=x, planner_provider_file=y)
+    assert calls == [
+        {"planner_provider_file": y.resolve(), "worker_provider_file": x.resolve()}
+    ]
+    effective = exp.effective_config(cfg, provider_file=x, planner_provider_file=y)
+    assert effective["provider_selections"]["planner"]["file"] == str(y.resolve())
+    assert effective["provider_selections"]["worker"]["file"] == str(x.resolve())
+
+
+def test_t4_json_planner_file_only_leaves_worker_to_env(tmp_path, monkeypatch):
+    cfg = _role_cfg(tmp_path, provider_file=None, planner_provider_file="pl.json")
+    planner = (tmp_path / "pl.json").resolve()
+    calls = _capture_from_env(monkeypatch)
+    with pytest.raises(ConfigError):
+        run_experiment(cfg)
+    assert calls == [{"planner_provider_file": planner, "worker_provider_file": None}]
+    effective = exp.effective_config(cfg)
+    assert effective["provider_selections"]["planner"]["source"] == "config"
+    assert effective["provider_selections"]["planner"]["file"] == str(planner)
+    worker = effective["provider_selections"]["worker"]
+    assert worker["source"] == "env" and worker["file"] is None
+    assert "LLM_WORKER_PROVIDER_FILE" in worker["note"]
+    assert effective["provider_selection"] == worker
+
+
+def test_t6_split_run_adds_no_model_names_to_metadata_or_planner_requests(tmp_path):
+    seen: list[str] = []
+
+    class Capturing(Scripted):
+        def complete(self, messages, tools):
+            seen.extend(item.content for item in messages)
+            return super().complete(messages, tools)
+
+    def metadata_keys(cfg, name):
+        result = run_experiment(
+            cfg, capture_model_exchanges=False, model=Capturing(), out_dir=tmp_path / name
+        )
+        archived = RunDB(result.run_dir / "run.sqlite3")
+        return set(json.loads(archived.report(result.run_id, "json"))["objective"]["metadata"])
+
+    plain = load_experiment(write(tmp_path, BASE, "plain.json"))
+    split = _role_cfg(
+        tmp_path, "split.json", provider_file=None,
+        planner_provider_file="pl.json", worker_provider_file="wk.json",
+    )
+    plain_keys, split_keys = metadata_keys(plain, "a"), metadata_keys(split, "b")
+    assert plain_keys == split_keys
+    assert not {"planner_model", "worker_model"} & split_keys
+    assert not any("planner_model" in text or "worker_model" in text for text in seen)
+
+
+def test_t7_effective_config_selections_are_secret_free_and_offline(tmp_path, monkeypatch):
+    (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
+    (tmp_path / ".env").write_text("LLM_PLANNER_PROVIDER_FILE=/leak\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LLM_API_KEY", "super-secret-key-value")
+    cfg = load_experiment(
+        write(
+            tmp_path,
+            mutated(planner_provider_file="broken.json", worker_provider_file="gone.json"),
+        )
+    )
+    data = exp.effective_config(cfg)
+    selections = data["provider_selections"]
+    assert set(selections) == {"planner", "worker"}
+    for entry in selections.values():
+        assert set(entry) == {"source", "file", "exists", "note"}
+    assert selections["planner"]["exists"] is True and selections["worker"]["exists"] is False
+    assert data["provider_selection"] == selections["worker"]
+    assert data["provider_selection"] is not selections["worker"]
+    assert data["provider_file"] == selections["worker"]["file"]
+    assert data["planner_provider_file"] == selections["planner"]["file"]
+    text = json.dumps(selections)
+    for forbidden in ("base_url", "api_key_env", "api_key", "super-secret-key-value", "/leak"):
+        assert forbidden not in text
+    unset = exp.effective_config(load_experiment(write(tmp_path, mutated(), "u.json")))
+    assert unset["planner_provider_file"] == unset["worker_provider_file"] == unset["provider_file"]
+    assert exp.main(["check", str(tmp_path / "exp.json")]) == 0
+
+
+def test_run_time_models_backfill_both_roles_in_effective_config(tmp_path, monkeypatch):
+    planner_file, worker_file = tmp_path / "pl.json", tmp_path / "wk.json"
+    base_config = HarnessConfig(
+        model=ModelConfig(model="worker-m", provider_file=str(worker_file)),
+        planner_model=ModelConfig(model="planner-m", provider_file=str(planner_file)),
+    )
+    monkeypatch.setattr(
+        exp.HarnessConfig, "from_env", classmethod(lambda cls, *a, **k: base_config)
+    )
+
+    def stop(*a, **k):
+        raise _FromEnvStop
+
+    monkeypatch.setattr(exp, "Harness", stop)
+    cfg = _role_cfg(
+        tmp_path, provider_file=None,
+        planner_provider_file="pl.json", worker_provider_file="wk.json",
+    )
+    with pytest.raises(_FromEnvStop):
+        run_experiment(cfg, out_dir=tmp_path / "o")
+    (record_path,) = (tmp_path / "o").glob(f"*/{exp.EFFECTIVE_CONFIG_NAME}")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    selections = record["provider_selections"]
+    assert (selections["planner"]["model"], selections["worker"]["model"]) == (
+        "planner-m", "worker-m",
+    )
+    assert selections["planner"]["file"] == str(planner_file)
+    assert record["provider_selection"] == selections["worker"]
+    assert record["provider_file"] == str(worker_file)
+    assert record["planner_provider_file"] == str(planner_file)

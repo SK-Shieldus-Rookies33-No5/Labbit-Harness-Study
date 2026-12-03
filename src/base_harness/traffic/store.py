@@ -6,7 +6,7 @@ import json
 import sqlite3
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -244,6 +244,7 @@ class TrafficStore:
         max_search_limit: int = _DEFAULT_MAX_SEARCH_LIMIT,
         read_only: bool = False,
         open_on_append: bool = False,
+        extra_secrets: Callable[[], Sequence[str]] | Sequence[str] = (),
     ) -> None:
         if type(max_body_bytes) is not int or max_body_bytes < 1:
             raise ValueError("max_body_bytes must be a positive integer")
@@ -266,6 +267,7 @@ class TrafficStore:
         self._snapshot_stat = None
         self._pending_write = open_on_append
         self._read_only = read_only
+        self._extra_secrets = extra_secrets
         if open_on_append and (read_only or self._is_memory):
             raise ValueError("open_on_append requires a writable disk destination")
         try:
@@ -273,6 +275,11 @@ class TrafficStore:
         except BaseException:
             self._discard_private_snapshot()
             raise
+
+    @property
+    def extra_secrets(self) -> tuple[str, ...]:
+        raw = self._extra_secrets() if callable(self._extra_secrets) else self._extra_secrets
+        return tuple(raw)
 
     def _open_connection(self, *, read_only: bool) -> None:
         memory = self._is_memory
@@ -555,6 +562,7 @@ class TrafficStore:
         masked = public_transaction(
             record, scope,
             max_body_bytes=self._max_body_bytes, reference_copy=source == "reference",
+            extra_secrets=self.extra_secrets,
         )
         raw_tx = masked.get("transaction_id") or masked.get("call_id")
         if not isinstance(raw_tx, str) or not raw_tx.strip():
@@ -910,6 +918,11 @@ class TrafficStore:
 
 
 class _PrivateTrafficReader(TrafficStore):
+    @property
+    def extra_secrets(self) -> tuple[str, ...]:
+        raw = self._extra_secrets() if callable(self._extra_secrets) else self._extra_secrets
+        return tuple(raw)
+
     def _open_connection(self, *, read_only: bool) -> None:
         # Only the cache owner supplies this path in its mode-0700 temporary directory.
         self._connect(Path(self.path).as_uri() + "?mode=ro", read_only=True, memory=False)

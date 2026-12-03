@@ -1,11 +1,13 @@
 import { allowHmrUpgrade } from "./hmr-upgrade.mjs";
+import { loadTaskCatalog } from "./task-catalog.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { get } from "node:http";
 import { connect, createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -162,4 +164,62 @@ test("node server.mjs --dev enforces the upgrade gate and hands accepted sockets
   assert.equal((await dashboard(port, `localhost:${port}`)).status, 403);
   assert.equal((await dashboard(port, host)).status, 200);
   assert.doesNotMatch(output(), /handleUpgrade\(\) was called more than once/);
+});
+
+test("loadTaskCatalog resolves planner and worker providers per role against indexed providers only", async (t) => {
+  const base = await mkdtemp(join(tmpdir(), "task-catalog-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  await mkdir(join(base, "experiments"));
+  await mkdir(join(base, "providers"));
+  for (const name of ["shared", "planner", "worker"]) {
+    await writeFile(
+      join(base, "providers", `${name}.json`),
+      JSON.stringify({ schema_version: "provider-1", model: `${name}-model` }),
+    );
+  }
+  const experiment = (extra) =>
+    JSON.stringify({
+      schema_version: "experiment-1",
+      name: "n",
+      objective: "o",
+      target: { base_url: "http://127.0.0.1:1/x" },
+      ...extra,
+    });
+  await writeFile(
+    join(base, "experiments", "a-roles.json"),
+    experiment({
+      planner_provider_file: "../providers/planner.json",
+      worker_provider_file: "../providers/worker.json",
+    }),
+  );
+  await writeFile(
+    join(base, "experiments", "b-shared.json"),
+    experiment({ provider_file: "../providers/shared.json" }),
+  );
+  await writeFile(
+    join(base, "experiments", "c-override.json"),
+    experiment({
+      provider_file: "../providers/shared.json",
+      planner_provider_file: "../providers/planner.json",
+    }),
+  );
+  await writeFile(
+    join(base, "experiments", "d-unindexed.json"),
+    experiment({
+      worker_provider_file: "../../outside.json",
+    }),
+  );
+  const byFile = Object.fromEntries((await loadTaskCatalog(base)).map((task) => [task.file, task]));
+  const model = (name) => ({ file: `${name}.json`, model: `${name}-model` });
+
+  assert.deepEqual(byFile["a-roles.json"].provider, model("worker"));
+  assert.deepEqual(byFile["a-roles.json"].planner_provider, model("planner"));
+  assert.deepEqual(byFile["a-roles.json"].worker_provider, model("worker"));
+  assert.deepEqual(byFile["b-shared.json"].provider, model("shared"));
+  assert.deepEqual(byFile["b-shared.json"].planner_provider, model("shared"));
+  assert.deepEqual(byFile["b-shared.json"].worker_provider, model("shared"));
+  assert.deepEqual(byFile["c-override.json"].planner_provider, model("planner"));
+  assert.deepEqual(byFile["c-override.json"].worker_provider, model("shared"));
+  assert.deepEqual(byFile["c-override.json"].provider, model("shared"));
+  assert.equal(byFile["d-unindexed.json"].provider, null);
 });

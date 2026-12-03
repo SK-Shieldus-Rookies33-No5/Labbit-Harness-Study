@@ -37,6 +37,7 @@ from base_harness.types import (
     ExportArtifact,
     ExportFormat,
     ObjectiveOutcome,
+    PlannerAction,
     RunOperationResult,
     SynthesisStatus,
     Verdict,
@@ -60,6 +61,7 @@ from .summary import (
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 RUN_REPORT_JSON_NAME = "run-report.json"
 RUN_REPORT_MARKDOWN_NAME = "run-report.md"
+_SUMMARY_EXCERPT_CHARS = 400  # per-intent closing text shown in run-report.md
 _ZIP_FIXED_DATE_TIME = (2026, 1, 1, 0, 0, 0)
 
 _FORMULA_START_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
@@ -462,6 +464,25 @@ def _citation_payloads(result, citations):
     return rows
 
 
+def planner_terminal(result: EngineRunResult) -> dict[str, Any] | None:
+    """The planner's own terminal decision (complete/abort), if the run ended on one.
+
+    `proposed_outcome` is the planner's claim; the settlement's objective_outcome stays the
+    authoritative result (a planner "incomplete" lowers it, an "achieved" cannot raise it).
+    """
+    decisions = result.state.decisions
+    if not decisions or decisions[-1].action not in (PlannerAction.COMPLETE, PlannerAction.ABORT):
+        return None
+    last = decisions[-1]
+    return {
+        "round_index": last.round_index,
+        "action": last.action.value,
+        "proposed_outcome": last.proposed_outcome,
+        "stop_reason": sanitize_output_text(last.stop_reason),
+        "summary": sanitize_output_text(last.summary),
+    }
+
+
 def render_report_json(
     result: EngineRunResult, *, citations: tuple[CitedObservation, ...] = ()
 ) -> str:
@@ -480,6 +501,7 @@ def render_report_json(
         "completed": result.completed,
         "objective_outcome": result.objective_outcome.value,
         "settlement": mask_export_mapping(result.settlement),
+        "planner_terminal": planner_terminal(result),
         "exit_code": result.exit_code,
         "final_synthesis": sanitize_output_text(result.final_synthesis),
         "impact_scope": mask_export_mapping(impact_scope(result)),
@@ -522,6 +544,18 @@ def render_report_json(
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
+def _planner_terminal_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list[str]:
+    terminal = planner_terminal(result)
+    if terminal is None:
+        return []
+    return [
+        f"- **계획기 종료 결정:** `{terminal['action']}` · 계획기 판단 "
+        f"`{terminal['proposed_outcome'] or '미기재'}` (라운드 {terminal['round_index']})",
+        f"- **계획기 종료 사유:** {cell(terminal['stop_reason']) or '기록 없음'}",
+        f"- **계획기 종료 요약:** {cell(terminal['summary']) or '기록 없음'}",
+    ]
+
+
 def render_report_markdown(
     result: EngineRunResult, *, citations: tuple[CitedObservation, ...] = ()
 ) -> str:
@@ -546,6 +580,7 @@ def render_report_markdown(
         f"- **실행 상태:** `{result.status.value}`",
         f"- **종료 사유:** `{result.stop_reason.value}`",
         f"- **목표 결과:** `{result.objective_outcome.value}`",
+        *_planner_terminal_lines(result, cell),
         *([f"- **판정:** `{result.settlement['id']}` · `{result.settlement['assessment']}` · "
            f"{cell(str(result.settlement['reason']))}"] if result.settlement else []),
         f"- **목표:** {cell(result.objective.objective)}",
@@ -635,9 +670,14 @@ def render_report_markdown(
             )
     lines.extend(["", "## 작업별 요약", ""])
     for summary in result.state.summaries:
+        # Worker's own closing text (incl. the tool-less wrap-up after a budget stop), clipped.
+        text = summary.final_text.strip()
+        excerpt = cell(text[:_SUMMARY_EXCERPT_CHARS])
+        if len(text) > _SUMMARY_EXCERPT_CHARS:
+            excerpt += "…"
         lines.append(
             f"- 라운드 {summary.round_index} `{cell(summary.intent_id)}` "
-            f"({summary.stop_reason.value})"
+            f"({summary.stop_reason.value}): {excerpt or '요약 없음'}"
         )
     return escape_markdown_controls("\n".join(lines) + "\n")
 

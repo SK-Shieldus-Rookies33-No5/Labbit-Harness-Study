@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from base_harness.redaction import mask_url
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec, Verdict
 
 from .evidence_criteria import (
     classify_browser_proof,
@@ -758,6 +758,23 @@ def xss_capability_tools(
             ),
             parameters=schema,
             handler=plan_handler,
+            compaction=CompactionPolicy(
+                mode="structured",
+                preserve_paths=(
+                    "/plan_status",
+                    "/reason_code",
+                    "/plan_call_id",
+                    "/target",
+                    "/mode",
+                    "/cases/*/case_id",
+                    "/cases/*/template_id",
+                    "/cases/*/probe_id",
+                    "/cases/*/http_call_id",
+                    "/cases/*/browser_call_id",
+                    "/cases/*/http_request",
+                    "/cases/*/xss_browser_probe",
+                ),
+            ),
         ),
         ToolSpec(
             name="xss_capability_summary",

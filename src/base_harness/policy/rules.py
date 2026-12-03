@@ -15,7 +15,7 @@ def url_scope(
             continue
         reason = config.url_scope_error(name, arguments[name])
         if reason is not None:
-            return PolicyDecision.deny("url_scope", reason)
+            return PolicyDecision.deny("url_scope", reason, "SCOPE_URL_DENIED")
     return None
 
 

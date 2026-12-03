@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from contextlib import closing, nullcontext
@@ -60,6 +62,13 @@ MAX_SLICE_CHARS = 8000
 MAX_PATTERN_CHARS = 300
 MAX_MATCHES = 20
 MAX_DIFFS = 50
+# part=search: bounded pattern search inside one stored body (substring or guarded regex).
+SEARCH_DEFAULT_MATCHES = 10
+SEARCH_DEFAULT_CONTEXT = 120
+SEARCH_MAX_CONTEXT = 400
+SEARCH_MATCH_PREVIEW = 300
+SEARCH_COUNT_CAP = 1000  # matches counted past the shown ones before reporting "N+"
+REGEX_TIMEOUT_S = 2.0  # wall-clock cap of the isolated regex scan (catastrophic backtracking)
 
 _HEADERS_SCHEMA = {"type": "object", "additionalProperties": {"type": "string"}}
 _AUTH_SCHEMA = {
@@ -198,7 +207,13 @@ def _request_tool(
             "store the full exchange as a transaction. Redirects are not followed. Returns a "
             "summary; use http_extract to read stored details. Credential header values "
             "(e.g. Set-Cookie, Authorization) are shown as [masked]. Set session_id to "
-            "reuse cookies within this planner run; omit it for an anonymous request."
+            "reuse cookies within this planner run; omit it for an anonymous request. When "
+            "interactive approval is active, each read needs an operator approval mapped to "
+            "this worker and spends one approved call when it passes policy, including calls "
+            "that time out; spent calls are not returned. A planner-approved GET matches only "
+            "its exact approved URL (RUN-GET-EXACT), so a GET with a query string runs only "
+            "under a separate operator pre-approval that covers it. Check your approved list "
+            "before sending and do not repeat a request to re-read it; use http_extract."
         ),
         parameters={
             "type": "object",
@@ -246,7 +261,10 @@ def _send_tool(
         name="http_send",
         description=(
             "Send a state-changing HTTP request (POST, PUT, PATCH or DELETE). Blocked unless "
-            "an approval record exists for this exact method and URL. Set session_id to "
+            "an approval mapped to this worker covers this method and URL; a URL with a "
+            "query string needs an exact one-call approval for that full URL. Each allowed "
+            "call spends one approved call even if it fails or times out; spent calls are "
+            "not returned and a timed-out write must never be repeated. Set session_id to "
             "reuse cookies within this planner run; omit it for an anonymous request."
         ),
         parameters={
@@ -785,7 +803,10 @@ def _summary(record: Record) -> str:
     if body["truncated"]:
         notes.append("capture truncated at the size limit")
     if len(body["text"]) > PREVIEW_CHARS:
-        notes.append("preview shortened; use http_extract with this transaction_id for the rest")
+        notes.append(
+            "preview shortened; use http_extract with this transaction_id: part=search "
+            "(substring or regex) to find text in a large body, then part=body offset/length"
+        )
     lines.append(f"[{'; '.join(notes)}]")
     return "\n".join(lines)
 
@@ -823,7 +844,12 @@ def _extract_tool(store: TransactionStore) -> ToolSpec:
         description=(
             "Read part of a stored HTTP response without sending a request. part: status | "
             "headers | header (needs name) | body (offset, length) | json (needs pointer, an "
-            "RFC 6901 JSON Pointer into the JSON body) | regex (needs pattern). The "
+            "RFC 6901 JSON Pointer into the JSON body) | regex (needs pattern) | search (needs "
+            "pattern; substring by default, regex=true for a regular expression; returns each "
+            "match offset with context chars before/after, at most max_matches matches from "
+            "offset). For a large body such as a JavaScript bundle or long HTML, do not read "
+            "it sequentially with part=body: search for the routes, paths or keywords you need "
+            "and read only the surrounding range. The "
             "transaction_id may be one of this worker's calls or a transaction captured by an "
             "earlier worker/round of this run: it is then returned as a labeled read-only "
             "reference (no request is sent; use source_worker_run_id only if the id is "
@@ -836,11 +862,30 @@ def _extract_tool(store: TransactionStore) -> ToolSpec:
                 "source_worker_run_id": _SOURCE_SCHEMA,
                 "part": {
                     "type": "string",
-                    "enum": ["status", "headers", "header", "body", "json", "regex"],
+                    "enum": ["status", "headers", "header", "body", "json", "regex", "search"],
                 },
                 "name": {"type": "string"},
                 "pointer": {"type": "string"},
                 "pattern": {"type": "string", "maxLength": MAX_PATTERN_CHARS},
+                "regex": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "part=search: treat pattern as a regular expression",
+                },
+                "ignore_case": {"type": "boolean", "default": False},
+                "context": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": SEARCH_MAX_CONTEXT,
+                    "default": SEARCH_DEFAULT_CONTEXT,
+                    "description": "part=search: characters shown before and after each match",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_MATCHES,
+                    "default": SEARCH_DEFAULT_MATCHES,
+                },
                 "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "length": {
                     "type": "integer",
@@ -917,12 +962,182 @@ def _extract(response: Record, arguments: dict[str, Any]) -> str:
             raise ValueError(f"response body is not JSON: {exc.msg}") from exc
         value = resolve_pointer(document, _required(arguments, "pointer"))
         return json.dumps(value, ensure_ascii=False)[:MAX_SLICE_CHARS]
-    matches = list(re.finditer(_required(arguments, "pattern"), text))
-    if not matches:
+    if part == "search":
+        return _search(text, arguments)
+    spans, total, capped = _regex_spans(_required(arguments, "pattern"), 0, text, 0, MAX_MATCHES)
+    if not spans:
         return "no match"
-    lines = [f"{len(matches)} match(es), showing up to {MAX_MATCHES}"]
-    lines.extend(f"@{m.start()}: {m.group(0)[:300]}" for m in matches[:MAX_MATCHES])
+    lines = [f"{total}{'+' if capped else ''} match(es), showing up to {MAX_MATCHES}"]
+    lines.extend(f"@{start}: {text[start:end][:300]}" for start, end in spans)
     return "\n".join(lines)
+
+
+# Executed in a separate interpreter so a catastrophic-backtracking pattern can be killed:
+# CPython's re has no timeout and a thread cannot be interrupted.
+_REGEX_CHILD = r"""
+import json, re, sys
+job = json.loads(sys.stdin.read())
+text = job["text"]
+spans = []
+total = 0
+for m in re.compile(job["pattern"], job["flags"]).finditer(text, job["start"]):
+    total += 1
+    if len(spans) < job["limit"]:
+        spans.append([m.start(), m.end()])
+    if total >= job["cap"]:
+        break
+sys.stdout.write(json.dumps([spans, total]))
+"""
+
+
+def _check_regex(pattern: str, flags: int) -> None:
+    """Reject invalid patterns and constructs with super-linear backtracking risk."""
+    if not pattern:
+        raise ValueError("pattern must not be empty")
+    if len(pattern) > MAX_PATTERN_CHARS:
+        raise ValueError(f"pattern exceeds {MAX_PATTERN_CHARS} characters")
+    try:
+        parsed = re._parser.parse(pattern, flags)  # type: ignore[attr-defined]
+    except re.error as exc:
+        raise ValueError(f"invalid regular expression: {exc}") from None
+    constants = re._constants  # type: ignore[attr-defined]
+    repeats = {constants.MAX_REPEAT, constants.MIN_REPEAT, constants.POSSESSIVE_REPEAT}
+
+    def walk(items: Any, inside_unbounded: bool) -> None:
+        for op, value in items:
+            if op is constants.GROUPREF or op is constants.GROUPREF_EXISTS:
+                raise ValueError("backreferences are not allowed in search patterns")
+            if op in repeats:
+                low, high, sub = value
+                unbounded = high is constants.MAXREPEAT or high > 1000
+                if unbounded and inside_unbounded:
+                    raise ValueError(
+                        "nested unbounded repetition (e.g. (a+)+) is not allowed; "
+                        "simplify the pattern"
+                    )
+                walk(sub, inside_unbounded or unbounded)
+            elif op is constants.SUBPATTERN:
+                walk(value[-1], inside_unbounded)
+            elif op is constants.BRANCH:
+                for branch in value[1]:
+                    walk(branch, inside_unbounded)
+            elif op is constants.ASSERT or op is constants.ASSERT_NOT:
+                walk(value[1], inside_unbounded)
+            elif op is constants.ATOMIC_GROUP:
+                walk(value, inside_unbounded)
+
+    walk(parsed, False)
+
+
+def _regex_spans(
+    pattern: str, flags: int, text: str, start: int, limit: int
+) -> tuple[list[tuple[int, int]], int, bool]:
+    """Match spans from `start`: (first `limit` spans, counted total, total capped)."""
+    _check_regex(pattern, flags)
+    job = json.dumps(
+        {
+            "pattern": pattern,
+            "flags": flags,
+            "text": text,
+            "start": start,
+            "limit": limit,
+            "cap": SEARCH_COUNT_CAP,
+        }
+    )
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _REGEX_CHILD],
+            input=job,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=REGEX_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError(
+            f"regex search exceeded {REGEX_TIMEOUT_S:g}s (pattern too expensive); use a "
+            "substring search or a more specific pattern"
+        ) from None
+    except OSError as exc:
+        raise ValueError(f"regex search unavailable: {exc}") from None
+    if done.returncode != 0:
+        raise ValueError("regex search failed")
+    spans, total = json.loads(done.stdout)
+    return [(int(a), int(b)) for a, b in spans], int(total), int(total) >= SEARCH_COUNT_CAP
+
+
+def _substring_spans(
+    needle: str, text: str, start: int, limit: int, ignore_case: bool
+) -> tuple[list[tuple[int, int]], int, bool]:
+    if not needle:
+        raise ValueError("pattern must not be empty")
+    haystack, folded = (text.casefold(), needle.casefold()) if ignore_case else (text, needle)
+    if len(haystack) != len(text) or len(folded) != len(needle):
+        # casefold changed lengths (e.g. "ß"): keep offsets exact through the guarded regex path
+        return _regex_spans(re.escape(needle), re.IGNORECASE, text, start, limit)
+    needle = folded
+    spans: list[tuple[int, int]] = []
+    total = 0
+    position = haystack.find(needle, start)
+    while position != -1 and total < SEARCH_COUNT_CAP:
+        total += 1
+        if len(spans) < limit:
+            spans.append((position, position + len(needle)))
+        position = haystack.find(needle, position + max(1, len(needle)))
+    return spans, total, total >= SEARCH_COUNT_CAP
+
+
+def _one_line(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _search(text: str, arguments: dict[str, Any]) -> str:
+    """part=search: match offsets with surrounding context, bounded in count and size."""
+    pattern = _required(arguments, "pattern")
+    start = arguments.get("offset", 0)
+    limit = min(arguments.get("max_matches", SEARCH_DEFAULT_MATCHES), MAX_MATCHES)
+    context = min(arguments.get("context", SEARCH_DEFAULT_CONTEXT), SEARCH_MAX_CONTEXT)
+    ignore_case = bool(arguments.get("ignore_case", False))
+    if arguments.get("regex", False):
+        spans, total, capped = _regex_spans(
+            pattern, re.IGNORECASE if ignore_case else 0, text, start, limit
+        )
+    else:
+        spans, total, capped = _substring_spans(pattern, text, start, limit, ignore_case)
+    scope = f"chars {start}-{len(text)} of {len(text)}"
+    if not spans:
+        return f"[search {scope}] no match"
+    header = (
+        f"[search {scope}] {total}{'+' if capped else ''} match(es), showing {{shown}}; "
+        "each line: @start-end: …before[[match]]after…"
+    )
+    lines: list[str] = []
+    # Reserve room for the header and the two trailer notes so the whole output stays bounded.
+    used = len(header) + 200
+    shown = 0
+    for begin, end in spans:
+        before = text[max(0, begin - context) : begin]
+        matched = text[begin:end]
+        if len(matched) > SEARCH_MATCH_PREVIEW:
+            matched = matched[:SEARCH_MATCH_PREVIEW] + "…"
+        after = text[end : end + context]
+        line = (
+            f"@{begin}-{end}: {'…' if begin - context > 0 else ''}{_one_line(before)}"
+            f"[[{_one_line(matched)}]]{_one_line(after)}{'…' if end + context < len(text) else ''}"
+        )
+        if used + len(line) + 1 > MAX_SLICE_CHARS:
+            break
+        lines.append(line)
+        used += len(line) + 1
+        shown += 1
+    if shown < len(spans):
+        lines.append(f"[output limit {MAX_SLICE_CHARS} chars reached after {shown} match(es)]")
+    if shown and (shown < total or capped):
+        lines.append(
+            f"[more matches: repeat with offset={spans[shown - 1][1]} or narrow the pattern]"
+        )
+    return "\n".join([header.format(shown=shown), *lines])
 
 
 def _required(arguments: dict[str, Any], key: str) -> str:

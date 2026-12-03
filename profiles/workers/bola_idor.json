@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "bola_idor",
+  "prompt_layers": ["base", "web_common"],
   "allowed_tools": [
     "http_request",
     "http_send",
@@ -29,5 +30,11 @@
     "bola_verify_case",
     "report_finding"
   ],
-  "skill_paths": ["bola_idor/SKILL.md"]
+  "skill_paths": ["bola_idor/SKILL.md"],
+  "selection": {
+    "purpose": "Verify one object-level authorization (BOLA/IDOR) candidate route with two verified account contexts.",
+    "deliverable": "A verifier-recorded BOLA finding or candidate-specific REVIEW for one route, or pinned list/seed receipts for a discovery stage.",
+    "prerequisites": "Two acquirable verified account contexts, a source-backed candidate ID, and exact GET (or reviewed POST) approvals mapped to this intent.",
+    "not_for": "Login form discovery, generic API crawling, XSS/SQLi probes, or JavaScript leads without an observed normal request."
+  }
 }

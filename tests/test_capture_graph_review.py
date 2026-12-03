@@ -34,6 +34,15 @@ def finish(text):
     return ModelResponse(Message("assistant", text), FinishReason.STOP)
 
 
+def unfence(content, call_id="call"):
+    header, opening, *body, closing = content.split("\n")
+    assert header == f"[call_id={call_id} status=ok]"
+    label, boundary = opening.removeprefix("<<<").removesuffix(">>>").split(" ")
+    assert label == "UNTRUSTED_TOOL_OUTPUT" and len(boundary) == 16
+    assert closing == f"<<<END_UNTRUSTED_TOOL_OUTPUT {boundary}>>>"
+    return json.loads("\n".join(body)), boundary
+
+
 def test_planner_delegates_and_worker_reads_independent_page(tmp_path):
     db = archive(tmp_path)
     original = db.path.read_bytes()
@@ -44,7 +53,9 @@ def test_planner_delegates_and_worker_reads_independent_page(tmp_path):
     for step, tx in ((1, "first"), (3, "second")):
         msgs, schemas = model.calls[step]
         assert [s["function"]["name"] for s in schemas] == ["read_capture_graph"]
-        assert json.loads(msgs[-1].content)["edges"][0]["provenance"] == {
+        page, boundary = unfence(msgs[-1].content)
+        assert f"END_UNTRUSTED_TOOL_OUTPUT {boundary}" in msgs[0].content
+        assert page["edges"][0]["provenance"] == {
             "run_id": "job", "worker_run_id": "w", "transaction_id": tx,
         }
         assert "PRIVATE BODY" not in str(msgs)

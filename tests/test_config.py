@@ -1,6 +1,7 @@
 import json
 import os
 import secrets
+from dataclasses import fields, replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,8 +11,11 @@ from base_harness.config import (
     LEGACY_MODEL_ENV,
     HarnessConfig,
     ModelConfig,
+    RoleProviderConfigError,
     load_model_config,
     resolve_provider_file,
+    resolve_role_provider_files,
+    selected_role_provider_file,
 )
 from base_harness.errors import ConfigError
 from base_harness.run_worker import main
@@ -516,3 +520,339 @@ def test_harness_settings_still_read_from_env(tmp_path):
     assert config.tools.timeout_s == 2.5
     assert config.log_dir == Path("logs-x")
     assert config.policy.allowed_paths == ("/a", "/b")
+
+
+def test_model_cache_options_default_off_and_validate():
+    defaults = ModelConfig()
+    assert defaults.prompt_cache_key is None
+    assert defaults.supports_tool_choice_none is False
+    configured = ModelConfig(prompt_cache_key="planner:v1.2_a-b", supports_tool_choice_none=True)
+    assert configured.prompt_cache_key == "planner:v1.2_a-b"
+    assert configured.supports_tool_choice_none is True
+    for key in ("", " x", "a/b", "x" * 65, "키", "-lead"):
+        with pytest.raises(ConfigError, match="prompt_cache_key"):
+            ModelConfig(prompt_cache_key=key)
+    with pytest.raises(ConfigError, match="prompt_cache_key must not be a secret"):
+        ModelConfig(api_key="sk-test-only", prompt_cache_key="sk-test-only")
+    with pytest.raises(ConfigError, match="supports_tool_choice_none must be a boolean"):
+        ModelConfig(supports_tool_choice_none=1)  # type: ignore[arg-type]
+
+
+def test_provider_cache_options_are_optional(tmp_path):
+    env = {"PROVIDER_API_KEY": "test-only"}
+    plain = load_model_config(_provider_file(tmp_path), env)
+    assert plain.prompt_cache_key is None and plain.supports_tool_choice_none is False
+    path = _provider_file(
+        tmp_path,
+        {**PROVIDER, "prompt_cache_key": "scanner-planner", "supports_tool_choice_none": True},
+    )
+    loaded = load_model_config(path, env)
+    assert loaded.prompt_cache_key == "scanner-planner"
+    assert loaded.supports_tool_choice_none is True
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        ({"prompt_cache_key": ""}, "prompt_cache_key must be"),
+        ({"prompt_cache_key": None}, "prompt_cache_key must be"),
+        ({"prompt_cache_key": "has space"}, "prompt_cache_key must be"),
+        ({"prompt_cache_key": "test-only"}, "prompt_cache_key must not be a secret"),
+        ({"supports_tool_choice_none": "true"}, "supports_tool_choice_none must be a boolean"),
+        ({"supports_tool_choice_none": 1}, "supports_tool_choice_none must be a boolean"),
+        ({"supports_tool_choice_none": None}, "supports_tool_choice_none must be a boolean"),
+    ],
+)
+def test_provider_cache_options_are_strict(tmp_path, settings, match):
+    path = _provider_file(tmp_path, {**PROVIDER, **settings})
+    with pytest.raises(ConfigError, match=match):
+        load_model_config(path, {"PROVIDER_API_KEY": "test-only"})
+
+
+# --- planner/worker provider split -------------------------------------------------------
+
+
+def _role_file(tmp_path: Path, name: str, *, model: str, key_env: str, **extra: object) -> Path:
+    path = tmp_path / name
+    path.write_text(
+        json.dumps({**PROVIDER, "model": model, "api_key_env": key_env, **extra}),
+        encoding="utf-8",
+    )
+    return path
+
+
+@pytest.fixture
+def roles(tmp_path):
+    """Three distinct provider files (shared/planner/worker) and a key env for each."""
+    files = {
+        "shared": _role_file(tmp_path, "shared.json", model="shared-model", key_env="KEY_S"),
+        "planner": _role_file(tmp_path, "planner.json", model="planner-model", key_env="KEY_P"),
+        "worker": _role_file(tmp_path, "worker.json", model="worker-model", key_env="KEY_W"),
+    }
+    keys = {"KEY_S": "key-shared", "KEY_P": "key-planner", "KEY_W": "key-worker"}
+    return files, keys
+
+
+def _load(roles, *, args=(), envs=(), role="both"):
+    files, keys = roles
+    env = dict(keys)
+    kwargs: dict[str, object] = {}
+    names = {
+        "shared": ("provider_file", "LLM_PROVIDER_FILE"),
+        "planner": ("planner_provider_file", "LLM_PLANNER_PROVIDER_FILE"),
+        "worker": ("worker_provider_file", "LLM_WORKER_PROVIDER_FILE"),
+    }
+    for name in args:
+        kwargs[names[name][0]] = files[name]
+    for name in envs:
+        env[names[name][1]] = str(files[name])
+    return HarnessConfig.from_env(env, role=role, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("args", "envs", "planner", "worker"),
+    [
+        (("shared",), (), None, "shared-model"),
+        (("shared", "planner"), (), "planner-model", "shared-model"),
+        (("shared", "worker"), (), "shared-model", "worker-model"),
+        (("shared", "planner", "worker"), (), "planner-model", "worker-model"),
+        (("planner", "worker"), (), "planner-model", "worker-model"),
+        ((), ("shared",), None, "shared-model"),
+        ((), ("shared", "planner"), "planner-model", "shared-model"),
+        ((), ("shared", "worker"), "shared-model", "worker-model"),
+        ((), ("planner", "worker"), "planner-model", "worker-model"),
+        (("planner",), ("shared", "worker"), "planner-model", "worker-model"),
+        (("shared",), ("planner", "worker"), "shared-model", "shared-model"),
+    ],
+)
+def test_role_selection_matrix(roles, args, envs, planner, worker):
+    config = _load(roles, args=args, envs=envs)
+    assert config.model.model == worker
+    expected_planner = planner if planner != worker else None
+    assert (
+        config.planner_model.model if config.planner_model is not None else None
+    ) == expected_planner
+    assert config.effective_planner_model.model == (planner or worker)
+
+
+def test_planner_only_selection_fails_naming_the_worker(roles):
+    for kwargs in ({"args": ("planner",)}, {"envs": ("planner",)}):
+        with pytest.raises(RoleProviderConfigError) as raised:
+            _load(roles, **kwargs)
+        assert raised.value.role == "worker"
+        assert "worker provider: no model provider file selected" in str(raised.value)
+        assert "LLM_WORKER_PROVIDER_FILE" in str(raised.value)
+
+
+def test_worker_only_selection_fails_naming_the_planner(roles):
+    for kwargs in ({"args": ("worker",)}, {"envs": ("worker",)}):
+        with pytest.raises(RoleProviderConfigError) as raised:
+            _load(roles, **kwargs)
+        assert raised.value.role == "planner"
+        assert "planner provider: no model provider file selected" in str(raised.value)
+        assert "LLM_PLANNER_PROVIDER_FILE" in str(raised.value)
+
+
+def test_no_selection_fails_once_for_both_roles(roles):
+    with pytest.raises(RoleProviderConfigError, match="no model provider file selected") as raised:
+        _load(roles)
+    assert raised.value.role == "both"
+    assert not str(raised.value).startswith(("planner provider", "worker provider"))
+    assert isinstance(raised.value, ConfigError)
+
+
+def test_different_api_key_envs_are_loaded_simultaneously(roles):
+    config = _load(roles, args=("planner", "worker"))
+    assert config.model.api_key == "key-worker" and config.model.api_key_env == "KEY_W"
+    planner = config.effective_planner_model
+    assert planner.api_key == "key-planner" and planner.api_key_env == "KEY_P"
+    assert "key-planner" not in repr(config) and "key-worker" not in repr(config)
+
+
+def test_split_changes_only_the_worker_when_model_is_replaced(roles):
+    split = _load(roles, args=("planner", "worker"))
+    swapped = replace(split, model=replace(split.model, model="other-worker"))
+    assert swapped.model.model == "other-worker"
+    assert swapped.effective_planner_model.model == "planner-model"
+
+    shared = _load(roles, args=("shared",))
+    assert shared.planner_model is None
+    swapped = replace(shared, model=replace(shared.model, model="other"))
+    assert swapped.effective_planner_model.model == "other"
+    assert swapped.effective_planner_model is swapped.model
+
+
+def test_harness_config_has_no_worker_alias_and_planner_model_is_last_field():
+    assert not hasattr(HarnessConfig(), "worker_model")
+    assert not hasattr(HarnessConfig(), "effective_worker_model")
+    assert [f.name for f in fields(HarnessConfig)][-1] == "planner_model"
+    assert HarnessConfig().planner_model is None
+    default = HarnessConfig()
+    assert default.effective_planner_model is default.model
+
+
+def test_worker_role_ignores_a_broken_planner_selection(roles, tmp_path):
+    files, keys = roles
+    env = {
+        **keys,
+        "LLM_WORKER_PROVIDER_FILE": str(files["worker"]),
+        "LLM_PLANNER_PROVIDER_FILE": str(tmp_path / "missing.json"),
+    }
+    config = HarnessConfig.from_env(env, role="worker")
+    assert config.model.model == "worker-model" and config.planner_model is None
+    # A planner provider whose key is missing does not matter either.
+    env.pop("KEY_P")
+    env["LLM_PLANNER_PROVIDER_FILE"] = str(files["planner"])
+    assert HarnessConfig.from_env(env, role="worker").model.model == "worker-model"
+    explicit = HarnessConfig.from_env(env, provider_file=files["worker"], role="worker")
+    assert explicit.model.model == "worker-model"
+
+
+def test_planner_role_loads_only_the_planner_selection(roles, tmp_path):
+    files, keys = roles
+    env = {**keys, "LLM_PLANNER_PROVIDER_FILE": str(files["planner"])}
+    config = HarnessConfig.from_env(env, role="planner")
+    assert config.model.model == "planner-model" and config.planner_model is None
+    env["LLM_WORKER_PROVIDER_FILE"] = str(tmp_path / "missing.json")
+    env.pop("KEY_W")
+    assert HarnessConfig.from_env(env, role="planner").model.model == "planner-model"
+    with pytest.raises(RoleProviderConfigError) as raised:
+        HarnessConfig.from_env({**keys}, role="planner")
+    assert raised.value.role == "planner"
+
+
+def test_same_file_by_any_spelling_is_not_a_split(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = _role_file(tmp_path, "p.json", model="one", key_env="KEY_ONE")
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    env = {"KEY_ONE": "k"}
+    for planner, worker in (("./p.json", "p.json"), ("p.json", str(path)), (str(link), "p.json")):
+        config = HarnessConfig.from_env(
+            env, planner_provider_file=planner, worker_provider_file=worker
+        )
+        assert config.planner_model is None
+        assert config.effective_planner_model == config.model
+
+
+def test_identical_content_in_different_files_is_not_a_split(tmp_path):
+    first = _role_file(tmp_path, "a.json", model="same", key_env="KEY_ONE")
+    second = _role_file(tmp_path, "b.json", model="same", key_env="KEY_ONE")
+    config = HarnessConfig.from_env(
+        {"KEY_ONE": "k"}, planner_provider_file=first, worker_provider_file=second
+    )
+    assert config.planner_model is None
+    # A wire-relevant difference does make it a split.
+    third = _role_file(tmp_path, "c.json", model="same", key_env="KEY_ONE", temperature=0.5)
+    config = HarnessConfig.from_env(
+        {"KEY_ONE": "k"}, planner_provider_file=third, worker_provider_file=second
+    )
+    assert config.planner_model is not None and config.planner_model.temperature == 0.5
+
+
+def test_role_argument_beats_shared_argument_beats_role_env_beats_shared_env(roles):
+    files, keys = roles
+    env = {
+        **keys,
+        "LLM_PROVIDER_FILE": str(files["shared"]),
+        "LLM_PLANNER_PROVIDER_FILE": str(files["planner"]),
+    }
+    # T11: an env role selector never beats the shared argument.
+    config = HarnessConfig.from_env(env, provider_file=files["worker"])
+    assert config.model.model == "worker-model" and config.planner_model is None
+    config = HarnessConfig.from_env(
+        env, provider_file=files["worker"], planner_provider_file=files["shared"]
+    )
+    assert config.model.model == "worker-model"
+    assert config.effective_planner_model.model == "shared-model"
+    # Without arguments the role env selector beats the shared env selector.
+    config = HarnessConfig.from_env(env)
+    assert config.model.model == "shared-model"
+    assert config.effective_planner_model.model == "planner-model"
+
+
+def test_role_errors_name_the_role_and_path(roles, tmp_path):
+    files, keys = roles
+    missing = tmp_path / "gone.json"
+    with pytest.raises(RoleProviderConfigError) as raised:
+        HarnessConfig.from_env(
+            keys, planner_provider_file=missing, worker_provider_file=files["worker"]
+        )
+    assert raised.value.role == "planner"
+    assert str(raised.value).startswith("planner provider: ")
+    assert str(missing) in str(raised.value) and "not found" in str(raised.value)
+
+    with pytest.raises(RoleProviderConfigError) as raised:
+        HarnessConfig.from_env(
+            keys, planner_provider_file=files["planner"], worker_provider_file=missing
+        )
+    assert raised.value.role == "worker"
+    assert str(raised.value).startswith("worker provider: ") and str(missing) in str(raised.value)
+
+    without_key = {k: v for k, v in keys.items() if k != "KEY_W"}
+    with pytest.raises(RoleProviderConfigError, match="KEY_W") as raised:
+        HarnessConfig.from_env(
+            without_key,
+            planner_provider_file=files["planner"],
+            worker_provider_file=files["worker"],
+        )
+    assert raised.value.role == "worker"
+
+
+def test_same_broken_path_is_reported_once_without_role_prefix(tmp_path):
+    missing = tmp_path / "gone.json"
+    with pytest.raises(RoleProviderConfigError) as raised:
+        HarnessConfig.from_env({}, provider_file=missing)
+    error = raised.value
+    assert error.role == "both"
+    assert str(missing) in str(error) and "not found" in str(error)
+    assert not str(error).startswith(("planner provider", "worker provider"))
+    assert str(error).count(str(missing)) == 1
+
+
+def test_blank_arguments_and_env_values_count_as_unset(roles):
+    files, keys = roles
+    env = {
+        **keys,
+        "LLM_PROVIDER_FILE": str(files["shared"]),
+        "LLM_PLANNER_PROVIDER_FILE": "   ",
+        "LLM_WORKER_PROVIDER_FILE": "",
+    }
+    config = HarnessConfig.from_env(
+        env, provider_file="", planner_provider_file="  ", worker_provider_file=""
+    )
+    assert config.model.model == "shared-model" and config.planner_model is None
+    with pytest.raises(RoleProviderConfigError) as raised:
+        HarnessConfig.from_env({"LLM_PLANNER_PROVIDER_FILE": " "}, provider_file="  ")
+    assert raised.value.role == "both"
+
+
+def test_resolve_role_provider_files_reports_sources(tmp_path):
+    env = {
+        "LLM_PROVIDER_FILE": "shared.json",
+        "LLM_PLANNER_PROVIDER_FILE": "planner.json",
+    }
+    resolved = resolve_role_provider_files(env)
+    assert resolved == {
+        "planner": (Path("planner.json"), "LLM_PLANNER_PROVIDER_FILE"),
+        "worker": (Path("shared.json"), "LLM_PROVIDER_FILE"),
+    }
+    resolved = resolve_role_provider_files(env, worker_provider_file="w.json")
+    assert resolved["worker"] == (Path("w.json"), "argument")
+    assert resolved["planner"][1] == "LLM_PLANNER_PROVIDER_FILE"
+    resolved = resolve_role_provider_files(env, provider_file="arg.json")
+    assert resolved == {
+        "planner": (Path("arg.json"), "argument"),
+        "worker": (Path("arg.json"), "argument"),
+    }
+    assert resolve_role_provider_files(env, role="worker") == {
+        "worker": (Path("shared.json"), "LLM_PROVIDER_FILE")
+    }
+    assert selected_role_provider_file("planner", env) == (
+        Path("planner.json"),
+        "LLM_PLANNER_PROVIDER_FILE",
+    )
+    assert selected_role_provider_file("worker", env, provider_file="x.json") == (
+        Path("x.json"),
+        "argument",
+    )

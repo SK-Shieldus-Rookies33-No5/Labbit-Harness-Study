@@ -11,10 +11,12 @@ from urllib.parse import parse_qs, urlsplit
 from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
+from base_harness.settlement import clean_tool_activities
 from base_harness.types import (
     ActivityRecord,
     BolaApiCandidate,
     DiscoveredAsset,
+    E2EObservation,
     EvidenceSnapshot,
     ExplorationEdge,
     ExplorationNode,
@@ -35,6 +37,7 @@ from base_harness.types import (
     WorkerExecutionArtifact,
     XssCandidateAssessment,
     XssInputCandidate,
+    merge_e2e_observations,
     to_jsonable,
 )
 
@@ -210,7 +213,7 @@ def unconfirmed_required_work(spec, artifacts, incomplete_work):
         and s.stop_reason is StopReason.COMPLETED
         and not (artifact.result.error or s.error or s.tool_error_count)
         and intent_id not in incomplete_ids
-        and all(a.status is ToolStatus.OK for a in s.tool_activities)
+        and clean_tool_activities(s.tool_activities)
     }
     return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
 
@@ -259,6 +262,8 @@ class _RunAccumulator:
         self.candidate_assessments: list[XssCandidateAssessment] = []
         self.bola_candidates: list[BolaApiCandidate] = []
         self._seen_bola_candidate_ids: set[str] = set()
+        self.e2e_observations: list[E2EObservation] = []
+        self._seen_e2e_keys: set[tuple[str, str]] = set()
         self._seen_nodes: set[str] = set()
         self._seen_edges: set[tuple[str, str, str]] = set()
         self._seen_text_signatures: set[tuple[str, str]] = set()
@@ -420,6 +425,27 @@ class _RunAccumulator:
             self._seen_bola_candidate_ids.add(candidate.candidate_id)
             self.bola_candidates.append(candidate)
             new_assets = True
+
+        if summary.e2e_observations:
+            has_new_e2e_key = False
+            for obs in summary.e2e_observations:
+                if not obs.url:
+                    continue
+                for field in obs.fields:
+                    if (
+                        field.selector
+                        and field.verdict in {"transformed", "plain", "not_sent", "unknown"}
+                        and (obs.url, field.selector) not in self._seen_e2e_keys
+                    ):
+                        self._seen_e2e_keys.add((obs.url, field.selector))
+                        has_new_e2e_key = True
+            merged = merge_e2e_observations(
+                self.e2e_observations, summary.e2e_observations, limit=50
+            )
+            if merged != tuple(self.e2e_observations):
+                self.e2e_observations = list(merged)
+            if has_new_e2e_key:
+                new_assets = True
 
         if intent.candidate_id:
             selected_candidate = next(
@@ -625,6 +651,7 @@ class _RunAccumulator:
             input_candidates=tuple(self.input_candidates),
             candidate_assessments=tuple(self.candidate_assessments),
             bola_candidates=tuple(self.bola_candidates),
+            e2e_observations=tuple(self.e2e_observations),
             nodes=tuple(self.nodes),
             edges=tuple(self.edges),
             activity=tuple(self.activity),
