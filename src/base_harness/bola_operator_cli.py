@@ -21,7 +21,6 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant, SourcePostPreview
-from base_harness.bola_routes import identity_url
 from base_harness.redaction import mask_url, sanitize_output
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.bola.family_receipts import (
@@ -49,6 +48,7 @@ from base_harness.tools.builtin.bola.preview_sender import (
     _selected_object_id,
 )
 from base_harness.tools.builtin.bola.provenance import attested_capture
+from base_harness.tools.builtin.bola.target_routes import identity_url
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
 
 _MAX_REVIEW_BYTES = 256 * 1024

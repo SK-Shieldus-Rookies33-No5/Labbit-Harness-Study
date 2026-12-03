@@ -34,13 +34,6 @@ from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
-from base_harness.bola_routes import (
-    ACCOUNT_LIST_PATH,
-    IDENTITY_PATH,
-    INQUIRY_LIST_PATH,
-    identity_url,
-    inquiry_list_url,
-)
 from base_harness.config import Approval, HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -183,6 +176,14 @@ from base_harness.tools.builtin.bola.preview_sender import (
     PostBundleProvider,
     bola_send_normal_post_preview_tool,
     bola_send_normal_preview_tool,
+)
+from base_harness.tools.builtin.bola.target_routes import (
+    ACCOUNT_LIST_PATH,
+    BANK_ROUTES,
+    IDENTITY_PATH,
+    INQUIRY_LIST_PATH,
+    identity_url,
+    inquiry_list_url,
 )
 from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
 from base_harness.tools.builtin.run_archive import run_archive_tools
@@ -1481,6 +1482,7 @@ class Harness:
             self._registry,
             limits=limits,
             loop_limits=self._config.loop,
+            bola_routes=BANK_ROUTES,
             # Same run snapshot as _run_plan (custom-tools harnesses get unrestricted general).
             snapshot=self._capability_snapshot(),
             output_guard=self._output_guard,
@@ -1561,6 +1563,7 @@ class Harness:
             self._registry,
             limits=limits,
             loop_limits=self._config.loop,
+            bola_routes=BANK_ROUTES,
             snapshot=snapshot,
             output_guard=self._output_guard,
         ).validate(plan)
@@ -1688,6 +1691,7 @@ class Harness:
             ExchangeCapture.bind(model, capture),
             self._registry,
             loop_limits=self._config.loop,
+            bola_routes=BANK_ROUTES,
             output_guard=self._output_guard,
         ).decide(
             objective_spec,
@@ -2585,6 +2589,7 @@ class Harness:
                 run_registry,
                 snapshot=snapshot,
                 loop_limits=self._config.loop,
+                bola_routes=BANK_ROUTES,
                 output_guard=self._output_guard,
             )
             worker = _LoopIntentWorker(
@@ -3045,6 +3050,7 @@ class Harness:
             run_registry,
             snapshot=snapshot,
             loop_limits=self._config.loop,
+            bola_routes=BANK_ROUTES,
             bola_list_registry=run_list_registry,
             bola_family_registry=run_family_registry,
             bola_discovery_registry=combined_discovery_registry,

@@ -60,6 +60,7 @@ from base_harness.settlement import (
 from base_harness.tools import ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.bola.case import CHAIN_EVALUATION_CODES, evaluate_case
+from base_harness.tools.builtin.bola.target_routes import BANK_ROUTES
 from base_harness.types import (
     BolaApiCandidate,
     BolaHtmlDocument,
@@ -907,7 +908,7 @@ def _planner(responses=3):
     registry = SimpleNamespace(list_receipts=lambda *_args: ())
     return Planner(
         ScriptedClient([_complete() for _ in range(responses)]), ToolRegistry(),
-        bola_list_registry=registry,
+        bola_routes=BANK_ROUTES, bola_list_registry=registry,
     )
 
 

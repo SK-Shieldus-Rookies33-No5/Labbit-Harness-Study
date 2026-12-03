@@ -1,15 +1,18 @@
-"""BOLA discovery route definitions shared by the engine and the BOLA tools.
+"""BOLA discovery route definitions of the current test target, owned by the BOLA tools.
 
-These paths and patterns describe the account and inquiry API shape of the
-current test target. The engine (planner, app wiring and operator CLI) reads
-them from here instead of spelling target paths inline. The planner may import
-only shared contracts (see tests/test_architecture.py), so the definitions live
-in this neutral module rather than in `tools/builtin/bola`.
+These paths and patterns describe the account and inquiry API shape of the current
+test target. They moved here verbatim from the former shared module
+`base_harness.bola_routes`: the planner may import only shared contracts (see
+tests/test_architecture.py), so it no longer imports them. The composition root
+(`base_harness.app`) passes `BANK_ROUTES` to the planner as a
+`base_harness.protocols.BolaRouteSet`, and itself, like the operator CLI, imports
+the URL helpers from here.
 """
 
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
 
 IDENTITY_PATH = "/api/users/me"
 ACCOUNT_LIST_PATH = "/api/accounts"
@@ -65,11 +68,42 @@ def inquiry_family_grants(origin: str, detail_url: str) -> dict[str, int]:
     return {identity_url(origin): 1, inquiry_list_url(origin): 1, detail_url: 1}
 
 
+
+class BankRoutes:
+    """The bank target's routes, shaped as `base_harness.protocols.BolaRouteSet`.
+
+    Only the composition root (`base_harness.app`) hands this to the planner; the planner
+    itself never names a target path or a discovery pin tool.
+    """
+
+    __slots__ = ()
+
+    identity_path = IDENTITY_PATH
+    account_list_path = ACCOUNT_LIST_PATH
+    inquiry_list_path = INQUIRY_LIST_PATH
+    account_object_route = ACCOUNT_OBJECT_ROUTE
+    account_detail_lead = ACCOUNT_DETAIL_LEAD
+    account_transactions_lead = ACCOUNT_TRANSACTIONS_LEAD
+    inquiry_detail_lead = INQUIRY_DETAIL_LEAD
+    discovery_stage_tools = MappingProxyType(DISCOVERY_STAGE_TOOLS)
+    identity_url = staticmethod(identity_url)
+    account_list_url = staticmethod(account_list_url)
+    inquiry_list_url = staticmethod(inquiry_list_url)
+    account_list_grants = staticmethod(account_list_grants)
+    inquiry_list_grants = staticmethod(inquiry_list_grants)
+    inquiry_family_grants = staticmethod(inquiry_family_grants)
+
+
+BANK_ROUTES = BankRoutes()
+
+
 __all__ = (
+    "BANK_ROUTES",
     "ACCOUNT_DETAIL_LEAD",
     "ACCOUNT_LIST_PATH",
     "ACCOUNT_OBJECT_ROUTE",
     "ACCOUNT_TRANSACTIONS_LEAD",
+    "BankRoutes",
     "DISCOVERY_STAGE_TOOLS",
     "IDENTITY_PATH",
     "INQUIRY_DETAIL_LEAD",

@@ -2,7 +2,8 @@
 
 Contract (user decision 2026-12-02, defect register "BOLA discovery stage is fixed to
 one target's API paths"): the planner, app wiring and operator CLI read target paths
-from base_harness.bola_routes. The planner messages built from those definitions must
+from base_harness.tools.builtin.bola.target_routes (the planner only through the injected
+BolaRouteSet). The planner messages built from those definitions must
 stay byte-identical, except the list-collection brief, which must tell the planner
 everything _list_collection_issue checks so the first decision is accepted.
 """
@@ -11,11 +12,11 @@ import json
 import re
 from pathlib import Path
 
-from base_harness import bola_routes
 from base_harness.model import ScriptedClient
 from base_harness.planner import Planner
 from base_harness.planner.planning import _LIST_COLLECTION_TOOLS
 from base_harness.tools import ToolRegistry
+from base_harness.tools.builtin.bola import target_routes as bola_routes
 from base_harness.types import (
     ExplorationState,
     IntentExecutionSummary,
@@ -187,7 +188,8 @@ def _assert_first_attempt_accepted(model, result, candidate_id):
 def test_initial_list_collection_brief_lets_first_decision_pass():
     route = observed_account_route()
     model = BriefReadingClient(route.candidate_id, _fallback(route.candidate_id))
-    result = Planner(model, _registry(), bola_list_registry=NoReceipts()).decide(
+    result = Planner(model, _registry(), bola_list_registry=NoReceipts(),
+                     bola_routes=bola_routes.BANK_ROUTES).decide(
         SPEC, ExplorationState("run", bola_candidates=(route,)),
     )
     _assert_first_attempt_accepted(model, result, route.candidate_id)
@@ -212,7 +214,8 @@ def test_pending_list_collection_brief_lets_first_decision_pass():
         summaries=(summary,), bola_candidates=(route,),
     )
     model = BriefReadingClient(route.candidate_id, _fallback(route.candidate_id))
-    result = Planner(model, _registry(), bola_list_registry=NoReceipts()).decide(SPEC, state)
+    result = Planner(model, _registry(), bola_list_registry=NoReceipts(),
+                     bola_routes=bola_routes.BANK_ROUTES).decide(SPEC, state)
     assert model.briefs[0].startswith(
         f"Selected GET candidate {route.candidate_id} at {route.url} has no complete "
         "pinned owner/requester account-list receipt pair. Collect and pin exact "

@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import inspect
+import re
 import ssl
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.types import (
@@ -238,6 +239,52 @@ class Reporter(Protocol):
     """실행 결과를 한 가지 형식의 문자열로 만든다."""
 
     def render(self, result: RunResult) -> str: ...
+
+
+class BolaRouteSet(Protocol):
+    """Route definitions of one BOLA target, injected into the planner by `app`.
+
+    The planner's discovery stages read every target path, route pattern and stage pin
+    tool through this boundary; no target path lives in a shared module. The only
+    implementation is the BOLA tools' `target_routes.BANK_ROUTES`. A planner without
+    one runs no target-specific discovery or list-collection stage.
+    """
+
+    @property
+    def identity_path(self) -> str: ...
+
+    @property
+    def account_list_path(self) -> str: ...
+
+    @property
+    def inquiry_list_path(self) -> str: ...
+
+    @property
+    def account_object_route(self) -> re.Pattern[str]: ...
+
+    @property
+    def account_detail_lead(self) -> re.Pattern[str]: ...
+
+    @property
+    def account_transactions_lead(self) -> re.Pattern[str]: ...
+
+    @property
+    def inquiry_detail_lead(self) -> re.Pattern[str]: ...
+
+    @property
+    def discovery_stage_tools(self) -> Mapping[str, str]: ...
+
+    def identity_url(self, origin: str) -> str: ...
+
+    def account_list_url(self, origin: str) -> str: ...
+
+    def inquiry_list_url(self, origin: str) -> str: ...
+
+    def account_list_grants(self, origin: str) -> dict[str, int]: ...
+
+    def inquiry_list_grants(self, origin: str) -> dict[str, int]: ...
+
+    def inquiry_family_grants(self, origin: str, detail_url: str) -> dict[str, int]: ...
 
 
 @runtime_checkable

@@ -19,6 +19,7 @@ from base_harness.tools.builtin.bola import inquiry_discovery
 from base_harness.tools.builtin.bola.discovery_seed import ApprovedSeedDetail, ApprovedSeedList
 from base_harness.tools.builtin.bola.family_receipts import BolaFamilyReceiptRegistry
 from base_harness.tools.builtin.bola.inquiry_discovery import InquiryDiscoverySeedRegistry
+from base_harness.tools.builtin.bola.target_routes import BANK_ROUTES
 from base_harness.types import (
     BolaApiCandidate,
     ExplorationState,
@@ -385,7 +386,7 @@ def test_same_worker_family_source_requires_operator_review_and_exact_gets(
         ScriptedClient([ModelResponse(
             Message("assistant", json.dumps(proposed)), FinishReason.STOP,
         )]),
-        tool_registry, bola_family_registry=reviewed,
+        tool_registry, bola_routes=BANK_ROUTES, bola_family_registry=reviewed,
         bola_discovery_registry=registry,
         operator_family_role_provider=lambda _run, _candidate: ("a", "b"),
     )
@@ -469,7 +470,7 @@ def _list_stage_plan(lead):
 def _stage_planner(plans):
     return Planner(
         ScriptedClient([_response(plan) for plan in plans]), _stage_registry(),
-        bola_list_registry=object(), bola_discovery_registry=_StageSeeds(),
+        bola_routes=BANK_ROUTES, bola_list_registry=object(), bola_discovery_registry=_StageSeeds(),
         auth_store=_StageAuth(),
     )
 
@@ -504,7 +505,7 @@ def test_stamping_skips_tools_missing_from_the_catalog():
     ) for name in ("http_request", "auth_context_handoff", "bola_seed_account_list"))
     planner = Planner(
         ScriptedClient([_response(_list_stage_plan(lead))]), registry,
-        bola_list_registry=object(), bola_discovery_registry=_StageSeeds(),
+        bola_routes=BANK_ROUTES, bola_list_registry=object(), bola_discovery_registry=_StageSeeds(),
         auth_store=_StageAuth(),
     )
     decision = planner.decide(_STAGE_SPEC, ExplorationState("run", bola_candidates=(lead,)))

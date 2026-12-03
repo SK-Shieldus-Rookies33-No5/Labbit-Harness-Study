@@ -5,7 +5,6 @@ import json
 import pytest
 
 from base_harness.app import _profile_instructions, _task_tooling
-from base_harness.bola_routes import DISCOVERY_STAGE_TOOLS
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.errors import PlannerError
 from base_harness.planner.iterative import decision_schema
@@ -13,6 +12,7 @@ from base_harness.planner.planning import Planner
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.bola.target_routes import DISCOVERY_STAGE_TOOLS
 from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec

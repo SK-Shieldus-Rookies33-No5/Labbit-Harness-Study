@@ -20,6 +20,7 @@ from base_harness.model import ScriptedClient
 from base_harness.planner import Plan, PlannedTask, Planner, PlannerError, PlannerLimits
 from base_harness.planner.iterative import build_decision_messages, compute_budgets
 from base_harness.tools import ToolRegistry
+from base_harness.tools.builtin.bola.target_routes import BANK_ROUTES
 from base_harness.types import (
     BolaApiCandidate,
     BolaReadVerification,
@@ -105,6 +106,8 @@ def planner(responses=(), **kwargs):
     registry = ToolRegistry()
     registry.register_all(specs([]))
     kwargs.setdefault("snapshot", unrestricted_general_snapshot())
+    # app.py injects the bank target routes into every production Planner.
+    kwargs.setdefault("bola_routes", BANK_ROUTES)
     return Planner(ScriptedClient(responses), registry, **kwargs)
 
 
@@ -188,7 +191,7 @@ def test_js_transactions_discovery_uses_two_exact_own_get_grants():
     )
     selected = Planner(
         ScriptedClient([text(json.dumps(plan))]), registry,
-        bola_list_registry=object(), bola_discovery_registry=Seeds(),
+        bola_routes=BANK_ROUTES, bola_list_registry=object(), bola_discovery_registry=Seeds(),
     )
     decision = selected.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
     assert decision.action is PlannerAction.CONTINUE
@@ -202,7 +205,8 @@ def test_js_transactions_discovery_uses_two_exact_own_get_grants():
     unsafe["permission_requests"][1]["url"] += "?size=20"
     model = ScriptedClient([text(json.dumps(unsafe)), text(json.dumps(plan))])
     retried = Planner(
-        model, registry, bola_list_registry=object(), bola_discovery_registry=Seeds(),
+        model, registry, bola_routes=BANK_ROUTES,
+            bola_list_registry=object(), bola_discovery_registry=Seeds(),
     )
     assert retried.decide(spec, ExplorationState(
         "run", bola_candidates=(lead,),
@@ -226,7 +230,7 @@ def test_js_transactions_discovery_uses_two_exact_own_get_grants():
             "action": "complete", "summary": "REVIEW: no distinct account objects",
             "proposed_outcome": "incomplete", "intents": [],
             "permission_requests": [], "permission_intents": {},
-        }))]), registry, bola_list_registry=object(),
+        }))]), registry, bola_routes=BANK_ROUTES, bola_list_registry=object(),
         bola_discovery_registry=SharedSeeds(),
     )
     blocked.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
@@ -280,7 +284,7 @@ def test_inquiry_list_discovery_uses_only_exact_identity_and_list_gets():
     }
     selected = Planner(
         ScriptedClient([text(json.dumps(plan))]), registry,
-        bola_discovery_registry=Seeds(), bola_family_registry=object(),
+        bola_routes=BANK_ROUTES, bola_discovery_registry=Seeds(), bola_family_registry=object(),
         auth_store=Auth(),
     )
     decision = selected.decide(
@@ -344,7 +348,7 @@ def test_inquiry_family_source_stage_requires_three_exact_own_gets():
     }
     selected = Planner(
         ScriptedClient([text(json.dumps(plan))]), registry,
-        bola_discovery_registry=Seeds(), bola_family_registry=object(),
+        bola_routes=BANK_ROUTES, bola_discovery_registry=Seeds(), bola_family_registry=object(),
         auth_store=Auth(),
     )
     decision = selected.decide(
@@ -404,7 +408,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         max_planner_steps_per_round=3, min_intent_steps=0, min_intent_tool_calls=0,
     ))
     first_planner = Planner(ScriptedClient([text(json.dumps(list_plan))]), registry,
-        bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
+        bola_routes=BANK_ROUTES,
+            bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
     first = first_planner.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
     assert first.action is PlannerAction.CONTINUE
     assert first_planner.pending_discovery_case["phase"] == "list"
@@ -416,7 +421,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         model = ScriptedClient([
             text(json.dumps(under_budget)), text(json.dumps(list_plan)),
         ])
-        retry_planner = Planner(model, registry, bola_list_registry=object(),
+        retry_planner = Planner(model, registry, bola_routes=BANK_ROUTES,
+            bola_list_registry=object(),
             bola_discovery_registry=seeds, auth_store=Auth())
         retried = retry_planner.decide(spec, ExplorationState(
             "run", bola_candidates=(lead,)
@@ -454,7 +460,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
     state = ExplorationState("run", round_index=1, decisions=(first,),
                              summaries=(summary,), bola_candidates=(lead,))
     second_planner = Planner(ScriptedClient([text(json.dumps(detail_plan))]), registry,
-        bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
+        bola_routes=BANK_ROUTES,
+            bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
     second = second_planner.decide(spec, state)
     assert second.action is PlannerAction.CONTINUE
     assert second_planner.pending_discovery_case["receipt_id"] == "seed-A"
@@ -468,7 +475,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         model = ScriptedClient([
             text(json.dumps(under_budget)), text(json.dumps(detail_plan)),
         ])
-        retry_planner = Planner(model, registry, bola_list_registry=object(),
+        retry_planner = Planner(model, registry, bola_routes=BANK_ROUTES,
+            bola_list_registry=object(),
             bola_discovery_registry=seeds, auth_store=Auth())
         retried = retry_planner.decide(spec, state)
         assert retried.action is PlannerAction.CONTINUE
@@ -503,7 +511,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         "0": ["account-list-case"], "1": ["account-list-case"],
     }
     third_planner = Planner(ScriptedClient([text(json.dumps(collection_plan))]), registry,
-        bola_list_registry=SimpleNamespace(list_receipts=lambda *_args: ()),
+        bola_routes=BANK_ROUTES,
+            bola_list_registry=SimpleNamespace(list_receipts=lambda *_args: ()),
         bola_discovery_registry=seeds, auth_store=Auth())
     third = third_planner.decide(spec, stages)
     assert third.action is PlannerAction.CONTINUE
@@ -544,7 +553,8 @@ def test_js_account_discovery_denial_does_not_promote_candidate():
     terminal = {"action": "complete", "summary": "REVIEW JS route lacks approved discovery",
                 "intents": [], "proposed_outcome": "incomplete"}
     plan = Planner(ScriptedClient([text(json.dumps(terminal))]), registry,
-        bola_list_registry=object(), bola_discovery_registry=Seeds(), auth_store=Auth())
+        bola_routes=BANK_ROUTES,
+            bola_list_registry=object(), bola_discovery_registry=Seeds(), auth_store=Auth())
     result = plan.decide(ObjectiveSpec("Check BOLA"),
                          ExplorationState("run", bola_candidates=(lead,)))
     assert result.action is PlannerAction.COMPLETE
@@ -637,7 +647,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
         max_planner_steps_per_round=3,
     ))
     first = Planner(ScriptedClient([text(json.dumps(collect))]), registry,
-                    bola_list_registry=receipts).decide(
+                    bola_routes=BANK_ROUTES, bola_list_registry=receipts).decide(
         spec, ExplorationState("run", bola_candidates=(route,)),
     )
     assert first.intents[0].bola_candidate_id == route.candidate_id
@@ -675,7 +685,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
         "permission_intents": {"0": ["case"], "1": ["case"]},
     }
     second_planner = Planner(ScriptedClient([text(json.dumps(case))]), registry,
-                             bola_list_registry=receipts)
+                             bola_routes=BANK_ROUTES, bola_list_registry=receipts)
     second = second_planner.decide(spec, state)
     assert second_planner.pending_read_case == {
         "candidate_id": route.candidate_id, "template": route.url,
@@ -690,7 +700,7 @@ def test_selected_get_two_round_list_then_receipt_urls():
 
     receipts.available = ()
     missing = Planner(ScriptedClient([text(json.dumps(case))] * 3), registry,
-                      bola_list_registry=receipts).decide(spec, state)
+                      bola_routes=BANK_ROUTES, bola_list_registry=receipts).decide(spec, state)
     assert missing.action is PlannerAction.COMPLETE
     assert missing.proposed_outcome == "incomplete"
     assert "REVIEW" in missing.summary
@@ -730,7 +740,8 @@ def test_initial_get_replays_run08ce_list_plan_shape():
         "permission_intents": {"0": ["collect"], "1": ["collect"]},
     }
     model = ScriptedClient([text(json.dumps(decision))])
-    result = Planner(model, registry, bola_list_registry=NoReceipts()).decide(
+    result = Planner(model, registry, bola_routes=BANK_ROUTES,
+        bola_list_registry=NoReceipts()).decide(
         ObjectiveSpec("Check BOLA", constraints=RunConstraints(
             max_planner_steps_per_round=3,
         )), ExplorationState("run", bola_candidates=(route,)),
@@ -794,7 +805,8 @@ def test_initial_get_relative_route_keeps_structured_permission_checks(invalid):
     elif invalid == "over_limit":
         bad["permission_requests"][0]["max_calls"] = 99
     model = ScriptedClient([text(json.dumps(bad)), text(json.dumps(valid))])
-    result = Planner(model, registry, bola_list_registry=NoReceipts()).decide(
+    result = Planner(model, registry, bola_routes=BANK_ROUTES,
+        bola_list_registry=NoReceipts()).decide(
         ObjectiveSpec("Check BOLA", constraints=RunConstraints(
             max_planner_steps_per_round=3,
         )), ExplorationState("run", bola_candidates=(route,)),
@@ -944,7 +956,7 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
     planner = Planner(ScriptedClient([
         text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}'),
         text(json.dumps(collect)),
-    ]), registry, bola_list_registry=EmptyReceipts())
+    ]), registry, bola_routes=BANK_ROUTES, bola_list_registry=EmptyReceipts())
     next_round = planner.decide(spec, state)
     assert next_round.action is PlannerAction.CONTINUE
     assert next_round.intents[0].bola_candidate_id == route.candidate_id
@@ -960,7 +972,8 @@ def test_prior_selected_list_only_can_collect_pinned_lists_once():
         "action": "complete", "proposed_outcome": "achieved", "summary": (
             f"REVIEW {route.candidate_id}: missing pinned account-list receipts"
         ), "intents": [],
-    }))]), registry, bola_list_registry=EmptyReceipts()).decide(spec, after_pin)
+    }))]), registry, bola_routes=BANK_ROUTES,
+        bola_list_registry=EmptyReceipts()).decide(spec, after_pin)
     assert review.action is PlannerAction.COMPLETE
     assert review.proposed_outcome == "incomplete"
 
@@ -1002,6 +1015,11 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     registry.register_all(ToolSpec(
         name, name, {"type": "object"}, lambda _args, _ctx: "ok",
     ) for name in ("http_request", "auth_context_handoff", "bola_verify_case"))
+
+    def bank_planner(model):
+        # The public decision path (app.py) injects the bank routes.
+        return Planner(model, registry, bola_routes=BANK_ROUTES)
+
     continuation = {
         "action": "continue", "summary": "verify selected GET", "intents": [{
             "id": "verify_accounts", "profile_id": "bola_idor",
@@ -1030,7 +1048,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(
         max_planner_steps_per_round=3,
     ))
-    result = Planner(model, registry).decide(spec, state)
+    result = bank_planner(model).decide(spec, state)
     assert result.action is PlannerAction.CONTINUE
     assert result.intents[0].bola_candidate_id == route.candidate_id
     assert all(request["method"] == "GET" for request in result.permission_requests)
@@ -1043,7 +1061,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
         "profile_id": "general", "max_steps": 1, "max_tool_calls": 0,
     }]}
     retry_model = ScriptedClient([text(json.dumps(unrelated)), text(json.dumps(continuation))])
-    retry = Planner(retry_model, registry).decide(spec, state)
+    retry = bank_planner(retry_model).decide(spec, state)
     assert retry.intents[0].bola_candidate_id == route.candidate_id
     assert "unrelated intent" in retry_model.calls[1][0][-1].content.lower()
 
@@ -1052,7 +1070,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     order_model = ScriptedClient([
         text(json.dumps(wrong_order)), text(json.dumps(continuation)),
     ])
-    ordered = Planner(order_model, registry).decide(spec, state, remaining_intents=1)
+    ordered = bank_planner(order_model).decide(spec, state, remaining_intents=1)
     assert ordered.intents[0].bola_candidate_id == route.candidate_id
     assert "must be first" in order_model.calls[1][0][-1].content
 
@@ -1065,7 +1083,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     narrow_model = ScriptedClient([
         text(json.dumps(overbroad)), text(json.dumps(continuation)),
     ])
-    narrowed = Planner(narrow_model, registry).decide(spec, state)
+    narrowed = bank_planner(narrow_model).decide(spec, state)
     assert narrowed.intents[0].bola_candidate_id == route.candidate_id
     assert "exact route" in narrow_model.calls[1][0][-1].content
 
@@ -1078,7 +1096,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
         "0": ["verify_accounts"], "1": ["verify_accounts"], "2": ["verify_accounts"],
     }
     mixed_model = ScriptedClient([text(json.dumps(mixed)), text(json.dumps(continuation))])
-    assert Planner(mixed_model, registry).decide(spec, state).action is PlannerAction.CONTINUE
+    assert bank_planner(mixed_model).decide(spec, state).action is PlannerAction.CONTINUE
     assert "overbroad" in mixed_model.calls[1][0][-1].content
 
     owner_only = dict(continuation)
@@ -1087,19 +1105,19 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     pair_model = ScriptedClient([
         text(json.dumps(owner_only)), text(json.dumps(continuation)),
     ])
-    assert Planner(pair_model, registry).decide(spec, state).action is PlannerAction.CONTINUE
+    assert bank_planner(pair_model).decide(spec, state).action is PlannerAction.CONTINUE
     assert "two distinct" in pair_model.calls[1][0][-1].content
 
     # Prose claiming IDs from lists cannot establish transmitted object URLs.
     unattested = replace(state, summaries=(summary,))
     guessed_model = ScriptedClient([text(json.dumps(continuation)) for _ in range(3)])
-    guessed = Planner(guessed_model, registry).decide(spec, unattested)
+    guessed = bank_planner(guessed_model).decide(spec, unattested)
     assert guessed.action is PlannerAction.COMPLETE
     assert guessed.proposed_outcome == "incomplete"
     assert "REVIEW" in guessed.summary
 
     ignored = ScriptedClient([text(json.dumps(unrelated)) for _ in range(3)])
-    bounded = Planner(ignored, registry).decide(spec, state)
+    bounded = bank_planner(ignored).decide(spec, state)
     assert bounded.action is PlannerAction.COMPLETE
     assert bounded.proposed_outcome == "incomplete"
     assert route.candidate_id in bounded.summary and "REVIEW" in bounded.summary
@@ -1119,7 +1137,7 @@ def test_selected_get_list_only_receives_one_case_specific_continuation():
     done_model = ScriptedClient([
         text('{"action":"complete","proposed_outcome":"achieved","summary":"verified","intents":[]}'),
     ])
-    assert Planner(done_model, registry).decide(spec, done_state).action is PlannerAction.COMPLETE
+    assert bank_planner(done_model).decide(spec, done_state).action is PlannerAction.COMPLETE
     assert len(done_model.calls) == 1
 
 
@@ -1360,7 +1378,8 @@ def test_unselected_observed_get_receives_bounded_collection_before_terminal():
         text('{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}'),
         text(json.dumps(collect)),
     ])
-    decision = Planner(model, registry, bola_list_registry=EmptyReceipts()).decide(
+    decision = Planner(model, registry, bola_routes=BANK_ROUTES,
+        bola_list_registry=EmptyReceipts()).decide(
         ObjectiveSpec("Check BOLA", constraints=RunConstraints(
             max_planner_steps_per_round=3,
         )), ExplorationState("run", bola_candidates=(route,)),
