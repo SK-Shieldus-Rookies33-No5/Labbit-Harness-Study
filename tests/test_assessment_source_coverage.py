@@ -1025,3 +1025,31 @@ def test_r9_terminal_facts_carry_coverage_keys_only_for_coverage_runs(tmp_path):
         "coverage_unfinished": sorted(items(U1, U4)), "required_work": ["review"],
         "status": "failed", "stop_reason": "planner_error",
     }
+
+
+@pytest.mark.parametrize("bad_completed", ["false", 2, 0])
+def test_selected_receipt_requires_strict_integer_completed_flag_across_revisions(
+    tmp_path, bad_completed,
+):
+    # Astra final re-review P1 (D-7): stored receipts.completed must be strict integer {0, 1}
+    # matching entry["performed"]. Text 'false' and integer 2 must fail on standalone rev 0,
+    # historical rev 0, and corrected rev 1.
+    standalone = build(tmp_path / "standalone", [sqli(SQLI_CLOSED)])
+    assert _read(standalone.copy(tmp_path, "standalone-ok"), RUN, 0).objective_outcome == "achieved"
+    bad_standalone = standalone.copy(tmp_path, f"standalone-{bad_completed}")
+    with sqlite3.connect(bad_standalone) as conn:
+        conn.execute("UPDATE receipts SET completed=? WHERE run=?", (bad_completed, RUN))
+    _assert_invalid(bad_standalone, RUN, 0)
+
+    with_corr = build(tmp_path / "corr", [sqli(SQLI_CLOSED)])
+    with_corr.store.correct(
+        RUN, with_corr.saved["id"], reason="operator note", assessment="incomplete",
+    )
+    ok_corr = with_corr.copy(tmp_path, "corr-ok")
+    assert _read(ok_corr, RUN, 0).objective_outcome == "achieved"
+    assert _read(ok_corr, RUN, 1).objective_outcome == "incomplete"
+    bad_corr = with_corr.copy(tmp_path, f"corr-{bad_completed}")
+    with sqlite3.connect(bad_corr) as conn:
+        conn.execute("UPDATE receipts SET completed=? WHERE run=?", (bad_completed, RUN))
+    for revision in (0, 1):
+        _assert_invalid(bad_corr, RUN, revision)

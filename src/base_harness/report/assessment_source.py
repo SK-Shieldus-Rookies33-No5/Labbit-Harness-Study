@@ -301,7 +301,9 @@ def _ledger_receipt(db, run, entry, rule):
         return None
     artifact, origin, attempt, claimed, completed, data = rows[0]
     _require(
-        (artifact, origin, attempt, claimed, bool(completed))
+        type(completed) is int
+        and completed in (0, 1)
+        and (artifact, origin, attempt, claimed, completed == 1)
         == (
             entry["artifact"], entry["origin"], entry["attempt"], entry["sha256"],
             entry["performed"],
