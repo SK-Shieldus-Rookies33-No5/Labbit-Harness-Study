@@ -2140,6 +2140,7 @@ class UiJobService:
                     **(
                         {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
                         if cfg.file_download is not None
+                        and cfg.scan_enabled("file_download_proof")
                         else {}
                     ),
                     **({"criteria_approval": criteria_approval} if criteria_approval else {}),

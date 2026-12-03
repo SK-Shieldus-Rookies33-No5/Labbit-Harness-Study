@@ -974,6 +974,41 @@ def test_from_env_loads_worker_profile_models_with_distinct_keys(tmp_path):
     assert cfg.model.model == "worker-model"
 
 
+def test_runtime_profile_key_is_scoped_and_not_persisted_in_config_repr(tmp_path):
+    worker, a, b, env = _profile_setup(tmp_path)
+    original_env = dict(env)
+    cfg = HarnessConfig.from_env(
+        env,
+        provider_file=worker,
+        worker_profile_provider_files={"prof_a": a, "prof_b": b},
+        worker_profile_api_key_overrides={"prof_a": "runtime-only-a"},
+    )
+    assert cfg.worker_model_for("prof_a").api_key == "runtime-only-a"
+    assert cfg.worker_model_for("prof_b").api_key == "kb"
+    assert cfg.model.api_key == "kw"
+    assert env == original_env
+    assert "runtime-only-a" not in repr(cfg)
+
+
+def test_same_profile_provider_file_keeps_distinct_runtime_keys(tmp_path):
+    worker, a, _, env = _profile_setup(tmp_path)
+    cfg = HarnessConfig.from_env(
+        env,
+        provider_file=worker,
+        worker_profile_provider_files={"prof_a": a, "prof_b": a},
+        worker_profile_api_key_overrides={"prof_a": "runtime-a", "prof_b": "runtime-b"},
+    )
+    assert cfg.worker_model_for("prof_a").api_key == "runtime-a"
+    assert cfg.worker_model_for("prof_b").api_key == "runtime-b"
+    with pytest.raises(ConfigError, match="unselected profile"):
+        HarnessConfig.from_env(
+            env,
+            provider_file=worker,
+            worker_profile_provider_files={"prof_a": a},
+            worker_profile_api_key_overrides={"prof_b": "must-not-be-used"},
+        )
+
+
 def test_identical_profile_provider_is_kept_with_its_own_provider_file(tmp_path):
     worker, _, _, env = _profile_setup(tmp_path)
     twin = _role_file(tmp_path, "twin.json", model="worker-model", key_env="KEY_W")

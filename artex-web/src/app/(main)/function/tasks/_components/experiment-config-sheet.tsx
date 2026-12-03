@@ -252,6 +252,10 @@ export function ExperimentConfigSheet({
     payload.auto_criteria = autoCriteria;
     if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
     if (coverageBola) {
+      if ((!legacyUnrestricted || scanProfilesTouched) && !scanProfiles.includes("bola_idor")) {
+        setError("BOLA 읽기 커버리지를 사용하려면 취약점 점검 유형에서 BOLA/IDOR를 선택해 주세요.");
+        return;
+      }
       if (autoCriteria || useSqlmap) {
         setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
         return;
@@ -466,7 +470,7 @@ export function ExperimentConfigSheet({
                 )}
                 {hasCustomCompletionRules && (
                   <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-                    점검 유형을 변경한다면 고급 설정의 완료 판정 기준과 필수 작업 조건도 확인하세요. 기존 규칙은 그대로 유지됩니다.
+                    점검 유형을 변경한다면 고급 설정의 완료 판정 기준도 확인하세요. 기존 규칙은 그대로 유지됩니다.
                   </p>
                 )}
               </div>
@@ -827,7 +831,7 @@ export function ExperimentConfigSheet({
                 </label>
                 <FieldDescription>
                   켜면 관찰된 GET 객체 경로마다 두 계정의 교차 조회와 검증기 기록이 있어야 달성으로 정산합니다.
-                  `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
+                  BOLA/IDOR 점검 유형을 선택해야 하며, `auto_criteria`, `sqlmap_sqli_scan`과 함께 쓸 수 없습니다.
                 </FieldDescription>
               </Field>
             </div>

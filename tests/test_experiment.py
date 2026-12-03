@@ -74,6 +74,30 @@ def mutated(**changes):
     return data
 
 
+def test_bola_coverage_requires_selected_bola_profile(tmp_path):
+    coverage = {"bola": {"methods": ["GET"]}}
+    with pytest.raises(ExperimentError, match=r"\$\.coverage_checks.*bola_idor"):
+        load_experiment(
+            write(
+                tmp_path,
+                mutated(scan_profiles=["xss_proof"], coverage_checks=coverage),
+            )
+        )
+
+    selected = load_experiment(
+        write(
+            tmp_path,
+            mutated(scan_profiles=["xss_proof", "bola_idor"], coverage_checks=coverage),
+        )
+    )
+    assert selected.scan_enabled("bola_idor")
+    assert selected.coverage_checks == coverage
+
+    legacy = load_experiment(write(tmp_path, mutated(coverage_checks=coverage)))
+    assert legacy.scan_profiles is None
+    assert legacy.coverage_checks == coverage
+
+
 def test_file_download_profile_is_strict_and_round_trips(tmp_path):
     data = mutated(
         file_download={

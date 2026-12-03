@@ -609,6 +609,12 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, criteria=criteria, auto_criteria=auto_criteria,
             private_sqlmap=private_sqlmap is not None,
         )
+        if (
+            coverage_checks is not None
+            and scan_profiles is not None
+            and "bola_idor" not in scan_profiles
+        ):
+            raise r.fail("$.coverage_checks", "requires bola_idor in scan_profiles")
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -1329,7 +1335,7 @@ def run_experiment(
             **coverage_metadata(cfg),
             **(
                 {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
-                if cfg.file_download is not None
+                if cfg.file_download is not None and cfg.scan_enabled("file_download_proof")
                 else {}
             ),
             **({"declared_auth_header": cfg.auth_header.name,
