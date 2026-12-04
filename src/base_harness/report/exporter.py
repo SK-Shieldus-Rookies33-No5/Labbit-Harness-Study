@@ -541,7 +541,85 @@ def render_report_json(
     }
     if projected := _citation_payloads(result, citations):
         payload["citations"] = projected
+    if result.contract is not None:
+        # Contract runs only, so every other run's export bytes stay as they were. The contract
+        # tally is separate from the vulnerability tally (confirmed_findings is unchanged).
+        contract = mask_export_mapping(result.contract)
+        payload["contract"] = contract
+        payload["summary"]["contract"] = contract_tally(contract)
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+
+def contract_tally(contract: Mapping[str, Any]) -> dict[str, Any]:
+    """The separate contract tally of `summary.contract` (never mixed into findings counts).
+
+    An unavailable evaluation is reported as such with its frozen item count, not as zeros."""
+    tally = dict(contract.get("summary") or {})
+    if contract.get("error"):
+        tally = {"error": contract["error"], "item_count": contract.get("item_count")}
+    return tally
+
+
+def _contract_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list[str]:
+    """Contract-check section: host verdicts over persisted traffic, apart from findings."""
+    contract = result.contract
+    if contract is None:
+        return []
+    tally = contract_tally(contract)
+    lines = [
+        "", "## 계약 점검 (host contract checks)", "",
+        f"- **카탈로그:** `{cell(contract.get('catalog_id', ''))}` "
+        f"(sha256 `{cell(contract.get('catalog_sha256', ''))}`, "
+        f"planner_claim `{cell(contract.get('planner_claim', ''))}`)",
+        f"- **입력 기준:** `{cell(contract.get('input_basis', ''))}` "
+        f"(traffic_hwm {cell(contract.get('traffic_hwm', ''))}; 저장된 마스킹 기록 기준이며 "
+        "원본 바이트에 대한 주장이 아님)",
+    ]
+    if "error" in tally:
+        lines.append(
+            f"- **채점 불가:** `{cell(tally['error'])}` — 카탈로그 항목 "
+            f"{cell(tally.get('item_count'))}개에 대한 판정 없음 (영수증 미기록, 미검증으로 정산)"
+        )
+    else:
+        lines.append(
+            "- **집계:** total {total} / pass {pass_} / fail {fail} / review {review} / "
+            "sampled {sampled} / untested {untested}".format(
+                total=tally.get("total"), pass_=tally.get("pass"), fail=tally.get("fail"),
+                review=tally.get("review"), sampled=tally.get("sampled"),
+                untested=tally.get("untested"),
+            )
+        )
+    settlement = result.settlement or {}
+    if settlement.get("planner_claim") == "incomplete_not_applied":
+        lines.append(
+            "- **계획기 종료 주장:** 계획기는 incomplete를 제안했으나 advisory 카탈로그의 모든 "
+            "항목이 닫혀 적용하지 않음 (`incomplete_not_applied`)"
+        )
+    if result.objective_outcome.value == "achieved" and "error" not in tally and (
+        tally.get("fail") or tally.get("review") == tally.get("total")
+    ):
+        lines.append(
+            "- **주의:** 목표 결과 achieved는 카탈로그 항목이 닫혔다는 뜻(목록 수행 범위)이며 "
+            "보안 판정이 아니다. FAIL 또는 REVIEW 항목을 확인하라."
+        )
+    if any(item.get("kind") == "key_omission_status" for item in contract.get("items", ())):
+        lines.append(
+            "- **재현 주의:** 키 생략 판정은 기록된 요청 쌍의 비교이며, 일회성 서버 상태(소비된 "
+            "토큰 등)나 전송 순서에 따라 재전송 결과가 달라질 수 있다."
+        )
+    for item in contract.get("items", ()):
+        pairs = (
+            f" · pairs={item.get('pairs', 0)}"
+            if item.get("kind") == "key_omission_status" else ""
+        )
+        lines.append(
+            f"- `{cell(item.get('id', ''))}` [{cell(item.get('verdict', ''))}] "
+            f"{cell(item.get('title', ''))} · {cell(item.get('kind', ''))} · "
+            f"closed={str(bool(item.get('closed'))).lower()} · "
+            f"eligible={item.get('eligible', 0)}{pairs} · violating={item.get('violating', 0)}"
+        )
+        lines.append(f"  - {cell(item.get('claim', ''))}")
+    return lines
 
 
 def _planner_terminal_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list[str]:
@@ -623,6 +701,7 @@ def render_report_markdown(
     else:
         lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
     lines.extend(impact_lines(result, cell))
+    lines.extend(_contract_lines(result, cell))
     lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")

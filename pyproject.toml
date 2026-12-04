@@ -21,6 +21,7 @@ dependencies = [
 [project.scripts]
 run-worker = "base_harness.run_worker:main"
 run-plan = "base_harness.run_plan:main"
+run-contract = "base_harness.contract_cli:main"
 run-read-server = "base_harness.read_runs:main"
 run-jobs-server = "base_harness.ui_jobs:main"
 run-xss-fire-collector = "base_harness.xss_fire.collector:main"

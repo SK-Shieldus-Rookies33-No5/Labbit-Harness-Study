@@ -840,6 +840,19 @@ def public_job_summary(
             if cfg.planner_guidance else {}
         ),
         "coverage_checks": eff.get("coverage_checks"),
+        **(
+            {
+                # Read-only in the UI: the catalog is authored offline and kept on edits.
+                "contract_checks": {
+                    "read_only": True,
+                    "catalog_id": cfg.contract_checks.catalog_id,
+                    "catalog_sha256": cfg.contract_checks.sha256,
+                    "planner_claim": cfg.contract_checks.planner_claim,
+                    "items": len(cfg.contract_checks.items),
+                }
+            }
+            if cfg.contract_checks is not None else {}
+        ),
         "output_subdir": output_subdir,
         "provider_id": _declared_id(cfg.provider_file),
         "planner_provider_id": _declared_id(cfg.planner_provider_file),
@@ -1063,8 +1076,8 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
     "provider_file", "planner_provider_file", "worker_provider_file",
     "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
-    "auto_criteria", "coverage_checks", "private_tools", "worker_profiles", "scan_profiles",
-    "planner_guidance", "required_work",
+    "auto_criteria", "coverage_checks", "contract_checks", "private_tools", "worker_profiles",
+    "scan_profiles", "planner_guidance", "required_work",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
 _UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
@@ -1430,6 +1443,10 @@ def _save_job_locked(
     _merge_worker_scope(doc, payload, stored, create_only=create_only)
     if has_coverage:
         doc["coverage_checks"] = coverage_value
+    # The contract catalog is not editable here (it is not in allowed_top, so a payload carrying
+    # it is refused above). An update keeps the stored raw section byte for byte.
+    if not create_only and "contract_checks" in stored:
+        doc["contract_checks"] = stored["contract_checks"]
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
         relpath = _resolve_ui_provider_relpath(
@@ -2572,6 +2589,13 @@ class UiJobService:
         harness: Harness | None = None
         try:
             cfg = load_job(self._experiments_dir, safe_job)
+            if cfg.contract_checks is not None:
+                # Contract runs start from run-plan only in Phase 1; this start path does not
+                # wire the host evaluator, so it refuses instead of silently ignoring the catalog.
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST, "contract_checks_unsupported",
+                    "jobs with contract_checks start from run-plan, not the jobs server",
+                )
             cfg = apply_coverage_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
             criteria_approval = auto_criteria_approval(cfg, auto_criteria)

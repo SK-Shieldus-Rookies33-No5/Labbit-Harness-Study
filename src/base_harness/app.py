@@ -14,7 +14,7 @@ import re
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -35,6 +35,7 @@ from base_harness.bola_coverage import observed_get_candidate_id, observed_post_
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
+from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.engine.runtime import _ReviewedPermission
@@ -117,7 +118,11 @@ from base_harness.run_db import (
 )
 from base_harness.safety import PatternOutputGuard
 from base_harness.scan_selection import decode_scan_profiles, scoped_snapshot
-from base_harness.settlement import SettlementStore
+from base_harness.settlement import (
+    SettlementStore,
+    contract_traffic_high_water,
+    contract_traffic_rows,
+)
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.adapters.skill import SkillDefinition
@@ -1119,6 +1124,7 @@ class Harness:
                 PostBundleProvider | None,
             ] | None
         ) = None,
+        contract_catalog: ContractCatalog | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -1152,6 +1158,11 @@ class Harness:
             raise ValueError("operator POST review book conflicts with explicit POST reviewers")
         if operator_post_reviews is not None:
             raise ValueError("operator POST review book must be supplied by a run provider")
+        if contract_catalog is not None and tools is not None:
+            raise ValueError("contract checks require default tools (tools must be None)")
+        # Frozen contract catalog of an experiment run (run-plan only). It is graded by the
+        # engine over this run's persisted traffic and never reaches a model payload.
+        self._contract_catalog = contract_catalog
         self._original_receipt_public_key = original_receipt_public_key
         self._private_sqlmap = private_sqlmap
         # Worker profiles this run may use; None means every profile on disk.
@@ -3228,12 +3239,28 @@ class Harness:
             ),
             trusted_xss_verifiers=True,
             trusted_file_download_verifiers=True,
+            contract_admission=self._contract_catalog is not None,
             sqli_binding=worker_sqli_binding,
         )
+        contract_traffic: dict[str, TrafficStore] = {}
+
+        def read_contract_rows(engine_run_id: str) -> ContractTraffic:
+            """The run's durable rows up to the current high-water mark, through the same SQL
+            reader that settlement and the archive reader replay (so the receipts reproduce)."""
+            store = contract_traffic.get("store")
+            if store is None or store.closed:
+                raise RuntimeError("run traffic store is not open")
+            path = run_dir / NAME
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("BEGIN")  # one consistent snapshot for the mark and the rows
+                mark = contract_traffic_high_water(db, engine_run_id)
+                rows = contract_traffic_rows(db, engine_run_id, mark)
+            return ContractTraffic(rows=rows, high_water=mark)
 
         def open_resources() -> Callable[[], None]:
             nonlocal active_proxy_url, proxy_guard
             traffic_store = self.open_traffic_store(run_dir / NAME)
+            contract_traffic["store"] = traffic_store
             proxy_server: HttpForwardProxy | None = None
             closed_flag = False
             close_lock = Lock()
@@ -3275,6 +3302,7 @@ class Harness:
                         return
                     closed_flag = True
                 active_proxy_url = None
+                contract_traffic.pop("store", None)
                 run_store.set_durable_sink(None)
                 run_store.cookie_sessions.discard(run_dir.name)
                 run_store.clear_run_secret_index(run_dir.name)
@@ -3316,6 +3344,10 @@ class Harness:
             operator_auth_origins=frozenset(
                 canonical_http_origin(url) for url in spec.scope.target_urls
             ),
+            contract_runner=(
+                ContractRunner(self._contract_catalog, read_contract_rows)
+                if self._contract_catalog is not None else None
+            ),
         )
 
 
@@ -3353,6 +3385,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         document_reader: Callable[[str, str], str] | None = None,
         permission_approval_mode: str = "interactive",
         model_capture: ExchangeCapture | None = None,
+        contract_runner: ContractRunner | None = None,
     ) -> None:
         super().__init__(
             planner,
@@ -3366,6 +3399,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             document_reader=document_reader,
             permission_approval_mode=permission_approval_mode,
             model_capture=model_capture,
+            contract_runner=contract_runner,
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
@@ -4046,6 +4080,7 @@ class _LoopIntentWorker:
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
+        contract_admission: bool = False,
         provider_keys: Sequence[str] = (),
         extra_secrets: Callable[[], Sequence[str]] | None = None,
         source_pin_callback: Callable[[str, str, str], None] | None = None,
@@ -4088,6 +4123,7 @@ class _LoopIntentWorker:
         self._experiment_auth_name = experiment_auth_name
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
+        self._contract_admission = contract_admission
         self._sqli_binding = sqli_binding
         self._provider_keys = provider_keys
         self._extra_secrets = extra_secrets
@@ -4308,6 +4344,7 @@ class _LoopIntentWorker:
                     ),
                     enable_budget_warnings=True,
                     enable_wrapup=True,
+                    contract_admission=self._contract_admission,
                 )
                 result = _mask_worker_result(
                     loop.run(

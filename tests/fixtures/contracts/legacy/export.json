@@ -1,0 +1,228 @@
+{
+  "schema_version": "base-harness-export-1",
+  "run_id": "run",
+  "status": "completed",
+  "stop_reason": "planner_completed",
+  "completed": false,
+  "objective_outcome": "incomplete",
+  "settlement": {
+    "reason": "planner_reported_incomplete",
+    "assessment": "incomplete",
+    "validations": {
+      "table": "valid"
+    },
+    "selected": {
+      "table": "209fce7bcef4699dd389f7d02788165cbb564fc143acc75cb6f596e944bbc5c4"
+    },
+    "receipts": [
+      {
+        "seq": 1,
+        "artifact": "table",
+        "attempt": "worker-table",
+        "origin": "run",
+        "performed": true,
+        "sha256": "209fce7bcef4699dd389f7d02788165cbb564fc143acc75cb6f596e944bbc5c4",
+        "validation": "valid"
+      }
+    ],
+    "id": "cb575523f1cf0a8d3ba888ed99348ff98e6cf2117fff89215ce0dd2f008df2ba",
+    "run": "run",
+    "criteria_hash": "687ab040aa3f4765f93e1217b41659519a14c60f196df0e846fd545777fe0694",
+    "cutoff": 1,
+    "version": "csv-summary-v2",
+    "status": "completed",
+    "stop_reason": "planner_completed",
+    "objective_outcome": "incomplete"
+  },
+  "planner_terminal": {
+    "round_index": 1,
+    "action": "complete",
+    "proposed_outcome": "incomplete",
+    "stop_reason": "finished",
+    "summary": "done"
+  },
+  "exit_code": 2,
+  "final_synthesis": "",
+  "impact_scope": {
+    "confirmed": [],
+    "potential": []
+  },
+  "synthesis_status": "not_attempted",
+  "incomplete_work": [
+    {
+      "intent_id": "inspect",
+      "round_index": 1,
+      "reason": "tool_errors",
+      "detail": "non-auth error",
+      "tool_error_count": 0
+    }
+  ],
+  "summary": {
+    "confirmed_findings": 1,
+    "review_findings": 1,
+    "authenticated_exploration_incomplete": false
+  },
+  "objective": {
+    "objective": "Inspect the API",
+    "scope": {
+      "allowed_hosts": [],
+      "allowed_paths": [],
+      "target_urls": [],
+      "notes": ""
+    },
+    "constraints": {
+      "max_rounds": 4,
+      "max_intents_per_round": 4,
+      "max_total_intents": 8,
+      "max_total_steps": 24,
+      "max_total_tool_calls": 60,
+      "min_intent_steps": 8,
+      "min_intent_tool_calls": 16,
+      "max_concurrency": 2,
+      "max_no_progress_rounds": 2,
+      "stop_on_worker_failure": false,
+      "planner_tools": [],
+      "max_planner_steps_per_round": 8,
+      "max_planner_tool_calls_per_round": 8,
+      "max_plan_chars": 32000,
+      "max_run_seconds": 1800.0,
+      "planner_round_timeout_s": 300.0,
+      "request_timeout_s": null,
+      "finalize_reserve_s": 120.0,
+      "max_permission_revisions": 1
+    },
+    "metadata": {},
+    "required_work": {},
+    "criteria": {
+      "rules": [
+        {
+          "artifact": "table",
+          "kind": "csv",
+          "required": true,
+          "allow_empty": true,
+          "columns": [
+            "name"
+          ],
+          "source": "",
+          "attempts": [],
+          "producer": "receipt"
+        }
+      ],
+      "selection": "unique"
+    },
+    "document_hashes": {}
+  },
+  "started_at": "2026-12-01T00:00:00+00:00",
+  "ended_at": "2026-12-01T00:01:00+00:00",
+  "error": "",
+  "skipped_intent_ids": [],
+  "state": {
+    "run_id": "run",
+    "round_index": 0,
+    "steps_used": 0,
+    "tool_calls_used": 0,
+    "planner_steps_used": 0,
+    "planner_tool_calls_used": 0,
+    "intents_executed": 0,
+    "no_progress_rounds": 0,
+    "decisions": [
+      {
+        "round_index": 1,
+        "action": "complete",
+        "summary": "done",
+        "intents": [],
+        "stop_reason": "finished",
+        "planner_steps": 1,
+        "planner_tool_calls": 0,
+        "permission_requests": [],
+        "permission_intents": {},
+        "proposed_outcome": "incomplete"
+      }
+    ],
+    "summaries": [],
+    "assets": [],
+    "nodes": [
+      {
+        "node_id": "objective:run",
+        "kind": "objective",
+        "label": "Inspect the API",
+        "metadata": {
+          "allowed_hosts": [],
+          "allowed_paths": [],
+          "target_urls": [],
+          "notes": ""
+        }
+      }
+    ],
+    "edges": [],
+    "activity": [],
+    "findings": [],
+    "incomplete_work": [
+      {
+        "intent_id": "inspect",
+        "round_index": 1,
+        "reason": "tool_errors",
+        "detail": "non-auth error",
+        "tool_error_count": 0
+      }
+    ],
+    "final_synthesis": "",
+    "synthesis_status": "not_attempted",
+    "assessed_outcome": null,
+    "input_candidates": [],
+    "candidate_assessments": [],
+    "bola_candidates": [],
+    "e2e_observations": []
+  },
+  "vulnerabilities": [
+    {
+      "vulnerability_id": "v1",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [],
+      "finding": {
+        "check": "api-response-fields",
+        "verdict": "FAIL",
+        "title": "Title v1",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      }
+    },
+    {
+      "vulnerability_id": "v2",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [],
+      "finding": {
+        "check": "api-response-fields",
+        "verdict": "REVIEW",
+        "title": "Title v2",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      }
+    }
+  ],
+  "evidence_snapshots": [],
+  "worker_summaries": {},
+  "exports": []
+}
