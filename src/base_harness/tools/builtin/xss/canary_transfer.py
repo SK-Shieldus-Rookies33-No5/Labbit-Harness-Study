@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from .browser_runtime import (
     _origin,
     normalize_external_static_origin,
 )
+from .http_chain import _repeat_safe_plain_get
 
 CANARY_COOKIE_NAME = "__xss_harness_canary"
 CANARY_COLLECTOR_ORIGIN = "https://harness-canary.invalid"
@@ -127,7 +128,15 @@ class _CanaryRouteGate:
             "request_limit"
             if self.requests_seen > self.max_requests
             else _browser_block_reason(
-                request,
+                # The two document URLs come from the already verified XSS
+                # chain. Allow only that exact navigation query; all other
+                # browser requests keep the queryless/declared-key gate.
+                replace(request, exact_display_or_queryless_get=False)
+                if (
+                    target == request.display_url
+                    and route.request.method == "GET"
+                    and route.request.resource_type == "document"
+                ) else request,
                 target,
                 route.request.method,
                 _origin(request.display_url),
@@ -193,7 +202,7 @@ def _validate(request: CanaryTransferRequest) -> None:
         or probe.username is not None
         or mask_url(request.baseline_url) != request.baseline_url
         or mask_url(request.probe_url) != request.probe_url
-        or target not in request.policy.repeat_safe_get_targets
+        or not _repeat_safe_plain_get(target, request.policy.repeat_safe_get_targets)
         or request.policy.url_scope_error("url", request.baseline_url) is not None
         or request.policy.url_scope_error("url", request.probe_url) is not None
     ):

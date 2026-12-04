@@ -59,14 +59,31 @@ from .sqli import SqliVerifierBinding, sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.capture_review import sqli_review_captures_tool
 from .sqli.sqlmap import sqlmap_scan_tool
+from .xss.api_spa import (
+    xss_api_spa_plan_tool,
+    xss_api_spa_verify_tool,
+    xss_spa_inspect_tool,
+)
+from .xss.admin_stored import (
+    xss_admin_stored_probe_plan_tool,
+    xss_browser_observe_admin_stored_tool,
+    xss_verify_admin_stored_tool,
+)
+from .xss.admin_page import xss_admin_page_inspect_tool
+from .xss.admin_surface import xss_admin_surface_inspect_tool
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.capability import xss_capability_tools
+from .xss.cookie_login import (
+    xss_browser_cookie_login_tool,
+    xss_cookie_session_handoff_tool,
+)
 from .xss.discovery import xss_discover_inputs_tool
 from .xss.filter_profile import xss_probe_feedback_tool
 from .xss.js_discovery import xss_js_discover_inputs_tool
 from .xss.managed_fire import xss_managed_fire_tools
 from .xss.marker_post import xss_send_marker_post_tool
 from .xss.planned_post import xss_send_planned_post_tool
+from .xss.png_attachment import xss_send_png_attachment_tool
 from .xss.probe_plan import xss_probe_plan_tool
 from .xss.reflected_dom import (
     xss_browser_probe_post_tool,
@@ -127,12 +144,21 @@ __all__ = [
     "xss_browser_observe_tool",
     "xss_browser_probe_tool",
     "xss_browser_probe_post_tool",
+    "xss_api_spa_plan_tool",
+    "xss_spa_inspect_tool",
+    "xss_admin_page_inspect_tool",
+    "xss_admin_surface_inspect_tool",
+    "xss_api_spa_verify_tool",
     "xss_capability_tools",
     "xss_verify_reflected_tool",
     "xss_verify_dom_tool",
     "xss_verify_stored_tool",
     "xss_verify_stored_generic_tool",
     "xss_browser_observe_stored_generic_tool",
+    "xss_admin_stored_probe_plan_tool",
+    "xss_browser_observe_admin_stored_tool",
+    "xss_verify_admin_stored_tool",
+    "xss_send_png_attachment_tool",
 ]
 
 
@@ -143,6 +169,7 @@ def default_tools(
     auth_store: AuthContextStore | None = None,
     credentials: Mapping[str, str] | None = None,
     login_credentials: Mapping[str, CredentialReference] | None = None,
+    xss_login_credentials: Mapping[str, CredentialReference] | None = None,
     enable_labbit_e2e_login: bool = False,
     secret_registrar: Callable[[str], None] | None = None,
     transport: httpx.BaseTransport | None = None,
@@ -151,6 +178,8 @@ def default_tools(
     xss_live_browser: bool = False,
     xss_browser_policy: PolicyConfig | None = None,
     xss_browser_observer: BrowserObserver | None = None,
+    xss_admin_browser_observer: BrowserObserver | None = None,
+    xss_admin_http_policy: PolicyConfig | None = None,
     xss_repeat_safe_target_check: Callable[[str], bool] | None = None,
     xss_stored_write_target_check: Callable[[str, str, str], bool] | None = None,
     xss_fire_public_base_url: str | None = None,
@@ -158,6 +187,7 @@ def default_tools(
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
+    browser_login_local_signer_status: bool = False,
     xss_network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
@@ -223,12 +253,24 @@ def default_tools(
                     browser_login_policy,
                     store,
                     login_credentials=login_credentials,
+                    local_signer_status=browser_login_local_signer_status,
                 )
             ]
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
         *([auth_context_handoff_tool(auth_store, store)] if auth_store is not None else []),
+        *(
+            [
+                xss_browser_cookie_login_tool(
+                    auth_store, browser_login_policy, store, xss_login_credentials,
+                ),
+                xss_cookie_session_handoff_tool(auth_store, store, xss_login_credentials),
+            ]
+            if auth_store is not None and browser_login_policy is not None
+            and xss_login_credentials
+            else []
+        ),
         *(
             [bola_pin_account_list_tool(bola_list_registry)]
             if bola_list_registry is not None
@@ -333,6 +375,9 @@ def default_tools(
         xss_verify_dom_tool(store, observations),
         *(
             [
+                xss_api_spa_plan_tool(
+                    store, repeat_safe_target_check=xss_repeat_safe_target_check,
+                ),
                 xss_browser_observe_tool(
                     store,
                     observations,
@@ -354,6 +399,27 @@ def default_tools(
                     policy=xss_browser_policy,
                     auth_store=auth_store,
                 ),
+                xss_spa_inspect_tool(
+                    store, observations, xss_browser_observer,
+                    policy=xss_browser_policy,
+                    auth_store=auth_store,
+                ),
+                xss_admin_page_inspect_tool(
+                    store, xss_browser_observer, policy=xss_browser_policy,
+                ),
+                *(
+                    [xss_admin_surface_inspect_tool(
+                        store, auth_store, xss_browser_observer,
+                        policy=xss_browser_policy,
+                    )]
+                    if auth_store is not None
+                    else []
+                ),
+                xss_api_spa_verify_tool(
+                    store, observations, xss_browser_observer,
+                    policy=xss_browser_policy,
+                    repeat_safe_target_check=xss_repeat_safe_target_check,
+                ),
                 *xss_capability_tools(
                     store,
                     observations,
@@ -365,6 +431,27 @@ def default_tools(
                     xss_browser_observer,
                     policy=xss_browser_policy,
                     auth_store=auth_store,
+                ),
+                *(
+                    [
+                        xss_admin_stored_probe_plan_tool(),
+                        xss_send_png_attachment_tool(
+                            store, limits, auth_store=auth_store,
+                            transport=transport, proxy=proxy,
+                            network_budget=xss_network_budget,
+                        ),
+                        xss_browser_observe_admin_stored_tool(
+                            store, observations, auth_store, xss_admin_http_policy,
+                            xss_browser_policy,
+                            xss_admin_browser_observer,
+                        ),
+                        xss_verify_admin_stored_tool(
+                            store, observations, auth_store, xss_admin_http_policy,
+                        ),
+                    ]
+                    if auth_store is not None and xss_admin_browser_observer is not None
+                    and xss_admin_http_policy is not None
+                    and xss_login_credentials else []
                 ),
             ]
             if xss_live_browser

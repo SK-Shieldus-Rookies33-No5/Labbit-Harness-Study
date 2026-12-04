@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import time
+from copy import copy
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -49,6 +51,13 @@ def _credential_values(headers: dict[str, str], cookies: httpx.Cookies) -> tuple
     return tuple(dict.fromkeys(value for value in values if value))
 
 
+def _canonical_uuid(value: object) -> bool:
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 @dataclass(slots=True)
 class _AuthContext:
     origin: str
@@ -60,6 +69,9 @@ class _AuthContext:
     observed_principal_id: str = ""
     run_id: str = ""
     account_id: str = ""
+    spa_storage_key: str = field(default="", repr=False)
+    spa_token_field: str = field(default="", repr=False)
+    spa_user_id: str = field(default="", repr=False)
     verified_until: float = 0.0
     invalidated: bool = False
     revalidation_pending: bool = False
@@ -68,6 +80,10 @@ class _AuthContext:
     identity_reserved_at: float = 0.0
     identity_ready: bool = False
     verified_identity_proof_id: str = ""
+    xss_cookie_session: bool = False
+    xss_credential_id: str = ""
+    xss_verification_url: str = ""
+    xss_landing_url: str = ""
     trusted_snapshot_id: str = ""
     trusted_until: datetime | None = None
     reviewed_roster_digest: str = ""
@@ -112,6 +128,138 @@ class AuthContextStore:
         self._identity_proofs: set[tuple[str, str, str]] = set()
         self._trusted_bindings_used: set[tuple[str, str, str]] = set()
         self._principal_accounts: dict[tuple[str, str, str], str] = {}
+        self._xss_cookie_contexts: dict[tuple[str, str, str], str] = {}
+        self._xss_login_counts: dict[tuple[str, str, str], int] = {}
+        self._xss_logins_in_progress: set[tuple[str, str, str]] = set()
+
+    def begin_xss_cookie_login(self, run_id: str, origin: str, credential_id: str) -> None:
+        """Reserve a bounded XSS cookie login without changing bearer account state."""
+        key = (run_id, _origin(origin), credential_id)
+        if not run_id or not credential_id:
+            raise AuthContextError("run and credential reference are required")
+        with self._lock:
+            current_id = self._xss_cookie_contexts.get(key)
+            current = self._contexts.get(current_id) if current_id else None
+            if key in self._xss_logins_in_progress:
+                raise AuthContextError("XSS cookie login already in progress")
+            if current is not None and not current.invalidated and current.verified_until > time.monotonic():
+                raise AuthContextError("verified XSS cookie session already exists")
+            if self._xss_login_counts.get(key, 0) >= 2:
+                raise AuthContextError("XSS cookie login refresh limit reached")
+            self._xss_logins_in_progress.add(key)
+
+    def finish_xss_cookie_login(self, run_id: str, origin: str, credential_id: str) -> None:
+        with self._lock:
+            self._xss_logins_in_progress.discard((run_id, _origin(origin), credential_id))
+
+    def register_xss_cookie_session(
+        self, context_id: str, *, run_id: str, origin: str, credential_id: str,
+        verification_url: str, cookies: httpx.Cookies, lease_seconds: float = 300.0,
+        landing_url: str = "",
+    ) -> None:
+        """Retain original cookie attributes after an authenticated browser GET."""
+        canonical = _origin(origin)
+        host = urlsplit(canonical).hostname or ""
+        if (
+            not context_id or not run_id or not credential_id or not cookies
+            or origin != canonical or _origin(verification_url) != canonical
+            or urlsplit(verification_url).fragment or lease_seconds <= 0
+            or (landing_url and (
+                _origin(landing_url) != canonical
+                or urlsplit(landing_url).query or urlsplit(landing_url).fragment
+            ))
+        ):
+            raise AuthContextError("invalid XSS cookie session scope")
+        copied = httpx.Cookies()
+        for cookie in cookies.jar:
+            domain = cookie.domain.lstrip(".").lower()
+            if (
+                not domain or (
+                    cookie.domain_specified and host != domain and not host.endswith("." + domain)
+                ) or (not cookie.domain_specified and domain != host)
+            ):
+                raise AuthContextError("XSS cookie domain outside approved host")
+            copied.jar.set_cookie(copy(cookie))
+        key = (run_id, canonical, credential_id)
+        with self._lock:
+            if context_id in self._contexts or key not in self._xss_logins_in_progress:
+                raise AuthContextError("XSS cookie login reservation mismatch")
+            if self._secret_observer is not None:
+                self._secret_observer(_credential_values({}, copied))
+            self._contexts[context_id] = _AuthContext(
+                origin=canonical, cookies=copied, run_id=run_id,
+                verified_until=time.monotonic() + lease_seconds,
+                xss_cookie_session=True, xss_credential_id=credential_id,
+                xss_verification_url=verification_url,
+                xss_landing_url=landing_url,
+            )
+            self._xss_cookie_contexts[key] = context_id
+            self._xss_login_counts[key] = self._xss_login_counts.get(key, 0) + 1
+
+    def acquire_xss_cookie_session(self, run_id: str, origin: str, credential_id: str) -> str:
+        key = (run_id, _origin(origin), credential_id)
+        with self._lock:
+            context_id = self._xss_cookie_contexts.get(key)
+            context = self._contexts.get(context_id) if context_id else None
+            if (
+                context is None or not context.xss_cookie_session or context.invalidated
+                or context.verified_until <= time.monotonic()
+            ):
+                raise AuthContextError("no verified XSS cookie session is available")
+            return context_id
+
+    def xss_cookie_session_scope(self, context_id: str) -> tuple[str, str, str]:
+        """Return only the verified run/origin/reference binding, never cookie data."""
+        with self._lock:
+            context = self._get(context_id)
+            if (
+                not context.xss_cookie_session or context.invalidated
+                or context.verified_until <= time.monotonic()
+                or self._xss_cookie_contexts.get((
+                    context.run_id, context.origin, context.xss_credential_id,
+                )) != context_id
+            ):
+                raise AuthContextError("no verified XSS cookie session is available")
+            return context.run_id, context.origin, context.xss_credential_id
+
+    def xss_cookie_verification_url(self, context_id: str) -> str:
+        with self._lock:
+            self.xss_cookie_session_scope(context_id)
+            return self._get(context_id).xss_verification_url
+
+    def xss_cookie_landing_url(self, context_id: str) -> str:
+        """Return the safe post-login document lead bound to this cookie session."""
+        with self._lock:
+            self.xss_cookie_session_scope(context_id)
+            return self._get(context_id).xss_landing_url
+
+    def xss_browser_cookies(self, context_id: str, url: str) -> tuple[dict[str, object], ...]:
+        """Export scoped cookie metadata to a browser without flattening Cookie headers."""
+        with self._lock:
+            context = self._get(context_id)
+            if not context.xss_cookie_session:
+                return ()
+            if (
+                context.invalidated
+                or context.verified_until <= time.monotonic()
+                or _origin(url) != context.origin
+            ):
+                raise AuthContextError("XSS browser session outside verified scope")
+            result: list[dict[str, object]] = []
+            for cookie in context.cookies.jar:
+                entry: dict[str, object] = {
+                    "name": cookie.name, "value": cookie.value,
+                    "domain": cookie.domain, "path": cookie.path,
+                    "secure": cookie.secure,
+                    "httpOnly": "HttpOnly" in cookie._rest,
+                }
+                same_site = cookie._rest.get("SameSite")
+                if isinstance(same_site, str) and same_site.lower() in {"strict", "lax", "none"}:
+                    entry["sameSite"] = same_site.title()
+                if cookie.expires is not None:
+                    entry["expires"] = cookie.expires
+                result.append(entry)
+            return tuple(result)
 
     def begin_account_login(self, run_id: str, origin: str, account_id: str) -> None:
         """Reserve one account login; one initial login and one expired-session refresh."""
@@ -203,6 +351,28 @@ class AuthContextStore:
                 or context.verified_until <= time.monotonic()):
                 raise AuthContextError("no current verified account context")
             return context_id
+
+    def acquire_spa_session(
+        self, run_id: str, origin: str, account_id: str,
+    ) -> tuple[str, str, str, str]:
+        """Return only a current same-run browser login's private SPA bootstrap metadata.
+
+        The returned context ID is opaque. Callers obtain its Bearer value with
+        ``inject`` for the exact display URL; no credential is published here.
+        """
+        with self._lock:
+            context_id = self.acquire_account(run_id, origin, account_id)
+            context = self._get(context_id)
+            if (
+                not context.spa_storage_key or not context.spa_token_field
+                or not context.spa_user_id
+                or context.spa_user_id != context.observed_principal_id
+            ):
+                raise AuthContextError("verified SPA browser session is unavailable")
+            return (
+                context_id, context.spa_storage_key,
+                context.spa_token_field, context.spa_user_id,
+            )
 
     def verified_accounts(self, run_id: str, origin: str) -> tuple[str, ...]:
         """Return account aliases with fresh, separately published contexts.
@@ -502,6 +672,9 @@ class AuthContextStore:
         principal_id: str = "",
         owned_object_ids: frozenset[str] | None = None,
         delegated_object_ids: frozenset[str] | None = None,
+        spa_storage_key: str = "",
+        spa_token_field: str = "",
+        spa_user_id: str = "",
     ) -> None:
         if not context_id or context_id in self._contexts:
             raise AuthContextError("auth context id must be nonempty and unique")
@@ -533,6 +706,16 @@ class AuthContextStore:
             raise AuthContextError(
                 "owned and delegated object inventories must both be provided or both omitted"
             )
+        spa_fields = (spa_storage_key, spa_token_field, spa_user_id)
+        if any(spa_fields) and (
+            not all(spa_fields)
+            or re.fullmatch(r"[A-Za-z0-9._-]{1,100}", spa_storage_key) is None
+            or re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{0,63}", spa_token_field) is None
+            or not _canonical_uuid(spa_user_id)
+            or not any(name.lower() == "authorization" and value.startswith("Bearer ")
+                       for name, value in normalized.items())
+        ):
+            raise AuthContextError("invalid browser SPA session metadata")
         if urlsplit(origin).path not in {"", "/"} or "?" in origin or "#" in origin:
             raise AuthContextError("Expected a bare HTTP origin")
         with self._lock:
@@ -547,6 +730,9 @@ class AuthContextStore:
                 principal_id,
                 frozenset(owned_object_ids) if owned_object_ids is not None else None,
                 frozenset(delegated_object_ids) if delegated_object_ids is not None else None,
+                spa_storage_key=spa_storage_key,
+                spa_token_field=spa_token_field,
+                spa_user_id=spa_user_id,
             )
 
     def exists(self, context_id: str) -> bool:
@@ -675,6 +861,8 @@ class AuthContextStore:
         context = self._get(context_id)
         if context.invalidated:
             raise AuthContextError("auth context was invalidated")
+        if context.xss_cookie_session and context.verified_until <= time.monotonic():
+            raise AuthContextError("XSS cookie session verification expired")
         if context.account_id and context.verified_until <= time.monotonic():
             if method != "GET" or not self.is_identity_url(context_id, url):
                 raise AuthContextError("identity GET is required before account reuse")
@@ -764,6 +952,9 @@ class AuthContextStore:
             self._identity_proofs.clear()
             self._trusted_bindings_used.clear()
             self._principal_accounts.clear()
+            self._xss_cookie_contexts.clear()
+            self._xss_login_counts.clear()
+            self._xss_logins_in_progress.clear()
 
     def _get(self, context_id: str) -> _AuthContext:
         try:

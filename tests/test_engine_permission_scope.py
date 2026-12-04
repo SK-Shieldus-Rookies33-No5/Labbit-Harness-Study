@@ -1,6 +1,8 @@
 """Worker guidance reflects approved HTTP bounds without granting more requests."""
 
+from base_harness.config import Approval
 from base_harness.engine import ExplorationEngine
+from base_harness.policy.approvals import interactive_permission_url_matches
 from base_harness.types import (
     IntentExecutionSummary,
     IntentTask,
@@ -73,8 +75,25 @@ def test_worker_receives_only_its_approved_method_path_and_shared_call_count():
     assert '"url":"https://allowed.test/notices"' in instructions
     assert '"max_calls":1' in instructions
     assert "shared across all mapped workers" in instructions
-    assert "Do not make a duplicate GET or switch to HEAD" in instructions
+    assert "scheme, host and path with varying query values" in instructions
+    assert "each marker or planned probe GET spends one approved call" in instructions
+    assert "execution scope may further restrict query parameter names" in instructions
+    assert "Do not needlessly repeat an identical GET" in instructions
+    assert "GET approval matches only that exact URL" not in instructions
     assert '"method":"HEAD"' not in instructions
+
+    # The worker guidance must agree with the policy gate: the same approved
+    # GET path accepts distinct marker/probe values, but a different path does not.
+    grant = Approval("RUN-GET", "http_request", "GET", "https://allowed.test/notices", 2)
+    assert interactive_permission_url_matches(
+        grant, "http_request", "https://allowed.test/notices?keyword=MARKER123"
+    )
+    assert interactive_permission_url_matches(
+        grant, "http_request", "https://allowed.test/notices?keyword=PROBE456"
+    )
+    assert not interactive_permission_url_matches(
+        grant, "http_request", "https://allowed.test/notices/other?keyword=MARKER123"
+    )
 
 
 def test_one_bola_candidate_permission_denial_keeps_other_workers() -> None:

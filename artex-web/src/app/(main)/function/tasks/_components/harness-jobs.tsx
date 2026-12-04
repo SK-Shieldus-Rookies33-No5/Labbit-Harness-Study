@@ -46,7 +46,7 @@ import {
   resetForExplicitNewRun,
   type StartFlowState,
 } from "@/lib/harness-jobs";
-import { workerScopeDisplay } from "@/lib/scan-profiles";
+import { workerScopeDisplay, xssCredentialsAvailable } from "@/lib/scan-profiles";
 import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
 
 import { nextProviderCatalog } from "@/lib/job-sheet";
@@ -55,6 +55,7 @@ import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
 import { PdfAnalysisControls, PdfAnalysisResult, type PdfSelection, usePdfAnalysis } from "./harness-pdf-analysis";
 import { XssFiresTab } from "../detail/_tabs/xss-fires-tab";
+import { XssCredentialSheet } from "./xss-credential-sheet";
 
 const PENDING_START_STORAGE_KEY = "labbit-harness-pending-start-v1";
 
@@ -406,6 +407,9 @@ export function HarnessJobsPanel({
                   void loadCatalogAndRuns();
                 }}
               />
+            )}
+            {selectedJob && xssCredentialsAvailable(selectedJob.worker_profiles) && (
+              <XssCredentialSheet key={selectedJob.job_id} jobId={selectedJob.job_id} />
             )}
             <Button variant="outline" size="sm" onClick={() => void loadCatalogAndRuns()} disabled={loading}>
               <RefreshCwIcon />

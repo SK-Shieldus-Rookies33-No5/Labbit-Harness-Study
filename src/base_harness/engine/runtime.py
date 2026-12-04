@@ -1290,7 +1290,27 @@ class ExplorationEngine:
                 acc.last_no_progress_candidates = None
             else:
                 candidate_key = _round_candidate_key(fit.kept)
-                if candidate_key == acc.last_no_progress_candidates:
+                round_summaries = tuple(
+                    summary for summary in acc.summaries
+                    if summary.round_index == round_index
+                )
+                xss_without_tool_evidence = (
+                    (
+                        objective_spec.metadata.get("scan_profiles") == "xss_proof"
+                        or objective_spec.metadata.get("goal_kind") == "xss_execution"
+                        or any(item.profile_id == "xss_proof" for item in fit.kept)
+                    )
+                    and bool(round_summaries)
+                    and all(
+                        summary.tool_calls == 0
+                        and not summary.tool_activities
+                        and not summary.transaction_ids
+                        for summary in round_summaries
+                    )
+                )
+                if xss_without_tool_evidence or candidate_key == acc.last_no_progress_candidates:
+                    # A zero-tool XSS round cannot become a new candidate merely because
+                    # the planner rewrote the intent name or instructions.
                     acc.no_progress_rounds += 1
                 else:
                     # A different candidate is a fallback, not another strike

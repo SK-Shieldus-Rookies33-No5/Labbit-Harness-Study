@@ -532,6 +532,76 @@ def test_finalize_called_once_on_no_progress_and_stored_without_changing_outcome
     assert order.index("final_synthesis") < order.index("engine_run_finished")
 
 
+def test_xss_rephrased_zero_tool_intents_stop_after_two_no_progress_rounds():
+    intents = tuple(
+        replace(
+            _task(f"keyword-{round_index}", 1, 0),
+            intent=f"Verify the notices keyword, attempt {round_index}",
+            task=f"Check reflected XSS for keyword, pass {round_index}",
+            instructions=f"Review the search response in pass {round_index}",
+            target="https://bank.example.test/notices?keyword=marker",
+            profile_id="xss_proof",
+        )
+        for round_index in range(1, 4)
+    )
+    planner = _FakePlanner([
+        _continue(round_index, intent)
+        for round_index, intent in enumerate(intents, 1)
+    ])
+
+    class _NarratingWorker(_FakeWorker):
+        def execute_intent(self, intent, **kwargs):
+            artifact = super().execute_intent(intent, **kwargs)
+            # A worker claim without any request or observation is not new evidence.
+            summary = replace(
+                artifact.summary,
+                discovered_assets=(f"https://bank.example.test/claimed-{intent.id}",),
+            )
+            return replace(artifact, summary=summary)
+
+    worker = _NarratingWorker()
+    events: list[EngineEvent] = []
+    spec = ObjectiveSpec(
+        "Assess reflected XSS",
+        constraints=RunConstraints(max_rounds=6, max_no_progress_rounds=2),
+        metadata={"scan_profiles": "xss_proof"},
+    )
+    result = ExplorationEngine(planner, worker).run(spec, on_event=events.append)
+
+    assert result.stop_reason is EngineStopReason.NO_PROGRESS
+    assert result.objective_outcome is ObjectiveOutcome.INCOMPLETE
+    assert result.exit_code == 2
+    assert result.state.round_index == 2
+    assert [intent.id for intent in worker.executed] == ["keyword-1", "keyword-2"]
+    assert [e.data["progressed"] for e in _events(events, EngineEventType.INTENT_COMPLETED)] == [
+        False, False,
+    ]
+    assert [work.reason for work in result.state.incomplete_work] == [
+        "no_progress", "no_progress",
+    ]
+
+
+def test_xss_new_tool_observation_still_counts_as_progress():
+    target = "https://bank.example.test/notices?keyword=marker"
+    intent = replace(_task("keyword", 1, 1), target=target, profile_id="xss_proof")
+    worker = _FakeWorker(
+        tool_calls=1,
+        activities=(ToolActivitySummary("req-1", "http_request", ToolStatus.OK, target, "200"),),
+    )
+    events: list[EngineEvent] = []
+    spec = ObjectiveSpec(
+        "Assess reflected XSS",
+        constraints=RunConstraints(max_rounds=2),
+        metadata={"scan_profiles": "xss_proof"},
+    )
+    result = ExplorationEngine(
+        _FakePlanner([_continue(1, intent), _complete()]), worker,
+    ).run(spec, on_event=events.append)
+
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+    assert _events(events, EngineEventType.INTENT_COMPLETED)[0].data["progressed"] is True
+
+
 def test_budget_stopped_worker_with_new_evidence_is_progress_and_remains_incomplete():
     from base_harness.types import IntentExecutionSummary
 

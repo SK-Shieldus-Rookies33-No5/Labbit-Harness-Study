@@ -39,9 +39,13 @@ PERMISSION_REQUEST_TOOLS: frozenset[str] = frozenset({
     "http_request", "http_send", "bola_send_normal_post_preview",
     "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
     "browser_login",
+    "xss_browser_cookie_login",
+    "xss_send_png_attachment",
 })
 # Tools whose calls the policy guard matches against interactive HTTP permissions.
-INTERACTIVE_HTTP_GUARD_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {"browser_login"}
+INTERACTIVE_HTTP_GUARD_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {
+    "browser_login", "xss_browser_cookie_login",
+}
 # Permission tools granted through the approval ledger (state-changing) instead of read grants.
 MUTATING_PERMISSION_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {"http_request"}
 
@@ -1051,6 +1055,17 @@ class ToolActivitySummary:
 
 
 @dataclass(frozen=True, slots=True)
+class XssDocumentLinkLead:
+    """Passive input-to-document-link observation; never a Finding or GET approval."""
+
+    surface_call_id: str
+    document_url: str
+    changed_query_key: str
+    input_index: int
+    requires_repeat_safe_approval: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class XssInputCandidate:
     """HTTP/HTML/JS에서 발견한 XSS 입력 후보. 발견 자체는 실행 허가나 취약점 근거가 아니다.
 
@@ -1316,6 +1331,7 @@ class IntentExecutionSummary:
     progressed: bool = False
     tool_error_count: int = 0  # ToolStatus.ERROR activity count (engine fills when 0)
     discovered_input_candidates: tuple[XssInputCandidate, ...] = ()
+    document_link_input_leads: tuple[XssDocumentLinkLead, ...] = ()
     discovered_bola_candidates: tuple[BolaApiCandidate, ...] = ()
     observed_js_captures: tuple[BolaJsCapture, ...] = ()
     completed_js_inventories: tuple[str, ...] = ()

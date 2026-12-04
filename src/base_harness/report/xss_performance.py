@@ -25,6 +25,7 @@ _BROWSER_TOOLS = {
     "xss_browser_probe",
     "xss_browser_probe_post",
     "xss_browser_observe_stored_generic",
+    "xss_browser_observe_admin_stored",
 }
 _VERIFIER_EVIDENCE_FIELDS = {
     "xss_verify_reflected": (
@@ -38,6 +39,9 @@ _VERIFIER_EVIDENCE_FIELDS = {
         "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id",
     ),
     "xss_verify_stored": (
+        "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id",
+    ),
+    "xss_verify_admin_stored": (
         "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id",
     ),
 }
@@ -169,6 +173,25 @@ def _verified_input_identity(
     name, arguments = matches[0]
     if name == "xss_verify_stored_generic":
         source = _stored_input_identity(events, arguments)
+    elif name == "xss_verify_admin_stored":
+        plans = set()
+        for row in events:
+            data = row.get("data")
+            if (row.get("event") != "tool_result" or not isinstance(data, dict)
+                or data.get("name") != "xss_admin_stored_probe_plan"
+                or data.get("status") != "ok"):
+                continue
+            try:
+                plan = json.loads(data.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(plan, dict)
+                and plan.get("probe_id") == arguments.get("probe_id")
+                and plan.get("action") in {
+                    "click_payload", "ctrl_z", "attachment_preview",
+                }):
+                plans.add(plan["action"])
+        source = ("POST", "administrator_stored_action", next(iter(plans))) if len(plans) == 1 else None
     elif name == "xss_verify_stored":
         # This verifier accepts only the account nickname JSON POST chain.
         # Use the existing stored input fingerprint family for the same sink.

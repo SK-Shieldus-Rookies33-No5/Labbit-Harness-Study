@@ -31,6 +31,12 @@ export function workerScopeOf(workerProfiles: readonly string[] | undefined | nu
     : { kind: "explicit", ids: [...workerProfiles] };
 }
 
+/** Show XSS credentials only when the declared worker scope can run xss_proof. */
+export function xssCredentialsAvailable(workerProfiles: readonly string[] | undefined | null): boolean {
+  const scope = workerScopeOf(workerProfiles);
+  return scope.kind === "unrestricted" || scope.ids.includes("xss_proof");
+}
+
 export interface WorkerScopeDisplay {
   kind: WorkerScope["kind"];
   /** Summary badge; null for a scan-only selection shown as its labels alone. */

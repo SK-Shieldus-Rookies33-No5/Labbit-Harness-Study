@@ -247,6 +247,8 @@ _PRE_REFACTOR_SHA256 = {
         "0c490b2f717b658e4ea1d9185e745b435c3a440b9cd9e77a063059c3e5199aa7",
     "profiles/workers/sqli_proof.json":
         "6a419d35aa166f241e6bc2923d136570d1a37dbc377997ba4a910ce131b9aa9d",
+    "profiles/workers/xss_proof.json":
+        "ad9a93df1c33c47b2cc1b2bf82d3029b388c5ed5cb461f4d6e1236091e390e4d",
 }
 _PLACEHOLDER = re.compile(r"\{\{(\w+)\}\}")
 _PLANNER_GUIDANCE_KEYS = ("bola_guidance", "login_guidance")
@@ -272,11 +274,11 @@ def _frozen(name: str) -> str:
 # wording change to any of these files must be reviewed and its digest updated here.
 _POST_REFACTOR_SHA256 = {
     "prompts/planner/iterative_system.md":
-        "23e41391dabaca64e4b57d44a9dcda281285018453a2c65ae789b251cd2adcc9",
+        "e5bcf9e530a9e973ba10595015e98b517127e5750f0cbc3b7b1f73d6b17b1613",
     "prompts/planner/bola_guidance.md":
         "dba2f67629bd8bc4ccc6f9be5b5687bcf57d9f1265e34eb36324e3e78a795238",
     "prompts/planner/login_guidance.md":
-        "af58cfcb909f9c465fe069da15ca38c74edf867da8498e4663141259841c1db0",
+        "7e1ef315ae06b54fb0d7824075e40610b62b33d8a5f40be3baa2aec67046dc24",
     "prompts/worker/layers/base_head.md":
         "a0be2f440af780fb79a628f004f29b84c5faa0100e799690db2ba7bb2f19891e",
     "prompts/worker/layers/base_output.md":
@@ -287,6 +289,8 @@ _POST_REFACTOR_SHA256 = {
         "b518e3aa6702b788a0ee8f8353cce77573c648e80b5be78e5f9bb12ad8e0695a",
     "profiles/workers/sqli_proof.json":
         "2c93fc8031cd0384072bb81d5be0bb3adce42e1c2dc332e7ead92bd42aa1ed9c",
+    "profiles/workers/xss_proof.json":
+        "364e21e800b855fd97af16f98d3651d1cef875abc258e5bd4a345ba03ae34856",
 }
 
 
@@ -334,18 +338,34 @@ def _rerender_planner_system(text: str) -> str:
     rendered = load_prompt(
         "planner/iterative_system.md", prompts_dir=_ROOT / "prompts", **values
     )
-    # The sqli_proof selection card (static profile text inside the schema) was reworded too.
-    old_card = json.loads(_frozen("profiles/workers/sqli_proof.json"))["selection"]
-    new_card = json.loads(_current("profiles/workers/sqli_proof.json"))["selection"]
-    for field in _CARD_FIELDS:
-        if old_card[field] == new_card[field]:
-            continue
-        rendered = _replace_once(
-            rendered,
-            json.dumps(old_card[field]),
-            json.dumps(new_card[field]),
-            f"sqli_proof card {field}",
-        )
+    # The sqli_proof and xss_proof selection cards (static profile text inside the schema) were updated.
+    for profile_file in ("profiles/workers/sqli_proof.json", "profiles/workers/xss_proof.json"):
+        old_doc = json.loads(_frozen(profile_file))
+        new_doc = json.loads(_current(profile_file))
+        old_card, new_card = old_doc["selection"], new_doc["selection"]
+        for field in _CARD_FIELDS:
+            if old_card[field] == new_card[field]:
+                continue
+            rendered = _replace_once(
+                rendered,
+                json.dumps(old_card[field]),
+                json.dumps(new_card[field]),
+                f"{profile_file} card {field}",
+            )
+    # 26a4e53 added auth_context_handoff to xss_proof's allowed_tools, which appears in its card tools.
+    old_xss_tools = json.dumps(
+        json.loads(_frozen("profiles/workers/xss_proof.json"))["selection"]["not_for"]
+    )
+    new_xss_not_for = json.dumps(
+        json.loads(_current("profiles/workers/xss_proof.json"))["selection"]["not_for"]
+    )
+    rendered = _replace_once(
+        rendered,
+        f'{new_xss_not_for}, "tools": ["http_request", "http_send"]',
+        f'{new_xss_not_for}, "tools": ["http_request", "http_send", "auth_context_handoff"]',
+        "xss_proof card tools",
+    )
+    _ = old_xss_tools
     return rendered
 
 

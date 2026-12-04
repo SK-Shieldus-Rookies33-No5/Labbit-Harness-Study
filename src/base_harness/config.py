@@ -40,7 +40,7 @@ class CredentialReference:
     """Operator-configured login credential bound to a user_id and optional origin."""
 
     credential_id: str
-    user_id: str
+    user_id: str = field(repr=False)
     password: str = field(repr=False)
     origin: str | None = None
 
@@ -94,6 +94,16 @@ def read_xss_fire_db_path() -> str:
 def read_xss_fire_public_base_url() -> str:
     """Read the collector's advertised URL for displaying issued probes."""
     return os.environ.get("LABBIT_XSS_FIRE_PUBLIC_BASE_URL", "").strip()
+
+
+def ui_xss_browser_enabled() -> bool:
+    """Only an exact operator opt-in enables UI-owned XSS browser requests."""
+    return os.environ.get("HARNESS_UI_XSS_BROWSER_ENABLED") == "1"
+
+
+def ui_xss_local_signer_status_enabled() -> bool:
+    """Separately opt in to the exact read-only local signer health request."""
+    return os.environ.get("HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED") == "1"
 
 
 def claude_code_environment() -> dict[str, str]:
@@ -296,6 +306,11 @@ class HarnessConfig:
     login_credentials: Mapping[str, CredentialReference] = field(
         default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
     )
+    # UI-entered XSS credentials are a run-local selection. Existing browser_login
+    # and BOLA tools continue to receive only login_credentials above.
+    xss_login_credentials: Mapping[str, CredentialReference] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
+    )
     enable_labbit_e2e_login: bool = field(default=False, kw_only=True)
     xss_fire_public_base_url: str = field(default="", kw_only=True)
     xss_fire_db_path: Path = field(
@@ -322,6 +337,10 @@ class HarnessConfig:
         if not isinstance(self.login_credentials, MappingProxyType):
             object.__setattr__(
                 self, "login_credentials", MappingProxyType(dict(self.login_credentials))
+            )
+        if not isinstance(self.xss_login_credentials, MappingProxyType):
+            object.__setattr__(
+                self, "xss_login_credentials", MappingProxyType(dict(self.xss_login_credentials))
             )
         if not isinstance(self.worker_profile_models, Mapping):
             raise ConfigError("worker_profile_models must be a mapping")

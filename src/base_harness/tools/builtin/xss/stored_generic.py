@@ -28,7 +28,7 @@ from .browser_runtime import (
     _url_contains_probe,
 )
 from .evidence_criteria import classify_browser_proof
-from .http_chain import _origin, _sent_at
+from .http_chain import _origin, _repeat_safe_plain_get, _sent_at
 from .verdict import XssObservationStore, bind_xss_scan_finding
 
 
@@ -235,7 +235,7 @@ def xss_browser_observe_stored_generic_tool(
             policy.url_scope_error("display_url", display_url)
             or _origin(display_url) != _origin(read_url)
             or _url_contains_probe(display_url, probe_id)
-            or display_url not in policy.repeat_safe_get_targets
+            or not _repeat_safe_plain_get(display_url, policy.repeat_safe_get_targets)
         ):
             return ToolOutput("display URL outside approved repeat-safe scope", is_error=True)
         registered_id = arguments.get("auth_context_id", "")
@@ -250,6 +250,10 @@ def xss_browser_observe_stored_generic_tool(
                 if registered_id and auth_store is not None
                 else {}
             )
+            auth_cookies = (
+                auth_store.xss_browser_cookies(registered_id, display_url)
+                if registered_id and auth_store is not None else ()
+            )
         except AuthContextError:
             return ToolOutput("browser auth context unavailable or outside scope", is_error=True)
         if registered_id and not auth_headers:
@@ -262,6 +266,7 @@ def xss_browser_observe_stored_generic_tool(
             timeout_s=min(context.timeout_s, 20),
             max_requests=60,
             auth_headers=auth_headers,
+            auth_cookies=auth_cookies,
             record_blocked_requests=True,
             require_queryless_subrequests=True,
         )

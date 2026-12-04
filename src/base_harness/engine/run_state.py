@@ -240,6 +240,10 @@ class _RunAccumulator:
         # are the private input of settlement, coverage and planning.
         self.public_findings: list[Finding] = []
         self._public_worker_findings: dict[tuple[str, str], tuple[Finding, ...]] = {}
+        self._xss_evidence_progress_only = (
+            spec.metadata.get("scan_profiles") == "xss_proof"
+            or spec.metadata.get("goal_kind") == "xss_execution"
+        )
         self.round_index = 0
         self.steps_used = 0
         self.tool_calls_used = 0
@@ -594,15 +598,29 @@ class _RunAccumulator:
                 summary.error or summary.stop_reason.value,
                 summary.tool_error_count,
             )
-        progressed = (
-            new_findings
-            or new_transactions
-            or new_assets
-            or new_discoveries
-            or new_input_candidates
-            or new_observations
-            or novel_text
-        )
+        if self._xss_evidence_progress_only or intent.profile_id == "xss_proof":
+            # An XSS worker can describe a different candidate each round without making a
+            # request.  Only new tool-backed observations count as exploration progress.
+            tool_output_seen = new_transactions or any(
+                act.status is ToolStatus.OK for act in summary.tool_activities
+            )
+            progressed = (
+                new_transactions
+                or new_observations
+                or (tool_output_seen and (
+                    new_findings or new_assets or new_discoveries or new_input_candidates
+                ))
+            )
+        else:
+            progressed = (
+                new_findings
+                or new_transactions
+                or new_assets
+                or new_discoveries
+                or new_input_candidates
+                or new_observations
+                or novel_text
+            )
         if not progressed and summary.stop_reason is StopReason.COMPLETED:
             candidate = summary.target.strip() or summary.intent.strip()
             self.add_incomplete(

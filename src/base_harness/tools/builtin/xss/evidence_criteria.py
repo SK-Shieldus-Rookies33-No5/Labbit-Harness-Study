@@ -107,6 +107,64 @@ def _simple_function_string_sink(script: str, original_value: str) -> bool:
     return assignment.fullmatch(match.group("body")) is not None
 
 
+def _first_declaration_literal(script: str, original_value: str) -> tuple[int, int] | None:
+    """Locate only a complete literal in the first top-level declaration."""
+    if any(token in script for token in ("//", "/*", "*/", "`", "\\", "<")):
+        return None
+    declaration = re.compile(
+        r"\A\s*(?:const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*"
+        rf"=[ \t]*(?P<literal>'{re.escape(original_value)}')[ \t]*;(?=\s|\Z)",
+        flags=re.DOTALL,
+    )
+    match = declaration.match(script)
+    return match.span("literal") if match is not None else None
+
+
+def is_verified_script_top_level_string_probe(
+    *, original_value: str, probe_value: str, probe_id: str,
+    baseline_html: str, probe_html: str,
+) -> bool:
+    """Verify one fixed raw/weak-escape parity probe in a raw inline script.
+
+    The browser execution signal is classified separately. A different server
+    transformation, extra marker reflection, or changed sibling script fails
+    this source-context check and remains REVIEW.
+    """
+    if (
+        not isinstance(original_value, str) or not isinstance(probe_value, str)
+        or not isinstance(probe_id, str)
+        or re.fullmatch(r"[A-Za-z0-9_-]{8,80}", original_value) is None
+        or re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{7,79}", probe_id) is None
+        or not isinstance(baseline_html, str) or not isinstance(probe_html, str)
+        or probe_value != (
+            "';window." + probe_id + "=1;//"
+            + "\\';window." + probe_id + "=1;//"
+        )
+        or baseline_html.count(original_value) != 1
+        or probe_id in baseline_html or probe_html.count(probe_id) != 2
+    ):
+        return False
+    before, after = _InlineScriptText(), _InlineScriptText()
+    before.feed(baseline_html)
+    after.feed(probe_html)
+    if len(before.scripts) != len(after.scripts):
+        return False
+    candidates = [
+        (index, script, span)
+        for index, script in enumerate(before.scripts)
+        if (span := _first_declaration_literal(script, original_value)) is not None
+    ]
+    if len(candidates) != 1:
+        return False
+    index, script, (start, end) = candidates[0]
+    if any(before.scripts[i] != after.scripts[i] for i in range(len(before.scripts)) if i != index):
+        return False
+    return any(
+        after.scripts[index] == script[:start] + "'" + rendered + "'" + script[end:]
+        for rendered in (probe_value, probe_value.replace("'", "\\'"))
+    )
+
+
 def is_verified_script_string_probe(
     *,
     original_value: str,

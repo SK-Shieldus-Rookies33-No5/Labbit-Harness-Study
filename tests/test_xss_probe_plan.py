@@ -227,6 +227,71 @@ def test_simple_single_quoted_function_string_generates_one_bounded_probe() -> N
     assert store.ids("run") == ["marker_http"]
 
 
+@pytest.mark.parametrize("declaration", ["const", "let", "var"])
+@pytest.mark.parametrize("portfolio", ["core", "expanded"])
+def test_first_top_level_js_declaration_plans_one_parity_probe(
+    declaration: str, portfolio: str,
+) -> None:
+    body = (
+        "<html><script>\n  " + declaration + " caption = '" + MARKER + "';\n"
+        "  document.getElementById('print-caption').textContent = caption;\n"
+        "  document.getElementById('print-button').addEventListener('click', "
+        "() => window.print());\n</script></html>"
+    )
+    result = _portfolio(
+        _record(body=body), budget=8 if portfolio == "expanded" else 3,
+        payload_portfolio=portfolio,
+    )
+    assert result["plan_status"] == "ready"
+    assert result["original_context"]["context"] == "script_text"
+    assert result["max_probe_requests"] == result["available_template_count"] == 1
+    probe = result["probes"][0]
+    assert probe["template_id"] == "script_single_quote_declaration_parity_variable_v1"
+    assert probe["family"] == "inline_script"
+    assert probe["variant_kind"] == "string_breakout"
+    assert probe["value"] == (
+        "';window.__xss_probe_abcdef012345=1;//"
+        "\\';window.__xss_probe_abcdef012345=1;//"
+    )
+    assert probe["expected_browser_signal"] == {
+        "dom_tag": "", "window_property": "__xss_probe_abcdef012345", "value": 1,
+    }
+    if portfolio == "core":
+        assert parse_qs(urlsplit(probe["request_arguments"]["url"]).query)["q"] == [
+            probe["value"]
+        ]
+    else:
+        assert "request_arguments" not in probe
+    assert result["xss_verdict"] == "REVIEW"
+    if (node := shutil.which("node")) is not None:
+        for injected in (probe["value"], probe["value"].replace("'", "\\'")):
+            script = re.search(
+                r"<script>(.*?)</script>", body.replace(MARKER, injected), re.DOTALL
+            )
+            assert script is not None
+            syntax = subprocess.run(
+                [node, "--check"], input=script.group(1), text=True,
+                capture_output=True, check=False, timeout=5,
+            )
+            assert syntax.returncode == 0, syntax.stderr
+
+
+@pytest.mark.parametrize("code", [
+    "const caption = 'prefix" + MARKER + "';",
+    "// preceding comment\nconst caption = '" + MARKER + "';",
+    "if (flag) {const caption = '" + MARKER + "';}",
+    "const caption = '\\" + MARKER + "';",
+    'const caption = "' + MARKER + '";',
+    "const caption = '" + MARKER + "'; const other = '" + MARKER + "';",
+])
+def test_top_level_js_declaration_ambiguous_context_stays_review(code: str) -> None:
+    result, _ = _plan(_record(body="<script>" + code + "</script>"))
+    assert result["plan_status"] == "REVIEW"
+    assert result["reason_code"] in {
+        "XSS_CONTEXT_TEMPLATE_UNAVAILABLE", "XSS_MARKER_CONTEXT_MISSING",
+    }
+
+
 @pytest.mark.parametrize("enclosing_tag", ["textarea", "title"])
 def test_raw_text_context_plans_only_matching_close_tag(enclosing_tag: str) -> None:
     body = f"<{enclosing_tag}>{MARKER}</{enclosing_tag}>"
@@ -264,6 +329,52 @@ def test_raw_text_marker_prefix_is_not_guessed_as_a_close_tag() -> None:
     )
     assert result["plan_status"] == "REVIEW"
     assert result["reason_code"] == "XSS_CONTEXT_TEMPLATE_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("portfolio,budget", [("core", 3), ("expanded", 8)])
+def test_style_text_context_plans_one_fixed_local_effect_probe(
+    portfolio: str, budget: int,
+) -> None:
+    body = f"<html><head><style>:root{{--accent: {MARKER};}}</style></head></html>"
+    result = _portfolio(
+        _record(body=body), budget=budget, payload_portfolio=portfolio,
+    )
+    assert result["plan_status"] == "ready"
+    assert result["original_context"]["context"] == "style_text"
+    assert result["available_template_count"] == 1
+    assert result["max_probe_requests"] == len(result["probes"]) == 1
+    probe = result["probes"][0]
+    assert probe["template_id"] == "style_text_img_close_variable_v1"
+    assert probe["family"] == "style_text"
+    assert probe["variant_kind"] == "style_close"
+    assert probe["value"] == (
+        '</style><img src="data:image/png;base64,AA" '
+        'onerror="window.__xss_probe_abcdef012345=1"><style>'
+    )
+    assert probe["expected_browser_signal"] == {
+        "dom_tag": "img", "window_property": "__xss_probe_abcdef012345", "value": 1,
+    }
+    if portfolio == "core":
+        assert parse_qs(urlsplit(probe["request_arguments"]["url"]).query)["q"] == [
+            probe["value"]
+        ]
+    else:
+        assert "request_arguments" not in probe
+        assert result["request_encoding"] == "source_call_marker_replacement_v1"
+    assert result["xss_verdict"] == "REVIEW"
+
+
+def test_style_text_prefix_and_ambiguous_reflection_remain_review() -> None:
+    body = f"<style>:root{{--accent:{MARKER};}}</style>"
+    prefixed, _ = _plan(
+        _record(url=TARGET + "?q=17" + MARKER, body=body.replace(MARKER, "17" + MARKER)),
+        marker_prefix="17",
+    )
+    assert prefixed["plan_status"] == "REVIEW"
+    assert prefixed["reason_code"] == "XSS_CONTEXT_TEMPLATE_UNAVAILABLE"
+    ambiguous, _ = _plan(_record(body=body + body))
+    assert ambiguous["plan_status"] == "REVIEW"
+    assert ambiguous["reason_code"] == "XSS_CONTEXT_TEMPLATE_UNAVAILABLE"
 
 
 def test_flat_numeric_function_tail_generates_balanced_top_level_probe() -> None:
@@ -732,6 +843,44 @@ def test_side_effect_safety_is_operator_configured_not_model_claimed() -> None:
     assert result["plan_status"] == "REVIEW"
     assert result["reason_code"] == "XSS_GET_SIDE_EFFECT_UNKNOWN"
     assert result["probes"] == []
+
+
+def test_linked_get_safety_check_receives_full_marker_and_probe_urls() -> None:
+    seen: list[str] = []
+
+    def exact_query_names(url: str) -> bool:
+        seen.append(url)
+        parts = urlsplit(url)
+        return parts.path == "/arbitrary/search" and all(
+            item.partition("=")[0] in {"view", "q", "lang"}
+            for item in parts.query.split("&")
+        )
+
+    store = TransactionStore()
+    store.add("run", _record())
+    tool = xss_probe_plan_tool(
+        store, linked_repeat_safe_target_check=exact_query_names,
+        id_factory=lambda: "abcdef0123456789",
+    )
+    arguments = {
+        "mode": "reflected", "marker_call_id": "marker_http",
+        "marker": MARKER, "parameter": "q",
+    }
+    context = ToolContext("run", "plan", frozenset({"marker_http"}))
+    result = json.loads(tool.handler(arguments, context).content)
+    assert result["plan_status"] == "ready"
+    assert seen[0] == URL
+    assert result["probes"][0]["request_arguments"]["url"] in seen
+
+    seen.clear()
+    store = TransactionStore()
+    store.add("run", _record(url=URL + "&action=delete"))
+    tool = xss_probe_plan_tool(
+        store, linked_repeat_safe_target_check=exact_query_names,
+    )
+    result = json.loads(tool.handler(arguments, context).content)
+    assert result["reason_code"] == "XSS_GET_SIDE_EFFECT_UNKNOWN"
+    assert seen == [URL + "&action=delete"]
 
 
 def test_stored_mode_explicitly_needs_its_evidence_contract() -> None:

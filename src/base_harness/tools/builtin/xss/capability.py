@@ -307,7 +307,7 @@ def _observed_after_http(observation: dict[str, Any], record: dict[str, Any]) ->
         observed = datetime.fromisoformat(observation.get("observed_at", ""))
     except (TypeError, ValueError):
         return False
-    return sent is not None and observed.tzinfo is not None and observed > sent
+    return sent is not None and observed.tzinfo is not None and observed >= sent
 
 
 def _observation_windows_valid(observation: dict[str, Any]) -> bool:

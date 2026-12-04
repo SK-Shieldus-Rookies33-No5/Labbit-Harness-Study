@@ -290,6 +290,33 @@ def _origin(value: Any) -> tuple[str, str, int] | None:
         return None
 
 
+def _repeat_safe_plain_get(url: str, targets: tuple[str, ...]) -> bool:
+    """Match a reviewed queryless GET by normalized origin and exact path."""
+    try:
+        requested = urlsplit(url)
+    except ValueError:
+        return False
+    origin = _origin(url)
+    if (
+        origin is None or requested.query or requested.fragment
+        or requested.username is not None or requested.password is not None
+    ):
+        return False
+    for target in targets:
+        try:
+            reviewed = urlsplit(target)
+        except ValueError:
+            continue
+        if (
+            _origin(target) == origin
+            and (reviewed.path or "/") == (requested.path or "/")
+            and not reviewed.query and not reviewed.fragment
+            and reviewed.username is None and reviewed.password is None
+        ):
+            return True
+    return False
+
+
 def _same_account_route(write_url: Any, read_url: Any, account_id: Any) -> bool:
     if not isinstance(write_url, str) or not isinstance(read_url, str):
         return False

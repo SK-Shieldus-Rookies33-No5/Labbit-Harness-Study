@@ -83,6 +83,10 @@ export interface SheetState {
   useAuthHeader: boolean;
   useFileDownload: boolean;
   replaceFileDownload: boolean;
+  useXssBrowser: boolean;
+  confirmRepeatSafeGet: boolean;
+  /** The operator changed the XSS browser toggle or repeat-safe confirmation. */
+  xssBrowserTouched: boolean;
   useSqlmap: boolean;
   /** The operator changed the SQLMap toggle or its methods. */
   sqlmapTouched: boolean;
@@ -115,6 +119,9 @@ export function initialSheetState(job: HarnessJobSummary | undefined): SheetStat
     useAuthHeader: Boolean(job?.auth_header),
     useFileDownload: Boolean(job?.file_download),
     replaceFileDownload: false,
+    useXssBrowser: Boolean(job?.xss_browser),
+    confirmRepeatSafeGet: Boolean(job?.xss_browser?.repeat_safe_get_confirmed),
+    xssBrowserTouched: false,
     useSqlmap: Boolean(sqlmap),
     sqlmapTouched: false,
     sqlmapGet: sqlmap?.methods ? sqlmap.methods.includes("GET") : true,
@@ -208,6 +215,11 @@ export function sheetFieldDefaults(
     fd_target_path: job?.file_download ? "" : "/etc/passwd",
     fd_max_depth: fieldValue(fd?.max_depth, 4),
     fd_markers: Array.isArray(fd?.expected_markers) ? fd.expected_markers.join("\n") : "",
+    xss_browser_targets: job?.xss_browser?.target_urls.join("\n") ?? "",
+    xss_browser_static_paths: job?.xss_browser?.static_paths.join("\n") ?? "",
+    xss_browser_query_paths: job?.xss_browser?.repeat_safe_query_paths.map((rule) =>
+      `${rule.path} ${rule.parameter_names.join(",")}`).join("\n") ?? "",
+    xss_browser_external_origins: job?.xss_browser?.external_static_origins.join("\n") ?? "",
     sm_approval_url: sm?.approval_url ?? "http://127.0.0.1:8080/*",
     sm_max_requests: fieldValue(sm?.max_requests, 40),
     sm_timeout_s: fieldValue(sm?.timeout_s, 540),
@@ -384,6 +396,54 @@ export function buildJobSavePayload(args: {
     return { ok: false, error: "파일 다운로드 검증 대상에 가려진 표시값([path] 등)은 쓸 수 없습니다. 실제 값을 입력해 주세요." };
   }
   Object.assign(payload, fileDownloadField);
+  const xssFieldNames = [
+    "xss_browser_targets", "xss_browser_static_paths", "xss_browser_query_paths",
+    "xss_browser_external_origins",
+  ] as const;
+  const xssDefaults = sheetFieldDefaults(job, null);
+  const xssEdited = state.xssBrowserTouched || xssFieldNames.some((key) =>
+    str(key).replace(/\r\n/g, "\n") !== xssDefaults[key]);
+  const hadXssBrowser = isEdit && Boolean(job?.xss_browser);
+  const xssAllowed = !effective || effective.includes("xss_proof");
+  // Removing xss_proof must remove its stored browser declaration in the same edit.
+  if (hadXssBrowser && !xssAllowed) {
+    payload.xss_browser = null;
+  } else if (hadXssBrowser && !xssEdited) {
+    // Omission retains the raw stored section, including options this sheet does not render.
+  } else if (!state.useXssBrowser) {
+    if (hadXssBrowser) payload.xss_browser = null;
+  } else {
+    if (!xssAllowed) {
+      return { ok: false, error: "브라우저 XSS 관찰을 사용하려면 XSS 점검 유형을 선택해 주세요." };
+    }
+    if (!state.confirmRepeatSafeGet) {
+      return { ok: false, error: "브라우저 관찰 대상의 GET 재요청이 안전한지 확인해 주세요." };
+    }
+    const targetUrls = str("xss_browser_targets").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+    if (targetUrls.length === 0) {
+      return { ok: false, error: "브라우저 관찰에 사용할 정확한 대상 URL을 하나 이상 입력해 주세요." };
+    }
+    const queryRules: { path: string; parameter_names: string[] }[] = [];
+    for (const line of str("xss_browser_query_paths").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      const [path, names, extra] = line.split(/\s+/);
+      if (!path || !names || extra) {
+        return { ok: false, error: "쿼리 GET 경로는 '/api/search keyword,page' 형식으로 한 줄씩 입력해 주세요." };
+      }
+      queryRules.push({ path, parameter_names: names.split(",").map((name) => name.trim()) });
+    }
+    // An edit can carry valid newer options that this sheet has not yet exposed.
+    const stored = job?.xss_browser as unknown as Record<string, unknown> | undefined;
+    payload.xss_browser = {
+      ...(stored ?? {}),
+      enabled: true,
+      repeat_safe_get_confirmed: true,
+      target_urls: targetUrls,
+      static_paths: str("xss_browser_static_paths").split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+      repeat_safe_query_paths: queryRules,
+      external_static_origins: str("xss_browser_external_origins")
+        .split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+    };
+  }
   Object.assign(payload, buildPrivateToolsField({
     isEdit,
     custom: keepStoredSqlmap,

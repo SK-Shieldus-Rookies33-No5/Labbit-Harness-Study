@@ -1351,7 +1351,7 @@ def test_browser_asset_paths_are_exact_and_separate_from_http_probe_scope() -> N
     assert browser_policy.url_scope_error("url", "http://example.invalid/static/js/other.js")
 
 
-def test_reflected_browser_recovery_rejects_queryful_subrequests() -> None:
+def test_reflected_browser_recovery_rejects_unapproved_queryful_subrequests() -> None:
     display_url = "https://example.invalid/search?q=probe"
     origin = ("https", "example.invalid", 443)
     recovered_path = _diagnostic_path(
@@ -1383,10 +1383,14 @@ def test_reflected_browser_recovery_rejects_queryful_subrequests() -> None:
         observed_value="probe",
         policy=policy,
         exact_display_or_queryless_get=True,
+        repeat_safe_query_rules=(("/search", ("q",)),),
     )
     assert _browser_block_reason(request, display_url, "GET", origin, "document") is None
     assert _browser_block_reason(
         request, "https://example.invalid/search?q=other", "GET", origin, "fetch"
+    ) is None
+    assert _browser_block_reason(
+        request, "https://example.invalid/search?action=write", "GET", origin, "fetch"
     ) == "query_not_allowed"
     assert _browser_block_reason(
         request, "https://example.invalid/static/logo.png?op=write", "GET", origin,
@@ -1401,6 +1405,7 @@ def test_reflected_browser_recovery_rejects_queryful_subrequests() -> None:
         observed_value="probe",
         policy=policy,
         exact_display_or_queryless_get=True,
+        repeat_safe_query_rules=(("/search", ("page",)),),
     )
     assert _browser_block_reason(
         fragment_request, "https://example.invalid/search?page=1", "GET", origin,
@@ -1409,7 +1414,7 @@ def test_reflected_browser_recovery_rejects_queryful_subrequests() -> None:
     assert _browser_block_reason(
         fragment_request, "https://example.invalid/search?page=2", "GET", origin,
         "fetch",
-    ) == "query_not_allowed"
+    ) is None
 
 
 def test_exact_versioned_font_exception_is_limited_to_get_font() -> None:
@@ -1564,11 +1569,14 @@ def test_browser_query_read_path_is_bounded_to_get_same_origin_and_exact_path() 
             allowed_hosts=("example.invalid:443",),
             allowed_url_paths=("/search",),
         ),
-        repeat_safe_query_paths=("/faqs",),
+        repeat_safe_query_rules=(("/faqs", ("keyword",)),),
         exact_display_or_queryless_get=True,
     )
     url = "https://example.invalid/faqs?keyword=probe"
     assert _browser_block_reason(request, url, "GET", origin, "fetch") is None
+    assert _browser_block_reason(
+        request, "https://example.invalid/faqs?action=delete", "GET", origin, "fetch"
+    ) == "query_not_allowed"
     assert _browser_block_reason(request, url, "POST", origin, "fetch") == "non_read_method"
     assert _browser_block_reason(
         request, "https://elsewhere.invalid/faqs?keyword=probe", "GET", origin, "fetch"

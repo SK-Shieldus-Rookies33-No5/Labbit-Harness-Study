@@ -95,6 +95,7 @@ _VERIFICATION_TOOLS = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_verify_reflected",
     "xss_verify_dom", "xss_browser_observe_stored_generic",
     "xss_verify_stored_generic", "xss_browser_observe", "xss_verify_stored",
+    "xss_browser_observe_admin_stored", "xss_verify_admin_stored",
 })
 _REQUIRED_TOOLS = frozenset({"http_request", "xss_probe_plan", "xss_browser_probe"})
 _POST_REFLECTED_CORE = frozenset({
@@ -249,6 +250,71 @@ def xss_workflow_issue(
                 if value.candidate_id == original.candidate_id
             ), None,
         ) if state is not None and original.candidate_id else None
+        admin_stored = bool(selected.intersection({
+            "xss_browser_observe_admin_stored", "xss_verify_admin_stored",
+        }))
+        if admin_stored:
+            send_tools = selected.intersection({"http_send", "xss_send_png_attachment"})
+            required = {
+                "http_request", "xss_cookie_session_handoff",
+                "xss_admin_stored_probe_plan", "xss_browser_observe_admin_stored",
+                "xss_verify_admin_stored",
+            }
+            if (len(send_tools) != 1 or "auth_context_handoff" not in selected
+                or not required.issubset(selected) or selected.intersection(
+                _VERIFICATION_TOOLS - {
+                    "xss_browser_observe_admin_stored", "xss_verify_admin_stored",
+                }
+            )):
+                return original.id, "xss_workflow_plan", (
+                    "Administrator stored proof needs one complete customer write, "
+                    "administrator read, browser action, and verifier chain."
+                )
+            if candidate is not None and (
+                candidate.method != "POST" or candidate.location not in {
+                    "form_body", "json_body", "multipart_filename",
+                } or _same_origin(candidate.url, original.target)
+                or (candidate.location == "multipart_filename")
+                != ("xss_send_png_attachment" in send_tools)
+            ):
+                return original.id, "xss_post_surface_unsupported", (
+                    "Administrator stored proof needs an observed customer POST "
+                    "on a different origin."
+                )
+            item = original if fitted is None else fitted.get(original.id)
+            if item is None or item.max_steps < 9 or item.max_tool_calls < 8:
+                return original.id, "xss_workflow_budget", (
+                    "Administrator stored proof needs at least 9 steps and 8 tool calls."
+                )
+            mapped = [
+                request for index, request in enumerate(decision.permission_requests)
+                if decision.permission_intents.get(index, ()) == (original.id,)
+            ]
+            writes = [
+                request for request in mapped
+                if request.get("tool") in send_tools
+                and request.get("method") == "POST"
+                and request.get("max_calls") == 1
+                and _same_origin_queryless(request.get("url", ""), request.get("url", ""))
+                and not _same_origin(request.get("url", ""), original.target)
+                and (candidate is None or _post_approval_matches(
+                    request.get("url", ""), candidate.url,
+                ))
+            ]
+            reads = [
+                request for request in mapped
+                if request.get("tool") == "http_request"
+                and request.get("method") == "GET"
+                and type(request.get("max_calls")) is int
+                and request["max_calls"] >= 2
+                and _same_origin_queryless(request.get("url", ""), original.target)
+            ]
+            if len(writes) != 1 or len(reads) != 1:
+                return original.id, "xss_post_approval_missing", (
+                    "One customer POST approval and one administrator GET approval "
+                    "for baseline and follow-up are required."
+                )
+            continue
         nickname_stored = bool(selected.intersection({
             "xss_browser_observe", "xss_verify_stored",
         }))

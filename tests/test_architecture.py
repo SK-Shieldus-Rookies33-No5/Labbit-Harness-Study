@@ -32,6 +32,7 @@ SHARED = {
     "auth_contract",
     "xss_workflow",
     "xss_browser_evidence",
+    "xss_png_fixture",
     "context_compaction",
     "contracts",
     "judge",

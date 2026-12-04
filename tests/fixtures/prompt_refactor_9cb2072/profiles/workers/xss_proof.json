@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "xss_proof",
+  "prompt_layers": ["base", "web_common"],
+  "allowed_tools": [
+    "http_request",
+    "http_send",
+    "http_extract",
+    "xss_discover_inputs",
+    "xss_js_discover_inputs",
+    "xss_surface_map",
+    "xss_fire_issue",
+    "xss_fire_bind",
+    "xss_fire_poll",
+    "xss_reflection_context",
+    "xss_probe_plan",
+    "xss_probe_feedback",
+    "xss_send_marker_post",
+    "xss_send_planned_post",
+    "xss_browser_probe",
+    "xss_browser_probe_post",
+    "xss_verify_reflected",
+    "xss_verify_dom",
+    "xss_browser_observe",
+    "xss_verify_stored",
+    "xss_browser_observe_stored_generic",
+    "xss_verify_stored_generic",
+    "xss_capability_plan",
+    "xss_capability_summary",
+    "report_finding"
+  ],
+  "skill_paths": ["xss-prove/SKILL.md"],
+  "selection": {
+    "purpose": "Prove or bound one XSS input with HTTP/browser evidence; optionally issue and correlate a managed delayed-fire probe.",
+    "deliverable": "A verifier-recorded XSS finding or an evidence-linked managed probe with a bounded callback status.",
+    "prerequisites": "A same-worker input candidate, required HTTP approval, and a configured browser observer or XSS fire collector.",
+    "not_for": "Using captured cookies or sessions, broad site discovery, BOLA or SQLi checks, or claiming FAIL from a callback alone."
+  }
+}

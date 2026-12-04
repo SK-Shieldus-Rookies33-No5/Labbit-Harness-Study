@@ -41,6 +41,7 @@ from .evidence_criteria import (
     classify_browser_proof,
     is_verified_script_numeric_probe,
     is_verified_script_string_probe,
+    is_verified_script_top_level_string_probe,
 )
 from .http_chain import _origin, _sent_at
 from .verdict import XssObservationStore, bind_xss_scan_finding
@@ -199,15 +200,23 @@ def _verified_script_string_probe(
     if value is None:
         return False
     try:
-        _record_input_fields(baseline)[parameter]
+        original_input = _record_input_fields(baseline)[parameter]
     except (KeyError, TypeError, ValueError):
-        return False
-    original, delimiter, _ = value.partition("';}")
-    if not delimiter:
         return False
     method = (baseline.get("request") or {}).get("method", "GET")
     baseline_html = _html(baseline, method=method)
     probe_html = _html(probe, method=method)
+    if (
+        method == "GET" and baseline_html is not None and probe_html is not None
+        and is_verified_script_top_level_string_probe(
+            original_value=original_input, probe_value=value, probe_id=marker,
+            baseline_html=baseline_html, probe_html=probe_html,
+        )
+    ):
+        return True
+    original, delimiter, _ = value.partition("';}")
+    if not delimiter:
+        return False
     return (
         baseline_html is not None
         and probe_html is not None
@@ -410,7 +419,7 @@ def _linked(
     if before_html is None or after_html is None:
         missing.append("완전한 기준·프로브 HTML 응답")
     before_at, after_at = _sent_at(baseline), _sent_at(probe)
-    if before_at is None or after_at is None or after_at <= before_at:
+    if before_at is None or after_at is None or after_at < before_at:
         missing.append("기준 요청 이후의 프로브 요청 시각")
     if not _PROBE_ID.fullmatch(probe_id):
         missing.append("유효한 프로브 식별자")
@@ -524,6 +533,12 @@ def _records(
         or probe_id not in context.evidence_ids
     ):
         return None
+    ids = store.ids(context.run_id)
+    if (
+        baseline_id not in ids or probe_id not in ids
+        or ids.index(baseline_id) >= ids.index(probe_id)
+    ):
+        return None
     baseline, probe = store.get(context.run_id, baseline_id), store.get(context.run_id, probe_id)
     if baseline is None or probe is None:
         return None
@@ -579,7 +594,7 @@ def xss_browser_probe_tool(
             return ToolOutput("HTTP probe chain incomplete: " + "; ".join(missing), is_error=True)
         baseline_url = baseline["request"]["url"]
         probe_url = probe["request"]["url"]
-        if (sent_at := _sent_at(probe)) is None or sent_at >= datetime.now(UTC):
+        if (sent_at := _sent_at(probe)) is None or sent_at > datetime.now(UTC):
             return ToolOutput("Invalid HTTP observation time", is_error=True)
         if context.scan_target and context.scan_target not in {_redacted(probe_url), probe_url}:
             return ToolOutput("Browser page differs from the scan target", is_error=True)
@@ -707,7 +722,7 @@ def xss_browser_probe_tool(
                 is_error=True,
             )
         observed_at = datetime.now(UTC)
-        if observed_at <= sent_at:
+        if observed_at < sent_at:
             return ToolOutput("browser observation predates HTTP probe", is_error=True)
         observation = {
             "source_kind": "browser_runtime",
@@ -1358,7 +1373,7 @@ def _xss_verify_tool(
                 and 1000 <= observation["observation_window_ms"] <= 10000
                 and observed_at is not None
                 and sent_at is not None
-                and observed_at > sent_at
+                and observed_at >= sent_at
             )
             if not linked:
                 missing.append("HTTP 입력·응답과 무변조 브라우저 관찰의 출처·시각 연결")

@@ -85,6 +85,7 @@ def test_browser_only_spends_budget_on_allowed_outbound_requests() -> None:
             allowed_url_paths=("/view", "/assets/app.js"),
         ),
         exact_display_or_queryless_get=True,
+        repeat_safe_query_rules=(("/view", ("item",)),),
         network_budget=budget,
     )
     origin = ("https", "site.test", 443)
@@ -144,6 +145,13 @@ def test_browser_reload_cannot_send_after_shared_budget_expires(monkeypatch) -> 
 
         def continue_(self, **kwargs) -> None:
             del kwargs
+
+        def fetch(self, **kwargs):
+            assert kwargs["max_redirects"] == 0
+            return SimpleNamespace(url=self.request.url, status=200)
+
+        def fulfill(self, **kwargs) -> None:
+            assert kwargs["response"].url == self.request.url
 
     class Response:
         status = 200

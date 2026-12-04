@@ -55,6 +55,9 @@ const XSS_FIRES_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/xss/fires$`);
 const XSS_FIRE_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/xss/fires/${XSS_FIRE_ID}$`);
 const XSS_ARTIFACT_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/xss/fires/${XSS_FIRE_ID}/artifact/(?:dom|cookies|screenshot)$`);
 const XSS_READ_ROUTES = [XSS_PROBES_ROUTE, XSS_FIRES_ROUTE, XSS_FIRE_ROUTE, XSS_ARTIFACT_ROUTE];
+const XSS_CREDENTIAL_ID = "[a-z][a-z0-9_-]{0,31}";
+const XSS_CREDENTIAL_LIST_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/xss-credentials$`);
+const XSS_CREDENTIAL_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/xss-credentials/${XSS_CREDENTIAL_ID}$`);
 const HARNESS_GET_ROUTES = [
   ASSET_OBSERVATIONS_ROUTE,
   ...XSS_READ_ROUTES,
@@ -64,6 +67,7 @@ const HARNESS_GET_ROUTES = [
   /^\/skills$/,
   /^\/worker-profiles$/,
   new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`),
+  XSS_CREDENTIAL_LIST_ROUTE,
   new RegExp(`^/starts/${HARNESS_SAFE_ID}$`),
   /^\/runs$/,
   new RegExp(`^/runs/${HARNESS_SAFE_ID}$`),
@@ -87,8 +91,8 @@ const HARNESS_POST_ROUTES = [
   HARNESS_CANCEL_ROUTE,
   HARNESS_ANALYSIS_ROUTE,
 ];
-const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
-const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
+const HARNESS_PUT_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, XSS_CREDENTIAL_ROUTE, new RegExp(`^/jobs/${HARNESS_SAFE_ID}$`), new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
+const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HARNESS_PROVIDER_KEY_ROUTE, XSS_CREDENTIAL_ROUTE, new RegExp(`^/worker-profiles/${WORKER_PROFILE_ID}$`)];
 const MAX_HARNESS_BODY_BYTES = 65_536;
 const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
 const MAX_HARNESS_ANALYSIS_BYTES = 1024;
@@ -99,7 +103,7 @@ async function proxyHarnessApi(req, res, rawPath, query) {
   if (endpoint.includes("..")) {
     return replyJsonError(res, 403, "unsafe_path", "path traversal is not allowed");
   }
-  if (ASSET_OBSERVATIONS_ROUTE.test(endpoint) || XSS_READ_ROUTES.some((pattern) => pattern.test(endpoint))) {
+  if (ASSET_OBSERVATIONS_ROUTE.test(endpoint) || XSS_CREDENTIAL_LIST_ROUTE.test(endpoint) || XSS_READ_ROUTES.some((pattern) => pattern.test(endpoint))) {
     if (req.method !== "GET") return replyJsonError(res, 405, "method_not_allowed", "GET required", { Allow: "GET" });
     if (req.url.includes("?") || req.headers["transfer-encoding"] !== undefined ||
         (req.headers["content-length"] !== undefined && req.headers["content-length"] !== "0")) {

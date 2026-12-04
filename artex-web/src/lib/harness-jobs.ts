@@ -217,6 +217,14 @@ export interface HarnessJobSummary {
   auth_header: { name: string; value_env: string } | null;
   /** 표시용 투영. 경로는 `[path]` 등으로 가려져 있어 편집 값으로 되돌려 보내지 않는다. */
   file_download: Record<string, unknown> | null;
+  xss_browser?: {
+    enabled: true;
+    repeat_safe_get_confirmed: true;
+    target_urls: string[];
+    static_paths: string[];
+    repeat_safe_query_paths: { path: string; parameter_names: string[] }[];
+    external_static_origins: string[];
+  } | null;
   private_tools: Record<string, unknown> | null;
   /** 저장본과 현재 제공자 카탈로그에서 서버가 계산한 편집 가능 여부. */
   edit_guards?: HarnessJobEditGuards;

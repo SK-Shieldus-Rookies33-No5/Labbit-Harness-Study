@@ -71,10 +71,14 @@ _XSS_VERIFIER_EVIDENCE_KEYS = {
     "xss_verify_stored_generic": (
         "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id"
     ),
+    "xss_verify_admin_stored": (
+        "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id"
+    ),
 }
 _XSS_BROWSER_TOOL_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_browser_observe",
     "xss_browser_observe_stored_generic",
+    "xss_browser_observe_admin_stored",
 })
 
 
@@ -1036,7 +1040,9 @@ class AgentLoop:
             or any(value not in state.successful_tool_names for value in ids)
             or state.successful_tool_names.get(args["observation_call_id"])
             not in (
-                {"xss_browser_probe_post"} if post_reflected else _XSS_BROWSER_TOOL_NAMES
+                {"xss_browser_probe_post"} if post_reflected else
+                {"xss_browser_observe_admin_stored"}
+                if call.name == "xss_verify_admin_stored" else _XSS_BROWSER_TOOL_NAMES
             )
         ):
             return False
@@ -1050,7 +1056,10 @@ class AgentLoop:
             allowed = {
                 "baseline_call_id": {"http_send", "xss_send_marker_post"},
                 "probe_call_id": {"http_send", "xss_send_planned_post"},
-            }.get(key, set()) if post_reflected else {"http_request", "http_send"}
+            }.get(key, set()) if post_reflected else (
+                {"http_send", "xss_send_png_attachment"} if key == "write_call_id"
+                else {"http_request"}
+            ) if call.name == "xss_verify_admin_stored" else {"http_request", "http_send"}
             if state.successful_tool_names.get(args[key]) not in allowed:
                 return False
         try:

@@ -126,10 +126,13 @@ export function ExperimentConfigSheet({
   const patch = (next: Partial<SheetState>) => setState((current) => ({ ...current, ...next }));
   const {
     scanProfiles, scanProfilesTouched, useAuthHeader, useFileDownload, replaceFileDownload,
-    useSqlmap, sqlmapGet, sqlmapPost, stopOnWorkerFailure, autoCriteria, coverageBola,
+    useXssBrowser, confirmRepeatSafeGet, useSqlmap, sqlmapGet, sqlmapPost,
+    stopOnWorkerFailure, autoCriteria, coverageBola,
   } = state;
   const setUseAuthHeader = (v: boolean) => patch({ useAuthHeader: v });
   const setUseFileDownload = (v: boolean) => patch({ useFileDownload: v });
+  const setUseXssBrowser = (v: boolean) => patch({ useXssBrowser: v, xssBrowserTouched: true });
+  const setConfirmRepeatSafeGet = (v: boolean) => patch({ confirmRepeatSafeGet: v, xssBrowserTouched: true });
   const setReplaceFileDownload = (v: boolean) => patch({ replaceFileDownload: v });
   const setUseSqlmap = (v: boolean) => patch({ useSqlmap: v, sqlmapTouched: true });
   const setSqlmapGet = (v: boolean) => patch({ sqlmapGet: v, sqlmapTouched: true });
@@ -517,6 +520,72 @@ export function ExperimentConfigSheet({
                   />
                   <FieldDescription>여러 호스트는 쉼표 또는 줄바꿈으로 구분합니다.</FieldDescription>
                 </Field>
+
+                <div className="grid gap-3 rounded-md border p-3">
+                  <label className="flex items-center gap-2 text-sm font-medium">
+                    <Checkbox checked={useXssBrowser} onCheckedChange={(checked) => setUseXssBrowser(checked === true)} />
+                    브라우저로 XSS 실행 관찰
+                  </label>
+                  <p className="text-muted-foreground text-xs">
+                    서버에서 별도로 허용한 경우에만 실행됩니다. 관찰할 GET 주소와 정적 파일 경로를 정확히 지정해야 합니다.
+                  </p>
+                  {useXssBrowser && (
+                    <>
+                      <Field>
+                        <FieldLabel htmlFor={`${formId}-xss-targets`}>반복 실행해도 안전한 GET 대상 URL</FieldLabel>
+                        <Textarea
+                          id={`${formId}-xss-targets`}
+                          name="xss_browser_targets"
+                          rows={3}
+                          defaultValue={defaults.xss_browser_targets}
+                          placeholder="https://example.test/"
+                        />
+                        <FieldDescription>같은 출처의 정확한 URL을 줄마다 하나씩 입력하세요. 검색 조건과 # 경로는 제외합니다.</FieldDescription>
+                      </Field>
+                      <Field>
+                        <FieldLabel htmlFor={`${formId}-xss-static`}>필요한 정적 파일 경로</FieldLabel>
+                        <Textarea
+                          id={`${formId}-xss-static`}
+                          name="xss_browser_static_paths"
+                          rows={3}
+                          defaultValue={defaults.xss_browser_static_paths}
+                          placeholder="/assets/app.js"
+                        />
+                        <FieldDescription>스크립트·스타일·이미지 등 정확한 경로만 허용합니다. 비우면 대상 URL만 브라우저에서 읽습니다.</FieldDescription>
+                      </Field>
+                      <Field>
+                        <FieldLabel htmlFor={`${formId}-xss-query`}>반복 실행해도 안전한 쿼리 GET 경로</FieldLabel>
+                        <Textarea
+                          id={`${formId}-xss-query`}
+                          name="xss_browser_query_paths"
+                          rows={2}
+                          defaultValue={defaults.xss_browser_query_paths}
+                          placeholder="/api/search keyword,page"
+                        />
+                        <FieldDescription>한 줄에 정확한 경로와 허용할 파라미터 이름을 입력하세요. 다른 이름의 쿼리는 차단합니다.</FieldDescription>
+                      </Field>
+                      <Field>
+                        <FieldLabel htmlFor={`${formId}-xss-external`}>외부 스타일·폰트 HTTPS 출처 (선택)</FieldLabel>
+                        <Textarea
+                          id={`${formId}-xss-external`}
+                          name="xss_browser_external_origins"
+                          rows={2}
+                          defaultValue={defaults.xss_browser_external_origins}
+                          placeholder={"https://fonts.googleapis.com\nhttps://fonts.gstatic.com"}
+                        />
+                        <FieldDescription>최대 4개의 정확한 HTTPS 출처를 줄마다 하나씩 입력합니다. 해당 출처의 스타일시트와 폰트 GET만 허용합니다.</FieldDescription>
+                      </Field>
+                      <label className="flex items-start gap-2 text-sm">
+                        <Checkbox
+                          className="mt-0.5"
+                          checked={confirmRepeatSafeGet}
+                          onCheckedChange={(checked) => setConfirmRepeatSafeGet(checked === true)}
+                        />
+                        입력한 대상 URL과 쿼리 GET 경로는 브라우저가 다시 요청해도 상태 변경이 없음을 확인했습니다.
+                      </label>
+                    </>
+                  )}
+                </div>
 
             <div className="rounded-md border p-3 grid gap-2">
               <h3 className="font-medium text-sm">점검 작업량 제한</h3>

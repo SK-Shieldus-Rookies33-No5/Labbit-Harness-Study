@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
 from collections.abc import Callable, Mapping
 from http.cookies import SimpleCookie
@@ -11,6 +12,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from base_harness.config import CredentialReference, PolicyConfig
 from base_harness.tools.auth import AuthContextError, AuthContextStore
@@ -153,6 +155,14 @@ def _safe_login_diagnostic(diagnostic: dict[str, Any], error: BrowserLoginError)
             if key in _DIAGNOSTIC_STAGES and type(value) is int
         },
         "timeout_type": cause if cause == "TimeoutError" else None,
+        "local_signer_status_reads": min(
+            16, max(0, int(diagnostic.get("local_signer_status_reads", 0)))
+        ),
+        "local_signer_status_error": (
+            diagnostic.get("local_signer_status_error")
+            if diagnostic.get("local_signer_status_error")
+            in {"request_limit", "ValueError", "OSError"} else None
+        ),
     }
     verdict_error = diagnostic.get("e2e_verdict_error")
     if (
@@ -302,9 +312,13 @@ def _form_stage(
 
 
 def _validated_submit(
-    page: Any, args: dict[str, Any], *, require_enabled: bool = True
+    page: Any, args: dict[str, Any], *, allow_disabled: bool = False,
 ) -> tuple[Any, Any]:
-    """Resolve one control and both fields with Playwright's full selector syntax."""
+    """Resolve one control and both fields with Playwright's full selector syntax.
+
+    A disabled submit may be inspected before entering credentials. It must be
+    enabled when called again before the actual click.
+    """
     submit_handles = _at_stage(
         "login_submit", lambda: page.locator(args["submit_selector"]).element_handles()
     )
@@ -339,9 +353,32 @@ def _validated_submit(
         )
     if not _at_stage("login_submit", submit.is_visible):
         raise BrowserLoginError("login_submit", "element present but not visible")
-    if require_enabled and not _at_stage("login_submit", submit.is_enabled):
+    if not allow_disabled and not _at_stage("login_submit", submit.is_enabled):
         raise BrowserLoginError("login_submit", "element is disabled")
     return submit, fields[1]
+
+
+def _enabled_submit(
+    page: Any, args: dict[str, Any], timeout_ms: int, *,
+    prevalidated_submit: Any = None,
+) -> Any:
+    """Wait briefly for form prerequisites, then recheck the submit and fields."""
+    if prevalidated_submit is None:
+        submit, _ = _validated_submit(page, args, allow_disabled=True)
+    else:
+        submit = prevalidated_submit
+    if not _at_stage("login_submit", submit.is_enabled):
+        try:
+            submit.wait_for_element_state("enabled", timeout=min(timeout_ms, 5000))
+        except Exception as exc:
+            # A reactive page may replace the control while completing its
+            # prerequisites. Only a fresh unique, form-bound, enabled control
+            # may be clicked; an unresolved disabled control never sends POST.
+            current, _ = _validated_submit(page, args, allow_disabled=True)
+            if not _at_stage("login_submit", current.is_enabled):
+                raise BrowserLoginError("login_submit", "element is disabled") from exc
+    submit, _ = _validated_submit(page, args)
+    return submit
 
 
 def _origin(url: str) -> str:
@@ -362,6 +399,24 @@ def _allowed_request(
     return method == "POST" and target == login_url
 
 
+def _local_signer_status_request(method: str, target: str, resource_type: str) -> bool:
+    """Recognize only LabbitSign's read-only, nonce-bound status fetch."""
+    if method not in {"GET", "OPTIONS"} or resource_type not in {"fetch", "xhr"}:
+        return False
+    try:
+        parts = urlsplit(target)
+        return (
+            parts.scheme == "http"
+            and parts.netloc == "127.0.0.1:18443"
+            and parts.path == "/status"
+            and parts.fragment == ""
+            and parts.username is None and parts.password is None
+            and re.fullmatch(r"nonce=[A-Za-z0-9_-]{16,128}", parts.query) is not None
+        )
+    except ValueError:
+        return False
+
+
 def _browser_login(
     args: dict[str, Any],
     policy: PolicyConfig,
@@ -372,6 +427,7 @@ def _browser_login(
     user_id: str | None = None,
     password: str | None = None,
     used_reference: bool = False,
+    local_signer_status: bool = False,
 ) -> str:
     try:
         from playwright.sync_api import sync_playwright
@@ -405,6 +461,7 @@ def _browser_login(
         "approved_posts": 0,
         "submit_started": False,
         "login_redirect_blocked": False,
+        "local_signer_status_reads": 0,
     }
     diagnostic["approved_post_count"] = 0
     diagnostic["attempted_post_count"] = 0
@@ -502,6 +559,49 @@ def _browser_login(
             def route_request(route: Any) -> None:
                 request = route.request
                 counts["requests"] += 1
+                signer_status = (
+                    local_signer_status and origin.startswith("https://")
+                    and _local_signer_status_request(
+                        request.method, request.url, request.resource_type,
+                    )
+                )
+                if signer_status:
+                    if counts["requests"] > 60 or counts["local_signer_status_reads"] >= 16:
+                        route.abort()
+                        diagnostic["local_signer_status_error"] = "request_limit"
+                        return
+                    counts["local_signer_status_reads"] += 1
+                    diagnostic["local_signer_status_reads"] = counts[
+                        "local_signer_status_reads"
+                    ]
+                    try:
+                        headers = request.headers
+                        if headers.get("origin") != origin or headers.get(
+                            "access-control-request-headers"
+                        ):
+                            raise ValueError("local status browser Origin or headers invalid")
+                        pna = headers.get("access-control-request-private-network")
+                        if pna not in {None, "true"} or (
+                            request.method != "OPTIONS" and pna is not None
+                        ) or (
+                            request.method == "OPTIONS"
+                            and headers.get("access-control-request-method") != "GET"
+                        ):
+                            raise ValueError("local status preflight invalid")
+                        from base_harness.tools.builtin.xss.local_signer_status import (
+                            fetch_local_signer_status,
+                        )
+
+                        nonce = urlsplit(request.url).query.split("=", 1)[1]
+                        status, safe_headers, body = fetch_local_signer_status(
+                            nonce, origin, method=request.method,
+                            pna_requested=pna == "true",
+                        )
+                        route.fulfill(status=status, headers=safe_headers, body=body)
+                    except (OSError, ValueError) as exc:
+                        diagnostic["local_signer_status_error"] = type(exc).__name__
+                        route.abort()
+                    return
                 if request.method == "POST":
                     counts["writes"] += 1
                     diagnostic["attempted_post_count"] = min(2, counts["writes"])
@@ -741,8 +841,8 @@ def _browser_login(
                 lambda locator: locator.fill(effective_user_id, timeout=remaining_ms()),
             ))
             if used_reference:
-                submit, password_handle = _validated_submit(
-                    page, args, require_enabled=False
+                initial_submit, password_handle = _validated_submit(
+                    page, args, allow_disabled=True,
                 )
 
                 def fill_reference_password() -> None:
@@ -765,8 +865,10 @@ def _browser_login(
                         raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
 
                 timed("login_password_input", fill_reference_password)
-                if not _at_stage("login_submit", submit.is_enabled):
-                    raise BrowserLoginError("login_submit", "element is disabled")
+                submit = _enabled_submit(
+                    page, args, remaining_ms(),
+                    prevalidated_submit=initial_submit,
+                )
             else:
                 timed("login_password_input", lambda: _form_stage(
                     page,
@@ -774,7 +876,7 @@ def _browser_login(
                     args["password_selector"],
                     lambda locator: locator.fill(effective_password, timeout=remaining_ms()),
                 ))
-                submit, _ = _validated_submit(page, args)
+                submit = _enabled_submit(page, args, remaining_ms())
             storage_key = args["storage_key"]
             token_field = args["token_field"]
             before_storage = _at_stage(
@@ -894,6 +996,30 @@ def _browser_login(
                     "session_verification",
                     "login did not produce an approved authenticated session",
                 )
+            # Keep only the observed storage key and UUID in private run memory.
+            # The access token itself is already held by AuthContextStore.
+            try:
+                spa_user_id = page.evaluate(
+                    """([key, field]) => {
+                      const value = JSON.parse(sessionStorage.getItem(key));
+                      return typeof value?.[field] === 'string' &&
+                        typeof value?.user?.id === 'string' ? value.user.id : null;
+                    }""",
+                    [selected_key, token_field],
+                )
+                if (
+                    isinstance(spa_user_id, str)
+                    and str(UUID(spa_user_id)) == spa_user_id
+                    and re.fullmatch(r"[A-Za-z0-9._-]{1,100}", selected_key)
+                    and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{0,63}", token_field)
+                ):
+                    diagnostic["_spa_browser_metadata"] = (
+                        selected_key, token_field, spa_user_id,
+                    )
+            except Exception:
+                # Other applications can have a different session shape. Login
+                # remains valid, but authenticated SPA inspection stays closed.
+                pass
             remaining_ms()
             return token
         finally:
@@ -906,6 +1032,7 @@ def browser_login_tool(
     transaction_store: TransactionStore | None = None,
     *,
     login_credentials: Mapping[str, CredentialReference] | None = None,
+    local_signer_status: bool = False,
 ) -> ToolSpec:
     """Register a browser UI login with one approved POST and run-local token handoff."""
 
@@ -1004,15 +1131,26 @@ def browser_login_tool(
                 user_id=resolved.user_id,
                 password=resolved.password,
                 used_reference=resolved.used_reference,
+                local_signer_status=local_signer_status,
             )
             if transaction_store is not None:
                 transaction_store.register_run_secrets(context.run_id, token)
+            spa_metadata = diagnostic.pop("_spa_browser_metadata", ())
+            if not (
+                isinstance(spa_metadata, tuple)
+                and len(spa_metadata) == 3
+                and all(isinstance(value, str) for value in spa_metadata)
+            ):
+                spa_metadata = ("", "", "")
             _at_stage(
                 "auth_registration",
                 lambda: auth_store.register(
                     context_id,
                     origin=origin,
                     headers={"Authorization": f"Bearer {token}"},
+                    spa_storage_key=spa_metadata[0],
+                    spa_token_field=spa_metadata[1],
+                    spa_user_id=spa_metadata[2],
                 ),
             )
         except BrowserLoginError as exc:
@@ -1078,7 +1216,8 @@ def browser_login_tool(
         "tabs or buttons, supply observed form_activation_selectors in order (up to three) "
         "to click them in one browser context before filling. A single "
         "form_activation_selector remains supported. "
-        "Use the unique form-associated submit_selector from prepare_e2e_body inspect; "
+        "Use the unique form-associated submit_selector from an available passive form "
+        "inspection (prepare_e2e_body or xss_spa_inspect); "
         "the control must be visible, enabled, and submit the form containing both fields. "
         "Derive storage_key and token_field from an observed JavaScript sessionStorage.setItem "
         "write and the shape of the value written there; a token variable name, generic "
