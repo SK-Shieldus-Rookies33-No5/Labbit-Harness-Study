@@ -202,6 +202,12 @@ def test_http_start_requests_still_cannot_declare_coverage():
 # --- shipped experiments load exactly as before ------------------------------------------------
 
 # Digests of `ExperimentConfig.to_dict()` as loaded by main@d6ad7fe (paths of the tmp tree masked).
+# basalt and spark later gained `planner_guidance: ["file_download"]` when objective keyword
+# matching was retired; their digest is taken without that one key, which is checked separately.
+ADDED_GUIDANCE = {
+    "bank-file-download-basalt": ["file_download"],
+    "bank-file-download-spark": ["file_download"],
+}
 SHIPPED = {
     "bank-file-download-basalt": "c3ef1334bcaf41d8",
     "bank-file-download-spark": "92c3a24ff3b0360d",
@@ -219,7 +225,10 @@ def test_shipped_experiments_load_exactly_as_before(tmp_path, name):
     copy = tmp_path / "experiments" / f"{name}.json"
     shutil.copyfile(ROOT / "experiments" / f"{name}.json", copy)
     cfg = load_experiment(copy)
-    dumped = json.dumps(cfg.to_dict(), sort_keys=True).replace(str(tmp_path), "<tmp>")
+    data = cfg.to_dict()
+    if name in ADDED_GUIDANCE:
+        assert data.pop("planner_guidance") == ADDED_GUIDANCE[name]
+    dumped = json.dumps(data, sort_keys=True).replace(str(tmp_path), "<tmp>")
     assert hashlib.sha256(dumped.encode()).hexdigest()[:16] == SHIPPED[name]
     declared = cfg.coverage_checks is not None
     assert declared is (name == "bank-idor-bola-coverage")

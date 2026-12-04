@@ -76,9 +76,15 @@ _TOOLS = (
     "bola_seed_account_detail", "bola_seed_account_transactions", "bola_seed_inquiry_list",
     "bola_pin_inquiry_family", "bola_pin_account_list", "bola_verify_case",
 )
-_SPEC = ObjectiveSpec("Check BOLA", constraints=RunConstraints(
-    max_planner_steps_per_round=3, min_intent_steps=0, min_intent_tool_calls=0,
-))
+# BOLA is declared, not inferred from the objective. The planner does not echo
+# planner_guidance to the model, so the frozen message bytes are unchanged.
+_SPEC = ObjectiveSpec(
+    "Check BOLA",
+    metadata={"planner_guidance": "bola"},
+    constraints=RunConstraints(
+        max_planner_steps_per_round=3, min_intent_steps=0, min_intent_tool_calls=0,
+    ),
+)
 
 
 # --- fakes (copied from the existing planner tests) ----------------------------------------

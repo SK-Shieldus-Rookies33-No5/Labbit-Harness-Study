@@ -39,6 +39,7 @@ from base_harness.settlement import COVERAGE_COLUMNS, SettlementStore, digest
 from base_harness.types import (
     BolaApiCandidate,
 )
+from base_harness.worker_profiles import load_snapshot
 
 
 class ReplayWorker:
@@ -49,11 +50,14 @@ class ReplayWorker:
         return self.artifacts[intent.id]
 
 
-def run_engine(tmp_path, workers, spec=None, *, run_id="job"):
+def run_engine(tmp_path, workers, spec=None, *, run_id="job", snapshot=None):
+    """`snapshot` defaults to every profile on disk, as the production planner exposes."""
     artifacts = {w.intent_id: w.artifact() for w in workers}
     plan = decisions(*(task(w.intent_id) for w in workers), completions=2)
     manager = RunManager(
-        ExplorationEngine(ScriptedPlanner(plan), ReplayWorker(artifacts)),
+        ExplorationEngine(
+            ScriptedPlanner(plan, snapshot or load_snapshot()), ReplayWorker(artifacts),
+        ),
         out_dir=tmp_path / "out",
         on_run_complete=lambda r, p: (_write_engine_reports(r, p), ""),
     )
@@ -286,7 +290,8 @@ def test_p1_legacy_bola_unfinished_work_still_blocks_a_sqli_only_run(tmp_path):
 
     leader = LeadWorker("wc")
     spec = declared(metadata={"planner_guidance": "bola"})
-    _, decision, store = run_engine(tmp_path, [leader, *w[1:]], spec)
+    # The legacy BOLA gate needs a known snapshot that can dispatch bola_idor.
+    _, decision, store = run_engine(tmp_path, [leader, *w[1:]], spec, snapshot=load_snapshot())
     assert decision["assessment"] == "incomplete"
     assert "lead-1" in decision["unfinished"]
     # The SQLi side is closed and agrees with its receipt.

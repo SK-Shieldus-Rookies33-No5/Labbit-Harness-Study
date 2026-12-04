@@ -370,8 +370,9 @@ def test_decide_with_every_domain_guidance_fits_round_budget():
         ),
     )
     spec = ObjectiveSpec(
-        "BOLA, SQLi and file download review. " + _OBJECTIVE,
-        required_work={"document": ("unread",)}, metadata={"file_download": "configured"},
+        _OBJECTIVE,
+        required_work={"document": ("unread",)},
+        metadata={"planner_guidance": "bola,sqli", "file_download": "configured"},
     )
     # 15,400 since the 2026-12-03 merge of origin/main: its managed-fire XSS guidance added
     # about 340 tokens of fixed cost, which no longer fits the 15,000 used elsewhere here.

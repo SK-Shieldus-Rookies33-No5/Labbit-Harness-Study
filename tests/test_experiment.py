@@ -1600,12 +1600,61 @@ def test_planner_guidance_schema_validation_and_propagation(tmp_path):
 
 
 def test_lab_sqli_one_api_general_uses_planner_guidance_without_sqli_objective_keywords():
-    from base_harness.planner.iterative import _SQLI_OBJECTIVE
-
+    # The objective is never parsed for guidance; the declaration alone requests the pack.
+    # The neutral-wording check for shipped experiments lives in the test below.
     for filename in ("lab-sqli-one-api.json",):
         cfg = load_experiment(ROOT / "experiments" / filename)
         assert cfg.planner_guidance == ("sqli",)
-        assert _SQLI_OBJECTIVE.search(cfg.objective) is None
+
+
+# Experiments whose objective used to switch guidance on through keyword matching. The
+# objective is no longer read, so each declares the family it exercises.
+FORMER_KEYWORD_EXPERIMENTS = {
+    "bank-file-download-basalt.json": ("file_download",),
+    "bank-file-download-spark.json": ("file_download",),
+    "stage-file-download.json": ("file_download",),
+    "lab-sqli-branches.json": ("sqli",),
+    "stage-sqli.json": ("sqli",),
+    "lab-xss-security-tips.json": ("xss",),
+    "probe-sol-xss.json": ("xss",),
+    "stage-xss.json": ("xss",),
+    "bank-skill-checks.json": ("bola", "xss", "sqli", "file_download"),
+    "stage-bola.json": ("bola",),
+}
+
+
+def _load_shipped(tmp_path, filename):
+    path = ROOT / "experiments" / filename
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if "private_tools" in raw:
+        stub = tmp_path / "sqlmap.py"
+        stub.write_text("# fixture\n", encoding="utf-8")
+        raw["private_tools"]["sqlmap_sqli_scan"]["executable"] = str(stub)
+        path = write(tmp_path, raw, filename)
+    return raw, load_experiment(path)
+
+
+@pytest.mark.parametrize(("filename", "expected"), sorted(FORMER_KEYWORD_EXPERIMENTS.items()))
+def test_former_keyword_experiments_declare_the_family_they_exercise(
+    tmp_path, filename, expected
+):
+    _raw, cfg = _load_shipped(tmp_path, filename)
+    assert cfg.planner_guidance == expected
+
+
+@pytest.mark.parametrize(
+    "filename",
+    sorted(path.name for path in (ROOT / "experiments").glob("*.json")),
+)
+def test_shipped_experiments_declare_only_families_they_can_dispatch(tmp_path, filename):
+    from base_harness.types import PLANNER_GUIDANCE_PROFILE
+
+    raw, cfg = _load_shipped(tmp_path, filename)
+    profiles = raw.get("worker_profiles")
+    for family in cfg.planner_guidance:
+        assert profiles is None or PLANNER_GUIDANCE_PROFILE[family] in profiles, (
+            filename, family,
+        )
 
 
 @pytest.mark.parametrize(

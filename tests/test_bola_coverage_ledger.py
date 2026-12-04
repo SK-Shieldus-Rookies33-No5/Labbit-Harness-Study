@@ -101,7 +101,9 @@ RULE = Rule(
 DECLARED = ObjectiveSpec(
     NEUTRAL, criteria=Criteria((RULE,)), metadata={"coverage_scope": SCOPE_TEXT},
 )
-UNDECLARED = ObjectiveSpec("Check BOLA on account routes")
+UNDECLARED = ObjectiveSpec(
+    "Check BOLA on account routes", metadata={"planner_guidance": "bola"},
+)
 UNIT = coverage_unit_id("bola", ["GET", ORIGIN, "/api/accounts/{object}", []])
 
 

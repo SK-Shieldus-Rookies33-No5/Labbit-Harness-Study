@@ -11,14 +11,16 @@ import copy
 import hashlib
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
 from dataclasses import field as dc_field
 from enum import Enum, StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from base_harness.settlement import (
+    COVERAGE_PRODUCER,
     XSS_EXECUTION_ARTIFACT,
     XSS_EXECUTION_COLUMNS,
     Criteria,
@@ -728,6 +730,121 @@ def declared_planner_guidance(metadata: Mapping[str, str]) -> frozenset[str]:
     return frozenset(
         item for part in raw.split(",") if (item := part.strip()) in _PLANNER_GUIDANCE_FAMILY_SET
     )
+
+
+# The specialist worker profile each guidance family plans work for. A family's guidance is
+# never shown to a run that cannot dispatch this profile (the capability ceiling).
+PLANNER_GUIDANCE_PROFILE: Mapping[str, str] = MappingProxyType({
+    "bola": "bola_idor",
+    "xss": "xss_proof",
+    "sqli": "sqli_proof",
+    "file_download": "file_download_proof",
+})
+SCAN_PROFILES_METADATA_KEY = "scan_profiles"
+# Structured marker set by run_plan/ui_jobs when the experiment configures file_download.
+FILE_DOWNLOAD_METADATA_KEY = "file_download"
+FILE_DOWNLOAD_METADATA_VALUE = "configured"
+# Declared coverage ledger artifact -> the specialist profile that alone can close its units.
+COVERAGE_REQUIRED_PROFILE: Mapping[str, str] = MappingProxyType({
+    "coverage_bola": "bola_idor",
+    "coverage_sqli": "sqli_proof",
+})
+
+
+def scan_profile_ids(metadata: Mapping[str, str]) -> frozenset[str]:
+    """Profiles of a scan-only selection (`metadata.scan_profiles`); empty otherwise."""
+    raw = metadata.get(SCAN_PROFILES_METADATA_KEY, "")
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def planner_guidance_dispatchable(
+    family: str, metadata: Mapping[str, str], profile_ids: Collection[str] | None,
+) -> bool:
+    """Whether the run can dispatch the family's specialist profile (the capability ceiling).
+
+    `profile_ids` is the profile set of the run's capability snapshot. None means the caller
+    does not know it; an unknown set never establishes dispatchability. A scan-only selection
+    that leaves the profile out rules the family out as well."""
+    if profile_ids is None:
+        return False
+    profile = PLANNER_GUIDANCE_PROFILE[family]
+    selected = scan_profile_ids(metadata)
+    if selected and profile not in selected:
+        return False
+    return profile in profile_ids
+
+
+def run_planner_guidance(
+    spec: ObjectiveSpec, profile_ids: Collection[str] | None,
+) -> frozenset[str]:
+    """Guidance families this run requests for its whole lifetime, limited to what it can dispatch.
+
+    A family is requested by a structured signal only: the planner_guidance declaration, a
+    scan-only profile selection, or the family's structural configuration (BOLA coverage rule,
+    verifier criterion, goal or browser marker, file_download block). `spec.objective` is never
+    read, so wording, negation and profile ids written in prose have no effect."""
+    metadata = spec.metadata
+    requested = set(declared_planner_guidance(metadata))
+    selected = scan_profile_ids(metadata)
+    requested.update(
+        family for family, profile in PLANNER_GUIDANCE_PROFILE.items() if profile in selected
+    )
+    producers = {rule.producer for rule in spec.criteria.rules}
+    if any(
+        rule.producer == COVERAGE_PRODUCER and rule.artifact == "coverage_bola"
+        for rule in spec.criteria.rules
+    ):
+        requested.add("bola")
+    if (
+        metadata.get("goal_kind") == "xss_execution"
+        or metadata.get("xss_browser") == "enabled"
+        or "xss_verifier" in producers
+    ):
+        requested.add("xss")
+    if (
+        metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
+        or "file_download_verifier" in producers
+    ):
+        requested.add("file_download")
+    return frozenset(
+        family for family in requested
+        if planner_guidance_dispatchable(family, metadata, profile_ids)
+    )
+
+
+def undispatchable_coverage(
+    spec: ObjectiveSpec, profile_ids: Collection[str] | None,
+) -> tuple[tuple[str, str], ...]:
+    """Declared coverage ledgers whose closing profile the run cannot dispatch.
+
+    Returns (artifact, profile) pairs, sorted. Such a ledger is an obligation no worker of the
+    run can close, so a run must be rejected before planning rather than carry it. An unknown
+    profile set (None) is no evidence of the closing profile: every declared ledger is listed."""
+    selected = scan_profile_ids(spec.metadata)
+    missing = {
+        (rule.artifact, COVERAGE_REQUIRED_PROFILE[rule.artifact])
+        for rule in spec.criteria.rules
+        if rule.producer == COVERAGE_PRODUCER and rule.artifact in COVERAGE_REQUIRED_PROFILE
+        and (
+            profile_ids is None
+            or COVERAGE_REQUIRED_PROFILE[rule.artifact] not in profile_ids
+            or (selected and COVERAGE_REQUIRED_PROFILE[rule.artifact] not in selected)
+        )
+    }
+    return tuple(sorted(missing))
+
+
+def require_dispatchable_coverage(
+    spec: ObjectiveSpec, profile_ids: Collection[str] | None,
+) -> None:
+    """Reject a declared coverage ledger the run's capability snapshot cannot close.
+
+    None (the caller cannot show its profile set) is refused like a set without the profile."""
+    missing = undispatchable_coverage(spec, profile_ids)
+    if missing:
+        detail = ", ".join(f"{artifact} needs {profile}" for artifact, profile in missing)
+        known = "" if profile_ids is not None else " (the planner exposes no capability snapshot)"
+        raise ValueError(f"declared coverage cannot be dispatched in this run{known}: {detail}")
 
 
 @dataclass(frozen=True, slots=True)

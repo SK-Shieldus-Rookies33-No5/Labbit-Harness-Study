@@ -281,7 +281,7 @@ def test_sqli_profile_contract_and_endpoint_sample_rules_present():
     assert "response contract" in guidance
     assert "reassigning the same profile with different sample values" in guidance
     assert verdict in DEFAULT_SYSTEM_PROMPT
-    spec = ObjectiveSpec("check SQLi")
+    spec = ObjectiveSpec("check the search endpoint", metadata={"planner_guidance": "sqli"})
     messages = build_decision_messages(
         spec, ExplorationState(run_id="r1"), _registry(), LoopLimits(), 1,
         compute_budgets(spec, ExplorationState(run_id="r1"), None, None, None),
@@ -315,7 +315,7 @@ def test_live_sqli_tasks_delegate_profile_and_name_blind_tools():
     assert "Assign live HTTP SQLi verification to the SQLi proof profile." in guidance
     assert "include blind_sqli_plan" not in guidance
     assert "in tools" not in guidance
-    spec = ObjectiveSpec("check SQL injection")
+    spec = ObjectiveSpec("check the login endpoint", metadata={"planner_guidance": "sqli"})
     state = ExplorationState(run_id="r1")
     budgets = compute_budgets(spec, state, None, None, None)
     messages = build_decision_messages(spec, state, _registry(), LoopLimits(), 1, budgets)

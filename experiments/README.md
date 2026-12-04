@@ -1,6 +1,6 @@
 # experiments/ — 실험 설정(입력 전용)
 
-수정 일시: 2026-12-03 01:14 KST (UTC+09:00)
+수정 일시: 2026-12-04 10:30 KST (UTC+09:00)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
@@ -34,7 +34,7 @@
 | `worker_profile_provider_files` | | `{profile_id: provider-1 경로}`. 워커 프로필별로 모델을 달리 쓴다(아래 「프로필별 워커 모델」). 최대 32개, id는 `[A-Za-z0-9_-]{1,64}`, `reporting_audit`는 예약어. 경로는 JSON 기준 상대 경로 |
 | `coverage_checks` | | 커버리지 정산 선언. 받는 값은 `{"bola": {"methods": ["GET"]}}` 하나다(아래 「커버리지 점검 선언」) |
 | `worker_profiles` | | 이 실행이 쓸 워커 프로필 ID 목록. 두 가지로 쓰인다. (1) `general`을 포함하면(예: `["general", "sqli_proof"]`) 플래너에 실리는 프로필 카드와 `profile_id` 허용 값만 이 목록으로 줄어든다. (2) `general` 없이 점검 프로필(`xss_proof`, `sqli_proof`, `bola_idor`, `file_download_proof`)만 1~4개 적으면 스캔 전용 실행이 된다: 선택한 점검의 프로필과 도구만 실리고, 목표에 "선택한 점검만 수행" 문장이 덧붙으며, 선택한 점검마다 스캔 도구 결과가 있어야 완료된다. `coverage_checks.bola`는 `bola_idor`를 목록에 요구한다. `general`을 포함한 목록에서는 `private_tools.sqlmap_sqli_scan`이 `sqli_proof`, `file_download`가 `file_download_proof`, `worker_profile_provider_files`의 키가 그 프로필을 요구한다. 생략하면 모든 프로필을 쓴다. 이전 이름 `scan_profiles`는 읽을 때만 같은 뜻으로 받아들이고, 둘을 함께 쓰면 오류다 |
-| `planner_guidance` | | 반복 플래너에 명시적으로 주입할 도메인 가이드 목록(`["bola"]`, `["xss"]`, `["sqli"]`, `["file_download"]` 중 중복 없는 1개 이상). `objective` 문구에 취약점 키워드를 적지 않고도 첫 라운드부터 해당 `*_guidance`를 활성화할 때 사용한다 |
+| `planner_guidance` | | 반복 플래너에 명시적으로 주입할 도메인 가이드 목록(`["bola"]`, `["xss"]`, `["sqli"]`, `["file_download"]` 중 중복 없는 1개 이상). 스캔 전용 선택과 구조 설정(`coverage_checks.bola`, `file_download`, XSS 실행 목표) 밖에서 첫 라운드부터 해당 `*_guidance`와 `messages[0]` 도메인 절차를 싣는 유일한 방법이다. `objective` 문구는 읽지 않으므로 취약점 이름·부정("SQLi 제외")·프로필 ID를 적어도 가이드가 켜지거나 꺼지지 않는다. 가이드는 그 도메인의 전문 프로필(`bola_idor`, `xss_proof`, `sqli_proof`, `file_download_proof`)을 배정할 수 있는 실행에만 실린다 |
 | `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 

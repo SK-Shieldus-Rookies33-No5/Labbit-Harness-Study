@@ -93,6 +93,7 @@ from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
     PLANNER_GUIDANCE_FAMILIES,
     PLANNER_GUIDANCE_METADATA_KEY,
+    PLANNER_GUIDANCE_PROFILE,
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
@@ -697,14 +698,6 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     )
 
 
-_GUIDANCE_REQUIRED_PROFILE = {
-    "bola": "bola_idor",
-    "xss": "xss_proof",
-    "sqli": "sqli_proof",
-    "file_download": "file_download_proof",
-}
-
-
 def _load_planner_guidance(
     r: _Reader,
     top: dict[str, Any],
@@ -730,7 +723,7 @@ def _load_planner_guidance(
     # guidance family requires its matching profile: general no longer carries specialist tools.
     if selected_profiles is not None:
         for family in selected:
-            needed = _GUIDANCE_REQUIRED_PROFILE[family]
+            needed = PLANNER_GUIDANCE_PROFILE[family]
             if needed not in selected_profiles:
                 raise r.fail(
                     "$.worker_profiles",

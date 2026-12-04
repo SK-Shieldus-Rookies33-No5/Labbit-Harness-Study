@@ -4,7 +4,10 @@ Contract: each domain's detailed planner rules ride in the user payload under a 
 only while that domain's signal is on, a decision without any worker summary keeps the signal on
 (denied, skipped or timed-out workers leave no summary), and messages[0] stays byte-identical
 across rounds within a run (prompt cache). Domain procedure entry gates in messages[0] are
-included only for domains enabled by the run-fixed ObjectiveSpec.
+included only for domains enabled by the run-fixed ObjectiveSpec. Signals are structured only
+(declaration, scan selection, structural configuration, run state); objective prose is never
+parsed. These cases use the full snapshot; the capability ceiling is in
+test_planner_guidance_ceiling.py.
 """
 
 from __future__ import annotations
@@ -113,8 +116,7 @@ _XSS_CRITERIA = ObjectiveSpec("x", metadata={"goal_kind": "xss_execution"}).crit
 
 # (domain key, spec, state) for every signal; decision-only cases have no summary.
 SIGNALS = [
-    ("bola_guidance", ObjectiveSpec("Check BOLA on account routes"), _state()),
-    ("bola_guidance", ObjectiveSpec("idor review"), _state()),
+    ("bola_guidance", ObjectiveSpec(NEUTRAL, metadata={"planner_guidance": "bola"}), _state()),
     ("bola_guidance", ObjectiveSpec(NEUTRAL),
      _state(decisions=(_decision(profile_id="bola_idor"),))),
     ("bola_guidance", ObjectiveSpec(NEUTRAL),
@@ -142,15 +144,8 @@ SIGNALS = [
     ("xss_guidance", ObjectiveSpec(NEUTRAL, metadata={"goal_kind": "xss_execution"}), _state()),
     ("xss_guidance", ObjectiveSpec(NEUTRAL, metadata={"xss_browser": "enabled"}), _state()),
     ("xss_guidance", ObjectiveSpec(NEUTRAL, criteria=_XSS_CRITERIA), _state()),
-    ("xss_guidance", ObjectiveSpec("Check reflected XSS on the search page"), _state()),
-    ("xss_guidance", ObjectiveSpec("cross-site scripting review"), _state()),
-    ("xss_guidance", ObjectiveSpec("검색 화면의 교차 사이트 스크립팅 점검"), _state()),
-    ("sqli_guidance", ObjectiveSpec("Check SQLi in search"), _state()),
-    ("sqli_guidance", ObjectiveSpec("check sql injection"), _state()),
-    ("sqli_guidance", ObjectiveSpec("검색 기능의 SQL 인젝션 점검"), _state()),
-    ("sqli_guidance", ObjectiveSpec("SQL삽입 여부 확인"), _state()),
-    ("sqli_guidance", ObjectiveSpec("로그인 API의 SQL 주입 취약점 점검"), _state()),
-    ("sqli_guidance", ObjectiveSpec("检查 SQL注入"), _state()),
+    ("xss_guidance", ObjectiveSpec(NEUTRAL, metadata={"planner_guidance": "xss"}), _state()),
+    ("sqli_guidance", ObjectiveSpec(NEUTRAL, metadata={"planner_guidance": "sqli"}), _state()),
     ("sqli_guidance", ObjectiveSpec(NEUTRAL),
      _state(decisions=(_decision(profile_id="sqli_proof"),))),
     ("sqli_guidance", ObjectiveSpec(NEUTRAL),
@@ -164,13 +159,8 @@ SIGNALS = [
     ("file_download_guidance",
      ObjectiveSpec(NEUTRAL, metadata={"file_download": "configured"}), _state()),
     ("file_download_guidance", ObjectiveSpec(NEUTRAL, criteria=_FD_CRITERIA), _state()),
-    ("file_download_guidance", ObjectiveSpec("Check the file download feature"), _state()),
-    ("file_download_guidance", ObjectiveSpec("첨부 파일 다운로드 점검"), _state()),
-    ("file_download_guidance", ObjectiveSpec("첨부 다운로드 링크 확인"), _state()),
     ("file_download_guidance",
-     ObjectiveSpec("find attachment download links and check one for path traversal"), _state()),
-    ("file_download_guidance", ObjectiveSpec("check directory traversal in the viewer"), _state()),
-    ("file_download_guidance", ObjectiveSpec("다운로드 기능의 경로 조작 점검"), _state()),
+     ObjectiveSpec(NEUTRAL, metadata={"planner_guidance": "file_download"}), _state()),
     ("file_download_guidance", ObjectiveSpec(NEUTRAL),
      _state(decisions=(_decision(profile_id="file_download_proof"),))),
     ("file_download_guidance", ObjectiveSpec(NEUTRAL),
@@ -193,15 +183,28 @@ def test_no_signal_loads_no_domain_guidance():
         assert key not in payload, key
 
 
-@pytest.mark.parametrize(
-    "objective", ["Check SQLite storage", "NoSQL injection review", "mysqli driver audit",
-                  "Download the report file", "IDORs-like naming only",
-                  "Download the attachment list", "XSSI protection review",
-                  "Map the route traversal order of the SPA"],
-)
-def test_near_miss_objective_words_do_not_load_guidance(objective):
-    payload = _payload(ObjectiveSpec(objective), _state())
-    assert not set(DOMAIN_KEYS) & set(payload), objective
+# The objectives the retired keyword matching used to accept, plus its near misses and negation.
+# Objective prose is never a signal: none of them loads a pack or a messages[0] gate.
+FORMER_KEYWORD_OBJECTIVES = [
+    "Check BOLA on account routes", "idor review", "Check reflected XSS on the search page",
+    "cross-site scripting review", "검색 화면의 교차 사이트 스크립팅 점검", "Check SQLi in search",
+    "check sql injection", "검색 기능의 SQL 인젝션 점검", "SQL삽입 여부 확인",
+    "로그인 API의 SQL 주입 취약점 점검", "检查 SQL注入", "Check the file download feature",
+    "첨부 파일 다운로드 점검", "첨부 다운로드 링크 확인",
+    "find attachment download links and check one for path traversal",
+    "check directory traversal in the viewer", "다운로드 기능의 경로 조작 점검",
+    "SQLi 제외", "non-SQLi checks", "without SQL injection", "BOLA 제외", "XSS는 범위 밖",
+    "Check SQLite storage", "NoSQL injection review", "mysqli driver audit",
+    "Download the report file", "IDORs-like naming only", "Download the attachment list",
+    "XSSI protection review", "Map the route traversal order of the SPA",
+]
+
+
+@pytest.mark.parametrize("objective", FORMER_KEYWORD_OBJECTIVES)
+def test_objective_words_never_load_guidance(objective):
+    messages = _messages(ObjectiveSpec(objective), _state())
+    assert not set(DOMAIN_KEYS) & set(json.loads(messages[1].content)), objective
+    assert messages[0].content == _BASE_SYSTEM
 
 
 @pytest.mark.parametrize("key,spec,state", SIGNALS)
@@ -220,7 +223,7 @@ def test_each_signal_loads_its_guidance_and_keeps_system_prompt(key, spec, state
 
 def test_all_signals_together_keep_system_prompt_and_load_every_key():
     spec = ObjectiveSpec(
-        "BOLA, SQLi and file download review", metadata={"file_download": "configured"},
+        NEUTRAL, metadata={"planner_guidance": "bola,sqli", "file_download": "configured"},
     )
     state = _state(input_candidates=(_XSS_CANDIDATE,))
     messages = _messages(spec, state)
@@ -379,7 +382,7 @@ def test_file_download_guidance_keeps_planner_rules_only():
 
 def test_compaction_never_shrinks_domain_guidance():
     spec = ObjectiveSpec(
-        "BOLA, SQLi and file download review", metadata={"file_download": "configured"},
+        NEUTRAL, metadata={"planner_guidance": "bola,sqli", "file_download": "configured"},
     )
     state = _state(input_candidates=tuple(
         XssInputCandidate(
@@ -494,8 +497,9 @@ def _general_rounds(*rounds: tuple[str, tuple[str, ...]]) -> tuple[PlannerDecisi
 def test_repository_file_download_experiments_load_guidance_before_first_proof(experiment):
     """B-1: the checked-in experiments, read as they are, turn the signal on from round 1.
 
-    basalt/spark declare no file_download block and no auto_criteria; only their objective
-    ("attachment download links ... path traversal") says this is a file-download check.
+    basalt/spark declare no file_download block and no auto_criteria; their
+    `planner_guidance: ["file_download"]` declaration is the only signal. The objective
+    wording ("attachment download links ... path traversal") is not read.
     """
     from base_harness.run_plan import _runtime_objective, load_experiment
 
@@ -528,9 +532,14 @@ def test_repository_file_download_experiments_load_guidance_before_first_proof(e
     assert load_prompt("planner/domain_file_download.md") in first[0].content
 
 
-def test_korean_sqli_objective_loads_guidance_for_the_live_round_after_source_review():
-    """B-3: 'SQL 주입' keeps the signal on when round 1 was a general source review."""
-    spec = ObjectiveSpec("로그인 및 거래내역 검색 API의 SQL 주입 취약점을 점검하라.")
+def test_declared_sqli_stays_on_for_the_live_round_after_source_review():
+    """B-3: a declared sqli keeps the signal on when round 1 was a general source review.
+
+    The Korean objective wording is kept to show it is irrelevant; the declaration decides."""
+    spec = ObjectiveSpec(
+        "로그인 및 거래내역 검색 API의 SQL 주입 취약점을 점검하라.",
+        metadata={"planner_guidance": "sqli"},
+    )
     after_review = _state(
         round_index=1,
         decisions=_general_rounds(("source review", ("read_file",))),
@@ -546,8 +555,8 @@ def test_korean_sqli_objective_loads_guidance_for_the_live_round_after_source_re
 def test_sqli_signal_has_no_structural_spec_marker():
     """B-3 scope note: a private sqlmap grant lives in the harness policy, not in the spec.
 
-    Without SQLi words or SQLi work the signal stays off; the ObjectiveSpec built by run_plan
-    carries no private sqlmap marker that could turn it on.
+    Without a declaration or SQLi work the signal stays off; the ObjectiveSpec built by
+    run_plan carries no private sqlmap marker that could turn it on.
     """
     payload = _payload(ObjectiveSpec(NEUTRAL), _state(
         decisions=_general_rounds(("source review", ("read_file",))),

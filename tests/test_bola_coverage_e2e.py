@@ -57,6 +57,7 @@ from base_harness.tools.builtin.bola.list_receipts import (
 from base_harness.tools.builtin.bola.operator_proof import ScopedOperatorProof
 from base_harness.tools.builtin.bola.policy_review_ledger import PolicyReviewLedger
 from base_harness.types import ObjectiveSpec, ToolCall, ToolContext, Verdict
+from base_harness.worker_profiles import load_snapshot
 
 LEAD = lead_id()
 HEADER = ",".join(COVERAGE_COLUMNS) + "\r\n"
@@ -510,7 +511,8 @@ def test_undeclared_run_never_touches_the_ledger_and_keeps_the_legacy_gate(tmp_p
     result, decision, store, _ = run(
         tmp_path, Bank(script=script), {"map": MAP, "case": case(LEAD)},
         decisions(task("map"), task("case", LEAD)),
-        spec=ObjectiveSpec("Check BOLA on the bank"),
+        spec=ObjectiveSpec("Check BOLA on the bank", metadata={"planner_guidance": "bola"}),
+        snapshot=load_snapshot(),
     )
     # The legacy candidate gate decides, exactly as before the ledger existed: the script POST
     # lead it cannot assess keeps the run incomplete under its candidate ID.

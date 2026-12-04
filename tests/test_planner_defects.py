@@ -57,6 +57,7 @@ from base_harness.types import (
     fit_intents_to_budget,
     objective_exit_code,
 )
+from base_harness.worker_profiles import load_snapshot, restrict_snapshot
 
 # ----------------------------------------------------------------------------- fakes
 
@@ -158,10 +159,31 @@ def _complete() -> PlannerDecision:
     return PlannerDecision(0, PlannerAction.COMPLETE, "done")
 
 
-def _run(planner, worker, constraints: RunConstraints, *, objective: str = "Goal"):
+# A run that declares BOLA and whose planner exposes a snapshot that can dispatch bola_idor.
+# The objective text never activates BOLA work; declaration and capability are both explicit.
+BOLA_DECLARED = {"planner_guidance": "bola"}
+BOLA_SNAPSHOT = restrict_snapshot(load_snapshot(), ("general", "bola_idor"))
+BOLA_RUN: dict[str, Any] = {"metadata": BOLA_DECLARED, "snapshot": BOLA_SNAPSHOT}
+
+
+def _run(
+    planner,
+    worker,
+    constraints: RunConstraints,
+    *,
+    objective: str = "Goal",
+    metadata: dict[str, str] | None = None,
+    snapshot: Any = None,
+):
+    """Run the engine; `snapshot` is exposed as the fake planner's capability snapshot."""
+    if snapshot is not None:
+        planner.snapshot = snapshot
     events: list[EngineEvent] = []
     engine = ExplorationEngine(planner, worker)
-    result = engine.run(ObjectiveSpec(objective, constraints=constraints), on_event=events.append)
+    result = engine.run(
+        ObjectiveSpec(objective, constraints=constraints, metadata=metadata or {}),
+        on_event=events.append,
+    )
     return result, events
 
 
@@ -1094,7 +1116,8 @@ def test_bola_completion_waits_for_other_observed_read_leads_after_case_error():
         _continue(5, second), _complete(), _complete(),
     ])
     worker = Worker()
-    result, _ = _run(planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA")
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=7),
+                     objective="Check BOLA", **BOLA_RUN)
     assert [item.id for item in worker.executed] == [
         "discover", "check_transactions", "check_limit"
     ]
@@ -1143,7 +1166,8 @@ def test_get_finishes_before_script_post_lead_receives_terminal_review():
         _continue(4, replace(_task("investigate_post"), bola_candidate_id=post.candidate_id)),
         _complete(),
     ])
-    result, _ = _run(planner, worker, RunConstraints(max_rounds=5), objective="Check BOLA")
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=5),
+                     objective="Check BOLA", **BOLA_RUN)
     assert [item.id for item in worker.executed] == [
         "discover", "check_get", "investigate_post",
     ]
@@ -1193,7 +1217,8 @@ def test_script_post_lead_closes_only_after_observed_post_verification():
         _continue(5, replace(_task("verify"), bola_candidate_id=observed.candidate_id)),
         _complete(),
     ])
-    result, _ = _run(planner, worker, RunConstraints(max_rounds=6), objective="Check BOLA")
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=6),
+                     objective="Check BOLA", **BOLA_RUN)
     assert [item.id for item in worker.executed] == ["discover", "investigate", "verify"]
     assert not any(item.intent_id in {script.candidate_id, observed.candidate_id}
                    for item in result.state.incomplete_work)
@@ -1225,7 +1250,8 @@ def test_template_post_review_recognizes_concrete_observed_source_without_verdic
         _continue(3, replace(_task("investigate"), bola_candidate_id=script.candidate_id)),
         _complete(), _complete(),
     ])
-    result, _ = _run(planner, worker, RunConstraints(max_rounds=5), objective="Check BOLA")
+    result, _ = _run(planner, worker, RunConstraints(max_rounds=5),
+                     objective="Check BOLA", **BOLA_RUN)
     review = next(item for item in result.state.incomplete_work
                   if item.intent_id == script.candidate_id)
     assert "observed normal POST exists" in review.detail
@@ -1254,7 +1280,7 @@ def test_sensitive_post_lead_is_skipped_without_worker_or_write(route, reason):
     worker = Worker()
     result, _ = _run(
         _FakePlanner([_continue(1, _task("discover")), _complete()]), worker,
-        RunConstraints(max_rounds=3), objective="Check BOLA",
+        RunConstraints(max_rounds=3), objective="Check BOLA", **BOLA_RUN,
     )
     assert [item.id for item in worker.executed] == ["discover"]
     review = next(item for item in result.state.incomplete_work
@@ -1302,7 +1328,7 @@ def test_completion_replans_for_more_than_ten_distinct_post_leads_within_budget(
     result, _ = _run(
         _FakePlanner(decisions), worker,
         RunConstraints(max_rounds=26, max_total_intents=15, max_total_steps=100),
-        objective="Check BOLA",
+        objective="Check BOLA", **BOLA_RUN,
     )
     assert len(worker.executed) == 13
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
@@ -1326,7 +1352,7 @@ def test_bola_terminal_records_unassessed_route_when_planner_will_not_continue()
 
     planner = _FakePlanner([_continue(1, _task("discover")), _complete(), _complete()])
     result, _ = _run(
-        planner, Worker(), RunConstraints(max_rounds=3), objective="Check BOLA"
+        planner, Worker(), RunConstraints(max_rounds=3), objective="Check BOLA", **BOLA_RUN
     )
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
     assert any(
@@ -1382,7 +1408,7 @@ def test_bola_two_mismatched_review_verifications_block_repeated_route():
         _complete(),
     ])
     result, _ = _run(
-        planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA"
+        planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA", **BOLA_RUN
     )
     assert [intent.id for intent in worker.executed] == [
         "discover", "check_first", "check_second", "check_inquiries"
@@ -1425,8 +1451,11 @@ def test_bola_planner_revisits_but_new_worker_does_not_close_old_javascript_capt
         _continue(3, _task("inventory")), _complete(),
     ])
     worker = Worker()
+    planner.snapshot = BOLA_SNAPSHOT
     engine = ExplorationEngine(planner, worker)
-    result = engine.run(ObjectiveSpec("Check BOLA", constraints=RunConstraints(max_rounds=4)))
+    result = engine.run(ObjectiveSpec(
+        "Check BOLA", constraints=RunConstraints(max_rounds=4), metadata=BOLA_DECLARED,
+    ))
     assert [intent.id for intent in worker.executed] == ["fetch", "inventory"]
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
     assert any(
@@ -1450,7 +1479,7 @@ def test_bola_budget_stop_records_unassessed_route():
 
     result, _ = _run(
         _FakePlanner([_continue(1, _task("discover"))]), Worker(),
-        RunConstraints(max_rounds=1), objective="Check BOLA",
+        RunConstraints(max_rounds=1), objective="Check BOLA", **BOLA_RUN,
     )
     omission = next(
         item for item in result.state.incomplete_work
@@ -1471,7 +1500,7 @@ def test_bola_candidate_cap_keeps_terminal_coverage_incomplete():
 
     result, _ = _run(
         _FakePlanner([_continue(1, _task("discover"))]), Worker(),
-        RunConstraints(max_rounds=1), objective="Check BOLA",
+        RunConstraints(max_rounds=1), objective="Check BOLA", **BOLA_RUN,
     )
     omissions = [
         item for item in result.state.incomplete_work
@@ -1535,7 +1564,7 @@ def test_repeated_unindexed_bola_inventories_stop_incomplete():
     ])
     worker = Worker()
     result, _ = _run(
-        planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA"
+        planner, worker, RunConstraints(max_rounds=7), objective="Check BOLA", **BOLA_RUN
     )
     assert [item.id for item in worker.executed] == ["inventory_1", "inventory_2"]
     assert result.stop_reason is EngineStopReason.NO_PROGRESS
@@ -1568,7 +1597,7 @@ def test_blocked_bola_inventories_do_not_hide_independent_round_progress():
     ])
     result, _ = _run(
         planner, worker, RunConstraints(max_rounds=4, max_concurrency=1),
-        objective="Check BOLA",
+        objective="Check BOLA", **BOLA_RUN,
     )
     assert [item.id for item in worker.executed] == [
         "inventory_1", "independent", "inventory_2", "inventory_3",
@@ -1609,7 +1638,7 @@ def test_blocked_inventory_leaves_other_observed_bola_candidate_attemptable():
     ])
     result, _ = _run(
         planner, worker, RunConstraints(max_rounds=4, max_no_progress_rounds=4),
-        objective="Check BOLA",
+        objective="Check BOLA", **BOLA_RUN,
     )
     assert [item.id for item in worker.executed] == [
         "discover", "inventory_1", "inventory_2", "try_other_candidate",

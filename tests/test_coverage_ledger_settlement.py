@@ -52,6 +52,7 @@ from base_harness.types import (
     RunLifecycleStatus,
 )
 from base_harness.ui_jobs import UiJobApiError, list_jobs, save_job
+from base_harness.worker_profiles import load_snapshot
 
 SCOPE = '{"bola":{"methods":["GET"]}}'
 ATTEMPT = coverage_scope_attempt(SCOPE)
@@ -819,6 +820,8 @@ def test_declared_coverage_run_without_work_ends_incomplete_and_resists_correcti
         PlannerDecision(2, PlannerAction.COMPLETE, "all done", proposed_outcome="achieved"),
         PlannerDecision(3, PlannerAction.COMPLETE, "all done", proposed_outcome="achieved"),
     ])
+    # A declared ledger needs positive evidence of bola_idor: expose the planner's snapshot.
+    planner.snapshot = load_snapshot()
     manager = RunManager(
         ExplorationEngine(planner, FakeWorker()), out_dir=tmp_path,
         on_run_complete=lambda r, p: (_write_engine_reports(r, p), ""),
