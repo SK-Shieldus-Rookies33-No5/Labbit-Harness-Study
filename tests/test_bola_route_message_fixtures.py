@@ -38,6 +38,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -265,8 +266,44 @@ def _frozen(name: str) -> str:
     return data.decode("utf-8").removesuffix("\n")
 
 
+# Reviewed post-refactor manifest: the SHA-256 of every current file whose text replaces a
+# frozen one on the expected side. Actual and expected both read these production files, so
+# without this pin an edit to one of them would change both sides and pass unnoticed. A
+# wording change to any of these files must be reviewed and its digest updated here.
+_POST_REFACTOR_SHA256 = {
+    "prompts/planner/iterative_system.md":
+        "23e41391dabaca64e4b57d44a9dcda281285018453a2c65ae789b251cd2adcc9",
+    "prompts/planner/bola_guidance.md":
+        "dba2f67629bd8bc4ccc6f9be5b5687bcf57d9f1265e34eb36324e3e78a795238",
+    "prompts/planner/login_guidance.md":
+        "af58cfcb909f9c465fe069da15ca38c74edf867da8498e4663141259841c1db0",
+    "prompts/worker/layers/base_head.md":
+        "a0be2f440af780fb79a628f004f29b84c5faa0100e799690db2ba7bb2f19891e",
+    "prompts/worker/layers/base_output.md":
+        "c2a3e4f618d27f468dfefc964c417879d2ada44315f3d3e8c1a5f26d92b77f41",
+    "prompts/worker/layers/web_common.md":
+        "0578fe043fc860af6c2ea38fa8a9f9315c8f77b76081dc57221816fbdc5fb8d0",
+    "skills/bola_idor/SKILL.md":
+        "b518e3aa6702b788a0ee8f8353cce77573c648e80b5be78e5f9bb12ad8e0695a",
+    "profiles/workers/sqli_proof.json":
+        "2c93fc8031cd0384072bb81d5be0bb3adce42e1c2dc332e7ead92bd42aa1ed9c",
+}
+
+
 def _current(name: str) -> str:
-    return (_ROOT / name).read_text(encoding="utf-8").removesuffix("\n")
+    """Current text of one replacement input, refused unless it matches the reviewed manifest."""
+    data = (_ROOT / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == _POST_REFACTOR_SHA256[name], (
+        f"{name} differs from the reviewed post-refactor manifest"
+    )
+    return data.decode("utf-8").removesuffix("\n")
+
+
+def _verify_replacement_inputs() -> None:
+    """Check every replacement input, whether or not this scenario happens to use it."""
+    assert set(_POST_REFACTOR_SHA256) == set(_PRE_REFACTOR_SHA256)
+    for name in _POST_REFACTOR_SHA256:
+        _current(name)
 
 
 def _replace_once(text: str, old: str, new: str, what: str) -> str:
@@ -279,6 +316,8 @@ def _rerender_planner_system(text: str) -> str:
     template = _frozen("prompts/planner/iterative_system.md")
     names = _PLACEHOLDER.findall(template)
     assert len(names) == len(set(names))
+    # The current template is a replacement input too: digest-check it before rendering.
+    _current("prompts/planner/iterative_system.md")
     pattern = "".join(
         re.escape(part) if index % 2 == 0 else f"(?P<{part}>.*?)"
         for index, part in enumerate(_PLACEHOLDER.split(template))
@@ -314,6 +353,7 @@ def _apply_prompt_refactor(expected: object) -> None:
     """Swap frozen pre-refactor static prose for the current files, on the expected copy only."""
     if not isinstance(expected, dict):
         return
+    _verify_replacement_inputs()
     for call in expected.get("model_calls", ()):
         system, user = call["messages"][0], call["messages"][1]
         system["content"] = _rerender_planner_system(system["content"])
@@ -501,3 +541,51 @@ def test_prompt_refactor_exception_keeps_engine_values_pinned():
         for path in _PRE_REFACTOR.rglob("*")
         if path.is_file()
     }
+
+
+def _mutated_root(tmp_path: Path, name: str, mutate) -> Path:
+    """Copy every replacement input under tmp_path and mutate exactly one of them."""
+    for item in _POST_REFACTOR_SHA256:
+        target = tmp_path / item
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((_ROOT / item).read_bytes())
+    original = (tmp_path / name).read_text(encoding="utf-8")
+    changed = mutate(original)
+    assert changed != original
+    (tmp_path / name).write_text(changed, encoding="utf-8")
+    return tmp_path
+
+
+@pytest.mark.parametrize("name", sorted(_POST_REFACTOR_SHA256))
+@pytest.mark.parametrize("scenario", REQUIRED_SCENARIOS)
+def test_mutating_any_replacement_input_fails_every_scenario(
+    name, scenario, tmp_path, monkeypatch
+):
+    # Review BLOCK on c050e43: the expected side read current production files unpinned, so a
+    # production edit reached both sides and passed. Any change to a replacement input must
+    # now fail every scenario until the manifest is reviewed and updated.
+    module = sys.modules[__name__]
+    monkeypatch.setattr(
+        module, "_ROOT", _mutated_root(tmp_path, name, lambda text: text + "\nextra line\n")
+    )
+    with pytest.raises(AssertionError, match="reviewed post-refactor manifest"):
+        _expected_for(scenario)
+
+
+def test_deleting_the_evidence_rule_from_base_head_fails_the_fixture(tmp_path, monkeypatch):
+    # The reviewer's reproduction, word for word.
+    name = "prompts/worker/layers/base_head.md"
+    rule = " Do not guess facts that you have not observed."
+    assert _current(name).count(rule) == 1
+    module = sys.modules[__name__]
+    monkeypatch.setattr(
+        module, "_ROOT", _mutated_root(tmp_path, name, lambda text: text.replace(rule, "", 1))
+    )
+    for scenario in REQUIRED_SCENARIOS:
+        with pytest.raises(AssertionError, match="base_head.md differs"):
+            _expected_for(scenario)
+    monkeypatch.undo()
+    # Unchanged inputs still match the manifest and the baseline.
+    _verify_replacement_inputs()
+    actual = json.loads(json.dumps(SCENARIOS["discovery_detail"](), sort_keys=True))
+    _assert_matches_baseline(actual, _expected_for("discovery_detail"))
