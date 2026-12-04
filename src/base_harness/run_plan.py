@@ -32,6 +32,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import json
 import math
@@ -409,6 +410,22 @@ _LOOP_RANGES: dict[str, tuple[int, int]] = {
 
 def load_experiment(path: str | Path) -> ExperimentConfig:
     """JSON을 읽고 완전히 검증한다. 파일 읽기 외의 부작용(서버·네트워크·환경 읽기)은 없다."""
+    return _validate_experiment(*_read_experiment(path))
+
+
+def load_experiment_snapshot(path: str | Path) -> tuple[ExperimentConfig, Any]:
+    """`load_experiment` plus the parsed raw document from the SAME single read of the file.
+
+    Callers that also need the declarations as written (e.g. un-resolved provider routes) use
+    this so the raw view and the validated configuration can never come from two revisions.
+    """
+    source, data = _read_experiment(path)
+    raw = copy.deepcopy(data)
+    return _validate_experiment(source, data), raw
+
+
+def _read_experiment(path: str | Path) -> tuple[Path, Any]:
+    """Read the file once and parse it: `(resolved source, parsed document)`."""
     source = Path(path).expanduser()
     try:
         text = source.read_text(encoding="utf-8")
@@ -417,7 +434,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     except (OSError, UnicodeDecodeError) as exc:
         raise ExperimentError(f"{source}: cannot read experiment file: {exc}") from None
     source = source.resolve()
-    return _validate_experiment(source, _parse_experiment_json(source, text))
+    return source, _parse_experiment_json(source, text)
 
 
 def _parse_experiment_json(source: Path, text: str) -> Any:

@@ -596,3 +596,42 @@ def test_ui_start_never_gives_cached_key_to_a_symlinked_worker_route(tmp_path, m
     )
     assert captured["worker_api_key_override"] is None
     assert captured["judge_api_key_override"] == "dummy-judge-cached-key"
+
+
+@pytest.mark.parametrize(
+    ("snapshot_route", "edited_route", "expected_key"),
+    [
+        # The run starts with an alias: a concurrent edit to the canonical route must not
+        # retroactively qualify it for the cached key.
+        ("../providers/judge-alias.json", "../providers/judge.json", None),
+        # The run starts with the canonical route: a concurrent edit to an alias must not
+        # take the key away from the snapshot being started.
+        ("../providers/judge.json", "../providers/judge-alias.json", "dummy-judge-cached-key"),
+    ],
+)
+def test_cached_key_check_uses_the_snapshot_being_started_not_a_newer_revision(
+    tmp_path, monkeypatch, snapshot_route, edited_route, expected_key
+):
+    from base_harness import ui_jobs
+
+    alias = tmp_path / "providers" / "judge-alias.json"
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(tmp_path / "providers" / "judge.json")
+    real_resolve = ui_jobs.resolve_provider_selections
+    edits: list[str] = []
+
+    def resolve_then_edit(cfg, *args, **kwargs):
+        # Runs after the job snapshot was loaded and before the cached-key lookup.
+        doc = _stored(tmp_path, "k")
+        doc["judge_provider_file"] = edited_route
+        _json(_job_path(tmp_path, "k"), doc)
+        edits.append(edited_route)
+        return real_resolve(cfg, *args, **kwargs)
+
+    monkeypatch.setattr(ui_jobs, "resolve_provider_selections", resolve_then_edit)
+    captured = _start_capturing_judge_key(tmp_path, monkeypatch, snapshot_route)
+    assert edits == [edited_route]
+    assert _stored(tmp_path, "k")["judge_provider_file"] == edited_route
+    assert captured["judge"] == ("config", (tmp_path / "providers" / "judge.json").resolve())
+    assert captured["judge_api_key_override"] == expected_key
+    assert captured["worker_api_key_override"] == "dummy-main-cached-key"

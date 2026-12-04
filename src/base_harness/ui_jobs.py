@@ -84,6 +84,7 @@ from base_harness.run_plan import (
     effective_config,
     harness_config_for_selections,
     load_experiment,
+    load_experiment_snapshot,
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
@@ -302,13 +303,18 @@ def list_jobs(experiments_dir: Path) -> list[dict[str, Any]]:
 
 def load_job(experiments_dir: Path, job_id: str) -> ExperimentConfig:
     """Load a single CLI job definition by `job_id` without exposing host paths."""
+    return load_job_snapshot(experiments_dir, job_id)[0]
+
+
+def load_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentConfig, Any]:
+    """`load_job` plus the raw parsed document from the SAME single read of the job file."""
     safe_id = _validate_id(job_id, _ID_RE, "job_id")
     root = experiments_dir.resolve()
     path = root / f"{safe_id}.json"
     if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
         raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
     try:
-        return load_experiment(path)
+        return load_experiment_snapshot(path)
     except (ConfigError, OSError, ValueError) as exc:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_job_config", "job definition is invalid"
@@ -2281,19 +2287,16 @@ class UiJobService:
             self._provider_keys.pop(provider["provider_id"], None)
             return self._key_status(provider)
 
-    def _declared_routes(self, job_id: str) -> dict[str, Any]:
-        """Raw (un-resolved) provider route per role, as written in the stored job file.
+    @staticmethod
+    def _declared_routes(raw: Any) -> dict[str, Any]:
+        """Raw (un-resolved) provider route per role from the job snapshot being started.
 
+        `raw` is the parsed document from the same read that produced the run's
+        `ExperimentConfig` (`load_job_snapshot`); the file is never re-read here, so a concurrent
+        edit cannot swap the declarations the cached-key check evaluates.
         Mirrors the config layer of `resolve_provider_selections` (the UI has no CLI layer):
-        a role file wins over `provider_file`. Unreadable files yield no routes (no cached key).
+        a role file wins over `provider_file`. A non-object snapshot yields no routes.
         """
-        path = self._experiments_dir / f"{job_id}.json"
-        try:
-            if path.is_symlink():
-                return {}
-            raw = json.loads(path.read_bytes().decode("utf-8"))
-        except (OSError, ValueError, RecursionError):
-            return {}
         if not isinstance(raw, dict):
             return {}
         routes: dict[str, Any] = {}
@@ -2668,7 +2671,9 @@ class UiJobService:
         )
         harness: Harness | None = None
         try:
-            cfg = load_job(self._experiments_dir, safe_job)
+            # One read: the raw declarations used for cached-key checks below come from the same
+            # snapshot as the validated configuration this run starts with.
+            cfg, raw_job = load_job_snapshot(self._experiments_dir, safe_job)
             cfg = apply_coverage_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
             criteria_approval = auto_criteria_approval(cfg, auto_criteria)
@@ -2732,7 +2737,7 @@ class UiJobService:
                 )
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
-                declared = self._declared_routes(safe_job)
+                declared = self._declared_routes(raw_job)
                 planner_key = (
                     self._declared_key_for(declared.get("planner"), selections["planner"][1])
                     if api_key is None else None
