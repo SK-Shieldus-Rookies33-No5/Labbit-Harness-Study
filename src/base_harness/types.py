@@ -813,31 +813,38 @@ def run_planner_guidance(
 
 
 def undispatchable_coverage(
-    spec: ObjectiveSpec, profile_ids: Collection[str],
+    spec: ObjectiveSpec, profile_ids: Collection[str] | None,
 ) -> tuple[tuple[str, str], ...]:
     """Declared coverage ledgers whose closing profile the run cannot dispatch.
 
     Returns (artifact, profile) pairs, sorted. Such a ledger is an obligation no worker of the
-    run can close, so a run must be rejected before planning rather than carry it."""
+    run can close, so a run must be rejected before planning rather than carry it. An unknown
+    profile set (None) is no evidence of the closing profile: every declared ledger is listed."""
     selected = scan_profile_ids(spec.metadata)
     missing = {
         (rule.artifact, COVERAGE_REQUIRED_PROFILE[rule.artifact])
         for rule in spec.criteria.rules
         if rule.producer == COVERAGE_PRODUCER and rule.artifact in COVERAGE_REQUIRED_PROFILE
         and (
-            COVERAGE_REQUIRED_PROFILE[rule.artifact] not in profile_ids
+            profile_ids is None
+            or COVERAGE_REQUIRED_PROFILE[rule.artifact] not in profile_ids
             or (selected and COVERAGE_REQUIRED_PROFILE[rule.artifact] not in selected)
         )
     }
     return tuple(sorted(missing))
 
 
-def require_dispatchable_coverage(spec: ObjectiveSpec, profile_ids: Collection[str]) -> None:
-    """Reject a declared coverage ledger the run's capability snapshot cannot close."""
+def require_dispatchable_coverage(
+    spec: ObjectiveSpec, profile_ids: Collection[str] | None,
+) -> None:
+    """Reject a declared coverage ledger the run's capability snapshot cannot close.
+
+    None (the caller cannot show its profile set) is refused like a set without the profile."""
     missing = undispatchable_coverage(spec, profile_ids)
     if missing:
         detail = ", ".join(f"{artifact} needs {profile}" for artifact, profile in missing)
-        raise ValueError(f"declared coverage cannot be dispatched in this run: {detail}")
+        known = "" if profile_ids is not None else " (the planner exposes no capability snapshot)"
+        raise ValueError(f"declared coverage cannot be dispatched in this run{known}: {detail}")
 
 
 @dataclass(frozen=True, slots=True)

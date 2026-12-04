@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from typing import Any
 
 import httpx
 
@@ -61,6 +62,7 @@ from base_harness.types import (
     ToolStatus,
     WorkerExecutionArtifact,
 )
+from base_harness.worker_profiles import load_snapshot
 
 ORIGIN = "https://bank.test"
 ROUTE = ORIGIN + "/api/accounts/{object}"
@@ -81,6 +83,9 @@ PRINCIPALS = {
 }
 SCRIPT = '"GET /api/accounts/{object}";'
 SHELL = '<html><body><script src="/app.js"></script></body></html>'
+
+# Default for ScriptedPlanner: every profile on disk (resolved at construction).
+_FULL_SNAPSHOT: Any = object()
 
 
 def declared(objective: str = "Inspect the bank") -> ObjectiveSpec:
@@ -260,11 +265,16 @@ class BankWorker:
 
 
 class ScriptedPlanner:
-    def __init__(self, decisions, snapshot=None) -> None:
+    """Scripted planner exposing a capability snapshot, as the production Planner does.
+
+    The default is every profile on disk. Pass `snapshot=None` for a planner without one: the
+    engine then refuses a declared coverage ledger and never forces compulsory BOLA work."""
+
+    def __init__(self, decisions, snapshot: Any = _FULL_SNAPSHOT) -> None:
         self.decisions = list(decisions)
+        if snapshot is _FULL_SNAPSHOT:
+            snapshot = load_snapshot()
         if snapshot is not None:
-            # The capability snapshot the engine reads; without one the profile set is unknown
-            # and compulsory BOLA work (replans, omission records) never applies.
             self.snapshot = snapshot
 
     def decide(self, spec, state, **kwargs):
@@ -354,7 +364,8 @@ def decisions(*intents: IntentTask, completions: int = 3, outcome: str = "achiev
 
 
 def run(
-    tmp_path, bank: Bank, scripts, plan, spec: ObjectiveSpec | None = None, snapshot=None,
+    tmp_path, bank: Bank, scripts, plan, spec: ObjectiveSpec | None = None,
+    snapshot: Any = _FULL_SNAPSHOT,
 ):
     """Run the real engine and manager. Returns (result, stored decision, store, worker)."""
     worker = BankWorker(bank, scripts, tmp_path / "logs")

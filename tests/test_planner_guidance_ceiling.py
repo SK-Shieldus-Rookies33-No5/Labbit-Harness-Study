@@ -299,12 +299,18 @@ def _sqli_spec():
     return _sqli_coverage_spec("http://127.0.0.1:9", "/a", "127.0.0.1:9")
 
 
+_LEDGER_CASES = [
+    (lambda: BOLA_COVERAGE_SPEC, "coverage_bola", "bola_idor", "bola_coverage_guidance"),
+    (_sqli_spec, "coverage_sqli", "sqli_proof", "sqli_coverage_guidance"),
+]
+
+
 @pytest.mark.parametrize(
-    ("make_spec", "profile"),
-    [(lambda: BOLA_COVERAGE_SPEC, "bola_idor"), (_sqli_spec, "sqli_proof")],
-    ids=["bola", "sqli"],
+    ("make_spec", "artifact", "profile", "key"), _LEDGER_CASES, ids=["bola", "sqli"],
 )
-def test_builder_refuses_a_coverage_ledger_the_snapshot_cannot_close(make_spec, profile):
+def test_builder_refuses_a_coverage_ledger_the_snapshot_cannot_close(
+    make_spec, artifact, profile, key,
+):
     spec = make_spec()
     with pytest.raises(PlannerError, match=f"needs {profile}"):
         _messages(spec, _state(), GENERAL_ONLY)
@@ -313,7 +319,37 @@ def test_builder_refuses_a_coverage_ledger_the_snapshot_cannot_close(make_spec, 
     allowed = restrict_snapshot(FULL, ("general", profile))
     require_dispatchable_coverage(spec, allowed.profiles)
     payload = _payload(spec, _state(), allowed)
-    assert {"bola_coverage_guidance", "sqli_coverage_guidance"} & set(payload)
+    # Exactly the declared family's coverage pack, never the other family's.
+    coverage_keys = {"bola_coverage_guidance", "sqli_coverage_guidance"}
+    assert coverage_keys & set(payload) == {key}
+    assert payload[key] == load_prompt(f"planner/{key}.md")
+
+
+@pytest.mark.parametrize(
+    ("make_spec", "artifact", "profile", "key"), _LEDGER_CASES, ids=["bola", "sqli"],
+)
+def test_engine_refuses_a_ledger_when_the_planner_exposes_no_snapshot(
+    make_spec, artifact, profile, key, tmp_path,
+):
+    """Final review P1: an unknown profile set (None) is no evidence of the closing profile.
+    The engine refuses before the first planner decision is consumed; with a snapshot that
+    can dispatch the profile the same spec is admitted and planned."""
+    from base_harness.settlement import SettlementStore
+
+    spec = make_spec()
+    planner = _FakePlanner([_complete(), _complete()])
+    assert not hasattr(planner, "snapshot")
+    store = SettlementStore(tmp_path / "settlement.sqlite3")
+    with pytest.raises(ValueError, match=f"no capability snapshot.*{artifact} needs {profile}"):
+        ExplorationEngine(planner, _FakeWorker()).run(spec, settlement_store=store)
+    assert planner._decisions == [_complete(), _complete()]  # no decision consumed
+    with pytest.raises(ValueError, match=f"{artifact} needs {profile}"):
+        require_dispatchable_coverage(spec, None)
+    admitted = _FakePlanner([_complete(), _complete()])
+    admitted.snapshot = restrict_snapshot(FULL, ("general", profile))
+    result = ExplorationEngine(admitted, _FakeWorker()).run(spec)
+    assert len(admitted._decisions) < 2  # the planner was consulted
+    assert result.settlement["objective_outcome"] != "achieved"
 
 
 def test_engine_refuses_an_undispatchable_ledger_before_planning(tmp_path):

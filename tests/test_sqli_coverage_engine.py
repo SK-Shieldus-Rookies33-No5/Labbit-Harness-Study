@@ -51,10 +51,13 @@ class ReplayWorker:
 
 
 def run_engine(tmp_path, workers, spec=None, *, run_id="job", snapshot=None):
+    """`snapshot` defaults to every profile on disk, as the production planner exposes."""
     artifacts = {w.intent_id: w.artifact() for w in workers}
     plan = decisions(*(task(w.intent_id) for w in workers), completions=2)
     manager = RunManager(
-        ExplorationEngine(ScriptedPlanner(plan, snapshot), ReplayWorker(artifacts)),
+        ExplorationEngine(
+            ScriptedPlanner(plan, snapshot or load_snapshot()), ReplayWorker(artifacts),
+        ),
         out_dir=tmp_path / "out",
         on_run_complete=lambda r, p: (_write_engine_reports(r, p), ""),
     )

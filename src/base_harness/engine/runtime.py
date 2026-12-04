@@ -424,11 +424,11 @@ class ExplorationEngine:
         """Run bounded iterative planning and execution until completion, limit, or cancel."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         run_profile_ids = _planner_profile_ids(self._planner)
-        if run_profile_ids is not None:
-            # Capability ceiling at the run boundary, before any planning or settlement: a
-            # declared coverage ledger the planner's snapshot cannot dispatch is an obligation
-            # no worker of this run can close, so the run is refused instead of started.
-            require_dispatchable_coverage(objective_spec, run_profile_ids)
+        # Capability ceiling at the run boundary, before any planning or settlement: a declared
+        # coverage ledger needs positive evidence that the planner can dispatch its closing
+        # profile. A set without it, or no snapshot at all (None), is an obligation no worker
+        # of this run is known to close, so the run is refused instead of started.
+        require_dispatchable_coverage(objective_spec, run_profile_ids)
         if settlement_store is None:
             # Low-level callers without an output directory receive an immutable result snapshot.
             with TemporaryDirectory() as directory:
