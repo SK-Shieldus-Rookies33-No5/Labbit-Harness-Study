@@ -293,7 +293,13 @@ async function dispatch(req, res) {
       } catch (error) {
         viewer = undefined;
         if (error.code !== "ENOENT" && error.code !== "ERR_MODULE_NOT_FOUND") throw error;
-        return reply(res, 503, "Build the archive viewer with npm --prefix web run build:mounted.");
+        // Missing build output, not an offline reader: that one answers 502 from the viewer itself.
+        console.error(JSON.stringify({ event: "archive_viewer_unavailable", code: "viewer_assets_missing" }));
+        return reply(
+          res,
+          503,
+          "Archive viewer assets are missing (web/out-mounted). Build them with npm --prefix web run build:mounted.",
+        );
       }
       return await serve(req, res);
     }
@@ -323,4 +329,8 @@ server.on("upgrade", (req, socket) => {
 });
 
 await app.prepare();
-server.listen(port, host, () => console.log(`Artex local UI: http://${host}:${port}/`));
+server.listen(port, host, () => {
+  console.log(`Artex local UI: http://${host}:${port}/`);
+  const readPort = process.env.HARNESS_READ_PORT ?? "8765";
+  console.log(`Archive viewer: http://${host}:${port}/harness-viewer/ (reader origin http://127.0.0.1:${readPort}, started separately)`);
+});
