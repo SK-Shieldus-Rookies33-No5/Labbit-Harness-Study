@@ -20,7 +20,7 @@ import pytest
 from base_harness import run_plan as exp
 from base_harness.config import ConfigError, HarnessConfig, RoleProviderConfigError
 from base_harness.run_plan import ExperimentError, load_experiment
-from base_harness.ui_jobs import UiJobServer, UiJobService
+from base_harness.ui_jobs import UiJobApiError, UiJobServer, UiJobService
 from tests.test_experiment import BASE, mutated, write
 from tests.test_ui_existing_jobs import _http_json, _ScriptedModel
 
@@ -249,13 +249,16 @@ def test_harness_config_for_selections_loads_judge_and_backfills_record(tmp_path
     monkeypatch.delenv("JUDGE_FIXTURE_KEY", raising=False)
     cfg = load_experiment(write(tmp_path, mutated(judge_provider_file="judge.json")))
     selections = exp.resolve_provider_selections(cfg)
-    base = exp.harness_config_for_selections(selections, judge_api_key_override="mem")
-    assert base.judge_model.model == "judge-model" and base.judge_model.api_key == "mem"
+    base = exp.harness_config_for_selections(
+        selections, judge_api_key_override="dummy-judge-secret-123"
+    )
+    assert base.judge_model.model == "judge-model"
+    assert base.judge_model.api_key == "dummy-judge-secret-123"
     record = exp.effective_config(cfg)
     exp.backfill_provider_models(record, base)
     assert record["provider_selections"]["judge"]["model"] == "judge-model"
     assert record["judge_provider_file"] == str(judge.resolve())
-    assert "mem" not in json.dumps(record)
+    assert "dummy-judge-secret-123" not in json.dumps(record)
 
 
 # ------------------------------------------------------------------ UI jobs
@@ -425,3 +428,140 @@ def test_invalid_judge_definition_diagnostic_names_the_field(tmp_path):
         listed = svc.list_jobs()
         text = json.dumps(listed)
         assert "$.judge_provider_file" in text
+
+
+# ------------------------------------------------------------------ review fixes (5fcfe97 BLOCK)
+
+# Positional order of ExperimentConfig at 96e9064 (before the judge field existed).
+_BASELINE_POSITIONAL = (
+    "name", "objective", "target", "constraints", "loop", "tool_timeout_s", "wait_timeout_s",
+    "output_dir", "provider_file", "source", "file_download", "private_sqlmap", "criteria",
+    "criteria_declared", "auto_criteria", "auth_header", "coverage_checks", "worker_profiles",
+    "planner_guidance", "planner_provider_file", "worker_provider_file",
+    "worker_profile_provider_files",
+)
+
+
+def test_experiment_config_positional_signature_is_unchanged(tmp_path):
+    profile = (tmp_path / "prof.json").resolve()
+    loaded = load_experiment(
+        write(tmp_path, mutated(worker_profile_provider_files={"sqli_proof": "prof.json"}))
+    )
+    args = [getattr(loaded, name) for name in _BASELINE_POSITIONAL]
+    rebuilt = exp.ExperimentConfig(*args)
+    assert dict(rebuilt.worker_profile_provider_files) == {"sqli_proof": profile}
+    assert rebuilt.judge_provider_file is None
+    effective = exp.effective_config(rebuilt)
+    assert effective["worker_profile_provider_files"] == {"sqli_proof": str(profile)}
+    assert "judge" not in effective["provider_selections"]
+    with pytest.raises(TypeError):
+        exp.ExperimentConfig(*args, tmp_path / "judge.json")
+    keyed = exp.ExperimentConfig(*args, judge_provider_file=tmp_path / "judge.json")
+    assert keyed.judge_provider_file == tmp_path / "judge.json"
+
+
+def test_judge_credential_note_names_both_sources_and_no_secret(tmp_path):
+    cfg = load_experiment(write(tmp_path, mutated(judge_provider_file="judge.json")))
+    note = exp.effective_config(cfg)["provider_selections"]["judge"]["note"]
+    assert "env var" in note and "in-memory override" in note
+    assert "no key value is recorded" in note
+
+
+def _start_capturing_judge_key(tmp_path, monkeypatch, judge_route: str) -> dict[str, Any]:
+    """Start a UI job whose judge route is `judge_route`; return the kwargs the start passed."""
+    _providers(tmp_path)
+    for name in ("FIXTURE_API_KEY", "JUDGE_FIXTURE_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    # A distinct provider file sharing the catalog id's directory and stem.
+    _json(tmp_path / "providers" / "judge.txt", {**JUDGE_PROVIDER, "model": "impostor"})
+    _json(_job_path(tmp_path, "k"), {
+        "schema_version": "experiment-1", "name": "k", "objective": "Audit {base_url}/",
+        "target": TARGET, "provider_file": "../providers/main.json",
+        "judge_provider_file": judge_route,
+    })
+    captured: dict[str, Any] = {}
+
+    def capture(selections, **kwargs):
+        captured.update(kwargs, judge=selections.judge)
+        raise ConfigError("stop before any run")
+
+    from base_harness import ui_jobs
+
+    monkeypatch.setattr(ui_jobs, "harness_config_for_selections", capture)
+    svc = UiJobService(
+        experiments_dir=tmp_path / "experiments",
+        providers_dir=tmp_path / "providers",
+        out_dir=tmp_path / "runs",
+    )
+    try:
+        svc.set_provider_key("judge", {"api_key": "dummy-judge-cached-key"})
+        svc.set_provider_key("main", {"api_key": "dummy-main-cached-key"})
+        with pytest.raises(UiJobApiError) as caught:
+            svc.start_job("alice", "k", "req-judge-key-0001")
+        assert caught.value.code == "provider_config_error"
+        assert "dummy-" not in str(caught.value)
+    finally:
+        svc.close()
+    return captured
+
+
+def test_ui_start_gives_cached_key_to_the_exact_catalog_judge_file(tmp_path, monkeypatch):
+    captured = _start_capturing_judge_key(tmp_path, monkeypatch, "../providers/judge.json")
+    assert captured["judge"] == ("config", (tmp_path / "providers" / "judge.json").resolve())
+    assert captured["judge_api_key_override"] == "dummy-judge-cached-key"
+    assert captured["worker_api_key_override"] == "dummy-main-cached-key"
+
+
+def test_ui_start_never_gives_cached_key_to_a_same_stem_non_catalog_file(tmp_path, monkeypatch):
+    captured = _start_capturing_judge_key(tmp_path, monkeypatch, "../providers/judge.txt")
+    assert captured["judge"] == ("config", (tmp_path / "providers" / "judge.txt").resolve())
+    assert captured["judge_api_key_override"] is None
+    # The worker's exact catalog file still gets its own cached key.
+    assert captured["worker_api_key_override"] == "dummy-main-cached-key"
+
+
+def test_runtime_key_lookup_requires_the_canonical_catalog_path(tmp_path):
+    _providers(tmp_path)
+    _json(tmp_path / "providers" / "judge.txt", JUDGE_PROVIDER)
+    (tmp_path / "providers" / "alias.json").symlink_to(tmp_path / "providers" / "judge.json")
+    svc = UiJobService(
+        experiments_dir=tmp_path / "experiments",
+        providers_dir=tmp_path / "providers",
+        out_dir=tmp_path / "runs",
+    )
+    try:
+        svc.set_provider_key("judge", {"api_key": "dummy-judge-cached-key"})
+        prov = tmp_path / "providers"
+        assert svc._runtime_key_for(prov / "judge.json") == "dummy-judge-cached-key"
+        assert svc._runtime_key_for(prov / "sub" / ".." / "judge.json") == "dummy-judge-cached-key"
+        assert svc._runtime_key_for(prov / "judge.txt") is None
+        assert svc._runtime_key_for(prov / "judge") is None
+        assert svc._runtime_key_for(tmp_path / "judge.json") is None
+        assert svc._runtime_key_for(None) is None
+    finally:
+        svc.close()
+
+
+def test_ui_put_rejects_a_judge_id_whose_provider_became_invalid(tmp_path):
+    _providers(tmp_path)
+    with _server(tmp_path) as (_svc, srv):
+        assert _create(srv, "j")[0] == 201
+        summary = _get(srv, "j")  # the sheet opened while "other" was still a valid provider
+        path = _job_path(tmp_path, "j")
+        before_bytes = path.read_bytes()
+        _json(tmp_path / "providers" / "other.json", {"schema_version": "provider-1"})
+        status, out = _update(srv, "j", summary, judge_provider_id="other")
+        assert status == 400 and out["error"]["code"] == "invalid_job_config", out
+        assert "judge_provider_id" in out["error"]["message"]
+        assert path.read_bytes() == before_bytes
+        after = _get(srv, "j")
+        assert after["revision"] == summary["revision"]
+        assert after["edit_guards"]["routes"] == []
+        # The job stays editable: a valid choice and a clear both still succeed.
+        status, out = _update(srv, "j", after, judge_provider_id="judge")
+        assert status == 200, out
+        status, out = _update(srv, "j", _get(srv, "j"), judge_provider_id=None)
+        assert status == 200, out
+        # Create applies the same catalog check.
+        status, out = _create(srv, "fresh", judge_provider_id="other")
+        assert status == 400 and not _job_path(tmp_path, "fresh").exists()

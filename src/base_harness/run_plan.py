@@ -169,12 +169,13 @@ class ExperimentConfig:
     planner_guidance: tuple[str, ...] = ()
     planner_provider_file: Path | None = None
     worker_provider_file: Path | None = None
-    # Opt-in Layer 3 judge provider; None disables the judge (no fallback to other providers).
-    judge_provider_file: Path | None = None
     # `{profile_id: provider-1 path}` (absolute, key-sorted, read-only); empty when unset.
     worker_profile_provider_files: Mapping[str, Path] = dataclasses.field(
         default_factory=lambda: MappingProxyType({})
     )
+    # Opt-in Layer 3 judge provider; None disables the judge (no fallback to other providers).
+    # Keyword-only and last, so the existing positional constructor signature is unchanged.
+    judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -1159,7 +1160,11 @@ def effective_config(
             "source": judge_source,
             "file": str(judge_path),
             "exists": judge_path.is_file(),
-            "note": "api key is read from the env var named in the provider JSON at run time",
+            "note": (
+                "api key is resolved at run time from the env var named in the provider JSON "
+                "or an in-memory override for this run (e.g. a UI runtime key); "
+                "no key value is recorded"
+            ),
         }
     data["provider_selections"] = entries
     data["provider_selection"] = dict(entries["worker"])

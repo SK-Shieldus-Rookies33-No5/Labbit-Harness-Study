@@ -1572,8 +1572,15 @@ def _merge_judge_provider(
     if raw is not None and not isinstance(raw, str):
         raise _invalid_job("judge_provider_id must be a string or null")
     relpath = _resolve_ui_provider_relpath(providers_dir, exp_root, raw, "judge_provider_id")
-    if relpath is not None:
-        doc["judge_provider_file"] = relpath
+    if relpath is None:
+        return
+    # A newly chosen id must be in the current VALIDATED catalog, not merely an existing file:
+    # persisting a stale choice whose provider no longer validates would store an `unavailable`
+    # route that the edit guard then refuses to change (409). Refuse it here, before the write.
+    safe_pid = Path(relpath).stem
+    if safe_pid not in provider_catalog_ids(providers_dir):
+        raise _invalid_job(f"unavailable judge_provider_id: {safe_pid}")
+    doc["judge_provider_file"] = relpath
 
 
 def _merge_file_download(
@@ -2275,10 +2282,21 @@ class UiJobService:
             return self._key_status(provider)
 
     def _runtime_key_for(self, provider_file: Path | str | None) -> str | None:
+        """The cached key of the catalog entry this file IS, or None.
+
+        A cached key is bound to the canonical catalog file `<providers>/<id>.json`: a distinct
+        file that merely shares the directory and stem (e.g. `<id>.txt`, which the experiment
+        loader would also accept as provider-1 JSON) never receives it.
+        """
         if provider_file is None:
             return None
         path = Path(provider_file).resolve()
-        if path.parent != self._providers_dir:
+        if path.parent != self._providers_dir or path.suffix != ".json":
+            return None
+        if _ID_RE.fullmatch(path.stem) is None:
+            return None
+        canonical = self._providers_dir / f"{path.stem}.json"
+        if canonical.is_symlink() or path != canonical.resolve():
             return None
         with self._lock:
             return self._provider_keys.get(path.stem)
