@@ -211,8 +211,142 @@ export interface HarnessJobSummary {
   /** 해석된 프로필별 제공자 (외부 경로 포함). */
   worker_profile_providers?: Record<string, HarnessJobProviderSummary>;
   auth_header: { name: string; value_env: string } | null;
+  /** 표시용 투영. 경로는 `[path]` 등으로 가려져 있어 편집 값으로 되돌려 보내지 않는다. */
   file_download: Record<string, unknown> | null;
   private_tools: Record<string, unknown> | null;
+  /** 저장본과 현재 제공자 카탈로그에서 서버가 계산한 편집 가능 여부. */
+  edit_guards?: HarnessJobEditGuards;
+}
+
+export interface HarnessRouteIssue {
+  field: "provider_file" | "planner_provider_file" | "worker_provider_file" | "worker_profile_provider_files";
+  profile_id?: string;
+  reason: "external" | "missing" | "unavailable";
+}
+
+export interface HarnessJobEditGuards {
+  /** 카탈로그 ID로 표현할 수 없는 모델 경로. 하나라도 있으면 화면에서 저장할 수 없다. */
+  routes: HarnessRouteIssue[];
+  /** `output.dir`이 `runs/experiments/<이름>` 형태가 아니다. */
+  output_custom: boolean;
+  /** `private_tools`가 기본 sqlmap 위치·필드로 재구성할 수 없는 선언이다. */
+  private_tools_custom: boolean;
+}
+
+const ROUTE_FIELD_LABEL: Record<HarnessRouteIssue["field"], string> = {
+  provider_file: "공통 제공자 (provider_file)",
+  planner_provider_file: "플래너 제공자 (planner_provider_file)",
+  worker_provider_file: "워커 제공자 (worker_provider_file)",
+  worker_profile_provider_files: "프로필별 제공자",
+};
+const ROUTE_REASON_LABEL: Record<HarnessRouteIssue["reason"], string> = {
+  external: "제공자 폴더 밖의 경로",
+  missing: "파일 없음",
+  unavailable: "제공자 목록에서 검증되지 않음",
+};
+
+/** 저장을 막는 모델 경로 문제를 사람이 읽는 줄로. 빈 배열이면 저장할 수 있다. */
+export function routeIssueLines(job: Pick<HarnessJobSummary, "edit_guards"> | undefined): string[] {
+  const routes = job?.edit_guards?.routes;
+  if (!Array.isArray(routes)) return [];
+  return routes.map((issue) => {
+    const field = ROUTE_FIELD_LABEL[issue.field] ?? issue.field;
+    const where = issue.profile_id ? `${field} · ${issue.profile_id}` : field;
+    return `${where}: ${ROUTE_REASON_LABEL[issue.reason] ?? issue.reason}`;
+  });
+}
+
+const MASKED_MARKER_RE = /\[(?:path|masked|redacted)\]/i;
+
+/** 응답에서 복사한 가림 표시가 값에 들어 있는지 (서버도 같은 규칙으로 거부한다). */
+export function containsMaskedMarker(value: unknown): boolean {
+  if (typeof value === "string") return MASKED_MARKER_RE.test(value);
+  if (Array.isArray(value)) return value.some(containsMaskedMarker);
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(([key, item]) => containsMaskedMarker(key) || containsMaskedMarker(item));
+  }
+  return false;
+}
+
+export interface FileDownloadDraft {
+  target_path: string;
+  max_depth: number;
+  expected_markers: string[];
+}
+
+/**
+ * `file_download` 저장 필드. 생성은 켰을 때만 보낸다. 편집은 저장본이 있고 사용자가 명시적으로
+ * 교체하지 않았으면 생략하고(서버가 원본 유지), 끄면 `null`(명시적 삭제)을 보낸다.
+ */
+export function buildFileDownloadField(args: {
+  isEdit: boolean;
+  hadStored: boolean;
+  enabled: boolean;
+  replace: boolean;
+  draft: FileDownloadDraft;
+}): { file_download?: FileDownloadDraft | null } {
+  if (!args.enabled) return args.isEdit && args.hadStored ? { file_download: null } : {};
+  if (args.isEdit && args.hadStored && !args.replace) return {};
+  return { file_download: args.draft };
+}
+
+/** CLI `output.dir` 저장 필드. 사용자 지정 경로인 저장본은 편집에서 보내지 않는다(서버가 유지). */
+export function buildOutputField(args: {
+  isEdit: boolean;
+  outputCustom: boolean;
+  value: string;
+}): { output_subdir?: string | null } {
+  if (args.isEdit && args.outputCustom) return {};
+  if (args.value) return { output_subdir: args.value };
+  return args.isEdit ? { output_subdir: null } : {};
+}
+
+export interface SqlmapDraft {
+  approval_url: string;
+  methods: string[];
+  max_requests: number;
+  timeout_s: number;
+  max_calls: number;
+}
+
+/** `private_tools` 저장 필드. 사용자 지정 선언은 편집에서 보내지 않는다. 끄면 편집은 `null`. */
+export function buildPrivateToolsField(args: {
+  isEdit: boolean;
+  custom: boolean;
+  enabled: boolean;
+  draft: SqlmapDraft;
+}): { private_tools?: { sqlmap_sqli_scan: SqlmapDraft } | null } {
+  if (args.isEdit && args.custom) return {};
+  if (args.enabled) return { private_tools: { sqlmap_sqli_scan: args.draft } };
+  return args.isEdit ? { private_tools: null } : {};
+}
+
+export interface HarnessInvalidJob {
+  job_id: string;
+  error: string;
+  field?: string | null;
+  reason?: string;
+}
+
+/**
+ * Provider catalog from the list response. `unavailable` means the catalog could not be read;
+ * the editor then keeps every declared provider selection instead of rendering it as empty.
+ */
+export function parseProviderCatalog(
+  ok: boolean,
+  json: unknown,
+): { providers: HarnessProviderSummary[]; unavailable: boolean } {
+  const list = ok && json && typeof json === "object" ? (json as { providers?: unknown }).providers : undefined;
+  if (!Array.isArray(list)) return { providers: [], unavailable: true };
+  return { providers: list.filter(isHarnessProviderSummary), unavailable: false };
+}
+
+/** 목록 응답의 `invalid_jobs` (실행할 수 없는 설정 파일의 정제된 진단). */
+export function parseInvalidJobs(value: unknown): HarnessInvalidJob[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is HarnessInvalidJob =>
+    Boolean(item) && typeof item === "object" && isSafeId((item as HarnessInvalidJob).job_id) &&
+    typeof (item as HarnessInvalidJob).error === "string");
 }
 
 export interface HarnessRunSnapshot {

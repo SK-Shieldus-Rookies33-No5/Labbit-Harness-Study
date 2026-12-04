@@ -33,19 +33,48 @@ validate_port "ARTEX_UI_PORT" "$ARTEX_UI_PORT"
 validate_port "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT"
 validate_port "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
 
-if (( ARTEX_UI_PORT == HARNESS_JOBS_PORT )); then
-  echo "ARTEX_UI_PORT와 HARNESS_JOBS_PORT는 서로 다른 포트여야 합니다 ($ARTEX_UI_PORT)." >&2
-  exit 1
-fi
+# 세 포트는 모두 서로 달라야 한다. 보관본 조회 서버는 별도로 띄우지만 UI가 그 포트로 프록시한다.
+require_distinct_ports() {
+  local name_a="$1" value_a="$2" name_b="$3" value_b="$4"
+  if (( value_a == value_b )); then
+    echo "${name_a}와 ${name_b}는 서로 다른 포트여야 합니다 ($value_a)." >&2
+    exit 1
+  fi
+}
+
+require_distinct_ports "ARTEX_UI_PORT" "$ARTEX_UI_PORT" "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT"
+require_distinct_ports "ARTEX_UI_PORT" "$ARTEX_UI_PORT" "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
+require_distinct_ports "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT" "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
+
+port_open() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# 마운트된 보관본 화면(/harness-viewer/)은 UI 포트에서 열리며, 빌드 산출물과 조회 서버가 따로 필요하다.
+print_viewer_status() {
+  echo "[보관본 조회]"
+  echo "  - 화면 주소 (UI 서버에 마운트): http://127.0.0.1:$ARTEX_UI_PORT/harness-viewer/"
+  echo "  - 조회 서버 원본 (별도 실행, run-read-server): http://127.0.0.1:$HARNESS_READ_PORT (HARNESS_READ_PORT)"
+  if [[ -f web/out-mounted/index.html && -f web/out-mounted/runs/detail.html ]]; then
+    echo "  - 화면 빌드: 있음 (web/out-mounted)"
+  else
+    echo "  - 화면 빌드: 없음 (web/out-mounted). npm --prefix web run build:mounted 로 빌드하세요."
+  fi
+  if port_open "$HARNESS_READ_PORT"; then
+    echo "  - 조회 서버: 포트 $HARNESS_READ_PORT 응답함"
+  else
+    echo "  - 조회 서버: 포트 $HARNESS_READ_PORT 응답 없음. uv run run-read-server --out-dir <결과 폴더> --port $HARNESS_READ_PORT 로 별도 실행하세요."
+  fi
+}
 
 print_ports() {
   echo "=== 사용 포트 목록 ==="
   echo "[로컬 서버 (시작)]"
   echo "  - UI 서버 (Labbit Loop / Artex): 포트 $ARTEX_UI_PORT | http://127.0.0.1:$ARTEX_UI_PORT (ARTEX_UI_PORT)"
   echo "  - 작업 서버 (작업·제공자 목록): 포트 $HARNESS_JOBS_PORT | http://127.0.0.1:$HARNESS_JOBS_PORT (HARNESS_JOBS_PORT)"
-  echo "[연동 로컬 서버 (별도 실행)]"
-  echo "  - 보관본 조회 서버 (/harness-viewer/): 포트 $HARNESS_READ_PORT | http://127.0.0.1:$HARNESS_READ_PORT (HARNESS_READ_PORT, run-read-server)"
-  echo "[모델 서버 (providers/*.json)]"
+  print_viewer_status
+  # 이 목록은 파일에서 읽은 주소 목록일 뿐이다. 작업 카탈로그(모델·키 환경변수 검증), 연결, 자격 증명은 확인하지 않는다.
+  echo "[제공자 파일의 모델 서버 주소 (providers/*.json 발견 목록 · 작업 카탈로그 검증 아님)]"
   node -e '
 const fs = require("node:fs");
 const path = require("node:path");
@@ -100,10 +129,6 @@ if ! command -v uv >/dev/null; then
   echo "작업 서버를 시작하려면 uv가 필요합니다." >&2
   exit 1
 fi
-
-port_open() {
-  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
-}
 
 if [[ ! -x artex-web/node_modules/.bin/next ]]; then
   HUSKY=0 npm --prefix artex-web ci --no-audit --no-fund

@@ -87,8 +87,12 @@ from base_harness.run_plan import (
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
+from base_harness.run_plan import (  # noqa: PLC2701
+    _GUIDANCE_REQUIRED_PROFILE as _GUIDANCE_PROFILE_OF,
+)
+from base_harness.run_plan import ExperimentError
 from base_harness.run_plan import _parse_experiment_json, _validate_experiment  # noqa: PLC2701
-from base_harness.scan_selection import encode_scan_profiles, selected_objective
+from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
@@ -786,9 +790,17 @@ def delete_provider(providers_dir: Path, provider_id: str) -> None:
 
 
 def public_job_summary(
-    job_id: str, cfg: ExperimentConfig, *, providers_dir: Path | None = None
+    job_id: str,
+    cfg: ExperimentConfig,
+    *,
+    providers_dir: Path | None = None,
+    edit_guards: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Project an `ExperimentConfig` into a secret-free, host-path-free UI summary."""
+    """Project an `ExperimentConfig` into a secret-free, host-path-free UI summary.
+
+    `edit_guards` (from `_edit_guards`) is attached as is: it names only fields, profile IDs and
+    reason codes, never a path.
+    """
     eff = effective_config(cfg)
 
     def _declared_id(declared: Path | None) -> str | None:
@@ -878,7 +890,236 @@ def public_job_summary(
         }
         for pid, (source, path) in resolved_selections.worker_profiles.items()
     }
+    # The structured target path is never shown, whatever its shape: the narrative sanitizer only
+    # recognizes some path prefixes, so a fixed placeholder replaces it on every public summary.
+    public_fd = sanitized.get("file_download")
+    if isinstance(public_fd, dict) and "target_path" in public_fd:
+        public_fd["target_path"] = MASKED_PATH
+    if edit_guards is not None:
+        sanitized["edit_guards"] = dict(edit_guards)
+        # A route the editor cannot round-trip (e.g. an external alias resolving into the
+        # catalog) must not be offered as a catalog ID either.
+        for issue in edit_guards.get("routes", ()):
+            field = issue.get("field")
+            if field in _ROUTE_FIELDS:
+                sanitized[field.replace("_file", "_id")] = None
+            elif field == "worker_profile_provider_files" and issue.get("profile_id"):
+                sanitized["worker_profile_provider_ids"].pop(issue["profile_id"], None)
     return sanitized
+
+
+# ------------------------------------------------------------------ edit guards
+#
+# The editable summary cannot represent every stored declaration. These guards are derived on the
+# server from the STORED document and the current provider catalog, never from client input, so an
+# unrelated edit cannot silently rewrite what the editor cannot show.
+
+_ROUTE_FIELDS = ("provider_file", "planner_provider_file", "worker_provider_file")
+MASKED_PATH = "[path]"
+_SQLMAP_SCAN_KEYS = frozenset(
+    {"executable", "max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
+)
+
+
+def provider_catalog_ids(providers_dir: Path) -> frozenset[str]:
+    """IDs the jobs catalog offers (the same validation as `list_providers`)."""
+    return frozenset(item["provider_id"] for item in list_providers(providers_dir))
+
+
+def _resolve_stored_path(exp_root: Path, value: Any) -> Path | None:
+    """Resolve a stored relative path the way `run_plan._resolve` does; None if not a string."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    candidate = Path(value).expanduser()
+    return candidate if candidate.is_absolute() else (exp_root / candidate).resolve()
+
+
+def _route_issue(
+    exp_root: Path, value: Any, providers_dir: Path, catalog: frozenset[str]
+) -> str | None:
+    """Why a stored provider reference cannot round-trip through a catalog ID, or None."""
+    path = _resolve_stored_path(exp_root, value)
+    if path is None:
+        return "external"
+    # The DECLARED path must itself name `<providers>/<id>.json`: an alias (a symlink outside, or
+    # a symlinked entry inside, the provider folder) resolving into the catalog would be rewritten
+    # to the catalog file on save and stop following the alias.
+    candidate = Path(value).expanduser()
+    prov_root = providers_dir.resolve()
+    prov_spellings = {prov_root, Path(os.path.normpath(providers_dir.absolute()))}
+    # Walk the raw components before normpath collapses anything: `dir/..` is only canonical as a
+    # leading climb out of the experiment folder, and every traversed directory below that must be
+    # a real directory (or the provider folder itself), so `providers/<symlink>/../id.json` and
+    # similar spellings that pass through an alias are not mistaken for a catalog file.
+    walked = Path(candidate.anchor) if candidate.is_absolute() else exp_root
+    climbing = not candidate.is_absolute()
+    for part in candidate.parts[1:] if candidate.is_absolute() else candidate.parts:
+        if part == "..":
+            if not climbing:
+                return "external"
+            walked = walked / part
+            continue
+        climbing = False
+        walked = walked / part
+        if Path(os.path.normpath(walked)) in prov_spellings:
+            continue
+        if not candidate.is_absolute() and walked.is_symlink():
+            return "external"
+    lexical = Path(os.path.normpath(candidate if candidate.is_absolute() else exp_root / candidate))
+    if lexical.parent not in prov_spellings or lexical.suffix != ".json" or lexical.is_symlink():
+        return "external"
+    resolved = path.resolve()
+    if resolved.parent != prov_root:
+        return "external"
+    if not resolved.is_file():
+        return "missing"
+    if resolved.stem not in catalog:
+        return "unavailable"
+    return None
+
+
+def _output_is_custom(exp_root: Path, raw_doc: Mapping[str, Any]) -> bool:
+    """True when `output.dir` is not `<experiments>/../runs/experiments/<safe name>`."""
+    output = raw_doc.get("output")
+    if output is None:
+        return False
+    if not isinstance(output, Mapping) or set(output) - {"dir"}:
+        return True
+    if "dir" not in output:
+        return False
+    path = _resolve_stored_path(exp_root, output["dir"])
+    if path is None:
+        return True
+    resolved = path.resolve()
+    name = resolved.name
+    return (
+        resolved.parent != (exp_root.parent / "runs" / "experiments").resolve()
+        or ".." in name
+        or _ID_RE.fullmatch(name) is None
+    )
+
+
+def _default_sqlmap_path(exp_root: Path) -> Path:
+    return (exp_root.parent / ".local-tools" / "sqlmap" / "sqlmap.py").resolve()
+
+
+def _private_tools_is_custom(exp_root: Path, raw_doc: Mapping[str, Any]) -> bool:
+    """True when the editor's fixed sqlmap reconstruction would change the stored declaration."""
+    private = raw_doc.get("private_tools")
+    if private is None:
+        return False
+    if not isinstance(private, Mapping) or set(private) != {"sqlmap_sqli_scan"}:
+        return True
+    scan = private["sqlmap_sqli_scan"]
+    if not isinstance(scan, Mapping) or set(scan) - _SQLMAP_SCAN_KEYS:
+        return True
+    path = _resolve_stored_path(exp_root, scan.get("executable"))
+    return path is None or path.resolve() != _default_sqlmap_path(exp_root)
+
+
+def _edit_guards(
+    raw_doc: Mapping[str, Any], exp_root: Path, providers_dir: Path, catalog: frozenset[str]
+) -> dict[str, Any]:
+    """Server-derived editability of a stored experiment document (no paths disclosed)."""
+    routes: list[dict[str, str]] = []
+    for field in _ROUTE_FIELDS:
+        if field in raw_doc and raw_doc[field] is not None:
+            reason = _route_issue(exp_root, raw_doc[field], providers_dir, catalog)
+            if reason is not None:
+                routes.append({"field": field, "reason": reason})
+    profile_files = raw_doc.get("worker_profile_provider_files")
+    if isinstance(profile_files, Mapping):
+        for pid in sorted(profile_files, key=str):
+            reason = _route_issue(exp_root, profile_files[pid], providers_dir, catalog)
+            if reason is not None:
+                shown = str(pid)
+                if WORKER_PROFILE_ID_RE.fullmatch(shown) is None:
+                    shown = sanitize_output_text(shown[:64])
+                routes.append({
+                    "field": "worker_profile_provider_files",
+                    "profile_id": shown,
+                    "reason": reason,
+                })
+    elif profile_files is not None:
+        routes.append({"field": "worker_profile_provider_files", "reason": "external"})
+    return {
+        "routes": routes,
+        "output_custom": _output_is_custom(exp_root, raw_doc),
+        "private_tools_custom": _private_tools_is_custom(exp_root, raw_doc),
+    }
+
+
+def _scope_is_checkbox_representable(value: Any) -> bool:
+    """A non-empty, duplicate-free subset of the four scan families (the sheet's checkboxes)."""
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and len(set(map(str, value))) == len(value)
+        and all(isinstance(item, str) and item in SCAN_PROFILE_IDS for item in value)
+    )
+
+
+# Top-level fields of the experiment-1 schema (run_plan._validate_experiment); only these names
+# may be echoed back in a diagnostic.
+_EXPERIMENT_TOP_FIELDS = frozenset({
+    "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
+    "provider_file", "planner_provider_file", "worker_provider_file",
+    "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
+    "auto_criteria", "coverage_checks", "private_tools", "worker_profiles", "scan_profiles",
+    "planner_guidance", "required_work",
+})
+_INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
+_UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
+_JSON_PATH_TOP_RE = re.compile(r"\$\.([a-z_]{1,64})(?=$|[.\[])")
+_REQUIRES_FOR_GUIDANCE_RE = re.compile(
+    r"must include ([a-z_]{1,64}) because planner_guidance includes ([a-z_]{1,32})"
+)
+_REQUIRES_FOR_DECLARATION_RE = re.compile(
+    r"must include ([a-z_]{1,64}) because ([a-z_.]{1,64}) is declared"
+)
+_DECLARATION_FIELDS = frozenset({
+    "coverage_checks.bola", "coverage_checks.sqli", "private_tools.sqlmap_sqli_scan",
+    "file_download",
+})
+
+
+def _public_config_error(path: Path, exc: BaseException) -> dict[str, str | None]:
+    """A structured, input-free diagnostic for an invalid stored definition.
+
+    Loader messages may quote stored values (e.g. an invalid `schema_version`), so nothing from
+    the message is echoed except a top-level JSON field name of the experiment schema and, for
+    the profile-requirement rule, IDs checked against the code's own fixed vocabulary.
+    """
+    if not isinstance(exc, ExperimentError):
+        return {"field": None, "reason": "unreadable", "error": _UNREADABLE_DEFINITION_MESSAGE}
+    text = str(exc)
+    for shown in sorted({str(path.resolve()), str(path)}, key=len, reverse=True):
+        if text.startswith(f"{shown}: "):
+            text = text[len(shown) + 2:]
+            break
+    json_path, _sep, why = text.partition(": ")
+    if not json_path.startswith("$"):
+        return {"field": None, "reason": "unreadable", "error": _UNREADABLE_DEFINITION_MESSAGE}
+    top = _JSON_PATH_TOP_RE.match(json_path)
+    field = f"$.{top.group(1)}" if top and top.group(1) in _EXPERIMENT_TOP_FIELDS else None
+    guidance = _REQUIRES_FOR_GUIDANCE_RE.fullmatch(why)
+    if (
+        field == "$.worker_profiles"
+        and guidance
+        and guidance.group(2) in _GUIDANCE_PROFILE_OF
+        and _GUIDANCE_PROFILE_OF[guidance.group(2)] == guidance.group(1)
+    ):
+        return {"field": field, "reason": "requires_profile", "error": guidance.group(0)}
+    declared = _REQUIRES_FOR_DECLARATION_RE.fullmatch(why)
+    if (
+        field == "$.worker_profiles"
+        and declared
+        and declared.group(1) in _GUIDANCE_PROFILE_OF.values()
+        and declared.group(2) in _DECLARATION_FIELDS
+    ):
+        return {"field": field, "reason": "requires_profile", "error": declared.group(0)}
+    message = f"{field}: {_INVALID_DEFINITION_MESSAGE}" if field else _INVALID_DEFINITION_MESSAGE
+    return {"field": field, "reason": "invalid_definition", "error": message}
 
 
 # Longest wait for another writer of the same job before the save is refused with 409 job_busy.
@@ -936,13 +1177,20 @@ def read_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentCon
     The revision is the SHA-256 of exactly the bytes the configuration was parsed from, so a
     concurrent replace can never pair old content with a new token (or the reverse).
     """
+    cfg, revision, _doc = _read_job_snapshot_doc(experiments_dir, job_id)
+    return cfg, revision
+
+
+def _read_job_snapshot_doc(
+    experiments_dir: Path, job_id: str
+) -> tuple[ExperimentConfig, str, dict[str, Any]]:
     safe_id = _validate_id(job_id, _ID_RE, "job_id")
     root = experiments_dir.resolve()
     path = root / f"{safe_id}.json"
     if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
         raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
     try:
-        return _snapshot_of(path)
+        return _snapshot_with_doc(path)
     except (ConfigError, OSError, ValueError) as exc:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_job_config", "job definition is invalid"
@@ -951,29 +1199,36 @@ def read_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentCon
 
 def _snapshot_of(path: Path) -> tuple[ExperimentConfig, str]:
     """Read `path` once; the config and the revision both come from those bytes."""
+    cfg, revision, _doc = _snapshot_with_doc(path)
+    return cfg, revision
+
+
+def _snapshot_with_doc(path: Path) -> tuple[ExperimentConfig, str, dict[str, Any]]:
+    """Like `_snapshot_of`, plus the raw stored document parsed from the same bytes."""
     raw = path.read_bytes()
-    cfg = _validate_experiment(path.resolve(), _parse_experiment_json(path, raw.decode("utf-8")))
-    return cfg, _job_revision(raw)
+    parsed = _parse_experiment_json(path, raw.decode("utf-8"))
+    cfg = _validate_experiment(path.resolve(), parsed)
+    return cfg, _job_revision(raw), parsed if isinstance(parsed, dict) else {}
 
 
 def _invalid_job(message: str) -> UiJobApiError:
     return UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_job_config", message)
 
 
-def _reject_masked_strings(value: Any) -> None:
+def _reject_masked_strings(value: Any, *, field: str = "coverage_checks") -> None:
     if isinstance(value, str):
         if _MASKED_MARKER_RE.search(value):
             raise _invalid_job(
-                "coverage_checks contains a masked value; send the real declaration, "
+                f"{field} contains a masked value; send the real declaration, "
                 "not a value copied from a job summary"
             )
     elif isinstance(value, Mapping):
         for key, item in value.items():
-            _reject_masked_strings(key)
-            _reject_masked_strings(item)
+            _reject_masked_strings(key, field=field)
+            _reject_masked_strings(item, field=field)
     elif isinstance(value, (list, tuple)):
         for item in value:
-            _reject_masked_strings(item)
+            _reject_masked_strings(item, field=field)
 
 
 def _merge_coverage_checks(
@@ -1037,6 +1292,16 @@ def save_job(
     job's exclusive lock (409 `job_busy` after a bounded wait). An update may carry
     `expected_revision`: it is compared inside the lock to the hash of the bytes just read and a
     mismatch is 409 `job_conflict` with the file untouched.
+
+    Update semantics of the sections the editor cannot always represent (`file_download`,
+    `worker_profiles`/`scan_profiles`, `output_subdir` -> `output`, `private_tools`): an absent
+    key keeps the stored RAW section, `null` removes it, a value replaces it. An explicit
+    `file_download` replacement may not carry a redaction marker (400). Under the same lock the
+    stored definition's `_edit_guards` refuse, with the file untouched, any update of a job whose
+    model routes are outside the current catalog (409 `job_route_unrepresentable`), a change of an
+    explicit scope the checkboxes cannot represent (409 `job_scope_unrepresentable`), and a
+    rewrite of a custom output location or private tool (409 `job_output_unrepresentable`,
+    `job_private_tools_unrepresentable`). Create keeps the payload-as-is semantics.
     """
     safe_id = _validate_id(job_id, _ID_RE, "job_id")
     exp_root = experiments_dir.resolve()
@@ -1136,6 +1401,12 @@ def _save_job_locked(
     has_coverage, coverage_value = _merge_coverage_checks(
         payload, raw_doc, create_only=create_only
     )
+    stored: Mapping[str, Any] = {}
+    if not create_only:
+        # An unparseable stored file has no section to keep; a full payload may repair it (the
+        # coverage merge above still answers 422 when it needs the stored declaration).
+        stored = raw_doc if raw_doc is not None else {}
+        _enforce_edit_guards(payload, stored, exp_root, providers_dir)
 
     doc: dict[str, Any] = {
         "schema_version": "experiment-1",
@@ -1147,17 +1418,18 @@ def _save_job_locked(
         "budgets",
         "loop",
         "timeouts",
-        "file_download",
         "auth_header",
         "criteria",
         "auto_criteria",
-        "worker_profiles",
-        "scan_profiles",
         "planner_guidance",
     ):
         val = payload.get(key)
-        if val is not None or (key in {"worker_profiles", "scan_profiles"} and key in payload):
+        if val is not None:
             doc[key] = val
+    # Update: an absent key keeps the stored RAW section, null removes it, a value replaces it.
+    # Create keeps its original semantics (the payload value as is).
+    _merge_file_download(doc, payload, stored, create_only=create_only)
+    _merge_worker_scope(doc, payload, stored, create_only=create_only)
     if has_coverage:
         doc["coverage_checks"] = coverage_value
 
@@ -1175,12 +1447,18 @@ def _save_job_locked(
         doc["worker_profile_provider_files"] = profile_files
 
     raw_out = payload.get("output_subdir")
-    if isinstance(raw_out, str) and raw_out.strip():
+    if not create_only and "output_subdir" not in payload:
+        if "output" in stored:
+            doc["output"] = stored["output"]
+    elif isinstance(raw_out, str) and raw_out.strip():
         safe_out = _validate_id(raw_out.strip(), _ID_RE, "output_subdir")
         doc["output"] = {"dir": f"../runs/experiments/{safe_out}"}
 
     raw_private = payload.get("private_tools")
-    if raw_private is not None:
+    if not create_only and "private_tools" not in payload:
+        if "private_tools" in stored:
+            doc["private_tools"] = stored["private_tools"]
+    elif raw_private is not None:
         if not isinstance(raw_private, Mapping) or set(raw_private) != {"sqlmap_sqli_scan"}:
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST,
@@ -1192,7 +1470,7 @@ def _save_job_locked(
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST, "invalid_job_config", "sqlmap_sqli_scan must be an object"
             )
-        sqlmap_path = (exp_root.parent / ".local-tools" / "sqlmap" / "sqlmap.py").resolve()
+        sqlmap_path = _default_sqlmap_path(exp_root)
         scan_doc = {
             k: v
             for k, v in scan.items()
@@ -1222,9 +1500,78 @@ def _save_job_locked(
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
         raise
-    summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir)
+    guards = _edit_guards(doc, exp_root, providers_dir, provider_catalog_ids(providers_dir))
+    summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir, edit_guards=guards)
     summary["revision"] = _job_revision(content)
     return summary
+
+
+def _enforce_edit_guards(
+    payload: Mapping[str, Any], stored: Mapping[str, Any], exp_root: Path, providers_dir: Path
+) -> None:
+    """Refuse (409, file untouched) an update that would rewrite what the editor cannot show."""
+    guards = _edit_guards(stored, exp_root, providers_dir, provider_catalog_ids(providers_dir))
+    if guards["routes"]:
+        raise UiJobApiError(
+            HTTPStatus.CONFLICT,
+            "job_route_unrepresentable",
+            "job declares a model provider route outside the current provider catalog; "
+            "edit the experiment file directly",
+        )
+    if guards["output_custom"] and "output_subdir" in payload:
+        raise UiJobApiError(
+            HTTPStatus.CONFLICT,
+            "job_output_unrepresentable",
+            "job declares a custom output.dir; omit output_subdir or edit the file directly",
+        )
+    if guards["private_tools_custom"] and "private_tools" in payload:
+        raise UiJobApiError(
+            HTTPStatus.CONFLICT,
+            "job_private_tools_unrepresentable",
+            "job declares a custom private tool; omit private_tools or edit the file directly",
+        )
+    scope_keys = {"worker_profiles", "scan_profiles"} & set(payload)
+    stored_key = next((key for key in ("worker_profiles", "scan_profiles") if key in stored), None)
+    if scope_keys and stored_key is not None:
+        current = stored[stored_key]
+        if not _scope_is_checkbox_representable(current) and any(
+            payload[key] != current for key in scope_keys
+        ):
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT,
+                "job_scope_unrepresentable",
+                "job declares an explicit worker_profiles list the editor cannot represent; "
+                "omit worker_profiles to keep it or edit the file directly",
+            )
+
+
+def _merge_file_download(
+    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    if not create_only and "file_download" not in payload:
+        if "file_download" in stored:
+            doc["file_download"] = stored["file_download"]
+        return
+    value = payload.get("file_download")
+    if value is None:
+        return
+    if not create_only:
+        _reject_masked_strings(value, field="file_download")
+    doc["file_download"] = value
+
+
+def _merge_worker_scope(
+    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    keys = [key for key in ("worker_profiles", "scan_profiles") if key in payload]
+    if not create_only and not keys:
+        for key in ("worker_profiles", "scan_profiles"):
+            if key in stored:
+                doc[key] = stored[key]
+        return
+    for key in keys:
+        if payload[key] is not None or create_only:
+            doc[key] = payload[key]
 
 
 class _StartStore:
@@ -1950,8 +2297,12 @@ class UiJobService:
     def list_jobs(self) -> dict[str, Any]:
         root = self._experiments_dir
         if not root.is_dir():
-            return {"jobs": [], "total": 0}
+            return {"jobs": [], "total": 0, "invalid_jobs": []}
         jobs: list[dict[str, Any]] = []
+        # Invalid definitions stay out of `jobs` (never runnable) but are reported, sanitized.
+        invalid: list[dict[str, str]] = []
+        exp_root = root.resolve()
+        catalog = provider_catalog_ids(self._providers_dir)
         for path in sorted(root.iterdir()):
             if path.is_symlink() or not path.is_file() or path.suffix != ".json":
                 continue
@@ -1959,13 +2310,17 @@ class UiJobService:
             if ".." in job_id or _ID_RE.fullmatch(job_id) is None:
                 continue
             try:
-                cfg, revision = _snapshot_of(path)
-            except (ConfigError, OSError, ValueError):
+                cfg, revision, raw_doc = _snapshot_with_doc(path)
+            except (ConfigError, OSError, ValueError) as exc:
+                invalid.append({"job_id": job_id, **_public_config_error(path, exc)})
                 continue
-            summary = public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
+            guards = _edit_guards(raw_doc, exp_root, self._providers_dir, catalog)
+            summary = public_job_summary(
+                job_id, cfg, providers_dir=self._providers_dir, edit_guards=guards
+            )
             summary["revision"] = revision
             jobs.append(summary)
-        return {"jobs": jobs, "total": len(jobs)}
+        return {"jobs": jobs, "total": len(jobs), "invalid_jobs": invalid}
 
     def list_skills(self) -> dict[str, Any]:
         root = worker_profiles.ROOT / "skills"
@@ -2135,8 +2490,16 @@ class UiJobService:
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         # One file snapshot feeds both the configuration and the revision token.
-        cfg, revision = read_job_snapshot(self._experiments_dir, job_id)
-        summary = public_job_summary(job_id, cfg, providers_dir=self._providers_dir)
+        cfg, revision, raw_doc = _read_job_snapshot_doc(self._experiments_dir, job_id)
+        guards = _edit_guards(
+            raw_doc,
+            self._experiments_dir.resolve(),
+            self._providers_dir,
+            provider_catalog_ids(self._providers_dir),
+        )
+        summary = public_job_summary(
+            job_id, cfg, providers_dir=self._providers_dir, edit_guards=guards
+        )
         summary["revision"] = revision
         return summary
 

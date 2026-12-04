@@ -22,25 +22,34 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  buildJobScopeFields,
-  buildWorkerProfileProviderIds,
-  hasUndisplayedCoverage,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   profileOverrideRows,
+  routeIssueLines,
 } from "@/lib/harness-jobs";
 import {
-  allowedHostFromUrl,
-  defaultScanObjective,
-  normalizeTargetUrl,
+  BUDGET_FIELDS,
+  buildJobSavePayload,
+  GUARD_CONFLICT_MESSAGES,
+  initialProviderSelections,
+  initialSheetState,
+  LOOP_FIELDS,
+  NULLABLE_TIMEOUTS,
+  PROFILE_FIELD_PREFIX,
+  providerSelectOptions,
+  type SheetState,
+  sheetFieldDefaults,
+  sqlmapIsDormant,
+  TIMEOUT_FIELDS,
+} from "@/lib/job-sheet";
+import {
   SCAN_PROFILES,
-  scanSelectionOf,
-  selectedScanProfiles,
   type ScanProfileId,
+  workerScopeDisplay,
+  workerScopeOf,
 } from "@/lib/scan-profiles";
 import type { WorkerProfile } from "@/lib/worker-profiles";
 
-const PROFILE_FIELD_PREFIX = "wpp:";
 const DOCUMENT_PROFILES = new Set(["document_summary", "document_comparison"]);
 
 const budgetLabels: Record<string, string> = {
@@ -78,18 +87,30 @@ const timeoutLabels: Record<string, string> = {
 export function ExperimentConfigSheet({
   job,
   providers,
+  providersUnavailable = false,
   workerProfiles,
   onSaved,
   startOpen = false,
 }: {
   job?: HarnessJobSummary;
   providers: HarnessProviderSummary[];
+  /** The provider catalog could not be loaded; declared selections are kept as they are. */
+  providersUnavailable?: boolean;
   workerProfiles: WorkerProfile[] | null;
   onSaved: (savedJobId: string) => void;
   startOpen?: boolean;
 }) {
   const isEdit = Boolean(job);
-  const legacyUnrestricted = isEdit && scanSelectionOf(job?.worker_profiles) == null;
+  // "제한 없음"은 worker_profiles 를 생략한 경우뿐이다. 체크박스로 표현할 수 없는 명시 목록은 읽기 전용.
+  const scope = workerScopeOf(job?.worker_profiles);
+  const scopeDisplay = workerScopeDisplay(job?.worker_profiles);
+  const scopeReadOnly = isEdit && scope.kind === "explicit";
+  const unrestrictedEdit = isEdit && scope.kind === "unrestricted";
+  const routeLines = isEdit ? routeIssueLines(job) : [];
+  const routesBlocked = routeLines.length > 0;
+  const outputCustom = isEdit && Boolean(job?.edit_guards?.output_custom);
+  const privateToolsCustom = isEdit && Boolean(job?.edit_guards?.private_tools_custom);
+  const hadFileDownload = isEdit && Boolean(job?.file_download);
   const hasCustomCompletionRules = Boolean(job && (
     job.has_criteria && !job.auto_criteria
   ));
@@ -97,234 +118,63 @@ export function ExperimentConfigSheet({
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const formId = React.useId();
-  const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
-  const [scanProfilesTouched, setScanProfilesTouched] = React.useState(false);
-
-  const [useAuthHeader, setUseAuthHeader] = React.useState(Boolean(job?.auth_header));
-  const [useFileDownload, setUseFileDownload] = React.useState(Boolean(job?.file_download));
-  const [useSqlmap, setUseSqlmap] = React.useState(Boolean(job?.private_tools?.sqlmap_sqli_scan));
-  const [stopOnWorkerFailure, setStopOnWorkerFailure] = React.useState(Boolean(job?.budgets?.stop_on_worker_failure));
-  const [autoCriteria, setAutoCriteria] = React.useState(Boolean(job?.auto_criteria));
-  const [coverageBola, setCoverageBola] = React.useState(Boolean(job?.coverage_checks?.bola));
-  // 시트를 연 시점의 저장본 revision. 폴링으로 job 이 바뀌어도 이 값은 열 때만 갱신한다.
-  const [loadedRevision, setLoadedRevision] = React.useState<string | undefined>(job?.revision);
-  const hiddenCoverage = hasUndisplayedCoverage(job);
+  // 시트를 연 시점의 상태. revision 은 열 때만 갱신한다(폴링으로 job 이 바뀌어도 유지).
+  const [state, setState] = React.useState<SheetState>(() => initialSheetState(job));
+  const [providerSelections, setProviderSelections] = React.useState<Record<string, string>>(
+    () => initialProviderSelections(job, workerProfiles, providers),
+  );
+  const patch = (next: Partial<SheetState>) => setState((current) => ({ ...current, ...next }));
+  const {
+    scanProfiles, scanProfilesTouched, useAuthHeader, useFileDownload, replaceFileDownload,
+    useSqlmap, sqlmapGet, sqlmapPost, stopOnWorkerFailure, autoCriteria, coverageBola,
+  } = state;
+  const setUseAuthHeader = (v: boolean) => patch({ useAuthHeader: v });
+  const setUseFileDownload = (v: boolean) => patch({ useFileDownload: v });
+  const setReplaceFileDownload = (v: boolean) => patch({ replaceFileDownload: v });
+  const setUseSqlmap = (v: boolean) => patch({ useSqlmap: v, sqlmapTouched: true });
+  const setSqlmapGet = (v: boolean) => patch({ sqlmapGet: v, sqlmapTouched: true });
+  const setSqlmapPost = (v: boolean) => patch({ sqlmapPost: v, sqlmapTouched: true });
+  const setStopOnWorkerFailure = (v: boolean) => patch({ stopOnWorkerFailure: v });
+  const setAutoCriteria = (v: boolean) => patch({ autoCriteria: v });
+  const setCoverageBola = (v: boolean) => patch({ coverageBola: v });
   const hasSqliCoverage = Boolean(job?.coverage_checks?.sqli);
-  const [sqlmapGet, setSqlmapGet] = React.useState(true);
-  const [sqlmapPost, setSqlmapPost] = React.useState(false);
 
   function toggleScanProfile(id: ScanProfileId, checked: boolean) {
-    setScanProfilesTouched(true);
-    setScanProfiles((current) => SCAN_PROFILES
-      .filter((profile) => profile.id === id ? checked : current.includes(profile.id))
-      .map((profile) => profile.id));
+    setState((current) => ({
+      ...current,
+      scanProfilesTouched: true,
+      scanProfiles: SCAN_PROFILES
+        .filter((profile) => profile.id === id ? checked : current.scanProfiles.includes(profile.id))
+        .map((profile) => profile.id),
+    }));
   }
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Catalog polling must not overwrite edits in an open sheet.
   React.useEffect(() => {
     if (!open) return;
     setError(null);
-    setUseAuthHeader(Boolean(job?.auth_header));
-    setUseFileDownload(Boolean(job?.file_download));
-    const sqlmap = job?.private_tools?.sqlmap_sqli_scan as { methods?: string[] } | undefined;
-    setUseSqlmap(Boolean(sqlmap));
-    setSqlmapGet(sqlmap?.methods ? sqlmap.methods.includes("GET") : true);
-    setSqlmapPost(sqlmap?.methods ? sqlmap.methods.includes("POST") : false);
-    setStopOnWorkerFailure(Boolean(job?.budgets?.stop_on_worker_failure));
-    setAutoCriteria(Boolean(job?.auto_criteria));
-    setScanProfiles(selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
-    setScanProfilesTouched(false);
-    setCoverageBola(Boolean(job?.coverage_checks?.bola));
-    setLoadedRevision(job?.revision);
+    setState(initialSheetState(job));
+    setProviderSelections(initialProviderSelections(job, workerProfiles, providers));
   }, [open, job?.job_id]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    const fd = new FormData(event.currentTarget);
-    const str = (key: string) => String(fd.get(key) ?? "").trim();
-    const intOpt = (key: string) => {
-      const raw = str(key);
-      return raw === "" ? undefined : Number.parseInt(raw, 10);
-    };
-    const floatOpt = (key: string) => {
-      const raw = str(key);
-      return raw === "" ? undefined : Number(raw);
-    };
-    const floatNullable = (key: string) => {
-      const raw = str(key);
-      return raw === "" ? null : Number(raw);
-    };
-
-    if (scanProfiles.length === 0 && !(legacyUnrestricted && !scanProfilesTouched)) {
-      setError("점검할 취약점 유형을 하나 이상 선택해 주세요.");
+    const form = new FormData(event.currentTarget);
+    const result = buildJobSavePayload({
+      job,
+      state,
+      value: (key) => String(form.get(key) ?? ""),
+      entries: [...form.entries()].map(([key, v]) => [key, String(v)] as const),
+      newJobId: () =>
+        `scan-${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint8Array(3)),
+          (byte) => byte.toString(16).padStart(2, "0")).join("")}`,
+    });
+    if (!result.ok) {
+      setError(result.error);
       return;
     }
-    const targetUrl = normalizeTargetUrl(str("base_url"));
-    const targetHost = targetUrl && allowedHostFromUrl(targetUrl);
-    if (!targetHost) {
-      setError("대상 URL은 http:// 또는 https:// 주소여야 하며, 계정 정보와 ?검색 조건은 포함할 수 없습니다.");
-      return;
-    }
-    const allowedHosts = str("allowed_hosts")
-      .split(/[\n,]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!allowedHosts.includes(targetHost)) allowedHosts.unshift(targetHost);
-
-    const budgets: Record<string, unknown> = {
-      stop_on_worker_failure: stopOnWorkerFailure,
-    };
-    for (const k of [
-      "max_rounds",
-      "max_intents_per_round",
-      "max_total_intents",
-      "max_total_steps",
-      "max_total_tool_calls",
-      "min_intent_steps",
-      "min_intent_tool_calls",
-      "max_concurrency",
-      "max_no_progress_rounds",
-      "max_planner_steps_per_round",
-      "max_planner_tool_calls_per_round",
-      "max_permission_revisions",
-    ]) {
-      const v = intOpt(`b_${k}`);
-      if (v !== undefined && !Number.isNaN(v)) budgets[k] = v;
-    }
-
-    const loop: Record<string, unknown> = {};
-    for (const k of [
-      "max_steps",
-      "max_tool_calls",
-      "repeat_call_limit",
-      "max_truncated_retries",
-      "stop_after_findings",
-    ]) {
-      const v = intOpt(`l_${k}`);
-      if (v !== undefined && !Number.isNaN(v)) loop[k] = v;
-    }
-
-    const timeouts: Record<string, unknown> = {
-      run_s: floatNullable("t_run_s"),
-      planner_round_s: floatNullable("t_planner_round_s"),
-      request_s: floatNullable("t_request_s"),
-    };
-    for (const k of ["finalize_reserve_s", "tool_s", "run_wait_s"]) {
-      const v = floatOpt(`t_${k}`);
-      if (v !== undefined && !Number.isNaN(v)) timeouts[k] = v;
-    }
-
-    let criteria: Record<string, unknown> | undefined;
-    const rawCriteria = str("criteria");
-    if (!autoCriteria && rawCriteria) {
-      try {
-        criteria = JSON.parse(rawCriteria) as Record<string, unknown>;
-      } catch {
-        setError("완료 판정 기준은 올바른 JSON 객체여야 합니다.");
-        return;
-      }
-    }
-
-    const jobId = isEdit ? job!.job_id : str("job_id") ||
-      `scan-${Date.now().toString(36)}-${Array.from(crypto.getRandomValues(new Uint8Array(3)),
-        (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-    const payload: Record<string, unknown> = {
-      schema_version: "experiment-1",
-      name: str("name") || jobId,
-      objective: str("objective") || defaultScanObjective(scanProfiles),
-      target: {
-        base_url: targetUrl,
-        allowed_hosts: allowedHosts,
-      },
-      budgets,
-      loop,
-      timeouts,
-    };
-    if (!legacyUnrestricted || scanProfilesTouched) payload.worker_profiles = scanProfiles;
-    // Keep a selection that includes general (set in the experiment file) when untouched.
-    else if (job?.worker_profiles) payload.worker_profiles = job.worker_profiles;
-    if (job?.planner_guidance?.length) {
-      const effectiveProfiles = payload.worker_profiles as string[] | undefined;
-      const requiredProfile: Record<string, string> = {
-        bola: "bola_idor",
-        xss: "xss_proof",
-        sqli: "sqli_proof",
-        file_download: "file_download_proof",
-      };
-      const isGeneralOnly =
-        effectiveProfiles?.length === 1 && effectiveProfiles[0] === "general";
-      const keptGuidance =
-        !effectiveProfiles || isGeneralOnly
-          ? job.planner_guidance
-          : job.planner_guidance.filter((family) =>
-              effectiveProfiles.includes(requiredProfile[family] ?? ""),
-            );
-      if (keptGuidance.length > 0) payload.planner_guidance = keptGuidance;
-    }
-    if (!isEdit) payload.job_id = jobId;
-    const providerId = str("provider_id");
-    if (providerId) payload.provider_id = providerId;
-    const plannerProviderId = str("planner_provider_id");
-    if (plannerProviderId) payload.planner_provider_id = plannerProviderId;
-    const workerProviderId = str("worker_provider_id");
-    if (workerProviderId) payload.worker_provider_id = workerProviderId;
-    const profileProviderIds = buildWorkerProfileProviderIds(
-      [...fd.entries()]
-        .filter(([key]) => key.startsWith(PROFILE_FIELD_PREFIX))
-        .map(([key, value]) => [key.slice(PROFILE_FIELD_PREFIX.length), String(value)] as const),
-    );
-    if (profileProviderIds) payload.worker_profile_provider_ids = profileProviderIds;
-    const outputSubdir = str("output_subdir");
-    if (outputSubdir) payload.output_subdir = outputSubdir;
-    payload.auto_criteria = autoCriteria;
-    if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
-    if (isEdit && hiddenCoverage && (autoCriteria || useSqlmap)) {
-      setError("이 작업에는 이 화면에 표시되지 않는 커버리지 선언(SQLi)이 있어, auto_criteria 또는 sqlmap_sqli_scan을 켜면 저장이 거부됩니다.");
-      return;
-    }
-    if (coverageBola) {
-      if ((!legacyUnrestricted || scanProfilesTouched) && !scanProfiles.includes("bola_idor")) {
-        setError("BOLA 읽기 커버리지를 사용하려면 취약점 점검 유형에서 BOLA/IDOR를 선택해 주세요.");
-        return;
-      }
-      if (autoCriteria || useSqlmap) {
-        setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
-        return;
-      }
-    }
-    // 편집은 표시하는 점검(bola)만 보내고 연 시점의 revision 을 함께 보낸다. 다른 점검은 서버가 유지한다.
-    Object.assign(payload, buildJobScopeFields({ isEdit, coverageBola, revision: loadedRevision }));
-
-    if (useAuthHeader) {
-      payload.auth_header = {
-        name: str("auth_name"),
-        value_env: str("auth_value_env"),
-      };
-    }
-    if (useFileDownload) {
-      const markers = str("fd_markers")
-        .split(/[\n,]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      payload.file_download = {
-        target_path: str("fd_target_path"),
-        max_depth: intOpt("fd_max_depth") ?? 4,
-        expected_markers: markers,
-      };
-    }
-    if (useSqlmap && scanProfiles.includes("sqli_proof")) {
-      const methods = [sqlmapGet ? "GET" : "", sqlmapPost ? "POST" : ""].filter(Boolean);
-      payload.private_tools = {
-        sqlmap_sqli_scan: {
-          approval_url: str("sm_approval_url"),
-          methods,
-          max_requests: intOpt("sm_max_requests") ?? 40,
-          timeout_s: floatOpt("sm_timeout_s") ?? 540,
-          max_calls: intOpt("sm_max_calls") ?? 1,
-        },
-      };
-    }
+    const { jobId, payload } = result;
 
     setSaving(true);
     try {
@@ -341,6 +191,11 @@ export function ExperimentConfigSheet({
           setError("다른 곳에서 이 설정이 변경되었습니다. 시트를 닫고 다시 열어 최신 설정을 불러온 뒤 저장해 주세요.");
           return;
         }
+        const guardMessage = GUARD_CONFLICT_MESSAGES[json?.error?.code ?? ""];
+        if (guardMessage) {
+          setError(guardMessage);
+          return;
+        }
         setError(json?.error?.message ?? `저장 실패 (${res.status})`);
         return;
       }
@@ -353,11 +208,16 @@ export function ExperimentConfigSheet({
     }
   }
 
-  const fd = job?.file_download as { target_path?: string; max_depth?: number; expected_markers?: string[] } | null;
+  const defaults = sheetFieldDefaults(job, workerProfiles, providers);
+  // Provider selects are controlled and keep the value captured at open (or the operator's
+  // choice) whatever the catalog does afterwards; options always include the current value.
+  const selectionOf = (name: string, fallback = "") => providerSelections[name] ?? defaults[name] ?? fallback;
+  const select = (name: string, value: string) =>
+    setProviderSelections((current) => ({ ...current, [name]: value }));
+  const sqlmapDormant = sqlmapIsDormant(job);
+
+  const fd = job?.file_download as { max_depth?: number } | null;
   const overrideRows = profileOverrideRows(job, workerProfiles, providers);
-  const sm = job?.private_tools?.sqlmap_sqli_scan as
-    | { approval_url?: string; max_requests?: number; timeout_s?: number; max_calls?: number }
-    | undefined;
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>
@@ -383,6 +243,20 @@ export function ExperimentConfigSheet({
               <AlertDescription>{error}</AlertDescription>
             </Alert>
           )}
+          {routesBlocked && (
+            <Alert variant="destructive">
+              <AlertTitle>이 설정은 화면에서 저장할 수 없습니다</AlertTitle>
+              <AlertDescription>
+                <p>
+                  선언된 모델 경로를 제공자 목록으로 표현할 수 없어, 저장하면 다른 모델로 바뀌거나 오버라이드가 사라질 수
+                  있습니다. 실험 파일을 직접 수정하세요.
+                </p>
+                <ul className="mt-1 list-disc pl-4">
+                  {routeLines.map((line) => <li key={line}>{line}</li>)}
+                </ul>
+              </AlertDescription>
+            </Alert>
+          )}
           <FieldGroup className="min-w-0 wrap-anywhere [&_[data-slot=field-label]]:block [&_[data-slot=field]]:min-w-0">
             <p className="text-sm font-medium text-primary">1. 기본 정보</p>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -391,7 +265,7 @@ export function ExperimentConfigSheet({
                 <Input
                   id={`${formId}-name`}
                   name="name"
-                  defaultValue={job?.name ?? ""}
+                  defaultValue={defaults.name}
                   placeholder="bank-xss-check (비우면 자동 생성)"
                   pattern="[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
                   maxLength={64}
@@ -400,45 +274,49 @@ export function ExperimentConfigSheet({
               </Field>
               <Field>
                 <FieldLabel htmlFor={`${formId}-pid`}>LLM 제공자</FieldLabel>
-                <NativeSelect id={`${formId}-pid`} name="provider_id" defaultValue={job?.provider_id ?? ""}>
-                  <NativeSelectOption value="">환경변수 (LLM_PROVIDER_FILE)</NativeSelectOption>
-                  {providers.map((p) => (
-                    <NativeSelectOption key={p.provider_id} value={p.provider_id}>
-                      {p.provider_id} ({p.model})
+                <NativeSelect
+                  id={`${formId}-pid`}
+                  name="provider_id"
+                  value={selectionOf("provider_id")}
+                  onChange={(event) => select("provider_id", event.currentTarget.value)}
+                >
+                  {providerSelectOptions(selectionOf("provider_id"), providers, "환경변수 (LLM_PROVIDER_FILE)").map((option) => (
+                    <NativeSelectOption key={option.value || "-"} value={option.value}>
+                      {option.label}
                     </NativeSelectOption>
                   ))}
                 </NativeSelect>
+                {providersUnavailable && (
+                  <FieldDescription className="text-amber-700 dark:text-amber-400">
+                    제공자 목록을 불러오지 못했습니다. 선언된 제공자 선택은 바꾸지 않는 한 그대로 저장됩니다.
+                  </FieldDescription>
+                )}
                 <FieldDescription>
                   제공자 설정에서 모델과 주소를 선택합니다. API 키는 시스템 → LLM에서 제공자별로 입력합니다.
                 </FieldDescription>
               </Field>
               {(
                 [
-                  ["planner", "플래너 제공자 (`planner_provider_file`)", job?.planner_provider_id],
-                  ["worker", "워커 제공자 (`worker_provider_file`)", job?.worker_provider_id],
+                  ["planner", "플래너 제공자 (`planner_provider_file`)"],
+                  ["worker", "워커 제공자 (`worker_provider_file`)"],
                 ] as const
-              ).map(([role, label, current]) => (
+              ).map(([role, label]) => (
                 <Field key={role}>
                   <FieldLabel htmlFor={`${formId}-${role}-pid`}>{label}</FieldLabel>
-                  <NativeSelect id={`${formId}-${role}-pid`} name={`${role}_provider_id`} defaultValue={current ?? ""}>
-                    <NativeSelectOption value="">기본 제공자 사용</NativeSelectOption>
-                    {providers.map((p) => (
-                      <NativeSelectOption key={p.provider_id} value={p.provider_id}>
-                        {p.provider_id} ({p.model})
+                  <NativeSelect
+                    id={`${formId}-${role}-pid`}
+                    name={`${role}_provider_id`}
+                    value={selectionOf(`${role}_provider_id`)}
+                    onChange={(event) => select(`${role}_provider_id`, event.currentTarget.value)}
+                  >
+                    {providerSelectOptions(selectionOf(`${role}_provider_id`), providers, "기본 제공자 사용").map((option) => (
+                      <NativeSelectOption key={option.value || "-"} value={option.value}>
+                        {option.label}
                       </NativeSelectOption>
                     ))}
                   </NativeSelect>
                 </Field>
               ))}
-              <Field>
-                <FieldLabel htmlFor={`${formId}-out`}>출력 하위 폴더 (`output.dir`)</FieldLabel>
-                <Input
-                  id={`${formId}-out`}
-                  name="output_subdir"
-                  defaultValue={job?.output_subdir ?? ""}
-                  placeholder="runs/experiments/<subdir>"
-                />
-              </Field>
             </div>
 
             <details className="rounded-md border p-3" open={overrideRows.some((row) => row.current !== "")}>
@@ -459,21 +337,20 @@ export function ExperimentConfigSheet({
                     <NativeSelect
                       id={`${formId}-wpp-${row.profileId}`}
                       name={`${PROFILE_FIELD_PREFIX}${row.profileId}`}
-                      defaultValue={row.current}
+                      value={selectionOf(`${PROFILE_FIELD_PREFIX}${row.profileId}`, row.current)}
+                      onChange={(event) => select(`${PROFILE_FIELD_PREFIX}${row.profileId}`, event.currentTarget.value)}
                     >
-                      <NativeSelectOption value="">기본 워커 제공자 사용</NativeSelectOption>
-                      {row.missingOption && (
-                        <NativeSelectOption value={row.missingOption.value}>
-                          {row.missingOption.label}
-                        </NativeSelectOption>
-                      )}
-                      {providers.map((p) => (
-                        <NativeSelectOption key={p.provider_id} value={p.provider_id}>
-                          {p.provider_id} ({p.model})
+                      {providerSelectOptions(
+                        selectionOf(`${PROFILE_FIELD_PREFIX}${row.profileId}`, row.current),
+                        providers,
+                        "기본 워커 제공자 사용",
+                      ).map((option) => (
+                        <NativeSelectOption key={option.value || "-"} value={option.value}>
+                          {option.label}
                         </NativeSelectOption>
                       ))}
                     </NativeSelect>
-                    {row.external && <FieldDescription>외부 경로 — 저장하면 제거됨</FieldDescription>}
+                    {row.external && <FieldDescription>외부 경로 — 이 화면에서 저장할 수 없음 (파일 직접 수정)</FieldDescription>}
                     {DOCUMENT_PROFILES.has(row.profileId) && (
                       <FieldDescription>첨부 문서 내용이 이 제공자로 전송됩니다</FieldDescription>
                     )}
@@ -489,7 +366,7 @@ export function ExperimentConfigSheet({
                 name="base_url"
                 type="url"
                 placeholder="https://bank.ctype.cloud/"
-                defaultValue={job?.target.base_url ?? ""}
+                defaultValue={defaults.base_url}
                 required
               />
               <FieldDescription>주소 끝의 #/ 경로는 자동으로 제거하고, 허용 호스트는 URL에서 설정합니다.</FieldDescription>
@@ -499,9 +376,9 @@ export function ExperimentConfigSheet({
               <div>
                 <h3 className="font-medium text-sm">2. 취약점 점검 유형</h3>
                 <p className="text-muted-foreground text-xs">기본값은 4개 모두입니다. 선택한 유형의 워커만 실행합니다.</p>
-                {legacyUnrestricted && !scanProfilesTouched && (
+                {unrestrictedEdit && !scanProfilesTouched && (
                   <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-                    기존 설정 · 유형 제한 없음. 체크를 변경하면 선택한 4개 도구 유형으로 실행 범위가 전환됩니다.
+                    {scopeDisplay.badge} · {scopeDisplay.note} 체크를 변경하면 선택한 유형으로 실행 범위가 좁혀집니다.
                   </p>
                 )}
                 {hasCustomCompletionRules && (
@@ -510,12 +387,33 @@ export function ExperimentConfigSheet({
                   </p>
                 )}
               </div>
+              {scopeReadOnly ? (
+                <div className="grid gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-medium">
+                    {scopeDisplay.badge} (읽기 전용 · {scopeDisplay.note})
+                  </p>
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="선언된 워커 프로필">
+                    {scopeDisplay.items.map((item) => (
+                      <span key={item.id} className="rounded border bg-background px-1.5 py-0.5 font-mono">
+                        {item.label}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-muted-foreground">
+                    이 목록은 4개 점검 유형 선택으로 그대로 표현할 수 없어 이 화면에서 변경하지 않습니다. 저장해도 그대로
+                    유지됩니다.
+                  </p>
+                </div>
+              ) : (
+              <>
               <label className="flex cursor-pointer items-center gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm font-medium">
                 <Checkbox
                   checked={scanProfiles.length === SCAN_PROFILES.length ? true : scanProfiles.length ? "indeterminate" : false}
                   onCheckedChange={(checked) => {
-                    setScanProfilesTouched(true);
-                    setScanProfiles(checked === true ? SCAN_PROFILES.map(({ id }) => id) : []);
+                    patch({
+                      scanProfilesTouched: true,
+                      scanProfiles: checked === true ? SCAN_PROFILES.map(({ id }) => id) : [],
+                    });
                   }}
                 />
                 <span>전체 선택 ({SCAN_PROFILES.length}개)</span>
@@ -535,6 +433,8 @@ export function ExperimentConfigSheet({
                   </label>
                 ))}
               </div>
+              </>
+              )}
               <p className="text-muted-foreground text-xs">파일 다운로드의 검증 대상 경로는 필요한 경우 아래 고급 설정에서 지정할 수 있습니다.</p>
             </div>
 
@@ -559,13 +459,23 @@ export function ExperimentConfigSheet({
                     </Field>
                   )}
                   <Field>
-                    <FieldLabel htmlFor={`${formId}-out`}>결과 저장 폴더 이름</FieldLabel>
-                    <Input
-                      id={`${formId}-out`}
-                      name="output_subdir"
-                      defaultValue={job?.output_subdir ?? ""}
-                      placeholder="비워두면 설정 이름 사용"
-                    />
+                    <FieldLabel htmlFor={`${formId}-out`}>CLI 결과 폴더 (`output.dir`)</FieldLabel>
+                    {outputCustom ? (
+                      <p id={`${formId}-out`} className="rounded-md border bg-muted/40 px-3 py-2 text-xs">
+                        사용자 지정 경로 — 이 화면에서 표시·변경할 수 없으며 저장해도 그대로 유지됩니다.
+                      </p>
+                    ) : (
+                      <Input
+                        id={`${formId}-out`}
+                        name="output_subdir"
+                        defaultValue={defaults.output_subdir}
+                        placeholder="비워두면 설정 이름 사용"
+                      />
+                    )}
+                    <FieldDescription>
+                      CLI(run-experiment)로 실행할 때 쓰는 runs/experiments/&lt;이름&gt; 폴더입니다. 이 화면에서 시작한 실행은
+                      이 값과 관계없이 UI 실행 저장소(runs/ui/&lt;실행 ID&gt;)에 저장됩니다.
+                    </FieldDescription>
                   </Field>
                 </div>
                 <Field>
@@ -574,7 +484,7 @@ export function ExperimentConfigSheet({
                     id={`${formId}-obj`}
                     name="objective"
                     rows={3}
-                    defaultValue={job?.objective ?? ""}
+                    defaultValue={defaults.objective}
                     placeholder="비워두면 선택한 점검 유형에 맞춰 자동 생성"
                   />
                 </Field>
@@ -584,7 +494,7 @@ export function ExperimentConfigSheet({
                     id={`${formId}-hosts`}
                     name="allowed_hosts"
                     rows={2}
-                    defaultValue={job?.target.allowed_hosts.join("\n") ?? ""}
+                    defaultValue={defaults.allowed_hosts}
                     placeholder="비워두면 대상 URL의 호스트 사용"
                   />
                   <FieldDescription>여러 호스트는 쉼표 또는 줄바꿈으로 구분합니다.</FieldDescription>
@@ -593,20 +503,7 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <h3 className="font-medium text-sm">점검 작업량 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {[
-                  ["max_rounds", 4],
-                  ["max_intents_per_round", 2],
-                  ["max_total_intents", 5],
-                  ["max_total_steps", 25],
-                  ["max_total_tool_calls", 30],
-                  ["min_intent_steps", 0],
-                  ["min_intent_tool_calls", 0],
-                  ["max_concurrency", 1],
-                  ["max_no_progress_rounds", 2],
-                  ["max_planner_steps_per_round", 1],
-                  ["max_planner_tool_calls_per_round", 0],
-                  ["max_permission_revisions", 0],
-                ].map(([key, defVal]) => (
+                {BUDGET_FIELDS.map(([key]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-b-${key}`} className="text-xs">
                       {budgetLabels[String(key)]}
@@ -615,7 +512,7 @@ export function ExperimentConfigSheet({
                       id={`${formId}-b-${key}`}
                       name={`b_${key}`}
                       type="number"
-                      defaultValue={String(job?.budgets?.[String(key)] ?? defVal)}
+                      defaultValue={defaults[`b_${key}`]}
                     />
                   </Field>
                 ))}
@@ -632,13 +529,7 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <h3 className="font-medium text-sm">워커 실행 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {[
-                  ["max_steps", 6],
-                  ["max_tool_calls", 10],
-                  ["repeat_call_limit", 3],
-                  ["max_truncated_retries", 2],
-                  ["stop_after_findings", 0],
-                ].map(([key, defVal]) => (
+                {LOOP_FIELDS.map(([key]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-l-${key}`} className="text-xs">
                       {loopLabels[String(key)]}
@@ -647,7 +538,7 @@ export function ExperimentConfigSheet({
                       id={`${formId}-l-${key}`}
                       name={`l_${key}`}
                       type="number"
-                      defaultValue={String(job?.loop?.[String(key)] ?? defVal)}
+                      defaultValue={defaults[`l_${key}`]}
                     />
                   </Field>
                 ))}
@@ -657,14 +548,7 @@ export function ExperimentConfigSheet({
             <div className="rounded-md border p-3 grid gap-2">
               <h3 className="font-medium text-sm">시간 제한</h3>
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-                {[
-                  ["run_s", 600],
-                  ["planner_round_s", 120],
-                  ["request_s", 90],
-                  ["finalize_reserve_s", 90],
-                  ["tool_s", 15],
-                  ["run_wait_s", ""],
-                ].map(([key, defVal]) => (
+                {TIMEOUT_FIELDS.map(([key]) => (
                   <Field key={String(key)}>
                     <FieldLabel htmlFor={`${formId}-t-${key}`} className="text-xs">
                       {timeoutLabels[String(key)]}
@@ -675,14 +559,9 @@ export function ExperimentConfigSheet({
                       type="number"
                       step="any"
                       placeholder={key === "run_wait_s" ? "자동 (전체 점검 시간 + 60초)" :
-                        ["run_s", "planner_round_s", "request_s"].includes(String(key)) ? "비워두면 제한 없음" :
+                        NULLABLE_TIMEOUTS.includes(key) ? "비워두면 제한 없음" :
                         "비워두면 기본값 사용"}
-                      defaultValue={
-                        (key === "run_s" || key === "planner_round_s" || key === "request_s") &&
-                        job?.timeouts?.[key] === null
-                          ? ""
-                          : String(job?.timeouts?.[String(key)] ?? defVal)
-                      }
+                      defaultValue={defaults[`t_${key}`]}
                     />
                   </Field>
                 ))}
@@ -703,7 +582,7 @@ export function ExperimentConfigSheet({
                     <Input
                       id={`${formId}-auth-name`}
                       name="auth_name"
-                      defaultValue={job?.auth_header?.name ?? "Authorization"}
+                      defaultValue={defaults.auth_name}
                       required
                     />
                   </Field>
@@ -714,7 +593,7 @@ export function ExperimentConfigSheet({
                     <Input
                       id={`${formId}-auth-env`}
                       name="auth_value_env"
-                      defaultValue={job?.auth_header?.value_env ?? "LAB_AUTH_HEADER"}
+                      defaultValue={defaults.auth_value_env}
                       required
                     />
                   </Field>
@@ -730,7 +609,34 @@ export function ExperimentConfigSheet({
                 />
                 <span>파일 다운로드 검증 대상 지정</span>
               </label>
-              {useFileDownload && (
+              {!useFileDownload && hadFileDownload && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  저장하면 기존 파일 다운로드 검증 대상 선언이 삭제됩니다.
+                </p>
+              )}
+              {useFileDownload && hadFileDownload && !replaceFileDownload && (
+                <div className="grid gap-2 text-xs">
+                  <p>
+                    저장된 검증 대상 경로는 가려진 값으로만 표시되며(읽기 전용) 저장해도 원본이 그대로 유지됩니다.
+                  </p>
+                  <dl className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                    <div>
+                      <dt className="inline font-medium">검증할 파일 경로: </dt>
+                      <dd className="inline font-mono">[path] (가려짐)</dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">최대 깊이: </dt>
+                      <dd className="inline font-mono">{String(fd?.max_depth ?? "")}</dd>
+                    </div>
+                  </dl>
+                  <div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setReplaceFileDownload(true)}>
+                      새 값으로 교체
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {useFileDownload && (!hadFileDownload || replaceFileDownload) && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-path`} className="text-xs">
@@ -739,9 +645,18 @@ export function ExperimentConfigSheet({
                     <Input
                       id={`${formId}-fd-path`}
                       name="fd_target_path"
-                      defaultValue={fd?.target_path ?? "/etc/passwd"}
+                      defaultValue={defaults.fd_target_path}
+                      placeholder="/etc/passwd"
                       required
                     />
+                    {hadFileDownload && (
+                      <FieldDescription>
+                        기존 경로를 대체합니다.{" "}
+                        <button type="button" className="underline" onClick={() => setReplaceFileDownload(false)}>
+                          교체 취소
+                        </button>
+                      </FieldDescription>
+                    )}
                   </Field>
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-depth`} className="text-xs">
@@ -753,7 +668,7 @@ export function ExperimentConfigSheet({
                       type="number"
                       min="1"
                       max="6"
-                      defaultValue={fd?.max_depth ?? 4}
+                      defaultValue={defaults.fd_max_depth}
                     />
                   </Field>
                   <Field className="sm:col-span-2">
@@ -764,7 +679,7 @@ export function ExperimentConfigSheet({
                       id={`${formId}-fd-markers`}
                       name="fd_markers"
                       rows={2}
-                      defaultValue={Array.isArray(fd?.expected_markers) ? fd.expected_markers.join("\n") : ""}
+                      defaultValue={defaults.fd_markers}
                     />
                   </Field>
                 </div>
@@ -772,11 +687,23 @@ export function ExperimentConfigSheet({
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
+              {privateToolsCustom ? (
+                <p className="text-xs">
+                  사용자 지정 private_tools 선언(실행 파일 위치 등)이 있습니다. 이 화면에서 표시·변경할 수 없으며 저장해도
+                  그대로 유지됩니다.
+                </p>
+              ) : (
               <label className="flex items-center gap-2 font-medium text-sm">
                 <Checkbox checked={useSqlmap} onCheckedChange={(checked) => setUseSqlmap(checked === true)} />
                 <span>SQLMap 추가 점검 사용</span>
               </label>
-              {useSqlmap && (
+              )}
+              {sqlmapDormant && !privateToolsCustom && !state.sqlmapTouched && (
+                <p className="text-xs text-muted-foreground">
+                  현재 점검 유형에 SQLi가 없어 이 선언은 실행되지 않습니다. 바꾸지 않으면 저장해도 그대로 유지됩니다.
+                </p>
+              )}
+              {useSqlmap && !privateToolsCustom && (
                 <div className="grid gap-2">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Field>
@@ -786,7 +713,7 @@ export function ExperimentConfigSheet({
                       <Input
                         id={`${formId}-sm-url`}
                         name="sm_approval_url"
-                        defaultValue={sm?.approval_url ?? "http://127.0.0.1:8080/*"}
+                        defaultValue={defaults.sm_approval_url}
                         required
                       />
                     </Field>
@@ -810,7 +737,7 @@ export function ExperimentConfigSheet({
                         id={`${formId}-sm-requests`}
                         name="sm_max_requests"
                         type="number"
-                        defaultValue={sm?.max_requests ?? 40}
+                        defaultValue={defaults.sm_max_requests}
                       />
                     </Field>
                     <Field>
@@ -822,7 +749,7 @@ export function ExperimentConfigSheet({
                         name="sm_timeout_s"
                         type="number"
                         step="any"
-                        defaultValue={sm?.timeout_s ?? 540}
+                        defaultValue={defaults.sm_timeout_s}
                       />
                     </Field>
                     <Field>
@@ -833,7 +760,7 @@ export function ExperimentConfigSheet({
                         id={`${formId}-sm-calls`}
                         name="sm_max_calls"
                         type="number"
-                        defaultValue={sm?.max_calls ?? 1}
+                        defaultValue={defaults.sm_max_calls}
                       />
                     </Field>
                   </div>
@@ -853,7 +780,7 @@ export function ExperimentConfigSheet({
                   name="criteria"
                   rows={2}
                   disabled={autoCriteria}
-                  defaultValue={job?.criteria ? JSON.stringify(job.criteria, null, 2) : ""}
+                  defaultValue={defaults.criteria}
                   placeholder='{"rules": [...]}'
                 />
                 <FieldDescription>
@@ -886,7 +813,7 @@ export function ExperimentConfigSheet({
               취소
             </Button>
           </SheetClose>
-          <Button form={formId} type="submit" disabled={saving}>
+          <Button form={formId} type="submit" disabled={saving || routesBlocked}>
             {saving ? "저장 중…" : isEdit ? "변경사항 저장" : "설정 저장하고 실행 준비"}
           </Button>
         </SheetFooter>

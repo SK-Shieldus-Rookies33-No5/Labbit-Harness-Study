@@ -26,11 +26,11 @@ import {
   formatPermissionStatus,
   type HarnessAttachment,
   type HarnessAttachmentSummary,
+  type HarnessInvalidJob,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   type HarnessRunSnapshot,
   isHarnessJobSummary,
-  isHarnessProviderSummary,
   isHarnessRunSnapshot,
   onLookupResponse,
   onStartHttpResponse,
@@ -38,14 +38,18 @@ import {
   type PermissionRecord,
   type PublicationView,
   parseAttachmentSummaries,
+  parseInvalidJobs,
+  parseProviderCatalog,
   type RevisionEntry,
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
   type StartFlowState,
 } from "@/lib/harness-jobs";
-import { SCAN_PROFILES, scanSelectionOf, selectedScanProfiles } from "@/lib/scan-profiles";
+import { workerScopeDisplay } from "@/lib/scan-profiles";
 import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
+
+import { nextProviderCatalog } from "@/lib/job-sheet";
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
@@ -117,7 +121,9 @@ export function HarnessJobsPanel({
   requestedCreate?: boolean;
 }) {
   const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
+  const [invalidJobs, setInvalidJobs] = React.useState<HarnessInvalidJob[]>([]);
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
+  const [providersUnavailable, setProvidersUnavailable] = React.useState(false);
   const [workerProfiles, setWorkerProfiles] = React.useState<WorkerProfile[] | null>(null);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
@@ -179,17 +185,17 @@ export function HarnessJobsPanel({
         setLoadError("하네스 작업 서버에 연결할 수 없습니다.");
         return;
       }
-      const jobsJson = (await jobsRes.json()) as { jobs?: unknown[] };
+      const jobsJson = (await jobsRes.json()) as { jobs?: unknown[]; invalid_jobs?: unknown };
       const runsJson = (await runsRes.json()) as { runs?: unknown[] };
-      const provJson = provRes.ok ? ((await provRes.json()) as { providers?: unknown[] }) : { providers: [] };
+      const providerCatalog = parseProviderCatalog(provRes.ok, provRes.ok ? await provRes.json().catch(() => null) : null);
       const validJobs = Array.isArray(jobsJson.jobs) ? jobsJson.jobs.filter(isHarnessJobSummary) : [];
       const validRuns = Array.isArray(runsJson.runs) ? runsJson.runs.filter(isHarnessRunSnapshot) : [];
-      const validProviders = Array.isArray(provJson.providers)
-        ? provJson.providers.filter(isHarnessProviderSummary)
-        : [];
       setJobs(validJobs);
+      setInvalidJobs(parseInvalidJobs(jobsJson.invalid_jobs));
       setRuns(validRuns);
-      setProviders(validProviders);
+      // A transient failed refresh keeps the catalog already loaded (an open sheet keeps its options).
+      setProviders((previous) => nextProviderCatalog(previous, providerCatalog));
+      setProvidersUnavailable(providerCatalog.unavailable);
       setWorkerProfiles(await profilesPromise);
       setSelectedJobId((prev) =>
         prev && validJobs.some((j) => j.job_id === prev) ? prev :
@@ -382,6 +388,7 @@ export function HarnessJobsPanel({
             <ExperimentConfigSheet
               startOpen={requestedCreate}
               providers={providers}
+              providersUnavailable={providersUnavailable}
               workerProfiles={workerProfiles}
               onSaved={(savedId) => {
                 setSelectedJobId(savedId);
@@ -392,6 +399,7 @@ export function HarnessJobsPanel({
               <ExperimentConfigSheet
                 job={selectedJob}
                 providers={providers}
+                providersUnavailable={providersUnavailable}
                 workerProfiles={workerProfiles}
                 onSaved={(savedId) => {
                   setSelectedJobId(savedId);
@@ -423,6 +431,20 @@ export function HarnessJobsPanel({
             </p>
           )}
 
+          {invalidJobs.length > 0 && (
+            <details className="rounded-md border border-amber-500/40 bg-amber-500/10 text-sm" role="status">
+              <summary className="cursor-pointer px-3 py-2 font-medium">
+                실행할 수 없는 설정 파일 {invalidJobs.length}개 (검증 실패 · 목록에서 제외됨)
+              </summary>
+              <ul aria-label="검증 실패 설정 목록" className="grid gap-1 border-t px-3 py-2 text-xs">
+                {invalidJobs.map((item) => (
+                  <li key={item.job_id} className="wrap-anywhere">
+                    <span className="font-mono font-medium">{item.job_id}</span>: {item.error}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           {jobs.length === 0 && !loading && !loadError && (
             <p className="rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
               아직 점검 설정이 없습니다. 위의 새 점검 시작 버튼으로 첫 설정을 만들어 주세요.
@@ -488,20 +510,7 @@ export function HarnessJobsPanel({
                     {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
                     {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
                   </div>
-                  {scanSelectionOf(selectedJob.worker_profiles) == null ? (
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <Badge variant="secondary">기존 설정 · 유형 제한 없음</Badge>
-                      <span className="text-muted-foreground">기존 작업은 4개 도구 외의 워커도 실행될 수 있습니다.</span>
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap gap-1.5" aria-label="선택한 취약점 점검 유형">
-                      {selectedScanProfiles(scanSelectionOf(selectedJob.worker_profiles)).map((id) => (
-                        <Badge key={id} variant="outline">
-                          {SCAN_PROFILES.find((profile) => profile.id === id)?.label}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
+                  <WorkerScopeBadges workerProfiles={selectedJob.worker_profiles} />
                   <p className="text-muted-foreground whitespace-pre-wrap break-words">{selectedJob.objective}</p>
                   <dl className="grid grid-cols-1 gap-1 text-xs sm:grid-cols-2">
                     <div>
@@ -1162,6 +1171,26 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
           </>
         )}
       </div>
+    </div>
+  );
+}
+
+/** 선언된 실행 범위. "유형 제한 없음"은 worker_profiles 를 생략한 경우에만 표시한다. */
+function WorkerScopeBadges({ workerProfiles }: { workerProfiles?: string[] }) {
+  const display = workerScopeDisplay(workerProfiles);
+  return (
+    <div
+      className="flex flex-wrap items-center gap-1.5 text-xs"
+      role="group"
+      aria-label={display.kind === "scan" ? "선택한 취약점 점검 유형" : "선언된 워커 프로필"}
+    >
+      {display.badge && <Badge variant="secondary">{display.badge}</Badge>}
+      {display.items.map((item) => (
+        <Badge key={item.id} variant="outline" className={display.kind === "explicit" ? "font-mono" : undefined}>
+          {item.label}
+        </Badge>
+      ))}
+      {display.note && <span className="text-muted-foreground">{display.note}</span>}
     </div>
   );
 }
