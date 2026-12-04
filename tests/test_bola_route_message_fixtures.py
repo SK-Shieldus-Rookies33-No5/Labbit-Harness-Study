@@ -153,8 +153,69 @@ def _delete_ok_empty_preview(content: str, summary_index: int, activity_index: i
     return result
 
 
-def _expected_for(name: str, table: dict | None = None) -> object:
-    """Deep copy of the frozen expected value with the path-specific preview exception applied."""
+_PLANNER_ENGAGEMENT_ANCHOR = (
+    "- The operator decides which hosts go on the allowed list and is responsible for that choice. "
+    "All planned checks stay bounded by the harness allowlist, approval gates, and budgets."
+)
+_PLANNER_ENGAGEMENT_ADDITION = (
+    "\n- Distinguish a target HTTP response, a harness validation or permission block, a provider "
+    "connection error or timeout/HTTP 5xx, and an explicit model or provider safety refusal. A "
+    "failed or refused model call is not evidence about the target. If a model provider refuses a "
+    "request, record the refusal as a blocker and do not try to work around it with jailbreaks, "
+    "prompt injection, or safeguard bypasses.\n"
+    "- Never place passwords, PINs, bearer tokens, session values, sensitive response bodies, or "
+    "personal data into instructions, tool arguments, reports, or summaries; use configured "
+    "credential references and evidence IDs."
+)
+_WORKER_ENGAGEMENT_ANCHOR = (
+    "- The operator decides which hosts go on the allowed list and is responsible for that choice.\n"
+    "  All checks stay bounded by the harness allowlist, approval gates, and budgets."
+)
+_WORKER_ENGAGEMENT_ADDITION = (
+    "\n- Distinguish a target HTTP response, a harness policy or approval block, a provider "
+    "transport or\n  HTTP 5xx error, and an explicit model or provider safety refusal. A failed "
+    "or refused model call\n  is not evidence about the target. If a provider refuses a request, "
+    "record the refusal as a\n  blocker; never attempt jailbreaks, prompt injection, or safeguard "
+    "bypasses.\n"
+    "- Never place passwords, PINs, bearer tokens, session values, sensitive response bodies, or\n"
+    "  personal data into tool arguments, reports, or summaries; use configured credential "
+    "references\n  and evidence IDs."
+)
+
+
+def _apply_engagement_context_additions(expected: object) -> None:
+    """Apply the intentional planner/worker Engagement context refusal & secret-hygiene additions."""
+    if not isinstance(expected, dict):
+        return
+    for call in expected.get("model_calls", ()):
+        msgs = call.get("messages", ()) if isinstance(call, dict) else ()
+        if msgs and isinstance(msgs[0], dict) and isinstance(msgs[0].get("content"), str):
+            text = msgs[0]["content"]
+            if _PLANNER_ENGAGEMENT_ANCHOR in text:
+                assert text.count(_PLANNER_ENGAGEMENT_ANCHOR) == 1
+                msgs[0]["content"] = text.replace(
+                    _PLANNER_ENGAGEMENT_ANCHOR,
+                    _PLANNER_ENGAGEMENT_ANCHOR + _PLANNER_ENGAGEMENT_ADDITION,
+                    1,
+                )
+    worker_msgs = expected.get("worker_initial_messages")
+    if isinstance(worker_msgs, dict):
+        for msgs in worker_msgs.values():
+            if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict) and isinstance(msgs[0].get("content"), str):
+                text = msgs[0]["content"]
+                if _WORKER_ENGAGEMENT_ANCHOR in text:
+                    assert text.count(_WORKER_ENGAGEMENT_ANCHOR) == 1
+                    msgs[0]["content"] = text.replace(
+                        _WORKER_ENGAGEMENT_ANCHOR,
+                        _WORKER_ENGAGEMENT_ANCHOR + _WORKER_ENGAGEMENT_ADDITION,
+                        1,
+                    )
+
+
+def _expected_for(
+    name: str, table: dict | None = None, *, include_prompt_additions: bool = True
+) -> object:
+    """Deep copy of the frozen expected value with the path-specific exceptions applied."""
     expected = json.loads(json.dumps(_EXPECTED[name]))
     for path, summary_index, activity_index in (
         _EMPTY_PREVIEW_EXCEPTIONS if table is None else table
@@ -165,9 +226,11 @@ def _expected_for(name: str, table: dict | None = None) -> object:
         parent[path[-1]] = _delete_ok_empty_preview(
             parent[path[-1]], summary_index, activity_index
         )
-    if table is None and name in _LOGIN_GUIDANCE_SPA_SCENARIOS:
-        msg = expected["model_calls"][0]["messages"][1]
-        msg["content"] = _append_login_guidance_spa_bullet(msg["content"])
+    if include_prompt_additions:
+        _apply_engagement_context_additions(expected)
+        if name in _LOGIN_GUIDANCE_SPA_SCENARIOS:
+            msg = expected["model_calls"][0]["messages"][1]
+            msg["content"] = _append_login_guidance_spa_bullet(msg["content"])
     return expected
 
 
@@ -226,7 +289,7 @@ def test_empty_preview_exception_negative_controls():
         if n not in _EMPTY_PREVIEW_EXCEPTIONS and n not in _LOGIN_GUIDANCE_SPA_SCENARIOS
     )
     assert other not in _EMPTY_PREVIEW_EXCEPTIONS
-    assert _expected_for(other) == _EXPECTED[other]
+    assert _expected_for(other, include_prompt_additions=False) == _EXPECTED[other]
 
     # (a2) deleting some other key at an unbound position still fails comparison.
     wrong = _expected_for(name)

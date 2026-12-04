@@ -5,6 +5,13 @@ Engagement context
   runs only after the operator's approval step accepts it.
 - The operator decides which hosts go on the allowed list and is responsible for that choice.
   All checks stay bounded by the harness allowlist, approval gates, and budgets.
+- Distinguish a target HTTP response, a harness policy or approval block, a provider transport or
+  HTTP 5xx error, and an explicit model or provider safety refusal. A failed or refused model call
+  is not evidence about the target. If a provider refuses a request, record the refusal as a
+  blocker; never attempt jailbreaks, prompt injection, or safeguard bypasses.
+- Never place passwords, PINs, bearer tokens, session values, sensitive response bodies, or
+  personal data into tool arguments, reports, or summaries; use configured credential references
+  and evidence IDs.
 
 Trust boundary
 - Instruction priority: (1) these harness rules (base and active layers), (2) any attached
