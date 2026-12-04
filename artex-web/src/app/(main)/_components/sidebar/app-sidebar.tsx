@@ -1,33 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
 
-import { FileTextIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
 import { useShallow } from "zustand/react/shallow";
 
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-  useSidebar,
 } from "@/components/ui/sidebar";
-import { APP_CONFIG } from "@/config/app-config";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { NavMain } from "./nav-main";
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
-  const t = useTranslations("Aegis.license");
-  const pathname = usePathname();
-  const { isMobile, setOpenMobile } = useSidebar();
-  const licenseActive = pathname === "/licenses/" || pathname === "/licenses";
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({
       sidebarVariant: s.sidebarVariant,
@@ -44,11 +34,18 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton asChild>
-              <Link prefetch={false} href="/dashboard/">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src="/logo.png" alt="ARTEX" width={40} height={40} className="shrink-0" />
-                <span className="font-semibold text-base">{APP_CONFIG.name}</span>
+            <SidebarMenuButton asChild size="lg" className="p-0! hover:bg-transparent active:bg-transparent group-data-[collapsible=icon]:p-0!">
+              <Link prefetch={false} href="/dashboard/" aria-label="Labbit 대시보드">
+                <span className="relative block h-12 w-[160px] shrink-0 overflow-hidden bg-sidebar group-data-[collapsible=icon]:size-8">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/labbit-logo.png"
+                    alt=""
+                    width={246}
+                    height={96}
+                    className="absolute -left-[22px] -top-[16px] h-20 w-[205px] max-w-none mix-blend-multiply dark:mix-blend-screen dark:invert dark:hue-rotate-180 group-data-[collapsible=icon]:-left-[21px] group-data-[collapsible=icon]:-top-[17px] group-data-[collapsible=icon]:h-16 group-data-[collapsible=icon]:w-[164px]"
+                  />
+                </span>
               </Link>
             </SidebarMenuButton>
           </SidebarMenuItem>
@@ -59,25 +56,6 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         {/* <NavDocuments items={data.documents} /> */}
         {/* <NavSecondary items={data.navSecondary} className="mt-auto" /> */}
       </SidebarContent>
-      <SidebarFooter>
-        <SidebarMenu>
-          <SidebarMenuItem>
-            <SidebarMenuButton asChild tooltip={t("title")} isActive={licenseActive}>
-              <Link
-                href="/licenses/"
-                prefetch={false}
-                aria-current={licenseActive ? "page" : undefined}
-                onClick={() => {
-                  if (isMobile) setOpenMobile(false);
-                }}
-              >
-                <FileTextIcon aria-hidden="true" />
-                <span>{t("title")}</span>
-              </Link>
-            </SidebarMenuButton>
-          </SidebarMenuItem>
-        </SidebarMenu>
-      </SidebarFooter>
     </Sidebar>
   );
 }
