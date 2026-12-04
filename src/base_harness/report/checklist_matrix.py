@@ -42,6 +42,8 @@ CHECKLIST_MATRIX_TITLE = "점검 기준표 항목별 결과 (Checklist Coverage 
 CHECKLIST_BINDING_VERSION = "checklist-binding-v1"
 MAX_ROW_EVIDENCE = 8
 MAX_SCOPE_ANCHORS = 3
+MAX_SCOPE_CHARS = 200
+MAX_CLAIM_SCOPE_CHARS = 40
 _VERDICTS = ("PASS", "FAIL", "REVIEW", "NOT_APPLICABLE")
 _DISPUTED = (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
 
@@ -153,25 +155,39 @@ def scope_summary(vuln: VulnerabilityRecord) -> str:
 
     A verifier assessment records `claim_scope="verifier"` and the decisive requests as
     anchors (method, origin, path), so the anchors are what tells a reviewer which unit was
-    checked. At most `MAX_SCOPE_ANCHORS` are shown; the result is one bounded line.
+    checked. The line is `<claim_scope>: <anchor>; <anchor>; ... +N more`, at most
+    `MAX_SCOPE_CHARS` long. The claim scope comes first and the remaining room is divided
+    among at most `MAX_SCOPE_ANCHORS` anchors, so a long anchor is shortened itself and never
+    pushes the claim scope, another shown anchor or the omitted count off the end.
     """
     if vuln.assessment is None:
         return ""
     scope = public_scope(vuln.assessment.derived_scope)
+    claim = display_text(scope.get("claim_scope", ""), MAX_CLAIM_SCOPE_CHARS)
     anchors = [
-        " ".join(filter(None, (anchor.get("method", ""),
-                               anchor.get("origin", "") + anchor.get("path", ""))))
+        display_text(
+            " ".join(filter(None, (anchor.get("method", ""),
+                                   anchor.get("origin", "") + anchor.get("path", "")))),
+            MAX_SCOPE_CHARS,
+        )
         for anchor in scope.get("anchors", ())
     ]
     anchors = list(dict.fromkeys(text for text in anchors if text))
-    parts = anchors[:MAX_SCOPE_ANCHORS]
-    if len(anchors) > MAX_SCOPE_ANCHORS:
-        parts.append(f"+{len(anchors) - MAX_SCOPE_ANCHORS} more")
-    text = "; ".join(parts)
-    claim = scope.get("claim_scope", "")
-    if claim:
-        text = f"{text} ({claim})" if text else claim
-    return display_text(text, 200)
+    if not anchors:
+        return claim
+    shown = anchors[:MAX_SCOPE_ANCHORS]
+    prefix = f"{claim}: " if claim else ""
+    more = f"; +{len(anchors) - len(shown)} more" if len(anchors) > len(shown) else ""
+    room = MAX_SCOPE_CHARS - len(prefix) - len(more) - 2 * (len(shown) - 1)
+    # Short anchors leave their unused share to the longer ones.
+    parts: list[str] = []
+    for index, text in enumerate(sorted(shown, key=len)):
+        share = room // (len(shown) - index)
+        cut = display_text(text, share)
+        room -= len(cut)
+        parts.append(cut)
+    by_text = dict(zip(sorted(shown, key=len), parts, strict=True))
+    return prefix + "; ".join(by_text[text] for text in shown) + more
 
 
 def _evidence_input(

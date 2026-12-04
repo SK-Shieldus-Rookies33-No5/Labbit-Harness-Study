@@ -502,7 +502,7 @@ def test_unsafe_checklist_reference_is_409_before_any_write(tmp_path, kind):
 
 ANCHOR = {"method": "GET", "origin": "https://example.test", "path": "/api/items",
           "context_ref": ""}
-SCOPE = "GET https://example.test/api/items (verifier)"
+SCOPE = "verifier: GET https://example.test/api/items"
 
 
 def assessment(tier: str, index: int = 0) -> FindingAssessment:
@@ -656,8 +656,8 @@ def test_scope_summary_is_bounded_and_falls_back_to_the_claim_scope():
         record.assessment, derived_scope={"anchors": many, "claim_scope": "verifier"}
     ))
     assert scope_summary(wide) == (
-        "GET https://example.test/api/items/0; GET https://example.test/api/items/1; "
-        "GET https://example.test/api/items/2; +3 more (verifier)"
+        "verifier: GET https://example.test/api/items/0; GET https://example.test/api/items/1; "
+        "GET https://example.test/api/items/2; +3 more"
     )
     hostile = replace(record, assessment=replace(record.assessment, derived_scope={
         "anchors": [dict(ANCHOR, path="/a‮\x9b" + "x" * 900)], "claim_scope": "verifier",
@@ -670,6 +670,50 @@ def test_scope_summary_is_bounded_and_falls_back_to_the_claim_scope():
     ))
     assert scope_summary(bare) == "model_claim"
     assert scope_summary(vuln("old", "sqli", Verdict.FAIL)) == ""
+
+
+def test_long_anchors_never_displace_the_claim_scope_or_each_other():
+    """Three long anchors fill the cap: claim scope, all three and the count still show."""
+    from base_harness.report.checklist_matrix import scope_summary
+
+    paths = [f"/api/v{n}/" + f"segment{n}/" * 40 for n in range(5)]
+    record = vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier")
+    record = replace(record, assessment=replace(record.assessment, derived_scope={
+        "anchors": [dict(ANCHOR, path=path) for path in paths], "claim_scope": "verifier",
+    }))
+    text = scope_summary(record)
+    assert len(text) <= 200 and text.startswith("verifier: ") and text.endswith("; +2 more")
+    shown_anchors = text.removeprefix("verifier: ").removesuffix("; +2 more").split("; ")
+    assert len(shown_anchors) == 3
+    for n, anchor in enumerate(shown_anchors):
+        assert anchor.startswith(f"GET https://example.test/api/v{n}/segment{n}/")
+        assert anchor.endswith("…") and len(anchor) >= 50
+    # One short anchor gives its unused room to the long ones; it is shown whole.
+    mixed = replace(record, assessment=replace(record.assessment, derived_scope={
+        "anchors": [dict(ANCHOR, path=paths[0]), dict(ANCHOR), dict(ANCHOR, path=paths[2])],
+        "claim_scope": "verifier",
+    }))
+    assert "; GET https://example.test/api/items; " in scope_summary(mixed)
+    assert len(scope_summary(mixed)) == 200
+
+    base = result_with(
+        record, binding=checklist_binding(catalog(("SQL Injection in payroll", "세션 관리")))
+    )
+    result = replace(
+        base, assurance_policy=AssurancePolicy(),
+        state=replace(base.state, findings=(record.finding,)),
+    )
+    from base_harness.run_db import _decode_public_run_result
+
+    export = json.loads(render_report_json(result))
+    revision = json.loads(_render_revision_json(**_revision_kwargs(result)))
+    restored = _decode_public_run_result(json.loads(json.dumps(export)), "run", "archive")
+    for matrix in (export["checklist_matrix"], revision["checklist_matrix"],
+                   checklist_matrix(restored)):
+        assert matrix["rows"][0]["supporting_evidence"][0]["scope_summary"] == text
+    for markdown in (render_report_markdown(result), render_report_markdown(restored),
+                     _render_revision_markdown(**_revision_kwargs(result))):
+        assert f"sqli · FAIL · specialist_verifier · {text} |" in markdown
 
 
 def _revision_kwargs(result):
