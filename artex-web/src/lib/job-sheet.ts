@@ -153,6 +153,7 @@ export function providerSelectOptions(
 export function providerSelectNames(defaults: Record<string, string>): string[] {
   return Object.keys(defaults).filter((name) =>
     name === "provider_id" || name === "planner_provider_id" || name === "worker_provider_id" ||
+    name === "judge_provider_id" ||
     name.startsWith(PROFILE_FIELD_PREFIX));
 }
 
@@ -196,6 +197,7 @@ export function sheetFieldDefaults(
     provider_id: job?.provider_id ?? "",
     planner_provider_id: job?.planner_provider_id ?? "",
     worker_provider_id: job?.worker_provider_id ?? "",
+    judge_provider_id: job?.judge_provider_id ?? "",
     output_subdir: job?.output_subdir ?? "",
     objective: job?.objective ?? "",
     base_url: job?.target.base_url ?? "",
@@ -317,6 +319,10 @@ export function buildJobSavePayload(args: {
   for (const field of ["provider_id", "planner_provider_id", "worker_provider_id"]) {
     if (str(field)) payload[field] = str(field);
   }
+  // Judge is opt-in: an edit always states the selection so "사용 안 함" clears a stored route
+  // (null); a create only sends a chosen provider. Never derived from the other provider fields.
+  if (str("judge_provider_id")) payload.judge_provider_id = str("judge_provider_id");
+  else if (isEdit) payload.judge_provider_id = null;
   const profileProviderIds = buildWorkerProfileProviderIds(
     [...args.entries]
       .filter(([key]) => key.startsWith(PROFILE_FIELD_PREFIX))

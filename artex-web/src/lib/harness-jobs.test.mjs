@@ -465,6 +465,14 @@ test("route guards from the server block the sheet and name the field without a 
   assert.equal(lines.length, 2);
   assert.match(lines[0], /provider_file/);
   assert.match(lines[1], /bola_idor/);
+  const judge = routeIssueLines({
+    edit_guards: {
+      routes: [{ field: "judge_provider_file", reason: "missing" }],
+      output_custom: false,
+      private_tools_custom: false,
+    },
+  });
+  assert.deepEqual(judge, ["Judge 제공자 (judge_provider_file): 파일 없음"]);
 });
 
 test("invalid definition diagnostics are parsed defensively", () => {
