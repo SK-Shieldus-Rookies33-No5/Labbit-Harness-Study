@@ -8,6 +8,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, VERSION, RunDB
@@ -75,6 +76,15 @@ class AssessmentSourceEvidence:
     worker_run_id: str | None
     sha256: str
     data: bytes
+    # The default reader preserves its public dataclass serialization.
+    source: ClassVar[str | None] = None
+    intent_id: ClassVar[str | None] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AttributedEvidence(AssessmentSourceEvidence):
+    source: str | None = None
+    intent_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -739,7 +749,23 @@ def _v2(db, run, revision, head, current):
     return decision, declared, unfinished, evidence, omitted, extras
 
 
-def _read_source(db, run, revision, expected_hash):
+def _attributed_evidence(db, run, evidence):
+    columns = {row[1] for row in db.execute("PRAGMA main.table_info(traffic_entries)")}
+    for row in evidence:
+        if row.kind != "traffic" or not {"source", "intent_id"} <= columns:
+            yield row
+            continue
+        matches = db.execute(
+            "SELECT source,intent_id FROM main.traffic_entries WHERE run_id=? COLLATE BINARY "
+            "AND worker_run_id=? COLLATE BINARY AND transaction_id=? COLLATE BINARY LIMIT 2",
+            (run, row.worker_run_id, row.id),
+        ).fetchall()
+        _require(len(matches) == 1)
+        yield _AttributedEvidence(row.kind, row.id, row.worker_run_id, row.sha256, row.data,
+                                  *matches[0])
+
+
+def _read_source(db, run, revision, expected_hash, with_provenance=False):
     rows = db.execute("SELECT singleton,run,version,head FROM main.archive LIMIT 2").fetchall()
     _require(len(rows) == 1 and rows[0][:3] == (1, run, VERSION))
     head = rows[0][3]
@@ -755,6 +781,8 @@ def _read_source(db, run, revision, expected_hash):
         decision, declared, unfinished, evidence, omitted, extras = _v2(
             db, run, revision, head, current,
         )
+    if with_provenance:
+        evidence = _attributed_evidence(db, run, evidence)
     ordered = sorted(
         evidence, key=lambda copy: (_KINDS.index(copy.kind), copy.id, copy.worker_run_id or ""),
     )
@@ -768,7 +796,7 @@ def _read_source(db, run, revision, expected_hash):
     )
 
 
-def read_assessment_source(path, *, run_id, revision, expected_sha256):
+def read_assessment_source(path, *, run_id, revision, expected_sha256, with_provenance=False):
     """Check a caller-fixed public copy. The digest is a binding supplied by the caller."""
     try:
         _require(_text(run_id) and type(revision) is int and 0 <= revision <= 9999)
@@ -780,7 +808,7 @@ def read_assessment_source(path, *, run_id, revision, expected_sha256):
             _require(_file_hash(file, before[2]) == expected_sha256)
             _require(_offline_fingerprint(path) == before)
             with _offline_snapshot(path) as db:
-                result = _read_source(db, run_id, revision, expected_sha256)
+                result = _read_source(db, run_id, revision, expected_sha256, with_provenance)
             _require(_file_hash(file, before[2]) == expected_sha256)
             _require(_fingerprint(os.fstat(file.fileno())) == _offline_fingerprint(path) == before)
         return result
