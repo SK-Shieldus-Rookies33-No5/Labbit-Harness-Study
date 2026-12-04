@@ -363,6 +363,85 @@ class AttestedSqliReview:
     evidence_call_ids: tuple[str, ...]
 
 
+# --------------------------------------------------------------------------- 판정 등급
+# Verdict tier redesign Phase 1 (assurance-1). The verdict stays PASS/FAIL/REVIEW; the host
+# records, beside it, which kind of producer the verdict rests on. Never part of `Finding` or a
+# tool schema. Rules and helpers live in `verdict_tiers`.
+
+AssuranceTier = Literal["specialist_verifier", "host_contract", "llm_assessed", "unassessed"]
+ProducerKind = Literal["verifier", "model_directed_rule", "model", "judge", "host_contract"]
+ASSURANCE_TIERS: tuple[str, ...] = (
+    "specialist_verifier", "host_contract", "llm_assessed", "unassessed",
+)
+PRODUCER_KINDS: tuple[str, ...] = (
+    "verifier", "model_directed_rule", "model", "judge", "host_contract",
+)
+# Reader-only state of a record written before tiers existed. Writers never emit it.
+ASSURANCE_NOT_RECORDED = "not_recorded"
+SPECIALIST_FAMILIES: tuple[str, ...] = ("bola", "file_download", "sqli", "xss")
+JUDGE_MODES: tuple[str, ...] = ("disabled", "post_collection", "offline")
+
+
+@dataclass(frozen=True, slots=True)
+class FindingAssessment:
+    """Host-issued assurance for one finding occurrence; model input never sets any field.
+
+    `claim_digest` binds the assessment to the producer's claim (check, target, proposed
+    verdict, reason code, ordered evidence). `proposed_verdict` is set only when the host
+    rewrote the producer's verdict to REVIEW. `derived_scope` comes from the decisive HTTP
+    anchors, not from the model's target text.
+    """
+
+    assurance_tier: AssuranceTier
+    reason_code: str
+    producer_kind: ProducerKind
+    producer_tool: str
+    producer_call_id: str
+    worker_run_id: str
+    finding_index: int
+    claim_digest: str
+    proposed_verdict: str | None = None
+    derived_scope: Mapping[str, Any] = dc_field(default_factory=dict)
+    decisive_evidence_refs: tuple[Mapping[str, Any], ...] = ()
+    observation_form: str = ""
+
+    def __post_init__(self) -> None:
+        if self.assurance_tier not in ASSURANCE_TIERS:
+            raise ValueError(f"unknown assurance tier: {self.assurance_tier!r}")
+        if self.producer_kind not in PRODUCER_KINDS:
+            raise ValueError(f"unknown producer kind: {self.producer_kind!r}")
+        if self.proposed_verdict not in (None, "PASS", "FAIL", "REVIEW"):
+            raise ValueError(f"invalid proposed verdict: {self.proposed_verdict!r}")
+        if type(self.finding_index) is not int or self.finding_index < 0:
+            raise ValueError("finding_index must be a non-negative integer")
+        object.__setattr__(self, "derived_scope", freeze_mapping(self.derived_scope))
+        object.__setattr__(
+            self,
+            "decisive_evidence_refs",
+            tuple(freeze_mapping(ref) for ref in self.decisive_evidence_refs),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AssurancePolicy:
+    """Admission policy frozen with a run and published with its report."""
+
+    policy_version: str = "assurance-1"
+    reserved_families: tuple[str, ...] = ()
+    contract_mode: bool = False
+    judge_mode: str = "disabled"
+
+    def __post_init__(self) -> None:
+        families = tuple(self.reserved_families)
+        if any(family not in SPECIALIST_FAMILIES for family in families):
+            raise ValueError(f"unknown specialist family in {families!r}")
+        object.__setattr__(self, "reserved_families", tuple(sorted(set(families))))
+        if self.judge_mode not in JUDGE_MODES:
+            raise ValueError(f"unknown judge mode: {self.judge_mode!r}")
+        if not isinstance(self.policy_version, str) or not self.policy_version:
+            raise ValueError("policy_version must be a nonempty string")
+
+
 @dataclass(frozen=True, slots=True)
 class RunResult:
     """Agent Loop 1회 실행의 결과. Reporter의 입력이다."""
@@ -387,6 +466,11 @@ class RunResult:
     # Internal provenance of the trusted sqli_verify spec (coverage_sqli); never public.
     verified_sqli_executions: tuple[VerifiedSqliExecution, ...] = ()
     attested_sqli_reviews: tuple[AttestedSqliReview, ...] = ()
+    # Loop-stage assessments, index-aligned with `findings` (assurance policy runs only).
+    # Private like the attestations above: never serialized into a public view.
+    assessments: tuple[FindingAssessment, ...] = dc_field(
+        default=(), metadata={"serialize": False}
+    )
 
 
 # --------------------------------------------------------------------------- 이벤트
@@ -1499,6 +1583,8 @@ class VulnerabilityRecord:
     status: VulnerabilityStatus
     revalidation_status: RevalidationStatus = RevalidationStatus.NOT_RUN
     snapshot_ids: tuple[str, ...] = ()
+    # Finalized host assessment of `finding` (None: written before assurance tiers existed).
+    assessment: FindingAssessment | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1792,6 +1878,8 @@ class EngineRunResult:
     # Host contract-check results (contract_checks runs only). Kept apart from vulnerabilities:
     # never a VulnerabilityRecord or Finding, never counted in confirmed_findings.
     contract: Mapping[str, Any] | None = None
+    # Assurance admission policy of a tier-aware run; None for runs written before tiers.
+    assurance_policy: AssurancePolicy | None = None
 
     def __post_init__(self) -> None:
         if self.contract is not None:

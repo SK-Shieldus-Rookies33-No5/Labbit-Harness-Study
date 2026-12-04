@@ -53,6 +53,10 @@ from .revalidation import (
 )
 from .summary import (
     FAIL_TALLY_LABEL,
+    assessment_detail_lines,
+    assurance_badge,
+    assurance_header_rows,
+    assurance_tally,
     denied_sqli_qualifier,
     fail_revalidation_summary,
     impact_lines,
@@ -652,6 +656,12 @@ def _render_revision_json(
     if base_payload.get("contract", None) is None:
         # Legacy and non-contract runs keep their revision bytes: no "contract": null line.
         base_payload.pop("contract", None)
+    if base_payload.get("assurance_policy", None) is None:
+        # Runs written before verdict tiers keep their revision bytes too.
+        base_payload.pop("assurance_policy", None)
+    for vuln_payload in base_payload["vulnerabilities"]:
+        if vuln_payload.get("assessment", None) is None:
+            vuln_payload.pop("assessment", None)
     for summary in base_payload["state"]["summaries"]:
         summary.pop("final_text", None)
     recorded_spans = {
@@ -717,6 +727,9 @@ def _render_revision_json(
     if payload.get("contract") is not None:
         # Contract runs only: the separate contract tally, as in the initial export.
         payload["summary"]["contract"] = contract_tally(payload["contract"])
+    if (tally := assurance_tally(result)) is not None:
+        # Tier-aware runs only; confirmed_findings keeps its legacy FAIL-verdict meaning.
+        payload["summary"].update(tally)
     return json.dumps(sanitize_output(payload), indent=2, ensure_ascii=False) + "\n"
 
 
@@ -821,6 +834,11 @@ def _render_revision_markdown(
         f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
         f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
     ]
+    tally = assurance_tally(result)
+    if tally is not None:
+        lines.extend(
+            f"| {label} | {_cell(value)} |" for label, value in assurance_header_rows(tally)
+        )
     refs = ", ".join(f"`{value}`" for value in original_evidence["ids"]) or original_evidence.get(
         "reason", "제출 참조 없음"
     )
@@ -879,7 +897,7 @@ def _render_revision_markdown(
             lines.extend(
                 [
                     f"### `{_cell(vuln.vulnerability_id)}` {_cell(finding.title)} "
-                    f"[{finding.verdict.value}]",
+                    f"[{assurance_badge(vuln) if tally is not None else finding.verdict.value}]",
                     "",
                     "- **저장된 HTTP 증거:**",
                 ]
@@ -918,6 +936,8 @@ def _render_revision_markdown(
             )
             if finding.reason_code:
                 lines.append(f"- **사유 코드:** `{finding.reason_code}`")
+            if tally is not None:
+                lines.extend(f"- {line}" for line in assessment_detail_lines(vuln, _cell))
             if finding.check == "sqli" and finding.verdict is Verdict.FAIL:
                 basis, attr_exp = sqli_finding_evidence_notes(
                     finding,

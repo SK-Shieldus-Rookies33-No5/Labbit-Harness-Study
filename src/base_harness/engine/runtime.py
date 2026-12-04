@@ -98,6 +98,7 @@ from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
 from base_harness.types import (
+    AssurancePolicy,
     EngineEvent,
     EngineEventType,
     EngineRunResult,
@@ -292,10 +293,13 @@ class ExplorationEngine:
         capability_digest: str | None = None,
         model_capture: RunModelAudit | None = None,
         contract_runner: ContractRunner | None = None,
+        assurance_policy: AssurancePolicy | None = None,
     ) -> None:
         # Host contract checks: the frozen catalog plus a durable-row reader injected by the
         # assembly layer (the engine never imports the traffic store).
         self._contract_runner = contract_runner
+        # Published with the result; the tier of each finding comes from its worker's loop.
+        self._assurance_policy = assurance_policy
         self._monotonic = monotonic
         self._capability_digest = capability_digest
         self._model_capture = model_capture
@@ -1426,6 +1430,7 @@ class ExplorationEngine:
                 planner_failure if final_reason is EngineStopReason.PLANNER_ROUND_BUDGET else None
             ),
             contract=contract_payload,
+            assurance_policy=self._assurance_policy,
         )
         with publication(settlement_store.path):
             file_download_goal = any(

@@ -44,9 +44,14 @@ from base_harness.types import (
     VulnerabilityRecord,
     to_jsonable,
 )
+from base_harness.verdict_tiers import public_assessment, public_policy
 
 from .summary import (
     FAIL_TALLY_LABEL,
+    assessment_detail_lines,
+    assurance_badge,
+    assurance_header_rows,
+    assurance_tally,
     denied_sqli_qualifier,
     fail_revalidation_summary,
     impact_lines,
@@ -410,18 +415,20 @@ def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any
     for key in ("confirmed_impact", "potential_impact"):
         if not finding[key]:
             finding.pop(key)
-    return mask_export_mapping(
-        {
-            "vulnerability_id": vuln.vulnerability_id,
-            "run_id": vuln.run_id,
-            "intent_id": vuln.intent_id,
-            "worker_run_id": vuln.worker_run_id,
-            "status": vuln.status.value,
-            "revalidation_status": vuln.revalidation_status.value,
-            "snapshot_ids": list(vuln.snapshot_ids),
-            "finding": finding,
-        }
-    )
+    payload: dict[str, Any] = {
+        "vulnerability_id": vuln.vulnerability_id,
+        "run_id": vuln.run_id,
+        "intent_id": vuln.intent_id,
+        "worker_run_id": vuln.worker_run_id,
+        "status": vuln.status.value,
+        "revalidation_status": vuln.revalidation_status.value,
+        "snapshot_ids": list(vuln.snapshot_ids),
+        "finding": finding,
+    }
+    if vuln.assessment is not None:
+        # Legacy records keep their bytes; a reader shows them as not_recorded.
+        payload["assessment"] = public_assessment(vuln.assessment)
+    return mask_export_mapping(payload)
 
 
 def _sanitized_snapshot_payload(snap: EvidenceSnapshot) -> dict[str, Any]:
@@ -547,6 +554,11 @@ def render_report_json(
         contract = mask_export_mapping(result.contract)
         payload["contract"] = contract
         payload["summary"]["contract"] = contract_tally(contract)
+    if (tally := assurance_tally(result)) is not None:
+        # Tier-aware runs only. confirmed_findings stays the legacy FAIL-verdict alias; the
+        # tier breakdown is added beside it. The top-level policy is what a reader restores.
+        payload["summary"].update(tally)
+        payload["assurance_policy"] = public_policy(result.assurance_policy)
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -679,6 +691,9 @@ def render_report_markdown(
         f"- **추가 확인 필요 (REVIEW):** {summary.review_findings}",
         f"- **증거 스냅샷:** {len(result.evidence_snapshots)}",
     ]
+    tally = assurance_tally(result)
+    if tally is not None:
+        lines.extend(f"- **{label}:** {value}" for label, value in assurance_header_rows(tally))
     if summary.authenticated_exploration_incomplete:
         lines.append("- **인증 탐색:** 미완료 (브라우저 로그인 실패)")
     if result.error:
@@ -708,14 +723,17 @@ def render_report_markdown(
     else:
         snaps_by_id = {snap.snapshot_id: snap for snap in result.evidence_snapshots}
         for v in result.vulnerabilities:
+            badge = assurance_badge(v) if tally is not None else v.finding.verdict.value
             lines.append(
-                f"- `{cell(v.vulnerability_id)}` [{v.finding.verdict.value}] "
+                f"- `{cell(v.vulnerability_id)}` [{badge}] "
                 f"**{cell(v.finding.check)}** on `{cell(v.finding.target, redact_paths=False)}` "
                 f"(상태={v.status.value}, 재검증={v.revalidation_status.value}, "
                 f"스냅샷={len(v.snapshot_ids)})"
             )
             if v.finding.reason_code:
                 lines.append(f"  - 사유 코드: `{cell(v.finding.reason_code)}`")
+            if tally is not None:
+                lines.extend(f"  - {line}" for line in assessment_detail_lines(v, cell))
             if v.finding.check == "sqli" and v.finding.verdict is Verdict.FAIL:
                 basis, attr_exp = sqli_finding_evidence_notes(
                     v.finding,

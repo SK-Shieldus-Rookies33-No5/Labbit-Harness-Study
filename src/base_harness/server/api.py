@@ -232,15 +232,37 @@ def _serialize_snapshot(snap: RunSnapshot) -> dict[str, Any]:
     return payload
 
 
+# Public keys of a worker's RunResult in an API response. Everything else on RunResult
+# (verifier attestations, loop-stage assessments, fields added later) is private.
+_PUBLIC_WORKER_RESULT_KEYS: tuple[str, ...] = (
+    "run_id",
+    "task",
+    "stop_reason",
+    "final_text",
+    "findings",
+    "steps",
+    "tool_calls",
+    "started_at",
+    "ended_at",
+    "model",
+    "usage",
+    "error",
+    "log_path",
+)
+
+
 def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
     payload = _sanitize_json(result, strip_paths=True)
     assert isinstance(payload, dict)
     for artifact in payload.get("worker_artifacts", {}).values():
         if isinstance(artifact, dict) and isinstance(artifact.get("result"), dict):
-            artifact["result"].pop("verified_xss_executions", None)
-            artifact["result"].pop("verified_file_download_executions", None)
-            artifact["result"].pop("verified_sqli_executions", None)
-            artifact["result"].pop("attested_sqli_reviews", None)
+            run = artifact["result"]
+            artifact["result"] = {key: run[key] for key in _PUBLIC_WORKER_RESULT_KEYS if key in run}
+    if payload.get("assurance_policy") is None:
+        payload.pop("assurance_policy", None)  # runs written before verdict tiers
+    for vuln in payload.get("vulnerabilities", []):
+        if isinstance(vuln, dict) and vuln.get("assessment") is None:
+            vuln.pop("assessment", None)
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code

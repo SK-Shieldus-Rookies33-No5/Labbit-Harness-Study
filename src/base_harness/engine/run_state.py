@@ -40,6 +40,7 @@ from base_harness.types import (
     merge_e2e_observations,
     to_jsonable,
 )
+from base_harness.verdict_tiers import effective_finding
 
 
 def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
@@ -610,8 +611,14 @@ class _RunAccumulator:
     ) -> list[VulnerabilityRecord]:
         created: list[VulnerabilityRecord] = []
         intent_node = f"intent:{intent.id}"
-        for idx, finding in enumerate(artifact.result.findings):
-            self.findings.append(finding)
+        # Tier-aware workers return one assessment per finding. The worker's own finding stays
+        # in the planner/settlement-facing state; the published record carries the effective one.
+        assessments = artifact.result.assessments
+        aligned = len(assessments) == len(artifact.result.findings)
+        for idx, proposed in enumerate(artifact.result.findings):
+            self.findings.append(proposed)
+            assessment = assessments[idx] if aligned else None
+            finding = effective_finding(proposed, assessment)
             finding_node = f"finding:{artifact.worker_run_id}:{idx}"
             self._add_node(
                 ExplorationNode(
@@ -656,6 +663,7 @@ class _RunAccumulator:
                 finding=finding,
                 status=status,
                 snapshot_ids=tuple(s.snapshot_id for s in finding_snaps),
+                assessment=assessment,
             )
             if revalidator is not None:
                 reval = revalidator.revalidate(record, finding_snaps)

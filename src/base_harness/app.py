@@ -215,6 +215,7 @@ from base_harness.types import (
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
     WORKER_PROFILE_ID_RE,
+    AssurancePolicy,
     BolaApiCandidate,
     BolaHtmlDocument,
     BolaJsCapture,
@@ -255,6 +256,7 @@ from base_harness.types import (
     require_dispatchable_coverage,
     to_jsonable,
 )
+from base_harness.verdict_tiers import policy_from_requirements
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
     WorkerProfileDefinition,
@@ -3117,19 +3119,24 @@ class Harness:
                 )) is not None else None
             )
         )
+        # An explicit worker or scan selection gates on the effective (scoped) profiles; with
+        # both omitted every gate stays on whatever is installed.
+        run_gates = verifier_requirements(
+            None
+            if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
+            else snapshot.profiles
+        )
+        # Frozen with the run and published with its report (verdict tiers, assurance-1).
+        assurance_policy = policy_from_requirements(
+            run_gates, contract_mode=self._contract_catalog is not None
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
                 run_store,
                 self._config.tools,
                 sqli_binding=run_sqli_binding,
-                # An explicit worker or scan selection gates on the effective (scoped)
-                # profiles; with both omitted every gate stays on whatever is installed.
-                verifier_requirements=verifier_requirements(
-                    None
-                    if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
-                    else snapshot.profiles
-                ),
+                verifier_requirements=run_gates,
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,
@@ -3240,6 +3247,7 @@ class Harness:
             trusted_xss_verifiers=True,
             trusted_file_download_verifiers=True,
             contract_admission=self._contract_catalog is not None,
+            assurance_policy=assurance_policy,
             sqli_binding=worker_sqli_binding,
         )
         contract_traffic: dict[str, TrafficStore] = {}
@@ -3348,6 +3356,7 @@ class Harness:
                 ContractRunner(self._contract_catalog, read_contract_rows)
                 if self._contract_catalog is not None else None
             ),
+            assurance_policy=assurance_policy,
         )
 
 
@@ -3386,6 +3395,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         permission_approval_mode: str = "interactive",
         model_capture: ExchangeCapture | None = None,
         contract_runner: ContractRunner | None = None,
+        assurance_policy: AssurancePolicy | None = None,
     ) -> None:
         super().__init__(
             planner,
@@ -3400,6 +3410,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             permission_approval_mode=permission_approval_mode,
             model_capture=model_capture,
             contract_runner=contract_runner,
+            assurance_policy=assurance_policy,
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
@@ -4081,6 +4092,7 @@ class _LoopIntentWorker:
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
         contract_admission: bool = False,
+        assurance_policy: AssurancePolicy | None = None,
         provider_keys: Sequence[str] = (),
         extra_secrets: Callable[[], Sequence[str]] | None = None,
         source_pin_callback: Callable[[str, str, str], None] | None = None,
@@ -4124,6 +4136,7 @@ class _LoopIntentWorker:
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
         self._contract_admission = contract_admission
+        self._assurance_policy = assurance_policy
         self._sqli_binding = sqli_binding
         self._provider_keys = provider_keys
         self._extra_secrets = extra_secrets
@@ -4345,6 +4358,10 @@ class _LoopIntentWorker:
                     enable_budget_warnings=True,
                     enable_wrapup=True,
                     contract_admission=self._contract_admission,
+                    assurance_policy=self._assurance_policy,
+                    evidence_lookup=(
+                        lambda call_id: self._store.record(worker_run_id, call_id)
+                    ),
                 )
                 result = _mask_worker_result(
                     loop.run(
@@ -4396,6 +4413,7 @@ class _LoopIntentWorker:
                 verified_file_download_executions=(),
                 verified_sqli_executions=(),
                 attested_sqli_reviews=(),
+                assessments=(),
                 error="document_worker_failed" if result.error else "",
             )
             sink.records.clear()

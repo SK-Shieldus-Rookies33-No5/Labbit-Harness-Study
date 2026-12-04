@@ -5,49 +5,16 @@
 """
 
 import json
-import re
-import unicodedata
 from typing import Any
 
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.verdict_tiers import is_bola_check as _is_bola_check
+from base_harness.verdict_tiers import is_file_download_check as _is_file_download_check
+from base_harness.verdict_tiers import is_xss_check as _is_xss_check
 
 DEFAULT_QUOTE_FIELD = "/response/body/text"
 _STRINGS = {"type": "array", "items": {"type": "string"}, "default": []}
-
-
-def _is_bola_check(check: str) -> bool:
-    normalized = unicodedata.normalize("NFKC", check).casefold()
-    words = re.findall(r"[^\W_]+", normalized)
-    if {"bola", "idor"}.intersection(words):
-        return True
-    return "".join(words) in {
-        "bola",
-        "idor",
-        "bolaidor",
-        "idorbola",
-        "brokenobjectlevelauthorization",
-        "insecuredirectobjectreference",
-        "insecuredirectobjectreferences",
-    }
-
-
-def _is_xss_check(check: str) -> bool:
-    normalized = unicodedata.normalize("NFKC", check).casefold()
-    words = re.findall(r"[^\W_]+", normalized)
-    return "xss" in words or "xss" in "".join(words) or "crosssitescripting" in "".join(words)
-
-
-def _is_file_download_check(check: str) -> bool:
-    normalized = unicodedata.normalize("NFKC", check).casefold()
-    words = re.findall(r"[^\W_]+", normalized)
-    joined = "".join(words)
-    return joined in {
-        "filedownload",
-        "filedownloadpathtraversal",
-        "pathtraversal",
-        "directorytraversal",
-    }
 
 
 def report_finding_tool(
@@ -107,7 +74,13 @@ def report_finding_tool(
             EvidenceRef(
                 call_id=item["call_id"],
                 note=item.get("note", ""),
-                field=item.get("field", DEFAULT_QUOTE_FIELD) if item.get("quote") else "",
+                # Without a quote the field is kept as cited (for example /response/status): the
+                # host reads that value at admission instead of trusting a model-written one.
+                field=(
+                    item.get("field", DEFAULT_QUOTE_FIELD)
+                    if item.get("quote")
+                    else item.get("field", "")
+                ),
                 quote=item.get("quote", ""),
             )
             for item in arguments.get("evidence", [])
