@@ -22,6 +22,7 @@ _VERIFIERS = frozenset({
     "report_finding", "sqli_verify", "blind_sqli_verify", "benchmark_verify",
     "sqlmap_sqli_scan", "xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
     "xss_verify_stored_generic", "file_download_verify", "bola_verify_case",
+    "xss_verify_admin_stored",
 })
 _TX_FIELDS = ("captured_http_transactions_total", "cited_http_transactions_unique",
               "cited_reference_copy_transactions_unique", "uncited_http_transactions_total",

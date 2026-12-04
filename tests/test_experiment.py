@@ -161,6 +161,111 @@ def test_file_download_profile_is_strict_and_round_trips(tmp_path):
         )
 
 
+def test_xss_browser_requires_explicit_repeat_safe_exact_scope(tmp_path):
+    browser = {
+        "enabled": True,
+        "repeat_safe_get_confirmed": True,
+        "target_urls": ["http://127.0.0.1:9/"],
+        "static_paths": ["/assets/app.js"],
+        "repeat_safe_query_paths": [
+            {"path": "/api/notices/search", "parameter_names": ["keyword"]},
+        ],
+        "external_static_origins": [
+            "https://fonts.googleapis.com", "https://fonts.gstatic.com",
+        ],
+    }
+    cfg = load_experiment(
+        write(tmp_path, mutated(scan_profiles=["xss_proof"], xss_browser=browser))
+    )
+    assert cfg.to_dict()["xss_browser"] == browser
+    signer_browser = {**browser, "local_signer_status": True}
+    signer = load_experiment(write(
+        tmp_path, mutated(scan_profiles=["xss_proof"], xss_browser=signer_browser),
+        "signer.json",
+    ))
+    assert signer.xss_browser is not None and signer.xss_browser.local_signer_status is True
+    assert signer.to_dict()["xss_browser"] == signer_browser
+    assert load_experiment(write(tmp_path, mutated())).xss_browser is None
+    without_queries = {key: value for key, value in browser.items() if key != "repeat_safe_query_paths"}
+    assert load_experiment(
+        write(tmp_path, mutated(xss_browser=without_queries), "without-queries.json")
+    ).to_dict()["xss_browser"]["repeat_safe_query_paths"] == []
+    without_external = {key: value for key, value in browser.items() if key != "external_static_origins"}
+    assert load_experiment(
+        write(tmp_path, mutated(xss_browser=without_external), "without-external.json")
+    ).to_dict()["xss_browser"]["external_static_origins"] == []
+
+    invalid = (
+        {**browser, "local_signer_status": "true"},
+        {**browser, "enabled": False},
+        {**browser, "repeat_safe_get_confirmed": False},
+        {**browser, "target_urls": ["http://other.test/"]},
+        {**browser, "target_urls": ["http://127.0.0.1:9/?q=1"]},
+        {**browser, "static_paths": ["/api/accounts"]},
+        {**browser, "static_paths": ["/assets/../app.js"]},
+        {**browser, "repeat_safe_query_paths": ["/api/search"]},
+        {**browser, "repeat_safe_query_paths": [
+            {"path": "/api/../accounts", "parameter_names": ["q"]},
+        ]},
+        {**browser, "repeat_safe_query_paths": [
+            {"path": "/api/search?q=1", "parameter_names": ["q"]},
+        ]},
+        {**browser, "repeat_safe_query_paths": [
+            {"path": "/api/search", "parameter_names": ["*"]},
+        ]},
+        {**browser, "external_static_origins": ["http://fonts.googleapis.com"]},
+        {**browser, "external_static_origins": ["https://fonts.googleapis.com/css"]},
+        {**browser, "external_static_origins": ["https://fonts.gstatic.com"] * 2},
+        {**browser, "external_static_origins": [
+            f"https://font{i}.example.test" for i in range(5)
+        ]},
+    )
+    for index, value in enumerate(invalid):
+        with pytest.raises(ExperimentError, match=r"\$\.xss_browser"):
+            load_experiment(write(tmp_path, mutated(xss_browser=value), f"bad-{index}.json"))
+    with pytest.raises(ExperimentError, match=r"xss_proof"):
+        load_experiment(write(tmp_path, mutated(scan_profiles=["sqli_proof"], xss_browser=browser)))
+    with pytest.raises(ExperimentError, match="UI-only"):
+        run_experiment(cfg, model=object())
+    assert not cfg.output_dir.exists()
+
+
+def test_xss_customer_get_targets_are_exact_and_second_origin_only(tmp_path):
+    target = {
+        "base_url": "https://bank.example:8443/",
+        "allowed_hosts": ["bank.example:8443", "bank.example:443"],
+    }
+    admin = "https://bank.example:8443/console/inquiries"
+    customer = "https://bank.example/support/inquiry"
+    browser = {
+        "enabled": True, "repeat_safe_get_confirmed": True,
+        "target_urls": [admin], "customer_target_urls": [customer],
+    }
+    cfg = load_experiment(write(tmp_path, mutated(
+        target=target, scan_profiles=["xss_proof"], xss_browser=browser,
+    )))
+    assert cfg.xss_browser is not None
+    assert cfg.xss_browser.customer_target_urls == (customer,)
+    assert cfg.to_dict()["xss_browser"] == {
+        **browser, "static_paths": [], "repeat_safe_query_paths": [],
+        "external_static_origins": [],
+    }
+    invalid = (
+        [admin], [customer + "?q=1"], [customer + "#top"],
+        ["https://evil.example/support"], ["https://user:pass@bank.example/support"],
+        [customer, customer], [customer, "https://bank.example:9443/other"],
+        ["https://bank.example/support/../admin"],
+        ["https://bank.example/support%2Finquiry"],
+        [customer + "/" * 3000], "not-a-list",
+    )
+    for index, urls in enumerate(invalid):
+        with pytest.raises(ExperimentError, match="customer_target_urls"):
+            load_experiment(write(tmp_path, mutated(
+                target=target, scan_profiles=["xss_proof"],
+                xss_browser={**browser, "customer_target_urls": urls},
+            ), f"invalid-customer-{index}.json"))
+
+
 def test_private_sqlmap_is_explicit_and_target_scoped(tmp_path):
     scanner = tmp_path / "sqlmap.py"
     scanner.write_text("# fixture\n")

@@ -111,7 +111,111 @@ def test_xss_proof_keeps_post_chain():
     chain = _POST_FORM_REQUIRED | _POST_RAW_REQUIRED | _POST_STORED_REQUIRED
     assert profile.tools_for(tuple(sorted(chain))) == tuple(sorted(chain))
     assert {"http_extract", "report_finding"} <= set(profile.allowed_tools or ())
+    assert {"browser_login", "auth_context_handoff"} <= set(
+        profile.allowed_tools or ()
+    )
+    assert "prepare_e2e_body" not in (profile.allowed_tools or ())
     assert profile.selection is not None
+
+
+def test_xss_proof_receives_run_local_handoff_with_login_tools():
+    from base_harness.app import _task_tooling
+    from base_harness.config import PolicyConfig, ToolLimits
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor
+    from base_harness.tools.auth import AuthContextStore
+    from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
+    from base_harness.tools.transactions import TransactionStore
+    from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+    traffic = TransactionStore()
+    public = ToolRegistry()
+    public.register_all(
+        ToolSpec(name, name, {"type": "object"}, lambda *_: None)
+        for name in ("http_request", "prepare_e2e_body", "unrelated")
+    )
+    calls = []
+    public.register(ToolSpec(
+        "browser_login", "Login with credential_id", {
+            "type": "object",
+            "properties": {
+                "credential_id": {"type": "string", "enum": ["operator_ref"]},
+                "password": {"type": "string"},
+                "user_id": {"type": "string"},
+            },
+            "required": ["password", "user_id"],
+            "additionalProperties": False,
+        },
+        lambda args, _context: calls.append(dict(args)) or ToolOutput("accepted"),
+    ))
+    public.register(auth_context_handoff_tool(AuthContextStore(), traffic))
+    executor = DefaultToolExecutor(
+        public, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("example.test",))), ToolLimits()
+    )
+    snapshot = worker_profiles.load_snapshot()
+    profile = snapshot.profiles["xss_proof"]
+    worker_catalog, worker_executor = _task_tooling(
+        snapshot, profile, ("http_request", "prepare_e2e_body", "browser_login"),
+        5, public, executor,
+    )
+    login = worker_catalog.get("browser_login")
+    assert login is not None
+    schema = login.function_schema()["function"]["parameters"]
+    assert "credential_id" in schema["required"]
+    assert "password" not in schema["properties"]
+    assert "user_id" not in schema["properties"]
+    assert "password" not in schema["required"]
+    assert "user_id" not in schema["required"]
+    assert login.handler(
+        {"credential_id": "operator_ref", "password": ""}, ToolContext("run", "bad")
+    ).is_error
+    assert login.handler(
+        {"credential_id": "operator_ref", "user_id": ""}, ToolContext("run", "bad2")
+    ).is_error
+    assert login.handler({"credential_id": []}, ToolContext("run", "bad3")).is_error
+    assert not calls
+    from base_harness.types import ToolCall, ToolStatus
+    invalid = worker_executor.execute(
+        ToolCall("invalid", "browser_login", {"credential_id": "operator_ref", "password": ""}),
+        ToolContext("run", "invalid"),
+    )
+    assert invalid.status is ToolStatus.INVALID_ARGS
+    assert not calls
+    assert login.handler(
+        {"credential_id": "operator_ref"}, ToolContext("run", "ok")
+    ) == ToolOutput("accepted")
+    assert calls == [{"credential_id": "operator_ref"}]
+    assert worker_catalog.get("auth_context_handoff") is not None
+    assert worker_catalog.get("prepare_e2e_body") is None
+    assert worker_catalog.get("unrelated") is None
+    bola_catalog, _ = _task_tooling(
+        snapshot, snapshot.profiles["bola_idor"], ("browser_login",), 5, public, executor,
+    )
+    assert bola_catalog.get("browser_login") is public.get("browser_login")
+    assert "password" in bola_catalog.get("browser_login").parameters["properties"]
+
+
+def test_xss_proof_hides_login_without_credential_reference():
+    from base_harness.app import _task_tooling
+    from base_harness.config import PolicyConfig, ToolLimits
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor
+    from base_harness.types import ToolSpec
+
+    public = ToolRegistry()
+    public.register(ToolSpec("browser_login", "login", {
+        "type": "object", "properties": {"password": {"type": "string"}},
+        "required": ["password"], "additionalProperties": False,
+    }, lambda *_: "unexpected"))
+    executor = DefaultToolExecutor(
+        public, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("example.test",))), ToolLimits()
+    )
+    snapshot = worker_profiles.load_snapshot()
+    catalog, _ = _task_tooling(
+        snapshot, snapshot.profiles["xss_proof"], ("browser_login",), 5, public, executor,
+    )
+    assert catalog.get("browser_login") is None
+    assert all(item["function"]["name"] != "browser_login" for item in catalog.schemas())
 
 
 def test_file_download_profile_loads_skill_and_limits_tools():

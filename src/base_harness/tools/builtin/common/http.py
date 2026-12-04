@@ -449,7 +449,7 @@ def _exchange(
             "body": {"state": "not_applicable", "text": "", "truncated": False}
             if body is None
             else {"state": "captured", "text": (
-                body.decode("utf-8") if isinstance(body, bytes) else body
+                body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
             ), "truncated": False},
         },
         "response": None,
@@ -461,6 +461,11 @@ def _exchange(
             "timeout": False,
         },
     }
+    if isinstance(body, bytes):
+        try:
+            body.decode("utf-8")
+        except UnicodeDecodeError:
+            record["request"]["body"]["text_lossy"] = True
     started = time.monotonic()
     client_kwargs: dict[str, Any] = {
         "transport": transport,

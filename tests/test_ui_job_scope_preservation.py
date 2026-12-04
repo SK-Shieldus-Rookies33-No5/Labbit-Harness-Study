@@ -104,6 +104,44 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_xss_browser_update_preserves_omitted_scope_and_requires_explicit_clear(
+    tmp_path: Path,
+) -> None:
+    target = {
+        "base_url": "https://bank.example/",
+        "allowed_hosts": ["bank.example"],
+    }
+    browser = {
+        "enabled": True,
+        "repeat_safe_get_confirmed": True,
+        "target_urls": ["https://bank.example/"],
+    }
+    with _server(tmp_path) as (_svc, srv):
+        _create(
+            srv, "xss", target=target,
+            worker_profiles=["xss_proof"], xss_browser=browser,
+        )
+        status, result = _put(
+            srv, "xss", target=target, objective="Updated {base_url}/",
+        )
+        assert status == 200, result
+        assert _stored(tmp_path, "xss")["xss_browser"] == browser
+
+        before = _path(tmp_path, "xss").read_bytes()
+        status, result = _put(
+            srv, "xss", target=target, worker_profiles=["general"],
+        )
+        assert status == 400, result
+        assert _path(tmp_path, "xss").read_bytes() == before
+
+        status, result = _put(
+            srv, "xss", target=target,
+            worker_profiles=["general"], xss_browser=None,
+        )
+        assert status == 200, result
+        assert "xss_browser" not in _stored(tmp_path, "xss")
+
+
 # --------------------------------------------------------------------------- U1..U8
 
 

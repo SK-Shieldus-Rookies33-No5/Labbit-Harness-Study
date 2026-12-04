@@ -2717,3 +2717,85 @@ def test_ui_excludes_download_guidance_when_download_scan_is_unselected(tmp_path
         assert metadata["scan_profiles"] == "xss_proof"
     finally:
         service.close()
+
+
+def test_ui_xss_browser_requires_server_flag_and_explicit_job_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    browser = {
+        "enabled": True,
+        "repeat_safe_get_confirmed": True,
+        "target_urls": ["http://127.0.0.1:18080/"],
+        "static_paths": ["/etc/app.js"],
+        "repeat_safe_query_paths": [
+            {"path": "/etc/search", "parameter_names": ["keyword"]},
+        ],
+        "external_static_origins": [
+            "https://fonts.googleapis.com", "https://fonts.gstatic.com",
+        ],
+    }
+    monkeypatch.delenv("HARNESS_UI_XSS_BROWSER_ENABLED", raising=False)
+    service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
+    try:
+        summary = _save(service, "xss-browser-job", _job_body(
+            scan_profiles=["xss_proof"], xss_browser=browser,
+            objective="Audit {base_url}/ password=topsecret",
+        ))
+        assert summary["xss_browser"] == browser
+        assert "topsecret" not in summary["objective"]
+        assert service.get_job("xss-browser-job")["xss_browser"] == browser
+        assert service.update_job("xss-browser-job", _job_body(
+            scan_profiles=["xss_proof"], xss_browser=summary["xss_browser"],
+        ))["xss_browser"] == browser
+        with pytest.raises(ui_jobs.UiJobApiError) as denied:
+            service.start_job("alice", "xss-browser-job", "req-xss-browser-off-001")
+        assert denied.value.code == "xss_browser_unavailable"
+        assert not list((tmp_path / "runs").glob("xss-browser-job-*/run.sqlite3"))
+    finally:
+        service.close()
+
+    def observer(_request):  # pragma: no cover - the planner never calls it
+        raise AssertionError("browser observation must not run in this fixture")
+
+    monkeypatch.setenv("HARNESS_UI_XSS_BROWSER_ENABLED", "1")
+    monkeypatch.setattr(ui_jobs, "playwright_browser_observer", observer)
+    captured: dict[str, Any] = {}
+    real_harness = ui_jobs.Harness
+    real_create_manager = real_harness.create_manager
+
+    def capture_harness(config, *, model=None, **kwargs):  # noqa: ANN001
+        captured["observer"] = kwargs.get("xss_browser_observer")
+        return real_harness(config, model=model, **kwargs)
+
+    def capture_manager(self, *args, **kwargs):  # noqa: ANN001
+        manager = real_create_manager(self, *args, **kwargs)
+        real_start = manager.start_run
+
+        def capture_start(spec, *start_args, **start_kwargs):  # noqa: ANN001
+            captured["spec"] = spec
+            return real_start(spec, *start_args, **start_kwargs)
+
+        manager.start_run = capture_start
+        return manager
+
+    monkeypatch.setattr(ui_jobs, "Harness", capture_harness)
+    monkeypatch.setattr(real_harness, "create_manager", capture_manager)
+    service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
+    try:
+        status, started = service.start_job("alice", "xss-browser-job", "req-xss-browser-on-001")
+        assert status == 201
+        assert captured["observer"] is observer
+        spec = captured["spec"]
+        assert spec.scope.target_urls == tuple(browser["target_urls"])
+        assert spec.metadata["xss_browser"] == "enabled"
+        assert spec.metadata["xss_repeat_safe_get"] == "confirmed"
+        assert json.loads(spec.metadata["xss_static_paths"]) == browser["static_paths"]
+        assert json.loads(spec.metadata["xss_repeat_safe_query_paths"]) == (
+            browser["repeat_safe_query_paths"]
+        )
+        assert json.loads(spec.metadata["xss_external_static_origins"]) == (
+            browser["external_static_origins"]
+        )
+        service.wait_run(started["run_id"], timeout_s=5.0)
+    finally:
+        service.close()

@@ -366,6 +366,35 @@ def test_planner_guides_login_gate_reinspection_before_authentication():
     assert prior["final_text"] == "No inputs until login activation"
 
 
+def test_planner_login_guidance_supports_xss_profile_without_e2e_inspector():
+    guidance = load_prompt("planner/login_guidance.md")
+    assert "If `prepare_e2e_body` is unavailable, do not require or assign it" in guidance
+    assert "use `xss_spa_inspect`" in guidance
+    assert "same-worker `prior_surface_call_id` and `reveal_button_index`" in guidance
+    assert "use `xss_admin_page_inspect`" in guidance
+    assert "Do not assign `browser_login` or `xss_browser_cookie_login` until passive inspection returns selectors" in guidance
+    system = (prompts_root() / "planner" / "iterative_system.md").read_text(
+        encoding="utf-8"
+    )
+    assert "xss_spa_inspect local login-tab reveal, or xss_admin_page_inspect" in system
+    assert "Never require a tool absent from the chosen profile" in system
+    assert "Require storage_key/token_field from observed JavaScript for Bearer browser_login only" in system
+    assert "Do not repeat broad xss_surface_map discovery just to recover a login form" in guidance
+
+
+def test_focused_xss_login_can_inspect_then_authenticate_in_one_worker():
+    """A prior worker's selectors need not be blindly replayed by a new worker."""
+    guidance = load_prompt("planner/login_guidance.md")
+    system = (prompts_root() / "planner" / "iterative_system.md").read_text(
+        encoding="utf-8"
+    )
+    assert "one worker whose profile card lists the needed inspector and login tools" in guidance
+    assert "Never call browser_login or xss_browser_cookie_login before" in system
+    assert "one worker whose profile card lists both inspector and login tools" in system
+    assert "an independently observed exact POST URL" in system
+    assert "Separate login form discovery and authentication into different planner rounds" in system
+
+
 def test_repeat_call_limit_wording_separates_run_plan_owner_from_worker():
     # defect register 11월 26일: the old imperative "Set repeat_call_limit >= 7" was addressed
     # to a worker that cannot change run-plan settings.

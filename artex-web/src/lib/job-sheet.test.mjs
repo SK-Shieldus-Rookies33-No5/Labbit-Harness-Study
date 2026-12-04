@@ -156,6 +156,113 @@ test("create submits the checkbox scope and a generated id", () => {
   assert.equal("expected_revision" in created.payload, false);
 });
 
+test("XSS browser create requires an exact GET list and repeat-safe confirmation", () => {
+  const fields = {
+    base_url: "https://bank.example/",
+    xss_browser_targets: "https://bank.example/\nhttps://bank.example/api/notices",
+    xss_browser_static_paths: "/assets/app.js",
+    xss_browser_query_paths: "/api/notices/search keyword,page",
+    xss_browser_external_origins: "https://fonts.example",
+  };
+  const state = { ...initialSheetState(undefined), useXssBrowser: true, confirmRepeatSafeGet: true };
+  const make = (override = {}) => buildJobSavePayload({
+    job: undefined,
+    state: { ...state, ...override },
+    value: (name) => fields[name] ?? "",
+    entries: Object.entries(fields),
+    newJobId: () => "xss-scan",
+  });
+  const result = make();
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.payload.xss_browser, {
+    enabled: true,
+    repeat_safe_get_confirmed: true,
+    target_urls: ["https://bank.example/", "https://bank.example/api/notices"],
+    static_paths: ["/assets/app.js"],
+    repeat_safe_query_paths: [{ path: "/api/notices/search", parameter_names: ["keyword", "page"] }],
+    external_static_origins: ["https://fonts.example"],
+  });
+  assert.match(make({ confirmRepeatSafeGet: false }).error, /GET 재요청/);
+});
+
+test("XSS browser edit preserves untouched advanced options and sends explicit removal", () => {
+  const stored = {
+    enabled: true,
+    repeat_safe_get_confirmed: true,
+    target_urls: ["https://bank.example/"],
+    static_paths: ["/assets/app.js"],
+    repeat_safe_query_paths: [],
+    external_static_origins: [],
+    local_signer_status: true,
+  };
+  const summary = job({ worker_profiles: ["xss_proof"], xss_browser: stored });
+  const unchanged = submitUntouched(summary);
+  assert.equal(unchanged.ok, true);
+  assert.equal("xss_browser" in unchanged.payload, false);
+
+  const defaults = sheetFieldDefaults(summary, null);
+  const updated = buildJobSavePayload({
+    job: summary,
+    state: initialSheetState(summary),
+    value: (name) => name === "xss_browser_targets"
+      ? "https://bank.example/\nhttps://bank.example/api/notices"
+      : defaults[name] ?? "",
+    entries: Object.entries(defaults),
+    newJobId: () => "unused",
+  });
+  assert.equal(updated.ok, true);
+  assert.deepEqual(updated.payload.xss_browser.target_urls, ["https://bank.example/", "https://bank.example/api/notices"]);
+  assert.equal(updated.payload.xss_browser.local_signer_status, true);
+
+  const removed = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), useXssBrowser: false, xssBrowserTouched: true },
+  });
+  assert.equal(removed.ok, true);
+  assert.equal(removed.payload.xss_browser, null);
+
+  const scopedSummary = job({
+    worker_profiles: ["xss_proof", "sqli_proof"], xss_browser: stored,
+  });
+  const deselected = submitUntouched(scopedSummary, {
+    state: {
+      ...initialSheetState(scopedSummary),
+      scanProfiles: ["sqli_proof"],
+      scanProfilesTouched: true,
+    },
+  });
+  assert.equal(deselected.ok, true);
+  assert.deepEqual(deselected.payload.worker_profiles, ["sqli_proof"]);
+  assert.equal(deselected.payload.xss_browser, null);
+});
+
+test("XSS browser stays bound to xss_proof and rejects malformed query rules", () => {
+  const summary = job({ worker_profiles: ["sqli_proof"] });
+  const defaults = sheetFieldDefaults(summary, null);
+  const fields = { ...defaults, xss_browser_targets: "https://bank.example/" };
+  const build = (overrides) => buildJobSavePayload({
+    job: summary,
+    state: { ...initialSheetState(summary), useXssBrowser: true, confirmRepeatSafeGet: true, xssBrowserTouched: true },
+    value: (name) => ({ ...fields, ...overrides })[name] ?? "",
+    entries: Object.entries(fields),
+    newJobId: () => "unused",
+  });
+  assert.match(build({}).error, /XSS 점검 유형/);
+  const xssSummary = job({ worker_profiles: ["xss_proof"] });
+  const xssDefaults = sheetFieldDefaults(xssSummary, null);
+  const malformed = buildJobSavePayload({
+    job: xssSummary,
+    state: { ...initialSheetState(xssSummary), useXssBrowser: true, confirmRepeatSafeGet: true },
+    value: (name) => ({
+      ...xssDefaults,
+      xss_browser_targets: "https://bank.example/",
+      xss_browser_query_paths: "/api/search",
+    })[name] ?? "",
+    entries: [],
+    newJobId: () => "unused",
+  });
+  assert.match(malformed.error, /쿼리 GET 경로/);
+});
+
 test("a route-guarded job cannot be submitted from the sheet", () => {
   const result = submitUntouched(job({
     edit_guards: { routes: [{ field: "provider_file", reason: "external" }], output_custom: false, private_tools_custom: false },

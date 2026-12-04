@@ -354,6 +354,9 @@ def _install_fake_playwright(
                 }
             if on_evaluate is not None:
                 on_evaluate()
+            if "typeof value?.user?.id" in script:
+                entries = storage_entries or {}
+                return (entries.get(arg[0]) or {}).get("user", {}).get("id")
             if storage_entries is not None:
                 return storage_entries[arg[0]][arg[1]]
             return token
@@ -468,6 +471,40 @@ def test_browser_login_registers_token_without_returning_it(monkeypatch) -> None
     assert store._get("run-test").headers == {"Authorization": "Bearer private-token"}
     assert store._get("run-test").account_id == "test1"
     assert tool.mutating and tool.url_params == ("url",)
+
+
+def test_browser_login_keeps_observed_spa_storage_metadata_private(monkeypatch) -> None:
+    user_id = "b4084b45-c3e5-529e-91e1-5c70fca6e1e8"
+    _install_fake_playwright(monkeypatch, storage_entries={
+        "auth": {"accessToken": "jwt-secret-token", "user": {"id": user_id}},
+    })
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(), ToolContext("run", "call"),
+    )
+    assert not output.is_error
+    context = auth._get("run-test")
+    assert context.spa_storage_key == "auth"
+    assert context.spa_token_field == "accessToken"
+    assert context.spa_user_id == user_id
+    assert "jwt-secret-token" not in output.content
+    assert user_id not in output.content
+    assert "jwt-secret-token" not in repr(context)
+
+
+def test_browser_login_accepts_unusual_storage_key_without_spa_bootstrap(monkeypatch) -> None:
+    user_id = "b4084b45-c3e5-529e-91e1-5c70fca6e1e8"
+    _install_fake_playwright(monkeypatch, storage_entries={
+        "auth:odd": {"accessToken": "jwt-secret-token", "user": {"id": user_id}},
+    })
+    auth = AuthContextStore()
+    output = module.browser_login_tool(auth, POLICY).handler(
+        _base_args(storage_key="auth:odd"), ToolContext("run", "call"),
+    )
+    assert not output.is_error
+    context = auth._get("run-test")
+    assert context.headers == {"Authorization": "Bearer jwt-secret-token"}
+    assert context.spa_storage_key == ""
 
 
 def test_browser_login_without_refs_rejects_missing_password_before_lock(monkeypatch) -> None:
@@ -1141,9 +1178,10 @@ class _LocalServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
-                           api_wrapper=False, duplicate_tab_label=False):
+                           api_wrapper=False, duplicate_tab_label=False,
+                           submit_enable_delay_ms=None):
     expected_user = "test1"
-    expected_password = "xptmxm1!@"
+    expected_password = "fixture1!@"
     issued_token = "live-test-bearer-token-991"
     account_payload = {"account_id": "acct-test1-001", "user_id": expected_user}
 
@@ -1217,6 +1255,28 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
             '<form id="password-form" hidden>',
             "<div>" * nesting_depth + '<form id="password-form" hidden>',
         ).replace("</form>", "</form>" + "</div>" * nesting_depth)
+    if submit_enable_delay_ms is not None:
+        login_html = login_html.replace(
+            '<button id="login-submit" type="submit">',
+            '<button id="login-submit" type="submit" disabled>',
+        )
+        login_html = login_html.replace(
+            'form.addEventListener("submit", async (event) => {',
+            f'''const submit = document.getElementById("login-submit");
+      const user = document.getElementById("login-user-id");
+      const password = document.getElementById("login-password");
+      let enableTimer = null;
+      function maybeEnable() {{
+        if (user.value && password.value && enableTimer === null &&
+            {submit_enable_delay_ms} >= 0) {{
+          enableTimer = setTimeout(() => {{ submit.disabled = false; }},
+                                   {submit_enable_delay_ms});
+        }}
+      }}
+      user.addEventListener("input", maybeEnable);
+      password.addEventListener("input", maybeEnable);
+      form.addEventListener("submit", async (event) => {{''',
+        )
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1286,6 +1346,54 @@ def _start_local_login_app(*, submit_variant="button", nesting_depth=0,
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, expected_user, expected_password, issued_token
+
+
+@pytest.mark.parametrize(
+    ("enable_delay_ms", "should_login"), [(450, True), (-1, False)],
+)
+def test_live_reference_login_waits_for_disabled_submit_only_after_fields(
+    monkeypatch, enable_delay_ms, should_login,
+) -> None:
+    from base_harness.config import CredentialReference
+
+    _require_local_chromium()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server, thread, user_id, password, _ = _start_local_login_app(
+        submit_enable_delay_ms=enable_delay_ms,
+    )
+    try:
+        origin = f"http://127.0.0.1:{server.server_address[1]}"
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{server.server_address[1]}",))
+        refs = {"fixture": CredentialReference("fixture", user_id, password, origin)}
+        auth = AuthContextStore()
+        output = module.browser_login_tool(
+            auth, policy, login_credentials=refs,
+        ).handler({
+            "url": origin + "/auth/login/password",
+            "page_url": origin + "/login",
+            "credential_id": "fixture",
+            "user_selector": "#login-user-id",
+            "password_selector": "#login-password",
+            "submit_selector": "#login-submit",
+            "form_activation_selector": "#open-password-tab",
+            "storage_key": "labbit.tokens",
+            "token_field": "accessToken",
+            "context_id": "disabled-submit",
+            "method": "POST",
+        }, ToolContext("run-disabled-submit", "call", timeout_s=18))
+        if should_login:
+            assert not output.is_error, output.content
+            assert server.post_count == 1
+            assert auth.exists("run-disabled-submit-disabled-submit")
+        else:
+            assert output.is_error
+            assert "login_submit: element is disabled" in output.content
+            assert server.post_count == 0
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
 
 
 def test_live_login_distinguishes_crypto_aad_from_actual_api_post(monkeypatch) -> None:
@@ -1781,7 +1889,7 @@ def _cred_refs():
     from base_harness.config import CredentialReference
 
     return {
-        "test1": CredentialReference("test1", "test1", "RefSecret!1234", ORIGIN),
+        "test1": CredentialReference("test1", "test1", "fixture1!", ORIGIN),
         "test2": CredentialReference("test2", "user_two", "OtherSecret!5678", None),
     }
 
@@ -2466,7 +2574,7 @@ def test_credential_ref_n6_validated_submit_reuses_exact_password_handle(monkeyp
 
     fake_pw = sys.modules["playwright.sync_api"]
     orig_sync = fake_pw.sync_playwright
-    pw_handle_calls = {"count": 0}
+    pw_handle_calls = {"count": 0, "first_handle_filled": False}
 
     class _CtxMgr:
         def __enter__(self):
@@ -2492,7 +2600,16 @@ def test_credential_ref_n6_validated_submit_reuses_exact_password_handle(monkeyp
 
                                 def counted_handles():
                                     pw_handle_calls["count"] += 1
-                                    return orig_handles()
+                                    handles = orig_handles()
+                                    if pw_handle_calls["count"] == 1:
+                                        original_fill = handles[0].fill
+
+                                        def first_handle_fill(value, **kwargs):
+                                            pw_handle_calls["first_handle_filled"] = True
+                                            return original_fill(value, **kwargs)
+
+                                        handles[0].fill = first_handle_fill
+                                    return handles
 
                                 loc.element_handles = counted_handles
                             return loc
@@ -2515,7 +2632,8 @@ def test_credential_ref_n6_validated_submit_reuses_exact_password_handle(monkeyp
     monkeypatch.setattr(fake_pw, "sync_playwright", lambda: _CtxMgr())
     out = tool.handler(_ref_args(context_id="n6ctx"), ToolContext("run-n6", "c1"))
     assert not out.is_error, out.content
-    assert pw_handle_calls["count"] == 1
+    assert pw_handle_calls["count"] == 2
+    assert pw_handle_calls["first_handle_filled"] is True
 
 
 def test_credential_ref_allows_submit_disabled_until_password_filled(monkeypatch) -> None:

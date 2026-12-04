@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +30,36 @@ POLICY = PolicyConfig(
     allowed_url_paths=("/search", "/static/app.js", "/fonts/font.woff2"),
     repeat_safe_get_targets=("https://site.test/search",),
 )
+
+
+@pytest.mark.parametrize(
+    ("reviewed_get", "baseline_url", "probe_url", "allowed"),
+    [
+        ("https://site.test:443/search", TARGET, PROBE, True),
+        (
+            "https://site.test/search",
+            "https://site.test:443/search?keyword=test",
+            "https://site.test:443/search?keyword=probe",
+            True,
+        ),
+        ("https://site.test:444/search", TARGET, PROBE, False),
+        ("https://site.test/other", TARGET, PROBE, False),
+        ("https://other.test/search", TARGET, PROBE, False),
+    ],
+)
+def test_canary_repeat_safe_get_normalizes_default_port_only(
+    reviewed_get: str, baseline_url: str, probe_url: str, allowed: bool,
+) -> None:
+    request = CanaryTransferRequest(
+        baseline_url=baseline_url,
+        probe_url=probe_url,
+        policy=replace(POLICY, repeat_safe_get_targets=(reviewed_get,)),
+    )
+    if allowed:
+        _validate(request)
+    else:
+        with pytest.raises(ValueError, match="same-path GET URLs"):
+            _validate(request)
 
 
 class FakeRoute:
@@ -113,6 +144,27 @@ def test_other_requests_remain_under_browser_policy() -> None:
     gate.handle(outside, _request())
     assert outside.aborted and not outside.continued
     assert gate.blocked_requests == 1
+
+
+def test_canary_allows_only_the_exact_verified_query_document() -> None:
+    gate = _CanaryRouteGate(NONCE, 10)
+    exact = FakeRoute(PROBE, resource_type="document")
+    gate.handle(exact, _request())
+    assert exact.continued and not exact.aborted
+
+    for url in (
+        PROBE + "&other=1",
+        "https://site.test/search?other=probe",
+        "https://site.test/search?keyword=different",
+    ):
+        other = FakeRoute(url, resource_type="document")
+        gate.handle(other, _request())
+        assert other.aborted and not other.continued
+
+    same_url_subresource = FakeRoute(PROBE, resource_type="fetch")
+    gate.handle(same_url_subresource, _request())
+    assert same_url_subresource.aborted and not same_url_subresource.continued
+    assert gate.blocked_requests == 4
 
 
 def test_canary_observer_spends_shared_budget_only_on_sent_requests() -> None:

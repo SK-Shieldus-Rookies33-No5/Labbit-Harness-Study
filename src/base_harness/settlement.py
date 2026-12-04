@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:  # `types` imports this module at runtime; annotations only here.
     from base_harness.types import ToolActivitySummary
@@ -25,11 +26,18 @@ FILE_DOWNLOAD_VERIFICATION_ARTIFACT = "file_download_verified_chain"
 FILE_DOWNLOAD_VERIFICATION_COLUMNS = ("worker_run_id", "verifier_call_id")
 _XSS_VERIFIER_NAMES = frozenset({
     "xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
-    "xss_verify_stored_generic",
+    "xss_verify_stored_generic", "xss_verify_admin_stored",
 })
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
+    "xss_browser_observe_admin_stored",
 })
+_XSS_ADMIN_STORED_ROLES = (
+    frozenset({"http_request"}),
+    frozenset({"http_send", "xss_send_png_attachment"}),
+    frozenset({"http_request"}),
+    frozenset({"xss_browser_observe_admin_stored"}),
+)
 # Reflected form POST proof, in the exact order `xss_verify_reflected` (form_body) writes
 # its evidence and `AgentLoop._verified_xss_execution` attests it: baseline POST, probe
 # POST, baseline browser POST, probe browser POST.
@@ -1069,6 +1077,8 @@ class IntegrityError(ValueError):
 
 def verified_xss_rows(run, workers, snapshots):
     """Select only same-worker deterministic verifier proof, never model prose."""
+    from base_harness.redaction import same_recorded_context
+
     rows = set()
     for artifact in workers.values():
         result = artifact.result
@@ -1116,7 +1126,68 @@ def verified_xss_rows(run, workers, snapshots):
                 and activity.tool_name == _XSS_POST_BROWSER_NAME
                 for call_id in refs
             )
-            if post_reflected:
+            if proof.verifier_tool_name == "xss_verify_admin_stored":
+                # Customer POST and administrator GETs have distinct authentication
+                # contexts. Keep their roles and order intact in the settlement CSV.
+                if (
+                    finding.check != "xss"
+                    or len(refs) != len(_XSS_ADMIN_STORED_ROLES)
+                    or not all(
+                        (activity := activities.get(call_id)) is not None
+                        and activity.tool_name in allowed
+                        for call_id, allowed in zip(
+                            refs, _XSS_ADMIN_STORED_ROLES, strict=True,
+                        )
+                    )
+                    or not all(
+                        positions[left] < positions[right]
+                        for left, right in zip(
+                            (*refs, proof.verifier_call_id)[:-1],
+                            (*refs, proof.verifier_call_id)[1:], strict=True,
+                        )
+                    )
+                ):
+                    continue
+                admin_records = tuple(
+                    artifact.masked_transactions.get(call_id) for call_id in refs[:3]
+                )
+                if any(not isinstance(record, Mapping) for record in admin_records):
+                    continue
+                requests = tuple(record.get("request") for record in admin_records)
+                if any(not isinstance(request, Mapping) for request in requests):
+                    continue
+                before, write, after = requests
+                admin_ref = before.get("context_ref")
+                customer_ref = write.get("context_ref")
+                before_url, write_url, after_url = (
+                    before.get("url"), write.get("url"), after.get("url")
+                )
+                if (
+                    tuple(request.get("method") for request in requests)
+                    != ("GET", "POST", "GET")
+                    or not all(
+                        isinstance(url, str) and url.startswith("https://")
+                        for url in (before_url, write_url, after_url)
+                    )
+                    or not isinstance(admin_ref, str) or not admin_ref
+                    or not isinstance(customer_ref, str) or not customer_ref
+                    or admin_ref == customer_ref
+                    or not same_recorded_context(before, after)
+                    or same_recorded_context(before, write)
+                    or (urlsplit(before_url).scheme, urlsplit(before_url).netloc)
+                    != (urlsplit(after_url).scheme, urlsplit(after_url).netloc)
+                    or (urlsplit(before_url).scheme, urlsplit(before_url).netloc)
+                    == (urlsplit(write_url).scheme, urlsplit(write_url).netloc)
+                ):
+                    continue
+                http_ids = {
+                    call_id: allowed
+                    for call_id, allowed in zip(
+                        refs[:3], _XSS_ADMIN_STORED_ROLES[:3], strict=True,
+                    )
+                }
+                method = None
+            elif post_reflected:
                 # Exactly the verifier's four-call form POST shape, each call in its role
                 # and in execution order before the verifier; nothing looser.
                 if (

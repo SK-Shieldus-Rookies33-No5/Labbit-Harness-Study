@@ -33,18 +33,21 @@ class DefaultToolExecutor:
         *,
         bola_read_gate: BolaReadGate | None = None,
         extra_secrets: Callable[[], Sequence[str]] | None = None,
+        http_request_url_check: Callable[[str], bool] | None = None,
     ) -> None:
         self.catalog = catalog
         self.guard = guard
         self.limits = limits
         self.bola_read_gate = bola_read_gate
         self._extra_secrets = extra_secrets
+        self._http_request_url_check = http_request_url_check
 
     def with_catalog(self, catalog: ToolCatalog) -> DefaultToolExecutor:
         return DefaultToolExecutor(
             catalog, self.guard, self.limits,
             bola_read_gate=self.bola_read_gate,
             extra_secrets=self._extra_secrets,
+            http_request_url_check=self._http_request_url_check,
         )
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
@@ -103,6 +106,15 @@ class DefaultToolExecutor:
                 for error in errors
             ]
             return result(ToolStatus.INVALID_ARGS, "invalid arguments: " + "; ".join(messages))
+        if call.name == "http_request" and self._http_request_url_check is not None:
+            url = call.arguments.get("url", "")
+            method = call.arguments.get("method", "GET")
+            if (
+                method != "GET"
+                or not isinstance(url, str)
+                or not self._http_request_url_check(url)
+            ):
+                return result(ToolStatus.BLOCKED, "blocked by XSS exact GET scope")
         try:
             # 설정된 도구 타임아웃을 현재 단계의 남은 시간으로만 줄인다(요청 상한은 적용 안 함).
             # 시간이 없으면 정책 검사·승인 소비 전에 시작하지 않는다.

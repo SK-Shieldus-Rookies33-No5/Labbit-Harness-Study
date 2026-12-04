@@ -1,11 +1,18 @@
 ---
 name: xss-prove
-description: Discover XSS input candidates and verify one reflected, DOM, or stored path with same-worker evidence. A configured collector can record delayed managed-probe fires. Use for execution proof and fire correlation, not session reuse or flag retrieval.
+description: Discover XSS input candidates and verify one reflected, DOM, or stored path with same-worker evidence. A configured collector can record delayed managed-probe fires. Use for execution proof and fire correlation, not imported sessions or flag retrieval.
 ---
 
 # XSS 후보 탐색과 실행 입증
 
 지정된 대상·계정·승인 안에서 **한 입력값과 표시 경로**의 실행을 입증한다. 탐색·계획은 판정이 아니다. 수집 세션의 재사용과 플래그 회수는 범위 밖이다.
+
+## 인증이 필요한 입력
+
+- 로그인 페이지·POST는 이번 실행의 HTTP·JavaScript에서 확인한다. URL을 추정하거나 안전한 화면 관찰·승인 없이 로그인하지 않는다.
+- 운영자 계정은 `browser_login`에 출처가 묶인 `credential_id`만 준다. 비밀번호·`user_id`를 인자·지시·보고서에 쓰지 않는다. 정확한 POST 승인 후 받은 `auth_context_id`를 같은 실행의 HTTP·XSS 체인에 쓴다.
+- 다른 워커의 문맥은 `auth_context_handoff.acquire`로 얻는다. 새 로그인 문맥은 관찰된 계정 확인 GET의 완전한 응답으로만 `publish`한다. 확인 불가면 공유하지 않고 `REVIEW`한다. 쿠키·토큰·제3자 세션을 복사하지 않는다.
+- 관리자 표시 경로는 별도 출처·관리자 계정의 승인된 브라우저 문맥이 없으면 `REVIEW`다.
 
 ## 관리형 지연 발화 프로브
 
@@ -16,20 +23,29 @@ description: Discover XSS input candidates and verify one reflected, DOM, or sto
 
 ## 후보 탐색
 
-- 이 워커에서 성공한 `http_request` 응답을 기준으로 `xss_discover_inputs`(query·JSON·폼·링크 이름), `xss_js_discover_inputs`(저장된 JavaScript와 인라인 스크립트의 query 이름), `xss_surface_map`(같은 실행의 HTTP·HTML·정적 JS 후보 중복 제거와 순위, 호출 ID 최대 10개)을 쓴다. 세 도구 모두 요청을 보내지 않고 판정하지 않는다.
-- `xss_reflection_context`는 이미 저장된 HTML 응답에서 무해한 마커의 위치를 분류한다. 반사는 관찰일 뿐 실행 근거가 아니며 판정은 `REVIEW`로 남는다.
-- 후보나 surface map 순위는 프로브 권한도, source-to-sink 흐름의 근거도 아니다. GET도 상태를 바꿀 수 있으므로 반복 안전성이 확인되지 않은 GET은 프로브하지 않고 `REVIEW`로 남긴다. 상태를 바꾸는 GET은 별도 전용 승인 도구로만 보낼 수 있으며, 이 계획 워커에서는 `REVIEW`로 남긴다.
-- 플래너가 `candidate_id`를 지정했으면 그 후보 하나만 다룬다. 이전 워커의 호출 ID는 출처 참조일 뿐 이 워커의 도구에 근거로 넘길 수 없다. 한 후보의 `PASS`나 `REVIEW`는 다른 후보를 막거나 대신하지 않는다.
+- 이번 워커의 `http_request` 응답에 `xss_discover_inputs`(query·JSON·폼·링크), `xss_js_discover_inputs`(정적·인라인 JS의 같은 출처 경로·입력 단서), `xss_surface_map`(HTTP·HTML·JS 후보 정리, 호출 ID 최대 10개)을 쓴다. 이 도구들은 요청·판정을 하지 않는다. JS 경로만으로 입력이나 반복 안전성을 추정하지 않는다.
+- `xss_reflection_context`는 저장된 HTML의 마커 위치만 분류한다. 반사·후보 순위는 실행 근거나 프로브 권한이 아니다. 반복 안전을 확인하지 못한 GET과 상태 변경 GET은 `REVIEW`한다.
+- 지정된 `candidate_id` 하나만 다룬다. 이전 워커의 호출 ID는 출처 참조일 뿐 이 워커의 도구 근거가 아니다. 한 후보의 판정으로 다른 후보를 대체하지 않는다.
 
 ## 반사형·DOM형 GET 검증 순서
 
-HTTP·브라우저 근거는 같은 워커에서 수집한다(최소 6단계·도구 5회). GET 승인은 query 없는 scheme·host·path에 적용되어 같은 경로의 마커·프로브에도 쓸 수 있고 호출당 1회를 소비한다. 승인 경로·잔여 횟수·브라우저 도구가 없으면 부분 실행 없이 결손과 함께 `REVIEW`한다.
+JSON API 입력→별도 SPA `#` 화면은 아래 HTML 전용 체인을 쓰지 않는다. 이 워커의 공개 HTML·JS GET에서 해시 라우팅 코드와 경로 문자열(`/...`)을 확인하고, 같은 워커의 성공 GET **호출 ID**와 `출처/#/경로` 표시 URL을 `xss_spa_inspect`에 준다. 이전 워커 ID와 루트 `/` URL은 쓰지 않는다. 반환된 입력·버튼 **index**만 쓰고 차단 요청은 `REVIEW`한다.
 
-1. 대상 파라미터에 무해한 마커(`[A-Za-z0-9_-]{8,80}`)를 넣은 GET을 `http_request`로 보낸다. query 필드가 여럿이면 할당된 전체 target URL을 복사해 선택한 파라미터 값만 마커로 바꾸고, 나머지 원시 query 필드·빈 값·순서는 그대로 둔다(`XSS_BASELINE_QUERY_CHANGED` 방지). 관찰된 상세 링크에서는 이 마커 GET이 기준선이므로 원래 레코드 값에 추가 GET을 쓰지 않는다. 이 호출이 프로브 경로와 같으면 검증기 기준 응답으로 쓸 수 있다.
-2. `xss_probe_plan`에 `mode`(`reflected`/`dom`), 그 성공 호출의 `marker_call_id`, `marker`, `parameter`를 전달한다. DOM은 `input_location`을 `query` 또는 `fragment_query`로 지정한다. DOM에서 생략하면 `fragment_query`가 기본값이므로 query 입력은 `query`를 명시한다. 기본 `core`는 `max_probes` 1–3이며, `expanded`는 작업에 지정되고 별도 상한 안에서만 쓴다. 예산이 빠듯하면 1개로 시작한다. 대상은 운영자가 반복 안전으로 확인한 경로여야 하며 계획 도구는 요청을 보내지 않는다.
-3. 계획이 반환한 승인 범위의 프로브 GET만, `xss_probe_plan`이 반환한 정확한 `request_arguments` 그대로 `http_request`로 보낸다. `expanded` 계획은 `request_arguments`를 주지 않으므로, 마커 GET URL에서 선택 파라미터 값(`marker_prefix`+`replacement_marker`)만 프로브 `value`의 퍼센트 인코딩으로 바꾸고 나머지 query는 그대로 두며, 계획의 `auth_context_id`가 있으면 함께 전달한다. 계획에 없는 구문이나 공개 payload 목록을 직접 만들지 않는다. 필요하면 `xss_probe_feedback`으로 이 프로브 응답의 변환 분류를 읽어 다음 구문 순서의 힌트로만 쓴다.
-4. `xss_browser_probe`에 기준·프로브 호출 ID, `parameter`, `mode`, 프로브 값에 들어 있는 `probe_id`, 같은 `input_location`을 전달한다. 도구가 HTTP 순서와 응답을 확인하고 같은 페이지의 브라우저 동작을 비교한다. 브라우저 결과값을 모델이 대신 적지 않는다.
-5. 반사형은 `xss_verify_reflected`, DOM형은 `xss_verify_dom`에 기준·프로브 호출 ID, `parameter`, `probe_id`, 브라우저 관찰의 `observation_call_id`를 전달한다. DOM query 입력은 서버 HTML이 완전히 같고 마커 반사가 없어야 하며, fragment 입력은 서버 URL과 HTML이 모두 같아야 한다. 선택 파라미터 하나만 달라야 한다.
+동적 상세 경로가 공개 소스에 리터럴로 없으면 앞선 `xss_spa_inspect` 결과의 `links`에 실제로 보인 정확한 URL만 같은 워커의 `prior_surface_call_id`로 후속 관찰한다. 루트의 반복 안전 GET 범위는 그대로 필요하다. 링크 자체나 입력·버튼이 없는 화면은 XSS 판정 근거가 아니다.
+
+`xss_spa_inspect`가 `document_link_input_changes`를 반환하면 각 항목의 `input_index`, `document_url`, `changed_query_key`, `surface_call_id`를 워커 최종 요약에 빠짐없이 기록한다. 이는 무해한 로컬 입력 변경으로 확인한 경로·파라미터 연결이며 XSS 판정은 아니다. 그 경로와 키가 현재 정확한 반복 안전 GET 범위에 없으면 요청하지 않고 `REVIEW` 후보로 남긴다. `document_links`의 초기 query 키와 입력 변경 후 새로 생긴 키를 구분해 적는다.
+
+`xss_js_discover_inputs`가 내는 `route_usage=navigation_literal`과 `navigation_evidence`가 있는 화면 경로를 먼저 선택한다. API 전송 경로 문자열은 해시 화면이라고 가정하지 않는다. `xss_spa_inspect`의 `input_status`가 `READY`가 아니면 그 표면을 검증에 사용하지 말고, 같은 공개 소스에서 제시된 `navigation_route_hints`를 예산 안에서 다시 관찰한다. 실제 입력·버튼이 확인된 **뒤에 새로** 기준 JSON GET을 보내고, 계획된 프로브 GET과 브라우저 검증을 이어 간다. 화면 관찰 전의 GET은 이 검증기의 기준선으로 쓰지 않는다.
+
+승인된 반복 안전 JSON API GET의 한 파라미터에 ASCII 마커를 넣는다. `xss_api_spa_plan`(기준 호출 ID·마커·파라미터)이 반환한 정확한 `probe_url`만 GET으로 보낸다. `xss_api_spa_verify`에는 검사·기준·프로브 호출 ID, 마커·파라미터·`probe_id`, 입력·버튼 index를 준다. 검증기가 실제 API GET·자연 JSON·화면 실행을 연결한다. 텍스트 입력과 클릭 한 번만 지원한다. 요청 불일치·미재현 또는 새 탭·관리자·저장형·단축키는 `REVIEW`다.
+
+HTTP·브라우저 근거는 같은 워커에서 수집한다(최소 6단계·도구 5회). GET 승인은 query 없는 경로로 받되, 실제 `http_request`에는 허용된 query 키와 마커·프로브 값을 넣는다. 호출마다 승인 1회를 소비한다. 빈 query 요청은 마커 기준선이 아니다. 승인·예산·브라우저가 부족하면 `REVIEW`한다.
+
+1. `http_request` GET에서 선택 파라미터만 무해한 마커(`[A-Za-z0-9_-]{8,80}`)로 바꾼다. 다른 원시 query 필드·빈 값·순서는 보존한다(`XSS_BASELINE_QUERY_CHANGED` 방지). 관찰된 상세 링크는 이 마커 GET을 기준선으로 쓴다.
+2. `xss_probe_plan`에 `mode`(`reflected`/`dom`), `marker_call_id`, `marker`, `parameter`를 준다. DOM query는 `input_location=query`를 명시한다(기본값은 `fragment_query`). `core`의 `max_probes`는 1–3, `expanded`는 작업에 지정된 경우만 쓴다. 계획 도구는 요청하지 않는다.
+3. 계획의 정확한 `request_arguments`로 승인된 GET만 보낸다. `expanded`에서는 마커 URL의 선택 값(`marker_prefix`+`replacement_marker`)만 프로브 `value`로 퍼센트 인코딩해 바꾸고, 다른 query와 계획의 `auth_context_id`를 보존한다. 계획 밖 구문을 만들지 않는다. `xss_probe_feedback`은 다음 구문 힌트일 뿐이다.
+4. `xss_browser_probe`에 기준·프로브 호출 ID, `parameter`, `mode`, `probe_id`, 같은 `input_location`을 준다. 브라우저 결과를 모델이 대신 쓰지 않는다.
+5. 반사형 `xss_verify_reflected` 또는 DOM형 `xss_verify_dom`에 기준·프로브 호출 ID, `parameter`, `probe_id`, `observation_call_id`를 준다. DOM query는 같은 서버 HTML·마커 무반사, fragment는 같은 서버 URL·HTML이어야 하며 선택 파라미터만 달라야 한다.
 
 여러 구문을 시도할 때는 구문마다 프로브 GET → 브라우저 관찰 → 검증을 반복하고, 연결된 첫 `FAIL`에서 그 입력의 추가 구문 시험을 멈춘다. 브라우저 자체가 오류를 반환하면 다음 구문을 이어서 보내지 않는다.
 
@@ -49,12 +65,24 @@ JSON 본문 POST(`json_body`)는 원래 출처의 브라우저 문서로 재현�
 
 ## 저장형 검증 순서
 
-- 운영자가 선언한 쓰기 대상·정확 URL·횟수와 변경 전후 표시 GET 승인이 필요하다. 이 워커의 쓰기는 승인된 POST `http_send`뿐이다. 상태 변경 GET은 이 프로필에 없는 별도 쓰기 도구와 승인이 필요하므로 여기서는 `REVIEW`한다. 쓰기 전 복구 방법과 관찰된 본문 템플릿이 없으면 `REVIEW`한다.
+- 운영자가 선언한 쓰기 대상·정확 URL·횟수와 변경 전후 표시 GET 승인이 필요하다. 이 워커의 쓰기는 승인된 POST `http_send` 또는 고정 PNG 전용 `xss_send_png_attachment`만 사용한다. 상태 변경 GET은 별도 쓰기 도구와 승인이 필요하므로 여기서는 `REVIEW`한다. 쓰기 전 복구 방법과 관찰된 본문 템플릿이 없으면 `REVIEW`한다.
 - 반복 안전하며 query 없는 같은 출처 기준 GET → `xss_probe_plan`(`mode=stored`, `core`, `max_probes=1`, `stored_write_url`, `stored_write_method=POST`, 한 필드에 마커를 넣은 `stored_write_body`, 맞는 `stored_write_content_type`·`input_location`) → 승인된 POST 1회 → 후속 GET → 브라우저 관찰 → 검증 순서다. POST 응답과 저장 후 GET 표시의 실행은 별개 Finding이다.
 - 닉네임은 `xss_browser_observe`(같은 출처 표시 페이지, 쓰기·조회 ID, `probe_id`, 조회의 `auth_context_id`) → `xss_verify_stored`(`baseline_call_id`, `write_call_id`, `read_call_id`, `observation_call_id`)를 쓴다. 다른 같은 출처 경로는 `xss_browser_observe_stored_generic` → `xss_verify_stored_generic`에 `baseline_call_id`, `write_call_id`, `read_call_id`, `probe_id`, `display_url`을 전달한다.
 - POST 응답 HTML에 마커가 없다는 이유만으로 DOM XSS로 분류하지 않는다. 관찰된 클라이언트 source-to-sink 경로가 필요하다.
 - 표시 경로가 반복 안전으로 선언되지 않았으면 브라우저 재방문을 하지 않는다. HTTP 체인만으로는 `REVIEW`다.
 - 상태 변경 GET·카나리 전송·목표 경로 이동은 별도 운영자 설정의 CLI 예제이며 이 워커 도구가 아니다.
+
+## 관리자 쿠키 로그인
+
+- 일반 경로의 관리자 로그인 화면은 승인된 정확한 HTML GET을 같은 워커에서 수집하고 `xss_admin_page_inspect`에 그 호출 ID와 화면 URL을 준다. 도구는 재방문해도 동일한 한 폼의 사용자명·비밀번호·제출 선택자만 반환한다. 명시적인 같은 출처 `<form method="post" action="...">`이 없으면 POST URL은 미관찰 상태다. JavaScript에서 실제 전송 경로를 별도로 확인하기 전에는 로그인 POST를 추측하지 않는다.
+- `xss_spa_inspect`가 `XSS_SPA_AUTH_REQUIRED`를 반환하면 query 값이 제거된 로그인 화면 단서만 사용하고 익명 상태의 해당 업무 경로는 `REVIEW`한다. 관리자 브라우저 출처와 다른 고객 GET은 `xss_browser.customer_target_urls`의 운영자 확인된 정확 URL 및 별도 GET 승인에 있는 경로만 읽는다.
+- 고객 로그인 후의 SPA 입력은 같은 실행의 `browser_login` 문맥으로 `/api/users/me` 신원 GET을 게시한 뒤, 새로 읽은 공개 JavaScript의 라우트 증거와 `account_id`로 `xss_spa_inspect`를 다시 호출한다. 도구가 실행 메모리의 검증된 Bearer와 원래 로그인 화면에서 확인한 세션 형태만 같은 출처 최상위 프레임에 일시 복원한다. 브라우저는 승인된 GET만 보내며 토큰 갱신 POST는 차단한다. 만료·출처 불일치·로그인 리다이렉트·차단 요청은 `REVIEW`다. `form_fields`는 값 없는 DOM 필드 메타데이터이며 `name`이 비어 있으면 JavaScript가 만드는 multipart 필드명을 추정하지 않는다. 별도 공개 소스 또는 승인된 정상 요청에서 전송 계약을 확인하기 전에는 저장형 프로브를 쓰지 않는다.
+- XSS 전용 자격 증명 참조가 도구 목록에 있을 때만 `xss_browser_cookie_login`을 쓴다. 블랙박스 조회에서 관찰한 로그인 화면, 폼 선택자, 실제 POST URL, 인증 전 401/403인 보호된 JSON GET을 지정한다. 정확 POST URL에 대한 이 도구의 1회 승인이 필요하다. 인자는 `credential_id`이며 사용자명·비밀번호·Cookie 문자열을 넣지 않는다.
+- 로그인 도구가 반환한 불투명 `auth_context_id`는 같은 출처의 후속 읽기에만 쓴다. 다른 워커는 같은 `credential_id`와 정확한 출처로 `xss_cookie_session_handoff`를 호출한다. 인증 성공만으로 취약점이라 판정하지 않는다.
+- 관리자 인증 뒤 `landing_url_lead`가 있으면 같은 실행의 브라우저 이동에서 관찰한 정확 경로 후보로만 취급한다. 운영자가 그 URL을 반복 안전한 GET으로 별도 등록한 경우에만 `xss_admin_surface_inspect`로 읽는다. 후보가 없으면 같은 실행의 공개 HTML/JavaScript GET에 문자 그대로 있는 정확 경로와 그 호출 ID가 필요하다. 이 도구는 인증 쿠키를 내부 브라우저에만 전달하고 링크 경로·폼 구조만 반환하며 클릭, POST, XSS 판정을 하지 않는다.
+- 고객 쓰기→관리자 조회는 `xss_admin_stored_probe_plan`에서 클릭·Ctrl+Z·첨부 미리보기 중 관찰한 액션 하나의 고유 프로브를 만든다. 같은 워커에서 관리자 기준 GET → 승인된 고객 POST(`http_send` 또는 고정 PNG용 `xss_send_png_attachment`) → 관리자 후속 GET → `xss_browser_observe_admin_stored` → `xss_verify_admin_stored` 순서로 실행한다. 선행 워커에서 검증된 관리자 쿠키는 `xss_cookie_session_handoff`로 불투명 ID만 받는다. 고객 쓰기는 별도 고객 인증 맥락을 사용한다.
+- POST는 정확 경로 1회 승인, 관리자 목록 GET은 변경 전후 2회 승인이 필요하다. 동적 관리자 상세 화면은 고객 쓰기 응답의 생성 ID와 운영자가 지정한 목록 경로 아래 한 세그먼트로만 연다. `click_payload`는 주입된 유일한 클릭 요소, `ctrl_z`는 화면에서 확인한 유일한 미리보기 영역, `attachment_preview`는 저장된 파일명과 연결된 유일한 이미지 미리보기 컨트롤만 조작한다. 실제 쿠키나 세션을 외부에 전송하는 페이로드는 만들지 않는다. 클릭·키·파일 미리보기 전 실행 신호가 없고 새로고침 뒤에도 동일 액션으로 재현되어야 `FAIL`이다.
+- PNG 첨부 도구는 고정된 1×1 PNG와 프로브 계획이 만든 파일명만 보낸다. 관찰한 multipart 필드 이름과 짧은 무해 텍스트만 입력한다. 필드·URL을 추측해야 하거나 승인·복구·읽기 증거가 부족하면 `REVIEW`한다.
 
 ## FAIL 이후 선택 시험
 

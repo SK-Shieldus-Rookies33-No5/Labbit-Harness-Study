@@ -12,6 +12,7 @@ import {
   selectedScanProfiles,
   workerProfileLabel,
   workerScopeOf,
+  xssCredentialsAvailable,
 } from "./scan-profiles.ts";
 
 test("legacy jobs default to all scan profiles", () => {
@@ -64,6 +65,15 @@ test("only an omitted worker_profiles is unrestricted; explicit lists keep their
   assert.deepEqual(workerScopeOf(["file_download_proof", "xss_proof"]), {
     kind: "scan", ids: ["xss_proof", "file_download_proof"],
   });
+});
+
+test("XSS account input follows the declared worker profile scope", () => {
+  assert.equal(xssCredentialsAvailable(undefined), true);
+  assert.equal(xssCredentialsAvailable(["xss_proof"]), true);
+  assert.equal(xssCredentialsAvailable(["general", "xss_proof"]), true);
+  assert.equal(xssCredentialsAvailable([]), false);
+  assert.equal(xssCredentialsAvailable(["general"]), false);
+  assert.equal(xssCredentialsAvailable(["sqli_proof"]), false);
 });
 
 test("detail and sheet labels show the declared ID for non-checkbox profiles", () => {

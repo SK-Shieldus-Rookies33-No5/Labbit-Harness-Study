@@ -10,8 +10,8 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import select
+import shutil
 import signal
 import sqlite3
 import stat
@@ -36,12 +36,15 @@ from base_harness import worker_profiles
 from base_harness.app import Harness
 from base_harness.config import (
     Approval,
+    CredentialReference,
     HarnessConfig,
     PolicyConfig,
     RoleProviderConfigError,
     load_model_config,
+    normalize_origin_from_url,
     read_experiment_env,
     read_xss_fire_public_base_url,
+    ui_xss_browser_enabled,
 )
 from base_harness.engine import RunManager
 from base_harness.errors import (
@@ -79,8 +82,8 @@ from base_harness.run_plan import (
     apply_auto_criteria,
     apply_coverage_checks,
     auto_criteria_approval,
-    coverage_metadata,
     backfill_provider_models,
+    coverage_metadata,
     effective_config,
     harness_config_for_selections,
     load_experiment,
@@ -92,6 +95,7 @@ from base_harness.run_plan import ExperimentError
 from base_harness.run_plan import _parse_experiment_json, _validate_experiment  # noqa: PLC2701
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
@@ -147,6 +151,10 @@ _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 _PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
 _PROVIDER_KEY_RE = re.compile(r"^/providers/([^/]+)/key$")
+_XSS_CREDENTIALS_RE = re.compile(r"^/jobs/([^/]+)/xss-credentials$")
+_XSS_CREDENTIAL_RE = re.compile(r"^/jobs/([^/]+)/xss-credentials/([^/]+)$")
+_XSS_CREDENTIAL_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_MAX_XSS_CREDENTIALS_PER_JOB = 4
 _JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
 _WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
 _RUNTIME_PROFILE_IDS = frozenset({
@@ -874,6 +882,7 @@ def public_job_summary(
             else None
         ),
         "file_download": eff.get("file_download"),
+        "xss_browser": eff.get("xss_browser"),
         "private_tools": (
             {
                 "sqlmap_sqli_scan": {
@@ -889,6 +898,12 @@ def public_job_summary(
         ),
     }
     sanitized = sanitize_output(summary)
+    if cfg.xss_browser is not None:
+        # These are validated URL paths, not local filesystem paths. Preserve
+        # editability while retaining the normal credential masking rules.
+        sanitized["xss_browser"] = sanitize_output(
+            eff["xss_browser"], redact_paths=False
+        )
     if cfg.auth_header is not None:
         sanitized["auth_header"] = {
             "name": sanitize_output_text(cfg.auth_header.name),
@@ -1375,6 +1390,7 @@ def _save_job_locked(
         "worker_profiles",
         "scan_profiles",  # legacy name of worker_profiles
         "planner_guidance",
+        "xss_browser",
         "worker_profile_provider_ids",
         "expected_revision",
     }
@@ -1452,6 +1468,11 @@ def _save_job_locked(
     # Create keeps its original semantics (the payload value as is).
     _merge_file_download(doc, payload, stored, create_only=create_only)
     _merge_worker_scope(doc, payload, stored, create_only=create_only)
+    if "xss_browser" in payload:
+        if payload["xss_browser"] is not None:
+            doc["xss_browser"] = payload["xss_browser"]
+    elif not create_only and "xss_browser" in stored:
+        doc["xss_browser"] = stored["xss_browser"]
     if has_coverage:
         doc["coverage_checks"] = coverage_value
     # The contract catalog is not editable here (it is not in allowed_top, so a payload carrying
@@ -2166,6 +2187,11 @@ class UiJobService:
                 os.close(fd)
                 raise
         self._model_factory = model_factory
+        self._xss_browser_observer = (
+            playwright_browser_observer
+            if ui_xss_browser_enabled()
+            else None
+        )
         self._start_authorizer = start_authorizer
         self._permission_reviewer = permission_reviewer
         self._auto_approve_in_scope = auto_approve_in_scope
@@ -2175,6 +2201,8 @@ class UiJobService:
         self._active_attachment_writes = 0
         self._managers: dict[str, RunManager] = {}
         self._provider_keys: dict[str, str] = {}
+        self._xss_credentials: dict[tuple[str, str, str], CredentialReference] = {}
+        self._xss_bearer_credentials: dict[tuple[str, str, str], CredentialReference] = {}
         self._harnesses: dict[str, Harness] = {}
         self._closed = False
 
@@ -2187,6 +2215,8 @@ class UiJobService:
             managers = list(self._managers.values())
             self._managers.clear()
             self._provider_keys.clear()
+            self._xss_credentials.clear()
+            self._xss_bearer_credentials.clear()
             harnesses = list(self._harnesses.values())
             self._harnesses.clear()
             lock_fd = self._lock_fd
@@ -2346,6 +2376,145 @@ class UiJobService:
         if stored is None or stored.resolve() != Path(selected).resolve():
             return None
         return self._runtime_key_for(selected)
+
+    def list_xss_credentials(self, owner: str, job_id: str) -> dict[str, Any]:
+        safe_job = _validate_id(job_id, _ID_RE, "job_id")
+        load_job(self._experiments_dir, safe_job)
+        with self._lock:
+            entries = [
+                {"credential_id": ref.credential_id, "origin": ref.origin, "configured": True}
+                for (entry_owner, entry_job, _), ref in self._xss_credentials.items()
+                if entry_owner == owner and entry_job == safe_job
+            ]
+            entries.extend(
+                {"credential_id": ref.credential_id, "origin": ref.origin,
+                 "configured": True, "kind": "customer_bearer"}
+                for (entry_owner, entry_job, _), ref in self._xss_bearer_credentials.items()
+                if entry_owner == owner and entry_job == safe_job
+            )
+        return {"credentials": sorted(entries, key=lambda row: row["credential_id"])}
+
+    def set_xss_credential(
+        self, owner: str, job_id: str, credential_id: str, payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        safe_job = _validate_id(job_id, _ID_RE, "job_id")
+        safe_credential = _validate_id(
+            credential_id, _XSS_CREDENTIAL_ID_RE, "credential_id"
+        )
+        kind = payload.get("kind", "admin_cookie")
+        if (
+            set(payload) not in (
+                {"origin", "user_id", "password"},
+                {"origin", "user_id", "password", "kind"},
+            )
+            or kind not in {"admin_cookie", "customer_bearer"}
+        ):
+            raise UiJobApiError(
+                400, "invalid_xss_credential", "origin, user_id, password and kind required"
+            )
+        origin, user_id, password = (
+            payload["origin"], payload["user_id"], payload["password"]
+        )
+        normalized = (
+            normalize_origin_from_url(origin, require_origin_only=True)
+            if isinstance(origin, str) else None
+        )
+        if (
+            normalized is None or origin != normalized
+            or urlsplit(origin).scheme != "https" or len(origin) > 2048
+        ):
+            raise UiJobApiError(400, "invalid_xss_origin", "exact HTTPS origin required")
+        if (
+            not isinstance(user_id, str) or not 1 <= len(user_id) <= 128
+            or user_id != user_id.strip() or not user_id.isprintable()
+            or not isinstance(password, str) or not password.strip()
+            or not password.isprintable()
+        ):
+            raise UiJobApiError(400, "invalid_xss_credential", "invalid credential fields")
+        # This stores an existing test account credential; it does not create a
+        # new password. Legacy lab accounts may have short passwords.
+        if not 1 <= len(password.encode("utf-8")) <= 4096:
+            raise UiJobApiError(400, "invalid_xss_credential", "invalid credential fields")
+        cfg = load_job(self._experiments_dir, safe_job)
+        if not cfg.scan_enabled("xss_proof"):
+            raise UiJobApiError(409, "xss_not_selected", "XSS is not selected for this job")
+        if PolicyConfig(allowed_hosts=cfg.target.allowed_hosts).url_scope_error(
+            "origin", origin + "/"
+        ) is not None:
+            raise UiJobApiError(400, "xss_origin_out_of_scope", "origin outside job scope")
+        ref = CredentialReference(safe_credential, user_id, password, origin)
+        with self._lock:
+            key = (owner, safe_job, safe_credential)
+            count = sum(
+                entry_owner == owner and entry_job == safe_job
+                for entry_owner, entry_job, _ in self._xss_credentials
+            ) + sum(
+                entry_owner == owner and entry_job == safe_job
+                for entry_owner, entry_job, _ in self._xss_bearer_credentials
+            )
+            target = (
+                self._xss_bearer_credentials if kind == "customer_bearer"
+                else self._xss_credentials
+            )
+            other = (
+                self._xss_credentials if kind == "customer_bearer"
+                else self._xss_bearer_credentials
+            )
+            if key in other:
+                raise UiJobApiError(409, "xss_credential_id_conflict", "credential ID is in use")
+            if key not in target and count >= _MAX_XSS_CREDENTIALS_PER_JOB:
+                raise UiJobApiError(409, "xss_credential_limit", "credential limit reached")
+            target[key] = ref
+        result = {"credential_id": safe_credential, "origin": origin, "configured": True}
+        if kind == "customer_bearer":
+            result["kind"] = kind
+        return result
+
+    def clear_xss_credential(
+        self, owner: str, job_id: str, credential_id: str
+    ) -> dict[str, Any]:
+        safe_job = _validate_id(job_id, _ID_RE, "job_id")
+        safe_credential = _validate_id(
+            credential_id, _XSS_CREDENTIAL_ID_RE, "credential_id"
+        )
+        load_job(self._experiments_dir, safe_job)
+        with self._lock:
+            key = (owner, safe_job, safe_credential)
+            ref = self._xss_credentials.pop(key, None)
+            if ref is None:
+                ref = self._xss_bearer_credentials.pop(key, None)
+        self._retire_terminal_harnesses()
+        return {
+            "credential_id": safe_credential,
+            "origin": ref.origin if ref is not None else None,
+            "configured": False,
+        }
+
+    def _retire_terminal_harnesses(self) -> None:
+        """Release completed run snapshots that may still hold credential references."""
+        with self._lock:
+            entries = tuple(
+                (run_id, manager, self._harnesses.get(run_id))
+                for run_id, manager in self._managers.items()
+            )
+        for run_id, manager, harness in entries:
+            if harness is None:
+                continue
+            try:
+                terminal = manager.wait(run_id, timeout_s=0).status.is_terminal
+            except Exception:
+                continue
+            if not terminal:
+                continue
+            with self._lock:
+                if self._managers.get(run_id) is not manager or self._harnesses.get(run_id) is not harness:
+                    continue
+                self._managers.pop(run_id, None)
+                self._harnesses.pop(run_id, None)
+            with suppress(Exception):
+                manager.shutdown(wait=False)
+            with suppress(Exception):
+                harness.close()
 
     def _runtime_key_for(self, provider_file: Path | str | None) -> str | None:
         """The cached key of the catalog entry this file IS, or None.
@@ -2831,11 +3000,40 @@ class UiJobService:
             objective = _resolve_runtime_objective(cfg)
             base_url = cfg.target.base_url.rstrip("/")
             hosts = cfg.target.allowed_hosts
+            with self._lock:
+                xss_credentials = {
+                    credential_id: ref
+                    for (entry_owner, entry_job, credential_id), ref
+                    in self._xss_credentials.items()
+                    if entry_owner == owner and entry_job == safe_job
+                    and cfg.scan_enabled("xss_proof")
+                    and PolicyConfig(allowed_hosts=hosts).url_scope_error(
+                        "origin", str(ref.origin) + "/"
+                    ) is None
+                }
+                bearer_credentials = {
+                    credential_id: ref
+                    for (entry_owner, entry_job, credential_id), ref
+                    in self._xss_bearer_credentials.items()
+                    if entry_owner == owner and entry_job == safe_job
+                    and cfg.scan_enabled("xss_proof")
+                    and PolicyConfig(allowed_hosts=hosts).url_scope_error(
+                        "origin", str(ref.origin) + "/"
+                    ) is None
+                }
+            if cfg.xss_browser is not None and self._xss_browser_observer is None:
+                raise UiJobApiError(
+                    HTTPStatus.CONFLICT,
+                    "xss_browser_unavailable",
+                    "XSS browser observation is disabled on this UI jobs server",
+                )
             harness_config = dataclasses.replace(
                 base_config,
                 loop=cfg.loop,
                 tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
                 policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
+                xss_login_credentials=xss_credentials,
+                login_credentials=bearer_credentials,
                 log_dir=self._out_dir,
                 file_download_profile=(
                     cfg.file_download if cfg.scan_enabled("file_download_proof") else None
@@ -2855,10 +3053,19 @@ class UiJobService:
                 ),
                 worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
                 worker_auth_header=worker_auth,
+                xss_browser_observer=(
+                    self._xss_browser_observer if cfg.xss_browser is not None else None
+                ),
             )
             spec = ObjectiveSpec(
                 objective=objective,
-                scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
+                scope=ScopeSpec(
+                    allowed_hosts=hosts,
+                    target_urls=(
+                        cfg.xss_browser.target_urls
+                        if cfg.xss_browser is not None else (f"{base_url}/",)
+                    ),
+                ),
                 constraints=cfg.constraints,
                 metadata={
                     "experiment": cfg.name,
@@ -2868,6 +3075,36 @@ class UiJobService:
                         {PLANNER_GUIDANCE_METADATA_KEY: ",".join(cfg.planner_guidance)}
                         if cfg.planner_guidance
                         else {}
+                    ),
+                    **(
+                        {
+                            "xss_browser": "enabled",
+                            "xss_repeat_safe_get": "confirmed",
+                            **(
+                                {"xss_customer_get_targets": json.dumps(
+                                    list(cfg.xss_browser.customer_target_urls)
+                                )}
+                                if cfg.xss_browser.customer_target_urls else {}
+                            ),
+                            "xss_static_paths": json.dumps(list(cfg.xss_browser.static_paths)),
+                            "xss_repeat_safe_query_paths": json.dumps(
+                                [
+                                    {
+                                        "path": item.path,
+                                        "parameter_names": list(item.parameter_names),
+                                    }
+                                    for item in cfg.xss_browser.repeat_safe_query_paths
+                                ]
+                            ),
+                            "xss_external_static_origins": json.dumps(
+                                list(cfg.xss_browser.external_static_origins)
+                            ),
+                            **(
+                                {"xss_local_signer_status": "enabled"}
+                                if cfg.xss_browser.local_signer_status else {}
+                            ),
+                        }
+                        if cfg.xss_browser is not None else {}
                     ),
                     **(
                         {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
@@ -3273,6 +3510,7 @@ class UiJobService:
         )
 
     def list_runs(self, owner: str) -> dict[str, Any]:
+        self._retire_terminal_harnesses()
         records = self._store.list_runs_for_owner(owner)
         runs: list[dict[str, Any]] = []
         for rec in records:
@@ -3283,6 +3521,7 @@ class UiJobService:
         return {"runs": runs, "total": len(runs)}
 
     def get_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        self._retire_terminal_harnesses()
         rec = self._authorize_run(owner, run_id)
         return self._get_run_snapshot(rec)
 
@@ -3936,6 +4175,11 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 return self._send_json(HTTPStatus.OK, svc.get_provider(m.group(1)))
             if path == "/jobs":
                 return self._send_json(HTTPStatus.OK, svc.list_jobs())
+            if m := _XSS_CREDENTIALS_RE.fullmatch(path):
+                self._require_empty_xss_get(path)
+                return self._send_json(
+                    HTTPStatus.OK, svc.list_xss_credentials(owner, m.group(1))
+                )
             if path == "/skills":
                 return self._send_json(HTTPStatus.OK, svc.list_skills())
             if path == "/worker-profiles":
@@ -4116,6 +4360,14 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     raise UiJobApiError(400, "invalid_query_param", "unexpected query")
                 body = self._read_json_body(max_bytes=8192, unique_keys=True)
                 return self._send_json(HTTPStatus.OK, svc.set_provider_key(m.group(1), body))
+            if m := _XSS_CREDENTIAL_RE.fullmatch(path):
+                if "?" in self.path:
+                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
+                body = self._read_json_body(max_bytes=8192, unique_keys=True)
+                return self._send_json(
+                    HTTPStatus.OK,
+                    svc.set_xss_credential(owner, m.group(1), m.group(2), body),
+                )
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 body = self._read_json_body()
                 return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
@@ -4147,6 +4399,17 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
                     raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
                 return self._send_json(HTTPStatus.OK, svc.clear_provider_key(m.group(1)))
+            if m := _XSS_CREDENTIAL_RE.fullmatch(path):
+                if (
+                    "?" in self.path
+                    or self.headers.get_all("Transfer-Encoding")
+                    or self.headers.get_all("Content-Length", []) not in ([], ["0"])
+                ):
+                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
+                return self._send_json(
+                    HTTPStatus.OK,
+                    svc.clear_xss_credential(owner, m.group(1), m.group(2)),
+                )
             if m := _PROVIDER_DETAIL_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
             self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")

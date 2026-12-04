@@ -96,6 +96,10 @@ from base_harness.settlement import (
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
+from base_harness.tools.builtin.xss.browser_runtime import (
+    STATIC_ASSET_SUFFIXES,
+    normalize_external_static_origin,
+)
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
     PLANNER_GUIDANCE_FAMILIES,
@@ -148,6 +152,24 @@ class AuthHeaderDeclaration:
 
 
 @dataclass(frozen=True, slots=True)
+class XssBrowserConfig:
+    """Operator-confirmed, exact GET targets for an optional UI browser observer."""
+
+    target_urls: tuple[str, ...]
+    customer_target_urls: tuple[str, ...] = ()
+    static_paths: tuple[str, ...] = ()
+    repeat_safe_query_paths: tuple[XssBrowserQueryPath, ...] = ()
+    external_static_origins: tuple[str, ...] = ()
+    local_signer_status: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class XssBrowserQueryPath:
+    path: str
+    parameter_names: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ExperimentConfig:
     name: str
     objective: str
@@ -181,8 +203,9 @@ class ExperimentConfig:
     # run only through the auto-declared contract_ledger rules, never objective metadata.
     contract_checks: ContractCatalog | None = dataclasses.field(default=None, kw_only=True)
     # Opt-in Layer 3 judge provider; None disables the judge (no fallback to other providers).
-    # Keyword-only and last, so the existing positional constructor signature is unchanged.
+    # Keyword-only optional fields preserve the existing positional constructor signature.
     judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
+    xss_browser: XssBrowserConfig | None = dataclasses.field(default=None, kw_only=True)
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -224,6 +247,23 @@ class ExperimentConfig:
             "schema_version": SCHEMA_VERSION,
             "name": self.name,
             "objective": self.objective,
+            **(
+                {"xss_browser": {
+                    "enabled": True,
+                    "repeat_safe_get_confirmed": True,
+                    "target_urls": list(self.xss_browser.target_urls),
+                    **({"customer_target_urls": list(self.xss_browser.customer_target_urls)}
+                       if self.xss_browser.customer_target_urls else {}),
+                    "static_paths": list(self.xss_browser.static_paths),
+                    "repeat_safe_query_paths": [
+                        {"path": item.path, "parameter_names": list(item.parameter_names)}
+                        for item in self.xss_browser.repeat_safe_query_paths
+                    ],
+                    "external_static_origins": list(self.xss_browser.external_static_origins),
+                    **({"local_signer_status": True} if self.xss_browser.local_signer_status else {}),
+                }}
+                if self.xss_browser is not None else {}
+            ),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
             **({"auto_criteria": True} if self.auto_criteria else {}),
             **(
@@ -484,6 +524,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "worker_profiles",
             "scan_profiles",
             "planner_guidance",
+            "xss_browser",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -499,6 +540,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         top = {**top, "worker_profiles": top["scan_profiles"]}
 
     target = _load_target(r, top["target"])
+    xss_browser = _load_xss_browser(r, top["xss_browser"], target) if "xss_browser" in top else None
     private_sqlmap = None
     if "private_tools" in top:
         private = r.obj(top["private_tools"], "$.private_tools",
@@ -683,6 +725,9 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
             file_download=file_download is not None, profile_files=worker_profile_files,
         )
+        if (xss_browser is not None and selected_profiles is not None
+                and "xss_proof" not in selected_profiles):
+            raise r.fail("$.xss_browser", "requires xss_proof in worker_profiles")
         planner_guidance = _load_planner_guidance(r, top, selected_profiles=selected_profiles)
         contract_checks = _load_contract_checks(
             r, top, criteria=criteria, auto_criteria=auto_criteria,
@@ -735,6 +780,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         file_download=file_download,
         private_sqlmap=private_sqlmap,
         auth_header=auth_header,
+        xss_browser=xss_browser,
         coverage_checks=coverage_checks,
         worker_profiles=selected_profiles,
         planner_guidance=planner_guidance,
@@ -1019,6 +1065,172 @@ def _load_target(r: _Reader, raw: Any) -> TargetConfig:
             f"must include the target host {parts.hostname!r} (or {parts.netloc!r})",
         )
     return TargetConfig(base_url, hosts)
+
+
+def _load_xss_browser(
+    r: _Reader, raw: Any, target: TargetConfig,
+) -> XssBrowserConfig:
+    path = "$.xss_browser"
+    value = r.obj(
+        raw, path,
+        required=("enabled", "repeat_safe_get_confirmed", "target_urls"),
+        optional=(
+            "static_paths", "repeat_safe_query_paths", "external_static_origins",
+            "local_signer_status", "customer_target_urls",
+        ),
+    )
+    if not r.boolean(value["enabled"], f"{path}.enabled"):
+        raise r.fail(f"{path}.enabled", "must be true; omit xss_browser to disable it")
+    if not r.boolean(value["repeat_safe_get_confirmed"], f"{path}.repeat_safe_get_confirmed"):
+        raise r.fail(
+            f"{path}.repeat_safe_get_confirmed",
+            "must explicitly confirm that every target URL is a repeat-safe GET",
+        )
+    local_signer_status = r.boolean(
+        value.get("local_signer_status", False), f"{path}.local_signer_status"
+    )
+    urls = value["target_urls"]
+    if type(urls) is not list or not 1 <= len(urls) <= 16:
+        raise r.fail(f"{path}.target_urls", "must contain 1..16 exact URLs")
+    base = urlsplit(target.base_url)
+    try:
+        base_origin = (
+            base.scheme, base.hostname,
+            base.port or (443 if base.scheme == "https" else 80),
+        )
+    except ValueError:
+        raise r.fail("$.target.base_url", "has an invalid port") from None
+    parsed_urls: list[str] = []
+    for index, url in enumerate(urls):
+        field = f"{path}.target_urls[{index}]"
+        if type(url) is not str or not 1 <= len(url) <= 2048:
+            raise r.fail(field, "must be an exact absolute URL")
+        try:
+            parts = urlsplit(url)
+            origin = (
+                parts.scheme, parts.hostname,
+                parts.port or (443 if parts.scheme == "https" else 80),
+            )
+        except ValueError:
+            raise r.fail(field, "must be an exact absolute URL") from None
+        if (
+            origin != base_origin
+            or parts.username is not None or parts.password is not None
+            or not parts.path.startswith("/")
+            or parts.query or parts.fragment
+            or "?" in url or "#" in url or "*" in url or "\\" in url
+            or any(ord(char) <= 32 or ord(char) == 127 for char in url)
+            or any(segment in {".", ".."} for segment in parts.path.split("/"))
+            or url != f"{parts.scheme}://{parts.netloc}{parts.path}"
+        ):
+            raise r.fail(field, "must be a queryless, same-origin, exact GET URL")
+        if url in parsed_urls:
+            raise r.fail(field, "duplicate target URL")
+        parsed_urls.append(url)
+
+    raw_customer_urls = value.get("customer_target_urls", [])
+    if type(raw_customer_urls) is not list or len(raw_customer_urls) > 16:
+        raise r.fail(f"{path}.customer_target_urls", "must contain at most 16 exact URLs")
+    customer_urls: list[str] = []
+    customer_origin: tuple[str, str | None, int] | None = None
+    host_policy = PolicyConfig(allowed_hosts=target.allowed_hosts)
+    for index, url in enumerate(raw_customer_urls):
+        field = f"{path}.customer_target_urls[{index}]"
+        if type(url) is not str or not 1 <= len(url) <= 2048:
+            raise r.fail(field, "must be an exact absolute URL")
+        try:
+            parts = urlsplit(url)
+            origin = (parts.scheme, parts.hostname, parts.port or 443)
+            valid = (
+                parts.scheme == "https" and bool(parts.hostname)
+                and origin != base_origin
+                and (customer_origin is None or customer_origin == origin)
+                and parts.username is None and parts.password is None
+                and parts.path.startswith("/") and not parts.query and not parts.fragment
+                and url == f"{parts.scheme}://{parts.netloc}{parts.path}"
+                and not any(char in url for char in "?#*\\;%")
+                and not any(ord(char) <= 32 or ord(char) == 127 for char in url)
+                and "//" not in parts.path
+                and all(segment not in {".", ".."} for segment in parts.path.split("/"))
+                and host_policy.url_scope_error("customer target", url) is None
+                and url not in customer_urls
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise r.fail(field, "must be one queryless, in-scope customer GET origin")
+        customer_origin = origin
+        customer_urls.append(url)
+
+    raw_static = value.get("static_paths", [])
+    if type(raw_static) is not list or len(raw_static) > 64:
+        raise r.fail(f"{path}.static_paths", "must contain at most 64 exact static paths")
+    static_paths: list[str] = []
+    for index, static in enumerate(raw_static):
+        field = f"{path}.static_paths[{index}]"
+        if (
+            type(static) is not str or not 1 <= len(static) <= 256
+            or not static.startswith("/") or "//" in static
+            or any(char in static for char in "?#*%\\;")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in static)
+            or any(segment in {".", ".."} for segment in static.split("/"))
+            or urlsplit(static).path != static
+            or Path(static).suffix.lower() not in STATIC_ASSET_SUFFIXES
+        ):
+            raise r.fail(field, "must be an exact queryless static asset path")
+        if static in static_paths:
+            raise r.fail(field, "duplicate static path")
+        static_paths.append(static)
+    raw_query_paths = value.get("repeat_safe_query_paths", [])
+    if type(raw_query_paths) is not list or len(raw_query_paths) > 16:
+        raise r.fail(f"{path}.repeat_safe_query_paths", "must contain at most 16 exact paths")
+    query_paths: list[XssBrowserQueryPath] = []
+    for index, item in enumerate(raw_query_paths):
+        field = f"{path}.repeat_safe_query_paths[{index}]"
+        entry = r.obj(item, field, required=("path", "parameter_names"))
+        query_path = entry["path"]
+        if (
+            type(query_path) is not str or not 1 <= len(query_path) <= 256
+            or not query_path.startswith("/") or "//" in query_path
+            or any(char in query_path for char in "?#*%\\;")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in query_path)
+            or any(segment in {".", ".."} for segment in query_path.split("/"))
+            or urlsplit(query_path).path != query_path
+        ):
+            raise r.fail(field, "must be an exact queryless same-origin path")
+        names = entry["parameter_names"]
+        if type(names) is not list or not 1 <= len(names) <= 8:
+            raise r.fail(f"{field}.parameter_names", "must contain 1..8 exact names")
+        if any(
+            type(name) is not str
+            or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name) is None
+            for name in names
+        ) or len(set(names)) != len(names):
+            raise r.fail(f"{field}.parameter_names", "must contain unique plain parameter names")
+        if any(entry.path == query_path for entry in query_paths):
+            raise r.fail(field, "duplicate query path")
+        query_paths.append(XssBrowserQueryPath(query_path, tuple(names)))
+    raw_external = value.get("external_static_origins", [])
+    if type(raw_external) is not list or len(raw_external) > 4:
+        raise r.fail(f"{path}.external_static_origins", "must contain at most 4 exact HTTPS origins")
+    external_origins: list[str] = []
+    for index, origin in enumerate(raw_external):
+        field = f"{path}.external_static_origins[{index}]"
+        try:
+            normalized = normalize_external_static_origin(origin)
+        except ValueError:
+            raise r.fail(field, "must be an exact HTTPS origin") from None
+        if normalized != origin or origin in external_origins:
+            raise r.fail(field, "must be a unique canonical HTTPS origin")
+        if base_origin == ("https", urlsplit(origin).hostname, 443):
+            raise r.fail(field, "must differ from the target origin")
+        external_origins.append(origin)
+    return XssBrowserConfig(
+        target_urls=tuple(parsed_urls), customer_target_urls=tuple(customer_urls),
+        static_paths=tuple(static_paths), repeat_safe_query_paths=tuple(query_paths),
+        external_static_origins=tuple(external_origins),
+        local_signer_status=local_signer_status,
+    )
 
 
 # --------------------------------------------------------------------------- 유효 설정(비밀 없음)
@@ -1389,6 +1601,8 @@ def run_experiment(
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
     cfg = apply_coverage_checks(cfg)
+    if cfg.xss_browser is not None:
+        raise ExperimentError("xss_browser is UI-only; CLI run cannot bind a browser observer")
     cfg = apply_contract_checks(cfg)
     cfg, auto_criteria = apply_auto_criteria(cfg)
     criteria_approval = auto_criteria_approval(cfg, auto_criteria)

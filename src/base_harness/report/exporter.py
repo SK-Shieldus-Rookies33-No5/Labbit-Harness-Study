@@ -57,6 +57,7 @@ from .summary import (
     sqli_finding_evidence_notes,
     summarize_findings,
 )
+from .xss_document_link_leads import public_document_link_review_candidates
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
 RUN_REPORT_JSON_NAME = "run-report.json"
@@ -490,8 +491,24 @@ def render_report_json(
     _validate_run_isolation(result)
     summary = summarize_findings(result)
     public_state = mask_export_mapping(result.state)
+    document_link_candidates = public_document_link_review_candidates(result)
     for item in public_state["summaries"]:
         item.pop("final_text", None)
+        item.pop("document_link_input_leads", None)
+        safe_leads = [
+            {
+                key: candidate[key]
+                for key in (
+                    "surface_call_id", "document_url", "changed_query_key",
+                    "input_index", "requires_repeat_safe_approval",
+                )
+            }
+            for candidate in document_link_candidates
+            if candidate["intent_id"] == item.get("intent_id")
+            and candidate["worker_run_id"] == item.get("worker_run_id")
+        ]
+        if safe_leads:
+            item["document_link_input_leads"] = safe_leads
     payload = {
         "schema_version": EXPORT_SCHEMA_VERSION,
         "run_id": result.run_id,
@@ -547,6 +564,8 @@ def render_report_json(
         contract = mask_export_mapping(result.contract)
         payload["contract"] = contract
         payload["summary"]["contract"] = contract_tally(contract)
+    if document_link_candidates:
+        payload["xss_document_link_review_candidates"] = document_link_candidates
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -640,6 +659,7 @@ def render_report_markdown(
     """Render a masked Korean Markdown summary from an EngineRunResult."""
     _validate_run_isolation(result)
     summary = summarize_findings(result)
+    document_link_candidates = public_document_link_review_candidates(result)
 
     def cell(val: Any, *, redact_paths: bool = True) -> str:
         return (
@@ -702,6 +722,19 @@ def render_report_markdown(
         lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
     lines.extend(impact_lines(result, cell))
     lines.extend(_contract_lines(result, cell))
+    if document_link_candidates:
+        lines.extend(["", "## XSS 문서 링크 입력 후보 (REVIEW · 취약점 판정 아님)", ""])
+        for candidate in document_link_candidates:
+            lines.append(
+                "- 표시 입력 index " + str(candidate["input_index"])
+                + " → `" + cell(candidate["document_url"], redact_paths=False)
+                + "`의 query `" + cell(candidate["changed_query_key"])
+                + "` (도구 근거 `" + cell(candidate["surface_call_id"])
+                + "`, 작업 `" + cell(candidate["intent_id"])
+                + "`, 워커 `" + cell(candidate["worker_run_id"])
+                + "`; 정확한 반복 안전 GET 별도 승인 필요)."
+            )
+        lines.extend(["", "링크 변화 관찰만 기록했습니다. GET 프로브와 브라우저 실행을 검증한 Finding이 아닙니다."])
     lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")

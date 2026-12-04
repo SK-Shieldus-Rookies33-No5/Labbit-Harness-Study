@@ -114,12 +114,14 @@ def test_permission_tool_names_single_source(registered, snapshot):
     expected = {
         "http_request", "http_send", "bola_send_normal_post_preview",
         "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
-        "browser_login",
+        "browser_login", "xss_browser_cookie_login", "xss_send_png_attachment",
     }
     assert set(PERMISSION_REQUEST_TOOLS) == expected
     assert registered >= PERMISSION_REQUEST_TOOLS
     guard_tools, mutating_tools = INTERACTIVE_HTTP_GUARD_TOOLS, MUTATING_PERMISSION_TOOLS
-    assert guard_tools == PERMISSION_REQUEST_TOOLS - {"browser_login"}
+    assert guard_tools == PERMISSION_REQUEST_TOOLS - {
+        "browser_login", "xss_browser_cookie_login",
+    }
     assert mutating_tools == PERMISSION_REQUEST_TOOLS - {"http_request"}
     # Schema enum derives from the constant (intersected with the catalog).
     catalog = ToolRegistry()

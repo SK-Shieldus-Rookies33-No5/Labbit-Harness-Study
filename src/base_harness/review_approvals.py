@@ -44,6 +44,8 @@ def _request(value: object) -> dict:
         or value["tool"] not in {
             "http_request", "http_send", "xss_send_marker_post",
             "xss_send_planned_post", "xss_browser_probe_post", "browser_login",
+            "xss_browser_cookie_login",
+            "xss_send_png_attachment",
             "bola_send_normal_post_preview",
         }
         or value["method"] not in {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}

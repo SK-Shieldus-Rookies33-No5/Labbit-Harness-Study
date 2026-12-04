@@ -356,6 +356,69 @@ def test_xss_guidance_keeps_fixed_rules_and_engine_numbers():
     assert "must never reload or resubmit" not in text
 
 
+def test_xss_planner_sees_unverified_public_search_after_empty_spa_screen():
+    """A rendered helper route with no input must not erase an independent GET lead."""
+    search = XssInputCandidate(
+        candidate_id="search-keyword", method="GET",
+        url="https://bank.example.test/api/notices/search", location="query",
+        parameter="keyword", requires_approval=True,
+    )
+    inspected = IntentExecutionSummary(
+        intent_id="search-screen", worker_run_id="worker-search", round_index=3,
+        intent="inspect public search", target="https://bank.example.test/",
+        stop_reason=StopReason.COMPLETED, final_text="No input on this route",
+        steps=1, tool_calls=1,
+        tool_activities=(ToolActivitySummary(
+            call_id="surface", tool_name="xss_spa_inspect", status=ToolStatus.OK,
+            preview='{"status":"OBSERVED","display_url":"https://bank.example.test/#/notices/search","inputs":[],"buttons":[{"index":0}]}',
+        ),),
+    )
+    state = _state(
+        round_index=3, input_candidates=(search,), summaries=(inspected,),
+        candidate_assessments=(XssCandidateAssessment(
+            "search-keyword", "search-screen", "worker-search", Verdict.REVIEW,
+            "XSS_CANDIDATE_UNVERIFIED",
+        ),),
+    )
+    payload = _payload(ObjectiveSpec(
+        "Assess reflected, stored and DOM XSS on the public bank site",
+        metadata={"xss_browser": "enabled"},
+    ), state)
+    assert payload["input_candidates"][0]["candidate_id"] == "search-keyword"
+    assert payload["candidate_assessments"][0]["verdict"] == "REVIEW"
+    prior = payload["prior_summaries"][0]
+    assert prior["final_text"] == "No input on this route"
+    assert prior["tool_activities"][0]["status"] == "ok"
+    assert "preview" not in prior["tool_activities"][0]
+    guidance = payload["xss_guidance"]
+    assert "A confirmed FAIL for one input does not finish other independent" in guidance
+    assert "`inputs=[]`" in guidance
+    assert "inspect another observed public route" in guidance
+    assert "absence of an approved stored write" in guidance
+    assert "only after independent in-scope checks are exhausted" in guidance
+
+
+def test_xss_planner_reserves_complete_budget_for_spa_route_retry():
+    guidance = load_prompt("planner/xss_guidance.md")
+    assert "first route lead can belong to another feature" in guidance
+    assert "notices search API" in guidance
+    assert "two source-backed routes" in guidance
+    assert "at least 8 steps and 7 tool calls" in guidance
+    assert "at least 9 steps and 8 tool calls" in guidance
+    assert "Do not spend the marker/probe calls on a route with no visible input" in guidance
+    assert "separate discovery-only worker" in guidance
+    assert "reacquire all source and HTTP call IDs" in guidance
+
+
+def test_xss_login_guidance_uses_public_selector_leads_after_local_reveal():
+    login = load_prompt("planner/login_guidance.md")
+    xss = load_prompt("planner/xss_guidance.md")
+    assert "`selector_leads` entries by `purpose`" in login
+    assert "never pass `[masked]` as a browser selector" in login
+    assert "`selector_leads` array" in xss
+    assert "never treat the reveal as a login or an XSS finding" in xss
+
+
 def test_file_download_guidance_keeps_planner_rules_only():
     text = load_prompt("planner/file_download_guidance.md")
     for phrase in (

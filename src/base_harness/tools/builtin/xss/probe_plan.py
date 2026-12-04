@@ -270,6 +270,14 @@ def _dual_text_input_reflection(analysis: dict[str, Any]) -> dict[str, Any] | No
     return inputs[0] if len(text) == len(inputs) == 1 else None
 
 
+def _style_text_close_probe(probe_id: str) -> str:
+    """One fixed, local-effect HTML parser breakout from a style element."""
+    return (
+        '</style><img src="data:image/png;base64,AA" '
+        f'onerror="window.{probe_id}=1"><style>'
+    )
+
+
 def _simple_script_function_string(
     html: str,
     marker: str,
@@ -342,6 +350,56 @@ def _simple_script_function_string(
         flags=re.DOTALL,
     )
     return simple_assignment.fullmatch(body) is not None
+
+
+def _simple_script_top_level_string(
+    html: str,
+    marker: str,
+    marker_prefix: str,
+    reflection: dict[str, Any],
+    analysis: dict[str, Any],
+) -> bool:
+    """Accept a complete marker literal in the first top-level JS declaration.
+
+    One fixed probe covers a raw quote and a weak quote-only backslash escape.
+    A prefix, preceding statement, escape, or comment in the baseline makes
+    that parse uncertain and remains for manual review.
+    """
+    if (
+        marker_prefix
+        or reflection.get("context") != "script_text"
+        or reflection.get("tag") != ""
+        or reflection.get("attribute") != ""
+        or reflection.get("count") != 1
+        or analysis.get("raw_occurrences") != 1
+        or analysis.get("classified_occurrences") != 1
+    ):
+        return False
+    scripts = re.findall(
+        r"<script\b(?P<attributes>[^<>]*)>(?P<code>.*?)</script\s*>",
+        html,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    containing = [(attributes, code) for attributes, code in scripts if marker in code]
+    if len(containing) != 1:
+        return False
+    attributes, code = containing[0]
+    if not re.fullmatch(
+        r"\s*(?:type\s*=\s*['\"](?:text|application)/javascript['\"])?\s*",
+        attributes,
+        flags=re.IGNORECASE,
+    ):
+        return False
+    if code.count(marker) != 1 or any(
+        token in code for token in ("//", "/*", "*/", "`", "\\", "<")
+    ):
+        return False
+    declaration = re.compile(
+        r"\A\s*(?:const|let|var)[ \t]+[A-Za-z_$][A-Za-z0-9_$]*[ \t]*"
+        rf"=[ \t]*'{re.escape(marker)}'[ \t]*;(?=\s|\Z)",
+        flags=re.DOTALL,
+    )
+    return declaration.match(code) is not None
 
 
 def _simple_script_function_numeric(
@@ -848,10 +906,12 @@ def xss_probe_plan_tool(
         target = _target(url)
         if target is None:
             return review("XSS_INVALID_TARGET", "유효한 HTTP 대상 URL")
-        if not post_input and target not in trusted_targets and not (
-            linked_repeat_safe_target_check is not None
-            and linked_repeat_safe_target_check(target)
-        ):
+        repeat_safe = (
+            linked_repeat_safe_target_check(url)
+            if linked_repeat_safe_target_check is not None
+            else target in trusted_targets
+        )
+        if not post_input and not repeat_safe:
             return review(
                 "XSS_GET_SIDE_EFFECT_UNKNOWN",
                 "운영자가 반복 조회해도 상태가 바뀌지 않는다고 확인한 정확한 GET 대상",
@@ -941,7 +1001,9 @@ def xss_probe_plan_tool(
             else {"status": "NOT_RUN"}
         )
         script_supported = False
+        script_top_level_supported = False
         script_numeric_supported = False
+        style_supported = False
         raw_text_templates = ()
         if mode == "reflected":
             if analysis["analysis_status"] != "analyzed":
@@ -988,6 +1050,9 @@ def xss_probe_plan_tool(
                     script_supported = _simple_script_function_string(
                         html, marker, marker_prefix, original_context, analysis
                     )
+                    script_top_level_supported = not post_input and _simple_script_top_level_string(
+                        html, marker, marker_prefix, original_context, analysis
+                    )
                     script_numeric_supported = _simple_script_function_numeric(
                         html, marker, marker_prefix, original_context, analysis
                     )
@@ -997,10 +1062,16 @@ def xss_probe_plan_tool(
                 and not marker_prefix
             ):
                 raw_text_templates = candidate_raw_text_templates(original_context["tag"])
+            style_supported = (
+                original_context["context"] == "style_text"
+                and original_context.get("tag") == ""
+                and not marker_prefix
+            )
             if (
                 (original_context["context"] != "html_text" and attribute_quote is None
-                 and not script_supported and not script_numeric_supported
-                 and not raw_text_templates)
+                 and not script_supported and not script_top_level_supported
+                 and not script_numeric_supported
+                 and not raw_text_templates and not style_supported)
                 or (marker_prefix and not script_supported and not script_numeric_supported)
             ):
                 return review(
@@ -1032,6 +1103,17 @@ def xss_probe_plan_tool(
                 template = raw_text_templates[0]
                 value = template.render(probe_id)
                 tag, template_id = template.tag, template.template_id
+            elif style_supported:
+                value = _style_text_close_probe(probe_id)
+                tag = "img"
+                template_id = "style_text_img_close_variable_v1"
+            elif script_top_level_supported:
+                value = (
+                    "';window." + probe_id + "=1;//"
+                    + "\\';window." + probe_id + "=1;//"
+                )
+                tag = ""
+                template_id = "script_single_quote_declaration_parity_variable_v1"
             elif script_supported:
                 # Close the original function and resume its trailing quote and
                 # brace in a new inert function. No alert or data leaves the page.
@@ -1092,6 +1174,8 @@ def xss_probe_plan_tool(
         core_limit = (
             min(len(raw_text_templates), 3 if payload_portfolio == "core" else MAX_EXPANDED_PROBES)
             if raw_text_templates
+            else 1 if style_supported
+            else 1 if script_top_level_supported
             else 1 if mode == "dom" and payload_portfolio == "expanded"
             else 2 if mode == "dom" else 3
         )
@@ -1235,8 +1319,10 @@ def xss_probe_plan_tool(
         if (
             payload_portfolio == "expanded"
             and not script_supported
+            and not script_top_level_supported
             and not script_numeric_supported
             and not raw_text_templates
+            and not style_supported
         ):
             if mode == "reflected":
                 portfolio_context = (
@@ -1314,6 +1400,14 @@ def xss_probe_plan_tool(
                     url, parameter, marker, planned_value
                 )
             assert probe_url is not None
+            if (
+                not post_input and linked_repeat_safe_target_check is not None
+                and not linked_repeat_safe_target_check(probe_url)
+            ):
+                return review(
+                    "XSS_GET_SIDE_EFFECT_UNKNOWN",
+                    "운영자가 확인한 정확한 GET 경로와 허용 쿼리 파라미터",
+                )
             entry = {
                 "template_id": planned_template,
                 "family": getattr(catalog_by_id.get(planned_template), "family", planned_tag),
@@ -1330,12 +1424,17 @@ def xss_probe_plan_tool(
                     "value": 1,
                 },
             }
-            if script_supported or script_numeric_supported:
+            if script_supported or script_top_level_supported or script_numeric_supported:
                 entry["family"] = "inline_script"
-                if planned_template.endswith(("_self_v1", "_this_v1")):
+                if script_top_level_supported:
+                    entry["variant_kind"] = "string_breakout"
+                elif planned_template.endswith(("_self_v1", "_this_v1")):
                     entry["variant_kind"] = "js_receiver"
             elif raw_text_templates:
                 entry["variant_kind"] = "raw_text_close"
+            elif style_supported:
+                entry["family"] = "style_text"
+                entry["variant_kind"] = "style_close"
             if payload_portfolio == "core" and not post_input:
                 request_arguments = {"url": probe_url}
                 if auth_context_id:

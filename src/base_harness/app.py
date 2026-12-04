@@ -34,7 +34,14 @@ from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
-from base_harness.config import Approval, HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
+from base_harness.config import (
+    Approval,
+    HarnessConfig,
+    LoopLimits,
+    ModelConfig,
+    PolicyConfig,
+    ui_xss_local_signer_status_enabled,
+)
 from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -102,6 +109,7 @@ from base_harness.report.revalidation import (
 from base_harness.report.revision_export import export_report_revision
 from base_harness.report.revision_view import load_revision_view
 from base_harness.report.scan import write_scan_report
+from base_harness.report.xss_document_link_leads import project_document_link_input_leads
 from base_harness.run_db import (
     NAME,
     REVIEW_OPERATIONS,
@@ -196,6 +204,7 @@ from base_harness.tools.builtin.bola.target_routes import (
     inquiry_list_url,
 )
 from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
+from base_harness.tools.builtin.common.credential_refs import CREDENTIAL_GUIDANCE_SUFFIX
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.sqli import SqliVerifierBinding, bind_sqli_verifier, probe_urls
 from base_harness.tools.builtin.xss.browser_runtime import (
@@ -203,6 +212,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
     BrowserObserver,
+    _approved_query_request,
     normalize_external_static_origin,
 )
 from base_harness.tools.transactions import TransactionStore
@@ -249,6 +259,7 @@ from base_harness.types import (
     ToolStatus,
     Verdict,
     WorkerExecutionArtifact,
+    XssDocumentLinkLead,
     XssInputCandidate,
     discovery_id,
     redact_event_data,
@@ -827,6 +838,67 @@ def _selection_tooling(
     return combined, executor.with_catalog(combined)
 
 
+def _xss_reference_login_tool(spec: ToolSpec | None) -> ToolSpec | None:
+    """Expose only operator credential references to an XSS proof worker."""
+    if spec is None or spec.name != "browser_login":
+        return None
+    parameters = spec.parameters
+    properties = parameters.get("properties")
+    required = parameters.get("required")
+    if (
+        parameters.get("type") != "object"
+        or parameters.get("additionalProperties") is not False
+        or set(parameters) - {"type", "properties", "required", "additionalProperties"}
+        or not isinstance(properties, Mapping)
+        or not isinstance(required, list)
+    ):
+        return None
+    reference = properties.get("credential_id")
+    ids = reference.get("enum") if isinstance(reference, Mapping) else None
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(not isinstance(value, str) or not value for value in ids)
+    ):
+        return None
+    allowed_ids = frozenset(ids)
+    narrowed = {
+        "type": "object",
+        "properties": {
+            name: value for name, value in properties.items()
+            if name not in {"password", "user_id"}
+        },
+        "required": list(dict.fromkeys((
+            *(name for name in required if name not in {"password", "user_id"}),
+            "credential_id",
+        ))),
+        "additionalProperties": False,
+    }
+
+    def reference_only(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        credential_id = args.get("credential_id") if isinstance(args, dict) else None
+        if (
+            not isinstance(args, dict)
+            or "password" in args
+            or "user_id" in args
+            or not isinstance(credential_id, str)
+            or credential_id not in allowed_ids
+        ):
+            return ToolOutput("XSS login requires an operator credential_id only", is_error=True)
+        return spec.handler(args, context)
+
+    return replace(
+        spec,
+        description=(
+            spec.description.removesuffix(CREDENTIAL_GUIDANCE_SUFFIX)
+            + " For this XSS profile, use only an operator-configured credential_id; "
+            "password and user_id arguments are unavailable."
+        ),
+        parameters=narrowed,
+        handler=reference_only,
+    )
+
+
 def _task_tooling(
     snapshot: CapabilitySnapshot,
     profile: WorkerProfileDefinition,
@@ -866,10 +938,21 @@ def _task_tooling(
         if derive_from_profile
         else profile.tools_for(names)
     )
-    if (profile.id == "bola_idor" and "auth_context_handoff" in public.names()
+    if (profile.id in {"bola_idor", "xss_proof"} and "auth_context_handoff" in public.names()
         and "auth_context_handoff" in (profile.allowed_tools or ())
         and "auth_context_handoff" not in assigned):
         assigned = (*assigned, "auth_context_handoff")
+    if profile.id == "xss_proof":
+        reference_login = _xss_reference_login_tool(public.get("browser_login"))
+        if reference_login is None:
+            assigned = tuple(name for name in assigned if name != "browser_login")
+        restricted = RestrictedCatalog(public, assigned)
+        scoped = ToolRegistry(allow_run_archive=True)
+        scoped.register_all(
+            reference_login if name == "browser_login" else public.get(name)
+            for name in restricted.names()
+        )
+        return scoped, executor.with_catalog(scoped)
     restricted = RestrictedCatalog(public, assigned)
     if profile.id == "sqli_proof" and budget > 0 and private_sqlmap_tool is not None:
         combined = ToolRegistry(allow_run_archive=True)
@@ -1197,7 +1280,9 @@ class Harness:
         self._config = config
         self._literal_secret_lock = Lock()
         self._literal_secret_raw: list[str] = [
-            ref.password for ref in config.login_credentials.values()
+            ref.password for ref in (
+                *config.login_credentials.values(), *config.xss_login_credentials.values()
+            )
         ]
         self._literal_secret_cache: tuple[str, ...] = expand_literal_secrets(
             self._literal_secret_raw
@@ -2212,6 +2297,13 @@ class Harness:
             _run_xss_browser_configuration(spec, scoped_policy, self._xss_browser_observer)
             if self._custom_tools is None else None
         )
+        xss_http_get_check = (
+            _xss_http_get_scope_check(
+                spec, xss_browser[0],
+                additional_http_policy=(scoped_policy if permission_reviewer is not None else None),
+            )
+            if xss_browser is not None else None
+        )
 
         run_list_registry: BolaListReceiptRegistry | None = None
         run_read_gate: BolaReadGate | None = None
@@ -2271,6 +2363,8 @@ class Harness:
                     "xss_send_planned_post",
                     "xss_browser_probe_post",
                     "browser_login",
+                    "xss_browser_cookie_login",
+                    "xss_send_png_attachment",
                     "bola_send_normal_post_preview",
                 }:
                     raise PermissionRequestDenied("unsupported_tool", index)
@@ -2289,6 +2383,7 @@ class Harness:
                     request["tool"] in {
                         "xss_browser_probe_post", "xss_send_marker_post",
                         "xss_send_planned_post",
+                        "xss_send_png_attachment",
                     }
                     and request["method"] != "POST"
                 ):
@@ -2660,6 +2755,7 @@ class Harness:
                         )] = datetime.now(UTC)
                     if proxy_guard is not None and approval.tool in {
                         "http_send", "xss_send_marker_post", "xss_send_planned_post",
+                        "xss_send_png_attachment",
                         "bola_send_normal_post_preview",
                     }:
                         proxy_guard.grant_approval(replace(
@@ -3144,16 +3240,24 @@ class Harness:
                 observed_post_guard=run_guard,
                 credentials=self._config.credentials,
                 login_credentials=self._config.login_credentials,
+                xss_login_credentials=self._config.xss_login_credentials,
                 enable_labbit_e2e_login=self._config.enable_labbit_e2e_login,
                 secret_registrar=self._register_literal_secret,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
+                browser_login_local_signer_status=(
+                    xss_browser is not None
+                    and spec.metadata.get("xss_local_signer_status") == "enabled"
+                ),
                 xss_observations=run_xss_observations,
                 xss_fire_public_base_url=self._config.xss_fire_public_base_url,
                 xss_fire_store=self._xss_fire_store,
                 xss_live_browser=xss_browser is not None,
                 xss_browser_policy=xss_browser[0] if xss_browser else None,
                 xss_browser_observer=xss_browser[1] if xss_browser else None,
+                xss_admin_browser_observer=self._xss_browser_observer if xss_browser else None,
+                xss_admin_http_policy=scoped_policy if xss_browser else None,
+                xss_repeat_safe_target_check=xss_http_get_check,
                 xss_stored_write_target_check=lambda url, method, worker_run_id: (
                     run_guard.has_available_approval(
                         "http_send" if method == "POST" else "xss_stored_get_write",
@@ -3174,6 +3278,7 @@ class Harness:
             self._config.tools,
             bola_read_gate=run_read_gate,
             extra_secrets=self._literal_secrets,
+            http_request_url_check=xss_http_get_check,
         )
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
@@ -3356,7 +3461,8 @@ def _proxy_policy(policy: PolicyConfig) -> PolicyConfig:
     proxy_approvals: list[Approval] = []
     for item in policy.approvals:
         proxy_approvals.append(item)
-        if item.tool in {"http_send", "xss_send_marker_post", "xss_send_planned_post"}:
+        if item.tool in {"http_send", "xss_send_marker_post", "xss_send_planned_post",
+                         "xss_send_png_attachment"}:
             proxy_approvals.append(replace(item, tool="http_proxy"))
     return replace(policy, approvals=tuple(proxy_approvals))
 
@@ -3548,6 +3654,103 @@ def _scoped_policy(base: PolicyConfig, scope: ScopeSpec) -> PolicyConfig:
     return replace(base, allowed_hosts=allowed_hosts, allowed_paths=allowed_paths)
 
 
+def _xss_http_get_scope_check(
+    spec: ObjectiveSpec, browser_policy: PolicyConfig,
+    *, additional_http_policy: PolicyConfig | None = None,
+) -> Callable[[str], bool]:
+    """Constrain XSS HTTP discovery to the same reviewed GET URLs as the browser.
+
+    Interactive GET approvals bind origin and path, but not query names.  This
+    execution-time check closes that gap before an HTTP tool can dispatch.
+    """
+    try:
+        configured = json.loads(spec.metadata.get("xss_repeat_safe_query_paths", "[]"))
+        query_rules = tuple(
+            (item["path"], tuple(item["parameter_names"])) for item in configured
+        )
+        target = urlsplit(spec.scope.target_urls[0])
+        expected_origin = (
+            target.scheme, target.hostname,
+            target.port or (443 if target.scheme == "https" else 80),
+        )
+    except (IndexError, KeyError, TypeError, ValueError):
+        return lambda _url: False
+    query_paths = {path for path, _ in query_rules}
+    queryless_paths = set(browser_policy.allowed_url_paths) | query_paths
+    target_paths = {urlsplit(url).path or "/" for url in spec.scope.target_urls}
+    additional_urls: set[str] = set()
+    raw_additional = spec.metadata.get("xss_customer_get_targets", "")
+    if additional_http_policy is not None and raw_additional:
+        try:
+            declared = json.loads(raw_additional)
+            if type(declared) is not list or not 1 <= len(declared) <= 16:
+                raise ValueError("invalid customer GET target list")
+            customer_origin = None
+            for item in declared:
+                if not isinstance(item, str) or not 1 <= len(item) <= 2048:
+                    raise ValueError("invalid customer GET target")
+                parsed = urlsplit(item)
+                origin = (parsed.scheme, parsed.hostname, parsed.port or 443)
+                if (
+                    parsed.scheme != "https" or not parsed.hostname
+                    or origin == expected_origin
+                    or (customer_origin is not None and customer_origin != origin)
+                    or parsed.username is not None or parsed.password is not None
+                    or not parsed.path.startswith("/")
+                    or parsed.query or parsed.fragment
+                    or item != f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+                    or any(char in item for char in "?#*\\;%")
+                    or any(ord(char) <= 32 or ord(char) == 127 for char in item)
+                    or "//" in parsed.path
+                    or any(segment in {".", ".."} for segment in parsed.path.split("/"))
+                    or additional_http_policy.url_scope_error("customer target", item)
+                    or item in additional_urls
+                ):
+                    raise ValueError("invalid customer GET target")
+                customer_origin = origin
+                additional_urls.add(item)
+        except (TypeError, ValueError):
+            return lambda _url: False
+
+    def allowed(url: str) -> bool:
+        try:
+            parts = urlsplit(url)
+            origin = (
+                parts.scheme, parts.hostname,
+                parts.port or (443 if parts.scheme == "https" else 80),
+            )
+            if (
+                len(url) > 2048
+                or parts.username is not None or parts.password is not None
+                or any(ord(char) <= 32 or ord(char) == 127 for char in url)
+                or "*" in url or "\\" in url
+                or ("?" in url and not parts.query)
+            ):
+                return False
+        except ValueError:
+            return False
+        path = parts.path or "/"
+        if url in additional_urls:
+            return additional_http_policy is not None and (
+                additional_http_policy.url_scope_error("url", url) is None
+            )
+        if origin != expected_origin:
+            return False
+        if parts.query:
+            if parts.fragment or path not in query_paths:
+                return False
+            request = BrowserObservationRequest(
+                display_url=url, probe_id="__xss_scope", observed_value="",
+                policy=browser_policy, repeat_safe_query_rules=query_rules,
+            )
+            return _approved_query_request(request, url)
+        return path in queryless_paths and (
+            not parts.fragment or path in target_paths
+        )
+
+    return allowed
+
+
 def _run_xss_browser_configuration(
     spec: ObjectiveSpec,
     scoped_policy: PolicyConfig,
@@ -3597,6 +3800,9 @@ def _run_xss_browser_configuration(
         raise PlannerError("xss_browser target URLs must share one exact origin")
     scheme, host, port = next(iter(origins))
     target_origin = f"{scheme}://{_format_host_port(host, port)}"
+    local_signer_status = spec.metadata.get("xss_local_signer_status") == "enabled"
+    if local_signer_status and not ui_xss_local_signer_status_enabled():
+        raise PlannerError("xss_local_signer_status requires server opt-in")
 
     def metadata_list(name: str, maximum: int) -> tuple[str, ...]:
         raw = spec.metadata.get(name, "")
@@ -3663,6 +3869,44 @@ def _run_xss_browser_configuration(
     if len(static_paths) > 64:
         raise PlannerError("xss_static_paths and versioned fonts exceed 64 paths")
 
+    raw_query_rules = spec.metadata.get("xss_repeat_safe_query_paths", "")
+    if len(raw_query_rules) > 20_000:
+        raise PlannerError("xss_repeat_safe_query_paths is too large")
+    try:
+        query_rules = json.loads(raw_query_rules) if raw_query_rules else []
+    except ValueError:
+        raise PlannerError("xss_repeat_safe_query_paths must be a JSON list") from None
+    if type(query_rules) is not list or len(query_rules) > 16:
+        raise PlannerError("xss_repeat_safe_query_paths must contain at most 16 entries")
+    repeat_safe_query_rules: list[tuple[str, tuple[str, ...]]] = []
+    for item in query_rules:
+        if type(item) is not dict or set(item) != {"path", "parameter_names"}:
+            raise PlannerError("xss_repeat_safe_query_paths entries need path and parameter_names")
+        path, names = item["path"], item["parameter_names"]
+        if (
+            type(path) is not str
+            or not 1 <= len(path) <= 256
+            or not path.startswith("/") or "//" in path
+            or any(char in path for char in "?#*%\\;")
+            or any(ord(char) <= 32 or ord(char) == 127 for char in path)
+            or any(segment in {".", ".."} for segment in path.split("/"))
+            or urlsplit(path).path != path
+            or scoped_policy.url_scope_error("url", target_origin + path) is not None
+        ):
+            raise PlannerError("xss_repeat_safe_query_paths must contain exact in-scope paths")
+        if (
+            type(names) is not list or not 1 <= len(names) <= 8
+            or any(
+                type(name) is not str
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name) is None
+                for name in names
+            )
+            or len(set(names)) != len(names)
+            or any(existing_path == path for existing_path, _ in repeat_safe_query_rules)
+        ):
+            raise PlannerError("xss_repeat_safe_query_paths needs unique plain parameter names")
+        repeat_safe_query_rules.append((path, tuple(names)))
+
     external_origins: list[str] = []
     for value in metadata_list("xss_external_static_origins", 4):
         try:
@@ -3684,16 +3928,22 @@ def _run_xss_browser_configuration(
     )
 
     def bounded_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
-        return observer(replace(
+        bounded = replace(
             request,
             policy=browser_policy,
             external_static_origins=tuple(external_origins),
+            local_signer_status=local_signer_status,
             exact_display_or_queryless_get=True,
             repeat_safe_read_paths=(),
-            repeat_safe_query_paths=(),
+            repeat_safe_query_rules=tuple(repeat_safe_query_rules),
             versioned_font_paths=tuple(versioned_font_paths),
             record_blocked_requests=True,
-        ))
+        )
+        if urlsplit(bounded.display_url).query and not _approved_query_request(
+            bounded, bounded.display_url
+        ):
+            raise ValueError("browser display query is outside approved parameter names")
+        return observer(bounded)
 
     return browser_policy, bounded_observer
 
@@ -3840,6 +4090,7 @@ class _ForwardingEventSink:
         # The audit preview is intentionally short. Keep only successful, bounded
         # surface-map documents in memory until this worker is summarized.
         self.xss_surface_maps: list[tuple[str, dict[str, Any]]] = []
+        self.document_link_input_leads: list[XssDocumentLinkLead] = []
         self.api_inventories: list[tuple[str, dict[str, Any]]] = []
         self.api_inventory_failures: list[tuple[str, frozenset[str]]] = []
         self.api_inventory_attempts: list[tuple[str, int]] = []
@@ -3851,6 +4102,12 @@ class _ForwardingEventSink:
         self, result: ToolResult, context: ToolContext, call: ToolCall
     ) -> None:
         """Retain bounded trusted inventory and E2E verdict data before display truncation."""
+        if result.name == "xss_spa_inspect" and len(self.document_link_input_leads) < 50:
+            self.document_link_input_leads.extend(
+                project_document_link_input_leads(result)[
+                    :50 - len(self.document_link_input_leads)
+                ]
+            )
         if not result.synthetic and result.name in {"prepare_e2e_body", "browser_login"}:
             from base_harness.tools.builtin.common.e2e_verdict import (
                 extract_e2e_observation_from_tool_output,
@@ -4412,6 +4669,7 @@ class _LoopIntentWorker:
             eligible_normal_get_ids=eligible_normal_get_ids,
             eligible_discovery_get_ids=eligible_discovery_get_ids,
             surface_maps=sink.xss_surface_maps,
+            document_link_input_leads=sink.document_link_input_leads,
             api_inventories=sink.api_inventories,
             api_inventory_failures=sink.api_inventory_failures,
             api_inventory_attempts=sink.api_inventory_attempts,
@@ -5399,6 +5657,7 @@ def _summarize_worker(
     eligible_normal_get_ids: frozenset[str] = frozenset(),
     eligible_discovery_get_ids: frozenset[str] = frozenset(),
     surface_maps: Sequence[tuple[str, dict[str, Any]]] = (),
+    document_link_input_leads: Sequence[XssDocumentLinkLead] = (),
     api_inventories: Sequence[tuple[str, dict[str, Any]]] = (),
     api_inventory_failures: Sequence[tuple[str, frozenset[str]]] = (),
     api_inventory_attempts: Sequence[tuple[str, int]] = (),
@@ -5644,6 +5903,16 @@ def _summarize_worker(
         transaction_ids=tuple(masked_transactions.keys()),
         discovered_assets=tuple(discovered_assets),
         discovered_input_candidates=candidates,
+        document_link_input_leads=tuple(
+            lead for lead in document_link_input_leads
+            if lead.surface_call_id in evidence_ids
+            and any(
+                activity.call_id == lead.surface_call_id
+                and activity.tool_name == "xss_spa_inspect"
+                and activity.status is ToolStatus.OK
+                for activity in activities
+            )
+        )[:50],
         discovered_bola_candidates=bola_candidates,
         observed_js_captures=observed_js_captures,
         completed_js_inventories=completed_js_inventories,

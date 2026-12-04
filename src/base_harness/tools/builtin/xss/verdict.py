@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -154,8 +155,16 @@ class XssObservationStore:
                         value = observation.get(field)
                         if isinstance(value, str):
                             record[label] = hashlib.sha256(value.encode("utf-8")).hexdigest()
-                elif observation.get("observation_kind") == "stored_generic":
-                    record["observation_kind"] = "stored_generic"
+                elif observation.get("observation_kind") in {"stored_generic", "admin_stored"}:
+                    record["observation_kind"] = observation["observation_kind"]
+                    if observation.get("observation_kind") == "admin_stored":
+                        if observation.get("action") in {
+                            "click_payload", "ctrl_z", "attachment_preview",
+                        }:
+                            record["action"] = observation["action"]
+                        for field in ("admin_action_completed", "admin_probe_before_action"):
+                            if type(observation.get(field)) is bool:
+                                record[field] = observation[field]
                     # Export only derived facts, never arbitrary browser property values.
                     before = observation.get("probe_before_render")
                     after = observation.get("probe_after_render")
@@ -173,6 +182,72 @@ class XssObservationStore:
                     blocked = observation.get("blocked_requests")
                     if type(blocked) is int and blocked >= 0:
                         record["blocked_requests"] = blocked
+                elif observation.get("observation_kind") == "spa_surface":
+                    record["observation_kind"] = "spa_surface"
+                    for source, destination in (
+                        ("inputs", "input_count"), ("buttons", "button_count")
+                    ):
+                        value = observation.get(source)
+                        if isinstance(value, tuple):
+                            record[destination] = len(value)
+                    document_links = observation.get("document_links")
+                    if isinstance(document_links, tuple) and len(document_links) <= 24:
+                        hashes = [
+                            item.get("exact_href_sha256")
+                            for item in document_links if isinstance(item, dict)
+                        ]
+                        if len(hashes) == len(document_links) and all(
+                            isinstance(value, str)
+                            and re.fullmatch(r"[0-9a-f]{64}", value)
+                            for value in hashes
+                        ):
+                            record["document_link_count"] = len(hashes)
+                            record["document_link_href_sha256"] = hashes
+                    changes = observation.get("document_link_input_changes")
+                    if isinstance(changes, tuple) and len(changes) <= 4:
+                        valid_changes = [
+                            item for item in changes if isinstance(item, dict)
+                            and isinstance(item.get("changed_query_key"), str)
+                            and re.fullmatch(
+                                r"[A-Za-z_][A-Za-z0-9_.-]{0,63}",
+                                item["changed_query_key"],
+                            )
+                            and all(
+                                isinstance(item.get(key), str)
+                                and re.fullmatch(r"[0-9a-f]{64}", item[key])
+                                for key in (
+                                    "before_href_sha256", "after_href_sha256",
+                                )
+                            )
+                        ]
+                        if len(valid_changes) == len(changes):
+                            record["document_link_input_change_count"] = len(changes)
+                            record["document_link_changed_query_keys"] = [
+                                item["changed_query_key"] for item in valid_changes
+                            ]
+                            record["document_link_before_href_sha256"] = [
+                                item["before_href_sha256"] for item in valid_changes
+                            ]
+                            record["document_link_after_href_sha256"] = [
+                                item["after_href_sha256"] for item in valid_changes
+                            ]
+                    blocked = observation.get("blocked_requests")
+                    if type(blocked) is int and blocked >= 0:
+                        record["blocked_requests"] = blocked
+                elif observation.get("observation_kind") == "api_spa":
+                    record["observation_kind"] = "api_spa"
+                    for key in (
+                        "surface_observation_call_id", "api_baseline_url_sha256",
+                        "api_probe_url_sha256", "baseline_api_response_sha256",
+                        "probe_api_response_sha256",
+                    ):
+                        value = observation.get(key)
+                        if isinstance(value, str) and value:
+                            record[key] = value
+                    for key in ("input_index", "button_index", "blocked_requests"):
+                        value = observation.get(key)
+                        if type(value) is int and 0 <= value <= 1000:
+                            record[key] = value
                 window = observation.get("observation_window_ms")
                 if type(window) is int and window >= 0:
                     record["observation_window_ms"] = window

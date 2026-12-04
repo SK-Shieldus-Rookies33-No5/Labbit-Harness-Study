@@ -1131,7 +1131,9 @@ def _run_attempt(
                 request,
                 external_static_origins=external_static_origins,
                 repeat_safe_read_paths=browser_read_paths,
-                repeat_safe_query_paths=browser_query_paths,
+                repeat_safe_query_rules=tuple(
+                    (path, (args.parameter,)) for path in browser_query_paths
+                ),
                 exact_display_or_queryless_get=True,
                 versioned_font_paths=versioned_font_paths,
                 network_budget=network_budget,
@@ -1521,8 +1523,8 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         metavar="/EXACT/PATH",
         help=(
-            "Operator-confirmed same-origin GET API path with a query of at most "
-            "512 characters (max 8)"
+            "Operator-confirmed same-origin GET API path using only the selected "
+            "--parameter query key, with a query of at most 512 characters (max 8)"
         ),
     )
     parser.add_argument(
@@ -1689,6 +1691,12 @@ def main(argv: list[str] | None = None) -> int:
         browser_query_paths = _browser_repeat_safe_read_paths(
             args.browser_repeat_safe_query_path, target_path
         )
+        if browser_query_paths and re.fullmatch(
+            r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", args.parameter
+        ) is None:
+            raise ValueError(
+                "--browser-repeat-safe-query-path requires a simple --parameter query key"
+            )
         versioned_font_paths = _browser_versioned_font_paths(
             args.browser_versioned_font_path, browser_asset_paths
         )

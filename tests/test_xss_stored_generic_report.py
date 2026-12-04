@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -15,9 +16,14 @@ from base_harness.config import Approval, HarnessConfig, LoopLimits, PolicyConfi
 from base_harness.model import ScriptedClient
 from base_harness.tools.builtin import XssObservationStore, default_tools
 from base_harness.tools.builtin.xss.browser_runtime import BrowserObservationResult
+from base_harness.tools.builtin.xss.stored_generic import (
+    xss_browser_observe_stored_generic_tool,
+)
 from base_harness.tools.builtin.xss.stateful_get import xss_stored_get_write_tool
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import FinishReason, Message, ModelResponse, ScanRequest, ToolCall
+from base_harness.types import (
+    FinishReason, Message, ModelResponse, ScanRequest, ToolCall, ToolContext,
+)
 
 ORIGIN = "http://localhost:8080"
 READ = ORIGIN + "/api/comments/42"
@@ -26,6 +32,79 @@ DISPLAY = ORIGIN + "/posts/42"
 PROBE_ID = "__xss_probe"
 PAYLOAD = f"<img src=x onerror=window.{PROBE_ID}=1>"
 GET_WRITE = WRITE + "?" + urlencode({"comment": PAYLOAD})
+
+
+@pytest.mark.parametrize(
+    ("reviewed_get", "display_url", "allowed"),
+    [
+        ("https://site.test:443/posts/42", "https://site.test/posts/42", True),
+        ("https://site.test/posts/42", "https://site.test:443/posts/42", True),
+        ("https://site.test:444/posts/42", "https://site.test/posts/42", False),
+        ("https://site.test/posts/43", "https://site.test/posts/42", False),
+        ("https://other.test/posts/42", "https://site.test/posts/42", False),
+    ],
+)
+def test_stored_display_matches_repeat_safe_get_with_default_port_only(
+    reviewed_get: str, display_url: str, allowed: bool,
+) -> None:
+    store, observations = TransactionStore(), XssObservationStore()
+    origin = "https://site.test"
+    read_url = origin + "/api/comments/42"
+    payload = f"<img src=x onerror=window.{PROBE_ID}=1>"
+
+    def saved_record(call_id: str, method: str, url: str,
+                     request_body: str, response_body: str, age: int) -> dict:
+        return {
+            "run_id": "worker", "transaction_id": call_id,
+            "request": {
+                "method": method, "url": url, "auth_context_id": "", "headers": [],
+                "body": {
+                    "state": "captured", "truncated": False, "text": request_body,
+                },
+            },
+            "response": {
+                "status": 200,
+                "body": {
+                    "state": "captured", "truncated": False, "text": response_body,
+                },
+            },
+            "execution": {
+                "error": None, "timeout": False, "redirects": [],
+                "sent_at": (datetime.now(UTC) - timedelta(seconds=age)).isoformat(),
+            },
+        }
+
+    store.add("worker", saved_record("base", "GET", read_url, "", "old", 30))
+    store.add("worker", saved_record(
+        "write", "POST", origin + "/api/comments",
+        json.dumps({"comment": payload}), "{}", 20,
+    ))
+    store.add("worker", saved_record("read", "GET", read_url, "", payload, 10))
+    observed: list[str] = []
+
+    def observer(request) -> BrowserObservationResult:
+        observed.append(request.display_url)
+        raise RuntimeError("browser navigation incomplete or outside read-only scope")
+
+    output = xss_browser_observe_stored_generic_tool(
+        store, observations, observer,
+        policy=PolicyConfig(
+            allowed_hosts=("site.test:443",),
+            allowed_url_paths=("/posts/42",),
+            repeat_safe_get_targets=(reviewed_get,),
+        ),
+    ).handler(
+        {
+            "baseline_call_id": "base", "write_call_id": "write",
+            "read_call_id": "read", "probe_id": PROBE_ID,
+            "display_url": display_url,
+        },
+        ToolContext("worker", "observe", frozenset({"base", "write", "read"})),
+    )
+    assert output.is_error
+    assert observed == ([display_url] if allowed else [])
+    if not allowed:
+        assert output.content == "display URL outside approved repeat-safe scope"
 
 
 def _call(call_id: str, name: str, arguments: dict) -> ModelResponse:
