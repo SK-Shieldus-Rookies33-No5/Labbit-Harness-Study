@@ -128,7 +128,12 @@ from base_harness.tools.auth import (
     canonical_http_origin,
     validate_php_session_value,
 )
-from base_harness.tools.builtin import XssObservationStore, default_tools, sqlmap_scan_tool
+from base_harness.tools.builtin import (
+    XssObservationStore,
+    default_tools,
+    report_finding_tool,
+    sqlmap_scan_tool,
+)
 from base_harness.tools.builtin.bola.candidates import record_candidates
 from base_harness.tools.builtin.bola.discovery_seed import (
     AccountDiscoverySeedRegistry,
@@ -249,6 +254,7 @@ from base_harness.worker_profiles import (
     CapabilitySnapshot,
     WorkerProfileDefinition,
     effective_tools,
+    verifier_requirements,
 )
 from base_harness.xss_fire import XssFireStore
 
@@ -774,6 +780,46 @@ def _static_prompt_parts(
         _static_layers(profile, _normalize_override(override)),
         _profile_instructions(profile, snapshot),
     )
+
+
+def _selection_tooling(
+    catalog: ToolCatalog,
+    executor: DefaultToolExecutor,
+    store: TransactionStore,
+    profiles: Mapping[str, WorkerProfileDefinition] | None,
+    *,
+    scope_to_profiles: bool,
+) -> tuple[ToolCatalog, DefaultToolExecutor]:
+    """Catalog and executor whose report_finding policy agrees with the exposed verifiers.
+
+    `profiles` None (no selection) returns the inputs unchanged: the legacy catalog with
+    every verifier gate on. Otherwise report_finding is rebuilt from `verifier_requirements`
+    of exactly these profiles, and with `scope_to_profiles` (single-worker direct runs) the
+    catalog is limited to the union of their allowed tools. A verifier tool can then only be
+    exposed when some profile lists it, which turns its family's gate on.
+    """
+    if profiles is None:
+        return catalog, executor
+    names = catalog.names()
+    if scope_to_profiles and all(p.allowed_tools is not None for p in profiles.values()):
+        allowed = {name for p in profiles.values() for name in p.allowed_tools or ()}
+        names = [name for name in names if name in allowed]
+    gates = verifier_requirements(profiles)
+    combined = ToolRegistry(allow_run_archive=True)
+    for name in names:
+        spec = catalog.get(name)
+        if spec is None:
+            continue
+        if name == "report_finding":
+            spec = report_finding_tool(
+                store,
+                require_sqli_verifier=gates.sqli,
+                require_bola_verifier=gates.bola,
+                require_xss_verifier=gates.xss,
+                require_file_download_verifier=gates.file_download,
+            )
+        combined.register(spec)
+    return combined, executor.with_catalog(combined)
 
 
 def _task_tooling(
@@ -1313,6 +1359,9 @@ class Harness:
         scan_target: str = "",
     ) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
+        # Resolve the explicit selection before opening any run resource; it raises when the
+        # selected profiles are no longer available.
+        selection = self._selection_profiles()
         if self._custom_tools is None and self._use_http_proxy:
             target_dir = out_dir if out_dir is not None else self._config.log_dir
             run_id = uuid4().hex
@@ -1352,16 +1401,22 @@ class Harness:
                         bola_post_gate=self._bola_post_gate,
                     )
                 )
-                run_executor = DefaultToolExecutor(
+                run_catalog, run_executor = _selection_tooling(
                     run_registry,
-                    DefaultPolicyGuard(self._config.policy),
-                    self._config.tools,
-                    extra_secrets=self._literal_secrets,
+                    DefaultToolExecutor(
+                        run_registry,
+                        DefaultPolicyGuard(self._config.policy),
+                        self._config.tools,
+                        extra_secrets=self._literal_secrets,
+                    ),
+                    run_store,
+                    selection,
+                    scope_to_profiles=True,
                 )
                 return self._run(
                     task,
                     out_dir=target_dir,
-                    catalog=run_registry,
+                    catalog=run_catalog,
                     executor=run_executor,
                     limits=self._config.loop,
                     system_prompt=self._system_prompt,
@@ -1379,11 +1434,15 @@ class Harness:
                 finally:
                     traffic_store.close()
 
+        catalog, executor = _selection_tooling(
+            self._registry, self._executor, self._store, selection,
+            scope_to_profiles=True,
+        )
         return self._run(
             task,
             out_dir=out_dir,
-            catalog=self._registry,
-            executor=self._executor,
+            catalog=catalog,
+            executor=executor,
             limits=self._config.loop,
             system_prompt=self._system_prompt,
             scan_check=scan_check,
@@ -1529,6 +1588,19 @@ class Harness:
         merged.update(worker_profile_models or {})
         return merged
 
+    def _selection_profiles(self) -> Mapping[str, WorkerProfileDefinition] | None:
+        """Profiles of the run-level selection, freshly loaded for one direct run.
+
+        None means no selection (legacy: full catalog, every verifier gate) or a custom-tools
+        harness. An explicit selection that can no longer be loaded raises (fail closed): it
+        never falls back to the full catalog.
+        """
+        if self._worker_profile_ids is None or self._custom_tools is not None:
+            return None
+        return worker_profiles.restrict_snapshot(
+            worker_profiles.load_snapshot(), self._worker_profile_ids
+        ).profiles
+
     def _capability_snapshot(self) -> CapabilitySnapshot:
         """Capability files on disk, limited to the profiles selected for this run.
 
@@ -1578,6 +1650,14 @@ class Harness:
         profile_models = self._effective_profile_models(worker_profile_models)
         self._require_known_profiles(profile_models, snapshot)
         extra_key_models = tuple(dict.fromkeys((self._model, *profile_models.values())))
+        # Reporting policy follows this run's snapshot (the one task permissions use), not
+        # the constructor-cached report_finding.
+        public, public_executor = _selection_tooling(
+            self._registry, self._executor, self._store,
+            None if self._worker_profile_ids is None or self._custom_tools is not None
+            else snapshot.profiles,
+            scope_to_profiles=False,
+        )
         plan = Planner(
             self._model,
             self._registry,
@@ -1591,7 +1671,7 @@ class Harness:
         for task in plan.tasks:
             profile = snapshot.profiles[task.profile_id]
             catalog, executor = _task_tooling(
-                snapshot, profile, task.tools, task.max_tool_calls, self._registry, self._executor,
+                snapshot, profile, task.tools, task.max_tool_calls, public, public_executor,
                 (sqlmap_scan_tool(
                     self._store, executable=self._private_sqlmap[0],
                     artifact_root=directory / "sqlmap", max_request_cap=self._private_sqlmap[1],
@@ -3032,6 +3112,13 @@ class Harness:
                 run_store,
                 self._config.tools,
                 sqli_binding=run_sqli_binding,
+                # An explicit worker or scan selection gates on the effective (scoped)
+                # profiles; with both omitted every gate stays on whatever is installed.
+                verifier_requirements=verifier_requirements(
+                    None
+                    if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
+                    else snapshot.profiles
+                ),
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,

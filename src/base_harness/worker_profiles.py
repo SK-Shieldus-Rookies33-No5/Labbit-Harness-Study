@@ -307,6 +307,59 @@ def load_profiles() -> dict[str, WorkerProfileDefinition]:
     return dict(load_snapshot().profiles)
 
 
+# Specialist profile and the deterministic verifier tools whose verdicts report_finding defers to.
+VERIFIER_GATES: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
+    "sqli": ("sqli_proof", frozenset({"sqli_verify", "blind_sqli_verify"})),
+    "bola": ("bola_idor", frozenset({"bola_verify_case"})),
+    "xss": (
+        "xss_proof",
+        frozenset({
+            "xss_verify_reflected",
+            "xss_verify_dom",
+            "xss_verify_stored",
+            "xss_verify_stored_generic",
+        }),
+    ),
+    "file_download": ("file_download_proof", frozenset({"file_download_verify"})),
+})
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierRequirements:
+    """Which check families report_finding must restrict to REVIEW in one run.
+
+    The default (every flag True) is the legacy behaviour of an unrestricted run.
+    """
+
+    sqli: bool = True
+    bola: bool = True
+    xss: bool = True
+    file_download: bool = True
+
+
+def verifier_requirements(
+    profiles: Mapping[str, WorkerProfileDefinition] | None,
+) -> VerifierRequirements:
+    """Require a deterministic verifier only when this run can dispatch one.
+
+    `profiles` is the run's effective profile set; None (no selection) keeps every flag
+    True. A family is gated when its specialist profile is active, or when any active profile
+    is unrestricted or lists one of the family's verifier tools.
+    """
+    if profiles is None:
+        return VerifierRequirements()
+
+    def active(profile_id: str, tools: frozenset[str]) -> bool:
+        return profile_id in profiles or any(
+            p.allowed_tools is None or tools.intersection(p.allowed_tools)
+            for p in profiles.values()
+        )
+
+    return VerifierRequirements(
+        **{family: active(pid, tools) for family, (pid, tools) in VERIFIER_GATES.items()}
+    )
+
+
 def restrict_snapshot(
     snapshot: CapabilitySnapshot, profile_ids: tuple[str, ...] | None
 ) -> CapabilitySnapshot:
