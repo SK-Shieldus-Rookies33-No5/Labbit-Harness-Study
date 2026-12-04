@@ -1,6 +1,12 @@
 import {
   beginStart,
+  buildFileDownloadField,
   buildJobScopeFields,
+  buildOutputField,
+  buildPrivateToolsField,
+  containsMaskedMarker,
+  parseInvalidJobs,
+  routeIssueLines,
   buildStartBody,
   buildWorkerProfileProviderIds,
   canSubmitNewStart,
@@ -396,4 +402,76 @@ test("undisplayed coverage declarations are detected for the pre-save warning", 
   assert.equal(hasUndisplayedCoverage({ coverage_checks: { bola: { methods: ["GET"] } } }), false);
   assert.equal(hasUndisplayedCoverage({ coverage_checks: { sqli: {} } }), true);
   assert.equal(hasUndisplayedCoverage({ coverage_checks: { bola: { methods: ["GET"] }, sqli: {} } }), true);
+});
+
+// reports/ui-config-compatibility-audit.md P1/P2: the edit payload never echoes a lossy projection.
+const FD = { target_path: "/etc/hosts", max_depth: 3, expected_markers: ["localhost"] };
+
+test("an untouched stored file_download is omitted so the server keeps the raw section", () => {
+  const base = { isEdit: true, hadStored: true, enabled: true, replace: false, draft: { ...FD, target_path: "" } };
+  assert.deepEqual(buildFileDownloadField(base), {});
+  assert.deepEqual(buildFileDownloadField({ ...base, replace: true, draft: FD }), { file_download: FD });
+  assert.deepEqual(buildFileDownloadField({ ...base, enabled: false }), { file_download: null });
+  // No stored section: enabling sends the draft; leaving it off sends nothing.
+  assert.deepEqual(buildFileDownloadField({ ...base, hadStored: false, draft: FD }), { file_download: FD });
+  assert.deepEqual(buildFileDownloadField({ ...base, hadStored: false, enabled: false }), {});
+});
+
+test("create keeps its file_download semantics", () => {
+  const base = { isEdit: false, hadStored: false, replace: false, draft: FD };
+  assert.deepEqual(buildFileDownloadField({ ...base, enabled: true }), { file_download: FD });
+  assert.deepEqual(buildFileDownloadField({ ...base, enabled: false }), {});
+});
+
+test("a value copied from the redacted summary is recognised before submit", () => {
+  assert.equal(containsMaskedMarker({ target_path: "[path]", max_depth: 4 }), true);
+  assert.equal(containsMaskedMarker({ expected_markers: ["x[ReDaCtEd]y"] }), true);
+  assert.equal(containsMaskedMarker({ "[masked]": 1 }), true);
+  assert.equal(containsMaskedMarker(FD), false);
+  assert.equal(containsMaskedMarker(undefined), false);
+});
+
+test("a custom CLI output location is never rewritten by an edit", () => {
+  assert.deepEqual(buildOutputField({ isEdit: true, outputCustom: true, value: "x" }), {});
+  assert.deepEqual(buildOutputField({ isEdit: true, outputCustom: false, value: "named" }), { output_subdir: "named" });
+  assert.deepEqual(buildOutputField({ isEdit: true, outputCustom: false, value: "" }), { output_subdir: null });
+  assert.deepEqual(buildOutputField({ isEdit: false, outputCustom: false, value: "" }), {});
+});
+
+test("a custom private tool declaration is omitted; turning sqlmap off is an explicit removal", () => {
+  const draft = { approval_url: "http://h/*", methods: ["GET"], max_requests: 40, timeout_s: 540, max_calls: 1 };
+  assert.deepEqual(buildPrivateToolsField({ isEdit: true, custom: true, enabled: true, draft }), {});
+  assert.deepEqual(buildPrivateToolsField({ isEdit: true, custom: true, enabled: false, draft }), {});
+  assert.deepEqual(buildPrivateToolsField({ isEdit: true, custom: false, enabled: true, draft }), {
+    private_tools: { sqlmap_sqli_scan: draft },
+  });
+  assert.deepEqual(buildPrivateToolsField({ isEdit: true, custom: false, enabled: false, draft }), { private_tools: null });
+  assert.deepEqual(buildPrivateToolsField({ isEdit: false, custom: false, enabled: false, draft }), {});
+});
+
+test("route guards from the server block the sheet and name the field without a path", () => {
+  assert.deepEqual(routeIssueLines(undefined), []);
+  assert.deepEqual(routeIssueLines({ edit_guards: { routes: [], output_custom: false, private_tools_custom: false } }), []);
+  const lines = routeIssueLines({
+    edit_guards: {
+      routes: [
+        { field: "provider_file", reason: "external" },
+        { field: "worker_profile_provider_files", profile_id: "bola_idor", reason: "missing" },
+      ],
+      output_custom: false,
+      private_tools_custom: false,
+    },
+  });
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /provider_file/);
+  assert.match(lines[1], /bola_idor/);
+});
+
+test("invalid definition diagnostics are parsed defensively", () => {
+  assert.deepEqual(parseInvalidJobs(undefined), []);
+  assert.deepEqual(
+    parseInvalidJobs([{ job_id: "historic", error: "$.worker_profiles: must include file_download_proof" },
+      { job_id: "../x", error: "bad" }, null, { job_id: "y" }]),
+    [{ job_id: "historic", error: "$.worker_profiles: must include file_download_proof" }],
+  );
 });

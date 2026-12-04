@@ -22,25 +22,45 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  buildFileDownloadField,
   buildJobScopeFields,
+  buildOutputField,
+  buildPrivateToolsField,
   buildWorkerProfileProviderIds,
+  containsMaskedMarker,
   hasUndisplayedCoverage,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   profileOverrideRows,
+  routeIssueLines,
 } from "@/lib/harness-jobs";
 import {
   allowedHostFromUrl,
+  buildWorkerScopeFields,
   defaultScanObjective,
+  effectiveWorkerProfiles,
+  initialScanCheckboxes,
+  keptPlannerGuidance,
   normalizeTargetUrl,
   SCAN_PROFILES,
-  scanSelectionOf,
-  selectedScanProfiles,
   type ScanProfileId,
+  workerProfileLabel,
+  workerScopeOf,
 } from "@/lib/scan-profiles";
 import type { WorkerProfile } from "@/lib/worker-profiles";
 
 const PROFILE_FIELD_PREFIX = "wpp:";
+// 편집 화면이 표현할 수 없는 저장본을 서버가 보호할 때의 409 코드 (서버 메시지보다 우선 표시).
+const GUARD_CONFLICT_MESSAGES: Record<string, string> = {
+  job_route_unrepresentable:
+    "이 설정의 모델 경로가 제공자 목록으로 표현되지 않아 화면에서 저장할 수 없습니다. 실험 파일을 직접 수정해 주세요.",
+  job_scope_unrepresentable:
+    "명시된 워커 프로필 목록은 이 화면에서 바꿀 수 없습니다. 실험 파일을 직접 수정해 주세요.",
+  job_output_unrepresentable:
+    "사용자 지정 CLI 결과 경로는 이 화면에서 바꿀 수 없습니다. 실험 파일을 직접 수정해 주세요.",
+  job_private_tools_unrepresentable:
+    "사용자 지정 private_tools 선언은 이 화면에서 바꿀 수 없습니다. 실험 파일을 직접 수정해 주세요.",
+};
 const DOCUMENT_PROFILES = new Set(["document_summary", "document_comparison"]);
 
 const budgetLabels: Record<string, string> = {
@@ -89,7 +109,15 @@ export function ExperimentConfigSheet({
   startOpen?: boolean;
 }) {
   const isEdit = Boolean(job);
-  const legacyUnrestricted = isEdit && scanSelectionOf(job?.worker_profiles) == null;
+  // "제한 없음"은 worker_profiles 를 생략한 경우뿐이다. 체크박스로 표현할 수 없는 명시 목록은 읽기 전용.
+  const scope = workerScopeOf(job?.worker_profiles);
+  const scopeReadOnly = isEdit && scope.kind === "explicit";
+  const unrestrictedEdit = isEdit && scope.kind === "unrestricted";
+  const routeLines = isEdit ? routeIssueLines(job) : [];
+  const routesBlocked = routeLines.length > 0;
+  const outputCustom = isEdit && Boolean(job?.edit_guards?.output_custom);
+  const privateToolsCustom = isEdit && Boolean(job?.edit_guards?.private_tools_custom);
+  const hadFileDownload = isEdit && Boolean(job?.file_download);
   const hasCustomCompletionRules = Boolean(job && (
     job.has_criteria && !job.auto_criteria
   ));
@@ -97,11 +125,13 @@ export function ExperimentConfigSheet({
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const formId = React.useId();
-  const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
+  const [scanProfiles, setScanProfiles] = React.useState<ScanProfileId[]>(() => initialScanCheckboxes(scope));
   const [scanProfilesTouched, setScanProfilesTouched] = React.useState(false);
 
   const [useAuthHeader, setUseAuthHeader] = React.useState(Boolean(job?.auth_header));
   const [useFileDownload, setUseFileDownload] = React.useState(Boolean(job?.file_download));
+  // 저장본의 경로는 가려진 표시값이므로 명시적으로 교체할 때만 입력란을 연다.
+  const [replaceFileDownload, setReplaceFileDownload] = React.useState(false);
   const [useSqlmap, setUseSqlmap] = React.useState(Boolean(job?.private_tools?.sqlmap_sqli_scan));
   const [stopOnWorkerFailure, setStopOnWorkerFailure] = React.useState(Boolean(job?.budgets?.stop_on_worker_failure));
   const [autoCriteria, setAutoCriteria] = React.useState(Boolean(job?.auto_criteria));
@@ -126,13 +156,14 @@ export function ExperimentConfigSheet({
     setError(null);
     setUseAuthHeader(Boolean(job?.auth_header));
     setUseFileDownload(Boolean(job?.file_download));
+    setReplaceFileDownload(false);
     const sqlmap = job?.private_tools?.sqlmap_sqli_scan as { methods?: string[] } | undefined;
     setUseSqlmap(Boolean(sqlmap));
     setSqlmapGet(sqlmap?.methods ? sqlmap.methods.includes("GET") : true);
     setSqlmapPost(sqlmap?.methods ? sqlmap.methods.includes("POST") : false);
     setStopOnWorkerFailure(Boolean(job?.budgets?.stop_on_worker_failure));
     setAutoCriteria(Boolean(job?.auto_criteria));
-    setScanProfiles(selectedScanProfiles(scanSelectionOf(job?.worker_profiles)));
+    setScanProfiles(initialScanCheckboxes(workerScopeOf(job?.worker_profiles)));
     setScanProfilesTouched(false);
     setCoverageBola(Boolean(job?.coverage_checks?.bola));
     setLoadedRevision(job?.revision);
@@ -156,7 +187,11 @@ export function ExperimentConfigSheet({
       return raw === "" ? null : Number(raw);
     };
 
-    if (scanProfiles.length === 0 && !(legacyUnrestricted && !scanProfilesTouched)) {
+    if (routesBlocked) {
+      setError(GUARD_CONFLICT_MESSAGES.job_route_unrepresentable);
+      return;
+    }
+    if (!scopeReadOnly && scanProfiles.length === 0 && !(unrestrictedEdit && !scanProfilesTouched)) {
       setError("점검할 취약점 유형을 하나 이상 선택해 주세요.");
       return;
     }
@@ -241,27 +276,17 @@ export function ExperimentConfigSheet({
       loop,
       timeouts,
     };
-    if (!legacyUnrestricted || scanProfilesTouched) payload.worker_profiles = scanProfiles;
-    // Keep a selection that includes general (set in the experiment file) when untouched.
-    else if (job?.worker_profiles) payload.worker_profiles = job.worker_profiles;
-    if (job?.planner_guidance?.length) {
-      const effectiveProfiles = payload.worker_profiles as string[] | undefined;
-      const requiredProfile: Record<string, string> = {
-        bola: "bola_idor",
-        xss: "xss_proof",
-        sqli: "sqli_proof",
-        file_download: "file_download_proof",
-      };
-      const isGeneralOnly =
-        effectiveProfiles?.length === 1 && effectiveProfiles[0] === "general";
-      const keptGuidance =
-        !effectiveProfiles || isGeneralOnly
-          ? job.planner_guidance
-          : job.planner_guidance.filter((family) =>
-              effectiveProfiles.includes(requiredProfile[family] ?? ""),
-            );
-      if (keptGuidance.length > 0) payload.planner_guidance = keptGuidance;
-    }
+    // 편집에서 명시 목록(표현 불가)이나 손대지 않은 생략 범위는 보내지 않는다 — 서버가 원본을 유지한다.
+    const scopeFields = buildWorkerScopeFields({
+      isEdit,
+      stored: job?.worker_profiles,
+      selected: scanProfiles,
+      touched: scanProfilesTouched,
+    });
+    Object.assign(payload, scopeFields);
+    const effectiveProfiles = effectiveWorkerProfiles(scopeFields, isEdit, job?.worker_profiles);
+    const keptGuidance = keptPlannerGuidance(job?.planner_guidance, effectiveProfiles);
+    if (keptGuidance) payload.planner_guidance = keptGuidance;
     if (!isEdit) payload.job_id = jobId;
     const providerId = str("provider_id");
     if (providerId) payload.provider_id = providerId;
@@ -275,20 +300,22 @@ export function ExperimentConfigSheet({
         .map(([key, value]) => [key.slice(PROFILE_FIELD_PREFIX.length), String(value)] as const),
     );
     if (profileProviderIds) payload.worker_profile_provider_ids = profileProviderIds;
-    const outputSubdir = str("output_subdir");
-    if (outputSubdir) payload.output_subdir = outputSubdir;
+    Object.assign(payload, buildOutputField({ isEdit, outputCustom, value: str("output_subdir") }));
     payload.auto_criteria = autoCriteria;
     if (!autoCriteria && criteria && Object.keys(criteria).length > 0) payload.criteria = criteria;
-    if (isEdit && hiddenCoverage && (autoCriteria || useSqlmap)) {
+    const sqlmapEnabled = privateToolsCustom
+      ? Boolean(job?.private_tools)
+      : useSqlmap && (!effectiveProfiles || effectiveProfiles.includes("sqli_proof"));
+    if (isEdit && hiddenCoverage && (autoCriteria || sqlmapEnabled)) {
       setError("이 작업에는 이 화면에 표시되지 않는 커버리지 선언(SQLi)이 있어, auto_criteria 또는 sqlmap_sqli_scan을 켜면 저장이 거부됩니다.");
       return;
     }
     if (coverageBola) {
-      if ((!legacyUnrestricted || scanProfilesTouched) && !scanProfiles.includes("bola_idor")) {
+      if (effectiveProfiles && !effectiveProfiles.includes("bola_idor")) {
         setError("BOLA 읽기 커버리지를 사용하려면 취약점 점검 유형에서 BOLA/IDOR를 선택해 주세요.");
         return;
       }
-      if (autoCriteria || useSqlmap) {
+      if (autoCriteria || sqlmapEnabled) {
         setError("coverage_checks는 auto_criteria, sqlmap_sqli_scan과 함께 설정할 수 없습니다.");
         return;
       }
@@ -302,29 +329,34 @@ export function ExperimentConfigSheet({
         value_env: str("auth_value_env"),
       };
     }
-    if (useFileDownload) {
-      const markers = str("fd_markers")
-        .split(/[\n,]/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      payload.file_download = {
+    const fileDownloadField = buildFileDownloadField({
+      isEdit,
+      hadStored: hadFileDownload,
+      enabled: useFileDownload,
+      replace: replaceFileDownload,
+      draft: {
         target_path: str("fd_target_path"),
         max_depth: intOpt("fd_max_depth") ?? 4,
-        expected_markers: markers,
-      };
+        expected_markers: str("fd_markers").split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+      },
+    });
+    if (containsMaskedMarker(fileDownloadField.file_download)) {
+      setError("파일 다운로드 검증 대상에 가려진 표시값([path] 등)은 쓸 수 없습니다. 실제 값을 입력해 주세요.");
+      return;
     }
-    if (useSqlmap && scanProfiles.includes("sqli_proof")) {
-      const methods = [sqlmapGet ? "GET" : "", sqlmapPost ? "POST" : ""].filter(Boolean);
-      payload.private_tools = {
-        sqlmap_sqli_scan: {
-          approval_url: str("sm_approval_url"),
-          methods,
-          max_requests: intOpt("sm_max_requests") ?? 40,
-          timeout_s: floatOpt("sm_timeout_s") ?? 540,
-          max_calls: intOpt("sm_max_calls") ?? 1,
-        },
-      };
-    }
+    Object.assign(payload, fileDownloadField);
+    Object.assign(payload, buildPrivateToolsField({
+      isEdit,
+      custom: privateToolsCustom,
+      enabled: sqlmapEnabled,
+      draft: {
+        approval_url: str("sm_approval_url"),
+        methods: [sqlmapGet ? "GET" : "", sqlmapPost ? "POST" : ""].filter(Boolean),
+        max_requests: intOpt("sm_max_requests") ?? 40,
+        timeout_s: floatOpt("sm_timeout_s") ?? 540,
+        max_calls: intOpt("sm_max_calls") ?? 1,
+      },
+    }));
 
     setSaving(true);
     try {
@@ -339,6 +371,11 @@ export function ExperimentConfigSheet({
       if (!res.ok) {
         if (json?.error?.code === "job_conflict") {
           setError("다른 곳에서 이 설정이 변경되었습니다. 시트를 닫고 다시 열어 최신 설정을 불러온 뒤 저장해 주세요.");
+          return;
+        }
+        const guardMessage = GUARD_CONFLICT_MESSAGES[json?.error?.code ?? ""];
+        if (guardMessage) {
+          setError(guardMessage);
           return;
         }
         setError(json?.error?.message ?? `저장 실패 (${res.status})`);
@@ -381,6 +418,20 @@ export function ExperimentConfigSheet({
             <Alert variant="destructive">
               <AlertTitle>설정 검증 오류</AlertTitle>
               <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          )}
+          {routesBlocked && (
+            <Alert variant="destructive">
+              <AlertTitle>이 설정은 화면에서 저장할 수 없습니다</AlertTitle>
+              <AlertDescription>
+                <p>
+                  선언된 모델 경로를 제공자 목록으로 표현할 수 없어, 저장하면 다른 모델로 바뀌거나 오버라이드가 사라질 수
+                  있습니다. 실험 파일을 직접 수정하세요.
+                </p>
+                <ul className="mt-1 list-disc pl-4">
+                  {routeLines.map((line) => <li key={line}>{line}</li>)}
+                </ul>
+              </AlertDescription>
             </Alert>
           )}
           <FieldGroup className="min-w-0 wrap-anywhere [&_[data-slot=field-label]]:block [&_[data-slot=field]]:min-w-0">
@@ -430,15 +481,6 @@ export function ExperimentConfigSheet({
                   </NativeSelect>
                 </Field>
               ))}
-              <Field>
-                <FieldLabel htmlFor={`${formId}-out`}>출력 하위 폴더 (`output.dir`)</FieldLabel>
-                <Input
-                  id={`${formId}-out`}
-                  name="output_subdir"
-                  defaultValue={job?.output_subdir ?? ""}
-                  placeholder="runs/experiments/<subdir>"
-                />
-              </Field>
             </div>
 
             <details className="rounded-md border p-3" open={overrideRows.some((row) => row.current !== "")}>
@@ -473,7 +515,7 @@ export function ExperimentConfigSheet({
                         </NativeSelectOption>
                       ))}
                     </NativeSelect>
-                    {row.external && <FieldDescription>외부 경로 — 저장하면 제거됨</FieldDescription>}
+                    {row.external && <FieldDescription>외부 경로 — 이 화면에서 저장할 수 없음 (파일 직접 수정)</FieldDescription>}
                     {DOCUMENT_PROFILES.has(row.profileId) && (
                       <FieldDescription>첨부 문서 내용이 이 제공자로 전송됩니다</FieldDescription>
                     )}
@@ -499,9 +541,10 @@ export function ExperimentConfigSheet({
               <div>
                 <h3 className="font-medium text-sm">2. 취약점 점검 유형</h3>
                 <p className="text-muted-foreground text-xs">기본값은 4개 모두입니다. 선택한 유형의 워커만 실행합니다.</p>
-                {legacyUnrestricted && !scanProfilesTouched && (
+                {unrestrictedEdit && !scanProfilesTouched && (
                   <p className="mt-2 text-xs text-amber-700 dark:text-amber-400">
-                    기존 설정 · 유형 제한 없음. 체크를 변경하면 선택한 4개 도구 유형으로 실행 범위가 전환됩니다.
+                    worker_profiles 생략 · 유형 제한 없음 (모든 워커 프로필 사용 가능). 체크를 변경하면 선택한 유형으로 실행
+                    범위가 좁혀집니다.
                   </p>
                 )}
                 {hasCustomCompletionRules && (
@@ -510,6 +553,24 @@ export function ExperimentConfigSheet({
                   </p>
                 )}
               </div>
+              {scopeReadOnly && scope.kind === "explicit" ? (
+                <div className="grid gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                  <p className="font-medium">명시된 워커 프로필 (읽기 전용 · 이 목록의 프로필만 실행)</p>
+                  <div className="flex flex-wrap gap-1.5" aria-label="선언된 워커 프로필">
+                    {scope.ids.map((id) => (
+                      <span key={id} className="rounded border bg-background px-1.5 py-0.5 font-mono">
+                        {id}
+                        {workerProfileLabel(id) !== id && ` (${workerProfileLabel(id)})`}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-muted-foreground">
+                    이 목록은 4개 점검 유형 선택으로 그대로 표현할 수 없어 이 화면에서 변경하지 않습니다. 저장해도 그대로
+                    유지됩니다.
+                  </p>
+                </div>
+              ) : (
+              <>
               <label className="flex cursor-pointer items-center gap-2 rounded-md bg-muted/50 px-3 py-2 text-sm font-medium">
                 <Checkbox
                   checked={scanProfiles.length === SCAN_PROFILES.length ? true : scanProfiles.length ? "indeterminate" : false}
@@ -535,6 +596,8 @@ export function ExperimentConfigSheet({
                   </label>
                 ))}
               </div>
+              </>
+              )}
               <p className="text-muted-foreground text-xs">파일 다운로드의 검증 대상 경로는 필요한 경우 아래 고급 설정에서 지정할 수 있습니다.</p>
             </div>
 
@@ -559,13 +622,23 @@ export function ExperimentConfigSheet({
                     </Field>
                   )}
                   <Field>
-                    <FieldLabel htmlFor={`${formId}-out`}>결과 저장 폴더 이름</FieldLabel>
-                    <Input
-                      id={`${formId}-out`}
-                      name="output_subdir"
-                      defaultValue={job?.output_subdir ?? ""}
-                      placeholder="비워두면 설정 이름 사용"
-                    />
+                    <FieldLabel htmlFor={`${formId}-out`}>CLI 결과 폴더 (`output.dir`)</FieldLabel>
+                    {outputCustom ? (
+                      <p id={`${formId}-out`} className="rounded-md border bg-muted/40 px-3 py-2 text-xs">
+                        사용자 지정 경로 — 이 화면에서 표시·변경할 수 없으며 저장해도 그대로 유지됩니다.
+                      </p>
+                    ) : (
+                      <Input
+                        id={`${formId}-out`}
+                        name="output_subdir"
+                        defaultValue={job?.output_subdir ?? ""}
+                        placeholder="비워두면 설정 이름 사용"
+                      />
+                    )}
+                    <FieldDescription>
+                      CLI(run-experiment)로 실행할 때 쓰는 runs/experiments/&lt;이름&gt; 폴더입니다. 이 화면에서 시작한 실행은
+                      이 값과 관계없이 UI 실행 저장소(runs/ui/&lt;실행 ID&gt;)에 저장됩니다.
+                    </FieldDescription>
                   </Field>
                 </div>
                 <Field>
@@ -730,7 +803,34 @@ export function ExperimentConfigSheet({
                 />
                 <span>파일 다운로드 검증 대상 지정</span>
               </label>
-              {useFileDownload && (
+              {!useFileDownload && hadFileDownload && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  저장하면 기존 파일 다운로드 검증 대상 선언이 삭제됩니다.
+                </p>
+              )}
+              {useFileDownload && hadFileDownload && !replaceFileDownload && (
+                <div className="grid gap-2 text-xs">
+                  <p>
+                    저장된 검증 대상 경로는 가려진 값으로만 표시되며(읽기 전용) 저장해도 원본이 그대로 유지됩니다.
+                  </p>
+                  <dl className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                    <div>
+                      <dt className="inline font-medium">검증할 파일 경로: </dt>
+                      <dd className="inline font-mono">{String(fd?.target_path ?? "")} (가려짐)</dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">최대 깊이: </dt>
+                      <dd className="inline font-mono">{String(fd?.max_depth ?? "")}</dd>
+                    </div>
+                  </dl>
+                  <div>
+                    <Button type="button" size="sm" variant="outline" onClick={() => setReplaceFileDownload(true)}>
+                      새 값으로 교체
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {useFileDownload && (!hadFileDownload || replaceFileDownload) && (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-path`} className="text-xs">
@@ -739,9 +839,18 @@ export function ExperimentConfigSheet({
                     <Input
                       id={`${formId}-fd-path`}
                       name="fd_target_path"
-                      defaultValue={fd?.target_path ?? "/etc/passwd"}
+                      defaultValue={hadFileDownload ? "" : "/etc/passwd"}
+                      placeholder="/etc/passwd"
                       required
                     />
+                    {hadFileDownload && (
+                      <FieldDescription>
+                        기존 경로를 대체합니다.{" "}
+                        <button type="button" className="underline" onClick={() => setReplaceFileDownload(false)}>
+                          교체 취소
+                        </button>
+                      </FieldDescription>
+                    )}
                   </Field>
                   <Field>
                     <FieldLabel htmlFor={`${formId}-fd-depth`} className="text-xs">
@@ -772,11 +881,18 @@ export function ExperimentConfigSheet({
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">
+              {privateToolsCustom ? (
+                <p className="text-xs">
+                  사용자 지정 private_tools 선언(실행 파일 위치 등)이 있습니다. 이 화면에서 표시·변경할 수 없으며 저장해도
+                  그대로 유지됩니다.
+                </p>
+              ) : (
               <label className="flex items-center gap-2 font-medium text-sm">
                 <Checkbox checked={useSqlmap} onCheckedChange={(checked) => setUseSqlmap(checked === true)} />
                 <span>SQLMap 추가 점검 사용</span>
               </label>
-              {useSqlmap && (
+              )}
+              {useSqlmap && !privateToolsCustom && (
                 <div className="grid gap-2">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <Field>
@@ -886,7 +1002,7 @@ export function ExperimentConfigSheet({
               취소
             </Button>
           </SheetClose>
-          <Button form={formId} type="submit" disabled={saving}>
+          <Button form={formId} type="submit" disabled={saving || routesBlocked}>
             {saving ? "저장 중…" : isEdit ? "변경사항 저장" : "설정 저장하고 실행 준비"}
           </Button>
         </SheetFooter>
