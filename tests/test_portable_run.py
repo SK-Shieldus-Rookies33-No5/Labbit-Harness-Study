@@ -95,7 +95,11 @@ def test_portable_standalone_and_live_backup(tmp_path):
             )
             # Inject a purely synthetic reporting subject; no revalidation or query to any target.
             subject = _multi_result([("row", "writer", "/table")], run_id="job")
-            enriched = replace(result, vulnerabilities=subject.vulnerabilities)
+            # The injected rows were never assessed by a host, so the subject is reported as a
+            # run without tiers; a tier-aware writer refuses rows it could not have issued.
+            enriched = replace(
+                result, vulnerabilities=subject.vulnerabilities, assurance_policy=None
+            )
             reporter = TrafficReporter(traffic)
             rev = reporter(
                 enriched,

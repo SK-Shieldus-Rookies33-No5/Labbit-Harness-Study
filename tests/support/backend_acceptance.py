@@ -387,8 +387,9 @@ class BackendAcceptanceOfflineModel:
                                     {
                                         "call_id": items_call_id,
                                         "note": "Observed JSON response missing security headers",
-                                        "field": "/response/body/text",
-                                        "quote": "alpha",
+                                        # An absence claim cites the complete collection it
+                                        # is about; the host reads the stored headers itself.
+                                        "field": "/response/headers",
                                     }
                                 ],
                                 "remediation": "Add CSP, X-Content-Type-Options, X-Frame-Options.",

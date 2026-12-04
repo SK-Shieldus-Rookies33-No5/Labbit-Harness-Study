@@ -1069,6 +1069,11 @@ class IntegrityError(ValueError):
 
 def verified_xss_rows(run, workers, snapshots):
     """Select only same-worker deterministic verifier proof, never model prose."""
+    return sorted({(worker, call) for worker, call, _index in _xss_proofs(run, workers, snapshots)})
+
+
+def _xss_proofs(run, workers, snapshots):
+    """(worker_run_id, verifier_call_id, finding_index) of every accepted XSS proof."""
     rows = set()
     for artifact in workers.values():
         result = artifact.result
@@ -1180,12 +1185,19 @@ def verified_xss_rows(run, workers, snapshots):
                 for call_id in refs
             ):
                 continue
-            rows.add((artifact.worker_run_id, proof.verifier_call_id))
-    return sorted(rows)
+            rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
+    return rows
 
 
 def verified_file_download_rows(run, workers, snapshots):
     """Accept only a restored, same-worker HTTP chain attested by the built-in verifier."""
+    return sorted({
+        (worker, call) for worker, call, _index in _file_download_proofs(run, workers, snapshots)
+    })
+
+
+def _file_download_proofs(run, workers, snapshots):
+    """(worker_run_id, verifier_call_id, finding_index) of every accepted download proof."""
     rows = set()
     for artifact in workers.values():
         result, summary = artifact.result, artifact.summary
@@ -1271,8 +1283,92 @@ def verified_file_download_rows(run, workers, snapshots):
                 for call_id in ids
             ):
                 continue
-            rows.add((artifact.worker_run_id, proof.verifier_call_id))
-    return sorted(rows)
+            rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
+    return rows
+
+
+def _sqli_proofs(run, workers, snapshots):
+    """(worker_run_id, verifier_call_id, finding_index) of every sqli_verify PASS/FAIL whose
+    loop attestation still matches the accepted artifact: the verifier call and each cited
+    capture are successful calls of the same worker, every capture is stored under that
+    worker with a response, and every reference has a snapshot of this finding."""
+    rows = set()
+    for artifact in workers.values():
+        result, summary = artifact.result, artifact.summary
+        if (
+            summary is None
+            or result.run_id != artifact.worker_run_id
+            or summary.worker_run_id != artifact.worker_run_id
+            or summary.intent_id != artifact.intent_id
+        ):
+            continue
+        activities = [item for item in summary.tool_activities if item.status.value == "ok"]
+        positions = {item.call_id: index for index, item in enumerate(activities)}
+        by_id = {item.call_id: item for item in activities}
+        chains = {record.verifier_call_id for record in summary.sqli_chain_records}
+        for proof in result.verified_sqli_executions:
+            index, ids = proof.finding_index, proof.evidence_call_ids
+            verifier = by_id.get(proof.verifier_call_id)
+            if (
+                type(index) is not int
+                or not 0 <= index < len(result.findings)
+                or verifier is None
+                or verifier.tool_name != "sqli_verify"
+                or proof.verifier_call_id not in chains
+                or not ids
+            ):
+                continue
+            finding = result.findings[index]
+            if (
+                finding.check != "sqli"
+                or finding.verdict.value not in {"FAIL", "PASS"}
+                or finding.missing_evidence
+                or tuple(ref.call_id for ref in finding.evidence) != tuple(ids)
+            ):
+                continue
+            if any(
+                (activity := by_id.get(call_id)) is None
+                or activity.tool_name not in {"http_request", "http_send"}
+                or positions[call_id] >= positions[proof.verifier_call_id]
+                or (record := artifact.masked_transactions.get(call_id)) is None
+                or record.get("run_id") != artifact.worker_run_id
+                or record.get("transaction_id") != call_id
+                or record.get("response") is None
+                or (record.get("execution") or {}).get("error")
+                or (record.get("execution") or {}).get("timeout")
+                for call_id in ids
+            ):
+                continue
+            if not all(
+                any(
+                    snap.run_id == run
+                    and snap.worker_run_id == artifact.worker_run_id
+                    and snap.intent_id == artifact.intent_id
+                    and snap.call_id == call_id
+                    and snap.transaction_id == call_id
+                    and snap.finding_check == finding.check
+                    and snap.finding_target == finding.target
+                    for snap in snapshots
+                )
+                for call_id in ids
+            ):
+                continue
+            rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
+    return rows
+
+
+def specialist_proof_accepted(run, artifact, finding_index, verifier_call_id, snapshots):
+    """Whether the proof predicate of a specialist verifier accepts this finding occurrence.
+
+    The XSS and file-download predicates are the ones that write the settlement verifier
+    receipts (including the file-download call order); SQLi has the matching per-finding
+    check of its loop attestation. BOLA and blind SQLi have no per-finding proof yet."""
+    workers = {artifact.intent_id: artifact}
+    wanted = (artifact.worker_run_id, verifier_call_id, finding_index)
+    return any(
+        wanted in proofs(run, workers, snapshots)
+        for proofs in (_xss_proofs, _file_download_proofs, _sqli_proofs)
+    )
 
 
 def settled_objective_outcome(status, assessment, stop_reason):
@@ -1449,8 +1545,15 @@ class SettlementStore:
                 )
             return seq, disposition
 
-    def collect_outputs(self, run, criteria, workers, snapshots, coverage=None, contract=None):
+    def collect_outputs(
+        self, run, criteria, workers, snapshots, coverage=None, contract=None,
+        evidence_membership=None,
+    ):
         """Only explicitly declared public producers; never read a worker path or model log.
+
+        `evidence_membership` (tier-aware runs) is the host-pinned list of evidence IDs for the
+        evidence_inventory producer: the accepted collection, independent of which findings
+        cite it. None keeps the historical path, which lists this run's finding snapshots.
 
         `coverage` maps a coverage artifact to `(scope_hash, rows)` as computed by the engine.
         A coverage_ledger rule without an entry gets no receipt. `contract` maps a contract
@@ -1484,7 +1587,11 @@ class SettlementStore:
                 out = io.StringIO()
                 writer = csv.writer(out)
                 writer.writerow(rule.columns)
-                for sid in sorted({s.snapshot_id for s in snapshots if s.run_id == run}):
+                members = (
+                    {s.snapshot_id for s in snapshots if s.run_id == run}
+                    if evidence_membership is None else set(evidence_membership)
+                )
+                for sid in sorted(members):
                     writer.writerow([sid])
                 data = out.getvalue().encode()
                 self.receive(

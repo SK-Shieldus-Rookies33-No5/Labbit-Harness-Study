@@ -256,7 +256,11 @@ from base_harness.types import (
     require_dispatchable_coverage,
     to_jsonable,
 )
-from base_harness.verdict_tiers import policy_from_requirements
+from base_harness.verdict_tiers import (
+    host_family_for_intent,
+    policy_from_requirements,
+    rebind_assessments,
+)
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
     WorkerProfileDefinition,
@@ -2678,6 +2682,20 @@ class Harness:
                 raise PermissionRequestDenied("gate_unavailable")
             return True
 
+        # An explicit worker or scan selection gates on the effective (scoped) profiles; with
+        # both omitted every gate stays on whatever is installed.
+        run_gates = verifier_requirements(
+            None
+            if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
+            else snapshot.profiles
+        )
+        # Frozen with the run and published with its report (verdict tiers, assurance-1).
+        # Computed before the assembly branches: every engine this method builds, including the
+        # custom-tool one, admits findings under it.
+        assurance_policy = policy_from_requirements(
+            run_gates, contract_mode=self._contract_catalog is not None
+        )
+
         if self._custom_tools is not None:
             run_store = self._store
 
@@ -2727,6 +2745,7 @@ class Harness:
                 document_hashes=spec.document_hashes,
                 trusted_xss_verifiers=False,
                 trusted_file_download_verifiers=False,
+                assurance_policy=assurance_policy,
                 provider_keys=capture.keys if capture is not None else (),
                 extra_secrets=self._literal_secrets,
                 worker_profile_models=bound_profile_models,
@@ -2734,6 +2753,7 @@ class Harness:
             return _ResourceScopedEngine(
                 planner=planner,
                 worker=worker,
+                assurance_policy=assurance_policy,
                 model_capture=capture,
                 planner_executor=run_executor,
                 permission_gate=lambda requests, mapping=None: permission_gate(
@@ -3119,17 +3139,6 @@ class Harness:
                 )) is not None else None
             )
         )
-        # An explicit worker or scan selection gates on the effective (scoped) profiles; with
-        # both omitted every gate stays on whatever is installed.
-        run_gates = verifier_requirements(
-            None
-            if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
-            else snapshot.profiles
-        )
-        # Frozen with the run and published with its report (verdict tiers, assurance-1).
-        assurance_policy = policy_from_requirements(
-            run_gates, contract_mode=self._contract_catalog is not None
-        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
@@ -3395,8 +3404,11 @@ class _ResourceScopedEngine(ExplorationEngine):
         permission_approval_mode: str = "interactive",
         model_capture: ExchangeCapture | None = None,
         contract_runner: ContractRunner | None = None,
-        assurance_policy: AssurancePolicy | None = None,
+        assurance_policy: AssurancePolicy,
     ) -> None:
+        if not isinstance(assurance_policy, AssurancePolicy):
+            # Every engine the application assembles is tier-aware; there is no legacy default.
+            raise TypeError("an application engine requires its frozen assurance policy")
         super().__init__(
             planner,
             worker,
@@ -3824,6 +3836,8 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
         final_text=text(result.final_text),
         findings=findings,
         error=text(result.error),
+        # Masking is a host rewrite of the stored claim: carry each assessment's binding over.
+        assessments=rebind_assessments(result.findings, findings, result.assessments),
     )
 
 
@@ -4369,6 +4383,14 @@ class _LoopIntentWorker:
                         run_id=worker_run_id,
                         capability_digest=self._snapshot.digest,
                         boundary=worker_boundary,
+                        # Family of the host-assigned work (profile, selected candidate,
+                        # declared chain): a renamed check cannot leave its family.
+                        host_family=host_family_for_intent(
+                            profile_id=intent.profile_id,
+                            candidate_id=intent.candidate_id,
+                            bola_candidate_id=intent.bola_candidate_id,
+                            xss_chain=intent.xss_chain,
+                        ),
                     ),
                     known_secrets(),
                 )

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from base_harness.types import (
-    ASSURANCE_TIERS,
     EngineRunResult,
     EvidenceSnapshot,
     Finding,
@@ -17,7 +16,13 @@ from base_harness.types import (
     VulnerabilityRecord,
     freeze_mapping,
 )
-from base_harness.verdict_tiers import ABSENCE_CONTAINER, public_policy, read_assurance_tier
+from base_harness.verdict_tiers import (
+    ABSENCE_CONTAINER,
+    impact_is_bound,
+    public_policy,
+    read_assurance_tier,
+    tier_matrix,
+)
 
 FAIL_TALLY_LABEL = "FAIL 판정 수 (Finding verdict 집계)"
 
@@ -150,7 +155,9 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
     groups: dict[str, list[dict[str, str]]] = {"confirmed": [], "potential": []}
     tiered = result.assurance_policy is not None
     if tiered:
-        # Tier-aware runs: only a specialist-verified FAIL confirms an impact.
+        # Tier-aware runs: an impact is confirmed only when its own assertion has a witness
+        # independent of the reporting prose: the specialist verifier attested that exact
+        # text (the claim digest covers it) and the stored HTTP evidence is linked.
         groups["assessed"] = []
     for vuln in result.vulnerabilities:
         f = vuln.finding
@@ -163,7 +170,9 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
         ):
             key = (
                 "assessed"
-                if tiered and read_assurance_tier(vuln) != "specialist_verifier"
+                if tiered and not (
+                    impact_is_bound(f, vuln.assessment) and linked_http_evidence(result, vuln)
+                )
                 else "confirmed"
             )
             groups[key].append({
@@ -238,20 +247,24 @@ def assurance_tally(result: EngineRunResult) -> dict[str, Any] | None:
     """Tier counts of a tier-aware run; None for a run written before tiers (no new keys).
 
     `confirmed_findings` keeps its legacy meaning (every FAIL verdict). `by_assurance` is the
-    finding-tier x verdict matrix; its cells sum to the number of finding rows. Contract items
-    are not finding rows and are counted only under `summary.contract`.
+    finding-tier x verdict matrix over exactly the four issued tiers; its cells sum to the
+    number of finding rows. The reader-only `not_recorded` state is never written: a
+    tier-aware result whose record has no assessment, or an impossible verdict/tier pair, is
+    refused. Contract items are not finding rows and are counted only under
+    `summary.contract`.
     """
     policy = result.assurance_policy
     if policy is None:
         return None
-    matrix: dict[str, dict[str, int]] = {
-        tier: {verdict.value: 0 for verdict in Verdict} for tier in ASSURANCE_TIERS
-    }
+    if any(vuln.assessment is None for vuln in result.vulnerabilities):
+        raise ValueError("tier-aware result holds a finding without a host assessment")
+    matrix = tier_matrix(
+        (vuln.assessment.assurance_tier, vuln.finding.verdict.value)
+        for vuln in result.vulnerabilities
+    )
     confirmed = disputed = llm_failures = 0
     for vuln in result.vulnerabilities:
         tier = read_assurance_tier(vuln)
-        row = matrix.setdefault(tier, {verdict.value: 0 for verdict in Verdict})
-        row[vuln.finding.verdict.value] += 1
         if vuln.finding.verdict is not Verdict.FAIL:
             continue
         if tier == "specialist_verifier":
@@ -325,8 +338,12 @@ def assessment_detail_lines(vuln: VulnerabilityRecord, cell: Callable[[str], str
         lines.append(f"관측 형태: `{assessment.observation_form}`{absence}")
     anchors = assessment.derived_scope.get("anchors") or ()
     if anchors:
+        # The opaque context handle tells two authorized contexts on one resource apart.
         scope = "; ".join(
-            cell(f"{a.get('method', '')} {a.get('origin', '')}{a.get('path', '')}".strip())
+            cell(
+                f"{a.get('method', '')} {a.get('origin', '')}{a.get('path', '')}".strip()
+                + (f" [문맥 {a['context_ref']}]" if a.get("context_ref") else "")
+            )
             for a in anchors
         )
         claim = assessment.derived_scope.get("claim_scope", "")

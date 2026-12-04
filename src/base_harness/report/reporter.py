@@ -34,6 +34,7 @@ from base_harness.types import (
     freeze_mapping,
     to_jsonable,
 )
+from base_harness.verdict_tiers import bind_public_assurance, public_state_view
 
 from .exporter import (
     _contract_lines,
@@ -727,10 +728,16 @@ def _render_revision_json(
     if payload.get("contract") is not None:
         # Contract runs only: the separate contract tally, as in the initial export.
         payload["summary"]["contract"] = contract_tally(payload["contract"])
-    if (tally := assurance_tally(result)) is not None:
+    tally = assurance_tally(result)
+    if tally is not None:
         # Tier-aware runs only; confirmed_findings keeps its legacy FAIL-verdict meaning.
         payload["summary"].update(tally)
-    return json.dumps(sanitize_output(payload), indent=2, ensure_ascii=False) + "\n"
+    payload = sanitize_output(payload)
+    if tally is not None:
+        # Same public projection and binding as the initial export.
+        payload["state"] = public_state_view(payload["state"])
+        bind_public_assurance(payload)
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
 def _render_workflow_lines(outcome: VulnerabilityEvidenceOutcome) -> list[str]:

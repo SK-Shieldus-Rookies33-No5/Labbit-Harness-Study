@@ -129,6 +129,7 @@ from base_harness.types import (
     require_dispatchable_coverage,
     to_jsonable,
 )
+from base_harness.verdict_tiers import accepted_evidence_ids
 from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import xss_workflow_issue
 
@@ -298,7 +299,9 @@ class ExplorationEngine:
         # Host contract checks: the frozen catalog plus a durable-row reader injected by the
         # assembly layer (the engine never imports the traffic store).
         self._contract_runner = contract_runner
-        # Published with the result; the tier of each finding comes from its worker's loop.
+        # Frozen admission policy of a tier-aware run, published with the result. Each finding
+        # occurrence is finalized against it when the worker's artifact is recorded. None is the
+        # legacy engine (direct construction): worker findings are published as they are.
         self._assurance_policy = assurance_policy
         self._monotonic = monotonic
         self._capability_digest = capability_digest
@@ -409,6 +412,10 @@ class ExplorationEngine:
         except Exception:
             return False, {"reason_code": "gate_error"}, False
 
+    @property
+    def assurance_policy(self) -> AssurancePolicy | None:
+        return self._assurance_policy
+
     def run(
         self,
         spec: ObjectiveSpec | str,
@@ -511,13 +518,14 @@ class ExplorationEngine:
                     on_event(record)
                 return record
 
-        acc = _RunAccumulator(effective_run_id, objective_spec)
+        acc = _RunAccumulator(effective_run_id, objective_spec, self._assurance_policy)
         state_lock = Lock()
 
         def notify_state() -> None:
             if on_state is not None:
                 with state_lock:
-                    snapshot_state = acc.build_state()
+                    # Observers get the public view: finalized findings only.
+                    snapshot_state = acc.build_public_state()
                     vulns = tuple(acc.vulnerabilities)
                     snaps = tuple(acc.snapshots)
                     active = tuple(sorted(acc.active_intent_ids))
@@ -1386,6 +1394,12 @@ class ExplorationEngine:
                 }
         settlement_store.collect_outputs(
             effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
+            # Tier-aware runs pin the evidence inventory to the accepted collection, so a
+            # report-only finding row cannot add to or remove from a settlement receipt.
+            evidence_membership=(
+                None if self._assurance_policy is None
+                else accepted_evidence_ids(acc.worker_artifacts)
+            ),
             contract=(
                 None if contract_evaluation is None else {
                     artifact: (contract_evaluation.catalog.sha256, rows)
@@ -1416,10 +1430,12 @@ class ExplorationEngine:
             objective=objective_spec,
             status=final_status,
             stop_reason=final_reason,
-            state=final_state,
+            # Published views carry finalized findings only; the workers' own findings stayed
+            # with the accumulator as the private settlement input.
+            state=acc.build_public_state(),
             vulnerabilities=tuple(acc.vulnerabilities),
             evidence_snapshots=tuple(acc.snapshots),
-            worker_artifacts=dict(acc.worker_artifacts),
+            worker_artifacts=acc.public_worker_artifacts(),
             skipped_intent_ids=tuple(acc.skipped_intent_ids),
             started_at=started_at,
             ended_at=ended_at,
@@ -2441,6 +2457,12 @@ class ExplorationEngine:
                 continue
 
             summary = _ensure_summary(item, artifact, round_index)
+            if (
+                self._assurance_policy is not None
+                and summary.findings != artifact.result.findings
+            ):
+                # A summary cannot introduce findings its worker result does not hold.
+                summary = replace(summary, findings=artifact.result.findings)
             made_progress = acc.record_summary(item, summary, artifact.masked_transactions)
             if summary.progressed is not made_progress:
                 summary = replace(summary, progressed=made_progress)

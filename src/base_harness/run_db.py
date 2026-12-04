@@ -158,6 +158,18 @@ def _validate_json_verdict(doc, decision, outcome):
             embedded.get(key) != decision.get(key) for key in _VERDICT_KEYS
         ):
             raise ValueError("embedded settlement does not match the selected decision")
+    # Wherever the selected verdict is verified, so is the assurance data stated beside it.
+    _validate_json_assurance(doc)
+
+
+def _validate_json_assurance(doc, *, check_binding=True):
+    """Reject impossible verdict/tier pairs, an inconsistent tier summary and (for a document
+    that still carries the settlement it was bound to) a broken assurance binding.
+
+    A historical publication carries no assurance data and passes unchanged."""
+    from base_harness.verdict_tiers import validate_public_assurance
+
+    validate_public_assurance(doc, check_binding=check_binding)
 
 
 def _validate_markdown_verdict(content, decision, outcome):
@@ -1109,6 +1121,9 @@ def _decode_public_run_result(doc, run, path):
 
     if doc["run_id"] != run:
         raise ValueError("wrong report run")
+    # The decoder never rebuilds a finding and its assessment independently of each other.
+    # The binding itself is checked by the callers, against the settlement the bytes embed.
+    _validate_json_assurance(doc, check_binding=False)
     for row in doc["state"].get("summaries", []):
         row.setdefault("final_text", "")
     doc.update(
@@ -1541,6 +1556,7 @@ class RunDB:
         if not 0 <= revision <= 9999 or meta["revision"] != revision or meta["run_id"] != run:
             raise ValueError("invalid revision metadata")
         record = _bounded(json.dumps(meta, ensure_ascii=False).encode(), MAX_EVENT)
+        _validate_json_assurance(json.loads(json_bytes))
         with self._v2_write() as db:
             self.identity(db, run)
             (head,) = db.execute("SELECT head FROM archive").fetchone()
@@ -1588,6 +1604,22 @@ class RunDB:
         run = result.run_id
         if self.history(run):
             return
+        policy = getattr(result, "assurance_policy", None)
+        tiered = {}
+        if policy is not None:
+            # A tier-aware run keeps its frozen policy on the abbreviated publication and says
+            # that the finding detail is not in this document, with the counts it leaves out.
+            from base_harness.verdict_tiers import FINDING_DETAIL_KEY, public_policy
+
+            tiered = {
+                "assurance_policy": public_policy(policy),
+                FINDING_DETAIL_KEY: {
+                    "available": False,
+                    "reason": "terminal_accounting_summary",
+                    "recorded_vulnerabilities": len(result.vulnerabilities),
+                    "recorded_evidence_snapshots": len(result.evidence_snapshots),
+                },
+            }
         doc = sanitize_output(
             {
                 "schema_version": "base-harness-export-1",
@@ -1606,8 +1638,13 @@ class RunDB:
                 "started_at": result.started_at,
                 "ended_at": result.ended_at,
                 "error": result.error,
+                **tiered,
             }
         )
+        if tiered:
+            from base_harness.verdict_tiers import bind_public_assurance
+
+            bind_public_assurance(doc)
         diagnostics = []
         for key in ("rounds_started", "rounds_decided"):
             if key in doc:
@@ -1634,6 +1671,8 @@ class RunDB:
                 "note": "Terminal accounting summary",
                 "vulnerabilities_count": 0,
                 "evidence_snapshots_count": 0,
+                # Counts above describe this document; the detail itself was not published.
+                **({"finding_detail": "unavailable"} if tiered else {}),
             },
             json.dumps(doc, ensure_ascii=False).encode() + b"\n",
             (
@@ -1907,6 +1946,7 @@ class RunDB:
                 raise ValueError("report exceeds read limit")
             validate_revision_traffic_schema(db)
             doc = json.loads(row[0])
+            _validate_json_assurance(doc)
             ref = (doc.get("settlement") or {}).get("id")
             decision = db.execute(
                 "SELECT body FROM decisions WHERE run=? AND id=CASE WHEN ? THEN "

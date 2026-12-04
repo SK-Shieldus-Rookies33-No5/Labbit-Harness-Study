@@ -44,7 +44,12 @@ from base_harness.types import (
     VulnerabilityRecord,
     to_jsonable,
 )
-from base_harness.verdict_tiers import public_assessment, public_policy
+from base_harness.verdict_tiers import (
+    bind_public_assurance,
+    public_assessment,
+    public_policy,
+    public_state_view,
+)
 
 from .summary import (
     FAIL_TALLY_LABEL,
@@ -497,6 +502,10 @@ def render_report_json(
     _validate_run_isolation(result)
     summary = summarize_findings(result)
     public_state = mask_export_mapping(result.state)
+    if result.assurance_policy is not None:
+        # Tier-aware runs publish explicit public fields only: a derived proof record or a
+        # field added later stays out. Runs written before tiers keep their bytes.
+        public_state = public_state_view(public_state)
     for item in public_state["summaries"]:
         item.pop("final_text", None)
     payload = {
@@ -558,7 +567,12 @@ def render_report_json(
         # Tier-aware runs only. confirmed_findings stays the legacy FAIL-verdict alias; the
         # tier breakdown is added beside it. The top-level policy is what a reader restores.
         payload["summary"].update(tally)
+        # The three verdict totals, as in the detailed revision (summary.verdicts).
+        payload["summary"]["verdicts"] = dict(summary.verdict_counts)
         payload["assurance_policy"] = public_policy(result.assurance_policy)
+        # Binds the policy and every public assessment of this document together; checked on
+        # publish and wherever the selected verdict is read.
+        bind_public_assurance(payload)
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 

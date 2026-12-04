@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -52,7 +52,7 @@ from base_harness.types import (
     VerifiedSqliExecution,
     VerifiedXssExecution,
 )
-from base_harness.verdict_tiers import assess_finding
+from base_harness.verdict_tiers import assess_finding, claim_digest, effective_finding
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
@@ -144,6 +144,8 @@ class _RunState:
     messages: list[Message]
     scan_check: str = ""
     scan_target: str = ""
+    # Specialist family of the host-assigned work (verdict_tiers.host_family_for_intent).
+    host_family: str = ""
     steps: int = 0
     tool_calls: int = 0
     findings: list[Finding] = field(default_factory=list)
@@ -231,6 +233,7 @@ class AgentLoop:
         scan_check: str = "",
         scan_target: str = "",
         boundary: str | None = None,
+        host_family: str = "",
     ) -> RunResult:
         """모델·도구 실패를 결과에 담고 실행 종료 이벤트를 남긴다."""
         if boundary is not None and (
@@ -246,6 +249,7 @@ class AgentLoop:
             run_id=run_id if run_id is not None else uuid4().hex,
             scan_check=scan_check,
             scan_target=scan_target,
+            host_family=host_family,
             boundary=boundary if boundary is not None else uuid4().hex[:16],
             messages=[
                 Message(role="system", content=self._system_prompt),
@@ -815,7 +819,9 @@ class AgentLoop:
             if self._trusted_file_download_verifiers and self._verified_file_download_execution(
                 state, call, result, finding
             ):
-                attested = True
+                # The settlement record is unchanged; the badge also needs the call order the
+                # per-finding settlement predicate requires.
+                attested = self._file_download_order_ok(state, call.arguments["transaction_ids"])
                 state.verified_file_download_executions.append(
                     VerifiedFileDownloadExecution(
                         verifier_call_id=call.id,
@@ -825,26 +831,56 @@ class AgentLoop:
                 )
             if self._trusted_sqli_verifier is not None:
                 attested = self._attest_sqli(state, call, result, finding) or attested
+            published = finding
             if self._assurance_policy is not None:
-                # The worker's finding stays the settlement input; the assessment decides what
-                # is published (`verdict_tiers.effective_finding`).
-                state.assessments.append(
-                    assess_finding(
-                        proposed,
-                        policy=self._assurance_policy,
-                        producer_tool=call.name,
-                        producer_call_id=call.id,
-                        worker_run_id=state.run_id,
-                        finding_index=len(state.findings),
-                        host_check=state.scan_check,
-                        verifier_attested=attested,
-                        successful_calls=state.successful_tool_names,
-                        evidence_lookup=self._evidence_lookup,
-                    )
+                # The worker's finding stays the private settlement input. Events and every
+                # later public copy carry the finding as assessed; the engine finalizes it again
+                # against the accepted artifact and can only keep or lower it.
+                assessment = assess_finding(
+                    proposed,
+                    policy=self._assurance_policy,
+                    producer_tool=call.name,
+                    producer_call_id=call.id,
+                    worker_run_id=state.run_id,
+                    finding_index=len(state.findings),
+                    host_check=state.scan_check,
+                    host_family=state.host_family,
+                    verifier_attested=attested,
+                    # A finding carried on an error, blocked, timed-out or synthetic output,
+                    # or on a result that is not this call's own, is never admitted.
+                    producer_succeeded=(
+                        result.status is ToolStatus.OK
+                        and not result.synthetic
+                        and result.call_id == call.id
+                        and result.name == call.name
+                    ),
+                    successful_calls=state.successful_tool_names,
+                    evidence_lookup=self._evidence_lookup,
                 )
+                if finding is not proposed:
+                    # Contract admission already rewrote the stored finding; bind to that one.
+                    assessment = replace(assessment, claim_digest=claim_digest(finding))
+                state.assessments.append(assessment)
+                published = effective_finding(finding, assessment)
             state.findings.append(finding)
-            self._sink.emit(EventType.FINDING, call_id=call.id, finding=finding)
+            self._sink.emit(EventType.FINDING, call_id=call.id, finding=published)
         return result
+
+    @staticmethod
+    def _file_download_order_ok(state: _RunState, ids: list[str]) -> bool:
+        """The call order settlement requires of an attested download chain: baseline before
+        a candidate finder, the finder before a plan, every later probe after that plan."""
+        names = list(state.successful_tool_names.items())
+        positions = {call_id: index for index, (call_id, _name) in enumerate(names)}
+        finders = [i for i, (_c, name) in enumerate(names)
+                   if name == "file_download_find_candidates"]
+        plans = [i for i, (_c, name) in enumerate(names) if name == "file_download_plan"]
+        return all(call_id in positions for call_id in ids) and any(
+            finder < plan
+            and positions[ids[0]] < finder
+            and all(positions[call_id] > plan for call_id in ids[1:])
+            for finder in finders for plan in plans
+        )
 
     def _attest_sqli(
         self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding

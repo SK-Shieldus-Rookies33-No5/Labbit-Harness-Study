@@ -11,9 +11,10 @@ from urllib.parse import parse_qs, urlsplit
 from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
-from base_harness.settlement import clean_tool_activities
+from base_harness.settlement import clean_tool_activities, specialist_proof_accepted
 from base_harness.types import (
     ActivityRecord,
+    AssurancePolicy,
     BolaApiCandidate,
     DiscoveredAsset,
     E2EObservation,
@@ -40,7 +41,11 @@ from base_harness.types import (
     merge_e2e_observations,
     to_jsonable,
 )
-from base_harness.verdict_tiers import effective_finding
+from base_harness.verdict_tiers import (
+    effective_finding,
+    finalize_assessment,
+    host_family_for_intent,
+)
 
 
 def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
@@ -222,8 +227,19 @@ def unconfirmed_required_work(spec, artifacts, incomplete_work):
 class _RunAccumulator:
     """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
 
-    def __init__(self, run_id: str, spec: ObjectiveSpec) -> None:
+    def __init__(
+        self, run_id: str, spec: ObjectiveSpec, assurance_policy: AssurancePolicy | None = None
+    ) -> None:
         self.run_id = run_id
+        # Tier-aware run when set: every finding occurrence is finalized here before it is
+        # recorded, and the public state carries only finalized findings. None is the legacy
+        # engine, which publishes worker findings as they are and no tier data.
+        self.assurance_policy = assurance_policy
+        # Finalized findings in recording order, and per worker (public views only). The
+        # worker's own findings stay in `findings`, `summaries` and `worker_artifacts`: they
+        # are the private input of settlement, coverage and planning.
+        self.public_findings: list[Finding] = []
+        self._public_worker_findings: dict[tuple[str, str], tuple[Finding, ...]] = {}
         self.round_index = 0
         self.steps_used = 0
         self.tool_calls_used = 0
@@ -611,14 +627,79 @@ class _RunAccumulator:
     ) -> list[VulnerabilityRecord]:
         created: list[VulnerabilityRecord] = []
         intent_node = f"intent:{intent.id}"
-        # Tier-aware workers return one assessment per finding. The worker's own finding stays
-        # in the planner/settlement-facing state; the published record carries the effective one.
-        assessments = artifact.result.assessments
-        aligned = len(assessments) == len(artifact.result.findings)
+        policy = self.assurance_policy
+        candidates = artifact.result.assessments
+        finalized: list[Finding] = []
+        host_family = host_family_for_intent(
+            profile_id=intent.profile_id,
+            candidate_id=intent.candidate_id,
+            bola_candidate_id=intent.bola_candidate_id,
+            xss_chain=intent.xss_chain,
+        )
+        summary = artifact.summary
+        ok_calls = {
+            activity.call_id: activity.tool_name
+            for activity in (summary.tool_activities if summary is not None else ())
+            if activity.status is ToolStatus.OK
+        }
+        citable = set(summary.evidence_ids) if summary is not None else set()
         for idx, proposed in enumerate(artifact.result.findings):
+            # The worker's own finding: private input of settlement, coverage and planning.
             self.findings.append(proposed)
-            assessment = assessments[idx] if aligned else None
+
+            # Snapshots are built first; finalization reads only them and host-owned records.
+            finding_snaps: list[EvidenceSnapshot] = []
+            for ref in proposed.evidence:
+                tx = artifact.masked_transactions.get(ref.call_id)
+                snap = EvidenceSnapshot(
+                    snapshot_id=f"snap-{artifact.worker_run_id[:8]}-{len(self.snapshots) + 1}",
+                    run_id=self.run_id,
+                    intent_id=intent.id,
+                    worker_run_id=artifact.worker_run_id,
+                    call_id=ref.call_id,
+                    transaction_id=ref.call_id if tx is not None else "",
+                    finding_check=proposed.check,
+                    finding_target=proposed.target,
+                    note=ref.note,
+                    field=ref.field,
+                    quote=ref.quote,
+                    masked_transaction=copy.deepcopy(dict(tx)) if tx is not None else {},
+                )
+                self.snapshots.append(snap)
+                finding_snaps.append(snap)
+
+            assessment = None
+            if policy is not None:
+                # A candidate is taken by ordinal only; finalization binds it to this exact
+                # occurrence and claim. A missing or misaligned one is REVIEW, never the raw
+                # proposal.
+                candidate = candidates[idx] if idx < len(candidates) else None
+                assessment = finalize_assessment(
+                    proposed,
+                    candidate,
+                    policy=policy,
+                    worker_run_id=artifact.worker_run_id,
+                    finding_index=idx,
+                    host_family=host_family,
+                    records={
+                        snap.call_id: snap.masked_transaction
+                        for snap in finding_snaps if snap.transaction_id
+                    },
+                    call_tools=ok_calls or None,
+                    successful_calls=(
+                        {c: t for c, t in ok_calls.items() if c in citable} if ok_calls else None
+                    ),
+                    specialist_proof=(
+                        getattr(candidate, "assurance_tier", None) == "specialist_verifier"
+                        and specialist_proof_accepted(
+                            self.run_id, artifact, idx, candidate.producer_call_id,
+                            self.snapshots,
+                        )
+                    ),
+                )
             finding = effective_finding(proposed, assessment)
+            finalized.append(finding)
+            self.public_findings.append(finding)
             finding_node = f"finding:{artifact.worker_run_id}:{idx}"
             self._add_node(
                 ExplorationNode(
@@ -629,26 +710,6 @@ class _RunAccumulator:
                 )
             )
             self._add_edge(intent_node, finding_node, "reported")
-
-            finding_snaps: list[EvidenceSnapshot] = []
-            for ref in finding.evidence:
-                tx = artifact.masked_transactions.get(ref.call_id)
-                snap = EvidenceSnapshot(
-                    snapshot_id=f"snap-{artifact.worker_run_id[:8]}-{len(self.snapshots) + 1}",
-                    run_id=self.run_id,
-                    intent_id=intent.id,
-                    worker_run_id=artifact.worker_run_id,
-                    call_id=ref.call_id,
-                    transaction_id=ref.call_id if tx is not None else "",
-                    finding_check=finding.check,
-                    finding_target=finding.target,
-                    note=ref.note,
-                    field=ref.field,
-                    quote=ref.quote,
-                    masked_transaction=copy.deepcopy(dict(tx)) if tx is not None else {},
-                )
-                self.snapshots.append(snap)
-                finding_snaps.append(snap)
 
             status = {
                 Verdict.FAIL: VulnerabilityStatus.OPEN,
@@ -670,7 +731,53 @@ class _RunAccumulator:
                 record = replace(record, revalidation_status=reval.status)
             self.vulnerabilities.append(record)
             created.append(record)
+        self._public_worker_findings[(intent.id, artifact.worker_run_id)] = tuple(finalized)
         return created
+
+    def public_worker_findings(self, intent_id: str, worker_run_id: str) -> tuple[Finding, ...]:
+        """Finalized findings of one worker; empty until its findings were recorded."""
+        return self._public_worker_findings.get((intent_id, worker_run_id), ())
+
+    def build_public_state(self) -> ExplorationState:
+        """The state every public view reads (status API, exports, archive).
+
+        A tier-aware run publishes finalized findings only: `findings` and each summary's
+        `findings` are the same occurrences as the vulnerability records. A summary finding
+        that is not a finding of its worker's result is not published. A legacy run publishes
+        `build_state()` unchanged."""
+        state = self.build_state()
+        if self.assurance_policy is None:
+            return state
+        return replace(
+            state,
+            findings=tuple(self.public_findings),
+            summaries=tuple(
+                replace(
+                    item,
+                    findings=self.public_worker_findings(item.intent_id, item.worker_run_id),
+                )
+                for item in state.summaries
+            ),
+        )
+
+    def public_worker_artifacts(self) -> dict[str, WorkerExecutionArtifact]:
+        """Worker artifacts as published with the result: finalized findings only.
+
+        The private artifacts (the settlement input) are left as they are."""
+        if self.assurance_policy is None:
+            return dict(self.worker_artifacts)
+        published: dict[str, WorkerExecutionArtifact] = {}
+        for intent_id, artifact in self.worker_artifacts.items():
+            findings = self.public_worker_findings(artifact.intent_id, artifact.worker_run_id)
+            published[intent_id] = replace(
+                artifact,
+                result=replace(artifact.result, findings=findings),
+                summary=(
+                    None if artifact.summary is None
+                    else replace(artifact.summary, findings=findings)
+                ),
+            )
+        return published
 
     def build_state(self) -> ExplorationState:
         return ExplorationState(

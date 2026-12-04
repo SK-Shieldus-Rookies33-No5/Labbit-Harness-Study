@@ -875,6 +875,7 @@ class RunManager:
 
             engine = self._factory(entry.objective, entry.run_dir)
             with entry.lock:
+                entry.assurance_policy = getattr(engine, "assurance_policy", None)
                 setup = entry.engine_setup
                 entry.engine_setup = None
             if setup is not None and not entry.cancel_token.is_cancelled():
@@ -1044,6 +1045,7 @@ class RunManager:
                     started_at=entry.started_at,
                     ended_at=ended,
                     error=entry.error,
+                    assurance_policy=entry.assurance_policy,
                 )
                 RunDB(entry.events_path).publish_summary(entry.result)
         finally:
