@@ -2281,6 +2281,52 @@ class UiJobService:
             self._provider_keys.pop(provider["provider_id"], None)
             return self._key_status(provider)
 
+    def _declared_routes(self, job_id: str) -> dict[str, Any]:
+        """Raw (un-resolved) provider route per role, as written in the stored job file.
+
+        Mirrors the config layer of `resolve_provider_selections` (the UI has no CLI layer):
+        a role file wins over `provider_file`. Unreadable files yield no routes (no cached key).
+        """
+        path = self._experiments_dir / f"{job_id}.json"
+        try:
+            if path.is_symlink():
+                return {}
+            raw = json.loads(path.read_bytes().decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        routes: dict[str, Any] = {}
+        for role in ("planner", "worker"):
+            value = raw.get(f"{role}_provider_file")
+            routes[role] = value if value is not None else raw.get("provider_file")
+        routes["judge"] = raw.get("judge_provider_file")
+        profiles = raw.get("worker_profile_provider_files")
+        if isinstance(profiles, Mapping):
+            for pid, value in profiles.items():
+                routes[f"profile:{pid}"] = value
+        return routes
+
+    def _declared_key_for(self, declared: Any, selected: Path | str | None) -> str | None:
+        """The cached catalog key for a selected provider, judged by its DECLARED route.
+
+        `selected` comes from `ExperimentConfig`, whose relative paths are already resolved, so
+        a symlinked alias (outside or inside the provider folder) pointing at
+        `<providers>/<id>.json` would look canonical. The raw declared value is therefore checked
+        with the same un-resolved walk as the edit guard (`_route_issue`): any alias, external,
+        missing or unavailable route gets no cached key, and the declared route must still resolve
+        to the selected file.
+        """
+        if declared is None or selected is None:
+            return None
+        catalog = provider_catalog_ids(self._providers_dir)
+        if _route_issue(self._experiments_dir, declared, self._providers_dir, catalog) is not None:
+            return None
+        stored = _resolve_stored_path(self._experiments_dir, declared)
+        if stored is None or stored.resolve() != Path(selected).resolve():
+            return None
+        return self._runtime_key_for(selected)
+
     def _runtime_key_for(self, provider_file: Path | str | None) -> str | None:
         """The cached key of the catalog entry this file IS, or None.
 
@@ -2686,12 +2732,13 @@ class UiJobService:
                 )
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
+                declared = self._declared_routes(safe_job)
                 planner_key = (
-                    self._runtime_key_for(selections["planner"][1])
+                    self._declared_key_for(declared.get("planner"), selections["planner"][1])
                     if api_key is None else None
                 )
                 worker_key = (
-                    self._runtime_key_for(selections["worker"][1])
+                    self._declared_key_for(declared.get("worker"), selections["worker"][1])
                     if api_key is None else None
                 )
                 worker_provider_path = selections.worker[1]
@@ -2704,7 +2751,9 @@ class UiJobService:
                     profile_key = (
                         api_key
                         if api_key is not None and same_worker_provider
-                        else self._runtime_key_for(profile_path)
+                        else self._declared_key_for(
+                            declared.get(f"profile:{profile_id}"), profile_path
+                        )
                     )
                     if profile_key is not None:
                         profile_keys[profile_id] = profile_key
@@ -2717,7 +2766,7 @@ class UiJobService:
                         if api_key is not None
                         and worker_provider_path is not None
                         and judge_path.resolve() == worker_provider_path.resolve()
-                        else self._runtime_key_for(judge_path)
+                        else self._declared_key_for(declared.get("judge"), judge_path)
                     )
                     if judge_path is not None else None
                 )

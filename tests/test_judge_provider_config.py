@@ -467,7 +467,9 @@ def test_judge_credential_note_names_both_sources_and_no_secret(tmp_path):
     assert "no key value is recorded" in note
 
 
-def _start_capturing_judge_key(tmp_path, monkeypatch, judge_route: str) -> dict[str, Any]:
+def _start_capturing_judge_key(
+    tmp_path, monkeypatch, judge_route: str, provider_route: str = "../providers/main.json"
+) -> dict[str, Any]:
     """Start a UI job whose judge route is `judge_route`; return the kwargs the start passed."""
     _providers(tmp_path)
     for name in ("FIXTURE_API_KEY", "JUDGE_FIXTURE_KEY"):
@@ -476,7 +478,7 @@ def _start_capturing_judge_key(tmp_path, monkeypatch, judge_route: str) -> dict[
     _json(tmp_path / "providers" / "judge.txt", {**JUDGE_PROVIDER, "model": "impostor"})
     _json(_job_path(tmp_path, "k"), {
         "schema_version": "experiment-1", "name": "k", "objective": "Audit {base_url}/",
-        "target": TARGET, "provider_file": "../providers/main.json",
+        "target": TARGET, "provider_file": provider_route,
         "judge_provider_file": judge_route,
     })
     captured: dict[str, Any] = {}
@@ -565,3 +567,32 @@ def test_ui_put_rejects_a_judge_id_whose_provider_became_invalid(tmp_path):
         # Create applies the same catalog check.
         status, out = _create(srv, "fresh", judge_provider_id="other")
         assert status == 400 and not _job_path(tmp_path, "fresh").exists()
+
+
+@pytest.mark.parametrize("alias_kind", ["in_providers", "external"])
+def test_ui_start_never_gives_cached_key_to_a_symlinked_alias_of_a_catalog_file(
+    tmp_path, monkeypatch, alias_kind
+):
+    # The alias resolves to the valid catalog file providers/judge.json, so the resolved path
+    # in ExperimentConfig looks canonical; only the declared route reveals the symlink.
+    if alias_kind == "in_providers":
+        alias, route = tmp_path / "providers" / "judge-alias.json", "../providers/judge-alias.json"
+    else:
+        alias, route = tmp_path / "elsewhere" / "judge.json", "../elsewhere/judge.json"
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    alias.symlink_to(tmp_path / "providers" / "judge.json")
+    captured = _start_capturing_judge_key(tmp_path, monkeypatch, route)
+    assert captured["judge"] == ("config", (tmp_path / "providers" / "judge.json").resolve())
+    assert captured["judge_api_key_override"] is None
+    assert captured["worker_api_key_override"] == "dummy-main-cached-key"
+
+
+def test_ui_start_never_gives_cached_key_to_a_symlinked_worker_route(tmp_path, monkeypatch):
+    # The same lookup serves every role: a symlinked worker route gets no cached key either.
+    (tmp_path / "elsewhere").mkdir(parents=True)
+    (tmp_path / "elsewhere" / "main.json").symlink_to(tmp_path / "providers" / "main.json")
+    captured = _start_capturing_judge_key(
+        tmp_path, monkeypatch, "../providers/judge.json", "../elsewhere/main.json"
+    )
+    assert captured["worker_api_key_override"] is None
+    assert captured["judge_api_key_override"] == "dummy-judge-cached-key"
