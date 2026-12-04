@@ -481,9 +481,88 @@ def test_invalid_historical_preset_is_reported_sanitized_and_not_runnable(tmp_pa
         [diag] = listing["invalid_jobs"]
         assert diag["job_id"] == "historic"
         assert "file_download_proof" in diag["error"]
+        assert diag["field"] == "$.worker_profiles" and diag["reason"] == "requires_profile"
         assert str(tmp_path) not in json.dumps(listing)
         status, out = _http_json(
             f"{srv.url}/jobs/historic/start", method="POST",
             body={"start_request_id": "req-historic-01"},
         )
         assert status == 422 and out["error"]["code"] == "invalid_job_config", out
+
+
+# ------------------------------------------------------------- review findings (final review)
+
+
+def test_file_download_path_outside_sanitizer_prefixes_is_never_public(tmp_path: Path) -> None:
+    secret = "/data/review-note.txt"
+    fd = {"target_path": secret, "max_depth": 2, "expected_markers": ["note"]}
+    _write(_job_path(tmp_path, "j"), {
+        "schema_version": "experiment-1", "name": "j", "objective": "Audit {base_url}/",
+        "target": TARGET, "file_download": fd,
+    })
+    with _server(tmp_path) as (_svc, srv):
+        status, listing = _http_json(f"{srv.url}/jobs")
+        assert status == 200
+        detail = _get(srv, "j")
+        status, saved = _put(srv, "j", _sheet_edit(tmp_path, detail))
+        assert status == 200, saved
+        for response in (listing, detail, saved):
+            assert secret not in json.dumps(response)
+        assert listing["jobs"][0]["file_download"]["target_path"] == "[path]"
+        assert detail["file_download"]["target_path"] == "[path]"
+        assert saved["file_download"]["target_path"] == "[path]"
+        assert _stored(tmp_path, "j")["file_download"] == fd
+
+
+@pytest.mark.parametrize("alias", ("outside", "inside"))
+def test_symlink_alias_resolving_into_the_catalog_is_not_editable(
+    tmp_path: Path, alias: str
+) -> None:
+    _route_fixture(tmp_path, "j")
+    if alias == "outside":
+        link = tmp_path / "elsewhere" / "alias.json"
+        declared = "../elsewhere/alias.json"
+    else:
+        link = tmp_path / "providers" / "alias.json"
+        declared = "../providers/alias.json"
+    link.symlink_to(tmp_path / "providers" / "in-catalog.json")
+    path = _route_fixture(tmp_path, "j", provider_file=declared)
+    with _server(tmp_path) as (_svc, srv):
+        summary = _get(srv, "j")
+        expected = [{"field": "provider_file", "reason": "external"}]
+        assert summary["edit_guards"]["routes"] == expected
+        assert summary["provider_id"] is None
+        before = _sha(path)
+        status, out = _put(srv, "j", _sheet_edit(tmp_path, summary))
+        assert status == 409 and out["error"]["code"] == "job_route_unrepresentable", out
+        status, out = _put(srv, "j", _sheet_edit(tmp_path, summary, provider_id="in-catalog"))
+        assert status == 409 and out["error"]["code"] == "job_route_unrepresentable", out
+        assert _sha(path) == before
+        assert _stored(tmp_path, "j")["provider_file"] == declared
+
+
+def test_invalid_job_diagnostics_never_echo_stored_values(tmp_path: Path) -> None:
+    # Outside the narrative sanitizer's path prefixes, so only a fixed message keeps it private.
+    sentinel = "/data/opaque-SENTINEL-7f3a9c"
+    _write(_job_path(tmp_path, "bad-schema"), {
+        "schema_version": sentinel, "name": "bad-schema", "objective": "Audit {base_url}/",
+        "target": TARGET,
+    })
+    _write(_job_path(tmp_path, "bad-guidance"), {
+        "schema_version": "experiment-1", "name": "bad-guidance", "objective": "Audit {base_url}/",
+        "target": TARGET, "worker_profiles": ["general"], "planner_guidance": [sentinel],
+    })
+    (tmp_path / "experiments" / "broken.json").write_text('{"x": "' + sentinel, encoding="utf-8")
+    with _server(tmp_path) as (_svc, srv):
+        status, listing = _http_json(f"{srv.url}/jobs")
+        assert status == 200
+        assert sentinel not in json.dumps(listing)
+        assert "SENTINEL" not in json.dumps(listing)
+        diags = {item["job_id"]: item for item in listing["invalid_jobs"]}
+        assert diags["bad-schema"]["field"] == "$.schema_version"
+        assert diags["bad-schema"]["reason"] == "invalid_definition"
+        assert diags["bad-guidance"]["field"] == "$.planner_guidance"
+        assert diags["broken"] == {
+            "job_id": "broken", "field": None, "reason": "unreadable",
+            "error": "definition is not readable experiment JSON",
+        }

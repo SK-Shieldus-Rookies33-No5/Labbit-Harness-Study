@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test from "node:test";
+
+// Match the app's bundler resolution for the sheet model's sibling imports.
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const mapped = { "./harness-jobs": "./harness-jobs.ts", "./scan-profiles": "./scan-profiles.ts" }[specifier];
+    return nextResolve(mapped ?? specifier, context);
+  },
+});
+const {
+  buildJobSavePayload,
+  initialSheetState,
+  providerSelectOptions,
+  renderedSelectValue,
+  sheetFieldDefaults,
+} = await import("./job-sheet.ts");
+const { parseProviderCatalog } = await import("./harness-jobs.ts");
+const { workerScopeDisplay } = await import("./scan-profiles.ts");
+hooks.deregister();
+
+const PROVIDERS = [{ provider_id: "luna", model: "gpt-6-luna" }, { provider_id: "basalt", model: "qwen" }];
+const SQLMAP = { approval_url: "https://bank.example/*", methods: ["GET"], max_requests: 40, timeout_s: 540, max_calls: 1 };
+
+function job(extra = {}) {
+  return {
+    job_id: "bank",
+    name: "bank",
+    schema_version: "experiment-1",
+    objective: "Audit {base_url}",
+    target: { base_url: "https://bank.example/", allowed_hosts: ["bank.example"] },
+    budgets: { max_rounds: 3 },
+    loop: { max_steps: 9 },
+    timeouts: { run_s: 600, planner_round_s: null, request_s: 90 },
+    has_criteria: false,
+    auto_criteria: false,
+    revision: "a".repeat(64),
+    output_subdir: "bank",
+    provider: { source: "json", file_name: "luna.json", exists: true },
+    auth_header: null,
+    file_download: null,
+    private_tools: null,
+    edit_guards: { routes: [], output_custom: false, private_tools_custom: false },
+    ...extra,
+  };
+}
+
+/**
+ * Submit the sheet unchanged: every rendered field carries the value the browser shows for its
+ * defaultValue; a native select falls back to its first option when no option matches.
+ */
+function submitUntouched(summary, { providers = PROVIDERS, workerProfiles = null, state } = {}) {
+  const defaults = sheetFieldDefaults(summary, workerProfiles, providers);
+  const fields = { ...defaults };
+  for (const [name, current] of [
+    ["provider_id", summary?.provider_id],
+    ["planner_provider_id", summary?.planner_provider_id],
+    ["worker_provider_id", summary?.worker_provider_id],
+  ]) {
+    fields[name] = renderedSelectValue(providerSelectOptions(current, providers, ""), defaults[name]);
+  }
+  return buildJobSavePayload({
+    job: summary,
+    state: state ?? initialSheetState(summary),
+    value: (name) => fields[name] ?? "",
+    entries: Object.entries(fields),
+    newJobId: () => "generated-id",
+  });
+}
+
+test("a failed provider catalog keeps every declared route in the submitted edit", () => {
+  // Jobs answered 200, providers did not.
+  const catalog = parseProviderCatalog(false, null);
+  assert.deepEqual(catalog, { providers: [], unavailable: true });
+  assert.equal(parseProviderCatalog(true, { providers: "nope" }).unavailable, true);
+  assert.equal(parseProviderCatalog(true, { providers: [] }).unavailable, false);
+  const summary = job({
+    provider_id: "luna",
+    planner_provider_id: "basalt",
+    worker_provider_id: "luna",
+    worker_profile_provider_ids: { bola_idor: "basalt" },
+    worker_profile_providers: { bola_idor: { source: "json", file_name: "basalt.json", exists: true } },
+  });
+  const result = submitUntouched(summary, { providers: catalog.providers });
+  assert.equal(result.ok, true);
+  assert.equal(result.payload.provider_id, "luna");
+  assert.equal(result.payload.planner_provider_id, "basalt");
+  assert.equal(result.payload.worker_provider_id, "luna");
+  assert.deepEqual(result.payload.worker_profile_provider_ids, { bola_idor: "basalt" });
+});
+
+test("a declared provider missing from the rendered catalog stays the selected option", () => {
+  const options = providerSelectOptions("luna", [], "기본");
+  assert.deepEqual(options.map((o) => o.value), ["", "luna"]);
+  assert.equal(renderedSelectValue(options, "luna"), "luna");
+  // Without the synthetic option a native select would silently fall back to "".
+  assert.equal(renderedSelectValue([{ value: "", label: "기본" }], "luna"), "");
+  assert.deepEqual(providerSelectOptions("luna", PROVIDERS, "기본").map((o) => o.value), ["", "luna", "basalt"]);
+});
+
+test("an untouched edit submits the stored values and the revision, and no lossy sections", () => {
+  const summary = job({
+    provider_id: "luna",
+    worker_profiles: ["general", "file_download_proof"],
+    planner_guidance: ["file_download"],
+    file_download: { target_path: "[path]", max_depth: 4, expected_markers: ["root:"] },
+  });
+  const result = submitUntouched(summary);
+  assert.equal(result.ok, true);
+  const body = result.payload;
+  assert.equal(body.provider_id, "luna");
+  assert.equal(body.expected_revision, "a".repeat(64));
+  assert.deepEqual(body.coverage_checks, { bola: null });
+  assert.deepEqual(body.target, { base_url: "https://bank.example/", allowed_hosts: ["bank.example"] });
+  assert.equal(body.budgets.max_rounds, 3);
+  assert.equal(body.loop.max_steps, 9);
+  assert.equal(body.timeouts.planner_round_s, null);
+  assert.equal(body.output_subdir, "bank");
+  assert.deepEqual(body.planner_guidance, ["file_download"]);
+  assert.equal("worker_profiles" in body, false);
+  assert.equal("file_download" in body, false);
+  assert.equal(JSON.stringify(body).includes("[path]"), false);
+});
+
+test("a dormant default sqlmap declaration survives an unrelated edit; removal needs an explicit change", () => {
+  // Scan-only scope without sqli_proof: the loader keeps the declaration unused.
+  const summary = job({ worker_profiles: ["xss_proof"], private_tools: { sqlmap_sqli_scan: SQLMAP } });
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal("private_tools" in untouched.payload, false);
+  const removed = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), useSqlmap: false, sqlmapTouched: true },
+  });
+  assert.equal(removed.payload.private_tools, null);
+  const active = submitUntouched(job({ worker_profiles: ["sqli_proof"], private_tools: { sqlmap_sqli_scan: SQLMAP } }));
+  assert.equal("private_tools" in active.payload, false);
+});
+
+test("create submits the checkbox scope and a generated id", () => {
+  assert.equal(submitUntouched(undefined, { providers: [] }).ok, false); // base_url is required
+  const created = buildJobSavePayload({
+    job: undefined,
+    state: initialSheetState(undefined),
+    value: (name) => ({ base_url: "https://bank.example/#/" })[name] ?? "",
+    entries: [],
+    newJobId: () => "generated-id",
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.jobId, "generated-id");
+  assert.equal(created.payload.job_id, "generated-id");
+  assert.deepEqual(created.payload.worker_profiles, ["xss_proof", "sqli_proof", "bola_idor", "file_download_proof"]);
+  assert.equal("expected_revision" in created.payload, false);
+});
+
+test("a route-guarded job cannot be submitted from the sheet", () => {
+  const result = submitUntouched(job({
+    edit_guards: { routes: [{ field: "provider_file", reason: "external" }], output_custom: false, private_tools_custom: false },
+  }));
+  assert.equal(result.ok, false);
+});
+
+test("Tasks detail and sheet show the declared scope (omitted, general, mixed, document)", () => {
+  assert.deepEqual(workerScopeDisplay(undefined), {
+    kind: "unrestricted",
+    badge: "유형 제한 없음",
+    note: "worker_profiles를 생략한 설정 — 모든 워커 프로필이 실행될 수 있습니다.",
+    items: [],
+  });
+  for (const ids of [["general"], ["general", "bola_idor"], ["general", "document_summary"]]) {
+    const display = workerScopeDisplay(ids);
+    assert.equal(display.kind, "explicit");
+    assert.equal(display.badge, "명시 프로필 목록");
+    assert.deepEqual(display.items.map((item) => item.label), ids);
+  }
+  assert.deepEqual(workerScopeDisplay(["bola_idor", "xss_proof"]).items.map((item) => item.label), ["XSS", "BOLA / IDOR"]);
+});
+
+test("explicit scope lists are never sent from the sheet, so the save cannot broaden them", () => {
+  for (const ids of [["general"], ["general", "bola_idor"], ["general", "document_summary"]]) {
+    const result = submitUntouched(job({ worker_profiles: ids }));
+    assert.equal(result.ok, true);
+    assert.equal("worker_profiles" in result.payload, false);
+  }
+  assert.equal("worker_profiles" in submitUntouched(job()).payload, false);
+});

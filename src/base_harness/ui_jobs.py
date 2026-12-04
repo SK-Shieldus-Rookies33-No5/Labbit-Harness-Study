@@ -87,6 +87,10 @@ from base_harness.run_plan import (
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
+from base_harness.run_plan import (  # noqa: PLC2701
+    _GUIDANCE_REQUIRED_PROFILE as _GUIDANCE_PROFILE_OF,
+)
+from base_harness.run_plan import ExperimentError
 from base_harness.run_plan import _parse_experiment_json, _validate_experiment  # noqa: PLC2701
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
@@ -886,8 +890,21 @@ def public_job_summary(
         }
         for pid, (source, path) in resolved_selections.worker_profiles.items()
     }
+    # The structured target path is never shown, whatever its shape: the narrative sanitizer only
+    # recognizes some path prefixes, so a fixed placeholder replaces it on every public summary.
+    public_fd = sanitized.get("file_download")
+    if isinstance(public_fd, dict) and "target_path" in public_fd:
+        public_fd["target_path"] = MASKED_PATH
     if edit_guards is not None:
         sanitized["edit_guards"] = dict(edit_guards)
+        # A route the editor cannot round-trip (e.g. an external alias resolving into the
+        # catalog) must not be offered as a catalog ID either.
+        for issue in edit_guards.get("routes", ()):
+            field = issue.get("field")
+            if field in _ROUTE_FIELDS:
+                sanitized[field.replace("_file", "_id")] = None
+            elif field == "worker_profile_provider_files" and issue.get("profile_id"):
+                sanitized["worker_profile_provider_ids"].pop(issue["profile_id"], None)
     return sanitized
 
 
@@ -898,6 +915,7 @@ def public_job_summary(
 # unrelated edit cannot silently rewrite what the editor cannot show.
 
 _ROUTE_FIELDS = ("provider_file", "planner_provider_file", "worker_provider_file")
+MASKED_PATH = "[path]"
 _SQLMAP_SCAN_KEYS = frozenset(
     {"executable", "max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
 )
@@ -923,8 +941,17 @@ def _route_issue(
     path = _resolve_stored_path(exp_root, value)
     if path is None:
         return "external"
+    # The DECLARED path must itself name `<providers>/<id>.json`: an alias (a symlink outside, or
+    # a symlinked entry inside, the provider folder) resolving into the catalog would be rewritten
+    # to the catalog file on save and stop following the alias.
+    candidate = Path(value).expanduser()
+    lexical = Path(os.path.normpath(candidate if candidate.is_absolute() else exp_root / candidate))
+    prov_root = providers_dir.resolve()
+    prov_spellings = {prov_root, Path(os.path.normpath(providers_dir.absolute()))}
+    if lexical.parent not in prov_spellings or lexical.suffix != ".json" or lexical.is_symlink():
+        return "external"
     resolved = path.resolve()
-    if resolved.parent != providers_dir.resolve() or resolved.suffix != ".json":
+    if resolved.parent != prov_root:
         return "external"
     if not resolved.is_file():
         return "missing"
@@ -1014,12 +1041,67 @@ def _scope_is_checkbox_representable(value: Any) -> bool:
     )
 
 
-def _public_config_error(path: Path, exc: BaseException) -> str:
-    """A loader error with the host path removed and the remainder sanitized."""
+# Top-level fields of the experiment-1 schema (run_plan._validate_experiment); only these names
+# may be echoed back in a diagnostic.
+_EXPERIMENT_TOP_FIELDS = frozenset({
+    "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
+    "provider_file", "planner_provider_file", "worker_provider_file",
+    "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
+    "auto_criteria", "coverage_checks", "private_tools", "worker_profiles", "scan_profiles",
+    "planner_guidance", "required_work",
+})
+_INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
+_UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
+_JSON_PATH_TOP_RE = re.compile(r"\$\.([a-z_]{1,64})(?=$|[.\[])")
+_REQUIRES_FOR_GUIDANCE_RE = re.compile(
+    r"must include ([a-z_]{1,64}) because planner_guidance includes ([a-z_]{1,32})"
+)
+_REQUIRES_FOR_DECLARATION_RE = re.compile(
+    r"must include ([a-z_]{1,64}) because ([a-z_.]{1,64}) is declared"
+)
+_DECLARATION_FIELDS = frozenset({
+    "coverage_checks.bola", "coverage_checks.sqli", "private_tools.sqlmap_sqli_scan",
+    "file_download",
+})
+
+
+def _public_config_error(path: Path, exc: BaseException) -> dict[str, str | None]:
+    """A structured, input-free diagnostic for an invalid stored definition.
+
+    Loader messages may quote stored values (e.g. an invalid `schema_version`), so nothing from
+    the message is echoed except a top-level JSON field name of the experiment schema and, for
+    the profile-requirement rule, IDs checked against the code's own fixed vocabulary.
+    """
+    if not isinstance(exc, ExperimentError):
+        return {"field": None, "reason": "unreadable", "error": _UNREADABLE_DEFINITION_MESSAGE}
     text = str(exc)
-    for shown in {str(path.resolve()), str(path)}:
-        text = text.replace(f"{shown}: ", "").replace(shown, path.name)
-    return sanitize_output_text(text)[:500]
+    for shown in sorted({str(path.resolve()), str(path)}, key=len, reverse=True):
+        if text.startswith(f"{shown}: "):
+            text = text[len(shown) + 2:]
+            break
+    json_path, _sep, why = text.partition(": ")
+    if not json_path.startswith("$"):
+        return {"field": None, "reason": "unreadable", "error": _UNREADABLE_DEFINITION_MESSAGE}
+    top = _JSON_PATH_TOP_RE.match(json_path)
+    field = f"$.{top.group(1)}" if top and top.group(1) in _EXPERIMENT_TOP_FIELDS else None
+    guidance = _REQUIRES_FOR_GUIDANCE_RE.fullmatch(why)
+    if (
+        field == "$.worker_profiles"
+        and guidance
+        and guidance.group(2) in _GUIDANCE_PROFILE_OF
+        and _GUIDANCE_PROFILE_OF[guidance.group(2)] == guidance.group(1)
+    ):
+        return {"field": field, "reason": "requires_profile", "error": guidance.group(0)}
+    declared = _REQUIRES_FOR_DECLARATION_RE.fullmatch(why)
+    if (
+        field == "$.worker_profiles"
+        and declared
+        and declared.group(1) in _GUIDANCE_PROFILE_OF.values()
+        and declared.group(2) in _DECLARATION_FIELDS
+    ):
+        return {"field": field, "reason": "requires_profile", "error": declared.group(0)}
+    message = f"{field}: {_INVALID_DEFINITION_MESSAGE}" if field else _INVALID_DEFINITION_MESSAGE
+    return {"field": field, "reason": "invalid_definition", "error": message}
 
 
 # Longest wait for another writer of the same job before the save is refused with 409 job_busy.
@@ -2212,7 +2294,7 @@ class UiJobService:
             try:
                 cfg, revision, raw_doc = _snapshot_with_doc(path)
             except (ConfigError, OSError, ValueError) as exc:
-                invalid.append({"job_id": job_id, "error": _public_config_error(path, exc)})
+                invalid.append({"job_id": job_id, **_public_config_error(path, exc)})
                 continue
             guards = _edit_guards(raw_doc, exp_root, self._providers_dir, catalog)
             summary = public_job_summary(

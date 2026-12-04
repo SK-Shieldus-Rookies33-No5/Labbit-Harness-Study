@@ -31,6 +31,36 @@ export function workerScopeOf(workerProfiles: readonly string[] | undefined | nu
     : { kind: "explicit", ids: [...workerProfiles] };
 }
 
+export interface WorkerScopeDisplay {
+  kind: WorkerScope["kind"];
+  /** Summary badge; null for a scan-only selection shown as its labels alone. */
+  badge: string | null;
+  note: string;
+  items: { id: string; label: string }[];
+}
+
+/** What Tasks detail and the sheet show for a declared scope (one source for both views). */
+export function workerScopeDisplay(workerProfiles: readonly string[] | undefined | null): WorkerScopeDisplay {
+  const scope = workerScopeOf(workerProfiles);
+  if (scope.kind === "unrestricted") {
+    return {
+      kind: scope.kind,
+      badge: "유형 제한 없음",
+      note: "worker_profiles를 생략한 설정 — 모든 워커 프로필이 실행될 수 있습니다.",
+      items: [],
+    };
+  }
+  if (scope.kind === "scan") {
+    return { kind: scope.kind, badge: null, note: "", items: scope.ids.map((id) => ({ id, label: workerProfileLabel(id) })) };
+  }
+  return {
+    kind: scope.kind,
+    badge: "명시 프로필 목록",
+    note: "이 목록의 프로필만 실행합니다.",
+    items: scope.ids.map((id) => ({ id, label: id })),
+  };
+}
+
 /** Display label of a declared profile ID: the scan label when it has one, else the raw ID. */
 export function workerProfileLabel(id: string): string {
   return SCAN_PROFILES.find((profile) => profile.id === id)?.label ?? id;

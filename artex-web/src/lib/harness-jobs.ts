@@ -324,6 +324,21 @@ export function buildPrivateToolsField(args: {
 export interface HarnessInvalidJob {
   job_id: string;
   error: string;
+  field?: string | null;
+  reason?: string;
+}
+
+/**
+ * Provider catalog from the list response. `unavailable` means the catalog could not be read;
+ * the editor then keeps every declared provider selection instead of rendering it as empty.
+ */
+export function parseProviderCatalog(
+  ok: boolean,
+  json: unknown,
+): { providers: HarnessProviderSummary[]; unavailable: boolean } {
+  const list = ok && json && typeof json === "object" ? (json as { providers?: unknown }).providers : undefined;
+  if (!Array.isArray(list)) return { providers: [], unavailable: true };
+  return { providers: list.filter(isHarnessProviderSummary), unavailable: false };
 }
 
 /** 목록 응답의 `invalid_jobs` (실행할 수 없는 설정 파일의 정제된 진단). */

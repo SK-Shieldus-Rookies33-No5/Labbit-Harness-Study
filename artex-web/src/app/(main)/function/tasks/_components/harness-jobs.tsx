@@ -31,7 +31,6 @@ import {
   type HarnessProviderSummary,
   type HarnessRunSnapshot,
   isHarnessJobSummary,
-  isHarnessProviderSummary,
   isHarnessRunSnapshot,
   onLookupResponse,
   onStartHttpResponse,
@@ -40,13 +39,14 @@ import {
   type PublicationView,
   parseAttachmentSummaries,
   parseInvalidJobs,
+  parseProviderCatalog,
   type RevisionEntry,
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
   type StartFlowState,
 } from "@/lib/harness-jobs";
-import { workerProfileLabel, workerScopeOf } from "@/lib/scan-profiles";
+import { workerScopeDisplay } from "@/lib/scan-profiles";
 import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
 
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
@@ -121,6 +121,7 @@ export function HarnessJobsPanel({
   const [jobs, setJobs] = React.useState<HarnessJobSummary[]>([]);
   const [invalidJobs, setInvalidJobs] = React.useState<HarnessInvalidJob[]>([]);
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
+  const [providersUnavailable, setProvidersUnavailable] = React.useState(false);
   const [workerProfiles, setWorkerProfiles] = React.useState<WorkerProfile[] | null>(null);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
@@ -184,16 +185,14 @@ export function HarnessJobsPanel({
       }
       const jobsJson = (await jobsRes.json()) as { jobs?: unknown[]; invalid_jobs?: unknown };
       const runsJson = (await runsRes.json()) as { runs?: unknown[] };
-      const provJson = provRes.ok ? ((await provRes.json()) as { providers?: unknown[] }) : { providers: [] };
+      const providerCatalog = parseProviderCatalog(provRes.ok, provRes.ok ? await provRes.json().catch(() => null) : null);
       const validJobs = Array.isArray(jobsJson.jobs) ? jobsJson.jobs.filter(isHarnessJobSummary) : [];
       const validRuns = Array.isArray(runsJson.runs) ? runsJson.runs.filter(isHarnessRunSnapshot) : [];
-      const validProviders = Array.isArray(provJson.providers)
-        ? provJson.providers.filter(isHarnessProviderSummary)
-        : [];
       setJobs(validJobs);
       setInvalidJobs(parseInvalidJobs(jobsJson.invalid_jobs));
       setRuns(validRuns);
-      setProviders(validProviders);
+      setProviders(providerCatalog.providers);
+      setProvidersUnavailable(providerCatalog.unavailable);
       setWorkerProfiles(await profilesPromise);
       setSelectedJobId((prev) =>
         prev && validJobs.some((j) => j.job_id === prev) ? prev :
@@ -386,6 +385,7 @@ export function HarnessJobsPanel({
             <ExperimentConfigSheet
               startOpen={requestedCreate}
               providers={providers}
+              providersUnavailable={providersUnavailable}
               workerProfiles={workerProfiles}
               onSaved={(savedId) => {
                 setSelectedJobId(savedId);
@@ -396,6 +396,7 @@ export function HarnessJobsPanel({
               <ExperimentConfigSheet
                 job={selectedJob}
                 providers={providers}
+                providersUnavailable={providersUnavailable}
                 workerProfiles={workerProfiles}
                 onSaved={(savedId) => {
                   setSelectedJobId(savedId);
@@ -1173,31 +1174,20 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
 
 /** 선언된 실행 범위. "유형 제한 없음"은 worker_profiles 를 생략한 경우에만 표시한다. */
 function WorkerScopeBadges({ workerProfiles }: { workerProfiles?: string[] }) {
-  const scope = workerScopeOf(workerProfiles);
-  if (scope.kind === "unrestricted") {
-    return (
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge variant="secondary">유형 제한 없음</Badge>
-        <span className="text-muted-foreground">worker_profiles를 생략한 설정 — 모든 워커 프로필이 실행될 수 있습니다.</span>
-      </div>
-    );
-  }
-  if (scope.kind === "scan") {
-    return (
-      <div className="flex flex-wrap gap-1.5" aria-label="선택한 취약점 점검 유형">
-        {scope.ids.map((id) => (
-          <Badge key={id} variant="outline">{workerProfileLabel(id)}</Badge>
-        ))}
-      </div>
-    );
-  }
+  const display = workerScopeDisplay(workerProfiles);
   return (
-    <div className="flex flex-wrap items-center gap-1.5 text-xs" aria-label="선언된 워커 프로필">
-      <Badge variant="secondary">명시 프로필 목록</Badge>
-      {scope.ids.map((id) => (
-        <Badge key={id} variant="outline" className="font-mono">{id}</Badge>
+    <div
+      className="flex flex-wrap items-center gap-1.5 text-xs"
+      role="group"
+      aria-label={display.kind === "scan" ? "선택한 취약점 점검 유형" : "선언된 워커 프로필"}
+    >
+      {display.badge && <Badge variant="secondary">{display.badge}</Badge>}
+      {display.items.map((item) => (
+        <Badge key={item.id} variant="outline" className={display.kind === "explicit" ? "font-mono" : undefined}>
+          {item.label}
+        </Badge>
       ))}
-      <span className="text-muted-foreground">이 목록의 프로필만 실행합니다.</span>
+      {display.note && <span className="text-muted-foreground">{display.note}</span>}
     </div>
   );
 }
