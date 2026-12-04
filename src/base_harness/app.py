@@ -247,8 +247,10 @@ from base_harness.types import (
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
+    VerifierRequirements,
     WorkerProfileDefinition,
     effective_tools,
+    verifier_requirements,
 )
 from base_harness.xss_fire import XssFireStore
 
@@ -1228,6 +1230,7 @@ class Harness:
                 bola_post_gate=self._bola_post_gate,
                 observed_post_registry=self._observed_post_registry,
                 observed_post_guard=base_guard,
+                verifier_requirements=self._selection_verifier_requirements(),
             )
         )
         self._executor = DefaultToolExecutor(
@@ -1350,6 +1353,7 @@ class Harness:
                         xss_fire_store=self._xss_fire_store,
                         file_download_profile=self._config.file_download_profile,
                         bola_post_gate=self._bola_post_gate,
+                        verifier_requirements=self._selection_verifier_requirements(),
                     )
                 )
                 run_executor = DefaultToolExecutor(
@@ -1528,6 +1532,22 @@ class Harness:
         merged = dict(self._worker_profile_models)
         merged.update(worker_profile_models or {})
         return merged
+
+    def _selection_verifier_requirements(self) -> VerifierRequirements:
+        """report_finding verifier gates for the run-level worker profile selection.
+
+        No selection keeps every gate (legacy). An unloadable selection also keeps every gate
+        (fail closed); the selection error itself surfaces where the snapshot is used.
+        """
+        if self._worker_profile_ids is None:
+            return VerifierRequirements()
+        try:
+            snapshot = worker_profiles.restrict_snapshot(
+                worker_profiles.load_snapshot(), self._worker_profile_ids
+            )
+        except ValueError:
+            return VerifierRequirements()
+        return verifier_requirements(snapshot.profiles)
 
     def _capability_snapshot(self) -> CapabilitySnapshot:
         """Capability files on disk, limited to the profiles selected for this run.
@@ -3032,6 +3052,8 @@ class Harness:
                 run_store,
                 self._config.tools,
                 sqli_binding=run_sqli_binding,
+                # Gate on the effective (selection- and scan-scoped) profiles of this run.
+                verifier_requirements=verifier_requirements(snapshot.profiles),
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,

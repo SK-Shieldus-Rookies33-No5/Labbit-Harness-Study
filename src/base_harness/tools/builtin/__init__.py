@@ -12,6 +12,7 @@ from base_harness.protocols import PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
+from base_harness.worker_profiles import VerifierRequirements
 from base_harness.xss_workflow import XssFireStoreProtocol
 
 from .auth.e2e_login import e2e_encrypt_login_password_tool
@@ -178,6 +179,7 @@ def default_tools(
     post_preview_sender_tool: ToolSpec | None = None,
     discovery_seed_tools: tuple[ToolSpec, ...] = (),
     sqli_binding: SqliVerifierBinding | None = None,
+    verifier_requirements: VerifierRequirements | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     if sqli_binding is not None and sqli_binding.store is not store:
@@ -187,6 +189,8 @@ def default_tools(
         raise ValueError("xss_live_browser requires an explicit browser policy")
     if xss_live_browser and xss_browser_observer is None:
         raise ValueError("xss_live_browser requires a network-confined operator observer")
+    # None keeps every specialist verifier requirement (legacy unrestricted run).
+    gates = verifier_requirements if verifier_requirements is not None else VerifierRequirements()
     download_plans = DownloadPlans()
     download_coverage = VerifiedDownloadSurfaces()
     return [
@@ -369,10 +373,10 @@ def default_tools(
         record_discovery_tool(),
         report_finding_tool(
             store,
-            require_sqli_verifier=True,
-            require_bola_verifier=True,
-            require_xss_verifier=True,
-            require_file_download_verifier=True,
+            require_sqli_verifier=gates.sqli,
+            require_bola_verifier=gates.bola,
+            require_xss_verifier=gates.xss,
+            require_file_download_verifier=gates.file_download,
         ),
         *(sqli_binding.specs if sqli_binding is not None else sqli_tools(store)),
         *blind_sqli_tools(store),
