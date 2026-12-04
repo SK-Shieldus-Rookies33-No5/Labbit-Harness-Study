@@ -432,8 +432,12 @@ class Planner:
         bola_routes: BolaRouteSet | None = None,
         operator_family_role_provider: Callable[[str, str], tuple[str, str] | None] | None = None,
         output_guard: OutputGuard | None = None,
+        checklist_status: Mapping[str, Any] | None = None,
     ) -> None:
         self._model = model
+        # Bounded, fenced inventory of a bound checklist PDF (None for every other run). It is
+        # planner input only: it is never copied into an intent or a worker message.
+        self._checklist_status = checklist_status
         # Optional prompt-injection detector for planner tool output (same as workers).
         self._output_guard = output_guard
         self.snapshot = snapshot if snapshot is not None else load_snapshot()
@@ -811,6 +815,7 @@ class Planner:
             bola_discovery_registry=self._bola_discovery_registry,
             input_budget=input_budget,
             payload_out=original_payload,
+            checklist_status=self._checklist_status,
         )
         system_prompt = messages[0].content
 

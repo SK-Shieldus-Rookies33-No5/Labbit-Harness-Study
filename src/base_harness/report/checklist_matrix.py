@@ -1,0 +1,362 @@
+"""Checklist coverage matrix: the host adapter between a finalized run and the pure reducer.
+
+`checklist_pdf.evaluate_checklist_matrix` decides each row from explicit inputs. This module
+supplies those inputs and nothing else decides:
+
+  * Evidence is read only from the result being rendered: its finalized, effective
+    `VulnerabilityRecord` rows and the `FindingAssessment` persisted with each one. A record
+    written before assurance tiers keeps the reader state `not_recorded`; no tier is inferred
+    for it. A detached `run-judge` document lives outside the run and is never read here.
+  * Only an explicit host-owned item attribution (`attributions`: finding id -> item ids) lets
+    a finding decide a row. Nothing in a run produces one yet, so today no row is decided by a
+    finding: every applicable item is `REVIEW` / `unassessed`.
+  * The host table below is a display hint only. A finding whose check belongs to exactly one
+    family is listed beneath the one catalog title that family names, with its own verdict,
+    tier and verified scope, as supporting evidence. A title match says nothing about which
+    endpoint or obligation the finding covers, so it never fails (or passes) the item.
+  * No item-to-obligation mapping exists yet, so no row can reach PASS.
+
+The matrix has no settlement authority: it is derived at render time and feeds no rule.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from base_harness.check_families import is_bola_check, is_file_download_check, is_xss_check
+from base_harness.checklist_pdf import (
+    ChecklistCatalog,
+    ChecklistEvidenceInput,
+    ChecklistItem,
+    evaluate_checklist_matrix,
+)
+from base_harness.types import EngineRunResult, RevalidationStatus, VulnerabilityRecord
+from base_harness.verdict_tiers import public_scope, read_assurance_tier
+
+from .summary import detail_unavailable
+
+CHECKLIST_MATRIX_TITLE = "점검 기준표 항목별 결과 (Checklist Coverage Matrix)"
+CHECKLIST_BINDING_VERSION = "checklist-binding-v1"
+MAX_ROW_EVIDENCE = 8
+MAX_SCOPE_ANCHORS = 3
+MAX_SCOPE_CHARS = 200
+MAX_CLAIM_SCOPE_CHARS = 40
+_VERDICTS = ("PASS", "FAIL", "REVIEW", "NOT_APPLICABLE")
+_DISPUTED = (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
+
+
+def _is_sqli_check(check: str) -> bool:
+    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", check).casefold())
+    return "sqli" in words or "sqlinjection" in "".join(words)
+
+
+# checklist-binding-v1: (family, pattern over the NFKC whitespace-free title, check predicate).
+# Used to place supporting evidence under a row. It is not an item attribution.
+_BINDINGS: tuple[tuple[str, re.Pattern[str], Callable[[str], bool]], ...] = (
+    ("sqli", re.compile(r"SQLInjection|SQL인젝션", re.IGNORECASE), _is_sqli_check),
+    ("xss", re.compile(r"크로스사이트스크립팅"), is_xss_check),
+    ("file_download", re.compile(r"^파일다운로드"), is_file_download_check),
+    ("bola", re.compile(r"소유주검증$|^부적절한이용자인가"), is_bola_check),
+)
+
+
+def strip_control_format(text: str) -> str:
+    """Drop control (Cc) and format (Cf) characters; tab and line breaks become a space."""
+    return "".join(
+        " " if ch in "\t\n\r" else ch
+        for ch in text
+        if ch in "\t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+
+
+def _one_line(value: Any) -> str:
+    return " ".join(strip_control_format(str(value)).split())
+
+
+def display_text(value: Any, limit: int = 240) -> str:
+    """Catalog text as shown to a reader: one bounded line without control/format characters."""
+    text = _one_line(value)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def checklist_binding(catalog: ChecklistCatalog) -> dict[str, Any]:
+    """What a run keeps of its bound catalog: provenance and the row index, no cell bodies.
+
+    This is the value of `EngineRunResult.checklist`. Descriptions and mapping columns stay in
+    the run directory's catalog file; `catalog_digest` still identifies the full catalog.
+    """
+    return {
+        "schema_version": catalog.schema_version,
+        "source_name": display_text(catalog.source_name),
+        "pdf_sha256": catalog.pdf_sha256,
+        "catalog_digest": catalog.catalog_digest,
+        "page_count": catalog.page_count,
+        "target_kind": catalog.target_kind,
+        "items": [
+            {
+                "item_id": display_text(item.item_id, 64),
+                "section": display_text(item.section, 64),
+                "number": display_text(item.number, 16),
+                "title": display_text(item.title),
+                "pages": list(item.pages),
+                "scope": item.scope,
+                "applicable": item.applicable,
+                "inapplicable_reason": item.inapplicable_reason,
+            }
+            for item in catalog.items
+        ],
+    }
+
+
+def _row_index(binding: Mapping[str, Any]) -> ChecklistCatalog:
+    """The reducer's view of a kept binding (identity, title, pages and applicability only)."""
+    items = tuple(
+        ChecklistItem(
+            item_id=str(item["item_id"]),
+            section=str(item["section"]),
+            number=str(item["number"]),
+            title=str(item["title"]),
+            description="",
+            web_mapping="",
+            mobile_mapping="",
+            pages=tuple(int(page) for page in item["pages"]),
+            scope=item["scope"],
+            applicable=item["applicable"] is True,
+            inapplicable_reason=item.get("inapplicable_reason"),
+        )
+        for item in binding["items"]
+    )
+    if len({item.item_id for item in items}) != len(items):
+        raise ValueError("duplicate checklist item id")
+    return ChecklistCatalog(
+        str(binding["source_name"]),
+        str(binding["pdf_sha256"]),
+        int(binding["page_count"]),
+        binding["target_kind"],
+        items,
+    )
+
+
+def _family_items(catalog: ChecklistCatalog) -> dict[str, str]:
+    """Family -> the one item whose title it names. Two matching controls bind neither."""
+    owners: dict[str, str] = {}
+    for family, pattern, _ in _BINDINGS:
+        hits = [
+            item.item_id
+            for item in catalog.items
+            if pattern.search("".join(unicodedata.normalize("NFKC", item.title).split()))
+        ]
+        if len(hits) == 1:
+            owners[family] = hits[0]
+    return owners
+
+
+def scope_summary(vuln: VulnerabilityRecord) -> str:
+    """The verified unit of a finding, from its persisted public derived scope.
+
+    A verifier assessment records `claim_scope="verifier"` and the decisive requests as
+    anchors (method, origin, path), so the anchors are what tells a reviewer which unit was
+    checked. The line is `<claim_scope>: <anchor>; <anchor>; ... +N more`, at most
+    `MAX_SCOPE_CHARS` long. The claim scope comes first and the remaining room is divided
+    among at most `MAX_SCOPE_ANCHORS` anchors, so a long anchor is shortened itself and never
+    pushes the claim scope, another shown anchor or the omitted count off the end.
+    """
+    if vuln.assessment is None:
+        return ""
+    scope = public_scope(vuln.assessment.derived_scope)
+    claim = display_text(scope.get("claim_scope", ""), MAX_CLAIM_SCOPE_CHARS)
+    # Complete anchor texts are deduplicated before any shortening: distinct anchors that
+    # share a long prefix stay distinct, so the shown count and "+N more" stay true.
+    anchors = [
+        _one_line(" ".join(filter(None, (anchor.get("method", ""),
+                                         anchor.get("origin", "") + anchor.get("path", "")))))
+        for anchor in scope.get("anchors", ())
+    ]
+    anchors = list(dict.fromkeys(text for text in anchors if text))
+    if not anchors:
+        return claim
+    shown = anchors[:MAX_SCOPE_ANCHORS]
+    prefix = f"{claim}: " if claim else ""
+    more = f"; +{len(anchors) - len(shown)} more" if len(anchors) > len(shown) else ""
+    room = MAX_SCOPE_CHARS - len(prefix) - len(more) - 2 * (len(shown) - 1)
+    # Short anchors leave their unused share to the longer ones.
+    parts = [""] * len(shown)
+    order = sorted(range(len(shown)), key=lambda position: len(shown[position]))
+    for rank, position in enumerate(order):
+        parts[position] = display_text(shown[position], room // (len(shown) - rank))
+        room -= len(parts[position])
+    return prefix + "; ".join(parts) + more
+
+
+def _evidence_input(
+    vuln: VulnerabilityRecord, item_ids: tuple[str, ...]
+) -> ChecklistEvidenceInput:
+    finding = vuln.finding
+    verdict = finding.verdict.value
+    refs = tuple(dict.fromkeys(ref for ref in map(str, vuln.snapshot_ids) if ref.strip()))
+    if vuln.revalidation_status in _DISPUTED or (verdict == "FAIL" and not refs):
+        # A disputed finding, or a FAIL with no stored snapshot behind it, decides no item.
+        item_ids = ()
+    return ChecklistEvidenceInput(
+        finding_id=vuln.vulnerability_id,
+        item_ids=item_ids,
+        check=finding.check,
+        verdict=verdict,
+        # The persisted tier as it is; `not_recorded` for a record without an assessment.
+        assurance_tier=read_assurance_tier(vuln),
+        scope_summary=scope_summary(vuln),
+        evidence_refs=refs,
+    )
+
+
+def checklist_evidence(
+    result: EngineRunResult,
+    catalog: ChecklistCatalog,
+    attributions: Mapping[str, tuple[str, ...]] | None = None,
+) -> tuple[ChecklistEvidenceInput, ...]:
+    """One reducer input per finalized vulnerability record of this result, in record order.
+
+    `item_ids` comes only from `attributions` (host-owned, finding id -> catalog item ids);
+    without one a finding is attributed to no item.
+    """
+    known = {item.item_id for item in catalog.items}
+    chosen = attributions or {}
+    return tuple(
+        _evidence_input(
+            vuln,
+            tuple(item for item in chosen.get(vuln.vulnerability_id, ()) if item in known),
+        )
+        for vuln in result.vulnerabilities
+    )
+
+
+def _shown(item: Any, attribution: str) -> dict[str, Any]:
+    return {
+        "finding_id": item.finding_id,
+        "check": item.check,
+        "verdict": item.verdict,
+        "assurance_tier": item.assurance_tier,
+        "scope_summary": item.scope_summary,
+        "evidence_refs": list(item.evidence_refs),
+        # "host_item": explicit host attribution, the only kind a row is decided from.
+        # "check_family": placed by the title hint; related evidence, not a decision input.
+        "attribution": attribution,
+    }
+
+
+def checklist_matrix(
+    result: EngineRunResult, attributions: Mapping[str, tuple[str, ...]] | None = None
+) -> dict[str, Any] | None:
+    """The public matrix of a run with a bound checklist; None for every other run."""
+    binding = result.checklist
+    if binding is None:
+        return None
+    catalog = _row_index(binding)
+    evidence = checklist_evidence(result, catalog, attributions)
+    matrix = evaluate_checklist_matrix(catalog, evidence)
+    owners = _family_items(catalog)
+    related: dict[str, list[dict[str, Any]]] = {}
+    placed: set[str] = set()
+    for item in evidence:
+        placed.update(item.finding_id for _ in item.item_ids)
+        for item_id in item.item_ids:
+            related.setdefault(item_id, []).append(_shown(item, "host_item"))
+    for item in evidence:
+        families = [family for family, _, belongs in _BINDINGS if belongs(item.check)]
+        hinted = owners.get(families[0]) if len(families) == 1 else None
+        if hinted is not None and hinted not in item.item_ids:
+            related.setdefault(hinted, []).append(_shown(item, "check_family"))
+            placed.add(item.finding_id)
+    rows = []
+    for row in matrix.rows:
+        supporting = related.get(row.item_id, [])
+        rows.append({
+            "item_id": row.item_id,
+            "section": row.section,
+            "title": row.title,
+            "pages": list(row.pages),
+            "verdict": row.verdict,
+            "assurance_tier": row.assurance_tier,
+            "reason_code": row.reason_code,
+            "supporting_evidence": supporting[:MAX_ROW_EVIDENCE],
+            "supporting_evidence_omitted_count": max(0, len(supporting) - MAX_ROW_EVIDENCE),
+        })
+    return {
+        "title": CHECKLIST_MATRIX_TITLE,
+        "binding_version": CHECKLIST_BINDING_VERSION,
+        "source_name": binding["source_name"],
+        "pdf_sha256": binding["pdf_sha256"],
+        "catalog_digest": binding["catalog_digest"],
+        "target_kind": binding["target_kind"],
+        "summary": {
+            verdict: sum(1 for row in rows if row["verdict"] == verdict) for verdict in _VERDICTS
+        },
+        # False when this result was restored from a publication without finding rows: the
+        # matrix then states no evidence, which is not the same as none having been recorded.
+        "finding_detail_available": not detail_unavailable(result),
+        # Findings shown under no row at all (no explicit attribution and no title hint).
+        "unattributed_finding_count": sum(
+            1 for item in evidence if item.finding_id not in placed
+        ),
+        "rows": rows,
+    }
+
+
+def checklist_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list[str]:
+    """Markdown section of the matrix; empty for a run without a bound checklist."""
+    matrix = checklist_matrix(result)
+    if matrix is None:
+        return []
+    tally = matrix["summary"]
+    lines = [
+        "", f"## {CHECKLIST_MATRIX_TITLE}", "",
+        f"- **기준표:** `{cell(matrix['source_name'])}` "
+        f"(pdf sha256 `{cell(matrix['pdf_sha256'])}`, "
+        f"catalog `{cell(matrix['catalog_digest'])}`, "
+        f"target_kind `{cell(matrix['target_kind'])}`)",
+        "- **집계:** " + " / ".join(f"{verdict} {tally[verdict]}" for verdict in _VERDICTS)
+        + f" · 어느 항목에도 표시되지 않은 finding {matrix['unattributed_finding_count']}",
+        "- **읽는 법:** `REVIEW` / `unassessed`는 호스트가 항목 전체 범위를 검증하지 못했다는 "
+        "뜻이며 적합 판정이 아니다. supporting_evidence의 finding은 점검 계열이 같은 참고 "
+        "증거이고, 함께 적힌 판정·등급·범위는 그 finding 자체의 것이다. 계열 일치만으로는 "
+        "항목을 FAIL로 판정하지 않으며, 호스트가 항목에 명시적으로 귀속한 finding만 항목 "
+        "판정에 쓰인다. `NOT_APPLICABLE`은 "
+        "target_kind에 해당하지 않는 항목이며 증거가 있어도 판정하지 않는다. 이 표는 실행의 "
+        "정산 판정과 종료 코드에 영향을 주지 않는다.",
+    ]
+    if not matrix["finding_detail_available"]:
+        lines.append("- **주의:** 이 게시본에는 finding 상세가 없어 증거 칸이 비어 있다.")
+    lines.extend([
+        "",
+        "| item_id | section | title | verdict | assurance_tier | supporting_evidence |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ])
+    for row in matrix["rows"]:
+        shown = [
+            f"`{cell(item['finding_id'])}` {cell(item['check'])} · {cell(item['verdict'])} · "
+            f"{cell(item['assurance_tier'])}"
+            + (f" · {cell(item['scope_summary'])}" if item["scope_summary"] else "")
+            for item in row["supporting_evidence"]
+        ]
+        if row["supporting_evidence_omitted_count"]:
+            shown.append(f"외 {row['supporting_evidence_omitted_count']}건")
+        lines.append(
+            f"| {cell(row['item_id'])} | {cell(row['section'])} | {cell(row['title'])} | "
+            f"{row['verdict']} | {row['assurance_tier']} | {'<br>'.join(shown) or '-'} |"
+        )
+    return lines
+
+
+__all__ = [
+    "CHECKLIST_BINDING_VERSION",
+    "CHECKLIST_MATRIX_TITLE",
+    "checklist_binding",
+    "checklist_evidence",
+    "checklist_lines",
+    "checklist_matrix",
+    "display_text",
+    "strip_control_format",
+]

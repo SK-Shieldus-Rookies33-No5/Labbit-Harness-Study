@@ -41,6 +41,7 @@ from base_harness.verdict_tiers import (
     without_private_summary_fields,
 )
 
+from .checklist_matrix import checklist_lines, checklist_matrix
 from .exporter import (
     _contract_lines,
     _evidence_text,
@@ -672,6 +673,9 @@ def _render_revision_json(
         ]
     if base_payload.get("finding_detail", None) is None:
         base_payload.pop("finding_detail", None)
+    if base_payload.get("checklist", None) is None:
+        # Runs without a checklist PDF keep their revision bytes: no "checklist": null line.
+        base_payload.pop("checklist", None)
     for vuln_payload in base_payload["vulnerabilities"]:
         if vuln_payload.get("assessment", None) is None:
             vuln_payload.pop("assessment", None)
@@ -740,6 +744,9 @@ def _render_revision_json(
     if payload.get("contract") is not None:
         # Contract runs only: the separate contract tally, as in the initial export.
         payload["summary"]["contract"] = contract_tally(payload["contract"])
+    if payload.get("checklist") is not None:
+        # Checklist runs only: the matrix over this revision's effective findings.
+        payload["checklist_matrix"] = checklist_matrix(result)
     tally = assurance_tally(result)
     if tally is not None:
         # Tier-aware runs only; confirmed_findings keeps its legacy FAIL-verdict meaning.
@@ -920,6 +927,7 @@ def _render_revision_markdown(
 
     outcomes_by_vuln = {o.vulnerability_id: o for o in vulnerability_outcomes}
     lines.extend(_contract_lines(result, _cell))
+    lines.extend(checklist_lines(result, _cell))
     lines.extend(["", "## 취약점 및 범위 내 증거", ""])
     if detail_unavailable(result):
         lines.append("Finding 상세가 이 게시본에 없습니다 (기록은 있으나 게시되지 않음).")

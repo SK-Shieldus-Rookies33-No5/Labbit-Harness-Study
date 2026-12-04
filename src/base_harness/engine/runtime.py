@@ -295,7 +295,11 @@ class ExplorationEngine:
         model_capture: RunModelAudit | None = None,
         contract_runner: ContractRunner | None = None,
         assurance_policy: AssurancePolicy | None = None,
+        checklist: Mapping[str, Any] | None = None,
     ) -> None:
+        # Bound checklist PDF (provenance and row index), published with the result as is. The
+        # engine never reads it: it adds no rule, receipt or completion condition.
+        self._checklist = checklist
         # Host contract checks: the frozen catalog plus a durable-row reader injected by the
         # assembly layer (the engine never imports the traffic store).
         self._contract_runner = contract_runner
@@ -1467,6 +1471,7 @@ class ExplorationEngine:
             ),
             contract=contract_payload,
             assurance_policy=self._assurance_policy,
+            checklist=self._checklist,
         )
         with publication(settlement_store.path):
             file_download_goal = any(

@@ -76,13 +76,16 @@ from base_harness.run_db import (
     verified_revision_decision,
 )
 from base_harness.run_db import NAME as RUN_DB_NAME
+from base_harness.checklist_pdf import ChecklistPdfError
 from base_harness.run_plan import (
+    CHECKLIST_TARGET_KINDS,
     EFFECTIVE_CONFIG_NAME,
     ExperimentConfig,
     apply_auto_criteria,
     apply_coverage_checks,
     auto_criteria_approval,
     backfill_provider_models,
+    checklist_path_parts,
     coverage_metadata,
     effective_config,
     harness_config_for_selections,
@@ -867,6 +870,18 @@ def public_job_summary(
             }
             if cfg.contract_checks is not None else {}
         ),
+        **(
+            {
+                # Read-only in the UI: bound by run-plan, kept as written on edits. Listings
+                # neither open nor hash the file; only its name is shown.
+                "checklist_pdf": {
+                    "read_only": True,
+                    "file_name": cfg.checklist_pdf.declared.rsplit("/", 1)[-1],
+                    "target_kind": cfg.checklist_pdf.target_kind,
+                }
+            }
+            if cfg.checklist_pdf is not None else {}
+        ),
         "output_subdir": output_subdir,
         "provider_id": _declared_id(cfg.provider_file),
         "planner_provider_id": _declared_id(cfg.planner_provider_file),
@@ -1014,6 +1029,50 @@ def _route_issue(
     return None
 
 
+_CHECKLIST_START_REFUSAL = "jobs with checklist_pdf start from run-plan, not the jobs server"
+
+
+def _checklist_issue(exp_root: Path, value: Any) -> str | None:
+    """Why a stored `checklist_pdf` cannot be kept by an edit, or None. No read, no parse.
+
+    The lexical rule is run-plan's, applied to the spelling as written. The path is then walked
+    with `lstat` from its containment root (the experiment folder, or its parent after one
+    leading `..`): `external` for an absolute path, any other `..` or a symlink at any
+    component; `invalid` for a malformed declaration; `missing` for an absent file or
+    directory; `not_regular` when the name is not a regular file.
+    """
+    declared = value
+    if isinstance(value, Mapping):
+        kind = value.get("target_kind", "web")
+        if (
+            "path" not in value
+            or set(value) - {"path", "target_kind"}
+            or not isinstance(kind, str)
+            or kind not in CHECKLIST_TARGET_KINDS
+        ):
+            return "invalid"
+        declared = value["path"]
+    try:
+        climbs, parts = checklist_path_parts(declared)
+    except ChecklistPdfError as exc:
+        return "external" if exc.code == "checklist_pdf_path_escape" else "invalid"
+    walked = exp_root.parent if climbs else exp_root
+    for index, part in enumerate(parts):
+        walked = walked / part
+        try:
+            mode = os.lstat(walked).st_mode
+        except (OSError, ValueError):
+            return "missing"
+        if stat.S_ISLNK(mode):
+            return "external"
+        if index < len(parts) - 1:
+            if not stat.S_ISDIR(mode):
+                return "missing"
+        elif not stat.S_ISREG(mode):
+            return "not_regular"
+    return None
+
+
 def _output_is_custom(exp_root: Path, raw_doc: Mapping[str, Any]) -> bool:
     """True when `output.dir` is not `<experiments>/../runs/experiments/<safe name>`."""
     output = raw_doc.get("output")
@@ -1078,11 +1137,18 @@ def _edit_guards(
                 })
     elif profile_files is not None:
         routes.append({"field": "worker_profile_provider_files", "reason": "external"})
-    return {
+    guards: dict[str, Any] = {
         "routes": routes,
         "output_custom": _output_is_custom(exp_root, raw_doc),
         "private_tools_custom": _private_tools_is_custom(exp_root, raw_doc),
     }
+    if "checklist_pdf" in raw_doc:
+        # Present only for a job whose stored checklist reference has an issue, so the guards
+        # of every other job keep their shape. A reason code only, never the path.
+        reason = _checklist_issue(exp_root, raw_doc["checklist_pdf"])
+        if reason is not None:
+            guards["checklist"] = {"reason": reason}
+    return guards
 
 
 def _scope_is_checkbox_representable(value: Any) -> bool:
@@ -1101,7 +1167,8 @@ _EXPERIMENT_TOP_FIELDS = frozenset({
     "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
     "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file",
     "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
-    "auto_criteria", "coverage_checks", "contract_checks", "private_tools", "worker_profiles",
+    "auto_criteria", "coverage_checks", "contract_checks", "checklist_pdf", "private_tools",
+    "worker_profiles",
     "scan_profiles", "planner_guidance", "required_work",
 })
 _INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
@@ -1479,6 +1546,11 @@ def _save_job_locked(
     # it is refused above). An update keeps the stored raw section byte for byte.
     if not create_only and "contract_checks" in stored:
         doc["contract_checks"] = stored["contract_checks"]
+    # The checklist PDF reference is not editable either (not in allowed_top). An update keeps
+    # the stored raw value, string or object form, exactly as written. A reference the guard
+    # cannot vouch for never reaches this line: `_enforce_edit_guards` refused it above.
+    if not create_only and "checklist_pdf" in stored:
+        doc["checklist_pdf"] = stored["checklist_pdf"]
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
         relpath = _resolve_ui_provider_relpath(
@@ -1565,6 +1637,13 @@ def _enforce_edit_guards(
             "job_route_unrepresentable",
             "job declares a model provider route outside the current provider catalog; "
             "edit the experiment file directly",
+        )
+    if guards.get("checklist") is not None:
+        raise UiJobApiError(
+            HTTPStatus.CONFLICT,
+            "job_checklist_unrepresentable",
+            "job declares a checklist_pdf that is missing, malformed, a symlink or outside "
+            "the experiment folder; edit the experiment file directly",
         )
     if guards["output_custom"] and "output_subdir" in payload:
         raise UiJobApiError(
@@ -2867,6 +2946,13 @@ class UiJobService:
                     HTTPStatus.BAD_REQUEST, "contract_checks_unsupported",
                     "jobs with contract_checks start from run-plan, not the jobs server",
                 )
+            if cfg.checklist_pdf is not None:
+                # This start path does not bind the checklist catalog (no read, hash or
+                # matrix), so it refuses instead of silently ignoring the declared PDF.
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST, "checklist_pdf_unsupported",
+                    _CHECKLIST_START_REFUSAL,
+                )
             cfg = apply_coverage_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
             criteria_approval = auto_criteria_approval(cfg, auto_criteria)
@@ -3301,6 +3387,12 @@ class UiJobService:
         reason = row.get("reason_code") or "start_failed"
         if status == "failed_before_start" and (error := pdf_start_error(reason)) is not None:
             return error.status, error.payload()
+        if status == "failed_before_start" and reason == "checklist_pdf_unsupported":
+            # An identical replay of a refused checklist start gets the same refusal, not a
+            # conflict: nothing about the request changed and no run was ever created.
+            return HTTPStatus.BAD_REQUEST, {
+                "error": {"code": reason, "message": _CHECKLIST_START_REFUSAL}
+            }
         return HTTPStatus.CONFLICT, {
             "error": {"code": reason, "message": "prior start request failed before creating run"}
         }
