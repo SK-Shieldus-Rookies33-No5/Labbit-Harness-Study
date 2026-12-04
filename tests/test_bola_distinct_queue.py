@@ -29,6 +29,9 @@ from base_harness.types import (
     ToolSpec,
 )
 
+# BOLA is declared through metadata; the objective text never activates it.
+BOLA_SPEC = ObjectiveSpec("Check BOLA", metadata={"planner_guidance": "bola"})
+
 
 def _candidate(family, *, method="GET", kind="javascript", suffix=""):
     url = f"https://bank.example/api/{family}/{{object}}{suffix}"
@@ -107,7 +110,7 @@ def test_three_reviewed_get_routes_receive_separate_intents_and_grants():
     planner = Planner(ScriptedClient([_response(plan)]), _catalog(),
                       bola_family_registry=_Registry(candidates),
                       operator_family_role_provider=lambda *_: ("A", "B"))
-    decision = planner.decide(ObjectiveSpec("Check BOLA"),
+    decision = planner.decide(BOLA_SPEC,
                               ExplorationState("run", bola_candidates=candidates))
     assert decision.action is PlannerAction.CONTINUE
     assert len(decision.intents) == 3
@@ -126,7 +129,7 @@ def test_three_unready_routes_remain_unassessed_without_empty_workers():
     planner = Planner(ScriptedClient([_response({"action": "complete",
                         "summary": "REVIEW missing normal sources", "intents": [],
                         "proposed_outcome": "incomplete"})]), _catalog())
-    decision = planner.decide(ObjectiveSpec("Check BOLA"),
+    decision = planner.decide(BOLA_SPEC,
                               ExplorationState("run", bola_candidates=candidates))
     assert decision.action is PlannerAction.COMPLETE
     assert decision.proposed_outcome == "incomplete"
@@ -148,7 +151,7 @@ def test_unready_js_leads_do_not_consume_login_or_discovery_intent_budget():
     }
     planner = Planner(ScriptedClient([_response(plan)]), _catalog())
     decision = planner.decide(
-        ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=candidates),
+        BOLA_SPEC, ExplorationState("run", bola_candidates=candidates),
     )
     assert [item.id for item in decision.intents] == ["collect-auth-source"]
     assert not any(item.bola_candidate_id for item in decision.intents)
@@ -166,7 +169,7 @@ def test_verified_accounts_do_not_turn_javascript_leads_into_empty_workers():
         auth_store=SimpleNamespace(verified_accounts=lambda *_: ("A", "B")),
     )
     decision = planner.decide(
-        ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=candidates),
+        BOLA_SPEC, ExplorationState("run", bola_candidates=candidates),
     )
     assert decision.action is PlannerAction.COMPLETE
     assert not decision.intents
@@ -249,7 +252,7 @@ def test_duplicate_functional_route_is_rejected_before_dispatch():
     ]}
     planner = Planner(ScriptedClient([]), _catalog())
     with pytest.raises(PlannerError, match="distinct functional routes"):
-        planner.parse_decision(ObjectiveSpec("Check BOLA"), json.dumps(plan),
+        planner.parse_decision(BOLA_SPEC, json.dumps(plan),
                                ExplorationState("run", bola_candidates=(first, duplicate)))
 
 
@@ -274,7 +277,7 @@ def test_fourth_unready_lead_remains_in_queue_without_empty_worker():
     planner = Planner(ScriptedClient([_response({"action": "complete",
                         "summary": "REVIEW pending", "intents": [],
                         "proposed_outcome": "incomplete"})]), _catalog())
-    decision = planner.decide(ObjectiveSpec("Check BOLA"), state)
+    decision = planner.decide(BOLA_SPEC, state)
     assert [item.candidate_id for item in distinct_bola_candidates(state)] == [
         candidates[3].candidate_id,
     ]
@@ -290,7 +293,7 @@ def test_single_unready_post_gets_no_empty_worker_or_write():
         "intents": [], "proposed_outcome": "incomplete",
     })]), _catalog())
     decision = planner.decide(
-        ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=(candidate,)),
+        BOLA_SPEC, ExplorationState("run", bola_candidates=(candidate,)),
     )
     assert decision.action is PlannerAction.COMPLETE
     assert decision.proposed_outcome == "incomplete"
@@ -301,7 +304,7 @@ def test_single_unready_post_gets_no_empty_worker_or_write():
 
 def test_suppressed_javascript_post_is_reported_as_unassessed_review():
     candidate = _candidate("aliases", method="POST")
-    spec = ObjectiveSpec("Check BOLA")
+    spec = BOLA_SPEC
     planner = Planner(ScriptedClient([_response({
         "action": "complete", "summary": "REVIEW missing normal POST source",
         "intents": [], "proposed_outcome": "incomplete",
@@ -313,7 +316,7 @@ def test_suppressed_javascript_post_is_reported_as_unassessed_review():
     acc = _RunAccumulator("run", spec)
     acc.decisions.append(decision)
     acc.bola_candidates.append(candidate)
-    _record_bola_omissions(acc, spec, 1, "planner_completed")
+    _record_bola_omissions(acc, spec, 1, "planner_completed", frozenset({"general", "bola_idor"}))
     assert len(acc.incomplete_work) == 1
     omission = acc.incomplete_work[0]
     assert omission.intent_id == candidate.candidate_id
@@ -336,7 +339,7 @@ def test_unready_post_does_not_dispatch_browser_or_http_worker():
         "intents": [], "proposed_outcome": "incomplete",
     })]), catalog)
     decision = planner.decide(
-        ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=(candidate,)),
+        BOLA_SPEC, ExplorationState("run", bola_candidates=(candidate,)),
     )
     assert decision.action is PlannerAction.COMPLETE
     assert not decision.intents
@@ -367,7 +370,7 @@ def test_invalid_first_read_does_not_end_other_ready_routes():
                       bola_family_registry=_Registry(candidates),
                       operator_family_role_provider=lambda *_: ("A", "B"))
     decision = planner.decide(
-        ObjectiveSpec("Check BOLA"), ExplorationState("run", bola_candidates=candidates),
+        BOLA_SPEC, ExplorationState("run", bola_candidates=candidates),
     )
     assert decision.action is PlannerAction.CONTINUE
     assert {item.bola_candidate_id for item in decision.intents} == {
@@ -403,6 +406,6 @@ def test_invalid_first_read_does_not_end_other_ready_routes():
         "intents": [], "proposed_outcome": "incomplete",
     })]), _catalog(), bola_family_registry=_Registry(candidates),
         operator_family_role_provider=lambda *_: ("A", "B"))
-    second = second_planner.decide(ObjectiveSpec("Check BOLA"), round_two)
+    second = second_planner.decide(BOLA_SPEC, round_two)
     assert second.action is PlannerAction.COMPLETE
     assert not second_planner.pending_bola_cases

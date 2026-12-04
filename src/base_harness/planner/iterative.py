@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -12,7 +11,6 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 from base_harness.bola_coverage import (
-    BOLA_OBJECTIVE_RE,
     approved_discovery_get_source_ready,
     bola_assessment_active,
     bola_case_mutates,
@@ -35,7 +33,7 @@ from base_harness.context_compaction import (
     input_token_budget,
     project_conversation,
 )
-from base_harness.coverage import bola_scope, planner_ledger, planner_sqli_ledger
+from base_harness.coverage import planner_ledger, planner_sqli_ledger
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import (
     ModelContextLimitError,
@@ -59,6 +57,8 @@ from base_harness.settlement import blocking_tool_activities, clean_tool_activit
 from base_harness.types import (
     DISCOVERY_ID_PATTERN,
     PERMISSION_REQUEST_TOOLS,
+    PLANNER_GUIDANCE_METADATA_KEY,
+    PLANNER_GUIDANCE_PROFILE,
     EventType,
     ExplorationState,
     FinishReason,
@@ -73,11 +73,15 @@ from base_harness.types import (
     ToolContext,
     ToolResult,
     ToolStatus,
-    declared_planner_guidance,
     discovery_followers,
     discovery_records,
+    planner_guidance_dispatchable,
+    run_planner_guidance,
     to_jsonable,
+    undispatchable_coverage,
 )
+from base_harness.types import FILE_DOWNLOAD_METADATA_KEY as _FILE_DOWNLOAD_METADATA_KEY
+from base_harness.types import FILE_DOWNLOAD_METADATA_VALUE as _FILE_DOWNLOAD_METADATA_VALUE
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
     effective_tools,
@@ -569,22 +573,49 @@ def _sqli_coverage_status(ledger: Any) -> dict[str, Any]:
     }
 
 
-def _declared_planner_guidance(spec: ObjectiveSpec) -> frozenset[str]:
-    return declared_planner_guidance(spec.metadata)
+def _echoed_metadata(spec: ObjectiveSpec) -> Any:
+    """Objective metadata as the decision model sees it, without the harness-only guidance
+    switch. The guidance pack itself is what the model needs; the stored spec, the report and
+    the final-synthesis payload keep the key."""
+    return to_jsonable({
+        key: value for key, value in spec.metadata.items()
+        if key != PLANNER_GUIDANCE_METADATA_KEY
+    })
 
 
-def _bola_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
-    return bool(
-        "bola" in _declared_planner_guidance(spec)
-        or bola_scope(spec) is not None
-        or bola_assessment_active(state, spec.objective)
+def _sqli_tool(name: str) -> bool:
+    return name.startswith(("sqli_", "blind_sqli_")) or name == "sqlmap_sqli_scan"
+
+
+# Re-exported for run_plan and ui_jobs; the constants live with the activation contract.
+FILE_DOWNLOAD_METADATA_KEY = _FILE_DOWNLOAD_METADATA_KEY
+FILE_DOWNLOAD_METADATA_VALUE = _FILE_DOWNLOAD_METADATA_VALUE
+
+
+def dispatchable_guidance(
+    spec: ObjectiveSpec, profile_ids: Iterable[str] | None,
+) -> frozenset[str]:
+    """Guidance families whose specialist profile this run can dispatch (the ceiling)."""
+    ids = None if profile_ids is None else frozenset(profile_ids)
+    return frozenset(
+        family for family in PLANNER_GUIDANCE_PROFILE
+        if planner_guidance_dispatchable(family, spec.metadata, ids)
+    )
+
+
+def _state_guidance(state: ExplorationState, dispatchable: frozenset[str]) -> frozenset[str]:
+    """Families that earlier work of this run engaged, among those it can dispatch.
+
+    Run state only: the objective text is never read."""
+    active: set[str] = set()
+    if "bola" in dispatchable and (
+        bola_assessment_active(state)
         or _prior_work_uses(
             state,
             profiles=frozenset({"bola_idor"}),
             tool=lambda name: name.startswith("bola_"),
         )
         or state.bola_candidates
-        or inventory_gaps(state, spec.objective)
         or any(effective_inventory_partial_counts(state))
         or any(summary.bola_candidate_omitted_count for summary in state.summaries)
         or any(
@@ -592,25 +623,10 @@ def _bola_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
             for decision in state.decisions
             for intent in decision.intents
         )
-    )
-
-
-# Spelled-out XSS in the objective; "XSS" needs word boundaries ("XSSI" is not XSS).
-_XSS_OBJECTIVE = re.compile(
-    r"(?<![A-Za-z0-9])XSS(?![A-Za-z0-9])|cross[\s_-]*site[\s_-]*scripting"
-    r"|(?:교차|크로스)\s*사이트\s*스크립팅",
-    re.I,
-)
-
-
-def _xss_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
-    return bool(
-        "xss" in _declared_planner_guidance(spec)
-        or spec.metadata.get("goal_kind") == "xss_execution"
-        or spec.metadata.get("xss_browser") == "enabled"
-        or any(rule.producer == "xss_verifier" for rule in spec.criteria.rules)
-        or _XSS_OBJECTIVE.search(spec.objective)
-        or state.input_candidates
+    ):
+        active.add("bola")
+    if "xss" in dispatchable and (
+        state.input_candidates
         or state.candidate_assessments
         or any(
             intent.candidate_id
@@ -622,100 +638,32 @@ def _xss_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
             profiles=frozenset({"xss_proof"}),
             tool=lambda name: name.startswith("xss_"),
         )
-    )
+    ):
+        active.add("xss")
+    if "sqli" in dispatchable and _prior_work_uses(
+        state, profiles=frozenset({"sqli_proof", "sqli_exposure"}), tool=_sqli_tool,
+    ):
+        active.add("sqli")
+    if "file_download" in dispatchable and _prior_work_uses(
+        state,
+        profiles=frozenset({"file_download_proof"}),
+        tool=lambda name: name.startswith("file_download_"),
+    ):
+        active.add("file_download")
+    return frozenset(active)
 
 
-# Same word-boundary approach as bola_assessment_active, plus the Korean spellings.
-_SQLI_OBJECTIVE = re.compile(
-    r"(?<![A-Za-z0-9])(?:SQLi|SQL[\s_-]*injections?)(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])SQL\s*(?:인젝션|삽입|주입|注入|インジェクション)",
-    re.I,
+_DOMAIN_PROCEDURES = (
+    ("bola", "planner/domain_bola.md"),
+    ("file_download", "planner/domain_file_download.md"),
+    ("xss", "planner/domain_xss.md"),
+    ("sqli", "planner/domain_sqli.md"),
 )
 
 
-def _sqli_tool(name: str) -> bool:
-    return name.startswith(("sqli_", "blind_sqli_")) or name == "sqlmap_sqli_scan"
-
-
-def _sqli_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
-    return (
-        "sqli" in _declared_planner_guidance(spec)
-        or bool(_SQLI_OBJECTIVE.search(spec.objective))
-        or _prior_work_uses(
-            state, profiles=frozenset({"sqli_proof", "sqli_exposure"}), tool=_sqli_tool,
-        )
-    )
-
-
-# Structured marker set by run_plan/ui_jobs when the experiment configures file_download.
-FILE_DOWNLOAD_METADATA_KEY = "file_download"
-FILE_DOWNLOAD_METADATA_VALUE = "configured"
-# A bare "download ... file" verb phrase is not a signal; the named check or its attack is.
-_FILE_DOWNLOAD_OBJECTIVE = re.compile(
-    r"(?<![A-Za-z0-9])(?:file|attachment)[\s_-]*downloads?(?![A-Za-z0-9])"
-    r"|(?<![A-Za-z0-9])(?:path|directory)[\s_-]*traversal(?![A-Za-z0-9])"
-    r"|(?:파일|첨부)\s*(?:파일\s*)?다운로드|(?:경로|디렉터리|디렉토리)\s*(?:조작|순회)",
-    re.I,
-)
-
-
-def _file_download_guidance_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
-    return bool(
-        "file_download" in _declared_planner_guidance(spec)
-        or spec.metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
-        or any(rule.producer == "file_download_verifier" for rule in spec.criteria.rules)
-        or _FILE_DOWNLOAD_OBJECTIVE.search(spec.objective)
-        or _prior_work_uses(
-            state,
-            profiles=frozenset({"file_download_proof"}),
-            tool=lambda name: name.startswith("file_download_"),
-        )
-    )
-
-
-def _scan_profile_set(spec: ObjectiveSpec) -> frozenset[str]:
-    # Read comma-separated scan_profiles metadata directly without importing scan_selection.
-    raw = spec.metadata.get("scan_profiles", "")
-    if not raw:
-        return frozenset()
-    return frozenset(part.strip() for part in raw.split(",") if part.strip())
-
-
-def _domain_procedures_text(spec: ObjectiveSpec) -> str:
+def _domain_procedures_text(run_guidance: frozenset[str]) -> str:
     """Run-fixed domain procedure bullets for messages[0] (never depends on mutable state)."""
-    declared = _declared_planner_guidance(spec)
-    scan_profiles = _scan_profile_set(spec)
-    parts: list[str] = []
-    if (
-        "bola" in declared
-        or "bola_idor" in scan_profiles
-        or bola_scope(spec) is not None
-        or BOLA_OBJECTIVE_RE.search(spec.objective)
-    ):
-        parts.append(load_prompt("planner/domain_bola.md"))
-    if (
-        "file_download" in declared
-        or "file_download_proof" in scan_profiles
-        or spec.metadata.get(FILE_DOWNLOAD_METADATA_KEY) == FILE_DOWNLOAD_METADATA_VALUE
-        or any(rule.producer == "file_download_verifier" for rule in spec.criteria.rules)
-        or _FILE_DOWNLOAD_OBJECTIVE.search(spec.objective)
-    ):
-        parts.append(load_prompt("planner/domain_file_download.md"))
-    if (
-        "xss" in declared
-        or "xss_proof" in scan_profiles
-        or spec.metadata.get("goal_kind") == "xss_execution"
-        or spec.metadata.get("xss_browser") == "enabled"
-        or any(rule.producer == "xss_verifier" for rule in spec.criteria.rules)
-        or _XSS_OBJECTIVE.search(spec.objective)
-    ):
-        parts.append(load_prompt("planner/domain_xss.md"))
-    if (
-        "sqli" in declared
-        or "sqli_proof" in scan_profiles
-        or _SQLI_OBJECTIVE.search(spec.objective)
-    ):
-        parts.append(load_prompt("planner/domain_sqli.md"))
+    parts = [load_prompt(path) for family, path in _DOMAIN_PROCEDURES if family in run_guidance]
     return ("\n".join(parts) + "\n") if parts else ""
 
 
@@ -757,7 +705,19 @@ def build_decision_messages(
     permission_names = (
         tuple(permission_enum["enum"]) if isinstance(permission_enum, dict) else ()
     )
-    credential_ids = configured_credential_ids(catalog, snapshot or load_snapshot())
+    capability = snapshot or load_snapshot()
+    credential_ids = configured_credential_ids(catalog, capability)
+    # A declared coverage ledger the run cannot close is rejected at the run boundary; a direct
+    # caller that skips it gets an error here rather than an obligation no worker can meet.
+    missing_coverage = undispatchable_coverage(spec, capability.profiles)
+    if missing_coverage:
+        raise PlannerError(
+            "declared coverage cannot be dispatched with this capability snapshot: "
+            + ", ".join(f"{artifact} needs {profile}" for artifact, profile in missing_coverage)
+        )
+    # Run-fixed families (messages[0]) and the families the run can dispatch at all.
+    run_guidance = run_planner_guidance(spec, capability.profiles)
+    dispatchable = dispatchable_guidance(spec, capability.profiles)
     planner_tool_names = spec.constraints.planner_tools
     advertised_catalog = (
         RestrictedCatalog(catalog, planner_tool_names) if planner_tool_names else catalog
@@ -778,7 +738,7 @@ def build_decision_messages(
         required_work_decision=(
             load_prompt("planner/required_work_decision.md") + "\n" if spec.required_work else ""
         ),
-        domain_procedures=_domain_procedures_text(spec),
+        domain_procedures=_domain_procedures_text(run_guidance),
         schema=json.dumps(schema),
     )
     if not permission_names:
@@ -946,13 +906,9 @@ def build_decision_messages(
           or approved_discovery_get_source_ready(
               candidate, bola_discovery_registry
           )))[:3]
-    bola_js_gaps = inventory_gaps(
-        state,
-        spec.objective,
-        declared=(
-            coverage_ledger is not None
-            or "bola" in _declared_planner_guidance(spec)
-        ),
+    bola_js_gaps = (
+        inventory_gaps(state, declared="bola" in run_guidance)
+        if "bola" in dispatchable else ()
     )
     prior_summaries = []
     summaries_omitted = False
@@ -995,7 +951,7 @@ def build_decision_messages(
         "objective": spec.objective,
         **({"required_work": to_jsonable(spec.required_work)} if spec.required_work else {}),
         "scope": to_jsonable(spec.scope),
-        "metadata": to_jsonable(spec.metadata),
+        "metadata": _echoed_metadata(spec),
         "document_inputs": dict(spec.document_hashes),
         **(
             {"configured_credential_ids": list(credential_ids)} if credential_ids else {}
@@ -1075,7 +1031,8 @@ def build_decision_messages(
     if sqli_ledger is not None:
         user_payload["sqli_coverage_status"] = _sqli_coverage_status(sqli_ledger)
     # Domain guidance rides in the user payload so messages[0] stays fixed for the run.
-    if _bola_guidance_active(spec, state):
+    guidance = run_guidance | _state_guidance(state, dispatchable)
+    if "bola" in guidance:
         user_payload["bola_guidance"] = load_prompt("planner/bola_guidance.md")
     if coverage_ledger is not None:
         user_payload["bola_coverage_guidance"] = load_prompt(
@@ -1085,11 +1042,11 @@ def build_decision_messages(
         user_payload["sqli_coverage_guidance"] = load_prompt(
             "planner/sqli_coverage_guidance.md"
         )
-    if _xss_guidance_active(spec, state):
+    if "xss" in guidance:
         user_payload["xss_guidance"] = load_prompt("planner/xss_guidance.md")
-    if _sqli_guidance_active(spec, state):
+    if "sqli" in guidance:
         user_payload["sqli_guidance"] = load_prompt("planner/sqli_guidance.md")
-    if _file_download_guidance_active(spec, state):
+    if "file_download" in guidance:
         user_payload["file_download_guidance"] = load_prompt(
             "planner/file_download_guidance.md"
         )

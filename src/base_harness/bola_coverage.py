@@ -416,14 +416,12 @@ def candidate_route_mismatches(state: ExplorationState) -> dict[str, int]:
     }
 
 
-BOLA_OBJECTIVE_RE = re.compile(r"(?<![A-Za-z0-9])(?:BOLA|IDOR)(?![A-Za-z0-9])", re.I)
+def bola_assessment_active(state: ExplorationState) -> bool:
+    """Whether earlier work of this run scheduled or ran BOLA work (run state only).
 
-
-def bola_assessment_active(state: ExplorationState, objective: str) -> bool:
-    """Activate BOLA coverage only when the run explicitly schedules or requests it."""
+    The objective text is never read: a word in it cannot start or veto BOLA work."""
     return bool(
-        BOLA_OBJECTIVE_RE.search(objective)
-        or any(
+        any(
             intent.profile_id == "bola_idor"
             for decision in state.decisions
             for intent in decision.intents
@@ -437,13 +435,14 @@ def bola_assessment_active(state: ExplorationState, objective: str) -> bool:
 
 
 def inventory_gaps(
-    state: ExplorationState, objective: str, *, declared: bool = False,
+    state: ExplorationState, *, declared: bool = False,
 ) -> tuple[tuple[str, str, str, str], ...]:
     """A successful JavaScript fetch is a discovery lead until inventoried in that worker.
 
-    `declared` is true for a run that declares BOLA coverage: the declaration, not a word in
-    the objective, makes the gaps count."""
-    if not declared and not bola_assessment_active(state, objective):
+    `declared` is true for a run that requests BOLA work through a structured signal (the
+    planner_guidance declaration, a scan selection or a coverage ledger); otherwise the gaps
+    count only once earlier work of the run engaged BOLA."""
+    if not declared and not bola_assessment_active(state):
         return ()
     gaps: list[tuple[str, str, str, str]] = []
     for summary in state.summaries:

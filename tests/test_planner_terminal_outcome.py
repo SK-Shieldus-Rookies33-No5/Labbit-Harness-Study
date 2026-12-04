@@ -179,7 +179,7 @@ def test_legacy_terminal_record_without_outcome_still_reports_unrecorded(tmp_pat
 def test_bola_replan_records_converted_complete_as_continue_without_outcome():
     """NB-2: a COMPLETE the engine turns into a BOLA replan is recorded as a continue, and a
     continue proposes no outcome (validate_decision_payload; planning.py keeps the same rule)."""
-    from test_planner_defects import _complete, _FakePlanner, _FakeWorker, _run
+    from test_planner_defects import BOLA_RUN, _complete, _FakePlanner, _FakeWorker, _run
     from test_planner_defects import _continue as _round
     from test_planner_defects import _task as _defect_task
 
@@ -206,7 +206,8 @@ def test_bola_replan_records_converted_complete_as_continue_without_outcome():
         _round(3, replace(_defect_task("investigate"), bola_candidate_id=lead.candidate_id)),
         replace(_complete(), proposed_outcome="achieved"),
     ])
-    result, _ = _run(planner, Worker(), RunConstraints(max_rounds=6), objective="Check BOLA")
+    result, _ = _run(planner, Worker(), RunConstraints(max_rounds=6), objective="Check BOLA",
+                     **BOLA_RUN)
     converted = [d for d in result.state.decisions if d.summary == "early complete"]
     assert [(d.action, d.proposed_outcome) for d in converted] == [(PlannerAction.CONTINUE, None)]
     assert all(
@@ -231,9 +232,9 @@ def test_blocked_bola_route_mismatch_termination_settles_with_incomplete_planner
         FinishReason,
         Message,
         ModelResponse,
-        ToolSpec,
         RunConstraints,
         ToolActivitySummary,
+        ToolSpec,
         ToolStatus,
     )
 

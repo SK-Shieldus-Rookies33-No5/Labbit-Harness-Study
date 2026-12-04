@@ -511,7 +511,7 @@ def test_mixed_origin_inventory_does_not_complete_skipped_js_capture():
         completed_js_inventories=_completed_js_inventories([("a", first_doc)], captures),
     )
     assert inventory_gaps(
-        ExplorationState("run", summaries=(summary,)), "Check BOLA"
+        ExplorationState("run", summaries=(summary,)), declared=True
     ) == (("inspect", "worker", "b", "https://b.example/app.js"),)
     forged = {**first_doc, "examined_transaction_ids": ["a", "b"],
               "transactions_examined": 2}
@@ -1080,7 +1080,7 @@ def test_partial_inventory_does_not_close_saved_javascript_gap():
         ),
     )
     assert inventory_gaps(
-        ExplorationState("run", summaries=(summary,)), "Check BOLA"
+        ExplorationState("run", summaries=(summary,)), declared=True
     ) == (("fetch", "worker", "bundle", "https://bank.example/app.js"),)
 
 
@@ -1110,7 +1110,7 @@ def test_js_inventory_closure_is_bound_to_worker_and_transaction_not_url():
         observed_js_captures=(BolaJsCapture("v1", "https://bank.example/app.js"),),
         completed_js_inventories=("v1",),
     )
-    assert inventory_gaps(ExplorationState("run", summaries=(one, two)), "Check BOLA") == (
+    assert inventory_gaps(ExplorationState("run", summaries=(one, two)), declared=True) == (
         ("one", "worker-1", "v2", "https://bank.example/app.js"),
     )
     without_first = IntentExecutionSummary(
@@ -1118,7 +1118,7 @@ def test_js_inventory_closure_is_bound_to_worker_and_transaction_not_url():
         observed_js_captures=(BolaJsCapture("v1", "https://bank.example/app.js"),),
     )
     assert inventory_gaps(
-        ExplorationState("run", summaries=(without_first, two)), "Check BOLA"
+        ExplorationState("run", summaries=(without_first, two)), declared=True
     ) == (("one", "worker-1", "v1", "https://bank.example/app.js"),)
 
 
@@ -1349,10 +1349,11 @@ def test_closed_sqlite_post_report_binds_exact_source_cross_and_final_restore(tm
     assert not candidate_attempted(
         candidate, replace(verifier_summary, transaction_ids=tuple(ids[:-1]))
     )
-    acc = _RunAccumulator(run_id, ObjectiveSpec("BOLA observed POST"))
+    bola_spec = ObjectiveSpec("BOLA observed POST", metadata={"planner_guidance": "bola"})
+    acc = _RunAccumulator(run_id, bola_spec)
     acc.summaries.extend(state.summaries)
     acc.bola_candidates.extend(state.bola_candidates)
-    _record_bola_omissions(acc, ObjectiveSpec("BOLA observed POST"), 2, "completed")
+    _record_bola_omissions(acc, bola_spec, 2, "completed", frozenset({"general", "bola_idor"}))
     assert not any(item.reason == "bola_inventory_partial" for item in acc.incomplete_work)
     source = tmp_path / "writer" / "run.sqlite3"
     source.parent.mkdir()

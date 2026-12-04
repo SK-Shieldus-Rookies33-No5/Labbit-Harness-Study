@@ -242,6 +242,7 @@ from base_harness.types import (
     XssInputCandidate,
     discovery_id,
     redact_event_data,
+    require_dispatchable_coverage,
     to_jsonable,
 )
 from base_harness.worker_profiles import (
@@ -1739,6 +1740,8 @@ class Harness:
         )
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         _scoped_policy(self._config.policy, objective_spec.scope)
+        # Refuse an impossible coverage obligation before any run directory exists.
+        require_dispatchable_coverage(objective_spec, snapshot.profiles)
         run_id = uuid4().hex
         base_dir = out_dir if out_dir is not None else self._config.log_dir
         run_dir = base_dir / run_id
@@ -2076,6 +2079,8 @@ class Harness:
             snapshot = scoped_snapshot(
                 snapshot, decode_scan_profiles(spec.metadata["scan_profiles"])
             )
+        # A declared coverage ledger needs its closing profile in the effective snapshot.
+        require_dispatchable_coverage(spec, snapshot.profiles)
         planning_model = planner_model if planner_model is not None else self._planner_model
         unique_profile_clients = tuple(dict.fromkeys(profile_models.values()))
         capture = ExchangeCapture.for_models(

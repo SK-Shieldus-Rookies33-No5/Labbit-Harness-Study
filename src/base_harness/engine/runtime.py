@@ -122,7 +122,9 @@ from base_harness.types import (
     declared_planner_guidance,
     fit_intents_to_budget,
     needs_auth_assessment,
+    planner_guidance_dispatchable,
     redact_event_data,
+    require_dispatchable_coverage,
     to_jsonable,
 )
 from base_harness.worker_profiles import effective_tools
@@ -421,6 +423,12 @@ class ExplorationEngine:
     ) -> EngineRunResult:
         """Run bounded iterative planning and execution until completion, limit, or cancel."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
+        run_profile_ids = _planner_profile_ids(self._planner)
+        if run_profile_ids is not None:
+            # Capability ceiling at the run boundary, before any planning or settlement: a
+            # declared coverage ledger the planner's snapshot cannot dispatch is an obligation
+            # no worker of this run can close, so the run is refused instead of started.
+            require_dispatchable_coverage(objective_spec, run_profile_ids)
         if settlement_store is None:
             # Low-level callers without an output directory receive an immutable result snapshot.
             with TemporaryDirectory() as directory:
@@ -794,13 +802,11 @@ class ExplorationEngine:
                     open_work = ledger.open_items()
                 else:
                     bola_active = _selected_bola_assessment_active(
-                        objective_spec, acc.build_state()
+                        objective_spec, acc.build_state(), run_profile_ids
                     )
                     pending = _pending_bola_candidates(acc) if bola_active else ()
                     inventory_pending = (
-                        inventory_gaps(
-                            acc.build_state(), objective_spec.objective, declared=True
-                        )
+                        inventory_gaps(acc.build_state(), declared=True)
                         if bola_active else ()
                     )
                     open_work = pending + tuple(
@@ -1230,7 +1236,9 @@ class ExplorationEngine:
                 if summary.round_index in {round_index - 1, round_index}
             ]
             if (
-                _selected_bola_assessment_active(objective_spec, acc.build_state())
+                _selected_bola_assessment_active(
+                    objective_spec, acc.build_state(), run_profile_ids
+                )
                 and not round_outcome.progressed
                 and not _pending_bola_candidates(acc)
                 and {summary.round_index for summary in recent_inventory_summaries}
@@ -1275,7 +1283,9 @@ class ExplorationEngine:
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         coverage_ledger: BolaLedger | None = None
         if coverage_scope is None:
-            _record_bola_omissions(acc, objective_spec, acc.round_index, final_reason.value)
+            _record_bola_omissions(
+                acc, objective_spec, acc.round_index, final_reason.value, run_profile_ids
+            )
         else:
             # The legacy candidate-level gate is not consulted for a declared run: it knows no
             # scope and would count an out-of-scope POST lead as unfinished.
@@ -1402,7 +1412,9 @@ class ExplorationEngine:
                 if coverage_ledger is not None else [
                     w.intent_id
                     for w in final_state.incomplete_work
-                    if _selected_bola_assessment_active(objective_spec, final_state)
+                    if _selected_bola_assessment_active(
+                        objective_spec, final_state, run_profile_ids
+                    )
                     and w.reason in {
                         "bola_candidate_unassessed",
                         "bola_post_lead_review",
@@ -2474,13 +2486,28 @@ def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
     )
 
 
-def _selected_bola_assessment_active(spec: ObjectiveSpec, state: ExplorationState) -> bool:
-    selected = spec.metadata.get("scan_profiles")
-    if selected is not None and "bola_idor" not in decode_scan_profiles(selected):
+def _planner_profile_ids(planner: Any) -> frozenset[str] | None:
+    """Profile IDs of the run's capability snapshot; None when the planner exposes none."""
+    profiles = getattr(getattr(planner, "snapshot", None), "profiles", None)
+    return None if profiles is None else frozenset(profiles)
+
+
+def _selected_bola_assessment_active(
+    spec: ObjectiveSpec, state: ExplorationState, profile_ids: frozenset[str] | None,
+) -> bool:
+    """Whether compulsory BOLA work (forced replans, the blocked-inventory stop, omission
+    records) applies to this undeclared-coverage run.
+
+    Requires a known profile set that can dispatch bola_idor: an unknown set (None, a planner
+    without a snapshot) is insufficient evidence. Then a structured request (declaration or
+    scan selection) or earlier BOLA work in the run state. The objective text is never read."""
+    if not planner_guidance_dispatchable("bola", spec.metadata, profile_ids):
         return False
+    selected = spec.metadata.get("scan_profiles")
     return (
-        "bola" in declared_planner_guidance(spec.metadata)
-        or bola_assessment_active(state, spec.objective)
+        (selected is not None and "bola_idor" in decode_scan_profiles(selected))
+        or "bola" in declared_planner_guidance(spec.metadata)
+        or bola_assessment_active(state)
     )
 
 
@@ -2542,9 +2569,10 @@ def _pending_bola_candidates(acc: Any) -> tuple[str, ...]:
 
 
 def _record_bola_omissions(
-    acc: Any, spec: ObjectiveSpec, round_index: int, blocker: str
+    acc: Any, spec: ObjectiveSpec, round_index: int, blocker: str,
+    profile_ids: frozenset[str] | None,
 ) -> None:
-    if not _selected_bola_assessment_active(spec, acc.build_state()):
+    if not _selected_bola_assessment_active(spec, acc.build_state(), profile_ids):
         return
     existing = {(item.intent_id, item.reason) for item in acc.incomplete_work}
     attempted = candidate_attempts(acc.build_state())
@@ -2601,7 +2629,7 @@ def _record_bola_omissions(
                 detail,
             )
     for intent_id, worker_id, transaction_id, url in inventory_gaps(
-        acc.build_state(), spec.objective, declared=True
+        acc.build_state(), declared=True
     ):
         key = (f"{worker_id}:{transaction_id}", "bola_inventory_unfinished")
         if key not in existing:

@@ -2887,7 +2887,10 @@ def test_bola_planner_guidance_activates_inventory_gaps_and_engine_gate():
         )[1].content
     )
     assert plain_payload["bola_inventory_gaps"] == []
-    assert not _selected_bola_assessment_active(plain_spec, state)
+    capable = frozenset({"general", "bola_idor"})
+    assert not _selected_bola_assessment_active(plain_spec, state, capable)
+    # Objective words are never read: "IDOR" in the prose does not switch the gate on.
+    assert not _selected_bola_assessment_active(ObjectiveSpec("Check IDOR"), state, capable)
 
     declared_spec = ObjectiveSpec(
         neutral_objective, metadata={"planner_guidance": "bola"}
@@ -2910,13 +2913,18 @@ def test_bola_planner_guidance_activates_inventory_gaps_and_engine_gate():
             "url": "https://bank.example/assets/app.js",
         }
     ]
-    assert _selected_bola_assessment_active(declared_spec, state)
+    assert _selected_bola_assessment_active(declared_spec, state, capable)
+    # The capability ceiling: a general-only run, an empty set and an unknown set (a planner
+    # without a snapshot) never establish the compulsory BOLA gate.
+    assert not _selected_bola_assessment_active(declared_spec, state, frozenset({"general"}))
+    assert not _selected_bola_assessment_active(declared_spec, state, frozenset())
+    assert not _selected_bola_assessment_active(declared_spec, state, None)
 
     excluded_spec = ObjectiveSpec(
         neutral_objective,
         metadata={"planner_guidance": "bola", "scan_profiles": "sqli_proof"},
     )
-    assert not _selected_bola_assessment_active(excluded_spec, state)
+    assert not _selected_bola_assessment_active(excluded_spec, state, capable)
 
 
 # --- planner/tool decoupling: the profile, not the planner, supplies worker tools ----------

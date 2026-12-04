@@ -260,8 +260,12 @@ class BankWorker:
 
 
 class ScriptedPlanner:
-    def __init__(self, decisions) -> None:
+    def __init__(self, decisions, snapshot=None) -> None:
         self.decisions = list(decisions)
+        if snapshot is not None:
+            # The capability snapshot the engine reads; without one the profile set is unknown
+            # and compulsory BOLA work (replans, omission records) never applies.
+            self.snapshot = snapshot
 
     def decide(self, spec, state, **kwargs):
         return self.decisions.pop(0)
@@ -349,11 +353,13 @@ def decisions(*intents: IntentTask, completions: int = 3, outcome: str = "achiev
     ]
 
 
-def run(tmp_path, bank: Bank, scripts, plan, spec: ObjectiveSpec | None = None):
+def run(
+    tmp_path, bank: Bank, scripts, plan, spec: ObjectiveSpec | None = None, snapshot=None,
+):
     """Run the real engine and manager. Returns (result, stored decision, store, worker)."""
     worker = BankWorker(bank, scripts, tmp_path / "logs")
     manager = RunManager(
-        ExplorationEngine(ScriptedPlanner(plan), worker), out_dir=tmp_path / "out",
+        ExplorationEngine(ScriptedPlanner(plan, snapshot), worker), out_dir=tmp_path / "out",
         on_run_complete=lambda r, p: (_write_engine_reports(r, p), ""),
     )
     try:
