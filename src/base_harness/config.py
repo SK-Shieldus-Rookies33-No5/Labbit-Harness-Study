@@ -301,6 +301,11 @@ class HarnessConfig:
     xss_fire_db_path: Path = field(
         default=Path("runs/xss-fires.sqlite3"), kw_only=True
     )
+    # Opt-in Layer 3 judge model, set only when a judge provider file is selected explicitly
+    # (`judge_provider_file`). Never derived from `model`, `planner_model` or the environment;
+    # `None` means the judge is disabled. Keyword-only, so the positional order is unchanged and
+    # `planner_model`/`worker_profile_models` stay the last fields.
+    judge_model: ModelConfig | None = field(default=None, kw_only=True)
     # Planner-only override. `None` means the planner uses `model`, which is always the
     # worker model (and the shared default). Kept last for positional compatibility.
     planner_model: ModelConfig | None = None
@@ -355,6 +360,8 @@ class HarnessConfig:
         role: ProviderRole = "both",
         worker_profile_provider_files: Mapping[str, str | os.PathLike[str]] | None = None,
         worker_profile_api_key_overrides: Mapping[str, str] | None = None,
+        judge_provider_file: str | os.PathLike[str] | None = None,
+        judge_api_key_override: str | None = None,
     ) -> HarnessConfig:
         """환경 변수와 provider-1 JSON에서 설정을 만든다.
 
@@ -376,6 +383,12 @@ class HarnessConfig:
         worker's. Profile ids are validated before any provider file is opened.
         `worker_profile_api_key_overrides` supplies in-memory keys for selected profile
         providers; the keys are not stored in the resulting provider selection records.
+
+        `judge_provider_file` (opt-in) loads the Layer 3 judge model into `judge_model` with the
+        same provider-1 loader. It has no environment fallback and never inherits
+        `provider_file` or a role file: omitted (or blank) leaves `judge_model=None`.
+        `judge_api_key_override` is an in-memory key for the judge provider only; the shared
+        `api_key_override` is not applied to it.
         """
         if env is None:
             load_dotenv(dotenv_path)  # 이미 설정된 환경 변수가 우선한다
@@ -398,6 +411,11 @@ class HarnessConfig:
             role=role,
             worker_profile_provider_files=worker_profile_provider_files,
             worker_profile_api_key_overrides=worker_profile_api_key_overrides,
+        )
+        judge_model = _load_judge_model(
+            env,
+            judge_provider_file=judge_provider_file,
+            judge_api_key_override=judge_api_key_override,
         )
         capture = env.get("HARNESS_CAPTURE_MODEL_EXCHANGES", "1").strip()
         if capture not in {"0", "1"}:
@@ -534,6 +552,7 @@ class HarnessConfig:
             capture_model_exchanges=capture == "1",
             credentials=credentials,
             planner_model=planner_model,
+            judge_model=judge_model,
             login_credentials=MappingProxyType(login_credentials),
             enable_labbit_e2e_login=enable_labbit_e2e == "1",
             xss_fire_public_base_url=xss_fire_base,
@@ -749,6 +768,21 @@ def _load_role_models(
         # Value equality (wire-relevant fields only) decides whether the roles really differ.
         planner_cfg = None if loaded_planner == worker_cfg else loaded_planner
     return worker_cfg, planner_cfg, _load_profile_models(profile_files, env, profile_keys)
+
+
+def _load_judge_model(
+    env: Mapping[str, str],
+    *,
+    judge_provider_file: str | os.PathLike[str] | None,
+    judge_api_key_override: str | None,
+) -> ModelConfig | None:
+    """Load the opt-in judge model, or None when no judge provider file is selected."""
+    chosen = _selected(judge_provider_file)
+    if chosen is None:
+        if judge_api_key_override is not None:
+            raise ConfigError("judge_api_key_override requires judge_provider_file")
+        return None
+    return _load_role(Path(chosen), env, "judge", api_key_override=judge_api_key_override)
 
 
 def _load_profile_models(

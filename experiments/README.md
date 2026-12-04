@@ -31,6 +31,7 @@
 | `provider_file` | | 플래너·워커가 함께 쓰는 기본 provider JSON 경로(아래 경로 규칙) |
 | `planner_provider_file` | | 플래너 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
 | `worker_provider_file` | | 워커 전용 provider JSON 경로. 생략하면 `provider_file`로 내려간다 |
+| `judge_provider_file` | | Layer 3 Judge 전용 provider JSON 경로(opt-in). 생략하면 Judge 비활성이며 `provider_file`·역할 파일·환경 변수로 대체하지 않는다. CLI `--judge-provider-file`만 덮어쓴다 |
 | `worker_profile_provider_files` | | `{profile_id: provider-1 경로}`. 워커 프로필별로 모델을 달리 쓴다(아래 「프로필별 워커 모델」). 최대 32개, id는 `[A-Za-z0-9_-]{1,64}`, `reporting_audit`는 예약어. 경로는 JSON 기준 상대 경로 |
 | `coverage_checks` | | 커버리지 정산 선언. 받는 값은 `{"bola": {"methods": ["GET"]}}` 하나다(아래 「커버리지 점검 선언」) |
 | `worker_profiles` | | 이 실행이 쓸 워커 프로필 ID 목록. 두 가지로 쓰인다. (1) `general`을 포함하면(예: `["general", "sqli_proof"]`) 플래너에 실리는 프로필 카드와 `profile_id` 허용 값만 이 목록으로 줄어든다. (2) `general` 없이 점검 프로필(`xss_proof`, `sqli_proof`, `bola_idor`, `file_download_proof`)만 1~4개 적으면 스캔 전용 실행이 된다: 선택한 점검의 프로필과 도구만 실리고, 목표에 "선택한 점검만 수행" 문장이 덧붙으며, 선택한 점검마다 스캔 도구 결과가 있어야 완료된다. `coverage_checks.bola`는 `bola_idor`를 목록에 요구한다. `general`을 포함한 목록에서는 `private_tools.sqlmap_sqli_scan`이 `sqli_proof`, `file_download`가 `file_download_proof`, `worker_profile_provider_files`의 키가 그 프로필을 요구한다. 생략하면 모든 프로필을 쓴다. 이전 이름 `scan_profiles`는 읽을 때만 같은 뜻으로 받아들이고, 둘을 함께 쓰면 오류다 |

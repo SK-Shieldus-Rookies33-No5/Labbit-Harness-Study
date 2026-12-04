@@ -538,6 +538,12 @@ export function HarnessJobsPanel({
                           : (selectedJob.provider.file_name ?? selectedJob.provider.source)}
                       </dd>
                     </div>
+                    <div>
+                      <dt className="font-medium inline">Judge 제공자: </dt>
+                      <dd className="inline font-mono">
+                        {selectedJob.judge_provider?.file_name ?? "사용 안 함"}
+                      </dd>
+                    </div>
                     {profileOverrideSummary(selectedJob) && (
                       <div className="sm:col-span-2">
                         <dt className="inline font-medium">프로필 오버라이드: </dt>

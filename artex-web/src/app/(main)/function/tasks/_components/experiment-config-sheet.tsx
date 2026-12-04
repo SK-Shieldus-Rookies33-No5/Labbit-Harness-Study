@@ -317,6 +317,24 @@ export function ExperimentConfigSheet({
                   </NativeSelect>
                 </Field>
               ))}
+              <Field>
+                <FieldLabel htmlFor={`${formId}-judge-pid`}>Judge 제공자 (`judge_provider_file`)</FieldLabel>
+                <NativeSelect
+                  id={`${formId}-judge-pid`}
+                  name="judge_provider_id"
+                  value={selectionOf("judge_provider_id")}
+                  onChange={(event) => select("judge_provider_id", event.currentTarget.value)}
+                >
+                  {providerSelectOptions(selectionOf("judge_provider_id"), providers, "사용 안 함 (Judge 비활성)").map((option) => (
+                    <NativeSelectOption key={option.value || "-"} value={option.value}>
+                      {option.label}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+                <FieldDescription>
+                  선택한 경우에만 Layer 3 Judge가 이 제공자를 씁니다. 비워 두면 다른 제공자로 대체하지 않고 Judge를 끕니다.
+                </FieldDescription>
+              </Field>
             </div>
 
             <details className="rounded-md border p-3" open={overrideRows.some((row) => row.current !== "")}>

@@ -16,12 +16,15 @@ CLI:
   * 비밀 없음: JSON에 비밀값을 쓰지 않는다. auth_header.value_env는 run에서만 읽고
     대상 origin에 묶인 워커 인증 컨텍스트에 전달한다. 유효 설정에는 이름만 남긴다.
   * 모든 검증은 스레드·서버·네트워크를 시작하기 전에 끝난다.
-  * 상대 경로(`provider_file`, `planner_provider_file`, `worker_provider_file`, `output.dir`)는
+  * 상대 경로(`provider_file`, `planner_provider_file`, `worker_provider_file`,
+    `judge_provider_file`, `output.dir`)는
     JSON 파일이 있는 디렉터리 기준이다.
     provider 우선순위(역할 R별): CLI(--R-provider-file > --provider-file) >
     JSON(R_provider_file > provider_file) > 환경(LLM_R_PROVIDER_FILE > LLM_PROVIDER_FILE).
     워커 프로필별 provider(`worker_profile_provider_files`)는 CLI 워커 override
     (--provider-file 또는 --worker-provider-file)가 있으면 *전부* 무효화된다(파일도 열지 않는다).
+    Judge provider(opt-in)는 --judge-provider-file > JSON judge_provider_file > 비활성 순이며
+    다른 provider 선택이나 환경 변수로 대체되지 않는다.
     timeouts.request_s는 두 역할이 공유하는 상한이며,
     역할별 타임아웃은 provider의 timeout_s로 정한다.
 """
@@ -29,6 +32,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
 import json
 import math
@@ -165,9 +169,6 @@ class ExperimentConfig:
     coverage_checks: Mapping[str, Any] | None = None
     # Worker profiles the run may use; None (field omitted) means every profile.
     worker_profiles: tuple[str, ...] | None = None
-    # Frozen host contract catalog (contract_checks v1); None when not declared. Bound to the
-    # run only through the auto-declared contract_ledger rules, never objective metadata.
-    contract_checks: ContractCatalog | None = None
     # Explicit domain guidance packs for the iterative planner (independent of objective wording).
     planner_guidance: tuple[str, ...] = ()
     planner_provider_file: Path | None = None
@@ -176,6 +177,12 @@ class ExperimentConfig:
     worker_profile_provider_files: Mapping[str, Path] = dataclasses.field(
         default_factory=lambda: MappingProxyType({})
     )
+    # Frozen host contract catalog (contract_checks v1); None when not declared. Bound to the
+    # run only through the auto-declared contract_ledger rules, never objective metadata.
+    contract_checks: ContractCatalog | None = dataclasses.field(default=None, kw_only=True)
+    # Opt-in Layer 3 judge provider; None disables the judge (no fallback to other providers).
+    # Keyword-only and last, so the existing positional constructor signature is unchanged.
+    judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -249,7 +256,7 @@ class ExperimentConfig:
             "provider_file": str(self.provider_file) if self.provider_file else None,
             "output": {"dir": str(self.output_dir)},
         }
-        for role_key in ("planner_provider_file", "worker_provider_file"):
+        for role_key in ("planner_provider_file", "worker_provider_file", "judge_provider_file"):
             role_path = getattr(self, role_key)
             if role_path is not None:
                 result[role_key] = str(role_path)
@@ -413,6 +420,22 @@ _LOOP_RANGES: dict[str, tuple[int, int]] = {
 
 def load_experiment(path: str | Path) -> ExperimentConfig:
     """JSON을 읽고 완전히 검증한다. 파일 읽기 외의 부작용(서버·네트워크·환경 읽기)은 없다."""
+    return _validate_experiment(*_read_experiment(path))
+
+
+def load_experiment_snapshot(path: str | Path) -> tuple[ExperimentConfig, Any]:
+    """`load_experiment` plus the parsed raw document from the SAME single read of the file.
+
+    Callers that also need the declarations as written (e.g. un-resolved provider routes) use
+    this so the raw view and the validated configuration can never come from two revisions.
+    """
+    source, data = _read_experiment(path)
+    raw = copy.deepcopy(data)
+    return _validate_experiment(source, data), raw
+
+
+def _read_experiment(path: str | Path) -> tuple[Path, Any]:
+    """Read the file once and parse it: `(resolved source, parsed document)`."""
     source = Path(path).expanduser()
     try:
         text = source.read_text(encoding="utf-8")
@@ -421,7 +444,7 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     except (OSError, UnicodeDecodeError) as exc:
         raise ExperimentError(f"{source}: cannot read experiment file: {exc}") from None
     source = source.resolve()
-    return _validate_experiment(source, _parse_experiment_json(source, text))
+    return source, _parse_experiment_json(source, text)
 
 
 def _parse_experiment_json(source: Path, text: str) -> Any:
@@ -448,6 +471,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "provider_file",
             "planner_provider_file",
             "worker_provider_file",
+            "judge_provider_file",
             "worker_profile_provider_files",
             "output",
             "file_download",
@@ -618,7 +642,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     if (raw := top.get("provider_file")) is not None:
         provider = _resolve(base, r.string(raw, "$.provider_file", max_len=1024))
     role_providers: dict[str, Path | None] = {}
-    for role_key in ("planner_provider_file", "worker_provider_file"):
+    for role_key in ("planner_provider_file", "worker_provider_file", "judge_provider_file"):
         role_raw = top.get(role_key)
         role_providers[role_key] = (
             _resolve(base, r.string(role_raw, f"$.{role_key}", max_len=1024))
@@ -705,6 +729,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         provider_file=provider,
         planner_provider_file=role_providers["planner_provider_file"],
         worker_provider_file=role_providers["worker_provider_file"],
+        judge_provider_file=role_providers["judge_provider_file"],
         worker_profile_provider_files=worker_profile_files,
         source=source,
         file_download=file_download,
@@ -1009,6 +1034,7 @@ def resolve_provider_selections(
     provider_file: str | Path | None = None,
     planner_provider_file: str | Path | None = None,
     worker_provider_file: str | Path | None = None,
+    judge_provider_file: str | Path | None = None,
 ) -> ProviderSelections:
     """역할별 provider 선택의 유일한 해석기(`ProviderSelections`).
 
@@ -1020,6 +1046,9 @@ def resolve_provider_selections(
     (`--provider-file` 또는 `--worker-provider-file`)가 없을 때만 활성이다. 있으면
     `worker_profiles`는 비고, 무효화된 프로필 ID(정렬)가 `overridden_worker_profiles`에 남는다
     (덮어쓰인 파일은 열지 않는다).
+    Judge(opt-in)는 `("cli", --judge-provider-file) > ("config", $.judge_provider_file)
+    > ("disabled", None)`만 따른다. `--provider-file`·역할 CLI·`$.provider_file`·환경 변수는
+    judge를 선택하거나 덮어쓰지 않는다.
     순수 함수: 환경 변수·파일을 읽지 않는다.
     """
     shared_cli = _cli_path(provider_file)
@@ -1040,16 +1069,24 @@ def resolve_provider_selections(
             selections[role] = ("config", cfg.provider_file)
         else:
             selections[role] = ("env", None)
+    judge_cli = _cli_path(judge_provider_file)
+    judge: tuple[str, Path | None] = (
+        ("cli", judge_cli) if judge_cli is not None
+        else ("config", cfg.judge_provider_file) if cfg.judge_provider_file is not None
+        else ("disabled", None)
+    )
     declared = sorted(cfg.worker_profile_provider_files.items())
     if role_cli["worker"] is not None or shared_cli is not None:
         return ProviderSelections(
             planner=selections["planner"],
             worker=selections["worker"],
             overridden_worker_profiles=tuple(pid for pid, _ in declared),
+            judge=judge,
         )
     return ProviderSelections(
         planner=selections["planner"],
         worker=selections["worker"],
+        judge=judge,
         worker_profiles=MappingProxyType({pid: ("config", path) for pid, path in declared}),
     )
 
@@ -1066,6 +1103,12 @@ class ProviderSelections:
     )
     # CLI 워커 오버라이드가 무효화한 JSON 프로필 ID(정렬). 그 외에는 빈 튜플.
     overridden_worker_profiles: tuple[str, ...] = ()
+    # Opt-in judge: ("cli" | "config", path), or ("disabled", None) when not configured.
+    judge: tuple[str, Path | None] = ("disabled", None)
+
+    @property
+    def judge_enabled(self) -> bool:
+        return self.judge[1] is not None
 
     def __getitem__(self, role: str) -> tuple[str, Path | None]:
         """Keep the role lookup used by the UI compatible with earlier selections."""
@@ -1073,6 +1116,8 @@ class ProviderSelections:
             return self.planner
         if role == "worker":
             return self.worker
+        if role == "judge":
+            return self.judge
         raise KeyError(role)
 
 
@@ -1094,8 +1139,12 @@ def harness_config_for_selections(
     planner_api_key_override: str | None = None,
     worker_api_key_override: str | None = None,
     worker_profile_api_key_overrides: Mapping[str, str] | None = None,
+    judge_api_key_override: str | None = None,
 ) -> HarnessConfig:
-    """역할별 선택으로 `HarnessConfig.from_env`를 호출한다(같은 경로면 단일 provider 호출)."""
+    """역할별 선택으로 `HarnessConfig.from_env`를 호출한다(같은 경로면 단일 provider 호출).
+
+    Judge는 선택된 경우에만 `judge_provider_file`로 전달한다(비활성이면 `judge_model=None`).
+    """
     planner_path, worker_path = selections.planner[1], selections.worker[1]
     profile_files = {pid: path for pid, (_, path) in selections.worker_profiles.items()}
     provider_args: dict[str, Any] = (
@@ -1109,6 +1158,10 @@ def harness_config_for_selections(
         provider_args["worker_profile_api_key_overrides"] = dict(
             worker_profile_api_key_overrides
         )
+    if selections.judge[1] is not None:
+        provider_args["judge_provider_file"] = selections.judge[1]
+        if judge_api_key_override is not None:
+            provider_args["judge_api_key_override"] = judge_api_key_override
     for name, value in (
         ("api_key_override", api_key_override),
         ("planner_api_key_override", planner_api_key_override),
@@ -1133,6 +1186,11 @@ def backfill_provider_models(record: dict[str, Any], base_config: HarnessConfig)
     record["provider_file"] = selections["worker"]["file"]
     record["planner_provider_file"] = selections["planner"]["file"]
     record["worker_provider_file"] = selections["worker"]["file"]
+    judge_entry = selections.get("judge")
+    if judge_entry is not None and base_config.judge_model is not None:
+        judge_entry["model"] = base_config.judge_model.model
+        judge_entry["file"] = base_config.judge_model.provider_file or judge_entry["file"]
+        record["judge_provider_file"] = judge_entry["file"]
     for profile_id, entry in record["worker_profile_provider_selections"].items():
         model_cfg = base_config.worker_profile_models.get(profile_id)
         if model_cfg is None:  # e.g. a substituted from_env: never guess a value
@@ -1149,8 +1207,13 @@ def effective_config(
     provider_file: str | Path | None = None,
     planner_provider_file: str | Path | None = None,
     worker_provider_file: str | Path | None = None,
+    judge_provider_file: str | Path | None = None,
 ) -> dict[str, Any]:
-    """CLI 덮어쓰기를 반영한 설정. 키 값·.env는 읽지 않는다(provider는 경로만 기록)."""
+    """CLI 덮어쓰기를 반영한 설정. 키 값·.env는 읽지 않는다(provider는 경로만 기록).
+
+    Judge는 선택된 경우에만 `provider_selections.judge`와 `judge_provider_file`을 기록한다.
+    비활성이면 두 키 모두 없다(기존 유효 설정과 같은 모양).
+    """
     data = cfg.to_dict()
     if out_dir is not None:
         data["output"] = {"dir": str(Path(out_dir).expanduser().resolve())}
@@ -1159,6 +1222,7 @@ def effective_config(
         provider_file=provider_file,
         planner_provider_file=planner_provider_file,
         worker_provider_file=worker_provider_file,
+        judge_provider_file=judge_provider_file,
     )
     entries: dict[str, dict[str, Any]] = {}
     for role, (source, path) in (("planner", chosen.planner), ("worker", chosen.worker)):
@@ -1173,11 +1237,26 @@ def effective_config(
             if source == "env"
             else "api key is resolved at run time from the provider env var or a one-time UI input",
         }
+    judge_source, judge_path = chosen.judge
+    data.pop("judge_provider_file", None)
+    if judge_path is not None:
+        entries["judge"] = {
+            "source": judge_source,
+            "file": str(judge_path),
+            "exists": judge_path.is_file(),
+            "note": (
+                "api key is resolved at run time from the env var named in the provider JSON "
+                "or an in-memory override for this run (e.g. a UI runtime key); "
+                "no key value is recorded"
+            ),
+        }
     data["provider_selections"] = entries
     data["provider_selection"] = dict(entries["worker"])
     data["provider_file"] = entries["worker"]["file"]
     data["planner_provider_file"] = entries["planner"]["file"]
     data["worker_provider_file"] = entries["worker"]["file"]
+    if judge_path is not None:
+        data["judge_provider_file"] = str(judge_path)
     # Active per-profile overrides only (paths + existence; never base_url or key names).
     data["worker_profile_provider_files"] = {
         pid: str(path) for pid, (_, path) in chosen.worker_profiles.items()
@@ -1295,6 +1374,7 @@ def run_experiment(
     provider_file: str | Path | None = None,
     planner_provider_file: str | Path | None = None,
     worker_provider_file: str | Path | None = None,
+    judge_provider_file: str | Path | None = None,
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     auto_approve_in_scope: bool = False,
     documents: Mapping[str, bytes] | None = None,
@@ -1335,6 +1415,7 @@ def run_experiment(
         provider_file=provider_file,
         planner_provider_file=planner_provider_file,
         worker_provider_file=worker_provider_file,
+        judge_provider_file=judge_provider_file,
     )
     try:
         unknown_selected = unknown_selected_profile_ids(cfg)
@@ -1441,6 +1522,7 @@ def run_experiment(
         provider_file=provider_file,
         planner_provider_file=planner_provider_file,
         worker_provider_file=worker_provider_file,
+        judge_provider_file=judge_provider_file,
     )
     if bola_operator_review_dir is not None:
         record["bola_operator_review"] = "interactive_exact_manifest"
@@ -1733,6 +1815,10 @@ def build_parser() -> argparse.ArgumentParser:
             "--worker-provider-file", help=("worker 전용 provider JSON (--provider-file보다 우선; "
                   "JSON worker_profile_provider_files 전체를 무효화)")
         )
+        p.add_argument(
+            "--judge-provider-file", help=("Layer 3 judge 전용 provider JSON (JSON "
+                  "judge_provider_file보다 우선; 다른 provider 옵션은 judge를 바꾸지 않음)")
+        )
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
         if name == "run":
             p.add_argument(
@@ -1812,6 +1898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 provider_file=args.provider_file,
                 planner_provider_file=args.planner_provider_file,
                 worker_provider_file=args.worker_provider_file,
+                judge_provider_file=args.judge_provider_file,
             )
             print(
                 json.dumps(
@@ -1821,6 +1908,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         provider_file=args.provider_file,
                         planner_provider_file=args.planner_provider_file,
                         worker_provider_file=args.worker_provider_file,
+                        judge_provider_file=args.judge_provider_file,
                     ),
                     ensure_ascii=False,
                     indent=2,
@@ -1850,6 +1938,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             provider_file=args.provider_file,
             planner_provider_file=args.planner_provider_file,
             worker_provider_file=args.worker_provider_file,
+            judge_provider_file=args.judge_provider_file,
             permission_reviewer=_review_permissions,
             auto_approve_in_scope=args.auto_approve_in_scope,
             documents=documents or None,

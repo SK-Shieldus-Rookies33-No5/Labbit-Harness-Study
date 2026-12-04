@@ -59,6 +59,7 @@ function submitUntouched(summary, { providers = PROVIDERS, workerProfiles = null
     ["provider_id", summary?.provider_id],
     ["planner_provider_id", summary?.planner_provider_id],
     ["worker_provider_id", summary?.worker_provider_id],
+    ["judge_provider_id", summary?.judge_provider_id],
   ]) {
     fields[name] = renderedSelectValue(providerSelectOptions(current, providers, ""), defaults[name]);
   }
@@ -197,7 +198,7 @@ test("a per-profile selection survives a catalog refresh from populated to unava
   const profiles = [{ id: "bola_idor" }, { id: "general" }];
   const selections = initialProviderSelections(summary, profiles, PROVIDERS);
   assert.deepEqual(selections, {
-    provider_id: "luna", planner_provider_id: "", worker_provider_id: "",
+    provider_id: "luna", planner_provider_id: "", worker_provider_id: "", judge_provider_id: "",
     "wpp:bola_idor": "luna", "wpp:general": "",
   });
 
@@ -225,4 +226,83 @@ test("a per-profile selection survives a catalog refresh from populated to unava
   assert.equal(result.ok, true);
   assert.deepEqual(result.payload.worker_profile_provider_ids, { bola_idor: "luna" });
   assert.equal(result.payload.provider_id, "luna");
+});
+
+// ------------------------------------------------------------------ judge provider (opt-in)
+
+function submitWith(summary, overrides, { providers = PROVIDERS } = {}) {
+  const fields = { ...sheetFieldDefaults(summary, null, providers), ...overrides };
+  return buildJobSavePayload({
+    job: summary,
+    state: initialSheetState(summary),
+    value: (name) => fields[name] ?? "",
+    entries: Object.entries(fields),
+    newJobId: () => "generated-id",
+  });
+}
+
+test("judge provider defaults to empty and is never derived from the other provider fields", () => {
+  const plain = job({ provider_id: "luna", planner_provider_id: "basalt", worker_provider_id: "luna" });
+  assert.equal(sheetFieldDefaults(plain, null, PROVIDERS).judge_provider_id, "");
+  assert.equal(initialProviderSelections(plain, null, PROVIDERS).judge_provider_id, "");
+  assert.equal(sheetFieldDefaults(undefined, null, PROVIDERS).judge_provider_id, "");
+  const judged = job({ provider_id: "luna", judge_provider_id: "basalt" });
+  assert.equal(sheetFieldDefaults(judged, null, PROVIDERS).judge_provider_id, "basalt");
+  assert.equal(initialProviderSelections(judged, null, PROVIDERS).judge_provider_id, "basalt");
+});
+
+test("create sends judge_provider_id only when chosen; omitted stays opt-in", () => {
+  const created = submitWith(undefined, {
+    base_url: "https://bank.example/", provider_id: "luna", judge_provider_id: "basalt",
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.payload.judge_provider_id, "basalt");
+  const plain = submitWith(undefined, { base_url: "https://bank.example/", provider_id: "luna" });
+  assert.equal(plain.ok, true);
+  assert.equal("judge_provider_id" in plain.payload, false);
+  assert.equal(plain.payload.provider_id, "luna");
+});
+
+test("edit keeps, replaces or explicitly clears the declared judge provider", () => {
+  const summary = job({ provider_id: "luna", judge_provider_id: "basalt" });
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal(untouched.payload.judge_provider_id, "basalt");
+  const replaced = submitWith(summary, { judge_provider_id: "luna" });
+  assert.equal(replaced.payload.judge_provider_id, "luna");
+  // "사용 안 함" on an edit is an explicit removal, not an omission the server would keep.
+  const cleared = submitWith(summary, { judge_provider_id: "" });
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.payload.judge_provider_id, null);
+  assert.equal(cleared.payload.provider_id, "luna");
+});
+
+test("a declared judge provider survives a failed catalog refresh and is submitted", () => {
+  const summary = job({ provider_id: "luna", judge_provider_id: "basalt" });
+  const selections = initialProviderSelections(summary, null, PROVIDERS);
+  const catalog = nextProviderCatalog([], parseProviderCatalog(false, null));
+  assert.deepEqual(catalog, []);
+  const options = providerSelectOptions(selections.judge_provider_id, catalog, "사용 안 함");
+  assert.deepEqual(options.map((o) => o.value), ["", "basalt"]);
+  const shown = renderedSelectValue(options, selections.judge_provider_id);
+  assert.equal(shown, "basalt");
+  const result = submitWith(summary, { judge_provider_id: shown }, { providers: catalog });
+  assert.equal(result.ok, true);
+  assert.equal(result.payload.judge_provider_id, "basalt");
+});
+
+test("a judge_provider_file route guard blocks the edit before any payload is built", () => {
+  const summary = job({
+    provider_id: "luna",
+    judge_provider_id: null,
+    edit_guards: {
+      routes: [{ field: "judge_provider_file", reason: "external" }],
+      output_custom: false,
+      private_tools_custom: false,
+    },
+  });
+  const result = submitUntouched(summary);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /.+/);
+  assert.equal("payload" in result, false);
 });

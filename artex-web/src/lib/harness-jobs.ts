@@ -203,9 +203,13 @@ export interface HarnessJobSummary {
   provider_id?: string | null;
   planner_provider_id?: string | null;
   worker_provider_id?: string | null;
+  /** Opt-in Layer 3 judge provider id. null/absent: judge disabled (no fallback to other providers). */
+  judge_provider_id?: string | null;
   provider: HarnessJobProviderSummary;
   planner_provider?: HarnessJobProviderSummary;
   worker_provider?: HarnessJobProviderSummary;
+  /** source "disabled" with file_name null when no judge provider is configured. */
+  judge_provider?: HarnessJobProviderSummary;
   /** 선언된 프로필별 제공자 id (profile_id -> provider_id). */
   worker_profile_provider_ids?: Record<string, string>;
   /** 해석된 프로필별 제공자 (외부 경로 포함). */
@@ -219,7 +223,12 @@ export interface HarnessJobSummary {
 }
 
 export interface HarnessRouteIssue {
-  field: "provider_file" | "planner_provider_file" | "worker_provider_file" | "worker_profile_provider_files";
+  field:
+    | "provider_file"
+    | "planner_provider_file"
+    | "worker_provider_file"
+    | "judge_provider_file"
+    | "worker_profile_provider_files";
   profile_id?: string;
   reason: "external" | "missing" | "unavailable";
 }
@@ -237,6 +246,7 @@ const ROUTE_FIELD_LABEL: Record<HarnessRouteIssue["field"], string> = {
   provider_file: "공통 제공자 (provider_file)",
   planner_provider_file: "플래너 제공자 (planner_provider_file)",
   worker_provider_file: "워커 제공자 (worker_provider_file)",
+  judge_provider_file: "Judge 제공자 (judge_provider_file)",
   worker_profile_provider_files: "프로필별 제공자",
 };
 const ROUTE_REASON_LABEL: Record<HarnessRouteIssue["reason"], string> = {

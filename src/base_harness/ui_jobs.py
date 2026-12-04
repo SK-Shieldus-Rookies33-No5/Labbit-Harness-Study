@@ -84,6 +84,7 @@ from base_harness.run_plan import (
     effective_config,
     harness_config_for_selections,
     load_experiment,
+    load_experiment_snapshot,
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
@@ -302,13 +303,18 @@ def list_jobs(experiments_dir: Path) -> list[dict[str, Any]]:
 
 def load_job(experiments_dir: Path, job_id: str) -> ExperimentConfig:
     """Load a single CLI job definition by `job_id` without exposing host paths."""
+    return load_job_snapshot(experiments_dir, job_id)[0]
+
+
+def load_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentConfig, Any]:
+    """`load_job` plus the raw parsed document from the SAME single read of the job file."""
     safe_id = _validate_id(job_id, _ID_RE, "job_id")
     root = experiments_dir.resolve()
     path = root / f"{safe_id}.json"
     if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
         raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
     try:
-        return load_experiment(path)
+        return load_experiment_snapshot(path)
     except (ConfigError, OSError, ValueError) as exc:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_job_config", "job definition is invalid"
@@ -857,9 +863,11 @@ def public_job_summary(
         "provider_id": _declared_id(cfg.provider_file),
         "planner_provider_id": _declared_id(cfg.planner_provider_file),
         "worker_provider_id": _declared_id(cfg.worker_provider_file),
+        "judge_provider_id": _declared_id(cfg.judge_provider_file),
         "provider": _resolved_summary("worker"),
         "planner_provider": _resolved_summary("planner"),
         "worker_provider": _resolved_summary("worker"),
+        "judge_provider": _resolved_summary("judge"),
         "auth_header": (
             {"name": cfg.auth_header.name, "value_env": cfg.auth_header.value_env}
             if cfg.auth_header is not None
@@ -925,7 +933,9 @@ def public_job_summary(
 # server from the STORED document and the current provider catalog, never from client input, so an
 # unrelated edit cannot silently rewrite what the editor cannot show.
 
-_ROUTE_FIELDS = ("provider_file", "planner_provider_file", "worker_provider_file")
+_ROUTE_FIELDS = (
+    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file"
+)
 MASKED_PATH = "[path]"
 _SQLMAP_SCAN_KEYS = frozenset(
     {"executable", "max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
@@ -1074,7 +1084,7 @@ def _scope_is_checkbox_representable(value: Any) -> bool:
 # may be echoed back in a diagnostic.
 _EXPERIMENT_TOP_FIELDS = frozenset({
     "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
-    "provider_file", "planner_provider_file", "worker_provider_file",
+    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file",
     "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
     "auto_criteria", "coverage_checks", "contract_checks", "private_tools", "worker_profiles",
     "scan_profiles", "planner_guidance", "required_work",
@@ -1354,6 +1364,7 @@ def _save_job_locked(
         "provider_id",
         "planner_provider_id",
         "worker_provider_id",
+        "judge_provider_id",
         "output_subdir",
         "file_download",
         "auth_header",
@@ -1454,6 +1465,7 @@ def _save_job_locked(
         )
         if relpath is not None:
             doc[field.replace("_id", "_file")] = relpath
+    _merge_judge_provider(doc, payload, stored, providers_dir, exp_root, create_only=create_only)
 
     profile_files = _resolve_worker_profile_provider_files(
         providers_dir, exp_root, payload.get("worker_profile_provider_ids")
@@ -1558,6 +1570,40 @@ def _enforce_edit_guards(
                 "job declares an explicit worker_profiles list the editor cannot represent; "
                 "omit worker_profiles to keep it or edit the file directly",
             )
+
+
+def _merge_judge_provider(
+    doc: dict[str, Any],
+    payload: Mapping[str, Any],
+    stored: Mapping[str, Any],
+    providers_dir: Path,
+    exp_root: Path,
+    *,
+    create_only: bool,
+) -> None:
+    """The opt-in judge route: an absent key keeps the stored RAW value on update (no silent
+    removal), null or "" clears it, and a catalog id replaces it. Create uses the payload as is.
+
+    A stored route the editor cannot represent never reaches here: `_enforce_edit_guards`
+    already refused the whole update with 409 and left the bytes unchanged.
+    """
+    if not create_only and "judge_provider_id" not in payload:
+        if stored.get("judge_provider_file") is not None:
+            doc["judge_provider_file"] = stored["judge_provider_file"]
+        return
+    raw = payload.get("judge_provider_id")
+    if raw is not None and not isinstance(raw, str):
+        raise _invalid_job("judge_provider_id must be a string or null")
+    relpath = _resolve_ui_provider_relpath(providers_dir, exp_root, raw, "judge_provider_id")
+    if relpath is None:
+        return
+    # A newly chosen id must be in the current VALIDATED catalog, not merely an existing file:
+    # persisting a stale choice whose provider no longer validates would store an `unavailable`
+    # route that the edit guard then refuses to change (409). Refuse it here, before the write.
+    safe_pid = Path(relpath).stem
+    if safe_pid not in provider_catalog_ids(providers_dir):
+        raise _invalid_job(f"unavailable judge_provider_id: {safe_pid}")
+    doc["judge_provider_file"] = relpath
 
 
 def _merge_file_download(
@@ -2258,11 +2304,65 @@ class UiJobService:
             self._provider_keys.pop(provider["provider_id"], None)
             return self._key_status(provider)
 
+    @staticmethod
+    def _declared_routes(raw: Any) -> dict[str, Any]:
+        """Raw (un-resolved) provider route per role from the job snapshot being started.
+
+        `raw` is the parsed document from the same read that produced the run's
+        `ExperimentConfig` (`load_job_snapshot`); the file is never re-read here, so a concurrent
+        edit cannot swap the declarations the cached-key check evaluates.
+        Mirrors the config layer of `resolve_provider_selections` (the UI has no CLI layer):
+        a role file wins over `provider_file`. A non-object snapshot yields no routes.
+        """
+        if not isinstance(raw, dict):
+            return {}
+        routes: dict[str, Any] = {}
+        for role in ("planner", "worker"):
+            value = raw.get(f"{role}_provider_file")
+            routes[role] = value if value is not None else raw.get("provider_file")
+        routes["judge"] = raw.get("judge_provider_file")
+        profiles = raw.get("worker_profile_provider_files")
+        if isinstance(profiles, Mapping):
+            for pid, value in profiles.items():
+                routes[f"profile:{pid}"] = value
+        return routes
+
+    def _declared_key_for(self, declared: Any, selected: Path | str | None) -> str | None:
+        """The cached catalog key for a selected provider, judged by its DECLARED route.
+
+        `selected` comes from `ExperimentConfig`, whose relative paths are already resolved, so
+        a symlinked alias (outside or inside the provider folder) pointing at
+        `<providers>/<id>.json` would look canonical. The raw declared value is therefore checked
+        with the same un-resolved walk as the edit guard (`_route_issue`): any alias, external,
+        missing or unavailable route gets no cached key, and the declared route must still resolve
+        to the selected file.
+        """
+        if declared is None or selected is None:
+            return None
+        catalog = provider_catalog_ids(self._providers_dir)
+        if _route_issue(self._experiments_dir, declared, self._providers_dir, catalog) is not None:
+            return None
+        stored = _resolve_stored_path(self._experiments_dir, declared)
+        if stored is None or stored.resolve() != Path(selected).resolve():
+            return None
+        return self._runtime_key_for(selected)
+
     def _runtime_key_for(self, provider_file: Path | str | None) -> str | None:
+        """The cached key of the catalog entry this file IS, or None.
+
+        A cached key is bound to the canonical catalog file `<providers>/<id>.json`: a distinct
+        file that merely shares the directory and stem (e.g. `<id>.txt`, which the experiment
+        loader would also accept as provider-1 JSON) never receives it.
+        """
         if provider_file is None:
             return None
         path = Path(provider_file).resolve()
-        if path.parent != self._providers_dir:
+        if path.parent != self._providers_dir or path.suffix != ".json":
+            return None
+        if _ID_RE.fullmatch(path.stem) is None:
+            return None
+        canonical = self._providers_dir / f"{path.stem}.json"
+        if canonical.is_symlink() or path != canonical.resolve():
             return None
         with self._lock:
             return self._provider_keys.get(path.stem)
@@ -2588,7 +2688,9 @@ class UiJobService:
         )
         harness: Harness | None = None
         try:
-            cfg = load_job(self._experiments_dir, safe_job)
+            # One read: the raw declarations used for cached-key checks below come from the same
+            # snapshot as the validated configuration this run starts with.
+            cfg, raw_job = load_job_snapshot(self._experiments_dir, safe_job)
             if cfg.contract_checks is not None:
                 # Contract runs start from run-plan only in Phase 1; this start path does not
                 # wire the host evaluator, so it refuses instead of silently ignoring the catalog.
@@ -2659,12 +2761,13 @@ class UiJobService:
                 )
             model = self._model_factory(cfg) if self._model_factory is not None else None
             try:
+                declared = self._declared_routes(raw_job)
                 planner_key = (
-                    self._runtime_key_for(selections["planner"][1])
+                    self._declared_key_for(declared.get("planner"), selections["planner"][1])
                     if api_key is None else None
                 )
                 worker_key = (
-                    self._runtime_key_for(selections["worker"][1])
+                    self._declared_key_for(declared.get("worker"), selections["worker"][1])
                     if api_key is None else None
                 )
                 worker_provider_path = selections.worker[1]
@@ -2677,10 +2780,25 @@ class UiJobService:
                     profile_key = (
                         api_key
                         if api_key is not None and same_worker_provider
-                        else self._runtime_key_for(profile_path)
+                        else self._declared_key_for(
+                            declared.get(f"profile:{profile_id}"), profile_path
+                        )
                     )
                     if profile_key is not None:
                         profile_keys[profile_id] = profile_key
+                # The judge only reuses the one-time UI key when it targets the worker provider
+                # file; otherwise its own runtime key (or the provider's env var) applies.
+                judge_path = selections.judge[1]
+                judge_key = (
+                    (
+                        api_key
+                        if api_key is not None
+                        and worker_provider_path is not None
+                        and judge_path.resolve() == worker_provider_path.resolve()
+                        else self._declared_key_for(declared.get("judge"), judge_path)
+                    )
+                    if judge_path is not None else None
+                )
                 base_config = (
                     HarnessConfig()
                     if model is not None
@@ -2690,12 +2808,13 @@ class UiJobService:
                         planner_api_key_override=planner_key,
                         worker_api_key_override=worker_key,
                         worker_profile_api_key_overrides=profile_keys,
+                        judge_api_key_override=judge_key,
                     )
                 )
             except ConfigError as exc:
                 failed_role = exc.role if isinstance(exc, RoleProviderConfigError) else None
                 profile_id = exc.profile_id if isinstance(exc, RoleProviderConfigError) else None
-                if failed_role in ("planner", "worker"):
+                if failed_role in ("planner", "worker", "judge"):
                     message = f"{failed_role} provider configuration is invalid or unavailable"
                 elif failed_role == "worker_profile" and profile_id:
                     message = (
