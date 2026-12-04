@@ -1,1 +1,1 @@
-- When the objective concerns SQLi, assign source/config review before any live probe. Detailed SQLi rules arrive as sqli_guidance.
+- When the objective concerns SQLi, work black-box first: assign an authorized live HTTP baseline of the target input and then the matching SQLi verifier. Review source or configuration only when it is provided in scope. Detailed SQLi rules arrive as sqli_guidance.

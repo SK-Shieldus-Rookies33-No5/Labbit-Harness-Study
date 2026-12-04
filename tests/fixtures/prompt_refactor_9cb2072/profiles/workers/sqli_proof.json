@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "sqli_proof",
+  "prompt_layers": ["base", "web_common", "sqli_core", "sqli_source_review", "sqli_live"],
+  "allowed_tools": [
+    "read_file",
+    "sqli_review_captures",
+    "sqli_plan",
+    "sqli_verify",
+    "blind_sqli_plan",
+    "blind_sqli_verify",
+    "http_request",
+    "http_send",
+    "http_extract",
+    "http_compare"
+  ],
+  "skill_paths": ["sqli-prove/SKILL.md"],
+  "selection": {
+    "purpose": "Review and prove or bound one SQL execution path using source, captures and the deterministic SQLi verifiers. The SQLi skill and any configured private SQLi scan attach only to this profile.",
+    "deliverable": "Per-path 양호/결함/미확인 source judgment with file:line, and verifier-recorded live HTTP verdicts when live testing is assigned.",
+    "prerequisites": "Source or a same-worker normal HTTP capture; explicit live-test permission and approvals for any HTTP probe.",
+    "not_for": "Assessing data exposure or table contents (use sqli_exposure), time-based tests not explicitly requested, or other vulnerability classes."
+  }
+}

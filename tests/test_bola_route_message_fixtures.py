@@ -20,16 +20,29 @@ EXPECTED side only is rewritten on a deep copy: the activity is verified by pars
 status "ok" with preview "", and exactly one `, "preview": ""` span is deleted at its located
 offset. Every other byte, the digest comparator included, still has to match. The fixture file
 is never modified, and scenarios outside the table get no exception.
+
+The third exception is the prompt-refactor wording change (black-box-first SQLi, deduplicated
+planner/worker/skill prose). The fixture pins the old prose, so the EXPECTED side only is
+rewritten on a deep copy from frozen pre-refactor copies of the changed files
+(tests/fixtures/prompt_refactor_9cb2072/, taken from main@9cb2072 and pinned by SHA-256 below):
+each frozen static text must occur exactly once where it is expected and is replaced by the
+current file's text. For the planner system message the frozen template is matched against the
+expected text to extract every placeholder value (round-trip checked), and those extracted
+values are rendered into the current template, so the code-produced values (schema, permission
+tools, domain procedures, planner instruction, appended lines) still have to match byte for
+byte. Only static prompt prose is exempt; nothing the engine computes is.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
 
 import pytest
 
+from base_harness.prompts import load_prompt
 from tests.support.bola_route_message_scenarios import REQUIRED_SCENARIOS, SCENARIOS
 
 FIXTURE = Path(__file__).parent / "fixtures" / "bola_route_messages_3dcd473.json"
@@ -212,6 +225,118 @@ def _apply_engagement_context_additions(expected: object) -> None:
                     )
 
 
+_ROOT = Path(__file__).resolve().parent.parent
+_PRE_REFACTOR = Path(__file__).parent / "fixtures" / "prompt_refactor_9cb2072"
+# Frozen main@9cb2072 copies of the files whose static prose the prompt refactor rewrote.
+# They are historical inputs like the JSON fixture: never regenerate them from a later tree.
+_PRE_REFACTOR_SHA256 = {
+    "prompts/planner/iterative_system.md":
+        "2b2ddc58521839c1634aeb1304534e0db8fac6adf6982ed357d80c00b280d1ad",
+    "prompts/planner/bola_guidance.md":
+        "175a14fb9cd51f419ef3680d4ffbd1260cbe25f3cda4e59b4931fe60fda5beae",
+    "prompts/planner/login_guidance.md":
+        "43906a1a2b979097364193ebafe8d5756ab26e57090211287cea1e59f21b03c1",
+    "prompts/worker/layers/base_head.md":
+        "13ae2491e86bc8f9b48bf3d7b4c5266737c8c26a8f812fff5a90bdcf5e262bd9",
+    "prompts/worker/layers/base_output.md":
+        "d06a3ac61a475d7d118d4f964b34c0da225013db10a32d8a7376f7a95878a9a3",
+    "prompts/worker/layers/web_common.md":
+        "49f08f3d68b83083e463b674a35b38bb3d9e4462afe8824fd41d5e51c1870597",
+    "skills/bola_idor/SKILL.md":
+        "0c490b2f717b658e4ea1d9185e745b435c3a440b9cd9e77a063059c3e5199aa7",
+    "profiles/workers/sqli_proof.json":
+        "6a419d35aa166f241e6bc2923d136570d1a37dbc377997ba4a910ce131b9aa9d",
+}
+_PLACEHOLDER = re.compile(r"\{\{(\w+)\}\}")
+_PLANNER_GUIDANCE_KEYS = ("bola_guidance", "login_guidance")
+_WORKER_STATIC_FILES = (
+    "prompts/worker/layers/base_head.md",
+    "prompts/worker/layers/web_common.md",
+    "prompts/worker/layers/base_output.md",
+    "skills/bola_idor/SKILL.md",
+)
+_CARD_FIELDS = ("purpose", "deliverable", "prerequisites", "not_for")
+
+
+def _frozen(name: str) -> str:
+    """Pre-refactor text of one file, as load_prompt would return it (one trailing newline cut)."""
+    data = (_PRE_REFACTOR / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == _PRE_REFACTOR_SHA256[name], name
+    return data.decode("utf-8").removesuffix("\n")
+
+
+def _current(name: str) -> str:
+    return (_ROOT / name).read_text(encoding="utf-8").removesuffix("\n")
+
+
+def _replace_once(text: str, old: str, new: str, what: str) -> str:
+    assert text.count(old) == 1, what
+    return text.replace(old, new, 1)
+
+
+def _rerender_planner_system(text: str) -> str:
+    """Extract the placeholder values from the frozen template and render the current one."""
+    template = _frozen("prompts/planner/iterative_system.md")
+    names = _PLACEHOLDER.findall(template)
+    assert len(names) == len(set(names))
+    pattern = "".join(
+        re.escape(part) if index % 2 == 0 else f"(?P<{part}>.*?)"
+        for index, part in enumerate(_PLACEHOLDER.split(template))
+    )
+    match = re.fullmatch(pattern + "(?P<tail_>.*)", text, flags=re.DOTALL)
+    assert match is not None
+    values = {name: match.group(name) for name in names}
+    # The schema is the last placeholder; anything the engine appends after it belongs to it.
+    assert template.endswith("{{schema}}")
+    values["schema"] += match.group("tail_")
+    # Round trip: the extracted values reproduce the expected text exactly, so the split
+    # between static prose and engine-produced values is unambiguous.
+    assert _PLACEHOLDER.sub(lambda m: values[m.group(1)], template) == text
+    rendered = load_prompt(
+        "planner/iterative_system.md", prompts_dir=_ROOT / "prompts", **values
+    )
+    # The sqli_proof selection card (static profile text inside the schema) was reworded too.
+    old_card = json.loads(_frozen("profiles/workers/sqli_proof.json"))["selection"]
+    new_card = json.loads(_current("profiles/workers/sqli_proof.json"))["selection"]
+    for field in _CARD_FIELDS:
+        if old_card[field] == new_card[field]:
+            continue
+        rendered = _replace_once(
+            rendered,
+            json.dumps(old_card[field]),
+            json.dumps(new_card[field]),
+            f"sqli_proof card {field}",
+        )
+    return rendered
+
+
+def _apply_prompt_refactor(expected: object) -> None:
+    """Swap frozen pre-refactor static prose for the current files, on the expected copy only."""
+    if not isinstance(expected, dict):
+        return
+    for call in expected.get("model_calls", ()):
+        system, user = call["messages"][0], call["messages"][1]
+        system["content"] = _rerender_planner_system(system["content"])
+        payload = json.loads(user["content"])
+        for key in _PLANNER_GUIDANCE_KEYS:
+            if key not in payload:
+                continue
+            old = _frozen(f"prompts/planner/{key}.md")
+            assert payload[key] == old, key
+            user["content"] = _replace_once(
+                user["content"],
+                json.dumps(old, ensure_ascii=False),
+                json.dumps(_current(f"prompts/planner/{key}.md"), ensure_ascii=False),
+                key,
+            )
+            assert json.loads(user["content"])[key] == _current(f"prompts/planner/{key}.md")
+    for msgs in (expected.get("worker_initial_messages") or {}).values():
+        for name in _WORKER_STATIC_FILES:
+            msgs[0]["content"] = _replace_once(
+                msgs[0]["content"], _frozen(name), _current(name), name
+            )
+
+
 def _expected_for(
     name: str, table: dict | None = None, *, include_prompt_additions: bool = True
 ) -> object:
@@ -231,6 +356,7 @@ def _expected_for(
         if name in _LOGIN_GUIDANCE_SPA_SCENARIOS:
             msg = expected["model_calls"][0]["messages"][1]
             msg["content"] = _append_login_guidance_spa_bullet(msg["content"])
+        _apply_prompt_refactor(expected)
     return expected
 
 
@@ -340,3 +466,38 @@ def test_digest_comparator_rejects_placeholder_and_suffix_key_changes():
     other_b = '{"other-x-capability-digest": "' + ("b" * 64) + '"}'
     with pytest.raises(AssertionError):
         _assert_matches_baseline(other_b, other_a)
+
+
+def test_prompt_refactor_exception_keeps_engine_values_pinned():
+    name = "discovery_detail"
+    actual = json.loads(json.dumps(SCENARIOS[name](), sort_keys=True))
+    expected = _expected_for(name)
+    _assert_matches_baseline(actual, expected)
+    system = expected["model_calls"][0]["messages"][0]["content"]
+
+    # (a) one changed byte inside the engine-produced schema still fails the comparison.
+    marker = '"permission_requests"'
+    assert marker in system.split("Schema: ", 1)[1]
+    head, tail = system.split("Schema: ", 1)
+    expected["model_calls"][0]["messages"][0]["content"] = (
+        head + "Schema: " + tail.replace(marker, '"permission_requestz"', 1)
+    )
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(actual, expected)
+
+    # (b) without the exception the frozen fixture prose no longer matches the current files.
+    plain = _expected_for(name)
+    plain["model_calls"][0]["messages"][0]["content"] = _EXPECTED[name]["model_calls"][0][
+        "messages"
+    ][0]["content"]
+    with pytest.raises(AssertionError):
+        _assert_matches_baseline(actual, plain)
+
+    # (c) every frozen copy matches its pinned hash, and no unpinned file sits beside them.
+    for frozen_name in _PRE_REFACTOR_SHA256:
+        _frozen(frozen_name)
+    assert set(_PRE_REFACTOR_SHA256) == {
+        path.relative_to(_PRE_REFACTOR).as_posix()
+        for path in _PRE_REFACTOR.rglob("*")
+        if path.is_file()
+    }

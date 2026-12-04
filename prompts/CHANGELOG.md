@@ -1,11 +1,53 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-04 11:41 KST (UTC+09:00)
+수정 일시: 2026-12-04 16:35 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-04 SQLi 프롬프트 블랙박스 우선 전환, 나머지 프롬프트·스킬 중복 정리
+
+근거: Orca 작업 `task_948c14b4f6ed`. `sqli_proof` 조립문이 소스 점검 절차(`tools/sqli/workflow.md`)를 기본으로 싣고 플래너에 "라이브 프로브 전에 소스·설정 점검을 배정하라"고 지시해, 소스가 없는 블랙박스 대상에서 모델이 라이브 SQLi 검증을 건너뛰고 `REVIEW`로 끝냈다. 도구 이름, 인자 이름, 자리표시자, 검증기 순서(`sqli_plan` 9회 → `sqli_verify`, `blind_sqli_plan` 12회 → `blind_sqli_verify`), 커버리지 닫힘 규칙은 바꾸지 않았다. 실제 모델로 실행해 확인하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `profiles/workers/sqli_proof.json` | `prompt_layers`에서 `sqli_core`(노출 증거 규칙)와 `sqli_source_review`(소스 점검 절차)를 뺐다. 선택 카드의 목적·산출물·전제 조건을 블랙박스 우선으로 고쳤다(`attach only to this profile` 문구 유지) | 기본 조립문을 HTTP 검증 규칙만으로 줄인다. `sqli_exposure`와 legacy_full은 두 레이어를 그대로 쓴다 |
+| `planner/domain_sqli.md`, `planner/sqli_guidance.md` | "소스·설정 점검을 먼저 배정", "GET 재전송 전에 소스에서 부작용 확인"을 무조건 선행 조건에서 뺐다. 소스가 범위에 제공되면 점검하고, 없으면 승인된 라이브 기준선과 검증으로 바로 진행한다. `rows`가 아닌 응답은 깨끗한 기준선·비교 캡처와 함께 `REVIEW`로 기록하고 재시도를 반복하지 않는다 | 블랙박스 대상의 검증 회피 방지 |
+| `tools/sqli/verdict.md`, `tools/sqli/blind_verdict.md`, `worker/layers/sqli_live.md`, `skills/sqli-prove/SKILL.md` | 기준선 확인 → 계획된 요청 → 검증기 1회 호출의 3단계로 다시 썼다. 스킬은 판정 파일과 겹치는 문장을 빼고 프로필 선택, 소스 선택 점검, 인계 참조만 남겼다 | 세 곳에 반복되던 규칙을 한 곳으로 |
+| `tools/sqli/workflow.md` | 머리말의 "Do not send attack inputs…" 문장을 "라이브 요청은 배정·승인된 검증기 계획으로만 보낸다"로 바꿨다. 6단계 절차는 그대로다 | 중립적 진단 문구 |
+| `skills/bola_idor/SKILL.md`, `skills/xss-prove/SKILL.md`, `skills/file-download-prove/SKILL.md` | 같은 규칙의 반복과 설명 문장을 줄이고 절차를 단계별로 묶었다. BOLA 스킬은 탐색 단계·로그인·읽기 사례·변경 사례 순으로 재배열했다 | 중복 제거 |
+| `planner/bola_guidance.md`, `planner/bola_coverage_guidance.md`, `planner/xss_guidance.md`, `planner/login_guidance.md`, `worker/layers/xss.md` | 문장을 줄였다. SPA `credential_id` 조항과 SPA 제출 버튼 비활성 조항은 원문 그대로다 | 중복 제거 |
+| `planner/iterative_system.md`, `planner/finalize_system.md`, `worker/layers/base_head.md`, `base_output.md`, `web_common.md` | 가벼운 축약. 거부 존중·비밀정보 위생 조항(96e9064), 신뢰 경계 단락, 섹션 제목, 자리표시자는 그대로다 | 중복 제거 |
+
+SQLi 고유 조립문(`sqli_live.md` + `verdict.md` + `blind_verdict.md` + `sqli-prove` 스킬)은 이전 약 23.8 KB(`workflow.md`·`evidence.md` 포함)에서 6996 B가 됐다. 파일별 크기(B):
+
+| 파일 | 이전 | 이후 |
+|---|---|---|
+| `profiles/workers/sqli_proof.json` | 1090 | 1071 |
+| `prompts/planner/bola_coverage_guidance.md` | 1783 | 1772 |
+| `prompts/planner/bola_guidance.md` | 7875 | 7132 |
+| `prompts/planner/domain_sqli.md` | 132 | 266 |
+| `prompts/planner/finalize_system.md` | 4612 | 4364 |
+| `prompts/planner/iterative_system.md` | 11662 | 11057 |
+| `prompts/planner/login_guidance.md` | 7197 | 6505 |
+| `prompts/planner/sqli_guidance.md` | 2754 | 3091 |
+| `prompts/planner/xss_guidance.md` | 6941 | 6186 |
+| `prompts/tools/sqli/blind_verdict.md` | 3713 | 2194 |
+| `prompts/tools/sqli/verdict.md` | 3558 | 2724 |
+| `prompts/tools/sqli/workflow.md` | 7812 | 7818 |
+| `prompts/worker/layers/base_head.md` | 4710 | 4603 |
+| `prompts/worker/layers/base_output.md` | 1937 | 1933 |
+| `prompts/worker/layers/sqli_live.md` | 146 | 144 |
+| `prompts/worker/layers/web_common.md` | 1415 | 1403 |
+| `prompts/worker/layers/xss.md` | 2832 | 2497 |
+| `skills/bola_idor/SKILL.md` | 19443 | 14947 |
+| `skills/file-download-prove/SKILL.md` | 4601 | 3992 |
+| `skills/sqli-prove/SKILL.md` | 4723 | 1934 |
+| `skills/xss-prove/SKILL.md` | 12558 | 11176 |
+
+BOLA 메시지 고정 픽스처(`tests/fixtures/bola_route_messages_3dcd473.json`)는 바꾸지 않았다. 바뀐 정적 문장은 `tests/fixtures/prompt_refactor_9cb2072/`의 이전 사본(SHA-256 고정)을 기대값 쪽에서 현재 파일로 치환해 비교하고, 엔진이 만드는 값(스키마, 권한 도구, 도메인 절차, 페이로드)은 계속 바이트 단위로 대조한다.
 
 ## 2026-12-04 플래너·워커 `Engagement context`에 거부 존중 및 비밀정보 위생 조항 이식
 

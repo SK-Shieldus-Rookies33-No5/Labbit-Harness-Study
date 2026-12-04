@@ -1,7 +1,7 @@
-SQLi source-review workflow (default when SQLi is assigned)
+SQLi source-review workflow (when source or configuration is provided in scope)
 The question is whether externally influenced data can change SQL command structure. Use
-source code and configuration as evidence. Do not send attack inputs or run HTTP SQLi probes
-unless the assigned task explicitly requests live testing and policy permits it.
+source code and configuration as evidence. Live HTTP SQLi verification is a separate step:
+send live requests only through an assigned, approved verifier plan.
 Even when live SQLi testing is assigned, do not plan or run time-based SQLi probes unless
 the task separately and explicitly requests time-based testing.
 Classify the vulnerability by the input-to-SQL construction path, not by a list of payload
