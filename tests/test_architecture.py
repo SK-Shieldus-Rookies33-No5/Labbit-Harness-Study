@@ -35,6 +35,7 @@ SHARED = {
     "context_compaction",
     "contracts",
     "judge",
+    "check_families",
 }
 MODULES = [
     "model",

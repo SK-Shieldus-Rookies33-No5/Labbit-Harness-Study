@@ -112,6 +112,9 @@ class AssessmentSource:
     # Contract runs only: open catalog items (`contract:<item id>`) and the
     # `contract:<artifact>:unverified` marker, kept apart from `unfinished` like coverage.
     contract_unfinished: tuple[str, ...] = ()
+    contract_run: bool = False
+    # Selected-revision planner assignments, when retained by the publisher.
+    intent_assignments: tuple[tuple[str, str, str], ...] = ()
 
 
 def _require(condition):
@@ -152,7 +155,23 @@ def _evidence(kind, identifier, worker, data):
     return AssessmentSourceEvidence(kind, identifier, worker, digest(encoded), encoded)
 
 
-def _approval(db, run, revision):
+def _intent_assignments(document):
+    assignments = []
+    decisions = document.get("state", {}).get("decisions", [])
+    _require(isinstance(decisions, list))
+    for decision in decisions:
+        _require(isinstance(decision, dict) and isinstance(decision.get("intents", []), list))
+        for task in decision.get("intents", []):
+            _require(isinstance(task, dict))
+            intent = task.get("id")
+            if _text(intent):
+                label, profile = task.get("intent", ""), task.get("profile_id", "")
+                assignments.append((intent, label if isinstance(label, str) else "",
+                                    profile if isinstance(profile, str) else ""))
+    return tuple(assignments)
+
+
+def _approval(db, run, revision, with_provenance):
     _, document, _ = read_verified_approval_revision(db, run, revision)
     decision = document["settlement"]
     _terminal(document, decision)
@@ -175,7 +194,9 @@ def _approval(db, run, revision):
                 _evidence(kind, item["id"], item["worker_run_id"], item["data"]) for item in items
             )
     declarations = document["objective"]["required_work"]
-    return decision, declarations, decision["unfinished"], evidence, omitted, ((), (), ())
+    return decision, declarations, decision["unfinished"], evidence, omitted, ((), (), ()), (
+        _intent_assignments(document) if with_provenance else ()
+    )
 
 
 def _v2_summary_receipt(report, run, revision):
@@ -678,7 +699,7 @@ def _contract(db, run, decision, criteria):
     return tuple(items)
 
 
-def _v2(db, run, revision, head, current):
+def _v2(db, run, revision, head, current, with_provenance):
     report = _read_report(db, run, revision)
     _require(report is not None)
     doc = report.doc
@@ -743,10 +764,11 @@ def _v2(db, run, revision, head, current):
             and decision["assessment"] == "complete"
         )
     extras = (coverage, download, withheld, contract_unfinished)
+    assignments = _intent_assignments(doc) if with_provenance else ()
     if abbreviated:
-        return decision, declared, unfinished, (), _KINDS, extras
+        return decision, declared, unfinished, (), _KINDS, extras, assignments
     evidence, omitted = _v2_supply(db, run, doc, summaries, revision != head)
-    return decision, declared, unfinished, evidence, omitted, extras
+    return decision, declared, unfinished, evidence, omitted, extras, assignments
 
 
 def _attributed_evidence(db, run, evidence):
@@ -774,12 +796,14 @@ def _read_source(db, run, revision, expected_hash, with_provenance=False):
     _require(len(rows) == 1 and rows[0][0] == run)
     _, version, current = rows[0]
     if version == APPROVAL_WORKFLOW_VERSION:
-        decision, declared, unfinished, evidence, omitted, extras = _approval(db, run, revision)
+        decision, declared, unfinished, evidence, omitted, extras, assignments = _approval(
+            db, run, revision, with_provenance,
+        )
     else:
         _require(version == V2_RULESET)
         RunDB._check_tables(db)
-        decision, declared, unfinished, evidence, omitted, extras = _v2(
-            db, run, revision, head, current,
+        decision, declared, unfinished, evidence, omitted, extras, assignments = _v2(
+            db, run, revision, head, current, with_provenance,
         )
     if with_provenance:
         evidence = _attributed_evidence(db, run, evidence)
@@ -792,7 +816,8 @@ def _read_source(db, run, revision, expected_hash, with_provenance=False):
         decision["stop_reason"], decision["objective_outcome"],
         tuple(sorted(declared)), tuple(unfinished), tuple(ordered),
         tuple(omitted), coverage, download, withheld,
-        contract_unfinished=tuple(rest[0]) if rest else (),
+        contract_unfinished=tuple(rest[0]) if rest else (), contract_run="contract" in decision,
+        intent_assignments=assignments,
     )
 
 

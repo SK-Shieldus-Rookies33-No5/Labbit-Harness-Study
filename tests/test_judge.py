@@ -20,10 +20,11 @@ from base_harness.judge import (
 from base_harness.types import FinishReason, Message, ModelResponse
 
 URL = "https://sample.invalid/check"
+CITE = {"handle": "E1", "field": "/response/body/text", "quote": "denied"}
 ANSWER = {
     "verdict": "PASS",
     "confidence": "low",
-    "cited_handles": ["E1"],
+    "citations": [CITE],
     "rationale": "Scoped request received a denial.",
     "missing_evidence": "",
 }
@@ -43,7 +44,7 @@ def record():
 
 
 def candidate(tx="a", **kwargs):
-    stored = encoded(record())
+    stored = encoded(record() | {"transaction_id": tx})
     return replace(
         JudgeCandidate(RUN, "worker-a", "intent-a", tx, "tool", stored, stored), **kwargs
     )
@@ -122,8 +123,8 @@ def test_invalid_records_never_become_anchors(change):
         json.dumps(ANSWER | {"reason_code": "ok"}),
         json.dumps(ANSWER | {"verdict": "pass"}),
         json.dumps(ANSWER | {"confidence": "certain"}),
-        json.dumps(ANSWER | {"cited_handles": [1]}),
-        json.dumps(ANSWER | {"cited_handles": ["E1"] * 65}),
+        json.dumps(ANSWER | {"citations": [1]}),
+        json.dumps(ANSWER | {"citations": [CITE] * 65}),
         " " * 8193,
         json.dumps(ANSWER | {"rationale": "界" * 401}),
         json.dumps(ANSWER | {"missing_evidence": 1}),
@@ -139,9 +140,9 @@ def test_strict_parser(text):
 @pytest.mark.parametrize(
     ("fields", "reason"),
     [
-        ({"cited_handles": []}, "JUDGE_UNGROUNDED_CITATION"),
-        ({"cited_handles": ["E2"]}, "JUDGE_UNGROUNDED_CITATION"),
-        ({"cited_handles": ["E1", "E1"]}, "JUDGE_UNGROUNDED_CITATION"),
+        ({"citations": []}, "JUDGE_UNGROUNDED_CITATION"),
+        ({"citations": [CITE | {"handle": "E2"}]}, "JUDGE_UNGROUNDED_CITATION"),
+        ({"citations": [CITE, CITE]}, "JUDGE_UNGROUNDED_CITATION"),
         ({"verdict": "FAIL", "missing_evidence": "another response"}, "JUDGE_INCOMPLETE_EVIDENCE"),
         ({"verdict": "REVIEW"}, "JUDGE_ABSTAINED"),
     ],
@@ -256,7 +257,10 @@ def archive(tmp_path):
     }
     summary = doc["state"]["summaries"][0]
     summary.update(
-        findings=[item], tool_calls=1, tool_activities=[{"status": "ok", "call_id": "public-tx"}]
+        intent="denial",
+        findings=[item],
+        tool_calls=1,
+        tool_activities=[{"status": "ok", "call_id": "public-tx"}],
     )
     doc["worker_summaries"]["intent-a"]["tool_calls"] = 1
     doc["evidence_snapshots"][0].update(
@@ -285,7 +289,17 @@ def cli_args(root, tmp_path, monkeypatch):
     )
     monkeypatch.setenv("TEST_JUDGE_KEY", KEY)
     out = tmp_path / "detached"
-    return [str(root), "--judge-provider-file", str(provider), "--out-dir", str(out)], out
+    return [
+        str(root),
+        "--judge-provider-file",
+        str(provider),
+        "--out-dir",
+        str(out),
+        "--revision",
+        "0",
+        "--expected-snapshot-sha256",
+        hashlib.sha256((root / "run.sqlite3").read_bytes()).hexdigest(),
+    ], out
 
 
 def test_cli_real_archive_transport_and_detached_audit(tmp_path, monkeypatch):
@@ -299,7 +313,16 @@ def test_cli_real_archive_transport_and_detached_audit(tmp_path, monkeypatch):
         sent.append(json.loads(request.content))
         return response(body(json.dumps(ANSWER | {"rationale": KEY + "\n# decision"})))
 
-    monkeypatch.setattr(judge_cli, "OpenAICompatClient", lambda *a, **kw: model(handler))
+    import httpx2
+
+    from base_harness.model.openai_compat import ExchangeHTTPClient
+
+    initialize = ExchangeHTTPClient.__init__
+    monkeypatch.setattr(
+        ExchangeHTTPClient,
+        "__init__",
+        lambda client: initialize(client, transport=httpx2.MockTransport(handler)),
+    )
     assert judge_cli.main(args + ["--expected-snapshot-sha256", digest]) == 0
     doc = json.loads((out / "judge_assessment.json").read_bytes())
     assert doc["snapshot_sha256"] == digest and doc["source_revision"] == 0
@@ -398,6 +421,14 @@ def test_cli_capture_failure_has_no_accepted_report(tmp_path, monkeypatch):
 def test_cli_historical_revision_and_late_capture(tmp_path, monkeypatch):
     root, path, _ = archive(tmp_path)
     _v2_case(path, revision=1)
+    with closing(sqlite3.connect(path)) as db, db:
+        data = record() | {"transaction_id": "late-tx"}
+        data["response"]["body"]["text"] = "late capture after the selected revision"
+        db.execute(
+            "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+            "source,created_at,record_json) VALUES(?,?,?,'late-tx','tool','later',?)",
+            (RUN, "intent-a", "worker-a", encoded(data).decode()),
+        )
     before = path.read_bytes()
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
@@ -408,6 +439,8 @@ def test_cli_historical_revision_and_late_capture(tmp_path, monkeypatch):
     assert judge_cli.main(args + ["--revision", "0"]) == 0
     doc = json.loads((out / "judge_assessment.json").read_bytes())
     assert doc["source_revision"] == 0
+    assert [e["transaction_id"] for e in doc["packet_manifests"][0]["entries"]] == ["public-tx"]
+    assert "late-tx" not in json.dumps(doc)
     (assessment,) = doc["assessments"]
     assert assessment["reason_code"] == "JUDGE_INCOMPLETE_EVIDENCE"
     assert path.read_bytes() == before
@@ -420,3 +453,321 @@ def test_cli_missing_provenance_fails_closed(tmp_path, monkeypatch):
         db.execute("ALTER TABLE traffic_entries DROP COLUMN source")
     args, out = cli_args(root, tmp_path, monkeypatch)
     assert judge_cli.main(args) == 1 and not out.exists()
+
+
+def test_handle_only_answer_and_fabricated_quote_abstain():
+    p = packet(candidate())
+    legacy = ANSWER.copy()
+    del legacy["citations"]
+    legacy["cited_handles"] = ["E1"]
+    for value in (legacy, ANSWER | {"citations": [CITE | {"quote": "200 approved"}]}):
+        a = evaluate_judge_packet(p, Client(respond(text=json.dumps(value))), model_id="mock")
+        assert (a.verdict, a.assurance_tier) == ("REVIEW", "unassessed")
+
+
+@pytest.mark.parametrize("loss", ["truncated", "redacted"])
+def test_uncited_loss_blocks_pass(loss):
+    raw = record()
+    if loss == "truncated":
+        raw["response"]["body"]["truncated"] = True
+        public = raw
+    else:
+        public = json.loads(encoded(raw))
+        raw["response"]["headers"] = [{"name": "Set-Cookie", "value": "private"}]
+    p = packet(candidate(), candidate("b", stored=encoded(raw), projected=encoded(public)))
+    assert grade(p).reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+    assert grade(p, verdict="FAIL").observation_form == "matching_quote"
+
+
+def test_forms_are_bound_to_complete_decisive_field():
+    raw = record()
+    raw["response"]["headers"] = []
+    public = json.loads(encoded(raw))
+    raw["request"]["headers"] = [{"name": "Authorization", "value": "private"}]
+    p = packet(candidate(stored=encoded(raw), projected=encoded(public)))
+    a = grade(p, verdict="FAIL")
+    assert a.observation_form == "matching_quote"
+    assert a.decisive_evidence_refs[0]["quote"] == "denied"
+    container = [CITE | {"field": "/response/headers", "quote": ""}]
+    assert grade(p, citations=container).verdict == "REVIEW"
+    assert grade(p, citations=container, verdict="FAIL").observation_form == "container_only"
+    status = [CITE | {"field": "/response/status", "quote": ""}]
+    a = grade(p, citations=status)
+    assert a.observation_form == "host_status" and a.decisive_evidence_refs[0]["status"] == 403
+    public["response"]["body"]["text"] = "short"
+    raw["response"]["body"]["text"] = "short omitted tail"
+    public["response"]["body"]["truncated"] = True
+    p = packet(candidate(stored=encoded(raw), projected=encoded(public)))
+    assert grade(p, citations=[CITE | {"quote": "omitted tail"}]).assurance_tier == "unassessed"
+
+
+def test_duplicate_archived_bytes_count_as_one_observation():
+    raw = encoded(record())
+    p = packet(*(candidate(tx, stored=raw, projected=raw) for tx in ("a", "b")))
+    assert p.included_count == 1 and p.omitted_reasons == ("duplicate_capture",)
+    assert len(grade(p).decisive_evidence_refs) == 1
+
+
+def edit_report(path, edit):
+    with closing(sqlite3.connect(path)) as db, db:
+        doc = json.loads(
+            db.execute("SELECT json FROM public_reports WHERE revision=0").fetchone()[0]
+        )
+        edit(doc)
+        db.execute("UPDATE public_reports SET json=? WHERE revision=0", (encoded(doc),))
+
+
+@pytest.mark.parametrize(
+    ("field", "label"),
+    [
+        *(
+            ("check", name)
+            for name in (
+                "sql-injection",
+                "sql_injection",
+                "idor",
+                "bola-read",
+                "xss-stored",
+                "path-traversal",
+                "lfi",
+            )
+        ),
+        *(
+            ("reason_code", name)
+            for name in sorted(judge_cli.VERIFIER_REASONS | {"verifier_mismatch"})
+        ),
+        ("intent", "SQL Injection"),
+        ("intent", ""),
+    ],
+)
+def test_reserved_rows_issue_zero_requests(tmp_path, monkeypatch, field, label):
+    root, path, _ = archive(tmp_path)
+
+    def edit(doc):
+        summary = doc["state"]["summaries"][0]
+        if field == "intent":
+            summary["intent"] = label
+        else:
+            summary["findings"][0][field] = label
+            if field == "check":
+                doc["evidence_snapshots"][0]["finding_check"] = label
+
+    edit_report(path, edit)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
+    )
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    assert doc["summary"]["eligible_items"] == 0 and doc["packet_manifests"] == []
+
+
+def test_contract_run_skips_review_rows(tmp_path, monkeypatch):
+    from test_contracts import DC01, _source_case
+    from test_retrospective_accounting import with_worker
+
+    run, built, _ = _source_case(tmp_path, [DC01], "advisory", "incomplete")
+    path = built.copy(tmp_path, name=run).rename(tmp_path / "copies" / run / "run.sqlite3")
+
+    def review(doc):
+        row = with_worker(doc)
+        row.update(
+            intent="denial", findings=[{"check": "denial", "target": URL, "verdict": "REVIEW"}]
+        )
+        doc["worker_summaries"]["intent-a"]["stop_reason"] = "completed"
+
+    edit_report(path, review)
+    args, out = cli_args(path.parent, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
+    )
+    assert (
+        judge_cli.main(args) == 0
+        and json.loads((out / "judge_assessment.json").read_bytes())["assessments"] == []
+    )
+
+
+def test_forged_archive_cannot_supply_its_own_binding(tmp_path, monkeypatch):
+    root, path, _ = archive(tmp_path)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    edit_report(
+        path, lambda doc: doc["state"]["summaries"][0]["findings"][0].update(title="forged")
+    )
+    assert judge_cli.main(args) == 1
+    for flag in ("--expected-snapshot-sha256", "--revision"):
+        n = args.index(flag)
+        with pytest.raises(SystemExit):
+            judge_cli.main(args[:n] + args[n + 2 :])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("same_owner", [False, True])
+def test_multi_worker_oversize_evidence_is_scoped(tmp_path, monkeypatch, same_owner):
+    root, path, _ = archive(tmp_path)
+    worker = "worker-a" if same_owner else "worker-b"
+    intent = "intent-a" if same_owner else "intent-b"
+
+    def edit(doc):
+        a = doc["state"]["summaries"][0]
+        # Real exporter shape: one large preview per tool invocation.
+        a["tool_activities"] += [
+            {
+                "call_id": f"call-{i}",
+                "tool_name": "http_request",
+                "status": "ok",
+                "preview": "observed " * 160,
+            }
+            for i in range(30)
+        ]
+        a["tool_calls"] = len(a["tool_activities"])
+        doc["worker_summaries"]["intent-a"]["tool_calls"] = a["tool_calls"]
+        assert len(encoded(a)) > 16 * 1024
+        b = {
+            **a,
+            "worker_run_id": "worker-b",
+            "intent_id": "intent-b",
+            "transaction_ids": [],
+            "findings": [],
+        }
+        doc["state"]["summaries"].append(b)
+        doc["worker_summaries"]["intent-b"] = b
+        (a if same_owner else b)["transaction_ids"].append("large")
+
+    edit_report(path, edit)
+    data = record() | {"run_id": worker, "transaction_id": "large"}
+    data["response"]["body"]["text"] = "z" * 18000
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+            "source,created_at,record_json) VALUES(?,?,?,'large','tool','fixed',?)",
+            (RUN, intent, worker, encoded(data).decode()),
+        )
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: response(body(json.dumps(ANSWER)))),
+    )
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    assert doc["assessments"][0]["reason_code"] == (
+        "JUDGE_INCOMPLETE_EVIDENCE" if same_owner else "JUDGE_ASSESSED"
+    )
+    assert doc["provider"] == {
+        "file": "provider.json",
+        "endpoint_origin": "https://example.invalid",
+        "snapshot_binding": "caller_supplied_sha256",
+    }
+    assert "caller_supplied_sha256" in (out / "judge_assessment.md").read_text()
+
+
+def test_item_deadline_keeps_late_exchange_separate(tmp_path, monkeypatch):
+    from threading import Event
+
+    root, path, _ = archive(tmp_path)
+
+    def edit(doc):
+        findings = doc["state"]["summaries"][0]["findings"]
+        findings.append(dict(findings[0]))
+
+    edit_report(path, edit)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    released = Event()
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            released.wait(4)
+        else:
+            released.set()
+        return response(body(json.dumps(ANSWER)))
+
+    monkeypatch.setattr(judge_cli, "OpenAICompatClient", lambda *a, **k: model(handler))
+    try:
+        assert judge_cli.main(args + ["--item-timeout-s", "0.25", "--timeout-s", "5"]) == 0
+    finally:
+        released.set()
+    a, b = json.loads((out / "judge_assessment.json").read_bytes())["assessments"]
+    assert (a["reason_code"], b["verdict"]) == ("JUDGE_UNAVAILABLE", "PASS")
+    assert a["exchange_call_id"] != b["exchange_call_id"]
+    with closing(sqlite3.connect(out / "private/model_exchanges.sqlite3")) as db:
+        assert dict(db.execute("SELECT logical_call_id,disposition FROM attempts")) == {
+            a["exchange_call_id"]: "REVIEW",
+            b["exchange_call_id"]: "PASS",
+        }
+
+
+def test_publication_cleanup_on_markdown_rename_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    root, _, _ = archive(tmp_path)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: response(body(json.dumps(ANSWER)))),
+    )
+    original = Path.replace
+
+    def fail_md(src, dest):
+        if dest.name == "judge_assessment.md":
+            assert (out / "judge_assessment.json").is_file()
+            raise OSError("injected write failure")
+        return original(src, dest)
+
+    monkeypatch.setattr(Path, "replace", fail_md)
+    assert judge_cli.main(args) == 1
+    assert list(out.glob("judge_assessment.*")) == []
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        [("denial", "general"), ("denial", "general")],
+        [("other", "general")],
+        [("denial", "sqli_proof")],
+    ],
+)
+def test_host_assignment_ambiguity_and_specialist_profile_skip(tmp_path, monkeypatch, labels):
+    root, path, _ = archive(tmp_path)
+    edit_report(
+        path,
+        lambda doc: doc["state"].update(
+            decisions=[
+                {
+                    "intents": [
+                        {"id": "intent-a", "intent": label, "profile_id": profile}
+                        for label, profile in labels
+                    ]
+                }
+            ]
+        ),
+    )
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: pytest.fail("unexpected request")),
+    )
+    assert judge_cli.main(args) == 0
+    assert not json.loads((out / "judge_assessment.json").read_bytes())["packet_manifests"]
+
+
+def test_response_header_quote_survives_unrelated_redaction():
+    raw = record()
+    raw["response"]["headers"] = [
+        {"name": "X-Result", "value": "restricted"},
+        {"name": "Set-Cookie", "value": "private"},
+    ]
+    public = json.loads(encoded(raw))
+    public["response"]["headers"].pop()
+    p = packet(candidate(stored=encoded(raw), projected=encoded(public)))
+    citation = {"handle": "E1", "field": "/response/headers/0/value", "quote": "restricted"}
+    a = grade(p, verdict="FAIL", citations=[citation])
+    assert a.observation_form == "matching_quote" and a.verdict == "FAIL"
+    assert grade(p, citations=[citation]).reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
