@@ -1,4 +1,3 @@
-The following SQLi HTTP verifier rules apply only when live testing is explicitly assigned
-and permitted:
+SQLi HTTP verification (black-box first): baseline check, planned requests in order, one verifier call.
 {{sqli_verdict}}
 {{blind_sqli_verdict}}

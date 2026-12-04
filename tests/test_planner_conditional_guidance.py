@@ -245,7 +245,8 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
         "Separate XSS discovery and probing into different planner rounds: assign XSS probe, "
         "browser, or verifier tools only in a round after an earlier worker captured the target "
         "pages or scripts",
-        "When the objective concerns SQLi, assign source/config review before any live probe.",
+        "When the objective concerns SQLi, work black-box first: assign an authorized live HTTP "
+        "baseline of the target input and then the matching SQLi verifier.",
     )
     for gate in gates:
         assert gate not in _BASE_SYSTEM, gate
@@ -277,7 +278,9 @@ def test_system_prompt_keeps_entry_gates_and_drops_moved_procedures():
 
 def test_gate_wording_matches_sqli_guidance_meaning():
     guidance = load_prompt("planner/sqli_guidance.md")
-    assert "Assign source/config review before any live probe" in guidance
+    # Black-box first: source review is optional and never gates live verification.
+    assert "Assign source/config review before any live probe" not in guidance
+    assert "otherwise proceed directly with the authorized live HTTP baseline" in guidance
     assert "Assign live HTTP SQLi verification to the SQLi proof profile." in guidance
     assert "List the tool names" not in guidance
     assert "Assign a data-exposure check only when exposure is explicitly in scope." in guidance

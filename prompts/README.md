@@ -15,11 +15,11 @@
 | 파일 | 사용 코드 | 자리표시자 |
 |---|---|---|
 | `worker/system.md` | `base_harness.prompts.compose_worker_layers` 합성 템플릿 (legacy_full = `DEFAULT_SYSTEM_PROMPT`, 389a2ff 원문과 바이트 동일) | `role` + `worker/layers/` 조각 이름 (순서·단락 경계의 원천) |
-| `worker/layers/*.md` | 프로필 `prompt_layers` 레이어 조각 (`base`·`web_common`·`xss`·`file_download`·`sqli_core`·`sqli_source_review`·`sqli_live`; `role_web`=legacy 역할, `role_scoped`=레이어 조립 역할) | SQLi 조각만 `sqli_workflow`, `sqli_evidence`, `sqli_verdict`, `blind_sqli_verdict` |
-| `tools/sqli/workflow.md` | 위 `sqli_workflow` 값 (코드·설정 근거의 6단계 SQLi 점검 순서) | 없음 |
+| `worker/layers/*.md` | 프로필 `prompt_layers` 레이어 조각 (`base`·`web_common`·`xss`·`file_download`·`sqli_core`·`sqli_source_review`·`sqli_live`; `role_web`=legacy 역할, `role_scoped`=레이어 조립 역할). `sqli_proof`는 블랙박스 우선이라 `base`·`web_common`·`sqli_live`만 쓴다. `sqli_core`는 `sqli_exposure`와 legacy_full에, `sqli_source_review`는 legacy_full에만 남는다 | SQLi 조각만 `sqli_workflow`, `sqli_evidence`, `sqli_verdict`, `blind_sqli_verdict` |
+| `tools/sqli/workflow.md` | 위 `sqli_workflow` 값 (소스가 범위에 제공된 경우의 6단계 SQLi 소스 점검 순서. `sqli_proof` 기본 조립에는 들어가지 않는다) | 없음 |
 | `tools/sqli/evidence.md` | 위 `sqli_evidence` 값 (허용된 테이블 개수·최소 샘플의 맥락 증거 수집) | 없음 |
-| `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (SQLi 판정 규칙) | 없음 |
-| `tools/sqli/blind_verdict.md` | 위 `blind_sqli_verdict` 값 (Boolean-only blind SQLi 판정 규칙) | 없음 |
+| `tools/sqli/verdict.md` | 위 `sqli_verdict` 값 (`sqli_plan` → 계획된 9회 요청 → `sqli_verify` 실행 순서와 판정 해석) | 없음 |
+| `tools/sqli/blind_verdict.md` | 위 `blind_sqli_verdict` 값 (`blind_sqli_plan` → 계획된 12회 요청 → `blind_sqli_verify` 실행 순서와 판정 해석) | 없음 |
 | `tools/xss_reflection_context/verdict.md` | xss_reflection_context 도구 설명 (저장된 HTML 반사 관찰 해석) | 없음 |
 | `tools/xss_discover_inputs/description.md` | xss_discover_inputs 도구 설명 | 없음 |
 | `tools/xss_js_discover_inputs/description.md` | xss_js_discover_inputs 도구 설명 | 없음 |

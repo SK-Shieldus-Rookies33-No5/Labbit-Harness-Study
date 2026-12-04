@@ -59,7 +59,9 @@ EXPECTED_LAYERS = {
     # Phase 5: skills/xss-prove/SKILL.md is the single GET+POST source; no `xss` layer.
     "xss_proof": ("base", "web_common"),
     "file_download_proof": ("base", "web_common", "file_download"),
-    "sqli_proof": ("base", "web_common", "sqli_core", "sqli_source_review", "sqli_live"),
+    # Black-box first: source review (sqli_source_review) and exposure evidence (sqli_core)
+    # are no longer default layers; sqli_exposure and legacy_full still carry them.
+    "sqli_proof": ("base", "web_common", "sqli_live"),
     "sqli_exposure": ("base", "sqli_core"),
 }
 

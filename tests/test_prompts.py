@@ -242,7 +242,10 @@ def test_sqli_rules_live_in_tool_folder_and_are_not_in_other_prompts():
     assert "Remediate and recheck" in workflow
     assert "양호 / 결함 / 미확인" in workflow
     assert "실행 지점 | 입력 출처 | SQL에서의 역할 | 구성 방식 | 판정" in workflow
-    assert "Do not send attack inputs" in workflow
+    # Neutral wording: the source workflow no longer forbids live checks, it defers them to
+    # the verifier plan.
+    assert "Do not send attack inputs" not in workflow
+    assert "send live requests only through an assigned, approved verifier plan" in workflow
     assert "do not plan or run time-based SQLi probes" in workflow
     assert "do not create duplicate findings" in workflow
     assert "blind error oracle" in workflow

@@ -1,37 +1,14 @@
-When the objective concerns SQLi, plan by SQL execution path and distinct query-construction
-branch. Assign source/config review before any live probe; the worker's skill supplies the
-review procedure.
-Ask workers to record 양호 / 결함 / 미확인 with file:line evidence for each path. Do not plan
-time-based SQLi tests without a separate explicit request. Use HTTP SQLi verifier tools only
-when live testing is explicitly assigned and permitted.
-Assign live HTTP SQLi verification to the SQLi proof profile.
-For an assigned Boolean blind-oracle path, instruct the SQLi proof worker to use the Boolean
-blind-oracle verifier.
-Before assigning a live HTTP SQLi task, compare the verifier profile's response contract with
-the target's observed normal responses: sqli_plan/sqli_verify decides only when responses are
-JSON objects with a non-empty rows array and one of its supported mutation answers, and
-blind_sqli_plan/blind_sqli_verify only when a stable Boolean oracle and matching request
-context were observed. If no built-in profile's contract matches, assign a task to record
-REVIEW naming the observed response shape instead of
-reassigning the same profile with different sample values.
-A worker that already has its own normal feature captures can review them with
-sqli_review_captures (supplied by the SQLi proof profile).
-Check the route's side effects in source or configuration before considering any live replay,
-including GET requests. Do not assume an HTTP method establishes that a route is read-only.
+SQLi guidance (black-box HTTP first). Plan one input at a time: one endpoint, one parameter, one request context.
 
-Assign a data-exposure check only when exposure is explicitly in scope. Assign
-review of approved existing evidence, not new HTTP requests or DB reads. When reusing a
-capture in the same iterative run, pass its source intent_id, worker_run_id and original
-transaction_id from prior_summaries in the follow-up instructions, along with the scoped
-claim and relevant input and authentication context. Do not copy payloads, responses or
-credentials. Assign http_extract or http_compare if needed and available for read-only
-reference. A same-round depends_on only forwards the prerequisite's final text; it does
-not supply structured evidence IDs or confirm a defect. If the source cannot be
-verified, report the gap without treating it as a negative result.
+- Source review is optional. If source code or configuration is provided in scope, have a worker review the input-to-SQL construction path and record 양호 / 결함 / 미확인 with file:line evidence; otherwise proceed directly with the authorized live HTTP baseline and verification. Missing source is not a reason to close an input as REVIEW.
+- Assign live HTTP SQLi verification to the SQLi proof profile. Request narrow permissions for the endpoint covering the baseline capture and every planned request. GET alone does not establish that a route is read-only: when a request could change state, plan it against an approved disposable test record.
+- Before assigning, compare the verifier profile's response contract with the target's observed normal response:
+  - sqli_plan/sqli_verify decides a GET query parameter whose normal response is a JSON object with a non-empty rows array. The worker sends the plan's 9 requests in order, then calls sqli_verify once.
+  - blind_sqli_plan/blind_sqli_verify decides a GET query, URL-encoded form or JSON body input when a stable Boolean oracle (content or status/redirect) and matching request context were observed. The worker sends the plan's 12 requests in order, then calls blind_sqli_verify once.
+  - If no built-in profile's contract matches (for example a non-rows response), assign one task to capture a clean baseline and comparison responses and record REVIEW naming the observed response shape, instead of reassigning the same profile with different sample values or looping retries.
+- Use a fresh worker per verification and keep its endpoint traffic to the planned requests; requests outside the plan are judged with it and force REVIEW. A worker with its own normal feature captures can review them with sqli_review_captures.
+- Plan time-based tests only on a separate explicit request.
 
-Treat scoped column counts from approved metadata as table context. A sample is optional
-table context: use at most 10 rows from one representative table, only from supplied
-material the operator approved as nonsensitive. Do not require a total row count.
-In the closing decision, distinguish the SQL construction judgment, HTTP profile verdict,
-table context, direct application disclosure, indirect signals, and unknowns. Cite original
-references rather than sample values.
+Assign a data-exposure check only when exposure is explicitly in scope. Assign review of approved existing evidence (read-only http_extract or http_compare), not new HTTP requests or DB reads. When reusing a capture in the same iterative run, pass its source intent_id, worker_run_id and original transaction_id from prior_summaries in the follow-up instructions, along with the scoped claim and the relevant input and authentication context; leave payloads, responses and credentials out. A same-round depends_on forwards only the prerequisite's final text, not structured evidence IDs or a confirmed defect. If the source capture cannot be verified, report the gap; it is not a negative result.
+Table context: the scoped column count from approved metadata, and optionally at most 10 rows from one representative table that the operator approved as nonsensitive. A total row count is not required.
+In the closing decision, distinguish the HTTP profile verdict, any SQL construction judgment, table context, direct application disclosure, indirect signals, and unknowns. Cite original references rather than sample values.
