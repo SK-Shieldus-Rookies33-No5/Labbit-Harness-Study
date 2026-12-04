@@ -621,8 +621,23 @@ def _contract(db, run, decision, criteria):
     _require(set(decision["file_download_unfinished"]) <= set(unfinished))
     if items:
         _require(decision.get("assessment") == "incomplete")
-    cutoff = decision.get("cutoff")
-    _require(type(cutoff) is int and cutoff >= 0)
+    entries = _receipt_entries(decision)
+    cutoff = decision["cutoff"]
+    # The decision's cutoff is the one settlement stored for the run, not a later one.
+    _require(db.execute(
+        "SELECT cutoff FROM main.runs WHERE run=? COLLATE BINARY", (run,)
+    ).fetchall() == [(cutoff,)])
+    mine = [entry for entry in entries if entry["artifact"] in CONTRACT_ARTIFACTS]
+    for entry in mine:
+        # Every contract receipt the decision lists is the stored row it names.
+        rows = db.execute(
+            "SELECT artifact,origin,attempt,claimed,completed FROM main.receipts "
+            "WHERE run=? COLLATE BINARY AND seq=? LIMIT 2", (run, entry["seq"]),
+        ).fetchall()
+        _require(len(rows) == 1 and rows[0] == (
+            entry["artifact"], entry["origin"], entry["attempt"], entry["sha256"],
+            int(entry["performed"]),
+        ))
     facts = contract_facts(db, run, cutoff, criteria)
     _require(
         canonical(counts) == canonical(facts["counts"])
@@ -630,11 +645,26 @@ def _contract(db, run, decision, criteria):
     )
     if "planner_claim" in decision:
         _require(facts["planner_claim"] == "advisory")
+    validations, selected = decision.get("validations"), decision.get("selected")
+    _require(isinstance(validations, dict) and isinstance(selected, dict))
     if not facts["ok"]:
-        validations = decision.get("validations")
-        _require(isinstance(validations, dict) and all(
+        _require(all(
             validations.get(artifact) not in _VERIFIED for artifact in CONTRACT_ARTIFACTS
         ))
+        _require(not set(selected) & set(CONTRACT_ARTIFACTS))
+        return tuple(items)
+    for artifact in CONTRACT_ARTIFACTS:
+        # The replayed bytes are exactly a receipt the decision listed (and selected, when it
+        # selected one): same seq, own run, completed, and the same digest.
+        sha, seqs = facts["receipts"][artifact]
+        _require(any(
+            entry["artifact"] == artifact and entry["seq"] in seqs and entry["sha256"] == sha
+            and entry["origin"] == run and entry["performed"]
+            for entry in mine
+        ))
+        _require(selected.get(artifact, sha) == sha)
+        if validations.get(artifact) in _VERIFIED:
+            _require(selected.get(artifact) == sha)
     return tuple(items)
 
 

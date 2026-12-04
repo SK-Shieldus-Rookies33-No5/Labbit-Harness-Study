@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import json
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,8 @@ from base_harness.settlement import (
     CONTRACT_ARTIFACTS,
     CONTRACT_LEDGER_ARTIFACT,
     CONTRACT_LEDGER_COLUMNS,
+    Criteria,
+    contract_facts,
     contract_traffic_high_water,
     contract_traffic_rows,
 )
@@ -58,6 +62,8 @@ class ImportError_(ValueError):
 # Exact 접근 권한 labels of the checklist and the caller they declare. Any other label is not
 # guessed (no substring matching): the row becomes a manual item for any caller and is listed in
 # the import report for the operator to map by hand.
+# Cells that become catalog identities or scope: never trimmed of control characters.
+IDENTITY_COLUMNS = ("번호", "method", "경로", "접근 권한")
 CALLER_LABELS = {
     "공개": "any",
     "공개 · 인증 불필요": "any",
@@ -119,6 +125,14 @@ def checklist_to_catalog(
         def cell(name: str, row: list[str] = row) -> str:
             return row[index[name]].strip()
 
+        for name in IDENTITY_COLUMNS:
+            # Checked on the raw cell, before trimming: a quoted trailing LF/CRLF (or any other
+            # control character) must not silently become a different ID, method or route.
+            raw = row[index[name]]
+            if any(unicodedata.category(ch) == "Cc" for ch in raw):
+                raise ImportError_(
+                    f"line for row {raw.strip()[:40]!r}: {name} contains a control character"
+                )
         row_id = cell("번호")
         if not ITEM_ID_RE.fullmatch(row_id):
             raise ImportError_(f"row id {row_id[:40]!r} does not match the item id grammar")
@@ -216,9 +230,28 @@ def archived_contract(db_path: Path, run_id: str) -> dict[str, Any]:
             marks = {row[index] for row in ledger[1:] if len(row) == len(CONTRACT_LEDGER_COLUMNS)}
             if len(marks) == 1:
                 mark = int(marks.pop())
+        settled = None
+        row = db.execute(
+            "SELECT cutoff,criteria FROM runs WHERE run=?", (run_id,)
+        ).fetchone() if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runs'"
+        ).fetchone() else None
+        if row is not None and row[0] is not None:
+            facts = contract_facts(db, run_id, row[0], Criteria.parse(json.loads(row[1])))
+            if facts is not None:
+                settled = {
+                    "ok": facts["ok"], "problem": facts["problem"], "cutoff": row[0],
+                    "receipts": {
+                        a: sha for a, (sha, _) in facts.get("receipts", {}).items()
+                    },
+                }
         return {
             "catalog": catalog, "receipts": receipts, "traffic_hwm": mark,
+            "catalog_sha256": (
+                None if catalog is None else hashlib.sha256(catalog.encode()).hexdigest()
+            ),
             "current_hwm": contract_traffic_high_water(db, run_id),
+            "settled": settled,
         }
     finally:
         db.close()
@@ -299,14 +332,30 @@ def main(argv: list[str] | None = None) -> int:
             catalog, read_archive_rows(args.run_db, args.run_id, mark), run_id=args.run_id,
             high_water=mark,
         )
+        pinned = archived["catalog_sha256"]
+        catalog_matches = None if pinned is None else catalog.sha256 == pinned
+        settled = archived["settled"]
         print(json.dumps({
             "retrospective": True,
             "catalog_sha256": catalog.sha256,
+            "archived_catalog_sha256": pinned,
+            "catalog_matches_archive": catalog_matches,
             "traffic_hwm": mark,
             "summary": evaluation.summary(),
-            # Whether this replay reproduces the receipts settled in the archive byte for byte.
+            # Byte parity with the latest archived receipts AND the same pinned catalog digest:
+            # equal CSVs from a different catalog are not a reproduction.
             "matches_archived_receipts": (
-                receipts == archived["receipts"] if archived["receipts"] else None
+                receipts == archived["receipts"] and catalog_matches is True
+                if archived["receipts"] else None
+            ),
+            # Settlement's own reconstruction at the stored cutoff (catalog, receipt selection,
+            # pinned traffic snapshot), and whether this replay equals the receipts it selected.
+            "settlement_replay": settled,
+            "matches_settled_receipts": (
+                None if not settled or not settled["ok"] else catalog_matches is True and all(
+                    hashlib.sha256(receipts[a]).hexdigest() == settled["receipts"][a]
+                    for a in CONTRACT_ARTIFACTS
+                )
             ),
             "receipts": {name: data.decode() for name, data in receipts.items()},
         }, ensure_ascii=False, indent=2))

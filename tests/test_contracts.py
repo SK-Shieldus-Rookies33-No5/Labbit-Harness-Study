@@ -430,7 +430,8 @@ def test_public_payload_cites_owner_metadata_and_claims_scope():
     assert item["claim"].startswith("In the persisted (masked) traffic records of this run")
     assert {c["role"] for c in item["citations"]} == {"baseline", "altered"}
     assert (item["pairs"], item["altered_after_baseline"]) == (1, True)
-    assert "Send order: every paired baseline was sent before its altered request" in item["claim"]
+    assert ("Send order (recorded execution.sent_at): every graded altered request was sent "
+            "after at least one of its paired baselines") in item["claim"]
     for cite in item["citations"]:
         assert set(cite) == {"worker_run_id", "transaction_id", "record_sha256", "role",
                              "outcome"}
@@ -560,12 +561,45 @@ def test_unresolved_same_scope_attempts_block_pass():
     assert only(grade([DC01], rows)).verdict == "PASS"  # the paired allowed case
 
 
-def test_altered_request_sent_before_its_baseline_is_noted():
+def _sent(row, value):
+    row["record"]["execution"]["sent_at"] = value
+    return row
+
+
+def test_send_order_comes_from_recorded_sent_at_not_append_order():
+    # The probe's recorded send times: baseline 02:59:23.593125, altered 02:59:25.521773.
     rows = probe_rows()
-    rows[0]["seq"], rows[1]["seq"] = rows[1]["seq"], rows[0]["seq"]
+    rows[0]["seq"], rows[1]["seq"] = rows[1]["seq"], rows[0]["seq"]  # append order reversed
+    assert only(grade([DC01], rows)).chronology == "1"
+    rows = probe_rows()
+    _sent(rows[0], "2026-12-04T02:59:26+00:00")  # the baseline was really sent later
     result = only(grade([DC01], rows))
     assert (result.verdict, result.chronology) == ("PASS", "0")
-    assert "at least one altered request was sent before its baseline" in result.claim()
+    assert ("at least one graded altered request was sent before all of its paired baselines"
+            in result.claim())
+    assert grade([DC01], rows).public()["items"][0]["altered_after_baseline"] is False
+
+
+def test_send_order_quantifier_with_baselines_on_both_sides_and_unknown_times():
+    rows = probe_rows()
+    later = _sent(with_body(rows[0], rows[0]["record"]["request"]["body"]["text"], seq=5,
+                            tx="b2"), "2026-12-04T03:00:00+00:00")
+    result = only(grade([DC01], [*rows, later]))
+    assert (result.pairs, result.eligible, result.chronology) == (2, 1, "1")
+    assert "was sent after at least one of its paired baselines" in result.claim()
+    # The witness baseline is the one sent before the altered request.
+    cited = [c["transaction_id"] for c in grade([DC01], [*rows, later]).public()["items"][0][
+        "citations"] if c["role"] == "baseline"]
+    assert cited[0] == rows[0]["transaction_id"]
+    unknown = probe_rows()
+    del unknown[0]["record"]["execution"]["sent_at"]
+    result = only(grade([DC01], unknown))
+    assert result.chronology == "u"
+    assert "unknown for at least one pair" in result.claim()
+    item = grade([DC01], unknown).public()["items"][0]
+    assert item["altered_after_baseline"] == "unknown"
+    ledger = receipt_bytes(grade([DC01], unknown))[CONTRACT_LEDGER_ARTIFACT].decode()
+    assert ",u," in ledger.splitlines()[1]
 
 
 def test_high_water_mark_pins_the_traffic_snapshot():
@@ -652,7 +686,8 @@ DC01_MARKERS = {
     "rule": {
         "kind": "key_omission_status", "omit": "/topic",
         "accepted": {"status": [200, 201], "response_has": ["/applicationNo"]},
-        "pass_when": {"status": [400, 422], "response_has": ["/code"]},
+        "pass_when": {"status": [400, 422], "response_has": ["/code"],
+                      "response_lacks": ["/applicationNo"]},
         "fail_when": {"status": [200, 201], "response_has": ["/applicationNo"]},
     },
 }
@@ -664,6 +699,9 @@ DC01_MARKERS = {
     (lambda rows: respond(rows[1], 200, '{"applicationNo":"APP-2"}'), "FAIL",
      "altered_request_accepted"),
     (lambda rows: respond(rows[0], 200, '{"error":"x"}'), "REVIEW", "unpaired_altered"),
+    # A rejection that still carries the acceptance marker is not "not accepted".
+    (lambda rows: respond(rows[1], 400, '{"code":"X","applicationNo":"APP-3"}'), "REVIEW",
+     "unmatched_response"),
 ])
 def test_dc01_with_response_markers(change, verdict, reason):
     rows = probe_rows()
@@ -717,6 +755,44 @@ def test_unavailable_contract_grading_is_explicit_not_zero():
     assert json.loads(_render_revision_json(**kwargs))["summary"]["contract"] == expected
     for text in (render_report_markdown(result), _render_revision_markdown(**kwargs)):
         assert "채점 불가" in text and "항목 2개" in text and "pass 0" not in text
+
+
+def test_known_authenticated_proxy_row_does_not_block_an_anonymous_item():
+    rows = probe_rows()
+    proxy = copy.deepcopy(rows[1])
+    proxy.update(seq=6, transaction_id="proxy-auth", source="proxy")
+    proxy["record"]["request"]["headers"].append({"name": "authorization", "value": MASK})
+    rewire(proxy["record"])
+    result = only(grade([DC01], [*rows, proxy]))
+    assert (result.verdict, result.excluded) == ("PASS", {"caller_mismatch": 1})
+    anonymous = copy.deepcopy(rows[1])
+    anonymous.update(seq=7, transaction_id="proxy-anon", source="proxy")
+    assert only(grade([DC01], [*rows, anonymous])).reason == "source_not_tool"  # paired case
+
+
+DC01_BROAD_FAIL = {
+    **DC01, "id": "DC-01B",
+    "rule": {
+        "kind": "key_omission_status", "omit": "/topic",
+        "accepted": {"status": [200, 201], "response_has": ["/applicationNo"]},
+        "pass_when": {"status": [400, 422]},
+        "fail_when": {"status": [200, 201]},
+    },
+}
+
+
+def test_fail_claim_names_the_condition_that_actually_held():
+    rows = probe_rows()
+    respond(rows[1], 200, "{}")  # meets fail_when (status only), not "accepted"
+    result = only(grade([DC01_BROAD_FAIL], rows))
+    assert result.verdict == "FAIL"
+    claim = result.claim()
+    assert "met the declared failure condition (status 200/201)" in claim
+    assert "0 of them also met the accepted condition" in claim
+    assert "were accepted" not in claim
+    respond(rows[1], 200, '{"applicationNo":"APP-2"}')
+    claim = only(grade([DC01_BROAD_FAIL], rows)).claim()
+    assert "were accepted (status 200/201, response has /applicationNo)" in claim
 
 
 # --------------------------------------------------------------------------- catalog schema
@@ -976,6 +1052,42 @@ def test_traffic_after_the_high_water_mark_does_not_change_the_replay(tmp_path):
     ledger = list(csv.DictReader(io.StringIO(evaluation.receipts and receipt_bytes(
         evaluation)[CONTRACT_LEDGER_ARTIFACT].decode())))
     assert ledger[0]["traffic_hwm"] == str(rows[-1]["seq"])
+
+
+@pytest.mark.parametrize("fifth,full", [("unpaired", "REVIEW"), ("violation", "FAIL")])
+def test_receipts_graded_on_a_stale_traffic_prefix_are_rejected(tmp_path, fifth, full):
+    """Rows 3, 4 and 5 are stored before either receipt; receipts graded through row 4 only
+    would close DC-01 as PASS. Their mark is not the snapshot that existed: unverified."""
+    cat = parse_catalog(catalog(DC01, claim="advisory"))
+    rows = run_rows()
+    extra = copy.deepcopy(rows[1])
+    extra.update(seq=5, transaction_id="fifth")
+    extra["record"]["transaction_id"] = "fifth"
+    if fifth == "unpaired":
+        fields = json.loads(extra["record"]["request"]["body"]["text"])
+        extra = with_body(extra, json.dumps({**fields, "name": "x"}, ensure_ascii=False,
+                                            separators=(",", ":")), seq=5, tx="fifth")
+    else:
+        respond(extra, 200)
+    rows.append(extra)
+    assert only(evaluate_catalog(cat, samples(rows), run_id=RUN)).verdict == full
+    store, _ = contract_store(tmp_path, cat, rows, write=False)
+    prefix = evaluate_catalog(cat, samples(rows), run_id=RUN, high_water=4)
+    assert only(prefix).verdict == "PASS"
+    for artifact, data in receipt_bytes(prefix).items():
+        receive(store, cat, artifact, data)
+    decision = store.settle(RUN, "completed", "planner_completed", planner_outcome="incomplete")
+    assert decision["contract_unfinished"] == UNVERIFIED
+    assert decision["objective_outcome"] != "achieved" and "planner_claim" not in decision
+    with closing(sqlite3.connect(store.path)) as db:
+        facts = contract_facts(db, RUN, decision["cutoff"], store_criteria(cat))
+    assert (facts["ok"], facts["problem"]) == (False, "snapshot_mismatch")
+    # The paired allowed case: the whole snapshot closes the item with its real verdict.
+    other = tmp_path / "whole"
+    other.mkdir()
+    store, evaluation = contract_store(other, cat, rows)
+    decision = settle(store, evaluation, planner_outcome="achieved")
+    assert decision["contract"][full.lower()] == 1
 
 
 def store_criteria(cat):
@@ -1333,6 +1445,20 @@ def test_unknown_access_labels_are_manual_any_caller_and_reported(label):
     assert report["unknown_access_labels"] == [{"id": "DC-01", "label": label}]
 
 
+@pytest.mark.parametrize("column,value", [
+    (0, "DC-01\n"), (0, "DC-01\r\n"), (0, "\tDC-01"), (5, "/api/consultations\r\n"),
+    (5, "/api/consultations\n"), (4, "POST\n"), (6, "공개\r"),
+])
+def test_control_characters_in_identity_cells_are_rejected_before_trimming(column, value):
+    rows = copy.deepcopy(ROWS[:1])
+    rows[0][column] = value
+    with pytest.raises(contract_cli.ImportError_, match="control character"):
+        contract_cli.checklist_to_catalog(checklist(*rows), origin="https://h.test",
+                                          catalog_id="lab")
+    rows[0][column] = value.strip()  # the paired allowed case
+    contract_cli.checklist_to_catalog(checklist(*rows), origin="https://h.test", catalog_id="lab")
+
+
 def test_checklist_csv_errors_are_import_errors_not_crashes():
     broken = checklist(*ROWS[:1]).replace("DC-01", '"DC-01"x', 1)
     with pytest.raises(contract_cli.ImportError_, match="line"):
@@ -1481,7 +1607,7 @@ class _Model:
         return ModelResponse(Message("assistant", "profile read"), FinishReason.STOP)
 
 
-def test_run_plan_grades_contract_from_durable_rows_and_publishes_it(tmp_path):
+def test_run_plan_grades_contract_from_durable_rows_and_publishes_it(tmp_path, capsys):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Api)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -1556,7 +1682,23 @@ def test_run_plan_grades_contract_from_durable_rows_and_publishes_it(tmp_path):
     # Retrospective evaluation of the closed copy reproduces the settled receipts.
     from base_harness import contract_cli as cli
 
+    capsys.readouterr()
     assert cli.main(["evaluate", "--run-db", str(archive), "--run-id", result.run_id]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["catalog_matches_archive"] is True
+    assert replay["matches_archived_receipts"] is True
+    assert replay["settlement_replay"]["ok"] is True
+    assert replay["matches_settled_receipts"] is True
+    # Another catalog (binding claim, same items) that yields byte-identical CSVs is not a
+    # reproduction of this archive: the pinned digest differs.
+    binding = tmp_path / "binding.json"
+    binding.write_text(json.dumps(catalog(item, screen)), encoding="utf-8")
+    assert cli.main(["evaluate", "--run-db", str(archive), "--run-id", result.run_id,
+                     "--catalog", str(binding)]) == 0
+    other = json.loads(capsys.readouterr().out)
+    assert other["receipts"] == replay["receipts"]
+    assert (other["catalog_matches_archive"], other["matches_archived_receipts"],
+            other["matches_settled_receipts"]) == (False, False, False)
 
 
 class _RecordingModel(_Model):
@@ -1773,3 +1915,52 @@ def test_initialization_persists_contract_unfinished_in_terminal_facts(tmp_path)
         "contract_unfinished": ["contract:UI-1"], "required_work": [],
         "status": "completed", "stop_reason": "planner_completed",
     }
+
+
+@pytest.mark.parametrize("damage", [
+    "foreign_origin", "false_digest", "empty_receipt_list", "replaced_worker",
+    "decision_cutoff", "selected_hash",
+])
+def test_assessment_source_binds_the_selected_contract_receipts(tmp_path, damage):
+    from test_assessment_source import _assert_invalid
+    from test_assessment_source_coverage import rewrite
+
+    cat = parse_catalog(catalog(DC01, claim="advisory"))
+    run, built, _ = _source_case(tmp_path, [DC01], "advisory", "achieved")
+    assert built.saved["objective_outcome"] == "achieved"
+    original = built.original
+    with closing(sqlite3.connect(original)) as db, db:
+        if damage == "foreign_origin":
+            db.execute("UPDATE receipts SET origin='another-run' WHERE artifact=?",
+                       (CONTRACT_SAMPLES_ARTIFACT,))
+        elif damage == "false_digest":
+            db.execute("UPDATE receipts SET claimed=? WHERE artifact=?",
+                       ("0" * 64, CONTRACT_SAMPLES_ARTIFACT))
+        elif damage == "replaced_worker":
+            # Replace the cited worker in traffic and samples so the samples replay exactly,
+            # with a digest different from the one the decision selected.
+            worker = probe_rows()[0]["worker_run_id"]
+            db.execute("UPDATE traffic_entries SET worker_run_id='wreplaced', "
+                       "record_json=replace(record_json, ?, 'wreplaced')", (worker,))
+            rows = contract_traffic_rows(db, RUN, 4)
+            _, data = replay_receipts(cat, rows, run_id=RUN, high_water=4)
+            new = data[CONTRACT_SAMPLES_ARTIFACT]
+            db.execute("UPDATE receipts SET data=?, claimed=? WHERE artifact=?",
+                       (new, digest(new), CONTRACT_SAMPLES_ARTIFACT))
+    if damage in ("empty_receipt_list", "decision_cutoff", "selected_hash"):
+        def change(body):
+            if damage == "empty_receipt_list":
+                body["receipts"] = []
+            elif damage == "decision_cutoff":
+                body["cutoff"] += 100
+            else:
+                body["selected"][CONTRACT_SAMPLES_ARTIFACT] = "f" * 64
+        rewrite(original, built.saved["id"], change)
+    _assert_invalid(built.copy(tmp_path), run, 0)
+
+
+def test_assessment_source_control_for_bound_receipts_is_achieved(tmp_path):
+    from test_assessment_source import _read
+
+    run, built, _ = _source_case(tmp_path, [DC01], "advisory", "achieved")
+    assert _read(built.copy(tmp_path), run, 0).objective_outcome == "achieved"

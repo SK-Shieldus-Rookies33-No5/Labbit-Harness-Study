@@ -26,6 +26,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlsplit
@@ -267,6 +268,18 @@ class Predicate:
         if self.response_lacks:
             out["response_lacks"] = list(self.response_lacks)
         return out
+
+
+def describe_predicate(pred: Predicate | None) -> str:
+    """Plain wording of a predicate for claims (status set and response markers)."""
+    if pred is None:
+        return "no condition"
+    parts = []
+    if pred.status:
+        parts.append("status " + "/".join(str(code) for code in pred.status))
+    parts.extend(f"response has {pointer}" for pointer in pred.response_has)
+    parts.extend(f"response lacks {pointer}" for pointer in pred.response_lacks)
+    return ", ".join(parts) or "any response"
 
 
 @dataclass(frozen=True, slots=True)
@@ -926,6 +939,38 @@ def _key(sample: ContractSample) -> tuple[int, str, str]:
     return sample.seq, sample.worker_run_id, sample.transaction_id
 
 
+def _sent_at(sample: ContractSample) -> datetime | None:
+    """The recorded send time (`execution.sent_at`, timezone-aware), or None when unknown."""
+    execution = sample.record.get("execution")
+    value = execution.get("sent_at") if isinstance(execution, Mapping) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _send_order(
+    altered: ContractSample, baselines: Sequence[ContractSample],
+) -> tuple[str, ContractSample]:
+    """("after" | "before" | "unknown", witness baseline) from recorded send times.
+
+    "after": some paired baseline was sent strictly earlier (the witness is the latest such
+    baseline); "before": every paired baseline was sent strictly later; otherwise unknown. The
+    store's append order is not a send order and is never used here."""
+    sent = _sent_at(altered)
+    times = [(_sent_at(base), base) for base in baselines]
+    if sent is not None:
+        earlier = [(t, b) for t, b in times if t is not None and t < sent]
+        if earlier:
+            return "after", max(earlier, key=lambda pair: (pair[0], _key(pair[1])))[1]
+        if all(t is not None and t > sent for t, _ in times):
+            return "before", baselines[0]
+    return "unknown", baselines[0]
+
+
 @dataclass(frozen=True, slots=True)
 class ItemResult:
     item: ContractItem
@@ -943,6 +988,8 @@ class ItemResult:
     # whether every graded altered request had a paired baseline sent before it ("1"/"0").
     pairs: int = 0
     chronology: str = ""
+    # Key omission only: failing altered requests whose response also met "accepted".
+    accepted_violations: int = 0
 
     @property
     def excluded_total(self) -> int:
@@ -961,14 +1008,15 @@ class ItemResult:
             return f"REVIEW ({self.reason})"
         if kind == "key_omission_status":
             omitted = self.item.rule.omit
-            order = (
-                "every paired baseline was sent before its altered request"
-                if self.chronology == "1"
-                else "at least one altered request was sent before its baseline"
-            )
+            order = {
+                "1": "every graded altered request was sent after at least one of its paired "
+                     "baselines",
+                "0": "at least one graded altered request was sent before all of its paired "
+                     "baselines",
+            }.get(self.chronology, "unknown for at least one pair (no comparable sent_at)")
             caveat = (
-                f" Send order: {order}; one-time server state (such as a consumed token) can "
-                "differ between the two requests."
+                f" Send order (recorded execution.sent_at): {order}; one-time server state "
+                "(such as a consumed token) can differ between the two requests."
             )
             if self.verdict == "PASS":
                 return (
@@ -976,10 +1024,20 @@ class ItemResult:
                     f"by the absence of {omitted} was not accepted ({self.eligible} altered "
                     f"request(s), {self.pairs} baseline pairing(s))." + caveat
                 )
-            return (
+            prefix = (
                 f"{scope}, {self.violating} of {self.eligible} altered request(s) that differed "
-                f"from an accepted request only by the absence of {omitted} were accepted."
-                + caveat
+                f"from an accepted request only by the absence of {omitted}"
+            )
+            if self.accepted_violations == self.violating:
+                return (
+                    f"{prefix} were accepted ({describe_predicate(self.item.rule.accepted)})."
+                    + caveat
+                )
+            return (
+                f"{prefix} met the declared failure condition "
+                f"({describe_predicate(self.item.rule.fail_when)}); "
+                f"{self.accepted_violations} of them also met the accepted condition "
+                f"({describe_predicate(self.item.rule.accepted)})." + caveat
             )
         if self.verdict == "PASS":
             return f"{scope}, every eligible response met the declared condition ({self.eligible})."
@@ -1111,9 +1169,9 @@ class ContractEvaluation:
                     "closed": r.closed,
                     "eligible": r.eligible,
                     "pairs": r.pairs,
-                    "altered_after_baseline": (
-                        None if r.chronology == "" else r.chronology == "1"
-                    ),
+                    "altered_after_baseline": {
+                        "": None, "1": True, "0": False,
+                    }.get(r.chronology, "unknown"),
                     "violating": r.violating,
                     "excluded": dict(sorted(r.excluded.items())),
                     "claim": r.claim(),
@@ -1160,12 +1218,15 @@ def _population(item: ContractItem, samples: Sequence[ContractSample]):
         if not _in_scope(item, sample):
             continue
         reason = ""
-        if sample.source != "tool":
-            reason = "source_not_tool"
-        elif MASK in str(sample.request.get("url", "")):
+        # A masked URL hides the caller, so it stays unresolved. Otherwise a known out-of-scope
+        # caller is a plain exclusion whatever recorded it: it is decided before the source, so
+        # an authenticated proxy row never blocks an anonymous-only item.
+        if MASK in str(sample.request.get("url", "")):
             reason = "url_masked"
         elif item.caller != "any" and caller_class(sample) != item.caller:
             reason = "caller_mismatch"
+        elif sample.source != "tool":
+            reason = "source_not_tool"
         elif not response_complete(sample):
             reason = "response_incomplete"
         if reason:
@@ -1181,6 +1242,7 @@ _ROW_PRIORITY = {"fail": 0, "pass": 1, "unmatched": 1, "manual": 1, "": 1}
 def _finish(
     item: ContractItem, verdict: str, reason: str, eligible: int, violating: int,
     rows: list[SampleRow], performed: bool, *, pairs: int = 0, chronology: str = "",
+    accepted_violations: int = 0,
 ) -> ItemResult:
     excluded = Counter(row.exclusion for row in rows if row.role == "excluded")
     closed = performed if item.completion == "performed" else verdict in ("PASS", "FAIL")
@@ -1219,6 +1281,7 @@ def _finish(
         item=item, verdict=verdict, reason=reason, closed=closed, eligible=eligible,
         violating=violating, excluded=dict(excluded), samples=(*witnesses, *rest),
         performed=performed, witnesses=len(witnesses), pairs=pairs, chronology=chronology,
+        accepted_violations=accepted_violations,
     )
 
 
@@ -1399,20 +1462,22 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         else:
             rows.append(SampleRow("excluded", base.sample, "unpaired_baseline"))
 
-    violating = passing = unmatched = pairs = 0
-    ordered_before: list[bool] = []
+    violating = passing = unmatched = pairs = accepted_violations = 0
+    orders: list[str] = []
     for alt in altered:
         bases = partners.get(id(alt))
         if not bases:
             continue
-        earlier = [b for b in bases if b.sample.seq < alt.sample.seq]
-        partner = (earlier or bases)[0].sample
+        order, partner = _send_order(alt.sample, [b.sample for b in bases])
         failed, why = _check(rule.fail_when, alt.sample)
         if failed is None:
             rows.append(SampleRow("excluded", alt.sample, why))
             continue
         if failed:
             outcome = "fail"
+            # The failure condition may be broader than "accepted"; the claim says which held.
+            accepted, _ = _check(rule.accepted, alt.sample)
+            accepted_violations += accepted is True
         else:
             passed, why = _check(rule.pass_when, alt.sample)
             if passed is None:
@@ -1426,7 +1491,7 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
             outcome = "pass" if passed and not accepted else "unmatched"
         rows.append(SampleRow("altered", alt.sample, outcome=outcome, partner=partner))
         pairs += len(bases)
-        ordered_before.append(bool(earlier))
+        orders.append(order)
         if outcome == "fail":
             violating += 1
         elif outcome == "pass":
@@ -1434,7 +1499,14 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         else:
             unmatched += 1
     graded_altered = violating + passing + unmatched
-    chronology = "" if not graded_altered else ("1" if all(ordered_before) else "0")
+    # Across graded altered requests: "1" every one was sent after at least one of its paired
+    # baselines; "0" at least one was sent before all of them; "u" otherwise (unknown order).
+    chronology = (
+        "" if not graded_altered
+        else "0" if "before" in orders
+        else "1" if all(order == "after" for order in orders)
+        else "u"
+    )
     blocking = _blocking(rows)
     if violating:
         verdict, reason = "FAIL", "altered_request_accepted"
@@ -1453,7 +1525,7 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         verdict, reason = "PASS", "altered_request_not_accepted"
     return _finish(
         item, verdict, reason, graded_altered, violating, rows, performed=graded_altered > 0,
-        pairs=pairs, chronology=chronology,
+        pairs=pairs, chronology=chronology, accepted_violations=accepted_violations,
     )
 
 

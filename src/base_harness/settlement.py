@@ -364,6 +364,17 @@ CONTRACT_CATALOG_SQL = (
     "CREATE TABLE contract_catalogs("
     "run TEXT PRIMARY KEY, sha256 TEXT NOT NULL, catalog TEXT NOT NULL)"
 )
+# The run's traffic high-water mark at the moment each contract receipt was received.
+CONTRACT_SNAPSHOT_TABLE = (
+    "CREATE TABLE IF NOT EXISTS main.contract_snapshots("
+    "run TEXT NOT NULL, seq INTEGER NOT NULL, traffic_hwm INTEGER NOT NULL, "
+    "PRIMARY KEY(run,seq))"
+)
+CONTRACT_SNAPSHOT_SQL = (
+    "CREATE TABLE contract_snapshots("
+    "run TEXT NOT NULL, seq INTEGER NOT NULL, traffic_hwm INTEGER NOT NULL, "
+    "PRIMARY KEY(run,seq))"
+)
 _CONTRACT_ATTEMPT_RE = re.compile(r"catalog:[0-9a-f]{64}")
 _CONTRACT_ITEM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _CONTRACT_OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -458,7 +469,7 @@ def contract_ledger_status(rule, rows) -> str:
             or not all(
                 _CONTRACT_COUNT_RE.fullmatch(v) for v in (eligible, pairs, violating, excluded)
             )
-            or chrono not in ("", "0", "1")
+            or chrono not in ("", "0", "1", "u")
             or not _CONTRACT_HWM_RE.fullmatch(hwm)
             or basis != CONTRACT_INPUT_BASIS
         ):
@@ -564,19 +575,28 @@ def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
         facts["problem"] = "catalog_invalid"
         return facts
     facts["planner_claim"] = catalog.planner_claim
-    data = {}
+    if not _has_table(db, "contract_snapshots"):
+        facts["problem"] = "snapshot_missing"
+        return facts
+    data, seqs = {}, {}
     for artifact in CONTRACT_ARTIFACTS:
-        blobs = {
-            bytes(blob) for (blob,) in db.execute(
-                "SELECT data FROM main.receipts WHERE run=? AND seq<=? AND artifact=? "
-                "AND attempt=? AND completed=1 AND length(data)>0",
+        # A receipt counts only as settlement would select it: this run's own completed
+        # submission at or before the cutoff whose bytes hash to the digest it claims.
+        valid = [
+            (seq, bytes(blob)) for seq, origin, claimed, completed, blob in db.execute(
+                "SELECT seq,origin,claimed,completed,data FROM main.receipts "
+                "WHERE run=? AND seq<=? AND artifact=? AND attempt=?",
                 (run, cutoff, artifact, attempt),
             )
-        }
+            if origin == run and completed == 1 and isinstance(blob, bytes) and blob
+            and type(claimed) is str and digest(blob) == claimed
+        ]
+        blobs = {blob for _, blob in valid}
         if len(blobs) != 1:
             facts["problem"] = "receipt_missing" if not blobs else "receipt_conflict"
             return facts
         data[artifact] = blobs.pop()
+        seqs[artifact] = sorted(seq for seq, _ in valid)
     try:
         ledger = list(csv.reader(
             io.StringIO(data[CONTRACT_LEDGER_ARTIFACT].decode(), newline=""), strict=True,
@@ -592,6 +612,18 @@ def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
     if high_water > contract_traffic_high_water(db, run):
         facts["problem"] = "traffic_missing"
         return facts
+    # The traffic mark each receipt was received at (pinned by `receive`): the ledger's mark
+    # must be the whole snapshot that existed then, not an earlier, more favorable prefix.
+    # Traffic appended after the receipts is outside the mark and never changes the replay.
+    for artifact in CONTRACT_ARTIFACTS:
+        marks = {
+            mark for (seq, mark) in db.execute(
+                "SELECT seq,traffic_hwm FROM main.contract_snapshots WHERE run=?", (run,)
+            ) if seq in seqs[artifact]
+        }
+        if high_water not in marks:
+            facts["problem"] = "snapshot_mismatch"
+            return facts
     try:
         evaluation, expected = replay_receipts(
             catalog, contract_traffic_rows(db, run, high_water), run_id=run,
@@ -606,6 +638,7 @@ def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
     facts.update(
         ok=True, counts=_contract_counts(evaluation.summary()),
         unfinished=tuple(evaluation.unfinished()),
+        receipts={a: (digest(data[a]), tuple(seqs[a])) for a in CONTRACT_ARTIFACTS},
     )
     return facts
 
@@ -1318,6 +1351,7 @@ class SettlementStore:
             if contract_catalog is not None:
                 # Created for contract runs only: every other run's schema stays as it was.
                 db.execute(CONTRACT_CATALOG_TABLE)
+                db.execute(CONTRACT_SNAPSHOT_TABLE)
                 sha = digest(contract_catalog.encode())
                 db.execute(
                     "INSERT OR IGNORE INTO contract_catalogs(run,sha256,catalog) VALUES(?,?,?)",
@@ -1406,6 +1440,12 @@ class SettlementStore:
                 "INSERT INTO receipts VALUES(?,?,?,?,?,?,?,?,?)",
                 (seq, run, artifact, origin, attempt, sha256, completed, data, disposition),
             )
+            if artifact in CONTRACT_ARTIFACTS and _has_table(db, "contract_snapshots"):
+                # Pinned by the host in the receipt's own transaction, never by the producer.
+                db.execute(
+                    "INSERT INTO contract_snapshots(run,seq,traffic_hwm) VALUES(?,?,?)",
+                    (run, seq, contract_traffic_high_water(db, run)),
+                )
             return seq, disposition
 
     def collect_outputs(self, run, criteria, workers, snapshots, coverage=None, contract=None):
