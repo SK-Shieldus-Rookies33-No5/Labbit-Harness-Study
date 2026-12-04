@@ -844,9 +844,11 @@ def public_job_summary(
         "provider_id": _declared_id(cfg.provider_file),
         "planner_provider_id": _declared_id(cfg.planner_provider_file),
         "worker_provider_id": _declared_id(cfg.worker_provider_file),
+        "judge_provider_id": _declared_id(cfg.judge_provider_file),
         "provider": _resolved_summary("worker"),
         "planner_provider": _resolved_summary("planner"),
         "worker_provider": _resolved_summary("worker"),
+        "judge_provider": _resolved_summary("judge"),
         "auth_header": (
             {"name": cfg.auth_header.name, "value_env": cfg.auth_header.value_env}
             if cfg.auth_header is not None
@@ -912,7 +914,9 @@ def public_job_summary(
 # server from the STORED document and the current provider catalog, never from client input, so an
 # unrelated edit cannot silently rewrite what the editor cannot show.
 
-_ROUTE_FIELDS = ("provider_file", "planner_provider_file", "worker_provider_file")
+_ROUTE_FIELDS = (
+    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file"
+)
 MASKED_PATH = "[path]"
 _SQLMAP_SCAN_KEYS = frozenset(
     {"executable", "max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
@@ -1061,7 +1065,7 @@ def _scope_is_checkbox_representable(value: Any) -> bool:
 # may be echoed back in a diagnostic.
 _EXPERIMENT_TOP_FIELDS = frozenset({
     "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
-    "provider_file", "planner_provider_file", "worker_provider_file",
+    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file",
     "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
     "auto_criteria", "coverage_checks", "private_tools", "worker_profiles", "scan_profiles",
     "planner_guidance", "required_work",
@@ -1341,6 +1345,7 @@ def _save_job_locked(
         "provider_id",
         "planner_provider_id",
         "worker_provider_id",
+        "judge_provider_id",
         "output_subdir",
         "file_download",
         "auth_header",
@@ -1437,6 +1442,7 @@ def _save_job_locked(
         )
         if relpath is not None:
             doc[field.replace("_id", "_file")] = relpath
+    _merge_judge_provider(doc, payload, stored, providers_dir, exp_root, create_only=create_only)
 
     profile_files = _resolve_worker_profile_provider_files(
         providers_dir, exp_root, payload.get("worker_profile_provider_ids")
@@ -1541,6 +1547,33 @@ def _enforce_edit_guards(
                 "job declares an explicit worker_profiles list the editor cannot represent; "
                 "omit worker_profiles to keep it or edit the file directly",
             )
+
+
+def _merge_judge_provider(
+    doc: dict[str, Any],
+    payload: Mapping[str, Any],
+    stored: Mapping[str, Any],
+    providers_dir: Path,
+    exp_root: Path,
+    *,
+    create_only: bool,
+) -> None:
+    """The opt-in judge route: an absent key keeps the stored RAW value on update (no silent
+    removal), null or "" clears it, and a catalog id replaces it. Create uses the payload as is.
+
+    A stored route the editor cannot represent never reaches here: `_enforce_edit_guards`
+    already refused the whole update with 409 and left the bytes unchanged.
+    """
+    if not create_only and "judge_provider_id" not in payload:
+        if stored.get("judge_provider_file") is not None:
+            doc["judge_provider_file"] = stored["judge_provider_file"]
+        return
+    raw = payload.get("judge_provider_id")
+    if raw is not None and not isinstance(raw, str):
+        raise _invalid_job("judge_provider_id must be a string or null")
+    relpath = _resolve_ui_provider_relpath(providers_dir, exp_root, raw, "judge_provider_id")
+    if relpath is not None:
+        doc["judge_provider_file"] = relpath
 
 
 def _merge_file_download(
@@ -2657,6 +2690,19 @@ class UiJobService:
                     )
                     if profile_key is not None:
                         profile_keys[profile_id] = profile_key
+                # The judge only reuses the one-time UI key when it targets the worker provider
+                # file; otherwise its own runtime key (or the provider's env var) applies.
+                judge_path = selections.judge[1]
+                judge_key = (
+                    (
+                        api_key
+                        if api_key is not None
+                        and worker_provider_path is not None
+                        and judge_path.resolve() == worker_provider_path.resolve()
+                        else self._runtime_key_for(judge_path)
+                    )
+                    if judge_path is not None else None
+                )
                 base_config = (
                     HarnessConfig()
                     if model is not None
@@ -2666,12 +2712,13 @@ class UiJobService:
                         planner_api_key_override=planner_key,
                         worker_api_key_override=worker_key,
                         worker_profile_api_key_overrides=profile_keys,
+                        judge_api_key_override=judge_key,
                     )
                 )
             except ConfigError as exc:
                 failed_role = exc.role if isinstance(exc, RoleProviderConfigError) else None
                 profile_id = exc.profile_id if isinstance(exc, RoleProviderConfigError) else None
-                if failed_role in ("planner", "worker"):
+                if failed_role in ("planner", "worker", "judge"):
                     message = f"{failed_role} provider configuration is invalid or unavailable"
                 elif failed_role == "worker_profile" and profile_id:
                     message = (
