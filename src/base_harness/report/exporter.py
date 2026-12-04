@@ -53,6 +53,7 @@ from base_harness.verdict_tiers import (
     without_private_summary_fields,
 )
 
+from .checklist_matrix import checklist_lines, checklist_matrix
 from .summary import (
     FAIL_TALLY_LABEL,
     assessment_detail_lines,
@@ -589,6 +590,12 @@ def render_report_json(
         contract = mask_export_mapping(result.contract)
         payload["contract"] = contract
         payload["summary"]["contract"] = contract_tally(contract)
+    if result.checklist is not None:
+        # Checklist runs only, so every other run's export bytes stay as they were. The binding
+        # is what a reader restores; the matrix is derived from this document's findings and
+        # is kept apart from the vulnerability tally and the settlement.
+        payload["checklist"] = mask_export_mapping(result.checklist)
+        payload["checklist_matrix"] = mask_export_mapping(checklist_matrix(result))
     if document_link_candidates:
         payload["xss_document_link_review_candidates"] = document_link_candidates
     if (tally := assurance_tally(result)) is not None:
@@ -772,6 +779,7 @@ def render_report_markdown(
         lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
     lines.extend(impact_lines(result, cell))
     lines.extend(_contract_lines(result, cell))
+    lines.extend(checklist_lines(result, cell))
     if document_link_candidates:
         lines.extend(["", "## XSS 문서 링크 입력 후보 (REVIEW · 취약점 판정 아님)", ""])
         for candidate in document_link_candidates:

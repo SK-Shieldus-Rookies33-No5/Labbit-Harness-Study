@@ -25,6 +25,11 @@ CLI:
     (--provider-file 또는 --worker-provider-file)가 있으면 *전부* 무효화된다(파일도 열지 않는다).
     Judge provider(opt-in)는 --judge-provider-file > JSON judge_provider_file > 비활성 순이며
     다른 provider 선택이나 환경 변수로 대체되지 않는다.
+  * 점검 기준표 PDF(`checklist_pdf`)는 플래그 없이 JSON 선언만으로 check/run이 인식해
+    한 번 읽고 SHA-256과 카탈로그를 고정한다. 우선순위는 --checklist-pdf > JSON > 없음이며
+    환경 변수는 없다. JSON 경로는 실험 파일 기준 상대 경로(선두 `..` 한 단계까지)이고,
+    CLI 경로는 쓰인 철자 그대로(`resolve` 없이) 열어 최종 심볼릭 링크를 거부한다.
+    기준표 항목은 정산·종료 코드·워커 입력에 영향을 주지 않는다.
     timeouts.request_s는 두 역할이 공유하는 상한이며,
     역할별 타임아웃은 provider의 timeout_s로 정한다.
 """
@@ -53,6 +58,7 @@ from uuid import uuid4
 
 from base_harness import worker_profiles
 from base_harness.app import Harness
+from base_harness.checklist_pdf import ChecklistCatalog, ChecklistPdfError, parse_checklist_pdf
 from base_harness.config import (
     Approval,
     HarnessConfig,
@@ -169,6 +175,77 @@ class XssBrowserQueryPath:
     parameter_names: tuple[str, ...]
 
 
+CHECKLIST_TARGET_KINDS = ("web", "mobile", "all")
+CHECKLIST_CATALOG_FILE = "checklist_catalog.json"
+
+
+@dataclass(frozen=True, slots=True)
+class ChecklistPdfSpec:
+    """`$.checklist_pdf` as declared. Syntax only: the file is not opened until binding."""
+
+    declared: str  # the path exactly as written, relative to the experiment file
+    target_kind: str = "web"
+    object_form: bool = False  # written as {"path": ..., "target_kind": ...}
+
+    def to_json(self) -> Any:
+        if not self.object_form:
+            return self.declared
+        return {"path": self.declared, "target_kind": self.target_kind}
+
+
+@dataclass(frozen=True, slots=True)
+class BoundChecklist:
+    """The checklist PDF a run is bound to: one read, one hash, one frozen catalog."""
+
+    catalog: ChecklistCatalog
+    source: str  # "cli" | "config"
+
+    def summary(self) -> dict[str, Any]:
+        """Non-secret record for `experiment.effective.json` and `check` (no host path)."""
+        active = sum(1 for item in self.catalog.items if item.applicable)
+        return {
+            "source_name": self.catalog.source_name,
+            "pdf_sha256": self.catalog.pdf_sha256,
+            "catalog_digest": self.catalog.catalog_digest,
+            "page_count": self.catalog.page_count,
+            "target_kind": self.catalog.target_kind,
+            "active_count": active,
+            "inapplicable_count": len(self.catalog.items) - active,
+            "source": self.source,
+        }
+
+
+def checklist_path_parts(declared: Any) -> tuple[bool, tuple[str, ...]]:
+    """Lexical check of a JSON-declared checklist path, on the spelling as written.
+
+    Returns `(climbs, components)`: `climbs` is True when the path starts with one `..` (the
+    way `../providers/x.json` is written), which moves the containment root to the parent of
+    the experiment folder. Nothing is opened or normalized. Raises `ChecklistPdfError`.
+    """
+    if not isinstance(declared, str) or not declared.strip() or len(declared) > 1024:
+        raise ChecklistPdfError(
+            "checklist_pdf_invalid_path", "must be a path string of 1..1024 characters"
+        )
+    if "\0" in declared or declared.startswith("~"):
+        raise ChecklistPdfError("checklist_pdf_invalid_path", "must be a plain relative path")
+    if declared.startswith("/"):
+        raise ChecklistPdfError(
+            "checklist_pdf_path_escape", "must be relative to the experiment file"
+        )
+    parts = declared.split("/")
+    climbs = parts[0] == ".."
+    rest = tuple(parts[1:] if climbs else parts)
+    if ".." in rest:
+        raise ChecklistPdfError(
+            "checklist_pdf_path_escape", "'..' is allowed only as one leading component"
+        )
+    if not rest or "" in rest:
+        raise ChecklistPdfError("checklist_pdf_invalid_path", "has an empty path component")
+    if not rest[-1].lower().endswith(".pdf"):
+        raise ChecklistPdfError("checklist_pdf_invalid_path", "must name a .pdf file")
+    return climbs, rest
+
+
 @dataclass(frozen=True, slots=True)
 class ExperimentConfig:
     name: str
@@ -206,6 +283,8 @@ class ExperimentConfig:
     # Keyword-only optional fields preserve the existing positional constructor signature.
     judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
     xss_browser: XssBrowserConfig | None = dataclasses.field(default=None, kw_only=True)
+    # Declared checklist PDF (syntax only); None when not declared. Bound by `bind_checklist`.
+    checklist_pdf: ChecklistPdfSpec | None = dataclasses.field(default=None, kw_only=True)
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -273,6 +352,10 @@ class ExperimentConfig:
             **(
                 {"contract_checks": self.contract_checks.to_json()}
                 if self.contract_checks is not None else {}
+            ),
+            **(
+                {"checklist_pdf": self.checklist_pdf.to_json()}
+                if self.checklist_pdf is not None else {}
             ),
             **(
                 {"worker_profiles": list(self.worker_profiles)}
@@ -520,6 +603,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "auto_criteria",
             "coverage_checks",
             "contract_checks",
+            "checklist_pdf",
             "private_tools",
             "worker_profiles",
             "scan_profiles",
@@ -733,6 +817,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             r, top, criteria=criteria, auto_criteria=auto_criteria,
             coverage_checks=coverage_checks, selected_profiles=selected_profiles,
         )
+        checklist_pdf = _load_checklist_spec(r, top)
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -785,7 +870,66 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         worker_profiles=selected_profiles,
         planner_guidance=planner_guidance,
         contract_checks=contract_checks,
+        checklist_pdf=checklist_pdf,
     )
+
+
+def _load_checklist_spec(r: _Reader, top: dict[str, Any]) -> ChecklistPdfSpec | None:
+    """Validate `$.checklist_pdf` (string or `{"path", "target_kind"}`) without opening it."""
+    if "checklist_pdf" not in top:
+        return None
+    raw = top["checklist_pdf"]
+    where, declared, target = "$.checklist_pdf", raw, "web"
+    if isinstance(raw, dict):
+        fields = r.obj(raw, where, required=("path",), optional=("target_kind",))
+        where, declared = "$.checklist_pdf.path", fields["path"]
+        target = fields.get("target_kind", "web")
+        if not isinstance(target, str) or target not in CHECKLIST_TARGET_KINDS:
+            raise r.fail(
+                "$.checklist_pdf.target_kind",
+                f"must be one of {list(CHECKLIST_TARGET_KINDS)}",
+            )
+    try:
+        checklist_path_parts(declared)
+    except ChecklistPdfError as exc:
+        raise r.fail(where, f"{exc.code}: {exc}") from None
+    return ChecklistPdfSpec(declared, target, isinstance(raw, dict))
+
+
+def bind_checklist(
+    cfg: ExperimentConfig, checklist_pdf: str | os.PathLike[str] | None = None
+) -> BoundChecklist | None:
+    """Select, read once, hash and parse the checklist PDF of a run; None when there is none.
+
+    Selection is `--checklist-pdf` > `$.checklist_pdf` > none; no environment variable takes
+    part. `None` means the flag is absent. Any other value is an explicit override, so an empty
+    or unusable one is an error and never falls back to the JSON declaration. The override
+    replaces only the path: `target_kind` still comes from the JSON or its default.
+
+    The CLI spelling is passed on as written (no `expanduser`, no `resolve`), so the
+    descriptor walk opens the named final component with `O_NOFOLLOW` and rejects a symlink.
+    The JSON spelling is walked from the experiment folder (its parent after one leading
+    `..`), and its file is not opened at all when the CLI overrides it.
+    """
+    spec = cfg.checklist_pdf
+    target = spec.target_kind if spec is not None else "web"
+    where = "--checklist-pdf"
+    try:
+        if checklist_pdf is not None:
+            raw = os.fspath(checklist_pdf)
+            if not isinstance(raw, str) or not raw.strip():
+                raise ChecklistPdfError(
+                    "checklist_pdf_invalid_path", "an explicit override must name a PDF file"
+                )
+            return BoundChecklist(parse_checklist_pdf(raw, None, target), "cli")
+        if spec is None:
+            return None
+        where = f"{cfg.source}: $.checklist_pdf"
+        climbs, parts = checklist_path_parts(spec.declared)
+        anchor = cfg.source.parent.parent if climbs else cfg.source.parent
+        return BoundChecklist(parse_checklist_pdf("/".join(parts), anchor, target), "config")
+    except ChecklistPdfError as exc:
+        raise ExperimentError(f"{where}: {exc.code}: {exc}") from None
 
 
 def _load_contract_checks(
@@ -1420,8 +1564,12 @@ def effective_config(
     planner_provider_file: str | Path | None = None,
     worker_provider_file: str | Path | None = None,
     judge_provider_file: str | Path | None = None,
+    checklist: BoundChecklist | None = None,
 ) -> dict[str, Any]:
     """CLI 덮어쓰기를 반영한 설정. 키 값·.env는 읽지 않는다(provider는 경로만 기록).
+
+    `checklist`(바인딩된 기준표)를 주면 `checklist_pdf`는 선언 대신 그 요약(이름·해시·개수·
+    선택 출처)으로 기록한다. 주지 않으면 선언된 값이 그대로 남는다.
 
     Judge는 선택된 경우에만 `provider_selections.judge`와 `judge_provider_file`을 기록한다.
     비활성이면 두 키 모두 없다(기존 유효 설정과 같은 모양).
@@ -1485,6 +1633,8 @@ def effective_config(
     data["worker_profile_provider_overridden_by_cli"] = list(
         chosen.overridden_worker_profiles
     )
+    if checklist is not None:
+        data["checklist_pdf"] = checklist.summary()
     data["source"] = str(cfg.source)
     return data
 
@@ -1587,6 +1737,7 @@ def run_experiment(
     planner_provider_file: str | Path | None = None,
     worker_provider_file: str | Path | None = None,
     judge_provider_file: str | Path | None = None,
+    checklist_pdf: str | os.PathLike[str] | None = None,
     permission_reviewer: Callable[[tuple[Approval, ...]], bool] | None = None,
     auto_approve_in_scope: bool = False,
     documents: Mapping[str, bytes] | None = None,
@@ -1604,6 +1755,9 @@ def run_experiment(
     if cfg.xss_browser is not None:
         raise ExperimentError("xss_browser is UI-only; CLI run cannot bind a browser observer")
     cfg = apply_contract_checks(cfg)
+    # The checklist PDF is read, pinned and parsed here, before any provider, directory, server
+    # or thread exists. It adds no criteria: the settlement below is the same with or without it.
+    checklist = bind_checklist(cfg, checklist_pdf)
     cfg, auto_criteria = apply_auto_criteria(cfg)
     criteria_approval = auto_criteria_approval(cfg, auto_criteria)
     if (bola_use_http_proxy or bola_proxy_upstream_ca_file is not None) and (
@@ -1737,6 +1891,7 @@ def run_experiment(
         planner_provider_file=planner_provider_file,
         worker_provider_file=worker_provider_file,
         judge_provider_file=judge_provider_file,
+        checklist=checklist,
     )
     if bola_operator_review_dir is not None:
         record["bola_operator_review"] = "interactive_exact_manifest"
@@ -1776,6 +1931,13 @@ def run_experiment(
         # The canonical catalog text whose SHA-256 the contract rules pin, kept for replay.
         (run_dir / CONTRACT_CATALOG_FILE).write_text(
             cfg.contract_checks.canonical_text() + "\n", encoding="utf-8"
+        )
+    if checklist is not None:
+        # The parsed catalog whose digest the effective config records. The PDF is not copied.
+        (run_dir / CHECKLIST_CATALOG_FILE).write_text(
+            json.dumps(checklist.catalog.to_dict(), ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":")) + "\n",
+            encoding="utf-8",
         )
 
     base_url, hosts = cfg.target.base_url.rstrip("/"), cfg.target.allowed_hosts
@@ -1832,6 +1994,7 @@ def run_experiment(
             review_session.post_preview_bundle_provider if review_session is not None else None
         ),
         contract_catalog=cfg.contract_checks,
+        checklist_catalog=checklist.catalog if checklist is not None else None,
     )
     spec = ObjectiveSpec(
         objective=objective,
@@ -2033,6 +2196,11 @@ def build_parser() -> argparse.ArgumentParser:
             "--judge-provider-file", help=("Layer 3 judge 전용 provider JSON (JSON "
                   "judge_provider_file보다 우선; 다른 provider 옵션은 judge를 바꾸지 않음)")
         )
+        p.add_argument(
+            "--checklist-pdf", default=None, metavar="PDF",
+            help=("점검 기준표 PDF (JSON checklist_pdf보다 우선; 쓰인 경로 그대로 열며 "
+                  "심볼릭 링크·'..'·'~'는 거부; 환경 변수 없음)"),
+        )
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
         if name == "run":
             p.add_argument(
@@ -2123,6 +2291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         planner_provider_file=args.planner_provider_file,
                         worker_provider_file=args.worker_provider_file,
                         judge_provider_file=args.judge_provider_file,
+                        checklist=bind_checklist(cfg, args.checklist_pdf),
                     ),
                     ensure_ascii=False,
                     indent=2,
@@ -2153,6 +2322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             planner_provider_file=args.planner_provider_file,
             worker_provider_file=args.worker_provider_file,
             judge_provider_file=args.judge_provider_file,
+            checklist_pdf=args.checklist_pdf,
             permission_reviewer=_review_permissions,
             auto_approve_in_scope=args.auto_approve_in_scope,
             documents=documents or None,

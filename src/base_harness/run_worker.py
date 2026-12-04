@@ -58,6 +58,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(
                     "contract_checks is not supported by run-worker scans; use run-plan"
                 )
+            if isinstance(document, dict) and "checklist_pdf" in document:
+                # A scan plan binds no checklist catalog; refuse rather than ignore it.
+                raise ValueError(
+                    "checklist_pdf is not supported by run-worker scans; use run-plan"
+                )
             if not isinstance(document, dict) or set(document) != {"requests"}:
                 raise ValueError("plan must contain only requests")
             if not isinstance(document["requests"], list):
