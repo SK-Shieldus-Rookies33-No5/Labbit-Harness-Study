@@ -716,6 +716,41 @@ def test_long_anchors_never_displace_the_claim_scope_or_each_other():
         assert f"sqli · FAIL · specialist_verifier · {text} |" in markdown
 
 
+def test_distinct_anchors_sharing_a_long_prefix_keep_their_count():
+    """Five distinct paths alike for 200+ characters: three shown and '+2 more' (not one)."""
+    from base_harness.report.checklist_matrix import scope_summary
+    from base_harness.run_db import _decode_public_run_result
+
+    shared = "/api/" + "common-segment/" * 16
+    assert len(shared) > 200
+    anchors = [dict(ANCHOR, path=f"{shared}{n}") for n in range(5)]
+    record = vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier")
+    record = replace(record, assessment=replace(record.assessment, derived_scope={
+        "anchors": [*anchors, dict(anchors[0])], "claim_scope": "verifier",
+    }))
+    text = scope_summary(record)
+    assert len(text) <= 200 and text.startswith("verifier: ") and text.endswith("; +2 more")
+    shown_anchors = text.removeprefix("verifier: ").removesuffix("; +2 more").split("; ")
+    assert len(shown_anchors) == 3
+    assert all(a.startswith("GET https://example.test/api/common-segment/") and a.endswith("…")
+               for a in shown_anchors)
+
+    base = result_with(record)
+    result = replace(
+        base, assurance_policy=AssurancePolicy(),
+        state=replace(base.state, findings=(record.finding,)),
+    )
+    export = json.loads(render_report_json(result))
+    revision = json.loads(_render_revision_json(**_revision_kwargs(result)))
+    restored = _decode_public_run_result(json.loads(json.dumps(export)), "run", "archive")
+    for matrix in (export["checklist_matrix"], revision["checklist_matrix"],
+                   checklist_matrix(restored)):
+        assert matrix["rows"][0]["supporting_evidence"][0]["scope_summary"] == text
+    for markdown in (render_report_markdown(result), render_report_markdown(restored),
+                     _render_revision_markdown(**_revision_kwargs(result))):
+        assert f"sqli · FAIL · specialist_verifier · {text} |" in markdown
+
+
 def _revision_kwargs(result):
     return dict(
         result=result, revision=1, created_at="2026-12-01T00:02:00+00:00", note="checklist",

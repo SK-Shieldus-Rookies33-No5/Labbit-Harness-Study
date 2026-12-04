@@ -72,9 +72,13 @@ def strip_control_format(text: str) -> str:
     )
 
 
+def _one_line(value: Any) -> str:
+    return " ".join(strip_control_format(str(value)).split())
+
+
 def display_text(value: Any, limit: int = 240) -> str:
     """Catalog text as shown to a reader: one bounded line without control/format characters."""
-    text = " ".join(strip_control_format(str(value)).split())
+    text = _one_line(value)
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -164,12 +168,11 @@ def scope_summary(vuln: VulnerabilityRecord) -> str:
         return ""
     scope = public_scope(vuln.assessment.derived_scope)
     claim = display_text(scope.get("claim_scope", ""), MAX_CLAIM_SCOPE_CHARS)
+    # Complete anchor texts are deduplicated before any shortening: distinct anchors that
+    # share a long prefix stay distinct, so the shown count and "+N more" stay true.
     anchors = [
-        display_text(
-            " ".join(filter(None, (anchor.get("method", ""),
-                                   anchor.get("origin", "") + anchor.get("path", "")))),
-            MAX_SCOPE_CHARS,
-        )
+        _one_line(" ".join(filter(None, (anchor.get("method", ""),
+                                         anchor.get("origin", "") + anchor.get("path", "")))))
         for anchor in scope.get("anchors", ())
     ]
     anchors = list(dict.fromkeys(text for text in anchors if text))
@@ -180,14 +183,12 @@ def scope_summary(vuln: VulnerabilityRecord) -> str:
     more = f"; +{len(anchors) - len(shown)} more" if len(anchors) > len(shown) else ""
     room = MAX_SCOPE_CHARS - len(prefix) - len(more) - 2 * (len(shown) - 1)
     # Short anchors leave their unused share to the longer ones.
-    parts: list[str] = []
-    for index, text in enumerate(sorted(shown, key=len)):
-        share = room // (len(shown) - index)
-        cut = display_text(text, share)
-        room -= len(cut)
-        parts.append(cut)
-    by_text = dict(zip(sorted(shown, key=len), parts, strict=True))
-    return prefix + "; ".join(by_text[text] for text in shown) + more
+    parts = [""] * len(shown)
+    order = sorted(range(len(shown)), key=lambda position: len(shown[position]))
+    for rank, position in enumerate(order):
+        parts[position] = display_text(shown[position], room // (len(shown) - rank))
+        room -= len(parts[position])
+    return prefix + "; ".join(parts) + more
 
 
 def _evidence_input(
