@@ -34,6 +34,8 @@ SHARED = {
     "xss_browser_evidence",
     "context_compaction",
     "contracts",
+    "judge",
+    "check_families",
 }
 MODULES = [
     "model",

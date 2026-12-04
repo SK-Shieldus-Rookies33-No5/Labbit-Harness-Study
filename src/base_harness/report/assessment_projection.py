@@ -314,10 +314,19 @@ def _validate_declared_secrets(declared_secrets):
 
 def _project_with_registry(scoped, declared_secrets):
     _require(isinstance(scoped, ScopedAssessmentSource))
+    return project_selected_evidence(scoped.source, declared_secrets=declared_secrets)
+
+
+def project_selected_evidence(source, *, declared_secrets):
+    """Mask a caller-selected revision slice and return its private output-redaction registry.
+
+    Callers establish their own evidence selection. The result is private until
+    their corresponding publication or disclosure gate admits individual copies.
+    """
     _validate_declared_secrets(declared_secrets)
-    omitted = set(scoped.source.omitted_kinds)
+    omitted = set(source.omitted_kinds)
     try:
-        candidates = tuple((row, _decode_json(row.data)) for row in scoped.source.evidence)
+        candidates = tuple((row, _decode_json(row.data)) for row in source.evidence)
     except RevisionReadError:
         raise AssessmentSourceError() from None
     transactions = tuple(tx for row, data in candidates for tx in _transactions(row.kind, data))
@@ -331,7 +340,7 @@ def _project_with_registry(scoped, declared_secrets):
         return AssessmentEvidenceProjection((), omitted_kinds), None
     for row, data in candidates:
         try:
-            items.append(_project(row, data, secrets, variants, scoped.source.run_id))
+            items.append(_project(row, data, secrets, variants, source.run_id))
         except (ValueError, RevisionReadError, RecursionError):
             omitted.add(row.kind)
     if len(items) > _COPY_COUNT:

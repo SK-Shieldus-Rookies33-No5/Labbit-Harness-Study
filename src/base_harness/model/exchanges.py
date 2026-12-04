@@ -170,6 +170,35 @@ class ExchangeCapture:
             except (OSError, sqlite3.Error, OverflowError):
                 self.fail()
 
+    def finish_judge(self, call_id, reason, verdict, *, allow_no_attempt=False):
+        """Record disposition only on this item's attempts, even across a late completion."""
+        self.prepare()
+        with self._lock:
+            self.check()
+            try:
+                with closing(_connect(self._path, "rw")) as db, db:
+                    db.execute("PRAGMA synchronous=FULL")
+                    rows = db.execute(
+                        "SELECT seq,phase,offered_tools,normalized_finish_reason,"
+                        "normalized_tool_calls FROM attempts WHERE logical_call_id=? ORDER BY seq",
+                        (call_id,),
+                    ).fetchall()
+                    if not rows and allow_no_attempt:
+                        return None
+                    if not rows or any(r[1:3] != ("judge", 0) for r in rows):
+                        self.fail()
+                    if verdict != "REVIEW" and rows[-1][3:] != ("stop", 0):
+                        self.fail()
+                    changed = db.execute(
+                        "UPDATE attempts SET decision_validation=?,disposition=? WHERE seq=?",
+                        (reason, verdict, rows[-1][0]),
+                    )
+                    if changed.rowcount != 1:
+                        self.fail()
+                    return call_id
+            except (OSError, sqlite3.Error):
+                self.fail()
+
     def await_decision(self, decision: object, call: LogicalCall) -> None:
         with self._lock:
             self._decisions[id(decision)] = (decision, call)
@@ -189,14 +218,17 @@ class ExchangeCapture:
         )
 
     @staticmethod
-    def bind(model: ModelClient, capture: ExchangeCapture | None) -> ModelClient:
+    def bind(
+        model: ModelClient, capture: ExchangeCapture | None, *, logical_call_id: str | None = None,
+    ) -> ModelClient:
+        """Bind capture; a caller-supplied ID reserves the wrapper for one logical call."""
         if capture is None or type(model) is ScriptedClient:
             return model
         if not ExchangeCapture.supports(model):
             capture._failed = True
         elif model.exchange_api_key:
             capture._keys.add(model.exchange_api_key)
-        return _AuditedModel(model, capture)
+        return _AuditedModel(model, capture, logical_call_id)
 
     @classmethod
     def for_models(
@@ -352,7 +384,8 @@ _decision_call: ContextVar[LogicalCall | None] = ContextVar("model_exchange_deci
 
 
 class _AuditedModel:
-    def __init__(self, model, capture: ExchangeCapture) -> None:
+    def __init__(self, model, capture: ExchangeCapture, logical_call_id=None) -> None:
+        self._logical_call_id = logical_call_id
         self._model = model
         self._capture = capture
 
@@ -406,7 +439,7 @@ class _AuditedModel:
         prompt_cache_key: str | None = None,
     ) -> ModelResponse:
         self._capture.prepare()
-        call = LogicalCall(self._capture, phase, uuid4().hex)
+        call = LogicalCall(self._capture, phase, self._logical_call_id or uuid4().hex)
         context = active_call.set(call)
         try:
             _decision_call.set(None)

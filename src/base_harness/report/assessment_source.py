@@ -8,6 +8,7 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, VERSION, RunDB
@@ -75,6 +76,15 @@ class AssessmentSourceEvidence:
     worker_run_id: str | None
     sha256: str
     data: bytes
+    # The default reader preserves its public dataclass serialization.
+    source: ClassVar[str | None] = None
+    intent_id: ClassVar[str | None] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _AttributedEvidence(AssessmentSourceEvidence):
+    source: str | None = None
+    intent_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +112,9 @@ class AssessmentSource:
     # Contract runs only: open catalog items (`contract:<item id>`) and the
     # `contract:<artifact>:unverified` marker, kept apart from `unfinished` like coverage.
     contract_unfinished: tuple[str, ...] = ()
+    contract_run: bool = False
+    # Selected-revision planner assignments, when retained by the publisher.
+    intent_assignments: tuple[tuple[str, str, str], ...] = ()
 
 
 def _require(condition):
@@ -142,7 +155,23 @@ def _evidence(kind, identifier, worker, data):
     return AssessmentSourceEvidence(kind, identifier, worker, digest(encoded), encoded)
 
 
-def _approval(db, run, revision):
+def _intent_assignments(document):
+    assignments = []
+    decisions = document.get("state", {}).get("decisions", [])
+    _require(isinstance(decisions, list))
+    for decision in decisions:
+        _require(isinstance(decision, dict) and isinstance(decision.get("intents", []), list))
+        for task in decision.get("intents", []):
+            _require(isinstance(task, dict))
+            intent = task.get("id")
+            if _text(intent):
+                label, profile = task.get("intent", ""), task.get("profile_id", "")
+                assignments.append((intent, label if isinstance(label, str) else "",
+                                    profile if isinstance(profile, str) else ""))
+    return tuple(assignments)
+
+
+def _approval(db, run, revision, with_provenance):
     _, document, _ = read_verified_approval_revision(db, run, revision)
     decision = document["settlement"]
     _terminal(document, decision)
@@ -165,7 +194,9 @@ def _approval(db, run, revision):
                 _evidence(kind, item["id"], item["worker_run_id"], item["data"]) for item in items
             )
     declarations = document["objective"]["required_work"]
-    return decision, declarations, decision["unfinished"], evidence, omitted, ((), (), ())
+    return decision, declarations, decision["unfinished"], evidence, omitted, ((), (), ()), (
+        _intent_assignments(document) if with_provenance else ()
+    )
 
 
 def _v2_summary_receipt(report, run, revision):
@@ -668,7 +699,7 @@ def _contract(db, run, decision, criteria):
     return tuple(items)
 
 
-def _v2(db, run, revision, head, current):
+def _v2(db, run, revision, head, current, with_provenance):
     report = _read_report(db, run, revision)
     _require(report is not None)
     doc = report.doc
@@ -733,13 +764,30 @@ def _v2(db, run, revision, head, current):
             and decision["assessment"] == "complete"
         )
     extras = (coverage, download, withheld, contract_unfinished)
+    assignments = _intent_assignments(doc) if with_provenance else ()
     if abbreviated:
-        return decision, declared, unfinished, (), _KINDS, extras
+        return decision, declared, unfinished, (), _KINDS, extras, assignments
     evidence, omitted = _v2_supply(db, run, doc, summaries, revision != head)
-    return decision, declared, unfinished, evidence, omitted, extras
+    return decision, declared, unfinished, evidence, omitted, extras, assignments
 
 
-def _read_source(db, run, revision, expected_hash):
+def _attributed_evidence(db, run, evidence):
+    columns = {row[1] for row in db.execute("PRAGMA main.table_info(traffic_entries)")}
+    for row in evidence:
+        if row.kind != "traffic" or not {"source", "intent_id"} <= columns:
+            yield row
+            continue
+        matches = db.execute(
+            "SELECT source,intent_id FROM main.traffic_entries WHERE run_id=? COLLATE BINARY "
+            "AND worker_run_id=? COLLATE BINARY AND transaction_id=? COLLATE BINARY LIMIT 2",
+            (run, row.worker_run_id, row.id),
+        ).fetchall()
+        _require(len(matches) == 1)
+        yield _AttributedEvidence(row.kind, row.id, row.worker_run_id, row.sha256, row.data,
+                                  *matches[0])
+
+
+def _read_source(db, run, revision, expected_hash, with_provenance=False):
     rows = db.execute("SELECT singleton,run,version,head FROM main.archive LIMIT 2").fetchall()
     _require(len(rows) == 1 and rows[0][:3] == (1, run, VERSION))
     head = rows[0][3]
@@ -748,13 +796,17 @@ def _read_source(db, run, revision, expected_hash):
     _require(len(rows) == 1 and rows[0][0] == run)
     _, version, current = rows[0]
     if version == APPROVAL_WORKFLOW_VERSION:
-        decision, declared, unfinished, evidence, omitted, extras = _approval(db, run, revision)
+        decision, declared, unfinished, evidence, omitted, extras, assignments = _approval(
+            db, run, revision, with_provenance,
+        )
     else:
         _require(version == V2_RULESET)
         RunDB._check_tables(db)
-        decision, declared, unfinished, evidence, omitted, extras = _v2(
-            db, run, revision, head, current,
+        decision, declared, unfinished, evidence, omitted, extras, assignments = _v2(
+            db, run, revision, head, current, with_provenance,
         )
+    if with_provenance:
+        evidence = _attributed_evidence(db, run, evidence)
     ordered = sorted(
         evidence, key=lambda copy: (_KINDS.index(copy.kind), copy.id, copy.worker_run_id or ""),
     )
@@ -764,11 +816,12 @@ def _read_source(db, run, revision, expected_hash):
         decision["stop_reason"], decision["objective_outcome"],
         tuple(sorted(declared)), tuple(unfinished), tuple(ordered),
         tuple(omitted), coverage, download, withheld,
-        contract_unfinished=tuple(rest[0]) if rest else (),
+        contract_unfinished=tuple(rest[0]) if rest else (), contract_run="contract" in decision,
+        intent_assignments=assignments,
     )
 
 
-def read_assessment_source(path, *, run_id, revision, expected_sha256):
+def read_assessment_source(path, *, run_id, revision, expected_sha256, with_provenance=False):
     """Check a caller-fixed public copy. The digest is a binding supplied by the caller."""
     try:
         _require(_text(run_id) and type(revision) is int and 0 <= revision <= 9999)
@@ -780,7 +833,7 @@ def read_assessment_source(path, *, run_id, revision, expected_sha256):
             _require(_file_hash(file, before[2]) == expected_sha256)
             _require(_offline_fingerprint(path) == before)
             with _offline_snapshot(path) as db:
-                result = _read_source(db, run_id, revision, expected_sha256)
+                result = _read_source(db, run_id, revision, expected_sha256, with_provenance)
             _require(_file_hash(file, before[2]) == expected_sha256)
             _require(_fingerprint(os.fstat(file.fileno())) == _offline_fingerprint(path) == before)
         return result
