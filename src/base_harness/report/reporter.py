@@ -34,7 +34,11 @@ from base_harness.types import (
     freeze_mapping,
     to_jsonable,
 )
-from base_harness.verdict_tiers import bind_public_assurance, public_state_view
+from base_harness.verdict_tiers import (
+    bind_public_assurance,
+    public_state_view,
+    without_private_summary_fields,
+)
 
 from .exporter import (
     _contract_lines,
@@ -658,8 +662,14 @@ def _render_revision_json(
         # Legacy and non-contract runs keep their revision bytes: no "contract": null line.
         base_payload.pop("contract", None)
     if base_payload.get("assurance_policy", None) is None:
-        # Runs written before verdict tiers keep their revision bytes too.
+        # Runs written before verdict tiers keep their revision bytes too. Their summaries
+        # still never publish a derived proof record.
         base_payload.pop("assurance_policy", None)
+        base_payload["state"]["summaries"] = [
+            without_private_summary_fields(item) for item in base_payload["state"]["summaries"]
+        ]
+    if base_payload.get("finding_detail", None) is None:
+        base_payload.pop("finding_detail", None)
     for vuln_payload in base_payload["vulnerabilities"]:
         if vuln_payload.get("assessment", None) is None:
             vuln_payload.pop("assessment", None)
@@ -731,6 +741,12 @@ def _render_revision_json(
     tally = assurance_tally(result)
     if tally is not None:
         # Tier-aware runs only; confirmed_findings keeps its legacy FAIL-verdict meaning.
+        if tally.pop("finding_detail", None) is not None:
+            # Restored from an abbreviated publication: no count is stated for rows that
+            # are not in this document (the top-level marker says how many were recorded).
+            for key in ("vulnerabilities_total", "confirmed_findings", "review_findings",
+                        "verdicts"):
+                payload["summary"][key] = None
         payload["summary"].update(tally)
     payload = sanitize_output(payload)
     if tally is not None:

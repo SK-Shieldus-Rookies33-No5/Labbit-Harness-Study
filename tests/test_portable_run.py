@@ -21,7 +21,8 @@ from base_harness.run_db import NAME, RunDB
 from base_harness.server.api import _RunHttpHandler
 from base_harness.settlement import Criteria, Rule, SettlementStore
 from base_harness.traffic import TrafficStore
-from base_harness.types import ObjectiveSpec
+from base_harness.types import FindingAssessment, ObjectiveSpec, Verdict
+from base_harness.verdict_tiers import claim_digest
 
 
 def scripted(tmp, output="name\nAda\n"):
@@ -95,10 +96,32 @@ def test_portable_standalone_and_live_backup(tmp_path):
             )
             # Inject a purely synthetic reporting subject; no revalidation or query to any target.
             subject = _multi_result([("row", "writer", "/table")], run_id="job")
-            # The injected rows were never assessed by a host, so the subject is reported as a
-            # run without tiers; a tier-aware writer refuses rows it could not have issued.
+            # The run keeps its one frozen policy in every revision, so the injected row
+            # carries a host assessment bound to it and the state copy holds the same finding;
+            # a tier-aware writer refuses a row it could not have issued.
+            rows = tuple(
+                replace(
+                    row,
+                    assessment=FindingAssessment(
+                        assurance_tier=(
+                            "unassessed" if row.finding.verdict is Verdict.REVIEW
+                            else "llm_assessed"
+                        ),
+                        reason_code="SYNTHETIC_REPORTING_SUBJECT",
+                        producer_kind="model",
+                        producer_tool="report_finding",
+                        producer_call_id="receipt",
+                        worker_run_id=row.worker_run_id,
+                        finding_index=0,
+                        claim_digest=claim_digest(row.finding),
+                    ),
+                )
+                for row in subject.vulnerabilities
+            )
             enriched = replace(
-                result, vulnerabilities=subject.vulnerabilities, assurance_policy=None
+                result,
+                vulnerabilities=rows,
+                state=replace(result.state, findings=tuple(row.finding for row in rows)),
             )
             reporter = TrafficReporter(traffic)
             rev = reporter(
@@ -249,7 +272,7 @@ def test_process_death_during_publish_preserves_prior_head(tmp_path):
         "import os,sys;from base_harness.run_db import RunDB,publication;"
         "d=RunDB(sys.argv[1]);"
         "\nwith publication(d.path):\n"
-        " d.publish('job',1,{'run_id':'job','revision':1},b'new',b'new',previous=0);"
+        " d.publish('job',1,{'run_id':'job','revision':1},b'{\"new\":1}',b'new',previous=0);"
         " os._exit(17)"
     )
     assert subprocess.run([sys.executable, "-c", code, str(db.path)], cwd=tmp_path).returncode == 17

@@ -685,9 +685,13 @@ class _RunAccumulator:
                         snap.call_id: snap.masked_transaction
                         for snap in finding_snaps if snap.transaction_id
                     },
-                    call_tools=ok_calls or None,
+                    # A host summary is an explicit activity record, also when it holds zero
+                    # successful calls: then nothing is bound and nothing can be cited. Only
+                    # an artifact without any summary leaves the record "not provided".
+                    call_tools=ok_calls if summary is not None else None,
                     successful_calls=(
-                        {c: t for c, t in ok_calls.items() if c in citable} if ok_calls else None
+                        {c: t for c, t in ok_calls.items() if c in citable}
+                        if summary is not None else None
                     ),
                     specialist_proof=(
                         getattr(candidate, "assurance_tier", None) == "specialist_verifier"

@@ -1289,8 +1289,9 @@ def _file_download_proofs(run, workers, snapshots):
 
 def _sqli_proofs(run, workers, snapshots):
     """(worker_run_id, verifier_call_id, finding_index) of every sqli_verify PASS/FAIL whose
-    loop attestation still matches the accepted artifact: the verifier call and each cited
-    capture are successful calls of the same worker, every capture is stored under that
+    loop attestation still matches the accepted artifact: the private chain record states the
+    same verdict, reason code and captures, the verifier call and each cited capture are
+    successful calls of the same worker, every capture is stored under that
     worker with a response, and every reference has a snapshot of this finding."""
     rows = set()
     for artifact in workers.values():
@@ -1305,7 +1306,13 @@ def _sqli_proofs(run, workers, snapshots):
         activities = [item for item in summary.tool_activities if item.status.value == "ok"]
         positions = {item.call_id: index for index, item in enumerate(activities)}
         by_id = {item.call_id: item for item in activities}
-        chains = {record.verifier_call_id for record in summary.sqli_chain_records}
+        # The private chain record must state this very outcome: verdict, reason code and
+        # the ordered captures. A chain that recorded PASS never attests a proposed FAIL.
+        chains = {
+            (record.verifier_call_id, record.verdict, record.reason_code,
+             tuple(record.transaction_ids))
+            for record in summary.sqli_chain_records
+        }
         for proof in result.verified_sqli_executions:
             index, ids = proof.finding_index, proof.evidence_call_ids
             verifier = by_id.get(proof.verifier_call_id)
@@ -1314,7 +1321,6 @@ def _sqli_proofs(run, workers, snapshots):
                 or not 0 <= index < len(result.findings)
                 or verifier is None
                 or verifier.tool_name != "sqli_verify"
-                or proof.verifier_call_id not in chains
                 or not ids
             ):
                 continue
@@ -1322,6 +1328,8 @@ def _sqli_proofs(run, workers, snapshots):
             if (
                 finding.check != "sqli"
                 or finding.verdict.value not in {"FAIL", "PASS"}
+                or (proof.verifier_call_id, finding.verdict.value, finding.reason_code,
+                    tuple(ids)) not in chains
                 or finding.missing_evidence
                 or tuple(ref.call_id for ref in finding.evidence) != tuple(ids)
             ):

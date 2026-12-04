@@ -833,9 +833,11 @@ class AgentLoop:
                 attested = self._attest_sqli(state, call, result, finding) or attested
             published = finding
             if self._assurance_policy is not None:
-                # The worker's finding stays the private settlement input. Events and every
-                # later public copy carry the finding as assessed; the engine finalizes it again
-                # against the accepted artifact and can only keep or lower it.
+                # The worker's finding stays the private settlement input. The event carries the
+                # finding as assessed here, which is final for a single-worker scan. Under the
+                # engine it is a candidate: the engine holds this event back, finalizes the
+                # finding against the accepted artifact (it can only keep or lower it) and
+                # emits the finalized finding itself.
                 assessment = assess_finding(
                     proposed,
                     policy=self._assurance_policy,

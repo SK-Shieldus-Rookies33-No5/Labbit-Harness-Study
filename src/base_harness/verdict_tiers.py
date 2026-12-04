@@ -32,7 +32,7 @@ import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from base_harness.contracts import PRODUCER_NOT_ADMITTED, worker_verdict_admitted
 from base_harness.types import (
@@ -112,6 +112,8 @@ _ABSENCE_WORDS = frozenset({
     "missing", "absent", "absence", "lack", "lacks", "lacking", "without", "unset",
 })
 _HEADER_WORDS = frozenset({"header", "headers"})
+# Key of a derived scope that names the host's own witness of the confirmed-impact text.
+IMPACT_WITNESS_KEY = "impact_witness"
 # Roles of a cited reference on an admitted model row.
 ROLE_WITNESS = "witness"
 ROLE_REQUEST_CONTEXT = "request_context"
@@ -282,8 +284,8 @@ def public_assessment(assessment: FindingAssessment) -> dict[str, Any]:
         "finding_index": assessment.finding_index,
         "claim_digest": assessment.claim_digest,
         "proposed_verdict": assessment.proposed_verdict,
-        "derived_scope": _plain(assessment.derived_scope),
-        "decisive_evidence_refs": [_plain(ref) for ref in assessment.decisive_evidence_refs],
+        "derived_scope": public_scope(assessment.derived_scope),
+        "decisive_evidence_refs": public_evidence_refs(assessment.decisive_evidence_refs),
         "observation_form": assessment.observation_form,
     }
 
@@ -297,12 +299,35 @@ def public_policy(policy: AssurancePolicy) -> dict[str, Any]:
     }
 
 
-def _plain(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
+# Nested public keys of an assessment. Anything else a candidate carried is dropped.
+PUBLIC_EVIDENCE_REF_FIELDS: tuple[str, ...] = ("call_id", "field", "observation_form", "role")
+PUBLIC_ANCHOR_FIELDS: tuple[str, ...] = ("method", "origin", "path", "context_ref")
+PUBLIC_SCOPE_FIELDS: tuple[str, ...] = ("anchors", "claim_scope", IMPACT_WITNESS_KEY)
+
+
+def _text_fields(raw: Any, names: tuple[str, ...]) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {name: raw[name] for name in names if isinstance(raw.get(name), str)}
+
+
+def public_evidence_refs(raw: Any) -> list[dict[str, str]]:
+    """Decisive evidence references reduced to their public text keys."""
+    items = raw if isinstance(raw, (list, tuple)) else ()
+    return [_text_fields(item, PUBLIC_EVIDENCE_REF_FIELDS) for item in items]
+
+
+def public_scope(raw: Any) -> dict[str, Any]:
+    """A derived scope reduced to its public keys (anchors, claim scope, impact witness)."""
+    if not isinstance(raw, Mapping):
+        return {}
+    scope: dict[str, Any] = {}
+    if isinstance(raw.get("anchors"), (list, tuple)):
+        scope["anchors"] = [_text_fields(item, PUBLIC_ANCHOR_FIELDS) for item in raw["anchors"]]
+    for name in ("claim_scope", IMPACT_WITNESS_KEY):
+        if isinstance(raw.get(name), str):
+            scope[name] = raw[name]
+    return scope
 
 
 # --------------------------------------------------------------------------- claim digest
@@ -313,7 +338,7 @@ def claim_digest(finding: Finding) -> str:
 
     Check, target, verdict, reason code, ordered evidence and the confirmed-impact assertion.
     Binding the impact text means an attested outcome cannot be republished with other
-    impact prose."""
+    impact prose. It identifies the submitted claim; it is not a witness of that claim."""
     canonical = [
         finding.check,
         finding.target,
@@ -394,6 +419,18 @@ def _redacted(text: Any) -> bool:
     return isinstance(text, str) and any(m in text.casefold() for m in _REDACTION_MARKERS)
 
 
+_REDACTION_SPAN = re.compile(
+    "|".join(re.escape(marker) for marker in _REDACTION_MARKERS), re.IGNORECASE
+)
+_REDACTION_HOLE = "\ufffc"  # stands for a redacted span; no quote can match across or inside it
+
+
+def _unredacted(value: Any) -> Any:
+    """The text a quote may be read from: every redaction marker is replaced by a hole, so a
+    quote that equals a marker, falls inside one or spans one is not found."""
+    return _REDACTION_SPAN.sub(_REDACTION_HOLE, value) if isinstance(value, str) else value
+
+
 def _origin(url: Any) -> str | None:
     try:
         parts = urlsplit(url) if isinstance(url, str) else None
@@ -413,8 +450,9 @@ def owned_http_anchor(record: Any, *, call_id: str, worker_run_id: str) -> bool:
 
     The record must name its owner and transaction explicitly; an absent owner never defaults
     to the expected worker. Missing, cross-worker reference, blocked, transport-error,
-    timed-out, synthetic and response-less records never count, nor a status outside
-    100..599 or a request whose origin cannot be resolved."""
+    timed-out, synthetic and response-less records never count, nor a status that is not a
+    final HTTP status (200..599; an interim 1xx such as 103 is not a response witness), nor
+    a request whose origin cannot be resolved."""
     if not isinstance(record, Mapping) or _REFERENCE_KEY in record or record.get("synthetic"):
         return False
     response, execution = record.get("response"), record.get("execution")
@@ -431,7 +469,7 @@ def owned_http_anchor(record: Any, *, call_id: str, worker_run_id: str) -> bool:
         and owner == worker_run_id
         and isinstance(response, Mapping)
         and type(status) is int
-        and 100 <= status <= 599
+        and 200 <= status <= 599  # a final response; an interim 1xx is not one
         and isinstance(execution, Mapping)
         and execution.get("error") is None
         and execution.get("timeout") is False
@@ -457,6 +495,18 @@ def _anchor_scope(record: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+def _resource_query(record: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+    """Normalized query of the captured request: the object a query parameter selects is part
+    of the resource two captures must share to be compared."""
+    request = record.get("request")
+    url = request.get("url") if isinstance(request, Mapping) else None
+    try:
+        query = urlsplit(url).query if isinstance(url, str) else ""
+    except ValueError:
+        query = ""
+    return tuple(sorted(parse_qsl(query, keep_blank_values=True)))
+
+
 def _body_complete(response: Mapping[str, Any]) -> bool:
     body = response.get("body")
     return (
@@ -472,8 +522,9 @@ def _witness(ref: Any, record: Mapping[str, Any]) -> tuple[str, str]:
 
     A witness is a value the host itself reads from the stored response: a quote found in the
     complete captured body text or in a header name/value, the status, or a complete container
-    cited for an absence claim. Capture metadata, masked values, truncated bodies, an unresolved
-    field and a bare transaction ID are never a witness. A matching quote of the request is
+    cited for an absence claim. Capture metadata, masked values (a redaction marker, or any
+    part of one), truncated bodies, an unresolved field and a bare transaction ID are never a
+    witness. A matching quote of the request is
     kept as request context, not as an observation of the response."""
     field, quote = ref.field, ref.quote
     response = record["response"]
@@ -483,9 +534,14 @@ def _witness(ref: Any, record: Mapping[str, Any]) -> tuple[str, str]:
             value = _resolve_pointer(record, pointer)
         except _Missing:
             return "", ""
-        if _redacted(quote) or (not isinstance(value, str) and pointer != "/response/status"):
+        if (
+            not quote.strip()
+            or _redacted(quote)
+            or _REDACTION_HOLE in quote
+            or (not isinstance(value, str) and pointer != "/response/status")
+        ):
             return "", ""
-        if not _quote_found(quote, value):
+        if not _quote_found(quote, _unredacted(value)):
             return "", ""
         if pointer == "/response/status":
             return STATUS_OBSERVATION, ROLE_WITNESS
@@ -515,9 +571,13 @@ def _best_form(forms: list[str]) -> str:
 def _absence_collection(finding: Finding) -> frozenset[str] | None:
     """Containers that can witness this claim when it is an absence claim, else None.
 
-    Read from the check name and reason code. An absence of headers needs the headers
+    Read from the check name, the reason code and the title, so a claim worded as an absence
+    only in its title is held to the same rule. An absence of headers needs the headers
     collection; any other absence needs some complete container."""
-    words = set(_words(finding.check)) | set(_words(finding.reason_code))
+    words = (
+        set(_words(finding.check)) | set(_words(finding.reason_code))
+        | set(_words(finding.title or ""))
+    )
     if not words & _ABSENCE_WORDS:
         return None
     if words & _HEADER_WORDS:
@@ -635,6 +695,7 @@ def assess_finding(
         return review(MISSING_EVIDENCE_DECLARED)
     cited: list[dict[str, str]] = []
     witnesses: list[tuple[str, str, dict[str, str]]] = []  # (form, field, anchor scope)
+    queries: list[tuple[tuple[str, str], ...]] = []  # normalized query of each witness
     for ref in finding.evidence:
         tool = successful.get(ref.call_id)
         if tool is None:
@@ -659,6 +720,7 @@ def assess_finding(
                       "role": role})
         if role == ROLE_WITNESS:
             witnesses.append((form, ref.field, _anchor_scope(record)))
+            queries.append(_resource_query(record))
     if not witnesses:
         return review(EVIDENCE_NOT_LINKED)
     scopes = [scope for _form, _field, scope in witnesses]
@@ -686,8 +748,13 @@ def assess_finding(
     claim_scope = "observation"
     if family == "bola":
         # A cross-principal claim needs the same resource observed under distinct host-recorded
-        # context handles. Anything less is not published under this claim at all.
-        resources = {(s["method"], s["origin"], s["path"]) for s in scopes}
+        # context handles. The resource includes the normalized query: two objects selected
+        # by different query values on one path are not the same resource. Anything less is
+        # not published under this claim at all.
+        resources = {
+            (s["method"], s["origin"], s["path"], query)
+            for s, query in zip(scopes, queries, strict=True)
+        }
         contexts = {s["context_ref"] for s in scopes}
         if len(resources) != 1 or "" in contexts or len(contexts) < 2:
             return review(COMPARISON_NOT_SUPPORTED)
@@ -756,6 +823,7 @@ def finalize_assessment(
     call_tools: Mapping[str, str] | None = None,
     successful_calls: Mapping[str, str] | None = None,
     specialist_proof: bool = False,
+    attested_impact: str | None = None,
 ) -> FindingAssessment:
     """Engine-side finalization of one finding occurrence. It can only keep or lower a row.
 
@@ -767,9 +835,16 @@ def finalize_assessment(
     proposal is never published as it stands.
 
     The records are the transactions of this finding's built snapshots, by call ID. The call
-    tools map every successful call of the worker to its tool name when the host summary
-    recorded activities (None when it recorded none); the successful calls are the subset
-    that may be cited as evidence."""
+    tools map every successful call of the worker to its tool name, and the successful calls
+    are the subset that may be cited as evidence. For both, None means the host has no
+    activity record at all, while an empty mapping is a record of zero successful calls:
+    nothing is bound and nothing can be cited.
+
+    The attested impact is the confirmed-impact text an independent proof record of the
+    verifier states for this occurrence (None when no such record exists). Only then is the
+    impact witnessed; the candidate's own text and digest never are. Nested mappings a
+    candidate carried are reduced to the public keys, so nothing else reaches a publication.
+    """
     verdict = (
         proposed.verdict.value if isinstance(proposed.verdict, Verdict) else str(proposed.verdict)
     )
@@ -807,15 +882,26 @@ def finalize_assessment(
     kind = producer_kind_for(candidate.producer_tool)
     if candidate.producer_kind != kind or candidate.assurance_tier not in FINDING_TIERS:
         return review(ASSESSMENT_BINDING_MISMATCH)
+    refs = tuple(public_evidence_refs(candidate.decisive_evidence_refs))
     if candidate.assurance_tier == "unassessed":
+        kept = replace(
+            candidate,
+            derived_scope={},
+            decisive_evidence_refs=refs,
+            observation_form=(
+                VERIFIER_ATTESTATION
+                if candidate.observation_form == VERIFIER_ATTESTATION and kind == "verifier"
+                else ""
+            ),
+        )
         if verdict == "REVIEW" and candidate.proposed_verdict is None:
-            return candidate
+            return kept
         if verdict in ("PASS", "FAIL") and candidate.proposed_verdict == verdict:
-            return candidate
+            return kept
         # A REVIEW that was already rewritten before storage (contract admission) keeps the
         # loop's record of what was proposed.
         if verdict == "REVIEW" and candidate.proposed_verdict in ("PASS", "FAIL"):
-            return candidate
+            return kept
         return review(ASSESSMENT_BINDING_MISMATCH)
     if verdict not in ("PASS", "FAIL"):
         return review(proposed.reason_code or PRODUCER_REVIEW)
@@ -826,10 +912,15 @@ def finalize_assessment(
         calls = successful_calls if successful_calls is not None else {
             call_id: "http_request" for call_id in stored
         }
+        scope = _scope_from(proposed, calls, stored.get, worker_run_id)
+        if attested_impact and attested_impact == proposed.confirmed_impact:
+            scope = {**scope, IMPACT_WITNESS_KEY: impact_digest(attested_impact)}
         return replace(
             candidate,
             proposed_verdict=None,
-            derived_scope=_scope_from(proposed, calls, stored.get, worker_run_id),
+            derived_scope=scope,
+            decisive_evidence_refs=refs,
+            observation_form=VERIFIER_ATTESTATION,
         )
     # llm_assessed: assess again, from host inputs and the built snapshots only.
     stored = records or {}
@@ -897,17 +988,26 @@ def effective_finding(finding: Finding, assessment: FindingAssessment | None) ->
     return effective
 
 
-def impact_is_bound(finding: Finding, assessment: FindingAssessment | None) -> bool:
-    """Whether the published confirmed-impact text is the one a specialist verifier attested.
+def impact_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    True only for a specialist FAIL whose claim digest (which covers the impact assertion)
-    still matches the published finding."""
+
+def impact_is_witnessed(finding: Finding, assessment: FindingAssessment | None) -> bool:
+    """Whether the published confirmed-impact text has a witness independent of the claim.
+
+    True only for a specialist FAIL whose finalized scope names the host's witness of this
+    exact text: engine finalization writes it when a proof record of the verifier states the
+    impact. The claim digest covers the submitted text but is no witness of it, so a digest
+    match alone is never enough. No verifier proof record states an impact yet, so no impact
+    is listed as confirmed by a run of this version."""
     return (
         assessment is not None
         and assessment.assurance_tier == "specialist_verifier"
         and finding.verdict is Verdict.FAIL
         and bool(finding.confirmed_impact)
         and assessment.claim_digest == claim_digest(finding)
+        and assessment.derived_scope.get(IMPACT_WITNESS_KEY)
+        == impact_digest(finding.confirmed_impact)
     )
 
 
@@ -963,7 +1063,7 @@ PUBLIC_RESULT_FIELDS: tuple[str, ...] = (
     "run_id", "objective", "status", "stop_reason", "state", "vulnerabilities",
     "evidence_snapshots", "worker_artifacts", "skipped_intent_ids", "events_path", "reports",
     "exports", "started_at", "ended_at", "error", "settlement", "rounds_started",
-    "rounds_decided", "planner_failure", "contract", "assurance_policy",
+    "rounds_decided", "planner_failure", "contract", "assurance_policy", "finding_detail",
 )
 
 
@@ -986,6 +1086,14 @@ def public_summary_view(raw: Any) -> dict[str, Any]:
     return row
 
 
+def without_private_summary_fields(raw: Any) -> dict[str, Any]:
+    """One plain worker summary without its non-public keys, in its original key order.
+
+    For documents of runs written before tiers: their shape is kept, but a derived proof
+    record is never published."""
+    return {key: value for key, value in raw.items() if key in PUBLIC_SUMMARY_FIELDS}
+
+
 def public_state_view(raw: Any) -> dict[str, Any]:
     """Public keys of a plain exploration state, with allowlisted summaries and findings."""
     state = _pick(raw, PUBLIC_STATE_FIELDS)
@@ -1006,7 +1114,14 @@ def public_vulnerabilities_view(raw: Any) -> list[dict[str, Any]]:
         if row.get("assessment") is None:
             row.pop("assessment", None)  # written before verdict tiers
         else:
-            row["assessment"] = _pick(row["assessment"], PUBLIC_ASSESSMENT_FIELDS)
+            assessment = _pick(row["assessment"], PUBLIC_ASSESSMENT_FIELDS)
+            if "derived_scope" in assessment:
+                assessment["derived_scope"] = public_scope(assessment["derived_scope"])
+            if "decisive_evidence_refs" in assessment:
+                assessment["decisive_evidence_refs"] = public_evidence_refs(
+                    assessment["decisive_evidence_refs"]
+                )
+            row["assessment"] = assessment
         rows.append(row)
     return rows
 
@@ -1036,8 +1151,9 @@ def public_result_view(raw: Any) -> dict[str, Any]:
         payload["vulnerabilities"] = public_vulnerabilities_view(payload["vulnerabilities"])
     if "worker_artifacts" in payload:
         payload["worker_artifacts"] = public_artifacts_view(payload["worker_artifacts"])
-    if payload.get("assurance_policy") is None:
-        payload.pop("assurance_policy", None)  # written before verdict tiers
+    for optional in ("assurance_policy", "finding_detail"):
+        if payload.get(optional) is None:
+            payload.pop(optional, None)  # written before verdict tiers / detail available
     return payload
 
 
@@ -1057,14 +1173,51 @@ def tier_matrix(rows: Any) -> dict[str, dict[str, int]]:
     return matrix
 
 
-def _binding_digest(doc: Mapping[str, Any]) -> str:
-    """Digest over the run, its frozen policy and every finding row's verdict and assessment.
+_BOUND_SUMMARY_KEYS = (
+    "by_assurance", "verifier_confirmed_findings", "verifier_disputed_findings",
+    "llm_assessed_failures", "verdicts", "assurance_policy",
+)
+_DISPUTED_REVALIDATION = ("refuted", "inconclusive")
 
-    It does not cover the embedded settlement: an operator correction republishes the same
-    rows under a new decision, and a reader may select the decision from the archive when
-    the document omits it."""
+
+def _finding_key(raw: Any) -> tuple[str, str, str]:
+    """(check, verdict, reason code) of one plain public finding."""
+    raw = raw if isinstance(raw, Mapping) else {}
+    return (str(raw.get("check")), str(raw.get("verdict")), str(raw.get("reason_code")))
+
+
+def _state_finding_keys(doc: Mapping[str, Any]) -> tuple[list[Any], list[Any]]:
+    """Finding keys of the state copy and of every summary copy of a document."""
+    state = doc.get("state")
+    state = state if isinstance(state, Mapping) else {}
+    findings = state.get("findings")
+    summaries = state.get("summaries")
+    return (
+        [_finding_key(item) for item in (findings if isinstance(findings, (list, tuple)) else ())],
+        [
+            [_finding_key(item) for item in (item_findings or ())]
+            for summary in (summaries if isinstance(summaries, (list, tuple)) else ())
+            if isinstance(summary, Mapping)
+            for item_findings in (summary.get("findings"),)
+            if isinstance(item_findings, (list, tuple))
+        ],
+    )
+
+
+def _binding_digest(doc: Mapping[str, Any]) -> str:
+    """Digest over the revision: run, revision number, frozen policy, every finding row's
+    verdict and assessment, the state and summary copies of the findings, and the tier counts.
+
+    A document without a revision number is the initial publication (revision 0). The digest
+    does not cover the embedded settlement: an operator correction republishes the same rows
+    under a new decision, and a reader may select the decision from the archive when the
+    document omits it."""
+    summary = doc.get("summary")
+    summary = summary if isinstance(summary, Mapping) else {}
+    state_findings, summary_findings = _state_finding_keys(doc)
     canonical = {
         "run_id": doc.get("run_id"),
+        "revision": doc.get("revision", 0),
         "policy": doc.get("assurance_policy"),
         "finding_detail": doc.get(FINDING_DETAIL_KEY),
         "rows": [
@@ -1075,30 +1228,38 @@ def _binding_digest(doc: Mapping[str, Any]) -> str:
             ]
             for row in doc.get("vulnerabilities") or ()
         ],
+        "state_findings": state_findings,
+        "summary_findings": summary_findings,
+        "summary": {key: summary.get(key) for key in _BOUND_SUMMARY_KEYS},
     }
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def bind_public_assurance(doc: dict[str, Any]) -> None:
-    """Bind the policy and the public assessments of a tier-aware document together.
+    """Bind the assurance data of a tier-aware document to its revision.
 
     Called on the final (masked) payload of each revision. A document without a policy is left
-    unchanged. The digest makes an edit of one row's tier, verdict or assessment, or of the
-    policy, detectable wherever the publication is validated; it is not a signature."""
+    unchanged. The digest makes an edit of one row's tier, verdict or assessment, of a state
+    or summary copy of a finding, of the tier counts, of the policy or of the revision number
+    detectable wherever the publication is validated; it is not a signature."""
     if doc.get("assurance_policy") is None:
         return
     doc[BINDING_KEY] = {"algorithm": "sha256", "digest": _binding_digest(doc)}
     validate_public_assurance(doc)
 
 
-def validate_public_assurance(doc: Any, *, check_binding: bool = True) -> None:
+def validate_public_assurance(
+    doc: Any, *, check_binding: bool = True, revision: int | None = None
+) -> None:
     """Reject a publication whose assurance data is impossible or not bound to it.
 
     A genuinely historical document has no policy, no assessment and no tier summary, and
     passes unchanged. A tier-aware document must carry a valid policy, a valid
     (verdict, tier) pair on every finding row (never host_contract, never a missing
-    assessment), a tier summary that equals its rows, and the binding digest over them."""
+    assessment), state and summary copies of the findings that agree with those rows, a tier
+    summary that equals its rows, and the binding digest over all of them. When the caller
+    names the revision the document is stored as, the document must be that revision."""
     if not isinstance(doc, Mapping):
         raise ValueError("invalid publication JSON")
     policy = doc.get("assurance_policy")
@@ -1109,6 +1270,7 @@ def validate_public_assurance(doc: Any, *, check_binding: bool = True) -> None:
     if policy is None:
         if (
             BINDING_KEY in doc
+            or FINDING_DETAIL_KEY in doc
             or "by_assurance" in summary
             or any(isinstance(row, Mapping) and row.get("assessment") is not None for row in rows)
         ):
@@ -1128,13 +1290,19 @@ def validate_public_assurance(doc: Any, *, check_binding: bool = True) -> None:
         contract_mode=policy["contract_mode"],
         judge_mode=policy["judge_mode"],
     )
+    stated = doc.get("revision", 0)
+    if type(stated) is not int or (revision is not None and stated != revision):
+        raise ValueError("publication is not the revision it is stored as")
     detail = doc.get(FINDING_DETAIL_KEY)
     unavailable = isinstance(detail, Mapping) and detail.get("available") is False
     if detail is not None and not unavailable:
         raise ValueError("invalid finding detail marker")
-    if unavailable and rows:
+    state_findings, summary_findings = _state_finding_keys(doc)
+    if unavailable and (rows or state_findings or any(summary_findings)):
         raise ValueError("finding detail marked unavailable but rows are present")
     pairs: list[tuple[str, str]] = []
+    row_keys: list[tuple[str, str, str]] = []
+    disputed_rows = 0
     for row in rows:
         assessment = row.get("assessment") if isinstance(row, Mapping) else None
         finding = row.get("finding") if isinstance(row, Mapping) else None
@@ -1149,6 +1317,21 @@ def validate_public_assurance(doc: Any, *, check_binding: bool = True) -> None:
         if assessment.get("worker_run_id") != row.get("worker_run_id"):
             raise ValueError("assessment belongs to another worker")
         pairs.append((tier, str(verdict)))
+        row_keys.append(_finding_key(finding))
+        if (tier, verdict) == ("specialist_verifier", "FAIL") and (
+            row.get("revalidation_status") in _DISPUTED_REVALIDATION
+        ):
+            disputed_rows += 1
+    if not unavailable:
+        # One finalized finding per occurrence: the state copy holds exactly the rows, and a
+        # summary copy holds nothing the rows do not.
+        if sorted(state_findings) != sorted(row_keys):
+            raise ValueError("state findings do not match the finding rows")
+        remaining = list(row_keys)
+        for key in (key for group in summary_findings for key in group):
+            if key not in remaining:
+                raise ValueError("summary findings do not match the finding rows")
+            remaining.remove(key)
     if not unavailable or "by_assurance" in summary:
         if summary.get("by_assurance") != tier_matrix(pairs):
             raise ValueError("tier summary does not match the finding rows")
@@ -1162,9 +1345,8 @@ def validate_public_assurance(doc: Any, *, check_binding: bool = True) -> None:
             summary.get("llm_assessed_failures") != failures
             or type(confirmed) is not int
             or type(disputed) is not int
-            or confirmed < 0
-            or disputed < 0
-            or confirmed + disputed > specialist
+            or disputed != disputed_rows
+            or not 0 <= confirmed <= specialist - disputed
             or summary.get("assurance_policy") != policy
         ):
             raise ValueError("tier summary does not match the finding rows")

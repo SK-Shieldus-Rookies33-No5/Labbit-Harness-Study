@@ -30,6 +30,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from base_harness.config import LoopLimits
+from base_harness.engine import ExplorationEngine
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
@@ -59,6 +60,8 @@ from base_harness.types import (
     Message,
     ModelResponse,
     ObjectiveSpec,
+    PlannerAction,
+    PlannerDecision,
     RevalidationStatus,
     RunLifecycleStatus,
     RunResult,
@@ -103,13 +106,17 @@ from base_harness.verdict_tiers import (
     WITNESS_NOT_ADMISSIBLE,
     accepted_evidence_ids,
     assess_finding,
+    bind_public_assurance,
     claim_digest,
     effective_finding,
     finalize_assessment,
     host_family_for_intent,
+    impact_digest,
+    impact_is_witnessed,
     is_valid_pair,
     policy_from_requirements,
     public_assessment,
+    public_vulnerabilities_view,
     read_assurance_tier,
     validate_public_assurance,
 )
@@ -402,6 +409,12 @@ def test_bola_fail_needs_one_resource_under_distinct_context_handles() -> None:
     assert pair.derived_scope["claim_scope"] == "cross_principal_comparison"
     assert sorted(a["context_ref"] for a in pair.derived_scope["anchors"]) == ["ctx-a", "ctx-b"]
     assert LIMITATION_PRINCIPAL in effective_finding(_finding(check="bola"), pair).limitations
+    # The query is compared normalized: parameter order does not make another resource.
+    reordered = _bola_pair(
+        _record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1&view=full"),
+        _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?view=full&id=1"),
+    )
+    assert reordered.derived_scope["claim_scope"] == "cross_principal_comparison"
 
 
 @pytest.mark.parametrize(
@@ -416,6 +429,13 @@ def test_bola_fail_needs_one_resource_under_distinct_context_handles() -> None:
          _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/profile")),
         (_record("h1", context_ref="ctx-a"),
          _record("h2", context_ref="ctx-b", method="POST")),
+        # two handles, one path, different query-selected objects
+        (_record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1"),
+         _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?id=2")),
+        (_record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1"),
+         _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items")),
+        (_record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1"),
+         _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?id=1&id=2")),
     ],
 )
 def test_unsupported_cross_principal_claim_is_review_not_a_scoped_disclosure(
@@ -486,6 +506,9 @@ def test_renamed_check_cannot_leave_the_host_assigned_family() -> None:
         ({"h1": {k: v for k, v in _record("h1").items() if k != "run_id"}}, None),  # absent owner
         ({"h1": _record("h1", status=0)}, None),  # not an HTTP status
         ({"h1": _record("h1", status=600)}, None),
+        ({"h1": _record("h1", status=100)}, None),  # interim 1xx is not a final response
+        ({"h1": _record("h1", status=103)}, None),
+        ({"h1": _record("h1", status=199)}, None),
         ({"h1": _record("h1", status=True)}, None),
         ({"h1": _record("h1", url="/items?id=1")}, None),  # request origin does not resolve
     ],
@@ -606,6 +629,16 @@ def test_fail_may_rest_on_a_complete_container_absence_claim() -> None:
         (EvidenceRef("h1", field="/response/body/text", quote='"card": "4111"'),
          _record("h1", body_state="omitted")),
         (EvidenceRef("h1", field="/response/headers/0/name"), _record("h1")),  # no quote
+        # A redaction marker is never a witness: the marker itself, any part of it, or a
+        # quote that runs into or across it.
+        *(
+            (EvidenceRef("h1", field="/response/body/text", quote=quote),
+             _record("h1", body="token=[MASKED] owner=alice"))
+            for quote in ("[MASKED]", "MASKED", "masked", "ASKE", "[MASK", "D]",
+                          "token=[MASK", "] owner", "token=[MASKED] owner", "token= owner", " ")
+        ),
+        (EvidenceRef("h1", field="/response/body/text", quote="REDACTED"),
+         _record("h1", body='{"note": "x [redacted] y"}')),
     ],
 )
 def test_fail_needs_a_material_witness_for_every_cited_response(ref, record) -> None:
@@ -617,6 +650,27 @@ def test_fail_needs_a_material_witness_for_every_cited_response(ref, record) -> 
         records={"h1": record, "h2": _record("h2")},
     )
     assert (beside.assurance_tier, beside.reason_code) == ("unassessed", WITNESS_NOT_ADMISSIBLE)
+
+
+def test_text_beside_a_redaction_marker_is_still_a_witness() -> None:
+    record = _record("h1", body="token=[MASKED] owner=alice")
+    for quote in ("owner=alice", "token="):
+        admitted = _assess(
+            _finding(evidence=(EvidenceRef("h1", field="/response/body/text", quote=quote),)),
+            records={"h1": record},
+        )
+        assert (admitted.assurance_tier, admitted.observation_form) == ("llm_assessed",
+                                                                        "quoted_body")
+
+
+def test_final_status_range_is_a_response_witness() -> None:
+    for status in (200, 204, 302, 403, 500, 599):
+        admitted = _assess(_finding(evidence=(EvidenceRef("h1", field="/response/status"),)),
+                           records={"h1": _record("h1", status=status)})
+        assert admitted.assurance_tier == "llm_assessed", status
+    assert accepted_evidence_ids({"i1": _artifact((), (), records={
+        "h1": _record("h1", status=103), "h2": _record("h2", status=200),
+    })}) == ["collected-worker-1-h2"]
 
 
 def test_cited_references_are_accounted_for_by_role() -> None:
@@ -661,6 +715,28 @@ def test_absence_claim_is_bound_to_its_collection() -> None:
         ))
         assert (bound.assurance_tier, bound.observation_form) == ("llm_assessed",
                                                                   ABSENCE_CONTAINER)
+    # The same claim worded only in the title, under a neutral check name and reason code.
+    for title in ("Missing security headers", "Response without CSP header",
+                  "X-Frame-Options header is absent"):
+        titled = replace(
+            _finding(check="response-hardening", reason_code="HARDENING_GAP",
+                     evidence=body_quote),
+            title=title,
+        )
+        refused = _assess(titled)
+        assert (refused.assurance_tier, refused.reason_code) == (
+            "unassessed", ABSENCE_COLLECTION_NOT_CITED), title
+        # The body container is not the collection a header absence is claimed of.
+        assert _assess(replace(titled, evidence=(EvidenceRef("h1", field="/response/body"),))
+                       ).reason_code == ABSENCE_COLLECTION_NOT_CITED
+        cited = _assess(replace(
+            titled, evidence=(*body_quote, EvidenceRef("h1", field="/response/headers")),
+        ))
+        assert (cited.assurance_tier, cited.observation_form) == ("llm_assessed",
+                                                                  ABSENCE_CONTAINER)
+    affirmative = replace(_finding(check="response-hardening", reason_code="HARDENING_GAP",
+                                   evidence=body_quote), title="Card number in the response")
+    assert _assess(affirmative).observation_form == "quoted_body"
     # Another absence needs some complete container, and an affirmative claim needs none.
     assert _assess(_finding(check="rate-limit", reason_code="RATE_LIMIT_MISSING",
                             evidence=body_quote)).reason_code == ABSENCE_COLLECTION_NOT_CITED
@@ -1192,11 +1268,148 @@ def test_sqli_specialist_needs_its_attested_chain_at_finalization() -> None:
     _, (kept,) = _finalized(build(proofs=proof, chains=(chain,)), policy=ALL_RESERVED)
     assert (kept.finding.verdict, kept.assessment.assurance_tier) == (Verdict.FAIL,
                                                                     "specialist_verifier")
-    for proofs, chains in (((), (chain,)), (proof, ()),
-                           ((VerifiedSqliExecution("v1", 3, "id", tuple(SQLI_IDS)),), (chain,))):
+    for proofs, chains in (
+        ((), (chain,)), (proof, ()),
+        ((VerifiedSqliExecution("v1", 3, "id", tuple(SQLI_IDS)),), (chain,)),
+        # The private chain must state this very outcome. The reviewed case: a chain that
+        # recorded PASS attested a proposed FAIL.
+        (proof, (replace(chain, verdict="PASS"),)),
+        (proof, (replace(chain, verdict="REVIEW"),)),
+        (proof, (replace(chain, reason_code="NO_SQLI_OBSERVED_IN_SCOPE"),)),
+        (proof, (replace(chain, transaction_ids=tuple(reversed(SQLI_IDS))),)),
+        (proof, (replace(chain, verifier_call_id="v2"),)),
+    ):
         _, (row,) = _finalized(build(proofs=proofs, chains=chains), policy=ALL_RESERVED)
         assert (row.finding.verdict, row.assessment.reason_code) == (
             Verdict.REVIEW, VERIFIER_OUTCOME_UNATTESTED)
+
+
+def test_recorded_zero_successful_calls_is_not_an_absent_record() -> None:
+    """The reviewed failure: producer and capture recorded as ERROR, yet FAIL / llm_assessed."""
+    finding = _finding()
+    candidate = _assess(finding)
+    assert candidate.assurance_tier == "llm_assessed"
+    ok = _artifact((finding,), (candidate,),
+                   activities=[("h1", "http_request"), ("find-1", "report_finding")])
+    _, (admitted,) = _finalized(ok)
+    assert (admitted.finding.verdict, admitted.assessment.assurance_tier) == (
+        Verdict.FAIL, "llm_assessed")
+
+    def with_statuses(capture: ToolStatus, producer: ToolStatus, evidence_ids=()):
+        return replace(ok, summary=replace(
+            ok.summary,
+            tool_activities=(
+                ToolActivitySummary(call_id="h1", tool_name="http_request", status=capture),
+                ToolActivitySummary(call_id="find-1", tool_name="report_finding",
+                                    status=producer),
+            ),
+            evidence_ids=evidence_ids,
+        ))
+
+    for artifact, reason in (
+        # both recorded as errors, no citable ID: an explicit record of zero successful calls
+        (with_statuses(ToolStatus.ERROR, ToolStatus.ERROR), ASSESSMENT_BINDING_MISMATCH),
+        (with_statuses(ToolStatus.TIMEOUT, ToolStatus.BLOCKED), ASSESSMENT_BINDING_MISMATCH),
+        # the producer succeeded but no capture did
+        (with_statuses(ToolStatus.ERROR, ToolStatus.OK), EVIDENCE_NOT_LINKED),
+        # a summary that records no activity at all is still a record
+        (replace(ok, summary=replace(ok.summary, tool_activities=(), evidence_ids=())),
+         ASSESSMENT_BINDING_MISMATCH),
+    ):
+        _, (row,) = _finalized(artifact)
+        assert (row.finding.verdict, row.assessment.assurance_tier, row.assessment.reason_code
+                ) == (Verdict.REVIEW, "unassessed", reason)
+        assert row.assessment.proposed_verdict == "FAIL"
+
+    common = dict(policy=GENERAL, worker_run_id=WORKER, finding_index=0,
+                  records={"h1": _record("h1")})
+    # {} and frozenset-like emptiness mean "zero successful calls"; only None means "no record".
+    explicit = finalize_assessment(finding, candidate, successful_calls={},
+                                   call_tools={"find-1": "report_finding"}, **common)
+    assert (explicit.assurance_tier, explicit.reason_code) == ("unassessed", EVIDENCE_NOT_LINKED)
+    unbound = finalize_assessment(finding, candidate, successful_calls={}, call_tools={},
+                                  **common)
+    assert unbound.reason_code == ASSESSMENT_BINDING_MISMATCH
+    absent = finalize_assessment(finding, candidate, successful_calls=None, call_tools=None,
+                                 **common)
+    assert absent.assurance_tier == "llm_assessed"
+
+
+def test_finalization_reduces_nested_candidate_mappings_to_public_keys() -> None:
+    review = _finding(Verdict.REVIEW, check="sqli", reason_code="CONFLICTING")
+    candidate = replace(
+        _assess(review, tool="sqli_verify", attested=True, policy=ALL_RESERVED),
+        decisive_evidence_refs=({
+            "call_id": "h1", "role": "verifier_evidence", "proof_marker": "secret-proof",
+            "sqli_chain_record": {"request_sha256": "c0ffee"}, "field": 7,
+        },),
+        derived_scope={"private_proof": "secret-proof", "impact_witness": "0" * 64},
+    )
+    kept = finalize_assessment(review, candidate, policy=ALL_RESERVED, worker_run_id=WORKER,
+                               finding_index=0)
+    assert kept.assurance_tier == "unassessed" and kept.reason_code == "CONFLICTING"
+    assert [dict(ref) for ref in kept.decisive_evidence_refs] == [
+        {"call_id": "h1", "role": "verifier_evidence"}]
+    assert dict(kept.derived_scope) == {}
+
+    # The public projections apply the same nested allowlist to whatever they are given.
+    public = public_assessment(candidate)
+    assert public["decisive_evidence_refs"] == [{"call_id": "h1", "role": "verifier_evidence"}]
+    assert public["derived_scope"] == {"impact_witness": "0" * 64}
+    (row,) = public_vulnerabilities_view([{
+        "vulnerability_id": "v", "finding": {"check": "sqli", "verdict": "REVIEW"},
+        "assessment": {
+            "assurance_tier": "unassessed", "private": 1,
+            "decisive_evidence_refs": [{"call_id": "h1", "proof_marker": "secret-proof"}],
+            "derived_scope": {"anchors": [{"method": "GET", "origin": ORIGIN, "path": "/",
+                                           "context_ref": "", "token": "secret-proof"}],
+                              "claim_scope": "observation", "private_proof": "secret-proof"},
+        },
+    }])
+    assert row["assessment"] == {
+        "assurance_tier": "unassessed",
+        "decisive_evidence_refs": [{"call_id": "h1"}],
+        "derived_scope": {"anchors": [{"method": "GET", "origin": ORIGIN, "path": "/",
+                                       "context_ref": ""}], "claim_scope": "observation"},
+    }
+    assert "secret-proof" not in json.dumps(row) + json.dumps(public)
+
+
+def test_impact_is_witnessed_only_by_an_independent_proof_record() -> None:
+    """The reviewed failure: changing the impact text and its digest kept it confirmed."""
+    def candidate_for(impact: str):
+        finding = _finding(check="sqli", evidence=STATUS_REF, confirmed_impact=impact)
+        candidate = _assess(finding, tool="sqli_verify", attested=True, policy=ALL_RESERVED)
+        assert candidate.assurance_tier == "specialist_verifier"
+        return finding, candidate
+
+    def finalized(finding, candidate, **kw):
+        return finalize_assessment(
+            finding, candidate, policy=ALL_RESERVED, worker_run_id=WORKER, finding_index=0,
+            records={"h1": _record("h1")}, specialist_proof=True, **kw,
+        )
+
+    claimed = "All customer records were deleted."
+    finding, candidate = candidate_for(claimed)
+    # Tier kept, digest matches the submitted text, and still nothing witnesses the impact.
+    plain = finalized(finding, candidate)
+    assert plain.assurance_tier == "specialist_verifier"
+    assert plain.claim_digest == claim_digest(finding)
+    assert "impact_witness" not in plain.derived_scope
+    assert not impact_is_witnessed(finding, plain)
+    # A witness the candidate wrote for itself is not carried over.
+    smuggled = replace(candidate, derived_scope={"impact_witness": impact_digest(claimed)})
+    assert not impact_is_witnessed(finding, finalized(finding, smuggled))
+    # A proof record stating another impact does not witness this one.
+    assert not impact_is_witnessed(
+        finding, finalized(finding, candidate, attested_impact="Rows were read."))
+    # Only a proof record stating this exact text does, and only for this text.
+    witnessed = finalized(finding, candidate, attested_impact=claimed)
+    assert impact_is_witnessed(finding, witnessed)
+    reworded = replace(finding, confirmed_impact="Rows were read.")
+    assert not impact_is_witnessed(reworded, witnessed)
+    assert not impact_is_witnessed(
+        reworded, replace(witnessed, claim_digest=claim_digest(reworded)))
 
 
 def test_finalization_only_keeps_or_lowers() -> None:
@@ -1205,12 +1418,84 @@ def test_finalization_only_keeps_or_lowers() -> None:
     assert refused.reason_code == EVIDENCE_NOT_LINKED
     kept = finalize_assessment(finding, refused, policy=GENERAL, worker_run_id=WORKER,
                                finding_index=0, records={"h1": _record("h1")})
-    assert kept == refused
+    assert public_assessment(kept) == public_assessment(refused)
     review = _finding(Verdict.REVIEW, reason_code="NEEDS_LOGIN")
     raised = replace(_assess(review), assurance_tier="llm_assessed")
     lowered = finalize_assessment(review, raised, policy=GENERAL, worker_run_id=WORKER,
                                   finding_index=0)
     assert (lowered.assurance_tier, lowered.reason_code) == ("unassessed", "NEEDS_LOGIN")
+
+
+def test_engine_publishes_a_finding_event_only_as_finalized() -> None:
+    """The reviewed failure: the worker's event said FAIL, the recorded vulnerability REVIEW.
+
+    The loop admitted the candidate against a capture; the accepted artifact does not hold
+    that capture, so engine finalization lowers the finding."""
+    finding = _finding()
+    candidate = _assess(finding)
+    assert effective_finding(finding, candidate).verdict is Verdict.FAIL
+
+    class _Planner:
+        def decide(self, spec, state, **kwargs):
+            if state.round_index == 0:
+                return PlannerDecision(1, PlannerAction.CONTINUE, "round 1", (INTENT,))
+            return PlannerDecision(2, PlannerAction.COMPLETE, "done")
+
+    class _Worker:
+        def __init__(self, records):
+            self.records = records
+
+        def execute_intent(self, intent, *, run_id, round_index, event_callback=None, **kw):
+            if event_callback is not None:
+                event_callback({"run_id": WORKER, "event": "tool_call",
+                                "data": {"call_id": "find-1", "name": "report_finding"}})
+                # What the loop emits: its own candidate verdict, before finalization.
+                event_callback({"run_id": WORKER, "event": "finding", "data": {
+                    "call_id": "find-1", "finding": {"check": finding.check, "verdict": "FAIL"},
+                }})
+            return _artifact(
+                (finding,), (candidate,), records=self.records,
+                activities=[("h1", "http_request"), ("find-1", "report_finding")],
+            )
+
+    def run(records, policy):
+        events = []
+        result = ExplorationEngine(
+            _Planner(), _Worker(records), assurance_policy=policy,
+        ).run("objective", on_event=events.append)
+        worker_events = [dict(e.data["worker_event"]) for e in events
+                         if e.event == "worker_event"]
+        findings = [e for e in worker_events if e["event"] == "finding"]
+        order = [e.event if e.event != "worker_event" else e.data["worker_event"]["event"]
+                 for e in events]
+        return result, worker_events, findings, order
+
+    # Absent capture in the accepted artifact: finalized as REVIEW, and published only so.
+    result, worker_events, findings, order = run({}, GENERAL)
+    (vuln,) = result.vulnerabilities
+    assert (vuln.finding.verdict, vuln.assessment.proposed_verdict) == (Verdict.REVIEW, "FAIL")
+    assert [e["event"] for e in worker_events] == ["tool_call", "finding"]  # others forwarded
+    (event,) = findings
+    assert event["run_id"] == WORKER
+    assert event["data"]["finding"]["verdict"] == "REVIEW"
+    assert event["data"]["finding"]["reason_code"] == EVIDENCE_NOT_LINKED
+    assert event["data"]["vulnerability_id"] == vuln.vulnerability_id
+    assert event["data"]["call_id"] == "find-1"
+    assert not any('"FAIL"' in json.dumps(e["data"]) for e in findings)
+    # The finalized event follows the worker's completion and precedes the record event.
+    assert order.index("finding") < order.index("vulnerability_recorded")
+
+    # Paired allow case: with the capture accepted, the same event is published as FAIL.
+    result, _events, findings, _order = run({"h1": _record("h1")}, GENERAL)
+    assert result.vulnerabilities[0].finding.verdict is Verdict.FAIL
+    assert [e["data"]["finding"]["verdict"] for e in findings] == ["FAIL"]
+
+    # An engine without a policy forwards the worker's event unchanged, as before.
+    result, _events, findings, _order = run({}, None)
+    assert result.vulnerabilities[0].assessment is None
+    assert findings == [{"run_id": WORKER, "event": "finding", "data": {
+        "call_id": "find-1", "finding": {"check": finding.check, "verdict": "FAIL"},
+    }}]
 
 
 # --------------------------------------------------------------------------- settlement
@@ -1351,7 +1636,9 @@ def _engine_result(*, tiered: bool = True, contract: dict | None = None) -> Engi
     return EngineRunResult(
         run_id="run-1", objective=ObjectiveSpec("objective"),
         status=RunLifecycleStatus.COMPLETED, stop_reason=EngineStopReason.PLANNER_COMPLETED,
-        state=ExplorationState(run_id="run-1"), vulnerabilities=tuple(vulns),
+        # One finalized finding per occurrence: the state copy holds exactly the rows.
+        state=ExplorationState(run_id="run-1", findings=tuple(v.finding for v in vulns)),
+        vulnerabilities=tuple(vulns),
         evidence_snapshots=tuple(snaps), contract=contract,
         assurance_policy=ALL_RESERVED if tiered else None,
     )
@@ -1394,8 +1681,10 @@ def test_summary_counts_tiers_beside_the_frozen_legacy_alias() -> None:
     assert doc["summary"]["verdicts"] == {"PASS": 1, "FAIL": 5, "REVIEW": 1}
     assert doc["summary"]["verdicts"] == dict(legacy.verdict_counts)
     assert doc["summary"]["contract"] == {"FAIL": 1, "REVIEW": 1}  # separate denominator
-    assert [i["vulnerability_id"] for i in doc["impact_scope"]["confirmed"]] == ["vuln-1"]
-    assert [i["vulnerability_id"] for i in doc["impact_scope"]["assessed"]] == ["vuln-5"]
+    # No proof record states an impact, so none is confirmed: both stay assessed.
+    assert doc["impact_scope"]["confirmed"] == []
+    assert [i["vulnerability_id"] for i in doc["impact_scope"]["assessed"]] == [
+        "vuln-1", "vuln-5"]
 
 
 def test_tier_aware_writer_refuses_rows_it_could_only_count_as_not_recorded() -> None:
@@ -1420,27 +1709,38 @@ def test_tier_aware_writer_refuses_rows_it_could_only_count_as_not_recorded() ->
             render_report_json(broken)
 
 
-def test_confirmed_impact_needs_the_attested_assertion_and_linked_evidence() -> None:
+def test_confirmed_impact_needs_an_independent_witness_and_linked_evidence() -> None:
     result = _engine_result()
     first = result.vulnerabilities[0]
-    assert [i["vulnerability_id"] for i in impact_scope(result)["confirmed"]] == ["vuln-1"]
 
     def groups(row: VulnerabilityRecord, **changes) -> dict:
         scoped = impact_scope(replace(result, vulnerabilities=(row,), **changes))
         return {key: [i["vulnerability_id"] for i in items] for key, items in scoped.items()}
 
-    # Impact prose that is not the text the verifier attested (the digest covers it).
-    reworded = replace(first, finding=replace(first.finding, confirmed_impact="full takeover"))
-    assert groups(reworded) == {"confirmed": [], "assessed": ["vuln-1"], "potential": []}
-    # The attested text without linked stored evidence.
-    assert groups(first, evidence_snapshots=()) == {
-        "confirmed": [], "assessed": ["vuln-1"], "potential": [],
+    assessed = {"confirmed": [], "assessed": ["vuln-1"], "potential": []}
+    # A specialist FAIL whose digest matches the submitted impact text: not a witness.
+    assert first.assessment.claim_digest == claim_digest(first.finding)
+    assert groups(first) == assessed
+    # The reviewed case: other impact prose with its own matching digest.
+    deleted = replace(first.finding, confirmed_impact="All customer records were deleted.")
+    assert groups(replace(first, finding=deleted, assessment=replace(
+        first.assessment, claim_digest=claim_digest(deleted)))) == assessed
+
+    def witnessed(row: VulnerabilityRecord, text: str) -> VulnerabilityRecord:
+        return replace(row, assessment=replace(row.assessment, derived_scope={
+            **row.assessment.derived_scope, "impact_witness": impact_digest(text),
+        }))
+
+    # A host witness of exactly this text, with linked stored evidence.
+    assert groups(witnessed(first, "dump")) == {
+        "confirmed": ["vuln-1"], "assessed": [], "potential": [],
     }
-    # A model-assessed impact is never confirmed.
-    assert groups(result.vulnerabilities[4]) == {
+    assert groups(witnessed(first, "dump"), evidence_snapshots=()) == assessed
+    assert groups(witnessed(first, "another impact")) == assessed
+    # A model-assessed impact is never confirmed, whatever its scope says.
+    assert groups(witnessed(result.vulnerabilities[4], "read card")) == {
         "confirmed": [], "assessed": ["vuln-5"], "potential": [],
     }
-    assert groups(first) == {"confirmed": ["vuln-1"], "assessed": [], "potential": []}
 
 
 def test_scope_display_shows_the_context_handle() -> None:
@@ -1676,6 +1976,60 @@ def test_public_payloads_are_built_from_explicit_allowlists() -> None:
             assert private not in dumped, private
 
 
+def test_no_candidate_marker_or_proof_record_reaches_a_public_payload() -> None:
+    """Nested evidence-reference keys and the export of a result without a policy."""
+    review = _finding(Verdict.REVIEW, check="sqli", reason_code="CONFLICTING",
+                      evidence=STATUS_REF)
+    candidate = replace(
+        _assess(review, tool="sqli_verify", attested=True, policy=ALL_RESERVED),
+        decisive_evidence_refs=({"call_id": "h1", "role": "verifier_evidence",
+                                 "proof_marker": "secret-proof",
+                                 "sqli_review_record": {"verifier_call_id": "v-secret"}},),
+        derived_scope={"private_proof": "secret-proof"},
+    )
+    artifact = _artifact((review,), (candidate,),
+                         activities=[("h1", "http_request"), ("find-1", "sqli_verify")])
+    acc, (row,) = _finalized(artifact, policy=ALL_RESERVED)
+    assert row.assessment.assurance_tier == "unassessed"
+    acc.summaries.append(artifact.summary)
+    acc.worker_artifacts["i1"] = artifact
+    result = EngineRunResult(
+        run_id="run-1", objective=ObjectiveSpec("objective"),
+        status=RunLifecycleStatus.COMPLETED, stop_reason=EngineStopReason.PLANNER_COMPLETED,
+        state=acc.build_public_state(), vulnerabilities=(row,),
+        evidence_snapshots=tuple(acc.snapshots), worker_artifacts=acc.public_worker_artifacts(),
+        assurance_policy=ALL_RESERVED,
+    )
+    # Even an assessment that reached a result with extra keys is reduced on the way out.
+    smuggled = replace(result, vulnerabilities=(replace(row, assessment=replace(
+        row.assessment, decisive_evidence_refs=candidate.decisive_evidence_refs,
+        derived_scope=candidate.derived_scope)),))
+    for subject in (result, smuggled):
+        for dumped in (json.dumps(_serialize_result(subject)), render_report_json(subject)):
+            assert "secret-proof" not in dumped and "v-secret" not in dumped
+            assert "proof_marker" not in dumped and "private_proof" not in dumped
+        (public,) = _serialize_result(subject)["vulnerabilities"]
+        assert public["assessment"]["decisive_evidence_refs"] == [
+            {"call_id": "h1", "role": "verifier_evidence"}]
+        assert public["assessment"]["derived_scope"] == {}
+
+    # A result rendered without a policy keeps its legacy shape, minus the proof records.
+    published, _ = _published_engine_result()
+    legacy = replace(
+        published, assurance_policy=None,
+        vulnerabilities=tuple(replace(v, assessment=None) for v in published.vulnerabilities),
+    )
+    assert legacy.state.summaries[0].sqli_review_records  # populated on the private value
+    assert legacy.state.summaries[0].sqli_chain_records
+    exported = json.loads(render_report_json(legacy))
+    assert "assurance_policy" not in exported and "assurance_binding" not in exported
+    summary = exported["state"]["summaries"][0]
+    assert set(summary) == set(PUBLIC_SUMMARY_FIELDS) - {"final_text"}
+    for dumped in (json.dumps(exported), json.dumps(_serialize_result(legacy))):
+        for private in ("sqli_review_records", "sqli_chain_records", "v-secret", "c0ffee"):
+            assert private not in dumped, private
+
+
 def test_api_result_publishes_assessments_and_keeps_legacy_shape() -> None:
     result = replace(_engine_result(), worker_artifacts={"i1": WorkerExecutionArtifact(
         intent_id="i1", worker_run_id=WORKER, result=_private_run_result(), log_path="",
@@ -1791,8 +2145,6 @@ def test_publication_binds_assessments_and_policy_and_rejects_impossible_pairs()
     for key in ("completed", "objective_outcome", "exit_code", "settlement"):
         doc.pop(key, None)  # this unit checks the assurance data, not the settlement fields
     doc = _tamper(doc, lambda d: None)
-    from base_harness.verdict_tiers import bind_public_assurance
-
     bind_public_assurance(doc)
     _validated(doc)
     validate_public_assurance(doc)
@@ -1838,22 +2190,54 @@ def test_publication_binds_assessments_and_policy_and_rejects_impossible_pairs()
     def drop_binding(d):
         del d["assurance_binding"]
 
+    def state_only(d):  # the reviewed case: state says PASS, the row still says REVIEW
+        d["state"]["findings"][6]["verdict"] = "PASS"
+
+    def state_extra(d):
+        d["state"]["findings"].append(dict(d["state"]["findings"][0]))
+
+    def state_dropped(d):
+        d["state"]["findings"].pop()
+
+    def confirmed_to_zero(d):  # the reviewed case: only the confirmed specialist count
+        d["summary"]["verifier_confirmed_findings"] = 0
+
+    def disputed_to_zero(d):
+        d["summary"]["verifier_disputed_findings"] = 0
+
+    def other_revision(d):
+        d["revision"] = 3
+
     def other_run(d):
         d["run_id"] = "run-2"
 
     for change in (review_as_llm, fail_as_unassessed, to_host_contract, to_not_recorded,
                    drop_assessment, upgrade_consistently, flip_verdict, change_policy,
-                   drop_policy, summary_only, inflate_confirmed, drop_binding):
+                   drop_policy, summary_only, inflate_confirmed, drop_binding, state_only,
+                   state_extra, state_dropped, confirmed_to_zero, disputed_to_zero,
+                   other_revision):
         tampered = _tamper(doc, change)
         with pytest.raises(ValueError):
             _validated(tampered)
+    assert doc["summary"]["verifier_confirmed_findings"] == 2
+    # The initial publication is revision 0 and no other; a later revision states its number.
+    validate_public_assurance(doc, revision=0)
+    with pytest.raises(ValueError):
+        validate_public_assurance(doc, revision=1)
+    later = _tamper(doc, lambda d: d.update(revision=2))
+    bind_public_assurance(later)
+    validate_public_assurance(later, revision=2)
+    with pytest.raises(ValueError):
+        validate_public_assurance(later, revision=0)
+    assert later["assurance_binding"] != doc["assurance_binding"]
     with pytest.raises(ValueError):
         validate_public_assurance(_tamper(doc, other_run))
     # An operator correction republishes the same rows under a new decision: still bound.
     validate_public_assurance(_tamper(doc, lambda d: d.update(settlement={"id": "d-2"})))
     # The decoder refuses the impossible pairs too; it does not rebuild rows independently.
     for change in (review_as_llm, fail_as_unassessed, to_host_contract, drop_assessment,
-                   drop_policy, summary_only):
+                   drop_policy, summary_only, state_only, state_extra, state_dropped,
+                   disputed_to_zero):
         with pytest.raises(ValueError):
             _decode_public_run_result(_tamper(doc, change), "run-1", Path("x"))
 
@@ -1907,6 +2291,29 @@ def test_abbreviated_publication_keeps_the_policy_and_marks_missing_detail(
     }
     assert doc["vulnerabilities"] == [] and json.loads(meta)["finding_detail"] == "unavailable"
     validate_public_assurance(doc)
+
+    # Rehydration keeps the marker, so a re-export does not state the omitted rows as zero.
+    restored = _decode_public_run_result(json.loads(body), "run-1", copy)
+    assert dict(restored.finding_detail) == doc["finding_detail"]
+    assert restored.vulnerabilities == () and restored.assurance_policy == ALL_RESERVED
+    again = json.loads(render_report_json(restored))
+    assert again["finding_detail"] == doc["finding_detail"]
+    assert again["assurance_policy"] == doc["assurance_policy"]
+    assert again["summary"]["confirmed_findings"] is None
+    assert again["summary"]["review_findings"] is None
+    assert not {"verdicts", "by_assurance", "verifier_confirmed_findings",
+                "llm_assessed_failures"} & set(again["summary"])
+    validate_public_assurance(again)
+    markdown = render_report_markdown(restored)
+    assert "기록된 취약점 7건" in markdown and "Finding 상세가 이 게시본에 없습니다" in markdown
+    assert "기록된 취약점이 없습니다" not in markdown
+    assert "- **기록된 취약점:** 미게시" in markdown and "- **기록된 취약점:** 0" not in markdown
+    assert _serialize_result(restored)["finding_detail"] == doc["finding_detail"]
+    # A result with its detail states its counts as before and carries no marker.
+    full = json.loads(render_report_json(result))
+    assert "finding_detail" not in full and full["summary"]["verdicts"]["FAIL"] == 5
+    assert "finding_detail" not in _serialize_result(result)
+
     with pytest.raises(ValueError):  # detail cannot be re-added under the unavailable marker
         validate_public_assurance(_tamper(doc, lambda d: d["finding_detail"].update(
             recorded_vulnerabilities=0)))
@@ -1918,6 +2325,66 @@ def test_abbreviated_publication_keeps_the_policy_and_marks_missing_detail(
     legacy = json.loads(body)
     assert not {"assurance_policy", "finding_detail", "assurance_binding"} & set(legacy)
     assert "finding_detail" not in json.loads(meta)
+
+
+def test_archive_refuses_conflicting_copies_and_a_second_policy(tmp_path: Path) -> None:
+    """RunDB.publish with real SQLite: one finalized verdict per revision, one policy per run."""
+    database = _archive(tmp_path, "run")
+    doc = json.loads(render_report_json(_engine_result()))
+
+    def publish(document: dict, revision: int, previous) -> None:
+        database.publish(
+            "run-1", revision, {"run_id": "run-1", "revision": revision},
+            json.dumps(document).encode(), b"# r\n", previous=previous,
+        )
+
+    def read(revision: int) -> dict:
+        return json.loads(database.report("run-1", "json", revision))
+
+    # The reviewed case: only a state finding is changed, the original binding is kept.
+    conflicting = _tamper(doc, lambda d: d["state"]["findings"][6].update(verdict="PASS"))
+    with pytest.raises(ValueError, match="state findings"):
+        publish(conflicting, 0, None)
+    lowered = _tamper(doc, lambda d: d["summary"].update(verifier_confirmed_findings=0))
+    with pytest.raises(ValueError, match="binding"):
+        publish(lowered, 0, None)
+    assert database.history("run-1") == []
+
+    publish(doc, 0, None)
+    assert read(0)["state"]["findings"][6]["verdict"] == "REVIEW"
+
+    def revision_one(change=lambda d: None) -> dict:
+        document = _tamper(doc, lambda d: d.update(revision=1))
+        change(document)
+        bind_public_assurance(document)  # internally consistent and correctly bound
+        return document
+
+    def other_policy(d):  # the reviewed case: reserved families changed for the same run
+        d["assurance_policy"]["reserved_families"] = []
+        d["summary"]["assurance_policy"]["reserved_families"] = []
+
+    with pytest.raises(ValueError, match="policy"):
+        publish(revision_one(other_policy), 1, 0)
+    # A revision stored under another number than it states, and the initial document again.
+    with pytest.raises(ValueError, match="revision"):
+        publish(_tamper(revision_one(), lambda d: None) | {"revision": 2}, 1, 0)
+    with pytest.raises(ValueError, match="revision"):
+        publish(doc, 1, 0)
+    assert [row["revision"] for row in database.history("run-1")] == [0]
+    # The same policy under the next revision number is published.
+    publish(revision_one(), 1, 0)
+    assert [row["revision"] for row in database.history("run-1")] == [0, 1]
+    assert read(1)["assurance_policy"] == read(0)["assurance_policy"]
+    # A run published without a policy cannot gain one in a later revision either.
+    legacy_db = _archive(tmp_path, "legacy")
+    legacy = json.loads(render_report_json(_engine_result(tiered=False)))
+    legacy_db.publish("run-1", 0, {"run_id": "run-1", "revision": 0},
+                      json.dumps(legacy).encode(), b"# r\n", previous=None)
+    with pytest.raises(ValueError, match="policy"):
+        legacy_db.publish("run-1", 1, {"run_id": "run-1", "revision": 1},
+                          json.dumps(revision_one()).encode(), b"# r\n", previous=0)
+    legacy_db.publish("run-1", 1, {"run_id": "run-1", "revision": 1},
+                      json.dumps(legacy).encode(), b"# r\n", previous=0)
 
 
 def test_archive_refuses_to_publish_an_impossible_pair(tmp_path: Path) -> None:
@@ -2024,7 +2491,35 @@ def test_closed_archive_keeps_tiers_across_published_revisions(tmp_path: Path) -
         doc["summary"]["by_assurance"]["specialist_verifier"]["FAIL"] += 1
         doc["summary"]["llm_assessed_failures"] -= 1
 
-    for number, change in enumerate((impossible_pair, consistent_upgrade)):
+    def state_only(doc):  # state copy contradicts its vulnerability row
+        target = doc["vulnerabilities"][review_index]["finding"]["check"]
+        for finding in doc["state"]["findings"]:
+            if finding["check"] == target:
+                finding["verdict"] = "PASS"
+
+    def summary_copy(doc):  # a summary copy holds a finding the rows do not
+        doc["state"]["summaries"][0]["findings"].append(
+            {"check": "invented", "verdict": "FAIL", "reason_code": "X"})
+
+    def other_policy(doc):  # a correctly bound document under another policy than revision 0
+        families = [] if doc["assurance_policy"]["reserved_families"] else ["sqli"]
+        doc["assurance_policy"]["reserved_families"] = families
+        doc["summary"]["assurance_policy"]["reserved_families"] = list(families)
+        bind_public_assurance(doc)
+
+    def other_revision(doc):  # a correctly bound document stored under another number
+        doc["revision"] = doc["revision"] + 1
+        bind_public_assurance(doc)
+
+    assert head["revision"] > 0 and documents[0].get("revision", 0) == 0
+    for number, (change, refusal) in enumerate((
+        (impossible_pair, "invalid verdict/tier pair"),
+        (consistent_upgrade, "binding|tier summary"),
+        (state_only, "state findings"),
+        (summary_copy, "summary findings"),
+        (other_policy, "policy differs"),
+        (other_revision, "revision it is stored as"),
+    )):
         tampered = tmp_path / f"tampered-{number}" / "run.sqlite3"
         tampered.parent.mkdir()
         with sqlite3.connect(f"file:{copy}?mode=ro", uri=True) as source, \
@@ -2038,5 +2533,5 @@ def test_closed_archive_keeps_tiers_across_published_revisions(tmp_path: Path) -
             change(doc)
             db.execute("UPDATE public_reports SET json=? WHERE revision=?",
                        (json.dumps(doc).encode(), revision))
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=refusal):
             RunDB(tampered).result(run_id)

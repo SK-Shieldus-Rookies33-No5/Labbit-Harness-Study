@@ -18,7 +18,7 @@ from base_harness.types import (
 )
 from base_harness.verdict_tiers import (
     ABSENCE_CONTAINER,
-    impact_is_bound,
+    impact_is_witnessed,
     public_policy,
     read_assurance_tier,
     tier_matrix,
@@ -156,8 +156,9 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
     tiered = result.assurance_policy is not None
     if tiered:
         # Tier-aware runs: an impact is confirmed only when its own assertion has a witness
-        # independent of the reporting prose: the specialist verifier attested that exact
-        # text (the claim digest covers it) and the stored HTTP evidence is linked.
+        # independent of the submitted claim (a verifier proof record stating that impact,
+        # written into the finalized scope by the host) and the stored HTTP evidence is
+        # linked. A digest of the submitted text is not such a witness.
         groups["assessed"] = []
     for vuln in result.vulnerabilities:
         f = vuln.finding
@@ -171,7 +172,8 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
             key = (
                 "assessed"
                 if tiered and not (
-                    impact_is_bound(f, vuln.assessment) and linked_http_evidence(result, vuln)
+                    impact_is_witnessed(f, vuln.assessment)
+                    and linked_http_evidence(result, vuln)
                 )
                 else "confirmed"
             )
@@ -243,6 +245,12 @@ def summarize_findings(result: EngineRunResult) -> FindingsSummary:
     )
 
 
+def detail_unavailable(result: EngineRunResult) -> bool:
+    """Whether this result was restored from a publication that omitted the finding detail."""
+    detail = result.finding_detail
+    return detail is not None and detail.get("available") is False
+
+
 def assurance_tally(result: EngineRunResult) -> dict[str, Any] | None:
     """Tier counts of a tier-aware run; None for a run written before tiers (no new keys).
 
@@ -256,6 +264,13 @@ def assurance_tally(result: EngineRunResult) -> dict[str, Any] | None:
     policy = result.assurance_policy
     if policy is None:
         return None
+    if detail_unavailable(result):
+        # Restored from an abbreviated publication: the rows were recorded but are not here.
+        # No count is stated, so an omitted finding never reads as a known zero.
+        return {
+            "assurance_policy": public_policy(policy),
+            "finding_detail": dict(result.finding_detail or {}),
+        }
     if any(vuln.assessment is None for vuln in result.vulnerabilities):
         raise ValueError("tier-aware result holds a finding without a host assessment")
     matrix = tier_matrix(
@@ -295,6 +310,22 @@ def assurance_header_rows(tally: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Header rows of a tier-aware report. No label starts with a decision-row label."""
     policy = tally["assurance_policy"]
     families = ", ".join(policy["reserved_families"]) or "없음"
+    if (detail := tally.get("finding_detail")) is not None:
+        return [
+            (
+                "검증 등급 정책",
+                f"`{policy['policy_version']}` · 검증기 예약 계열 {families} · "
+                f"계약 모드 {'켜짐' if policy['contract_mode'] else '꺼짐'} · "
+                f"LLM 심사 `{policy['judge_mode']}`",
+            ),
+            (
+                "Finding 상세",
+                "이 게시본에 없음 (판정 집계 미게시) · 기록된 취약점 "
+                f"{detail.get('recorded_vulnerabilities', '?')}건 · 기록된 증거 스냅샷 "
+                f"{detail.get('recorded_evidence_snapshots', '?')}건 · "
+                f"사유 `{detail.get('reason', '')}`",
+            ),
+        ]
     matrix = "; ".join(
         f"`{tier}` " + " · ".join(f"{verdict} {count}" for verdict, count in row.items())
         for tier, row in tally["by_assurance"].items()

@@ -1880,8 +1880,13 @@ class EngineRunResult:
     contract: Mapping[str, Any] | None = None
     # Assurance admission policy of a tier-aware run; None for runs written before tiers.
     assurance_policy: AssurancePolicy | None = None
+    # Set only on a result restored from an abbreviated publication: the finding detail was
+    # recorded by the run but is not in that document (available is False, with counts).
+    finding_detail: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.finding_detail is not None:
+            object.__setattr__(self, "finding_detail", freeze_mapping(self.finding_detail))
         if self.contract is not None:
             object.__setattr__(self, "contract", freeze_mapping(self.contract))
         if self.settlement is not None:

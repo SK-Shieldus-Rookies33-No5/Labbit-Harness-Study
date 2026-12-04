@@ -2323,6 +2323,14 @@ class ExplorationEngine:
                 if closed.is_set():
                     acc.late_events_dropped += 1
                     return
+                if (
+                    self._assurance_policy is not None
+                    and payload.get("event") == EventType.FINDING.value
+                ):
+                    # A worker's finding event states the loop's candidate verdict. In a
+                    # tier-aware run the public stream carries a finding only as finalized:
+                    # the engine emits it after record_findings_and_snapshots below.
+                    return
                 emit(
                     EngineEventType.WORKER_EVENT,
                     round_index=round_index,
@@ -2491,6 +2499,31 @@ class ExplorationEngine:
             created_vulns = acc.record_findings_and_snapshots(
                 item, artifact, revalidator=self._revalidator
             )
+            if self._assurance_policy is not None:
+                # The held finding events, now with the finalized verdict of each occurrence
+                # (the same finding the vulnerability record and every report carry).
+                for vuln in created_vulns:
+                    emit(
+                        EngineEventType.WORKER_EVENT,
+                        round_index=round_index,
+                        intent_id=item.id,
+                        worker_run_id=artifact.worker_run_id,
+                        worker_event={
+                            "run_id": artifact.worker_run_id,
+                            "event": EventType.FINDING.value,
+                            "data": redact_event_data(
+                                {
+                                    "call_id": (
+                                        vuln.assessment.producer_call_id
+                                        if vuln.assessment is not None else ""
+                                    ),
+                                    "vulnerability_id": vuln.vulnerability_id,
+                                    "finding": to_jsonable(vuln.finding),
+                                },
+                                max_str_chars=240,
+                            ),
+                        },
+                    )
             for vuln in created_vulns:
                 emit(
                     EngineEventType.VULNERABILITY_RECORDED,
