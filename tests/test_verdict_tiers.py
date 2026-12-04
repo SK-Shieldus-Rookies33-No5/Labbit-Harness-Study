@@ -704,6 +704,42 @@ def test_final_status_range_is_a_response_witness() -> None:
     })}) == ["collected-worker-1-h2"]
 
 
+def test_a_quoted_directive_value_is_not_absence_wording() -> None:
+    """The reviewed failure: 'none' inside a quoted CSP directive read as a missing header."""
+    value = "script-src 'unsafe-inline'; object-src 'none'"
+    record = _record("h1", headers=[{"name": "Content-Security-Policy", "value": value}])
+    for title, quote in (
+        (f"CSP header declares {value}", value),
+        (f"Content-Security-Policy is {value}", "'unsafe-inline'"),
+        ('CSP header is "default-src none" with unsafe-inline scripts', "'unsafe-inline'"),
+        ("Cache-Control header is no-store only for HTML", value),
+        ("Referrer-Policy header no-referrer-when-downgrade leaks the path", value),
+        ("CSP header allows unsafe-inline; object-src none", value),
+    ):
+        finding = replace(
+            _finding(check="response-hardening", reason_code="HARDENING_GAP",
+                     evidence=(EvidenceRef("h1", field="/response/headers/0/value",
+                                           quote=quote),)),
+            title=title,
+        )
+        admitted = _assess(finding, records={"h1": record})
+        assert (admitted.assurance_tier, admitted.observation_form, admitted.reason_code) == (
+            "llm_assessed", "header_observation", EVIDENCE_ADMITTED), title
+    # The claim's own wording still decides: the same quote under an absence claim.
+    for title in ("No CSP header", "CSP header was not set",
+                  "CSP lacks object-src 'none'", "No object-src 'none' in the CSP header",
+                  "Header X-Frame-Options isn't returned"):
+        finding = replace(
+            _finding(check="response-hardening", reason_code="HARDENING_GAP",
+                     evidence=(EvidenceRef("h1", field="/response/headers/0/value",
+                                           quote=value),)),
+            title=title,
+        )
+        refused = _assess(finding, records={"h1": record})
+        assert (refused.assurance_tier, refused.reason_code) == (
+            "unassessed", ABSENCE_COLLECTION_NOT_CITED), title
+
+
 def test_cited_references_are_accounted_for_by_role() -> None:
     finding = _finding(evidence=(
         EvidenceRef("h1", field="/response/body/text", quote='"card": "4111"'),
@@ -2570,6 +2606,32 @@ def test_detailed_reporter_states_no_counts_for_unavailable_detail(tmp_path: Pat
         assert f"| 판정 | {verdict} | 미게시 |" in markdown
         assert f"| 판정 | {verdict} | 0 |" not in markdown
     assert "| 재검증 | not_run | 미게시 |" in markdown
+    # The reviewed failure: the revision history stated 0 and 0 for this revision. All three
+    # history views state what the run recorded (the marker's counts).
+    (registered,) = RunDB(tmp_path / "detail" / RUN_DB_NAME).history("run-1")
+    assert (registered["revision"], registered["vulnerabilities_count"],
+            registered["evidence_snapshots_count"]) == (revision, 7, 6)
+    (entry,) = doc["revision_history"]
+    assert (entry["vulnerabilities_count"], entry["evidence_snapshots_count"]) == (7, 6)
+    (history_row,) = [line for line in markdown.splitlines()
+                      if line.startswith(f"| {revision} | ")]
+    assert history_row.split(" | ")[2:4] == ["7", "6"]
+    # The abbreviated publication itself registers the recorded counts, not zeros, and a
+    # restored result published again as a summary keeps them.
+    (summary_row,) = database.history("run-1")
+    assert (summary_row["vulnerabilities_count"], summary_row["evidence_snapshots_count"],
+            summary_row["finding_detail"]) == (7, 6, "unavailable")
+    again = _archive(tmp_path, "again")
+    again.publish_summary(restored)
+    (again_row,) = again.history("run-1")
+    assert (again_row["vulnerabilities_count"], again_row["evidence_snapshots_count"]) == (7, 6)
+    assert json.loads(again.report("run-1", "json", 0))["finding_detail"] == doc[
+        "finding_detail"]
+    legacy_db = _archive(tmp_path, "legacy-summary")
+    legacy_db.publish_summary(_engine_result(tiered=False))
+    (legacy_row,) = legacy_db.history("run-1")
+    assert (legacy_row["vulnerabilities_count"], legacy_row["evidence_snapshots_count"]) == (0, 0)
+    assert "finding_detail" not in legacy_row
 
     # Paired case: a result with its detail still states its real counts.
     traffic, publish, read = _detailed(tmp_path, "complete")
@@ -2581,6 +2643,8 @@ def test_detailed_reporter_states_no_counts_for_unavailable_detail(tmp_path: Pat
             ) == (7, 6)
     assert "| 취약점 | 7 |" in markdown and "| 판정 | FAIL | 5 |" in markdown
     assert "미게시" not in markdown
+    (entry,) = doc["revision_history"]
+    assert (entry["vulnerabilities_count"], entry["evidence_snapshots_count"]) == (7, 6)
 
 
 def test_archive_refuses_to_publish_an_impossible_pair(tmp_path: Path) -> None:

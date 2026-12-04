@@ -119,9 +119,12 @@ _HEADER_NAMES = (
 )
 # Words that negate a header: "No CSP header", "CSP header was not set", "isn't sent".
 _NEGATION_WORDS = frozenset({
-    "no", "not", "none", "never", "nor", "isn", "wasn", "aren", "weren", "doesn", "didn",
+    "no", "not", "never", "nor", "isn", "wasn", "aren", "weren", "doesn", "didn",
     "don", "hasn", "omitted", "omits", "omit", "removed", "disabled",
 })
+# A quoted span of a title is a quoted value (a directive such as object-src 'none'), not the
+# claim's own wording. An apostrophe inside a word (isn't) does not open a span.
+_QUOTED_SPAN = re.compile(r"""(?<!\w)'[^'\n]*'(?!\w)|"[^"\n]*\"""")
 # After "not"/"never": the claim is that something is not there.
 _NOT_THERE_WORDS = frozenset({
     "set", "present", "sent", "returned", "included", "configured", "enforced", "found",
@@ -603,16 +606,28 @@ def _absence_collection(finding: Finding) -> frozenset[str] | None:
     only in its title is held to the same rule. A claim that names a header (the word, or a
     known security header) together with an absence or negation word ("No CSP header", "CSP
     header was not set", "without HSTS") needs the headers collection. Any other absence
-    ("missing", "absent", "without", "not set", ...) needs some complete container."""
-    words: list[str] = []
-    for text in (finding.check, finding.reason_code, finding.title or ""):
-        words.extend(_words(text))
-    present = set(words)
-    joined = "".join(words)
-    names_header = bool(present & _HEADER_WORDS) or any(name in joined for name in _HEADER_NAMES)
+    ("missing", "absent", "without", "not set", ...) needs some complete container.
+
+    Only the claim's own wording counts: a value quoted in the title (object-src 'none') or a
+    hyphenated directive or header name (no-store, X-Frame-Options) is not a negation."""
+    # Check name and reason code are identifiers: every word of them is claim wording.
+    wording: list[str] = [*_words(finding.check), *_words(finding.reason_code)]
+    naming: list[str] = list(wording)
+    # The title is prose. A quoted span and a hyphenated token (object-src, no-store,
+    # X-Frame-Options) can name a header but are values or names, not absence wording.
+    for token in _QUOTED_SPAN.sub(" ", finding.title or "").split():
+        naming.extend(_words(token))
+        if "-" not in token.strip("-"):
+            wording.extend(_words(token))
+    naming.extend(_words(finding.title or ""))
+    joined = "".join(naming)
+    names_header = bool(set(naming) & _HEADER_WORDS) or any(
+        name in joined for name in _HEADER_NAMES
+    )
+    present = set(wording)
     absent = bool(present & _ABSENCE_WORDS) or any(
         first in ("not", "never") and second in _NOT_THERE_WORDS
-        for first, second in zip(words, words[1:], strict=False)
+        for first, second in zip(wording, wording[1:], strict=False)
     )
     if names_header and (absent or present & _NEGATION_WORDS):
         return frozenset({"/response/headers", "/response"})

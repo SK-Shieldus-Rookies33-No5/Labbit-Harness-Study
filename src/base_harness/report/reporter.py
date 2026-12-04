@@ -2202,6 +2202,16 @@ class TrafficReporter:
                     )
                 quote_spans[snapshot.snapshot_id] = span
 
+            def recorded_count(key: str, rows: tuple) -> int:
+                # A result restored from an abbreviated publication holds empty lists for
+                # detail it omits; its marker states what the run recorded. The history
+                # (SQLite registration, JSON revision_history, Markdown table) states that
+                # count, never a zero read from the empty list.
+                detail = enriched_result.finding_detail
+                if detail_unavailable(enriched_result) and type(detail.get(key)) is int:
+                    return detail[key]
+                return len(rows)
+
             meta = ReportRevisionMetadata(
                 quote_spans=quote_spans,
                 revision=next_revision,
@@ -2210,8 +2220,12 @@ class TrafficReporter:
                 note=note,
                 json_path="",
                 markdown_path="",
-                vulnerabilities_count=len(enriched_result.vulnerabilities),
-                evidence_snapshots_count=len(enriched_result.evidence_snapshots),
+                vulnerabilities_count=recorded_count(
+                    "recorded_vulnerabilities", enriched_result.vulnerabilities
+                ),
+                evidence_snapshots_count=recorded_count(
+                    "recorded_evidence_snapshots", enriched_result.evidence_snapshots
+                ),
                 added_snapshot_ids=added_snapshot_ids,
                 binding_outcomes=binding_outcomes,
                 vulnerability_outcomes=vulnerability_outcomes,

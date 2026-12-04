@@ -1639,6 +1639,16 @@ class RunDB:
         if self.history(run):
             return
         policy = getattr(result, "assurance_policy", None)
+        # What the run recorded. A result that was itself restored from an abbreviated
+        # publication holds empty lists and carries those counts on its marker.
+        recorded = [len(result.vulnerabilities), len(result.evidence_snapshots)]
+        earlier = getattr(result, "finding_detail", None)
+        if earlier is not None and earlier.get("available") is False:
+            for index, key in enumerate(
+                ("recorded_vulnerabilities", "recorded_evidence_snapshots")
+            ):
+                if type(earlier.get(key)) is int:
+                    recorded[index] = earlier[key]
         tiered = {}
         if policy is not None:
             # A tier-aware run keeps its frozen policy on the abbreviated publication and says
@@ -1650,8 +1660,8 @@ class RunDB:
                 FINDING_DETAIL_KEY: {
                     "available": False,
                     "reason": "terminal_accounting_summary",
-                    "recorded_vulnerabilities": len(result.vulnerabilities),
-                    "recorded_evidence_snapshots": len(result.evidence_snapshots),
+                    "recorded_vulnerabilities": recorded[0],
+                    "recorded_evidence_snapshots": recorded[1],
                 },
             }
         doc = sanitize_output(
@@ -1705,8 +1715,16 @@ class RunDB:
                 "note": "Terminal accounting summary",
                 "vulnerabilities_count": 0,
                 "evidence_snapshots_count": 0,
-                # Counts above describe this document; the detail itself was not published.
-                **({"finding_detail": "unavailable"} if tiered else {}),
+                # A tier-aware run registers what it recorded, with the note that the detail
+                # itself is not in this document; a zero would read as a known-empty result.
+                **(
+                    {
+                        "vulnerabilities_count": recorded[0],
+                        "evidence_snapshots_count": recorded[1],
+                        "finding_detail": "unavailable",
+                    }
+                    if tiered else {}
+                ),
             },
             json.dumps(doc, ensure_ascii=False).encode() + b"\n",
             (
