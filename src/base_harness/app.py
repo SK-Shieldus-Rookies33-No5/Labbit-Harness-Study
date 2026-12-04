@@ -1359,6 +1359,9 @@ class Harness:
         scan_target: str = "",
     ) -> RunOutput:
         """점검 1회를 실행하고 이벤트 로그, HTTP 원본, 보고서를 `out_dir`에 쓴다."""
+        # Resolve the explicit selection before opening any run resource; it raises when the
+        # selected profiles are no longer available.
+        selection = self._selection_profiles()
         if self._custom_tools is None and self._use_http_proxy:
             target_dir = out_dir if out_dir is not None else self._config.log_dir
             run_id = uuid4().hex
@@ -1407,7 +1410,7 @@ class Harness:
                         extra_secrets=self._literal_secrets,
                     ),
                     run_store,
-                    self._selection_profiles(),
+                    selection,
                     scope_to_profiles=True,
                 )
                 return self._run(
@@ -1432,7 +1435,7 @@ class Harness:
                     traffic_store.close()
 
         catalog, executor = _selection_tooling(
-            self._registry, self._executor, self._store, self._selection_profiles(),
+            self._registry, self._executor, self._store, selection,
             scope_to_profiles=True,
         )
         return self._run(
@@ -1588,18 +1591,15 @@ class Harness:
     def _selection_profiles(self) -> Mapping[str, WorkerProfileDefinition] | None:
         """Profiles of the run-level selection, freshly loaded for one direct run.
 
-        None means no selection (legacy: full catalog, every verifier gate) and also covers a
-        custom-tools harness and an unloadable selection (fail closed to the legacy catalog with
-        every gate; the selection error itself surfaces where a snapshot is required).
+        None means no selection (legacy: full catalog, every verifier gate) or a custom-tools
+        harness. An explicit selection that can no longer be loaded raises (fail closed): it
+        never falls back to the full catalog.
         """
         if self._worker_profile_ids is None or self._custom_tools is not None:
             return None
-        try:
-            return worker_profiles.restrict_snapshot(
-                worker_profiles.load_snapshot(), self._worker_profile_ids
-            ).profiles
-        except ValueError:
-            return None
+        return worker_profiles.restrict_snapshot(
+            worker_profiles.load_snapshot(), self._worker_profile_ids
+        ).profiles
 
     def _capability_snapshot(self) -> CapabilitySnapshot:
         """Capability files on disk, limited to the profiles selected for this run.

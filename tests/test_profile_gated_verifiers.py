@@ -326,3 +326,38 @@ def test_one_shot_plan_reporting_follows_the_run_snapshot(tmp_path, monkeypatch)
     _assert_policy_agrees(
         after["catalog"], after["executor"], VerifierRequirements(False, False, False, True)
     )
+
+
+def _remove_profile(monkeypatch, profile_id: str) -> None:
+    """Simulate a selected profile disappearing after Harness construction."""
+    original = load_snapshot()
+    reduced = replace(
+        original,
+        profiles=MappingProxyType(
+            {pid: p for pid, p in original.profiles.items() if pid != profile_id}
+        ),
+    )
+    monkeypatch.setattr(worker_profiles_module, "load_snapshot", lambda **_: reduced)
+
+
+@pytest.mark.parametrize("use_proxy", [False, True], ids=["direct", "proxy"])
+def test_unavailable_explicit_selection_fails_closed(tmp_path, monkeypatch, use_proxy):
+    opened: list[object] = []
+
+    class _RecordingProxy(_StubProxy):
+        def __init__(self, *args, **kwargs) -> None:
+            opened.append(self)
+
+    monkeypatch.setattr(app_module, "HttpForwardProxy", _RecordingProxy)
+    harness = _harness(tmp_path, ("general", "xss_proof"), use_http_proxy=use_proxy)
+    captured = _capture_run(monkeypatch, harness)
+    harness.run("assess", out_dir=tmp_path / "ok")  # valid at first
+    assert len(captured) == 1
+    captured.clear()
+    opened.clear()
+
+    _remove_profile(monkeypatch, "xss_proof")
+    with pytest.raises(ValueError, match="unknown worker profile"):
+        harness.run("assess", out_dir=tmp_path / "gone")
+    assert captured == []  # no catalog or executor ever reached the worker
+    assert opened == []  # and no proxy listener was started for the refused run
