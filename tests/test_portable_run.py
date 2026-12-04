@@ -21,7 +21,8 @@ from base_harness.run_db import NAME, RunDB
 from base_harness.server.api import _RunHttpHandler
 from base_harness.settlement import Criteria, Rule, SettlementStore
 from base_harness.traffic import TrafficStore
-from base_harness.types import ObjectiveSpec
+from base_harness.types import FindingAssessment, ObjectiveSpec, Verdict
+from base_harness.verdict_tiers import bind_public_assurance, claim_digest
 
 
 def scripted(tmp, output="name\nAda\n"):
@@ -95,7 +96,33 @@ def test_portable_standalone_and_live_backup(tmp_path):
             )
             # Inject a purely synthetic reporting subject; no revalidation or query to any target.
             subject = _multi_result([("row", "writer", "/table")], run_id="job")
-            enriched = replace(result, vulnerabilities=subject.vulnerabilities)
+            # The run keeps its one frozen policy in every revision, so the injected row
+            # carries a host assessment bound to it and the state copy holds the same finding;
+            # a tier-aware writer refuses a row it could not have issued.
+            rows = tuple(
+                replace(
+                    row,
+                    assessment=FindingAssessment(
+                        assurance_tier=(
+                            "unassessed" if row.finding.verdict is Verdict.REVIEW
+                            else "llm_assessed"
+                        ),
+                        reason_code="SYNTHETIC_REPORTING_SUBJECT",
+                        producer_kind="model",
+                        producer_tool="report_finding",
+                        producer_call_id="receipt",
+                        worker_run_id=row.worker_run_id,
+                        finding_index=0,
+                        claim_digest=claim_digest(row.finding),
+                    ),
+                )
+                for row in subject.vulnerabilities
+            )
+            enriched = replace(
+                result,
+                vulnerabilities=rows,
+                state=replace(result.state, findings=tuple(row.finding for row in rows)),
+            )
             reporter = TrafficReporter(traffic)
             rev = reporter(
                 enriched,
@@ -245,12 +272,62 @@ def test_process_death_during_publish_preserves_prior_head(tmp_path):
         "import os,sys;from base_harness.run_db import RunDB,publication;"
         "d=RunDB(sys.argv[1]);"
         "\nwith publication(d.path):\n"
-        " d.publish('job',1,{'run_id':'job','revision':1},b'new',b'new',previous=0);"
+        " d.publish('job',1,{'run_id':'job','revision':1},b'{\"new\":1}',b'new',previous=0);"
         " os._exit(17)"
     )
     assert subprocess.run([sys.executable, "-c", code, str(db.path)], cwd=tmp_path).returncode == 17
     assert db.report("job", "markdown") == b"old\n"
     assert [r["revision"] for r in db.history("job")] == [0]
+
+
+def test_correction_refuses_a_head_under_another_policy(tmp_path):
+    """A correction never advances a head that the result reader refuses."""
+    _, manager = scripted(tmp_path)
+    try:
+        result = manager.run(spec(), run_id="job")
+        archive = manager.archive("job")
+        assert result.assurance_policy is not None
+        with TrafficStore(archive.path) as traffic:
+            revision = TrafficReporter(traffic)(
+                result, out_dir=archive.path.parent, auto_discover=False
+            ).revision
+        assert revision == 1
+        original = archive.report("job", "json", 1)
+        store = SettlementStore(archive.path)
+        parent = result.settlement["id"]
+
+        # Revision 1 under another policy than revision 0, internally consistent and bound.
+        doc = json.loads(original)
+        families = [] if doc["assurance_policy"]["reserved_families"] else ["sqli"]
+        doc["assurance_policy"]["reserved_families"] = families
+        doc["summary"]["assurance_policy"]["reserved_families"] = list(families)
+        bind_public_assurance(doc)
+
+        def store_head(body):
+            with closing(sqlite3.connect(archive.path)) as db, db:
+                db.execute("UPDATE public_reports SET json=? WHERE revision=1", (body,))
+
+        store_head(json.dumps(doc).encode())
+        with pytest.raises(ValueError, match="policy differs"):
+            archive.result("job")
+        with pytest.raises(ValueError, match="policy differs"):
+            store.correct("job", parent, reason="operator review", assessment="incomplete")
+        # Nothing was published and the decision ledger did not move.
+        assert archive.summary("job")["latest_revision"] == 1
+        assert [row["revision"] for row in archive.history("job")] == [0, 1]
+        assert store.read("job")["id"] == parent
+
+        # Paired allow case: the head as published is corrected and stays readable.
+        store_head(original)
+        corrected = store.correct(
+            "job", parent, reason="operator review", assessment="incomplete"
+        )
+        assert archive.summary("job")["latest_revision"] == 2
+        restored = archive.result("job")
+        assert restored.settlement["id"] == corrected["current"]
+        assert restored.assurance_policy == result.assurance_policy
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize("unfinished", [False, True])

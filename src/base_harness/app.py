@@ -215,6 +215,7 @@ from base_harness.types import (
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
     WORKER_PROFILE_ID_RE,
+    AssurancePolicy,
     BolaApiCandidate,
     BolaHtmlDocument,
     BolaJsCapture,
@@ -254,6 +255,11 @@ from base_harness.types import (
     redact_event_data,
     require_dispatchable_coverage,
     to_jsonable,
+)
+from base_harness.verdict_tiers import (
+    host_family_for_intent,
+    policy_from_requirements,
+    rebind_assessments,
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
@@ -2676,6 +2682,20 @@ class Harness:
                 raise PermissionRequestDenied("gate_unavailable")
             return True
 
+        # An explicit worker or scan selection gates on the effective (scoped) profiles; with
+        # both omitted every gate stays on whatever is installed.
+        run_gates = verifier_requirements(
+            None
+            if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
+            else snapshot.profiles
+        )
+        # Frozen with the run and published with its report (verdict tiers, assurance-1).
+        # Computed before the assembly branches: every engine this method builds, including the
+        # custom-tool one, admits findings under it.
+        assurance_policy = policy_from_requirements(
+            run_gates, contract_mode=self._contract_catalog is not None
+        )
+
         if self._custom_tools is not None:
             run_store = self._store
 
@@ -2725,6 +2745,7 @@ class Harness:
                 document_hashes=spec.document_hashes,
                 trusted_xss_verifiers=False,
                 trusted_file_download_verifiers=False,
+                assurance_policy=assurance_policy,
                 provider_keys=capture.keys if capture is not None else (),
                 extra_secrets=self._literal_secrets,
                 worker_profile_models=bound_profile_models,
@@ -2732,6 +2753,7 @@ class Harness:
             return _ResourceScopedEngine(
                 planner=planner,
                 worker=worker,
+                assurance_policy=assurance_policy,
                 model_capture=capture,
                 planner_executor=run_executor,
                 permission_gate=lambda requests, mapping=None: permission_gate(
@@ -3123,13 +3145,7 @@ class Harness:
                 run_store,
                 self._config.tools,
                 sqli_binding=run_sqli_binding,
-                # An explicit worker or scan selection gates on the effective (scoped)
-                # profiles; with both omitted every gate stays on whatever is installed.
-                verifier_requirements=verifier_requirements(
-                    None
-                    if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
-                    else snapshot.profiles
-                ),
+                verifier_requirements=run_gates,
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,
@@ -3240,6 +3256,7 @@ class Harness:
             trusted_xss_verifiers=True,
             trusted_file_download_verifiers=True,
             contract_admission=self._contract_catalog is not None,
+            assurance_policy=assurance_policy,
             sqli_binding=worker_sqli_binding,
         )
         contract_traffic: dict[str, TrafficStore] = {}
@@ -3348,6 +3365,7 @@ class Harness:
                 ContractRunner(self._contract_catalog, read_contract_rows)
                 if self._contract_catalog is not None else None
             ),
+            assurance_policy=assurance_policy,
         )
 
 
@@ -3386,7 +3404,11 @@ class _ResourceScopedEngine(ExplorationEngine):
         permission_approval_mode: str = "interactive",
         model_capture: ExchangeCapture | None = None,
         contract_runner: ContractRunner | None = None,
+        assurance_policy: AssurancePolicy,
     ) -> None:
+        if not isinstance(assurance_policy, AssurancePolicy):
+            # Every engine the application assembles is tier-aware; there is no legacy default.
+            raise TypeError("an application engine requires its frozen assurance policy")
         super().__init__(
             planner,
             worker,
@@ -3400,6 +3422,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             permission_approval_mode=permission_approval_mode,
             model_capture=model_capture,
             contract_runner=contract_runner,
+            assurance_policy=assurance_policy,
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
@@ -3813,6 +3836,8 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
         final_text=text(result.final_text),
         findings=findings,
         error=text(result.error),
+        # Masking is a host rewrite of the stored claim: carry each assessment's binding over.
+        assessments=rebind_assessments(result.findings, findings, result.assessments),
     )
 
 
@@ -4081,6 +4106,7 @@ class _LoopIntentWorker:
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
         contract_admission: bool = False,
+        assurance_policy: AssurancePolicy | None = None,
         provider_keys: Sequence[str] = (),
         extra_secrets: Callable[[], Sequence[str]] | None = None,
         source_pin_callback: Callable[[str, str, str], None] | None = None,
@@ -4124,6 +4150,7 @@ class _LoopIntentWorker:
         self._trusted_xss_verifiers = trusted_xss_verifiers
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
         self._contract_admission = contract_admission
+        self._assurance_policy = assurance_policy
         self._sqli_binding = sqli_binding
         self._provider_keys = provider_keys
         self._extra_secrets = extra_secrets
@@ -4345,6 +4372,10 @@ class _LoopIntentWorker:
                     enable_budget_warnings=True,
                     enable_wrapup=True,
                     contract_admission=self._contract_admission,
+                    assurance_policy=self._assurance_policy,
+                    evidence_lookup=(
+                        lambda call_id: self._store.record(worker_run_id, call_id)
+                    ),
                 )
                 result = _mask_worker_result(
                     loop.run(
@@ -4352,6 +4383,14 @@ class _LoopIntentWorker:
                         run_id=worker_run_id,
                         capability_digest=self._snapshot.digest,
                         boundary=worker_boundary,
+                        # Family of the host-assigned work (profile, selected candidate,
+                        # declared chain): a renamed check cannot leave its family.
+                        host_family=host_family_for_intent(
+                            profile_id=intent.profile_id,
+                            candidate_id=intent.candidate_id,
+                            bola_candidate_id=intent.bola_candidate_id,
+                            xss_chain=intent.xss_chain,
+                        ),
                     ),
                     known_secrets(),
                 )
@@ -4396,6 +4435,7 @@ class _LoopIntentWorker:
                 verified_file_download_executions=(),
                 verified_sqli_executions=(),
                 attested_sqli_reviews=(),
+                assessments=(),
                 error="document_worker_failed" if result.error else "",
             )
             sink.records.clear()

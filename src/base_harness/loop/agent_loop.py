@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -32,9 +32,11 @@ from base_harness.protocols import (
 )
 from base_harness.redaction import fence_untrusted
 from base_harness.types import (
+    AssurancePolicy,
     AttestedSqliReview,
     EventType,
     Finding,
+    FindingAssessment,
     FinishReason,
     Message,
     ModelResponse,
@@ -50,6 +52,7 @@ from base_harness.types import (
     VerifiedSqliExecution,
     VerifiedXssExecution,
 )
+from base_harness.verdict_tiers import assess_finding, claim_digest, effective_finding
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
@@ -141,6 +144,8 @@ class _RunState:
     messages: list[Message]
     scan_check: str = ""
     scan_target: str = ""
+    # Specialist family of the host-assigned work (verdict_tiers.host_family_for_intent).
+    host_family: str = ""
     steps: int = 0
     tool_calls: int = 0
     findings: list[Finding] = field(default_factory=list)
@@ -150,6 +155,7 @@ class _RunState:
     verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
     verified_sqli_executions: list[VerifiedSqliExecution] = field(default_factory=list)
     attested_sqli_reviews: list[AttestedSqliReview] = field(default_factory=list)
+    assessments: list[FindingAssessment] = field(default_factory=list)
     verified_file_download_executions: list[VerifiedFileDownloadExecution] = field(
         default_factory=list
     )
@@ -193,8 +199,14 @@ class AgentLoop:
         enable_budget_warnings: bool = False,
         enable_wrapup: bool = False,
         contract_admission: bool = False,
+        assurance_policy: AssurancePolicy | None = None,
+        evidence_lookup: Callable[[str], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self._model = model
+        # Tier-aware runs: every tool-returned finding gets a host assessment (default deny).
+        # `evidence_lookup` reads this worker's stored transaction for a call ID.
+        self._assurance_policy = assurance_policy
+        self._evidence_lookup = evidence_lookup
         # Contract mode: worker-authored PASS/FAIL from report_finding/api_verify_* is REVIEW.
         self._contract_admission = contract_admission
         self._catalog = catalog
@@ -221,6 +233,7 @@ class AgentLoop:
         scan_check: str = "",
         scan_target: str = "",
         boundary: str | None = None,
+        host_family: str = "",
     ) -> RunResult:
         """모델·도구 실패를 결과에 담고 실행 종료 이벤트를 남긴다."""
         if boundary is not None and (
@@ -236,6 +249,7 @@ class AgentLoop:
             run_id=run_id if run_id is not None else uuid4().hex,
             scan_check=scan_check,
             scan_target=scan_target,
+            host_family=host_family,
             boundary=boundary if boundary is not None else uuid4().hex[:16],
             messages=[
                 Message(role="system", content=self._system_prompt),
@@ -786,11 +800,14 @@ class AgentLoop:
             )
         self._inspect_output(state, call, result)
         for finding in result.findings:
+            proposed = finding
             if self._contract_admission:
                 finding = admit_worker_finding(call.name, finding)
+            attested = False
             if self._trusted_xss_verifiers and self._verified_xss_execution(
                 state, call, result, finding
             ):
+                attested = True
                 state.verified_xss_executions.append(
                     VerifiedXssExecution(
                         verifier_call_id=call.id,
@@ -802,6 +819,9 @@ class AgentLoop:
             if self._trusted_file_download_verifiers and self._verified_file_download_execution(
                 state, call, result, finding
             ):
+                # The settlement record is unchanged; the badge also needs the call order the
+                # per-finding settlement predicate requires.
+                attested = self._file_download_order_ok(state, call.arguments["transaction_ids"])
                 state.verified_file_download_executions.append(
                     VerifiedFileDownloadExecution(
                         verifier_call_id=call.id,
@@ -810,15 +830,66 @@ class AgentLoop:
                     )
                 )
             if self._trusted_sqli_verifier is not None:
-                self._attest_sqli(state, call, result, finding)
+                attested = self._attest_sqli(state, call, result, finding) or attested
+            published = finding
+            if self._assurance_policy is not None:
+                # The worker's finding stays the private settlement input. The event carries the
+                # finding as assessed here, which is final for a single-worker scan. Under the
+                # engine it is a candidate: the engine holds this event back, finalizes the
+                # finding against the accepted artifact (it can only keep or lower it) and
+                # emits the finalized finding itself.
+                assessment = assess_finding(
+                    proposed,
+                    policy=self._assurance_policy,
+                    producer_tool=call.name,
+                    producer_call_id=call.id,
+                    worker_run_id=state.run_id,
+                    finding_index=len(state.findings),
+                    host_check=state.scan_check,
+                    host_family=state.host_family,
+                    verifier_attested=attested,
+                    # A finding carried on an error, blocked, timed-out or synthetic output,
+                    # or on a result that is not this call's own, is never admitted.
+                    producer_succeeded=(
+                        result.status is ToolStatus.OK
+                        and not result.synthetic
+                        and result.call_id == call.id
+                        and result.name == call.name
+                    ),
+                    successful_calls=state.successful_tool_names,
+                    evidence_lookup=self._evidence_lookup,
+                )
+                if finding is not proposed:
+                    # Contract admission already rewrote the stored finding; bind to that one.
+                    assessment = replace(assessment, claim_digest=claim_digest(finding))
+                state.assessments.append(assessment)
+                published = effective_finding(finding, assessment)
             state.findings.append(finding)
-            self._sink.emit(EventType.FINDING, call_id=call.id, finding=finding)
+            self._sink.emit(EventType.FINDING, call_id=call.id, finding=published)
         return result
+
+    @staticmethod
+    def _file_download_order_ok(state: _RunState, ids: list[str]) -> bool:
+        """The call order settlement requires of an attested download chain: baseline before
+        a candidate finder, the finder before a plan, every later probe after that plan."""
+        names = list(state.successful_tool_names.items())
+        positions = {call_id: index for index, (call_id, _name) in enumerate(names)}
+        finders = [i for i, (_c, name) in enumerate(names)
+                   if name == "file_download_find_candidates"]
+        plans = [i for i, (_c, name) in enumerate(names) if name == "file_download_plan"]
+        return all(call_id in positions for call_id in ids) and any(
+            finder < plan
+            and positions[ids[0]] < finder
+            and all(positions[call_id] > plan for call_id in ids[1:])
+            for finder in finders for plan in plans
+        )
 
     def _attest_sqli(
         self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
-    ) -> None:
-        """Record a code-owned sqli_verify execution (L0..L6) or an attested REVIEW."""
+    ) -> bool:
+        """Record a code-owned sqli_verify execution (L0..L6) or an attested REVIEW.
+
+        True when either record was made for this finding's outcome."""
         args = call.arguments
         if (
             result.dispatched_spec is not self._trusted_sqli_verifier  # L0
@@ -835,7 +906,7 @@ class AgentLoop:
             or len(result.findings) != 1
             or finding.check != "sqli"
         ):
-            return
+            return False
         ids = args["transaction_ids"]
         if (
             not isinstance(ids, list)
@@ -846,12 +917,12 @@ class AgentLoop:
             )
             or [ref.call_id for ref in finding.evidence] != ids  # L4 (REVIEW: same order)
         ):
-            return
+            return False
         try:
             if json.loads(result.content) != json.loads(json.dumps(asdict(finding))):  # L6
-                return
+                return False
         except (TypeError, ValueError):
-            return
+            return False
         index = len(state.findings)
         if (
             not finding.missing_evidence  # L3
@@ -867,7 +938,8 @@ class AgentLoop:
                     evidence_call_ids=tuple(ids),
                 )
             )
-        elif (
+            return True
+        if (
             ids
             and finding.verdict is Verdict.REVIEW
             and finding.reason_code in _SQLI_REOPENING_REVIEW_CODES
@@ -881,6 +953,8 @@ class AgentLoop:
                     evidence_call_ids=tuple(ids),
                 )
             )
+            return True
+        return False
 
     @staticmethod
     def _verified_file_download_execution(
@@ -1055,6 +1129,7 @@ class AgentLoop:
             verified_file_download_executions=tuple(state.verified_file_download_executions),
             verified_sqli_executions=tuple(state.verified_sqli_executions),
             attested_sqli_reviews=tuple(state.attested_sqli_reviews),
+            assessments=tuple(state.assessments),
         )
         self._sink.emit(
             EventType.RUN_END,

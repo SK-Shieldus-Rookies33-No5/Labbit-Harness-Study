@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from base_harness.types import (
     EngineRunResult,
@@ -14,6 +15,13 @@ from base_harness.types import (
     Verdict,
     VulnerabilityRecord,
     freeze_mapping,
+)
+from base_harness.verdict_tiers import (
+    ABSENCE_CONTAINER,
+    impact_is_witnessed,
+    public_policy,
+    read_assurance_tier,
+    tier_matrix,
 )
 
 FAIL_TALLY_LABEL = "FAIL 판정 수 (Finding verdict 집계)"
@@ -145,6 +153,13 @@ def planner_diagnostic_rows(result: EngineRunResult) -> list[tuple[str, str | in
 
 def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
     groups: dict[str, list[dict[str, str]]] = {"confirmed": [], "potential": []}
+    tiered = result.assurance_policy is not None
+    if tiered:
+        # Tier-aware runs: an impact is confirmed only when its own assertion has a witness
+        # independent of the submitted claim (a verifier proof record stating that impact,
+        # written into the finalized scope by the host) and the stored HTTP evidence is
+        # linked. A digest of the submitted text is not such a witness.
+        groups["assessed"] = []
     for vuln in result.vulnerabilities:
         f = vuln.finding
         entry = {"vulnerability_id": vuln.vulnerability_id, "target": f.target}
@@ -154,7 +169,15 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
                 RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE
             )
         ):
-            groups["confirmed"].append({
+            key = (
+                "assessed"
+                if tiered and not (
+                    impact_is_witnessed(f, vuln.assessment)
+                    and linked_http_evidence(result, vuln)
+                )
+                else "confirmed"
+            )
+            groups[key].append({
                 **entry, "impact": f.confirmed_impact,
                 "evidence_refs": ", ".join(ref.call_id for ref in f.evidence),
             })
@@ -166,7 +189,13 @@ def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:
 def impact_lines(result: EngineRunResult, cell: Callable[[str], str]) -> list[str]:
     groups = impact_scope(result)
     lines = []
-    for key, label in (("confirmed", "확인된 영향 범위"), ("potential", "그 외 가능성 (미확인)")):
+    for key, label in (
+        ("confirmed", "확인된 영향 범위"),
+        ("assessed", "평가된 영향 (미확정)"),
+        ("potential", "그 외 가능성 (미확인)"),
+    ):
+        if key not in groups:
+            continue
         lines.extend(["", f"## {label}", ""])
         for item in groups[key]:
             refs = f" (근거: {cell(item['evidence_refs'])})" if "evidence_refs" in item else ""
@@ -214,3 +243,140 @@ def summarize_findings(result: EngineRunResult) -> FindingsSummary:
             work.reason == "authentication_failed" for work in result.incomplete_work
         ),
     )
+
+
+def detail_unavailable(result: EngineRunResult) -> bool:
+    """Whether this result was restored from a publication that omitted the finding detail."""
+    detail = result.finding_detail
+    return detail is not None and detail.get("available") is False
+
+
+def assurance_tally(result: EngineRunResult) -> dict[str, Any] | None:
+    """Tier counts of a tier-aware run; None for a run written before tiers (no new keys).
+
+    `confirmed_findings` keeps its legacy meaning (every FAIL verdict). `by_assurance` is the
+    finding-tier x verdict matrix over exactly the four issued tiers; its cells sum to the
+    number of finding rows. The reader-only `not_recorded` state is never written: a
+    tier-aware result whose record has no assessment, or an impossible verdict/tier pair, is
+    refused. Contract items are not finding rows and are counted only under
+    `summary.contract`.
+    """
+    policy = result.assurance_policy
+    if policy is None:
+        return None
+    if detail_unavailable(result):
+        # Restored from an abbreviated publication: the rows were recorded but are not here.
+        # No count is stated, so an omitted finding never reads as a known zero.
+        return {
+            "assurance_policy": public_policy(policy),
+            "finding_detail": dict(result.finding_detail or {}),
+        }
+    if any(vuln.assessment is None for vuln in result.vulnerabilities):
+        raise ValueError("tier-aware result holds a finding without a host assessment")
+    matrix = tier_matrix(
+        (vuln.assessment.assurance_tier, vuln.finding.verdict.value)
+        for vuln in result.vulnerabilities
+    )
+    confirmed = disputed = llm_failures = 0
+    for vuln in result.vulnerabilities:
+        tier = read_assurance_tier(vuln)
+        if vuln.finding.verdict is not Verdict.FAIL:
+            continue
+        if tier == "specialist_verifier":
+            if vuln.revalidation_status in _DISPUTED:
+                disputed += 1
+            elif linked_http_evidence(result, vuln):
+                confirmed += 1
+        elif tier == "llm_assessed":
+            llm_failures += 1
+    return {
+        "by_assurance": matrix,
+        "verifier_confirmed_findings": confirmed,
+        "verifier_disputed_findings": disputed,
+        "llm_assessed_failures": llm_failures,
+        "assurance_policy": public_policy(policy),
+    }
+
+
+_DISPUTED = (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
+
+
+def assurance_badge(vuln: VulnerabilityRecord) -> str:
+    """Verdict and tier side by side, e.g. `FAIL · specialist_verifier`."""
+    return f"{vuln.finding.verdict.value} · {read_assurance_tier(vuln)}"
+
+
+def assurance_header_rows(tally: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """Header rows of a tier-aware report. No label starts with a decision-row label."""
+    policy = tally["assurance_policy"]
+    families = ", ".join(policy["reserved_families"]) or "없음"
+    if (detail := tally.get("finding_detail")) is not None:
+        return [
+            (
+                "검증 등급 정책",
+                f"`{policy['policy_version']}` · 검증기 예약 계열 {families} · "
+                f"계약 모드 {'켜짐' if policy['contract_mode'] else '꺼짐'} · "
+                f"LLM 심사 `{policy['judge_mode']}`",
+            ),
+            (
+                "Finding 상세",
+                "이 게시본에 없음 (판정 집계 미게시) · 기록된 취약점 "
+                f"{detail.get('recorded_vulnerabilities', '?')}건 · 기록된 증거 스냅샷 "
+                f"{detail.get('recorded_evidence_snapshots', '?')}건 · "
+                f"사유 `{detail.get('reason', '')}`",
+            ),
+        ]
+    matrix = "; ".join(
+        f"`{tier}` " + " · ".join(f"{verdict} {count}" for verdict, count in row.items())
+        for tier, row in tally["by_assurance"].items()
+    )
+    return [
+        (
+            "검증 등급 정책",
+            f"`{policy['policy_version']}` · 검증기 예약 계열 {families} · "
+            f"계약 모드 {'켜짐' if policy['contract_mode'] else '꺼짐'} · "
+            f"LLM 심사 `{policy['judge_mode']}`",
+        ),
+        ("검증 등급별 Finding", matrix),
+        ("검증기 확인 FAIL", str(tally["verifier_confirmed_findings"])),
+        ("검증기 이의 FAIL (재검증 반박·불확정)", str(tally["verifier_disputed_findings"])),
+        ("LLM 평가 FAIL (검증기 미확인)", str(tally["llm_assessed_failures"])),
+        (
+            "검증 등급 무결성",
+            "등급은 판정과 같은 게시 기록에 담기며 판정과 같은 무결성을 가집니다.",
+        ),
+    ]
+
+
+def assessment_detail_lines(vuln: VulnerabilityRecord, cell: Callable[[str], str]) -> list[str]:
+    """Indented detail lines of one finding row in a tier-aware report."""
+    assessment = vuln.assessment
+    if assessment is None:
+        return ["판정 등급 미기록 (`not_recorded`)"]
+    lines = [
+        f"검증 등급: `{assessment.assurance_tier}` · 생산자 `{assessment.producer_kind}` "
+        f"(`{cell(assessment.producer_tool)}`) · 호스트 사유 `{cell(assessment.reason_code)}`"
+    ]
+    if vuln.finding.verdict is Verdict.REVIEW:
+        lines.append("REVIEW: 판정 없음 · 추가 확인 필요")
+    if assessment.proposed_verdict:
+        lines.append(f"제안 판정: `{assessment.proposed_verdict}` (호스트 미채택)")
+    if assessment.observation_form:
+        absence = (
+            " · 부재 주장 · 호스트 미검증"
+            if assessment.observation_form == ABSENCE_CONTAINER else ""
+        )
+        lines.append(f"관측 형태: `{assessment.observation_form}`{absence}")
+    anchors = assessment.derived_scope.get("anchors") or ()
+    if anchors:
+        # The opaque context handle tells two authorized contexts on one resource apart.
+        scope = "; ".join(
+            cell(
+                f"{a.get('method', '')} {a.get('origin', '')}{a.get('path', '')}".strip()
+                + (f" [문맥 {a['context_ref']}]" if a.get("context_ref") else "")
+            )
+            for a in anchors
+        )
+        claim = assessment.derived_scope.get("claim_scope", "")
+        lines.append(f"호스트 도출 범위: {scope}" + (f" (`{cell(claim)}`)" if claim else ""))
+    return lines

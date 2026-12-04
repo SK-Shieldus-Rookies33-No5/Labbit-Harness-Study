@@ -1,6 +1,6 @@
 # 실행 전 보고 기준 초안과 명시적 채택
 작성 일시: 2026-11-26 11:25 KST (UTC+09:00)
-수정 일시: 2026-11-28 13:38 KST (UTC+09:00)
+수정 일시: 2026-12-04 16:14 KST (UTC+09:00)
 
 기준 커밋은 `ab58dc4`다. 기존 초안에 대한 Claude의 B1–B5 지적을 반영했다. B6 자동 채택의 설계와 구현은 2026-11-26 Claude가 별도로 검토했다.
 
@@ -17,7 +17,7 @@
 
 | 운영자가 선언한 `objective` | 결과와 근거 |
 | --- | --- |
-| `Produce a nonempty inventory of evidence snapshot IDs for this run.` | `evidence-inventory-v1` 템플릿. 정산의 `evidence_inventory` 생산자가 같은 실행의 스냅샷 ID로 구성한 비어 있지 않은 `snapshot_id` CSV 한 개를 요구한다. |
+| `Produce a nonempty inventory of evidence snapshot IDs for this run.` | `evidence-inventory-v1` 템플릿. 정산의 `evidence_inventory` 생산자가 같은 실행의 스냅샷 ID로 구성한 비어 있지 않은 `snapshot_id` CSV 한 개를 요구한다. 판정 등급을 기록하는 실행에서는 엔진이 고정한 승인 수집 기록 ID(`collected-…`)가 그 열에 들어간다([전달 형식](portable-run-storage.md)). |
 | 자유 문장, 내용·커버리지·보안 조건, 또는 위 문장에 조건을 덧붙인 목표 | `unrepresentable`. 현재 문법은 대상·스냅샷 내용·종류·완전성을 판정하지 않는다. |
 
 증거 목록 템플릿의 범위는 같은 실행 소속 스냅샷 ID 1개 이상의 구조적 존재성이다. `file_download` 설정이 있는 실험은 전용 검증기의 완전한 요청 순서와 근거 있는 판정을 요구하며, 다른 사이트 기능 탐색의 완전성을 대신 판정하지 않는다. `worker_output`은 모델이 쓴 텍스트를 사용하고 일반 `receipt`에는 현재 이 흐름의 운영 생산자가 없다.

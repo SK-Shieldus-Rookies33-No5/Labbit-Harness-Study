@@ -799,6 +799,15 @@ class TransactionStore:
         with self._lock:
             return list(self._runs.get(run_id, {}))
 
+    def record(self, run_id: str, transaction_id: str) -> Record | None:
+        """Masked copy of one of this run's own captures (never a cross-worker reference)."""
+        extra_secrets = self._current_extra_secrets()
+        with self._lock:
+            record = self._runs.get(run_id, {}).get(transaction_id)
+        if record is None:
+            return None
+        return public_transaction(record, run_id, extra_secrets=extra_secrets)
+
     def records(self, run_id: str) -> dict[str, Record]:
         """실행의 마스킹된 트랜잭션 사본을 반환한다."""
         extra_secrets = self._current_extra_secrets()

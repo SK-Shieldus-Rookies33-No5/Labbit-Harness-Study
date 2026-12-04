@@ -61,6 +61,9 @@ class _ManagedRun:
     error: str = ""
     future: Future[None] | None = None
     engine_setup: Callable[[ExplorationEngine], None] | None = field(default=None, repr=False)
+    # Frozen assurance policy of the engine built for this run (None before it is built and
+    # for a legacy engine). Kept so a terminal summary still says the run is tier-aware.
+    assurance_policy: Any | None = None
 
     def __post_init__(self) -> None:
         self.state = ExplorationState(run_id=self.run_id)

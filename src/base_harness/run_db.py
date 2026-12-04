@@ -158,6 +158,41 @@ def _validate_json_verdict(doc, decision, outcome):
             embedded.get(key) != decision.get(key) for key in _VERDICT_KEYS
         ):
             raise ValueError("embedded settlement does not match the selected decision")
+    # Wherever the selected verdict is verified, so is the assurance data stated beside it.
+    _validate_json_assurance(doc)
+
+
+def _validate_json_assurance(doc, *, check_binding=True, revision=None):
+    """Reject impossible verdict/tier pairs, state or summary copies that contradict the
+    finding rows, an inconsistent tier summary, a broken assurance binding and (when the
+    caller names the stored revision) a document that is another revision.
+
+    A historical publication carries no assurance data and passes unchanged."""
+    from base_harness.verdict_tiers import validate_public_assurance
+
+    validate_public_assurance(doc, check_binding=check_binding, revision=revision)
+
+
+def _validate_run_policy(db, doc, revision):
+    """One frozen policy per run: a revision cannot state another policy than the earliest
+    revision the archive holds (0 for an engine run, 1 for a reporter-only archive).
+
+    Covers a changed policy (other reserved families), a policy added to a run published
+    without one, and a policy dropped from a tier-aware run."""
+    row = db.execute(
+        "SELECT json FROM public_reports WHERE revision<? ORDER BY revision ASC LIMIT 1",
+        (revision,),
+    ).fetchone()
+    if row is None:
+        return
+    try:
+        first = json.loads(row[0])
+    except ValueError:
+        first = None
+    initial = first.get("assurance_policy") if isinstance(first, dict) else None
+    current = doc.get("assurance_policy") if isinstance(doc, dict) else None
+    if initial != current:
+        raise ValueError("assurance policy differs from the policy the run was published with")
 
 
 def _validate_markdown_verdict(content, decision, outcome):
@@ -993,6 +1028,10 @@ def publish_correction(db, run, decision):
     ):
         raise ValueError("correction objective_outcome does not match its assessment")
     replaces_correction = "operator_correction" in doc
+    # The head's assurance data must be intact, and under the run's one policy, before it is
+    # carried into a new revision: a correction never advances a head a reader would refuse.
+    _validate_json_assurance(doc, revision=n)
+    _validate_run_policy(db, doc, n)
     revision = n + 1
     if revision > 9999:
         raise ValueError("report revision limit reached")
@@ -1020,6 +1059,11 @@ def publish_correction(db, run, decision):
     if isinstance(doc.get("revision_history"), list):
         doc["revision_history"].append(meta.copy())
     doc["note"] = meta["note"]
+    if doc.get("assurance_policy") is not None:
+        # Same rows, policy and counts under the new revision number: bind them to it.
+        from base_harness.verdict_tiers import bind_public_assurance
+
+        bind_public_assurance(doc)
     lines = old_md.decode().splitlines()
     if replaces_correction:
         marker = f"## 운영자 정정 · {n}"
@@ -1109,6 +1153,9 @@ def _decode_public_run_result(doc, run, path):
 
     if doc["run_id"] != run:
         raise ValueError("wrong report run")
+    # The decoder never rebuilds a finding and its assessment independently of each other.
+    # The binding itself is checked by the callers, against the settlement the bytes embed.
+    _validate_json_assurance(doc, check_binding=False)
     for row in doc["state"].get("summaries", []):
         row.setdefault("final_text", "")
     doc.update(
@@ -1541,8 +1588,11 @@ class RunDB:
         if not 0 <= revision <= 9999 or meta["revision"] != revision or meta["run_id"] != run:
             raise ValueError("invalid revision metadata")
         record = _bounded(json.dumps(meta, ensure_ascii=False).encode(), MAX_EVENT)
+        doc = json.loads(json_bytes)
+        _validate_json_assurance(doc, revision=revision)
         with self._v2_write() as db:
             self.identity(db, run)
+            _validate_run_policy(db, doc, revision)
             (head,) = db.execute("SELECT head FROM archive").fetchone()
             if head != previous or (head is not None and revision != head + 1):
                 raise ValueError("report head changed; revision not published")
@@ -1588,6 +1638,32 @@ class RunDB:
         run = result.run_id
         if self.history(run):
             return
+        policy = getattr(result, "assurance_policy", None)
+        # What the run recorded. A result that was itself restored from an abbreviated
+        # publication holds empty lists and carries those counts on its marker.
+        recorded = [len(result.vulnerabilities), len(result.evidence_snapshots)]
+        earlier = getattr(result, "finding_detail", None)
+        if earlier is not None and earlier.get("available") is False:
+            for index, key in enumerate(
+                ("recorded_vulnerabilities", "recorded_evidence_snapshots")
+            ):
+                if type(earlier.get(key)) is int:
+                    recorded[index] = earlier[key]
+        tiered = {}
+        if policy is not None:
+            # A tier-aware run keeps its frozen policy on the abbreviated publication and says
+            # that the finding detail is not in this document, with the counts it leaves out.
+            from base_harness.verdict_tiers import FINDING_DETAIL_KEY, public_policy
+
+            tiered = {
+                "assurance_policy": public_policy(policy),
+                FINDING_DETAIL_KEY: {
+                    "available": False,
+                    "reason": "terminal_accounting_summary",
+                    "recorded_vulnerabilities": recorded[0],
+                    "recorded_evidence_snapshots": recorded[1],
+                },
+            }
         doc = sanitize_output(
             {
                 "schema_version": "base-harness-export-1",
@@ -1606,8 +1682,13 @@ class RunDB:
                 "started_at": result.started_at,
                 "ended_at": result.ended_at,
                 "error": result.error,
+                **tiered,
             }
         )
+        if tiered:
+            from base_harness.verdict_tiers import bind_public_assurance
+
+            bind_public_assurance(doc)
         diagnostics = []
         for key in ("rounds_started", "rounds_decided"):
             if key in doc:
@@ -1634,6 +1715,16 @@ class RunDB:
                 "note": "Terminal accounting summary",
                 "vulnerabilities_count": 0,
                 "evidence_snapshots_count": 0,
+                # A tier-aware run registers what it recorded, with the note that the detail
+                # itself is not in this document; a zero would read as a known-empty result.
+                **(
+                    {
+                        "vulnerabilities_count": recorded[0],
+                        "evidence_snapshots_count": recorded[1],
+                        "finding_detail": "unavailable",
+                    }
+                    if tiered else {}
+                ),
             },
             json.dumps(doc, ensure_ascii=False).encode() + b"\n",
             (
@@ -1893,7 +1984,7 @@ class RunDB:
                 db.execute("BEGIN")
             self.identity(db, run)
             row = db.execute(
-                "SELECT CASE WHEN length(json)<=? THEN json END, revision=head "
+                "SELECT CASE WHEN length(json)<=? THEN json END, revision=head, revision "
                 "FROM public_reports, archive WHERE revision=coalesce(?,head)",
                 (MAX_REPORT, revision),
             ).fetchone()
@@ -1907,6 +1998,8 @@ class RunDB:
                 raise ValueError("report exceeds read limit")
             validate_revision_traffic_schema(db)
             doc = json.loads(row[0])
+            _validate_json_assurance(doc, revision=row[2])
+            _validate_run_policy(db, doc, row[2])
             ref = (doc.get("settlement") or {}).get("id")
             decision = db.execute(
                 "SELECT body FROM decisions WHERE run=? AND id=CASE WHEN ? THEN "

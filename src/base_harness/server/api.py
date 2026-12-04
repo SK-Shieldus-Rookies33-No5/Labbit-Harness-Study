@@ -69,6 +69,12 @@ from base_harness.types import (
     redact_event_data,
     to_jsonable,
 )
+from base_harness.verdict_tiers import (
+    public_artifacts_view,
+    public_result_view,
+    public_state_view,
+    public_vulnerabilities_view,
+)
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -233,14 +239,11 @@ def _serialize_snapshot(snap: RunSnapshot) -> dict[str, Any]:
 
 
 def _serialize_result(result: EngineRunResult) -> dict[str, Any]:
-    payload = _sanitize_json(result, strip_paths=True)
+    # Built from explicit public field lists (result, state, summaries, artifacts): verifier
+    # attestations, loop-stage assessments, derived proof records and any field added later
+    # stay private unless listed in `verdict_tiers`.
+    payload = sanitize_output(public_result_view(to_jsonable(result)), redact_paths=True)
     assert isinstance(payload, dict)
-    for artifact in payload.get("worker_artifacts", {}).values():
-        if isinstance(artifact, dict) and isinstance(artifact.get("result"), dict):
-            artifact["result"].pop("verified_xss_executions", None)
-            artifact["result"].pop("verified_file_download_executions", None)
-            artifact["result"].pop("verified_sqli_executions", None)
-            artifact["result"].pop("attested_sqli_reviews", None)
     payload["completed"] = result.completed
     payload["objective_outcome"] = result.objective_outcome.value
     payload["exit_code"] = result.exit_code
@@ -1174,7 +1177,11 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
     def _handle_get_state(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
         self._send_json(
-            HTTPStatus.OK, _sanitize_json(self.server.manager.get_state(run_id), strip_paths=True)
+            HTTPStatus.OK,
+            sanitize_output(
+                public_state_view(to_jsonable(self.server.manager.get_state(run_id))),
+                redact_paths=True,
+            ),
         )
 
     def _handle_get_artifacts(self, run_id: str, query: dict[str, list[str]]) -> None:
@@ -1184,7 +1191,10 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         for candidate in (self.server.exporter, getattr(self.server.manager, "_exporter", None)):
             if isinstance(candidate, RunExporter):
                 formats.update(fmt.value for fmt in candidate.supported_formats())
-        payload = _sanitize_json(raw, strip_paths=True)
+        plain = dict(to_jsonable(raw))
+        plain["worker_artifacts"] = public_artifacts_view(plain.get("worker_artifacts"))
+        plain["vulnerabilities"] = public_vulnerabilities_view(plain.get("vulnerabilities"))
+        payload = sanitize_output(plain, redact_paths=True)
         assert isinstance(payload, dict)
         payload["available_export_formats"] = sorted(formats)
         self._send_json(HTTPStatus.OK, payload)

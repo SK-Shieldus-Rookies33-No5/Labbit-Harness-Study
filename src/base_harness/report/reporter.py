@@ -34,6 +34,12 @@ from base_harness.types import (
     freeze_mapping,
     to_jsonable,
 )
+from base_harness.verdict_tiers import (
+    bind_public_assurance,
+    public_state_view,
+    public_vulnerabilities_view,
+    without_private_summary_fields,
+)
 
 from .exporter import (
     _contract_lines,
@@ -53,7 +59,12 @@ from .revalidation import (
 )
 from .summary import (
     FAIL_TALLY_LABEL,
+    assessment_detail_lines,
+    assurance_badge,
+    assurance_header_rows,
+    assurance_tally,
     denied_sqli_qualifier,
+    detail_unavailable,
     fail_revalidation_summary,
     impact_lines,
     impact_scope,
@@ -652,6 +663,18 @@ def _render_revision_json(
     if base_payload.get("contract", None) is None:
         # Legacy and non-contract runs keep their revision bytes: no "contract": null line.
         base_payload.pop("contract", None)
+    if base_payload.get("assurance_policy", None) is None:
+        # Runs written before verdict tiers keep their revision bytes too. Their summaries
+        # still never publish a derived proof record.
+        base_payload.pop("assurance_policy", None)
+        base_payload["state"]["summaries"] = [
+            without_private_summary_fields(item) for item in base_payload["state"]["summaries"]
+        ]
+    if base_payload.get("finding_detail", None) is None:
+        base_payload.pop("finding_detail", None)
+    for vuln_payload in base_payload["vulnerabilities"]:
+        if vuln_payload.get("assessment", None) is None:
+            vuln_payload.pop("assessment", None)
     for summary in base_payload["state"]["summaries"]:
         summary.pop("final_text", None)
     recorded_spans = {
@@ -717,7 +740,25 @@ def _render_revision_json(
     if payload.get("contract") is not None:
         # Contract runs only: the separate contract tally, as in the initial export.
         payload["summary"]["contract"] = contract_tally(payload["contract"])
-    return json.dumps(sanitize_output(payload), indent=2, ensure_ascii=False) + "\n"
+    tally = assurance_tally(result)
+    if tally is not None:
+        # Tier-aware runs only; confirmed_findings keeps its legacy FAIL-verdict meaning.
+        if tally.pop("finding_detail", None) is not None:
+            # Restored from an abbreviated publication: no count is stated for rows that
+            # are not in this document (the top-level marker says how many were recorded).
+            for key in ("vulnerabilities_total", "confirmed_findings", "review_findings",
+                        "verdicts", "evidence_snapshots_total", "vulnerability_statuses",
+                        "revalidation_statuses"):
+                payload["summary"][key] = None
+        payload["summary"].update(tally)
+    payload = sanitize_output(payload)
+    if tally is not None:
+        # Same public projection and binding as the initial export and the result API: state,
+        # summaries, finding rows and the nested keys of each assessment are allowlisted.
+        payload["state"] = public_state_view(payload["state"])
+        payload["vulnerabilities"] = public_vulnerabilities_view(payload["vulnerabilities"])
+        bind_public_assurance(payload)
+    return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
 def _render_workflow_lines(outcome: VulnerabilityEvidenceOutcome) -> list[str]:
@@ -786,6 +827,10 @@ def _render_revision_markdown(
     for entry in revalidation_entries:
         reval_by_owner.setdefault(_revalidation_owner(entry), []).append(entry)
 
+    def shown(count: int) -> str:
+        # A result restored from an abbreviated publication states no count of what it omits.
+        return "미게시" if detail_unavailable(result) else str(count)
+
     lines: list[str] = [
         "# 반복 탐색 상세 보안 보고서",
         "",
@@ -811,16 +856,21 @@ def _render_revision_markdown(
             f"| 총 도구 호출 수 (계획기) | {result.state.tool_calls_used} "
             f"({result.state.planner_tool_calls_used}) |"
         ),
-        f"| 취약점 | {findings_summary.total_vulnerabilities} |",
-        f"| {FAIL_TALLY_LABEL} | {findings_summary.confirmed_findings} |",
+        f"| 취약점 | {shown(findings_summary.total_vulnerabilities)} |",
+        f"| {FAIL_TALLY_LABEL} | {shown(findings_summary.confirmed_findings)} |",
         *(
             [f"| FAIL 재검증 상태 | {_cell(reval_summary)} |"]
             if (reval_summary := fail_revalidation_summary(result))
             else []
         ),
-        f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
-        f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
+        f"| 추가 확인 필요 (REVIEW) | {shown(findings_summary.review_findings)} |",
+        f"| 증거 스냅샷 | {shown(len(result.evidence_snapshots))} |",
     ]
+    tally = assurance_tally(result)
+    if tally is not None:
+        lines.extend(
+            f"| {label} | {_cell(value)} |" for label, value in assurance_header_rows(tally)
+        )
     refs = ", ".join(f"`{value}`" for value in original_evidence["ids"]) or original_evidence.get(
         "reason", "제출 참조 없음"
     )
@@ -835,10 +885,10 @@ def _render_revision_markdown(
     lines.extend(["", "## 요약", "", "| 분류 | 항목 | 개수 |", "| --- | --- | --- |"])
     for verdict in Verdict:
         count = findings_summary.verdict_counts[verdict.value]
-        lines.append(f"| 판정 | {verdict.value} | {count} |")
+        lines.append(f"| 판정 | {verdict.value} | {shown(count)} |")
     for rstatus in RevalidationStatus:
         count = sum(1 for v in result.vulnerabilities if v.revalidation_status is rstatus)
-        lines.append(f"| 재검증 | {rstatus.value} | {count} |")
+        lines.append(f"| 재검증 | {rstatus.value} | {shown(count)} |")
     lines.extend(impact_lines(result, _cell))
 
     lines.extend(
@@ -871,7 +921,9 @@ def _render_revision_markdown(
     outcomes_by_vuln = {o.vulnerability_id: o for o in vulnerability_outcomes}
     lines.extend(_contract_lines(result, _cell))
     lines.extend(["", "## 취약점 및 범위 내 증거", ""])
-    if not result.vulnerabilities:
+    if detail_unavailable(result):
+        lines.append("Finding 상세가 이 게시본에 없습니다 (기록은 있으나 게시되지 않음).")
+    elif not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")
     else:
         for vuln in result.vulnerabilities:
@@ -879,7 +931,7 @@ def _render_revision_markdown(
             lines.extend(
                 [
                     f"### `{_cell(vuln.vulnerability_id)}` {_cell(finding.title)} "
-                    f"[{finding.verdict.value}]",
+                    f"[{assurance_badge(vuln) if tally is not None else finding.verdict.value}]",
                     "",
                     "- **저장된 HTTP 증거:**",
                 ]
@@ -918,6 +970,8 @@ def _render_revision_markdown(
             )
             if finding.reason_code:
                 lines.append(f"- **사유 코드:** `{finding.reason_code}`")
+            if tally is not None:
+                lines.extend(f"- {line}" for line in assessment_detail_lines(vuln, _cell))
             if finding.check == "sqli" and finding.verdict is Verdict.FAIL:
                 basis, attr_exp = sqli_finding_evidence_notes(
                     finding,
@@ -2148,6 +2202,16 @@ class TrafficReporter:
                     )
                 quote_spans[snapshot.snapshot_id] = span
 
+            def recorded_count(key: str, rows: tuple) -> int:
+                # A result restored from an abbreviated publication holds empty lists for
+                # detail it omits; its marker states what the run recorded. The history
+                # (SQLite registration, JSON revision_history, Markdown table) states that
+                # count, never a zero read from the empty list.
+                detail = enriched_result.finding_detail
+                if detail_unavailable(enriched_result) and type(detail.get(key)) is int:
+                    return detail[key]
+                return len(rows)
+
             meta = ReportRevisionMetadata(
                 quote_spans=quote_spans,
                 revision=next_revision,
@@ -2156,8 +2220,12 @@ class TrafficReporter:
                 note=note,
                 json_path="",
                 markdown_path="",
-                vulnerabilities_count=len(enriched_result.vulnerabilities),
-                evidence_snapshots_count=len(enriched_result.evidence_snapshots),
+                vulnerabilities_count=recorded_count(
+                    "recorded_vulnerabilities", enriched_result.vulnerabilities
+                ),
+                evidence_snapshots_count=recorded_count(
+                    "recorded_evidence_snapshots", enriched_result.evidence_snapshots
+                ),
                 added_snapshot_ids=added_snapshot_ids,
                 binding_outcomes=binding_outcomes,
                 vulnerability_outcomes=vulnerability_outcomes,

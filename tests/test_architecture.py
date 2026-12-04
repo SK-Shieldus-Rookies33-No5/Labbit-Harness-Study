@@ -36,6 +36,7 @@ SHARED = {
     "contracts",
     "judge",
     "check_families",
+    "verdict_tiers",
 }
 MODULES = [
     "model",
