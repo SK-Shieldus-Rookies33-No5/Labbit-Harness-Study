@@ -99,6 +99,34 @@ _EMPTY_PREVIEW_EXCEPTIONS: dict[str, list[tuple[tuple[object, ...], int, int]]] 
     )
 }
 _EMPTY_PREVIEW_SPAN = ', "preview": ""'
+_LOGIN_GUIDANCE_SPA_SCENARIOS = frozenset({
+    "discovery_detail",
+    "discovery_inquiry_family_round1",
+    "discovery_blocker",
+    "login_guidance_active",
+})
+_LOGIN_GUIDANCE_SPA_BULLET = (
+    "\n- For SPA forms that keep the submit button disabled until required inputs are populated "
+    "or a specific login tab is active, confirm the exact active-tab control "
+    "(`form_activation_selector` / `form_activation_selectors`) and input selectors during form "
+    "inspection before calling `browser_login`. If `browser_login` still fails at `login_submit` "
+    "with `element is disabled` after filling both user and password fields, inspect the form's "
+    "JavaScript enablement condition (such as additional required fields, tab state resets, or "
+    "client-side validation rules) before retrying with updated selectors or reporting the blocker."
+)
+
+
+def _append_login_guidance_spa_bullet(content: str) -> str:
+    """Append the one intentional SPA disabled-submit bullet to expected `login_guidance`."""
+    payload = json.loads(content)
+    old_lg = payload["login_guidance"]
+    assert isinstance(old_lg, str) and old_lg.endswith("or report the blocker.")
+    old_encoded = json.dumps(old_lg, ensure_ascii=False)
+    new_encoded = json.dumps(old_lg + _LOGIN_GUIDANCE_SPA_BULLET, ensure_ascii=False)
+    assert content.count(old_encoded) == 1
+    result = content.replace(old_encoded, new_encoded, 1)
+    assert json.loads(result)["login_guidance"] == old_lg + _LOGIN_GUIDANCE_SPA_BULLET
+    return result
 
 
 def _delete_ok_empty_preview(content: str, summary_index: int, activity_index: int) -> str:
@@ -137,6 +165,9 @@ def _expected_for(name: str, table: dict | None = None) -> object:
         parent[path[-1]] = _delete_ok_empty_preview(
             parent[path[-1]], summary_index, activity_index
         )
+    if table is None and name in _LOGIN_GUIDANCE_SPA_SCENARIOS:
+        msg = expected["model_calls"][0]["messages"][1]
+        msg["content"] = _append_login_guidance_spa_bullet(msg["content"])
     return expected
 
 
@@ -189,7 +220,11 @@ def test_empty_preview_exception_negative_controls():
     with pytest.raises(AssertionError):
         _assert_matches_baseline(actual, _expected_for(name, {}))
     assert unbound is _EXPECTED[name]
-    other = next(n for n in _EXPECTED if n not in _EMPTY_PREVIEW_EXCEPTIONS)
+    other = next(
+        n
+        for n in _EXPECTED
+        if n not in _EMPTY_PREVIEW_EXCEPTIONS and n not in _LOGIN_GUIDANCE_SPA_SCENARIOS
+    )
     assert other not in _EMPTY_PREVIEW_EXCEPTIONS
     assert _expected_for(other) == _EXPECTED[other]
 

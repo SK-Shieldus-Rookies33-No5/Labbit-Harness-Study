@@ -87,9 +87,6 @@ from base_harness.run_plan import (
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
-from base_harness.run_plan import (  # noqa: PLC2701
-    _GUIDANCE_REQUIRED_PROFILE as _GUIDANCE_PROFILE_OF,
-)
 from base_harness.run_plan import ExperimentError
 from base_harness.run_plan import _parse_experiment_json, _validate_experiment  # noqa: PLC2701
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
@@ -99,6 +96,7 @@ from base_harness.traffic.asset_observations import project_observations
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.types import (
     PLANNER_GUIDANCE_METADATA_KEY,
+    PLANNER_GUIDANCE_PROFILE as _GUIDANCE_PROFILE_OF,
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
