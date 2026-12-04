@@ -11,7 +11,9 @@ const hooks = registerHooks({
 });
 const {
   buildJobSavePayload,
+  initialProviderSelections,
   initialSheetState,
+  nextProviderCatalog,
   providerSelectOptions,
   renderedSelectValue,
   sheetFieldDefaults,
@@ -183,4 +185,44 @@ test("explicit scope lists are never sent from the sheet, so the save cannot bro
     assert.equal("worker_profiles" in result.payload, false);
   }
   assert.equal("worker_profiles" in submitUntouched(job()).payload, false);
+});
+
+test("a per-profile selection survives a catalog refresh from populated to unavailable and is submitted", () => {
+  // The declared per-profile provider IS in the catalog when the sheet opens.
+  const summary = job({
+    provider_id: "luna",
+    worker_profile_provider_ids: { bola_idor: "luna" },
+    worker_profile_providers: { bola_idor: { source: "json", file_name: "luna.json", exists: true } },
+  });
+  const profiles = [{ id: "bola_idor" }, { id: "general" }];
+  const selections = initialProviderSelections(summary, profiles, PROVIDERS);
+  assert.deepEqual(selections, {
+    provider_id: "luna", planner_provider_id: "", worker_provider_id: "",
+    "wpp:bola_idor": "luna", "wpp:general": "",
+  });
+
+  // A failed refresh keeps the loaded catalog ...
+  const failed = parseProviderCatalog(false, null);
+  assert.deepEqual(nextProviderCatalog(PROVIDERS, failed), PROVIDERS);
+  assert.deepEqual(nextProviderCatalog(PROVIDERS, parseProviderCatalog(true, { providers: [] })), []);
+
+  // ... and even with the catalog emptied, the controlled selects keep their values: the option
+  // list is rebuilt around the current value, so the rendered value cannot fall back to "".
+  const emptied = [];
+  const fields = { ...sheetFieldDefaults(summary, profiles, emptied) };
+  for (const [name, value] of Object.entries(selections)) {
+    const options = providerSelectOptions(value, emptied, "기본");
+    fields[name] = renderedSelectValue(options, value);
+  }
+  assert.equal(fields["wpp:bola_idor"], "luna");
+  const result = buildJobSavePayload({
+    job: summary,
+    state: initialSheetState(summary),
+    value: (name) => fields[name] ?? "",
+    entries: Object.entries(fields),
+    newJobId: () => "unused",
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.payload.worker_profile_provider_ids, { bola_idor: "luna" });
+  assert.equal(result.payload.provider_id, "luna");
 });

@@ -149,6 +149,31 @@ export function providerSelectOptions(
   return options;
 }
 
+/** Names of every provider select the sheet renders (shared, role and per-profile rows). */
+export function providerSelectNames(defaults: Record<string, string>): string[] {
+  return Object.keys(defaults).filter((name) =>
+    name === "provider_id" || name === "planner_provider_id" || name === "worker_provider_id" ||
+    name.startsWith(PROFILE_FIELD_PREFIX));
+}
+
+/**
+ * Controlled provider select values, captured when the sheet opens. They are independent of
+ * later catalog churn: a refresh that empties or replaces the provider list cannot reset them.
+ */
+export function initialProviderSelections(
+  job: HarnessJobSummary | undefined,
+  workerProfiles: Pick<WorkerProfile, "id">[] | null,
+  providers: Pick<HarnessProviderSummary, "provider_id">[] = [],
+): Record<string, string> {
+  const defaults = sheetFieldDefaults(job, workerProfiles, providers);
+  return Object.fromEntries(providerSelectNames(defaults).map((name) => [name, defaults[name]]));
+}
+
+/** A failed catalog refresh keeps the catalog already loaded instead of replacing it with []. */
+export function nextProviderCatalog<T>(previous: T[], next: { providers: T[]; unavailable: boolean }): T[] {
+  return next.unavailable ? previous : next.providers;
+}
+
 /** The value a native select shows for `defaultValue`: the first option when none matches. */
 export function renderedSelectValue(options: readonly ProviderOption[], defaultValue: string): string {
   return options.some((option) => option.value === defaultValue) ? defaultValue : (options[0]?.value ?? "");

@@ -49,6 +49,8 @@ import {
 import { workerScopeDisplay } from "@/lib/scan-profiles";
 import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
 
+import { nextProviderCatalog } from "@/lib/job-sheet";
+
 import { ExperimentConfigSheet } from "./experiment-config-sheet";
 import { HarnessIntentGraphCard } from "./harness-intent-graph";
 import { PdfAnalysisControls, PdfAnalysisResult, type PdfSelection, usePdfAnalysis } from "./harness-pdf-analysis";
@@ -191,7 +193,8 @@ export function HarnessJobsPanel({
       setJobs(validJobs);
       setInvalidJobs(parseInvalidJobs(jobsJson.invalid_jobs));
       setRuns(validRuns);
-      setProviders(providerCatalog.providers);
+      // A transient failed refresh keeps the catalog already loaded (an open sheet keeps its options).
+      setProviders((previous) => nextProviderCatalog(previous, providerCatalog));
       setProvidersUnavailable(providerCatalog.unavailable);
       setWorkerProfiles(await profilesPromise);
       setSelectedJobId((prev) =>

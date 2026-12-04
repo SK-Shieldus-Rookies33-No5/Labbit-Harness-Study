@@ -945,9 +945,27 @@ def _route_issue(
     # a symlinked entry inside, the provider folder) resolving into the catalog would be rewritten
     # to the catalog file on save and stop following the alias.
     candidate = Path(value).expanduser()
-    lexical = Path(os.path.normpath(candidate if candidate.is_absolute() else exp_root / candidate))
     prov_root = providers_dir.resolve()
     prov_spellings = {prov_root, Path(os.path.normpath(providers_dir.absolute()))}
+    # Walk the raw components before normpath collapses anything: `dir/..` is only canonical as a
+    # leading climb out of the experiment folder, and every traversed directory below that must be
+    # a real directory (or the provider folder itself), so `providers/<symlink>/../id.json` and
+    # similar spellings that pass through an alias are not mistaken for a catalog file.
+    walked = Path(candidate.anchor) if candidate.is_absolute() else exp_root
+    climbing = not candidate.is_absolute()
+    for part in candidate.parts[1:] if candidate.is_absolute() else candidate.parts:
+        if part == "..":
+            if not climbing:
+                return "external"
+            walked = walked / part
+            continue
+        climbing = False
+        walked = walked / part
+        if Path(os.path.normpath(walked)) in prov_spellings:
+            continue
+        if not candidate.is_absolute() and walked.is_symlink():
+            return "external"
+    lexical = Path(os.path.normpath(candidate if candidate.is_absolute() else exp_root / candidate))
     if lexical.parent not in prov_spellings or lexical.suffix != ".json" or lexical.is_symlink():
         return "external"
     resolved = path.resolve()

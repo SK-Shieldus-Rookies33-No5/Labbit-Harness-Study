@@ -541,6 +541,49 @@ def test_symlink_alias_resolving_into_the_catalog_is_not_editable(
         assert _stored(tmp_path, "j")["provider_file"] == declared
 
 
+@pytest.mark.parametrize("sub", ("symlink-into-catalog", "symlink-elsewhere", "directory"))
+def test_dotdot_after_an_intermediate_directory_is_not_editable(tmp_path: Path, sub: str) -> None:
+    # `normpath` folds `active/..` away, but the OS follows `active` first. With
+    # `active -> providers/nested` the route resolves into the catalog, so only a component walk
+    # sees the alias; with `active -> other/sub` it really reads `other/in-catalog.json`.
+    _route_fixture(tmp_path, "j")
+    other = tmp_path / "other"
+    (other / "sub").mkdir(parents=True)
+    (other / "in-catalog.json").write_text('{"model": "not-the-catalog-file"}', encoding="utf-8")
+    active = tmp_path / "providers" / "active"
+    if sub == "symlink-into-catalog":
+        (tmp_path / "providers" / "nested").mkdir()
+        active.symlink_to(tmp_path / "providers" / "nested", target_is_directory=True)
+    elif sub == "symlink-elsewhere":
+        active.symlink_to(other / "sub", target_is_directory=True)
+    else:
+        active.mkdir()
+    declared = "../providers/active/../in-catalog.json"
+    path = _route_fixture(tmp_path, "j", provider_file=declared)
+    with _server(tmp_path) as (_svc, srv):
+        summary = _get(srv, "j")
+        expected = [{"field": "provider_file", "reason": "external"}]
+        assert summary["edit_guards"]["routes"] == expected
+        assert summary["provider_id"] is None
+        before = _sha(path)
+        status, out = _put(srv, "j", _sheet_edit(tmp_path, summary))
+        assert status == 409 and out["error"]["code"] == "job_route_unrepresentable", out
+        assert _sha(path) == before
+        assert _stored(tmp_path, "j")["provider_file"] == declared
+
+
+def test_canonical_catalog_route_stays_editable(tmp_path: Path) -> None:
+    _route_fixture(tmp_path, "j")
+    _route_fixture(tmp_path, "j", provider_file="../providers/in-catalog.json")
+    with _server(tmp_path) as (_svc, srv):
+        summary = _get(srv, "j")
+        assert summary["edit_guards"]["routes"] == []
+        assert summary["provider_id"] == "in-catalog"
+        status, out = _put(srv, "j", _sheet_edit(tmp_path, summary))
+        assert status == 200, out
+        assert _stored(tmp_path, "j")["provider_file"] == "../providers/in-catalog.json"
+
+
 def test_invalid_job_diagnostics_never_echo_stored_values(tmp_path: Path) -> None:
     # Outside the narrative sanitizer's path prefixes, so only a fixed message keeps it private.
     sentinel = "/data/opaque-SENTINEL-7f3a9c"

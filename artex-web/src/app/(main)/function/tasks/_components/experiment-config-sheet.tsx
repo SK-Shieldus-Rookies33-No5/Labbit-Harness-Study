@@ -31,6 +31,7 @@ import {
   BUDGET_FIELDS,
   buildJobSavePayload,
   GUARD_CONFLICT_MESSAGES,
+  initialProviderSelections,
   initialSheetState,
   LOOP_FIELDS,
   NULLABLE_TIMEOUTS,
@@ -119,6 +120,9 @@ export function ExperimentConfigSheet({
   const formId = React.useId();
   // 시트를 연 시점의 상태. revision 은 열 때만 갱신한다(폴링으로 job 이 바뀌어도 유지).
   const [state, setState] = React.useState<SheetState>(() => initialSheetState(job));
+  const [providerSelections, setProviderSelections] = React.useState<Record<string, string>>(
+    () => initialProviderSelections(job, workerProfiles, providers),
+  );
   const patch = (next: Partial<SheetState>) => setState((current) => ({ ...current, ...next }));
   const {
     scanProfiles, scanProfilesTouched, useAuthHeader, useFileDownload, replaceFileDownload,
@@ -150,6 +154,7 @@ export function ExperimentConfigSheet({
     if (!open) return;
     setError(null);
     setState(initialSheetState(job));
+    setProviderSelections(initialProviderSelections(job, workerProfiles, providers));
   }, [open, job?.job_id]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -204,6 +209,11 @@ export function ExperimentConfigSheet({
   }
 
   const defaults = sheetFieldDefaults(job, workerProfiles, providers);
+  // Provider selects are controlled and keep the value captured at open (or the operator's
+  // choice) whatever the catalog does afterwards; options always include the current value.
+  const selectionOf = (name: string, fallback = "") => providerSelections[name] ?? defaults[name] ?? fallback;
+  const select = (name: string, value: string) =>
+    setProviderSelections((current) => ({ ...current, [name]: value }));
   const sqlmapDormant = sqlmapIsDormant(job);
 
   const fd = job?.file_download as { max_depth?: number } | null;
@@ -264,8 +274,13 @@ export function ExperimentConfigSheet({
               </Field>
               <Field>
                 <FieldLabel htmlFor={`${formId}-pid`}>LLM 제공자</FieldLabel>
-                <NativeSelect id={`${formId}-pid`} name="provider_id" defaultValue={defaults.provider_id}>
-                  {providerSelectOptions(job?.provider_id, providers, "환경변수 (LLM_PROVIDER_FILE)").map((option) => (
+                <NativeSelect
+                  id={`${formId}-pid`}
+                  name="provider_id"
+                  value={selectionOf("provider_id")}
+                  onChange={(event) => select("provider_id", event.currentTarget.value)}
+                >
+                  {providerSelectOptions(selectionOf("provider_id"), providers, "환경변수 (LLM_PROVIDER_FILE)").map((option) => (
                     <NativeSelectOption key={option.value || "-"} value={option.value}>
                       {option.label}
                     </NativeSelectOption>
@@ -282,14 +297,19 @@ export function ExperimentConfigSheet({
               </Field>
               {(
                 [
-                  ["planner", "플래너 제공자 (`planner_provider_file`)", job?.planner_provider_id],
-                  ["worker", "워커 제공자 (`worker_provider_file`)", job?.worker_provider_id],
+                  ["planner", "플래너 제공자 (`planner_provider_file`)"],
+                  ["worker", "워커 제공자 (`worker_provider_file`)"],
                 ] as const
-              ).map(([role, label, current]) => (
+              ).map(([role, label]) => (
                 <Field key={role}>
                   <FieldLabel htmlFor={`${formId}-${role}-pid`}>{label}</FieldLabel>
-                  <NativeSelect id={`${formId}-${role}-pid`} name={`${role}_provider_id`} defaultValue={current ?? ""}>
-                    {providerSelectOptions(current, providers, "기본 제공자 사용").map((option) => (
+                  <NativeSelect
+                    id={`${formId}-${role}-pid`}
+                    name={`${role}_provider_id`}
+                    value={selectionOf(`${role}_provider_id`)}
+                    onChange={(event) => select(`${role}_provider_id`, event.currentTarget.value)}
+                  >
+                    {providerSelectOptions(selectionOf(`${role}_provider_id`), providers, "기본 제공자 사용").map((option) => (
                       <NativeSelectOption key={option.value || "-"} value={option.value}>
                         {option.label}
                       </NativeSelectOption>
@@ -317,17 +337,16 @@ export function ExperimentConfigSheet({
                     <NativeSelect
                       id={`${formId}-wpp-${row.profileId}`}
                       name={`${PROFILE_FIELD_PREFIX}${row.profileId}`}
-                      defaultValue={defaults[`${PROFILE_FIELD_PREFIX}${row.profileId}`] ?? row.current}
+                      value={selectionOf(`${PROFILE_FIELD_PREFIX}${row.profileId}`, row.current)}
+                      onChange={(event) => select(`${PROFILE_FIELD_PREFIX}${row.profileId}`, event.currentTarget.value)}
                     >
-                      <NativeSelectOption value="">기본 워커 제공자 사용</NativeSelectOption>
-                      {row.missingOption && (
-                        <NativeSelectOption value={row.missingOption.value}>
-                          {row.missingOption.label}
-                        </NativeSelectOption>
-                      )}
-                      {providers.map((p) => (
-                        <NativeSelectOption key={p.provider_id} value={p.provider_id}>
-                          {p.provider_id} ({p.model})
+                      {providerSelectOptions(
+                        selectionOf(`${PROFILE_FIELD_PREFIX}${row.profileId}`, row.current),
+                        providers,
+                        "기본 워커 제공자 사용",
+                      ).map((option) => (
+                        <NativeSelectOption key={option.value || "-"} value={option.value}>
+                          {option.label}
                         </NativeSelectOption>
                       ))}
                     </NativeSelect>
