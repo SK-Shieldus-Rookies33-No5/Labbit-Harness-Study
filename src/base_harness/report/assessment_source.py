@@ -13,11 +13,13 @@ from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, VERSION, RunDB
 from base_harness.settlement import (
     CONTRACT_ARTIFACTS,
+    CONTRACT_COUNT_KEYS,
     CONTRACT_PRODUCER,
     COVERAGE_OPEN_STATES,
     COVERAGE_PRODUCER,
     Criteria,
     canonical,
+    contract_facts,
     coverage_check,
     coverage_ledger_status,
     digest,
@@ -53,9 +55,7 @@ _CORRECTION_KEPT = (
     "selected", "status", "stop_reason", "criteria_hash", "cutoff", "version", "run", "receipts",
     "contract", "contract_unfinished", "planner_claim",
 )
-_CONTRACT_COUNT_KEYS = frozenset({
-    "total", "pass", "fail", "review", "performed", "untested", "closed",
-})
+_CONTRACT_COUNT_KEYS = frozenset(CONTRACT_COUNT_KEYS)
 _MISSING = object()
 
 
@@ -394,6 +394,19 @@ def _ledger_items(db, run, decision, rule, entries, cu):
     return tuple(sorted(items)), False
 
 
+def _download_items(decision, criteria, records):
+    """File-download items of a run, each backed by a non-required incomplete record."""
+    fu = _sorted_unique(decision.get("file_download_unfinished", []))
+    has_download = any(rule.producer == "file_download_verifier" for rule in criteria.rules)
+    for item in fu:
+        _require(has_download and any(
+            record["intent_id"] == item and isinstance(record.get("reason"), str)
+            and record["reason"] != "required_work_unfinished"
+            for record in records
+        ))
+    return tuple(fu)
+
+
 def _coverage(db, run, decision, criteria, ledger, records):
     """Split a coverage run's unfinished list into its sources and bind each to evidence."""
     unfinished = decision.get("unfinished", [])
@@ -570,17 +583,22 @@ def _v2_supply(db, run, document, summaries, historical):
             continue
         _require(len(matching) == 1 and matching[0][0] is not None)
         data = _decode_json(matching[0][0])
+        # The outer row is owned by the engine run; the stored record names the worker run
+        # that produced it (`TrafficStore.append` scope), or the engine run for older records.
         _require(data and all(data.get(key, value) == value for key, value in (
-            ("run_id", run), ("transaction_id", identifier), ("worker_run_id", worker),
-        )))
+            ("transaction_id", identifier), ("worker_run_id", worker),
+        )) and data.get("run_id", run) in (run, worker))
         records.append(_evidence("traffic", identifier, worker, data))
     return records, ("traffic",) if partial else ()
 
 
-def _contract(decision, criteria):
-    """Open contract items of a contract run's decision, validated against `settle`'s shape.
+def _contract(db, run, decision, criteria):
+    """Open contract items of a contract run's decision, reconstructed from the archive.
 
-    A run without contract rules never carries the contract keys (its bytes are unchanged)."""
+    The pinned catalog, the archived receipts at the decision's cutoff and the run's traffic up
+    to the ledger's high-water mark must reproduce the receipts (`contract_facts`, the same
+    function `settle` uses); the decision's counts, open items and planner claim must then equal
+    that reconstruction. A run without contract rules never carries the contract keys."""
     rules = [rule for rule in criteria.rules if rule.producer == CONTRACT_PRODUCER]
     if not rules:
         _require(not any(
@@ -594,13 +612,29 @@ def _contract(decision, criteria):
         set(counts) == _CONTRACT_COUNT_KEYS
         and all(type(value) is int and value >= 0 for value in counts.values())
     ))
-    _require("contract_unfinished" in decision)
+    _require("contract_unfinished" in decision and "file_download_unfinished" in decision)
     items = _sorted_unique(decision["contract_unfinished"])
+    _sorted_unique(decision["file_download_unfinished"])
     _require(all(item.startswith("contract:") for item in items))
     unfinished = decision.get("unfinished", [])
     _require(isinstance(unfinished, list) and set(items) <= set(unfinished))
+    _require(set(decision["file_download_unfinished"]) <= set(unfinished))
     if items:
         _require(decision.get("assessment") == "incomplete")
+    cutoff = decision.get("cutoff")
+    _require(type(cutoff) is int and cutoff >= 0)
+    facts = contract_facts(db, run, cutoff, criteria)
+    _require(
+        canonical(counts) == canonical(facts["counts"])
+        and items == sorted(facts["unfinished"])
+    )
+    if "planner_claim" in decision:
+        _require(facts["planner_claim"] == "advisory")
+    if not facts["ok"]:
+        validations = decision.get("validations")
+        _require(isinstance(validations, dict) and all(
+            validations.get(artifact) not in _VERIFIED for artifact in CONTRACT_ARTIFACTS
+        ))
     return tuple(items)
 
 
@@ -632,7 +666,7 @@ def _v2(db, run, revision, head, current):
         coverage_check(rule.artifact): rule for rule in criteria.rules
         if rule.producer == COVERAGE_PRODUCER
     }
-    contract_unfinished = _contract(decision, criteria)
+    contract_unfinished = _contract(db, run, decision, criteria)
     # Contract items are a source of `unfinished` like coverage: split them off before the
     # coverage and required_work checks, which do not know them.
     view = (
@@ -648,11 +682,16 @@ def _v2(db, run, revision, head, current):
             db, run, view, criteria, ledger, records,
         )
     else:
-        # No ledger rule: the coverage keys are never written, and the path is unchanged.
+        # No ledger rule: the coverage keys are never written, and the path is unchanged. A
+        # contract run also writes its file-download list (validated in `_contract`).
         _require(
-            "coverage_unfinished" not in decision and "file_download_unfinished" not in decision
+            "coverage_unfinished" not in decision
+            and ("file_download_unfinished" not in decision or "contract" in decision)
         )
         supplied = view.get("unfinished", [])
+        if "contract" in decision:
+            download = _download_items(decision, criteria, records)
+            supplied = [item for item in supplied if item not in download]
     if ledger or "contract" in decision:
         _settlement_chain(db, run, decision, criteria_text)
     unfinished = _v2_unfinished(records, view, declared, summaries, abbreviated, supplied)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import sqlite3
 import sys
@@ -24,12 +25,17 @@ from typing import Any
 from base_harness.contracts import (
     ITEM_ID_RE,
     ContractCatalogError,
-    ContractSample,
     _validate_route,
-    evaluate_catalog,
     load_catalog_text,
     parse_catalog,
-    receipt_bytes,
+    replay_receipts,
+)
+from base_harness.settlement import (
+    CONTRACT_ARTIFACTS,
+    CONTRACT_LEDGER_ARTIFACT,
+    CONTRACT_LEDGER_COLUMNS,
+    contract_traffic_high_water,
+    contract_traffic_rows,
 )
 
 EXIT_OK = 0
@@ -49,13 +55,14 @@ class ImportError_(ValueError):
     """A checklist that cannot be converted without guessing."""
 
 
-def _caller(access: str, row_id: str) -> str:
-    value = access.strip()
-    if value.startswith("공개"):
-        return "any"
-    if "인증:" in value:
-        return "authenticated"
-    raise ImportError_(f"row {row_id}: unknown 접근 권한 value; map it by hand")
+# Exact 접근 권한 labels of the checklist and the caller they declare. Any other label is not
+# guessed (no substring matching): the row becomes a manual item for any caller and is listed in
+# the import report for the operator to map by hand.
+CALLER_LABELS = {
+    "공개": "any",
+    "공개 · 인증 불필요": "any",
+    "고객 · 인증: bearerAuth": "authenticated",
+}
 
 
 def checklist_to_catalog(
@@ -63,12 +70,16 @@ def checklist_to_catalog(
     skip_non_http: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """(catalog JSON, accounting report) for a checklist CSV text (BOM tolerated)."""
-    text = text.removeprefix("﻿")
-    reader = csv.reader(text.splitlines(), strict=True)
+    text = text.removeprefix("\ufeff")
+    # A stream, not physical lines: a quoted field keeps its embedded newline, so the ID and
+    # route validators see (and refuse) exactly what the file holds.
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     try:
         header = next(reader)
     except StopIteration:
         raise ImportError_("empty checklist") from None
+    except csv.Error as exc:
+        raise ImportError_(f"line {reader.line_num}: {exc}") from None
     names = [name.strip() for name in header]
     if any(not name for name in names):
         raise ImportError_("blank column name in header")
@@ -83,12 +94,17 @@ def checklist_to_catalog(
         raise ImportError_(f"missing required column(s) {missing}")
     index = {name: names.index(name) for name in names}
     rows = []
-    for line, row in enumerate(reader, start=2):
-        if not any(cell.strip() for cell in row):
-            continue
-        if len(row) != len(names):
-            raise ImportError_(f"line {line}: expected {len(names)} cells, got {len(row)}")
-        rows.append(row)
+    try:
+        for row in reader:
+            if not any(cell.strip() for cell in row):
+                continue
+            if len(row) != len(names):
+                raise ImportError_(
+                    f"line {reader.line_num}: expected {len(names)} cells, got {len(row)}"
+                )
+            rows.append(row)
+    except csv.Error as exc:
+        raise ImportError_(f"line {reader.line_num}: {exc}") from None
     verdict_cells = sum(
         1 for row in rows for name in VERDICT_COLUMNS
         if name in index and row[index[name]].strip()
@@ -98,7 +114,7 @@ def checklist_to_catalog(
             f"{verdict_cells} result/note cell(s) are filled; the catalog never carries results. "
             "Re-run with --strip-verdicts to drop those columns"
         )
-    items, seen, skipped, http_ids, non_http_ids = [], set(), [], [], []
+    items, seen, skipped, http_ids, non_http_ids, unknown_labels = [], set(), [], [], [], []
     for row in rows:
         def cell(name: str, row: list[str] = row) -> str:
             return row[index[name]].strip()
@@ -131,9 +147,14 @@ def checklist_to_catalog(
         except ContractCatalogError as exc:
             raise ImportError_(str(exc)) from None
         http_ids.append(row_id)
+        label = cell("접근 권한")
+        caller = CALLER_LABELS.get(label)
+        if caller is None:
+            unknown_labels.append({"id": row_id, "label": label[:80]})
+            caller = "any"  # manual review only: an unknown label never narrows the caller
         items.append({
             "id": row_id, "title": title, "origin": origin, "method": method, "route": route,
-            "caller": _caller(cell("접근 권한"), row_id), "basis": "specification",
+            "caller": caller, "basis": "specification",
             "completion": "performed", "rule": {"kind": "manual"},
         })
     catalog = {
@@ -151,29 +172,65 @@ def checklist_to_catalog(
         "non_http_included": not skip_non_http,
         "skipped": skipped,
         "verdict_cells_stripped": verdict_cells if strip_verdicts else 0,
+        "unknown_access_labels": unknown_labels,
     }
     if len(http_ids) + len(non_http_ids) != len(rows):
         raise ImportError_("internal accounting mismatch")
     return catalog, report
 
 
-def read_archive_rows(db_path: Path, run_id: str) -> list[dict[str, Any]]:
-    """Every traffic row of a closed archive for one run, read-only and in seq order."""
-    db = sqlite3.connect(f"{db_path.resolve().as_uri()}?immutable=1", uri=True)
+def _immutable(db_path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"{db_path.resolve().as_uri()}?immutable=1", uri=True)
+
+
+def archived_contract(db_path: Path, run_id: str) -> dict[str, Any]:
+    """The pinned catalog text, archived receipts and traffic high-water mark of a closed run.
+
+    Read-only. Missing parts are `None`; the ledger's `traffic_hwm` is the snapshot to replay."""
+    db = _immutable(db_path)
     try:
-        rows = db.execute(
-            "SELECT seq,run_id,intent_id,worker_run_id,transaction_id,source,record_json "
-            "FROM traffic_entries WHERE run_id=? ORDER BY seq", (run_id,),
-        ).fetchall()
+        catalog = None
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='contract_catalogs'"
+        ).fetchone():
+            row = db.execute(
+                "SELECT catalog FROM contract_catalogs WHERE run=?", (run_id,)
+            ).fetchone()
+            catalog = row[0] if row else None
+        receipts: dict[str, bytes] = {}
+        if db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipts'"
+        ).fetchone():
+            for artifact in CONTRACT_ARTIFACTS:
+                row = db.execute(
+                    "SELECT data FROM receipts WHERE run=? AND artifact=? AND length(data)>0 "
+                    "ORDER BY seq DESC LIMIT 1", (run_id, artifact),
+                ).fetchone()
+                if row is not None:
+                    receipts[artifact] = bytes(row[0])
+        mark = None
+        if CONTRACT_LEDGER_ARTIFACT in receipts:
+            ledger = list(csv.reader(io.StringIO(
+                receipts[CONTRACT_LEDGER_ARTIFACT].decode(), newline=""), strict=True))
+            index = CONTRACT_LEDGER_COLUMNS.index("traffic_hwm")
+            marks = {row[index] for row in ledger[1:] if len(row) == len(CONTRACT_LEDGER_COLUMNS)}
+            if len(marks) == 1:
+                mark = int(marks.pop())
+        return {
+            "catalog": catalog, "receipts": receipts, "traffic_hwm": mark,
+            "current_hwm": contract_traffic_high_water(db, run_id),
+        }
     finally:
         db.close()
-    return [
-        {
-            "seq": seq, "run_id": run, "intent_id": intent, "worker_run_id": worker,
-            "transaction_id": tx, "source": source, "record": json.loads(record),
-        }
-        for seq, run, intent, worker, tx, source, record in rows
-    ]
+
+
+def read_archive_rows(db_path: Path, run_id: str, high_water: int) -> list[dict[str, Any]]:
+    """The run's traffic rows up to a pinned high-water mark, read-only, in seq order."""
+    db = _immutable(db_path)
+    try:
+        return contract_traffic_rows(db, run_id, high_water)
+    finally:
+        db.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -193,7 +250,15 @@ def main(argv: list[str] | None = None) -> int:
     evaluate = sub.add_parser("evaluate", help="re-grade a closed run archive (read-only)")
     evaluate.add_argument("--run-db", type=Path, required=True)
     evaluate.add_argument("--run-id", required=True)
-    evaluate.add_argument("--catalog", type=Path, required=True)
+    evaluate.add_argument(
+        "--catalog", type=Path,
+        help="catalog JSON (default: the catalog pinned in the archive at run start)",
+    )
+    evaluate.add_argument(
+        "--traffic-hwm", type=int,
+        help="traffic high-water mark to replay (default: the archived ledger's traffic_hwm, "
+             "else every row currently in the archive)",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -216,20 +281,39 @@ def main(argv: list[str] | None = None) -> int:
                 "planner_claim": catalog.planner_claim, "items": len(catalog.items),
             }))
             return EXIT_OK
-        catalog = load_catalog_text(args.catalog.read_text(encoding="utf-8"), "$")
-        rows = read_archive_rows(args.run_db, args.run_id)
-        evaluation = evaluate_catalog(
-            catalog, [ContractSample.from_row(row) for row in rows], run_id=args.run_id
+        archived = archived_contract(args.run_db, args.run_id)
+        if args.catalog is not None:
+            catalog = load_catalog_text(args.catalog.read_text(encoding="utf-8"), "$")
+        elif archived["catalog"] is not None:
+            catalog = load_catalog_text(archived["catalog"], "$")
+        else:
+            raise ValueError("the archive pins no contract catalog; pass --catalog")
+        mark = args.traffic_hwm
+        if mark is None:
+            mark = archived["traffic_hwm"]
+        if mark is None:
+            mark = archived["current_hwm"]
+        if mark < 0 or mark > archived["current_hwm"]:
+            raise ValueError("traffic high-water mark is outside the archived traffic")
+        evaluation, receipts = replay_receipts(
+            catalog, read_archive_rows(args.run_db, args.run_id, mark), run_id=args.run_id,
+            high_water=mark,
         )
-        receipts = receipt_bytes(evaluation)
         print(json.dumps({
             "retrospective": True,
             "catalog_sha256": catalog.sha256,
+            "traffic_hwm": mark,
             "summary": evaluation.summary(),
+            # Whether this replay reproduces the receipts settled in the archive byte for byte.
+            "matches_archived_receipts": (
+                receipts == archived["receipts"] if archived["receipts"] else None
+            ),
             "receipts": {name: data.decode() for name, data in receipts.items()},
         }, ensure_ascii=False, indent=2))
         return EXIT_OK
-    except (ImportError_, ContractCatalogError, OSError, ValueError, sqlite3.Error) as exc:
+    except (
+        ImportError_, ContractCatalogError, OSError, ValueError, sqlite3.Error, csv.Error,
+    ) as exc:
         print(f"run-contract: {exc}", file=sys.stderr)
         return EXIT_ERROR
 

@@ -36,7 +36,9 @@ from base_harness.types import (
 )
 
 from .exporter import (
+    _contract_lines,
     _evidence_text,
+    contract_tally,
     escape_markdown_controls,
     mask_export_text,
     render_http_evidence_lines,
@@ -712,6 +714,9 @@ def _render_revision_json(
         "revision_history": to_jsonable(history.revisions),
         "issues": list(issues),
     }
+    if payload.get("contract") is not None:
+        # Contract runs only: the separate contract tally, as in the initial export.
+        payload["summary"]["contract"] = contract_tally(payload["contract"])
     return json.dumps(sanitize_output(payload), indent=2, ensure_ascii=False) + "\n"
 
 
@@ -864,6 +869,7 @@ def _render_revision_markdown(
         lines.extend(f"- {_cell(issue)}" for issue in issues)
 
     outcomes_by_vuln = {o.vulnerability_id: o for o in vulnerability_outcomes}
+    lines.extend(_contract_lines(result, _cell))
     lines.extend(["", "## 취약점 및 범위 내 증거", ""])
     if not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")

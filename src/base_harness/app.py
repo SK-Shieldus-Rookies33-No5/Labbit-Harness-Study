@@ -14,7 +14,7 @@ import re
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -35,7 +35,7 @@ from base_harness.bola_coverage import observed_get_candidate_id, observed_post_
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import Approval, HarnessConfig, LoopLimits, ModelConfig, PolicyConfig
-from base_harness.contracts import ContractCatalog, ContractRunner
+from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.engine.runtime import _ReviewedPermission
@@ -118,7 +118,11 @@ from base_harness.run_db import (
 )
 from base_harness.safety import PatternOutputGuard
 from base_harness.scan_selection import decode_scan_profiles, scoped_snapshot
-from base_harness.settlement import SettlementStore
+from base_harness.settlement import (
+    SettlementStore,
+    contract_traffic_high_water,
+    contract_traffic_rows,
+)
 from base_harness.text_tools import PrivateTextCatalog
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.adapters.skill import SkillDefinition
@@ -3153,28 +3157,18 @@ class Harness:
         )
         contract_traffic: dict[str, TrafficStore] = {}
 
-        def read_contract_rows(engine_run_id: str) -> list[dict[str, Any]]:
-            """Every durable row of this run up to its current high-water mark, in seq order."""
+        def read_contract_rows(engine_run_id: str) -> ContractTraffic:
+            """The run's durable rows up to the current high-water mark, through the same SQL
+            reader that settlement and the archive reader replay (so the receipts reproduce)."""
             store = contract_traffic.get("store")
             if store is None or store.closed:
                 raise RuntimeError("run traffic store is not open")
-            last = store.last_seq(engine_run_id)
-            rows: list[dict[str, Any]] = []
-            while True:
-                page = store.search(
-                    run_id=engine_run_id, limit=100, offset=len(rows), as_of_seq=last
-                )
-                rows.extend(
-                    {
-                        "seq": entry.seq, "run_id": entry.run_id, "intent_id": entry.intent_id,
-                        "worker_run_id": entry.worker_run_id,
-                        "transaction_id": entry.transaction_id, "source": entry.source,
-                        "record": entry.record,
-                    }
-                    for entry in page
-                )
-                if len(page) < 100:
-                    return rows
+            path = run_dir / NAME
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                db.execute("BEGIN")  # one consistent snapshot for the mark and the rows
+                mark = contract_traffic_high_water(db, engine_run_id)
+                rows = contract_traffic_rows(db, engine_run_id, mark)
+            return ContractTraffic(rows=rows, high_water=mark)
 
         def open_resources() -> Callable[[], None]:
             nonlocal active_proxy_url, proxy_guard

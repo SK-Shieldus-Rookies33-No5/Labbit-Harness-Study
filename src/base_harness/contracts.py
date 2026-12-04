@@ -17,25 +17,30 @@ This module is in the architecture test's SHARED set: it imports only shared mod
 
 from __future__ import annotations
 
+import copy
 import csv
 import hashlib
 import io
 import json
-import math
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.redaction import MASK, is_sensitive_name, public_record_digest
 from base_harness.settlement import (
+    CONTRACT_BLOCKING_EXCLUSIONS,
     CONTRACT_INPUT_BASIS,
     CONTRACT_LEDGER_ARTIFACT,
     CONTRACT_LEDGER_COLUMNS,
+    CONTRACT_NONBLOCKING_EXCLUSIONS,
+    CONTRACT_REASONS_BY_VERDICT,
     CONTRACT_SAMPLES_ARTIFACT,
     CONTRACT_SAMPLES_COLUMNS,
+    CONTRACT_SAMPLES_MAX_BYTES,
     canonical,
     contract_catalog_attempt,
     contract_rules,
@@ -71,29 +76,10 @@ _ITEM_KEYS = frozenset({
 })
 _PREDICATE_KEYS = frozenset({"status", "response_has", "response_lacks"})
 
-# Closed reason vocabulary for receipts ([a-z_]+ only; never a URL, path or title).
-VERDICT_REASONS = frozenset({
-    "all_samples_pass", "altered_request_not_accepted",
-    "violating_sample", "altered_request_accepted",
-    "no_sample", "no_baseline", "no_altered_request", "no_pair", "unmatched_response",
-    "manual_review", "non_http_item",
-    "body_unreadable", "body_truncated", "body_not_json", "body_replacement_char",
-    "request_not_wire_exact", "request_body_unreadable", "caller_has_context",
-    "header_masked", "response_unclassified",
-})
-# Exclusions that remove an observation from the graded population without hiding one:
-# the row is out of the item's population or carries no response at all.
-NON_BLOCKING_EXCLUSIONS = frozenset({
-    "source_not_tool", "caller_mismatch", "response_incomplete", "url_masked",
-    "unlisted_status", "not_accepted", "unpaired_altered", "unpaired_baseline",
-    "cross_worker", "sample_without_key",
-})
-# Exclusions where an in-population observation could not be graded: PASS is withheld.
-BLOCKING_EXCLUSIONS = frozenset({
-    "body_unreadable", "body_truncated", "body_not_json", "body_replacement_char",
-    "request_not_wire_exact", "request_body_unreadable", "caller_has_context",
-    "header_masked", "response_unclassified",
-})
+# Closed reason and exclusion vocabularies (shared with settlement's intake check).
+VERDICT_REASONS = frozenset().union(*CONTRACT_REASONS_BY_VERDICT.values())
+NON_BLOCKING_EXCLUSIONS = CONTRACT_NONBLOCKING_EXCLUSIONS
+BLOCKING_EXCLUSIONS = CONTRACT_BLOCKING_EXCLUSIONS
 SAMPLE_ROLES = ("sample", "baseline", "altered", "excluded")
 
 
@@ -141,20 +127,23 @@ class ContractCatalogError(ValueError):
 
 
 def _escape_token(key: str) -> str:
-    return key.replace("~", "~0").replace("/", "~1")
+    """One canonical spelling of a member name: `~` as `~0`, `/` as `~1`, every `*` as `~2`."""
+    return key.replace("~", "~0").replace("/", "~1").replace("*", "~2")
 
 
 def _plain_tokens(pointer: str, where: str) -> tuple[str, ...]:
-    """RFC 6901 tokens of a plain pointer. `*` is rejected: wildcards are for allowlists."""
+    """RFC 6901 tokens of a plain pointer, with `~2` for a literal `*` (raw `*` is rejected)."""
     if not isinstance(pointer, str) or not pointer.startswith("/") or len(pointer) > 512:
         raise ContractCatalogError(f"{where}: must be a JSON pointer starting with '/'")
     tokens = []
     for raw in pointer[1:].split("/"):
-        if re.search(r"~(?![01])", raw):
+        if re.search(r"~(?![012])", raw):
             raise ContractCatalogError(f"{where}: unknown '~' escape")
-        if raw == "*":
-            raise ContractCatalogError(f"{where}: '*' is not allowed in a plain pointer")
-        tokens.append(raw.replace("~1", "/").replace("~0", "~"))
+        if "*" in raw:
+            raise ContractCatalogError(
+                f"{where}: '*' is not allowed in a plain pointer; write a literal '*' as '~2'"
+            )
+        tokens.append(raw.replace("~1", "/").replace("~2", "*").replace("~0", "~"))
     return tuple(tokens)
 
 
@@ -178,10 +167,10 @@ def _resolve(document: Any, tokens: Sequence[str]) -> tuple[bool, Any]:
 def wildcard_token(key: str) -> str:
     """Leaf-pointer token of an object member under the versioned `/*` convention.
 
-    `~` becomes `~0` and `/` becomes `~1` (RFC 6901); a member named exactly
-    `*` is written `~2`, so it never collides with the array-element token `*`. Because
-    `~` is escaped first, the literal member `~2` is written `~02`."""
-    return "~2" if key == "*" else _escape_token(key)
+    `~` becomes `~0`, `/` becomes `~1` (RFC 6901) and every `*` in a member name becomes `~2`,
+    so a member never collides with the array-element token `*` and the emitter and the parser
+    share one spelling (`a*b` is `a~2b`; the literal member `~2` is `~02`)."""
+    return _escape_token(key)
 
 
 def leaf_pointers(value: Any, pointer: str = "") -> set[str]:
@@ -464,16 +453,14 @@ def _rule(value: Any, where: str, *, transport: str, completion: str) -> Contrac
             )
         return ContractRule(kind=kind)
     if kind == "status":
-        _obj(value, where, required=("kind",), optional=("pass_when", "fail_when"))
-        pass_when = (
-            _predicate(value["pass_when"], f"{where}.pass_when") if "pass_when" in value else None
-        )
+        # PASS needs an explicitly declared positive condition: a fail-only rule would pass every
+        # unlisted response (a 503 is not evidence that the contract holds).
+        _obj(value, where, required=("kind", "pass_when"), optional=("fail_when",))
+        pass_when = _predicate(value["pass_when"], f"{where}.pass_when")
         fail_when = (
             _predicate(value["fail_when"], f"{where}.fail_when") if "fail_when" in value else None
         )
-        if pass_when is None and fail_when is None:
-            raise ContractCatalogError(f"{where}: needs pass_when, fail_when or both")
-        if pass_when is not None and fail_when is not None and _may_overlap(pass_when, fail_when):
+        if fail_when is not None and _may_overlap(pass_when, fail_when):
             raise ContractCatalogError(
                 f"{where}: pass_when and fail_when can match the same response (contradictory)"
             )
@@ -489,9 +476,11 @@ def _rule(value: Any, where: str, *, transport: str, completion: str) -> Contrac
             raise ContractCatalogError(
                 f"{where}: pass_when and fail_when can match the same response (contradictory)"
             )
-        if _may_overlap(accepted, pass_when) and accepted.status and pass_when.status:
+        if _may_overlap(accepted, pass_when):
+            # Over status and marker conditions together: if one response could be both
+            # "accepted" and "not accepted", a PASS would contradict the evidence.
             raise ContractCatalogError(
-                f"{where}: accepted and pass_when share a status (contradictory)"
+                f"{where}: accepted and pass_when can match the same response (contradictory)"
             )
         return ContractRule(
             kind=kind, omit=omit, accepted=accepted, pass_when=pass_when, fail_when=fail_when,
@@ -537,6 +526,7 @@ def _rule(value: Any, where: str, *, transport: str, completion: str) -> Contrac
                     f"{where}.equals.{name}: must be a nonempty list of distinct trimmed strings"
                 )
             equals[name] = tuple(sorted(values))
+    equals = dict(sorted(equals.items()))  # the canonical order is the evaluation order
     if not present and not equals:
         raise ContractCatalogError(f"{where}: needs present, equals or both")
     return ContractRule(
@@ -822,12 +812,34 @@ def _json_body(section: Mapping[str, Any] | None) -> tuple[Any, str]:
     if _content_type(section) != ["application/json"]:
         return None, "body_not_json"
     try:
-        document = json.loads(
-            text, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant
-        )
-        return document, ""
+        return load_json_exact(text), ""
     except (ValueError, RecursionError):
         return None, "body_unreadable"
+
+
+# Decimal exponents beyond this are refused as inconclusive rather than rounded or overflowed.
+_MAX_DECIMAL_EXPONENT = 999_999
+
+
+def _exact_decimal(text: str) -> Decimal:
+    try:
+        value = Decimal(text)
+    except (InvalidOperation, ValueError, OverflowError):
+        raise ValueError("unrepresentable number") from None
+    if not value.is_finite() or abs(value.adjusted()) > _MAX_DECIMAL_EXPONENT:
+        raise ValueError("unrepresentable number")
+    return value
+
+
+def load_json_exact(text: str) -> Any:
+    """JSON with exact numbers: fractions and exponents as `Decimal`, never rounded to `float`.
+
+    Duplicate keys, `NaN`/`Infinity` and unrepresentable exponents raise `ValueError` (the
+    caller treats the body as unreadable, so the outcome is inconclusive)."""
+    return json.loads(
+        text, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant,
+        parse_float=_exact_decimal,
+    )
 
 
 def _check(pred: Predicate, sample: ContractSample) -> tuple[bool | None, str]:
@@ -843,9 +855,12 @@ def _check(pred: Predicate, sample: ContractSample) -> tuple[bool | None, str]:
     if document is _EMPTY:
         if pred.response_has:
             return False, ""
-        return True, ""  # an empty complete body lacks every pointer
+        return True, ""  # the lock's exception: an empty complete body lacks every pointer
     if not isinstance(document, (dict, list)):
         return None, "body_not_json"
+    if pred.response_lacks and not isinstance(document, dict):
+        # Absence is only a claim about an object response; an array root cannot satisfy it.
+        return None, "response_not_object"
     for pointer in pred.response_has:
         if not _resolve(document, _plain_tokens(pointer, "pointer"))[0]:
             return False, ""
@@ -856,7 +871,10 @@ def _check(pred: Predicate, sample: ContractSample) -> tuple[bool | None, str]:
 
 
 def typed_equal(left: Any, right: Any) -> bool:
-    """Strict JSON equality: a boolean never equals an integer and 1 never equals 1.0."""
+    """Strict JSON equality over exactly parsed values.
+
+    A boolean never equals an integer, an integer never equals a decimal, and two decimals are
+    equal only with the same sign, digits and exponent (`1.0` is not `1.00`)."""
     if type(left) is not type(right):
         return False
     if isinstance(left, dict):
@@ -865,19 +883,21 @@ def typed_equal(left: Any, right: Any) -> bool:
         return len(left) == len(right) and all(
             typed_equal(a, b) for a, b in zip(left, right, strict=True)
         )
-    if isinstance(left, float) and (math.isnan(left) or math.isnan(right)):
-        return False
+    if isinstance(left, Decimal):
+        return left.is_finite() and right.is_finite() and left.as_tuple() == right.as_tuple()
+    if isinstance(left, float):
+        return False  # never produced by the exact loader; refuse rather than round
     return left == right
 
 
 def _without(document: Any, tokens: Sequence[str]) -> tuple[bool, Any]:
     """(ok, copy of document without the object member at tokens)."""
-    copy = json.loads(json.dumps(document))
-    found, parent = _resolve(copy, tokens[:-1])
+    stripped = copy.deepcopy(document)
+    found, parent = _resolve(stripped, tokens[:-1])
     if not found or not isinstance(parent, dict) or tokens[-1] not in parent:
         return False, None
     del parent[tokens[-1]]
-    return True, copy
+    return True, stripped
 
 
 def _identity_headers(sample: ContractSample) -> list[tuple[str, str]]:
@@ -896,6 +916,14 @@ class SampleRow:
     role: str
     sample: ContractSample
     exclusion: str = ""
+    # `pass`, `fail` or `unmatched` for a graded `sample`/`altered` row; empty otherwise.
+    outcome: str = ""
+    # Key-omission pairs: the baseline this altered request was paired with (its witness).
+    partner: ContractSample | None = None
+
+
+def _key(sample: ContractSample) -> tuple[int, str, str]:
+    return sample.seq, sample.worker_run_id, sample.transaction_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -907,8 +935,14 @@ class ItemResult:
     eligible: int
     violating: int
     excluded: Mapping[str, int]
+    # Every observation, deciding witness(es) first; `witnesses` counts that mandatory prefix.
     samples: tuple[SampleRow, ...]
     performed: bool
+    witnesses: int = 0
+    # Key omission only: (baseline, altered) pairings of the graded altered requests, and
+    # whether every graded altered request had a paired baseline sent before it ("1"/"0").
+    pairs: int = 0
+    chronology: str = ""
 
     @property
     def excluded_total(self) -> int:
@@ -927,18 +961,47 @@ class ItemResult:
             return f"REVIEW ({self.reason})"
         if kind == "key_omission_status":
             omitted = self.item.rule.omit
+            order = (
+                "every paired baseline was sent before its altered request"
+                if self.chronology == "1"
+                else "at least one altered request was sent before its baseline"
+            )
+            caveat = (
+                f" Send order: {order}; one-time server state (such as a consumed token) can "
+                "differ between the two requests."
+            )
             if self.verdict == "PASS":
                 return (
-                    f"{scope}, every request that differed from an accepted request only by the "
-                    f"absence of {omitted} was not accepted ({self.eligible} pairs)."
+                    f"{scope}, every graded request that differed from an accepted request only "
+                    f"by the absence of {omitted} was not accepted ({self.eligible} altered "
+                    f"request(s), {self.pairs} baseline pairing(s))." + caveat
                 )
             return (
-                f"{scope}, a request that differed from an accepted request only by the absence "
-                f"of {omitted} was accepted."
+                f"{scope}, {self.violating} of {self.eligible} altered request(s) that differed "
+                f"from an accepted request only by the absence of {omitted} were accepted."
+                + caveat
             )
         if self.verdict == "PASS":
             return f"{scope}, every eligible response met the declared condition ({self.eligible})."
         return f"{scope}, {self.violating} eligible response(s) met the declared violation."
+
+
+class ContractReceiptTooLarge(ValueError):
+    """The deciding witnesses alone exceed the samples receipt byte budget."""
+
+
+def _sample_cells(item_id: str, row: SampleRow) -> list[str]:
+    return [
+        item_id, row.role, row.sample.worker_run_id, row.sample.transaction_id,
+        "" if row.sample.status is None else str(row.sample.status),
+        row.sample.record_sha256, row.outcome, row.exclusion, INPUT_BASIS,
+    ]
+
+
+def _line_bytes(cells: Sequence[str]) -> int:
+    out = io.StringIO()
+    csv.writer(out).writerow(cells)
+    return len(out.getvalue().encode())
 
 
 @dataclass(frozen=True, slots=True)
@@ -946,30 +1009,62 @@ class ContractEvaluation:
     catalog: ContractCatalog
     run_id: str
     items: tuple[ItemResult, ...]
+    # Highest traffic sequence number the evaluation read; replay reads exactly up to it.
+    high_water: int = 0
 
     @property
     def input_basis(self) -> str:
         return INPUT_BASIS
 
+    def listed(self) -> tuple[tuple[SampleRow, ...], ...]:
+        """Rows written to the samples receipt, per item.
+
+        Each item's deciding witnesses always come first; the remaining observations are added
+        round-robin across items up to `MAX_LISTED_SAMPLES` per item while the whole receipt
+        stays within `CONTRACT_SAMPLES_MAX_BYTES`. Counts in the ledger cover every observation."""
+        budget = CONTRACT_SAMPLES_MAX_BYTES - _line_bytes(CONTRACT_SAMPLES_COLUMNS)
+        chosen: list[list[SampleRow]] = []
+        used = 0
+        for result in self.items:
+            rows = list(result.samples[:result.witnesses])
+            used += sum(_line_bytes(_sample_cells(result.item.id, row)) for row in rows)
+            chosen.append(rows)
+        if used > budget:
+            raise ContractReceiptTooLarge("contract witnesses exceed the samples receipt budget")
+        full: set[int] = set()
+        for position in range(MAX_LISTED_SAMPLES):
+            for index, result in enumerate(self.items):
+                candidate = result.witnesses + position
+                if (
+                    index in full or candidate >= len(result.samples)
+                    or len(chosen[index]) >= MAX_LISTED_SAMPLES
+                ):
+                    continue
+                row = result.samples[candidate]
+                size = _line_bytes(_sample_cells(result.item.id, row))
+                if used + size > budget:
+                    full.add(index)  # keep each item's listed rows a prefix of its order
+                    continue
+                chosen[index].append(row)
+                used += size
+        return tuple(tuple(rows) for rows in chosen)
+
     def ledger_rows(self) -> list[list[str]]:
         return [
             [
                 r.item.id, r.verdict, r.reason, "1" if r.closed else "0", str(r.eligible),
-                str(r.violating), str(r.excluded_total), r.excluded_text(), INPUT_BASIS,
+                str(r.pairs), str(r.violating), str(r.excluded_total), r.excluded_text(),
+                r.chronology, str(self.high_water), INPUT_BASIS,
             ]
             for r in self.items
         ]
 
     def sample_rows(self) -> list[list[str]]:
-        rows = []
-        for r in self.items:
-            for row in r.samples:
-                rows.append([
-                    r.item.id, row.role, row.sample.worker_run_id, row.sample.transaction_id,
-                    "" if row.sample.status is None else str(row.sample.status),
-                    row.sample.record_sha256, row.exclusion, INPUT_BASIS,
-                ])
-        return rows
+        return [
+            _sample_cells(result.item.id, row)
+            for result, rows in zip(self.items, self.listed(), strict=True)
+            for row in rows
+        ]
 
     def receipts(self) -> dict[str, list[list[str]]]:
         return {
@@ -982,14 +1077,14 @@ class ContractEvaluation:
 
     def summary(self) -> dict[str, int]:
         verdicts = Counter(r.verdict for r in self.items)
-        performed = sum(1 for r in self.items if r.performed)
+        sampled = sum(1 for r in self.items if r.performed)
         return {
             "total": len(self.items),
             "pass": verdicts["PASS"],
             "fail": verdicts["FAIL"],
             "review": verdicts["REVIEW"],
-            "performed": performed,
-            "untested": len(self.items) - performed,
+            "sampled": sampled,
+            "untested": len(self.items) - sampled,
             "closed": sum(1 for r in self.items if r.closed),
         }
 
@@ -1001,6 +1096,8 @@ class ContractEvaluation:
             "planner_claim": self.catalog.planner_claim,
             "evaluator": EVALUATOR_VERSION,
             "input_basis": INPUT_BASIS,
+            "traffic_hwm": self.high_water,
+            "item_count": len(self.items),
             "summary": self.summary(),
             "items": [
                 {
@@ -1013,6 +1110,10 @@ class ContractEvaluation:
                     "reason": r.reason,
                     "closed": r.closed,
                     "eligible": r.eligible,
+                    "pairs": r.pairs,
+                    "altered_after_baseline": (
+                        None if r.chronology == "" else r.chronology == "1"
+                    ),
                     "violating": r.violating,
                     "excluded": dict(sorted(r.excluded.items())),
                     "claim": r.claim(),
@@ -1022,11 +1123,12 @@ class ContractEvaluation:
                             "transaction_id": row.sample.transaction_id,
                             "record_sha256": row.sample.record_sha256,
                             "role": row.role,
+                            "outcome": row.outcome,
                         }
-                        for row in r.samples if row.role != "excluded"
+                        for row in rows if row.role != "excluded"
                     ],
                 }
-                for r in self.items
+                for r, rows in zip(self.items, self.listed(), strict=True)
             ],
         }
 
@@ -1048,7 +1150,11 @@ def _in_scope(item: ContractItem, sample: ContractSample) -> bool:
 
 
 def _population(item: ContractItem, samples: Sequence[ContractSample]):
-    """(graded samples, excluded rows) after the scope, source, caller and response filters."""
+    """(graded samples, excluded rows) after the scope, source, caller and response filters.
+
+    A same-scope observation that is not a tool record, has a masked URL or no complete
+    response is an unresolved attempt and blocks PASS; only an out-of-scope caller is a plain
+    exclusion."""
     graded, excluded = [], []
     for sample in samples:
         if not _in_scope(item, sample):
@@ -1069,20 +1175,50 @@ def _population(item: ContractItem, samples: Sequence[ContractSample]):
     return graded, excluded
 
 
+_ROW_PRIORITY = {"fail": 0, "pass": 1, "unmatched": 1, "manual": 1, "": 1}
+
+
 def _finish(
     item: ContractItem, verdict: str, reason: str, eligible: int, violating: int,
-    rows: list[SampleRow], performed: bool,
+    rows: list[SampleRow], performed: bool, *, pairs: int = 0, chronology: str = "",
 ) -> ItemResult:
     excluded = Counter(row.exclusion for row in rows if row.role == "excluded")
     closed = performed if item.completion == "performed" else verdict in ("PASS", "FAIL")
-    ordered = sorted(
-        rows, key=lambda row: (SAMPLE_ROLES.index(row.role), row.sample.seq,
-                               row.sample.worker_run_id, row.sample.transaction_id),
-    )
+
+    def order(row: SampleRow):
+        if row.role == "excluded":
+            rank = 3 if row.exclusion in BLOCKING_EXCLUSIONS else 4
+        elif row.role == "baseline":
+            rank = 2
+        else:
+            rank = _ROW_PRIORITY[row.outcome]
+        return (rank, *_key(row.sample), row.role)
+
+    ordered = sorted(rows, key=order)
+    target = None
+    if verdict == "FAIL":
+        target = next((row for row in ordered if row.outcome == "fail"), None)
+    elif verdict == "PASS":
+        target = next((row for row in ordered if row.outcome == "pass"), None)
+    elif reason in BLOCKING_EXCLUSIONS:
+        target = next((row for row in ordered if row.exclusion == reason), None)
+    elif reason == "unmatched_response":
+        target = next((row for row in ordered if row.outcome == "unmatched"), None)
+    elif reason == "manual_review":
+        target = next((row for row in ordered if row.role == "sample"), None)
+    witnesses: list[SampleRow] = []
+    if target is not None:
+        witnesses.append(target)
+        if target.partner is not None:
+            witnesses.extend(
+                row for row in ordered
+                if row.role == "baseline" and row.sample is target.partner
+            )
+    rest = [row for row in ordered if all(row is not w for w in witnesses)]
     return ItemResult(
         item=item, verdict=verdict, reason=reason, closed=closed, eligible=eligible,
-        violating=violating, excluded=dict(excluded), samples=tuple(ordered[:MAX_LISTED_SAMPLES]),
-        performed=performed,
+        violating=violating, excluded=dict(excluded), samples=(*witnesses, *rest),
+        performed=performed, witnesses=len(witnesses), pairs=pairs, chronology=chronology,
     )
 
 
@@ -1094,13 +1230,11 @@ def _blocking(rows: Sequence[SampleRow]) -> str:
 def _single(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
     graded, rows = _population(item, samples)
     rule = item.rule
-    violating = passing = 0
-    unmatched = 0
-    eligible = 0
+    violating = passing = unmatched = eligible = 0
     for sample in graded:
         if rule.kind == "manual":
             eligible += 1
-            rows.append(SampleRow("sample", sample))
+            rows.append(SampleRow("sample", sample, outcome="manual"))
             continue
         listed = rule.kind not in ("response_fields", "response_headers")
         if not listed and sample.status not in rule.status:
@@ -1111,7 +1245,8 @@ def _single(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult
             rows.append(SampleRow("excluded", sample, exclusion))
             continue
         eligible += 1
-        rows.append(SampleRow("sample", sample))
+        label = {"fail": "fail", "pass": "pass"}.get(outcome, "unmatched")
+        rows.append(SampleRow("sample", sample, outcome=label))
         if outcome == "fail":
             violating += 1
         elif outcome == "pass":
@@ -1145,8 +1280,6 @@ def _grade_single(rule: ContractRule, sample: ContractSample) -> tuple[str, str]
             return "", why
         if failed:
             return "fail", ""
-        if rule.pass_when is None:
-            return "pass", ""
         passed, why = _check(rule.pass_when, sample)
         if passed is None:
             return "", why
@@ -1165,17 +1298,25 @@ def _grade_single(rule: ContractRule, sample: ContractSample) -> tuple[str, str]
     values: dict[str, list[str]] = {}
     for name, value in headers:
         values.setdefault(name.lower(), []).append(value.strip())
+    # Every required comparison is evaluated, in the catalog's canonical order: an observed
+    # violation decides FAIL even when another comparison is unknown because it was masked.
+    violation = masked = False
     for name in rule.present:
         if not values.get(name):
-            return "fail", ""
-    for name, allowed in rule.equals.items():
+            violation = True
+    for name, allowed in sorted(rule.equals.items()):
         seen = values.get(name)
         if not seen:
-            return "fail", ""
-        if any(MASK in value for value in seen):
-            return "", "header_masked"
-        if any(value not in allowed for value in seen):
-            return "fail", ""
+            violation = True
+            continue
+        visible = [value for value in seen if MASK not in value]
+        masked = masked or len(visible) != len(seen)
+        if any(value not in allowed for value in visible):
+            violation = True
+    if violation:
+        return "fail", ""
+    if masked:
+        return "", "header_masked"
     return "pass", ""
 
 
@@ -1229,8 +1370,8 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         else:
             altered.append(cand)
 
+    partners: dict[int, list[_Request]] = {}
     paired_baselines: set[int] = set()
-    pairs: list[tuple[_Request, _Request]] = []
     cross_worker: set[int] = set()
     for alt in altered:
         for index, (base, stripped) in enumerate(baselines):
@@ -1244,11 +1385,12 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
             if base.sample.worker_run_id != alt.sample.worker_run_id:
                 cross_worker.add(id(alt))
                 continue
-            pairs.append((base, alt))
+            partners.setdefault(id(alt), []).append(base)
             paired_baselines.add(index)
-    paired_altered = {id(alt) for _, alt in pairs}
     for alt in altered:
-        if id(alt) not in paired_altered:
+        if id(alt) not in partners:
+            # An altered request without an accepted twin is an unresolved attempt: it blocks
+            # PASS (its outcome cannot be read as "not accepted").
             reason = "cross_worker" if id(alt) in cross_worker else "unpaired_altered"
             rows.append(SampleRow("excluded", alt.sample, reason))
     for index, (base, _) in enumerate(baselines):
@@ -1257,35 +1399,48 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         else:
             rows.append(SampleRow("excluded", base.sample, "unpaired_baseline"))
 
-    violating = passing = unmatched = 0
-    graded_altered: set[int] = set()
-    for _, alt in pairs:
-        if id(alt) in graded_altered:
-            continue  # one altered request paired with several equal baselines grades once
-        graded_altered.add(id(alt))
+    violating = passing = unmatched = pairs = 0
+    ordered_before: list[bool] = []
+    for alt in altered:
+        bases = partners.get(id(alt))
+        if not bases:
+            continue
+        earlier = [b for b in bases if b.sample.seq < alt.sample.seq]
+        partner = (earlier or bases)[0].sample
         failed, why = _check(rule.fail_when, alt.sample)
         if failed is None:
             rows.append(SampleRow("excluded", alt.sample, why))
             continue
-        rows.append(SampleRow("altered", alt.sample))
         if failed:
+            outcome = "fail"
+        else:
+            passed, why = _check(rule.pass_when, alt.sample)
+            if passed is None:
+                rows.append(SampleRow("excluded", alt.sample, why))
+                continue
+            accepted, why = _check(rule.accepted, alt.sample) if passed else (False, "")
+            if accepted is None:
+                rows.append(SampleRow("excluded", alt.sample, why))
+                continue
+            # A response that also satisfies "accepted" cannot be read as not accepted.
+            outcome = "pass" if passed and not accepted else "unmatched"
+        rows.append(SampleRow("altered", alt.sample, outcome=outcome, partner=partner))
+        pairs += len(bases)
+        ordered_before.append(bool(earlier))
+        if outcome == "fail":
             violating += 1
-            continue
-        passed, why = _check(rule.pass_when, alt.sample)
-        if passed is None:
-            rows[-1] = SampleRow("excluded", alt.sample, why)
-            continue
-        if passed:
+        elif outcome == "pass":
             passing += 1
         else:
             unmatched += 1
-    pair_count = violating + passing + unmatched
+    graded_altered = violating + passing + unmatched
+    chronology = "" if not graded_altered else ("1" if all(ordered_before) else "0")
     blocking = _blocking(rows)
     if violating:
         verdict, reason = "FAIL", "altered_request_accepted"
     elif blocking:
         verdict, reason = "REVIEW", blocking
-    elif not pair_count:
+    elif not graded_altered:
         verdict, reason = "REVIEW", (
             "no_sample" if not graded
             else "no_baseline" if not baselines
@@ -1296,7 +1451,10 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         verdict, reason = "REVIEW", "unmatched_response"
     else:
         verdict, reason = "PASS", "altered_request_not_accepted"
-    return _finish(item, verdict, reason, pair_count, violating, rows, performed=pair_count > 0)
+    return _finish(
+        item, verdict, reason, graded_altered, violating, rows, performed=graded_altered > 0,
+        pairs=pairs, chronology=chronology,
+    )
 
 
 def evaluate_item(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
@@ -1308,17 +1466,29 @@ def evaluate_item(item: ContractItem, samples: Sequence[ContractSample]) -> Item
 
 
 def evaluate_catalog(
-    catalog: ContractCatalog, samples: Iterable[ContractSample], *, run_id: str
+    catalog: ContractCatalog, samples: Iterable[ContractSample], *, run_id: str,
+    high_water: int | None = None,
 ) -> ContractEvaluation:
-    """Grade every catalog item over this run's durable rows. Deterministic in its inputs."""
-    ordered = sorted(
-        (s for s in samples if s.run_id == run_id),
-        key=lambda s: (s.seq, s.worker_run_id, s.transaction_id),
-    )
+    """Grade every catalog item over this run's durable rows up to `high_water`.
+
+    Deterministic in its inputs. Without a mark, the highest sequence number given is used."""
+    rows = [s for s in samples if s.run_id == run_id]
+    mark = max((s.seq for s in rows), default=0) if high_water is None else high_water
+    if type(mark) is not int or mark < 0:
+        raise ValueError("high_water must be a nonnegative integer")
+    ordered = sorted((s for s in rows if s.seq <= mark), key=_key)
     return ContractEvaluation(
         catalog=catalog, run_id=run_id,
-        items=tuple(evaluate_item(item, ordered) for item in catalog.items),
+        items=tuple(evaluate_item(item, ordered) for item in catalog.items), high_water=mark,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ContractTraffic:
+    """A reader's answer: the run's rows and the traffic high-water mark they were read at."""
+
+    rows: Sequence[Mapping[str, Any]]
+    high_water: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1326,11 +1496,16 @@ class ContractRunner:
     """The catalog plus an injected durable-row reader (the engine never imports traffic)."""
 
     catalog: ContractCatalog
-    reader: Callable[[str], Iterable[Mapping[str, Any]]]
+    reader: Callable[[str], ContractTraffic | Iterable[Mapping[str, Any]]]
 
     def evaluate(self, run_id: str) -> ContractEvaluation:
-        rows = [ContractSample.from_row(row) for row in self.reader(run_id)]
-        return evaluate_catalog(self.catalog, rows, run_id=run_id)
+        data = self.reader(run_id)
+        if isinstance(data, ContractTraffic):
+            rows, mark = data.rows, data.high_water
+        else:
+            rows, mark = data, None
+        samples = [ContractSample.from_row(row) for row in rows]
+        return evaluate_catalog(self.catalog, samples, run_id=run_id, high_water=mark)
 
 
 def render_csv(columns: Sequence[str], rows: Sequence[Sequence[str]]) -> bytes:
@@ -1347,3 +1522,15 @@ def receipt_bytes(evaluation: ContractEvaluation) -> dict[str, bytes]:
         CONTRACT_LEDGER_ARTIFACT: render_csv(CONTRACT_LEDGER_COLUMNS, evaluation.ledger_rows()),
         CONTRACT_SAMPLES_ARTIFACT: render_csv(CONTRACT_SAMPLES_COLUMNS, evaluation.sample_rows()),
     }
+
+
+def replay_receipts(
+    catalog: ContractCatalog, rows: Iterable[Mapping[str, Any]], *, run_id: str,
+    high_water: int,
+) -> tuple[ContractEvaluation, dict[str, bytes]]:
+    """Re-grade durable rows at a pinned high-water mark; the receipts a closure must equal."""
+    evaluation = evaluate_catalog(
+        catalog, [ContractSample.from_row(row) for row in rows], run_id=run_id,
+        high_water=high_water,
+    )
+    return evaluation, receipt_bytes(evaluation)

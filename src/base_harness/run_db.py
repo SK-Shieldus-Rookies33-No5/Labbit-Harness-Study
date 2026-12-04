@@ -27,6 +27,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
 )
 from base_harness.settlement import (
+    CONTRACT_CATALOG_SQL,
     REVIEWED_EVIDENCE_VERSION,
     REVIEWED_RUNS_SCHEMA,
     SETTLEMENT_SCHEMA_STATEMENTS,
@@ -1451,6 +1452,11 @@ class RunDB:
         allowed = _PUBLIC_TABLES
         if archive_uses_ruleset(db, REVIEWED_EVIDENCE_VERSION):
             allowed = allowed | {"reviewed_evidence_copies"}
+        # A contract run pins its catalog text at start; only that exact table is accepted.
+        if db.execute(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='contract_catalogs'"
+        ).fetchone() == (CONTRACT_CATALOG_SQL,):
+            allowed = allowed | {"contract_catalogs"}
         if any(
             name not in allowed
             for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")

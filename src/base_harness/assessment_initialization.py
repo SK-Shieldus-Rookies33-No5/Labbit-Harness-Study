@@ -314,6 +314,8 @@ def _prepare(private, path, request, verify, *, require_reserved=False):
                     terminal["coverage_unfinished"] = list(source.coverage_unfinished)
                 if source.file_download_unfinished:
                     terminal["file_download_unfinished"] = list(source.file_download_unfinished)
+                if source.contract_unfinished:
+                    terminal["contract_unfinished"] = list(source.contract_unfinished)
                 terminal_bytes = canonical(terminal).encode()
                 if prior:
                     _check(
