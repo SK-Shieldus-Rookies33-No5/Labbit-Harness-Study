@@ -111,7 +111,22 @@ _REDACTION_MARKERS = ("[masked]", "[redacted]", "[path]")
 _ABSENCE_WORDS = frozenset({
     "missing", "absent", "absence", "lack", "lacks", "lacking", "without", "unset",
 })
-_HEADER_WORDS = frozenset({"header", "headers"})
+_HEADER_WORDS = frozenset({"header", "headers", "csp", "hsts", "cors", "xfo"})
+# Header names written out, matched in the joined words of the claim text.
+_HEADER_NAMES = (
+    "contentsecuritypolicy", "stricttransportsecurity", "xframeoptions",
+    "xcontenttypeoptions", "referrerpolicy", "permissionspolicy",
+)
+# Words that negate a header: "No CSP header", "CSP header was not set", "isn't sent".
+_NEGATION_WORDS = frozenset({
+    "no", "not", "none", "never", "nor", "isn", "wasn", "aren", "weren", "doesn", "didn",
+    "don", "hasn", "omitted", "omits", "omit", "removed", "disabled",
+})
+# After "not"/"never": the claim is that something is not there.
+_NOT_THERE_WORDS = frozenset({
+    "set", "present", "sent", "returned", "included", "configured", "enforced", "found",
+    "provided", "defined", "specified", "supplied", "applied", "enabled", "implemented",
+})
 # Key of a derived scope that names the host's own witness of the confirmed-impact text.
 IMPACT_WITNESS_KEY = "impact_witness"
 # Roles of a cited reference on an admitted model row.
@@ -394,9 +409,32 @@ def _resolve_pointer(document: Any, pointer: str) -> Any:
     return node
 
 
+_REDACTION_SPAN = re.compile(
+    "|".join(re.escape(marker) for marker in _REDACTION_MARKERS), re.IGNORECASE
+)
+_REDACTION_HOLE = "\ufffc"  # stands for a redacted span; no quote can match across or inside it
+_UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _redacted(text: Any) -> bool:
+    return isinstance(text, str) and any(m in text.casefold() for m in _REDACTION_MARKERS)
+
+
+def _unredacted(value: str) -> str:
+    """The text a quote may be read from: every redaction marker is replaced by a hole, so a
+    quote that equals a marker, falls inside one or spans one is not found."""
+    return _REDACTION_SPAN.sub(_REDACTION_HOLE, value)
+
+
 def _quote_found(quote: str, value: Any) -> bool:
+    """Whether the quote is readable in the value outside every redaction marker.
+
+    The raw text is searched with its JSON unicode escapes decoded, and a JSON document is
+    also searched string by string after parsing, so a marker spelled with escapes
+    (\\u005bMASKED\\u005d) hides its content exactly like the literal marker."""
     if isinstance(value, str):
-        if quote in value:
+        raw = _UNICODE_ESCAPE.sub(lambda match: chr(int(match.group(1), 16)), value)
+        if quote in _unredacted(raw):
             return True
         try:
             pending = [json.loads(value)]
@@ -404,7 +442,7 @@ def _quote_found(quote: str, value: Any) -> bool:
             return False
         while pending:
             node = pending.pop()
-            if isinstance(node, str) and quote in node:
+            if isinstance(node, str) and quote in _unredacted(node):
                 return True
             if isinstance(node, dict):
                 pending.extend(node.keys())
@@ -413,22 +451,6 @@ def _quote_found(quote: str, value: Any) -> bool:
                 pending.extend(node)
         return False
     return quote.strip() == json.dumps(value, ensure_ascii=False)
-
-
-def _redacted(text: Any) -> bool:
-    return isinstance(text, str) and any(m in text.casefold() for m in _REDACTION_MARKERS)
-
-
-_REDACTION_SPAN = re.compile(
-    "|".join(re.escape(marker) for marker in _REDACTION_MARKERS), re.IGNORECASE
-)
-_REDACTION_HOLE = "\ufffc"  # stands for a redacted span; no quote can match across or inside it
-
-
-def _unredacted(value: Any) -> Any:
-    """The text a quote may be read from: every redaction marker is replaced by a hole, so a
-    quote that equals a marker, falls inside one or spans one is not found."""
-    return _REDACTION_SPAN.sub(_REDACTION_HOLE, value) if isinstance(value, str) else value
 
 
 def _origin(url: Any) -> str | None:
@@ -495,16 +517,22 @@ def _anchor_scope(record: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
-def _resource_query(record: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
+def _resource_query(record: Mapping[str, Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """Normalized query of the captured request: the object a query parameter selects is part
-    of the resource two captures must share to be compared."""
+    of the resource two captures must share to be compared.
+
+    Keys are compared regardless of their order. The values of a repeated key keep the order
+    they were sent in: which selector is first or last can decide which object is read."""
     request = record.get("request")
     url = request.get("url") if isinstance(request, Mapping) else None
     try:
         query = urlsplit(url).query if isinstance(url, str) else ""
     except ValueError:
         query = ""
-    return tuple(sorted(parse_qsl(query, keep_blank_values=True)))
+    grouped: dict[str, list[str]] = {}
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        grouped.setdefault(key, []).append(value)
+    return tuple(sorted((key, tuple(values)) for key, values in grouped.items()))
 
 
 def _body_complete(response: Mapping[str, Any]) -> bool:
@@ -541,7 +569,7 @@ def _witness(ref: Any, record: Mapping[str, Any]) -> tuple[str, str]:
             or (not isinstance(value, str) and pointer != "/response/status")
         ):
             return "", ""
-        if not _quote_found(quote, _unredacted(value)):
+        if not _quote_found(quote, value):
             return "", ""
         if pointer == "/response/status":
             return STATUS_OBSERVATION, ROLE_WITNESS
@@ -572,17 +600,23 @@ def _absence_collection(finding: Finding) -> frozenset[str] | None:
     """Containers that can witness this claim when it is an absence claim, else None.
 
     Read from the check name, the reason code and the title, so a claim worded as an absence
-    only in its title is held to the same rule. An absence of headers needs the headers
-    collection; any other absence needs some complete container."""
-    words = (
-        set(_words(finding.check)) | set(_words(finding.reason_code))
-        | set(_words(finding.title or ""))
+    only in its title is held to the same rule. A claim that names a header (the word, or a
+    known security header) together with an absence or negation word ("No CSP header", "CSP
+    header was not set", "without HSTS") needs the headers collection. Any other absence
+    ("missing", "absent", "without", "not set", ...) needs some complete container."""
+    words: list[str] = []
+    for text in (finding.check, finding.reason_code, finding.title or ""):
+        words.extend(_words(text))
+    present = set(words)
+    joined = "".join(words)
+    names_header = bool(present & _HEADER_WORDS) or any(name in joined for name in _HEADER_NAMES)
+    absent = bool(present & _ABSENCE_WORDS) or any(
+        first in ("not", "never") and second in _NOT_THERE_WORDS
+        for first, second in zip(words, words[1:], strict=False)
     )
-    if not words & _ABSENCE_WORDS:
-        return None
-    if words & _HEADER_WORDS:
+    if names_header and (absent or present & _NEGATION_WORDS):
         return frozenset({"/response/headers", "/response"})
-    return _CONTAINER_FIELDS
+    return _CONTAINER_FIELDS if absent else None
 
 
 # --------------------------------------------------------------------------- admission
@@ -695,7 +729,7 @@ def assess_finding(
         return review(MISSING_EVIDENCE_DECLARED)
     cited: list[dict[str, str]] = []
     witnesses: list[tuple[str, str, dict[str, str]]] = []  # (form, field, anchor scope)
-    queries: list[tuple[tuple[str, str], ...]] = []  # normalized query of each witness
+    queries: list[Any] = []  # normalized query of each witness (see _resource_query)
     for ref in finding.evidence:
         tool = successful.get(ref.call_id)
         if tool is None:
@@ -1180,10 +1214,56 @@ _BOUND_SUMMARY_KEYS = (
 _DISPUTED_REVALIDATION = ("refuted", "inconclusive")
 
 
-def _finding_key(raw: Any) -> tuple[str, str, str]:
-    """(check, verdict, reason code) of one plain public finding."""
+def _finding_key(raw: Any) -> tuple[str, str, str, str]:
+    """(check, target, verdict, reason code) of one plain public finding."""
     raw = raw if isinstance(raw, Mapping) else {}
-    return (str(raw.get("check")), str(raw.get("verdict")), str(raw.get("reason_code")))
+    return (
+        str(raw.get("check")), str(raw.get("target")), str(raw.get("verdict")),
+        str(raw.get("reason_code")),
+    )
+
+
+def _linked_http_row(doc: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether a plain finding row has linked stored HTTP evidence in its own document.
+
+    The plain-document form of the report summary's rule: a snapshot the row lists, of the
+    same run, intent, worker, check and target, cited by the finding, stored once, whose
+    transaction belongs to that worker and holds a response."""
+    finding = row.get("finding")
+    finding = finding if isinstance(finding, Mapping) else {}
+    cited = {
+        ref.get("call_id") for ref in finding.get("evidence") or () if isinstance(ref, Mapping)
+    }
+    listed = row.get("snapshot_ids") or ()
+    snapshots = [s for s in doc.get("evidence_snapshots") or () if isinstance(s, Mapping)]
+    for snap in snapshots:
+        tx = snap.get("masked_transaction")
+        worker, transaction = snap.get("worker_run_id"), snap.get("transaction_id")
+        if (
+            snap.get("snapshot_id") in listed
+            and snap.get("run_id") == row.get("run_id") == doc.get("run_id")
+            and snap.get("intent_id") == row.get("intent_id")
+            and worker == row.get("worker_run_id")
+            and snap.get("finding_check") == finding.get("check")
+            and snap.get("finding_target") == finding.get("target")
+            and snap.get("call_id") in cited
+            and isinstance(tx, Mapping)
+            and tx.get("transaction_id", transaction) == transaction
+            and (
+                tx.get("run_id", worker) == worker
+                or (
+                    tx.get("run_id") == snap.get("run_id")
+                    and tx.get("worker_run_id") == worker
+                    and tx.get("intent_id") == snap.get("intent_id")
+                )
+            )
+            and sum(1 for s in snapshots if s.get("snapshot_id") == snap.get("snapshot_id")) == 1
+            and isinstance(tx.get("response"), Mapping)
+            and bool(tx["response"])
+            and tx.get("run_id", worker) == worker
+        ):
+            return True
+    return False
 
 
 def _state_finding_keys(doc: Mapping[str, Any]) -> tuple[list[Any], list[Any]]:
@@ -1206,7 +1286,8 @@ def _state_finding_keys(doc: Mapping[str, Any]) -> tuple[list[Any], list[Any]]:
 
 def _binding_digest(doc: Mapping[str, Any]) -> str:
     """Digest over the revision: run, revision number, frozen policy, every finding row's
-    verdict and assessment, the state and summary copies of the findings, and the tier counts.
+    verdict and assessment, the state and summary copies of the findings (check, target,
+    verdict, reason code) and the tier counts.
 
     A document without a revision number is the initial publication (revision 0). The digest
     does not cover the embedded settlement: an operator correction republishes the same rows
@@ -1301,8 +1382,8 @@ def validate_public_assurance(
     if unavailable and (rows or state_findings or any(summary_findings)):
         raise ValueError("finding detail marked unavailable but rows are present")
     pairs: list[tuple[str, str]] = []
-    row_keys: list[tuple[str, str, str]] = []
-    disputed_rows = 0
+    row_keys: list[tuple[str, str, str, str]] = []
+    disputed_rows = confirmed_rows = 0
     for row in rows:
         assessment = row.get("assessment") if isinstance(row, Mapping) else None
         finding = row.get("finding") if isinstance(row, Mapping) else None
@@ -1318,10 +1399,11 @@ def validate_public_assurance(
             raise ValueError("assessment belongs to another worker")
         pairs.append((tier, str(verdict)))
         row_keys.append(_finding_key(finding))
-        if (tier, verdict) == ("specialist_verifier", "FAIL") and (
-            row.get("revalidation_status") in _DISPUTED_REVALIDATION
-        ):
-            disputed_rows += 1
+        if (tier, verdict) == ("specialist_verifier", "FAIL"):
+            if row.get("revalidation_status") in _DISPUTED_REVALIDATION:
+                disputed_rows += 1
+            elif _linked_http_row(doc, row):
+                confirmed_rows += 1
     if not unavailable:
         # One finalized finding per occurrence: the state copy holds exactly the rows, and a
         # summary copy holds nothing the rows do not.
@@ -1336,9 +1418,6 @@ def validate_public_assurance(
         if summary.get("by_assurance") != tier_matrix(pairs):
             raise ValueError("tier summary does not match the finding rows")
         failures = sum(1 for tier, verdict in pairs if (tier, verdict) == ("llm_assessed", "FAIL"))
-        specialist = sum(
-            1 for tier, verdict in pairs if (tier, verdict) == ("specialist_verifier", "FAIL")
-        )
         confirmed = summary.get("verifier_confirmed_findings")
         disputed = summary.get("verifier_disputed_findings")
         if (
@@ -1346,7 +1425,9 @@ def validate_public_assurance(
             or type(confirmed) is not int
             or type(disputed) is not int
             or disputed != disputed_rows
-            or not 0 <= confirmed <= specialist - disputed
+            # Recomputed from this document: undisputed specialist FAIL rows with linked
+            # stored HTTP evidence. A stated count is never taken on trust.
+            or confirmed != confirmed_rows
             or summary.get("assurance_policy") != policy
         ):
             raise ValueError("tier summary does not match the finding rows")

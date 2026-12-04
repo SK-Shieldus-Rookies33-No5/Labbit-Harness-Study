@@ -37,12 +37,15 @@ from base_harness.model import ScriptedClient
 from base_harness.publication_fields import _rendered_field, decision_header_lines
 from base_harness.report.exporter import render_report_json, render_report_markdown
 from base_harness.report.json_reporter import JsonReporter
+from base_harness.report.reporter import TrafficReporter
 from base_harness.report.summary import assurance_tally, impact_scope, summarize_findings
+from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import RunDB, _decode_public_run_result, _validate_json_verdict
 from base_harness.server.api import _serialize_result
 from base_harness.settlement import Criteria, Rule, SettlementStore, verified_file_download_rows
 from base_harness.tools.builtin.sqli import bind_sqli_verifier
 from base_harness.tools.transactions import TransactionStore
+from base_harness.traffic import TrafficStore
 from base_harness.types import (
     ASSURANCE_TIERS,
     AssurancePolicy,
@@ -104,6 +107,7 @@ from base_harness.verdict_tiers import (
     VERIFIER_OUTCOME_UNATTESTED,
     VERIFIER_REQUIRED,
     WITNESS_NOT_ADMISSIBLE,
+    _binding_digest,
     accepted_evidence_ids,
     assess_finding,
     bind_public_assurance,
@@ -415,6 +419,12 @@ def test_bola_fail_needs_one_resource_under_distinct_context_handles() -> None:
         _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?view=full&id=1"),
     )
     assert reordered.derived_scope["claim_scope"] == "cross_principal_comparison"
+    # Repeated selectors in the same order, with another key moved around them.
+    repeated = _bola_pair(
+        _record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1&id=2&view=full"),
+        _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?view=full&id=1&id=2"),
+    )
+    assert repeated.derived_scope["claim_scope"] == "cross_principal_comparison"
 
 
 @pytest.mark.parametrize(
@@ -436,6 +446,11 @@ def test_bola_fail_needs_one_resource_under_distinct_context_handles() -> None:
          _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items")),
         (_record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1"),
          _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?id=1&id=2")),
+        # The reviewed case: a repeated object selector with its values reversed.
+        (_record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1&id=2"),
+         _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?id=2&id=1")),
+        (_record("h1", context_ref="ctx-a", url=f"{ORIGIN}/items?id=1&v=x&id=2"),
+         _record("h2", context_ref="ctx-b", url=f"{ORIGIN}/items?id=2&v=x&id=1")),
     ],
 )
 def test_unsupported_cross_principal_claim_is_review_not_a_scoped_disclosure(
@@ -639,6 +654,17 @@ def test_fail_may_rest_on_a_complete_container_absence_claim() -> None:
         ),
         (EvidenceRef("h1", field="/response/body/text", quote="REDACTED"),
          _record("h1", body='{"note": "x [redacted] y"}')),
+        # The reviewed case: the marker spelled with JSON escapes hides its content too.
+        *(
+            (EvidenceRef("h1", field="/response/body/text", quote=quote), _record("h1", body=body))
+            for quote in ("MASKED", "[MASKED]", "ASKE", "MASKED]")
+            for body in (
+                '{"token": "\\u005bMASKED\\u005d", "owner": "alice"}',
+                '{"token": "\\u005BMASKED]", "owner": "alice"}',
+                '{"\\u005bMASKED\\u005d": "alice"}',
+                'token=\\u005bMASKED\\u005d owner=alice',
+            )
+        ),
     ],
 )
 def test_fail_needs_a_material_witness_for_every_cited_response(ref, record) -> None:
@@ -653,14 +679,19 @@ def test_fail_needs_a_material_witness_for_every_cited_response(ref, record) -> 
 
 
 def test_text_beside_a_redaction_marker_is_still_a_witness() -> None:
-    record = _record("h1", body="token=[MASKED] owner=alice")
-    for quote in ("owner=alice", "token="):
-        admitted = _assess(
-            _finding(evidence=(EvidenceRef("h1", field="/response/body/text", quote=quote),)),
-            records={"h1": record},
-        )
-        assert (admitted.assurance_tier, admitted.observation_form) == ("llm_assessed",
-                                                                        "quoted_body")
+    for body, quotes in (
+        ("token=[MASKED] owner=alice", ("owner=alice", "token=")),
+        ('{"token": "\\u005bMASKED\\u005d", "owner": "alice"}', ("alice", '"owner": "alice"')),
+        ('{"name": "caf\\u00e9 owner"}', ("café owner",)),  # escapes decode outside markers
+    ):
+        for quote in quotes:
+            admitted = _assess(
+                _finding(evidence=(EvidenceRef("h1", field="/response/body/text",
+                                               quote=quote),)),
+                records={"h1": _record("h1", body=body)},
+            )
+            assert (admitted.assurance_tier, admitted.observation_form) == (
+                "llm_assessed", "quoted_body"), (body, quote)
 
 
 def test_final_status_range_is_a_response_witness() -> None:
@@ -717,7 +748,13 @@ def test_absence_claim_is_bound_to_its_collection() -> None:
                                                                   ABSENCE_CONTAINER)
     # The same claim worded only in the title, under a neutral check name and reason code.
     for title in ("Missing security headers", "Response without CSP header",
-                  "X-Frame-Options header is absent"):
+                  "X-Frame-Options header is absent",
+                  # the reviewed cases
+                  "No CSP header", "CSP header was not set",
+                  "Content-Security-Policy not set", "HSTS is not sent",
+                  "The response does not include a Strict-Transport-Security header",
+                  "Header X-Content-Type-Options isn't returned", "No X-Frame-Options",
+                  "Security headers were never configured"):
         titled = replace(
             _finding(check="response-hardening", reason_code="HARDENING_GAP",
                      evidence=body_quote),
@@ -734,9 +771,18 @@ def test_absence_claim_is_bound_to_its_collection() -> None:
         ))
         assert (cited.assurance_tier, cited.observation_form) == ("llm_assessed",
                                                                   ABSENCE_CONTAINER)
-    affirmative = replace(_finding(check="response-hardening", reason_code="HARDENING_GAP",
-                                   evidence=body_quote), title="Card number in the response")
-    assert _assess(affirmative).observation_form == "quoted_body"
+    for title in ("Card number in the response", "Server header discloses the version",
+                  "Permissive CORS header reflects the origin"):
+        affirmative = replace(_finding(check="response-hardening", reason_code="HARDENING_GAP",
+                                       evidence=body_quote), title=title)
+        assert _assess(affirmative).observation_form == "quoted_body", title
+    # An absence that names no header needs some complete container, worded with "not".
+    for title in ("Rate limit is not enforced", "Lockout never applied", "CSRF token absent"):
+        unnamed = replace(_finding(check="hardening", reason_code="GAP", evidence=body_quote),
+                          title=title)
+        assert _assess(unnamed).reason_code == ABSENCE_COLLECTION_NOT_CITED, title
+        assert _assess(replace(unnamed, evidence=(EvidenceRef("h1", field="/response/body"),))
+                       ).observation_form == ABSENCE_CONTAINER
     # Another absence needs some complete container, and an affirmative claim needs none.
     assert _assess(_finding(check="rate-limit", reason_code="RATE_LIMIT_MISSING",
                             evidence=body_quote)).reason_code == ABSENCE_COLLECTION_NOT_CITED
@@ -2202,6 +2248,17 @@ def test_publication_binds_assessments_and_policy_and_rejects_impossible_pairs()
     def confirmed_to_zero(d):  # the reviewed case: only the confirmed specialist count
         d["summary"]["verifier_confirmed_findings"] = 0
 
+    def confirmed_to_zero_rebound(d):  # the same edit with a freshly computed digest
+        d["summary"]["verifier_confirmed_findings"] = 0
+        d["assurance_binding"]["digest"] = _binding_digest(d)
+
+    def unlinked_but_counted(d):  # the count kept while the linked evidence is removed
+        d["evidence_snapshots"] = []
+        d["assurance_binding"]["digest"] = _binding_digest(d)
+
+    def state_target(d):  # the reviewed case: only the target of a state copy
+        d["state"]["findings"][0]["target"] = f"{ORIGIN}/elsewhere"
+
     def disputed_to_zero(d):
         d["summary"]["verifier_disputed_findings"] = 0
 
@@ -2215,11 +2272,22 @@ def test_publication_binds_assessments_and_policy_and_rejects_impossible_pairs()
                    drop_assessment, upgrade_consistently, flip_verdict, change_policy,
                    drop_policy, summary_only, inflate_confirmed, drop_binding, state_only,
                    state_extra, state_dropped, confirmed_to_zero, disputed_to_zero,
-                   other_revision):
+                   other_revision, confirmed_to_zero_rebound, unlinked_but_counted,
+                   state_target):
         tampered = _tamper(doc, change)
         with pytest.raises(ValueError):
             _validated(tampered)
     assert doc["summary"]["verifier_confirmed_findings"] == 2
+    # A summary copy is bound by the same identity (check, target, verdict, reason code).
+    published, _ = _published_engine_result()
+    with_summaries = json.loads(render_report_json(published))
+    validate_public_assurance(with_summaries)
+    moved = _tamper(with_summaries, lambda d: d["state"]["summaries"][0]["findings"][0].update(
+        target=f"{ORIGIN}/elsewhere"))
+    with pytest.raises(ValueError, match="summary findings"):
+        validate_public_assurance(moved)
+    with pytest.raises(ValueError, match="summary findings"):
+        _decode_public_run_result(moved, "run-1", Path("x"))
     # The initial publication is revision 0 and no other; a later revision states its number.
     validate_public_assurance(doc, revision=0)
     with pytest.raises(ValueError):
@@ -2237,7 +2305,7 @@ def test_publication_binds_assessments_and_policy_and_rejects_impossible_pairs()
     # The decoder refuses the impossible pairs too; it does not rebuild rows independently.
     for change in (review_as_llm, fail_as_unassessed, to_host_contract, drop_assessment,
                    drop_policy, summary_only, state_only, state_extra, state_dropped,
-                   disputed_to_zero):
+                   disputed_to_zero, confirmed_to_zero, state_target):
         with pytest.raises(ValueError):
             _decode_public_run_result(_tamper(doc, change), "run-1", Path("x"))
 
@@ -2346,8 +2414,17 @@ def test_archive_refuses_conflicting_copies_and_a_second_policy(tmp_path: Path) 
     with pytest.raises(ValueError, match="state findings"):
         publish(conflicting, 0, None)
     lowered = _tamper(doc, lambda d: d["summary"].update(verifier_confirmed_findings=0))
-    with pytest.raises(ValueError, match="binding"):
+    with pytest.raises(ValueError, match="tier summary"):
         publish(lowered, 0, None)
+    # The reviewed case: the writer itself cannot bind 0 confirmed for the fixture's two
+    # linked, undisputed specialist FAIL rows.
+    with pytest.raises(ValueError, match="tier summary"):
+        bind_public_assurance(lowered)
+    # The reviewed case: only the target of a state copy is changed, the binding is kept.
+    retargeted = _tamper(
+        doc, lambda d: d["state"]["findings"][0].update(target=f"{ORIGIN}/elsewhere"))
+    with pytest.raises(ValueError, match="state findings"):
+        publish(retargeted, 0, None)
     assert database.history("run-1") == []
 
     publish(doc, 0, None)
@@ -2385,6 +2462,125 @@ def test_archive_refuses_conflicting_copies_and_a_second_policy(tmp_path: Path) 
                           json.dumps(revision_one()).encode(), b"# r\n", previous=0)
     legacy_db.publish("run-1", 1, {"run_id": "run-1", "revision": 1},
                       json.dumps(legacy).encode(), b"# r\n", previous=0)
+
+
+def _detailed(tmp_path: Path, name: str):
+    """A TrafficReporter writing detailed revisions into a fresh output directory."""
+    out = tmp_path / name
+    out.mkdir()
+    traffic = TrafficStore(tmp_path / f"{name}-traffic.sqlite3")
+
+    def publish(result: EngineRunResult):
+        return TrafficReporter(traffic)(result, out_dir=out, auto_discover=False)
+
+    def read(revision: int, fmt: str = "json"):
+        body = RunDB(out / RUN_DB_NAME).report("run-1", fmt, revision)
+        return json.loads(body) if fmt == "json" else body.decode("utf-8")
+
+    return traffic, publish, read
+
+
+def test_detailed_reporter_keeps_one_policy_from_its_first_revision(tmp_path: Path) -> None:
+    """The reviewed failure: this writer starts at revision 1, where no revision 0 exists."""
+    traffic, publish, read = _detailed(tmp_path, "fresh")
+    with traffic:
+        general = replace(_engine_result(), assurance_policy=GENERAL)
+        first = publish(general)
+        assert first.revision == 1 and read(1)["assurance_policy"]["reserved_families"] == []
+        for other in (ALL_RESERVED, None):  # another policy, and the policy dropped
+            changed = replace(first.result, assurance_policy=other)
+            if other is None:
+                changed = replace(changed, vulnerabilities=tuple(
+                    replace(v, assessment=None) for v in changed.vulnerabilities))
+            with pytest.raises(ValueError, match="policy differs"):
+                publish(changed)
+        assert [row["revision"] for row in RunDB(tmp_path / "fresh" / RUN_DB_NAME
+                                                 ).history("run-1")] == [1]
+        # Paired allow case: the same policy publishes the next revision.
+        second = publish(first.result)
+        assert second.revision == 2
+        assert read(2)["assurance_policy"] == read(1)["assurance_policy"]
+
+
+def test_detailed_reporter_applies_the_public_projection_to_finding_rows(
+    tmp_path: Path,
+) -> None:
+    """The reviewed failure: a private key under decisive_evidence_refs reached the revision."""
+    result = _engine_result()
+    row = result.vulnerabilities[4]
+    smuggled = replace(row, assessment=replace(
+        row.assessment,
+        decisive_evidence_refs=({"call_id": "h5", "role": "witness", "field": "/response/status",
+                                 "observation_form": "status_observation",
+                                 "private_note": "secret-proof"},),
+        derived_scope={**row.assessment.derived_scope, "private_proof": "secret-proof"},
+    ))
+    subject = replace(result, vulnerabilities=(
+        *result.vulnerabilities[:4], smuggled, *result.vulnerabilities[5:]))
+    traffic, publish, read = _detailed(tmp_path, "rows")
+    with traffic:
+        revision = publish(subject).revision
+    with sqlite3.connect(f"file:{tmp_path / 'rows' / RUN_DB_NAME}?mode=ro", uri=True) as db:
+        (stored,) = db.execute("SELECT json FROM public_reports").fetchone()
+    assert b"private_note" not in stored and b"secret-proof" not in stored
+    assert b"private_proof" not in stored
+    doc = read(revision)
+    public = doc["vulnerabilities"][4]
+    assert public["assessment"]["decisive_evidence_refs"] == [{
+        "call_id": "h5", "field": "/response/status",
+        "observation_form": "status_observation", "role": "witness",
+    }]
+    assert set(public["assessment"]["derived_scope"]) == {"anchors", "claim_scope"}
+    # The same projection as the API and the initial export, key for key.
+    api_row = _serialize_result(subject)["vulnerabilities"][4]
+    export_row = json.loads(render_report_json(subject))["vulnerabilities"][4]
+    assert public["assessment"] == api_row["assessment"] == export_row["assessment"]
+    assert set(public) == set(api_row) == set(export_row)
+    validate_public_assurance(doc, revision=revision)
+
+
+def test_detailed_reporter_states_no_counts_for_unavailable_detail(tmp_path: Path) -> None:
+    """The reviewed failure: 0 vulnerabilities and 0 snapshots beside the marker's 7 and 6."""
+    database = _archive(tmp_path, "abbreviated")
+    database.publish_summary(_engine_result())
+    restored = _decode_public_run_result(
+        json.loads(database.report("run-1", "json", 0)), "run-1", database.path)
+    assert restored.finding_detail["recorded_vulnerabilities"] == 7
+    traffic, publish, read = _detailed(tmp_path, "detail")
+    with traffic:
+        revision = publish(restored).revision
+    doc, markdown = read(revision), read(revision, "markdown")
+    assert doc["finding_detail"] == {
+        "available": False, "reason": "terminal_accounting_summary",
+        "recorded_vulnerabilities": 7, "recorded_evidence_snapshots": 6,
+    }
+    for key in ("vulnerabilities_total", "confirmed_findings", "review_findings", "verdicts",
+                "evidence_snapshots_total", "vulnerability_statuses",
+                "revalidation_statuses"):
+        assert doc["summary"][key] is None, key
+    assert "by_assurance" not in doc["summary"]
+    validate_public_assurance(doc, revision=revision)
+    assert "기록된 취약점 7건" in markdown and "기록된 증거 스냅샷 6건" in markdown
+    assert "Finding 상세가 이 게시본에 없습니다" in markdown
+    assert "기록된 취약점이 없습니다" not in markdown
+    for label in ("취약점", "추가 확인 필요 (REVIEW)", "증거 스냅샷"):
+        assert f"| {label} | 미게시 |" in markdown
+        assert f"| {label} | 0 |" not in markdown
+    for verdict in ("PASS", "FAIL", "REVIEW"):
+        assert f"| 판정 | {verdict} | 미게시 |" in markdown
+        assert f"| 판정 | {verdict} | 0 |" not in markdown
+    assert "| 재검증 | not_run | 미게시 |" in markdown
+
+    # Paired case: a result with its detail still states its real counts.
+    traffic, publish, read = _detailed(tmp_path, "complete")
+    with traffic:
+        revision = publish(_engine_result()).revision
+    doc, markdown = read(revision), read(revision, "markdown")
+    assert "finding_detail" not in doc
+    assert (doc["summary"]["vulnerabilities_total"], doc["summary"]["evidence_snapshots_total"]
+            ) == (7, 6)
+    assert "| 취약점 | 7 |" in markdown and "| 판정 | FAIL | 5 |" in markdown
+    assert "미게시" not in markdown
 
 
 def test_archive_refuses_to_publish_an_impossible_pair(tmp_path: Path) -> None:

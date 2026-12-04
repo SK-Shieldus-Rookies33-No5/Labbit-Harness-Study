@@ -174,13 +174,15 @@ def _validate_json_assurance(doc, *, check_binding=True, revision=None):
 
 
 def _validate_run_policy(db, doc, revision):
-    """One frozen policy per run: a revision cannot state another policy than revision 0.
+    """One frozen policy per run: a revision cannot state another policy than the earliest
+    revision the archive holds (0 for an engine run, 1 for a reporter-only archive).
 
     Covers a changed policy (other reserved families), a policy added to a run published
     without one, and a policy dropped from a tier-aware run."""
-    if revision == 0:
-        return
-    row = db.execute("SELECT json FROM public_reports WHERE revision=0").fetchone()
+    row = db.execute(
+        "SELECT json FROM public_reports WHERE revision<? ORDER BY revision ASC LIMIT 1",
+        (revision,),
+    ).fetchone()
     if row is None:
         return
     try:
@@ -1026,8 +1028,10 @@ def publish_correction(db, run, decision):
     ):
         raise ValueError("correction objective_outcome does not match its assessment")
     replaces_correction = "operator_correction" in doc
-    # The head's assurance data must be intact before it is carried into a new revision.
+    # The head's assurance data must be intact, and under the run's one policy, before it is
+    # carried into a new revision: a correction never advances a head a reader would refuse.
     _validate_json_assurance(doc, revision=n)
+    _validate_run_policy(db, doc, n)
     revision = n + 1
     if revision > 9999:
         raise ValueError("report revision limit reached")

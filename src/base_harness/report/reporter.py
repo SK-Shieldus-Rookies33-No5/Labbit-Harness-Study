@@ -37,6 +37,7 @@ from base_harness.types import (
 from base_harness.verdict_tiers import (
     bind_public_assurance,
     public_state_view,
+    public_vulnerabilities_view,
     without_private_summary_fields,
 )
 
@@ -63,6 +64,7 @@ from .summary import (
     assurance_header_rows,
     assurance_tally,
     denied_sqli_qualifier,
+    detail_unavailable,
     fail_revalidation_summary,
     impact_lines,
     impact_scope,
@@ -745,13 +747,16 @@ def _render_revision_json(
             # Restored from an abbreviated publication: no count is stated for rows that
             # are not in this document (the top-level marker says how many were recorded).
             for key in ("vulnerabilities_total", "confirmed_findings", "review_findings",
-                        "verdicts"):
+                        "verdicts", "evidence_snapshots_total", "vulnerability_statuses",
+                        "revalidation_statuses"):
                 payload["summary"][key] = None
         payload["summary"].update(tally)
     payload = sanitize_output(payload)
     if tally is not None:
-        # Same public projection and binding as the initial export.
+        # Same public projection and binding as the initial export and the result API: state,
+        # summaries, finding rows and the nested keys of each assessment are allowlisted.
         payload["state"] = public_state_view(payload["state"])
+        payload["vulnerabilities"] = public_vulnerabilities_view(payload["vulnerabilities"])
         bind_public_assurance(payload)
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
@@ -822,6 +827,10 @@ def _render_revision_markdown(
     for entry in revalidation_entries:
         reval_by_owner.setdefault(_revalidation_owner(entry), []).append(entry)
 
+    def shown(count: int) -> str:
+        # A result restored from an abbreviated publication states no count of what it omits.
+        return "미게시" if detail_unavailable(result) else str(count)
+
     lines: list[str] = [
         "# 반복 탐색 상세 보안 보고서",
         "",
@@ -847,15 +856,15 @@ def _render_revision_markdown(
             f"| 총 도구 호출 수 (계획기) | {result.state.tool_calls_used} "
             f"({result.state.planner_tool_calls_used}) |"
         ),
-        f"| 취약점 | {findings_summary.total_vulnerabilities} |",
-        f"| {FAIL_TALLY_LABEL} | {findings_summary.confirmed_findings} |",
+        f"| 취약점 | {shown(findings_summary.total_vulnerabilities)} |",
+        f"| {FAIL_TALLY_LABEL} | {shown(findings_summary.confirmed_findings)} |",
         *(
             [f"| FAIL 재검증 상태 | {_cell(reval_summary)} |"]
             if (reval_summary := fail_revalidation_summary(result))
             else []
         ),
-        f"| 추가 확인 필요 (REVIEW) | {findings_summary.review_findings} |",
-        f"| 증거 스냅샷 | {len(result.evidence_snapshots)} |",
+        f"| 추가 확인 필요 (REVIEW) | {shown(findings_summary.review_findings)} |",
+        f"| 증거 스냅샷 | {shown(len(result.evidence_snapshots))} |",
     ]
     tally = assurance_tally(result)
     if tally is not None:
@@ -876,10 +885,10 @@ def _render_revision_markdown(
     lines.extend(["", "## 요약", "", "| 분류 | 항목 | 개수 |", "| --- | --- | --- |"])
     for verdict in Verdict:
         count = findings_summary.verdict_counts[verdict.value]
-        lines.append(f"| 판정 | {verdict.value} | {count} |")
+        lines.append(f"| 판정 | {verdict.value} | {shown(count)} |")
     for rstatus in RevalidationStatus:
         count = sum(1 for v in result.vulnerabilities if v.revalidation_status is rstatus)
-        lines.append(f"| 재검증 | {rstatus.value} | {count} |")
+        lines.append(f"| 재검증 | {rstatus.value} | {shown(count)} |")
     lines.extend(impact_lines(result, _cell))
 
     lines.extend(
@@ -912,7 +921,9 @@ def _render_revision_markdown(
     outcomes_by_vuln = {o.vulnerability_id: o for o in vulnerability_outcomes}
     lines.extend(_contract_lines(result, _cell))
     lines.extend(["", "## 취약점 및 범위 내 증거", ""])
-    if not result.vulnerabilities:
+    if detail_unavailable(result):
+        lines.append("Finding 상세가 이 게시본에 없습니다 (기록은 있으나 게시되지 않음).")
+    elif not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")
     else:
         for vuln in result.vulnerabilities:
