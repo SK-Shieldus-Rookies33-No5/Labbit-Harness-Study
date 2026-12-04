@@ -1,12 +1,9 @@
 import {
-  Activity,
   Bot,
   Brain,
-  Bug,
   IdCard,
   LayoutDashboard,
   type LucideIcon,
-  Network,
   Sparkles,
   Target,
 } from "lucide-react";
@@ -62,9 +59,6 @@ export const sidebarItems: NavGroup[] = [
         subItems: [
           { id: "offensive-overview", title: "Offensive overview", url: "/offensive/", icon: LayoutDashboard },
           { id: "tasks", title: "Run harness task", url: "/function/tasks/", icon: Target },
-          { id: "assets", title: "Assets", url: "/function/assets/", icon: Network },
-          { id: "findings", title: "Findings", url: "/function/findings/", icon: Bug },
-          { id: "traffic", title: "Traffic", url: "/function/traffic/", icon: Activity },
         ],
       },
     ],

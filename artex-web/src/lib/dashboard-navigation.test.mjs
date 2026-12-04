@@ -7,9 +7,6 @@ const dashboard = ["dashboard", "/dashboard/"];
 const offensive = [
   ["offensive-overview", "/offensive/"],
   ["tasks", "/function/tasks/"],
-  ["assets", "/function/assets/"],
-  ["findings", "/function/findings/"],
-  ["traffic", "/function/traffic/"],
 ];
 const system = [
   ["llm", "/system/llm/"],
@@ -35,7 +32,7 @@ test("the sidebar exposes the dashboard, Offensive submenu and four System desti
   assert.deepEqual(systemGroup.items.map(destination), system);
 });
 
-test("the search link projection exposes the same destinations and omits the Offensive parent", () => {
+test("the navigation link projection exposes only the visible destinations", () => {
   assert.deepEqual(
     getNavigationLinks(sidebarItems).map(({ groupId, link }) => [groupId, ...destination(link)]),
     [...[dashboard, ...offensive].map((item) => [1, ...item]), ...system.map((item) => [2, ...item])],
