@@ -275,7 +275,7 @@ _VERIFIER_PRODUCER_OF_CHECK = {
 # The verifier producers were added by the user decision of 2026-12-03 (design Q3); `settle`
 # reads only the coverage artifacts among them, so first settlements do not change.
 _CORRECTION_GUARDED_PRODUCERS = frozenset({
-    COVERAGE_PRODUCER, "xss_verifier", "file_download_verifier",
+    COVERAGE_PRODUCER, "xss_verifier", "file_download_verifier", "contract_ledger",
 })
 _COVERAGE_ATTEMPT_RE = re.compile(r"scope:[0-9a-f]{64}")
 _COVERAGE_GAP_ID_RE = re.compile(r"gap_[a-z_]*[a-z](_[0-9a-f]{16})?")
@@ -297,6 +297,124 @@ def coverage_unit_id(check: str, key) -> str:
     """Public unit ID. The key (URLs, paths, parameters) is hashed and never written to the
     receipt: the public-output filter rewrites path and token shapes and would void the bytes."""
     return f"{check}_{identity(key)[:16]}"
+
+
+# --- Contract ledger (contract_checks, Phase 1) --------------------------------------------------
+# Two CSV receipts computed by the host evaluator (`contracts.py`) from persisted traffic and bound
+# to the frozen catalog by digest. The catalog is never written to objective metadata (which the
+# planner sees); the rules' single attempt `catalog:<sha256>` is the only binding.
+CONTRACT_PRODUCER = "contract_ledger"
+CONTRACT_LEDGER_ARTIFACT = "contract_ledger"
+CONTRACT_SAMPLES_ARTIFACT = "contract_samples"
+CONTRACT_ARTIFACTS = (CONTRACT_LEDGER_ARTIFACT, CONTRACT_SAMPLES_ARTIFACT)
+CONTRACT_INPUT_BASIS = "persisted_masked_v1"
+CONTRACT_LEDGER_COLUMNS = (
+    "item_id", "verdict", "reason", "closed", "eligible", "violating", "excluded",
+    "excluded_reasons", "input_basis",
+)
+CONTRACT_SAMPLES_COLUMNS = (
+    "item_id", "role", "worker_run_id", "transaction_id", "status", "record_sha256",
+    "exclusion", "input_basis",
+)
+CONTRACT_COUNT_KEYS = ("total", "pass", "fail", "review", "performed", "untested", "closed")
+CONTRACT_PLANNER_CLAIMS = ("binding", "advisory")
+CONTRACT_CRITERIA_UNSUPPORTED = (
+    "contract_ledger criteria cannot be declared directly; declare contract_checks"
+)
+CONTRACT_HTTP_UNSUPPORTED = (
+    "contract checks cannot be declared on a run start request; "
+    "declare contract_checks in an experiment config"
+)
+_CONTRACT_ATTEMPT_RE = re.compile(r"catalog:[0-9a-f]{64}")
+_CONTRACT_ITEM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_CONTRACT_REASON_RE = re.compile(r"[a-z_]{1,64}")
+_CONTRACT_EXCLUDED_RE = re.compile(r"([a-z_]{1,64}:[0-9]{1,9}( [a-z_]{1,64}:[0-9]{1,9})*)?")
+_CONTRACT_ROLES = frozenset({"sample", "baseline", "altered", "excluded"})
+_CONTRACT_COUNT_RE = re.compile(r"0|[1-9][0-9]{0,8}")
+
+
+def contract_catalog_attempt(catalog_sha256: str) -> str:
+    """Receipt attempt name binding both contract receipts to one frozen catalog."""
+    return "catalog:" + catalog_sha256
+
+
+def contract_rules(catalog_sha256: str) -> tuple[Rule, Rule]:
+    attempt = contract_catalog_attempt(catalog_sha256)
+    return (
+        Rule(
+            artifact=CONTRACT_LEDGER_ARTIFACT, kind="csv", required=True, allow_empty=False,
+            columns=CONTRACT_LEDGER_COLUMNS, producer=CONTRACT_PRODUCER, attempts=(attempt,),
+        ),
+        Rule(
+            artifact=CONTRACT_SAMPLES_ARTIFACT, kind="csv", required=True, allow_empty=True,
+            columns=CONTRACT_SAMPLES_COLUMNS, producer=CONTRACT_PRODUCER, attempts=(attempt,),
+        ),
+    )
+
+
+def check_contract_declaration(criteria) -> None:
+    """Both contract receipts or neither, bound to the same catalog digest."""
+    rules = [r for r in criteria.rules if r.producer == CONTRACT_PRODUCER]
+    if not rules:
+        return
+    if sorted(r.artifact for r in rules) != sorted(CONTRACT_ARTIFACTS):
+        raise ValueError("contract_ledger criteria need both contract receipts")
+    if len({r.attempts for r in rules}) != 1:
+        raise ValueError("contract receipts must name the same catalog hash")
+
+
+def contract_ledger_status(rule, rows) -> str:
+    """`malformed`, `open` or `closed` for the data rows of one contract receipt.
+
+    A samples receipt is never open: it is well formed or malformed."""
+    if rule.artifact == CONTRACT_SAMPLES_ARTIFACT:
+        for row in rows:
+            if len(row) != len(CONTRACT_SAMPLES_COLUMNS):
+                return "malformed"
+            item, role, worker, transaction, status, record, exclusion, basis = row
+            if (
+                not _CONTRACT_ITEM_RE.fullmatch(item) or role not in _CONTRACT_ROLES
+                or not worker.strip() or not transaction.strip()
+                or not (status == "" or re.fullmatch(r"[1-5][0-9][0-9]", status))
+                or not re.fullmatch(r"[0-9a-f]{64}", record)
+                or (exclusion != "" and not _CONTRACT_REASON_RE.fullmatch(exclusion))
+                or (role == "excluded") != (exclusion != "")
+                or basis != CONTRACT_INPUT_BASIS
+            ):
+                return "malformed"
+        return "closed"
+    seen, is_open = set(), False
+    for row in rows:
+        if len(row) != len(CONTRACT_LEDGER_COLUMNS):
+            return "malformed"
+        item, verdict, reason, closed, eligible, violating, excluded, reasons, basis = row
+        if (
+            item in seen or not _CONTRACT_ITEM_RE.fullmatch(item)
+            or verdict not in ("PASS", "FAIL", "REVIEW")
+            or not _CONTRACT_REASON_RE.fullmatch(reason)
+            or closed not in ("0", "1")
+            or not all(_CONTRACT_COUNT_RE.fullmatch(v) for v in (eligible, violating, excluded))
+            or not _CONTRACT_EXCLUDED_RE.fullmatch(reasons)
+            or basis != CONTRACT_INPUT_BASIS
+            or (verdict == "FAIL") != (int(violating) > 0)
+        ):
+            return "malformed"
+        seen.add(item)
+        is_open = is_open or closed == "0"
+    if not seen:
+        return "malformed"
+    return "open" if is_open else "closed"
+
+
+def _contract_counts(counts) -> dict:
+    """Validate the evaluator's summary into the fixed public shape; `{}` when none."""
+    if counts is None:
+        return {}
+    if not isinstance(counts, Mapping) or set(counts) != set(CONTRACT_COUNT_KEYS):
+        raise ValueError("contract_counts need exactly the fixed count keys")
+    if any(type(counts[key]) is not int or counts[key] < 0 for key in CONTRACT_COUNT_KEYS):
+        raise ValueError("contract counts must be nonnegative integers")
+    return {key: counts[key] for key in CONTRACT_COUNT_KEYS}
 
 
 def check_coverage_declaration(criteria, metadata) -> None:
@@ -463,7 +581,7 @@ class Rule:
         object.__setattr__(self, "attempts", tuple(sorted(set(self.attempts))))
         if self.producer not in (
             "receipt", "worker_output", "evidence_inventory", "xss_verifier",
-            "file_download_verifier", COVERAGE_PRODUCER,
+            "file_download_verifier", COVERAGE_PRODUCER, "contract_ledger",
         ):
             raise ValueError("unknown public artifact producer")
         if self.producer == "worker_output" and not self.attempts:
@@ -503,6 +621,20 @@ class Rule:
             raise ValueError(
                 "coverage_ledger requires a required coverage CSV bound to one scope hash"
             )
+        if self.producer == "contract_ledger" and (
+            self.artifact not in ("contract_ledger", "contract_samples")
+            or self.kind != "csv"
+            or self.columns != (
+                CONTRACT_LEDGER_COLUMNS if self.artifact == "contract_ledger"
+                else CONTRACT_SAMPLES_COLUMNS
+            )
+            or self.allow_empty != (self.artifact == "contract_samples")
+            or not self.required
+            or self.source != ""
+            or len(self.attempts) != 1
+            or not _CONTRACT_ATTEMPT_RE.fullmatch(self.attempts[0])
+        ):
+            raise ValueError("contract_ledger requires the two contract CSVs bound to one catalog")
         if (
             self.kind == "csv"
             and self.columns
@@ -596,6 +728,11 @@ def evaluate(criteria, receipts):
                     and coverage_ledger_status(rule, ledger_rows) != "closed"
                 ):
                     continue  # an open or malformed ledger never verifies the rule
+                if (
+                    rule.producer == CONTRACT_PRODUCER
+                    and contract_ledger_status(rule, ledger_rows) != "closed"
+                ):
+                    continue  # an open or malformed contract ledger never verifies the rule
                 source = ""
             else:
                 obj = json.loads(data.decode(), object_pairs_hook=_unique_fields)
@@ -1027,6 +1164,12 @@ class SettlementStore:
                             # An open ledger is kept as the record of what stayed open; a
                             # malformed one (raw paths as unit IDs, unknown states) is not.
                             raise ValueError("not a coverage ledger")
+                        if (
+                            rule.producer == CONTRACT_PRODUCER
+                            and contract_ledger_status(rule, body_rows) == "malformed"
+                        ):
+                            # An open contract ledger is the record of which items stayed open.
+                            raise ValueError("not a contract receipt")
                     else:
                         value = json.loads(text, object_pairs_hook=_unique_fields)
                         if (
@@ -1052,15 +1195,21 @@ class SettlementStore:
             )
             return seq, disposition
 
-    def collect_outputs(self, run, criteria, workers, snapshots, coverage=None):
+    def collect_outputs(self, run, criteria, workers, snapshots, coverage=None, contract=None):
         """Only explicitly declared public producers; never read a worker path or model log.
 
         `coverage` maps a coverage artifact to `(scope_hash, rows)` as computed by the engine.
-        A coverage_ledger rule without an entry gets no receipt."""
+        A coverage_ledger rule without an entry gets no receipt. `contract` maps a contract
+        artifact to `(catalog_sha256, rows)` from the host evaluator, with the same rule."""
         coverage = dict(coverage or {})
         declared = {r.artifact for r in criteria.rules if r.producer == COVERAGE_PRODUCER}
         if not set(coverage) <= declared:
             raise ValueError("coverage result without a declared coverage_ledger rule")
+        contract = dict(contract or {})
+        if not set(contract) <= {
+            r.artifact for r in criteria.rules if r.producer == CONTRACT_PRODUCER
+        }:
+            raise ValueError("contract result without a declared contract_ledger rule")
         for rule in criteria.rules:
             if rule.producer == "worker_output":
                 for attempt in rule.attempts:
@@ -1131,10 +1280,25 @@ class SettlementStore:
                     run, rule.artifact, origin=run, attempt=f"scope:{scope_hash}",
                     sha256=digest(data), completed=True, data=data,
                 )
+            elif rule.producer == CONTRACT_PRODUCER and rule.artifact in contract:
+                catalog_hash, contract_rows = contract[rule.artifact]
+                out = io.StringIO()
+                writer = csv.writer(out)
+                writer.writerow(rule.columns)
+                writer.writerows(contract_rows)
+                data = out.getvalue().encode()
+                # The attempt names the catalog the evaluator graded; another catalog's ledger
+                # is refused by the rule's declared attempt.
+                self.receive(
+                    run, rule.artifact, origin=run,
+                    attempt=contract_catalog_attempt(catalog_hash),
+                    sha256=digest(data), completed=True, data=data,
+                )
 
     def settle(
         self, run, status, stop_reason, *, unfinished=(), coverage_unfinished=(),
         file_download_unfinished=(), planner_outcome=None, coverage_counts=None,
+        contract_unfinished=(), contract_planner_claim="binding", contract_counts=None,
     ):
         """Settle once. `planner_outcome` is the terminal planner's own proposed outcome; an
         explicit "incomplete" can only lower a complete assessment, never raise one.
@@ -1147,9 +1311,19 @@ class SettlementStore:
         receipt and without an open item of that check in `coverage_unfinished`, the settlement
         adds `coverage:<artifact>:unverified`. No caller has to pass anything for an unverified
         coverage rule to end incomplete with a nonempty `unfinished` list. `coverage_counts`
-        are the engine's per-check counts, published as given for such runs only."""
+        are the engine's per-check counts, published as given for such runs only.
+
+        A contract_ledger rule works the same way: `contract_unfinished` lists open catalog
+        items and an unverified receipt adds `contract:<artifact>:unverified`. Its reason comes
+        last in the order above. `contract_planner_claim` is the frozen catalog's
+        `planner_claim`: "binding" (default) keeps the planner's explicit "incomplete" lowering
+        a complete assessment; "advisory" records it as `planner_claim` and does not apply it,
+        and only when the assessment is complete, which already means every contract item and
+        every other required rule is closed."""
         if planner_outcome not in (None, "achieved", "incomplete"):
             raise ValueError("planner_outcome must be achieved, incomplete or None")
+        if contract_planner_claim not in CONTRACT_PLANNER_CLAIMS:
+            raise ValueError("contract_planner_claim must be binding or advisory")
 
         if status not in ("completed", "cancelled", "failed"):
             raise ValueError("terminal status required")
@@ -1191,17 +1365,41 @@ class SettlementStore:
                     coverage_unfinished=sorted(set(coverage_unfinished)),
                     file_download_unfinished=sorted(set(file_download_unfinished)),
                 )
-            if unfinished or file_download_unfinished or coverage_unfinished:
+            contract = [r for r in criteria.rules if r.producer == CONTRACT_PRODUCER]
+            if (
+                contract_unfinished or contract_planner_claim != "binding"
+                or contract_counts is not None
+            ) and not contract:
+                raise ValueError("contract arguments require a contract_ledger criterion")
+            if contract:
+                contract_unfinished = set(contract_unfinished)
+                # As for coverage: an open ledger lists its open items and is not also marked
+                # unverified. The samples receipt has no open state, so it is always marked.
+                listed_items = any(
+                    not str(item).endswith(":unverified") for item in contract_unfinished
+                )
+                for artifact in unverified_guarded_rules(frozen, body):
+                    if artifact == CONTRACT_LEDGER_ARTIFACT and listed_items:
+                        continue
+                    if artifact in CONTRACT_ARTIFACTS:
+                        contract_unfinished.add(f"contract:{artifact}:unverified")
+                # Written for contract runs only, so every other run's decision bytes stay.
+                body.update(
+                    contract=_contract_counts(contract_counts),
+                    contract_unfinished=sorted(contract_unfinished),
+                )
+            if unfinished or file_download_unfinished or coverage_unfinished or contract_unfinished:
                 body.update(
                     assessment="incomplete",
                     reason=(
                         "required_work_unfinished" if unfinished
                         else "file_download_unfinished" if file_download_unfinished
-                        else "coverage_unfinished"
+                        else "coverage_unfinished" if coverage_unfinished
+                        else "contract_unfinished"
                     ),
                     unfinished=sorted(
                         set(unfinished) | set(file_download_unfinished)
-                        | set(coverage_unfinished)
+                        | set(coverage_unfinished) | set(contract_unfinished)
                     ),
                 )
             if (
@@ -1209,9 +1407,14 @@ class SettlementStore:
                 and planner_outcome == "incomplete"
                 and body["assessment"] == "complete"
             ):
-                # The planner gave up or reported a missing deliverable: its COMPLETE ends the
-                # run but does not establish the objective (no mechanical evidence says so).
-                body.update(assessment="incomplete", reason="planner_reported_incomplete")
+                if contract and contract_planner_claim == "advisory":
+                    # The operator froze the catalog as the whole objective and every item
+                    # closed: the planner's claim is recorded and published, not applied.
+                    body.update(planner_claim="incomplete_not_applied")
+                else:
+                    # The planner gave up or reported a missing deliverable: its COMPLETE ends
+                    # the run but does not establish the objective (no mechanical evidence).
+                    body.update(assessment="incomplete", reason="planner_reported_incomplete")
             outcome = settled_objective_outcome(status, body["assessment"], stop_reason)
             body.update(
                 id=key,

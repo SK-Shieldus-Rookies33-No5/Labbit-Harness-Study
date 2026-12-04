@@ -865,7 +865,10 @@ _PUBLIC_TABLES = frozenset(
 # file_download_unfinished existed. The reason only guards records without an `unfinished` list:
 # an earlier correction replaces the reason, so the list is the defence that survives revisions.
 _UNFINISHED_SETTLEMENT_REASONS = frozenset(
-    {"required_work_unfinished", "file_download_unfinished", "coverage_unfinished"}
+    {
+        "required_work_unfinished", "file_download_unfinished", "coverage_unfinished",
+        "contract_unfinished",
+    }
 )
 
 

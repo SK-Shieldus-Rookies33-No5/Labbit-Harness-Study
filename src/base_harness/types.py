@@ -25,6 +25,7 @@ from base_harness.settlement import (
     XSS_EXECUTION_COLUMNS,
     Criteria,
     Rule,
+    check_contract_declaration,
     check_coverage_declaration,
 )
 
@@ -892,6 +893,7 @@ class ObjectiveSpec:
                     selection=criteria.selection,
                 )
         check_coverage_declaration(criteria, self.metadata)
+        check_contract_declaration(criteria)
         object.__setattr__(self, "criteria", criteria)
         if not isinstance(self.document_hashes, Mapping) or any(
             not isinstance(k, str)
@@ -1787,8 +1789,13 @@ class EngineRunResult:
     rounds_started: int | None = None
     rounds_decided: int | None = None
     planner_failure: PlannerRoundFailure | None = None
+    # Host contract-check results (contract_checks runs only). Kept apart from vulnerabilities:
+    # never a VulnerabilityRecord or Finding, never counted in confirmed_findings.
+    contract: Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.contract is not None:
+            object.__setattr__(self, "contract", freeze_mapping(self.contract))
         if self.settlement is not None:
             object.__setattr__(self, "settlement", freeze_mapping(self.settlement))
         object.__setattr__(self, "worker_artifacts", freeze_mapping(self.worker_artifacts))

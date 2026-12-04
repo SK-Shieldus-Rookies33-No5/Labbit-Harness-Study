@@ -1,0 +1,1349 @@
+"""Host-side contract checks (Phase 1): a frozen operator catalog graded over persisted traffic.
+
+Pure and deterministic. Nothing here sends a request, writes a store, or reads a worker's
+prose: the evaluator reads only durable traffic rows that the assembly layer hands it (in-run
+through an injected reader, offline from a closed `run.sqlite3`), and returns two public CSV
+receipts plus counts. Verdicts are never catalog input; the catalog states predicates and the
+host decides.
+
+Phase 1 input basis is `persisted_masked_v1`: the masked, bounded representation that the
+traffic store persisted. Every claim is scoped to that representation. Facts that masking can
+destroy (original bytes, duplicate JSON keys, lossless decoding) are not available, so a rule
+whose decision depends on them returns REVIEW unless a recorded guard proves them, such as the
+wire-exact `prepared_request_sha256` recomputation for paired requests.
+
+This module is in the architecture test's SHARED set: it imports only shared modules.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import math
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit
+
+from base_harness.redaction import MASK, is_sensitive_name, public_record_digest
+from base_harness.settlement import (
+    CONTRACT_INPUT_BASIS,
+    CONTRACT_LEDGER_ARTIFACT,
+    CONTRACT_LEDGER_COLUMNS,
+    CONTRACT_SAMPLES_ARTIFACT,
+    CONTRACT_SAMPLES_COLUMNS,
+    canonical,
+    contract_catalog_attempt,
+    contract_rules,
+)
+
+CATALOG_VERSION = 1
+EVALUATOR_VERSION = "contract-evaluator-v1"
+INPUT_BASIS = CONTRACT_INPUT_BASIS
+MAX_ITEMS = 512
+MAX_LISTED_SAMPLES = 32
+ITEM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_CATALOG_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ORIGIN_RE = re.compile(r"https?://[a-z0-9.-]+(:[0-9]{1,5})?")
+_HEADER_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+_PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]{0,63}\}")
+_ROUTE_SEGMENT_RE = re.compile(r"[A-Za-z0-9._~%:@!$&'()*+,;=-]+")
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+CALLERS = ("anonymous", "authenticated", "any")
+BASES = ("specification", "observed_baseline")
+COMPLETIONS = ("performed", "decided")
+PLANNER_CLAIMS = ("binding", "advisory")
+RULE_KINDS = ("status", "key_omission_status", "response_fields", "response_headers", "manual")
+TRANSPORTS = ("http", "none")
+# Keys an operator might paste from a results sheet. A catalog states predicates, never results.
+_VERDICT_KEYS = frozenset({
+    "verdict", "result", "results", "outcome", "expected_verdict", "pass", "fail", "review",
+    "state", "current_state", "note", "notes", "remark", "remarks",
+    "현재 상태", "조치/비고", "결과", "판정", "비고",
+})
+_ITEM_KEYS = frozenset({
+    "id", "title", "transport", "origin", "method", "route", "caller", "basis", "completion",
+    "rule",
+})
+_PREDICATE_KEYS = frozenset({"status", "response_has", "response_lacks"})
+
+# Closed reason vocabulary for receipts ([a-z_]+ only; never a URL, path or title).
+VERDICT_REASONS = frozenset({
+    "all_samples_pass", "altered_request_not_accepted",
+    "violating_sample", "altered_request_accepted",
+    "no_sample", "no_baseline", "no_altered_request", "no_pair", "unmatched_response",
+    "manual_review", "non_http_item",
+    "body_unreadable", "body_truncated", "body_not_json", "body_replacement_char",
+    "request_not_wire_exact", "request_body_unreadable", "caller_has_context",
+    "header_masked", "response_unclassified",
+})
+# Exclusions that remove an observation from the graded population without hiding one:
+# the row is out of the item's population or carries no response at all.
+NON_BLOCKING_EXCLUSIONS = frozenset({
+    "source_not_tool", "caller_mismatch", "response_incomplete", "url_masked",
+    "unlisted_status", "not_accepted", "unpaired_altered", "unpaired_baseline",
+    "cross_worker", "sample_without_key",
+})
+# Exclusions where an in-population observation could not be graded: PASS is withheld.
+BLOCKING_EXCLUSIONS = frozenset({
+    "body_unreadable", "body_truncated", "body_not_json", "body_replacement_char",
+    "request_not_wire_exact", "request_body_unreadable", "caller_has_context",
+    "header_masked", "response_unclassified",
+})
+SAMPLE_ROLES = ("sample", "baseline", "altered", "excluded")
+
+
+PRODUCER_NOT_ADMITTED = "PRODUCER_NOT_ADMITTED"
+
+
+def worker_verdict_admitted(tool_name: str) -> bool:
+    """Whether a worker tool may author PASS/FAIL in a contract run.
+
+    `report_finding` and the `api_verify_*` tools take their expectations from worker
+    arguments, so in contract mode their PASS/FAIL is not a host result. Every other tool keeps
+    its existing path (specialist verifiers have their own attestation)."""
+    return not (tool_name == "report_finding" or tool_name.startswith("api_verify_"))
+
+
+def admit_worker_finding(tool_name: str, finding):
+    """Central producer admission for contract mode; offered tool schemas are unchanged.
+
+    A worker-authored PASS/FAIL is recorded as REVIEW `PRODUCER_NOT_ADMITTED` and the original
+    verdict is kept in `limitations`. REVIEW findings and admitted producers pass unchanged."""
+    from dataclasses import replace
+
+    from base_harness.types import Verdict
+
+    if worker_verdict_admitted(tool_name) or finding.verdict is Verdict.REVIEW:
+        return finding
+    return replace(
+        finding,
+        verdict=Verdict.REVIEW,
+        reason_code=PRODUCER_NOT_ADMITTED,
+        limitations=(
+            *finding.limitations,
+            f"Worker-reported {finding.verdict.value} (reason code "
+            f"{finding.reason_code or 'none'}) from {tool_name} was not admitted: contract "
+            "checks assign verdicts on the host.",
+        ),
+    )
+
+
+class ContractCatalogError(ValueError):
+    """A catalog that does not pass the v1 schema. The message names a JSON path."""
+
+
+# --------------------------------------------------------------------------- pointers
+
+
+def _escape_token(key: str) -> str:
+    return key.replace("~", "~0").replace("/", "~1")
+
+
+def _plain_tokens(pointer: str, where: str) -> tuple[str, ...]:
+    """RFC 6901 tokens of a plain pointer. `*` is rejected: wildcards are for allowlists."""
+    if not isinstance(pointer, str) or not pointer.startswith("/") or len(pointer) > 512:
+        raise ContractCatalogError(f"{where}: must be a JSON pointer starting with '/'")
+    tokens = []
+    for raw in pointer[1:].split("/"):
+        if re.search(r"~(?![01])", raw):
+            raise ContractCatalogError(f"{where}: unknown '~' escape")
+        if raw == "*":
+            raise ContractCatalogError(f"{where}: '*' is not allowed in a plain pointer")
+        tokens.append(raw.replace("~1", "/").replace("~0", "~"))
+    return tuple(tokens)
+
+
+def _resolve(document: Any, tokens: Sequence[str]) -> tuple[bool, Any]:
+    """(found, value) of a plain pointer; arrays take canonical decimal indexes only."""
+    node = document
+    for token in tokens:
+        if isinstance(node, dict):
+            if token not in node:
+                return False, None
+            node = node[token]
+        elif isinstance(node, list):
+            if not re.fullmatch(r"0|[1-9][0-9]*", token) or int(token) >= len(node):
+                return False, None
+            node = node[int(token)]
+        else:
+            return False, None
+    return True, node
+
+
+def wildcard_token(key: str) -> str:
+    """Leaf-pointer token of an object member under the versioned `/*` convention.
+
+    `~` becomes `~0` and `/` becomes `~1` (RFC 6901); a member named exactly
+    `*` is written `~2`, so it never collides with the array-element token `*`. Because
+    `~` is escaped first, the literal member `~2` is written `~02`."""
+    return "~2" if key == "*" else _escape_token(key)
+
+
+def leaf_pointers(value: Any, pointer: str = "") -> set[str]:
+    """Leaf pointers with `/*` for array elements; an empty container is a leaf.
+
+    Same two conventions as the worker tool `api_verify_response_fields`, plus the `~2`
+    escape for a literal `*` member (the tool's form is ambiguous there)."""
+    if isinstance(value, dict):
+        if not value:
+            return {pointer}
+        result: set[str] = set()
+        for key, child in value.items():
+            result.update(leaf_pointers(child, pointer + "/" + wildcard_token(str(key))))
+        return result
+    if isinstance(value, list):
+        if not value:
+            return {pointer}
+        result = set()
+        for child in value:
+            result.update(leaf_pointers(child, pointer + "/*"))
+        return result
+    return {pointer}
+
+
+def _wildcard_pointer(pointer: str, where: str) -> str:
+    """Validate an allowlist pointer; only `~0`, `~1`, `~2` escapes and whole `*` tokens."""
+    if not isinstance(pointer, str) or len(pointer) > 512:
+        raise ContractCatalogError(f"{where}: must be a string pointer")
+    if pointer == "":
+        return pointer
+    if not pointer.startswith("/"):
+        raise ContractCatalogError(f"{where}: must be '' or start with '/'")
+    for raw in pointer[1:].split("/"):
+        if re.search(r"~(?![012])", raw):
+            raise ContractCatalogError(f"{where}: unknown '~' escape")
+        if "*" in raw and raw != "*":
+            raise ContractCatalogError(
+                f"{where}: '*' must be a whole token; write a literal '*' member as '~2'"
+            )
+    return pointer
+
+
+# --------------------------------------------------------------------------- routes
+
+
+def route_matches(template: str, actual: str) -> bool:
+    """One `{name}` matches one segment; parity with `api_lifecycle._matches_route`."""
+    declared = template.strip("/").split("/")
+    observed = actual.strip("/").split("/")
+    return len(declared) == len(observed) and all(
+        part == value or (part.startswith("{") and part.endswith("}"))
+        for part, value in zip(declared, observed, strict=True)
+    )
+
+
+def _validate_route(route: Any, where: str) -> str:
+    if not isinstance(route, str) or not route.startswith("/") or route.startswith("//"):
+        raise ContractCatalogError(f"{where}: must be a path starting with '/'")
+    if len(route) > 512 or not route.isascii() or "?" in route or "#" in route:
+        raise ContractCatalogError(f"{where}: must be an ASCII path without query or fragment")
+    for segment in route.strip("/").split("/"):
+        if segment == "" and route != "/":
+            raise ContractCatalogError(f"{where}: empty path segment")
+        if segment in (".", ".."):
+            raise ContractCatalogError(f"{where}: dot segments are not allowed")
+        if segment and not (
+            _PLACEHOLDER_RE.fullmatch(segment) or (
+                _ROUTE_SEGMENT_RE.fullmatch(segment) and "{" not in segment and "}" not in segment
+            )
+        ):
+            raise ContractCatalogError(f"{where}: invalid segment {segment[:40]!r}")
+    return route
+
+
+# --------------------------------------------------------------------------- catalog
+
+
+@dataclass(frozen=True, slots=True)
+class Predicate:
+    status: tuple[int, ...] = ()
+    response_has: tuple[str, ...] = ()
+    response_lacks: tuple[str, ...] = ()
+
+    @property
+    def needs_body(self) -> bool:
+        return bool(self.response_has or self.response_lacks)
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.status:
+            out["status"] = list(self.status)
+        if self.response_has:
+            out["response_has"] = list(self.response_has)
+        if self.response_lacks:
+            out["response_lacks"] = list(self.response_lacks)
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ContractRule:
+    kind: str
+    omit: str = ""
+    accepted: Predicate | None = None
+    pass_when: Predicate | None = None
+    fail_when: Predicate | None = None
+    status: tuple[int, ...] = ()
+    allowed: tuple[str, ...] = ()
+    present: tuple[str, ...] = ()
+    equals: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"kind": self.kind}
+        if self.kind == "key_omission_status":
+            out["omit"] = self.omit
+            out["accepted"] = self.accepted.to_json()
+        if self.kind in ("status", "key_omission_status"):
+            if self.pass_when is not None:
+                out["pass_when"] = self.pass_when.to_json()
+            if self.fail_when is not None:
+                out["fail_when"] = self.fail_when.to_json()
+        if self.kind in ("response_fields", "response_headers"):
+            out["status"] = list(self.status)
+        if self.kind == "response_fields":
+            out["allowed"] = list(self.allowed)
+        if self.kind == "response_headers":
+            if self.present:
+                out["present"] = list(self.present)
+            if self.equals:
+                out["equals"] = {name: list(values) for name, values in sorted(self.equals.items())}
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ContractItem:
+    id: str
+    title: str
+    transport: str
+    origin: str
+    method: str
+    route: str
+    caller: str
+    basis: str
+    completion: str
+    rule: ContractRule
+
+    def to_json(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"id": self.id, "title": self.title}
+        if self.transport == "http":
+            out.update(origin=self.origin, method=self.method, route=self.route, caller=self.caller)
+        else:
+            out["transport"] = "none"
+        out.update(basis=self.basis, completion=self.completion, rule=self.rule.to_json())
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class ContractCatalog:
+    catalog_id: str
+    planner_claim: str
+    items: tuple[ContractItem, ...]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "version": CATALOG_VERSION,
+            "catalog_id": self.catalog_id,
+            "planner_claim": self.planner_claim,
+            "items": [item.to_json() for item in self.items],
+        }
+
+    def canonical_text(self) -> str:
+        """Canonical JSON of the normalized catalog; its SHA-256 is the catalog digest."""
+        return canonical(self.to_json())
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.canonical_text().encode()).hexdigest()
+
+    @property
+    def attempt(self) -> str:
+        return contract_catalog_attempt(self.sha256)
+
+    def settlement_rules(self):
+        """The two auto-declared receipt rules, bound to this catalog's digest."""
+        return contract_rules(self.sha256)
+
+
+def _obj(value: Any, where: str, *, required: Iterable[str] = (), optional: Iterable[str] = ()):
+    if not isinstance(value, dict):
+        raise ContractCatalogError(f"{where}: must be an object")
+    verdictish = sorted(
+        k for k in value if isinstance(k, str) and k.strip().lower() in _VERDICT_KEYS
+    )
+    if verdictish:
+        raise ContractCatalogError(
+            f"{where}.{verdictish[0]}: verdict and note fields are not catalog input; "
+            "the host assigns verdicts"
+        )
+    allowed = set(required) | set(optional)
+    unknown = sorted(str(k) for k in value if k not in allowed)
+    if unknown:
+        raise ContractCatalogError(f"{where}.{unknown[0][:64]}: unknown field")
+    missing = sorted(k for k in required if k not in value)
+    if missing:
+        raise ContractCatalogError(f"{where}.{missing[0]}: required")
+    return value
+
+
+def _choice(value: Any, options: Sequence[str], where: str) -> str:
+    if type(value) is not str or value not in options:
+        raise ContractCatalogError(f"{where}: must be one of {', '.join(options)}")
+    return value
+
+
+def _statuses(value: Any, where: str) -> tuple[int, ...]:
+    if (
+        not isinstance(value, list) or not value or len(value) > 32
+        or any(type(s) is not int or not 100 <= s <= 599 for s in value)
+    ):
+        raise ContractCatalogError(f"{where}: must be a nonempty list of HTTP status integers")
+    if len(set(value)) != len(value):
+        raise ContractCatalogError(f"{where}: duplicate status")
+    return tuple(sorted(value))
+
+
+def _pointer_list(value: Any, where: str, *, wildcard: bool = False) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value or len(value) > 256:
+        raise ContractCatalogError(f"{where}: must be a nonempty list of pointers")
+    out = []
+    for index, item in enumerate(value):
+        if wildcard:
+            out.append(_wildcard_pointer(item, f"{where}[{index}]"))
+        else:
+            _plain_tokens(item, f"{where}[{index}]")
+            out.append(item)
+    if len(set(out)) != len(out):
+        raise ContractCatalogError(f"{where}: duplicate pointer")
+    return tuple(sorted(out))
+
+
+def _predicate(value: Any, where: str) -> Predicate:
+    _obj(value, where, optional=_PREDICATE_KEYS)
+    if not value:
+        raise ContractCatalogError(f"{where}: must state at least one condition")
+    pred = Predicate(
+        status=_statuses(value["status"], f"{where}.status") if "status" in value else (),
+        response_has=(
+            _pointer_list(value["response_has"], f"{where}.response_has")
+            if "response_has" in value else ()
+        ),
+        response_lacks=(
+            _pointer_list(value["response_lacks"], f"{where}.response_lacks")
+            if "response_lacks" in value else ()
+        ),
+    )
+    if set(pred.response_has) & set(pred.response_lacks):
+        raise ContractCatalogError(f"{where}: a pointer cannot be both required and absent")
+    return pred
+
+
+def _may_overlap(left: Predicate, right: Predicate) -> bool:
+    """Whether one response could satisfy both predicates (contradictory expectations)."""
+    if left.status and right.status and not set(left.status) & set(right.status):
+        return False
+    if set(left.response_has) & set(right.response_lacks):
+        return False
+    return not set(right.response_has) & set(left.response_lacks)
+
+
+def _rule(value: Any, where: str, *, transport: str, completion: str) -> ContractRule:
+    if not isinstance(value, dict):
+        raise ContractCatalogError(f"{where}: must be an object")
+    kind = _choice(value.get("kind"), RULE_KINDS, f"{where}.kind")
+    if transport == "none" and kind != "manual":
+        raise ContractCatalogError(f"{where}.kind: an item without HTTP transport must be manual")
+    if kind == "manual":
+        _obj(value, where, required=("kind",))
+        if completion == "decided":
+            raise ContractCatalogError(
+                f"{where}: a manual rule can never decide PASS or FAIL; use completion performed"
+            )
+        return ContractRule(kind=kind)
+    if kind == "status":
+        _obj(value, where, required=("kind",), optional=("pass_when", "fail_when"))
+        pass_when = (
+            _predicate(value["pass_when"], f"{where}.pass_when") if "pass_when" in value else None
+        )
+        fail_when = (
+            _predicate(value["fail_when"], f"{where}.fail_when") if "fail_when" in value else None
+        )
+        if pass_when is None and fail_when is None:
+            raise ContractCatalogError(f"{where}: needs pass_when, fail_when or both")
+        if pass_when is not None and fail_when is not None and _may_overlap(pass_when, fail_when):
+            raise ContractCatalogError(
+                f"{where}: pass_when and fail_when can match the same response (contradictory)"
+            )
+        return ContractRule(kind=kind, pass_when=pass_when, fail_when=fail_when)
+    if kind == "key_omission_status":
+        _obj(value, where, required=("kind", "omit", "accepted", "pass_when", "fail_when"))
+        omit = value["omit"]
+        _plain_tokens(omit, f"{where}.omit")
+        accepted = _predicate(value["accepted"], f"{where}.accepted")
+        pass_when = _predicate(value["pass_when"], f"{where}.pass_when")
+        fail_when = _predicate(value["fail_when"], f"{where}.fail_when")
+        if _may_overlap(pass_when, fail_when):
+            raise ContractCatalogError(
+                f"{where}: pass_when and fail_when can match the same response (contradictory)"
+            )
+        if _may_overlap(accepted, pass_when) and accepted.status and pass_when.status:
+            raise ContractCatalogError(
+                f"{where}: accepted and pass_when share a status (contradictory)"
+            )
+        return ContractRule(
+            kind=kind, omit=omit, accepted=accepted, pass_when=pass_when, fail_when=fail_when,
+        )
+    if kind == "response_fields":
+        _obj(value, where, required=("kind", "status", "allowed"))
+        return ContractRule(
+            kind=kind,
+            status=_statuses(value["status"], f"{where}.status"),
+            allowed=_pointer_list(value["allowed"], f"{where}.allowed", wildcard=True),
+        )
+    _obj(value, where, required=("kind", "status"), optional=("present", "equals"))
+    present: tuple[str, ...] = ()
+    equals: dict[str, tuple[str, ...]] = {}
+    if "present" in value:
+        raw = value["present"]
+        if not isinstance(raw, list) or not raw or len(raw) > 64:
+            raise ContractCatalogError(f"{where}.present: must be a nonempty list of header names")
+        for index, name in enumerate(raw):
+            if type(name) is not str or not _HEADER_NAME_RE.fullmatch(name):
+                raise ContractCatalogError(f"{where}.present[{index}]: lowercase header name")
+        if len(set(raw)) != len(raw):
+            raise ContractCatalogError(f"{where}.present: duplicate header")
+        present = tuple(sorted(raw))
+    if "equals" in value:
+        raw = value["equals"]
+        if not isinstance(raw, dict) or not raw or len(raw) > 64:
+            raise ContractCatalogError(f"{where}.equals: must be a nonempty object")
+        for name, values in raw.items():
+            if not _HEADER_NAME_RE.fullmatch(name):
+                raise ContractCatalogError(f"{where}.equals: lowercase header names only")
+            if is_sensitive_name(name) or name in ("set-cookie", "cookie"):
+                raise ContractCatalogError(
+                    f"{where}.equals.{name}: values of this header are masked when persisted"
+                )
+            if (
+                not isinstance(values, list) or not values or len(values) > 16
+                or any(type(v) is not str or not v or len(v) > 256 or v != v.strip()
+                       for v in values)
+                or len(set(values)) != len(values)
+            ):
+                raise ContractCatalogError(
+                    f"{where}.equals.{name}: must be a nonempty list of distinct trimmed strings"
+                )
+            equals[name] = tuple(sorted(values))
+    if not present and not equals:
+        raise ContractCatalogError(f"{where}: needs present, equals or both")
+    return ContractRule(
+        kind="response_headers", status=_statuses(value["status"], f"{where}.status"),
+        present=present, equals=equals,
+    )
+
+
+def _item(value: Any, where: str) -> ContractItem:
+    _obj(value, where, required=("id", "basis", "completion", "rule"), optional=_ITEM_KEYS)
+    item_id = value["id"]
+    if type(item_id) is not str or not ITEM_ID_RE.fullmatch(item_id):
+        raise ContractCatalogError(f"{where}.id: must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
+    title = value.get("title", "")
+    if type(title) is not str or len(title) > 200 or any(ord(c) < 32 for c in title):
+        raise ContractCatalogError(f"{where}.title: must be a single-line string of 200 chars")
+    transport = _choice(value.get("transport", "http"), TRANSPORTS, f"{where}.transport")
+    basis = _choice(value["basis"], BASES, f"{where}.basis")
+    completion = _choice(value["completion"], COMPLETIONS, f"{where}.completion")
+    if transport == "none":
+        stray = sorted(k for k in ("origin", "method", "route", "caller") if k in value)
+        if stray:
+            raise ContractCatalogError(f"{where}.{stray[0]}: not allowed with transport none")
+        rule = _rule(value["rule"], f"{where}.rule", transport=transport, completion=completion)
+        return ContractItem(item_id, title, "none", "", "", "", "", basis, completion, rule)
+    for key in ("origin", "method", "route", "caller"):
+        if key not in value:
+            raise ContractCatalogError(f"{where}.{key}: required")
+    origin = value["origin"]
+    if type(origin) is not str or not _ORIGIN_RE.fullmatch(origin):
+        raise ContractCatalogError(
+            f"{where}.origin: must be a lowercase scheme://host[:port] origin without a path"
+        )
+    method = _choice(value["method"], METHODS, f"{where}.method")
+    route = _validate_route(value["route"], f"{where}.route")
+    caller = _choice(value["caller"], CALLERS, f"{where}.caller")
+    rule = _rule(value["rule"], f"{where}.rule", transport=transport, completion=completion)
+    return ContractItem(
+        item_id, title, "http", origin, method, route, caller, basis, completion, rule
+    )
+
+
+def parse_catalog(value: Any, where: str = "$.contract_checks") -> ContractCatalog:
+    """Validate a v1 catalog; raise ContractCatalogError naming the offending path."""
+    _obj(value, where, required=("version", "catalog_id", "items"), optional=("planner_claim",))
+    if type(value["version"]) is not int or value["version"] != CATALOG_VERSION:
+        raise ContractCatalogError(f"{where}.version: must be {CATALOG_VERSION}")
+    catalog_id = value["catalog_id"]
+    if type(catalog_id) is not str or not _CATALOG_ID_RE.fullmatch(catalog_id):
+        raise ContractCatalogError(
+            f"{where}.catalog_id: must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"
+        )
+    planner_claim = _choice(
+        value.get("planner_claim", "binding"), PLANNER_CLAIMS, f"{where}.planner_claim"
+    )
+    raw_items = value["items"]
+    if not isinstance(raw_items, list) or not raw_items or len(raw_items) > MAX_ITEMS:
+        raise ContractCatalogError(f"{where}.items: must be a list of 1 to {MAX_ITEMS} items")
+    items = tuple(_item(raw, f"{where}.items[{index}]") for index, raw in enumerate(raw_items))
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        if item.id in seen:
+            raise ContractCatalogError(f"{where}.items[{index}].id: duplicate item id")
+        seen.add(item.id)
+    return ContractCatalog(catalog_id=catalog_id, planner_claim=planner_claim, items=items)
+
+
+def load_catalog_text(text: str, where: str = "$.contract_checks") -> ContractCatalog:
+    """Parse catalog JSON text strictly (unique keys, finite numbers)."""
+    try:
+        value = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ContractCatalogError(f"{where}: invalid JSON: {exc}") from None
+    return parse_catalog(value, where)
+
+
+# --------------------------------------------------------------------------- samples
+
+
+def _unique_pairs(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(k): _thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(v) for v in value]
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class ContractSample:
+    """One durable traffic row normalized for grading.
+
+    `capture_facts` is reserved for Phase 2 trusted capture-time facts. In Phase 1 it is always
+    None, meaning unknown; no v1 rule reads it, and a v1 receipt never reinterprets it."""
+
+    seq: int
+    run_id: str
+    intent_id: str
+    worker_run_id: str
+    transaction_id: str
+    source: str
+    record: Mapping[str, Any]
+    capture_facts: Mapping[str, Any] | None = None
+    input_basis: str = INPUT_BASIS
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ContractSample:
+        record = row.get("record")
+        if not isinstance(record, Mapping):
+            record = {}
+        return cls(
+            seq=int(row.get("seq", 0)),
+            run_id=str(row.get("run_id", "")),
+            intent_id=str(row.get("intent_id", "")),
+            worker_run_id=str(row.get("worker_run_id", "")),
+            transaction_id=str(row.get("transaction_id", "")),
+            source=str(row.get("source", "")),
+            record=_thaw(record),
+        )
+
+    @property
+    def record_sha256(self) -> str:
+        return public_record_digest(dict(self.record))
+
+    @property
+    def request(self) -> Mapping[str, Any]:
+        value = self.record.get("request")
+        return value if isinstance(value, Mapping) else {}
+
+    @property
+    def response(self) -> Mapping[str, Any] | None:
+        value = self.record.get("response")
+        return value if isinstance(value, Mapping) else None
+
+    @property
+    def execution(self) -> Mapping[str, Any]:
+        value = self.record.get("execution")
+        return value if isinstance(value, Mapping) else {}
+
+    @property
+    def status(self) -> int | None:
+        response = self.response
+        status = response.get("status") if response is not None else None
+        return status if type(status) is int else None
+
+
+_TRANSPORT_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection",
+    "proxy-connection", "keep-alive", "te", "trailer", "upgrade",
+})
+_CORRELATION_HEADERS = frozenset({
+    "x-harness-run-id", "x-harness-intent-id", "x-harness-worker-run-id",
+    "x-harness-transaction-id", "x-harness-call-id", "x-harness-binding-ticket",
+})
+
+
+def prepared_request_digest(
+    method: str, url: str, headers: Iterable[tuple[str, str]], body: bytes
+) -> str:
+    """Re-implementation of `bola_post_gate.prepared_request_digest` (parity-tested)."""
+    material = [
+        (name.lower(), value)
+        for name, value in headers
+        if name.lower() not in _TRANSPORT_HEADERS
+        and name.lower() not in _CORRELATION_HEADERS
+        and not name.lower().startswith("x-base-harness-")
+    ]
+    serialized = json.dumps(
+        [method.upper(), url, sorted(material), hashlib.sha256(body).hexdigest()],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(serialized).hexdigest()
+
+
+def _header_pairs(section: Mapping[str, Any]) -> list[tuple[str, str]] | None:
+    headers = section.get("headers")
+    if not isinstance(headers, list):
+        return None
+    pairs = []
+    for header in headers:
+        if (
+            not isinstance(header, Mapping)
+            or type(header.get("name")) is not str or type(header.get("value")) is not str
+        ):
+            return None
+        pairs.append((header["name"], header["value"]))
+    return pairs
+
+
+def wire_exact(sample: ContractSample) -> bool:
+    """The persisted request equals the prepared request byte for byte.
+
+    True only when `execution.prepared_request_sha256` (computed before masking) equals the
+    digest recomputed from the persisted method, URL, headers and complete body. Any masking,
+    re-serialization, URL normalization or truncation changes the recomputed digest."""
+    claimed = sample.execution.get("prepared_request_sha256")
+    request = sample.request
+    if type(claimed) is not str or not re.fullmatch(r"[0-9a-f]{64}", claimed):
+        return False
+    method, url = request.get("method"), request.get("url")
+    headers = _header_pairs(request)
+    body = request.get("body")
+    if type(method) is not str or type(url) is not str or headers is None:
+        return False
+    if not isinstance(body, Mapping) or body.get("truncated") is not False:
+        return False
+    if body.get("state") == "not_applicable" and body.get("text", "") == "":
+        data = b""
+    elif body.get("state") == "captured" and type(body.get("text")) is str:
+        data = body["text"].encode("utf-8")
+    else:
+        return False
+    return prepared_request_digest(method, url, headers, data) == claimed
+
+
+def caller_class(sample: ContractSample) -> str:
+    """`anonymous`, `authenticated` or `unclassified`, from the persisted request only."""
+    request = sample.request
+    if isinstance(request.get("context_ref"), str) and request.get("context_ref"):
+        return "authenticated"
+    if "context_ref" in request or "auth_context_id" in request:
+        return "unclassified"
+    headers = _header_pairs(request)
+    if headers is None or any(is_sensitive_name(name) for name, _ in headers):
+        return "unclassified"
+    url = request.get("url")
+    if type(url) is not str or MASK in url:
+        return "unclassified"
+    query = request.get("query")
+    if query is not None and MASK in json.dumps(query, ensure_ascii=False):
+        return "unclassified"
+    return "anonymous"
+
+
+def response_complete(sample: ContractSample) -> bool:
+    """Parity with `api_checks._status`: a status, no error, no timeout, no redirect."""
+    execution = sample.execution
+    return (
+        sample.status is not None
+        and not execution.get("error")
+        and not execution.get("timeout")
+        and not execution.get("redirects")
+    )
+
+
+def _content_type(section: Mapping[str, Any]) -> list[str]:
+    return [
+        value.split(";", 1)[0].strip().lower()
+        for name, value in (_header_pairs(section) or [])
+        if name.lower() == "content-type"
+    ]
+
+
+_EMPTY = object()
+
+
+def _json_body(section: Mapping[str, Any] | None) -> tuple[Any, str]:
+    """(document, "") or (None, exclusion reason). An empty body returns `_EMPTY`."""
+    if section is None:
+        return None, "body_unreadable"
+    body = section.get("body")
+    if not isinstance(body, Mapping) or body.get("state") != "captured":
+        return None, "body_unreadable"
+    if body.get("truncated") is not False:
+        return None, "body_truncated"
+    text = body.get("text")
+    if type(text) is not str:
+        return None, "body_unreadable"
+    if "�" in text:
+        return None, "body_replacement_char"
+    if text == "":
+        return _EMPTY, ""
+    if _content_type(section) != ["application/json"]:
+        return None, "body_not_json"
+    try:
+        document = json.loads(
+            text, object_pairs_hook=_unique_pairs, parse_constant=_reject_constant
+        )
+        return document, ""
+    except (ValueError, RecursionError):
+        return None, "body_unreadable"
+
+
+def _check(pred: Predicate, sample: ContractSample) -> tuple[bool | None, str]:
+    """(True | False | None, exclusion) of one predicate on one response."""
+    status = sample.status
+    if pred.status and status not in pred.status:
+        return False, ""
+    if not pred.needs_body:
+        return True, ""
+    document, reason = _json_body(sample.response)
+    if reason:
+        return None, reason
+    if document is _EMPTY:
+        if pred.response_has:
+            return False, ""
+        return True, ""  # an empty complete body lacks every pointer
+    if not isinstance(document, (dict, list)):
+        return None, "body_not_json"
+    for pointer in pred.response_has:
+        if not _resolve(document, _plain_tokens(pointer, "pointer"))[0]:
+            return False, ""
+    for pointer in pred.response_lacks:
+        if _resolve(document, _plain_tokens(pointer, "pointer"))[0]:
+            return False, ""
+    return True, ""
+
+
+def typed_equal(left: Any, right: Any) -> bool:
+    """Strict JSON equality: a boolean never equals an integer and 1 never equals 1.0."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(typed_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            typed_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if isinstance(left, float) and (math.isnan(left) or math.isnan(right)):
+        return False
+    return left == right
+
+
+def _without(document: Any, tokens: Sequence[str]) -> tuple[bool, Any]:
+    """(ok, copy of document without the object member at tokens)."""
+    copy = json.loads(json.dumps(document))
+    found, parent = _resolve(copy, tokens[:-1])
+    if not found or not isinstance(parent, dict) or tokens[-1] not in parent:
+        return False, None
+    del parent[tokens[-1]]
+    return True, copy
+
+
+def _identity_headers(sample: ContractSample) -> list[tuple[str, str]]:
+    return sorted(
+        (name.lower(), value)
+        for name, value in (_header_pairs(sample.request) or [])
+        if name.lower() not in _TRANSPORT_HEADERS and name.lower() not in _CORRELATION_HEADERS
+    )
+
+
+# --------------------------------------------------------------------------- evaluation
+
+
+@dataclass(frozen=True, slots=True)
+class SampleRow:
+    role: str
+    sample: ContractSample
+    exclusion: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ItemResult:
+    item: ContractItem
+    verdict: str
+    reason: str
+    closed: bool
+    eligible: int
+    violating: int
+    excluded: Mapping[str, int]
+    samples: tuple[SampleRow, ...]
+    performed: bool
+
+    @property
+    def excluded_total(self) -> int:
+        return sum(self.excluded.values())
+
+    def excluded_text(self) -> str:
+        return " ".join(f"{name}:{count}" for name, count in sorted(self.excluded.items()))
+
+    def claim(self) -> str:
+        """Report wording, scoped to the persisted representation the verdict was read from."""
+        kind = self.item.rule.kind
+        scope = "In the persisted (masked) traffic records of this run"
+        if self.verdict == "REVIEW":
+            if kind == "manual":
+                return f"REVIEW (manual; route sampled {self.eligible} times)"
+            return f"REVIEW ({self.reason})"
+        if kind == "key_omission_status":
+            omitted = self.item.rule.omit
+            if self.verdict == "PASS":
+                return (
+                    f"{scope}, every request that differed from an accepted request only by the "
+                    f"absence of {omitted} was not accepted ({self.eligible} pairs)."
+                )
+            return (
+                f"{scope}, a request that differed from an accepted request only by the absence "
+                f"of {omitted} was accepted."
+            )
+        if self.verdict == "PASS":
+            return f"{scope}, every eligible response met the declared condition ({self.eligible})."
+        return f"{scope}, {self.violating} eligible response(s) met the declared violation."
+
+
+@dataclass(frozen=True, slots=True)
+class ContractEvaluation:
+    catalog: ContractCatalog
+    run_id: str
+    items: tuple[ItemResult, ...]
+
+    @property
+    def input_basis(self) -> str:
+        return INPUT_BASIS
+
+    def ledger_rows(self) -> list[list[str]]:
+        return [
+            [
+                r.item.id, r.verdict, r.reason, "1" if r.closed else "0", str(r.eligible),
+                str(r.violating), str(r.excluded_total), r.excluded_text(), INPUT_BASIS,
+            ]
+            for r in self.items
+        ]
+
+    def sample_rows(self) -> list[list[str]]:
+        rows = []
+        for r in self.items:
+            for row in r.samples:
+                rows.append([
+                    r.item.id, row.role, row.sample.worker_run_id, row.sample.transaction_id,
+                    "" if row.sample.status is None else str(row.sample.status),
+                    row.sample.record_sha256, row.exclusion, INPUT_BASIS,
+                ])
+        return rows
+
+    def receipts(self) -> dict[str, list[list[str]]]:
+        return {
+            CONTRACT_LEDGER_ARTIFACT: self.ledger_rows(),
+            CONTRACT_SAMPLES_ARTIFACT: self.sample_rows(),
+        }
+
+    def unfinished(self) -> tuple[str, ...]:
+        return tuple(sorted(f"contract:{r.item.id}" for r in self.items if not r.closed))
+
+    def summary(self) -> dict[str, int]:
+        verdicts = Counter(r.verdict for r in self.items)
+        performed = sum(1 for r in self.items if r.performed)
+        return {
+            "total": len(self.items),
+            "pass": verdicts["PASS"],
+            "fail": verdicts["FAIL"],
+            "review": verdicts["REVIEW"],
+            "performed": performed,
+            "untested": len(self.items) - performed,
+            "closed": sum(1 for r in self.items if r.closed),
+        }
+
+    def public(self) -> dict[str, Any]:
+        """Report payload. Kept apart from vulnerability findings and their tallies."""
+        return {
+            "catalog_id": self.catalog.catalog_id,
+            "catalog_sha256": self.catalog.sha256,
+            "planner_claim": self.catalog.planner_claim,
+            "evaluator": EVALUATOR_VERSION,
+            "input_basis": INPUT_BASIS,
+            "summary": self.summary(),
+            "items": [
+                {
+                    "id": r.item.id,
+                    "title": r.item.title,
+                    "kind": r.item.rule.kind,
+                    "basis": r.item.basis,
+                    "completion": r.item.completion,
+                    "verdict": r.verdict,
+                    "reason": r.reason,
+                    "closed": r.closed,
+                    "eligible": r.eligible,
+                    "violating": r.violating,
+                    "excluded": dict(sorted(r.excluded.items())),
+                    "claim": r.claim(),
+                    "citations": [
+                        {
+                            "worker_run_id": row.sample.worker_run_id,
+                            "transaction_id": row.sample.transaction_id,
+                            "record_sha256": row.sample.record_sha256,
+                            "role": row.role,
+                        }
+                        for row in r.samples if row.role != "excluded"
+                    ],
+                }
+                for r in self.items
+            ],
+        }
+
+
+def _in_scope(item: ContractItem, sample: ContractSample) -> bool:
+    request = sample.request
+    method, url = request.get("method"), request.get("url")
+    if type(method) is not str or type(url) is not str or method.upper() != item.method:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if f"{parts.scheme.lower()}://{parts.netloc.lower()}" != item.origin:
+        return False
+    return route_matches(item.route, parts.path) or (
+        MASK in parts.path and route_matches(item.route, parts.path.replace(MASK, "x"))
+    )
+
+
+def _population(item: ContractItem, samples: Sequence[ContractSample]):
+    """(graded samples, excluded rows) after the scope, source, caller and response filters."""
+    graded, excluded = [], []
+    for sample in samples:
+        if not _in_scope(item, sample):
+            continue
+        reason = ""
+        if sample.source != "tool":
+            reason = "source_not_tool"
+        elif MASK in str(sample.request.get("url", "")):
+            reason = "url_masked"
+        elif item.caller != "any" and caller_class(sample) != item.caller:
+            reason = "caller_mismatch"
+        elif not response_complete(sample):
+            reason = "response_incomplete"
+        if reason:
+            excluded.append(SampleRow("excluded", sample, reason))
+        else:
+            graded.append(sample)
+    return graded, excluded
+
+
+def _finish(
+    item: ContractItem, verdict: str, reason: str, eligible: int, violating: int,
+    rows: list[SampleRow], performed: bool,
+) -> ItemResult:
+    excluded = Counter(row.exclusion for row in rows if row.role == "excluded")
+    closed = performed if item.completion == "performed" else verdict in ("PASS", "FAIL")
+    ordered = sorted(
+        rows, key=lambda row: (SAMPLE_ROLES.index(row.role), row.sample.seq,
+                               row.sample.worker_run_id, row.sample.transaction_id),
+    )
+    return ItemResult(
+        item=item, verdict=verdict, reason=reason, closed=closed, eligible=eligible,
+        violating=violating, excluded=dict(excluded), samples=tuple(ordered[:MAX_LISTED_SAMPLES]),
+        performed=performed,
+    )
+
+
+def _blocking(rows: Sequence[SampleRow]) -> str:
+    reasons = sorted({row.exclusion for row in rows if row.exclusion in BLOCKING_EXCLUSIONS})
+    return reasons[0] if reasons else ""
+
+
+def _single(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
+    graded, rows = _population(item, samples)
+    rule = item.rule
+    violating = passing = 0
+    unmatched = 0
+    eligible = 0
+    for sample in graded:
+        if rule.kind == "manual":
+            eligible += 1
+            rows.append(SampleRow("sample", sample))
+            continue
+        listed = rule.kind not in ("response_fields", "response_headers")
+        if not listed and sample.status not in rule.status:
+            rows.append(SampleRow("excluded", sample, "unlisted_status"))
+            continue
+        outcome, exclusion = _grade_single(rule, sample)
+        if exclusion:
+            rows.append(SampleRow("excluded", sample, exclusion))
+            continue
+        eligible += 1
+        rows.append(SampleRow("sample", sample))
+        if outcome == "fail":
+            violating += 1
+        elif outcome == "pass":
+            passing += 1
+        else:
+            unmatched += 1
+    if rule.kind == "manual":
+        return _finish(
+            item, "REVIEW", "manual_review" if eligible else "no_sample", eligible, 0, rows,
+            performed=eligible > 0,
+        )
+    blocking = _blocking(rows)
+    if violating:
+        verdict, reason = "FAIL", "violating_sample"
+    elif blocking:
+        verdict, reason = "REVIEW", blocking
+    elif not eligible:
+        verdict, reason = "REVIEW", "no_sample"
+    elif unmatched:
+        verdict, reason = "REVIEW", "unmatched_response"
+    else:
+        verdict, reason = "PASS", "all_samples_pass"
+    return _finish(item, verdict, reason, eligible, violating, rows, performed=eligible > 0)
+
+
+def _grade_single(rule: ContractRule, sample: ContractSample) -> tuple[str, str]:
+    """("pass" | "fail" | "neither", exclusion) for status, fields and headers rules."""
+    if rule.kind == "status":
+        failed, why = (False, "") if rule.fail_when is None else _check(rule.fail_when, sample)
+        if failed is None:
+            return "", why
+        if failed:
+            return "fail", ""
+        if rule.pass_when is None:
+            return "pass", ""
+        passed, why = _check(rule.pass_when, sample)
+        if passed is None:
+            return "", why
+        return ("pass" if passed else "neither"), ""
+    if rule.kind == "response_fields":
+        document, why = _json_body(sample.response)
+        if why:
+            return "", why
+        if document is _EMPTY or not isinstance(document, (dict, list)):
+            return "", "body_not_json"
+        unexpected = leaf_pointers(document) - set(rule.allowed)
+        return ("fail" if unexpected else "pass"), ""
+    headers = _header_pairs(sample.response or {})
+    if headers is None:
+        return "", "response_unclassified"
+    values: dict[str, list[str]] = {}
+    for name, value in headers:
+        values.setdefault(name.lower(), []).append(value.strip())
+    for name in rule.present:
+        if not values.get(name):
+            return "fail", ""
+    for name, allowed in rule.equals.items():
+        seen = values.get(name)
+        if not seen:
+            return "fail", ""
+        if any(MASK in value for value in seen):
+            return "", "header_masked"
+        if any(value not in allowed for value in seen):
+            return "fail", ""
+    return "pass", ""
+
+
+@dataclass(frozen=True, slots=True)
+class _Request:
+    sample: ContractSample
+    body: Any
+    has_key: bool
+
+
+def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
+    rule = item.rule
+    tokens = _plain_tokens(rule.omit, "omit")
+    graded, rows = _population(item, samples)
+    candidates: list[_Request] = []
+    for sample in graded:
+        if caller_class(sample) != "anonymous":
+            # Phase 1 grades only uncredentialed pairs: a masked header cannot be recomputed.
+            rows.append(SampleRow("excluded", sample, "caller_has_context"))
+            continue
+        if not wire_exact(sample):
+            rows.append(SampleRow("excluded", sample, "request_not_wire_exact"))
+            continue
+        if _content_type(sample.request) != ["application/json"]:
+            rows.append(SampleRow("excluded", sample, "request_body_unreadable"))
+            continue
+        document, why = _json_body(sample.request)
+        if why or document is _EMPTY or not isinstance(document, dict):
+            rows.append(SampleRow("excluded", sample, "request_body_unreadable"))
+            continue
+        candidates.append(_Request(sample, document, _resolve(document, tokens)[0]))
+
+    baselines: list[tuple[_Request, Any]] = []
+    altered: list[_Request] = []
+    for cand in candidates:
+        if cand.has_key:
+            accepted, why = _check(rule.accepted, cand.sample)
+            if accepted is None:
+                rows.append(SampleRow("excluded", cand.sample, why))
+                continue
+            if not accepted:
+                # Pre-filter: a boundary probe that keeps the key (e.g. an empty value) and is
+                # answered with an error is neither a baseline nor an altered request.
+                rows.append(SampleRow("excluded", cand.sample, "not_accepted"))
+                continue
+            ok, stripped = _without(cand.body, tokens)
+            if not ok:
+                rows.append(SampleRow("excluded", cand.sample, "request_body_unreadable"))
+                continue
+            baselines.append((cand, stripped))
+        else:
+            altered.append(cand)
+
+    paired_baselines: set[int] = set()
+    pairs: list[tuple[_Request, _Request]] = []
+    cross_worker: set[int] = set()
+    for alt in altered:
+        for index, (base, stripped) in enumerate(baselines):
+            same_request = (
+                base.sample.request.get("url") == alt.sample.request.get("url")
+                and _identity_headers(base.sample) == _identity_headers(alt.sample)
+                and typed_equal(stripped, alt.body)
+            )
+            if not same_request:
+                continue
+            if base.sample.worker_run_id != alt.sample.worker_run_id:
+                cross_worker.add(id(alt))
+                continue
+            pairs.append((base, alt))
+            paired_baselines.add(index)
+    paired_altered = {id(alt) for _, alt in pairs}
+    for alt in altered:
+        if id(alt) not in paired_altered:
+            reason = "cross_worker" if id(alt) in cross_worker else "unpaired_altered"
+            rows.append(SampleRow("excluded", alt.sample, reason))
+    for index, (base, _) in enumerate(baselines):
+        if index in paired_baselines:
+            rows.append(SampleRow("baseline", base.sample))
+        else:
+            rows.append(SampleRow("excluded", base.sample, "unpaired_baseline"))
+
+    violating = passing = unmatched = 0
+    graded_altered: set[int] = set()
+    for _, alt in pairs:
+        if id(alt) in graded_altered:
+            continue  # one altered request paired with several equal baselines grades once
+        graded_altered.add(id(alt))
+        failed, why = _check(rule.fail_when, alt.sample)
+        if failed is None:
+            rows.append(SampleRow("excluded", alt.sample, why))
+            continue
+        rows.append(SampleRow("altered", alt.sample))
+        if failed:
+            violating += 1
+            continue
+        passed, why = _check(rule.pass_when, alt.sample)
+        if passed is None:
+            rows[-1] = SampleRow("excluded", alt.sample, why)
+            continue
+        if passed:
+            passing += 1
+        else:
+            unmatched += 1
+    pair_count = violating + passing + unmatched
+    blocking = _blocking(rows)
+    if violating:
+        verdict, reason = "FAIL", "altered_request_accepted"
+    elif blocking:
+        verdict, reason = "REVIEW", blocking
+    elif not pair_count:
+        verdict, reason = "REVIEW", (
+            "no_sample" if not graded
+            else "no_baseline" if not baselines
+            else "no_altered_request" if not altered
+            else "no_pair"
+        )
+    elif unmatched:
+        verdict, reason = "REVIEW", "unmatched_response"
+    else:
+        verdict, reason = "PASS", "altered_request_not_accepted"
+    return _finish(item, verdict, reason, pair_count, violating, rows, performed=pair_count > 0)
+
+
+def evaluate_item(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
+    if item.transport == "none":
+        return _finish(item, "REVIEW", "non_http_item", 0, 0, [], performed=False)
+    if item.rule.kind == "key_omission_status":
+        return _pairs(item, samples)
+    return _single(item, samples)
+
+
+def evaluate_catalog(
+    catalog: ContractCatalog, samples: Iterable[ContractSample], *, run_id: str
+) -> ContractEvaluation:
+    """Grade every catalog item over this run's durable rows. Deterministic in its inputs."""
+    ordered = sorted(
+        (s for s in samples if s.run_id == run_id),
+        key=lambda s: (s.seq, s.worker_run_id, s.transaction_id),
+    )
+    return ContractEvaluation(
+        catalog=catalog, run_id=run_id,
+        items=tuple(evaluate_item(item, ordered) for item in catalog.items),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ContractRunner:
+    """The catalog plus an injected durable-row reader (the engine never imports traffic)."""
+
+    catalog: ContractCatalog
+    reader: Callable[[str], Iterable[Mapping[str, Any]]]
+
+    def evaluate(self, run_id: str) -> ContractEvaluation:
+        rows = [ContractSample.from_row(row) for row in self.reader(run_id)]
+        return evaluate_catalog(self.catalog, rows, run_id=run_id)
+
+
+def render_csv(columns: Sequence[str], rows: Sequence[Sequence[str]]) -> bytes:
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(columns)
+    writer.writerows(rows)
+    return out.getvalue().encode()
+
+
+def receipt_bytes(evaluation: ContractEvaluation) -> dict[str, bytes]:
+    """The two receipts exactly as `collect_outputs` stores them."""
+    return {
+        CONTRACT_LEDGER_ARTIFACT: render_csv(CONTRACT_LEDGER_COLUMNS, evaluation.ledger_rows()),
+        CONTRACT_SAMPLES_ARTIFACT: render_csv(CONTRACT_SAMPLES_COLUMNS, evaluation.sample_rows()),
+    }
