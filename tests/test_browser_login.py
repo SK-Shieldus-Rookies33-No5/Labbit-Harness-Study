@@ -2516,3 +2516,76 @@ def test_credential_ref_n6_validated_submit_reuses_exact_password_handle(monkeyp
     out = tool.handler(_ref_args(context_id="n6ctx"), ToolContext("run-n6", "c1"))
     assert not out.is_error, out.content
     assert pw_handle_calls["count"] == 1
+
+
+def test_credential_ref_allows_submit_disabled_until_password_filled(monkeypatch) -> None:
+    """SPA forms that disable submit until password is non-empty must work with credential_id."""
+    disabled = {"button[type=submit]"}
+    _install_fake_playwright(monkeypatch, disabled_selectors=disabled)
+    refs = _cred_refs()
+    tool = module.browser_login_tool(AuthContextStore(), POLICY, login_credentials=refs)
+
+    import sys
+
+    fake_pw = sys.modules["playwright.sync_api"]
+    orig_sync = fake_pw.sync_playwright
+
+    class _CtxMgr:
+        def __enter__(self):
+            pw = orig_sync().__enter__()
+            orig_launch = pw.chromium.launch
+
+            def patched_launch(**kw):
+                browser = orig_launch(**kw)
+                orig_new_ctx = browser.new_context
+
+                def patched_new_ctx(**ckw):
+                    ctx = orig_new_ctx(**ckw)
+                    orig_new_page = ctx.new_page
+
+                    def patched_new_page():
+                        page = orig_new_page()
+                        orig_locator = page.locator
+
+                        def patched_locator(selector: str):
+                            loc = orig_locator(selector)
+                            if selector == "#password":
+                                orig_handles = loc.element_handles
+
+                                def wrapped_handles():
+                                    handles = orig_handles()
+                                    for handle in handles:
+                                        orig_fill = handle.fill
+
+                                        def fill_and_enable(value, *args, _f=orig_fill, **kwargs):
+                                            res = _f(value, *args, **kwargs)
+                                            if value:
+                                                disabled.discard("button[type=submit]")
+                                            return res
+
+                                        handle.fill = fill_and_enable
+                                    return handles
+
+                                loc.element_handles = wrapped_handles
+                            return loc
+
+                        page.locator = patched_locator
+                        return page
+
+                    ctx.new_page = patched_new_page
+                    return ctx
+
+                browser.new_context = patched_new_ctx
+                return browser
+
+            pw.chromium.launch = patched_launch
+            return pw
+
+        def __exit__(self, *args):
+            return None
+
+    monkeypatch.setattr(fake_pw, "sync_playwright", lambda: _CtxMgr())
+    out = tool.handler(_ref_args(context_id="spa-disabled-ctx"), ToolContext("run-spa", "c1"))
+    assert not out.is_error, out.content
+    assert "spa-disabled-ctx" in out.content
+

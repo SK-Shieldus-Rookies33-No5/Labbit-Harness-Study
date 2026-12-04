@@ -301,7 +301,9 @@ def _form_stage(
         raise BrowserLoginError(stage, reason) from exc
 
 
-def _validated_submit(page: Any, args: dict[str, Any]) -> tuple[Any, Any]:
+def _validated_submit(
+    page: Any, args: dict[str, Any], *, require_enabled: bool = True
+) -> tuple[Any, Any]:
     """Resolve one control and both fields with Playwright's full selector syntax."""
     submit_handles = _at_stage(
         "login_submit", lambda: page.locator(args["submit_selector"]).element_handles()
@@ -337,7 +339,7 @@ def _validated_submit(page: Any, args: dict[str, Any]) -> tuple[Any, Any]:
         )
     if not _at_stage("login_submit", submit.is_visible):
         raise BrowserLoginError("login_submit", "element present but not visible")
-    if not _at_stage("login_submit", submit.is_enabled):
+    if require_enabled and not _at_stage("login_submit", submit.is_enabled):
         raise BrowserLoginError("login_submit", "element is disabled")
     return submit, fields[1]
 
@@ -739,7 +741,9 @@ def _browser_login(
                 lambda locator: locator.fill(effective_user_id, timeout=remaining_ms()),
             ))
             if used_reference:
-                submit, password_handle = _validated_submit(page, args)
+                submit, password_handle = _validated_submit(
+                    page, args, require_enabled=False
+                )
 
                 def fill_reference_password() -> None:
                     locator = page.locator(args["password_selector"])
@@ -761,6 +765,8 @@ def _browser_login(
                         raise BrowserLoginError("login_password_input", PASSWORD_INPUT_ONLY_ERROR)
 
                 timed("login_password_input", fill_reference_password)
+                if not _at_stage("login_submit", submit.is_enabled):
+                    raise BrowserLoginError("login_submit", "element is disabled")
             else:
                 timed("login_password_input", lambda: _form_stage(
                     page,
