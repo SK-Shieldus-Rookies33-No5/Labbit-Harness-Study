@@ -541,7 +541,51 @@ def render_report_json(
     }
     if projected := _citation_payloads(result, citations):
         payload["citations"] = projected
+    if result.contract is not None:
+        # Contract runs only, so every other run's export bytes stay as they were. The contract
+        # tally is separate from the vulnerability tally (confirmed_findings is unchanged).
+        contract = mask_export_mapping(result.contract)
+        payload["contract"] = contract
+        payload["summary"]["contract"] = contract.get("summary", {})
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+
+def _contract_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list[str]:
+    """Contract-check section: host verdicts over persisted traffic, apart from findings."""
+    contract = result.contract
+    if contract is None:
+        return []
+    tally = contract.get("summary", {})
+    lines = [
+        "", "## 계약 점검 (host contract checks)", "",
+        f"- **카탈로그:** `{cell(contract.get('catalog_id', ''))}` "
+        f"(sha256 `{cell(contract.get('catalog_sha256', ''))}`, "
+        f"planner_claim `{cell(contract.get('planner_claim', ''))}`)",
+        f"- **입력 기준:** `{cell(contract.get('input_basis', ''))}` "
+        "(저장된 마스킹 기록 기준이며 원본 바이트에 대한 주장이 아님)",
+        "- **집계:** total {total} / pass {pass_} / fail {fail} / review {review} / "
+        "sampled {performed} / untested {untested}".format(
+            total=tally.get("total", 0), pass_=tally.get("pass", 0), fail=tally.get("fail", 0),
+            review=tally.get("review", 0), performed=tally.get("performed", 0),
+            untested=tally.get("untested", 0),
+        ),
+    ]
+    if result.objective_outcome.value == "achieved" and (
+        tally.get("fail", 0) or tally.get("review", 0) == tally.get("total", 0)
+    ):
+        lines.append(
+            "- **주의:** 목표 결과 achieved는 카탈로그 항목이 닫혔다는 뜻(목록 수행 범위)이며 "
+            "보안 판정이 아니다. FAIL 또는 REVIEW 항목을 확인하라."
+        )
+    for item in contract.get("items", ()):
+        lines.append(
+            f"- `{cell(item.get('id', ''))}` [{cell(item.get('verdict', ''))}] "
+            f"{cell(item.get('title', ''))} · {cell(item.get('kind', ''))} · "
+            f"closed={str(bool(item.get('closed'))).lower()} · "
+            f"eligible={item.get('eligible', 0)} · violating={item.get('violating', 0)}"
+        )
+        lines.append(f"  - {cell(item.get('claim', ''))}")
+    return lines
 
 
 def _planner_terminal_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list[str]:
@@ -623,6 +667,7 @@ def render_report_markdown(
     else:
         lines.append(cell(result.final_synthesis) if result.final_synthesis else "기록 없음.")
     lines.extend(impact_lines(result, cell))
+    lines.extend(_contract_lines(result, cell))
     lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")

@@ -647,6 +647,9 @@ def _render_revision_json(
     base_payload = to_jsonable(result)
     for key in ("worker_artifacts", "reports", "exports", "events_path"):
         base_payload.pop(key, None)
+    if base_payload.get("contract", None) is None:
+        # Legacy and non-contract runs keep their revision bytes: no "contract": null line.
+        base_payload.pop("contract", None)
     for summary in base_payload["state"]["summaries"]:
         summary.pop("final_text", None)
     recorded_spans = {

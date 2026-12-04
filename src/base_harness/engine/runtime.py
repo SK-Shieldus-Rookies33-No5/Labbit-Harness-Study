@@ -54,6 +54,7 @@ from base_harness.bola_coverage import (
     post_lead_matches_source,
     post_lead_skip_reason,
 )
+from base_harness.contracts import ContractEvaluation, ContractRunner
 from base_harness.coverage import (
     BOLA_ARTIFACT,
     BOLA_CHECK,
@@ -95,7 +96,7 @@ from base_harness.protocols import (
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
 from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
-from base_harness.settlement import SettlementStore, verified_xss_rows
+from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
 from base_harness.types import (
     EngineEvent,
     EngineEventType,
@@ -290,7 +291,11 @@ class ExplorationEngine:
         monotonic: Clock = time.monotonic,
         capability_digest: str | None = None,
         model_capture: RunModelAudit | None = None,
+        contract_runner: ContractRunner | None = None,
     ) -> None:
+        # Host contract checks: the frozen catalog plus a durable-row reader injected by the
+        # assembly layer (the engine never imports the traffic store).
+        self._contract_runner = contract_runner
         self._monotonic = monotonic
         self._capability_digest = capability_digest
         self._model_capture = model_capture
@@ -1340,8 +1345,35 @@ class ExplorationEngine:
         ended_at = self._timestamp()
         if permission_window is not None:
             permission_window.close()
+        contract_declared = any(
+            rule.producer == CONTRACT_PRODUCER for rule in objective_spec.criteria.rules
+        )
+        contract_evaluation: ContractEvaluation | None = None
+        contract_payload: Mapping[str, Any] | None = None
+        if contract_declared and self._contract_runner is not None:
+            # Graded once, after every worker ended and before settlement pins its cutoff, from
+            # the persisted traffic rows only. A reader failure leaves the receipts unwritten,
+            # so the settlement marks the contract rules unverified (never a silent pass).
+            try:
+                contract_evaluation = self._contract_runner.evaluate(effective_run_id)
+                contract_payload = contract_evaluation.public()
+            except Exception:
+                contract_payload = {
+                    "catalog_id": self._contract_runner.catalog.catalog_id,
+                    "catalog_sha256": self._contract_runner.catalog.sha256,
+                    "planner_claim": self._contract_runner.catalog.planner_claim,
+                    "error": "contract_evaluation_unavailable",
+                    "summary": {},
+                    "items": [],
+                }
         settlement_store.collect_outputs(
             effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
+            contract=(
+                None if contract_evaluation is None else {
+                    artifact: (contract_evaluation.catalog.sha256, rows)
+                    for artifact, rows in contract_evaluation.receipts().items()
+                }
+            ),
             coverage=(
                 None if coverage_ledger is None and sqli_ledger is None else {
                     **(
@@ -1379,6 +1411,7 @@ class ExplorationEngine:
             planner_failure=(
                 planner_failure if final_reason is EngineStopReason.PLANNER_ROUND_BUDGET else None
             ),
+            contract=contract_payload,
         )
         with publication(settlement_store.path):
             file_download_goal = any(
@@ -1432,6 +1465,23 @@ class ExplorationEngine:
                         ),
                         **({} if sqli_ledger is None else {SQLI_CHECK: sqli_ledger.counts()}),
                     }
+                ),
+                **(
+                    {
+                        "contract_unfinished": (
+                            contract_evaluation.unfinished()
+                            if contract_evaluation is not None else ()
+                        ),
+                        "contract_planner_claim": (
+                            self._contract_runner.catalog.planner_claim
+                            if self._contract_runner is not None else "binding"
+                        ),
+                        "contract_counts": (
+                            contract_evaluation.summary()
+                            if contract_evaluation is not None else None
+                        ),
+                    }
+                    if contract_declared else {}
                 ),
             )
             result = replace(result, settlement=decision)

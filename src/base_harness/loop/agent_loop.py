@@ -17,6 +17,7 @@ from base_harness.context_compaction import (
     input_token_budget,
     project_conversation,
 )
+from base_harness.contracts import admit_worker_finding
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelContextLimitError, ModelError, ModelExchangeCaptureError
 from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
@@ -191,8 +192,11 @@ class AgentLoop:
         trusted_sqli_verifier: ToolSpec | None = None,
         enable_budget_warnings: bool = False,
         enable_wrapup: bool = False,
+        contract_admission: bool = False,
     ) -> None:
         self._model = model
+        # Contract mode: worker-authored PASS/FAIL from report_finding/api_verify_* is REVIEW.
+        self._contract_admission = contract_admission
         self._catalog = catalog
         self._executor = executor
         self._sink = sink
@@ -782,6 +786,8 @@ class AgentLoop:
             )
         self._inspect_output(state, call, result)
         for finding in result.findings:
+            if self._contract_admission:
+                finding = admit_worker_finding(call.name, finding)
             if self._trusted_xss_verifiers and self._verified_xss_execution(
                 state, call, result, finding
             ):

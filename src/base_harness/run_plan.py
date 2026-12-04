@@ -57,6 +57,7 @@ from base_harness.config import (
     ToolLimits,
     read_experiment_env,
 )
+from base_harness.contracts import ContractCatalog, ContractCatalogError, parse_catalog
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError, _CancellationClosed
 from base_harness.planner.iterative import (
@@ -73,6 +74,8 @@ from base_harness.scan_selection import (
     validate_scan_profiles,
 )
 from base_harness.settlement import (
+    CONTRACT_CRITERIA_UNSUPPORTED,
+    CONTRACT_PRODUCER,
     COVERAGE_COLUMNS,
     COVERAGE_CRITERIA_UNSUPPORTED,
     COVERAGE_PRODUCER,
@@ -162,6 +165,9 @@ class ExperimentConfig:
     coverage_checks: Mapping[str, Any] | None = None
     # Worker profiles the run may use; None (field omitted) means every profile.
     worker_profiles: tuple[str, ...] | None = None
+    # Frozen host contract catalog (contract_checks v1); None when not declared. Bound to the
+    # run only through the auto-declared contract_ledger rules, never objective metadata.
+    contract_checks: ContractCatalog | None = None
     # Explicit domain guidance packs for the iterative planner (independent of objective wording).
     planner_guidance: tuple[str, ...] = ()
     planner_provider_file: Path | None = None
@@ -216,6 +222,10 @@ class ExperimentConfig:
             **(
                 {"coverage_checks": json.loads(canonical(self.coverage_checks))}
                 if self.coverage_checks is not None else {}
+            ),
+            **(
+                {"contract_checks": self.contract_checks.to_json()}
+                if self.contract_checks is not None else {}
             ),
             **(
                 {"worker_profiles": list(self.worker_profiles)}
@@ -445,6 +455,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "criteria",
             "auto_criteria",
             "coverage_checks",
+            "contract_checks",
             "private_tools",
             "worker_profiles",
             "scan_profiles",
@@ -630,6 +641,9 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             # A coverage rule is bound to a scope pinned in the objective metadata, which an
             # experiment file cannot carry; there is no declaration field for it yet.
             raise r.fail("$.criteria", COVERAGE_CRITERIA_UNSUPPORTED)
+        if any(rule.producer == CONTRACT_PRODUCER for rule in criteria.rules):
+            # Only contract_checks may declare the contract receipts (bound to its digest).
+            raise r.fail("$.criteria", CONTRACT_CRITERIA_UNSUPPORTED)
         auto_criteria = (
             r.boolean(top["auto_criteria"], "$.auto_criteria")
             if "auto_criteria" in top
@@ -646,6 +660,10 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             file_download=file_download is not None, profile_files=worker_profile_files,
         )
         planner_guidance = _load_planner_guidance(r, top, selected_profiles=selected_profiles)
+        contract_checks = _load_contract_checks(
+            r, top, criteria=criteria, auto_criteria=auto_criteria,
+            coverage_checks=coverage_checks, selected_profiles=selected_profiles,
+        )
         constraints = RunConstraints(
             **budget,
             max_run_seconds=run_s,
@@ -695,7 +713,56 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         coverage_checks=coverage_checks,
         worker_profiles=selected_profiles,
         planner_guidance=planner_guidance,
+        contract_checks=contract_checks,
     )
+
+
+def _load_contract_checks(
+    r: _Reader, top: dict[str, Any], *, criteria: Criteria, auto_criteria: bool,
+    coverage_checks: Mapping[str, Any] | None, selected_profiles: tuple[str, ...] | None,
+) -> ContractCatalog | None:
+    """Validate `$.contract_checks` (v1). `advisory` needs a run with no harness-written
+    `incomplete`: no coverage_checks and a worker_profiles list without bola_idor."""
+    if "contract_checks" not in top:
+        return None
+    try:
+        catalog = parse_catalog(top["contract_checks"])
+    except ContractCatalogError as exc:
+        text = str(exc)
+        path, _, why = text.partition(": ")
+        raise r.fail(path, why or "invalid contract_checks") from None
+    if auto_criteria:
+        raise r.fail("$.contract_checks", "cannot be combined with auto_criteria")
+    if any(rule.artifact in ("contract_ledger", "contract_samples") for rule in criteria.rules):
+        raise r.fail("$.contract_checks", "criteria already declares a contract receipt artifact")
+    if catalog.planner_claim == "advisory":
+        if coverage_checks is not None:
+            raise r.fail(
+                "$.contract_checks.planner_claim",
+                "advisory cannot be combined with coverage_checks",
+            )
+        if selected_profiles is None or "bola_idor" in selected_profiles:
+            raise r.fail(
+                "$.contract_checks.planner_claim",
+                "advisory requires worker_profiles that exclude bola_idor",
+            )
+    return catalog
+
+
+def apply_contract_checks(cfg: ExperimentConfig) -> ExperimentConfig:
+    """Add the two contract receipt rules, bound to the catalog digest (never to metadata)."""
+    if cfg.contract_checks is None:
+        return cfg
+    declared = {rule.artifact for rule in cfg.criteria.rules}
+    rules = tuple(
+        rule for rule in cfg.contract_checks.settlement_rules() if rule.artifact not in declared
+    )
+    return dataclasses.replace(cfg, criteria=Criteria(
+        rules=(*cfg.criteria.rules, *rules), selection=cfg.criteria.selection,
+    ))
+
+
+CONTRACT_CATALOG_FILE = "contract_catalog.json"
 
 
 def _load_planner_guidance(
@@ -1242,6 +1309,7 @@ def run_experiment(
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
     cfg = apply_coverage_checks(cfg)
+    cfg = apply_contract_checks(cfg)
     cfg, auto_criteria = apply_auto_criteria(cfg)
     criteria_approval = auto_criteria_approval(cfg, auto_criteria)
     if (bola_use_http_proxy or bola_proxy_upstream_ca_file is not None) and (
@@ -1408,6 +1476,11 @@ def run_experiment(
         json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    if cfg.contract_checks is not None:
+        # The canonical catalog text whose SHA-256 the contract rules pin, kept for replay.
+        (run_dir / CONTRACT_CATALOG_FILE).write_text(
+            cfg.contract_checks.canonical_text() + "\n", encoding="utf-8"
+        )
 
     base_url, hosts = cfg.target.base_url.rstrip("/"), cfg.target.allowed_hosts
     harness_config = dataclasses.replace(
@@ -1462,6 +1535,7 @@ def run_experiment(
         operator_post_preview_bundle_provider=(
             review_session.post_preview_bundle_provider if review_session is not None else None
         ),
+        contract_catalog=cfg.contract_checks,
     )
     spec = ObjectiveSpec(
         objective=objective,

@@ -12,6 +12,8 @@ from pathlib import Path
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
 from base_harness.run_db import APPROVAL_WORKFLOW_VERSION, MAX_REPORT, VERSION, RunDB
 from base_harness.settlement import (
+    CONTRACT_ARTIFACTS,
+    CONTRACT_PRODUCER,
     COVERAGE_OPEN_STATES,
     COVERAGE_PRODUCER,
     Criteria,
@@ -49,7 +51,11 @@ _MAX_RECEIPT = 1 << 20
 _CORRECTION_KEPT = (
     "unfinished", "coverage_unfinished", "file_download_unfinished", "coverage", "validations",
     "selected", "status", "stop_reason", "criteria_hash", "cutoff", "version", "run", "receipts",
+    "contract", "contract_unfinished", "planner_claim",
 )
+_CONTRACT_COUNT_KEYS = frozenset({
+    "total", "pass", "fail", "review", "performed", "untested", "closed",
+})
 _MISSING = object()
 
 
@@ -93,6 +99,9 @@ class AssessmentSource:
     # Checks whose individual item IDs were replaced by the generic marker because the receipt
     # data cannot prove which ledger supplied them.
     coverage_identities_unverified: tuple[str, ...] = ()
+    # Contract runs only: open catalog items (`contract:<item id>`) and the
+    # `contract:<artifact>:unverified` marker, kept apart from `unfinished` like coverage.
+    contract_unfinished: tuple[str, ...] = ()
 
 
 def _require(condition):
@@ -445,21 +454,31 @@ def _lineage(db, run, decision):
 
 
 def _settlement_chain(db, run, decision, criteria_text):
-    """Reason and correction rules of design 8.3 for a coverage run's decision."""
+    """Reason and correction rules of design 8.3 for a coverage or contract run's decision."""
     bodies = _lineage(db, run, decision)
     root = bodies[-1]
     unfinished = root.get("unfinished", [])
     covered = (
         set(root.get("coverage_unfinished", [])) | set(root.get("file_download_unfinished", []))
+        | set(root.get("contract_unfinished", []))
     )
     if unfinished:
         required = [item for item in unfinished if item not in covered]
         expected = (
             "required_work_unfinished" if required
             else "file_download_unfinished" if root.get("file_download_unfinished")
-            else "coverage_unfinished"
+            else "coverage_unfinished" if root.get("coverage_unfinished")
+            else "contract_unfinished"
         )
         _require(root.get("reason") == expected)
+    if "planner_claim" in root:
+        # `settle` records an unapplied planner claim only for an advisory contract run whose
+        # assessment was already complete (every list empty, every guarded rule verified).
+        _require(
+            root["planner_claim"] == "incomplete_not_applied"
+            and root.get("assessment") == "complete" and "contract" in root
+            and root.get("status") == "completed"
+        )
     for child, parent in zip(bodies, bodies[1:], strict=False):
         for key in _CORRECTION_KEPT:
             _require(
@@ -481,15 +500,16 @@ def _settlement_chain(db, run, decision, criteria_text):
         _require(body["objective_outcome"] == expected_outcome)
         lists_empty = not any(
             body.get(key) for key in ("unfinished", "coverage_unfinished",
-                                      "file_download_unfinished")
+                                      "file_download_unfinished", "contract_unfinished")
         )
         unverified = unverified_guarded_rules(criteria_text, body)
         if body is root:
             # `settle` lowers the assessment for any unfinished item and for any unverified
-            # coverage ledger; the verifier producers are guarded on corrections only.
+            # coverage or contract ledger; the verifier producers are guarded on corrections only.
             if body["assessment"] == "complete":
                 _require(lists_empty and not any(
-                    artifact.startswith("coverage_") for artifact in unverified
+                    artifact.startswith("coverage_") or artifact in CONTRACT_ARTIFACTS
+                    for artifact in unverified
                 ))
             continue
         reason = body.get("reason")
@@ -557,6 +577,33 @@ def _v2_supply(db, run, document, summaries, historical):
     return records, ("traffic",) if partial else ()
 
 
+def _contract(decision, criteria):
+    """Open contract items of a contract run's decision, validated against `settle`'s shape.
+
+    A run without contract rules never carries the contract keys (its bytes are unchanged)."""
+    rules = [rule for rule in criteria.rules if rule.producer == CONTRACT_PRODUCER]
+    if not rules:
+        _require(not any(
+            key in decision for key in ("contract", "contract_unfinished", "planner_claim")
+        ))
+        return ()
+    _require(sorted(rule.artifact for rule in rules) == sorted(CONTRACT_ARTIFACTS))
+    counts = decision.get("contract")
+    _require(isinstance(counts, dict))
+    _require(not counts or (
+        set(counts) == _CONTRACT_COUNT_KEYS
+        and all(type(value) is int and value >= 0 for value in counts.values())
+    ))
+    _require("contract_unfinished" in decision)
+    items = _sorted_unique(decision["contract_unfinished"])
+    _require(all(item.startswith("contract:") for item in items))
+    unfinished = decision.get("unfinished", [])
+    _require(isinstance(unfinished, list) and set(items) <= set(unfinished))
+    if items:
+        _require(decision.get("assessment") == "incomplete")
+    return tuple(items)
+
+
 def _v2(db, run, revision, head, current):
     report = _read_report(db, run, revision)
     _require(report is not None)
@@ -585,28 +632,38 @@ def _v2(db, run, revision, head, current):
         coverage_check(rule.artifact): rule for rule in criteria.rules
         if rule.producer == COVERAGE_PRODUCER
     }
+    contract_unfinished = _contract(decision, criteria)
+    # Contract items are a source of `unfinished` like coverage: split them off before the
+    # coverage and required_work checks, which do not know them.
+    view = (
+        {**decision, "unfinished": [
+            item for item in decision.get("unfinished", []) if item not in contract_unfinished
+        ]}
+        if contract_unfinished else decision
+    )
     coverage, download, withheld = (), (), ()
     if ledger:
         _require("criteria_hash" in decision)
         supplied, coverage, download, withheld = _coverage(
-            db, run, decision, criteria, ledger, records,
+            db, run, view, criteria, ledger, records,
         )
-        _settlement_chain(db, run, decision, criteria_text)
     else:
         # No ledger rule: the coverage keys are never written, and the path is unchanged.
         _require(
             "coverage_unfinished" not in decision and "file_download_unfinished" not in decision
         )
-        supplied = decision.get("unfinished", [])
-    unfinished = _v2_unfinished(records, decision, declared, summaries, abbreviated, supplied)
+        supplied = view.get("unfinished", [])
+    if ledger or "contract" in decision:
+        _settlement_chain(db, run, decision, criteria_text)
+    unfinished = _v2_unfinished(records, view, declared, summaries, abbreviated, supplied)
     outcome = decision.get("objective_outcome")
     _decision_shape(decision, status)
     if outcome == "achieved":
         _require(
-            not unfinished and not coverage and not download
+            not unfinished and not coverage and not download and not contract_unfinished
             and decision["assessment"] == "complete"
         )
-    extras = (coverage, download, withheld)
+    extras = (coverage, download, withheld, contract_unfinished)
     if abbreviated:
         return decision, declared, unfinished, (), _KINDS, extras
     evidence, omitted = _v2_supply(db, run, doc, summaries, revision != head)
@@ -632,11 +689,13 @@ def _read_source(db, run, revision, expected_hash):
     ordered = sorted(
         evidence, key=lambda copy: (_KINDS.index(copy.kind), copy.id, copy.worker_run_id or ""),
     )
+    coverage, download, withheld, *rest = extras
     return AssessmentSource(
         run, revision, expected_hash, version, decision["id"], decision["status"],
         decision["stop_reason"], decision["objective_outcome"],
         tuple(sorted(declared)), tuple(unfinished), tuple(ordered),
-        tuple(omitted), *extras,
+        tuple(omitted), coverage, download, withheld,
+        contract_unfinished=tuple(rest[0]) if rest else (),
     )
 
 
