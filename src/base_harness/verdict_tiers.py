@@ -119,7 +119,7 @@ _HEADER_NAMES = (
 )
 # Words that negate a header: "No CSP header", "CSP header was not set", "isn't sent".
 _NEGATION_WORDS = frozenset({
-    "no", "not", "never", "nor", "isn", "wasn", "aren", "weren", "doesn", "didn",
+    "no", "not", "none", "never", "nor", "isn", "wasn", "aren", "weren", "doesn", "didn",
     "don", "hasn", "omitted", "omits", "omit", "removed", "disabled",
 })
 # A quoted span of a title is a quoted value (a directive such as object-src 'none'), not the
@@ -609,7 +609,8 @@ def _absence_collection(finding: Finding) -> frozenset[str] | None:
     ("missing", "absent", "without", "not set", ...) needs some complete container.
 
     Only the claim's own wording counts: a value quoted in the title (object-src 'none') or a
-    hyphenated directive or header name (no-store, X-Frame-Options) is not a negation."""
+    hyphenated directive or header name (no-store, X-Frame-Options) is not a negation, while
+    the same word in the claim's prose is ("CSP headers returned: none")."""
     # Check name and reason code are identifiers: every word of them is claim wording.
     wording: list[str] = [*_words(finding.check), *_words(finding.reason_code)]
     naming: list[str] = list(wording)

@@ -714,7 +714,6 @@ def test_a_quoted_directive_value_is_not_absence_wording() -> None:
         ('CSP header is "default-src none" with unsafe-inline scripts', "'unsafe-inline'"),
         ("Cache-Control header is no-store only for HTML", value),
         ("Referrer-Policy header no-referrer-when-downgrade leaks the path", value),
-        ("CSP header allows unsafe-inline; object-src none", value),
     ):
         finding = replace(
             _finding(check="response-hardening", reason_code="HARDENING_GAP",
@@ -726,18 +725,32 @@ def test_a_quoted_directive_value_is_not_absence_wording() -> None:
         assert (admitted.assurance_tier, admitted.observation_form, admitted.reason_code) == (
             "llm_assessed", "header_observation", EVIDENCE_ADMITTED), title
     # The claim's own wording still decides: the same quote under an absence claim.
+    body_quote = EvidenceRef("h1", field="/response/body/text", quote='"owner": "alice"')
+    header_quote = EvidenceRef("h1", field="/response/headers/0/value", quote=value)
     for title in ("No CSP header", "CSP header was not set",
                   "CSP lacks object-src 'none'", "No object-src 'none' in the CSP header",
-                  "Header X-Frame-Options isn't returned"):
-        finding = replace(
-            _finding(check="response-hardening", reason_code="HARDENING_GAP",
-                     evidence=(EvidenceRef("h1", field="/response/headers/0/value",
-                                           quote=value),)),
-            title=title,
+                  "Header X-Frame-Options isn't returned",
+                  # the reviewed cases: unquoted "none" in the claim's prose
+                  "None of the responses included a CSP header",
+                  "CSP headers returned: none",
+                  "CSP header allows unsafe-inline; object-src none"):
+        # On body-only evidence, and on a quoted header value, the collection is required.
+        for evidence in ((body_quote,), (header_quote,)):
+            finding = replace(
+                _finding(check="response-hardening", reason_code="HARDENING_GAP",
+                         evidence=evidence),
+                title=title,
+            )
+            refused = _assess(finding, records={"h1": record})
+            assert (refused.assurance_tier, refused.reason_code) == (
+                "unassessed", ABSENCE_COLLECTION_NOT_CITED), title
+        cited = _assess(
+            replace(finding, evidence=(body_quote,
+                                       EvidenceRef("h1", field="/response/headers"))),
+            records={"h1": record},
         )
-        refused = _assess(finding, records={"h1": record})
-        assert (refused.assurance_tier, refused.reason_code) == (
-            "unassessed", ABSENCE_COLLECTION_NOT_CITED), title
+        assert (cited.assurance_tier, cited.observation_form) == ("llm_assessed",
+                                                                  ABSENCE_CONTAINER), title
 
 
 def test_cited_references_are_accounted_for_by_role() -> None:
