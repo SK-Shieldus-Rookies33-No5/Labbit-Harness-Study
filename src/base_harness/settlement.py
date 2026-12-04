@@ -615,13 +615,14 @@ def contract_facts(db, run: str, cutoff: int, criteria) -> dict | None:
     # The traffic mark each receipt was received at (pinned by `receive`): the ledger's mark
     # must be the whole snapshot that existed then, not an earlier, more favorable prefix.
     # Traffic appended after the receipts is outside the mark and never changes the replay.
+    pinned = dict(db.execute(
+        "SELECT seq,traffic_hwm FROM main.contract_snapshots WHERE run=?", (run,)
+    ).fetchall())
     for artifact in CONTRACT_ARTIFACTS:
-        marks = {
-            mark for (seq, mark) in db.execute(
-                "SELECT seq,traffic_hwm FROM main.contract_snapshots WHERE run=?", (run,)
-            ) if seq in seqs[artifact]
-        }
-        if high_water not in marks:
+        # Only receipts whose own pinned mark is the ledger's mark support the closure; an
+        # identical retry received after more traffic (a later mark) is not that snapshot.
+        seqs[artifact] = [seq for seq in seqs[artifact] if pinned.get(seq) == high_water]
+        if not seqs[artifact]:
             facts["problem"] = "snapshot_mismatch"
             return facts
     try:

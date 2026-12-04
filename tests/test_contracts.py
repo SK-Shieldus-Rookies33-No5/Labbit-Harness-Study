@@ -761,7 +761,7 @@ def test_known_authenticated_proxy_row_does_not_block_an_anonymous_item():
     rows = probe_rows()
     proxy = copy.deepcopy(rows[1])
     proxy.update(seq=6, transaction_id="proxy-auth", source="proxy")
-    proxy["record"]["request"]["headers"].append({"name": "authorization", "value": MASK})
+    proxy["record"]["request"]["context_ref"] = "ctx-1"  # a known authenticated caller
     rewire(proxy["record"])
     result = only(grade([DC01], [*rows, proxy]))
     assert (result.verdict, result.excluded) == ("PASS", {"caller_mismatch": 1})
@@ -779,6 +779,35 @@ DC01_BROAD_FAIL = {
         "fail_when": {"status": [200, 201]},
     },
 }
+
+
+AUTHED = {**STATUS, "id": "S-AUTH", "caller": "authenticated",
+          "rule": {"kind": "status", "pass_when": {"status": [200]},
+                   "fail_when": {"status": [500]}}}
+
+
+def test_unclassified_proxy_caller_stays_blocking():
+    tool = http_row(1, f"{API}/admin", body='{"ok":1}', context_ref="ctx-1")
+    proxy = http_row(2, f"{API}/admin", body='{"ok":1}',
+                     req_headers=[{"name": "authorization", "value": MASK}])
+    proxy["source"] = "proxy"  # masked Authorization, no context_ref: caller unknown
+    result = only(grade([AUTHED], [tool, proxy], run="run"))
+    assert (result.verdict, result.reason) == ("REVIEW", "source_not_tool")
+    # A proxy record with a known opposite caller is a clean exclusion.
+    known = http_row(3, f"{API}/admin", body='{"ok":1}')
+    known["source"] = "proxy"
+    result = only(grade([AUTHED], [tool, known], run="run"))
+    assert (result.verdict, result.excluded) == ("PASS", {"caller_mismatch": 1})
+
+
+def test_fail_claim_does_not_count_unknown_acceptance_as_zero():
+    rows = probe_rows()
+    respond(rows[1], 200, "<html>not json</html>")  # fail_when holds; acceptance unreadable
+    result = only(grade([DC01_BROAD_FAIL], rows))
+    assert result.verdict == "FAIL"
+    claim = result.claim()
+    assert "0 of them also met the accepted condition" not in claim
+    assert "for 1 of them it is unknown whether the accepted condition" in claim
 
 
 def test_fail_claim_names_the_condition_that_actually_held():
@@ -1781,7 +1810,7 @@ def test_contract_runner_reads_only_through_the_injected_reader():
 
 
 def _contract_build(tmp_path, cat, rows, *, planner_outcome, receipts=None, extra=(),
-                    records=(), **settle_args):
+                    records=(), before_settle=None, **settle_args):
     """A closed contract archive: pinned catalog, traffic, receipts, decision and summary."""
     from test_assessment_source_coverage import Built
 
@@ -1803,6 +1832,8 @@ def _contract_build(tmp_path, cat, rows, *, planner_outcome, receipts=None, extr
     evaluation = evaluate_catalog(cat, samples(rows), run_id=RUN)
     for artifact, data in (receipt_bytes(evaluation) if receipts is None else receipts).items():
         receive(store, cat, artifact, data)
+    if before_settle is not None:
+        before_settle(store, path, evaluation)
     saved = store.settle(RUN, "completed", "planner_completed", planner_outcome=planner_outcome,
                          **settle_args)
     RunDB(path).publish_summary(EngineRunResult(
@@ -1964,3 +1995,38 @@ def test_assessment_source_control_for_bound_receipts_is_achieved(tmp_path):
 
     run, built, _ = _source_case(tmp_path, [DC01], "advisory", "achieved")
     assert _read(built.copy(tmp_path), run, 0).objective_outcome == "achieved"
+
+
+def test_identical_retry_after_more_traffic_does_not_stand_in_for_the_snapshot(tmp_path):
+    """Receipts are sent, one more traffic row lands, and identical receipts are sent again.
+    The original pair (pinned at the ledger's mark) stays valid; the retries (pinned at the
+    later mark) cannot be the receipts a decision relies on."""
+    from test_assessment_source import _assert_invalid, _read
+    from test_assessment_source_coverage import rewrite
+
+    cat = parse_catalog(catalog(DC01, claim="advisory"))
+    late = respond(copy.deepcopy(run_rows()[1]), 400)
+    late.update(seq=5, transaction_id="late", run_id=RUN)
+    late["record"]["transaction_id"] = "late"
+
+    def retry(store, path, evaluation):
+        put_traffic(path, [late])
+        for artifact, data in receipt_bytes(evaluation).items():
+            receive(store, cat, artifact, data)
+
+    run, built, _ = _source_case(tmp_path, [DC01], "advisory", "achieved", before_settle=retry)
+    assert built.saved["objective_outcome"] == "achieved"
+    with closing(sqlite3.connect(built.original)) as db:
+        facts = contract_facts(db, RUN, built.saved["cutoff"], store_criteria(cat))
+        pinned = dict(db.execute("SELECT seq,traffic_hwm FROM contract_snapshots").fetchall())
+    assert facts["ok"]
+    assert {pinned[s] for a in CONTRACT_ARTIFACTS for s in facts["receipts"][a][1]} == {4}
+    assert sorted(pinned.values()) == [4, 4, 5, 5]
+    assert _read(built.copy(tmp_path, "intact"), run, 0).objective_outcome == "achieved"
+    originals = {s for a in CONTRACT_ARTIFACTS for s in facts["receipts"][a][1]}
+
+    def only_retries(body):
+        body["receipts"] = [e for e in body["receipts"] if e["seq"] not in originals]
+
+    rewrite(built.original, built.saved["id"], only_retries)
+    _assert_invalid(built.copy(tmp_path, "retries"), run, 0)

@@ -988,8 +988,10 @@ class ItemResult:
     # whether every graded altered request had a paired baseline sent before it ("1"/"0").
     pairs: int = 0
     chronology: str = ""
-    # Key omission only: failing altered requests whose response also met "accepted".
+    # Key omission only: failing altered requests whose response also met "accepted", and those
+    # for which that could not be decided (e.g. an unreadable body).
     accepted_violations: int = 0
+    accepted_unknown: int = 0
 
     @property
     def excluded_total(self) -> int:
@@ -1028,6 +1030,14 @@ class ItemResult:
                 f"{scope}, {self.violating} of {self.eligible} altered request(s) that differed "
                 f"from an accepted request only by the absence of {omitted}"
             )
+            if self.accepted_unknown:
+                return (
+                    f"{prefix} met the declared failure condition "
+                    f"({describe_predicate(self.item.rule.fail_when)}); for "
+                    f"{self.accepted_unknown} of them it is unknown whether the accepted "
+                    f"condition ({describe_predicate(self.item.rule.accepted)}) also held."
+                    + caveat
+                )
             if self.accepted_violations == self.violating:
                 return (
                     f"{prefix} were accepted ({describe_predicate(self.item.rule.accepted)})."
@@ -1221,9 +1231,15 @@ def _population(item: ContractItem, samples: Sequence[ContractSample]):
         # A masked URL hides the caller, so it stays unresolved. Otherwise a known out-of-scope
         # caller is a plain exclusion whatever recorded it: it is decided before the source, so
         # an authenticated proxy row never blocks an anonymous-only item.
+        # A record whose caller cannot be classified (e.g. a masked Authorization header without
+        # a context reference) is only excluded as a mismatch when it is a tool record; from
+        # another source it stays an unresolved, blocking observation.
+        caller = caller_class(sample) if item.caller != "any" else item.caller
         if MASK in str(sample.request.get("url", "")):
             reason = "url_masked"
-        elif item.caller != "any" and caller_class(sample) != item.caller:
+        elif caller != item.caller and not (
+            sample.source != "tool" and caller == "unclassified"
+        ):
             reason = "caller_mismatch"
         elif sample.source != "tool":
             reason = "source_not_tool"
@@ -1242,7 +1258,7 @@ _ROW_PRIORITY = {"fail": 0, "pass": 1, "unmatched": 1, "manual": 1, "": 1}
 def _finish(
     item: ContractItem, verdict: str, reason: str, eligible: int, violating: int,
     rows: list[SampleRow], performed: bool, *, pairs: int = 0, chronology: str = "",
-    accepted_violations: int = 0,
+    accepted_violations: int = 0, accepted_unknown: int = 0,
 ) -> ItemResult:
     excluded = Counter(row.exclusion for row in rows if row.role == "excluded")
     closed = performed if item.completion == "performed" else verdict in ("PASS", "FAIL")
@@ -1281,7 +1297,7 @@ def _finish(
         item=item, verdict=verdict, reason=reason, closed=closed, eligible=eligible,
         violating=violating, excluded=dict(excluded), samples=(*witnesses, *rest),
         performed=performed, witnesses=len(witnesses), pairs=pairs, chronology=chronology,
-        accepted_violations=accepted_violations,
+        accepted_violations=accepted_violations, accepted_unknown=accepted_unknown,
     )
 
 
@@ -1462,7 +1478,7 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
         else:
             rows.append(SampleRow("excluded", base.sample, "unpaired_baseline"))
 
-    violating = passing = unmatched = pairs = accepted_violations = 0
+    violating = passing = unmatched = pairs = accepted_violations = accepted_unknown = 0
     orders: list[str] = []
     for alt in altered:
         bases = partners.get(id(alt))
@@ -1478,6 +1494,7 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
             # The failure condition may be broader than "accepted"; the claim says which held.
             accepted, _ = _check(rule.accepted, alt.sample)
             accepted_violations += accepted is True
+            accepted_unknown += accepted is None
         else:
             passed, why = _check(rule.pass_when, alt.sample)
             if passed is None:
@@ -1526,6 +1543,7 @@ def _pairs(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult:
     return _finish(
         item, verdict, reason, graded_altered, violating, rows, performed=graded_altered > 0,
         pairs=pairs, chronology=chronology, accepted_violations=accepted_violations,
+        accepted_unknown=accepted_unknown,
     )
 
 
