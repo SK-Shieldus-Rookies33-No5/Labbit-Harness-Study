@@ -52,6 +52,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_OK
         if args.plan:
             document = json.loads(args.plan.read_text(encoding="utf-8"))
+            if isinstance(document, dict) and "contract_checks" in document:
+                # Contract checks are graded by the iterative engine (run-plan); a scan plan
+                # has no settlement for them, so it refuses before any work starts.
+                raise ValueError(
+                    "contract_checks is not supported by run-worker scans; use run-plan"
+                )
             if not isinstance(document, dict) or set(document) != {"requests"}:
                 raise ValueError("plan must contain only requests")
             if not isinstance(document["requests"], list):

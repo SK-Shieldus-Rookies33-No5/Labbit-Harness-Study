@@ -46,6 +46,8 @@ from base_harness.redaction import (
 )
 from base_harness.run_db import validate_published_verdict
 from base_harness.settlement import (
+    CONTRACT_HTTP_UNSUPPORTED,
+    CONTRACT_PRODUCER,
     COVERAGE_HTTP_UNSUPPORTED,
     COVERAGE_PRODUCER,
     COVERAGE_SCOPE_METADATA_KEY,
@@ -625,6 +627,10 @@ def _parse_start_run(payload: dict[str, Any]) -> tuple[ObjectiveSpec, str | None
         # Coverage is declared through an experiment's `coverage_checks` (file or UI job),
         # where the tool configuration is checked with it. A run start cannot declare it.
         raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", COVERAGE_HTTP_UNSUPPORTED)
+    if any(rule.producer == CONTRACT_PRODUCER for rule in spec.criteria.rules):
+        # Contract receipts are bound to a frozen catalog declared through run-plan's
+        # contract_checks; a run start request cannot declare or forge them.
+        raise _HttpApiError(HTTPStatus.BAD_REQUEST, "invalid_request", CONTRACT_HTTP_UNSUPPORTED)
     return spec, run_id, bg
 
 
