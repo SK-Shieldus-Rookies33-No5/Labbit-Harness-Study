@@ -175,7 +175,10 @@ class XssBrowserQueryPath:
     parameter_names: tuple[str, ...]
 
 
-CHECKLIST_TARGET_KINDS = ("web", "mobile", "all")
+# Public `target_kind` values (design 1.1) and the catalog's own vocabulary for each.
+CHECKLIST_TARGET_KINDS = ("web", "app", "all")
+_CATALOG_TARGETS = {"web": "web", "app": "mobile", "all": "all"}
+_PUBLIC_TARGETS = {catalog: public for public, catalog in _CATALOG_TARGETS.items()}
 CHECKLIST_CATALOG_FILE = "checklist_catalog.json"
 
 
@@ -208,7 +211,8 @@ class BoundChecklist:
             "pdf_sha256": self.catalog.pdf_sha256,
             "catalog_digest": self.catalog.catalog_digest,
             "page_count": self.catalog.page_count,
-            "target_kind": self.catalog.target_kind,
+            # The public spelling, as declared ("app" for the catalog's "mobile").
+            "target_kind": _PUBLIC_TARGETS[self.catalog.target_kind],
             "active_count": active,
             "inapplicable_count": len(self.catalog.items) - active,
             "source": self.source,
@@ -912,7 +916,7 @@ def bind_checklist(
     `..`), and its file is not opened at all when the CLI overrides it.
     """
     spec = cfg.checklist_pdf
-    target = spec.target_kind if spec is not None else "web"
+    target = _CATALOG_TARGETS[spec.target_kind if spec is not None else "web"]
     where = "--checklist-pdf"
     try:
         if checklist_pdf is not None:

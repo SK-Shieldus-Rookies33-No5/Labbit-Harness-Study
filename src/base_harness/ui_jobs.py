@@ -1029,6 +1029,9 @@ def _route_issue(
     return None
 
 
+_CHECKLIST_START_REFUSAL = "jobs with checklist_pdf start from run-plan, not the jobs server"
+
+
 def _checklist_issue(exp_root: Path, value: Any) -> str | None:
     """Why a stored `checklist_pdf` cannot be kept by an edit, or None. No read, no parse.
 
@@ -2948,7 +2951,7 @@ class UiJobService:
                 # matrix), so it refuses instead of silently ignoring the declared PDF.
                 raise UiJobApiError(
                     HTTPStatus.BAD_REQUEST, "checklist_pdf_unsupported",
-                    "jobs with checklist_pdf start from run-plan, not the jobs server",
+                    _CHECKLIST_START_REFUSAL,
                 )
             cfg = apply_coverage_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
@@ -3384,6 +3387,12 @@ class UiJobService:
         reason = row.get("reason_code") or "start_failed"
         if status == "failed_before_start" and (error := pdf_start_error(reason)) is not None:
             return error.status, error.payload()
+        if status == "failed_before_start" and reason == "checklist_pdf_unsupported":
+            # An identical replay of a refused checklist start gets the same refusal, not a
+            # conflict: nothing about the request changed and no run was ever created.
+            return HTTPStatus.BAD_REQUEST, {
+                "error": {"code": reason, "message": _CHECKLIST_START_REFUSAL}
+            }
         return HTTPStatus.CONFLICT, {
             "error": {"code": reason, "message": "prior start request failed before creating run"}
         }

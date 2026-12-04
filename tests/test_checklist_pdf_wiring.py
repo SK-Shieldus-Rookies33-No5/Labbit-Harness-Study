@@ -142,8 +142,9 @@ def write_experiment(folder: Path, **changes) -> Path:
 def summary(source: str, name: str = "criteria.pdf", target: str = "web") -> dict:
     return {
         "source_name": name, "pdf_sha256": FAKE_SHA,
-        "catalog_digest": catalog(target=target).catalog_digest if name == "criteria.pdf"
-        else dataclasses.replace(catalog(target=target), source_name=name).catalog_digest,
+        "catalog_digest": dataclasses.replace(
+            catalog(target={"app": "mobile"}.get(target, target)), source_name=name
+        ).catalog_digest,
         "page_count": 1, "target_kind": target, "active_count": 3, "inapplicable_count": 0,
         "source": source,
     }
@@ -181,6 +182,17 @@ def test_object_form_target_kind_and_one_leading_parent_component(tmp_path, caps
     assert code == 0 and effective["checklist_pdf"] == summary("config", target="all")
 
 
+@pytest.mark.parametrize(("declared", "bound"), [("web", "web"), ("app", "mobile"), ("all", "all")])
+def test_public_target_kinds_map_to_the_catalog_vocabulary(tmp_path, poppler, declared, bound):
+    (tmp_path / "criteria.pdf").write_bytes(FAKE)
+    spec = {"path": "criteria.pdf", "target_kind": declared}
+    cfg = load_experiment(write_experiment(tmp_path, checklist_pdf=spec))
+    assert cfg.checklist_pdf.target_kind == declared and cfg.to_dict()["checklist_pdf"] == spec
+    checklist = exp.bind_checklist(cfg)
+    assert checklist.catalog.target_kind == bound
+    assert checklist.summary()["target_kind"] == declared
+
+
 def test_loading_validates_syntax_only_and_opens_nothing(tmp_path, poppler):
     cfg = load_experiment(write_experiment(tmp_path, checklist_pdf="absent.pdf"))
     assert cfg.checklist_pdf == exp.ChecklistPdfSpec("absent.pdf")
@@ -198,7 +210,7 @@ def test_loading_validates_syntax_only_and_opens_nothing(tmp_path, poppler):
     "/abs/criteria.pdf", "a/../criteria.pdf", "../../criteria.pdf", "..", "criteria.txt",
     "~/criteria.pdf", "a//criteria.pdf", "", "  ", 5, None, ["criteria.pdf"],
     {"path": "criteria.pdf", "extra": 1}, {"target_kind": "web"},
-    {"path": "criteria.pdf", "target_kind": "app"}, {"path": "criteria.pdf", "target_kind": 1},
+    {"path": "criteria.pdf", "target_kind": "mobile"}, {"path": "criteria.pdf", "target_kind": 1},
     {"path": 7},
 ])
 def test_malformed_declarations_are_rejected_at_load(tmp_path, value):
@@ -211,7 +223,7 @@ def test_cli_override_wins_even_over_a_missing_json_file(tmp_path, capsys, poppl
     override = tmp_path / "other" / "override.pdf"
     override.write_bytes(FAKE)
     source = write_experiment(
-        tmp_path, checklist_pdf={"path": "missing.pdf", "target_kind": "mobile"}
+        tmp_path, checklist_pdf={"path": "missing.pdf", "target_kind": "app"}
     )
     code, _, err = check(capsys, source)
     assert code == exp.CONFIG_ERROR_EXIT
@@ -220,7 +232,7 @@ def test_cli_override_wins_even_over_a_missing_json_file(tmp_path, capsys, poppl
     code, effective, _ = check(capsys, source, "--checklist-pdf", override)
     assert code == 0
     # Only the path is replaced: target_kind still comes from the JSON declaration.
-    assert effective["checklist_pdf"] == summary("cli", "override.pdf", "mobile")
+    assert effective["checklist_pdf"] == summary("cli", "override.pdf", "app")
 
     # An experiment that declares nothing is bound by the flag alone.
     code, effective, _ = check(capsys, write_experiment(tmp_path / "plain"),
@@ -381,6 +393,8 @@ def test_jobs_server_refuses_to_start_a_checklist_job(tmp_path, attachments):
             "code": "checklist_pdf_unsupported",
             "message": "jobs with checklist_pdf start from run-plan, not the jobs server",
         }
+        # An identical replay of the refused request is the same refusal, not a conflict.
+        assert _http_json(f"{srv.url}/jobs/j/start", method="POST", body=body) == (status, out)
         with pytest.raises(UiJobApiError) as error:
             svc.start_job(
                 "local", "j", "req-checklist-0002",
@@ -388,6 +402,9 @@ def test_jobs_server_refuses_to_start_a_checklist_job(tmp_path, attachments):
             )
         assert (error.value.status, error.value.code) == (400, "checklist_pdf_unsupported")
         assert not list((tmp_path / "runs").glob("j-*/experiment.effective.json"))
+        # A different request under the refused id is still a conflict.
+        status, out = _http_json(f"{srv.url}/jobs/plain/start", method="POST", body=body)
+        assert status == 409 and out["error"]["code"] == "start_request_conflict"
         # The paired allowed case: the same request for a job without a checklist starts.
         body["start_request_id"] = "req-checklist-0003"
         status, out = _http_json(f"{srv.url}/jobs/plain/start", method="POST", body=body)
@@ -483,12 +500,18 @@ def test_unsafe_checklist_reference_is_409_before_any_write(tmp_path, kind):
 # --------------------------------------------------------------------------- report adapter
 
 
+ANCHOR = {"method": "GET", "origin": "https://example.test", "path": "/api/items",
+          "context_ref": ""}
+SCOPE = "GET https://example.test/api/items (verifier)"
+
+
 def assessment(tier: str, index: int = 0) -> FindingAssessment:
+    """The shape a production verifier assessment has: literal claim scope plus anchors."""
     return FindingAssessment(
         assurance_tier=tier, reason_code="FIXTURE", producer_kind="verifier",
         producer_tool="sqli_verify", producer_call_id=f"call-{index}", worker_run_id="worker",
         finding_index=index, claim_digest="0" * 64,
-        derived_scope={"claim_scope": "GET /api/items?category"},
+        derived_scope={"anchors": [dict(ANCHOR)], "claim_scope": "verifier"},
     )
 
 
@@ -509,50 +532,76 @@ def result_with(*vulns, binding=None):
     )
 
 
-def rows(result) -> dict[str, dict]:
-    return {row["item_id"]: row for row in checklist_matrix(result)["rows"]}
+def rows(result, attributions=None) -> dict[str, dict]:
+    return {row["item_id"]: row for row in checklist_matrix(result, attributions)["rows"]}
 
 
 def decision(row) -> tuple[str, str]:
     return row["verdict"], row["assurance_tier"]
 
 
+def shown(vid, check, verdict, tier, attribution="check_family") -> dict:
+    return {
+        "finding_id": vid, "check": check, "verdict": verdict, "assurance_tier": tier,
+        "scope_summary": SCOPE if tier != "not_recorded" else "", "evidence_refs": ["snap-1"],
+        "attribution": attribution,
+    }
+
+
 def test_narrow_verified_finding_stays_review_with_supporting_evidence():
     matrix = rows(result_with(vuln("v1", "sqli", Verdict.PASS, "specialist_verifier")))
     assert decision(matrix["I-1"]) == ("REVIEW", "unassessed")
     assert matrix["I-1"]["reason_code"] == "CHECKLIST_UNASSESSED"
-    # The finding keeps its own verdict and tier; the row's decision is separate.
-    assert matrix["I-1"]["supporting_evidence"] == [{
-        "finding_id": "v1", "check": "sqli", "verdict": "PASS",
-        "assurance_tier": "specialist_verifier", "scope_summary": "GET /api/items?category",
-        "evidence_refs": ["snap-1"],
-    }]
+    # The finding keeps its own verdict, tier and verified unit; the row's decision is separate.
+    assert matrix["I-1"]["supporting_evidence"] == [
+        shown("v1", "sqli", "PASS", "specialist_verifier")
+    ]
     assert decision(matrix["I-2"]) == decision(matrix["I-3"]) == ("REVIEW", "unassessed")
     assert matrix["I-2"]["supporting_evidence"] == []
 
 
 @pytest.mark.parametrize("verdict", [Verdict.FAIL, Verdict.PASS, Verdict.REVIEW])
 def test_legacy_record_is_never_given_a_tier(verdict):
-    matrix = rows(result_with(vuln("old", "xss", verdict)))
-    assert decision(matrix["I-2"]) == ("REVIEW", "unassessed")
-    (shown,) = matrix["I-2"]["supporting_evidence"]
-    assert (shown["verdict"], shown["assurance_tier"]) == (verdict.value, "not_recorded")
+    result = result_with(vuln("old", "xss", verdict))
+    for attributions in (None, {"old": ("I-2",)}):
+        matrix = rows(result, attributions)
+        assert decision(matrix["I-2"]) == ("REVIEW", "unassessed")
+        (item,) = matrix["I-2"]["supporting_evidence"]
+        assert (item["verdict"], item["assurance_tier"]) == (verdict.value, "not_recorded")
 
 
 @pytest.mark.parametrize("tier", ["specialist_verifier", "host_contract", "llm_assessed"])
-def test_item_attributed_fail_carries_the_exact_tier(tier):
+def test_family_match_alone_never_fails_an_item(tier):
     result = result_with(
         vuln("v1", "sqli", Verdict.FAIL, tier),
         vuln("v2", "api-response-fields", Verdict.FAIL, "specialist_verifier"),
     )
     matrix = checklist_matrix(result)
     by_id = {row["item_id"]: row for row in matrix["rows"]}
-    assert decision(by_id["I-1"]) == ("FAIL", tier)
-    assert by_id["I-1"]["reason_code"] == "CHECKLIST_ITEM_FAILED"
-    # A confirmed finding of an unbound check fails no item and is counted, not copied.
-    assert decision(by_id["I-2"]) == decision(by_id["I-3"]) == ("REVIEW", "unassessed")
+    assert {decision(row) for row in matrix["rows"]} == {("REVIEW", "unassessed")}
+    assert by_id["I-1"]["supporting_evidence"] == [shown("v1", "sqli", "FAIL", tier)]
+    # A finding of an unbound check is shown under no row and is counted, not copied.
     assert matrix["unattributed_finding_count"] == 1
+    assert matrix["summary"] == {"PASS": 0, "FAIL": 0, "REVIEW": 3, "NOT_APPLICABLE": 0}
+
+
+@pytest.mark.parametrize("tier", ["specialist_verifier", "host_contract", "llm_assessed"])
+def test_explicit_host_attribution_fails_the_item_with_the_exact_tier(tier):
+    result = result_with(
+        vuln("v1", "sqli", Verdict.FAIL, tier),
+        vuln("v2", "api-response-fields", Verdict.FAIL, "specialist_verifier"),
+    )
+    # Attribution to an id the catalog does not have is dropped, never guessed.
+    matrix = checklist_matrix(result, {"v1": ("I-3", "I-99")})
+    by_id = {row["item_id"]: row for row in matrix["rows"]}
+    assert decision(by_id["I-3"]) == ("FAIL", tier)
+    assert by_id["I-3"]["reason_code"] == "CHECKLIST_ITEM_FAILED"
+    assert by_id["I-3"]["supporting_evidence"] == [shown("v1", "sqli", "FAIL", tier, "host_item")]
+    # The title hint still lists it under the SQLi row, which it does not decide.
+    assert decision(by_id["I-1"]) == ("REVIEW", "unassessed")
+    assert by_id["I-1"]["supporting_evidence"] == [shown("v1", "sqli", "FAIL", tier)]
     assert matrix["summary"] == {"PASS": 0, "FAIL": 1, "REVIEW": 2, "NOT_APPLICABLE": 0}
+    assert matrix["unattributed_finding_count"] == 1
 
 
 @pytest.mark.parametrize("record", [
@@ -561,35 +610,66 @@ def test_item_attributed_fail_carries_the_exact_tier(tier):
          revalidation_status=RevalidationStatus.REFUTED),
     vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier",
          revalidation_status=RevalidationStatus.INCONCLUSIVE),
-    vuln("v1", "sqli xss", Verdict.FAIL, "specialist_verifier"),
 ])
-def test_unbacked_disputed_or_ambiguous_fail_decides_no_item(record):
-    matrix = checklist_matrix(result_with(record))
+def test_unbacked_or_disputed_fail_decides_no_item_even_when_attributed(record):
+    matrix = checklist_matrix(result_with(record), {"v1": ("I-1",)})
     assert {decision(row) for row in matrix["rows"]} == {("REVIEW", "unassessed")}
-    assert matrix["unattributed_finding_count"] == 1
+    assert [item["attribution"] for item in matrix["rows"][0]["supporting_evidence"]] == [
+        "check_family"
+    ]
 
 
-def test_two_controls_of_one_family_bind_neither():
+def test_ambiguous_check_and_shared_family_are_shown_under_no_row():
+    ambiguous = checklist_matrix(
+        result_with(vuln("v1", "sqli xss", Verdict.FAIL, "specialist_verifier"))
+    )
     binding = checklist_binding(catalog(("SQL Injection", "Blind SQL Injection", "세션 관리")))
-    matrix = checklist_matrix(
+    shared = checklist_matrix(
         result_with(vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier"), binding=binding)
     )
-    assert {decision(row) for row in matrix["rows"]} == {("REVIEW", "unassessed")}
-    assert matrix["unattributed_finding_count"] == 1
+    for matrix in (ambiguous, shared):
+        assert {decision(row) for row in matrix["rows"]} == {("REVIEW", "unassessed")}
+        assert all(not row["supporting_evidence"] for row in matrix["rows"])
+        assert matrix["unattributed_finding_count"] == 1
 
 
-def test_inapplicable_item_is_not_applicable_even_with_a_fail():
+def test_inapplicable_item_is_not_applicable_even_with_an_attributed_fail():
     binding = checklist_binding(catalog())
     binding["items"][0].update(
         applicable=False, scope="app_only", inapplicable_reason="app_only_scope"
     )
     result = result_with(vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier"), binding=binding)
-    matrix = checklist_matrix(result)
+    matrix = checklist_matrix(result, {"v1": ("I-1",)})
     assert decision(matrix["rows"][0]) == ("NOT_APPLICABLE", "not_applicable")
     assert matrix["summary"] == {"PASS": 0, "FAIL": 0, "REVIEW": 2, "NOT_APPLICABLE": 1}
     assert "| I-1 | I | SQL Injection | NOT_APPLICABLE | not_applicable |" in (
         render_report_markdown(result)
     )
+
+
+def test_scope_summary_is_bounded_and_falls_back_to_the_claim_scope():
+    from base_harness.report.checklist_matrix import scope_summary
+
+    many = [dict(ANCHOR, path=f"/api/items/{n}") for n in range(6)]
+    record = vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier")
+    wide = replace(record, assessment=replace(
+        record.assessment, derived_scope={"anchors": many, "claim_scope": "verifier"}
+    ))
+    assert scope_summary(wide) == (
+        "GET https://example.test/api/items/0; GET https://example.test/api/items/1; "
+        "GET https://example.test/api/items/2; +3 more (verifier)"
+    )
+    hostile = replace(record, assessment=replace(record.assessment, derived_scope={
+        "anchors": [dict(ANCHOR, path="/a‮\x9b" + "x" * 900)], "claim_scope": "verifier",
+    }))
+    assert len(scope_summary(hostile)) <= 200 and not {"‮", "\x9b"} & set(
+        scope_summary(hostile)
+    )
+    bare = replace(record, assessment=replace(
+        record.assessment, derived_scope={"claim_scope": "model_claim"}
+    ))
+    assert scope_summary(bare) == "model_claim"
+    assert scope_summary(vuln("old", "sqli", Verdict.FAIL)) == ""
 
 
 def _revision_kwargs(result):
@@ -619,30 +699,52 @@ def test_export_and_detailed_revision_render_the_same_matrix():
         section = text.split(f"## {CHECKLIST_MATRIX_TITLE}", 1)[1].split("\n## ", 1)[0]
         assert ("| item_id | section | title | verdict | assurance_tier | supporting_evidence |"
                 in section)
-        assert ("| I-1 | I | SQL Injection | FAIL | llm_assessed | "
-                "`v1` sqli · FAIL · llm_assessed") in section
+        assert ("| I-1 | I | SQL Injection | REVIEW | unassessed | "
+                f"`v1` sqli · FAIL · llm_assessed · {SCOPE} |") in section
         assert ("| I-2 | I | 크로스 사이트 스크립팅(XSS) | REVIEW | unassessed | `v2` xss · PASS · "
-                "specialist_verifier") in section
+                f"specialist_verifier · {SCOPE} |") in section
         assert "| I-3 | I | 세션 관리 | REVIEW | unassessed | - |" in section
         # An unverified item is never worded as a pass.
         assert "통과" not in section and "양호" not in section
-        assert "PASS 0 / FAIL 1 / REVIEW 2 / NOT_APPLICABLE 0" in section
+        assert "PASS 0 / FAIL 0 / REVIEW 3 / NOT_APPLICABLE 0" in section
 
 
-def test_tier_aware_export_binds_and_reloads_with_the_matrix():
+def test_disjoint_scope_fail_stays_review_through_export_markdown_and_reload():
+    """A specialist SQLi FAIL on /api/items does not fail the payroll control (Astra P0)."""
     record = vuln("v1", "sqli", Verdict.FAIL, "specialist_verifier")
-    base = result_with(record)
+    base = result_with(
+        record, binding=checklist_binding(catalog(("SQL Injection in payroll", "세션 관리")))
+    )
     result = replace(
         base, assurance_policy=AssurancePolicy(),
         state=replace(base.state, findings=(record.finding,)),
     )
     export = json.loads(render_report_json(result))
     assert export["assurance_policy"] is not None
-    assert decision(export["checklist_matrix"]["rows"][0]) == ("FAIL", "specialist_verifier")
+    payroll = export["checklist_matrix"]["rows"][0]
+    assert (payroll["title"], *decision(payroll)) == (
+        "SQL Injection in payroll", "REVIEW", "unassessed"
+    )
+    # The verified unit is visible, so a reviewer can see it is not the payroll endpoint.
+    assert payroll["supporting_evidence"] == [shown("v1", "sqli", "FAIL", "specialist_verifier")]
+    assert export["checklist_matrix"]["summary"]["FAIL"] == 0
+    assert export["summary"]["confirmed_findings"] == 1  # the finding itself is still a FAIL
+
+    row = ("| I-1 | I | SQL Injection in payroll | REVIEW | unassessed | "
+           f"`v1` sqli · FAIL · specialist_verifier · {SCOPE} |")
+    assert row in render_report_markdown(result)
+    assert row in _render_revision_markdown(**_revision_kwargs(result))
+    revision = json.loads(_render_revision_json(**_revision_kwargs(result)))
+    assert revision["checklist_matrix"] == export["checklist_matrix"]
+
     from base_harness.run_db import _decode_public_run_result
 
     restored = _decode_public_run_result(json.loads(json.dumps(export)), "run", "archive")
     assert checklist_matrix(restored) == export["checklist_matrix"]
+    assert json.loads(render_report_json(restored))["checklist_matrix"] == (
+        export["checklist_matrix"]
+    )
+    assert row in render_report_markdown(restored)
 
 
 def test_control_and_format_characters_never_reach_a_report_or_the_planner():

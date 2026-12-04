@@ -7,12 +7,14 @@ supplies those inputs and nothing else decides:
     `VulnerabilityRecord` rows and the `FindingAssessment` persisted with each one. A record
     written before assurance tiers keeps the reader state `not_recorded`; no tier is inferred
     for it. A detached `run-judge` document lives outside the run and is never read here.
-  * A finding is attributed to an item only through the host table below (never a planner tag
-    or an intent): its check must belong to exactly one family, and that family must match
-    exactly one catalog title. Anything else stays unattributed and is counted, not copied.
-  * No item-to-obligation mapping exists yet, so no row can reach PASS. An applicable item
-    without an attributed, assessed FAIL is `REVIEW` / `unassessed`; its attributed findings
-    are listed beneath it with their own verdict and tier as supporting evidence.
+  * Only an explicit host-owned item attribution (`attributions`: finding id -> item ids) lets
+    a finding decide a row. Nothing in a run produces one yet, so today no row is decided by a
+    finding: every applicable item is `REVIEW` / `unassessed`.
+  * The host table below is a display hint only. A finding whose check belongs to exactly one
+    family is listed beneath the one catalog title that family names, with its own verdict,
+    tier and verified scope, as supporting evidence. A title match says nothing about which
+    endpoint or obligation the finding covers, so it never fails (or passes) the item.
+  * No item-to-obligation mapping exists yet, so no row can reach PASS.
 
 The matrix has no settlement authority: it is derived at render time and feeds no rule.
 """
@@ -32,13 +34,14 @@ from base_harness.checklist_pdf import (
     evaluate_checklist_matrix,
 )
 from base_harness.types import EngineRunResult, RevalidationStatus, VulnerabilityRecord
-from base_harness.verdict_tiers import read_assurance_tier
+from base_harness.verdict_tiers import public_scope, read_assurance_tier
 
 from .summary import detail_unavailable
 
 CHECKLIST_MATRIX_TITLE = "점검 기준표 항목별 결과 (Checklist Coverage Matrix)"
 CHECKLIST_BINDING_VERSION = "checklist-binding-v1"
 MAX_ROW_EVIDENCE = 8
+MAX_SCOPE_ANCHORS = 3
 _VERDICTS = ("PASS", "FAIL", "REVIEW", "NOT_APPLICABLE")
 _DISPUTED = (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
 
@@ -49,6 +52,7 @@ def _is_sqli_check(check: str) -> bool:
 
 
 # checklist-binding-v1: (family, pattern over the NFKC whitespace-free title, check predicate).
+# Used to place supporting evidence under a row. It is not an item attribution.
 _BINDINGS: tuple[tuple[str, re.Pattern[str], Callable[[str], bool]], ...] = (
     ("sqli", re.compile(r"SQLInjection|SQL인젝션", re.IGNORECASE), _is_sqli_check),
     ("xss", re.compile(r"크로스사이트스크립팅"), is_xss_check),
@@ -144,46 +148,114 @@ def _family_items(catalog: ChecklistCatalog) -> dict[str, str]:
     return owners
 
 
-def _evidence_input(vuln: VulnerabilityRecord, owners: Mapping[str, str]) -> ChecklistEvidenceInput:
+def scope_summary(vuln: VulnerabilityRecord) -> str:
+    """The verified unit of a finding, from its persisted public derived scope.
+
+    A verifier assessment records `claim_scope="verifier"` and the decisive requests as
+    anchors (method, origin, path), so the anchors are what tells a reviewer which unit was
+    checked. At most `MAX_SCOPE_ANCHORS` are shown; the result is one bounded line.
+    """
+    if vuln.assessment is None:
+        return ""
+    scope = public_scope(vuln.assessment.derived_scope)
+    anchors = [
+        " ".join(filter(None, (anchor.get("method", ""),
+                               anchor.get("origin", "") + anchor.get("path", ""))))
+        for anchor in scope.get("anchors", ())
+    ]
+    anchors = list(dict.fromkeys(text for text in anchors if text))
+    parts = anchors[:MAX_SCOPE_ANCHORS]
+    if len(anchors) > MAX_SCOPE_ANCHORS:
+        parts.append(f"+{len(anchors) - MAX_SCOPE_ANCHORS} more")
+    text = "; ".join(parts)
+    claim = scope.get("claim_scope", "")
+    if claim:
+        text = f"{text} ({claim})" if text else claim
+    return display_text(text, 200)
+
+
+def _evidence_input(
+    vuln: VulnerabilityRecord, item_ids: tuple[str, ...]
+) -> ChecklistEvidenceInput:
     finding = vuln.finding
     verdict = finding.verdict.value
     refs = tuple(dict.fromkeys(ref for ref in map(str, vuln.snapshot_ids) if ref.strip()))
-    families = [family for family, _, belongs in _BINDINGS if belongs(finding.check)]
-    item_id = owners.get(families[0]) if len(families) == 1 else None
     if vuln.revalidation_status in _DISPUTED or (verdict == "FAIL" and not refs):
         # A disputed finding, or a FAIL with no stored snapshot behind it, decides no item.
-        item_id = None
-    scope = vuln.assessment.derived_scope.get("claim_scope") if vuln.assessment else None
+        item_ids = ()
     return ChecklistEvidenceInput(
         finding_id=vuln.vulnerability_id,
-        item_ids=(item_id,) if item_id is not None else (),
+        item_ids=item_ids,
         check=finding.check,
         verdict=verdict,
         # The persisted tier as it is; `not_recorded` for a record without an assessment.
         assurance_tier=read_assurance_tier(vuln),
-        scope_summary=display_text(scope, 200) if isinstance(scope, str) else "",
+        scope_summary=scope_summary(vuln),
         evidence_refs=refs,
     )
 
 
 def checklist_evidence(
-    result: EngineRunResult, catalog: ChecklistCatalog
+    result: EngineRunResult,
+    catalog: ChecklistCatalog,
+    attributions: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[ChecklistEvidenceInput, ...]:
-    """One reducer input per finalized vulnerability record of this result, in record order."""
-    owners = _family_items(catalog)
-    return tuple(_evidence_input(vuln, owners) for vuln in result.vulnerabilities)
+    """One reducer input per finalized vulnerability record of this result, in record order.
+
+    `item_ids` comes only from `attributions` (host-owned, finding id -> catalog item ids);
+    without one a finding is attributed to no item.
+    """
+    known = {item.item_id for item in catalog.items}
+    chosen = attributions or {}
+    return tuple(
+        _evidence_input(
+            vuln,
+            tuple(item for item in chosen.get(vuln.vulnerability_id, ()) if item in known),
+        )
+        for vuln in result.vulnerabilities
+    )
 
 
-def checklist_matrix(result: EngineRunResult) -> dict[str, Any] | None:
+def _shown(item: Any, attribution: str) -> dict[str, Any]:
+    return {
+        "finding_id": item.finding_id,
+        "check": item.check,
+        "verdict": item.verdict,
+        "assurance_tier": item.assurance_tier,
+        "scope_summary": item.scope_summary,
+        "evidence_refs": list(item.evidence_refs),
+        # "host_item": explicit host attribution, the only kind a row is decided from.
+        # "check_family": placed by the title hint; related evidence, not a decision input.
+        "attribution": attribution,
+    }
+
+
+def checklist_matrix(
+    result: EngineRunResult, attributions: Mapping[str, tuple[str, ...]] | None = None
+) -> dict[str, Any] | None:
     """The public matrix of a run with a bound checklist; None for every other run."""
     binding = result.checklist
     if binding is None:
         return None
     catalog = _row_index(binding)
-    evidence = checklist_evidence(result, catalog)
+    evidence = checklist_evidence(result, catalog, attributions)
     matrix = evaluate_checklist_matrix(catalog, evidence)
+    owners = _family_items(catalog)
+    related: dict[str, list[dict[str, Any]]] = {}
+    placed: set[str] = set()
+    for item in evidence:
+        placed.update(item.finding_id for _ in item.item_ids)
+        for item_id in item.item_ids:
+            related.setdefault(item_id, []).append(_shown(item, "host_item"))
+    for item in evidence:
+        families = [family for family, _, belongs in _BINDINGS if belongs(item.check)]
+        hinted = owners.get(families[0]) if len(families) == 1 else None
+        if hinted is not None and hinted not in item.item_ids:
+            related.setdefault(hinted, []).append(_shown(item, "check_family"))
+            placed.add(item.finding_id)
     rows = []
     for row in matrix.rows:
+        supporting = related.get(row.item_id, [])
         rows.append({
             "item_id": row.item_id,
             "section": row.section,
@@ -192,20 +264,8 @@ def checklist_matrix(result: EngineRunResult) -> dict[str, Any] | None:
             "verdict": row.verdict,
             "assurance_tier": row.assurance_tier,
             "reason_code": row.reason_code,
-            "supporting_evidence": [
-                {
-                    "finding_id": item["finding_id"],
-                    "check": item["check"],
-                    "verdict": item["verdict"],
-                    "assurance_tier": item["assurance_tier"],
-                    "scope_summary": item["scope_summary"],
-                    "evidence_refs": list(item["evidence_refs"]),
-                }
-                for item in row.supporting_evidence[:MAX_ROW_EVIDENCE]
-            ],
-            "supporting_evidence_omitted_count": max(
-                0, len(row.supporting_evidence) - MAX_ROW_EVIDENCE
-            ),
+            "supporting_evidence": supporting[:MAX_ROW_EVIDENCE],
+            "supporting_evidence_omitted_count": max(0, len(supporting) - MAX_ROW_EVIDENCE),
         })
     return {
         "title": CHECKLIST_MATRIX_TITLE,
@@ -220,7 +280,10 @@ def checklist_matrix(result: EngineRunResult) -> dict[str, Any] | None:
         # False when this result was restored from a publication without finding rows: the
         # matrix then states no evidence, which is not the same as none having been recorded.
         "finding_detail_available": not detail_unavailable(result),
-        "unattributed_finding_count": sum(1 for item in evidence if not item.item_ids),
+        # Findings shown under no row at all (no explicit attribution and no title hint).
+        "unattributed_finding_count": sum(
+            1 for item in evidence if item.finding_id not in placed
+        ),
         "rows": rows,
     }
 
@@ -238,10 +301,12 @@ def checklist_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list
         f"catalog `{cell(matrix['catalog_digest'])}`, "
         f"target_kind `{cell(matrix['target_kind'])}`)",
         "- **집계:** " + " / ".join(f"{verdict} {tally[verdict]}" for verdict in _VERDICTS)
-        + f" · 항목에 귀속되지 않은 finding {matrix['unattributed_finding_count']}",
+        + f" · 어느 항목에도 표시되지 않은 finding {matrix['unattributed_finding_count']}",
         "- **읽는 법:** `REVIEW` / `unassessed`는 호스트가 항목 전체 범위를 검증하지 못했다는 "
-        "뜻이며 적합 판정이 아니다. supporting_evidence의 finding은 항목 일부 범위에 대한 참고 "
-        "증거이고, 함께 적힌 판정과 등급은 그 finding 자체의 것이다. `NOT_APPLICABLE`은 "
+        "뜻이며 적합 판정이 아니다. supporting_evidence의 finding은 점검 계열이 같은 참고 "
+        "증거이고, 함께 적힌 판정·등급·범위는 그 finding 자체의 것이다. 계열 일치만으로는 "
+        "항목을 FAIL로 판정하지 않으며, 호스트가 항목에 명시적으로 귀속한 finding만 항목 "
+        "판정에 쓰인다. `NOT_APPLICABLE`은 "
         "target_kind에 해당하지 않는 항목이며 증거가 있어도 판정하지 않는다. 이 표는 실행의 "
         "정산 판정과 종료 코드에 영향을 주지 않는다.",
     ]
