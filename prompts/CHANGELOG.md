@@ -1,11 +1,24 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-03 21:00 KST (UTC+09:00)
+수정 일시: 2026-12-04 10:30 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-04 플래너 도메인 가이드: 능력 상한과 목표 문구 신호 폐지
+
+근거: `reports/planner-guidance-keyword-injection-design.md`, Codex Astra 검토 `reports/planner-guidance-keyword-injection-design-review.md`. 실행 `bank-non-sqli-checks-eb25d397`(`worker_profiles: ["general"]`)에서 목표 문구 속 프로필 ID(`bola_idor`, `xss_proof`, `file_download_proof`)가 정규식에 걸려 16,147 B의 도메인 가이드가 실렸고 요청이 `cyber_policy`로 거부됐다. `probe-sol-discovery-efe05031`은 `general` 워커의 `api_inventory` 결과만으로 `bola_guidance`를 받았다. 프롬프트 파일 문장은 바뀌지 않았고, 어느 실행에 무엇이 실리는지만 바뀐다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `messages[0]` `## Domain procedures`, 사용자 페이로드 `bola_guidance`·`xss_guidance`·`sqli_guidance`·`file_download_guidance` | 실행 스냅숏이 그 도메인의 전문 프로필을 배정할 수 있을 때만 싣는다(능력 상한). `general` 전용 실행에는 어떤 신호로도 실리지 않는다 | 가이드가 실행에 없는 프로필 배정을 지시했다 |
+| 같은 곳 | 목표 문구 정규식 4개(`BOLA_OBJECTIVE_RE`, XSS, SQLi, 파일 다운로드)를 폐지했다. 활성화는 `planner_guidance` 선언, `scan_profiles`, 구조 설정, 실행 상태로만 한다. 스캔 전용 실행은 덧붙는 범주 문장이 아니라 `scan_profiles`로 켜진다 | 부정("SQLi 제외")과 프로필 ID가 가이드를 켰다 |
+| 결정 사용자 페이로드 `metadata` | `planner_guidance` 키를 뺀다. 저장된 목표, 보고서, 최종 종합 페이로드의 `metadata`는 그대로다 | 가이드 본문이 이미 실리므로 키는 중복이고, 고정 BOLA 메시지 픽스처의 바이트 동일성을 지킨다 |
+| `experiments/*.json` 10개 | 목표 문구에만 기대던 실험에 `planner_guidance`를 추가했다(`bank-file-download-basalt`, `bank-file-download-spark`, `stage-file-download`, `lab-sqli-branches`, `stage-sqli`, `lab-xss-security-tips`, `probe-sol-xss`, `stage-xss`, `bank-skill-checks`, `stage-bola`). `objective` 문장은 바꾸지 않았다 | 첫 라운드 가이드를 유지 |
+
+저장소 밖의 실험·UI 작업이 목표 문구로 가이드를 켰다면, 첫 라운드부터 가이드가 필요할 때 `planner_guidance`를 선언해야 한다. 실제 모델로 실행해 확인하지 않았다.
 
 ## 2026-12-03 플래너 `prior_summaries` 화이트리스트 투영
 

@@ -51,13 +51,13 @@
 | `worker/specialist_task.md` | `app.py` `Harness.run_planned` | `task_id`, `instructions` |
 | `planner/iterative_system.md` | `planner/iterative.py` `build_decision_messages` | `required_work_terminal`, `required_work_decision`, `domain_procedures`, `permission_tools`, `planner_instruction`, `schema` |
 | `planner/required_work_terminal.md` / `required_work_decision.md` | 위 (`spec.required_work` 가 있는 실행에만 `## Terminal reporting`·`## Decision format` 자리에 정적으로 넣음) | 없음 |
-| `planner/domain_bola.md` / `domain_file_download.md` / `domain_xss.md` / `domain_sqli.md` | 위 (`spec`의 `planner_guidance`·`scan_profiles`·메타데이터·목표 신호로 활성화된 도메인만 `## Domain procedures` 자리에 실행 고정으로 넣음; 선언·키워드 없는 일반 탐색 실행에서는 생략되고 해당 도메인 후보·작업 발생 후 `*_guidance`로 전달) | 없음 |
-| `planner/bola_guidance.md` | `planner/iterative.py` `build_decision_messages` (`metadata.planner_guidance`에 `bola` 선언 또는 BOLA/IDOR 평가 활성·후보·인벤토리 공백 신호 시 `bola_guidance` 키로 전달) | 없음 |
-| `planner/xss_guidance.md` | 위 (`metadata.planner_guidance`에 `xss` 선언 또는 XSS 입력 후보·평가·이전 XSS 작업 신호 시 `xss_guidance` 키로 전달) | 없음 |
-| `planner/file_download_guidance.md` | 위 (`metadata.planner_guidance`에 `file_download` 선언, `metadata.file_download=configured`, 파일 다운로드 검증 기준·작업, 목표 문구 신호 시 `file_download_guidance` 키로 전달) | 없음 |
+| `planner/domain_bola.md` / `domain_file_download.md` / `domain_xss.md` / `domain_sqli.md` | 위 (실행 스냅숏이 그 도메인의 전문 프로필을 배정할 수 있고, `spec`의 `planner_guidance`·`scan_profiles`·구조 설정(커버리지 규칙, 검증 기준, `goal_kind`·`xss_browser`·`file_download` 표지)이 요청한 도메인만 `## Domain procedures` 자리에 실행 고정으로 넣음. 목표 문구는 읽지 않는다. 선언 없는 실행에서는 생략되고 해당 도메인 후보·작업 발생 후 `*_guidance`로 전달) | 없음 |
+| `planner/bola_guidance.md` | `planner/iterative.py` `build_decision_messages` (`bola_idor`를 배정할 수 있는 실행에서 `metadata.planner_guidance`에 `bola` 선언·`scan_profiles`·BOLA 커버리지 선언 또는 이전 BOLA 작업·후보·인벤토리 신호 시 `bola_guidance` 키로 전달) | 없음 |
+| `planner/xss_guidance.md` | 위 (`xss_proof`를 배정할 수 있는 실행에서 `metadata.planner_guidance`에 `xss` 선언·구조 설정 또는 XSS 입력 후보·평가·이전 XSS 작업 신호 시 `xss_guidance` 키로 전달) | 없음 |
+| `planner/file_download_guidance.md` | 위 (`file_download_proof`를 배정할 수 있는 실행에서 `metadata.planner_guidance`에 `file_download` 선언, `metadata.file_download=configured`, 파일 다운로드 검증 기준·작업 신호 시 `file_download_guidance` 키로 전달) | 없음 |
 | `planner/login_guidance.md` | `planner/iterative.py` `build_decision_messages` (로그인·E2E 도구 호출/관찰 신호 시 `login_guidance` 키로 전달, `credential_id` 사용 지침 포함) | 없음 |
 | `planner/e2e_guidance.md` | `planner/iterative.py` `build_decision_messages` (`transformed` E2E 관찰 시 `e2e_guidance` 키로 전달) | 없음 |
-| `planner/sqli_guidance.md` | 반복 플래너: `metadata.planner_guidance`에 `sqli` 선언 또는 SQLi 신호(목표 문구, SQLi 프로필·도구) 시 `sqli_guidance` 키로 전달. 단일 계획 `Planner.plan`: 시스템 프롬프트에 전문 | 없음 |
+| `planner/sqli_guidance.md` | 반복 플래너: `sqli_proof`를 배정할 수 있는 실행에서 `metadata.planner_guidance`에 `sqli` 선언 또는 이전 SQLi 프로필·도구 작업 시 `sqli_guidance` 키로 전달. 단일 계획 `Planner.plan`: 시스템 프롬프트에 전문 | 없음 |
 | `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
 | `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |
 | `planner/capture_graph.md` | `planner/iterative.py` `build_decision_messages` (`planner_tool_names`에 `capture_graph`가 있을 때만 덧붙임) | 없음 |
