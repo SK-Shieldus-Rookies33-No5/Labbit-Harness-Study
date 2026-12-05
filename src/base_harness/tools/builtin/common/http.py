@@ -293,22 +293,38 @@ _active_calls: set[tuple[TransactionStore, str, str]] = set()
 _active_auth: set[tuple[AuthContextStore, str]] = set()
 
 
-def _capture(
+class RecordedSendRefused(Exception):
+    """`send_recorded` did not send: the transaction ID or the auth context is already in use."""
+
+
+def send_recorded(
     arguments: dict[str, Any],
     body: str | bytes | None,
     context: ToolContext,
+    *,
     store: TransactionStore,
     limits: ToolLimits,
     transport: httpx.BaseTransport | None,
     proxy: ProxySource | None,
     auth_store: AuthContextStore | None,
     network_budget: NetworkRequestBudget | None = None,
+    producer_call_id: str = "",
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
-) -> ToolOutput:
-    conflict = _session_header_conflict(arguments)
-    if conflict is not None:
-        return conflict
+) -> Record:
+    """Send one request and store its record under `context.call_id`; the one sending path.
+
+    `http_request` and `http_send` use it through `_capture`, and a host verifier's gateway
+    calls it for each request it forwards, so both leave the same record: the same proxy
+    binding, auth context injection, redirect policy, body cap and secret capture provenance
+    (`raw`, or `unattested` when a credential was used and no response was read). A failed
+    exchange is stored too and returned with `response` None or `execution.error` set.
+
+    `producer_call_id`, when given, is written to the record: the tool call that caused this
+    request, which may differ from the transaction ID. Raises :class:`RecordedSendRefused`
+    before anything is sent when the transaction ID was already used or is in progress in this
+    run, or when the auth context is busy.
+    """
     key = (store, context.run_id, context.call_id)
     auth_key = (
         (auth_store, arguments["auth_context_id"])
@@ -317,12 +333,12 @@ def _capture(
     )
     with _active_lock:
         if key in _active_calls:
-            return ToolOutput("duplicate transaction_id in progress", is_error=True)
+            raise RecordedSendRefused("duplicate transaction_id in progress")
         duplicate = _duplicate_transaction(store, context)
         if duplicate is not None:
-            return duplicate
+            raise RecordedSendRefused(duplicate.content)
         if auth_key is not None and auth_key in _active_auth:
-            return ToolOutput("Authentication context is busy; request was not sent", is_error=True)
+            raise RecordedSendRefused("Authentication context is busy; request was not sent")
         _active_calls.add(key)
         if auth_key is not None:
             _active_auth.add(auth_key)
@@ -340,6 +356,8 @@ def _capture(
             bola_post_gate=bola_post_gate,
             bola_read_gate=bola_read_gate,
         )
+        if producer_call_id:
+            record["producer_call_id"] = producer_call_id
         credentialed = "auth_context_id" in arguments or "session_id" in arguments
         attested = record["response"] is not None and record["execution"]["error"] is None
         store.add(
@@ -357,6 +375,34 @@ def _capture(
             _active_calls.discard(key)
             if auth_key is not None:
                 _active_auth.discard(auth_key)
+    return record
+
+
+def _capture(
+    arguments: dict[str, Any],
+    body: str | bytes | None,
+    context: ToolContext,
+    store: TransactionStore,
+    limits: ToolLimits,
+    transport: httpx.BaseTransport | None,
+    proxy: ProxySource | None,
+    auth_store: AuthContextStore | None,
+    network_budget: NetworkRequestBudget | None = None,
+    bola_post_gate: BolaPostGate | None = None,
+    bola_read_gate: BolaReadGate | None = None,
+) -> ToolOutput:
+    conflict = _session_header_conflict(arguments)
+    if conflict is not None:
+        return conflict
+    try:
+        record = send_recorded(
+            arguments, body, context,
+            store=store, limits=limits, transport=transport, proxy=proxy,
+            auth_store=auth_store, network_budget=network_budget,
+            bola_post_gate=bola_post_gate, bola_read_gate=bola_read_gate,
+        )
+    except RecordedSendRefused as refused:
+        return ToolOutput(str(refused), is_error=True)
     text = _summary(record)
     if body is not None and record["execution"]["timeout"]:
         text += (

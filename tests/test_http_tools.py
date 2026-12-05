@@ -535,3 +535,48 @@ def test_search_guidance_is_in_tool_description_and_truncated_summary() -> None:
     assert "search" in spec.parameters["properties"]["part"]["enum"]
     assert "do not read it sequentially" in spec.description
     assert spec.parameters["properties"]["max_matches"]["maximum"] == http_common.MAX_MATCHES
+
+
+def test_send_recorded_is_the_tool_send_path_and_names_its_producer() -> None:
+    """The gateway of a host verifier and http_request leave the same stored record."""
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, text="hello", headers={"x-result": "ok"})
+
+    kit = Kit(respond)
+    assert not kit.call("http_request", call_id="tool", url="http://localhost/p?q=1").is_error
+
+    def send(call_id: str, **extra: Any) -> dict[str, Any]:
+        return http_common.send_recorded(
+            {"method": "GET", "url": "http://localhost/p?q=1"}, None,
+            ToolContext("run", call_id, timeout_s=1.5),
+            store=kit.store, limits=ToolLimits(), transport=httpx.MockTransport(respond),
+            proxy=None, auth_store=None, **extra,
+        )
+
+    record = send("oracle.http.0001", producer_call_id="oracle")
+    assert record is kit.store.get("run", "oracle.http.0001")
+    assert (record["transaction_id"], record["run_id"], record["producer_call_id"]) == (
+        "oracle.http.0001", "run", "oracle")
+    # Apart from the IDs, the producer and the clock, it is the record http_request stored.
+    volatile = ("transaction_id", "producer_call_id", "timing")
+    by_tool = kit.store.get("run", "tool")
+    assert "producer_call_id" not in by_tool
+    assert {k: v for k, v in record.items() if k not in volatile} | {
+        "execution": {**record["execution"], "sent_at": ""}
+    } == {k: v for k, v in by_tool.items() if k not in volatile} | {
+        "execution": {**by_tool["execution"], "sent_at": ""}
+    }
+    assert kit.store.run_secret_index_state("run") == (True, 2)
+    assert "producer_call_id" not in send("plain")
+
+    # A used transaction ID is refused before anything is sent; the tool reports the same text.
+    sent = len(seen)
+    with pytest.raises(http_common.RecordedSendRefused, match="duplicate transaction_id"):
+        send("oracle.http.0001")
+    assert len(seen) == sent
+    again = kit.call("http_request", call_id="tool", url="http://localhost/p?q=1")
+    assert again.is_error and again.content.startswith("duplicate transaction_id in this run")
+    assert len(seen) == sent
