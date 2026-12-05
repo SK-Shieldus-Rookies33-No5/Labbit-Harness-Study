@@ -24,7 +24,10 @@ CLI:
     워커 프로필별 provider(`worker_profile_provider_files`)는 CLI 워커 override
     (--provider-file 또는 --worker-provider-file)가 있으면 *전부* 무효화된다(파일도 열지 않는다).
     Judge provider(opt-in)는 --judge-provider-file > JSON judge_provider_file > 비활성 순이며
-    다른 provider 선택이나 환경 변수로 대체되지 않는다.
+    다른 provider 선택이나 환경 변수로 대체되지 않는다. 선택된 경우에만 run이 run.sqlite3 게시와
+    매니저 종료 뒤 Layer 3 Judge를 한 번 실행해 `run_dir/judge/`에 산출물을 쓰고 report.md 끝에
+    구분된 참고용 절을 덧붙인다. 정산·종료 코드·run.sqlite3은 바뀌지 않으며 Judge 실패는 그
+    절의 안내문으로만 남는다.
   * 점검 기준표 PDF(`checklist_pdf`)는 플래그 없이 JSON 선언만으로 check/run이 인식해
     한 번 읽고 SHA-256과 카탈로그를 고정한다. 우선순위는 --checklist-pdf > JSON > 없음이며
     환경 변수는 없다. JSON 경로는 실험 파일 기준 상대 경로(선두 `..` 한 단계까지)이고,
@@ -1688,8 +1691,14 @@ def _review_permissions(
         return False
 
 
-def _materialize_markdown_report(run_dir: Path, run_id: str) -> Path | None:
-    """Write the published head Markdown report from run.sqlite3 to run_dir/report.md."""
+def _materialize_markdown_report(
+    run_dir: Path, run_id: str, appendix: bytes = b""
+) -> Path | None:
+    """Write the published head Markdown report from run.sqlite3 to run_dir/report.md.
+
+    The published bytes always come first and unchanged. `appendix` is text that is not part
+    of the publication (the Layer 3 judge section) and is written after them.
+    """
     db_path = run_dir / NAME
     if not db_path.is_file():
         return None
@@ -1697,6 +1706,8 @@ def _materialize_markdown_report(run_dir: Path, run_id: str) -> Path | None:
         markdown_bytes = RunDB(db_path).report(run_id, "markdown")
     except (OSError, sqlite3.Error, KeyError, ValueError):
         return None
+    if appendix and not markdown_bytes.endswith(b"\n"):
+        appendix = b"\n" + appendix
     target = run_dir / "report.md"
     if target.is_symlink():
         raise ConfigError(f"refusing to overwrite symlink: {target}")
@@ -1704,7 +1715,7 @@ def _materialize_markdown_report(run_dir: Path, run_id: str) -> Path | None:
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
         with os.fdopen(fd, "wb") as stream:
-            stream.write(markdown_bytes)
+            stream.write(markdown_bytes + appendix)
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -1713,6 +1724,33 @@ def _materialize_markdown_report(run_dir: Path, run_id: str) -> Path | None:
             pass
         raise
     return target
+
+
+def _attach_post_run_judge(result: ExperimentResult, provider_file: Path) -> ExperimentResult:
+    """Run the opt-in Layer 3 judge on the closed archive and append its section to report.md.
+
+    Called only after the manager is shut down. It reads run.sqlite3 and never writes it, and
+    it changes nothing in the result but its reports: a judge failure becomes a report.md note.
+    """
+    from base_harness.judge_post_run import run_post_commit_judge
+
+    judged = run_post_commit_judge(result.run_dir, result.run_id, provider_file)
+    reports = dict(result.reports)
+    if judged.json_path is not None and judged.markdown_path is not None:
+        reports["judge_json"] = str(judged.json_path)
+        reports["judge_markdown"] = str(judged.markdown_path)
+    else:
+        print(f"run-plan: Layer 3 judge unavailable ({judged.error})", file=sys.stderr)
+    try:
+        _materialize_markdown_report(
+            result.run_dir, result.run_id, judged.section.encode("utf-8")
+        )
+    except (ConfigError, OSError) as exc:
+        print(
+            f"run-plan: Layer 3 judge section not written to report.md ({type(exc).__name__})",
+            file=sys.stderr,
+        )
+    return dataclasses.replace(result, reports=reports)
 
 
 def _run_lifecycle(
@@ -1884,8 +1922,12 @@ def run_experiment(
         worker_auth = (cfg.auth_header.name, value, origin)
 
     # 1) 서버·스레드 이전에 모델/provider 선택을 확정한다(없으면 ConfigError, 대체 없음).
+    # The judge provider is not loaded here: its credential is read only by the post-run
+    # judge, so a missing or broken judge provider can never stop the run before settlement.
     base_config = (
-        HarnessConfig() if model is not None else harness_config_for_selections(selections)
+        HarnessConfig() if model is not None else harness_config_for_selections(
+            dataclasses.replace(selections, judge=("disabled", None))
+        )
     )
     if bola_use_http_proxy:
         try:
@@ -1941,7 +1983,9 @@ def run_experiment(
         record["criteria_approval"] = criteria_approval
     if model is None:
         backfill_provider_models(record, base_config)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    # Owner-only whatever the umask: the run directory is where the archive and the judge
+    # output are published, and nobody else may add or swap entries in it.
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     review_session = None
     if bola_operator_review_dir is not None:
         from base_harness.bola_operator_cli import OperatorReviewSession
@@ -2068,7 +2112,7 @@ def run_experiment(
         markdown_path = _materialize_markdown_report(run_dir, run_id)
         if markdown_path is not None:
             reports["markdown"] = str(markdown_path)
-        return ExperimentResult(
+        experiment = ExperimentResult(
             run_id=run_id,
             run_dir=run_dir,
             objective_outcome=outcome,
@@ -2086,6 +2130,11 @@ def run_experiment(
             manager.shutdown()
         finally:
             harness.close()
+    # Layer 3 is opt-in and post-commit: the archive is closed, and nothing below alters it,
+    # the settlement, the outcome or the exit code.
+    if selections.judge[1] is not None:
+        experiment = _attach_post_run_judge(experiment, selections.judge[1])
+    return experiment
 
 
 # --------------------------------------------------------------------------- Reporting criteria
@@ -2378,6 +2427,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"events={result.events_path}")
     if markdown_report := result.reports.get("markdown"):
         print(f"report_md={markdown_report}")
+    if judge_report := result.reports.get("judge_markdown"):
+        print(f"judge_md={judge_report}")
     return result.exit_code
 
 

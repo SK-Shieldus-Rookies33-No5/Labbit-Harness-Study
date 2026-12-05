@@ -217,7 +217,9 @@ def test_broken_judge_provider_is_attributed_to_the_judge_role(tmp_path):
     assert "judge provider" in str(caught.value)
 
 
-def test_run_wires_judge_selection_into_from_env(tmp_path, monkeypatch):
+def test_run_startup_never_loads_the_judge_provider(tmp_path, monkeypatch):
+    # The judge credential is read only by the post-run judge (tests/test_judge_post_run.py):
+    # a selected judge, from JSON or the CLI, adds nothing to the startup provider load.
     calls: list[dict[str, Any]] = []
 
     def fake(cls, *a, **k):
@@ -228,14 +230,11 @@ def test_run_wires_judge_selection_into_from_env(tmp_path, monkeypatch):
     cfg = load_experiment(write(tmp_path, mutated(judge_provider_file="judge.json")))
     with pytest.raises(ConfigError):
         exp.run_experiment(cfg)
-    assert calls[-1] == {
-        "provider_file": (tmp_path / "prov/p.json").resolve(),
-        "judge_provider_file": (tmp_path / "judge.json").resolve(),
-    }
+    assert calls[-1] == {"provider_file": (tmp_path / "prov/p.json").resolve()}
     cli = tmp_path / "cli-judge.json"
     with pytest.raises(ConfigError):
         exp.run_experiment(cfg, provider_file=tmp_path / "x.json", judge_provider_file=cli)
-    assert calls[-1]["judge_provider_file"] == cli.resolve()
+    assert calls[-1] == {"provider_file": (tmp_path / "x.json").resolve()}
     plain = load_experiment(write(tmp_path, BASE, "plain.json"))
     with pytest.raises(ConfigError):
         exp.run_experiment(plain)
