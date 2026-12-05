@@ -384,8 +384,9 @@ class _Model:
     """Planner: one oracle worker, then one general worker, then complete. Oracle worker: read
     the page, then call the oracle on that capture. General worker: nothing."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, kind: str = "reflection") -> None:
         self.base_url = base_url
+        self.kind = kind
         self.tools_seen: dict[str, set[str]] = {}
 
     def complete(self, messages, tools) -> ModelResponse:
@@ -423,7 +424,7 @@ class _Model:
                 "url": f"{self.base_url}/search?q=books&page=2"}))
         return _calls(("o1", TOOL, {
             "baseline_call_id": "h1", "target_param": "q", "location": "query",
-            "oracle_kind": "reflection"}))
+            "oracle_kind": self.kind}))
 
 
 def _text(content: str) -> ModelResponse:

@@ -8,8 +8,11 @@ supplies those inputs and nothing else decides:
     written before assurance tiers keeps the reader state `not_recorded`; no tier is inferred
     for it. A detached `run-judge` document lives outside the run and is never read here.
   * Only an explicit host-owned item attribution (`attributions`: finding id -> item ids) lets
-    a finding decide a row. Nothing in a run produces one yet, so today no row is decided by a
-    finding: every applicable item is `REVIEW` / `unassessed`.
+    a finding decide a row. `verifier_attributions` is the one producer: a `FAIL` that a host
+    verifier tool attested (`specialist_verifier`, producer in `HOST_VERIFIER_TOOLS`) for a
+    check the table below gives an item to. A `PASS` or `REVIEW` is never attributed: one
+    request's result is not the item's, so every other applicable item stays `REVIEW` /
+    `unassessed`.
   * The host table below is a display hint only. A finding whose check belongs to exactly one
     family is listed beneath the one catalog title that family names, with its own verdict,
     tier and verified scope, as supporting evidence. A title match says nothing about which
@@ -35,11 +38,12 @@ from base_harness.checklist_pdf import (
 )
 from base_harness.types import EngineRunResult, RevalidationStatus, VulnerabilityRecord
 from base_harness.verdict_tiers import public_scope, read_assurance_tier
+from base_harness.worker_profiles import HOST_VERIFIER_TOOLS
 
 from .summary import detail_unavailable
 
 CHECKLIST_MATRIX_TITLE = "점검 기준표 항목별 결과 (Checklist Coverage Matrix)"
-CHECKLIST_BINDING_VERSION = "checklist-binding-v1"
+CHECKLIST_BINDING_VERSION = "checklist-binding-v2"
 MAX_ROW_EVIDENCE = 8
 MAX_SCOPE_ANCHORS = 3
 MAX_SCOPE_CHARS = 200
@@ -53,14 +57,30 @@ def _is_sqli_check(check: str) -> bool:
     return "sqli" in words or "sqlinjection" in "".join(words)
 
 
-# checklist-binding-v1: (family, pattern over the NFKC whitespace-free title, check predicate).
+def _is_reflection_or_xss_check(check: str) -> bool:
+    # The oracle's reflection check is evidence about the XSS item; it is not an XSS proof.
+    return check == "unescaped_reflection" or is_xss_check(check)
+
+
+# checklist-binding-v2: (family, pattern over the NFKC whitespace-free title, check predicate).
 # Used to place supporting evidence under a row. It is not an item attribution.
 _BINDINGS: tuple[tuple[str, re.Pattern[str], Callable[[str], bool]], ...] = (
     ("sqli", re.compile(r"SQLInjection|SQL인젝션", re.IGNORECASE), _is_sqli_check),
-    ("xss", re.compile(r"크로스사이트스크립팅"), is_xss_check),
+    ("xss", re.compile(r"크로스사이트스크립팅"), _is_reflection_or_xss_check),
     ("file_download", re.compile(r"^파일다운로드"), is_file_download_check),
     ("bola", re.compile(r"소유주검증$|^부적절한이용자인가"), is_bola_check),
+    ("open_redirect", re.compile(r"^리다이렉트"), lambda check: check == "open_redirect"),
+    ("ssti", re.compile(r"템플릿인젝션"), lambda check: check == "ssti"),
 )
+
+# checklist-binding-v2: the exact check of a host verifier FAIL -> the family whose one item it
+# fails. `unescaped_reflection` is absent on purpose: a reflection is related evidence for the
+# XSS item, and that row is decided by the browser proof.
+_FAIL_ATTRIBUTION: Mapping[str, str] = {
+    "sqli": "sqli",
+    "open_redirect": "open_redirect",
+    "ssti": "ssti",
+}
 
 
 def strip_control_format(text: str) -> str:
@@ -233,6 +253,34 @@ def checklist_evidence(
     )
 
 
+def verifier_attributions(
+    result: EngineRunResult, catalog: ChecklistCatalog
+) -> dict[str, tuple[str, ...]]:
+    """Finding id -> the one item a host verifier FAIL fails. Every condition must hold.
+
+    The verdict is FAIL, the persisted tier is `specialist_verifier`, the producer is a tool of
+    `HOST_VERIFIER_TOOLS` that may decide this exact check, the check has a family in
+    `_FAIL_ATTRIBUTION`, and that family's title pattern names exactly one catalog item. A
+    disputed finding or a FAIL without a snapshot is still dropped by `_evidence_input`.
+    """
+    owners = _family_items(catalog)
+    chosen: dict[str, tuple[str, ...]] = {}
+    for vuln in result.vulnerabilities:
+        assessment = vuln.assessment
+        check = vuln.finding.check
+        if assessment is None or vuln.finding.verdict.value != "FAIL":
+            continue
+        if read_assurance_tier(vuln) != "specialist_verifier":
+            continue
+        binding = HOST_VERIFIER_TOOLS.get(assessment.producer_tool)
+        if binding is None or check not in binding.checks:
+            continue
+        item_id = owners.get(_FAIL_ATTRIBUTION.get(check, ""))
+        if item_id is not None:
+            chosen[vuln.vulnerability_id] = (item_id,)
+    return chosen
+
+
 def _shown(item: Any, attribution: str) -> dict[str, Any]:
     return {
         "finding_id": item.finding_id,
@@ -250,11 +298,16 @@ def _shown(item: Any, attribution: str) -> dict[str, Any]:
 def checklist_matrix(
     result: EngineRunResult, attributions: Mapping[str, tuple[str, ...]] | None = None
 ) -> dict[str, Any] | None:
-    """The public matrix of a run with a bound checklist; None for every other run."""
+    """The public matrix of a run with a bound checklist; None for every other run.
+
+    Without explicit `attributions` the host's own are used (`verifier_attributions`).
+    """
     binding = result.checklist
     if binding is None:
         return None
     catalog = _row_index(binding)
+    if attributions is None:
+        attributions = verifier_attributions(result, catalog)
     evidence = checklist_evidence(result, catalog, attributions)
     matrix = evaluate_checklist_matrix(catalog, evidence)
     owners = _family_items(catalog)
@@ -323,7 +376,8 @@ def checklist_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list
         "뜻이며 적합 판정이 아니다. supporting_evidence의 finding은 점검 계열이 같은 참고 "
         "증거이고, 함께 적힌 판정·등급·범위는 그 finding 자체의 것이다. 계열 일치만으로는 "
         "항목을 FAIL로 판정하지 않으며, 호스트가 항목에 명시적으로 귀속한 finding만 항목 "
-        "판정에 쓰인다. `NOT_APPLICABLE`은 "
+        "판정에 쓰인다. 호스트가 귀속하는 것은 호스트 검증 도구가 확정한 FAIL뿐이고, 요청 "
+        "하나의 PASS는 항목의 PASS가 아니다. `NOT_APPLICABLE`은 "
         "target_kind에 해당하지 않는 항목이며 증거가 있어도 판정하지 않는다. 이 표는 실행의 "
         "정산 판정과 종료 코드에 영향을 주지 않는다.",
     ]
@@ -359,4 +413,5 @@ __all__ = [
     "checklist_matrix",
     "display_text",
     "strip_control_format",
+    "verifier_attributions",
 ]

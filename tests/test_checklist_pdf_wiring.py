@@ -340,6 +340,8 @@ def test_check_binds_the_operator_sample_through_real_poppler(tmp_path, capsys):
 
     owners = _family_items(_row_index(checklist_binding(sample)))
     assert owners["sqli"] == "I-10" and owners["xss"] == "I-44"
+    # checklist-binding-v2: the two oracle families name one control each.
+    assert owners["open_redirect"] == "I-22" and owners["ssti"] == "I-50"
     assert len(json.dumps(planner_checklist_status(sample)).encode()) <= 1536
 
 
