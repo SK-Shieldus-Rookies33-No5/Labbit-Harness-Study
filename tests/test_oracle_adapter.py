@@ -513,6 +513,9 @@ def test_without_approval_nothing_starts_and_with_it_the_same_call_runs(tmp_path
         output = denied.call("reflection")
         assert output.is_error and output.content.startswith(
             "ORACLE_NOT_APPROVED: APPROVAL_RECORD_MISSING: ")
+        # Marked as a guard denial, so the executor reports it as blocked (see
+        # test_oracle_wiring for the audit events).
+        assert output.policy_blocked and output.approval_ref == ""
         assert output.findings == ()
         assert len(target.requests) == 1  # only the recorded baseline itself
         assert not (tmp_path / "pid").exists() and not denied.artifact_root.exists()
@@ -520,7 +523,10 @@ def test_without_approval_nothing_starts_and_with_it_the_same_call_runs(tmp_path
         assert [d.allowed for *_, d in denied.authorized] == [False]
 
         allowed = kit_again(tmp_path, target, approvals=1)
-        assert _finding(allowed.call("reflection")).verdict is Verdict.FAIL
+        ran = allowed.call("reflection")
+        assert _finding(ran).verdict is Verdict.FAIL
+        assert (ran.approval_ref, ran.approval_remaining, ran.policy_blocked) == (
+            "EXPERIMENT-ORACLE-GET", 0, False)
         # One call spends one approval; a second call is refused before any request.
         before = len(target.requests)
         again = allowed.call("reflection", call_id="o2")

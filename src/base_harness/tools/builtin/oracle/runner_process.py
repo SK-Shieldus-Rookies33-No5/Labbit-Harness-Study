@@ -12,6 +12,7 @@ import json
 import os
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -50,6 +51,41 @@ def child_environment(scratch: Path) -> dict[str, str]:
         "PTAI_INSTALL_ID": PTAI_INSTALL_ID,
         "NO_PROXY": "127.0.0.1",
     }
+
+
+VERSION_PROBE = "import importlib.metadata as m; print(m.version('ptai'))"
+VERSION_PROBE_TIMEOUT_S = 10.0
+
+
+def installed_ptai_version(
+    python: str, *, timeout_s: float = VERSION_PROBE_TIMEOUT_S
+) -> tuple[str, str]:
+    """`(version, "")` of the ptai distribution in `python`, or `("", problem)`.
+
+    Runs the interpreter once, isolated (`-I`), with the same written-out environment as the
+    runner and an empty scratch directory. The problem text carries no child output.
+    """
+    with tempfile.TemporaryDirectory(prefix="oracle-probe-") as scratch_name:
+        scratch = Path(scratch_name)
+        try:
+            process = subprocess.Popen(  # noqa: S603 - fixed argv, configured interpreter
+                [python, "-I", "-c", VERSION_PROBE],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=child_environment(scratch), cwd=scratch, start_new_session=True,
+            )
+        except OSError as exc:
+            return "", f"interpreter could not be started ({type(exc).__name__})"
+        try:
+            stdout, _ = process.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            stop_process(process)
+            return "", f"no answer within {timeout_s:g}s"
+    if process.returncode != 0:
+        return "", f"exit code {process.returncode} (is ptai installed in this interpreter?)"
+    version = stdout.decode("utf-8", "replace").strip()
+    if not version or len(version) > 64 or not version.isprintable():
+        return "", "unreadable version output"
+    return version, ""
 
 
 def finding_id(call_id: str) -> str:

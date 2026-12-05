@@ -190,6 +190,13 @@ class ToolOutput:
     # SHA-256 (hex) of the manifest.json bytes a host verifier wrote for this call. The loop
     # copies it into a HostVerifierAttestation; it is never shown to the model.
     verifier_artifact_sha256: str = ""
+    # Set by a handler that asks the Policy Guard itself, because the URL it acts on is not
+    # among its arguments (pentest_oracle resolves it from a recorded request). The executor
+    # copies them to the result only when its own check consumed no approval, so the loop
+    # writes the same APPROVAL_USED / POLICY_BLOCK audit events as for an executor-checked call.
+    approval_ref: str = ""
+    approval_remaining: int | None = None
+    policy_blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)

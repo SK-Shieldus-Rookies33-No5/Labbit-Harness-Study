@@ -40,6 +40,7 @@ from base_harness.config import (
     HarnessConfig,
     LoopLimits,
     ModelConfig,
+    PentestOracleSettings,
     PolicyConfig,
     ui_xss_local_signer_status_enabled,
 )
@@ -207,6 +208,7 @@ from base_harness.tools.builtin.bola.target_routes import (
 )
 from base_harness.tools.builtin.common.credential_refs import CREDENTIAL_GUIDANCE_SUFFIX
 from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
+from base_harness.tools.builtin.oracle import OracleProcesses, pentest_oracle_tool
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.sqli import SqliVerifierBinding, bind_sqli_verifier, probe_urls
 from base_harness.tools.builtin.xss.browser_runtime import (
@@ -247,6 +249,7 @@ from base_harness.types import (
     ModelResponse,
     ObjectiveSpec,
     PlannerDecision,
+    PolicyDecision,
     RunResult,
     ScanRequest,
     ScopeSpec,
@@ -270,12 +273,15 @@ from base_harness.types import (
     to_jsonable,
 )
 from base_harness.verdict_tiers import (
+    POLICY_VERSION_BY_ADMISSION,
     host_family_for_intent,
     policy_from_requirements,
     rebind_assessments,
     rebind_host_attestations,
 )
 from base_harness.worker_profiles import (
+    HOST_VERIFIER_TOOLS,
+    PENTEST_ORACLE_TOOL,
     CapabilitySnapshot,
     WorkerProfileDefinition,
     effective_tools,
@@ -918,6 +924,7 @@ def _task_tooling(
     private_sqlmap_tool: ToolSpec | None = None,
     *,
     derive_from_profile: bool = False,
+    private_oracle_tool: ToolSpec | None = None,
 ) -> tuple[ToolCatalog, ToolExecutor]:
     """Worker catalog and executor for one task.
 
@@ -963,10 +970,19 @@ def _task_tooling(
         )
         return scoped, executor.with_catalog(scoped)
     restricted = RestrictedCatalog(public, assigned)
-    if profile.id == "sqli_proof" and budget > 0 and private_sqlmap_tool is not None:
+    # A private host verifier is served only to the profile HOST_VERIFIER_TOOLS binds it to
+    # (sqlmap_sqli_scan -> sqli_proof, pentest_oracle -> pentest_oracle), and only while the
+    # task still has a tool call to spend.
+    private_host_tools = tuple(
+        tool for tool in (private_sqlmap_tool, private_oracle_tool)
+        if tool is not None
+        and (binding := HOST_VERIFIER_TOOLS.get(tool.name)) is not None
+        and binding.profile_id == profile.id
+    ) if budget > 0 else ()
+    if private_host_tools:
         combined = ToolRegistry(allow_run_archive=True)
         combined.register_all(public.get(name) for name in restricted.names())
-        combined.register(private_sqlmap_tool)
+        combined.register_all(private_host_tools)
         return combined, executor.with_catalog(combined)
     return restricted, RestrictedExecutor(executor, restricted)
 
@@ -1163,6 +1179,8 @@ class Harness:
         proxy_config: ProxyConfig | None = None,
         original_receipt_public_key: bytes | None = None,
         private_sqlmap: tuple[Path, int, float] | None = None,
+        private_oracle: PentestOracleSettings | None = None,
+        llm_admission: str = "admit",
         worker_profile_ids: tuple[str, ...] | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
         xss_browser_observer: BrowserObserver | None = None,
@@ -1265,6 +1283,28 @@ class Harness:
         )
         self._original_receipt_public_key = original_receipt_public_key
         self._private_sqlmap = private_sqlmap
+        if llm_admission not in POLICY_VERSION_BY_ADMISSION:
+            raise ValueError(f"unknown llm_admission: {llm_admission!r}")
+        # Frozen into every run's assurance policy (verdict tiers).
+        self._llm_admission = llm_admission
+        # The oracle tool spends approval records of its own name; their URL pattern is also
+        # the scope a baseline must be in. Without one the tool could never run.
+        oracle_approvals = tuple(
+            item for item in config.policy.approvals if item.tool == PENTEST_ORACLE_TOOL
+        )
+        if private_oracle is not None:
+            if tools is not None:
+                raise ValueError("private_oracle requires default tools (tools must be None)")
+            if not oracle_approvals or len({item.url for item in oracle_approvals}) != 1:
+                raise ValueError(
+                    "private_oracle requires pentest_oracle approval records of one URL pattern"
+                )
+        self._private_oracle = private_oracle
+        self._oracle_approvals = oracle_approvals
+        # Child processes of running oracle calls, one registry per run; stopped with the run
+        # and, for whatever is left, with the harness.
+        self._oracle_processes: list[OracleProcesses] = []
+        self._oracle_processes_lock = Lock()
         # Worker profiles this run may use; None means every profile on disk.
         self._worker_profile_ids = worker_profile_ids
         self._traffic_pages = TrafficPageSnapshots()
@@ -1456,6 +1496,72 @@ class Harness:
         for client in clients:
             with suppress(Exception):
                 client.close()
+        with self._oracle_processes_lock:
+            registries, self._oracle_processes = self._oracle_processes, []
+        for registry in registries:
+            with suppress(Exception):
+                registry.stop_all()
+
+    def _private_oracle_tool(
+        self,
+        store: TransactionStore,
+        guard: DefaultPolicyGuard,
+        run_dir: Path,
+        *,
+        auth_store: AuthContextStore | None,
+        proxy: Callable[[], HttpForwardProxy | None] | None,
+    ) -> tuple[ToolSpec, OracleProcesses] | None:
+        """The run's pentest_oracle tool and the registry of its child processes.
+
+        The model-facing spec has no URL argument, so the adapter asks the guard itself for the
+        URL it resolved (design 5.8): an internal spec of the same name with that URL goes
+        through the run's guard with the calling worker's run ID, exactly as the executor
+        would pass it. The decision's approval record and a denial travel back on the tool
+        output, so the loop writes the same APPROVAL_USED / POLICY_BLOCK events.
+        """
+        settings = self._private_oracle
+        if settings is None:
+            return None
+        guarded = ToolSpec(
+            name=PENTEST_ORACLE_TOOL,
+            description="internal: the request an oracle call resolved",
+            parameters={"type": "object"},
+            handler=lambda arguments, context: "",
+            mutating=True,
+            url_params=("url",),
+        )
+
+        def authorize(method: str, url: str, worker_run_id: str) -> PolicyDecision:
+            return guard.check(
+                guarded, {"method": method, "url": url}, worker_run_id=worker_run_id
+            )
+
+        processes = OracleProcesses()
+        tool = pentest_oracle_tool(
+            store,
+            settings=settings,
+            artifact_root=run_dir / "oracle",
+            limits=self._config.tools,
+            authorize=authorize,
+            approval_url=self._oracle_approvals[0].url,
+            methods=tuple(dict.fromkeys(item.method for item in self._oracle_approvals)),
+            auth_store=auth_store,
+            proxy=proxy,
+            extra_secrets=self._literal_secrets,
+            processes=processes,
+        )
+        with self._oracle_processes_lock:
+            self._oracle_processes.append(processes)
+        return tool, processes
+
+    def _stop_oracle_processes(self, processes: OracleProcesses | None) -> None:
+        if processes is None:
+            return
+        with self._oracle_processes_lock:
+            if processes in self._oracle_processes:
+                self._oracle_processes.remove(processes)
+        with suppress(Exception):
+            processes.stop_all()
 
     def __enter__(self) -> Harness:
         return self
@@ -2800,7 +2906,8 @@ class Harness:
         # Computed before the assembly branches: every engine this method builds, including the
         # custom-tool one, admits findings under it.
         assurance_policy = policy_from_requirements(
-            run_gates, contract_mode=self._contract_catalog is not None
+            run_gates, contract_mode=self._contract_catalog is not None,
+            llm_admission=self._llm_admission,
         )
 
         if self._custom_tools is not None:
@@ -3309,6 +3416,10 @@ class Harness:
             extra_secrets=self._literal_secrets,
             http_request_url_check=xss_http_get_check,
         )
+        oracle = self._private_oracle_tool(
+            run_store, run_guard, run_dir, auth_store=run_auth_store, proxy=proxy_url_source,
+        )
+        oracle_tool, oracle_processes = oracle if oracle is not None else (None, None)
         proxy_guard: DefaultPolicyGuard | None = None
         planner = Planner(
             planning_model,
@@ -3354,6 +3465,7 @@ class Harness:
                 artifact_root=run_dir / "sqlmap", max_request_cap=self._private_sqlmap[1],
                 timeout_s=self._private_sqlmap[2], auth_store=run_auth_store,
             ) if self._private_sqlmap else None),
+            private_oracle_tool=oracle_tool,
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
             extra_secrets=self._literal_secrets,
@@ -3438,6 +3550,7 @@ class Harness:
                         return
                     closed_flag = True
                 active_proxy_url = None
+                self._stop_oracle_processes(oracle_processes)
                 contract_traffic.pop("store", None)
                 run_store.set_durable_sink(None)
                 run_store.cookie_sessions.discard(run_dir.name)
@@ -4410,6 +4523,7 @@ class _LoopIntentWorker:
         scope: ScopeSpec | None = None,
         candidate_policy: PolicyConfig | None = None,
         private_sqlmap_tool: ToolSpec | None = None,
+        private_oracle_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
@@ -4436,6 +4550,7 @@ class _LoopIntentWorker:
         self._scope = scope
         self._candidate_policy = candidate_policy
         self._private_sqlmap_tool = private_sqlmap_tool
+        self._private_oracle_tool = private_oracle_tool
         self._model = model
         self._worker_profile_models = dict(worker_profile_models or {})
         self._registry = registry
@@ -4593,6 +4708,7 @@ class _LoopIntentWorker:
             self._executor,
             self._private_sqlmap_tool,
             derive_from_profile=True,
+            private_oracle_tool=self._private_oracle_tool,
         )
         pinned_texts: tuple[str, ...] = ()
         if intent.inputs:
@@ -4681,10 +4797,11 @@ class _LoopIntentWorker:
                     # The private host verifier specs built for this run's store; the loop
                     # attests only a result the executor dispatched to that exact object, and
                     # binds it to this engine run.
-                    trusted_host_verifiers=(
-                        {self._private_sqlmap_tool.name: self._private_sqlmap_tool}
-                        if self._private_sqlmap_tool is not None else None
-                    ),
+                    trusted_host_verifiers={
+                        tool.name: tool
+                        for tool in (self._private_sqlmap_tool, self._private_oracle_tool)
+                        if tool is not None
+                    } or None,
                     host_run_id=run_id,
                     enable_budget_warnings=True,
                     enable_wrapup=True,

@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import http.server
 import json
+import shutil
 import ssl
 import sys
 import threading
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from base_harness import worker_profiles
 from base_harness.config import (
     Approval,
     LoopLimits,
@@ -312,3 +314,57 @@ def run_in_loop(kit: Kit, kind: str, *, trusted: bool = True, **arguments: Any):
         host_run_id="run-1",
     )
     return loop.run("task", run_id=WORKER), sink, client
+
+
+REPO = Path(__file__).resolve().parents[1]
+ORACLE_PROFILE = {
+    "schema_version": 1,
+    "id": "pentest_oracle",
+    "prompt_layers": ["base", "web_common"],
+    "allowed_tools": ["http_request"],
+    "skill_paths": [],
+    "selection": {
+        "purpose": "Replay one recorded GET request through the configured oracle.",
+        "deliverable": "One oracle verdict per candidate.",
+        "prerequisites": "A recorded GET request with the query parameter to test.",
+        "not_for": "Anything else.",
+    },
+}
+
+
+def install_oracle_profile(tmp_path: Path, monkeypatch: Any, *, present: bool = True) -> Path:
+    """Point the profile snapshot at a copy of the repository's profile assets in which the
+    `pentest_oracle» profile is present (a minimal one) or absent, whatever the checkout has."""
+    root = tmp_path / "profile-assets"
+    for name in ("profiles", "prompts", "skills", "text_tools"):
+        shutil.copytree(REPO / name, root / name)
+    path = root / "profiles" / "workers" / "pentest_oracle.json"
+    if present and not path.exists():
+        path.write_text(json.dumps(ORACLE_PROFILE), encoding="utf-8")
+    if not present:
+        path.unlink(missing_ok=True)
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    return root
+
+
+def fake_interpreter(
+    directory: Path, runner: Path | None = None, *, version: str = "1.6.2",
+    probe: str = "", name: str = "python",
+) -> Path:
+    """An executable standing in for the ptai interpreter of an experiment.
+
+    Asked for the installed version (`-c»), it runs `probe» (shell) when given and otherwise
+    prints `version». Started as the runner, it runs `runner» (a fake_runner.py copy) with the
+    real interpreter, isolated as the adapter asked.
+    """
+    path = directory / name
+    probe = probe or f"echo {version}"
+    run = f'exec "{sys.executable}" -I -B "{runner}"' if runner is not None else "exit 97"
+    path.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do if [ "$a" = "-c" ]; then\n'
+        f"{probe}\nexit $?\nfi; done\n{run}\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path

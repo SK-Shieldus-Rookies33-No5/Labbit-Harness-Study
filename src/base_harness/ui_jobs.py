@@ -34,6 +34,7 @@ from dotenv import dotenv_values
 
 from base_harness import worker_profiles
 from base_harness.app import Harness
+from base_harness.checklist_pdf import ChecklistPdfError
 from base_harness.config import (
     Approval,
     CredentialReference,
@@ -76,11 +77,13 @@ from base_harness.run_db import (
     verified_revision_decision,
 )
 from base_harness.run_db import NAME as RUN_DB_NAME
-from base_harness.checklist_pdf import ChecklistPdfError
-from base_harness.run_plan import (
+from base_harness.run_plan import (  # noqa: PLC2701
     CHECKLIST_TARGET_KINDS,
     EFFECTIVE_CONFIG_NAME,
     ExperimentConfig,
+    ExperimentError,
+    _parse_experiment_json,
+    _validate_experiment,
     apply_auto_criteria,
     apply_coverage_checks,
     auto_criteria_approval,
@@ -91,11 +94,11 @@ from base_harness.run_plan import (
     harness_config_for_selections,
     load_experiment,
     load_experiment_snapshot,
+    require_oracle_profile,
+    require_ptai_install,
     resolve_provider_selections,
     unknown_worker_profile_ids,
 )
-from base_harness.run_plan import ExperimentError
-from base_harness.run_plan import _parse_experiment_json, _validate_experiment  # noqa: PLC2701
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
@@ -104,7 +107,6 @@ from base_harness.traffic.asset_observations import project_observations
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.types import (
     PLANNER_GUIDANCE_METADATA_KEY,
-    PLANNER_GUIDANCE_PROFILE as _GUIDANCE_PROFILE_OF,
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
@@ -116,6 +118,9 @@ from base_harness.types import (
     RunSnapshot,
     ScopeSpec,
     StopReason,
+)
+from base_harness.types import (
+    PLANNER_GUIDANCE_PROFILE as _GUIDANCE_PROFILE_OF,
 )
 from base_harness.ui_attachments import (
     MAX_START_BYTES,
@@ -131,6 +136,7 @@ from base_harness.ui_pdf import (
     PdfParser,
     pdf_start_error,
 )
+from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
@@ -900,18 +906,43 @@ def public_job_summary(
         "xss_browser": eff.get("xss_browser"),
         "private_tools": (
             {
-                "sqlmap_sqli_scan": {
-                    "max_requests": cfg.private_sqlmap.max_requests,
-                    "timeout_s": cfg.private_sqlmap.timeout_s,
-                    "approval_url": cfg.private_sqlmap.approval_url,
-                    "methods": list(cfg.private_sqlmap.methods),
-                    "max_calls": cfg.private_sqlmap.max_calls,
-                }
+                **(
+                    {
+                        "sqlmap_sqli_scan": {
+                            "max_requests": cfg.private_sqlmap.max_requests,
+                            "timeout_s": cfg.private_sqlmap.timeout_s,
+                            "approval_url": cfg.private_sqlmap.approval_url,
+                            "methods": list(cfg.private_sqlmap.methods),
+                            "max_calls": cfg.private_sqlmap.max_calls,
+                        }
+                    }
+                    if cfg.private_sqlmap is not None
+                    else {}
+                ),
+                # The interpreter path stays out of the summary, like the sqlmap executable.
+                **(
+                    {
+                        PENTEST_ORACLE_TOOL: {
+                            "ptai_version": cfg.private_oracle.settings.ptai_version,
+                            "approval_url": cfg.private_oracle.approval_url,
+                            "methods": list(cfg.private_oracle.methods),
+                            "bundles": list(cfg.private_oracle.settings.bundles),
+                            "intensity": cfg.private_oracle.settings.intensity,
+                            "max_requests": cfg.private_oracle.settings.max_requests,
+                            "timeout_s": cfg.private_oracle.settings.timeout_s,
+                            "max_calls": cfg.private_oracle.max_calls,
+                        }
+                    }
+                    if cfg.private_oracle is not None
+                    else {}
+                ),
             }
-            if cfg.private_sqlmap is not None
+            if cfg.private_sqlmap is not None or cfg.private_oracle is not None
             else None
         ),
     }
+    if cfg.llm_admission_declared is not None:
+        summary["llm_admission"] = cfg.llm_admission_declared
     sanitized = sanitize_output(summary)
     if cfg.xss_browser is not None:
         # These are validated URL paths, not local filesystem paths. Preserve
@@ -1454,6 +1485,7 @@ def _save_job_locked(
         "auto_criteria",
         "coverage_checks",
         "private_tools",
+        "llm_admission",
         "worker_profiles",
         "scan_profiles",  # legacy name of worker_profiles
         "planner_guidance",
@@ -1579,11 +1611,15 @@ def _save_job_locked(
         if "private_tools" in stored:
             doc["private_tools"] = stored["private_tools"]
     elif raw_private is not None:
+        # pentest_oracle is refused here with every other key: its interpreter path decides
+        # which program this host starts, so the operator writes it in the experiment file. An
+        # update keeps a stored declaration (omit private_tools); no request sets or replaces it.
         if not isinstance(raw_private, Mapping) or set(raw_private) != {"sqlmap_sqli_scan"}:
             raise UiJobApiError(
                 HTTPStatus.BAD_REQUEST,
                 "invalid_job_config",
-                "private_tools must contain only sqlmap_sqli_scan",
+                f"private_tools must contain only sqlmap_sqli_scan ({PENTEST_ORACLE_TOOL} is "
+                "declared in the experiment file, not through the UI)",
             )
         scan = raw_private["sqlmap_sqli_scan"]
         if not isinstance(scan, Mapping):
@@ -1599,6 +1635,14 @@ def _save_job_locked(
         }
         scan_doc["executable"] = os.path.relpath(sqlmap_path, exp_root)
         doc["private_tools"] = {"sqlmap_sqli_scan": scan_doc}
+
+    # Absent keeps the stored value, null removes it, a value replaces it. The loader below
+    # refuses a job that declares pentest_oracle without it (llm_admission_required).
+    if "llm_admission" in payload:
+        if payload["llm_admission"] is not None:
+            doc["llm_admission"] = payload["llm_admission"]
+    elif not create_only and "llm_admission" in stored:
+        doc["llm_admission"] = stored["llm_admission"]
 
     content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(exp_root))
@@ -2998,6 +3042,34 @@ class UiJobService:
             if attachments is not None and attachments.pdf_ids:
                 self._pdf_parser.validate(attachments.pins[key] for key in attachments.pdf_ids)
 
+            oracle_approvals = cfg.oracle_approvals()
+            if (
+                oracle_approvals
+                and not self._auto_approve_in_scope
+                and (
+                    self._permission_reviewer is None
+                    or not self._permission_reviewer(oracle_approvals)
+                )
+            ):
+                self._store.mark_denied(owner, safe_req, safe_job, "oracle_approval_denied")
+                return HTTPStatus.FORBIDDEN, {
+                    "error": {
+                        "code": "oracle_approval_denied",
+                        "message": "private pentest_oracle approval was not granted",
+                    }
+                }
+            try:
+                # The profile the tool is registered for, then the one child process before
+                # the run: the configured interpreter must have the pinned ptai.
+                require_oracle_profile(cfg)
+                require_ptai_install(cfg)
+            except ConfigError as exc:
+                raise UiJobApiError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "pentest_oracle_unavailable",
+                    sanitize_output_text(str(exc)),
+                ) from exc
+
             selections = resolve_provider_selections(cfg)
             try:
                 unknown_profiles = unknown_worker_profile_ids(selections)
@@ -3117,7 +3189,9 @@ class UiJobService:
                 base_config,
                 loop=cfg.loop,
                 tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
-                policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
+                policy=PolicyConfig(
+                    allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
+                ),
                 xss_login_credentials=xss_credentials,
                 login_credentials=bearer_credentials,
                 log_dir=self._out_dir,
@@ -3137,6 +3211,8 @@ class UiJobService:
                     if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof")
                     else None
                 ),
+                private_oracle=cfg.oracle_settings(),
+                llm_admission=cfg.llm_admission,
                 worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
                 worker_auth_header=worker_auth,
                 xss_browser_observer=(

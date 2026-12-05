@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -212,15 +213,29 @@ def pentest_oracle_tool(
             decision = authorize(baseline.method, baseline.url_without_query, context.run_id)
             if not decision.allowed:
                 reason = decision.code or decision.rule or "denied"
-                return _error(
-                    ORACLE_NOT_APPROVED,
-                    f"{reason}: {mask_text(decision.reason)[:300]}; nothing was sent",
+                # A guard denial, reported as one: the executor turns it into a blocked result
+                # and the loop writes the POLICY_BLOCK audit event.
+                return replace(
+                    _error(
+                        ORACLE_NOT_APPROVED,
+                        f"{reason}: {mask_text(decision.reason)[:300]}; nothing was sent",
+                    ),
+                    policy_blocked=True,
                 )
+            # The approval is spent from here on, whatever happens next (as for http_send).
+            spent = {
+                "approval_ref": decision.approval_ref,
+                "approval_remaining": decision.approval_remaining,
+            }
             try:
                 directory.mkdir(parents=True)
             except OSError:
-                return _error(ORACLE_ARTIFACT_CONFLICT, "artifact directory could not be created")
+                return replace(
+                    _error(ORACLE_ARTIFACT_CONFLICT, "artifact directory could not be created"),
+                    **spent,
+                )
             _execute(run, auth_id, deadline)
+            return replace(_conclude(run, replayable, directory, auth_id), **spent)
         else:
             try:
                 directory.mkdir(parents=True)

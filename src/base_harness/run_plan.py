@@ -66,6 +66,7 @@ from base_harness.config import (
     Approval,
     HarnessConfig,
     LoopLimits,
+    PentestOracleSettings,
     PolicyConfig,
     ToolLimits,
     read_experiment_env,
@@ -105,6 +106,13 @@ from base_harness.settlement import (
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
+from base_harness.tools.builtin.oracle.catalog import (
+    ORACLE_BUNDLES,
+    kinds_for_bundles,
+    replay_count,
+    require_pinned_version,
+)
+from base_harness.tools.builtin.oracle.runner_process import installed_ptai_version
 from base_harness.tools.builtin.xss.browser_runtime import (
     STATIC_ASSET_SUFFIXES,
     normalize_external_static_origin,
@@ -124,6 +132,7 @@ from base_harness.types import (
     ScopeSpec,
     objective_exit_code,
 )
+from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, PENTEST_ORACLE_TOOL
 
 SCHEMA_VERSION = "experiment-1"
 CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 2, 목표 INCOMPLETE도 2다.
@@ -152,6 +161,20 @@ class PrivateSqlmapConfig:
     approval_url: str
     methods: tuple[str, ...]
     max_calls: int
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateOracleConfig:
+    """`private_tools.pentest_oracle` of an experiment (design 9). No environment fallback."""
+
+    settings: PentestOracleSettings
+    approval_url: str
+    methods: tuple[str, ...] = ("GET",)
+    max_calls: int = 5
+
+
+LLM_ADMISSION_MODES = ("admit", "review_only")
+ORACLE_PROFILE_ID = HOST_VERIFIER_TOOLS[PENTEST_ORACLE_TOOL].profile_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +313,10 @@ class ExperimentConfig:
     # Keyword-only optional fields preserve the existing positional constructor signature.
     judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
     xss_browser: XssBrowserConfig | None = dataclasses.field(default=None, kw_only=True)
+    private_oracle: PrivateOracleConfig | None = dataclasses.field(default=None, kw_only=True)
+    # How a finding no host verifier attested is admitted (verdict tiers). `None`: not stated
+    # in the JSON or on the command line, which is "admit" and is refused with pentest_oracle.
+    llm_admission_declared: str | None = dataclasses.field(default=None, kw_only=True)
     # Declared checklist PDF (syntax only); None when not declared. Bound by `bind_checklist`.
     checklist_pdf: ChecklistPdfSpec | None = dataclasses.field(default=None, kw_only=True)
 
@@ -304,6 +331,29 @@ class ExperimentConfig:
         if self.worker_profiles is None or "general" in self.worker_profiles:
             return None
         return self.worker_profiles
+
+    @property
+    def llm_admission(self) -> str:
+        return self.llm_admission_declared or "admit"
+
+    def oracle_settings(self) -> PentestOracleSettings | None:
+        """The oracle settings of a run whose selection includes the oracle profile."""
+        if self.private_oracle is None or not self.scan_enabled(ORACLE_PROFILE_ID):
+            return None
+        return self.private_oracle.settings
+
+    def oracle_approvals(self) -> tuple[Approval, ...]:
+        """The approval records the oracle tool spends, one call each (design 5.8)."""
+        if self.oracle_settings() is None:
+            return ()
+        assert self.private_oracle is not None
+        return tuple(
+            Approval(
+                approval_ref=f"EXPERIMENT-ORACLE-{method}", tool=PENTEST_ORACLE_TOOL,
+                method=method, url=self.private_oracle.approval_url,
+                max_calls=self.private_oracle.max_calls,
+            ) for method in self.private_oracle.methods
+        )
 
     def scan_enabled(self, profile_id: str) -> bool:
         return self.worker_profiles is None or profile_id in self.worker_profiles
@@ -407,6 +457,17 @@ class ExperimentConfig:
                 "timeout_s": item.timeout_s, "approval_url": item.approval_url,
                 "methods": list(item.methods), "max_calls": item.max_calls,
             }}
+        if self.private_oracle is not None:
+            oracle, settings = self.private_oracle, self.private_oracle.settings
+            result.setdefault("private_tools", {})[PENTEST_ORACLE_TOOL] = {
+                "python": settings.python, "ptai_version": settings.ptai_version,
+                "approval_url": oracle.approval_url, "methods": list(oracle.methods),
+                "bundles": list(settings.bundles), "intensity": settings.intensity,
+                "max_requests": settings.max_requests, "timeout_s": settings.timeout_s,
+                "max_calls": oracle.max_calls,
+            }
+        if self.llm_admission_declared is not None:
+            result["llm_admission"] = self.llm_admission_declared
         if self.auth_header is not None:
             result["auth_header"] = dataclasses.asdict(self.auth_header)
         return result
@@ -548,9 +609,21 @@ _LOOP_RANGES: dict[str, tuple[int, int]] = {
 }
 
 
-def load_experiment(path: str | Path) -> ExperimentConfig:
-    """JSON을 읽고 완전히 검증한다. 파일 읽기 외의 부작용(서버·네트워크·환경 읽기)은 없다."""
-    return _validate_experiment(*_read_experiment(path))
+def load_experiment(
+    path: str | Path,
+    *,
+    llm_admission: str | None = None,
+    pentest_oracle_python: str | None = None,
+) -> ExperimentConfig:
+    """JSON을 읽고 완전히 검증한다. 파일 읽기 외의 부작용(서버·네트워크·환경 읽기)은 없다.
+
+    The two keyword arguments are the command-line overrides (`--llm-admission`,
+    `--pentest-oracle-python`); each replaces the JSON value before validation.
+    """
+    return _validate_experiment(
+        *_read_experiment(path),
+        llm_admission=llm_admission, pentest_oracle_python=pentest_oracle_python,
+    )
 
 
 def load_experiment_snapshot(path: str | Path) -> tuple[ExperimentConfig, Any]:
@@ -584,7 +657,92 @@ def _parse_experiment_json(source: Path, text: str) -> Any:
         raise ExperimentError(f"{source}: invalid JSON: {exc}") from None
 
 
-def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
+def _approval_url(r: _Reader, value: Any, path: str, target: TargetConfig) -> str:
+    """An approval URL pattern of a private tool: the target origin, no query."""
+    approval_url = r.string(value, path)
+    parsed_approval = urlsplit(approval_url)
+    parsed_target = urlsplit(target.base_url)
+    if (parsed_approval.scheme != parsed_target.scheme
+            or parsed_approval.netloc != parsed_target.netloc
+            or parsed_approval.username or parsed_approval.password
+            or parsed_approval.query or parsed_approval.fragment
+            or "*" in parsed_approval.netloc
+            or not parsed_approval.path.startswith("/")):
+        raise r.fail(path, "must stay on target origin without query")
+    return approval_url
+
+
+def _load_private_oracle(
+    r: _Reader, value: Any, target: TargetConfig, python_override: str | None
+) -> PrivateOracleConfig:
+    """`$.private_tools.pentest_oracle` (design 9.1). Reads no environment variable and starts
+    no process; the interpreter is only looked at as a file."""
+    prefix = f"$.private_tools.{PENTEST_ORACLE_TOOL}"
+    raw = r.obj(
+        value, prefix,
+        required=("python", "ptai_version", "approval_url", "bundles"),
+        optional=("methods", "intensity", "max_requests", "timeout_s", "max_calls"),
+    )
+    python = r.string(raw["python"], f"{prefix}.python", max_len=1024)
+    python_path = f"{prefix}.python"
+    if python_override is not None:
+        python, python_path = python_override, "--pentest-oracle-python"
+    # Used exactly as written: no PATH lookup, no "~" and no variable expansion.
+    if not python.strip() or not os.path.isabs(python) or "~" in python or "$" in python:
+        raise r.fail(python_path, "must be an absolute path without ~ or variable expansion")
+    if not os.path.isfile(python) or not os.access(python, os.X_OK):
+        raise r.fail(python_path, "must be an existing executable regular file")
+    version = r.string(raw["ptai_version"], f"{prefix}.ptai_version", max_len=32)
+    try:
+        require_pinned_version(version)
+    except ValueError as exc:
+        raise r.fail(f"{prefix}.ptai_version", str(exc)) from None
+    approval_url = _approval_url(r, raw["approval_url"], f"{prefix}.approval_url", target)
+    bundles = r.strings(raw["bundles"], f"{prefix}.bundles")
+    try:
+        kinds = kinds_for_bundles(bundles)
+    except ValueError as exc:
+        raise r.fail(
+            f"{prefix}.bundles", f"{exc}; bundles: {', '.join(ORACLE_BUNDLES)}"
+        ) from None
+    methods = r.strings(raw.get("methods", ["GET"]), f"{prefix}.methods")
+    if methods != ("GET",):
+        raise r.fail(f"{prefix}.methods", 'only ["GET"] is supported')
+    intensity = r.string(raw.get("intensity", "normal"), f"{prefix}.intensity", max_len=16)
+    try:
+        replays = replay_count(intensity)
+    except ValueError:
+        raise r.fail(f"{prefix}.intensity", 'must be "safe" or "normal"') from None
+    max_requests = r.integer(raw.get("max_requests", 40), f"{prefix}.max_requests", 1, 100)
+    # A run without a signal must fit: the largest enabled kind plus the baseline replay.
+    needed = max(spec.max_requests(replays) for spec in kinds) + 1
+    if max_requests < needed:
+        raise r.fail(
+            f"{prefix}.max_requests",
+            f"{max_requests} is less than the {needed} requests the enabled kinds need at "
+            f"intensity {intensity!r}",
+        )
+    timeout_s = r.number(raw.get("timeout_s", 120), f"{prefix}.timeout_s", 0, 600)
+    if timeout_s < 10:
+        raise r.fail(f"{prefix}.timeout_s", f"{timeout_s:g} is out of range [10, 600]")
+    return PrivateOracleConfig(
+        settings=PentestOracleSettings(
+            python=python, ptai_version=version, bundles=bundles, intensity=intensity,
+            max_requests=max_requests, timeout_s=timeout_s,
+        ),
+        approval_url=approval_url,
+        methods=methods,
+        max_calls=r.integer(raw.get("max_calls", 5), f"{prefix}.max_calls", 1, 50),
+    )
+
+
+def _validate_experiment(
+    source: Path,
+    data: Any,
+    *,
+    llm_admission: str | None = None,
+    pentest_oracle_python: str | None = None,
+) -> ExperimentConfig:
     r = _Reader(source)
     base = source.parent
 
@@ -612,6 +770,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
             "contract_checks",
             "checklist_pdf",
             "private_tools",
+            "llm_admission",
             "worker_profiles",
             "scan_profiles",
             "planner_guidance",
@@ -633,9 +792,39 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
     target = _load_target(r, top["target"])
     xss_browser = _load_xss_browser(r, top["xss_browser"], target) if "xss_browser" in top else None
     private_sqlmap = None
+    private_oracle = None
+    private: dict[str, Any] = {}
     if "private_tools" in top:
         private = r.obj(top["private_tools"], "$.private_tools",
-                        required=("sqlmap_sqli_scan",))
+                        optional=("sqlmap_sqli_scan", PENTEST_ORACLE_TOOL))
+        if not private:
+            raise r.fail(
+                "$.private_tools",
+                f"must declare sqlmap_sqli_scan or {PENTEST_ORACLE_TOOL} (or both)",
+            )
+    if PENTEST_ORACLE_TOOL in private:
+        private_oracle = _load_private_oracle(
+            r, private[PENTEST_ORACLE_TOOL], target, pentest_oracle_python
+        )
+    elif pentest_oracle_python is not None:
+        raise r.fail(
+            "--pentest-oracle-python", f"requires private_tools.{PENTEST_ORACLE_TOOL}"
+        )
+    declared_admission = llm_admission
+    admission_path = "--llm-admission"
+    if declared_admission is None and "llm_admission" in top:
+        declared_admission, admission_path = top["llm_admission"], "$.llm_admission"
+    if declared_admission is not None and declared_admission not in LLM_ADMISSION_MODES:
+        raise r.fail(admission_path, f"must be one of {list(LLM_ADMISSION_MODES)}")
+    if private_oracle is not None and declared_admission is None:
+        # No silent default beside a host verifier: the operator states how findings that no
+        # verifier attested are admitted.
+        raise r.fail(
+            "$.llm_admission",
+            f"llm_admission_required: private_tools.{PENTEST_ORACLE_TOOL} needs an explicit "
+            f"llm_admission ({' or '.join(LLM_ADMISSION_MODES)})",
+        )
+    if "sqlmap_sqli_scan" in private:
         raw_scan = r.obj(
             private["sqlmap_sqli_scan"], "$.private_tools.sqlmap_sqli_scan",
             required=("executable", "approval_url", "methods"),
@@ -645,16 +834,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         executable = _resolve(base, r.string(raw_scan["executable"], f"{prefix}.executable"))
         if not executable.is_file() or executable.name != "sqlmap.py":
             raise r.fail(f"{prefix}.executable", "must point to an existing sqlmap.py")
-        approval_url = r.string(raw_scan["approval_url"], f"{prefix}.approval_url")
-        parsed_approval = urlsplit(approval_url)
-        parsed_target = urlsplit(target.base_url)
-        if (parsed_approval.scheme != parsed_target.scheme
-                or parsed_approval.netloc != parsed_target.netloc
-                or parsed_approval.username or parsed_approval.password
-                or parsed_approval.query or parsed_approval.fragment
-                or "*" in parsed_approval.netloc
-                or not parsed_approval.path.startswith("/")):
-            raise r.fail(f"{prefix}.approval_url", "must stay on target origin without query")
+        approval_url = _approval_url(r, raw_scan["approval_url"], f"{prefix}.approval_url", target)
         methods = r.strings(raw_scan["methods"], f"{prefix}.methods")
         if len(set(methods)) != len(methods) or set(methods) - {"GET", "POST"}:
             raise r.fail(f"{prefix}.methods", "only unique GET and POST are supported")
@@ -814,6 +994,7 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         )
         selected_profiles = _load_worker_profiles(
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
+            private_oracle=private_oracle is not None,
             file_download=file_download is not None, profile_files=worker_profile_files,
         )
         if (xss_browser is not None and selected_profiles is not None
@@ -871,6 +1052,8 @@ def _validate_experiment(source: Path, data: Any) -> ExperimentConfig:
         source=source,
         file_download=file_download,
         private_sqlmap=private_sqlmap,
+        private_oracle=private_oracle,
+        llm_admission_declared=declared_admission,
         auth_header=auth_header,
         xss_browser=xss_browser,
         coverage_checks=coverage_checks,
@@ -1024,6 +1207,7 @@ def _load_planner_guidance(
 def _load_worker_profiles(
     r: _Reader, top: dict[str, Any], *, coverage_checks: Mapping[str, Any] | None,
     private_sqlmap: bool, file_download: bool, profile_files: Mapping[str, Path],
+    private_oracle: bool = False,
 ) -> tuple[str, ...] | None:
     """Syntax and cross-field check of `$.worker_profiles` (no profile snapshot I/O)."""
     if "worker_profiles" not in top:
@@ -1053,6 +1237,9 @@ def _load_worker_profiles(
         # A scan-only run may declare these and leave the family unselected: they stay unused.
         ("sqli_proof", private_sqlmap and not scan_only, "private_tools.sqlmap_sqli_scan"),
         ("file_download_proof", file_download and not scan_only, "file_download"),
+        # The oracle tool is registered for this profile only, so a selection without it
+        # could never use the declaration.
+        (ORACLE_PROFILE_ID, private_oracle, f"private_tools.{PENTEST_ORACLE_TOOL}"),
     )
     for profile_id, declared, field_name in needed:
         if declared and profile_id not in selected:
@@ -1071,6 +1258,43 @@ def unknown_selected_profile_ids(cfg: ExperimentConfig) -> tuple[str, ...]:
         return ()
     known = worker_profiles.load_snapshot().profiles
     return tuple(sorted(set(cfg.worker_profiles) - set(known)))
+
+
+def require_oracle_profile(cfg: ExperimentConfig) -> None:
+    """Refuse a pentest_oracle declaration when the profile it is registered for is missing."""
+    if cfg.private_oracle is None:
+        return
+    try:
+        known = worker_profiles.load_snapshot().profiles
+    except (OSError, ValueError) as exc:
+        raise ExperimentError(
+            f"{cfg.source}: $.private_tools.{PENTEST_ORACLE_TOOL}: "
+            f"cannot load worker profiles: {exc}"
+        ) from exc
+    if ORACLE_PROFILE_ID not in known:
+        raise ExperimentError(
+            f"{cfg.source}: $.private_tools.{PENTEST_ORACLE_TOOL}: "
+            f"worker profile {ORACLE_PROFILE_ID} is not installed"
+        )
+
+
+def require_ptai_install(cfg: ExperimentConfig) -> None:
+    """Once, before any worker starts: the configured interpreter has the pinned ptai.
+
+    Not part of `run-plan check`, which starts no process (design 9.3).
+    """
+    settings = cfg.oracle_settings()
+    if settings is None:
+        return
+    found, problem = installed_ptai_version(settings.python)
+    where = f"{cfg.source}: $.private_tools.{PENTEST_ORACLE_TOOL}"
+    if problem:
+        raise ExperimentError(f"{where}.python: cannot read the installed ptai version: {problem}")
+    if found != settings.ptai_version:
+        raise ExperimentError(
+            f"{where}.ptai_version: the interpreter has ptai {found!r}, "
+            f"not {settings.ptai_version!r}"
+        )
 
 
 # The coverage checks an experiment can declare, each with its only accepted value. BOLA is
@@ -1823,6 +2047,7 @@ def run_experiment(
     cfg = apply_coverage_checks(cfg)
     if cfg.xss_browser is not None:
         raise ExperimentError("xss_browser is UI-only; CLI run cannot bind a browser observer")
+    require_oracle_profile(cfg)
     cfg = apply_contract_checks(cfg)
     # The checklist PDF is read, pinned and parsed here, before any provider, directory, server
     # or thread exists. It adds no criteria: the settlement below is the same with or without it.
@@ -1955,6 +2180,12 @@ def run_experiment(
     if (sqlmap_approvals and not auto_approve_in_scope
             and (permission_reviewer is None or not permission_reviewer(sqlmap_approvals))):
         raise ExperimentError("private sqlmap approval was not granted")
+    oracle_approvals = cfg.oracle_approvals()
+    if (oracle_approvals and not auto_approve_in_scope
+            and (permission_reviewer is None or not permission_reviewer(oracle_approvals))):
+        raise ExperimentError("private pentest_oracle approval was not granted")
+    # The only child process before the run: nothing is created when it fails.
+    require_ptai_install(cfg)
     run_id = f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(
@@ -2020,7 +2251,9 @@ def run_experiment(
         base_config,
         loop=cfg.loop,
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
-        policy=PolicyConfig(allowed_hosts=hosts, approvals=sqlmap_approvals),
+        policy=PolicyConfig(
+            allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
+        ),
         log_dir=base_dir,
         file_download_profile=(
             cfg.file_download if cfg.scan_enabled("file_download_proof") else None
@@ -2035,6 +2268,8 @@ def run_experiment(
              cfg.private_sqlmap.timeout_s)
             if cfg.private_sqlmap is not None and cfg.scan_enabled("sqli_proof") else None
         ),
+        private_oracle=cfg.oracle_settings(),
+        llm_admission=cfg.llm_admission,
         # A scan-only selection is applied through spec metadata (scoped snapshot) instead.
         worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
         worker_auth_header=worker_auth,
@@ -2286,6 +2521,17 @@ def build_parser() -> argparse.ArgumentParser:
                   "심볼릭 링크·'..'·'~'는 거부; 환경 변수 없음)"),
         )
         p.add_argument("--out-dir", type=Path, help="output.dir 덮어쓰기(CWD 기준)")
+        p.add_argument(
+            "--llm-admission", choices=LLM_ADMISSION_MODES, default=None,
+            help=("검증기가 증명하지 않은 판정의 반영 방식 (JSON llm_admission보다 우선; "
+                  "private_tools.pentest_oracle 선언 시 JSON이나 이 옵션으로 명시; "
+                  "환경 변수 없음)"),
+        )
+        p.add_argument(
+            "--pentest-oracle-python", default=None, metavar="PATH",
+            help=("ptai가 설치된 Python 인터프리터의 절대 경로 (JSON "
+                  "private_tools.pentest_oracle.python보다 우선; PATH 탐색·'~'·환경 변수 없음)"),
+        )
         if name == "run":
             p.add_argument(
                 "--document", action="append", default=[], metavar="ID=PATH",
@@ -2357,8 +2603,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return CONFIG_ERROR_EXIT
     try:
-        cfg = load_experiment(args.config)
+        cfg = load_experiment(
+            args.config,
+            llm_admission=args.llm_admission,
+            pentest_oracle_python=args.pentest_oracle_python,
+        )
         if args.command == "check":
+            require_oracle_profile(cfg)
             _warn_unknown_worker_profiles(
                 cfg,
                 provider_file=args.provider_file,

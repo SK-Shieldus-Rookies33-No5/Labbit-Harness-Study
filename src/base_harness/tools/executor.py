@@ -194,6 +194,9 @@ class DefaultToolExecutor:
                 self.guard.refund_read_permission(decision.approval_ref)
                 if remaining is not None:
                     remaining += 1
+        if not decision.approval_ref and remaining is None and outcome.approval_ref:
+            # The handler asked the guard for the URL it resolved; keep what it consumed.
+            return outcome
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
         return replace(
             outcome,
@@ -208,6 +211,9 @@ class DefaultToolExecutor:
         elif isinstance(output, str):
             status, content = ToolStatus.OK, output
         elif isinstance(output, ToolOutput):
+            if output.policy_blocked:
+                # Denied by the guard inside the handler: nothing ran, nothing is carried.
+                return ToolResult(call.id, call.name, ToolStatus.BLOCKED, output.content)
             return ToolResult(
                 call.id,
                 call.name,
@@ -216,6 +222,8 @@ class DefaultToolExecutor:
                 findings=output.findings,
                 synthetic=output.synthetic,
                 verifier_artifact_sha256=output.verifier_artifact_sha256,
+                approval_ref=output.approval_ref,
+                approval_remaining=output.approval_remaining,
             )
         else:
             status = ToolStatus.ERROR
