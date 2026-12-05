@@ -1789,3 +1789,24 @@ def test_shipped_experiments_declare_planner_guidance_with_neutral_objectives(
     lowered = cfg.objective.lower()
     for phrase in forbidden_phrases:
         assert phrase.lower() not in lowered, (filename, phrase)
+
+
+def test_run_experiment_always_materializes_report_md(tmp_path):
+    cfg = load_experiment(write(tmp_path, BASE, "plain.json"))
+    result = run_experiment(
+        cfg, capture_model_exchanges=False, model=Scripted(), out_dir=tmp_path / "out"
+    )
+    report_md = result.run_dir / "report.md"
+    assert report_md.is_file()
+    assert result.reports.get("markdown") == str(report_md)
+    archived_md = RunDB(result.run_dir / "run.sqlite3").report(result.run_id, "markdown")
+    assert report_md.read_bytes() == archived_md
+
+    # Symlink target must be rejected fail-closed.
+    victim = tmp_path / "victim.md"
+    victim.write_text("keep", encoding="utf-8")
+    report_md.unlink()
+    report_md.symlink_to(victim)
+    with pytest.raises(ConfigError, match="symlink"):
+        exp._materialize_markdown_report(result.run_dir, result.run_id)
+    assert victim.read_text(encoding="utf-8") == "keep"

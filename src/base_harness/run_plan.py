@@ -1688,6 +1688,33 @@ def _review_permissions(
         return False
 
 
+def _materialize_markdown_report(run_dir: Path, run_id: str) -> Path | None:
+    """Write the published head Markdown report from run.sqlite3 to run_dir/report.md."""
+    db_path = run_dir / NAME
+    if not db_path.is_file():
+        return None
+    try:
+        markdown_bytes = RunDB(db_path).report(run_id, "markdown")
+    except (OSError, sqlite3.Error, KeyError, ValueError):
+        return None
+    target = run_dir / "report.md"
+    if target.is_symlink():
+        raise ConfigError(f"refusing to overwrite symlink: {target}")
+    tmp_path = run_dir / f".report.{os.getpid()}.{uuid4().hex[:8]}.md.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(markdown_bytes)
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return target
+
+
 def _run_lifecycle(
     manager: RunManager, spec: ObjectiveSpec, run_id: str, wait_timeout_s: float,
     documents: Mapping[str, bytes] | None = None,
@@ -2037,6 +2064,10 @@ def run_experiment(
         result = manager.get_result(run_id)
         outcome = result.objective_outcome if result is not None else None
         artifacts = manager.get_artifacts(run_id)
+        reports = dict(artifacts.get("reports", {}) or {})
+        markdown_path = _materialize_markdown_report(run_dir, run_id)
+        if markdown_path is not None:
+            reports["markdown"] = str(markdown_path)
         return ExperimentResult(
             run_id=run_id,
             run_dir=run_dir,
@@ -2046,7 +2077,7 @@ def run_experiment(
             stop_reason=result.stop_reason.value if result is not None else "",
             effective_config_path=effective_path,
             events_path=str(artifacts.get("events_path", "")),
-            reports=dict(artifacts.get("reports", {}) or {}),
+            reports=reports,
             target_base_url=base_url,
             settlement=result.settlement if result else None,
         )
@@ -2345,6 +2376,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"run_dir={result.run_dir}")
     print(f"effective_config={result.effective_config_path}")
     print(f"events={result.events_path}")
+    if markdown_report := result.reports.get("markdown"):
+        print(f"report_md={markdown_report}")
     return result.exit_code
 
 
