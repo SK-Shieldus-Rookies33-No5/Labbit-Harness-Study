@@ -273,6 +273,7 @@ from base_harness.verdict_tiers import (
     host_family_for_intent,
     policy_from_requirements,
     rebind_assessments,
+    rebind_sqlmap_scans,
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
@@ -4136,6 +4137,9 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
         error=text(result.error),
         # Masking is a host rewrite of the stored claim: carry each assessment's binding over.
         assessments=rebind_assessments(result.findings, findings, result.assessments),
+        verified_sqlmap_scans=rebind_sqlmap_scans(
+            result.findings, findings, result.verified_sqlmap_scans
+        ),
     )
 
 

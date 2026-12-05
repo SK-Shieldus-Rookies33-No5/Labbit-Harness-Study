@@ -1017,6 +1017,8 @@ class AgentLoop:
                 finding_index=len(state.findings),
                 verdict=finding.verdict,
                 evidence_call_ids=ids,
+                worker_run_id=state.run_id,
+                claim_digest=claim_digest(finding),
             )
         )
         return True

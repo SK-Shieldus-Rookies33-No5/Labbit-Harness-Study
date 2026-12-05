@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from base_harness import app as app_module
+from base_harness.app import _mask_worker_result
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.loop import AgentLoop
@@ -77,8 +78,10 @@ from base_harness.verdict_tiers import (
     VERIFIER_OUTCOME_UNATTESTED,
     VERIFIER_TOOLS,
     assess_finding,
+    claim_digest,
     policy_from_requirements,
     producer_kind_for,
+    rebind_sqlmap_scans,
     sqlmap_proof_accepted,
 )
 from base_harness.worker_profiles import (
@@ -294,7 +297,8 @@ def test_attested_scan_outcome_is_specialist_through_finalization(
     assert [ref.call_id for ref in finding.evidence] == [SCAN]
     assert SCAN in store.ids(WORKER) and len(store.ids(WORKER)) == 3  # h1 + two exchanges
     assert result.verified_sqlmap_scans == (
-        VerifiedSqlmapScan(TOOL, SCAN, 0, verdict, (SCAN,)),
+        VerifiedSqlmapScan(TOOL, SCAN, 0, verdict, (SCAN,), worker_run_id=WORKER,
+                           claim_digest=claim_digest(finding)),
     )
     (candidate,) = result.assessments
     assert (candidate.assurance_tier, candidate.reason_code, candidate.producer_tool,
@@ -387,8 +391,9 @@ def test_forged_specialist_candidate_without_the_host_record_is_review(tmp_path)
 # --------------------------------------------------------------------------- engine finalization
 
 
-def _proof(**changes) -> VerifiedSqlmapScan:
-    return replace(VerifiedSqlmapScan(TOOL, SCAN, 0, Verdict.FAIL, (SCAN,)), **changes)
+def _proofs(*changes: dict):
+    """The loop's own proof, changed once per given mapping (none: no proof at all)."""
+    return lambda proof: tuple(replace(proof, **change) for change in changes)
 
 
 def _without_scan_capture(artifact):
@@ -404,6 +409,21 @@ def _foreign_capture(artifact):
     })
 
 
+def _producer(value):
+    """Every stored capture names `value` as its producing call (None: names none)."""
+
+    def change(artifact):
+        return replace(artifact, masked_transactions={
+            key: (
+                {k: v for k, v in record.items() if k != "producer_call_id"}
+                if value is None else {**record, "producer_call_id": value}
+            )
+            for key, record in artifact.masked_transactions.items()
+        })
+
+    return change
+
+
 def _no_response(artifact):
     return replace(artifact, masked_transactions={
         **artifact.masked_transactions,
@@ -412,16 +432,24 @@ def _no_response(artifact):
 
 
 ENGINE_REJECTIONS = {
-    "missing_attestation": {"proofs": ()},
-    "verdict_mismatch_pass_proof": {"proofs": (_proof(verdict=Verdict.PASS),)},
-    "swapped_finding_index": {"proofs": (_proof(finding_index=1),)},
-    "another_verifier_call": {"proofs": (_proof(verifier_call_id="s2"),)},
-    "forged_proof_tool_name": {"proofs": (_proof(verifier_tool_name="sqli_verify"),)},
-    "empty_proof_evidence": {"proofs": (_proof(evidence_call_ids=()),)},
-    "other_proof_evidence": {"proofs": (_proof(evidence_call_ids=("h1",)),)},
-    "extra_proof_evidence": {"proofs": (_proof(evidence_call_ids=(SCAN, "h1")),)},
-    "two_proofs_for_one_finding": {"proofs": (_proof(), _proof())},
-    "call_reused_by_another_proof": {"proofs": (_proof(), _proof(finding_index=1))},
+    "missing_attestation": {"proofs": _proofs()},
+    "verdict_mismatch_pass_proof": {"proofs": _proofs({"verdict": Verdict.PASS})},
+    "swapped_finding_index": {"proofs": _proofs({"finding_index": 1})},
+    "another_verifier_call": {"proofs": _proofs({"verifier_call_id": "s2"})},
+    "forged_proof_tool_name": {"proofs": _proofs({"verifier_tool_name": "sqli_verify"})},
+    "empty_proof_evidence": {"proofs": _proofs({"evidence_call_ids": ()})},
+    "other_proof_evidence": {"proofs": _proofs({"evidence_call_ids": ("h1",)})},
+    "extra_proof_evidence": {"proofs": _proofs({"evidence_call_ids": (SCAN, "h1")})},
+    "two_proofs_for_one_finding": {"proofs": _proofs({}, {})},
+    "call_reused_by_another_proof": {"proofs": _proofs({}, {"finding_index": 1})},
+    "proof_of_another_worker": {"proofs": _proofs({"worker_run_id": "worker-2"})},
+    "proof_without_a_worker": {"proofs": _proofs({"worker_run_id": ""})},
+    "proof_of_another_claim": {"proofs": _proofs({"claim_digest": "0" * 64})},
+    "proof_without_a_claim": {"proofs": _proofs({"claim_digest": ""})},
+    # The stored capture must name the attested scan call as its producer.
+    "capture_names_no_producer": {"change": _producer(None)},
+    "capture_names_another_producer": {"change": _producer("s2")},
+    "capture_names_an_empty_producer": {"change": _producer("")},
     "missing_snapshot_transaction": {"change": _without_scan_capture},
     "snapshot_of_another_worker": {"change": _foreign_capture},
     "snapshot_without_response": {"change": _no_response},
@@ -449,7 +477,8 @@ def test_finalization_rejects_a_proof_that_does_not_match_this_occurrence(
 
     spec = ENGINE_REJECTIONS[case]
     if "proofs" in spec:
-        result = replace(result, verified_sqlmap_scans=spec["proofs"])
+        (proof,) = result.verified_sqlmap_scans
+        result = replace(result, verified_sqlmap_scans=spec["proofs"](proof))
     artifact = _artifact(
         result, store,
         **{key: spec[key] for key in ("activities", "with_summary") if key in spec},
@@ -469,6 +498,66 @@ def test_finalization_rejects_a_proof_that_does_not_match_this_occurrence(
     tally = assurance_tally(_engine_result(acc, artifact, (row,)))
     assert tally["verifier_confirmed_findings"] == 0 and tally["llm_assessed_failures"] == 0
     assert tally["by_assurance"]["unassessed"]["REVIEW"] == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"target": "http://127.0.0.1:9/admin?id=1"},
+    {"confirmed_impact": "dumped the users table"},
+    {"evidence": (EvidenceRef(SCAN, "note", "/response/body/text", "another quote"),)},
+], ids=["target", "confirmed_impact", "evidence_quote"])
+def test_claim_changed_together_with_its_candidate_digest_is_review(tmp_path, change) -> None:
+    """The reviewed failure (Astra, df082a5): the finding's target was changed after the scan
+    and the candidate digest updated to match; proof, activity and captures were the scan's
+    own, and the new target was published as FAIL / specialist_verifier."""
+    result, _, store = _run_loop(tmp_path, "FAIL")
+    (finding,), (candidate,), (proof,) = (
+        result.findings, result.assessments, result.verified_sqlmap_scans)
+    changed = replace(finding, **change)
+    assert claim_digest(changed) != claim_digest(finding) == proof.claim_digest
+    forged = replace(
+        result, findings=(changed,),
+        assessments=(replace(candidate, claim_digest=claim_digest(changed)),),
+    )
+    assert forged.verified_sqlmap_scans == (proof,)  # the loop's record, untouched
+    acc, (row,) = _finalized(_artifact(forged, store))
+    assert row.finding.verdict is Verdict.REVIEW
+    assert (row.assessment.assurance_tier, row.assessment.reason_code,
+            row.assessment.proposed_verdict) == ("unassessed", VERIFIER_OUTCOME_UNATTESTED,
+                                                 "FAIL")
+    # Every other part of the proof still matched: the snapshot is this worker's scan capture.
+    (snap,) = acc.snapshots
+    assert (snap.transaction_id, snap.finding_target) == (SCAN, changed.target)
+    assert snap.masked_transaction["producer_call_id"] == proof.verifier_call_id
+    # Paired allow case: the unchanged claim of the same run keeps its tier.
+    _, (kept,) = _finalized(_artifact(result, store))
+    assert (kept.finding.verdict, kept.assessment.assurance_tier) == (
+        Verdict.FAIL, "specialist_verifier")
+
+
+def test_secret_masking_carries_the_proof_binding_and_nothing_else_does(tmp_path) -> None:
+    """The host's own masking rewrites the stored claim; the loop's proof follows it."""
+    result, _, store = _run_loop(tmp_path, "FAIL")
+    (finding,), (proof,) = result.findings, result.verified_sqlmap_scans
+    masked = _mask_worker_result(result, ("one row",))  # the cited quote holds the secret
+    (stored,), (rebound,) = masked.findings, masked.verified_sqlmap_scans
+    assert "one row" not in stored.evidence[0].quote
+    assert claim_digest(stored) != claim_digest(finding)
+    assert rebound == replace(proof, claim_digest=claim_digest(stored))
+    _, (row,) = _finalized(_artifact(masked, store))
+    assert (row.finding.verdict, row.assessment.assurance_tier) == (
+        Verdict.FAIL, "specialist_verifier")
+
+    # A proof that was not bound to the original finding is not rebound by masking.
+    unbound = replace(result, verified_sqlmap_scans=(replace(proof, claim_digest="0" * 64),))
+    assert _mask_worker_result(unbound, ("one row",)).verified_sqlmap_scans == (
+        replace(proof, claim_digest="0" * 64),
+    )
+    assert rebind_sqlmap_scans(
+        (finding,), (stored,), (replace(proof, finding_index=1),)
+    ) == (replace(proof, finding_index=1),)
+    _, (row,) = _finalized(_artifact(_mask_worker_result(unbound, ("one row",)), store))
+    assert (row.finding.verdict, row.assessment.reason_code) == (
+        Verdict.REVIEW, VERIFIER_OUTCOME_UNATTESTED)
 
 
 def test_proof_is_bound_to_the_claim_and_to_the_candidate(tmp_path) -> None:
@@ -497,6 +586,13 @@ def test_proof_is_bound_to_the_claim_and_to_the_candidate(tmp_path) -> None:
     assert not sqlmap_proof_accepted(artifact, 0, candidate, (), calls)
     assert not sqlmap_proof_accepted(artifact, 0, candidate, acc.snapshots, {SCAN: "sqli_verify"})
     assert not sqlmap_proof_accepted(artifact, 0, candidate, acc.snapshots, None)
+    # A capture that names another producing call, or none, does not back the verdict.
+    for producer in ({"producer_call_id": "s2"}, {}):
+        renamed = tuple(replace(snap, masked_transaction={
+            **{k: v for k, v in snap.masked_transaction.items() if k != "producer_call_id"},
+            **producer,
+        }) for snap in acc.snapshots)
+        assert not sqlmap_proof_accepted(artifact, 0, candidate, renamed, calls)
     # A snapshot of another finding (check or target) does not back this one.
     foreign = tuple(replace(snap, finding_target="http://other.test/") for snap in acc.snapshots)
     assert not sqlmap_proof_accepted(artifact, 0, candidate, foreign, calls)

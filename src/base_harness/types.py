@@ -366,6 +366,11 @@ class VerifiedSqlmapScan:
     finding_index: int
     verdict: Verdict
     evidence_call_ids: tuple[str, ...]
+    # The occurrence the loop attested: its worker and the canonical claim
+    # (verdict_tiers.claim_digest) of the finding the handler returned. Only the host's own
+    # secret masking may carry the digest over (verdict_tiers.rebind_sqlmap_scans).
+    worker_run_id: str
+    claim_digest: str
 
 
 @dataclass(frozen=True, slots=True)
