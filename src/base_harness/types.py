@@ -403,7 +403,15 @@ PRODUCER_KINDS: tuple[str, ...] = (
 ASSURANCE_NOT_RECORDED = "not_recorded"
 SPECIALIST_FAMILIES: tuple[str, ...] = ("bola", "file_download", "sqli", "xss")
 JUDGE_MODES: tuple[str, ...] = ("disabled", "post_collection", "offline")
-LLM_ADMISSION_MODES: tuple[str, ...] = ("admit", "review_only")
+# The published policy version of each LLM admission mode. This table is the only place a mode
+# is mapped to its version; both strings are recorded in reports (compatibility contract).
+ASSURANCE_POLICY_VERSION = "assurance-1"
+STRICT_ASSURANCE_POLICY_VERSION = "assurance-2"
+POLICY_VERSION_BY_ADMISSION: Mapping[str, str] = MappingProxyType({
+    "admit": ASSURANCE_POLICY_VERSION,
+    "review_only": STRICT_ASSURANCE_POLICY_VERSION,
+})
+LLM_ADMISSION_MODES: tuple[str, ...] = tuple(POLICY_VERSION_BY_ADMISSION)
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,7 +458,7 @@ class FindingAssessment:
 class AssurancePolicy:
     """Admission policy frozen with a run and published with its report."""
 
-    policy_version: str = "assurance-1"
+    policy_version: str = ASSURANCE_POLICY_VERSION
     reserved_families: tuple[str, ...] = ()
     contract_mode: bool = False
     judge_mode: str = "disabled"
@@ -465,7 +473,7 @@ class AssurancePolicy:
             raise ValueError(f"unknown judge mode: {self.judge_mode!r}")
         if self.llm_admission not in LLM_ADMISSION_MODES:
             raise ValueError(f"unknown LLM admission mode: {self.llm_admission!r}")
-        expected = "assurance-2" if self.llm_admission == "review_only" else "assurance-1"
+        expected = POLICY_VERSION_BY_ADMISSION[self.llm_admission]
         if self.policy_version != expected:
             raise ValueError(f"{self.llm_admission!r} requires policy version {expected!r}")
 
@@ -476,7 +484,7 @@ class AssurancePolicy:
             "contract_mode": self.contract_mode,
             "judge_mode": self.judge_mode,
         }
-        if self.policy_version == "assurance-2":
+        if self.policy_version == STRICT_ASSURANCE_POLICY_VERSION:
             fields["llm_admission"] = self.llm_admission
         return fields
 

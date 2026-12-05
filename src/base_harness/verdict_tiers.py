@@ -37,8 +37,11 @@ from urllib.parse import parse_qsl, urlsplit
 from base_harness.contracts import PRODUCER_NOT_ADMITTED, worker_verdict_admitted
 from base_harness.types import (
     ASSURANCE_NOT_RECORDED,
+    ASSURANCE_POLICY_VERSION,
     ASSURANCE_TIERS,
+    POLICY_VERSION_BY_ADMISSION,
     SPECIALIST_FAMILIES,
+    STRICT_ASSURANCE_POLICY_VERSION,
     AssurancePolicy,
     Finding,
     FindingAssessment,
@@ -52,7 +55,7 @@ from base_harness.worker_profiles import (
     VerifierRequirements,
 )
 
-POLICY_VERSION = "assurance-1"
+POLICY_VERSION = ASSURANCE_POLICY_VERSION
 
 # Host reason codes. Admitted rows carry `VERIFIER_ATTESTED` or `EVIDENCE_ADMITTED`; a REVIEW from
 # the producer keeps the producer's own code (or `PRODUCER_REVIEW` when it gave none).
@@ -264,7 +267,8 @@ def policy_from_requirements(
 ) -> AssurancePolicy:
     """The run's frozen policy: a family is reserved when its verifier gate is on."""
     return AssurancePolicy(
-        policy_version="assurance-2" if llm_admission == "review_only" else POLICY_VERSION,
+        # An unknown mode keeps the default version and is refused by AssurancePolicy itself.
+        policy_version=POLICY_VERSION_BY_ADMISSION.get(llm_admission, POLICY_VERSION),
         reserved_families=tuple(
             family for family in VERIFIER_GATES if getattr(requirements, family)
         ),
@@ -769,6 +773,9 @@ def assess_finding(
     if policy.contract_mode and not worker_verdict_admitted(producer_tool):
         return review(PRODUCER_NOT_ADMITTED)
 
+    # 4b. Strict Mode: a PASS/FAIL of a producer that is not a verifier is not admitted. It sits
+    # after 3 and 4 so their more specific reasons are kept, and before 5 and 6, the only steps
+    # that could admit the claim as llm_assessed. The proposal stays in `proposed_verdict`.
     if policy.llm_admission == "review_only":
         return review(LLM_VERDICT_NOT_ADMITTED)
 
@@ -1499,7 +1506,7 @@ def validate_public_assurance(
     if not isinstance(policy, Mapping):
         raise ValueError("invalid assurance policy")
     keys = {"policy_version", "reserved_families", "contract_mode", "judge_mode"}
-    if policy.get("policy_version") == "assurance-2":
+    if policy.get("policy_version") == STRICT_ASSURANCE_POLICY_VERSION:
         keys.add("llm_admission")
     if set(policy) != keys:
         raise ValueError("invalid assurance policy")
