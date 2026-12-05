@@ -1,6 +1,6 @@
 # experiments/ — 실험 설정(입력 전용)
 
-수정 일시: 2026-12-04 10:30 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:12 KST (UTC+09:00)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
@@ -36,7 +36,8 @@
 | `coverage_checks` | | 커버리지 정산 선언. 받는 값은 `{"bola": {"methods": ["GET"]}}` 하나다(아래 「커버리지 점검 선언」) |
 | `worker_profiles` | | 이 실행이 쓸 워커 프로필 ID 목록. 두 가지로 쓰인다. (1) `general`을 포함하면(예: `["general", "sqli_proof"]`) 플래너에 실리는 프로필 카드와 `profile_id` 허용 값만 이 목록으로 줄어든다. (2) `general` 없이 점검 프로필(`xss_proof`, `sqli_proof`, `bola_idor`, `file_download_proof`)만 1~4개 적으면 스캔 전용 실행이 된다: 선택한 점검의 프로필과 도구만 실리고, 목표에 "선택한 점검만 수행" 문장이 덧붙으며, 선택한 점검마다 스캔 도구 결과가 있어야 완료된다. `coverage_checks.bola`는 `bola_idor`를 목록에 요구한다. `general`을 포함한 목록에서는 `private_tools.sqlmap_sqli_scan`이 `sqli_proof`, `file_download`가 `file_download_proof`, `worker_profile_provider_files`의 키가 그 프로필을 요구한다. 생략하면 모든 프로필을 쓴다. 이전 이름 `scan_profiles`는 읽을 때만 같은 뜻으로 받아들이고, 둘을 함께 쓰면 오류다 |
 | `planner_guidance` | | 반복 플래너에 명시적으로 주입할 도메인 가이드 목록(`["bola"]`, `["xss"]`, `["sqli"]`, `["file_download"]` 중 중복 없는 1개 이상). 스캔 전용 선택과 구조 설정(`coverage_checks.bola`, `file_download`, XSS 실행 목표) 밖에서 첫 라운드부터 해당 `*_guidance`와 `messages[0]` 도메인 절차를 싣는 유일한 방법이다. `objective` 문구는 읽지 않으므로 취약점 이름·부정("SQLi 제외")·프로필 ID를 적어도 가이드가 켜지거나 꺼지지 않는다. 가이드는 그 도메인의 전문 프로필(`bola_idor`, `xss_proof`, `sqli_proof`, `file_download_proof`)을 배정할 수 있는 실행에만 실린다 |
-| `private_tools` | | 선택한 실험에서만 `sqlmap_sqli_scan`을 SQLi proof 워커에 제공. `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
+| `private_tools` | | 선택한 실험에서만 비공개 호스트 도구를 제공. `sqlmap_sqli_scan`(SQLi proof 워커용): `executable`, 대상 출처의 `approval_url`, `methods`(GET/POST), `max_requests`(1–100), `timeout_s`(≤600), `max_calls`(1–10)를 지정. `pentest_oracle`(`pentest_oracle` 프로필 워커용): 아래 「호스트 오라클 선언」. 둘을 함께 적을 수 있다. 실행 시 자동 승인 옵션 또는 대화형 승인이 필요 |
+| `llm_admission` | | 검증기가 증명하지 않은 모델 판정을 어떻게 게시할지. `"admit"`(생략 시와 같은 기존 동작, `assurance-1`) 또는 `"review_only"`(`PASS`/`FAIL`을 `REVIEW`로 게시하고 제안 판정을 남김, `assurance-2`). `private_tools.pentest_oracle`을 선언한 실험은 반드시 적는다. CLI `--llm-admission`이 덮어쓴다. 환경 변수는 없다 |
 | `output` | | `{"dir": ...}` 산출물 기준. 기본 `runs/experiments/<name>` (실행 CWD 기준) |
 
 **대상**: 하네스는 대상을 **띄우지 않는다**(데모 서버·가짜 모드 없음). `local-baseline.json`의 `http://127.0.0.1:8080/`는
@@ -196,6 +197,42 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 | PASS `PATH_BLOCKED_IN_TESTED_SCOPE` | 운영자가 `TraversalCase` 를 준 다른 평가기에서만 | 실험 설정 경로로는 도달하지 않음 |
 
 따라서 이 기준은 취약한 대상에서만 달성되고 "0건 달성"은 불가능하다(`coverage_file_download` 장부의 몫). `bank-file-download-basalt.json`·`-spark.json` 은 운영자 결정 전까지 그대로 둔다(본판에 맞추면 실행 범위·기준·비교 가능성이 바뀐다).
+
+### 호스트 오라클 선언 (`private_tools.pentest_oracle`)
+
+운영자가 이 선언을 적은 실험에서만 `pentest_oracle` 프로필의 워커가 `pentest_oracle` 도구를 받는다. 워커는 기록된 요청의 호출 ID, 파라미터, 종류만 주고 호스트가 요청을 다시 만들어 보내고 판정한다. 공개 문자열은 [README의 계약 표](../README.md#호스트-오라클-검증-계약-pentest_oracle), 설계는 [상세 설계 9장](../docs/engineering/pentest-ai-detailed-design.md#9-설정-스키마)에 있다.
+
+```json
+{
+  "llm_admission": "review_only",
+  "private_tools": {
+    "pentest_oracle": {
+      "python": "/opt/ptai-venv/bin/python",
+      "ptai_version": "1.6.2",
+      "approval_url": "http://127.0.0.1:8080/*",
+      "bundles": ["xss", "redirect"]
+    }
+  }
+}
+```
+
+| 필드 | 필수 | 값 |
+|---|---|---|
+| `python` | ✓ | `ptai`가 설치된 Python 인터프리터의 절대 경로. 적힌 그대로 쓴다(`PATH` 탐색, `~`, 변수 확장 없음). 실행 가능한 일반 파일이어야 한다. CLI `--pentest-oracle-python`이 덮어쓴다 |
+| `ptai_version` | ✓ | `"1.6.2"`만 받는다 |
+| `approval_url` | ✓ | 승인할 대상 출처의 URL 패턴. `target.allowed_hosts` 안이어야 한다 |
+| `bundles` | ✓ | `sqli`(종류 `sqli`), `xss`(`reflection`), `redirect`(`open_redirect`), `injection`(`ssti`) 중 1개 이상 |
+| `methods` | | `["GET"]`만 받는다(기본값) |
+| `intensity` | | `"normal"`(기본) 또는 `"safe"`. 반복 횟수를 정한다 |
+| `max_requests` | | 호출 1회의 요청 상한(기준 재전송 포함), 1–100, 기본 40. 켠 종류가 신호 없이 끝까지 도는 데 필요한 수보다 작으면 설정 오류다 |
+| `timeout_s` | | 호출 1회 전체의 시간 상한, 10–600, 기본 120 |
+| `max_calls` | | 이 실행에서 승인하는 오라클 호출 수, 1–50, 기본 5 |
+
+- **함께 지켜야 하는 것:** `llm_admission`을 적는다(JSON 또는 CLI). `worker_profiles`를 적었다면 `pentest_oracle`을 포함한다. 프로필 파일이 없는 저장소에서는 `check`가 거부한다.
+- **`check`와 `run`의 차이:** `run-plan check`는 선언과 파일만 보고 프로세스를 시작하지 않는다. `run`은 실행 폴더를 만들기 전에 그 인터프리터로 `ptai` 버전을 한 번 조회하고(10초 한도), 다르거나 조회에 실패하면 요청이 나가기 전에 설정 오류로 끝난다.
+- **기록:** `experiment.effective.json`에 `private_tools.pentest_oracle`과 `llm_admission`이 선언한 경우에만 남는다. 호출별 비공개 산출물은 `<run_dir>/oracle/<worker_run_id>/<call_id>/`에 생긴다.
+- **UI 작업:** Artex 작업 요청으로는 이 선언을 추가하거나 바꿀 수 없다. 실험 파일에 적힌 선언은 다른 편집에서 보존되고 요약에는 인터프리터 경로 없이 보인다.
+- **한계:** GET 요청의 쿼리 파라미터 하나, 네 종류뿐이다. `sqli`는 신호가 없어도 `PASS`가 아니라 `REVIEW`다. 나머지 세 종류의 `PASS`는 그 요청·그 입력에 한정된 결과이고 체크리스트 항목을 `PASS`로 만들지 않는다. 설치된 `ptai`로 돌린 검증 기록은 아직 없다.
 
 ### 필수 작업 종료 검토 (`required_work`, 지원 중단)
 

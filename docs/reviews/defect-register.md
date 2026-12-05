@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-03 10:07 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:12 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -450,6 +450,21 @@
 - **수정:** 두 문서에 빠진 단계와 금지문을 넣었다(CHANGELOG 12월 3일 절). 플래너 쪽 같은 내용은 `prompts/planner/xss_guidance.md` 에 있다.
 - **검증:** `tests/test_worker_prompt_layers.py` 의 레이어 해시·길이를 갱신했다. `xss_proof` 정적 프롬프트가 5,608 → 5,995 토큰이 되어 상한을 5,900 → 6,100 으로 올렸다. `general` 은 9,042 토큰으로 기존 상한 9,120 안이다. 실제 브라우저·대상 실행은 하지 않았다.
 - **남은 일:** 스킬의 "`expanded` 는 작업에 지정될 때만"은 플래너 원문보다 엄격하지만 안전 쪽이라 그대로 뒀다. 저장형 POST 의 원상 복구 호출 예산(엔진 최소 7단계·6회에 복구 호출이 없음, 보고서 M4)과 원시 POST 기준선의 호출 수 불일치(M5)는 고치지 않았다.
+
+### 12월 5일 — `pentest_oracle` 호스트 오라클 통합(Phase 1·2) 검증 기록
+
+브랜치 `ctype-lab/pentest-ai-oracle`(`main@70f56db`에서 분기, 병합 전)에 [상세 설계](../engineering/pentest-ai-detailed-design.md) 14절의 1~9단계를 구현했다. 결함 수정이 아니라 새 기능의 검증 범위 기록이다. 커밋별 내용, 인수 기준별 근거, 설계와 다르게 구현한 곳은 그 문서의 16.2절에 있다.
+
+- **누가 무엇을 만들고 누가 읽는가:** 워커(모델)는 기록된 요청의 호출 ID와 파라미터, 종류만 준다. 호스트 어댑터가 요청을 다시 만들어 게이트웨이로 보내고, 게이트웨이가 워커의 `TransactionStore`에 기록하며, `oracle/verdict.py`가 그 기록으로 판정한다. 루프가 신뢰한 도구 객체의 결과에 증명을 발급하고 엔진이 최종화 때 다시 확인해 `specialist_verifier`로 게시한다. 검토자는 공개 보고서를, 운영자는 `<run_dir>/oracle/`의 비공개 산출물을 읽는다.
+- **실행 명령·환경:** Linux, Python 3.12. `PYTHONPATH=<작업 트리>/src <base-harness>/.venv/bin/pytest -p no:cacheprovider -n auto tests` (12월 5일, `72eb81f` 기준).
+- **관찰 결과:** 전체 8582 통과, 20 실패, 21 건너뜀. 실패 20건은 작업 시작 때 측정한 기준 실패와 이름이 같고 새 실패는 없다. `tests/test_oracle_*.py` 12개 파일 432건 통과. `tests/test_architecture.py`는 37 통과, 6 실패(기준과 같음)이고 허용 밖 의존 간선 28개에 추가 0건, `config.py` 밖 환경 읽기 모듈은 그대로 `ui_document_analysis.py` 하나다.
+- **실제 SQLite로 본 것:** 오라클 `FAIL`이 있는 실행을 하네스·프록시·최종화까지 돌린 뒤 닫힌 `run.sqlite3`를 다른 폴더로 복사해 열었다. 게시된 JSON 바이트가 결과에서 만든 보고서와 같고, 체크리스트를 묶은 실행은 해당 항목 행이 `FAIL` / `specialist_verifier`로 복원된다(`tests/test_oracle_wiring.py`, `tests/test_oracle_checklist.py`). `assurance-2` 정책의 저장·복원은 `tests/test_strict_mode.py`에 있다.
+- **읽기 측 호환 변화(2단계 구현 검토 P2-4):** `validate_public_assurance`는 전에는 비어 있지 않은 임의의 `policy_version`을 받았고 지금은 `assurance-1`과 `assurance-2`만 받는다. 기록기는 `assurance-1`만 써 왔으므로 하네스가 만든 기존 아카이브는 그대로 읽힌다. 다른 값을 손으로 넣은 문서는 조회 오류가 된다.
+- **기존 실행에서 달라지는 것:** 체크리스트를 묶었고 `sqlmap_sqli_scan`의 `FAIL`이 있는 실행은 SQL Injection 항목이 `REVIEW`에서 `FAIL`로 바뀐다(`checklist-binding-v2`, 의도한 변화). 이미 게시된 리비전의 바이트는 바뀌지 않고, 복원한 결과에서 매트릭스를 다시 계산할 때 달라진다. 선언하지 않은 실행의 공개 바이트와 플래너·워커 메시지는 그대로다. 다만 플래너 `messages[0]`에는 `pentest_oracle` 선택 카드 한 장이 모든 실행에 더해진다(`worker_profiles`로 줄인 실행 제외).
+- **관찰했고 고치지 않은 것:** 엔진 최종화가 호스트 검증기 발견 항목의 `derived_scope`를 비워, 체크리스트 관련 증거에 `verifier: GET …` 범위 문장이 없다(`sqlmap_sqli_scan`도 같다). 발견 항목 ID와 스냅샷 참조는 남는다. 최종화의 증거 규칙을 바꾸는 일이라 따로 설계해야 한다.
+- **미검증 범위:** 설치된 `ptai` 1.6.2(인터프리터와 러너의 판단은 테스트 대역이다), 실제 모델 제공자(프롬프트·카드·지침은 스크립트 모델만 읽었다), 실제 대상과 WAF, 프록시의 `permission_reviewer` 경로, 휠 빌드, Artex 화면. 거부 뒤 워커가 다른 후보를 이어 처리하는 흐름도 테스트하지 않았다.
+- **검토 상태:** 구현 검토는 2단계(`0a09bba`, Claude Opus 5.5, `task_2f8ed59135df`, APPROVE)만 받았다. 나머지 단계와 승인 감사 기록의 해결 방식(`ToolOutput.approval_ref`, `approval_remaining`, `policy_blocked`)은 **구현 검토 전**이다.
+- **가끔 실패하는 테스트(미해결):** `tests/test_proxy.py::test_read_proxy_rejects_wrong_auth_and_duplicate_call_before_upstream[None]`이 `409`를 기대한 자리에서 `403`을 받는다. 단독 12회씩에서 손대지 않은 `main@70f56db` 작업 트리 1회, 이 브랜치 2회 실패했다. 전체 실행에서 걸리면 실패 수가 21건으로 보인다. 이 구현이 건드리지 않은 테스트이고 원인은 조사하지 않았다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 

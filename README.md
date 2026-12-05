@@ -628,6 +628,24 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 
 오프라인 평가 초기화는 `runs.version=reviewed-evidence-v1`, 고정 원본 종료 사실과 초기 평가 상태, 공개 증거 사본 및 `reviewed_evidence_manifest`의 첫 수락을 한 SQLite 커밋으로 기록한다. 가져온 공개 거래의 고정 `traffic_entries.source` 값은 `assessment`다. 거래 행의 `run_id`는 평가에 귀속하며 마스킹된 거래 JSON의 `run_id`와 인용의 워커·거래 키는 원본 귀속을 보존한다. [평가 초기화 저장 계약](docs/engineering/settlement-assessment-design.md#초기화-예약과-공개-경계)
 
+### 호스트 오라클 검증 계약 (`pentest_oracle`)
+
+운영자가 실험 JSON에 `private_tools.pentest_oracle`을 적은 실행에서만 쓰인다. 워커(모델)는 기록된 요청의 호출 ID, 파라미터 이름·위치, 오라클 종류만 주고, 호스트(`tools/builtin/oracle/`)가 요청을 다시 만들어 보내고 판정한다. 아래 문자열은 공개 `run.sqlite3`와 보고서, 실행 폴더의 비공개 산출물에 그대로 남는다. 설계와 검증 기록은 [상세 설계](docs/engineering/pentest-ai-detailed-design.md)에 있다. 설치된 `ptai`와 실제 모델로 검증한 적은 아직 없다.
+
+| 계약 | 값 | 누가 쓰고 누가 읽는가 |
+|---|---|---|
+| 도구·프로필 | 도구 `pentest_oracle`, 프로필 `pentest_oracle`(공개 도구는 `http_request`뿐이고 `report_finding`이 없다) | `worker_profiles.HOST_VERIFIER_TOOLS`가 도구와 프로필, 결정할 수 있는 `check`를 묶는다. 앱이 이 프로필이고 호출 예산이 남은 워커에만 도구를 등록한다 |
+| 종류와 `Finding.check` | `sqli` → `sqli`, `reflection` → `unescaped_reflection`, `open_redirect` → `open_redirect`, `ssti` → `ssti`. 번들 `sqli`, `xss`, `redirect`, `injection` | `oracle/catalog.py`. 워커는 켠 번들의 종류만 `oracle_kind`로 고를 수 있다 |
+| 판정과 사유 코드 | `FAIL` `ORACLE_VERIFIED` · `PASS` `NO_ORACLE_SIGNAL_IN_SCOPE`(`limitations` 필수) · `REVIEW`의 사유는 `<분류>:<세부 코드>` 형식이다. 분류는 `NOT_OBSERVABLE`, `BLOCKED_BY_WAF`, `UNVERIFIED_CANDIDATE` 중 하나이고 세부 코드는 `ORACLE_NO_SIGNAL`, `ATTACK_BLOCKED`, `ORACLE_TIMEOUT`, `BASELINE_NOT_REPRODUCED` 등이다. `sqli`는 신호가 없어도 `PASS`가 아니라 `REVIEW`다 | `oracle/verdict.py`가 호스트 기록으로 정한다. 러너의 주장만으로는 `FAIL`도 `PASS`도 나오지 않는다. 검토자는 보고서의 발견 항목에서 읽는다 |
+| 증명과 등급 | `specialist_verifier` / `VERIFIER_ATTESTED`. 증명 객체(`HostVerifierAttestation`)와 산출물 지문은 공개 문서에 없다 | 루프가 신뢰한 도구 객체의 결과에만 증명을 발급하고 엔진이 최종화 때 다시 확인한다. `sqlmap_sqli_scan`과 같은 경로다 |
+| 승인과 거부 | 승인 참조 `EXPERIMENT-ORACLE-GET`(호출 1회에 1건 소비). 거부는 도구 상태 `blocked`, 이벤트 `policy_block`, 본문이 `ORACLE_NOT_APPROVED: <CODE>: `로 시작한다. 소비는 `approval_used` 이벤트에 남는다 | `run_plan`이 `approval_url`과 `max_calls`로 승인을 만들고 운영자가 실행 시작 때 승인한다. 어댑터가 `PolicyGuard`로 소비하고 `ToolOutput.approval_ref`, `approval_remaining`, `policy_blocked`로 실행기에 알린다 |
+| 호출별 증거 ID | 기준 재전송 `<call_id>`, 오라클 요청 `<call_id>.http.NNNN`. 역할 `baseline_replay`, `oracle_request` | 게이트웨이가 워커의 `TransactionStore`에 기록한다. 프록시를 켠 실행은 `TrafficStore`에도 같은 ID가 남는다 |
+| 비공개 산출물 | `<run_dir>/oracle/<worker_run_id>/<call_id>/manifest.json`(`base-harness-oracle-1`), `FAIL`일 때만 `capsule.portable.json` | 어댑터가 쓴다. 운영자가 실행 폴더에서 읽는다. 인증 문맥의 쿠키·토큰 값은 들어가지 않는다 |
+| 모델 판정 반영 | `llm_admission`: `admit`(`assurance-1`, 기존 동작) 또는 `review_only`(`assurance-2`). `review_only`에서 검증기가 증명하지 않은 `PASS`/`FAIL`은 `REVIEW` / `unassessed` / `LLM_VERDICT_NOT_ADMITTED`로 게시되고 `proposed_verdict`가 남는다 | 운영자가 실험 JSON 또는 `--llm-admission`으로 정한다. `private_tools.pentest_oracle`을 선언하면 반드시 적어야 한다. `verdict_tiers`가 적용하고 공개 `assurance_policy`에 기록된다 |
+| 체크리스트 귀속 | `binding_version` `checklist-binding-v2`. 호스트 검증 도구가 증명한 `FAIL`만 항목을 `FAIL`로 만든다: `sqli` → SQL Injection 항목, `open_redirect` → 리다이렉트 항목, `ssti` → 템플릿 인젝션 항목. `unescaped_reflection`과 모든 `PASS`는 관련 증거로만 보인다 | `report/checklist_matrix.verifier_attributions`가 보고서를 만들 때 계산한다. 정산과 종료 코드에는 쓰이지 않는다 |
+| 설정 오류 | `run-plan check`는 프로세스를 시작하지 않고 선언만 검사한다. `run`은 실행 폴더를 만들기 전에 인터프리터의 `ptai` 버전(`1.6.2` 고정)을 확인한다. UI 작업 오류 코드 `oracle_approval_denied`(403), `pentest_oracle_unavailable`(422) | `run_plan`, `ui_jobs`. 환경 변수는 어떤 값도 바꾸지 않는다 |
+| 플래너 입력 | 목표 메타데이터 `oracle_kinds`가 있는 실행의 라운드 페이로드에만 `oracle_guidance`가 붙는다. `messages[0]`에는 선택 카드 한 장만 늘어난다 | `run_plan`/`ui_jobs`가 켠 종류로 메타데이터를 만들고 `planner/iterative.py`가 읽는다. 키 자체는 모델에게 보이지 않는다 |
+
 ### 커버리지 정산 계약 (1a단계)
 
 정산(`src/base_harness/settlement.py`)이 읽고 공개 `run.sqlite3`·보고서에 그대로 남는 문자열이다. 1a단계는 계약만 넣었고, 장부를 계산하는 엔진 코드와 선언 필드는 아래 1b단계 표가 더했다(BOLA 읽기만). 장부를 계산하는 코드가 없는 점검(`xss`·`sqli`·`file_download`)은 범위 문법이 받지 않는다. [결함 원장](docs/reviews/defect-register.md)의 12월 3일 `required_work` 항목에 범위와 검증 기록이 있다.

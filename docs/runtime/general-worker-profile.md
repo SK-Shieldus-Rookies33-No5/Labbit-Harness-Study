@@ -1,5 +1,5 @@
 # 범용 워커 프로필
-수정 일시: 2026-11-27 15:38 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:12 KST (UTC+09:00)
 
 [`WorkerProfile.general()`](../../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
 
@@ -64,3 +64,19 @@ getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/a
 `profiles/workers/bola_idor.json`의 `profile_id="bola_idor"`는 객체 수준 인가 점검에 쓰는 프로필이다. 독립 계획과 반복 계획의 스키마에 자동으로 나타나며, 두 플래너의 지시는 BOLA/IDOR intent에 이 ID를 선택하도록 안내한다. `skills/bola_idor/SKILL.md`에는 두 계정의 객체 소유·위임 근거, 연속된 기준·교차 요청, 도구 사용, REVIEW 판정 한계를 포함한 영어 작업 지시가 있다. 결과 보고와 최종 요약은 한국어로 작성하도록 지시한다.
 
 프로필의 `allowed_tools`는 BOLA 점검에 필요한 도구만 허용하지만 계획에 없는 도구는 추가하지 않는다. HTTP 요청 승인, 호스트 범위, 호출 예산과 `report_finding`의 BOLA REVIEW 제한은 기존 실행 정책이 그대로 집행한다. `bola_plan`, `bola_replay_plan`, `bola_register_inventory`, `bola_verify_case` 등은 인증 저장소 구성 여부에 따라 카탈로그에 없을 수 있다. `bola_observed_post_case`는 운영자가 별도 코드 경로에서 정확한 원본 POST, 신뢰할 계정·권한 근거, 복구 요청, 일회용 정확 호출 허가를 등록한 실행에서만 카탈로그에 나타난다. 원본을 수집한 HTTP 도구가 비공개 바이트와 인증 snapshot을 보관하고, 전송기와 프록시가 각각 준비 요청·수신 요청 해시 영수증을 만든다. 비공개 검증기는 두 영수증과 소유자 전체 상태를 대조하며, 게시·정산 계층은 같은 리비전의 공개 증거 참조를 사용한다. 프로필 지시는 없는 도구나 승인되지 않은 요청을 실행할 권한이 아니다.
+
+## 호스트 오라클 프로필 `pentest_oracle`
+
+[`profiles/workers/pentest_oracle.json`](../../profiles/workers/pentest_oracle.json)은 이미 관찰한 요청의 파라미터 하나를 호스트 오라클로 확인하는 워커다. 설계는 [상세 설계 7장](../engineering/pentest-ai-detailed-design.md#7-프로필과-기능-번들)에 있다.
+
+| 누가 | 무엇을 하는가 |
+|---|---|
+| 운영자 | 실험 JSON에 `private_tools.pentest_oracle`과 `llm_admission`을 적고 실행 시작 때 승인한다. `worker_profiles`를 적는다면 `pentest_oracle`을 포함해야 한다 |
+| 플래너 | 선택 카드를 보고 `profile_id: "pentest_oracle"`, `tools: []`로 위임한다. 선언한 실행에서는 라운드 페이로드의 `oracle_guidance`가 켠 종류 이름과 후보 전달 형식(기준 호출 ID, 파라미터, 종류)을 알려 준다. 번들이나 도구를 고르지 않는다 |
+| 하네스 | 프로필이 `pentest_oracle`이고 `max_tool_calls`가 1 이상인 워커에만 `pentest_oracle` 도구를 등록한다(`HOST_VERIFIER_TOOLS`의 결속). 다른 프로필의 워커와 플래너는 이 도구의 스키마를 보지 않는다 |
+| 워커 | 공개 도구는 `http_request` 하나다. 기준 요청을 직접 찍고, 그 호출 ID와 파라미터 이름·위치·종류를 오라클 도구에 넘긴다. URL, 헤더, 페이로드를 쓰지 않고 `report_finding`이 없어 판정 문장도 쓰지 않는다 |
+| 검토자 | 보고서의 발견 항목에서 판정, 사유 코드, 인용된 기준 재전송과 오라클 요청 기록을 본다 |
+
+프롬프트 계층 `oracle_live`는 `prompts/worker/system.md` 템플릿 밖에 있고 이 계층을 고른 프로필의 조립문 끝에만 붙는다. 그래서 기본 프롬프트와 다른 프로필의 조립문은 바이트가 그대로다. 프로필 JSON의 `private_tools` 키(전용 텍스트 도구)는 쓰지 않는다. 실험 JSON의 `private_tools`와 이름만 같다.
+
+프로필 카드, 계층, 스킬, 플래너 지침은 스크립트 모델 테스트(`tests/test_oracle_profile.py`)로 조립과 크기만 확인했다. 실제 모델이 이 카드로 프로필을 알맞게 고르는지는 확인하지 않았다.
