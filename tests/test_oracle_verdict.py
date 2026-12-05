@@ -1,0 +1,363 @@
+"""Oracle verdict table: one input per row of design 6.2, and the order of the rows.
+
+Contract owner: tools/builtin/oracle/verdict.py. If it breaks, a reviewer sees a block or a
+timeout reported as PASS, or a receipt the records do not bear out reported as FAIL. Expected
+values are the rows of the design table. Each refusal has an allow case beside it, so a
+`decide` that always answers REVIEW fails too.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+import pytest
+from oracle_records import CALL, PARAM, baseline, children, receipt, record, replay
+
+from base_harness.tools.builtin.oracle.catalog import ORACLE_KINDS, SQLI_CONTEXTS
+from base_harness.tools.builtin.oracle.verdict import (
+    REVIEW_CLASSES,
+    GatewayCounters,
+    OracleRun,
+    RunnerReport,
+    decide,
+)
+from base_harness.types import Verdict
+
+KINDS = sorted(ORACLE_KINDS)
+PASSING = [kind for kind in KINDS if ORACLE_KINDS[kind].negative == "scoped_pass"]
+N = 3
+
+
+def _run(kind: str = "reflection", *, signal: bool = False, n: int = N, **changes) -> OracleRun:
+    """A complete run: verified N/N with the signal recorded, or a clean negative."""
+    spec = ORACLE_KINDS[kind]
+    run = OracleRun(
+        spec=spec, n=n, target_param=PARAM, baseline=baseline(), replay=replay(),
+        children=children(spec, n, signal=signal),
+        counters=GatewayCounters(admitted=len(children(spec, n, signal=signal))),
+        runner=RunnerReport(
+            receipt=receipt("verified", n, n, spec.receipt_kind) if signal
+            else receipt("candidate", 0, n),
+            return_code=0,
+        ),
+    )
+    return replace(run, **changes)
+
+
+def _outcome(run: OracleRun) -> tuple[str, str]:
+    decision = decide(run)
+    return decision.verdict.value, decision.reason_code
+
+
+# --------------------------------------------------------------------------- the two verdicts
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("n", [2, 3])
+def test_row_9_fail_needs_the_receipt_and_the_recorded_signal(kind: str, n: int) -> None:
+    run = _run(kind, signal=True, n=n)
+    decision = decide(run)
+    assert (decision.verdict, decision.reason_code, decision.review_class) == (
+        Verdict.FAIL, "ORACLE_VERIFIED", "")
+    # Evidence: the baseline replay first, then the decisive records of the N attempts.
+    spec = ORACLE_KINDS[kind]
+    per_attempt = spec.attack_requests_per_attempt + spec.control_requests_per_attempt
+    assert decision.evidence_call_ids[0] == CALL
+    assert len(decision.evidence_call_ids) == 1 + n * per_attempt
+    assert len(set(decision.evidence_call_ids)) == len(decision.evidence_call_ids)
+    assert set(decision.evidence_call_ids[1:]) <= {c["transaction_id"] for c in run.children}
+    assert decision.missing_evidence == () and decision.limitations
+    assert f"verified {n}/{n}" in decision.rationale
+
+
+@pytest.mark.parametrize("kind", PASSING)
+def test_row_16_clean_negative_is_a_scoped_pass(kind: str) -> None:
+    run = _run(kind)
+    decision = decide(run)
+    assert (decision.verdict, decision.reason_code, decision.review_class) == (
+        Verdict.PASS, "NO_ORACLE_SIGNAL_IN_SCOPE", "")
+    # Evidence: the baseline replay and every child request.
+    assert decision.evidence_call_ids == (
+        CALL, *(child["transaction_id"] for child in run.children))
+    assert decision.missing_evidence == ()
+    # AC-4: a PASS always states how narrow it is.
+    assert len(decision.limitations) == 2
+    assert "`q`" in decision.limitations[0] and "한정됩니다" in decision.limitations[0]
+    assert "차단 페이지" in decision.limitations[1]
+
+
+def test_row_17_sqli_clean_negative_is_review_not_pass() -> None:
+    """O-1: three string contexts are too narrow for a specialist PASS on check sqli."""
+    decision = decide(_run("sqli"))
+    assert (decision.verdict, decision.reason_code, decision.review_class) == (
+        Verdict.REVIEW, "UNVERIFIED_CANDIDATE:ORACLE_NO_SIGNAL", "UNVERIFIED_CANDIDATE")
+    assert any("sqli_proof" in step for step in decision.next_checks)
+    assert decision.missing_evidence
+    # Paired: the same kind with its signal recorded is a FAIL.
+    assert _outcome(_run("sqli", signal=True)) == ("FAIL", "ORACLE_VERIFIED")
+
+
+# --------------------------------------------------------------------------- rows 1 to 8
+
+
+def _no_response(**kwargs):
+    return replay(responded=False, **kwargs)
+
+
+ROWS_BEFORE_THE_RECEIPT = {
+    # row: (changes to a run that would otherwise FAIL, expected reason code)
+    "01_baseline_masked": ({"baseline_replayable": False, "replay": None, "children": (),
+                            "runner": None},
+                           "UNVERIFIED_CANDIDATE:BASELINE_NOT_REPLAYABLE"),
+    "02_replay_not_sent": ({"replay": None}, "NOT_OBSERVABLE:BASELINE_UNREACHABLE"),
+    "02_replay_transport_error": ({"replay": _no_response(error="ConnectError")},
+                                  "NOT_OBSERVABLE:BASELINE_UNREACHABLE"),
+    "02_replay_timeout": ({"replay": _no_response(error="ReadTimeout", timeout=True)},
+                          "NOT_OBSERVABLE:BASELINE_UNREACHABLE"),
+    "03_replay_403": ({"replay": replay(status=403)}, "BLOCKED_BY_WAF:BASELINE_BLOCKED"),
+    "03_replay_406": ({"replay": replay(status=406)}, "BLOCKED_BY_WAF:BASELINE_BLOCKED"),
+    "03_replay_429": ({"replay": replay(status=429)}, "BLOCKED_BY_WAF:BASELINE_BLOCKED"),
+    "04_replay_302": ({"replay": replay(status=302, location="/login")},
+                      "NOT_OBSERVABLE:BASELINE_NOT_REPRODUCED"),
+    "04_replay_401": ({"replay": replay(status=401)},
+                      "NOT_OBSERVABLE:BASELINE_NOT_REPRODUCED"),
+    "05_runner_timeout": ({"runner": RunnerReport(timed_out=True)},
+                          "NOT_OBSERVABLE:ORACLE_TIMEOUT"),
+    "06_runner_crashed": ({"runner": RunnerReport(error="ORACLE_EXECUTION_FAILED",
+                                                  return_code=1)},
+                          "NOT_OBSERVABLE:ORACLE_EXECUTION_FAILED"),
+    "06_runner_not_ok": ({"runner": RunnerReport(error="ORACLE_EXECUTION_FAILED",
+                                                 return_code=0)},
+                         "NOT_OBSERVABLE:ORACLE_EXECUTION_FAILED"),
+    "06_runner_output_invalid": ({"runner": RunnerReport(error="ORACLE_OUTPUT_INVALID",
+                                                         return_code=0)},
+                                 "NOT_OBSERVABLE:ORACLE_OUTPUT_INVALID"),
+    "06_runner_never_started": ({"runner": None}, "NOT_OBSERVABLE:ORACLE_EXECUTION_FAILED"),
+    "06_runner_without_receipt": ({"runner": RunnerReport(return_code=0)},
+                                  "NOT_OBSERVABLE:ORACLE_EXECUTION_FAILED"),
+    "07_scope_violation": ({"counters": GatewayCounters(
+        admitted=3, denied=1, scope_violation="blocked gateway request GET /admin")},
+        "NOT_OBSERVABLE:ORACLE_SCOPE_VIOLATION_BLOCKED"),
+    "08_budget_exceeded": ({"counters": GatewayCounters(
+        admitted=3, denied=1, budget_exceeded=True)},
+        "NOT_OBSERVABLE:ORACLE_REQUEST_BUDGET_EXCEEDED"),
+}
+
+
+@pytest.mark.parametrize("row", sorted(ROWS_BEFORE_THE_RECEIPT))
+@pytest.mark.parametrize("kind", KINDS)
+def test_rows_1_to_8_are_review_even_with_a_verified_receipt(row: str, kind: str) -> None:
+    """Each condition overrides a run that is otherwise a complete, verified FAIL."""
+    changes, reason = ROWS_BEFORE_THE_RECEIPT[row]
+    control = _run(kind, signal=True)
+    assert _outcome(control) == ("FAIL", "ORACLE_VERIFIED")
+    decision = decide(replace(control, **changes))
+    assert (decision.verdict.value, decision.reason_code) == ("REVIEW", reason)
+    assert decision.review_class == reason.split(":")[0]
+    assert decision.missing_evidence and decision.limitations
+
+
+def test_row_4_follows_the_recorded_baseline_status() -> None:
+    """The replay is compared with the recorded status, not with 200."""
+    recorded_404 = _run(baseline=baseline(status=404), replay=replay(status=404))
+    assert _outcome(recorded_404) == ("PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
+    assert _outcome(replace(recorded_404, replay=replay(status=200))) == (
+        "REVIEW", "NOT_OBSERVABLE:BASELINE_NOT_REPRODUCED")
+
+
+# --------------------------------------------------------------------------- rows 10 to 15
+
+
+def _replace_child(run: OracleRun, index: int, **kwargs) -> OracleRun:
+    kids = list(run.children)
+    old = kids[index]
+    value = next(q["value"] for q in old["request"]["query"] if q["name"] == PARAM)
+    kids[index] = record(old["transaction_id"], value, **kwargs)
+    return replace(run, children=tuple(kids))
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_10_verified_receipt_without_the_recorded_signal_is_not_a_fail(kind: str) -> None:
+    """AC-3: a runner that claims verified cannot make a FAIL the records do not show."""
+    spec = ORACLE_KINDS[kind]
+    claimed = RunnerReport(receipt=receipt("verified", N, N, spec.receipt_kind), return_code=0)
+    expected = ("REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_EVIDENCE_MISMATCH")
+    # No request was recorded at all (the child talked to something else, or to nothing).
+    assert _outcome(_run(kind, runner=claimed, children=())) == expected
+    # Every request was recorded, but the responses do not hold the signal.
+    assert _outcome(_run(kind, runner=claimed)) == expected
+    # The signal is recorded for fewer attempts than N.
+    signal = _run(kind, signal=True)
+    per_attempt = spec.attack_requests_per_attempt + spec.control_requests_per_attempt
+    assert _outcome(replace(signal, children=signal.children[:-per_attempt])) == expected
+    # The receipt's own counts do not add up to N of N.
+    for successes, attempts in ((N - 1, N), (N, N + 1), (2, 2)):
+        off = RunnerReport(
+            receipt=receipt("verified", successes, attempts, spec.receipt_kind), return_code=0)
+        assert _outcome(replace(signal, runner=off)) == expected
+    assert _outcome(signal) == ("FAIL", "ORACLE_VERIFIED")
+
+
+@pytest.mark.parametrize("verdict", ["candidate", "refuted"])
+def test_row_11_partial_successes_are_not_reproducible(verdict: str) -> None:
+    partial = RunnerReport(receipt=receipt(verdict, 1, N), return_code=0)
+    assert _outcome(_run(runner=partial)) == (
+        "REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_NOT_REPRODUCIBLE")
+    # `refuted` is reserved by ptai; with no success it is read like `candidate`.
+    none = RunnerReport(receipt=receipt(verdict, 0, N), return_code=0)
+    assert _outcome(_run(runner=none)) == ("PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
+
+
+@pytest.mark.parametrize("status", [403, 406, 429])
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_12_blocked_attack_request_is_blocked_by_waf(kind: str, status: int) -> None:
+    run = _replace_child(_run(kind), 0, status=status, body="Request blocked")
+    assert _outcome(run) == ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+    assert str(status) in decide(run).rationale
+
+
+RESPONSE_NOT_OBSERVED_CASES = {
+    "no_response": {"responded": False, "error": "ConnectError"},
+    "timeout": {"responded": False, "error": "ReadTimeout", "timeout": True},
+    "502": {"status": 502}, "503": {"status": 503}, "504": {"status": 504},
+    "truncated_body": {"truncated": True},
+}
+
+
+@pytest.mark.parametrize("case", sorted(RESPONSE_NOT_OBSERVED_CASES))
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_13_incomplete_response_is_not_observable(kind: str, case: str) -> None:
+    run = _replace_child(_run(kind), -1, **RESPONSE_NOT_OBSERVED_CASES[case])
+    assert _outcome(run) == ("REVIEW", "NOT_OBSERVABLE:RESPONSE_NOT_OBSERVED")
+
+
+def test_row_13_also_reads_the_gateway_upstream_error_counter() -> None:
+    run = _run(counters=GatewayCounters(admitted=N, upstream_errors=1))
+    assert _outcome(run) == ("REVIEW", "NOT_OBSERVABLE:RESPONSE_NOT_OBSERVED")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_14_missing_requests_are_never_a_negative(kind: str) -> None:
+    clean = _run(kind)
+    expected = ("REVIEW", "NOT_OBSERVABLE:ORACLE_REQUESTS_MISSING")
+    assert _outcome(replace(clean, children=clean.children[:-1])) == expected
+    assert _outcome(replace(clean, children=())) == expected
+    # The right number of requests, but one expected input replaced by something else.
+    kids = list(clean.children)
+    kids[0] = record(kids[0]["transaction_id"], "something-else")
+    assert _outcome(replace(clean, children=tuple(kids))) == expected
+
+
+def test_row_14_counts_each_sqli_context() -> None:
+    """Requests of one context repeated do not stand in for the two contexts never sent."""
+    clean = _run("sqli")
+    first = [c for c in clean.children
+             if c["request"]["query"][0]["value"] in SQLI_CONTEXTS[0]]
+    padded = tuple(
+        record(f"{CALL}.http.{i + 1:04d}", item["request"]["query"][0]["value"], body="no rows")
+        for i, item in enumerate(first * 3)
+    )
+    assert len(padded) == len(clean.children)
+    assert _outcome(replace(clean, children=padded)) == (
+        "REVIEW", "NOT_OBSERVABLE:ORACLE_REQUESTS_MISSING")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_15_recorded_signal_the_oracle_did_not_report(kind: str) -> None:
+    spec = ORACLE_KINDS[kind]
+    run = _run(kind, signal=True, runner=RunnerReport(
+        receipt=receipt("candidate", 0, N), return_code=0))
+    if kind == "sqli":  # a negative sqli run visits all three contexts
+        extra = tuple(
+            record(f"x{i}", item["request"]["query"][0]["value"], body="no rows")
+            for i, item in enumerate(children(spec, N))
+        )
+        run = replace(run, children=run.children + extra)
+    assert _outcome(run) == ("REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_EVIDENCE_MISMATCH")
+
+
+# --------------------------------------------------------------------------- order and scope
+
+
+def test_row_9_precedes_rows_12_and_13_for_an_error_page_signal() -> None:
+    """Error-based SSTI: the 500 that renders the marker is the signal, not an obstruction."""
+    run = _run("ssti", signal=True)
+    kids = tuple(
+        record(c["transaction_id"], c["request"]["query"][0]["value"], status=500,
+               body=c["response"]["body"]["text"])
+        if "104729" in c["request"]["query"][0]["value"] else c
+        for c in run.children
+    )
+    assert _outcome(replace(run, children=kids)) == ("FAIL", "ORACLE_VERIFIED")
+    # A FAIL also stands when a later, non-decisive request was blocked.
+    extra = record("late", "ptaictlZ9173", status=429)
+    assert _outcome(replace(run, children=run.children + (extra,))) == (
+        "FAIL", "ORACLE_VERIFIED")
+
+
+def test_earlier_rows_win_over_later_ones() -> None:
+    clean = _run()
+    blocked = _replace_child(clean, 0, status=403)
+    timed_out = replace(blocked, runner=RunnerReport(timed_out=True))
+    assert _outcome(timed_out) == ("REVIEW", "NOT_OBSERVABLE:ORACLE_TIMEOUT")  # 5 before 12
+    both = replace(clean, counters=GatewayCounters(scope_violation="x", budget_exceeded=True))
+    assert _outcome(both) == ("REVIEW", "NOT_OBSERVABLE:ORACLE_SCOPE_VIOLATION_BLOCKED")
+    blocked_and_cut = _replace_child(blocked, 1, truncated=True)
+    assert _outcome(blocked_and_cut) == ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+    cut_and_short = replace(_replace_child(clean, 0, truncated=True),
+                            children=_replace_child(clean, 0, truncated=True).children[:-1])
+    assert _outcome(cut_and_short) == ("REVIEW", "NOT_OBSERVABLE:RESPONSE_NOT_OBSERVED")
+    unreachable_and_blocked = replace(blocked, replay=None)
+    assert _outcome(unreachable_and_blocked) == (
+        "REVIEW", "NOT_OBSERVABLE:BASELINE_UNREACHABLE")
+
+
+def _every_review() -> list[OracleRun]:
+    runs = [replace(_run(signal=True), **changes)
+            for changes, _ in ROWS_BEFORE_THE_RECEIPT.values()]
+    runs += [
+        _run(runner=RunnerReport(receipt=receipt("verified", N, N, "unescaped_reflection"))),
+        _run(runner=RunnerReport(receipt=receipt("candidate", 1, N))),
+        _replace_child(_run(), 0, status=403),
+        _replace_child(_run(), 0, truncated=True),
+        replace(_run(), children=()),
+        _run(signal=True, runner=RunnerReport(receipt=receipt("candidate", 0, N))),
+        _run("sqli"),
+    ]
+    return runs
+
+
+def test_every_review_names_one_of_three_classes_and_what_is_missing() -> None:
+    """AC-4: no obstruction is a PASS, and each REVIEW starts with its class."""
+    seen = set()
+    for run in _every_review():
+        decision = decide(run)
+        assert decision.verdict is Verdict.REVIEW
+        cls, _, detail = decision.reason_code.partition(":")
+        assert cls in REVIEW_CLASSES and cls == decision.review_class and detail
+        assert decision.missing_evidence
+        seen.add(cls)
+    assert seen == set(REVIEW_CLASSES)
+
+
+def test_review_cites_whatever_was_recorded() -> None:
+    run = _replace_child(_run(), 0, status=403)
+    assert decide(run).evidence_call_ids == (
+        CALL, *(child["transaction_id"] for child in run.children))
+    assert decide(_run(replay=None, children=())).evidence_call_ids == ()
+
+
+def test_decision_text_holds_no_response_body() -> None:
+    marker = "SECRET-BODY-TEXT"
+    run = _run("reflection", signal=True)
+    kids = tuple(
+        record(c["transaction_id"], c["request"]["query"][0]["value"],
+               body=c["response"]["body"]["text"] + marker)
+        for c in run.children
+    )
+    for candidate in (replace(run, children=kids),
+                      replace(_run(), replay=replay(body=marker))):
+        decision = decide(candidate)
+        text = " ".join((decision.rationale, *decision.limitations,
+                         *decision.missing_evidence, *decision.next_checks))
+        assert marker not in text
