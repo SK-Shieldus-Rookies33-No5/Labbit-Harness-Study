@@ -807,6 +807,20 @@ def _display_secrets(*records: Record) -> tuple[str, ...]:
     return tuple(sorted(secrets - {"", MASK}, key=len, reverse=True))
 
 
+def display_secrets(*records: Record) -> tuple[str, ...]:
+    """The credential values these records hold, longest first: what an HTTP tool masks
+    before it shows a response to the model."""
+    return _display_secrets(*records)
+
+
+def display_body_text(record: Record, secrets: tuple[str, ...]) -> str:
+    """The response body of a record as an HTTP tool would show it with these secrets masked."""
+    response = record.get("response")
+    if not isinstance(response, dict):
+        return ""
+    return _display_response(response, secrets)["body"]["text"]
+
+
 def _display_response(response: Record, secrets: tuple[str, ...]) -> Record:
     body = response["body"]
     text = body["text"]

@@ -36,6 +36,10 @@ from base_harness.types import (
     WorkerExecutionArtifact,
 )
 
+# The composition root's approval check for a host verifier that resolves its own URL:
+# (method, URL without query, worker run ID) -> decision. One allowed call spends one approval.
+OracleAuthorize = Callable[[str, str, str], PolicyDecision]
+
 
 @runtime_checkable
 class ModelClient(Protocol):

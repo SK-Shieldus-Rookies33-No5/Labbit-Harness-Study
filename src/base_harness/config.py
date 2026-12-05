@@ -232,6 +232,23 @@ class ToolLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class PentestOracleSettings:
+    """The pentest_oracle tool of one run. Every value comes from the experiment declaration.
+
+    `python` is the interpreter of the environment the pinned ptai version is installed in;
+    `bundles` names the oracle capability bundles enabled for the run. `max_requests` bounds the
+    requests of one call (the baseline replay included), `timeout_s` the whole call.
+    """
+
+    python: str
+    ptai_version: str
+    bundles: tuple[str, ...]
+    intensity: str = "normal"
+    max_requests: int = 40
+    timeout_s: float = 120.0
+
+
+@dataclass(frozen=True, slots=True)
 class Approval:
     """상태 변경 요청 하나에 대한 명시적 허용 기록.
 
