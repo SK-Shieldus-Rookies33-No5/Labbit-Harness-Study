@@ -50,9 +50,16 @@ from base_harness.types import (
     Verdict,
     VerifiedFileDownloadExecution,
     VerifiedSqliExecution,
+    VerifiedSqlmapScan,
     VerifiedXssExecution,
 )
-from base_harness.verdict_tiers import assess_finding, claim_digest, effective_finding
+from base_harness.verdict_tiers import (
+    assess_finding,
+    claim_digest,
+    effective_finding,
+    owned_http_anchor,
+)
+from base_harness.worker_profiles import SQLMAP_SCAN_TOOL
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
@@ -159,6 +166,7 @@ class _RunState:
     verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
     verified_sqli_executions: list[VerifiedSqliExecution] = field(default_factory=list)
     attested_sqli_reviews: list[AttestedSqliReview] = field(default_factory=list)
+    verified_sqlmap_scans: list[VerifiedSqlmapScan] = field(default_factory=list)
     assessments: list[FindingAssessment] = field(default_factory=list)
     verified_file_download_executions: list[VerifiedFileDownloadExecution] = field(
         default_factory=list
@@ -200,6 +208,7 @@ class AgentLoop:
         trusted_xss_verifiers: bool = False,
         trusted_file_download_verifiers: bool = False,
         trusted_sqli_verifier: ToolSpec | None = None,
+        trusted_sqlmap_scan: ToolSpec | None = None,
         enable_budget_warnings: bool = False,
         enable_wrapup: bool = False,
         contract_admission: bool = False,
@@ -225,6 +234,8 @@ class AgentLoop:
         self._trusted_file_download_verifiers = trusted_file_download_verifiers
         # The exact spec object the composition root built for this run's store (identity).
         self._trusted_sqli_verifier = trusted_sqli_verifier
+        # The exact private sqlmap_sqli_scan spec the composition root built for this run.
+        self._trusted_sqlmap_scan = trusted_sqlmap_scan
         self._enable_budget_warnings = enable_budget_warnings
         self._enable_wrapup = enable_wrapup
 
@@ -835,6 +846,8 @@ class AgentLoop:
                 )
             if self._trusted_sqli_verifier is not None:
                 attested = self._attest_sqli(state, call, result, finding) or attested
+            if self._trusted_sqlmap_scan is not None:
+                attested = self._attest_sqlmap(state, call, result, finding) or attested
             published = finding
             if self._assurance_policy is not None:
                 # The worker's finding stays the private settlement input. The event carries the
@@ -959,6 +972,56 @@ class AgentLoop:
             )
             return True
         return False
+
+    def _attest_sqlmap(
+        self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> bool:
+        """Record a host-dispatched sqlmap_sqli_scan PASS/FAIL and the captures it recorded.
+
+        Only the trusted spec object, run by the executor for this very call, counts: a tool of
+        the same name, an error, blocked, timed-out or synthetic output, a REVIEW, declared
+        missing evidence, or evidence this worker's transaction store does not hold as a
+        direct capture produced by this call leaves no record. The outcome is read from the
+        finding the handler returned, never from the output text shown to the model."""
+        if (
+            result.dispatched_spec is not self._trusted_sqlmap_scan
+            or call.name != SQLMAP_SCAN_TOOL
+            or result.call_id != call.id
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or len(result.findings) != 1
+            or finding.check != "sqli"
+            or finding.verdict not in (Verdict.PASS, Verdict.FAIL)
+            or finding.missing_evidence
+            or self._evidence_lookup is None
+        ):
+            return False
+        ids = tuple(ref.call_id for ref in finding.evidence)
+        if not ids or len(set(ids)) != len(ids):
+            return False
+        for call_id in ids:
+            try:
+                record = self._evidence_lookup(call_id)
+            except Exception:
+                return False
+            if (
+                not owned_http_anchor(record, call_id=call_id, worker_run_id=state.run_id)
+                or record.get("producer_call_id") != call.id
+            ):
+                return False
+        state.verified_sqlmap_scans.append(
+            VerifiedSqlmapScan(
+                verifier_tool_name=call.name,
+                verifier_call_id=call.id,
+                finding_index=len(state.findings),
+                verdict=finding.verdict,
+                evidence_call_ids=ids,
+                worker_run_id=state.run_id,
+                claim_digest=claim_digest(finding),
+            )
+        )
+        return True
 
     @staticmethod
     def _verified_file_download_execution(
@@ -1138,6 +1201,7 @@ class AgentLoop:
             verified_file_download_executions=tuple(state.verified_file_download_executions),
             verified_sqli_executions=tuple(state.verified_sqli_executions),
             attested_sqli_reviews=tuple(state.attested_sqli_reviews),
+            verified_sqlmap_scans=tuple(state.verified_sqlmap_scans),
             assessments=tuple(state.assessments),
         )
         self._sink.emit(

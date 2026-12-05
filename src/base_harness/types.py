@@ -355,6 +355,25 @@ class VerifiedSqliExecution:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifiedSqlmapScan:
+    """Host-dispatched sqlmap_sqli_scan PASS/FAIL tied to the captures that same call recorded.
+
+    Written by the agent loop only (never from tool output or model text) and read by engine
+    finalization of the verdict tier. It is not a settlement or coverage input."""
+
+    verifier_tool_name: str
+    verifier_call_id: str
+    finding_index: int
+    verdict: Verdict
+    evidence_call_ids: tuple[str, ...]
+    # The occurrence the loop attested: its worker and the canonical claim
+    # (verdict_tiers.claim_digest) of the finding the handler returned. Only the host's own
+    # secret masking may carry the digest over (verdict_tiers.rebind_sqlmap_scans).
+    worker_run_id: str
+    claim_digest: str
+
+
+@dataclass(frozen=True, slots=True)
 class AttestedSqliReview:
     """Loop-attested sqli_verify REVIEW (CONFLICTING / SUSPECTED_UNCONFIRMED).
 
@@ -470,6 +489,11 @@ class RunResult:
     # Internal provenance of the trusted sqli_verify spec (coverage_sqli); never public.
     verified_sqli_executions: tuple[VerifiedSqliExecution, ...] = ()
     attested_sqli_reviews: tuple[AttestedSqliReview, ...] = ()
+    # Internal provenance of the trusted private sqlmap_sqli_scan spec (verdict tier only);
+    # never public and never serialized.
+    verified_sqlmap_scans: tuple[VerifiedSqlmapScan, ...] = dc_field(
+        default=(), metadata={"serialize": False}
+    )
     # Loop-stage assessments, index-aligned with `findings` (assurance policy runs only).
     # Private like the attestations above: never serialized into a public view.
     assessments: tuple[FindingAssessment, ...] = dc_field(

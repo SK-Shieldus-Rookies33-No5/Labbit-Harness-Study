@@ -45,6 +45,7 @@ from base_harness.verdict_tiers import (
     effective_finding,
     finalize_assessment,
     host_family_for_intent,
+    sqlmap_proof_accepted,
 )
 
 
@@ -713,9 +714,17 @@ class _RunAccumulator:
                     ),
                     specialist_proof=(
                         getattr(candidate, "assurance_tier", None) == "specialist_verifier"
-                        and specialist_proof_accepted(
-                            self.run_id, artifact, idx, candidate.producer_call_id,
-                            self.snapshots,
+                        and (
+                            specialist_proof_accepted(
+                                self.run_id, artifact, idx, candidate.producer_call_id,
+                                self.snapshots,
+                            )
+                            # The private sqlmap scan has no settlement receipt; its proof is
+                            # the loop attestation checked against this finding's snapshots.
+                            or sqlmap_proof_accepted(
+                                artifact, idx, candidate, finding_snaps,
+                                ok_calls if summary is not None else None,
+                            )
                         )
                     ),
                 )

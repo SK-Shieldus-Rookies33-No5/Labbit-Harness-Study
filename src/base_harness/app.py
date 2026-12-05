@@ -273,6 +273,7 @@ from base_harness.verdict_tiers import (
     host_family_for_intent,
     policy_from_requirements,
     rebind_assessments,
+    rebind_sqlmap_scans,
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
@@ -4136,6 +4137,9 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
         error=text(result.error),
         # Masking is a host rewrite of the stored claim: carry each assessment's binding over.
         assessments=rebind_assessments(result.findings, findings, result.assessments),
+        verified_sqlmap_scans=rebind_sqlmap_scans(
+            result.findings, findings, result.verified_sqlmap_scans
+        ),
     )
 
 
@@ -4674,6 +4678,9 @@ class _LoopIntentWorker:
                     trusted_sqli_verifier=(
                         self._sqli_binding.verify if self._sqli_binding is not None else None
                     ),
+                    # The private scan spec built for this run's store; the loop attests only
+                    # a result the executor dispatched to this exact object.
+                    trusted_sqlmap_scan=self._private_sqlmap_tool,
                     enable_budget_warnings=True,
                     enable_wrapup=True,
                     contract_admission=self._contract_admission,
@@ -4740,6 +4747,7 @@ class _LoopIntentWorker:
                 verified_file_download_executions=(),
                 verified_sqli_executions=(),
                 attested_sqli_reviews=(),
+                verified_sqlmap_scans=(),
                 assessments=(),
                 error="document_worker_failed" if result.error else "",
             )
