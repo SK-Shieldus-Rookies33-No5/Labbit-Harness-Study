@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -56,6 +57,7 @@ from base_harness.redaction import fence_untrusted
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
     DISCOVERY_ID_PATTERN,
+    ORACLE_KINDS_METADATA_KEY,
     PERMISSION_REQUEST_TOOLS,
     PLANNER_GUIDANCE_METADATA_KEY,
     PLANNER_GUIDANCE_PROFILE,
@@ -83,6 +85,8 @@ from base_harness.types import (
 from base_harness.types import FILE_DOWNLOAD_METADATA_KEY as _FILE_DOWNLOAD_METADATA_KEY
 from base_harness.types import FILE_DOWNLOAD_METADATA_VALUE as _FILE_DOWNLOAD_METADATA_VALUE
 from base_harness.worker_profiles import (
+    HOST_VERIFIER_TOOLS,
+    PENTEST_ORACLE_TOOL,
     CapabilitySnapshot,
     effective_tools,
     load_snapshot,
@@ -579,8 +583,28 @@ def _echoed_metadata(spec: ObjectiveSpec) -> Any:
     the final-synthesis payload keep the key."""
     return to_jsonable({
         key: value for key, value in spec.metadata.items()
-        if key != PLANNER_GUIDANCE_METADATA_KEY
+        if key not in (PLANNER_GUIDANCE_METADATA_KEY, ORACLE_KINDS_METADATA_KEY)
     })
+
+
+_ORACLE_KIND_TOKEN = re.compile(r"[a-z][a-z0-9_]{0,31}")
+
+
+def oracle_guidance_kinds(
+    spec: ObjectiveSpec, profiles: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """The oracle kinds to name in the planner's oracle guidance, or () for no guidance.
+
+    Only for a run that declared them (objective metadata) and can dispatch the profile the
+    oracle tool is registered for. Tokens are checked; nothing else of the value is shown.
+    """
+    if HOST_VERIFIER_TOOLS[PENTEST_ORACLE_TOOL].profile_id not in profiles:
+        return ()
+    raw = spec.metadata.get(ORACLE_KINDS_METADATA_KEY, "")
+    return tuple(dict.fromkeys(
+        item for part in str(raw).split(",")
+        if _ORACLE_KIND_TOKEN.fullmatch(item := part.strip())
+    ))
 
 
 def _sqli_tool(name: str) -> bool:
@@ -1054,6 +1078,12 @@ def build_decision_messages(
     if "file_download" in guidance:
         user_payload["file_download_guidance"] = load_prompt(
             "planner/file_download_guidance.md"
+        )
+    oracle_kinds = oracle_guidance_kinds(spec, capability.profiles)
+    if oracle_kinds:
+        # Only for a run that declared private_tools.pentest_oracle; messages[0] is unchanged.
+        user_payload["oracle_guidance"] = load_prompt(
+            "planner/oracle_guidance.md", kinds=", ".join(oracle_kinds)
         )
     if _login_guidance_active(state, credential_ids):
         user_payload["login_guidance"] = load_prompt("planner/login_guidance.md")

@@ -317,32 +317,19 @@ def run_in_loop(kit: Kit, kind: str, *, trusted: bool = True, **arguments: Any):
 
 
 REPO = Path(__file__).resolve().parents[1]
-ORACLE_PROFILE = {
-    "schema_version": 1,
-    "id": "pentest_oracle",
-    "prompt_layers": ["base", "web_common"],
-    "allowed_tools": ["http_request"],
-    "skill_paths": [],
-    "selection": {
-        "purpose": "Replay one recorded GET request through the configured oracle.",
-        "deliverable": "One oracle verdict per candidate.",
-        "prerequisites": "A recorded GET request with the query parameter to test.",
-        "not_for": "Anything else.",
-    },
-}
 
 
 def install_oracle_profile(tmp_path: Path, monkeypatch: Any, *, present: bool = True) -> Path:
-    """Point the profile snapshot at a copy of the repository's profile assets in which the
-    `pentest_oracle» profile is present (a minimal one) or absent, whatever the checkout has."""
+    """The profile assets a test runs with. `present=True» is the repository as it is, which
+    ships the `pentest_oracle» profile. `present=False» points the profile snapshot at a copy
+    without that profile, as on an installation that lacks it."""
+    if present:
+        monkeypatch.setattr(worker_profiles, "ROOT", REPO)
+        return REPO
     root = tmp_path / "profile-assets"
     for name in ("profiles", "prompts", "skills", "text_tools"):
         shutil.copytree(REPO / name, root / name)
-    path = root / "profiles" / "workers" / "pentest_oracle.json"
-    if present and not path.exists():
-        path.write_text(json.dumps(ORACLE_PROFILE), encoding="utf-8")
-    if not present:
-        path.unlink(missing_ok=True)
+    (root / "profiles" / "workers" / "pentest_oracle.json").unlink()
     monkeypatch.setattr(worker_profiles, "ROOT", root)
     return root
 

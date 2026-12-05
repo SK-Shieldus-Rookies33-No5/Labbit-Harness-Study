@@ -129,6 +129,7 @@ LAYER_ORDER: tuple[str, ...] = (
     "sqli_core",
     "sqli_source_review",
     "sqli_live",
+    "oracle_live",
 )
 """정규 레이어 순서. 프로필의 선언 순서와 무관하게 이 순서(실제로는 템플릿 조각 순서)로 조립한다."""
 
@@ -158,6 +159,13 @@ _SQLI_SOURCES: Mapping[str, str] = MappingProxyType({
     "blind_sqli_verdict": "tools/sqli/blind_verdict.md",
 })
 
+# Layers that are not part of `worker/system.md`: their fragments follow the template's last
+# one, in LAYER_ORDER, only for a profile that selects them. legacy_full never includes them,
+# so DEFAULT_SYSTEM_PROMPT keeps its bytes.
+_APPENDED_LAYERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "oracle_live": ("oracle_live",),
+})
+
 LEGACY_FULL_ORDER: tuple[str, ...] = (_ROLE_LEGACY, *_FRAGMENT_LAYER)
 """`worker/system.md` 템플릿이 조각을 접합하는 순서(legacy_full = 389a2ff 원문과 바이트 동일)."""
 
@@ -165,6 +173,7 @@ WORKER_LAYER_FILES: Mapping[str, tuple[str, ...]] = MappingProxyType({
     layer: (
         *((f"{_LAYER_DIR}/{_ROLE_SCOPED}.md",) if layer == "base" else ()),
         *(f"{_LAYER_DIR}/{key}.md" for key, owner in _FRAGMENT_LAYER.items() if owner == layer),
+        *(f"{_LAYER_DIR}/{key}.md" for key in _APPENDED_LAYERS.get(layer, ())),
     )
     for layer in LAYER_ORDER
 })
@@ -268,6 +277,10 @@ def compose_worker_layers(
         if _FRAGMENT_LAYER[key] in selected:
             parts.extend((pending, _render_fragment(root, key)))
             pending = ""
+    for layer in LAYER_ORDER:
+        if layer in selected:
+            for key in _APPENDED_LAYERS.get(layer, ()):
+                parts.extend(("\n\n", _render_fragment(root, key)))
     return "".join(parts)
 
 

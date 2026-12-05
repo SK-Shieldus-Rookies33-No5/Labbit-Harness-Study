@@ -50,6 +50,7 @@ from base_harness.config import (
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.prompts import load_prompt
 from base_harness.report.exporter import render_report_json
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import RunDB
@@ -319,6 +320,8 @@ def test_experiment_run_hands_the_oracle_to_its_profile_under_the_stated_policy(
             super().__init__(model, catalog, *args, **kwargs)
 
     monkeypatch.setattr(app_module, "AgentLoop", RecordingLoop)
+    guidance: list[Any] = []
+    echoed: list[str] = []
     data = mutated(
         llm_admission="review_only",
         private_tools={TOOL: {
@@ -333,6 +336,9 @@ def test_experiment_run_hands_the_oracle_to_its_profile_under_the_stated_policy(
                 state = json.loads(messages[-1].content)
             except ValueError:
                 state = None
+            if isinstance(state, dict) and "round_index" in state:
+                guidance.append(state.get("oracle_guidance"))
+                echoed.append(json.dumps(state.get("objective")))
             if isinstance(state, dict) and state.get("mode") == "finalize":
                 answer: Any = {"summary": "nothing verified", "objective_outcome": "incomplete"}
             elif isinstance(state, dict) and state.get("round_index") == 1:
@@ -357,6 +363,11 @@ def test_experiment_run_hands_the_oracle_to_its_profile_under_the_stated_policy(
     assert host_run == outcome.run_id != ""
     # Enabled kinds come from the declared bundles only.
     assert served.parameters["properties"]["oracle_kind"]["enum"] == ["reflection"]
+    # Every planner round of this run carried the oracle guidance naming those kinds, and the
+    # metadata switch itself was not shown to the model.
+    assert guidance and all(
+        text == load_prompt("planner/oracle_guidance.md", kinds="reflection") for text in guidance)
+    assert not any("oracle_kinds" in text for text in echoed)
 
     recorded = json.loads(Path(outcome.effective_config_path).read_text("utf-8"))
     assert recorded["llm_admission"] == "review_only"

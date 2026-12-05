@@ -29,6 +29,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from base_harness.config import PentestOracleSettings, ToolLimits
+from base_harness.prompts import load_prompt
 from base_harness.protocols import OracleAuthorize
 from base_harness.redaction import MASK, is_sensitive_name, mask_known_secrets, mask_text
 from base_harness.tools.auth import AuthContextStore
@@ -470,14 +471,7 @@ def pentest_oracle_tool(
     kinds = sorted(enabled)
     return ToolSpec(
         name=PENTEST_ORACLE_TOOL,
-        description=(
-            "Run one approved, bounded machine oracle over a request this run already recorded "
-            "and RECORD exactly one PASS, FAIL or REVIEW finding. Name the recorded request "
-            "(baseline_call_id), one of its query parameters and an oracle kind; the host "
-            "rebuilds the request, sends fixed payloads and decides from its own records. You "
-            "cannot supply a URL, headers, a payload or a body. Do not call report_finding "
-            "after this tool."
-        ),
+        description=load_prompt("tools/pentest_oracle/description.md"),
         parameters={
             "type": "object",
             "properties": {

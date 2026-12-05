@@ -109,7 +109,24 @@ def _planner(model: ScriptedClient, **kwargs: Any) -> Planner:
         from base_harness.tools.builtin.bola.target_routes import BANK_ROUTES
 
         kwargs["bola_routes"] = BANK_ROUTES
+    kwargs.setdefault("snapshot", _baseline_snapshot())
     return Planner(model, _catalog(), **kwargs)
+
+
+# The worker profiles of the pinned baseline (main@3dcd473). The planner's first message lists
+# every dispatchable profile, so a profile added later (pentest_oracle) would change bytes the
+# frozen fixture cannot describe. The scenarios therefore run with the baseline's profile
+# set; the new profile's own planner bytes are covered by tests/test_oracle_profile.py.
+BASELINE_PROFILES = (
+    "bola_idor", "capture_graph_review", "document_comparison", "document_summary",
+    "file_download_proof", "general", "sqli_exposure", "sqli_proof", "xss_proof",
+)
+
+
+def _baseline_snapshot() -> Any:
+    from base_harness.worker_profiles import load_snapshot, restrict_snapshot
+
+    return restrict_snapshot(load_snapshot(), BASELINE_PROFILES)
 
 
 class _Auth:

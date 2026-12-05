@@ -119,6 +119,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
 )
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
+    ORACLE_KINDS_METADATA_KEY,
     PLANNER_GUIDANCE_FAMILIES,
     PLANNER_GUIDANCE_METADATA_KEY,
     PLANNER_GUIDANCE_PROFILE,
@@ -341,6 +342,14 @@ class ExperimentConfig:
         if self.private_oracle is None or not self.scan_enabled(ORACLE_PROFILE_ID):
             return None
         return self.private_oracle.settings
+
+    def oracle_metadata(self) -> dict[str, str]:
+        """Objective metadata that tells the planner which oracle kinds this run enabled."""
+        settings = self.oracle_settings()
+        if settings is None:
+            return {}
+        kinds = (spec.kind for spec in kinds_for_bundles(settings.bundles))
+        return {ORACLE_KINDS_METADATA_KEY: ",".join(kinds)}
 
     def oracle_approvals(self) -> tuple[Approval, ...]:
         """The approval records the oracle tool spends, one call each (design 5.8)."""
@@ -2320,6 +2329,7 @@ def run_experiment(
                 {PLANNER_GUIDANCE_METADATA_KEY: ",".join(cfg.planner_guidance)}
                 if cfg.planner_guidance else {}
             ),
+            **cfg.oracle_metadata(),
             **({"criteria_approval": criteria_approval} if criteria_approval else {}),
             **coverage_metadata(cfg),
             **(

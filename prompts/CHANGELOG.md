@@ -1,11 +1,25 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-04 16:35 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:00 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-05 `pentest_oracle` 프로필의 프롬프트·스킬 추가
+
+근거: Orca 작업 `task_3a3653f9c2b2`(설계 `docs/engineering/pentest-ai-detailed-design.md` 7절). 새 문장만 추가했고 기존 파일의 문장은 바꾸지 않았다. `worker/system.md`와 legacy_full 조립문은 바이트가 그대로다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `profiles/workers/pentest_oracle.json` | 새 프로필. 계층 `base`, `web_common`, `oracle_live`, 공개 도구 `http_request`만. 선택 카드 네 문장은 각각 200자 이하다 | 기록된 요청 하나의 파라미터 하나를 호스트 오라클로 확인하는 워커. `report_finding`이 없어 판정 문장을 직접 쓰지 못한다 |
+| `prompts/worker/layers/oracle_live.md` | 새 계층. 템플릿 밖에 있어 이 계층을 고른 프로필의 조립문 끝에만 붙는다 | 다른 프로필과 기본 프롬프트에 오라클 문장이 들어가지 않게 한다 |
+| `skills/pentest-oracle/SKILL.md` | 새 스킬. 종류별 선택 기준, 필요한 기준 요청, 사유 코드 읽는 법 | 종류가 늘어도 워커가 읽는 문장을 한 곳에서 관리한다 |
+| `prompts/tools/pentest_oracle/description.md` | 도구 설명을 코드에서 파일로 옮겼다. 문장은 같다 | 다른 도구와 같은 규칙 |
+| `prompts/planner/oracle_guidance.md` | 새 지침(약 700자). `private_tools.pentest_oracle`을 선언한 실행의 라운드 페이로드에만 붙고 `{{kinds}}`에 그 실행이 켠 종류 이름이 들어간다 | 플래너 `messages[0]`은 선택 카드 한 장만 늘고 종류 수와 무관하다 |
+
+실행 기록 근거는 아직 없다. 스크립트 모델 테스트(`tests/test_oracle_profile.py`)로 조립과 크기만 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
 
 ## 2026-12-04 SQLi 프롬프트 블랙박스 우선 전환, 나머지 프롬프트·스킬 중복 정리
 

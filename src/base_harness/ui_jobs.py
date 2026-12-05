@@ -3238,6 +3238,7 @@ class UiJobService:
                         if cfg.planner_guidance
                         else {}
                     ),
+                    **cfg.oracle_metadata(),
                     **(
                         {
                             "xss_browser": "enabled",

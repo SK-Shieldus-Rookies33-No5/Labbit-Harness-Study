@@ -81,11 +81,17 @@ def test_layers_cover_system_without_overlap():
     assert len(owned) == len(set(owned))
     assert set(owned) | {"worker/layers/role_web.md"} == on_disk
     assert tuple(WORKER_LAYER_FILES) == LAYER_ORDER
-    every_layer = compose_worker_layers(LAYER_ORDER)
+    # oracle_live is not part of worker/system.md: it follows the template for a profile that
+    # selects it, and the full (legacy) composition never contains it.
+    template_layers = tuple(layer for layer in LAYER_ORDER if layer != "oracle_live")
+    every_layer = compose_worker_layers(template_layers)
     role_web = load_prompt("worker/layers/role_web.md")
     role_scoped = load_prompt("worker/layers/role_scoped.md")
     assert DEFAULT_SYSTEM_PROMPT.startswith(role_web + "\n\n")
     assert every_layer == role_scoped + DEFAULT_SYSTEM_PROMPT.removeprefix(role_web)
+    oracle_live = load_prompt("worker/layers/oracle_live.md")
+    assert compose_worker_layers(LAYER_ORDER) == every_layer + "\n\n" + oracle_live
+    assert oracle_live not in DEFAULT_SYSTEM_PROMPT and "pentest_oracle" not in every_layer
     for name in on_disk:
         raw = (prompts_root() / name).read_text(encoding="utf-8")
         for sqli_text in (SQLI_WORKFLOW, SQLI_EVIDENCE, SQLI_VERDICT):

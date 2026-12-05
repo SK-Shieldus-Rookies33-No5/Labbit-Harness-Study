@@ -885,6 +885,9 @@ def normalize_required_work(value: Mapping[str, Sequence[str]]) -> Mapping[str, 
 
 
 PLANNER_GUIDANCE_METADATA_KEY = "planner_guidance"
+# Comma-separated oracle kinds a run enabled (private_tools.pentest_oracle bundles). Set by the
+# run entry points; it switches on the planner's oracle guidance and is not echoed to the model.
+ORACLE_KINDS_METADATA_KEY = "oracle_kinds"
 PLANNER_GUIDANCE_FAMILIES = ("bola", "xss", "sqli", "file_download")
 _PLANNER_GUIDANCE_FAMILY_SET = frozenset(PLANNER_GUIDANCE_FAMILIES)
 
