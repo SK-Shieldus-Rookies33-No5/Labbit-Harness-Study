@@ -5,28 +5,26 @@ reads the closed run.sqlite3 at its published head revision under a digest compu
 writes beside the archive, never into it. A judge failure is reported as text; it never
 changes the run's settlement, exit code or archive.
 
-The judge writes into a private staging directory that this module creates and pins by file
-descriptor. Its output is read, checked and rendered there, and only then moved to
-run_dir/judge, without replacing anything. Nothing this module did not create is moved,
-replaced or deleted.
+The judge writes into a private staging directory under the system temporary directory. Its
+output is read completely into memory through pinned directory descriptors, checked and
+rendered there, and only those bytes are then written into run_dir/judge, a directory this
+module creates exclusively. Nothing is renamed into the run directory, an existing
+run_dir/judge is never touched, and staging is removed through its pinned descriptor.
 """
 
 from __future__ import annotations
 
-import ctypes
-import errno
 import hashlib
 import json
 import os
 import re
-import shutil
 import stat
+import tempfile
 from argparse import Namespace
 from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from uuid import uuid4
 
 from . import judge_cli
 from .redaction import sanitize_output_text
@@ -63,14 +61,17 @@ class PostRunJudge:
 
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_DOCUMENT = 64 << 20
+_MAX_EXCHANGES = 256 << 20
+_EXCHANGES = "model_exchanges.sqlite3"
 
 
 def _closed_archive(run_fd: int, path: Path, run_id: str) -> tuple[int, str]:
     """Head revision and SHA-256 of a closed archive (no sidecar, regular file, no symlink)."""
     digest = hashlib.sha256()
-    fd = os.open(NAME, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=run_fd)
-    with os.fdopen(fd, "rb") as stream:
+    with os.fdopen(os.open(NAME, _READ, dir_fd=run_fd), "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("archive is not a regular file")
         for chunk in iter(lambda: stream.read(1 << 20), b""):
@@ -90,72 +91,108 @@ def _exists(name: str, dir_fd: int) -> bool:
     return True
 
 
-def _read_regular(dir_fd: int, name: str) -> bytes:
-    """A regular file directly in the pinned directory; a link or an oversize file is refused."""
-    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fd)
-    with os.fdopen(fd, "rb") as stream:
+def _read_regular(dir_fd: int, name: str, limit: int = _MAX_DOCUMENT) -> bytes:
+    """All bytes of a regular file directly in the pinned directory; links are refused."""
+    with os.fdopen(os.open(name, _READ, dir_fd=dir_fd), "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise ValueError("judge artifact is not a regular file")
-        data = stream.read(_MAX_DOCUMENT + 1)
-    if len(data) > _MAX_DOCUMENT:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
         raise ValueError("judge artifact exceeds read limit")
     return data
 
 
-def _rename_noreplace(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
-    """Move src to dst between two pinned directories; an existing dst is never replaced."""
+def _read_exchanges(out_fd: int) -> bytes | None:
+    """The settled exchange capture, or None when the judge made no capture."""
     try:
-        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-    except (OSError, AttributeError):
-        renameat2 = None
-    if renameat2 is not None:
-        renameat2.argtypes = (
-            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
-        )
-        if renameat2(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 1) == 0:  # NOREPLACE
-            return
-        code = ctypes.get_errno()
-        if code not in (errno.ENOSYS, errno.EINVAL):
-            raise OSError(code, os.strerror(code), dst)
-    # No atomic no-replace rename here. Claim the name exclusively with an empty directory of
-    # our own; a rename can then only take the place of an empty directory.
-    os.mkdir(dst, 0o700, dir_fd=dst_fd)
-    os.rename(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        private_fd = os.open("private", _DIR, dir_fd=out_fd)
+    except FileNotFoundError:
+        return None
+    try:
+        for suffix in ("-wal", "-journal"):
+            with suppress(FileNotFoundError):
+                if os.stat(_EXCHANGES + suffix, dir_fd=private_fd, follow_symlinks=False).st_size:
+                    raise ValueError("exchange capture is not settled")
+        try:
+            return _read_regular(private_fd, _EXCHANGES, _MAX_EXCHANGES)
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(private_fd)
+
+
+def _empty(dir_fd: int) -> None:
+    """Remove everything inside a pinned directory, by descriptor only and without following."""
+    for entry in os.listdir(dir_fd):
+        try:
+            os.unlink(entry, dir_fd=dir_fd)
+            continue
+        except (IsADirectoryError, PermissionError):
+            pass
+        except OSError:
+            continue
+        try:
+            child = os.open(entry, _DIR, dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            _empty(child)
+        finally:
+            os.close(child)
+        with suppress(OSError):
+            os.rmdir(entry, dir_fd=dir_fd)
 
 
 class _Staging:
-    """A private directory this invocation created, pinned by descriptor and identity."""
+    """A private directory under the system temporary directory, pinned by descriptor."""
 
-    def __init__(self, parent_fd: int, name: str) -> None:
-        os.mkdir(name, 0o700, dir_fd=parent_fd)  # exclusive: an existing entry is left alone
-        self.parent_fd, self.name = parent_fd, name
-        self.fd = os.open(name, _DIR, dir_fd=parent_fd)
-        info = os.fstat(self.fd)
-        self.identity = (info.st_dev, info.st_ino)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            os.close(self.fd)
-            raise OSError("staging directory is not the one just created")
-
-    def at_path(self) -> bool:
-        """Whether the staging name still refers to the directory created here."""
-        try:
-            info = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
-        except OSError:
-            return False
-        return (info.st_dev, info.st_ino) == self.identity
+    def __init__(self) -> None:
+        self.path = Path(tempfile.mkdtemp(prefix="labbit-judge-stage-"))  # exclusive, 0o700
+        self.fd = os.open(self.path, _DIR)
 
     def discard(self) -> None:
-        """Delete what is inside the pinned directory, then its name if it is still ours."""
+        """Empty the pinned directory, then drop its name; rmdir cannot remove a non-empty one."""
         with suppress(OSError):
-            for entry in os.listdir(self.fd):
-                try:
-                    os.unlink(entry, dir_fd=self.fd)
-                except (IsADirectoryError, PermissionError):
-                    shutil.rmtree(entry, dir_fd=self.fd, ignore_errors=True)
-        if self.at_path():
-            with suppress(OSError):
-                os.rmdir(self.name, dir_fd=self.parent_fd)
+            _empty(self.fd)
         os.close(self.fd)
+        with suppress(OSError):
+            os.rmdir(self.path)
+
+
+def _open_publication(run_fd: int) -> int:
+    """Create run_dir/judge exclusively and pin it; anything already at that name is refused."""
+    os.mkdir(JUDGE_DIR, 0o700, dir_fd=run_fd)
+    fd = os.open(JUDGE_DIR, _DIR, dir_fd=run_fd)
+    info = os.fstat(fd)
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        os.close(fd)
+        raise OSError("judge directory is not the one just created")
+    return fd
+
+
+def _write_new(dir_fd: int, name: str, data: bytes) -> None:
+    with os.fdopen(os.open(name, _CREATE, 0o600, dir_fd=dir_fd), "wb") as stream:
+        stream.write(data)
+
+
+def _write_assessment(
+    pub_fd: int, document: bytes, markdown: bytes, exchanges: bytes | None
+) -> None:
+    """Write the accepted bytes into the pinned judge directory, or leave it empty."""
+    try:
+        _write_new(pub_fd, "judge_assessment.json", document)
+        _write_new(pub_fd, "judge_assessment.md", markdown)
+        if exchanges is not None:
+            os.mkdir("private", 0o700, dir_fd=pub_fd)
+            private_fd = os.open("private", _DIR, dir_fd=pub_fd)
+            try:
+                _write_new(private_fd, _EXCHANGES, exchanges)
+            finally:
+                os.close(private_fd)
+    except BaseException:
+        with suppress(OSError):
+            _empty(pub_fd)
+        raise
 
 
 def _text(value: object, limit: int = 240) -> str:
@@ -225,93 +262,76 @@ def _failure_section(run_id: str, error: str, revision: object, digest: object) 
     )
 
 
-def _publish_error(staging: _Staging, run_fd: int, record: dict) -> None:
-    """Publish run_dir/judge holding only judge_error.json, unless something is already there."""
-    try:
-        os.mkdir("error", 0o700, dir_fd=staging.fd)
-        error_fd = os.open("error", _DIR, dir_fd=staging.fd)
-        try:
-            fd = os.open(
-                "judge_error.json",
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-                dir_fd=error_fd,
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                stream.write(json.dumps(record, ensure_ascii=True, indent=2) + "\n")
-        finally:
-            os.close(error_fd)
-        _rename_noreplace(staging.fd, "error", run_fd, JUDGE_DIR)
-    except OSError:
-        pass
-
-
 def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> PostRunJudge:
     """Judge the closed archive in run_dir and publish the result as run_dir/judge.
 
-    The judge output is accepted in the staging directory first: it must be bound to this
-    run, revision and digest and must render. A rejected or failed judge leaves only
-    judge/judge_error.json, and the assessment itself is discarded with the staging directory.
+    The staged output is accepted in memory first: the assessment must be bound to this run,
+    revision and digest, its Markdown must be the rendering of that assessment, and the
+    report section must render. Exactly those bytes are published. A rejected or failed
+    judge publishes judge/judge_error.json alone.
     """
     target = run_dir / JUDGE_DIR
-    revision = digest = staging = None
-    descriptors: list[int] = []
+    revision = digest = staging = run_fd = pub_fd = out_fd = None
     try:
         try:
-            parent_fd = os.open(run_dir.parent, os.O_RDONLY | os.O_DIRECTORY)
-            descriptors.append(parent_fd)
-            run_fd = os.open(run_dir.name, _DIR, dir_fd=parent_fd)
-            descriptors.append(run_fd)
+            run_fd = os.open(run_dir, _DIR)
             if _exists(JUDGE_DIR, run_fd):
                 raise FileExistsError("judge output path already exists")
-            staging = _Staging(parent_fd, f".{run_id}.judge-{uuid4().hex[:8]}.tmp")
             revision, digest = _closed_archive(run_fd, run_dir / NAME, run_id)
+            staging = _Staging()
             judge_cli.run(
                 Namespace(
                     run_dir=run_dir,
                     judge_provider_file=Path(provider_file),
                     revision=revision,
                     expected_snapshot_sha256=digest,
-                    out_dir=run_dir.parent / staging.name / JUDGE_DIR,
+                    out_dir=staging.path / JUDGE_DIR,
                     **LIMITS,
                 )
             )
-            if not staging.at_path():
-                raise OSError("staging directory was replaced")
             out_fd = os.open(JUDGE_DIR, _DIR, dir_fd=staging.fd)
-            descriptors.append(out_fd)
-            document = json.loads(_read_regular(out_fd, "judge_assessment.json"))
-            _read_regular(out_fd, "judge_assessment.md")
+            raw = _read_regular(out_fd, "judge_assessment.json")
+            markdown = _read_regular(out_fd, "judge_assessment.md")
+            exchanges = _read_exchanges(out_fd)
+            document = json.loads(raw)
             if (
                 document["run_id"] != run_id
                 or document["source_revision"] != revision
                 or document["snapshot_sha256"] != digest
             ):
                 raise ValueError("judge assessment is bound to another source")
+            if markdown != judge_cli._markdown(document).encode("utf-8"):
+                raise ValueError("judge markdown does not render the assessment")
             section = _section(document)
-            _rename_noreplace(staging.fd, JUDGE_DIR, run_fd, JUDGE_DIR)
+            pub_fd = _open_publication(run_fd)
+            _write_assessment(pub_fd, raw, markdown, exchanges)
             return PostRunJudge(
                 section, target / "judge_assessment.json", target / "judge_assessment.md"
             )
         except (Exception, KeyboardInterrupt) as exc:
             # Only the exception class is reported: a message may quote provider or path text.
             error = type(exc).__name__
-            if staging is not None:
-                _publish_error(
-                    staging,
-                    run_fd,
-                    {
-                        "status": UNAVAILABLE,
-                        "error": error,
-                        "run_id": run_id,
-                        "source_revision": revision,
-                        "snapshot_sha256": digest,
-                    },
-                )
+            record = {
+                "status": UNAVAILABLE,
+                "error": error,
+                "run_id": run_id,
+                "source_revision": revision,
+                "snapshot_sha256": digest,
+            }
+            with suppress(OSError):
+                if run_fd is not None and pub_fd is None:
+                    pub_fd = _open_publication(run_fd)
+                if pub_fd is not None:
+                    _write_new(
+                        pub_fd,
+                        "judge_error.json",
+                        (json.dumps(record, ensure_ascii=True, indent=2) + "\n").encode(),
+                    )
             return PostRunJudge(_failure_section(run_id, error, revision, digest), error=error)
     finally:
         if staging is not None:
             staging.discard()
-        for fd in descriptors:
-            with suppress(OSError):
-                os.close(fd)
+        for fd in (out_fd, pub_fd, run_fd):
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)

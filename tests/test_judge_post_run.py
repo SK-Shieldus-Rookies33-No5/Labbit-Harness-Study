@@ -602,7 +602,7 @@ def test_unset_judge_key_never_stops_the_normal_run_before_settlement(tmp_path, 
     assert (baseline.run_dir / "report.md").read_bytes() == published(baseline)
 
 
-# ------------------------------------------------------------------ staging ownership
+# ------------------------------------------------------------------ staging and publication
 
 
 def _finished(tmp_path, target, monkeypatch):
@@ -612,11 +612,6 @@ def _finished(tmp_path, target, monkeypatch):
     return run(tmp_path, target), judge_file, sent
 
 
-def _fixed_staging(monkeypatch, result):
-    monkeypatch.setattr(judge_post_run, "uuid4", lambda: SimpleNamespace(hex="0" * 32))
-    return result.run_dir.parent / f".{result.run_id}.judge-00000000.tmp"
-
-
 def _tree(root):
     return sorted(
         (str(p.relative_to(root)), p.read_bytes() if p.is_file() else None)
@@ -624,125 +619,265 @@ def _tree(root):
     )
 
 
-def test_existing_directory_at_the_staging_name_is_not_used_moved_or_deleted(
+def _after_judge(monkeypatch, action):
+    """Run action(staged output dir, args) once the real judge has written its output."""
+    judge, staged = judge_cli.run, []
+
+    def hooked(args):
+        out = judge(args)
+        staged.append(out)
+        action(out, args)
+        return out
+
+    monkeypatch.setattr(judge_cli, "run", hooked)
+    return staged
+
+
+def test_staging_is_outside_the_run_and_removed(tmp_path, target, monkeypatch):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    before = _tree(result.run_dir)
+    seen = []
+
+    def observe(out, args):
+        # While the judge output exists, the run directory and its parent are unchanged.
+        seen.append((_tree(args.run_dir), leftovers(tmp_path, result)))
+        assert not out.is_relative_to(tmp_path / "out")
+        assert stat.S_IMODE(out.parent.stat().st_mode) == 0o700
+
+    (staged,) = [_after_judge(monkeypatch, observe)]
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.error is None and seen == [(before, [])]
+    assert not staged[0].parent.exists()  # the private staging directory is gone
+    added = {name for name, _ in _tree(result.run_dir)} - {name for name, _ in before}
+    assert added == {
+        "judge", "judge/judge_assessment.json", "judge/judge_assessment.md",
+        "judge/private", "judge/private/model_exchanges.sqlite3",
+    }
+    assert leftovers(tmp_path, result) == []
+    judge_dir = result.run_dir / "judge"
+    assert stat.S_IMODE(judge_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((judge_dir / "private").stat().st_mode) == 0o700
+    assert {stat.S_IMODE(p.stat().st_mode) for p in judge_dir.rglob("*") if p.is_file()} == {
+        0o600
+    }
+
+
+def test_published_bytes_are_the_validated_ones_even_if_staging_changes_afterwards(
     tmp_path, target, monkeypatch
 ):
     result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    foreign = _fixed_staging(monkeypatch, result)
-    (foreign / "judge").mkdir(parents=True)
-    (foreign / "judge" / "judge_assessment.json").write_text("{}", encoding="utf-8")
-    before = _tree(foreign)
+    accepted = {}
+    staged = _after_judge(monkeypatch, lambda out, args: accepted.update(_tree(out)))
+    render = judge_post_run._section
+
+    def mutate_then_render(document):
+        # Validation has read the staged files. Rewrite and swap them before publication.
+        (out,) = staged
+        (out / "judge_assessment.json").write_text('{"forged": true}', encoding="utf-8")
+        (out / "judge_assessment.md").write_text("# forged\n", encoding="utf-8")
+        (out / "private" / "model_exchanges.sqlite3").write_bytes(b"forged")
+        out.rename(out.with_name("validated"))
+        out.mkdir()
+        (out / "judge_assessment.json").write_text('{"swapped": true}', encoding="utf-8")
+        return render(document)
+
+    monkeypatch.setattr(judge_post_run, "_section", mutate_then_render)
 
     judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
 
-    assert sent == [] and (judged.json_path, judged.error) == (None, "FileExistsError")
-    assert _tree(foreign) == before and not (result.run_dir / "judge").exists()
+    assert judged.error is None and len(sent) == 1
+    published_files = dict(_tree(result.run_dir / "judge"))
+    assert published_files == accepted
+    assert json.loads(published_files["judge_assessment.json"])["run_id"] == result.run_id
+    assert exchanges(result.run_dir) == [("judge", 0, "JUDGE_ASSESSED", "PASS")]
+    assert not staged[0].parent.exists()
 
 
-def test_substituted_staging_directory_is_rejected_and_left_alone(tmp_path, target, monkeypatch):
-    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    staging = _fixed_staging(monkeypatch, result)
-    moved = tmp_path / "moved-staging"
-    judge = judge_cli.run
-
-    def substitute(args):
-        out = judge(args)
-        document = json.loads((out / "judge_assessment.json").read_bytes())
-        staging.rename(moved)
-        (staging / "judge").mkdir(parents=True)
-        document["assessments"][0]["rationale"] = "forged"
-        (staging / "judge" / "judge_assessment.json").write_text(json.dumps(document))
-        (staging / "judge" / "judge_assessment.md").write_text("forged")
-        return out
-
-    monkeypatch.setattr(judge_cli, "run", substitute)
-
-    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
-
-    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
-    assert "forged" not in judged.section
-    # The directory this call did not create is untouched; its own one was emptied, not moved.
-    assert (staging / "judge" / "judge_assessment.md").read_text() == "forged"
-    assert list(moved.iterdir()) == []
-    assert not (result.run_dir / "judge" / "judge_assessment.json").exists()
-
-
-@pytest.mark.parametrize("artifact", ["judge_assessment.json", "judge_assessment.md"])
-def test_linked_staged_artifact_is_not_read_or_published(tmp_path, target, monkeypatch, artifact):
-    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    judge = judge_cli.run
-    forged = tmp_path / "forged"
-
-    def link(args):
-        out = judge(args)
-        (out / artifact).rename(forged)
-        (out / artifact).symlink_to(forged)
-        return out
-
-    monkeypatch.setattr(judge_cli, "run", link)
-
-    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
-
-    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
-    assert [p.name for p in (result.run_dir / "judge").iterdir()] == ["judge_error.json"]
-    assert leftovers(tmp_path, result) == []
-
-
-@pytest.mark.parametrize("native", [True, False], ids=["renameat2", "fallback"])
-def test_destination_created_during_the_judge_is_never_replaced(
-    tmp_path, target, monkeypatch, native
+def test_substituted_staging_directory_is_not_read_published_or_deleted(
+    tmp_path, target, monkeypatch
 ):
     result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    judge = judge_cli.run
-    if not native:
-        monkeypatch.setattr(
-            judge_post_run.ctypes, "CDLL", lambda *a, **k: SimpleNamespace()  # no renameat2
-        )
+    moved = tmp_path / "moved-staging"
+    accepted = {}
 
-    def race(args):
-        out = judge(args)
-        (args.run_dir / "judge").mkdir()  # an empty directory a plain rename would replace
-        return out
+    def substitute(out, args):
+        accepted.update(_tree(out))
+        staging = out.parent
+        staging.rename(moved)
+        (staging / "judge").mkdir(parents=True)
+        (staging / "judge" / "judge_assessment.json").write_text('{"forged": true}')
+        (staging / "judge" / "judge_assessment.md").write_text("forged")
 
-    monkeypatch.setattr(judge_cli, "run", race)
+    staged = _after_judge(monkeypatch, substitute)
+
     judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
 
-    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "FileExistsError")
-    assert list((result.run_dir / "judge").iterdir()) == [] and leftovers(tmp_path, result) == []
+    # The pinned directory is the one read and published; the impostor is left as it was.
+    assert judged.error is None and dict(_tree(result.run_dir / "judge")) == accepted
+    foreign = staged[0].parent
+    try:
+        assert (foreign / "judge" / "judge_assessment.md").read_text() == "forged"
+        assert list(moved.iterdir()) == []  # this call's own directory was emptied by descriptor
+    finally:
+        for path in sorted(foreign.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        foreign.rmdir()
 
-    # Without the competing directory the same step publishes, on either rename path.
-    (result.run_dir / "judge").rmdir()
-    monkeypatch.setattr(judge_cli, "run", judge)
+
+@pytest.mark.parametrize(
+    "artifact", ["judge_assessment.json", "judge_assessment.md", "private/model_exchanges.sqlite3"]
+)
+def test_linked_staged_artifact_is_not_read_or_published(tmp_path, target, monkeypatch, artifact):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    forged = tmp_path / "forged"
+
+    def link(out, args):
+        (out / artifact).rename(forged)
+        (out / artifact).symlink_to(forged)
+
+    staged = _after_judge(monkeypatch, link)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
+    assert [p.name for p in (result.run_dir / "judge").rglob("*")] == ["judge_error.json"]
+    assert forged.exists() and not staged[0].parent.exists()
+
+
+def _as_directory(path, outside):
+    path.mkdir()
+    (path / "kept").write_text("kept", encoding="utf-8")
+
+
+def _as_empty_directory(path, outside):
+    path.mkdir()
+
+
+def _as_file(path, outside):
+    path.write_text("kept", encoding="utf-8")
+
+
+def _as_symlink(path, outside):
+    path.symlink_to(outside, target_is_directory=True)
+
+
+def _as_dangling_symlink(path, outside):
+    path.symlink_to(outside / "missing")
+
+
+@pytest.mark.parametrize(
+    "occupy",
+    [_as_directory, _as_empty_directory, _as_file, _as_symlink, _as_dangling_symlink],
+)
+@pytest.mark.parametrize("outcome", ["accepted", "rejected", "failed"])
+def test_existing_judge_entry_is_never_replaced_or_written_into(
+    tmp_path, target, monkeypatch, occupy, outcome
+):
+    """The entry appears while the judge runs, so only the exclusive creation can refuse it."""
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    destination = result.run_dir / "judge"
+    snapshot = []
+
+    def race(out, args):
+        if outcome == "rejected":
+            (out / "judge_assessment.md").write_text("not the rendering", encoding="utf-8")
+        occupy(destination, outside)
+        snapshot.append((destination.lstat().st_ino, _tree(result.run_dir), _tree(outside)))
+        if outcome == "failed":
+            raise RuntimeError("judge failed after writing")
+
+    staged = _after_judge(monkeypatch, race)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    expected = {"accepted": "FileExistsError", "rejected": "ValueError", "failed": "RuntimeError"}
+    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, expected[outcome])
+    assert "JUDGE_UNAVAILABLE" in judged.section and "| # |" not in judged.section
+    assert snapshot == [(destination.lstat().st_ino, _tree(result.run_dir), _tree(outside))]
+    assert not staged[0].parent.exists() and leftovers(tmp_path, result) == []
+
+    # With the name free again the same step publishes: the refusal was the occupied name.
+    if destination.is_dir() and not destination.is_symlink():
+        for path in destination.iterdir():
+            path.unlink()
+        destination.rmdir()
+    else:
+        destination.unlink()
+    monkeypatch.undo()
+    transport(monkeypatch, lambda request: response(body(json.dumps(ANSWER))))
+    monkeypatch.setenv("TEST_JUDGE_KEY", KEY)
     judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
     assert judged.error is None and judged.json_path.is_file() and judged.markdown_path.is_file()
-    assert stat.S_IMODE((result.run_dir / "judge").stat().st_mode) == 0o700
-    assert leftovers(tmp_path, result) == []
+
+
+def test_judge_entry_present_before_the_judge_stops_it_without_a_provider_call(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    (result.run_dir / "judge").write_text("kept", encoding="utf-8")
+    before = _tree(result.run_dir)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert sent == [] and judged.error == "FileExistsError"
+    assert _tree(result.run_dir) == before
+
+
+def test_symlinked_run_directory_is_not_judged(tmp_path, target, monkeypatch):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    alias = tmp_path / "out" / "alias"
+    alias.symlink_to(result.run_dir, target_is_directory=True)
+    before = _tree(result.run_dir)
+
+    judged = judge_post_run.run_post_commit_judge(alias, result.run_id, judge_file)
+
+    assert sent == [] and judged.error == "NotADirectoryError"
+    assert _tree(result.run_dir) == before
+
+
+def _other_run(doc):
+    return doc | {"run_id": "another-run"}
+
+
+def _other_revision(doc):
+    return doc | {"source_revision": 7}
+
+
+def _other_digest(doc):
+    return doc | {"snapshot_sha256": "0" * 64}
+
+
+def _unrenderable(doc):
+    return {k: v for k, v in doc.items() if k != "summary"}
+
+
+def _malformed(doc):
+    return "not an object"
+
+
+def _changed_verdict(doc):
+    # Still bound to this source, but no longer what judge_assessment.md renders.
+    return doc | {"assessments": [doc["assessments"][0] | {"verdict": "FAIL"}]}
 
 
 @pytest.mark.parametrize(
     "spoil",
-    [
-        lambda doc: doc | {"run_id": "another-run"},
-        lambda doc: doc | {"source_revision": 7},
-        lambda doc: doc | {"snapshot_sha256": "0" * 64},
-        lambda doc: {k: v for k, v in doc.items() if k != "summary"},
-        lambda doc: "not an object",
-    ],
-    ids=["run", "revision", "digest", "unrenderable", "malformed"],
+    [_other_run, _other_revision, _other_digest, _unrenderable, _malformed, _changed_verdict],
 )
 def test_rejected_assessment_is_never_exposed_in_the_run_directory(
     tmp_path, target, monkeypatch, spoil
 ):
     result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    judge = judge_cli.run
 
-    def rewrite(args):
-        out = judge(args)
+    def rewrite(out, args):
         path = out / "judge_assessment.json"
         path.write_text(json.dumps(spoil(json.loads(path.read_bytes()))), encoding="utf-8")
-        return out
 
-    monkeypatch.setattr(judge_cli, "run", rewrite)
+    staged = _after_judge(monkeypatch, rewrite)
 
     judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
 
@@ -754,4 +889,22 @@ def test_rejected_assessment_is_never_exposed_in_the_run_directory(
     record = json.loads((judge_dir / "judge_error.json").read_bytes())
     assert (record["status"], record["error"]) == ("JUDGE_UNAVAILABLE", judged.error)
     assert stat.S_IMODE((judge_dir / "judge_error.json").stat().st_mode) == 0o600
-    assert leftovers(tmp_path, result) == []
+    assert stat.S_IMODE(judge_dir.stat().st_mode) == 0o700
+    assert not staged[0].parent.exists() and leftovers(tmp_path, result) == []
+
+
+def test_failed_write_leaves_no_partial_assessment(tmp_path, target, monkeypatch):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    write_new = judge_post_run._write_new
+
+    def fail_on_markdown(dir_fd, name, data):
+        if name == "judge_assessment.md":
+            raise OSError(28, "No space left on device")
+        write_new(dir_fd, name, data)
+
+    monkeypatch.setattr(judge_post_run, "_write_new", fail_on_markdown)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
+    assert [p.name for p in (result.run_dir / "judge").rglob("*")] == ["judge_error.json"]
