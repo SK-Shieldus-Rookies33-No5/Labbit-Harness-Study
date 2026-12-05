@@ -43,8 +43,14 @@ from base_harness.types import (
     Finding,
     FindingAssessment,
     Verdict,
+    VerifiedSqlmapScan,
 )
-from base_harness.worker_profiles import VERIFIER_GATES, VerifierRequirements
+from base_harness.worker_profiles import (
+    PRIVATE_VERIFIER_TOOLS,
+    SQLMAP_SCAN_TOOL,
+    VERIFIER_GATES,
+    VerifierRequirements,
+)
 
 POLICY_VERSION = "assurance-1"
 
@@ -86,8 +92,13 @@ VALID_PAIRS: Mapping[str, frozenset[str]] = {
     "unassessed": frozenset({"REVIEW"}),
 }
 
+# Tools whose finding is a verifier outcome. A name here only selects the verifier path: a
+# PASS/FAIL without the loop's attestation of that exact call is VERIFIER_OUTCOME_UNATTESTED.
 VERIFIER_TOOLS: frozenset[str] = frozenset(
-    tool for _, tools in VERIFIER_GATES.values() for tool in tools
+    tool
+    for gates in (VERIFIER_GATES, PRIVATE_VERIFIER_TOOLS)
+    for _, tools in gates.values()
+    for tool in tools
 )
 HTTP_ANCHOR_TOOLS = frozenset({"http_request", "http_send"})
 
@@ -859,6 +870,78 @@ def accepted_evidence_ids(artifacts: Mapping[str, Any]) -> list[str]:
 
 
 # --------------------------------------------------------------------------- finalization
+
+
+def sqlmap_proof_accepted(
+    artifact: Any,
+    finding_index: int,
+    candidate: Any,
+    snapshots: Any,
+    call_tools: Mapping[str, str] | None,
+) -> bool:
+    """Whether the loop's private sqlmap attestation accepts this finding occurrence.
+
+    The per-finding proof predicate of `sqlmap_sqli_scan` (the other specialist verifiers have
+    theirs in settlement, which this scan does not feed). Every part is read from host records:
+    exactly one :class:`VerifiedSqlmapScan` of the worker's result names this ordinal, and its
+    call is named by no other proof; the candidate is bound to this worker, ordinal and claim
+    and names that same call; the host activity record holds that call as a successful
+    `sqlmap_sqli_scan` (no activity record means no proof); the attested verdict is the
+    finding's own PASS or FAIL; the attested evidence is the finding's ordered, nonempty
+    evidence; and every cited capture has a built snapshot of this worker, check and target
+    whose stored transaction is a direct capture of that worker with a real response.
+    """
+    result = getattr(artifact, "result", None)
+    findings = getattr(result, "findings", ())
+    worker = getattr(artifact, "worker_run_id", "")
+    if (
+        not isinstance(candidate, FindingAssessment)
+        or type(finding_index) is not int
+        or not 0 <= finding_index < len(findings)
+        or not call_tools
+    ):
+        return False
+    finding = findings[finding_index]
+    recorded = [
+        proof for proof in getattr(result, "verified_sqlmap_scans", ())
+        if isinstance(proof, VerifiedSqlmapScan)
+    ]
+    proofs = [proof for proof in recorded if proof.finding_index == finding_index]
+    if len(proofs) != 1:
+        return False
+    proof = proofs[0]
+    ids = tuple(ref.call_id for ref in finding.evidence)
+    return (
+        sum(1 for other in recorded if other.verifier_call_id == proof.verifier_call_id) == 1
+        and proof.verifier_tool_name == SQLMAP_SCAN_TOOL
+        and candidate.producer_tool == SQLMAP_SCAN_TOOL
+        and candidate.producer_call_id == proof.verifier_call_id
+        and candidate.worker_run_id == worker
+        and candidate.finding_index == finding_index
+        and candidate.claim_digest == claim_digest(finding)
+        and call_tools.get(proof.verifier_call_id) == SQLMAP_SCAN_TOOL
+        and finding.check == "sqli"
+        and finding.verdict in (Verdict.PASS, Verdict.FAIL)
+        and proof.verdict is finding.verdict
+        and not finding.missing_evidence
+        and bool(ids)
+        and len(set(ids)) == len(ids)
+        and tuple(proof.evidence_call_ids) == ids
+        and all(
+            any(
+                snap.worker_run_id == worker
+                and snap.call_id == call_id
+                and snap.transaction_id == call_id
+                and snap.finding_check == finding.check
+                and snap.finding_target == finding.target
+                and owned_http_anchor(
+                    snap.masked_transaction, call_id=call_id, worker_run_id=worker
+                )
+                for snap in snapshots
+            )
+            for call_id in ids
+        )
+    )
 
 
 def finalize_assessment(

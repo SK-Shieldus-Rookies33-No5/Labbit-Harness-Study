@@ -323,6 +323,15 @@ VERIFIER_GATES: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
     "file_download": ("file_download_proof", frozenset({"file_download_verify"})),
 })
 
+# Operator-configured private scanner of the sqli_proof profile. It is not a gate tool: it never
+# decides whether report_finding is restricted, and a profile cannot list it. Its PASS/FAIL is a
+# specialist verifier outcome only under the loop's host attestation of that exact call
+# (types.VerifiedSqlmapScan), which engine finalization checks again; the name alone earns nothing.
+SQLMAP_SCAN_TOOL = "sqlmap_sqli_scan"
+PRIVATE_VERIFIER_TOOLS: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
+    "sqli": ("sqli_proof", frozenset({SQLMAP_SCAN_TOOL})),
+})
+
 
 @dataclass(frozen=True, slots=True)
 class VerifierRequirements:

@@ -4674,6 +4674,9 @@ class _LoopIntentWorker:
                     trusted_sqli_verifier=(
                         self._sqli_binding.verify if self._sqli_binding is not None else None
                     ),
+                    # The private scan spec built for this run's store; the loop attests only
+                    # a result the executor dispatched to this exact object.
+                    trusted_sqlmap_scan=self._private_sqlmap_tool,
                     enable_budget_warnings=True,
                     enable_wrapup=True,
                     contract_admission=self._contract_admission,
@@ -4740,6 +4743,7 @@ class _LoopIntentWorker:
                 verified_file_download_executions=(),
                 verified_sqli_executions=(),
                 attested_sqli_reviews=(),
+                verified_sqlmap_scans=(),
                 assessments=(),
                 error="document_worker_failed" if result.error else "",
             )
