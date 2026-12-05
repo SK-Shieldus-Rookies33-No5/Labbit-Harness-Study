@@ -45,12 +45,12 @@ from base_harness.types import (
     AssurancePolicy,
     Finding,
     FindingAssessment,
+    HostVerifierAttestation,
     Verdict,
-    VerifiedSqlmapScan,
 )
 from base_harness.worker_profiles import (
+    HOST_VERIFIER_TOOLS,
     PRIVATE_VERIFIER_TOOLS,
-    SQLMAP_SCAN_TOOL,
     VERIFIER_GATES,
     VerifierRequirements,
 )
@@ -103,7 +103,7 @@ VERIFIER_TOOLS: frozenset[str] = frozenset(
     for gates in (VERIFIER_GATES, PRIVATE_VERIFIER_TOOLS)
     for _, tools in gates.values()
     for tool in tools
-)
+) | frozenset(HOST_VERIFIER_TOOLS)
 HTTP_ANCHOR_TOOLS = frozenset({"http_request", "http_send"})
 
 # Observation forms recorded on an assessment.
@@ -401,21 +401,23 @@ def rebind_assessments(
     )
 
 
-def rebind_sqlmap_scans(
+def rebind_host_attestations(
     original: tuple[Finding, ...] | list[Finding],
     stored: tuple[Finding, ...] | list[Finding],
-    proofs: tuple[VerifiedSqlmapScan, ...],
-) -> tuple[VerifiedSqlmapScan, ...]:
-    """Carry each scan attestation's claim digest across the host's secret masking.
+    proofs: tuple[HostVerifierAttestation, ...],
+) -> tuple[HostVerifierAttestation, ...]:
+    """Carry each host attestation's claim digest across the host's secret masking.
 
     Only a proof bound to the original finding of its ordinal is rebound to the stored one;
-    anything else is returned unchanged and fails the engine's proof check."""
+    anything else is returned unchanged and fails the engine's proof check. The other fields
+    are identifiers, digests and enums, which masking does not change; `artifact_sha256` is
+    the digest of an already masked artifact and is not computed again."""
     if len(original) != len(stored):
         return proofs
     return tuple(
         replace(proof, claim_digest=claim_digest(stored[proof.finding_index]))
         if (
-            isinstance(proof, VerifiedSqlmapScan)
+            isinstance(proof, HostVerifierAttestation)
             and type(proof.finding_index) is int
             and 0 <= proof.finding_index < len(original)
             and proof.claim_digest == claim_digest(original[proof.finding_index])
@@ -904,31 +906,45 @@ def accepted_evidence_ids(artifacts: Mapping[str, Any]) -> list[str]:
 # --------------------------------------------------------------------------- finalization
 
 
-def sqlmap_proof_accepted(
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def is_artifact_digest(value: Any) -> bool:
+    """Whether the value is a lowercase hex SHA-256, the form of a verifier artifact digest."""
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+def host_attestation_accepted(
     artifact: Any,
     finding_index: int,
     candidate: Any,
     snapshots: Any,
     call_tools: Mapping[str, str] | None,
+    *,
+    run_id: str,
 ) -> bool:
-    """Whether the loop's private sqlmap attestation accepts this finding occurrence.
+    """Whether the loop's private host attestation accepts this finding occurrence.
 
-    The per-finding proof predicate of `sqlmap_sqli_scan` (the other specialist verifiers have
-    theirs in settlement, which this scan does not feed). Every part is read from host records:
+    The per-finding proof predicate of the host verifier tools in
+    `worker_profiles.HOST_VERIFIER_TOOLS` (the other specialist verifiers have theirs in
+    settlement, which these tools do not feed). Every part is read from host records:
 
-    - exactly one :class:`VerifiedSqlmapScan` of the worker's result names this ordinal, and
-      its call is named by no other proof;
-    - that proof itself names this worker and the canonical claim of this finding (the loop
-      wrote both, so a finding changed after the scan has no proof even when a candidate
-      digest was changed with it);
-    - the candidate is bound to this worker, ordinal and claim and names that same call;
-    - the host activity record holds that call as a successful `sqlmap_sqli_scan` (no
-      activity record means no proof);
+    - exactly one :class:`HostVerifierAttestation` of the worker's result names this ordinal,
+      and its call is named by no other proof;
+    - that proof names the engine's own run, this worker and the canonical claim of this
+      finding (the loop wrote them, so a finding changed after the call has no proof even when
+      a candidate digest was changed with it);
+    - the proof's tool is a host verifier tool, and the candidate is bound to this worker,
+      ordinal and claim and names that same tool and call;
+    - the host activity record holds that call as a successful call of that tool (no activity
+      record means no proof);
+    - the finding's check is the attested check and one that tool may decide;
     - the attested verdict is the finding's own PASS or FAIL, and the attested evidence is the
       finding's ordered, nonempty evidence;
     - every cited capture has a built snapshot of this worker, check and target whose stored
       transaction is a direct capture of that worker with a real response and records the
-      attested scan call as its producer.
+      attested call as its producer;
+    - the proof carries the SHA-256 of the call's artifact manifest.
     """
     result = getattr(artifact, "result", None)
     findings = getattr(result, "findings", ())
@@ -938,41 +954,51 @@ def sqlmap_proof_accepted(
         or type(finding_index) is not int
         or not 0 <= finding_index < len(findings)
         or not call_tools
+        or not isinstance(run_id, str)
+        or not run_id
     ):
         return False
     finding = findings[finding_index]
     recorded = [
-        proof for proof in getattr(result, "verified_sqlmap_scans", ())
-        if isinstance(proof, VerifiedSqlmapScan)
+        proof for proof in getattr(result, "host_attestations", ())
+        if isinstance(proof, HostVerifierAttestation)
     ]
     proofs = [proof for proof in recorded if proof.finding_index == finding_index]
     if len(proofs) != 1:
         return False
     proof = proofs[0]
+    binding = (
+        HOST_VERIFIER_TOOLS.get(proof.producer_tool)
+        if isinstance(proof.producer_tool, str) else None
+    )
+    if binding is None:
+        return False
     ids = tuple(ref.call_id for ref in finding.evidence)
     digest = claim_digest(finding)
     return (
         sum(1 for other in recorded if other.verifier_call_id == proof.verifier_call_id) == 1
+        and proof.run_id == run_id
         and isinstance(worker, str)
         and bool(worker)
         and proof.worker_run_id == worker
         and proof.claim_digest == digest
         and isinstance(proof.verifier_call_id, str)
         and bool(proof.verifier_call_id)
-        and proof.verifier_tool_name == SQLMAP_SCAN_TOOL
-        and candidate.producer_tool == SQLMAP_SCAN_TOOL
+        and candidate.producer_tool == proof.producer_tool
         and candidate.producer_call_id == proof.verifier_call_id
         and candidate.worker_run_id == worker
         and candidate.finding_index == finding_index
         and candidate.claim_digest == digest
-        and call_tools.get(proof.verifier_call_id) == SQLMAP_SCAN_TOOL
-        and finding.check == "sqli"
+        and call_tools.get(proof.verifier_call_id) == proof.producer_tool
+        and finding.check == proof.check
+        and finding.check in binding.checks
         and finding.verdict in (Verdict.PASS, Verdict.FAIL)
         and proof.verdict is finding.verdict
         and not finding.missing_evidence
         and bool(ids)
         and len(set(ids)) == len(ids)
         and tuple(proof.evidence_call_ids) == ids
+        and is_artifact_digest(proof.artifact_sha256)
         and all(
             any(
                 snap.worker_run_id == worker

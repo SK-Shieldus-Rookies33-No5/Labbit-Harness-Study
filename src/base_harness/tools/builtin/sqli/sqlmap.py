@@ -91,7 +91,11 @@ def sqlmap_scan_tool(
             "techniques": result.techniques,
             "artifacts": str(directory),
         }
-        return ToolOutput(json.dumps(summary, ensure_ascii=False), findings=(finding,))
+        return ToolOutput(
+            json.dumps(summary, ensure_ascii=False),
+            findings=(finding,),
+            verifier_artifact_sha256=result.manifest_sha256,
+        )
 
     return ToolSpec(
         name="sqlmap_sqli_scan",
@@ -173,6 +177,7 @@ class _ScanResult:
         techniques: list[dict[str, Any]],
         version: str,
         directory: Path,
+        manifest_sha256: str = "",
     ) -> None:
         self.report = report
         self.console = console
@@ -186,6 +191,8 @@ class _ScanResult:
         self.techniques = techniques
         self.version = version
         self.directory = directory
+        # SHA-256 of the manifest.json bytes as written: the per-call artifact digest.
+        self.manifest_sha256 = manifest_sha256
 
 
 def _run_scan(
@@ -323,6 +330,7 @@ def _run_scan(
         "files": [p.name for p in directory.iterdir() if p.is_file()],
     }
     _atomic_json(directory / "manifest.json", manifest)
+    manifest_sha256 = hashlib.sha256((directory / "manifest.json").read_bytes()).hexdigest()
     return _ScanResult(
         report=report,
         console=console,
@@ -336,6 +344,7 @@ def _run_scan(
         techniques=techniques,
         version=version,
         directory=directory,
+        manifest_sha256=manifest_sha256,
     )
 
 

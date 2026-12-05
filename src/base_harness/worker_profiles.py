@@ -326,10 +326,34 @@ VERIFIER_GATES: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
 # Operator-configured private scanner of the sqli_proof profile. It is not a gate tool: it never
 # decides whether report_finding is restricted, and a profile cannot list it. Its PASS/FAIL is a
 # specialist verifier outcome only under the loop's host attestation of that exact call
-# (types.VerifiedSqlmapScan), which engine finalization checks again; the name alone earns nothing.
+# (types.HostVerifierAttestation), which engine finalization checks again; the name alone earns
+# nothing.
 SQLMAP_SCAN_TOOL = "sqlmap_sqli_scan"
 PRIVATE_VERIFIER_TOOLS: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
     "sqli": ("sqli_proof", frozenset({SQLMAP_SCAN_TOOL})),
+})
+PENTEST_ORACLE_TOOL = "pentest_oracle"
+
+
+@dataclass(frozen=True, slots=True)
+class HostVerifierBinding:
+    """One host verifier tool whose PASS/FAIL the loop may attest (HostVerifierAttestation)."""
+
+    tool: str
+    profile_id: str  # the only profile this tool is registered for
+    checks: frozenset[str]  # the Finding.check values it may decide (exact match)
+
+
+# Tool name -> binding. The tool names and check strings are recorded in reports. A new oracle
+# kind adds a check here and catalog data; the tool name stays `pentest_oracle`. Neither tool
+# reserves a family (VerifierRequirements is unchanged).
+HOST_VERIFIER_TOOLS: Mapping[str, HostVerifierBinding] = MappingProxyType({
+    SQLMAP_SCAN_TOOL: HostVerifierBinding(SQLMAP_SCAN_TOOL, "sqli_proof", frozenset({"sqli"})),
+    PENTEST_ORACLE_TOOL: HostVerifierBinding(
+        PENTEST_ORACLE_TOOL,
+        "pentest_oracle",
+        frozenset({"sqli", "unescaped_reflection", "open_redirect", "ssti"}),
+    ),
 })
 
 

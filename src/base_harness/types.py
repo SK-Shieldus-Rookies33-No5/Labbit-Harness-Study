@@ -187,6 +187,9 @@ class ToolOutput:
     findings: tuple[Finding, ...] = ()
     is_error: bool = False
     synthetic: bool = False  # 합성 테스트 관찰은 성공해도 판정 근거에서 제외한다.
+    # SHA-256 (hex) of the manifest.json bytes a host verifier wrote for this call. The loop
+    # copies it into a HostVerifierAttestation; it is never shown to the model.
+    verifier_artifact_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +282,12 @@ class ToolResult:
     dispatched_spec: ToolSpec | None = dc_field(
         default=None, repr=False, compare=False, metadata={"serialize": False}
     )
+    # ToolOutput.verifier_artifact_sha256 of a real handler execution (the executor copies it).
+    # Not serialized with the result: the loop writes it to the worker's tool-result audit
+    # event when it is set, so existing event bytes do not change.
+    verifier_artifact_sha256: str = dc_field(
+        default="", repr=False, compare=False, metadata={"serialize": False}
+    )
 
     @property
     def ok(self) -> bool:
@@ -354,23 +363,35 @@ class VerifiedSqliExecution:
     evidence_call_ids: tuple[str, ...]
 
 
+HOST_ATTESTATION_VERSION = "host-verifier-1"
+
+
 @dataclass(frozen=True, slots=True)
-class VerifiedSqlmapScan:
-    """Host-dispatched sqlmap_sqli_scan PASS/FAIL tied to the captures that same call recorded.
+class HostVerifierAttestation:
+    """One trusted host verifier call produced one PASS/FAIL finding, tied to its own captures.
 
     Written by the agent loop only (never from tool output or model text) and read by engine
-    finalization of the verdict tier. It is not a settlement or coverage input."""
+    finalization of the verdict tier. It is not a settlement or coverage input. It exists in
+    process only: it is not serialized and is in no public copy. It is not a cryptographic
+    signature; the assurance is the identity of the dispatched ToolSpec object, the fact that
+    the object cannot cross a serialization boundary, and the engine's second check against
+    the stored evidence."""
 
-    verifier_tool_name: str
-    verifier_call_id: str
-    finding_index: int
-    verdict: Verdict
-    evidence_call_ids: tuple[str, ...]
-    # The occurrence the loop attested: its worker and the canonical claim
-    # (verdict_tiers.claim_digest) of the finding the handler returned. Only the host's own
-    # secret masking may carry the digest over (verdict_tiers.rebind_sqlmap_scans).
+    producer_tool: str  # a key of worker_profiles.HOST_VERIFIER_TOOLS
+    run_id: str  # the engine run the worker belongs to
     worker_run_id: str
+    verifier_call_id: str
+    finding_index: int  # ordinal in the worker result
+    # The canonical claim (verdict_tiers.claim_digest) of the finding the handler returned.
+    # Only the host's own secret masking may carry it over
+    # (verdict_tiers.rebind_host_attestations).
     claim_digest: str
+    verdict: Verdict  # PASS or FAIL
+    evidence_call_ids: tuple[str, ...]  # finding.evidence call IDs, in order
+    artifact_sha256: str  # SHA-256 of that call's manifest.json bytes (already masked)
+    check: str  # the Finding.check this tool decided
+    oracle_kind: str = ""  # "" for sqlmap_sqli_scan
+    attestation_version: str = HOST_ATTESTATION_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,9 +534,9 @@ class RunResult:
     # Internal provenance of the trusted sqli_verify spec (coverage_sqli); never public.
     verified_sqli_executions: tuple[VerifiedSqliExecution, ...] = ()
     attested_sqli_reviews: tuple[AttestedSqliReview, ...] = ()
-    # Internal provenance of the trusted private sqlmap_sqli_scan spec (verdict tier only);
-    # never public and never serialized.
-    verified_sqlmap_scans: tuple[VerifiedSqlmapScan, ...] = dc_field(
+    # Internal provenance of the trusted host verifier specs (sqlmap_sqli_scan, pentest_oracle;
+    # verdict tier only); never public and never serialized.
+    host_attestations: tuple[HostVerifierAttestation, ...] = dc_field(
         default=(), metadata={"serialize": False}
     )
     # Loop-stage assessments, index-aligned with `findings` (assurance policy runs only).

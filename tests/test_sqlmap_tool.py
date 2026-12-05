@@ -1,17 +1,18 @@
 """범용 sqlmap Tool의 판정, 증거 보존, 비밀 마스킹과 실행 예산을 검증한다."""
 
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
-from base_harness.config import PolicyConfig, ToolLimits
+from base_harness.config import Approval, PolicyConfig, ToolLimits
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.sqli.sqlmap import _finding, _ScanResult, sqlmap_scan_tool
 from base_harness.tools.transactions import TransactionStore, resolve_pointer
-from base_harness.types import ToolCall, ToolContext, ToolStatus, Verdict
+from base_harness.types import ToolCall, ToolContext, ToolStatus, Verdict, to_jsonable
 
 ARGS = {
     "url": "http://127.0.0.1:9/login",
@@ -184,6 +185,22 @@ def test_confirmed_scan_imports_http_and_masks_secrets(tmp_path):
     assert "top-secret" not in (directory / "traffic.txt").read_text()
     assert "top-secret" not in (directory / "traffic.har").read_text()
     assert json.loads((directory / "manifest.json").read_text())["request_count"] == 3
+    # The per-call artifact digest the loop attests is the digest of the manifest as written.
+    assert output.verifier_artifact_sha256 == hashlib.sha256(
+        (directory / "manifest.json").read_bytes()
+    ).hexdigest()
+    # It reaches the loop on the executor's result, and is not part of the serialized result.
+    registry = ToolRegistry()
+    registry.register(tool)
+    guard = DefaultPolicyGuard(PolicyConfig(approvals=(
+        Approval("A-1", tool.name, "POST", "http://127.0.0.1:9/login"),)))
+    executed = DefaultToolExecutor(registry, guard, ToolLimits(timeout_s=5)).execute(
+        ToolCall("scan2", tool.name, ARGS), ToolContext("run", "scan2", timeout_s=3))
+    assert executed.status is ToolStatus.OK
+    assert executed.verifier_artifact_sha256 == hashlib.sha256(
+        (tmp_path / "artifacts/run/scan2/manifest.json").read_bytes()
+    ).hexdigest()
+    assert "verifier_artifact_sha256" not in to_jsonable(executed)
 
 
 def test_negative_and_heuristic_outcomes_are_not_confused(tmp_path):

@@ -44,8 +44,8 @@ from base_harness.types import (
 from base_harness.verdict_tiers import (
     effective_finding,
     finalize_assessment,
+    host_attestation_accepted,
     host_family_for_intent,
-    sqlmap_proof_accepted,
 )
 
 
@@ -719,11 +719,13 @@ class _RunAccumulator:
                                 self.run_id, artifact, idx, candidate.producer_call_id,
                                 self.snapshots,
                             )
-                            # The private sqlmap scan has no settlement receipt; its proof is
-                            # the loop attestation checked against this finding's snapshots.
-                            or sqlmap_proof_accepted(
+                            # A host verifier tool (sqlmap scan, machine oracle) has no
+                            # settlement receipt; its proof is the loop attestation of this
+                            # run, checked against this finding's snapshots.
+                            or host_attestation_accepted(
                                 artifact, idx, candidate, finding_snaps,
                                 ok_calls if summary is not None else None,
+                                run_id=self.run_id,
                             )
                         )
                     ),

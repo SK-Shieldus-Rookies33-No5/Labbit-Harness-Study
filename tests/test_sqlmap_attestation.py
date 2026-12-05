@@ -1,14 +1,15 @@
 """Host attestation and verdict-tier finalization of the private `sqlmap_sqli_scan` tool.
 
 Contracts protected here and who owns them:
-- loop.AgentLoop._attest_sqlmap: a PASS/FAIL of the trusted, executor-dispatched scan spec is
-  recorded as a private `VerifiedSqlmapScan` only when its evidence is a direct capture that
+- loop.AgentLoop._attest_host_verifier: a PASS/FAIL of the trusted, executor-dispatched scan spec
+  is recorded as a private `HostVerifierAttestation` (bound to the engine run and to the digest
+  of the call's artifact manifest) only when its evidence is a direct capture that
   same call stored in this worker's TransactionStore. Anything else leaves no record.
-- verdict_tiers.sqlmap_proof_accepted / engine _RunAccumulator: finalization keeps the
+- verdict_tiers.host_attestation_accepted / engine _RunAccumulator: finalization keeps the
   `specialist_verifier` tier only under that exact record (worker, ordinal, claim, call,
   verdict, ordered evidence, built snapshots). A wrong tier would publish an unverified scan
   outcome as verifier-confirmed; a user would see FAIL/PASS where REVIEW belongs.
-- Public outputs: `verified_sqlmap_scans` is in no report, export or API payload.
+- Public outputs: `host_attestations` is in no report, export or API payload.
 - Settlement: the scan feeds no settlement proof predicate (`settlement.py` is unchanged).
 
 Everything here is offline: the scan handler replays a fixed HAR through the wrapper's own
@@ -17,9 +18,11 @@ import and verdict code into a real TransactionStore. No scanner process, no net
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -52,6 +55,7 @@ from base_harness.types import (
     EvidenceRef,
     Finding,
     FinishReason,
+    HostVerifierAttestation,
     IntentExecutionSummary,
     IntentTask,
     Message,
@@ -67,7 +71,6 @@ from base_harness.types import (
     ToolSpec,
     ToolStatus,
     Verdict,
-    VerifiedSqlmapScan,
     WorkerExecutionArtifact,
     to_jsonable,
 )
@@ -79,10 +82,10 @@ from base_harness.verdict_tiers import (
     VERIFIER_TOOLS,
     assess_finding,
     claim_digest,
+    host_attestation_accepted,
     policy_from_requirements,
     producer_kind_for,
-    rebind_sqlmap_scans,
-    sqlmap_proof_accepted,
+    rebind_host_attestations,
 )
 from base_harness.worker_profiles import (
     VERIFIER_GATES,
@@ -97,6 +100,8 @@ SCAN = "s1"  # the scan call; the wrapper stores its primary exchange under the 
 URL = "http://127.0.0.1:9/items?id=1"
 ARGS = {"url": URL, "method": "GET", "parameter": "id", "technique": "boolean",
         "level": 1, "max_requests": 10}
+RUN = "run-1"  # the engine run the worker belongs to
+DIGEST = hashlib.sha256(b"manifest of s1").hexdigest()  # the scan's manifest.json digest
 ALL_RESERVED = policy_from_requirements(VerifierRequirements())
 LIMITS = LoopLimits(max_steps=6, max_tool_calls=40, repeat_call_limit=50)
 INTENT = IntentTask("i1", "proof", "task", "", (), 3, 3, profile_id="sqli_proof")
@@ -150,8 +155,11 @@ def _scan_spec(store: TransactionStore, outcome: str, tmp_path: Path, *, mode: s
             finding = replace(finding, evidence=())
         if mode == "other_capture":  # cites a capture of this worker the scan did not make
             finding = replace(finding, evidence=(EvidenceRef("h1"),))
+        if mode == "other_check":  # a check this tool is not bound to decide
+            finding = replace(finding, check="ssti")
+        digest = {"no_digest": "", "bad_digest": DIGEST[:63] + "Z"}.get(mode, DIGEST)
         return ToolOutput(json.dumps({"verdict": finding.verdict}), findings=(finding,),
-                          is_error=mode == "is_error")
+                          is_error=mode == "is_error", verifier_artifact_sha256=digest)
 
     return ToolSpec(TOOL, "scan", {"type": "object"}, handler)
 
@@ -170,7 +178,8 @@ def _calls(*calls: ToolCall) -> ModelResponse:
 
 
 def _run_loop(tmp_path: Path, outcome: str = "FAIL", *, mode: str = "ok",
-              trust: str = "same", lookup: bool = True, policy=ALL_RESERVED):
+              trust: str = "same", lookup: bool = True, policy=ALL_RESERVED,
+              host_run: str = RUN):
     """One worker run through the real registry and executor over a real TransactionStore."""
     store = TransactionStore()
     # An ordinary capture of this worker that the scan did not produce.
@@ -187,8 +196,13 @@ def _run_loop(tmp_path: Path, outcome: str = "FAIL", *, mode: str = "ok",
     executor = DefaultToolExecutor(
         registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits(timeout_s=5.0)
     )
-    trusted = {"same": spec, "none": None,
-               "other": _scan_spec(store, outcome, tmp_path)}[trust]
+    trusted = {
+        "same": {TOOL: spec},
+        "none": None,
+        "other": {TOOL: _scan_spec(store, outcome, tmp_path)},
+        # The dispatched object, trusted only under another host verifier's name.
+        "other_name": {"pentest_oracle": spec},
+    }[trust]
     sink = _Sink()
     loop = AgentLoop(
         ScriptedClient([
@@ -198,7 +212,8 @@ def _run_loop(tmp_path: Path, outcome: str = "FAIL", *, mode: str = "ok",
         registry, executor, sink, LIMITS,
         assurance_policy=policy,
         evidence_lookup=(lambda call_id: store.record(WORKER, call_id)) if lookup else None,
-        trusted_sqlmap_scan=trusted,
+        trusted_host_verifiers=trusted,
+        host_run_id=host_run,
     )
     return loop.run("task", run_id=WORKER, host_family="sqli"), sink, store
 
@@ -224,8 +239,8 @@ def _artifact(result: RunResult, store: TransactionStore, *,
     )
 
 
-def _finalized(artifact: WorkerExecutionArtifact, *, policy=ALL_RESERVED):
-    acc = _RunAccumulator("run-1", ObjectiveSpec("objective"), policy)
+def _finalized(artifact: WorkerExecutionArtifact, *, policy=ALL_RESERVED, run_id: str = RUN):
+    acc = _RunAccumulator(run_id, ObjectiveSpec("objective"), policy)
     return acc, acc.record_findings_and_snapshots(INTENT, artifact, revalidator=None)
 
 
@@ -296,9 +311,13 @@ def test_attested_scan_outcome_is_specialist_through_finalization(
     # The wrapper stored the cited exchange under the scan's own call ID, for this worker.
     assert [ref.call_id for ref in finding.evidence] == [SCAN]
     assert SCAN in store.ids(WORKER) and len(store.ids(WORKER)) == 3  # h1 + two exchanges
-    assert result.verified_sqlmap_scans == (
-        VerifiedSqlmapScan(TOOL, SCAN, 0, verdict, (SCAN,), worker_run_id=WORKER,
-                           claim_digest=claim_digest(finding)),
+    assert result.host_attestations == (
+        HostVerifierAttestation(
+            producer_tool=TOOL, run_id=RUN, worker_run_id=WORKER, verifier_call_id=SCAN,
+            finding_index=0, claim_digest=claim_digest(finding), verdict=verdict,
+            evidence_call_ids=(SCAN,), artifact_sha256=DIGEST, check="sqli", oracle_kind="",
+            attestation_version="host-verifier-1",
+        ),
     )
     (candidate,) = result.assessments
     assert (candidate.assurance_tier, candidate.reason_code, candidate.producer_tool,
@@ -328,7 +347,7 @@ def test_scan_review_stays_unassessed_and_keeps_the_verifier_producer(tmp_path) 
     result, sink, store = _run_loop(tmp_path, "REVIEW")
     (finding,) = result.findings
     assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
-    assert result.verified_sqlmap_scans == ()
+    assert result.host_attestations == ()
     (candidate,) = result.assessments
     assert (candidate.assurance_tier, candidate.reason_code, candidate.producer_kind,
             candidate.proposed_verdict, candidate.observation_form) == (
@@ -352,10 +371,16 @@ def test_scan_review_stays_unassessed_and_keeps_the_verifier_producer(tmp_path) 
         ({"mode": "foreign_run"}, VERIFIER_OUTCOME_UNATTESTED),  # stored for another worker
         ({"mode": "other_capture"}, VERIFIER_OUTCOME_UNATTESTED),  # not produced by the scan
         ({"lookup": False}, VERIFIER_OUTCOME_UNATTESTED),  # the host cannot read the store
+        ({"trust": "other_name"}, VERIFIER_OUTCOME_UNATTESTED),  # trusted under another name
+        ({"mode": "other_check"}, VERIFIER_OUTCOME_UNATTESTED),  # not in the tool's checks
+        ({"mode": "no_digest"}, VERIFIER_OUTCOME_UNATTESTED),  # no artifact manifest digest
+        ({"mode": "bad_digest"}, VERIFIER_OUTCOME_UNATTESTED),  # not a hex SHA-256
+        ({"host_run": ""}, VERIFIER_OUTCOME_UNATTESTED),  # the loop was not told its run
     ],
     ids=["no_trusted_spec", "forged_same_name_spec", "is_error", "no_evidence",
          "unrecorded_evidence", "foreign_worker_evidence", "capture_of_another_call",
-         "no_store_lookup"],
+         "no_store_lookup", "trusted_under_another_name", "check_outside_the_binding",
+         "no_artifact_digest", "malformed_artifact_digest", "no_host_run_id"],
 )
 @pytest.mark.parametrize("outcome", ["FAIL", "PASS"])
 def test_loop_leaves_no_attestation_and_the_outcome_is_review(
@@ -364,7 +389,7 @@ def test_loop_leaves_no_attestation_and_the_outcome_is_review(
     result, sink, store = _run_loop(tmp_path, outcome, **kwargs)
     (finding,) = result.findings
     assert finding.verdict.value == outcome  # the worker's own finding is kept as produced
-    assert result.verified_sqlmap_scans == ()
+    assert result.host_attestations == ()
     (candidate,) = result.assessments
     assert (candidate.assurance_tier, candidate.reason_code, candidate.producer_kind,
             candidate.proposed_verdict) == ("unassessed", reason, "verifier", outcome)
@@ -382,7 +407,7 @@ def test_forged_specialist_candidate_without_the_host_record_is_review(tmp_path)
     attested, _, _ = _run_loop(tmp_path, "FAIL")
     forged = replace(result, assessments=attested.assessments)
     assert forged.assessments[0].assurance_tier == "specialist_verifier"
-    assert forged.verified_sqlmap_scans == ()
+    assert forged.host_attestations == ()
     _, (row,) = _finalized(_artifact(forged, store))
     assert (row.finding.verdict, row.assessment.assurance_tier, row.assessment.reason_code) == (
         Verdict.REVIEW, "unassessed", VERIFIER_OUTCOME_UNATTESTED)
@@ -436,7 +461,16 @@ ENGINE_REJECTIONS = {
     "verdict_mismatch_pass_proof": {"proofs": _proofs({"verdict": Verdict.PASS})},
     "swapped_finding_index": {"proofs": _proofs({"finding_index": 1})},
     "another_verifier_call": {"proofs": _proofs({"verifier_call_id": "s2"})},
-    "forged_proof_tool_name": {"proofs": _proofs({"verifier_tool_name": "sqli_verify"})},
+    "forged_proof_tool_name": {"proofs": _proofs({"producer_tool": "sqli_verify"})},
+    # Another host verifier's name: the activity record and the candidate name the scan.
+    "proof_of_another_host_verifier": {"proofs": _proofs({"producer_tool": "pentest_oracle"})},
+    "proof_of_another_run": {"proofs": _proofs({"run_id": "run-2"})},
+    "proof_without_a_run": {"proofs": _proofs({"run_id": ""})},
+    "proof_of_another_check": {"proofs": _proofs({"check": "ssti"})},
+    "proof_without_an_artifact_digest": {"proofs": _proofs({"artifact_sha256": ""})},
+    "proof_with_a_malformed_digest": {"proofs": _proofs({"artifact_sha256": "0" * 63})},
+    # The same worker result handed to the engine of another run.
+    "engine_of_another_run": {"engine_run": "run-2"},
     "empty_proof_evidence": {"proofs": _proofs({"evidence_call_ids": ()})},
     "other_proof_evidence": {"proofs": _proofs({"evidence_call_ids": ("h1",)})},
     "extra_proof_evidence": {"proofs": _proofs({"evidence_call_ids": (SCAN, "h1")})},
@@ -477,15 +511,15 @@ def test_finalization_rejects_a_proof_that_does_not_match_this_occurrence(
 
     spec = ENGINE_REJECTIONS[case]
     if "proofs" in spec:
-        (proof,) = result.verified_sqlmap_scans
-        result = replace(result, verified_sqlmap_scans=spec["proofs"](proof))
+        (proof,) = result.host_attestations
+        result = replace(result, host_attestations=spec["proofs"](proof))
     artifact = _artifact(
         result, store,
         **{key: spec[key] for key in ("activities", "with_summary") if key in spec},
     )
     artifact = spec.get("change", lambda value: value)(artifact)
     reason = spec.get("reason", VERIFIER_OUTCOME_UNATTESTED)
-    acc, (row,) = _finalized(artifact)
+    acc, (row,) = _finalized(artifact, run_id=spec.get("engine_run", RUN))
     assert row.finding.verdict is Verdict.REVIEW
     assert row.finding.reason_code == reason
     assert (row.assessment.assurance_tier, row.assessment.reason_code,
@@ -511,14 +545,14 @@ def test_claim_changed_together_with_its_candidate_digest_is_review(tmp_path, ch
     own, and the new target was published as FAIL / specialist_verifier."""
     result, _, store = _run_loop(tmp_path, "FAIL")
     (finding,), (candidate,), (proof,) = (
-        result.findings, result.assessments, result.verified_sqlmap_scans)
+        result.findings, result.assessments, result.host_attestations)
     changed = replace(finding, **change)
     assert claim_digest(changed) != claim_digest(finding) == proof.claim_digest
     forged = replace(
         result, findings=(changed,),
         assessments=(replace(candidate, claim_digest=claim_digest(changed)),),
     )
-    assert forged.verified_sqlmap_scans == (proof,)  # the loop's record, untouched
+    assert forged.host_attestations == (proof,)  # the loop's record, untouched
     acc, (row,) = _finalized(_artifact(forged, store))
     assert row.finding.verdict is Verdict.REVIEW
     assert (row.assessment.assurance_tier, row.assessment.reason_code,
@@ -537,9 +571,9 @@ def test_claim_changed_together_with_its_candidate_digest_is_review(tmp_path, ch
 def test_secret_masking_carries_the_proof_binding_and_nothing_else_does(tmp_path) -> None:
     """The host's own masking rewrites the stored claim; the loop's proof follows it."""
     result, _, store = _run_loop(tmp_path, "FAIL")
-    (finding,), (proof,) = result.findings, result.verified_sqlmap_scans
+    (finding,), (proof,) = result.findings, result.host_attestations
     masked = _mask_worker_result(result, ("one row",))  # the cited quote holds the secret
-    (stored,), (rebound,) = masked.findings, masked.verified_sqlmap_scans
+    (stored,), (rebound,) = masked.findings, masked.host_attestations
     assert "one row" not in stored.evidence[0].quote
     assert claim_digest(stored) != claim_digest(finding)
     assert rebound == replace(proof, claim_digest=claim_digest(stored))
@@ -548,11 +582,11 @@ def test_secret_masking_carries_the_proof_binding_and_nothing_else_does(tmp_path
         Verdict.FAIL, "specialist_verifier")
 
     # A proof that was not bound to the original finding is not rebound by masking.
-    unbound = replace(result, verified_sqlmap_scans=(replace(proof, claim_digest="0" * 64),))
-    assert _mask_worker_result(unbound, ("one row",)).verified_sqlmap_scans == (
+    unbound = replace(result, host_attestations=(replace(proof, claim_digest="0" * 64),))
+    assert _mask_worker_result(unbound, ("one row",)).host_attestations == (
         replace(proof, claim_digest="0" * 64),
     )
-    assert rebind_sqlmap_scans(
+    assert rebind_host_attestations(
         (finding,), (stored,), (replace(proof, finding_index=1),)
     ) == (replace(proof, finding_index=1),)
     _, (row,) = _finalized(_artifact(_mask_worker_result(unbound, ("one row",)), store))
@@ -566,14 +600,15 @@ def test_proof_is_bound_to_the_claim_and_to_the_candidate(tmp_path) -> None:
     artifact = _artifact(result, store)
     acc, _ = _finalized(artifact)
     calls = {SCAN: TOOL}
-    assert sqlmap_proof_accepted(artifact, 0, candidate, acc.snapshots, calls)
+    accepted = partial(host_attestation_accepted, run_id=RUN)
+    assert accepted(artifact, 0, candidate, acc.snapshots, calls)
     # A PASS proof never accepts the FAIL finding, and a changed claim loses its proof.
     flipped = replace(artifact, result=replace(
         result, findings=(replace(finding, verdict=Verdict.PASS),)))
-    assert not sqlmap_proof_accepted(flipped, 0, candidate, acc.snapshots, calls)
+    assert not accepted(flipped, 0, candidate, acc.snapshots, calls)
     reworded = replace(artifact, result=replace(
         result, findings=(replace(finding, confirmed_impact="dumped the users table"),)))
-    assert not sqlmap_proof_accepted(reworded, 0, candidate, acc.snapshots, calls)
+    assert not accepted(reworded, 0, candidate, acc.snapshots, calls)
     for other in (
         replace(candidate, producer_call_id="s2"),
         replace(candidate, producer_tool="sqli_verify"),
@@ -581,21 +616,25 @@ def test_proof_is_bound_to_the_claim_and_to_the_candidate(tmp_path) -> None:
         replace(candidate, finding_index=1),
         None,
     ):
-        assert not sqlmap_proof_accepted(artifact, 0, other, acc.snapshots, calls)
-    assert not sqlmap_proof_accepted(artifact, 1, candidate, acc.snapshots, calls)
-    assert not sqlmap_proof_accepted(artifact, 0, candidate, (), calls)
-    assert not sqlmap_proof_accepted(artifact, 0, candidate, acc.snapshots, {SCAN: "sqli_verify"})
-    assert not sqlmap_proof_accepted(artifact, 0, candidate, acc.snapshots, None)
+        assert not accepted(artifact, 0, other, acc.snapshots, calls)
+    assert not accepted(artifact, 1, candidate, acc.snapshots, calls)
+    assert not accepted(artifact, 0, candidate, (), calls)
+    assert not accepted(artifact, 0, candidate, acc.snapshots, {SCAN: "sqli_verify"})
+    assert not accepted(artifact, 0, candidate, acc.snapshots, None)
+    # The proof is of the engine run the loop was told; another run, or none, does not accept it.
+    for other_run in ("run-2", ""):
+        assert not host_attestation_accepted(
+            artifact, 0, candidate, acc.snapshots, calls, run_id=other_run)
     # A capture that names another producing call, or none, does not back the verdict.
     for producer in ({"producer_call_id": "s2"}, {}):
         renamed = tuple(replace(snap, masked_transaction={
             **{k: v for k, v in snap.masked_transaction.items() if k != "producer_call_id"},
             **producer,
         }) for snap in acc.snapshots)
-        assert not sqlmap_proof_accepted(artifact, 0, candidate, renamed, calls)
+        assert not accepted(artifact, 0, candidate, renamed, calls)
     # A snapshot of another finding (check or target) does not back this one.
     foreign = tuple(replace(snap, finding_target="http://other.test/") for snap in acc.snapshots)
-    assert not sqlmap_proof_accepted(artifact, 0, candidate, foreign, calls)
+    assert not accepted(artifact, 0, candidate, foreign, calls)
 
 
 def test_scan_proof_is_not_a_settlement_proof(tmp_path) -> None:
@@ -611,17 +650,17 @@ def test_scan_proof_is_not_a_settlement_proof(tmp_path) -> None:
 # --------------------------------------------------------------------------- public allowlists
 
 
-PRIVATE_MARKERS = ("verified_sqlmap_scans", "VerifiedSqlmapScan", "verifier_tool_name",
-                   "verifier_call_id")
+PRIVATE_MARKERS = ("host_attestations", "HostVerifierAttestation", "verifier_call_id",
+                   "artifact_sha256", "attestation_version", "host-verifier-1", DIGEST)
 
 
 def test_attestation_reaches_no_public_report_export_or_api_payload(tmp_path) -> None:
     result, _, store = _run_loop(tmp_path, "FAIL")
-    assert result.verified_sqlmap_scans  # populated on the private value
+    assert result.host_attestations  # populated on the private value
     artifact = _artifact(result, store)
     acc, (row,) = _finalized(artifact)
     engine_result = _engine_result(acc, artifact, (row,))
-    assert engine_result.worker_artifacts["i1"].result.verified_sqlmap_scans
+    assert engine_result.worker_artifacts["i1"].result.host_attestations
 
     api = _serialize_result(engine_result)
     payloads = {
@@ -636,8 +675,8 @@ def test_attestation_reaches_no_public_report_export_or_api_payload(tmp_path) ->
     for name, text in payloads.items():
         for marker in PRIVATE_MARKERS:
             assert marker not in text, (name, marker)
-    assert "verified_sqlmap_scans" not in json.loads(payloads["json_reporter"])["run"]
-    assert "verified_sqlmap_scans" not in api["worker_artifacts"]["i1"]["result"]
+    assert "host_attestations" not in json.loads(payloads["json_reporter"])["run"]
+    assert "host_attestations" not in api["worker_artifacts"]["i1"]["result"]
 
     # reporter.py: a detailed revision published into a real archive, then read back from the
     # closed database file through a separate read-only connection.
@@ -681,7 +720,8 @@ def test_engine_worker_trusts_exactly_the_private_scan_spec_it_dispatches(
 
     class RecordingLoop(AgentLoop):
         def __init__(self, model, catalog, *args, **kwargs):
-            seen.append((kwargs.get("trusted_sqlmap_scan"), catalog.get(TOOL)))
+            seen.append((kwargs.get("trusted_host_verifiers"), kwargs.get("host_run_id"),
+                         catalog.get(TOOL)))
             super().__init__(model, catalog, *args, **kwargs)
 
     monkeypatch.setattr(app_module, "AgentLoop", RecordingLoop)
@@ -714,9 +754,11 @@ def test_engine_worker_trusts_exactly_the_private_scan_spec_it_dispatches(
                 FinishReason.STOP,
             )
 
-    run_experiment(load_experiment(write(tmp_path, data)), model=Model(),
-                   auto_approve_in_scope=True, capture_model_exchanges=False)
-    workers = [(trusted, served) for trusted, served in seen if served is not None]
+    outcome = run_experiment(load_experiment(write(tmp_path, data)), model=Model(),
+                             auto_approve_in_scope=True, capture_model_exchanges=False)
+    workers = [entry for entry in seen if entry[2] is not None]
     assert len(workers) == 1
-    trusted, served = workers[0]
-    assert trusted is served and served.name == TOOL
+    trusted, host_run, served = workers[0]
+    assert set(trusted) == {TOOL} and trusted[TOOL] is served and served.name == TOOL
+    # The attestation is bound to the engine run that accepts it.
+    assert host_run == outcome.run_id != ""

@@ -215,6 +215,7 @@ class DefaultToolExecutor:
                 output.content,
                 findings=output.findings,
                 synthetic=output.synthetic,
+                verifier_artifact_sha256=output.verifier_artifact_sha256,
             )
         else:
             status = ToolStatus.ERROR

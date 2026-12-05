@@ -34,6 +34,7 @@ from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
 from base_harness.bola_post_gate import BolaPostGate, ExactPostGrant
 from base_harness.bola_read_gate import BolaReadGate
+from base_harness.checklist_pdf import ChecklistCatalog
 from base_harness.config import (
     Approval,
     HarnessConfig,
@@ -42,7 +43,6 @@ from base_harness.config import (
     PolicyConfig,
     ui_xss_local_signer_status_enabled,
 )
-from base_harness.checklist_pdf import ChecklistCatalog
 from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
@@ -205,8 +205,8 @@ from base_harness.tools.builtin.bola.target_routes import (
     identity_url,
     inquiry_list_url,
 )
-from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
 from base_harness.tools.builtin.common.credential_refs import CREDENTIAL_GUIDANCE_SUFFIX
+from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.sqli import SqliVerifierBinding, bind_sqli_verifier, probe_urls
 from base_harness.tools.builtin.xss.browser_runtime import (
@@ -273,7 +273,7 @@ from base_harness.verdict_tiers import (
     host_family_for_intent,
     policy_from_requirements,
     rebind_assessments,
-    rebind_sqlmap_scans,
+    rebind_host_attestations,
 )
 from base_harness.worker_profiles import (
     CapabilitySnapshot,
@@ -4137,8 +4137,8 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
         error=text(result.error),
         # Masking is a host rewrite of the stored claim: carry each assessment's binding over.
         assessments=rebind_assessments(result.findings, findings, result.assessments),
-        verified_sqlmap_scans=rebind_sqlmap_scans(
-            result.findings, findings, result.verified_sqlmap_scans
+        host_attestations=rebind_host_attestations(
+            result.findings, findings, result.host_attestations
         ),
     )
 
@@ -4678,9 +4678,14 @@ class _LoopIntentWorker:
                     trusted_sqli_verifier=(
                         self._sqli_binding.verify if self._sqli_binding is not None else None
                     ),
-                    # The private scan spec built for this run's store; the loop attests only
-                    # a result the executor dispatched to this exact object.
-                    trusted_sqlmap_scan=self._private_sqlmap_tool,
+                    # The private host verifier specs built for this run's store; the loop
+                    # attests only a result the executor dispatched to that exact object, and
+                    # binds it to this engine run.
+                    trusted_host_verifiers=(
+                        {self._private_sqlmap_tool.name: self._private_sqlmap_tool}
+                        if self._private_sqlmap_tool is not None else None
+                    ),
+                    host_run_id=run_id,
                     enable_budget_warnings=True,
                     enable_wrapup=True,
                     contract_admission=self._contract_admission,
@@ -4747,7 +4752,7 @@ class _LoopIntentWorker:
                 verified_file_download_executions=(),
                 verified_sqli_executions=(),
                 attested_sqli_reviews=(),
-                verified_sqlmap_scans=(),
+                host_attestations=(),
                 assessments=(),
                 error="document_worker_failed" if result.error else "",
             )
