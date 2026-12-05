@@ -7,13 +7,18 @@ changes the run's settlement, exit code or archive.
 
 The judge writes into a private staging directory under the system temporary directory. Its
 output is read completely into memory through pinned directory descriptors, checked and
-rendered there, and only those bytes are then written into run_dir/judge, a directory this
-module creates exclusively. Nothing is renamed into the run directory, an existing
-run_dir/judge is never touched, and staging is removed through its pinned descriptor.
+rendered there. Those bytes are then written into a private commit directory inside the run
+directory, which becomes run_dir/judge in one renameat2(RENAME_NOREPLACE) call made under an
+exclusive lock on the run directory. run_dir/judge therefore either does not exist or is
+complete, an existing run_dir/judge is never replaced, modified or deleted, and there is no
+fallback when that atomic rename is unavailable.
 """
 
 from __future__ import annotations
 
+import ctypes
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -25,6 +30,7 @@ from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from . import judge_cli
 from .redaction import sanitize_output_text
@@ -66,9 +72,7 @@ _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _MAX_DOCUMENT = 64 << 20
 _MAX_EXCHANGES = 256 << 20
 _EXCHANGES = "model_exchanges.sqlite3"
-PUBLISHING = ".publishing"
-MARKER = "labbit_judge_publishing_v1"
-_PUBLISHED = frozenset({"judge_assessment.json", "judge_assessment.md", "judge_error.json"})
+COMMIT_PREFIX = ".judge-commit-"
 
 
 def _closed_archive(run_fd: int, path: Path, run_id: str) -> tuple[int, str]:
@@ -172,121 +176,84 @@ def _private_directory(fd: int) -> bool:
     )
 
 
-def _marker(run_id: str) -> dict:
-    return {"marker": MARKER, "run_id": run_id}
-
-
-def _regular(name: str, dir_fd: int) -> bool:
-    return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
-
-
-def _interrupted_publication(run_fd: int, run_id: str) -> int:
-    """Pin an existing run_dir/judge only if it is this run's own unfinished publication.
-
-    It must be our owner-only directory, carry this run's publishing marker, and hold nothing
-    but regular files the publisher writes. Anything else is somebody else's: FileExistsError,
-    with nothing touched.
-    """
-    fd = None
-    try:
-        fd = os.open(JUDGE_DIR, _DIR, dir_fd=run_fd)
-        if not _private_directory(fd):
-            raise ValueError("not a private directory of ours")
-        if json.loads(_read_regular(fd, PUBLISHING, 4096)) != _marker(run_id):
-            raise ValueError("not this run's publishing marker")
-        entries = set(os.listdir(fd))
-        if not entries <= _PUBLISHED | {PUBLISHING, "private"}:
-            raise ValueError("foreign entry")
-        if not all(_regular(name, fd) for name in entries - {"private"}):
-            raise ValueError("entry is not a regular file")
-        if "private" in entries:
-            private_fd = os.open("private", _DIR, dir_fd=fd)
-            try:
-                inside = os.listdir(private_fd)
-                if (
-                    not _private_directory(private_fd)
-                    or not set(inside) <= {_EXCHANGES}
-                    or not all(_regular(name, private_fd) for name in inside)
-                ):
-                    raise ValueError("foreign private entry")
-            finally:
-                os.close(private_fd)
-        return fd
-    except (OSError, ValueError, TypeError, RecursionError):
-        if fd is not None:
-            os.close(fd)
-        raise FileExistsError("judge output path already exists") from None
-
-
-def _clear_artifacts(pub_fd: int) -> None:
-    """Remove the publisher's own artifacts from a pinned judge directory; keep the marker."""
-    for name in _PUBLISHED:
-        with suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=pub_fd)
-    try:
-        private_fd = os.open("private", _DIR, dir_fd=pub_fd)
-    except FileNotFoundError:
-        return
-    try:
-        with suppress(FileNotFoundError):
-            os.unlink(_EXCHANGES, dir_fd=private_fd)
-    finally:
-        os.close(private_fd)
-    os.rmdir("private", dir_fd=pub_fd)
-
-
 def _write_new(dir_fd: int, name: str, data: bytes) -> None:
     with os.fdopen(os.open(name, _CREATE, 0o600, dir_fd=dir_fd), "wb") as stream:
         stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
-def _open_publication(run_fd: int, run_id: str) -> int:
-    """Pin run_dir/judge with the publishing marker in place and no artifact in it.
+def _renameat2_noreplace(dir_fd: int, src: str, dst: str) -> None:
+    """Rename src to dst inside one pinned directory, atomically and never over an entry."""
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        raise OSError(errno.ENOSYS, "renameat2 is unavailable", dst) from None
+    renameat2.argtypes = (
+        ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+    )
+    if renameat2(dir_fd, os.fsencode(src), dir_fd, os.fsencode(dst), 1) != 0:  # NOREPLACE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), dst)
 
-    The directory is created exclusively. If the name is taken, only this run's own
-    interrupted publication is resumed; anything else is refused untouched.
+
+def _is_entry(name: str, dir_fd: int, fd: int) -> bool:
+    """Whether name in the pinned directory is the directory fd refers to."""
+    try:
+        named = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    pinned = os.fstat(fd)
+    return (named.st_dev, named.st_ino) == (pinned.st_dev, pinned.st_ino)
+
+
+def _publish(run_fd: int, files: dict[str, bytes], exchanges: bytes | None = None) -> None:
+    """Make run_dir/judge appear complete, in one step, or not at all.
+
+    Publishers of one run directory are serialized by a lock on its descriptor. The files are
+    written into a commit directory of our own, which is then renamed to judge without
+    replacing anything. Whatever fails, only that commit directory is cleaned up: an entry
+    named judge is never modified or removed here.
     """
+    fcntl.flock(run_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # BlockingIOError: another publisher
+    commit_name, commit_fd = COMMIT_PREFIX + uuid4().hex, None
     try:
-        os.mkdir(JUDGE_DIR, 0o700, dir_fd=run_fd)
-    except FileExistsError:
-        fd = _interrupted_publication(run_fd, run_id)
-        try:
-            _clear_artifacts(fd)
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
-    fd = os.open(JUDGE_DIR, _DIR, dir_fd=run_fd)
-    try:
-        if not _private_directory(fd):
-            raise OSError("judge directory is not the one just created")
-        _write_new(fd, PUBLISHING, (json.dumps(_marker(run_id)) + "\n").encode())
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _write_assessment(
-    pub_fd: int, document: bytes, markdown: bytes, exchanges: bytes | None
-) -> None:
-    """Write the accepted bytes into the pinned judge directory, the assessment itself last."""
-    if exchanges is not None:
-        os.mkdir("private", 0o700, dir_fd=pub_fd)
-        private_fd = os.open("private", _DIR, dir_fd=pub_fd)
-        try:
-            if not _private_directory(private_fd):
-                raise OSError("private directory is not the one just created")
-            _write_new(private_fd, _EXCHANGES, exchanges)
-        finally:
-            os.close(private_fd)
-    _write_new(pub_fd, "judge_assessment.md", markdown)
-    _write_new(pub_fd, "judge_assessment.json", document)
-
-
-def _commit(pub_fd: int) -> None:
-    """Removing the marker is the completion boundary: its absence means a whole publication."""
-    os.unlink(PUBLISHING, dir_fd=pub_fd)
+        if _exists(JUDGE_DIR, run_fd):
+            raise FileExistsError("judge output path already exists")
+        os.mkdir(commit_name, 0o700, dir_fd=run_fd)
+        commit_fd = os.open(commit_name, _DIR, dir_fd=run_fd)
+        if not _private_directory(commit_fd):
+            raise OSError("commit directory is not the one just created")
+        if exchanges is not None:
+            os.mkdir("private", 0o700, dir_fd=commit_fd)
+            private_fd = os.open("private", _DIR, dir_fd=commit_fd)
+            try:
+                if not _private_directory(private_fd):
+                    raise OSError("private directory is not the one just created")
+                _write_new(private_fd, _EXCHANGES, exchanges)
+                os.fsync(private_fd)
+            finally:
+                os.close(private_fd)
+        for name, data in files.items():
+            _write_new(commit_fd, name, data)
+        os.fsync(commit_fd)
+        if not _is_entry(commit_name, run_fd, commit_fd):
+            raise OSError("commit directory was replaced")
+        _renameat2_noreplace(run_fd, commit_name, JUDGE_DIR)
+        os.fsync(run_fd)
+        if not _is_entry(JUDGE_DIR, run_fd, commit_fd):
+            raise OSError("published directory is not the commit directory")
+    finally:
+        # Until the rename the commit name is ours; after it the name is gone and nothing is
+        # cleaned. The directory now called judge is never emptied.
+        if commit_fd is not None:
+            if _is_entry(commit_name, run_fd, commit_fd):
+                with suppress(OSError):
+                    _empty(commit_fd)
+                with suppress(OSError):
+                    os.rmdir(commit_name, dir_fd=run_fd)
+            os.close(commit_fd)
+        fcntl.flock(run_fd, fcntl.LOCK_UN)
 
 
 def _text(value: object, limit: int = 240) -> str:
@@ -362,20 +329,16 @@ def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> Po
     The staged output is accepted in memory first: the assessment must be bound to this run,
     revision and digest, its Markdown must be the rendering of that assessment, and the
     report section must render. Exactly those bytes are published. A rejected or failed
-    judge publishes judge/judge_error.json alone.
-
-    run_dir/judge holds a .publishing marker from its creation until its last file is
-    written. A directory without the marker is complete; one with it was interrupted, and a
-    later call for the same run finishes it.
+    judge publishes judge/judge_error.json alone. If run_dir/judge exists, or appears before
+    this call publishes, the call reports the judge unavailable and leaves it as it is.
     """
     target = run_dir / JUDGE_DIR
-    revision = digest = staging = run_fd = pub_fd = out_fd = None
+    revision = digest = staging = run_fd = out_fd = None
     try:
         try:
             run_fd = os.open(run_dir, _DIR)
             if _exists(JUDGE_DIR, run_fd):
-                # Refuse before any provider call unless it is our own unfinished publication.
-                os.close(_interrupted_publication(run_fd, run_id))
+                raise FileExistsError("judge output path already exists")
             revision, digest = _closed_archive(run_fd, run_dir / NAME, run_id)
             staging = _Staging()
             judge_cli.run(
@@ -402,9 +365,11 @@ def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> Po
             if markdown != judge_cli._markdown(document).encode("utf-8"):
                 raise ValueError("judge markdown does not render the assessment")
             section = _section(document)
-            pub_fd = _open_publication(run_fd, run_id)
-            _write_assessment(pub_fd, raw, markdown, exchanges)
-            _commit(pub_fd)
+            _publish(
+                run_fd,
+                {"judge_assessment.md": markdown, "judge_assessment.json": raw},
+                exchanges,
+            )
             return PostRunJudge(
                 section, target / "judge_assessment.json", target / "judge_assessment.md"
             )
@@ -418,23 +383,21 @@ def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> Po
                 "source_revision": revision,
                 "snapshot_sha256": digest,
             }
-            with suppress(OSError):
-                if pub_fd is not None:
-                    _clear_artifacts(pub_fd)  # a publication that failed part-way
-                elif run_fd is not None:
-                    pub_fd = _open_publication(run_fd, run_id)
-                if pub_fd is not None:
-                    _write_new(
-                        pub_fd,
-                        "judge_error.json",
-                        (json.dumps(record, ensure_ascii=True, indent=2) + "\n").encode(),
+            if run_fd is not None:
+                with suppress(OSError):
+                    _publish(
+                        run_fd,
+                        {
+                            "judge_error.json": (
+                                json.dumps(record, ensure_ascii=True, indent=2) + "\n"
+                            ).encode()
+                        },
                     )
-                    _commit(pub_fd)
             return PostRunJudge(_failure_section(run_id, error, revision, digest), error=error)
     finally:
         if staging is not None:
             staging.discard()
-        for fd in (out_fd, pub_fd, run_fd):
+        for fd in (out_fd, run_fd):
             if fd is not None:
                 with suppress(OSError):
                     os.close(fd)

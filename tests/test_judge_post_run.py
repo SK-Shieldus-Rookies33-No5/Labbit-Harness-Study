@@ -8,6 +8,7 @@ judge answers, fails or is refused its output path.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import sqlite3
@@ -910,7 +911,7 @@ def test_failed_write_leaves_no_partial_assessment(tmp_path, target, monkeypatch
     assert [p.name for p in (result.run_dir / "judge").rglob("*")] == ["judge_error.json"]
 
 
-# ------------------------------------------------------------------ setgid and interruption
+# ------------------------------------------------------------------ atomic publication
 
 
 def test_setgid_run_directory_still_publishes_completely(tmp_path, target, monkeypatch):
@@ -934,42 +935,20 @@ def test_setgid_run_directory_still_publishes_completely(tmp_path, target, monke
     for directory in (judge_dir, judge_dir / "private"):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o2700  # inherited bit, same access
     assert json.loads(judged.json_path.read_bytes())["run_id"] == result.run_id
+    assert _commit_dirs(result) == []
 
 
-@pytest.mark.parametrize("mode", [0o755, 0o750, 0o1700, 0o4700])
-def test_directory_with_other_access_or_special_bits_is_not_a_publication(
-    tmp_path, target, monkeypatch, mode
-):
-    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    judge_dir = result.run_dir / "judge"
-    judge_dir.mkdir()
-    (judge_dir / ".publishing").write_text(
-        json.dumps({"marker": "labbit_judge_publishing_v1", "run_id": result.run_id})
+def _commit_dirs(result):
+    return sorted(p.name for p in result.run_dir.glob(".judge-commit-*"))
+
+
+def _identity(root):
+    """Every entry under root with its bytes, inode, mode and modification time."""
+    return sorted(
+        (str(p.relative_to(root)), p.read_bytes() if p.is_file() else None,
+         p.lstat().st_ino, p.lstat().st_mode, p.lstat().st_mtime_ns)
+        for p in [root, *root.rglob("*")]
     )
-    judge_dir.chmod(mode)
-    before = _tree(result.run_dir)
-
-    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
-
-    assert sent == [] and judged.error == "FileExistsError" and _tree(result.run_dir) == before
-    assert stat.S_IMODE(judge_dir.stat().st_mode) == mode
-
-
-def _marker_text(result, **changes):
-    return json.dumps({"marker": "labbit_judge_publishing_v1", "run_id": result.run_id} | changes)
-
-
-def _interrupted_dir(result, *, marker=None, files=(), exchanges=False):
-    """run_dir/judge as a stopped publisher of this run leaves it."""
-    judge_dir = result.run_dir / "judge"
-    judge_dir.mkdir(0o700)
-    (judge_dir / ".publishing").write_text(marker or _marker_text(result), encoding="utf-8")
-    for name in files:
-        (judge_dir / name).write_text("partial", encoding="utf-8")
-    if exchanges:
-        (judge_dir / "private").mkdir(0o700)
-        (judge_dir / "private" / "model_exchanges.sqlite3").write_bytes(b"partial")
-    return judge_dir
 
 
 COMPLETE = [
@@ -977,196 +956,175 @@ COMPLETE = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("files", "exchanges"),
-    [
-        ((), False),
-        (("judge_assessment.json",), False),
-        (("judge_assessment.md",), True),
-        (("judge_assessment.json", "judge_assessment.md"), True),
-        (("judge_error.json",), False),
-    ],
-    ids=["marker-only", "json-only", "md-and-capture", "all-but-commit", "error-record"],
-)
-def test_interrupted_publication_of_the_same_run_is_finished_on_retry(
-    tmp_path, target, monkeypatch, files, exchanges
-):
-    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    judge_dir = _interrupted_dir(result, files=files, exchanges=exchanges)
-
-    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
-
-    assert judged.error is None and len(sent) == 1
-    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == COMPLETE
-    document = json.loads((judge_dir / "judge_assessment.json").read_bytes())
-    assert document["run_id"] == result.run_id
-    assert (judge_dir / "judge_assessment.md").read_text() == judge_cli._markdown(document)
-    assert exchanges_of(result) == [("judge", 0, "JUDGE_ASSESSED", "PASS")]
+def _names(judge_dir):
+    return sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*"))
 
 
-def exchanges_of(result):
-    return exchanges(result.run_dir)
-
-
-def test_publisher_stopped_mid_write_leaves_the_marker_and_the_retry_completes(
+def test_overlapping_publisher_never_changes_a_committed_assessment(
     tmp_path, target, monkeypatch
 ):
     result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    write_new = judge_post_run._write_new
-
-    def stop_before_the_assessment(dir_fd, name, data):
-        if name == "judge_assessment.json":
-            raise SystemExit("process stopped")  # nothing of the publisher runs after this
-        write_new(dir_fd, name, data)
-
-    monkeypatch.setattr(judge_post_run, "_write_new", stop_before_the_assessment)
-    with pytest.raises(SystemExit):
-        judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
     judge_dir = result.run_dir / "judge"
-    # Readers can tell: the marker is present and the assessment is not.
-    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == [
-        ".publishing", "judge_assessment.md", "private", "private/model_exchanges.sqlite3",
-    ]
-    assert json.loads((judge_dir / ".publishing").read_bytes()) == json.loads(
-        _marker_text(result)
-    )
-    assert stat.S_IMODE((judge_dir / ".publishing").stat().st_mode) == 0o600
+    publish, committed, second = judge_post_run._publish, [], []
 
-    monkeypatch.setattr(judge_post_run, "_write_new", write_new)
-    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    def paused_before_the_lock(run_fd, files, exchanges=None):
+        if not second:
+            # Call 1 has a validated assessment in hand. Call 2 runs to completion first.
+            monkeypatch.setattr(judge_post_run, "_publish", publish)
+            second.append(
+                judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+            )
+            monkeypatch.setattr(judge_post_run, "_publish", paused_before_the_lock)
+            committed.append(_identity(judge_dir))
+        return publish(run_fd, files, exchanges)
 
-    assert judged.error is None and len(sent) == 2
-    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == COMPLETE
-    # A complete publication has no marker and is not reopened by a later call.
-    before = _tree(result.run_dir)
-    again = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
-    assert again.error == "FileExistsError" and len(sent) == 2
-    assert _tree(result.run_dir) == before
+    monkeypatch.setattr(judge_post_run, "_publish", paused_before_the_lock)
+
+    first = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert second[0].error is None and len(sent) == 2
+    assert (first.json_path, first.error) == (None, "FileExistsError")
+    # Neither call 1's publication nor its error record touched what call 2 committed.
+    assert committed == [_identity(judge_dir)] and _names(judge_dir) == COMPLETE
+    assert exchanges(result.run_dir) == [("judge", 0, "JUDGE_ASSESSED", "PASS")]
+    assert _commit_dirs(result) == []
 
 
-def test_interrupted_publication_receives_the_error_record_when_the_retry_fails(
+def test_publisher_arriving_between_the_check_and_the_rename_is_refused_by_the_rename(
     tmp_path, target, monkeypatch
 ):
+    """The entry appears after the locked existence check: only RENAME_NOREPLACE can refuse it."""
     result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    judge_dir = _interrupted_dir(result, files=("judge_assessment.json",), exchanges=True)
-    monkeypatch.delenv("TEST_JUDGE_KEY")
+    judge_dir = result.run_dir / "judge"
+    rename, committed = judge_post_run._renameat2_noreplace, []
 
-    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    def other_commits_first(dir_fd, src, dst):
+        if not committed:
+            judge_dir.mkdir(0o700)
+            (judge_dir / "judge_assessment.json").write_text("committed", encoding="utf-8")
+            committed.append(_identity(judge_dir))
+        return rename(dir_fd, src, dst)
 
-    assert sent == [] and judged.error == "ConfigError"
-    assert [p.name for p in judge_dir.rglob("*")] == ["judge_error.json"]
-
-
-def _no_marker(result, outside):
-    _interrupted_dir(result, files=("judge_assessment.json",))
-    (result.run_dir / "judge" / ".publishing").unlink()
-
-
-def _completed(result, outside):
-    _interrupted_dir(result, files=("judge_assessment.json", "judge_assessment.md"))
-    (result.run_dir / "judge" / ".publishing").unlink()
-
-
-def _foreign_file(result, outside):
-    _interrupted_dir(result, files=("judge_assessment.json", "notes.txt"))
-
-
-def _foreign_symlink(result, outside):
-    judge_dir = _interrupted_dir(result)
-    (judge_dir / "judge_assessment.md").symlink_to(outside / "victim")
-
-
-def _artifact_is_directory(result, outside):
-    judge_dir = _interrupted_dir(result)
-    (judge_dir / "judge_assessment.json").mkdir()
-
-
-def _other_run_marker(result, outside):
-    _interrupted_dir(result, marker=_marker_text(result, run_id="another-run"))
-
-
-def _other_marker_kind(result, outside):
-    _interrupted_dir(result, marker=_marker_text(result, marker="something_else"))
-
-
-def _marker_with_extra_field(result, outside):
-    _interrupted_dir(result, marker=_marker_text(result, note="extra"))
-
-
-def _malformed_marker(result, outside):
-    _interrupted_dir(result, marker="{not json")
-
-
-def _marker_is_symlink(result, outside):
-    judge_dir = _interrupted_dir(result)
-    (outside / "marker").write_text(_marker_text(result), encoding="utf-8")
-    (judge_dir / ".publishing").unlink()
-    (judge_dir / ".publishing").symlink_to(outside / "marker")
-
-
-def _foreign_private_entry(result, outside):
-    judge_dir = _interrupted_dir(result, exchanges=True)
-    (judge_dir / "private" / "model_exchanges.sqlite3-wal").write_bytes(b"x")
-
-
-def _private_capture_is_symlink(result, outside):
-    judge_dir = _interrupted_dir(result, exchanges=True)
-    (judge_dir / "private" / "model_exchanges.sqlite3").unlink()
-    (judge_dir / "private" / "model_exchanges.sqlite3").symlink_to(outside / "victim")
-
-
-def _private_is_file(result, outside):
-    judge_dir = _interrupted_dir(result)
-    (judge_dir / "private").write_text("kept", encoding="utf-8")
-
-
-def _private_is_symlink(result, outside):
-    judge_dir = _interrupted_dir(result)
-    (judge_dir / "private").symlink_to(outside, target_is_directory=True)
-
-
-def _private_is_open_to_others(result, outside):
-    judge_dir = _interrupted_dir(result, exchanges=True)
-    (judge_dir / "private").chmod(0o755)
-
-
-@pytest.mark.parametrize(
-    "arrange",
-    [
-        _no_marker, _completed, _foreign_file, _foreign_symlink, _artifact_is_directory,
-        _other_run_marker, _other_marker_kind, _marker_with_extra_field, _malformed_marker,
-        _marker_is_symlink, _foreign_private_entry, _private_capture_is_symlink,
-        _private_is_file, _private_is_symlink, _private_is_open_to_others,
-    ],
-)
-@pytest.mark.parametrize("moment", ["before", "during"])
-def test_unverified_judge_directory_is_refused_with_every_entry_untouched(
-    tmp_path, target, monkeypatch, arrange, moment
-):
-    """before: found at the start (no provider call). during: found only when publishing."""
-    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "victim").write_text("victim", encoding="utf-8")
-    state = []
-
-    def snapshot():
-        return (
-            _tree(result.run_dir), _tree(outside),
-            sorted((str(p), p.lstat().st_ino, p.lstat().st_mode)
-                   for p in (result.run_dir / "judge").rglob("*")),
-        )
-
-    if moment == "before":
-        arrange(result, outside)
-        state.append(snapshot())
-    else:
-        _after_judge(
-            monkeypatch, lambda out, args: (arrange(result, outside), state.append(snapshot()))
-        )
+    monkeypatch.setattr(judge_post_run, "_renameat2_noreplace", other_commits_first)
 
     judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
 
     assert (judged.json_path, judged.error) == (None, "FileExistsError")
-    assert len(sent) == (0 if moment == "before" else 1)
-    assert state == [snapshot()]
+    assert committed == [_identity(judge_dir)] and _commit_dirs(result) == []
+
+
+def test_second_publisher_fails_closed_while_the_first_holds_the_lock(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    rename, second = judge_post_run._renameat2_noreplace, []
+
+    def contend(dir_fd, src, dst):
+        if not second:  # call 1 holds the lock and has its commit directory written
+            (own,) = _commit_dirs(result)
+            before = _identity(result.run_dir / own)
+            second.append(
+                judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+            )
+            assert _identity(result.run_dir / own) == before and _commit_dirs(result) == [own]
+            assert not (result.run_dir / "judge").exists()
+        return rename(dir_fd, src, dst)
+
+    monkeypatch.setattr(judge_post_run, "_renameat2_noreplace", contend)
+
+    first = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert (second[0].json_path, second[0].error) == (None, "BlockingIOError")
+    assert first.error is None and _names(result.run_dir / "judge") == COMPLETE
+    assert _commit_dirs(result) == []
+    # The lock is released with the call: a later publisher is refused by the entry, not the lock.
+    later = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    assert later.error == "FileExistsError"
+
+
+def test_stop_before_the_rename_leaves_no_judge_directory_and_a_retry_publishes(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    rename, seen = judge_post_run._renameat2_noreplace, []
+
+    def stop(dir_fd, src, dst):
+        # Everything is written and synced in the commit directory; judge does not exist yet.
+        seen.append((_names(result.run_dir / src), (result.run_dir / "judge").exists()))
+        raise SystemExit("stopped before the rename")
+
+    monkeypatch.setattr(judge_post_run, "_renameat2_noreplace", stop)
+    with pytest.raises(SystemExit):
+        judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    assert seen == [(COMPLETE, False)]
+    assert not (result.run_dir / "judge").exists() and _commit_dirs(result) == []
+
+    monkeypatch.setattr(judge_post_run, "_renameat2_noreplace", rename)
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.error is None and _names(result.run_dir / "judge") == COMPLETE
+
+
+def test_commit_directory_of_a_killed_publisher_does_not_block_or_get_touched(
+    tmp_path, target, monkeypatch
+):
+    """A killed process runs no cleanup: its commit directory stays, and judge never existed."""
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    stale = result.run_dir / ".judge-commit-0123456789abcdef0123456789abcdef"
+    stale.mkdir(0o700)
+    (stale / "judge_assessment.md").write_text("partial", encoding="utf-8")
+    before = _identity(stale)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.error is None and _names(result.run_dir / "judge") == COMPLETE
+    assert _identity(stale) == before and _commit_dirs(result) == [stale.name]
+
+
+@pytest.mark.parametrize("code", [errno.ENOSYS, errno.EINVAL])
+@pytest.mark.parametrize("outcome", ["accepted", "failed"])
+def test_no_publication_without_the_atomic_rename(tmp_path, target, monkeypatch, code, outcome):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    before = _tree(result.run_dir)
+    attempts = []
+
+    def unavailable(dir_fd, src, dst):
+        attempts.append(src)
+        raise OSError(code, "renameat2 is unavailable")
+
+    monkeypatch.setattr(judge_post_run, "_renameat2_noreplace", unavailable)
+    if outcome == "failed":
+        monkeypatch.delenv("TEST_JUDGE_KEY")
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.json_path is None
+    assert judged.error == ("OSError" if outcome == "accepted" else "ConfigError")
+    assert "JUDGE_UNAVAILABLE" in judged.section
+    # Both the assessment and the error record needed the rename; neither was placed otherwise.
+    assert len(attempts) == (2 if outcome == "accepted" else 1)
+    assert _tree(result.run_dir) == before and _commit_dirs(result) == []
+
+
+def test_missing_renameat2_symbol_is_reported_as_unavailable(monkeypatch):
+    monkeypatch.setattr(judge_post_run.ctypes, "CDLL", lambda *a, **k: SimpleNamespace())
+    with pytest.raises(OSError) as caught:
+        judge_post_run._renameat2_noreplace(0, "a", "b")
+    assert caught.value.errno == errno.ENOSYS
+
+
+def test_published_directory_is_the_commit_directory_itself(tmp_path, target, monkeypatch):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    rename, staged = judge_post_run._renameat2_noreplace, []
+
+    def record(dir_fd, src, dst):
+        staged.append(_identity(result.run_dir / src))
+        assert not (result.run_dir / dst).exists()
+        return rename(dir_fd, src, dst)
+
+    monkeypatch.setattr(judge_post_run, "_renameat2_noreplace", record)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    # One rename: same inodes, bytes and times before and after, so no file was written later.
+    assert judged.error is None and staged == [_identity(result.run_dir / "judge")]
