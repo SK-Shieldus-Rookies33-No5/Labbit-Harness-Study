@@ -74,6 +74,7 @@ ABSENCE_COLLECTION_NOT_CITED = "ABSENCE_COLLECTION_NOT_CITED"
 SUBJECT_UNRESOLVED = "SUBJECT_UNRESOLVED"
 COMPARISON_NOT_SUPPORTED = "COMPARISON_NOT_SUPPORTED"
 PRODUCER_OUTPUT_UNSUCCESSFUL = "PRODUCER_OUTPUT_UNSUCCESSFUL"
+LLM_VERDICT_NOT_ADMITTED = "LLM_VERDICT_NOT_ADMITTED"
 # Engine finalization: the worker returned no candidate, or one bound to another occurrence.
 ASSESSMENT_MISSING = "ASSESSMENT_MISSING"
 ASSESSMENT_BINDING_MISMATCH = "ASSESSMENT_BINDING_MISMATCH"
@@ -259,15 +260,17 @@ def policy_from_requirements(
     *,
     contract_mode: bool = False,
     judge_mode: str = "disabled",
+    llm_admission: str = "admit",
 ) -> AssurancePolicy:
     """The run's frozen policy: a family is reserved when its verifier gate is on."""
     return AssurancePolicy(
-        policy_version=POLICY_VERSION,
+        policy_version="assurance-2" if llm_admission == "review_only" else POLICY_VERSION,
         reserved_families=tuple(
             family for family in VERIFIER_GATES if getattr(requirements, family)
         ),
         contract_mode=contract_mode,
         judge_mode=judge_mode,
+        llm_admission=llm_admission,
     )
 
 
@@ -320,12 +323,7 @@ def public_assessment(assessment: FindingAssessment) -> dict[str, Any]:
 
 
 def public_policy(policy: AssurancePolicy) -> dict[str, Any]:
-    return {
-        "policy_version": policy.policy_version,
-        "reserved_families": list(policy.reserved_families),
-        "contract_mode": policy.contract_mode,
-        "judge_mode": policy.judge_mode,
-    }
+    return policy.public_fields()
 
 
 # Nested public keys of an assessment. Anything else a candidate carried is dropped.
@@ -770,6 +768,9 @@ def assess_finding(
     # 4. Contract runs (Phase 1): worker-authored PASS/FAIL is not admitted.
     if policy.contract_mode and not worker_verdict_admitted(producer_tool):
         return review(PRODUCER_NOT_ADMITTED)
+
+    if policy.llm_admission == "review_only":
+        return review(LLM_VERDICT_NOT_ADMITTED)
 
     # 5. An unreserved specialist family admits a model FAIL only.
     if family is not None and verdict == "PASS":
@@ -1495,19 +1496,23 @@ def validate_public_assurance(
         ):
             raise ValueError("assurance data without an assurance policy")
         return
-    if not isinstance(policy, Mapping) or set(policy) != {
-        "policy_version", "reserved_families", "contract_mode", "judge_mode",
-    }:
+    if not isinstance(policy, Mapping):
+        raise ValueError("invalid assurance policy")
+    keys = {"policy_version", "reserved_families", "contract_mode", "judge_mode"}
+    if policy.get("policy_version") == "assurance-2":
+        keys.add("llm_admission")
+    if set(policy) != keys:
         raise ValueError("invalid assurance policy")
     if type(policy["contract_mode"]) is not bool or not isinstance(
         policy["reserved_families"], (list, tuple)
     ):
         raise ValueError("invalid assurance policy")
-    AssurancePolicy(
+    admission_policy = AssurancePolicy(
         policy_version=policy["policy_version"],
         reserved_families=tuple(policy["reserved_families"]),
         contract_mode=policy["contract_mode"],
         judge_mode=policy["judge_mode"],
+        llm_admission=policy.get("llm_admission", "admit"),
     )
     stated = doc.get("revision", 0)
     if type(stated) is not int or (revision is not None and stated != revision):
@@ -1528,6 +1533,8 @@ def validate_public_assurance(
         if not isinstance(assessment, Mapping) or not isinstance(finding, Mapping):
             raise ValueError("tier-aware finding row without an assessment")
         tier, verdict = assessment.get("assurance_tier"), finding.get("verdict")
+        if admission_policy.llm_admission == "review_only" and tier == "llm_assessed":
+            raise ValueError("review-only policy forbids an llm_assessed row")
         if tier not in FINDING_TIERS or not is_valid_pair(str(verdict), tier):
             raise ValueError(f"invalid verdict/tier pair: {verdict}/{tier}")
         proposed = assessment.get("proposed_verdict")

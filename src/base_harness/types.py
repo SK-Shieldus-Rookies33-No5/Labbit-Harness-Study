@@ -403,6 +403,7 @@ PRODUCER_KINDS: tuple[str, ...] = (
 ASSURANCE_NOT_RECORDED = "not_recorded"
 SPECIALIST_FAMILIES: tuple[str, ...] = ("bola", "file_download", "sqli", "xss")
 JUDGE_MODES: tuple[str, ...] = ("disabled", "post_collection", "offline")
+LLM_ADMISSION_MODES: tuple[str, ...] = ("admit", "review_only")
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,6 +454,7 @@ class AssurancePolicy:
     reserved_families: tuple[str, ...] = ()
     contract_mode: bool = False
     judge_mode: str = "disabled"
+    llm_admission: str = "admit"
 
     def __post_init__(self) -> None:
         families = tuple(self.reserved_families)
@@ -461,8 +463,22 @@ class AssurancePolicy:
         object.__setattr__(self, "reserved_families", tuple(sorted(set(families))))
         if self.judge_mode not in JUDGE_MODES:
             raise ValueError(f"unknown judge mode: {self.judge_mode!r}")
-        if not isinstance(self.policy_version, str) or not self.policy_version:
-            raise ValueError("policy_version must be a nonempty string")
+        if self.llm_admission not in LLM_ADMISSION_MODES:
+            raise ValueError(f"unknown LLM admission mode: {self.llm_admission!r}")
+        expected = "assurance-2" if self.llm_admission == "review_only" else "assurance-1"
+        if self.policy_version != expected:
+            raise ValueError(f"{self.llm_admission!r} requires policy version {expected!r}")
+
+    def public_fields(self) -> dict[str, Any]:
+        fields = {
+            "policy_version": self.policy_version,
+            "reserved_families": list(self.reserved_families),
+            "contract_mode": self.contract_mode,
+            "judge_mode": self.judge_mode,
+        }
+        if self.policy_version == "assurance-2":
+            fields["llm_admission"] = self.llm_admission
+        return fields
 
 
 @dataclass(frozen=True, slots=True)
@@ -549,6 +565,8 @@ def to_jsonable(value: Any) -> Any:
             return value
         if isinstance(value, Path):
             return str(value)
+        if isinstance(value, AssurancePolicy):
+            return value.public_fields()
         if is_dataclass(value) and not isinstance(value, type):
             return {
                 item.name: to_jsonable(getattr(value, item.name))
