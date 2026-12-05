@@ -1922,8 +1922,12 @@ def run_experiment(
         worker_auth = (cfg.auth_header.name, value, origin)
 
     # 1) 서버·스레드 이전에 모델/provider 선택을 확정한다(없으면 ConfigError, 대체 없음).
+    # The judge provider is not loaded here: its credential is read only by the post-run
+    # judge, so a missing or broken judge provider can never stop the run before settlement.
     base_config = (
-        HarnessConfig() if model is not None else harness_config_for_selections(selections)
+        HarnessConfig() if model is not None else harness_config_for_selections(
+            dataclasses.replace(selections, judge=("disabled", None))
+        )
     )
     if bola_use_http_proxy:
         try:

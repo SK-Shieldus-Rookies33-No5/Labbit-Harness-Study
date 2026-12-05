@@ -16,6 +16,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 
 import httpx2
 import pytest
@@ -383,7 +384,7 @@ def _runner_error(tmp_path, monkeypatch):
 def _interrupted(tmp_path, monkeypatch):
     def fail(args):
         args.out_dir.mkdir(mode=0o700)
-        (args.out_dir / "partial").write_text("kept", encoding="utf-8")
+        (args.out_dir / "partial").write_text("discarded", encoding="utf-8")
         raise KeyboardInterrupt
 
     monkeypatch.setattr(judge_cli, "run", fail)
@@ -427,7 +428,8 @@ def test_judge_error_is_a_report_note_and_never_the_run_result(
         "snapshot_sha256": hashlib.sha256(archive).hexdigest(),
     }
     assert not (result.run_dir / "judge" / "judge_assessment.json").exists()
-    assert (result.run_dir / "judge" / "partial").exists() == (error == "KeyboardInterrupt")
+    # A failed judge publishes the error record alone, never a partial or rejected output.
+    assert [p.name for p in (result.run_dir / "judge").iterdir()] == ["judge_error.json"]
     assert not [name for name in leftovers(tmp_path, result) if "judge" in name]
     assert f"Layer 3 judge unavailable ({error})" in capsys.readouterr().err
     assert no_secret(result.run_dir)
@@ -488,7 +490,7 @@ def test_symlinked_judge_directory_is_never_followed(tmp_path, target, monkeypat
 
     monkeypatch.setattr(judge_cli, "run", race)
     judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
-    assert len(sent) == 1 and judged.json_path is None and judged.error == "NotADirectoryError"
+    assert len(sent) == 1 and judged.json_path is None and judged.error == "FileExistsError"
     assert list(outside.iterdir()) == [] and leftovers(tmp_path, result) == []
 
 
@@ -530,3 +532,226 @@ def test_symlinked_archive_is_not_judged(tmp_path, target, monkeypatch):
 
     assert sent == [] and judged.json_path is None and judged.error == "OSError"
     assert "JUDGE_UNAVAILABLE" in judged.section
+
+
+# ------------------------------------------------------------------ normal entry (model=None)
+
+
+def test_unset_judge_key_never_stops_the_normal_run_before_settlement(tmp_path, monkeypatch):
+    """No injected model: the primary provider is real configuration over a mocked transport."""
+    monkeypatch.setattr("base_harness.config.load_dotenv", lambda *a, **k: False)
+    (tmp_path / "prov").mkdir()
+    (tmp_path / "prov/p.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "provider-1",
+                "base_url": "https://primary.invalid/v1",
+                "model": "primary-test",
+                "api_key_env": "TEST_PRIMARY_KEY",
+                "max_retries": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_PRIMARY_KEY", "synthetic-primary-key-771")
+    judge_file = provider(tmp_path, monkeypatch, key=None)
+    monkeypatch.delenv("TEST_JUDGE_KEY", raising=False)
+    script = Scripted()
+
+    def primary(request):
+        assert request.url.host == "primary.invalid"  # the judge provider is never reached
+        sent = json.loads(request.content)
+        messages = [
+            SimpleNamespace(content=m["content"] if isinstance(m.get("content"), str) else "")
+            for m in sent["input"]
+        ]
+        reply = script.complete(messages, sent.get("tools", []))
+        return response(body(reply.message.content))
+
+    calls = transport(monkeypatch, primary)
+
+    def start(config, **kwargs):
+        return run_experiment(load_experiment(config), out_dir=tmp_path / "out", **kwargs)
+
+    plain = tmp_path / "plain.json"
+    plain.write_text(json.dumps(BASE), encoding="utf-8")
+    baseline = start(plain)
+    judged_config = tmp_path / "judged.json"
+    judged_config.write_text(
+        json.dumps(BASE | {"judge_provider_file": str(judge_file)}), encoding="utf-8"
+    )
+
+    result = start(judged_config)
+
+    assert calls and all(call["model"] == "primary-test" for call in calls)
+    # The archive was published and the settled result is the one a run without a judge has.
+    decision = RunDB(result.run_dir / "run.sqlite3").outcome(result.run_id)
+    assert decision["objective_outcome"] == result.objective_outcome.value
+    assert (result.objective_outcome, result.exit_code, result.status, result.stop_reason) == (
+        baseline.objective_outcome, baseline.exit_code, baseline.status, baseline.stop_reason,
+    )
+    assert result.exit_code == 2 and result.settlement["reason"] == "criteria_unspecified"
+    report = (result.run_dir / "report.md").read_bytes()
+    assert report.startswith(published(result))
+    section = report[len(published(result)):].decode()
+    assert section.startswith("\n---\n\n" + HEADING + "\n")
+    assert "`JUDGE_UNAVAILABLE` (ConfigError)" in section
+    assert [p.name for p in (result.run_dir / "judge").iterdir()] == ["judge_error.json"]
+    record = json.loads(result.effective_config_path.read_text(encoding="utf-8"))
+    assert record["provider_selections"]["judge"]["file"] == str(judge_file)
+    assert (baseline.run_dir / "report.md").read_bytes() == published(baseline)
+
+
+# ------------------------------------------------------------------ staging ownership
+
+
+def _finished(tmp_path, target, monkeypatch):
+    """A finished run without a judge, the judge provider, and the judge request log."""
+    sent = transport(monkeypatch, lambda request: response(body(json.dumps(ANSWER))))
+    judge_file = provider(tmp_path, monkeypatch)
+    return run(tmp_path, target), judge_file, sent
+
+
+def _fixed_staging(monkeypatch, result):
+    monkeypatch.setattr(judge_post_run, "uuid4", lambda: SimpleNamespace(hex="0" * 32))
+    return result.run_dir.parent / f".{result.run_id}.judge-00000000.tmp"
+
+
+def _tree(root):
+    return sorted(
+        (str(p.relative_to(root)), p.read_bytes() if p.is_file() else None)
+        for p in root.rglob("*")
+    )
+
+
+def test_existing_directory_at_the_staging_name_is_not_used_moved_or_deleted(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    foreign = _fixed_staging(monkeypatch, result)
+    (foreign / "judge").mkdir(parents=True)
+    (foreign / "judge" / "judge_assessment.json").write_text("{}", encoding="utf-8")
+    before = _tree(foreign)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert sent == [] and (judged.json_path, judged.error) == (None, "FileExistsError")
+    assert _tree(foreign) == before and not (result.run_dir / "judge").exists()
+
+
+def test_substituted_staging_directory_is_rejected_and_left_alone(tmp_path, target, monkeypatch):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    staging = _fixed_staging(monkeypatch, result)
+    moved = tmp_path / "moved-staging"
+    judge = judge_cli.run
+
+    def substitute(args):
+        out = judge(args)
+        document = json.loads((out / "judge_assessment.json").read_bytes())
+        staging.rename(moved)
+        (staging / "judge").mkdir(parents=True)
+        document["assessments"][0]["rationale"] = "forged"
+        (staging / "judge" / "judge_assessment.json").write_text(json.dumps(document))
+        (staging / "judge" / "judge_assessment.md").write_text("forged")
+        return out
+
+    monkeypatch.setattr(judge_cli, "run", substitute)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
+    assert "forged" not in judged.section
+    # The directory this call did not create is untouched; its own one was emptied, not moved.
+    assert (staging / "judge" / "judge_assessment.md").read_text() == "forged"
+    assert list(moved.iterdir()) == []
+    assert not (result.run_dir / "judge" / "judge_assessment.json").exists()
+
+
+@pytest.mark.parametrize("artifact", ["judge_assessment.json", "judge_assessment.md"])
+def test_linked_staged_artifact_is_not_read_or_published(tmp_path, target, monkeypatch, artifact):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    judge = judge_cli.run
+    forged = tmp_path / "forged"
+
+    def link(args):
+        out = judge(args)
+        (out / artifact).rename(forged)
+        (out / artifact).symlink_to(forged)
+        return out
+
+    monkeypatch.setattr(judge_cli, "run", link)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
+    assert [p.name for p in (result.run_dir / "judge").iterdir()] == ["judge_error.json"]
+    assert leftovers(tmp_path, result) == []
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["renameat2", "fallback"])
+def test_destination_created_during_the_judge_is_never_replaced(
+    tmp_path, target, monkeypatch, native
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    judge = judge_cli.run
+    if not native:
+        monkeypatch.setattr(
+            judge_post_run.ctypes, "CDLL", lambda *a, **k: SimpleNamespace()  # no renameat2
+        )
+
+    def race(args):
+        out = judge(args)
+        (args.run_dir / "judge").mkdir()  # an empty directory a plain rename would replace
+        return out
+
+    monkeypatch.setattr(judge_cli, "run", race)
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "FileExistsError")
+    assert list((result.run_dir / "judge").iterdir()) == [] and leftovers(tmp_path, result) == []
+
+    # Without the competing directory the same step publishes, on either rename path.
+    (result.run_dir / "judge").rmdir()
+    monkeypatch.setattr(judge_cli, "run", judge)
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    assert judged.error is None and judged.json_path.is_file() and judged.markdown_path.is_file()
+    assert stat.S_IMODE((result.run_dir / "judge").stat().st_mode) == 0o700
+    assert leftovers(tmp_path, result) == []
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda doc: doc | {"run_id": "another-run"},
+        lambda doc: doc | {"source_revision": 7},
+        lambda doc: doc | {"snapshot_sha256": "0" * 64},
+        lambda doc: {k: v for k, v in doc.items() if k != "summary"},
+        lambda doc: "not an object",
+    ],
+    ids=["run", "revision", "digest", "unrenderable", "malformed"],
+)
+def test_rejected_assessment_is_never_exposed_in_the_run_directory(
+    tmp_path, target, monkeypatch, spoil
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    judge = judge_cli.run
+
+    def rewrite(args):
+        out = judge(args)
+        path = out / "judge_assessment.json"
+        path.write_text(json.dumps(spoil(json.loads(path.read_bytes()))), encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(judge_cli, "run", rewrite)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert len(sent) == 1 and judged.json_path is None and judged.markdown_path is None
+    assert judged.error in ("ValueError", "KeyError", "TypeError")
+    assert "`JUDGE_UNAVAILABLE`" in judged.section and "| # |" not in judged.section
+    judge_dir = result.run_dir / "judge"
+    assert [p.name for p in judge_dir.rglob("*")] == ["judge_error.json"]
+    record = json.loads((judge_dir / "judge_error.json").read_bytes())
+    assert (record["status"], record["error"]) == ("JUDGE_UNAVAILABLE", judged.error)
+    assert stat.S_IMODE((judge_dir / "judge_error.json").stat().st_mode) == 0o600
+    assert leftovers(tmp_path, result) == []
