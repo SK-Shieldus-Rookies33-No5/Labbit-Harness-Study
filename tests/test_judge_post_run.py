@@ -908,3 +908,265 @@ def test_failed_write_leaves_no_partial_assessment(tmp_path, target, monkeypatch
 
     assert len(sent) == 1 and (judged.json_path, judged.error) == (None, "OSError")
     assert [p.name for p in (result.run_dir / "judge").rglob("*")] == ["judge_error.json"]
+
+
+# ------------------------------------------------------------------ setgid and interruption
+
+
+def test_setgid_run_directory_still_publishes_completely(tmp_path, target, monkeypatch):
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    probe.chmod(0o2700)
+    (probe / "child").mkdir(0o700)
+    if not (probe / "child").stat().st_mode & stat.S_ISGID:
+        pytest.skip("this filesystem does not pass setgid on to a new directory")
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    result.run_dir.chmod(0o2700)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.error is None and len(sent) == 1
+    judge_dir = result.run_dir / "judge"
+    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == [
+        "judge_assessment.json", "judge_assessment.md", "private",
+        "private/model_exchanges.sqlite3",
+    ]
+    for directory in (judge_dir, judge_dir / "private"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o2700  # inherited bit, same access
+    assert json.loads(judged.json_path.read_bytes())["run_id"] == result.run_id
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o1700, 0o4700])
+def test_directory_with_other_access_or_special_bits_is_not_a_publication(
+    tmp_path, target, monkeypatch, mode
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    judge_dir = result.run_dir / "judge"
+    judge_dir.mkdir()
+    (judge_dir / ".publishing").write_text(
+        json.dumps({"marker": "labbit_judge_publishing_v1", "run_id": result.run_id})
+    )
+    judge_dir.chmod(mode)
+    before = _tree(result.run_dir)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert sent == [] and judged.error == "FileExistsError" and _tree(result.run_dir) == before
+    assert stat.S_IMODE(judge_dir.stat().st_mode) == mode
+
+
+def _marker_text(result, **changes):
+    return json.dumps({"marker": "labbit_judge_publishing_v1", "run_id": result.run_id} | changes)
+
+
+def _interrupted_dir(result, *, marker=None, files=(), exchanges=False):
+    """run_dir/judge as a stopped publisher of this run leaves it."""
+    judge_dir = result.run_dir / "judge"
+    judge_dir.mkdir(0o700)
+    (judge_dir / ".publishing").write_text(marker or _marker_text(result), encoding="utf-8")
+    for name in files:
+        (judge_dir / name).write_text("partial", encoding="utf-8")
+    if exchanges:
+        (judge_dir / "private").mkdir(0o700)
+        (judge_dir / "private" / "model_exchanges.sqlite3").write_bytes(b"partial")
+    return judge_dir
+
+
+COMPLETE = [
+    "judge_assessment.json", "judge_assessment.md", "private", "private/model_exchanges.sqlite3",
+]
+
+
+@pytest.mark.parametrize(
+    ("files", "exchanges"),
+    [
+        ((), False),
+        (("judge_assessment.json",), False),
+        (("judge_assessment.md",), True),
+        (("judge_assessment.json", "judge_assessment.md"), True),
+        (("judge_error.json",), False),
+    ],
+    ids=["marker-only", "json-only", "md-and-capture", "all-but-commit", "error-record"],
+)
+def test_interrupted_publication_of_the_same_run_is_finished_on_retry(
+    tmp_path, target, monkeypatch, files, exchanges
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    judge_dir = _interrupted_dir(result, files=files, exchanges=exchanges)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.error is None and len(sent) == 1
+    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == COMPLETE
+    document = json.loads((judge_dir / "judge_assessment.json").read_bytes())
+    assert document["run_id"] == result.run_id
+    assert (judge_dir / "judge_assessment.md").read_text() == judge_cli._markdown(document)
+    assert exchanges_of(result) == [("judge", 0, "JUDGE_ASSESSED", "PASS")]
+
+
+def exchanges_of(result):
+    return exchanges(result.run_dir)
+
+
+def test_publisher_stopped_mid_write_leaves_the_marker_and_the_retry_completes(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    write_new = judge_post_run._write_new
+
+    def stop_before_the_assessment(dir_fd, name, data):
+        if name == "judge_assessment.json":
+            raise SystemExit("process stopped")  # nothing of the publisher runs after this
+        write_new(dir_fd, name, data)
+
+    monkeypatch.setattr(judge_post_run, "_write_new", stop_before_the_assessment)
+    with pytest.raises(SystemExit):
+        judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    judge_dir = result.run_dir / "judge"
+    # Readers can tell: the marker is present and the assessment is not.
+    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == [
+        ".publishing", "judge_assessment.md", "private", "private/model_exchanges.sqlite3",
+    ]
+    assert json.loads((judge_dir / ".publishing").read_bytes()) == json.loads(
+        _marker_text(result)
+    )
+    assert stat.S_IMODE((judge_dir / ".publishing").stat().st_mode) == 0o600
+
+    monkeypatch.setattr(judge_post_run, "_write_new", write_new)
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert judged.error is None and len(sent) == 2
+    assert sorted(str(p.relative_to(judge_dir)) for p in judge_dir.rglob("*")) == COMPLETE
+    # A complete publication has no marker and is not reopened by a later call.
+    before = _tree(result.run_dir)
+    again = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    assert again.error == "FileExistsError" and len(sent) == 2
+    assert _tree(result.run_dir) == before
+
+
+def test_interrupted_publication_receives_the_error_record_when_the_retry_fails(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    judge_dir = _interrupted_dir(result, files=("judge_assessment.json",), exchanges=True)
+    monkeypatch.delenv("TEST_JUDGE_KEY")
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert sent == [] and judged.error == "ConfigError"
+    assert [p.name for p in judge_dir.rglob("*")] == ["judge_error.json"]
+
+
+def _no_marker(result, outside):
+    _interrupted_dir(result, files=("judge_assessment.json",))
+    (result.run_dir / "judge" / ".publishing").unlink()
+
+
+def _completed(result, outside):
+    _interrupted_dir(result, files=("judge_assessment.json", "judge_assessment.md"))
+    (result.run_dir / "judge" / ".publishing").unlink()
+
+
+def _foreign_file(result, outside):
+    _interrupted_dir(result, files=("judge_assessment.json", "notes.txt"))
+
+
+def _foreign_symlink(result, outside):
+    judge_dir = _interrupted_dir(result)
+    (judge_dir / "judge_assessment.md").symlink_to(outside / "victim")
+
+
+def _artifact_is_directory(result, outside):
+    judge_dir = _interrupted_dir(result)
+    (judge_dir / "judge_assessment.json").mkdir()
+
+
+def _other_run_marker(result, outside):
+    _interrupted_dir(result, marker=_marker_text(result, run_id="another-run"))
+
+
+def _other_marker_kind(result, outside):
+    _interrupted_dir(result, marker=_marker_text(result, marker="something_else"))
+
+
+def _marker_with_extra_field(result, outside):
+    _interrupted_dir(result, marker=_marker_text(result, note="extra"))
+
+
+def _malformed_marker(result, outside):
+    _interrupted_dir(result, marker="{not json")
+
+
+def _marker_is_symlink(result, outside):
+    judge_dir = _interrupted_dir(result)
+    (outside / "marker").write_text(_marker_text(result), encoding="utf-8")
+    (judge_dir / ".publishing").unlink()
+    (judge_dir / ".publishing").symlink_to(outside / "marker")
+
+
+def _foreign_private_entry(result, outside):
+    judge_dir = _interrupted_dir(result, exchanges=True)
+    (judge_dir / "private" / "model_exchanges.sqlite3-wal").write_bytes(b"x")
+
+
+def _private_capture_is_symlink(result, outside):
+    judge_dir = _interrupted_dir(result, exchanges=True)
+    (judge_dir / "private" / "model_exchanges.sqlite3").unlink()
+    (judge_dir / "private" / "model_exchanges.sqlite3").symlink_to(outside / "victim")
+
+
+def _private_is_file(result, outside):
+    judge_dir = _interrupted_dir(result)
+    (judge_dir / "private").write_text("kept", encoding="utf-8")
+
+
+def _private_is_symlink(result, outside):
+    judge_dir = _interrupted_dir(result)
+    (judge_dir / "private").symlink_to(outside, target_is_directory=True)
+
+
+def _private_is_open_to_others(result, outside):
+    judge_dir = _interrupted_dir(result, exchanges=True)
+    (judge_dir / "private").chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        _no_marker, _completed, _foreign_file, _foreign_symlink, _artifact_is_directory,
+        _other_run_marker, _other_marker_kind, _marker_with_extra_field, _malformed_marker,
+        _marker_is_symlink, _foreign_private_entry, _private_capture_is_symlink,
+        _private_is_file, _private_is_symlink, _private_is_open_to_others,
+    ],
+)
+@pytest.mark.parametrize("moment", ["before", "during"])
+def test_unverified_judge_directory_is_refused_with_every_entry_untouched(
+    tmp_path, target, monkeypatch, arrange, moment
+):
+    """before: found at the start (no provider call). during: found only when publishing."""
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "victim").write_text("victim", encoding="utf-8")
+    state = []
+
+    def snapshot():
+        return (
+            _tree(result.run_dir), _tree(outside),
+            sorted((str(p), p.lstat().st_ino, p.lstat().st_mode)
+                   for p in (result.run_dir / "judge").rglob("*")),
+        )
+
+    if moment == "before":
+        arrange(result, outside)
+        state.append(snapshot())
+    else:
+        _after_judge(
+            monkeypatch, lambda out, args: (arrange(result, outside), state.append(snapshot()))
+        )
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert (judged.json_path, judged.error) == (None, "FileExistsError")
+    assert len(sent) == (0 if moment == "before" else 1)
+    assert state == [snapshot()]
