@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import os
 import sqlite3
 import stat
 from contextlib import closing
@@ -1128,3 +1129,88 @@ def test_published_directory_is_the_commit_directory_itself(tmp_path, target, mo
 
     # One rename: same inodes, bytes and times before and after, so no file was written later.
     assert judged.error is None and staged == [_identity(result.run_dir / "judge")]
+
+
+# ------------------------------------------------------------------ run directory trust
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o777, 0o720, 0o702, 0o2770])
+def test_run_directory_writable_by_others_is_not_published_into(
+    tmp_path, target, monkeypatch, mode
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    result.run_dir.chmod(mode)
+    before = _identity(result.run_dir)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert sent == [] and (judged.json_path, judged.error) == (None, "PermissionError")
+    assert "JUDGE_UNAVAILABLE" in judged.section
+    # Nothing was created: no judge directory, no error record, no commit directory.
+    assert _identity(result.run_dir) == before
+    assert not (result.run_dir / "judge").exists() and _commit_dirs(result) == []
+
+    # The same directory, owner-only again, is published into.
+    result.run_dir.chmod(0o700)
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+    assert judged.error is None and _names(result.run_dir / "judge") == COMPLETE
+
+
+def test_run_directory_owned_by_another_user_is_not_published_into(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    before = _identity(result.run_dir)
+    owner = os.getuid()
+    monkeypatch.setattr(judge_post_run.os, "getuid", lambda: owner + 1)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    assert sent == [] and judged.error == "PermissionError"
+    assert _identity(result.run_dir) == before
+
+
+def test_run_directory_is_owner_only_under_a_permissive_umask(tmp_path, target, monkeypatch):
+    transport(monkeypatch, lambda request: response(body(json.dumps(ANSWER))))
+    judge_file = provider(tmp_path, monkeypatch)
+    previous = os.umask(0o002)
+    try:
+        plain = run(tmp_path, target)
+        judged = run(tmp_path, target, judge_provider_file=judge_file)
+    finally:
+        os.umask(previous)
+
+    for result in (plain, judged):
+        assert stat.S_IMODE(result.run_dir.stat().st_mode) == 0o700
+    assert (plain.run_dir / "report.md").read_bytes() == published(plain)
+    assert _names(judged.run_dir / "judge") == COMPLETE and "judge_json" in judged.reports
+
+
+def test_commit_directory_that_fails_the_ownership_check_is_left_untouched(
+    tmp_path, target, monkeypatch
+):
+    result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
+    check, rejected = judge_post_run._private_directory, []
+
+    def reject_first(fd):
+        if rejected:
+            return check(fd)
+        # The directory opened under the commit name is not accepted as ours. It holds
+        # something, as a directory somebody else put there would.
+        (name,) = _commit_dirs(result)
+        (result.run_dir / name / "sentinel").write_text("not ours", encoding="utf-8")
+        rejected.append((name, _identity(result.run_dir / name)))
+        return False
+
+    monkeypatch.setattr(judge_post_run, "_private_directory", reject_first)
+
+    judged = judge_post_run.run_post_commit_judge(result.run_dir, result.run_id, judge_file)
+
+    ((name, before),) = rejected
+    assert (judged.json_path, judged.error) == (None, "OSError") and len(sent) == 1
+    # Neither the sentinel nor the directory's own metadata changed, and it was not removed.
+    assert _identity(result.run_dir / name) == before
+    assert (result.run_dir / name / "sentinel").read_text() == "not ours"
+    assert _commit_dirs(result) == [name]
+    # The assessment was not published; only the error record, through a directory of our own.
+    assert _names(result.run_dir / "judge") == ["judge_error.json"]

@@ -1983,7 +1983,9 @@ def run_experiment(
         record["criteria_approval"] = criteria_approval
     if model is None:
         backfill_provider_models(record, base_config)
-    run_dir.mkdir(parents=True, exist_ok=True)
+    # Owner-only whatever the umask: the run directory is where the archive and the judge
+    # output are published, and nobody else may add or swap entries in it.
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     review_session = None
     if bola_operator_review_dir is not None:
         from base_harness.bola_operator_cli import OperatorReviewSession

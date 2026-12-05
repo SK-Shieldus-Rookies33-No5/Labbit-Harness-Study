@@ -207,6 +207,24 @@ def _is_entry(name: str, dir_fd: int, fd: int) -> bool:
     return (named.st_dev, named.st_ino) == (pinned.st_dev, pinned.st_ino)
 
 
+def _open_run_directory(run_dir: Path) -> int:
+    """Pin the run directory, refusing one that another user owns or could write into.
+
+    Publication creates and renames entries in this directory by name. That is only sound
+    while nobody else can add, remove or swap entries in it.
+    """
+    fd = os.open(run_dir, _DIR)
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        os.close(fd)
+        raise PermissionError("run directory is not exclusively ours to write")
+    return fd
+
+
 def _publish(run_fd: int, files: dict[str, bytes], exchanges: bytes | None = None) -> None:
     """Make run_dir/judge appear complete, in one step, or not at all.
 
@@ -217,6 +235,7 @@ def _publish(run_fd: int, files: dict[str, bytes], exchanges: bytes | None = Non
     """
     fcntl.flock(run_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # BlockingIOError: another publisher
     commit_name, commit_fd = COMMIT_PREFIX + uuid4().hex, None
+    validated = published = False
     try:
         if _exists(JUDGE_DIR, run_fd):
             raise FileExistsError("judge output path already exists")
@@ -224,6 +243,7 @@ def _publish(run_fd: int, files: dict[str, bytes], exchanges: bytes | None = Non
         commit_fd = os.open(commit_name, _DIR, dir_fd=run_fd)
         if not _private_directory(commit_fd):
             raise OSError("commit directory is not the one just created")
+        validated = True
         if exchanges is not None:
             os.mkdir("private", 0o700, dir_fd=commit_fd)
             private_fd = os.open("private", _DIR, dir_fd=commit_fd)
@@ -240,14 +260,16 @@ def _publish(run_fd: int, files: dict[str, bytes], exchanges: bytes | None = Non
         if not _is_entry(commit_name, run_fd, commit_fd):
             raise OSError("commit directory was replaced")
         _renameat2_noreplace(run_fd, commit_name, JUDGE_DIR)
+        published = True
         os.fsync(run_fd)
         if not _is_entry(JUDGE_DIR, run_fd, commit_fd):
             raise OSError("published directory is not the commit directory")
     finally:
-        # Until the rename the commit name is ours; after it the name is gone and nothing is
-        # cleaned. The directory now called judge is never emptied.
+        # Only a commit directory that passed the ownership check, and was not published, is
+        # cleaned up, and only while its name still refers to it. A directory that failed
+        # the check is not ours to empty, and the one now called judge is never emptied.
         if commit_fd is not None:
-            if _is_entry(commit_name, run_fd, commit_fd):
+            if validated and not published and _is_entry(commit_name, run_fd, commit_fd):
                 with suppress(OSError):
                     _empty(commit_fd)
                 with suppress(OSError):
@@ -336,7 +358,7 @@ def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> Po
     revision = digest = staging = run_fd = out_fd = None
     try:
         try:
-            run_fd = os.open(run_dir, _DIR)
+            run_fd = _open_run_directory(run_dir)
             if _exists(JUDGE_DIR, run_fd):
                 raise FileExistsError("judge output path already exists")
             revision, digest = _closed_archive(run_fd, run_dir / NAME, run_id)
