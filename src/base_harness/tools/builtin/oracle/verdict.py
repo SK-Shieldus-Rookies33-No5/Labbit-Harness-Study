@@ -17,11 +17,13 @@ from base_harness.types import Verdict
 
 from .catalog import (
     BLOCK_STATUSES,
+    CONTROL_VALUE,
     GATEWAY_FAILURE_STATUSES,
     OracleKindSpec,
     Record,
     WitnessResult,
     is_observed,
+    param_value,
     response_status,
     transaction_id,
 )
@@ -54,6 +56,12 @@ ATTACK_BLOCKED = "ATTACK_BLOCKED"
 RESPONSE_NOT_OBSERVED = "RESPONSE_NOT_OBSERVED"
 ORACLE_REQUESTS_MISSING = "ORACLE_REQUESTS_MISSING"
 ORACLE_NO_SIGNAL = "ORACLE_NO_SIGNAL"
+RESPONSE_STATUS_CHANGED = "RESPONSE_STATUS_CHANGED"
+ORACLE_ERROR_RESPONSE = "ORACLE_ERROR_RESPONSE"
+
+# An oracle request answered with one of these was not handled as the baseline was: the
+# session or the proxy credentials are gone (verdict table row 15a).
+AUTH_LOST_STATUSES = frozenset({401, 407})
 
 LIMITATION_FIXED_PAYLOADS = (
     "기계 오라클 판정: 기록된 요청 1건의 파라미터 1개에 고정 페이로드를 보낸 결과입니다. "
@@ -159,8 +167,10 @@ def decide(run: OracleRun) -> OracleDecision:
     if not run.baseline_replayable:
         return review(
             UNVERIFIED_CANDIDATE, BASELINE_NOT_REPLAYABLE,
-            "A query value of the recorded baseline is masked, so the host cannot replay it.",
-            "A baseline request recorded by this worker with every query value readable.",
+            "A value of the recorded baseline is masked or is a secret (query value, target "
+            "parameter or URL path), so the host does not replay it through the oracle.",
+            "A baseline request recorded by this worker with every value readable and no "
+            "secret in its path or target parameter.",
             "Send the normal request again with http_request in this worker and use that call.",
         )
     # 2. The baseline replay did not get a response.
@@ -302,7 +312,48 @@ def decide(run: OracleRun) -> OracleDecision:
             f"{said} The recorded exchanges show the signal although the oracle reported none.",
             "Agreement between the oracle's receipt and the recorded exchanges.",
         )
+    # 15a. / 15b. An oracle request was not answered the way the application answers the
+    # baseline, so "no signal" says nothing about the input: authentication was lost (401,
+    # 407), the server failed (5xx), the request was redirected although the baseline is not
+    # (an expired session is sent to a login page), or a control request no longer answers
+    # like the baseline. A 400 or 404 is the application's own answer to the input and is not
+    # caught here. Rows 9 and 15 come first: a recorded signal is never hidden by this row.
+    child_statuses = [(child, response_status(child)) for child in run.children]
+    baseline_redirects = 300 <= status <= 399
+    lost = {
+        code for _, code in child_statuses
+        if code in AUTH_LOST_STATUSES or (300 <= code <= 399 and not baseline_redirects)
+    }
+    failed = {code for _, code in child_statuses if 500 <= code <= 599}
+    controls = [
+        code for child, code in child_statuses
+        if spec.kind == "ssti" and param_value(child, run.target_param) == CONTROL_VALUE
+    ]
+    control_changed = {code for code in controls if code != status}
+    if failed and not lost and controls and not control_changed and not (failed & set(controls)):
+        # 15b. Only the template input fails while its control answers like the baseline.
+        return review(
+            UNVERIFIED_CANDIDATE, ORACLE_ERROR_RESPONSE,
+            f"{said} The attack input was answered with {', '.join(map(str, sorted(failed)))} "
+            f"while the control input was answered with {status} like the baseline. A server "
+            "error on this input can be an error-based signal the oracle does not confirm.",
+            "A response that shows the evaluated marker, or the cause of the server error.",
+            "Review the server error for this input by hand.",
+        )
+    changed = sorted(lost | failed | control_changed)
+    if changed:
+        return review(
+            NOT_OBSERVABLE, RESPONSE_STATUS_CHANGED,
+            f"{said} Oracle requests were answered with {', '.join(map(str, changed))} while "
+            f"the baseline replay returned {status}: lost authentication, a server error, a "
+            "redirect the baseline does not make, or a control that no longer answers like "
+            "the baseline.",
+            "Oracle requests answered by the application as it answers the baseline.",
+            "Check that the session is still valid (auth_context_id), record the normal "
+            "request again with http_request and repeat the oracle call.",
+        )
     # 16. / 17. A clean negative: the host's own, narrow conclusion.
+    other = sorted({code for _, code in child_statuses if code != status})
     if spec.negative == "scoped_pass":
         return OracleDecision(
             verdict=Verdict.PASS,
@@ -312,7 +363,13 @@ def decide(run: OracleRun) -> OracleDecision:
             rationale=(
                 f"{said} The baseline still answers with status {status}, every expected "
                 "attack and control request was answered without a refusal or error, and "
-                f"neither the oracle nor the host saw the signal. {counts}"
+                "neither the oracle nor the host saw the signal. "
+                + (
+                    f"Some oracle requests were answered with {', '.join(map(str, other))}, "
+                    "which is read as the application's own answer to the input. "
+                    if other else ""
+                )
+                + counts
             ),
             limitations=scope,
             missing_evidence=(),

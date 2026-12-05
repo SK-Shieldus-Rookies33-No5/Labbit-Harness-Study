@@ -12,6 +12,7 @@ import http.client
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from oracle_support import WORKER, Target, page, safe
@@ -54,10 +55,20 @@ def _gateway(target: Target, store: TransactionStore, *, max_requests: int = 5,
     )
 
 
+def _address(gateway: OracleGateway) -> tuple[str, int, str]:
+    """Host, port and the secret path prefix of the address the child is given."""
+    parts = urlsplit(gateway.base_url)
+    return parts.hostname, parts.port, parts.path
+
+
 def _child(gateway: OracleGateway, path: str, *, method: str = "GET", body: str | None = None,
-           headers: dict[str, str] | None = None):
-    host, port = gateway.base_url.removeprefix("http://").split(":")
-    connection = http.client.HTTPConnection(host, int(port), timeout=5)
+           headers: dict[str, str] | None = None, prefixed: bool = True):
+    """One request as the child sends it: below the call prefix unless `prefixed` is False.
+    A target that is not a path (an absolute URL) is sent as written."""
+    host, port, prefix = _address(gateway)
+    if prefixed and path.startswith("/"):
+        path = prefix + path
+    connection = http.client.HTTPConnection(host, port, timeout=5)
     try:
         connection.request(method, path, body=body, headers=headers or {
             "User-Agent": "child/1", "X-Request-ID": "abc", "Cookie": "child=1"})
@@ -244,9 +255,9 @@ def test_gateway_leaves_no_thread_and_no_listener() -> None:
     with Target(safe) as target:
         with _gateway(target, store) as gateway:
             _child(gateway, "/search?q=1")
-            host, port = gateway.base_url.removeprefix("http://").split(":")
+            host, port, _ = _address(gateway)
         with pytest.raises(OSError):
-            http.client.HTTPConnection(host, int(port), timeout=1).request("GET", "/search?q=1")
+            http.client.HTTPConnection(host, port, timeout=1).request("GET", "/search?q=1")
     assert {thread.ident for thread in threading.enumerate()} - before == set()
 
 
@@ -256,3 +267,53 @@ def test_target_parameter_must_be_single_in_the_baseline() -> None:
             with pytest.raises(ValueError, match="exactly once"):
                 OracleGateway(_baseline(target, query), call_id=CALL, target_param="q",
                               max_requests=1, send=lambda *a: {}, child_body=str)
+
+
+# --------------------------------------------------------------------------- call prefix
+#
+# Review finding P2-2: the loopback port is open to every local process while a call runs. A
+# request must carry the random path prefix only this call's child was given.
+
+
+@pytest.mark.parametrize("attempt", ["no_prefix", "wrong_prefix", "prefix_only", "prefix_glued"])
+def test_request_without_the_call_prefix_is_refused_before_anything_is_sent(attempt: str) -> None:
+    store = TransactionStore()
+    with Target(safe) as target, _gateway(target, store) as gateway:
+        _, _, prefix = _address(gateway)
+        assert len(prefix) == 33 and set(prefix[1:]) <= set("0123456789abcdef")
+        path = {
+            "no_prefix": "/search?q=1",
+            "wrong_prefix": "/" + "0" * 32 + "/search?q=1",
+            "prefix_only": prefix,
+            "prefix_glued": prefix + "search?q=1",
+        }[attempt]
+        assert path != prefix + "/search?q=1"
+        status, _, text = _child(gateway, path, prefixed=False)
+        assert (status, text) == (403, "")
+        assert target.requests == [] and store.ids(WORKER) == []
+        counters = gateway.counters()
+        assert (counters.admitted, counters.denied) == (0, 1)
+        # The recorded reason says what happened and holds nothing the stranger sent.
+        assert counters.scope_violation == "blocked gateway request without the call prefix"
+        # Paired: the same request below the prefix is admitted and reaches the target once.
+        assert _child(gateway, "/search?q=1")[0] == 200
+        assert len(target.requests) == 1 and store.ids(WORKER) == ["o1.http.0001"]
+
+
+def test_each_gateway_has_its_own_prefix_and_gives_it_only_in_its_address() -> None:
+    store = TransactionStore()
+    with Target(safe) as target, _gateway(target, store) as one, _gateway(target, store) as two:
+        first, second = _address(one)[2], _address(two)[2]
+        assert first != second
+        # One gateway's prefix does not open another.
+        host, port, _ = _address(two)
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            connection.request("GET", first + "/search?q=1")
+            assert connection.getresponse().status == 403
+        finally:
+            connection.close()
+        assert target.requests == []
+        # The upstream request never carries the prefix.
+        assert _child(one, "/search?q=1")[0] == 200
+        assert [request["path"] for request in target.requests] == ["/search"]

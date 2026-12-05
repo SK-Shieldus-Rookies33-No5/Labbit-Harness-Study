@@ -5,9 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-from base_harness.redaction import MASK
+from base_harness.redaction import MASK, is_sensitive_name, mask_known_secrets, mask_text
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
 from base_harness.types import ToolContext
 
@@ -225,8 +225,50 @@ def resolve_baseline(
     )
 
 
-def is_replayable(baseline: BaselineRequest) -> bool:
-    """False when a masking mark stands where a value the replay needs was (a reference copy)."""
-    return MASK not in baseline.path and not any(
-        MASK in name or MASK in value for name, value in baseline.query
+_BASE64URL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def _is_jwt(segment: str) -> bool:
+    parts = segment.split(".")
+    return (
+        len(parts) == 3
+        and parts[0].startswith("eyJ")
+        and len(parts[0]) >= 11
+        and len(parts[1]) >= 8
+        and all(set(part) <= _BASE64URL for part in parts)
+    )
+
+
+def path_holds_secret(path: str, known_secrets: Sequence[str] = ()) -> bool:
+    """True when the URL path carries a secret the host can recognise.
+
+    Recognised, in the path as recorded and percent-decoded, whole and segment by segment: a
+    known secret of the run or of the baseline record (`/reset/<token>` when the token is
+    one), anything the redaction rules mask, a JSON Web Token, and a path parameter with a
+    credential name (`;jsessionid=...`). An opaque token that is registered nowhere and is
+    no credential of the record cannot be told from an object ID and is not recognised."""
+    whole = {path, unquote(path)}
+    segments = {segment for form in whole for segment in form.split("/") if segment}
+    for form in whole | segments:
+        if mask_known_secrets(form, known_secrets) != form or mask_text(form) != form:
+            return True
+    for segment in segments:
+        if _is_jwt(segment):
+            return True
+        for parameter in segment.split(";")[1:]:
+            name, separator, value = parameter.partition("=")
+            if separator and value and (is_sensitive_name(name) or "session" in name.lower()):
+                return True
+    return False
+
+
+def is_replayable(baseline: BaselineRequest, known_secrets: Sequence[str] = ()) -> bool:
+    """False when the host must not rebuild the request for a child process: a masking mark
+    stands where a value the replay needs was (a reference copy), or the path itself holds a
+    secret. The path is given to the child and written into the capsule, unlike credentials,
+    so a secret in it has no safe way through."""
+    return (
+        MASK not in baseline.path
+        and not any(MASK in name or MASK in value for name, value in baseline.query)
+        and not path_holds_secret(baseline.path, known_secrets)
     )

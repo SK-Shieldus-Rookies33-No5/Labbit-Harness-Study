@@ -19,6 +19,7 @@ from base_harness.tools.builtin.oracle.baseline import (
     BaselineRequest,
     in_approved_scope,
     is_replayable,
+    path_holds_secret,
     resolve_baseline,
 )
 from base_harness.tools.builtin.oracle.catalog import ORACLE_KINDS
@@ -155,3 +156,39 @@ def test_other_workers_record_is_a_masked_reference_that_may_not_be_replayable()
     # A worker with no scope bound cannot read other workers' records at all.
     with store.worker_binding("wC", "run-1", "intent-c", None):
         assert _resolve(store, "plain", worker="wC").code == "BASELINE_NOT_FOUND"
+
+
+# --------------------------------------------------------------------------- secrets in the path
+#
+# Review finding P2-3: the path is given to the child (gateway address) and written into the
+# capsule, so a secret in it has no safe way through. Each recognised form has a plain path
+# beside it.
+
+JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXZhbHVl"
+
+
+@pytest.mark.parametrize(("path", "known", "secret"), [
+    ("/reset/tok-9f8e7d6c5b4a", ("tok-9f8e7d6c5b4a",), True),       # a registered secret
+    ("/reset/tok%2D9f8e7d6c5b4a", ("tok-9f8e7d6c5b4a",), True),      # the same, percent-encoded
+    ("/a/tok-9f8e7d6c5b4a/search", ("tok-9f8e7d6c5b4a",), True),     # in the middle
+    ("/reset/tok-9f8e7d6c5b4a", (), False),                          # unknown: an opaque ID
+    ("/reset/tok-9f8e7d6c5b4a", ("another-secret-value",), False),
+    (f"/verify/{JWT}", (), True),                                    # a JSON Web Token
+    ("/verify/eyJ.not.atoken", (), False),
+    ("/shop;jsessionid=A1B2C3D4E5F6/search", (), True),              # a session path parameter
+    ("/shop;token=abcdef123456/search", (), True),
+    ("/shop;lang=ko/search", (), False),
+    ("/shop;jsessionid=/search", (), False),                         # a name without a value
+    ("/api/items/550e8400-e29b-41d4-a716-446655440000", (), False),  # an object ID
+    ("/shop/search", ("tok-9f8e7d6c5b4a",), False),
+    ("/", (), False),
+])
+def test_path_secret_recognition(path: str, known: tuple[str, ...], secret: bool) -> None:
+    assert path_holds_secret(path, known) is secret
+    baseline = BaselineRequest(
+        call_id="h1", owned=True, method="GET", scheme="http", host="127.0.0.1", port=18080,
+        path=path, query=(("q", "books"),), headers=(), status=200, content_type="text/html",
+    )
+    assert is_replayable(baseline, known) is not secret
+    # Without the run's secrets only the structural forms are recognised.
+    assert is_replayable(baseline) is not path_holds_secret(path)

@@ -5,11 +5,17 @@ baseline, rebuilt by the host (real origin, recorded query, allowlisted headers)
 the caller's `send`, the recorded sending path of the HTTP tools. Nothing the child puts in a
 header reaches the target, and no response header but the content type and the redirect
 location reaches the child.
+
+The loopback port is reachable by every process of the host while a call runs. Each gateway
+therefore serves only below a random 128-bit path prefix that the child alone is told (it is
+part of `base_url`); a request without it is refused before anything is sent.
 """
 
 from __future__ import annotations
 
+import hmac
 import http.server
+import secrets
 import threading
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -105,6 +111,7 @@ class OracleGateway:
         self._budget_exceeded = False
         self._scope_violation = ""
         self._upstream_errors = 0
+        self._prefix = f"/{secrets.token_hex(16)}"  # 128 bits, new for every call
         self._server = _Server(("127.0.0.1", 0), _Handler)
         self._server.gateway = self
         self._thread = threading.Thread(
@@ -127,8 +134,9 @@ class OracleGateway:
 
     @property
     def base_url(self) -> str:
+        """The address the child is given: loopback port and this call's secret path prefix."""
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        return f"http://{host}:{port}{self._prefix}"
 
     def counters(self) -> GatewayCounters:
         with self._lock:
@@ -179,8 +187,16 @@ class OracleGateway:
 
     def _admit(self, method: str, target: str, headers: Mapping[str, str]) -> str:
         """The child's value of the target parameter, or the refusal. Nothing is sent here."""
+        head, rest = target[: len(self._prefix)], target[len(self._prefix):]
+        if not hmac.compare_digest(
+            head.encode("utf-8", "surrogateescape"), self._prefix.encode("ascii")
+        ) or not rest.startswith("/"):
+            # Not this call's child (or a child asking outside the address it was given). The
+            # reason holds nothing of the request: it may come from another local process.
+            raise _Refused(403, "blocked gateway request without the call prefix")
+        target = rest
         parts = urlsplit(target)
-        if not target.startswith("/") or parts.scheme or parts.netloc:
+        if parts.scheme or parts.netloc:
             raise _Refused(403, "blocked absolute request target")
         if method != self._baseline.method or parts.path != self._baseline.path:
             raise _Refused(403, f"blocked gateway request {method} {parts.path[:200]}")

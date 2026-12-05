@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-05 20:12 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:36 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -465,6 +465,14 @@
 - **미검증 범위:** 설치된 `ptai` 1.6.2(인터프리터와 러너의 판단은 테스트 대역이다), 실제 모델 제공자(프롬프트·카드·지침은 스크립트 모델만 읽었다), 실제 대상과 WAF, 프록시의 `permission_reviewer` 경로, 휠 빌드, Artex 화면. 거부 뒤 워커가 다른 후보를 이어 처리하는 흐름도 테스트하지 않았다.
 - **검토 상태:** 구현 검토는 2단계(`0a09bba`, Claude Opus 5.5, `task_2f8ed59135df`, APPROVE)만 받았다. 나머지 단계와 승인 감사 기록의 해결 방식(`ToolOutput.approval_ref`, `approval_remaining`, `policy_blocked`)은 **구현 검토 전**이다.
 - **가끔 실패하는 테스트(미해결):** `tests/test_proxy.py::test_read_proxy_rejects_wrong_auth_and_duplicate_call_before_upstream[None]`이 `409`를 기대한 자리에서 `403`을 받는다. 단독 12회씩에서 손대지 않은 `main@70f56db` 작업 트리 1회, 이 브랜치 2회 실패했다. 전체 실행에서 걸리면 실패 수가 21건으로 보인다. 이 구현이 건드리지 않은 테스트이고 원인은 조사하지 않았다.
+
+### 12월 5일 — 오라클 공격 요청의 상태 변화가 깨끗한 음성으로 판정됨 (전체 구현 검토 P1-1)
+
+- **증상과 원인:** `oracle/verdict.py`가 기준 재현 뒤의 자식 요청 상태를 403/406/429와 502~504만 봤다. 실행 중 세션이 만료돼 공격 요청이 401이나 로그인으로 가는 302를 받거나 500을 받아도 `reflection`, `ssti`, `open_redirect`가 `PASS` / `NO_ORACLE_SIGNAL_IN_SCOPE`가 됐고, 호스트 증명된 `specialist_verifier` `PASS`로 게시될 수 있었다. 설계 6.3절의 "차단이나 오류 없이"를 구현이 빠뜨렸다. 검토자(Claude Opus 5.5, `task_8cb6b7ecf760`)가 순수 함수 `decide`로 18개 조합을 재현했다. 병합 전 브랜치에서 발견됐고 실제 실행에서 관찰된 적은 없다.
+- **수정:** 판정표에 15a(`NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED`)와 15b(`UNVERIFIED_CANDIDATE:ORACLE_ERROR_RESPONSE`)를 추가했다. 400/404는 애플리케이션의 응답으로 본다(설계 6.3절). 같은 커밋에서 P2-1~P2-6도 반영했다. 내용과 테스트는 [상세 설계 16.4절](../engineering/pentest-ai-detailed-design.md)에 있다.
+- **수정 전 실패·수정 후 통과:** 새 테스트의 판정 분기를 원래대로 되돌린 변이에서 `tests/test_oracle_verdict.py`와 `tests/test_oracle_adapter.py`의 해당 사례가 실패하고, 수정한 코드에서 통과한다.
+- **미검증 범위:** 실제 대상의 세션 만료, 설치된 `ptai` 1.6.2, 실제 WAF. 반영분은 다시 검토받지 않았다.
+- **부하에서 가끔 실패하는 테스트 하나 더:** 검토자가 두 트리를 동시에 돌릴 때 `tests/test_reporter.py::test_report_history_run_id_validation_query_masking_and_concurrent_revisions`가 1회 실패했다(단독 8회 통과). 이 브랜치가 건드리지 않은 코드이고 원인은 조사하지 않았다.
 
 ## 4. 정보 공개: 내부 진단과 공개 보고서는 독자가 다르다
 

@@ -249,6 +249,10 @@ class ToolSpec:
     url_params: tuple[str, ...] = ()
     path_params: tuple[str, ...] = ()
     compaction: CompactionPolicy = CompactionPolicy()
+    # True only for a host tool whose handler asks the policy guard itself (for a URL it
+    # resolves at run time). The executor accepts `ToolOutput.approval_ref`,
+    # `approval_remaining` and `policy_blocked` from such a spec and from no other.
+    self_authorizing: bool = False
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""

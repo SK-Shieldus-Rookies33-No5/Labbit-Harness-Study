@@ -1,6 +1,6 @@
 # experiments/ — 실험 설정(입력 전용)
 
-수정 일시: 2026-12-05 20:12 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:36 KST (UTC+09:00)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
@@ -220,7 +220,7 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 |---|---|---|
 | `python` | ✓ | `ptai`가 설치된 Python 인터프리터의 절대 경로. 적힌 그대로 쓴다(`PATH` 탐색, `~`, 변수 확장 없음). 실행 가능한 일반 파일이어야 한다. CLI `--pentest-oracle-python`이 덮어쓴다 |
 | `ptai_version` | ✓ | `"1.6.2"`만 받는다 |
-| `approval_url` | ✓ | 승인할 대상 출처의 URL 패턴. `target.allowed_hosts` 안이어야 한다 |
+| `approval_url` | ✓ | 승인할 URL 패턴. `target.base_url`과 스킴·호스트·포트(netloc)가 같아야 하고 경로는 `/`로 시작한다. 쿼리, 프래그먼트, 사용자 정보(`user:pass@`)는 적을 수 없고 호스트 자리에 `*`를 쓸 수 없다. 경로의 `*`는 임의 문자열이다(`sqlmap_sqli_scan.approval_url`과 같은 규칙) |
 | `bundles` | ✓ | `sqli`(종류 `sqli`), `xss`(`reflection`), `redirect`(`open_redirect`), `injection`(`ssti`) 중 1개 이상 |
 | `methods` | | `["GET"]`만 받는다(기본값) |
 | `intensity` | | `"normal"`(기본) 또는 `"safe"`. 반복 횟수를 정한다 |
@@ -232,6 +232,7 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 - **`check`와 `run`의 차이:** `run-plan check`는 선언과 파일만 보고 프로세스를 시작하지 않는다. `run`은 실행 폴더를 만들기 전에 그 인터프리터로 `ptai` 버전을 한 번 조회하고(10초 한도), 다르거나 조회에 실패하면 요청이 나가기 전에 설정 오류로 끝난다.
 - **기록:** `experiment.effective.json`에 `private_tools.pentest_oracle`과 `llm_admission`이 선언한 경우에만 남는다. 호출별 비공개 산출물은 `<run_dir>/oracle/<worker_run_id>/<call_id>/`에 생긴다.
 - **UI 작업:** Artex 작업 요청으로는 이 선언을 추가하거나 바꿀 수 없다. 실험 파일에 적힌 선언은 다른 편집에서 보존되고 요약에는 인터프리터 경로 없이 보인다.
+- **`REVIEW`가 되는 경우 몇 가지:** 공격 요청이 401·407·5xx를 받거나 기준에는 없는 리다이렉트(로그인 이동)를 받으면 `NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED`다. 세션을 확인하고 정상 요청을 다시 기록한 뒤 호출한다. 기준 URL의 경로에 등록된 비밀이나 그 요청의 쿠키·토큰 값, JWT가 들어 있으면 요청을 보내지 않고 `UNVERIFIED_CANDIDATE:BASELINE_NOT_REPLAYABLE`이다.
 - **한계:** GET 요청의 쿼리 파라미터 하나, 네 종류뿐이다. `sqli`는 신호가 없어도 `PASS`가 아니라 `REVIEW`다. 나머지 세 종류의 `PASS`는 그 요청·그 입력에 한정된 결과이고 체크리스트 항목을 `PASS`로 만들지 않는다. 설치된 `ptai`로 돌린 검증 기록은 아직 없다.
 
 ### 필수 작업 종료 검토 (`required_work`, 지원 중단)

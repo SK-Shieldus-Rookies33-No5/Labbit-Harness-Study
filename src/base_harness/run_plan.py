@@ -119,6 +119,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
 )
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
+    LLM_ADMISSION_MODES,
     ORACLE_KINDS_METADATA_KEY,
     PLANNER_GUIDANCE_FAMILIES,
     PLANNER_GUIDANCE_METADATA_KEY,
@@ -174,7 +175,6 @@ class PrivateOracleConfig:
     max_calls: int = 5
 
 
-LLM_ADMISSION_MODES = ("admit", "review_only")
 ORACLE_PROFILE_ID = HOST_VERIFIER_TOOLS[PENTEST_ORACLE_TOOL].profile_id
 
 

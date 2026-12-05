@@ -104,6 +104,9 @@ def main():
     finding, n = job["finding"], N[job["intensity"]]
     target = finding["target"]
     gateway = "{0.scheme}://{0.netloc}".format(urlsplit(target))
+    first = urlsplit(target).path.split("/")[1]
+    if len(first) == 32 and set(first) <= set("0123456789abcdef"):
+        gateway += "/" + first  # the call prefix of the gateway address
     param = parse_qsl(urlsplit(target).query, keep_blank_values=True)[0][0]
     if s.get("spawn"):
         grandchild = subprocess.Popen(["/bin/sleep", "60"])

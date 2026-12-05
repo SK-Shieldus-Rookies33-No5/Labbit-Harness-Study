@@ -35,7 +35,7 @@ from base_harness.config import ToolLimits
 from base_harness.tools.builtin.oracle import adapter
 from base_harness.tools.builtin.oracle.capsule import capsule_integrity
 from base_harness.tools.builtin.oracle.catalog import ORACLE_KINDS, REFLECT_TOKEN
-from base_harness.types import Verdict
+from base_harness.types import EventType, Verdict
 from base_harness.verdict_tiers import owned_http_anchor
 
 KINDS = sorted(ORACLE_KINDS)
@@ -634,3 +634,123 @@ def test_loop_attests_no_review(tmp_path: Path) -> None:
         result = run_in_loop(kit, "sqli")[0]
         assert [f.verdict for f in result.findings] == [Verdict.REVIEW]
         assert result.host_attestations == ()
+
+
+# --------------------------------------------------------------------------- review follow-ups
+#
+# Findings of the full branch review: P1-1 (a changed response status was read as a clean
+# negative), P2-1 (an approval spent before a setup failure left no trace on the result) and
+# P2-3 (a secret in the baseline path reached the child).
+
+
+def expired(request):
+    """Answers the recorded value; every other value is sent to the login page, as a target
+    does once the session is gone."""
+    if request["params"].get("q") == "books":
+        return page("<p>results for books</p>")
+    return page("", 302, Location="/login?next=%2Fsearch")
+
+
+def unauthorized(request):
+    if request["params"].get("q") == "books":
+        return page("<p>results for books</p>")
+    return page("login required", 401)
+
+
+@pytest.mark.parametrize("app", [expired, unauthorized])
+@pytest.mark.parametrize("kind", PASSING)
+def test_inputs_the_application_did_not_handle_are_review_not_a_scoped_pass(
+    tmp_path: Path, kind: str, app
+) -> None:
+    """P1-1 through the gateway and the child: the baseline replays, the oracle sees no
+    signal, and every oracle request was answered by a login redirect or a 401."""
+    with Target(app) as target:
+        kit = Kit(tmp_path, target)
+        output = kit.call(kind)
+        finding = _finding(output)
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+        assert finding.missing_evidence and finding.next_checks
+        # The requests did go out and are cited; only the conclusion is withheld.
+        assert target.values()[2:] == expected_values(kind)
+        assert len(_evidence(finding)) == 1 + ORACLE_KINDS[kind].max_requests(3)
+        assert kit.manifest()["verdict"] == "REVIEW"
+        assert "capsule.portable.json" not in _files(kit)
+    # Paired: the same call against a target that answers every input itself is a PASS.
+    with Target(safe) as target:
+        assert _finding(kit_again(tmp_path, target).call(kind)).verdict is Verdict.PASS
+
+
+@pytest.mark.parametrize("where", ["scratch_directory", "gateway_socket"])
+def test_setup_failure_after_the_approval_is_a_review_that_names_the_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """P2-1. The approval is spent before the scratch directory and the loopback socket are
+    made. When either fails, the result must still carry the approval record, or the audit
+    log loses an APPROVAL_USED the ledger has counted."""
+    def refuse(*args, **kwargs):
+        raise OSError("no space left on device")
+
+    with Target(vulnerable) as target:
+        kit = Kit(tmp_path, target, approvals=1)
+        if where == "scratch_directory":
+            monkeypatch.setattr(adapter.tempfile, "mkdtemp", refuse)
+        else:
+            monkeypatch.setattr(adapter, "OracleGateway", refuse)
+        result, sink, _ = run_in_loop(kit, "reflection")
+        monkeypatch.undo()
+
+        (finding,) = result.findings
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "NOT_OBSERVABLE:ORACLE_EXECUTION_FAILED")
+        used = [kwargs for args, kwargs in sink.events
+                if args and args[0] is EventType.APPROVAL_USED]
+        assert [(event["name"], event["call_id"], event["approval_ref"]) for event in used] == [
+            ("pentest_oracle", CALL, "EXPERIMENT-ORACLE-GET")]
+        assert not [args for args, _ in sink.events if args and args[0] is EventType.POLICY_BLOCK]
+        # Only the recorded baseline and its replay reached the target; no child was started.
+        assert target.values() == ["books", "books"]
+        assert kit.manifest()["verdict"] == "REVIEW" and kit.manifest()["return_code"] is None
+        # The approval really is spent: the ledger refuses the next call.
+        again = kit.call("reflection", call_id="o2")
+        assert again.policy_blocked and again.content.startswith("ORACLE_NOT_APPROVED: ")
+        assert [decision.allowed for *_, decision in kit.authorized] == [True, False]
+    # Paired: without the failure the same setup runs to a verdict and names the same record.
+    with Target(vulnerable) as target:
+        ran = kit_again(tmp_path, target, approvals=1).call("reflection")
+        assert _finding(ran).verdict is Verdict.FAIL
+        assert ran.approval_ref == "EXPERIMENT-ORACLE-GET"
+
+
+@pytest.mark.parametrize("case", ["registered_secret", "cookie_of_the_record"])
+def test_baseline_with_a_secret_in_its_path_is_review_without_a_request(
+    tmp_path: Path, case: str
+) -> None:
+    """P2-3. The path is part of the address the child is given and of the capsule."""
+    secret = "tok-9f8e7d6c5b4a3f2e"
+    with Target(vulnerable) as target:
+        kit = Kit(
+            tmp_path, target, baseline=None, approvals=2,
+            extra_secrets=(lambda: (secret,)) if case == "registered_secret" else None,
+        )
+        headers = {"Accept": "text/html"}
+        if case == "cookie_of_the_record":
+            headers["Cookie"] = f"sid={secret}"
+        kit.record(f"/reset/{secret}/search?q=books", BASE, headers=headers)
+        kit.record("/search?q=books", "h2", headers=headers)
+        output = kit.call("reflection")
+        finding = _finding(output)
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "UNVERIFIED_CANDIDATE:BASELINE_NOT_REPLAYABLE")
+        # Nothing was approved, sent or started for it.
+        assert len(target.requests) == 2 and kit.authorized == []
+        assert output.approval_ref == "" and _evidence(finding) == []
+        # The secret is in no artifact, and not in the finding or the tool result.
+        for path in kit.artifact_root.rglob("*"):
+            if path.is_file():
+                assert secret.encode() not in path.read_bytes(), path.name
+        assert secret not in output.content
+        assert secret not in finding.title + finding.target + finding.rationale
+        # Paired: the same parameter on a path without the secret runs.
+        ran = kit.call("reflection", call_id="o2", baseline_call_id="h2")
+        assert _finding(ran).verdict is Verdict.FAIL and len(kit.authorized) == 1

@@ -361,3 +361,131 @@ def test_decision_text_holds_no_response_body() -> None:
         text = " ".join((decision.rationale, *decision.limitations,
                          *decision.missing_evidence, *decision.next_checks))
         assert marker not in text
+
+
+# --------------------------------------------------------------------------- rows 15a and 15b
+#
+# Review finding P1-1: after the baseline replay succeeded, an oracle request answered with
+# 401, 407, 5xx or a redirect the baseline does not make was read as a clean negative, and a
+# host-attested PASS was published without the application ever handling the input. Expected
+# values are design 6.2 rows 15a and 15b. Each REVIEW has the PASS of the same run beside it.
+
+
+def _answer(run: OracleRun, *, only: str | None = None, first: bool = False, **kwargs) -> OracleRun:
+    """The run with its child responses replaced: all, those of one input value, or the first."""
+    for index, child in enumerate(run.children):
+        value = next(q["value"] for q in child["request"]["query"] if q["name"] == PARAM)
+        if only is None or value == only:
+            run = _replace_child(run, index, **kwargs)
+            if first:
+                break
+    return run
+
+
+STATUS_CHANGES = {
+    "401": {"status": 401, "body": "login required"},
+    "407": {"status": 407, "body": "proxy authentication required"},
+    "500": {"status": 500, "body": "internal error"},
+    "599": {"status": 599, "body": ""},
+    "302_login": {"status": 302, "body": "", "location": "/login?next=%2Fsearch"},
+    "303_login": {"status": 303, "body": "", "location": "https://shop.example/login"},
+}
+
+
+@pytest.mark.parametrize("case", sorted(STATUS_CHANGES))
+@pytest.mark.parametrize("kind", PASSING)
+def test_row_15a_changed_status_is_never_a_pass(kind: str, case: str) -> None:
+    clean = _run(kind)
+    assert _outcome(clean) == ("PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")  # same status: scoped PASS
+    changed = _answer(clean, **STATUS_CHANGES[case])
+    decision = decide(changed)
+    assert (decision.verdict.value, decision.reason_code, decision.review_class) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED", "NOT_OBSERVABLE")
+    assert str(STATUS_CHANGES[case]["status"]) in decision.rationale
+    assert decision.missing_evidence and decision.next_checks
+    # Everything recorded is still cited, so a reviewer can open the changed responses.
+    assert decision.evidence_call_ids == (
+        CALL, *(child["transaction_id"] for child in changed.children))
+    # One changed response among otherwise clean ones is enough.
+    assert _outcome(_answer(clean, first=True, **STATUS_CHANGES[case]))[0] == "REVIEW"
+
+
+def test_row_15a_also_names_the_sqli_negative_that_was_not_observed() -> None:
+    clean = _run("sqli")
+    assert _outcome(clean) == ("REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_NO_SIGNAL")
+    assert _outcome(_answer(clean, **STATUS_CHANGES["401"])) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+
+
+def test_row_15_ssti_control_must_answer_like_the_baseline() -> None:
+    spec = ORACLE_KINDS["ssti"]
+    polyglot, control = spec.expected_values
+    clean = _run("ssti")
+    assert _outcome(clean) == ("PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
+    # 15a: a control answered differently (here 404) says the endpoint changed, not the input.
+    assert _outcome(_answer(clean, only=control, status=404, body="not found")) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+    # 15b: only the template input fails. That can be an error-based signal: a candidate.
+    attack_only = decide(_answer(clean, only=polyglot, status=500, body="template error"))
+    assert (attack_only.verdict.value, attack_only.reason_code, attack_only.review_class) == (
+        "REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_ERROR_RESPONSE", "UNVERIFIED_CANDIDATE")
+    assert "500" in attack_only.rationale and attack_only.next_checks
+    assert _outcome(_answer(clean, only=polyglot, first=True, status=500, body="")) == (
+        "REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_ERROR_RESPONSE")
+    # Not a candidate when the control fails too, or when authentication was lost as well.
+    both = _answer(clean, status=500, body="internal error")
+    assert _outcome(both) == ("REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+    mixed = _answer(_answer(clean, only=polyglot, status=500, body=""),
+                    only=control, first=True, status=401, body="")
+    assert _outcome(mixed) == ("REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+    # A kind without control requests has no candidate reading of a server error.
+    assert _outcome(_answer(_run("reflection"), status=500, body="")) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+
+
+def test_row_15a_redirect_is_compared_with_the_baseline() -> None:
+    """A redirect is a change only when the baseline does not redirect."""
+    spec = ORACLE_KINDS["open_redirect"]
+    home = {"status": 302, "body": "", "location": "/home"}
+    redirecting = replace(
+        _run("open_redirect"), baseline=baseline(302), replay=replay(**home))
+    # An endpoint that always redirects, and sends the canary value to its own page: PASS.
+    assert _outcome(_answer(redirecting, **home)) == ("PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
+    # The same answers after a baseline that returned 200 are not the application's handling.
+    assert _outcome(_answer(_run("open_redirect"), **home)) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+    # Lost authentication is a change whatever the baseline status is.
+    assert _outcome(_answer(redirecting, status=401, body="")) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+    # Rows 9 and 15 come first: a recorded canary redirect is a FAIL or a mismatch, not 15a.
+    assert _outcome(_run("open_redirect", signal=True)) == ("FAIL", "ORACLE_VERIFIED")
+    seen_by_host_only = replace(
+        _run("open_redirect", signal=True),
+        runner=RunnerReport(receipt=receipt("candidate", 0, N), return_code=0),
+        children=children(spec, N, signal=True),
+    )
+    assert _outcome(seen_by_host_only) == (
+        "REVIEW", "UNVERIFIED_CANDIDATE:ORACLE_EVIDENCE_MISMATCH")
+
+
+@pytest.mark.parametrize("status", [400, 404])
+@pytest.mark.parametrize("kind", ["reflection", "open_redirect"])
+def test_400_and_404_are_the_applications_own_answer_to_the_input(kind: str, status: int) -> None:
+    """Design 6.3: input validation or "not found" for the attack value is an observed answer.
+    The PASS says so, and it stays as narrow as its limitations."""
+    decision = decide(_answer(_run(kind), status=status, body="rejected"))
+    assert (decision.verdict.value, decision.reason_code) == ("PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
+    assert f"answered with {status}" in decision.rationale
+    assert len(decision.limitations) == 2
+    # The unchanged run does not carry the note.
+    assert "answered with" not in decide(_run(kind)).rationale.split("Host records")[0].split(
+        "neither the oracle")[1]
+
+
+def test_ssti_400_is_a_pass_only_while_the_control_still_answers_like_the_baseline() -> None:
+    polyglot, _ = ORACLE_KINDS["ssti"].expected_values
+    clean = _run("ssti")
+    assert _outcome(_answer(clean, only=polyglot, status=400, body="rejected")) == (
+        "PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
+    assert _outcome(_answer(clean, status=400, body="rejected")) == (
+        "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")

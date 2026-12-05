@@ -102,7 +102,8 @@ def children(spec: OracleKindSpec, n: int, *, signal: bool = False) -> tuple[dic
                 add(REDIRECT_CANARY_VALUE, status=302, body="",
                     location=f"http://{REDIRECT_CANARY_MARK}/")
             else:
-                add(REDIRECT_CANARY_VALUE, status=302, body="", location="/home")
+                # The application ignores the value and answers as it answers the baseline.
+                add(REDIRECT_CANARY_VALUE)
     elif spec.kind == "ssti":
         for _ in range(n):
             add(SSTI_POLYGLOT, body=f"<p>${SSTI_MARKER}</p>" if signal else "<p>hello</p>")

@@ -1,11 +1,19 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-05 20:00 KST (UTC+09:00)
+수정 일시: 2026-12-05 20:36 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-05 `pentest-oracle` 스킬에 새 사유 코드 읽는 법 추가
+
+근거: 전체 구현 검토 P1-1, P2-3 반영(Orca 작업 `task_14a44fa4c9fe`, 설계 6.2절 15a·15b). 실행 기록 근거는 없다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `skills/pentest-oracle/SKILL.md` 「사유 코드 읽기」 | `NOT_OBSERVABLE` 줄에 `RESPONSE_STATUS_CHANGED`의 뜻과 다시 호출하기 전 할 일을, `UNVERIFIED_CANDIDATE` 줄에 `ORACLE_ERROR_RESPONSE`와 `BASELINE_NOT_REPLAYABLE`의 뜻을 한 문장씩 더했다 | 호스트가 세션 만료·서버 오류를 음성으로 보지 않게 되면서 워커가 받는 사유 코드가 늘었다. 같은 호출을 그대로 반복하지 않게 한다 |
 
 ## 2026-12-05 `pentest_oracle` 프로필의 프롬프트·스킬 추가
 

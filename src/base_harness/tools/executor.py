@@ -182,7 +182,7 @@ class DefaultToolExecutor:
         except Empty:
             outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
         else:
-            outcome = self._normalise(call, output)
+            outcome = self._normalise(call, output, self_authorizing=spec.self_authorizing)
             if isinstance(output, (str, ToolOutput)):
                 # Only a handler that actually ran and returned output is attributable to this spec.
                 outcome = replace(outcome, dispatched_spec=spec)
@@ -205,15 +205,20 @@ class DefaultToolExecutor:
         )
 
     @staticmethod
-    def _normalise(call: ToolCall, output: object) -> ToolResult:
+    def _normalise(
+        call: ToolCall, output: object, *, self_authorizing: bool = False
+    ) -> ToolResult:
         if isinstance(output, BaseException):
             status, content = ToolStatus.ERROR, f"{type(output).__name__}: {output}"
         elif isinstance(output, str):
             status, content = ToolStatus.OK, output
         elif isinstance(output, ToolOutput):
-            if output.policy_blocked:
+            if output.policy_blocked and self_authorizing:
                 # Denied by the guard inside the handler: nothing ran, nothing is carried.
                 return ToolResult(call.id, call.name, ToolStatus.BLOCKED, output.content)
+            # Approval fields count only from a spec declared to ask the guard itself. Any
+            # other handler that fills them cannot make the loop record an approval use or a
+            # policy block that the guard never decided.
             return ToolResult(
                 call.id,
                 call.name,
@@ -222,8 +227,8 @@ class DefaultToolExecutor:
                 findings=output.findings,
                 synthetic=output.synthetic,
                 verifier_artifact_sha256=output.verifier_artifact_sha256,
-                approval_ref=output.approval_ref,
-                approval_remaining=output.approval_remaining,
+                approval_ref=output.approval_ref if self_authorizing else "",
+                approval_remaining=output.approval_remaining if self_authorizing else None,
             )
         else:
             status = ToolStatus.ERROR

@@ -200,9 +200,14 @@ def pentest_oracle_tool(
             )
 
         known = tuple(extra_secrets()) if extra_secrets is not None else ()
+        # Also the credentials of the baseline record itself (cookie and token values): one of
+        # them in the URL path or the target value would reach the child with the job.
+        recorded = store.get(context.run_id, baseline.call_id) if baseline.owned else None
+        if recorded is not None:
+            known += tuple(secret for secret in display_secrets(recorded) if secret not in known)
         value = baseline.value_of(target_param) or ""
         replayable = (
-            is_replayable(baseline)
+            is_replayable(baseline, known)
             and not is_sensitive_name(target_param)
             and mask_known_secrets(value, known) == value
         )
@@ -235,7 +240,12 @@ def pentest_oracle_tool(
                     _error(ORACLE_ARTIFACT_CONFLICT, "artifact directory could not be created"),
                     **spent,
                 )
-            _execute(run, auth_id, deadline)
+            try:
+                _execute(run, auth_id, deadline)
+            except OSError as exc:
+                # No scratch directory or no loopback socket: the call ends as a REVIEW that
+                # still reports the approval it spent, instead of an error without it.
+                run.start_error = type(exc).__name__
             return replace(_conclude(run, replayable, directory, auth_id), **spent)
         else:
             try:
@@ -374,8 +384,10 @@ def pentest_oracle_tool(
         return Finding(
             check=spec.check,
             verdict=decision.verdict,
-            title=f"{spec.title}: {baseline.method} {baseline.path} ({run.target_param})",
-            target=baseline.url_without_query,
+            # Masked like every artifact: a path that holds a secret is not replayed (row 1),
+            # and its finding must not publish the secret either.
+            title=run.mask(f"{spec.title}: {baseline.method} {baseline.path} ({run.target_param})"),
+            target=run.mask(baseline.url_without_query),
             rationale=run.mask(decision.rationale),
             evidence=tuple(EvidenceRef(call_id=call_id) for call_id in decision.evidence_call_ids),
             remediation=spec.remediation if failed else "",
@@ -489,6 +501,8 @@ def pentest_oracle_tool(
         mutating=False,
         timeout_s=settings.timeout_s + _CLEANUP_GRACE_S,
         url_params=(),
+        # The handler asks the guard for the URL it resolved from the baseline record.
+        self_authorizing=True,
     )
 
 
