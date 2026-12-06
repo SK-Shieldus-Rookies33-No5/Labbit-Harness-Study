@@ -16,7 +16,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .vuln_lab_score import MODES, VERIFIER_CLASSES, Decision, Row, score
+from .vuln_lab_score import MODES, RULE_CLASSES, VERIFIER_CLASSES, Decision, Row, score
 
 TRUTH_SHA256 = "f8bf3b03675b3ee568a941cd18f017fbb0051b228c2a786da680cd70391c1242"
 # Hash of every column of every row, with object keys and raw row IDs in canonical order.
@@ -245,6 +245,85 @@ def _judge_decisions(sidecar, source, origin, classes):
                 )
 
 
+def _contract_decisions(db, doc, source, head, pin, origin):
+    from .contracts import caller_class, load_catalog_text, replay_receipts
+    from .settlement import (
+        CONTRACT_LEDGER_ARTIFACT,
+        contract_traffic_high_water,
+        contract_traffic_rows,
+    )
+
+    policies = []
+    if source.contract_run and doc["settlement"].get("contract"):
+        # read_assessment_source has already verified the selected settlement against both
+        # receipts, their pinned high-water marks and the reproducible evaluation.
+        rows = db.execute("SELECT catalog FROM contract_catalogs WHERE run=?", (source.run_id,))
+        catalog = load_catalog_text(rows.fetchone()[0])
+        cutoff = doc["settlement"]["cutoff"]
+        selected = db.execute(
+            "SELECT DISTINCT s.traffic_hwm FROM receipts r JOIN contract_snapshots s "
+            "ON r.run=s.run AND r.seq=s.seq WHERE r.run=? AND r.origin=r.run AND r.seq<=? "
+            "AND r.artifact=? AND r.attempt=? AND r.completed=1",
+            (source.run_id, cutoff, CONTRACT_LEDGER_ARTIFACT, catalog.attempt),
+        ).fetchall()
+        if len(selected) == 1:
+            policies.append((catalog, selected[0][0], "harness_contract"))
+    if pin and "replay" in pin:
+        if source.revision != head or source.version != "csv-summary-v2":
+            raise ValueError("retrospective replay requires a closed standard head revision")
+        spec = pin["replay"]
+        data = Path(spec["path"]).read_bytes()
+        if digest(data) != spec["sha256"]:
+            raise ValueError("replay policy digest mismatch")
+        mark = contract_traffic_high_water(db, source.run_id)
+        if type(spec["traffic_hwm"]) is not int or mark != spec["traffic_hwm"]:
+            raise ValueError("replay high-water mismatch")
+        policies.append((load_catalog_text(data.decode()), mark, "retrospective_replay"))
+    for catalog, mark, provenance in policies:
+        evaluation, receipts = replay_receipts(
+            catalog,
+            contract_traffic_rows(db, source.run_id, mark),
+            run_id=source.run_id,
+            high_water=mark,
+        )
+        ledger = digest(receipts[CONTRACT_LEDGER_ARTIFACT])
+        for r in evaluation.items:
+            category = RULE_CLASSES.get(r.item.rule.kind)
+            if r.item.origin != origin or not category or r.verdict not in ("PASS", "FAIL"):
+                continue
+            for sample_row in r.samples:
+                if sample_row.outcome != r.verdict.lower():
+                    continue
+                sample = sample_row.sample
+                path = urlsplit(sample.request["url"]).path
+                ref = "/".join(
+                    (
+                        source.run_id,
+                        str(source.revision),
+                        source.snapshot_sha256,
+                        sample.worker_run_id,
+                        r.item.id,
+                        sample.transaction_id,
+                        sample.record_sha256,
+                        catalog.sha256,
+                        ledger,
+                    )
+                )
+                # A signed-off control binding belongs to one concrete obligation and policy.
+                full = (pin or {}).get("complete_items", {}).get(catalog.sha256, ())
+                yield Decision(
+                    r.item.method,
+                    path,
+                    category,
+                    r.verdict,
+                    provenance,
+                    ref,
+                    r.item.id in full and r.item.route == path,
+                    caller=caller_class(sample),
+                    record_id=r.item.id,
+                )
+
+
 @contextmanager
 def _closed_copy(path, expected):
     # Every reader (including the optional projection) sees the very same verified bytes.
@@ -283,6 +362,7 @@ def load_archive(root, pin, origin, extra=None):
             ).fetchone()
             doc = json.loads(raw)
             decisions = list(_verifier_decisions(doc, source, origin))
+            decisions.extend(_contract_decisions(db, doc, source, head, pin, origin))
             if pin and "judge" in pin:
                 spec = pin["judge"]
                 data = Path(spec["path"]).read_bytes()

@@ -2,11 +2,11 @@
 
 작성 일시: 2026-12-06 18:25 KST (UTC+09:00)
 
-수정 일시: 2026-12-06 18:39 KST (UTC+09:00)
+수정 일시: 2026-12-06 18:53 KST (UTC+09:00)
 
 **Decision.** M1–M3 provide full accounting of 212 obligations. The optimistic harness detection ceiling is 80/149 vulnerable rows (53 in existing verifier families and 27 in passive-rule families). The other 69 require separately reviewed active-verifier follow-ups. The ceiling is an estimate, not measured recall. Make the benchmark unit one CSV row with a frozen evidence obligation. Partition a label-blind inventory, evaluate independently supplied archives, then join the results to the truth file offline. This gives every row a disposition even when evidence is missing. It also makes it possible to tell whether poor recall comes from missing observations, an unsupported verifier, ambiguous attribution, or a detector that missed a violation.
 
-**Scope.** This is a design against `ctype-lab/pentest-ai-oracle@ccdd472`. All new interfaces, commands, rules and milestones below are proposed. Campaign work units consume closed archives or owner-produced fixture evidence. Extending autonomous target probing, request mutation or exploit execution is outside this design. Full inventory coverage is achievable independently of the number of rows that can receive a decisive verdict. Recall and false positives must be measured after implementation.
+**Scope.** This is a design against `ctype-lab/pentest-ai-oracle@ccdd472`. The baseline descriptions below refer to that revision. The operator workflow at the end documents the M1–M3 implementation. Campaign work units consume closed archives or owner-produced fixture evidence. Extending autonomous target probing, request mutation or exploit execution is outside this design. Full inventory coverage is achievable independently of the number of rows that can receive a decisive verdict. Recall and false positives must be measured after implementation.
 
 ## Acceptance criteria for Mythos review
 
@@ -137,3 +137,47 @@ Milestones can ship independently. Each proposed change runs on a feature branch
 - **Checklist scope.** The benchmark curator and checklist owner must sign off on criterion-to-item bindings and any claim of exhaustiveness. Two out-of-catalog token rows still affect recall. Plenty of PDF items have no benchmark rows. Neither condition justifies an automatic PASS or NOT_APPLICABLE.
 - **Controls and generalization.** Preserve the fixed 63-control benchmark. Use additional independent fixtures for classes with no controls, especially auth and screens. Report their results separately. If labels guided development or the benchmark was used to tune rules, label the result a development-set measurement and reserve new fixtures for validation.
 - **Approval state.** Design review completed with the revisions above. Record reviewer, snapshot, per-criterion findings and disposition. Implementation and provider verification have separate review records. Runtime scoring, archive restoration tests and actual detection rates are pending implementation.
+
+## Operator workflow for M1–M3
+
+With the project installed, the following commands operate on local files. `campaign init` prints the catalog and inventory digests along with the build, edition, origin and producer mode. Preserve those values in the import pin. Import commits all pages of one archive in a single transaction. An interrupted import can be retried from its beginning. A greater generation for the same run supersedes its earlier result in the merge and retains the older records. Planner windows and live collection are outside this workflow.
+
+```sh
+campaign init --db campaign.sqlite3 --truth truth.csv --checklist-pdf checklist.pdf \
+  --origin https://fixture.invalid --target-build build-17 --producer-mode class_given
+campaign import --db campaign.sqlite3 --pin archive-pin.json --run-dir copies/run-a --page-size 32
+campaign status --db campaign.sqlite3
+campaign merge --db campaign.sqlite3 --truth truth.csv --output-dir merged
+eval_vuln_lab --truth truth.csv --campaign campaign.json --run-dir copies/run-a --output-dir scores
+```
+
+For `archive-pin.json`, add `run_id`, integer `revision`, `sha256` of the closed database and a positive integer `generation` to the identity printed by init. For `campaign.json`, place those pins in a `runs` array alongside the same top-level identity. Paths in sidecar specifications are relative to the invoking directory. For older archives the curator supplies the build and producer mode. The importer checks matching metadata in the archive when available. A repeated identical import returns `duplicate`. A conflicting pin for the same generation returns an input error. Standalone scoring also accepts `--origin` and repeated `--run-dir` arguments without a manifest, using the verified head and reporting each input file digest.
+
+Optional per-run pins include the following fields.
+
+- `replay` takes a local catalog `path`, its file `sha256`, and the closed head's exact `traffic_hwm`. New catalogs use version 2. Version 1 preserves its original canonical bytes and accepts only its original rule vocabulary.
+- `complete_items` maps a contract catalog digest to the concrete item IDs a curator has signed off as exhaustive. An eligible published PASS for that exact route can then demonstrate a control. The scorer records retrospective PASS separately.
+- `contract_checklist_items` maps contract catalog digest → contract item ID → PDF item ID. A merge can attribute a published contract failure through this explicit mapping. The matrix retains unresolved items when coverage is incomplete.
+- `judge` takes a local sidecar `path`, its `sha256`, and a `classes` mapping of judge check IDs to benchmark categories. The scorer verifies the sidecar's source archive, revision and packet evidence and reports its judgments separately.
+- At campaign level, `owner_supplied` lists pinned files (each with `path` and `sha256`) containing arrays of scoped observations with `origin`, `method`, `path`, `category` and `verdict`. Optional `caller` and opaque `screen_id` bind protected routes or individual screens. `adjudications` pins a local ledger with `edition`, `producer_mode` and a `reviewed` array of opaque row `id`, evidence `source`, `reviewer` and `disposition`. The release gate uses these decisions for wrong-class control hits and preserves the original counts.
+
+Every passive rule declares applicable `status` values and a `stimulus` with `location` equal to `baseline`, `header` or `query`. Header and query selectors also require a non-secret literal `name` and `value`. Select the stimulus that exercises the declared obligation. A sensitive-value rule declares `pointer` and `value_class` (pan, cvc, phone or account). A debug rule declares `pointer` and optionally `marker` (stack_trace, server_version or internal_path). Both may declare a `pass_when` predicate requiring a recognizable response shape and omission of the protected field. The remaining configurations are `allowed_origins` for CORS, `cookie_name` and `required_attributes` for cookies, and `pointer` for identifier observations. Directory rules accept complete JSON arrays or structured HTML indexes on a policy-selected route.
+
+| Control evidence exercised | Rows | Strict false positives | End-to-end decisive controls |
+|---|---:|---:|---:|
+| Synthetic response fixtures on the 63 literal control obligations | 63 | 0 | 0 |
+| Measured live control responses in this implementation review | 0 | n/a | n/a |
+
+The synthetic cases check for erroneous admissions. No live detection or remediation rate was measured.
+
+Verification used the shared LLM-Scanner Python environment with this checkout first on the module path.
+
+```sh
+PYTHONPATH=/home/ctype/orca/workspaces/base-harness/pentest-ai-oracle/src \
+  /home/ctype/workspace/LLM-Scanner/base-harness/.venv/bin/pytest \
+  tests/test_vuln_lab_score.py tests/test_vuln_lab_campaign.py tests/test_vuln_lab_passive.py \
+  tests/test_contracts.py tests/test_checklist_pdf.py tests/test_checklist_pdf_wiring.py \
+  tests/test_verdict_tiers.py tests/test_architecture.py --tb=no
+```
+
+The combined suite produced 603 passes, including all 37 new tests, and the six baseline architecture failures. Comparing the architecture test's file-to-module edges against an export of `1b8e0cf` yielded 28 on each side, with identical members. The pre-existing environment read in `ui_document_analysis.py` was the only one outside `config.py`. Independent implementation review remains pending.

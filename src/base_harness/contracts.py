@@ -28,8 +28,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from base_harness.redaction import MASK, is_sensitive_name, public_record_digest
 from base_harness.settlement import (
@@ -47,7 +48,7 @@ from base_harness.settlement import (
     contract_rules,
 )
 
-CATALOG_VERSION = 1
+CATALOG_VERSION = 2
 EVALUATOR_VERSION = "contract-evaluator-v1"
 INPUT_BASIS = CONTRACT_INPUT_BASIS
 MAX_ITEMS = 512
@@ -63,7 +64,10 @@ CALLERS = ("anonymous", "authenticated", "any")
 BASES = ("specification", "observed_baseline")
 COMPLETIONS = ("performed", "decided")
 PLANNER_CLAIMS = ("binding", "advisory")
-RULE_KINDS = ("status", "key_omission_status", "response_fields", "response_headers", "manual")
+PASSIVE_KINDS = ("sensitive_value", "debug_disclosure", "cors_credentials", "cookie_attributes",
+                 "directory_listing", "identifier_sequence")
+RULE_KINDS = ("status", "key_omission_status", "response_fields", "response_headers", "manual",
+              *PASSIVE_KINDS)
 TRANSPORTS = ("http", "none")
 # Keys an operator might paste from a results sheet. A catalog states predicates, never results.
 _VERDICT_KEYS = frozenset({
@@ -294,8 +298,29 @@ class ContractRule:
     present: tuple[str, ...] = ()
     equals: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
+    pointer: str = ""
+    value_class: str = ""
+    cookie_name: str = ""
+    marker: str = ""
+    stimulus: tuple[str, str, str] = ("baseline", "", "")
+
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {"kind": self.kind}
+        if self.kind in PASSIVE_KINDS:
+            location, name, value = self.stimulus
+            out.update(status=list(self.status), stimulus={"location":location})
+            if location != "baseline":
+                out["stimulus"].update(name=name, value=value)
+            for key in ("pointer", "value_class", "cookie_name", "marker"):
+                if getattr(self, key):
+                    out[key] = getattr(self, key)
+            if self.kind == "cors_credentials":
+                out["allowed_origins"] = list(self.allowed)
+            if self.kind == "cookie_attributes":
+                out["required_attributes"] = list(self.present)
+            if self.pass_when:
+                out["pass_when"] = self.pass_when.to_json()
+            return out
         if self.kind == "key_omission_status":
             out["omit"] = self.omit
             out["accepted"] = self.accepted.to_json()
@@ -344,10 +369,11 @@ class ContractCatalog:
     catalog_id: str
     planner_claim: str
     items: tuple[ContractItem, ...]
+    version: int = 1
 
     def to_json(self) -> dict[str, Any]:
         return {
-            "version": CATALOG_VERSION,
+            "version": self.version,
             "catalog_id": self.catalog_id,
             "planner_claim": self.planner_claim,
             "items": [item.to_json() for item in self.items],
@@ -452,6 +478,97 @@ def _may_overlap(left: Predicate, right: Predicate) -> bool:
     return not set(right.response_has) & set(left.response_lacks)
 
 
+_SENSITIVE_FIELDS = {
+    "pan": {"pan", "cardnumber", "primaryaccountnumber"},
+    "cvc": {"cvc", "cvv", "cardsecuritycode"},
+    "phone": {"holderphone", "customerphone", "mobilephone"},
+    "account": {"accountnumber", "accountno", "bankaccountnumber"},
+}
+
+
+def _passive_rule(value: dict, where: str) -> ContractRule:
+    kind = value["kind"]
+    fields = {
+        "sensitive_value": ("pointer", "value_class"),
+        "debug_disclosure": ("pointer",),
+        "cors_credentials": ("allowed_origins",),
+        "cookie_attributes": ("cookie_name", "required_attributes"),
+        "directory_listing": (),
+        "identifier_sequence": ("pointer",),
+    }
+    optional = {"sensitive_value": ("pass_when",), "debug_disclosure": ("pass_when", "marker")}
+    _obj(
+        value,
+        where,
+        required=("kind", "status", "stimulus", *fields[kind]),
+        optional=optional.get(kind, ()),
+    )
+    config = dict(kind=kind, status=_statuses(value["status"], where + ".status"))
+    stimulus = _obj(
+        value["stimulus"], where + ".stimulus", required=("location",), optional=("name", "value")
+    )
+    location = _choice(stimulus["location"], ("baseline", "header", "query"), where)
+    if location == "baseline":
+        _obj(stimulus, where + ".stimulus", required=("location",))
+    else:
+        name, marker = stimulus.get("name"), stimulus.get("value")
+        if (
+            not isinstance(name, str)
+            or not _HEADER_NAME_RE.fullmatch(name.lower())
+            or is_sensitive_name(name)
+            or not isinstance(marker, str)
+            or not re.fullmatch(r"[a-zA-Z0-9._-]{1,80}", marker)
+        ):
+            raise ContractCatalogError(f"{where}.stimulus: expected a non-secret selector")
+        config["stimulus"] = (location, name.lower() if location == "header" else name, marker)
+    if "pointer" in value:
+        _plain_tokens(value["pointer"], where + ".pointer")
+        config["pointer"] = value["pointer"]
+    if "pass_when" in value:
+        guard = _predicate(value["pass_when"], where + ".pass_when")
+        if not guard.response_has or value["pointer"] not in guard.response_lacks:
+            raise ContractCatalogError(
+                f"{where}.pass_when: require response shape and field omission"
+            )
+        config["pass_when"] = guard
+    if kind == "sensitive_value":
+        config["value_class"] = _choice(value["value_class"], tuple(_SENSITIVE_FIELDS), where)
+    if kind == "debug_disclosure":
+        config["marker"] = _choice(
+            value.get("marker", "stack_trace"),
+            ("stack_trace", "server_version", "internal_path"),
+            where,
+        )
+    if kind == "cors_credentials":
+        origins = value["allowed_origins"]
+        if (
+            not isinstance(origins, list)
+            or len(origins) > 64
+            or any(type(o) is not str or not _ORIGIN_RE.fullmatch(o) for o in origins)
+            or len(set(origins)) != len(origins)
+        ):
+            raise ContractCatalogError(
+                f"{where}.allowed_origins: expected distinct literal origins"
+            )
+        config["allowed"] = tuple(sorted(origins))
+    if kind == "cookie_attributes":
+        name, attrs = value["cookie_name"], value["required_attributes"]
+        if (
+            type(name) is not str
+            or not re.fullmatch(r"[\w.-]{1,128}", name, flags=re.ASCII)
+            or not isinstance(attrs, list)
+            or not attrs
+            or any(
+                a not in ("secure", "httponly", "samesite=strict", "samesite=lax") for a in attrs
+            )
+            or len(set(attrs)) != len(attrs)
+            or {"samesite=strict", "samesite=lax"} <= set(attrs)
+        ):
+            raise ContractCatalogError(f"{where}: invalid cookie attribute policy")
+        config.update(cookie_name=name, present=tuple(sorted(attrs)))
+    return ContractRule(**config)
+
+
 def _rule(value: Any, where: str, *, transport: str, completion: str) -> ContractRule:
     if not isinstance(value, dict):
         raise ContractCatalogError(f"{where}: must be an object")
@@ -465,6 +582,8 @@ def _rule(value: Any, where: str, *, transport: str, completion: str) -> Contrac
                 f"{where}: a manual rule can never decide PASS or FAIL; use completion performed"
             )
         return ContractRule(kind=kind)
+    if kind in PASSIVE_KINDS:
+        return _passive_rule(value, where)
     if kind == "status":
         # PASS needs an explicitly declared positive condition: a fail-only rule would pass every
         # unlisted response (a 503 is not evidence that the contract holds).
@@ -585,8 +704,8 @@ def _item(value: Any, where: str) -> ContractItem:
 def parse_catalog(value: Any, where: str = "$.contract_checks") -> ContractCatalog:
     """Validate a v1 catalog; raise ContractCatalogError naming the offending path."""
     _obj(value, where, required=("version", "catalog_id", "items"), optional=("planner_claim",))
-    if type(value["version"]) is not int or value["version"] != CATALOG_VERSION:
-        raise ContractCatalogError(f"{where}.version: must be {CATALOG_VERSION}")
+    if type(value["version"]) is not int or value["version"] not in (1, CATALOG_VERSION):
+        raise ContractCatalogError(f"{where}.version: must be 1 or {CATALOG_VERSION}")
     catalog_id = value["catalog_id"]
     if type(catalog_id) is not str or not _CATALOG_ID_RE.fullmatch(catalog_id):
         raise ContractCatalogError(
@@ -599,12 +718,15 @@ def parse_catalog(value: Any, where: str = "$.contract_checks") -> ContractCatal
     if not isinstance(raw_items, list) or not raw_items or len(raw_items) > MAX_ITEMS:
         raise ContractCatalogError(f"{where}.items: must be a list of 1 to {MAX_ITEMS} items")
     items = tuple(_item(raw, f"{where}.items[{index}]") for index, raw in enumerate(raw_items))
+    if value["version"] == 1 and any(i.rule.kind in PASSIVE_KINDS for i in items):
+        raise ContractCatalogError(f"{where}.version: passive rules require version 2")
     seen: set[str] = set()
     for index, item in enumerate(items):
         if item.id in seen:
             raise ContractCatalogError(f"{where}.items[{index}].id: duplicate item id")
         seen.add(item.id)
-    return ContractCatalog(catalog_id=catalog_id, planner_claim=planner_claim, items=items)
+    return ContractCatalog(catalog_id=catalog_id, planner_claim=planner_claim, items=items,
+                           version=value["version"])
 
 
 def load_catalog_text(text: str, where: str = "$.contract_checks") -> ContractCatalog:
@@ -1162,7 +1284,8 @@ class ContractEvaluation:
             "catalog_id": self.catalog.catalog_id,
             "catalog_sha256": self.catalog.sha256,
             "planner_claim": self.catalog.planner_claim,
-            "evaluator": EVALUATOR_VERSION,
+            "evaluator": (EVALUATOR_VERSION if self.catalog.version == 1
+                          else "contract-evaluator-v2"),
             "input_basis": INPUT_BASIS,
             "traffic_hwm": self.high_water,
             "item_count": len(self.items),
@@ -1315,7 +1438,7 @@ def _single(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult
             eligible += 1
             rows.append(SampleRow("sample", sample, outcome="manual"))
             continue
-        listed = rule.kind not in ("response_fields", "response_headers")
+        listed = rule.kind not in ("response_fields", "response_headers", *PASSIVE_KINDS)
         if not listed and sample.status not in rule.status:
             rows.append(SampleRow("excluded", sample, "unlisted_status"))
             continue
@@ -1351,8 +1474,211 @@ def _single(item: ContractItem, samples: Sequence[ContractSample]) -> ItemResult
     return _finish(item, verdict, reason, eligible, violating, rows, performed=eligible > 0)
 
 
+def _values(section, name):
+    return [v.strip() for k, v in (_header_pairs(section) or ()) if k.lower() == name]
+
+
+def _stimulated(rule, sample):
+    location, name, value = rule.stimulus
+    if location == "baseline":
+        return True
+    if location == "header":
+        return _values(sample.request, name) == [value]
+    pairs = parse_qsl(urlsplit(sample.request["url"]).query, keep_blank_values=True)
+    return [v for k, v in pairs if k == name] == [value]
+
+
+def _unclear(value):
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return (
+        not text
+        or MASK in text
+        or "*" in text
+        or "•" in text
+        or text.casefold() in ("null", "n/a", "none", "redacted", "unknown", "-")
+        or bool(re.search(r"[xX]{2,}", text))
+    )
+
+
+def _sensitive(rule, value):
+    key = _plain_tokens(rule.pointer, "pointer")[-1].replace("_", "").casefold()
+    if key not in _SENSITIVE_FIELDS[rule.value_class]:
+        return "neither"
+    if _unclear(value) or type(value) not in (str, int):
+        return "neither"
+    digits = re.sub(r"[- ]", "", str(value))
+    lengths = {"pan": (13, 19), "cvc": (3, 4), "phone": (9, 15), "account": (8, 20)}
+    lo, hi = lengths[rule.value_class]
+    if rule.value_class == "phone":
+        digits = digits.removeprefix("+")
+    if not re.fullmatch(r"[0-9]+", digits) or not lo <= len(digits) <= hi:
+        return "neither"
+    if rule.value_class == "pan":
+        doubled = [int(n) * (2 if i % 2 else 1) for i, n in enumerate(reversed(digits))]
+        if len(set(digits)) == 1 or sum(n - 9 if n > 9 else n for n in doubled) % 10:
+            return "neither"
+    return "fail"
+
+
+class _DirectoryIndex(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.heading = ""
+        self.headings = []
+        self.entries = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("title", "h1"):
+            self.heading = tag
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            self.entries.append(href)
+
+    def handle_data(self, data):
+        if self.heading:
+            self.headings.append(data.strip().casefold())
+
+    def handle_endtag(self, tag):
+        if tag == self.heading:
+            self.heading = ""
+
+
+def _listing(sample):
+    if _content_type(sample.response) == ["text/html"]:
+        body = sample.response.get("body") or {}
+        text = body.get("text")
+        if (
+            body.get("state") != "captured"
+            or body.get("truncated") is not False
+            or not isinstance(text, str)
+            or not text.strip()
+            or MASK in text
+            or "�" in text
+        ):
+            return "neither"
+        index = _DirectoryIndex()
+        index.feed(text)
+        index.close()
+        listing = (
+            any(h.startswith("index of /") for h in index.headings)
+            and "../" in index.entries
+            and any(
+                re.fullmatch(r"[\w.-]+/?", h) and h not in (".", "..", "../") for h in index.entries
+            )
+        )
+        return "fail" if listing else "neither"
+    data, reason = _json_body(sample.response)
+    if reason or not isinstance(data, list):
+        return "neither"
+    if not data:
+        return "pass"
+
+    def entry(row):
+        if not isinstance(row, dict):
+            return False
+        fields = {k.lower().replace("_", ""): v for k, v in row.items()}
+        name = any(
+            isinstance(fields.get(k), str) and not _unclear(fields[k])
+            for k in ("name", "path", "filename")
+        )
+        size = type(fields.get("size")) is int and fields["size"] >= 0
+        modified = any(
+            isinstance(fields.get(k), str) and not _unclear(fields[k])
+            for k in ("mtime", "modified", "lastmodified", "modifiedat")
+        )
+        directory = any(type(fields.get(k)) is bool for k in ("isdir", "isdirectory", "directory"))
+        return sum((name, size, modified, directory)) >= 2
+
+    return "fail" if all(entry(r) for r in data) else "neither"
+
+
+def _passive_grade(rule, sample):
+    if not _stimulated(rule, sample):
+        return "neither", ""
+    body = sample.response.get("body")
+    if sample.response.get("truncated") or (isinstance(body, Mapping) and body.get("truncated")):
+        return "", "body_truncated"
+    if rule.kind == "directory_listing":
+        return _listing(sample), ""
+    if rule.kind in ("cors_credentials", "cookie_attributes"):
+        if sample.response.get("headers_truncated") or _header_pairs(sample.response) is None:
+            return "", "response_unclassified"
+        if rule.kind == "cors_credentials":
+            origins = _values(sample.request, "origin")
+            if len(origins) != 1 or sample.request.get("headers_truncated"):
+                return "neither", ""
+            origin = origins[0]
+            target = urlsplit(sample.request["url"])
+            if origin in (*rule.allowed, f"{target.scheme}://{target.netloc}") or (
+                origin != "null" and not _ORIGIN_RE.fullmatch(origin)
+            ):
+                return "neither", ""
+            allow = _values(sample.response, "access-control-allow-origin")
+            credentials = _values(sample.response, "access-control-allow-credentials")
+            if (
+                len(allow) > 1
+                or len(credentials) > 1
+                or any(MASK in v for v in allow + credentials)
+                or any(v in ("", "***") for v in allow + credentials)
+            ):
+                return "neither", ""
+            return ("fail" if allow == [origin] and credentials == ["true"] else "pass"), ""
+        attr_sets = []
+        for value in _values(sample.response, "set-cookie"):
+            pair, *attrs = value.split(";")
+            name, equals, cookie_value = pair.partition("=")
+            if name.strip() == rule.cookie_name and equals and cookie_value:
+                attr_sets.append([a.strip().casefold() for a in attrs])
+        if len(attr_sets) != 1 or any(MASK.casefold() in a for a in attr_sets[0]):
+            return "neither", ""
+        names = [a.partition("=")[0] for a in attr_sets[0]]
+        if len(names) != len(set(names)):
+            return "neither", ""
+        return ("pass" if set(rule.present) <= set(attr_sets[0]) else "fail"), ""
+    document, reason = _json_body(sample.response)
+    if reason:
+        return "", reason
+    if not isinstance(document, (dict, list)):
+        return "neither", ""
+    found, value = _resolve(document, _plain_tokens(rule.pointer, "pointer"))
+    if not found:
+        if (
+            rule.pass_when
+            and _check(rule.pass_when, sample)[0] is True
+            and all(
+                not _unclear(_resolve(document, _plain_tokens(p, "pointer"))[1])
+                for p in rule.pass_when.response_has
+            )
+        ):
+            return "pass", ""
+        return "neither", ""
+    if rule.kind == "sensitive_value":
+        return _sensitive(rule, value), ""
+    if rule.kind == "debug_disclosure" and isinstance(value, str) and not _unclear(value):
+        if rule.marker == "server_version":
+            pattern = r"(?:nginx|Apache|PostgreSQL|Tomcat|OpenSSL)[/ ][0-9]+(?:\.[0-9]+){1,3}"
+            return ("fail" if re.fullmatch(pattern, value, flags=re.IGNORECASE) else "neither"), ""
+        if rule.marker == "internal_path":
+            return (
+                "fail" if re.fullmatch(r"/(?:srv|opt|var/lib|home)/[^\s]+", value) else "neither"
+            ), ""
+        trace = re.search(
+            r'Traceback \(most recent call last\):\s+File "[^"\n]+", line \d+'
+            r"|\bat [\w.$]+\([\w.$]+\.java:\d+\)",
+            value,
+        )
+        return ("fail" if trace else "neither"), ""
+    return "neither", ""
+
+
 def _grade_single(rule: ContractRule, sample: ContractSample) -> tuple[str, str]:
     """("pass" | "fail" | "neither", exclusion) for status, fields and headers rules."""
+    if rule.kind in PASSIVE_KINDS:
+        return _passive_grade(rule, sample)
     if rule.kind == "status":
         failed, why = (False, "") if rule.fail_when is None else _check(rule.fail_when, sample)
         if failed is None:
@@ -1552,6 +1878,34 @@ def evaluate_item(item: ContractItem, samples: Sequence[ContractSample]) -> Item
         return _finish(item, "REVIEW", "non_http_item", 0, 0, [], performed=False)
     if item.rule.kind == "key_omission_status":
         return _pairs(item, samples)
+    if item.rule.kind == "identifier_sequence":
+        graded, rows = _population(item, samples)
+        observed = []
+        tokens = _plain_tokens(item.rule.pointer, "pointer")
+        for sample in sorted(graded, key=_key):
+            if sample.status not in item.rule.status or not _stimulated(item.rule, sample):
+                continue
+            data, reason = _json_body(sample.response)
+            found, value = _resolve(data, tokens)
+            if reason or not found or type(value) is not int:
+                rows.append(SampleRow("excluded", sample, reason or "response_unclassified"))
+            else:
+                observed.append(value)
+                rows.append(SampleRow("sample", sample, outcome="unmatched"))
+        # Archive order describes the observations. It cannot establish generator behavior.
+        consecutive = len(observed) >= 3 and all(
+            b == a + 1 for a, b in zip(observed, observed[1:], strict=False)
+        )
+        reason = _blocking(rows) or ("observed_sequence" if consecutive else "unmatched_response")
+        return _finish(
+            item,
+            "REVIEW",
+            reason if rows else "no_sample",
+            len(observed),
+            0,
+            rows,
+            performed=bool(observed),
+        )
     return _single(item, samples)
 
 

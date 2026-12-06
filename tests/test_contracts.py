@@ -835,7 +835,7 @@ def test_fail_claim_names_the_condition_that_actually_held():
     (lambda c: c["items"][0]["rule"]["accepted"].update(body=1), "rule.accepted"),
     (lambda c: c["items"][0]["rule"]["fail_when"].update(status=[400]), "contradictory"),
     (lambda c: c["items"][0].update(completion="decided", rule={"kind": "manual"}), "manual"),
-    (lambda c: c.update(version=2), "version"),
+    (lambda c: c.update(version=3), "version"),
     (lambda c: c.update(planner_claim="maybe"), "planner_claim"),
     (lambda c: c["items"][0].update(origin="https://host/path"), "origin"),
     (lambda c: c["items"][0].update(route="/a?b=1"), "route"),

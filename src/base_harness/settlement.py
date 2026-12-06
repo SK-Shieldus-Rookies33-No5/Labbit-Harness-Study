@@ -350,7 +350,7 @@ CONTRACT_REASONS_BY_VERDICT = {
     "FAIL": frozenset({"violating_sample", "altered_request_accepted"}),
     "REVIEW": frozenset({
         "no_sample", "no_baseline", "no_altered_request", "no_pair", "unmatched_response",
-        "manual_review", "non_http_item", *CONTRACT_BLOCKING_EXCLUSIONS,
+        "manual_review", "non_http_item", "observed_sequence", *CONTRACT_BLOCKING_EXCLUSIONS,
     }),
 }
 CONTRACT_OUTCOMES = frozenset({"pass", "fail", "unmatched", "manual"})
