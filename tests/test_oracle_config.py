@@ -111,6 +111,22 @@ def test_stated_values_replace_the_defaults(tmp_path, python) -> None:
     assert (low.private_oracle.settings.timeout_s, low.private_oracle.max_calls) == (10.0, 1)
 
 
+@pytest.mark.parametrize("methods", [["GET"], ["POST"], ["GET", "POST"], ["POST", "GET"]])
+def test_methods_are_a_unique_subset_of_get_and_post_with_one_approval_each(
+    tmp_path, python, methods
+) -> None:
+    """Contract: run_plan._load_private_oracle and oracle_approvals. If it breaks, a run is
+    refused a POST oracle it declared, or holds an approval for a method it did not."""
+    cfg = load_experiment(write(tmp_path, document(python, methods=methods, max_calls=3)))
+    assert cfg.private_oracle.methods == tuple(methods)
+    assert cfg.oracle_approvals() == tuple(
+        Approval(f"EXPERIMENT-ORACLE-{method}", "pentest_oracle", method, f"{ORIGIN}/app/*",
+                 max_calls=3)
+        for method in methods
+    )
+    assert cfg.to_dict()["private_tools"]["pentest_oracle"]["methods"] == methods
+
+
 def _not_executable(tmp_path: Path) -> str:
     path = tmp_path / "plain"
     path.write_text("x", encoding="utf-8")
@@ -138,8 +154,13 @@ def _not_executable(tmp_path: Path) -> str:
     ({"bundles": ["sqli", "sqli"]}, "bundles", "without duplicates"),
     ({"bundles": ["sqli", "rce"]}, "bundles", "unknown oracle bundle"),
     ({"bundles": ...}, "pentest_oracle", "missing required field"),
-    ({"methods": ["POST"]}, "methods", "GET"),
-    ({"methods": ["GET", "POST"]}, "methods", "GET"),
+    ({"methods": ["PUT"]}, "methods", "only unique GET and POST"),
+    ({"methods": ["GET", "PUT"]}, "methods", "only unique GET and POST"),
+    ({"methods": ["GET", "GET"]}, "methods", "only unique GET and POST"),
+    ({"methods": ["POST", "GET", "POST"]}, "methods", "only unique GET and POST"),
+    ({"methods": ["get"]}, "methods", "only unique GET and POST"),
+    ({"methods": []}, "methods", "array of 1..50 strings"),
+    ({"methods": "POST"}, "methods", "array of 1..50 strings"),
     ({"intensity": "aggressive"}, "intensity", "safe"),
     ({"max_requests": 0}, "max_requests", "out of range"),
     ({"max_requests": 101}, "max_requests", "out of range"),

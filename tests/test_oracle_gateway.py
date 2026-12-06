@@ -9,6 +9,7 @@ Each refusal is checked by what the target received (nothing) beside an admitted
 from __future__ import annotations
 
 import http.client
+import json
 import threading
 import time
 from typing import Any
@@ -38,19 +39,22 @@ def _baseline(target: Target, query=(("q", "books"), ("page", "2"))) -> Baseline
 
 def _gateway(target: Target, store: TransactionStore, *, max_requests: int = 5,
              child_body=lambda text: text, query=(("q", "books"), ("page", "2")),
-             roles: list | None = None) -> OracleGateway:
-    def send(transaction_id: str, url: str, headers, role: str) -> dict[str, Any]:
+             roles: list | None = None,
+             baseline: BaselineRequest | None = None) -> OracleGateway:
+    baseline = baseline or _baseline(target, query)
+
+    def send(transaction_id: str, url: str, headers, role: str, body=None) -> dict[str, Any]:
         if roles is not None:
             roles.append(role)
         return send_recorded(
-            {"method": "GET", "url": url, "headers": dict(headers)}, None,
+            {"method": baseline.method, "url": url, "headers": dict(headers)}, body,
             ToolContext(WORKER, transaction_id, timeout_s=2.0),
             store=store, limits=ToolLimits(), transport=None, proxy=None, auth_store=None,
             producer_call_id=CALL,
         )
 
     return OracleGateway(
-        _baseline(target, query), call_id=CALL, target_param="q", max_requests=max_requests,
+        baseline, call_id=CALL, target_param="q", max_requests=max_requests,
         send=send, child_body=child_body,
     )
 
@@ -317,3 +321,109 @@ def test_each_gateway_has_its_own_prefix_and_gives_it_only_in_its_address() -> N
         # The upstream request never carries the prefix.
         assert _child(one, "/search?q=1")[0] == 200
         assert [request["path"] for request in target.requests] == ["/search"]
+
+
+# --------------------------------------------------------------------------- POST baselines
+#
+# Contract: for a recorded POST the child still sends a bodiless GET with one parameter, and
+# the host writes that value into the recorded body. If it breaks, the target receives a body
+# the child shaped, or a field other than the target changes.
+
+JSON_TYPE = "application/json"
+FORM_TYPE = "application/x-www-form-urlencoded; charset=UTF-8"
+SIBLINGS = {"page": 2, "note": "sibling & value", "ok": True}
+
+
+def _post_baseline(target: Target, location: str) -> BaselineRequest:
+    json_body = (("q", '"books"'), ("page", "2"), ("note", '"sibling & value"'), ("ok", "true"))
+    form_body = (("q", "books"), ("page", "2"), ("note", "sibling & value"), ("ok", "true"))
+    return BaselineRequest(
+        call_id="h1", owned=True, method="POST", scheme="http", host="127.0.0.1",
+        port=target.port, path="/search", query=(), headers=(("Accept", "text/html"),),
+        status=200, content_type="text/html", location=location,
+        body=json_body if location == "json_body" else form_body,
+        body_content_type=JSON_TYPE if location == "json_body" else FORM_TYPE,
+    )
+
+
+@pytest.mark.parametrize("location", ["json_body", "form_body"])
+def test_post_baseline_gets_the_child_value_in_its_one_field_and_nothing_else(
+    location: str,
+) -> None:
+    store, roles = TransactionStore(), []
+    probe = 'a b&c=<d>","admin":"1'
+    with Target(safe) as target, _gateway(
+        target, store, roles=roles, baseline=_post_baseline(target, location)
+    ) as gateway:
+        status, headers, _ = _child(
+            gateway, "/search?q=a%20b%26c%3D%3Cd%3E%22%2C%22admin%22%3A%221")
+        assert status == 200 and headers["Content-Type"] == "text/html; charset=utf-8"
+        (request,) = target.requests
+        # Upstream: the recorded method, path and Content-Type; no query; the baseline header
+        # and nothing the child sent in its own.
+        assert (request["method"], request["path"], request["query"]) == ("POST", "/search", [])
+        assert request["headers"]["content-type"] == (
+            JSON_TYPE if location == "json_body" else FORM_TYPE)
+        assert request["headers"]["accept"] == "text/html"
+        assert "child/1" not in request["headers"]["user-agent"]
+        assert not {"x-request-id", "cookie"} & set(request["headers"])
+        # The body: every sibling as recorded, in order, and the probe as the one value of q.
+        if location == "json_body":
+            assert request["body"] == (
+                '{"q":' + json.dumps(probe) + ',"page":2,"note":"sibling & value","ok":true}')
+            assert request["fields"] == {"q": probe, **SIBLINGS}
+        else:
+            assert request["body"] == (
+                "q=a%20b%26c%3D%3Cd%3E%22%2C%22admin%22%3A%221"
+                "&page=2&note=sibling%20%26%20value&ok=true")
+            assert request["fields"] == {
+                "q": probe, "page": "2", "note": "sibling & value", "ok": "true"}
+        # Recorded as this worker's own POST, with the body that was sent.
+        record = store.get(WORKER, "o1.http.0001")
+        assert owned_http_anchor(record, call_id="o1.http.0001", worker_run_id=WORKER)
+        assert record["request"]["method"] == "POST"
+        assert record["request"]["body"]["text"] == request["body"]
+        assert (record["producer_call_id"], roles) == (CALL, ["oracle_request"])
+        assert gateway.counters() == GatewayCounters(admitted=1)
+
+
+@pytest.mark.parametrize("location", ["json_body", "form_body"])
+@pytest.mark.parametrize(("method", "path", "body"), [
+    ("POST", "/search?q=1", None),                  # the child never speaks the upstream method
+    ("POST", "/search", '{"q": "1"}'),              # nor sends a body of its own
+    ("POST", "/search?q=1", "q=1&admin=1"),
+    ("GET", "/search?q=1", '{"admin": true}'),
+    ("PUT", "/search?q=1", None),
+    ("GET", "/search?q=1&page=2", None),            # a recorded field it was never told
+    ("GET", "/search?q=1&admin=1", None),           # a field the baseline lacks
+    ("GET", "/search?page=3", None),                # no target parameter
+    ("GET", "/search?q=1&q=2", None),
+    ("GET", "/admin?q=1", None),                    # another path
+])
+def test_post_baseline_refuses_a_child_request_that_shapes_the_upstream_body(
+    location: str, method: str, path: str, body: str | None
+) -> None:
+    store = TransactionStore()
+    with Target(safe) as target, _gateway(
+        target, store, baseline=_post_baseline(target, location)
+    ) as gateway:
+        status, _, text = _child(gateway, path, method=method, body=body)
+        assert (status, text) == (403, "")
+        assert target.requests == [] and store.ids(WORKER) == []
+        assert gateway.counters().denied == 1 and gateway.counters().scope_violation
+        # Paired: the one admitted form still goes through.
+        assert _child(gateway, "/search?q=ok")[0] == 200
+        assert [r["method"] for r in target.requests] == ["POST"]
+        assert target.requests[0]["fields"]["q"] == "ok"
+
+
+def test_post_baseline_without_the_prefix_or_over_budget_sends_nothing() -> None:
+    store = TransactionStore()
+    with Target(safe) as target, _gateway(
+        target, store, max_requests=1, baseline=_post_baseline(target, "json_body")
+    ) as gateway:
+        assert _child(gateway, "/search?q=1", prefixed=False)[0] == 403
+        assert target.requests == []
+        assert _child(gateway, "/search?q=1")[0] == 200
+        assert _child(gateway, "/search?q=2")[0] == 429
+        assert len(target.requests) == 1 and gateway.counters().budget_exceeded

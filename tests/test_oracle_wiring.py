@@ -56,8 +56,10 @@ from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import RunDB
 from base_harness.run_plan import load_experiment, run_experiment
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.builtin.common.http import send_recorded
 from base_harness.tools.builtin.oracle import OracleProcesses
 from base_harness.tools.builtin.oracle.catalog import REFLECT_TOKEN
+from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import ProxyConfig, TrafficStore
 from base_harness.types import (
     EventType,
@@ -588,3 +590,59 @@ def test_the_oracle_tool_is_the_declared_self_authorizing_spec(tmp_path: Path) -
     with Target(vulnerable) as target:
         assert Kit(tmp_path, target).tool.self_authorizing is True
     assert ToolSpec("t", "", {}, lambda arguments, context: "").self_authorizing is False
+
+
+def test_harness_builds_the_tool_for_the_methods_its_approval_records_name(
+    tmp_path: Path,
+) -> None:
+    """Contract: app.Harness._private_oracle_tool. The methods the tool admits are those of the
+    run's pentest_oracle approval records, so a run without a POST record offers no body
+    location and refuses a recorded POST before anything is asked of the guard or sent."""
+    def build(name: str, methods: tuple[str, ...], target: Target):
+        policy = PolicyConfig(allowed_hosts=(f"127.0.0.1:{target.port}",), approvals=tuple(
+            Approval(f"EXPERIMENT-ORACLE-{method}", TOOL, method, f"{target.url}/*", max_calls=1)
+            for method in methods
+        ))
+        harness = Harness(
+            HarnessConfig(capture_model_exchanges=False, log_dir=tmp_path / name, policy=policy),
+            model=ScriptedClient([]), private_oracle=SETTINGS, llm_admission="review_only",
+        )
+        store = TransactionStore()
+        send_recorded(
+            {"method": "POST", "url": f"{target.url}/search",
+             "headers": {"Content-Type": "application/json"}},
+            '{"q": "books", "page": 2}', ToolContext(WORKER, BASE, timeout_s=5.0),
+            store=store, limits=ToolLimits(), transport=None, proxy=None, auth_store=None,
+        )
+        tool, _ = harness._private_oracle_tool(
+            store, DefaultPolicyGuard(policy), tmp_path / name / "run", auth_store=None,
+            proxy=None,
+        )
+        return harness, tool
+
+    arguments = {"baseline_call_id": BASE, "target_param": "q", "location": "json_body",
+                 "oracle_kind": "reflection"}
+    with Target(vulnerable) as target:
+        harness, tool = build("get", ("GET",), target)
+        try:
+            assert tool.parameters["properties"]["location"]["enum"] == ["query"]
+            output = tool.handler(dict(arguments), ToolContext(WORKER, CALL, timeout_s=30.0))
+            assert output.is_error and output.content.startswith("BASELINE_METHOD_UNSUPPORTED: ")
+            assert (output.approval_ref, output.policy_blocked) == ("", False)
+            assert len(target.requests) == 1 and not (tmp_path / "get" / "run").exists()
+        finally:
+            harness.close()
+        # Paired: with a POST record of the same URL pattern the same call is admitted and
+        # asks the guard for a POST (the interpreter of SETTINGS cannot run, so it ends REVIEW).
+        harness, tool = build("both", ("GET", "POST"), target)
+        try:
+            assert tool.parameters["properties"]["location"]["enum"] == [
+                "query", "json_body", "form_body"]
+            output = tool.handler(dict(arguments), ToolContext(WORKER, CALL, timeout_s=30.0))
+            assert not output.is_error and output.findings[0].verdict is Verdict.REVIEW
+            assert (output.approval_ref, output.approval_remaining) == (
+                "EXPERIMENT-ORACLE-POST", 0)
+            assert [r["method"] for r in target.requests[1:]] == ["POST", "POST"]
+            assert target.requests[2]["fields"] == {"q": "books", "page": 2}
+        finally:
+            harness.close()

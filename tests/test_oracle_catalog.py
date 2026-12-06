@@ -51,7 +51,15 @@ def test_constants_are_those_of_the_pinned_ptai_version() -> None:
     assert catalog.SSTI_MARKER not in catalog.SSTI_POLYGLOT
 
 
+LOCATIONS, METHODS = ("query", "json_body", "form_body"), ("GET", "POST")
+
+
 def test_catalog_table_matches_the_design() -> None:
+    # One recorded method per location, and no other pairing.
+    assert dict(catalog.LOCATION_METHODS) == {
+        "query": "GET", "json_body": "POST", "form_body": "POST"}
+    assert dict(catalog.BODY_MEDIA_TYPES) == {
+        "json_body": "application/json", "form_body": "application/x-www-form-urlencoded"}
     table = {
         kind: (spec.bundle, spec.ptai_oracle, spec.receipt_kind, spec.check, spec.negative,
                spec.locations, spec.methods, spec.max_requests(2), spec.max_requests(3))
@@ -59,13 +67,13 @@ def test_catalog_table_matches_the_design() -> None:
     }
     assert table == {
         "sqli": ("sqli", "sqli_boolean_blind", "idempotent_replay", "sqli", "review",
-                 ("query",), ("GET",), 12, 18),
+                 LOCATIONS, METHODS, 12, 18),
         "reflection": ("xss", "http_reflect", "unescaped_reflection", "unescaped_reflection",
-                       "scoped_pass", ("query",), ("GET",), 2, 3),
+                       "scoped_pass", LOCATIONS, METHODS, 2, 3),
         "open_redirect": ("redirect", "open_redirect", "idempotent_replay", "open_redirect",
-                          "scoped_pass", ("query",), ("GET",), 2, 3),
+                          "scoped_pass", LOCATIONS, METHODS, 2, 3),
         "ssti": ("injection", "ssti", "idempotent_replay", "ssti", "scoped_pass",
-                 ("query",), ("GET",), 4, 6),
+                 LOCATIONS, METHODS, 4, 6),
     }
     assert {name: kinds for name, kinds in ORACLE_BUNDLES.items()} == {
         "sqli": ("sqli",), "xss": ("reflection",), "redirect": ("open_redirect",),
@@ -307,5 +315,34 @@ def test_pure_modules_import_no_network_process_or_file_api(module: str) -> None
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"__future__", "collections", "dataclasses", "types", "typing",
+    assert imported <= {"__future__", "collections", "dataclasses", "json", "types", "typing",
                         "urllib", "base_harness"}
+
+
+def test_param_value_of_a_request_with_a_body_is_read_from_that_body() -> None:
+    """Contract: catalog.param_value, which every witness uses to tell an attack request from
+    a control. If it breaks, a POST oracle run is judged from the wrong requests."""
+    def post(content_type: str, text: str, **body) -> dict:
+        return {"request": {
+            "method": "POST", "query": [{"name": PARAM, "value": "from-query"}],
+            "headers": [{"name": "content-type", "value": content_type}],
+            "body": {"state": "captured", "text": text, "truncated": False, **body},
+        }}
+
+    assert param_value(post("application/json", '{"q": "<ptaiRX9173>", "page": 2}'), PARAM) == (
+        "<ptaiRX9173>")
+    assert param_value(post("application/json; charset=utf-8", '{"q": "v"}'), PARAM) == "v"
+    form = "application/x-www-form-urlencoded"
+    assert param_value(post(form, "page=2&q=a%20b%26c"), PARAM) == "a b&c"
+    # Fail closed: never the query of a request that has a body, and never a guess.
+    for unreadable in (
+        post("application/json", '{"q": 5}'), post("application/json", '{"q": '),
+        post("application/json", '["q"]'), post("application/json", '{"page": 2}'),
+        post(form, "q=1&q=2"), post(form, "page=2"), post("text/plain", "q=1"),
+        post("", '{"q": "v"}'), post("application/json", None),
+    ):
+        assert param_value(unreadable, PARAM) is None
+    # A request without a body is read from its query as before.
+    bodiless = post("application/json", "")
+    bodiless["request"]["body"]["state"] = "not_applicable"
+    assert param_value(bodiless, PARAM) == "from-query"

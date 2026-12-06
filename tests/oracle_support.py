@@ -105,9 +105,22 @@ class Target:
             def _serve(self) -> None:
                 parts = urlsplit(self.path)
                 pairs = parse_qsl(parts.query, keep_blank_values=True)
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length).decode("utf-8") if length else ""
+                content_type = self.headers.get("Content-Type", "")
+                # The fields of a JSON object or form body, as the application reads them.
+                fields: dict[str, Any] = {}
+                if raw and "json" in content_type:
+                    try:
+                        document = json.loads(raw)
+                    except ValueError:
+                        document = None
+                    fields = document if isinstance(document, dict) else {}
+                elif raw and "x-www-form-urlencoded" in content_type:
+                    fields = dict(parse_qsl(raw, keep_blank_values=True))
                 request = {
                     "method": self.command, "path": parts.path, "query": pairs,
-                    "params": dict(pairs),
+                    "params": {**dict(pairs), **fields}, "body": raw, "fields": fields,
                     "headers": {name.lower(): value for name, value in self.headers.items()},
                 }
                 target.requests.append(request)
@@ -188,7 +201,11 @@ class Kit:
         extra_secrets: Callable[[], tuple[str, ...]] | None = None,
         baseline: str | None = "/search?q=books&page=2",
         baseline_headers: dict[str, str] | None = None,
+        methods: tuple[str, ...] = ("GET",),
+        approval_methods: tuple[str, ...] | None = None,
     ) -> None:
+        """`methods` is what the tool is built for; `approval_methods` (the same unless
+        given) is what the guard holds an approval record for, `approvals` calls each."""
         self.target = target
         self.store = TransactionStore()
         self.limits = limits or ToolLimits()
@@ -201,10 +218,12 @@ class Kit:
         # with the resolved URL, checked by the real guard, which spends the approval.
         self.guard = DefaultPolicyGuard(PolicyConfig(
             allowed_hosts=(f"127.0.0.1:{target.port}",),
-            approvals=(Approval(
-                "EXPERIMENT-ORACLE-GET", "pentest_oracle", "GET", approval_url,
-                max_calls=approvals,
-            ),) if approvals else (),
+            approvals=tuple(
+                Approval(
+                    f"EXPERIMENT-ORACLE-{method}", "pentest_oracle", method, approval_url,
+                    max_calls=approvals,
+                ) for method in (methods if approval_methods is None else approval_methods)
+            ) if approvals else (),
         ))
         internal = ToolSpec(
             name="pentest_oracle", description="", parameters={},
@@ -229,6 +248,7 @@ class Kit:
             limits=self.limits,
             authorize=authorize,
             approval_url=approval_url,
+            methods=methods,
             auth_store=auth_store,
             extra_secrets=extra_secrets,
             runner=self.runner,
@@ -239,13 +259,13 @@ class Kit:
 
     def record(
         self, path: str, call_id: str, *, headers: dict[str, str] | None = None,
-        worker: str = WORKER, method: str = "GET",
+        worker: str = WORKER, method: str = "GET", body: str | None = None,
     ) -> dict[str, Any]:
         """Record a normal request of this worker through the HTTP tools' sending path."""
         return send_recorded(
             {"method": method, "url": self.target.url + path,
              "headers": headers or {"Accept": "text/html", "User-Agent": "recorder"}},
-            None if method == "GET" else "",
+            None if method == "GET" else body or "",
             ToolContext(worker, call_id, timeout_s=5.0),
             store=self.store, limits=self.limits, transport=None, proxy=None, auth_store=None,
         )

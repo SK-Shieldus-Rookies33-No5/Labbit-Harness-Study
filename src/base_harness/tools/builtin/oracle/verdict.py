@@ -163,12 +163,13 @@ def decide(run: OracleRun) -> OracleDecision:
             next_checks=tuple(next_checks),
         )
 
-    # 1. The baseline cannot be rebuilt: a value the host would have to send is masked.
+    # 1. The baseline cannot be rebuilt: a value the host would have to send is masked, or a
+    # recorded body holds a credential field.
     if not run.baseline_replayable:
         return review(
             UNVERIFIED_CANDIDATE, BASELINE_NOT_REPLAYABLE,
-            "A value of the recorded baseline is masked or is a secret (query value, target "
-            "parameter or URL path), so the host does not replay it through the oracle.",
+            "A value of the recorded baseline is masked or is a secret (query or body value, "
+            "target parameter or URL path), so the host does not replay it through the oracle.",
             "A baseline request recorded by this worker with every value readable and no "
             "secret in its path or target parameter.",
             "Send the normal request again with http_request in this worker and use that call.",

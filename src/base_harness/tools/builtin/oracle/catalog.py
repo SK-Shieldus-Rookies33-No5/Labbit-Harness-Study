@@ -13,11 +13,12 @@ version: a run configured for another version must not start (`require_pinned_ve
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote
 
 if TYPE_CHECKING:
     from .baseline import BaselineRequest
@@ -51,6 +52,18 @@ REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 SSTI_POLYGLOT = "${{104729*1299709}}"
 SSTI_MARKER = "136117223861"
 
+# Where the target parameter of a baseline lies, and the one recorded method each location is
+# replayed with (recorded strings). A GET carries it in the query; a POST in a flat JSON
+# object or in a form body. No other pairing is replayed.
+LOCATION_METHODS: Mapping[str, str] = MappingProxyType({
+    "query": "GET", "json_body": "POST", "form_body": "POST",
+})
+BODY_MEDIA_TYPES: Mapping[str, str] = MappingProxyType({
+    "json_body": "application/json", "form_body": "application/x-www-form-urlencoded",
+})
+LOCATIONS: tuple[str, ...] = tuple(LOCATION_METHODS)
+METHODS: tuple[str, ...] = tuple(dict.fromkeys(LOCATION_METHODS.values()))
+
 # Statuses read as an intermediary refusing the request, and as a response that was not the
 # target's own answer (verdict table rows 3, 12 and 13).
 BLOCK_STATUSES = frozenset({403, 406, 429})
@@ -60,9 +73,46 @@ GATEWAY_FAILURE_STATUSES = frozenset({502, 503, 504})
 # --------------------------------------------------------------------------- record readers
 
 
+def _body_value(request: Mapping[str, Any], text: str, param: str) -> str | None:
+    """The string value of `param` in a recorded JSON object or form body, when it occurs once."""
+    headers = request.get("headers")
+    content_type = next(
+        (
+            str(item.get("value", "")) for item in headers
+            if isinstance(item, Mapping) and str(item.get("name", "")).lower() == "content-type"
+        ),
+        "",
+    ) if isinstance(headers, Sequence) and not isinstance(headers, (str, bytes)) else ""
+    media = content_type.split(";")[0].strip().lower()
+    if media == BODY_MEDIA_TYPES["json_body"]:
+        try:
+            document = json.loads(text)
+        except (ValueError, RecursionError):
+            return None
+        value = document.get(param) if isinstance(document, dict) else None
+        return value if isinstance(value, str) else None
+    if media == BODY_MEDIA_TYPES["form_body"]:
+        try:
+            pairs = parse_qsl(text, keep_blank_values=True, errors="strict")
+        except ValueError:
+            return None
+        values = [value for name, value in pairs if name == param]
+        return values[0] if len(values) == 1 else None
+    return None
+
+
 def param_value(record: Record, param: str) -> str | None:
-    """The decoded value of `param` in a recorded request when it occurs exactly once."""
+    """The decoded value of `param` in a recorded request when it occurs exactly once.
+
+    A request recorded with a body (a POST the host rebuilt) carries the parameter in that
+    body and nowhere else; a request without one carries it in the query."""
     request = record.get("request")
+    body = request.get("body") if isinstance(request, Mapping) else None
+    if isinstance(request, Mapping) and isinstance(body, Mapping) and (
+        body.get("state") == "captured"
+    ):
+        text = body.get("text")
+        return _body_value(request, text, param) if isinstance(text, str) else None
     query = request.get("query") if isinstance(request, Mapping) else None
     if not isinstance(query, Sequence) or isinstance(query, (str, bytes)):
         return None
@@ -343,8 +393,8 @@ ORACLE_KINDS: Mapping[str, OracleKindSpec] = MappingProxyType({
             ptai_oracle="sqli_boolean_blind",
             receipt_kind="idempotent_replay",
             check="sqli",
-            locations=("query",),
-            methods=("GET",),
+            locations=LOCATIONS,
+            methods=METHODS,
             attack_requests_per_attempt=2,
             control_requests_per_attempt=0,
             max_requests=lambda n: 2 * n * len(SQLI_CONTEXTS),
@@ -376,8 +426,8 @@ ORACLE_KINDS: Mapping[str, OracleKindSpec] = MappingProxyType({
             ptai_oracle="http_reflect",
             receipt_kind="unescaped_reflection",
             check="unescaped_reflection",
-            locations=("query",),
-            methods=("GET",),
+            locations=LOCATIONS,
+            methods=METHODS,
             attack_requests_per_attempt=1,
             control_requests_per_attempt=0,
             max_requests=lambda n: n,
@@ -407,8 +457,8 @@ ORACLE_KINDS: Mapping[str, OracleKindSpec] = MappingProxyType({
             ptai_oracle="open_redirect",
             receipt_kind="idempotent_replay",
             check="open_redirect",
-            locations=("query",),
-            methods=("GET",),
+            locations=LOCATIONS,
+            methods=METHODS,
             attack_requests_per_attempt=1,
             control_requests_per_attempt=0,
             max_requests=lambda n: n,
@@ -438,8 +488,8 @@ ORACLE_KINDS: Mapping[str, OracleKindSpec] = MappingProxyType({
             ptai_oracle="ssti",
             receipt_kind="idempotent_replay",
             check="ssti",
-            locations=("query",),
-            methods=("GET",),
+            locations=LOCATIONS,
+            methods=METHODS,
             attack_requests_per_attempt=1,
             control_requests_per_attempt=1,
             max_requests=lambda n: 2 * n,

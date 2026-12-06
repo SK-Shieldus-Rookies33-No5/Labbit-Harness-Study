@@ -738,8 +738,10 @@ def _load_private_oracle(
             f"{prefix}.bundles", f"{exc}; bundles: {', '.join(ORACLE_BUNDLES)}"
         ) from None
     methods = r.strings(raw.get("methods", ["GET"]), f"{prefix}.methods")
-    if methods != ("GET",):
-        raise r.fail(f"{prefix}.methods", 'only ["GET"] is supported')
+    # As for sqlmap_sqli_scan: one approval record per method. POST admits recorded JSON and
+    # form bodies as baselines (`location` json_body / form_body).
+    if not methods or len(set(methods)) != len(methods) or set(methods) - {"GET", "POST"}:
+        raise r.fail(f"{prefix}.methods", "only unique GET and POST are supported")
     intensity = r.string(raw.get("intensity", "normal"), f"{prefix}.intensity", max_len=16)
     try:
         replays = replay_count(intensity)

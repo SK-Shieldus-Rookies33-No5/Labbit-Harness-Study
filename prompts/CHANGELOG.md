@@ -1,11 +1,24 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-05 20:36 KST (UTC+09:00)
+수정 일시: 2026-12-06 23:16 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-06 `pentest_oracle`에 POST 본문 위치(`json_body`, `form_body`) 문장 추가
+
+근거: Orca 작업 `task_db500ff0cb71`. 도구가 기록된 POST 요청의 JSON 객체·폼 본문 필드 하나를 기준으로 받게 되면서 "GET 쿼리 파라미터만"이라고 적은 문장을 고쳤다. 실행 기록 근거는 없다. 스크립트 모델 테스트로 조립과 크기만 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/tools/pentest_oracle/description.md` | "one of its query parameters"를 파라미터 하나와 `location` 세 값의 뜻으로 바꿨다 | 스키마의 `location` 값이 실행의 승인 메서드에 따라 늘어난다 |
+| `prompts/worker/layers/oracle_live.md` | `location` "query" 고정을 도구가 나열한 값으로 바꾸고, POST 기준은 다른 워커의 기록이라는 문장을 더했다 | 이 프로필의 공개 도구는 `http_request`뿐이라 POST를 직접 기록할 수 없다 |
+| `prompts/planner/oracle_guidance.md` | 배정 대상을 GET 쿼리 파라미터 또는 POST JSON·폼 본문의 최상위 필드로 넓혔다. "sends no state-changing request"를 빼고 POST 기준은 여러 번 다시 나가므로 반복해도 되는 요청에만 배정하라고 적었다. 지침에 위치를 넘기라는 말을 더했다(900자 이하 유지) | POST 승인이 있는 실행에서는 상태 변경 요청이 실제로 나간다 |
+| `skills/pentest-oracle/SKILL.md` | 「위치」 절(표 1개, 세 줄)을 더하고 설명·첫 문단·2단계·`BASELINE_NOT_REPLAYABLE` 줄을 고쳤다 | 위치와 메서드의 짝, POST 기준을 받는 경로, 새 오류 코드 두 개를 한 곳에서 읽게 한다 |
+
+`profiles/workers/pentest_oracle.json`은 바꾸지 않았다. 선택 카드의 `not_for`에 남은 "any state-changing request"는 POST 승인이 있는 실행에서는 맞지 않는 문장이다(카드 다이제스트 고정 때문에 이번 변경에서 손대지 않았다).
 
 ## 2026-12-05 `pentest-oracle` 스킬에 새 사유 코드 읽는 법 추가
 

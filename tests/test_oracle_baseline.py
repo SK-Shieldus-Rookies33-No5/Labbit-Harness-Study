@@ -8,6 +8,9 @@ cross-worker case goes through a real TrafficStore.
 
 from __future__ import annotations
 
+import json
+from urllib.parse import parse_qsl
+
 import httpx
 import pytest
 
@@ -40,10 +43,11 @@ def _respond(request: httpx.Request) -> httpx.Response:
 
 
 def _record(store: TransactionStore, call_id: str, url: str, *, worker: str = WORKER,
-            method: str = "GET", headers: dict[str, str] | None = None) -> None:
+            method: str = "GET", headers: dict[str, str] | None = None,
+            body: str = "") -> None:
     send_recorded(
         {"method": method, "url": url, "headers": headers or {}},
-        None if method == "GET" else "", ToolContext(worker, call_id, timeout_s=1.0),
+        None if method == "GET" else body, ToolContext(worker, call_id, timeout_s=1.0),
         store=store, limits=ToolLimits(), transport=httpx.MockTransport(_respond),
         proxy=None, auth_store=None,
     )
@@ -192,3 +196,230 @@ def test_path_secret_recognition(path: str, known: tuple[str, ...], secret: bool
     assert is_replayable(baseline, known) is not secret
     # Without the run's secrets only the structural forms are recognised.
     assert is_replayable(baseline) is not path_holds_secret(path)
+
+
+# --------------------------------------------------------------------------- POST bodies
+#
+# Contract: a recorded POST is a baseline only as a flat JSON object or a form body whose
+# target field the host can replace alone (location json_body / form_body). If it breaks, the
+# host sends a state-changing request it could not rebuild faithfully, or one that carries a
+# credential. Expected bodies are written out here, not derived from the code under test.
+
+JSON_TYPE = "application/json"
+FORM_TYPE = "application/x-www-form-urlencoded; charset=UTF-8"
+JSON_BODY = '{"q": "a b", "page": 2, "ratio": 1.50, "ok": true, "none": null, "name": "é\\"x"}'
+FORM_BODY = "q=a+b&page=2&note=%26x%3D1&empty="
+
+
+def _post(store: TransactionStore, call_id: str, body: str, content_type: str = JSON_TYPE, *,
+          path: str = "/shop/search", worker: str = WORKER, **headers: str) -> None:
+    _record(store, call_id, f"{ORIGIN}{path}", worker=worker, method="POST", body=body,
+            headers={"Content-Type": content_type, "Accept": "application/json", **headers})
+
+
+def _resolve_post(store: TransactionStore, call_id: str, location: str, param: str = "q",
+                  methods: tuple[str, ...] = ("GET", "POST"), **arguments):
+    return resolve_baseline(
+        store, ToolContext(arguments.pop("worker", WORKER), "o1"),
+        {"baseline_call_id": call_id, "target_param": param, "location": location, **arguments},
+        SPEC, approval_url=APPROVAL, methods=methods,
+    )
+
+
+def test_json_post_becomes_a_baseline_whose_one_field_the_host_replaces() -> None:
+    store = TransactionStore()
+    _post(store, "p1", JSON_BODY, Cookie="sid=recorded-cookie", Authorization="Bearer recorded")
+    baseline = _resolve_post(store, "p1", "json_body")
+    assert isinstance(baseline, BaselineRequest)
+    assert (baseline.method, baseline.location, baseline.query) == ("POST", "json_body", ())
+    assert (baseline.path, baseline.body_content_type) == ("/shop/search", JSON_TYPE)
+    assert baseline.headers == (("Accept", "application/json"),)
+    # The recorded Content-Type is sent again; no credential header is.
+    assert baseline.replay_headers == (
+        ("Accept", "application/json"), ("Content-Type", JSON_TYPE))
+    assert "recorded" not in repr(baseline)
+    assert baseline.value_of("q") == "a b" and is_replayable(baseline)
+    # As recorded: the same members in the same order, numbers digit for digit.
+    url, body = baseline.rebuilt()
+    assert url == f"{ORIGIN}/shop/search"
+    assert body == '{"q":"a b","page":2,"ratio":1.50,"ok":true,"none":null,"name":"\\u00e9\\"x"}'
+    assert json.loads(body) == json.loads(JSON_BODY)
+    # Replaced: only the target member differs, and the value is one JSON string whatever
+    # it holds (it cannot add a member or close the object).
+    probe = 'x","admin":true,"y":"<ptaiRX9173>\\'
+    url, body = baseline.rebuilt("q", probe)
+    assert url == f"{ORIGIN}/shop/search"
+    assert body.endswith(',"page":2,"ratio":1.50,"ok":true,"none":null,"name":"\\u00e9\\"x"}')
+    assert json.loads(body) == {**json.loads(JSON_BODY), "q": probe}
+    assert list(json.loads(body)) == ["q", "page", "ratio", "ok", "none", "name"]
+    # A member that is not a string is not a target; the others are.
+    assert _resolve_post(store, "p1", "json_body", "name").value_of("name") == 'é"x'
+    for param in ("page", "ratio", "ok", "none"):
+        assert _resolve_post(store, "p1", "json_body", param).code == "BASELINE_BODY_UNSUPPORTED"
+
+
+def test_form_post_becomes_a_baseline_whose_one_field_the_host_replaces() -> None:
+    store = TransactionStore()
+    _post(store, "p1", FORM_BODY, FORM_TYPE)
+    baseline = _resolve_post(store, "p1", "form_body")
+    assert isinstance(baseline, BaselineRequest)
+    assert (baseline.method, baseline.location, baseline.query) == ("POST", "form_body", ())
+    assert baseline.body == (("q", "a b"), ("page", "2"), ("note", "&x=1"), ("empty", ""))
+    assert baseline.replay_headers[-1] == ("Content-Type", FORM_TYPE)
+    assert baseline.value_of("q") == "a b" and is_replayable(baseline)
+    assert baseline.rebuilt() == (
+        f"{ORIGIN}/shop/search", "q=a%20b&page=2&note=%26x%3D1&empty=")
+    probe = "1' OR '1'='1&admin=1#<x>"
+    url, body = baseline.rebuilt("q", probe)
+    assert url == f"{ORIGIN}/shop/search"
+    assert parse_qsl(body, keep_blank_values=True) == [
+        ("q", probe), ("page", "2"), ("note", "&x=1"), ("empty", "")]
+
+
+@pytest.mark.parametrize(("location", "content_type", "body", "param", "code"), [
+    # The parameter is not there, or not once.
+    ("json_body", JSON_TYPE, '{"page": 2}', "q", "TARGET_PARAM_NOT_FOUND"),
+    ("json_body", JSON_TYPE, "{}", "q", "TARGET_PARAM_NOT_FOUND"),
+    ("form_body", FORM_TYPE, "page=2", "q", "TARGET_PARAM_NOT_FOUND"),
+    ("form_body", FORM_TYPE, "", "q", "TARGET_PARAM_NOT_FOUND"),
+    ("form_body", FORM_TYPE, "q=1&q=2", "q", "TARGET_PARAM_REPEATED"),
+    # Not well-formed, or not an object.
+    ("json_body", JSON_TYPE, '{"q": "a"', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, "", "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '["q"]', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '"q"', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": "a", "n": NaN}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": "a", "q": "b"}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": "a", "page": 1, "page": 2}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("form_body", FORM_TYPE, "q=1&flag", "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("form_body", FORM_TYPE, "q=%ff", "q", "BASELINE_BODY_UNSUPPORTED"),
+    # Not flat: the target lies deeper, or a sibling is an object or an array.
+    ("json_body", JSON_TYPE, '{"filter": {"q": "a"}}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": "a", "filter": {"x": 1}}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": "a", "tags": ["x"]}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": ["a"]}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", JSON_TYPE, '{"q": 5}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    # The body is not what the location says.
+    ("json_body", FORM_TYPE, "q=a", "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("form_body", JSON_TYPE, '{"q": "a"}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", "text/plain", '{"q": "a"}', "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("json_body", "application/json; charset=latin-1", '{"q": "a"}', "q",
+     "BASELINE_BODY_UNSUPPORTED"),
+    ("form_body", "multipart/form-data; boundary=x", "q=a", "q", "BASELINE_BODY_UNSUPPORTED"),
+    # A POST is not replayed as a query baseline.
+    ("query", JSON_TYPE, '{"q": "a"}', "q", "BASELINE_LOCATION_MISMATCH"),
+    ("header", JSON_TYPE, '{"q": "a"}', "q", "BASELINE_LOCATION_MISMATCH"),
+])
+def test_post_body_the_host_cannot_rebuild_is_a_tool_error(
+    location: str, content_type: str, body: str, param: str, code: str
+) -> None:
+    store = TransactionStore()
+    _post(store, "bad", body, content_type)
+    got = _resolve_post(store, "bad", location, param)
+    assert isinstance(got, BaselineError) and got.code == code and got.detail
+    # Nothing of the body is repeated in the error the model reads.
+    assert body not in got.detail or not body
+    # Paired: a well-formed body of that kind resolves through the same call.
+    _post(store, "json", '{"q": "a", "page": 2}')
+    _post(store, "form", "q=a&page=2", FORM_TYPE)
+    assert isinstance(_resolve_post(store, "json", "json_body"), BaselineRequest)
+    assert isinstance(_resolve_post(store, "form", "form_body"), BaselineRequest)
+
+
+def test_method_and_location_pair_one_way_only() -> None:
+    store = TransactionStore()
+    _record(store, "get", f"{ORIGIN}/shop/search?q=a")
+    _post(store, "post", '{"q": "a"}')
+    _record(store, "post_query", f"{ORIGIN}/shop/search?q=a", method="POST",
+            headers={"Content-Type": JSON_TYPE}, body='{"q": "a"}')
+    cases = {
+        ("get", "query"): None,
+        ("get", "json_body"): "BASELINE_LOCATION_MISMATCH",
+        ("get", "form_body"): "BASELINE_LOCATION_MISMATCH",
+        ("post", "json_body"): None,
+        ("post", "query"): "BASELINE_LOCATION_MISMATCH",
+        # The parameter has one place: a POST whose URL carries a query is not replayed.
+        ("post_query", "json_body"): "BASELINE_BODY_UNSUPPORTED",
+        ("post_query", "query"): "BASELINE_LOCATION_MISMATCH",
+    }
+    for (call_id, location), code in cases.items():
+        got = _resolve_post(store, call_id, location)
+        assert (None if isinstance(got, BaselineRequest) else got.code) == code, (call_id, location)
+    # A run that holds no POST approval admits no POST baseline, whatever the location; one
+    # that holds only a POST approval admits no GET baseline.
+    for location in ("json_body", "query"):
+        got = _resolve_post(store, "post", location, methods=("GET",))
+        assert got.code == "BASELINE_METHOD_UNSUPPORTED"
+    assert _resolve_post(store, "get", "query", methods=("POST",)).code == (
+        "BASELINE_METHOD_UNSUPPORTED")
+    assert isinstance(_resolve_post(store, "post", "json_body", methods=("POST",)), BaselineRequest)
+
+
+def test_request_body_that_was_not_recorded_whole_is_not_a_baseline() -> None:
+    store = TransactionStore()
+    for call_id, change in (("cut", {"truncated": True}), ("lossy", {"text_lossy": True}),
+                            ("absent", {"state": "not_applicable"}), ("whole", {})):
+        _post(store, call_id, '{"q": "a", "page": 2}')
+        store.get(WORKER, call_id)["request"]["body"].update(change)
+    for call_id in ("cut", "lossy", "absent"):
+        got = _resolve_post(store, call_id, "json_body")
+        assert isinstance(got, BaselineError) and got.code == "BASELINE_BODY_UNSUPPORTED", call_id
+    assert isinstance(_resolve_post(store, "whole", "json_body"), BaselineRequest)
+
+
+@pytest.mark.parametrize(("location", "content_type", "body", "known", "replayable"), [
+    ("json_body", JSON_TYPE, '{"q": "a", "page": 2, "note": "plain"}', (), True),
+    ("form_body", FORM_TYPE, "q=a&page=2&note=plain", (), True),
+    # A masking mark where a value was.
+    ("json_body", JSON_TYPE, '{"q": "a", "note": "[masked]"}', (), False),
+    ("json_body", JSON_TYPE, '{"q": "[masked]"}', (), False),
+    ("form_body", FORM_TYPE, "q=a&note=%5Bmasked%5D", (), False),
+    # A field with a credential name, whatever it holds.
+    ("json_body", JSON_TYPE, '{"q": "a", "password": "hunter2"}', (), False),
+    ("json_body", JSON_TYPE, '{"q": "a", "token": "abc"}', (), False),
+    ("json_body", JSON_TYPE, '{"q": "a", "client_secret": "abc"}', (), False),
+    ("form_body", FORM_TYPE, "q=a&password=hunter2", (), False),
+    ("form_body", FORM_TYPE, "q=a&token=abc", (), False),
+    ("form_body", FORM_TYPE, "q=a&secret=abc", (), False),
+    # A value that is a registered secret of the run.
+    ("json_body", JSON_TYPE, '{"q": "a", "ref": "tok-9f8e7d6c5b4a"}', ("tok-9f8e7d6c5b4a",), False),
+    ("form_body", FORM_TYPE, "q=a&ref=tok-9f8e7d6c5b4a", ("tok-9f8e7d6c5b4a",), False),
+    ("json_body", JSON_TYPE, '{"q": "a", "ref": "tok-9f8e7d6c5b4a"}', ("another-secret",), True),
+])
+def test_post_body_with_a_mask_or_a_credential_is_resolved_but_not_replayable(
+    location: str, content_type: str, body: str, known: tuple[str, ...], replayable: bool
+) -> None:
+    store = TransactionStore()
+    _post(store, "p1", body, content_type)
+    baseline = _resolve_post(store, "p1", location)
+    assert isinstance(baseline, BaselineRequest)
+    assert is_replayable(baseline, known) is replayable
+
+
+def test_other_workers_post_record_is_a_reference_the_host_may_replay_without_credentials() -> None:
+    """The POST route of the oracle profile: the baseline is another worker's capture
+    (`source_worker_run_id` + `baseline_call_id`), read as a masked reference copy."""
+    scope = ScopeSpec(allowed_hosts=("127.0.0.1:18080",))
+    store = TransactionStore(durable_sink=TrafficStore(":memory:"))
+
+    def check(url: str):
+        return url_in_scope(url, scope)
+
+    with store.worker_binding("wA", "run-1", "intent-a", check):
+        _post(store, "plain", '{"q": "books", "page": 2}', worker="wA")
+        _post(store, "form", "q=books&page=2", FORM_TYPE, worker="wA")
+        _post(store, "login", '{"q": "books", "password": "hunter2-secret"}', worker="wA")
+    store.discard("wA")
+    with store.worker_binding("wB", "run-1", "intent-b", check):
+        plain = _resolve_post(store, "plain", "json_body", worker="wB", source_worker_run_id="wA")
+        assert isinstance(plain, BaselineRequest)
+        assert (plain.owned, plain.method, plain.body) == (
+            False, "POST", (("q", '"books"'), ("page", "2")))
+        assert is_replayable(plain)
+        form = _resolve_post(store, "form", "form_body", worker="wB")
+        assert isinstance(form, BaselineRequest) and is_replayable(form)
+        assert form.body == (("q", "books"), ("page", "2"))
+        login = _resolve_post(store, "login", "json_body", worker="wB")
+        # Whether the copy still parses or not, the credential is not replayed.
+        assert "hunter2-secret" not in repr(login)
+        assert isinstance(login, BaselineError) or not is_replayable(login)

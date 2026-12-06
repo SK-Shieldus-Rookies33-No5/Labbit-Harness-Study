@@ -1,10 +1,16 @@
 """Host-owned loopback reverse gateway between the oracle child process and the target.
 
 The child is told this address and nothing else. Each request it sends is checked against the
-baseline, rebuilt by the host (real origin, recorded query, allowlisted headers) and sent through
-the caller's `send`, the recorded sending path of the HTTP tools. Nothing the child puts in a
-header reaches the target, and no response header but the content type and the redirect
-location reaches the child.
+baseline, rebuilt by the host (real origin, recorded query or body, allowlisted headers) and sent
+through the caller's `send`, the recorded sending path of the HTTP tools.
+
+The child always sends a bodiless GET with the target parameter in the query, whatever the
+baseline is. For a recorded POST (`json_body`, `form_body`) the host takes that one value and
+writes it into the recorded body in place of the target field; the method, the other fields
+and the Content-Type are the recorded ones, and the child sees none of them.
+
+Nothing the child puts in a header reaches the target, and no response header but the content
+type and the redirect location reaches the child.
 
 The loopback port is reachable by every process of the host while a call runs. Each gateway
 therefore serves only below a random 128-bit path prefix that the child alone is told (it is
@@ -19,7 +25,7 @@ import secrets
 import threading
 from collections.abc import Callable, Mapping
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from .baseline import BaselineRequest
 from .verdict import GatewayCounters
@@ -27,11 +33,13 @@ from .verdict import GatewayCounters
 __all__ = ["GatewayCounters", "OracleGateway", "ROLE_ORACLE_REQUEST", "child_transaction_id"]
 
 Record = dict[str, Any]
-Send = Callable[[str, str, Mapping[str, str], str], Record]
+# (transaction ID, URL, headers, role, body or None) -> the stored record
+Send = Callable[[str, str, Mapping[str, str], str, "str | None"], Record]
 
 ROLE_ORACLE_REQUEST = "oracle_request"
 _BODILESS = frozenset({204, 304})
 _METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT")
+_CHILD_METHOD = "GET"  # what the child speaks; the upstream method is the baseline's
 
 
 def child_transaction_id(call_id: str, n: int) -> str:
@@ -97,14 +105,18 @@ class OracleGateway:
         child_body: Callable[[str], str],
     ) -> None:
         if baseline.value_of(target_param) is None:
-            raise ValueError("target_param must occur exactly once in the baseline query")
+            raise ValueError("target_param must occur exactly once in the baseline")
         self._baseline = baseline
         self._call_id = call_id
         self._param = target_param
         self._max = max_requests
         self._send = send
         self._child_body = child_body
-        self._others = tuple(pair for pair in baseline.query if pair[0] != target_param)
+        # Query parameters the child may repeat with their baseline value. It is never told
+        # the fields of a recorded body, so for those it may send the target parameter only.
+        self._others = tuple(
+            pair for pair in baseline.query if pair[0] != target_param
+        ) if baseline.location == "query" else ()
         self._lock = threading.Lock()
         self._admitted = 0
         self._denied = 0
@@ -168,9 +180,10 @@ class OracleGateway:
             self._admitted += 1
             transaction_id = child_transaction_id(self._call_id, self._admitted)
             try:
+                url, body = self._baseline.rebuilt(self._param, value)
                 record = self._send(
-                    transaction_id, self._upstream_url(value), dict(self._baseline.headers),
-                    ROLE_ORACLE_REQUEST,
+                    transaction_id, url, dict(self._baseline.replay_headers),
+                    ROLE_ORACLE_REQUEST, body,
                 )
             except Exception:
                 record = None
@@ -198,7 +211,7 @@ class OracleGateway:
         parts = urlsplit(target)
         if parts.scheme or parts.netloc:
             raise _Refused(403, "blocked absolute request target")
-        if method != self._baseline.method or parts.path != self._baseline.path:
+        if method != _CHILD_METHOD or parts.path != self._baseline.path:
             raise _Refused(403, f"blocked gateway request {method} {parts.path[:200]}")
         if headers.get("Transfer-Encoding") or headers.get("Content-Length", "0").strip() != "0":
             raise _Refused(403, "blocked gateway request with a body")
@@ -214,15 +227,6 @@ class OracleGateway:
         if self._admitted >= self._max:
             raise _Refused(429)
         return values[0]
-
-    def _upstream_url(self, value: str) -> str:
-        """The baseline URL with only the target parameter value replaced. Parameters the
-        child left out are filled from the baseline, whose values the child never saw."""
-        query = urlencode(
-            [(name, value if name == self._param else old) for name, old in self._baseline.query],
-            quote_via=quote, safe="",
-        )
-        return f"{self._baseline.url_without_query}?{query}"
 
     def _child_response(
         self, response: Mapping[str, Any]

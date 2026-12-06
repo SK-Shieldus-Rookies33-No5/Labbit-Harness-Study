@@ -1,6 +1,6 @@
 # experiments/ — 실험 설정(입력 전용)
 
-수정 일시: 2026-12-05 20:36 KST (UTC+09:00)
+수정 일시: 2026-12-06 23:16 KST (UTC+09:00)
 
 실제 실험을 **JSON 한 파일**로 서술한다. 이 폴더에는 입력만 두고, 산출물은 `runs/`(gitignore)에 쓴다.
 예제(`examples/`)가 설정 파일을 쓸 때도 **같은 검증 계약·러너**(`base_harness.run_plan`)를 쓴다. 로더/스키마는 하나뿐이다.
@@ -222,7 +222,7 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 | `ptai_version` | ✓ | `"1.6.2"`만 받는다 |
 | `approval_url` | ✓ | 승인할 URL 패턴. `target.base_url`과 스킴·호스트·포트(netloc)가 같아야 하고 경로는 `/`로 시작한다. 쿼리, 프래그먼트, 사용자 정보(`user:pass@`)는 적을 수 없고 호스트 자리에 `*`를 쓸 수 없다. 경로의 `*`는 임의 문자열이다(`sqlmap_sqli_scan.approval_url`과 같은 규칙) |
 | `bundles` | ✓ | `sqli`(종류 `sqli`), `xss`(`reflection`), `redirect`(`open_redirect`), `injection`(`ssti`) 중 1개 이상 |
-| `methods` | | `["GET"]`만 받는다(기본값) |
+| `methods` | | `GET`, `POST` 중 1개 이상, 중복 없이. 기본 `["GET"]`. 메서드마다 승인 기록이 하나씩 생기고 각각 `max_calls`회다. `POST`를 적어야 기록된 POST 요청의 JSON·폼 본문 필드(`location` `json_body`, `form_body`)를 기준으로 쓸 수 있다 |
 | `intensity` | | `"normal"`(기본) 또는 `"safe"`. 반복 횟수를 정한다 |
 | `max_requests` | | 호출 1회의 요청 상한(기준 재전송 포함), 1–100, 기본 40. 켠 종류가 신호 없이 끝까지 도는 데 필요한 수보다 작으면 설정 오류다 |
 | `timeout_s` | | 호출 1회 전체의 시간 상한, 10–600, 기본 120 |
@@ -233,7 +233,8 @@ Python에서: `cfg = load_experiment(path)`; `run_experiment(cfg, out_dir=None, 
 - **기록:** `experiment.effective.json`에 `private_tools.pentest_oracle`과 `llm_admission`이 선언한 경우에만 남는다. 호출별 비공개 산출물은 `<run_dir>/oracle/<worker_run_id>/<call_id>/`에 생긴다.
 - **UI 작업:** Artex 작업 요청으로는 이 선언을 추가하거나 바꿀 수 없다. 실험 파일에 적힌 선언은 다른 편집에서 보존되고 요약에는 인터프리터 경로 없이 보인다.
 - **`REVIEW`가 되는 경우 몇 가지:** 공격 요청이 401·407·5xx를 받거나 기준에는 없는 리다이렉트(로그인 이동)를 받으면 `NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED`다. 세션을 확인하고 정상 요청을 다시 기록한 뒤 호출한다. 기준 URL의 경로에 등록된 비밀이나 그 요청의 쿠키·토큰 값, JWT가 들어 있으면 요청을 보내지 않고 `UNVERIFIED_CANDIDATE:BASELINE_NOT_REPLAYABLE`이다.
-- **한계:** GET 요청의 쿼리 파라미터 하나, 네 종류뿐이다. `sqli`는 신호가 없어도 `PASS`가 아니라 `REVIEW`다. 나머지 세 종류의 `PASS`는 그 요청·그 입력에 한정된 결과이고 체크리스트 항목을 `PASS`로 만들지 않는다. 설치된 `ptai`로 돌린 검증 기록은 아직 없다.
+- **POST 기준:** `methods`에 `POST`가 있으면 호스트가 기록된 POST 요청을 본문의 대상 필드 값 하나만 바꿔 다시 보낸다(기준 재전송 1회와 오라클 입력 N회, 모두 상태를 바꿀 수 있는 요청이다). 받는 본문은 값이 모두 스칼라인 JSON 객체(`application/json`, 대상은 문자열 필드)와 폼(`application/x-www-form-urlencoded`)뿐이고 URL에 쿼리가 없어야 한다. 본문이 잘렸거나 형식이 틀리면 도구 오류(`BASELINE_BODY_UNSUPPORTED`), 메서드와 위치가 맞지 않으면 `BASELINE_LOCATION_MISMATCH`이며 요청도 승인 소비도 없다. 본문에 가려진 값, 등록된 비밀, 자격 증명 이름의 필드(`password`, `token`, `secret` 등)가 있으면 요청 없이 `UNVERIFIED_CANDIDATE:BASELINE_NOT_REPLAYABLE`이다. `pentest_oracle` 프로필 워커는 POST를 기록할 수 없으므로 기준은 다른 워커의 기록(`source_worker_run_id`와 원본 `transaction_id`)으로 넘긴다. POST 기준은 GET 승인으로 나가지 않는다.
+- **한계:** GET 요청의 쿼리 파라미터 하나 또는 POST JSON·폼 본문의 최상위 필드 하나, 네 종류뿐이다. `sqli`는 신호가 없어도 `PASS`가 아니라 `REVIEW`다. 나머지 세 종류의 `PASS`는 그 요청·그 입력에 한정된 결과이고 체크리스트 항목을 `PASS`로 만들지 않는다. 설치된 `ptai`로 돌린 검증 기록은 아직 없다.
 
 ### 필수 작업 종료 검토 (`required_work`, 지원 중단)
 

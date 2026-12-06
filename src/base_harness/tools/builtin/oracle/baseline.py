@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
 from base_harness.redaction import MASK, is_sensitive_name, mask_known_secrets, mask_text
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
 from base_harness.types import ToolContext
+
+from .catalog import BODY_MEDIA_TYPES, LOCATION_METHODS
 
 # The only request headers copied from a record. Credentials never are: authentication
 # enters through an auth context.
@@ -22,6 +25,8 @@ BASELINE_METHOD_UNSUPPORTED = "BASELINE_METHOD_UNSUPPORTED"
 BASELINE_OUT_OF_SCOPE = "BASELINE_OUT_OF_SCOPE"
 TARGET_PARAM_NOT_FOUND = "TARGET_PARAM_NOT_FOUND"
 TARGET_PARAM_REPEATED = "TARGET_PARAM_REPEATED"
+BASELINE_LOCATION_MISMATCH = "BASELINE_LOCATION_MISMATCH"
+BASELINE_BODY_UNSUPPORTED = "BASELINE_BODY_UNSUPPORTED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +47,12 @@ class BaselineRequest:
     headers: tuple[tuple[str, str], ...]  # allowlisted names only
     status: int  # the recorded response status
     content_type: str
+    location: str = "query"  # where the target parameter lies (catalog.LOCATION_METHODS)
+    # The fields of a recorded POST body, in recorded order; empty for "query". A form field
+    # holds its decoded value, a JSON member its literal as it is written back (`"text"`,
+    # `5`, `true`, `null`): the object is flat, so every member is a scalar.
+    body: tuple[tuple[str, str], ...] = ()
+    body_content_type: str = ""  # the recorded request Content-Type, sent again unchanged
 
     @property
     def origin(self) -> str:
@@ -54,10 +65,47 @@ class BaselineRequest:
     def url_without_query(self) -> str:
         return f"{self.origin}{self.path or '/'}"
 
+    @property
+    def fields(self) -> tuple[tuple[str, str], ...]:
+        """The name/value pairs of the location the target parameter lies in."""
+        return self.query if self.location == "query" else self.body
+
     def value_of(self, name: str) -> str | None:
-        """The recorded value of a query parameter that occurs exactly once, else None."""
-        values = [value for key, value in self.query if key == name]
-        return values[0] if len(values) == 1 else None
+        """The recorded string value of a parameter that occurs exactly once at this
+        baseline's location, else None."""
+        values = [value for key, value in self.fields if key == name]
+        if len(values) != 1:
+            return None
+        return _json_string(values[0]) if self.location == "json_body" else values[0]
+
+    @property
+    def replay_headers(self) -> tuple[tuple[str, str], ...]:
+        """The allowlisted headers, and the recorded Content-Type of a request with a body."""
+        if self.location == "query":
+            return self.headers
+        return (*self.headers, ("Content-Type", self.body_content_type))
+
+    def rebuilt(self, target_param: str | None = None, value: str = "") -> tuple[str, str | None]:
+        """URL and body of the request the host sends: the recorded request with only the
+        value of `target_param` replaced (None: exactly as recorded). The body is None for a
+        request without one. Every other field keeps its recorded name, value and order."""
+        def swapped(pairs: tuple[tuple[str, str], ...], new: str) -> list[tuple[str, str]]:
+            return [(name, new if name == target_param else old) for name, old in pairs]
+
+        in_query = self.location == "query"
+        query = urlencode(
+            swapped(self.query, value) if in_query else list(self.query),
+            quote_via=quote, safe="",
+        )
+        url = self.url_without_query + (f"?{query}" if self.query else "")
+        if in_query:
+            return url, None
+        if self.location == "json_body":
+            members = swapped(self.body, json.dumps(value))
+            return url, "{" + ",".join(
+                f"{json.dumps(name)}:{literal}" for name, literal in members
+            ) + "}"
+        return url, urlencode(swapped(self.body, value), quote_via=quote, safe="")
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +114,83 @@ class BaselineError:
 
     code: str
     detail: str
+
+
+def _json_string(literal: str) -> str | None:
+    """The text of a JSON string literal; None for a number, true, false or null."""
+    if not literal.startswith('"'):
+        return None
+    try:
+        decoded = json.loads(literal)
+    except ValueError:
+        return None
+    return decoded if isinstance(decoded, str) else None
+
+
+class _Object(list):  # type: ignore[type-arg]
+    """The members of one JSON object, in order and with repeated names kept."""
+
+
+class _Number(str):
+    """A JSON number as it was written, so it is sent again digit for digit."""
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _body_fields(
+    request: Mapping[str, Any], location: str
+) -> tuple[str, tuple[tuple[str, str], ...]] | BaselineError:
+    """Content-Type and fields of a recorded POST body the host can write back unchanged."""
+    def refuse(detail: str) -> BaselineError:
+        return BaselineError(BASELINE_BODY_UNSUPPORTED, detail)
+
+    raw = request.get("body")
+    text = raw.get("text") if isinstance(raw, Mapping) else None
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("state") != "captured"
+        or raw.get("truncated") is not False
+        or raw.get("text_lossy")
+        or not isinstance(text, str)
+    ):
+        return refuse("the baseline request body was not recorded completely")
+    content_type = _header(request.get("headers"), "Content-Type")
+    media, *parameters = (part.strip() for part in content_type.split(";"))
+    expected = BODY_MEDIA_TYPES[location]
+    if media.lower() != expected or "\r" in content_type or "\n" in content_type:
+        return refuse(f"location {location} needs a recorded {expected} request body")
+    for parameter in parameters:
+        name, _, charset = parameter.partition("=")
+        if name.strip().lower() == "charset" and charset.strip().strip('"').lower() not in {
+            "utf-8", "utf8",
+        }:
+            return refuse("the baseline request body is not UTF-8")
+    if location == "form_body":
+        try:
+            pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=True, errors="strict")
+        except ValueError:
+            return refuse("the baseline request body is not a well-formed form")
+        return content_type, tuple(pairs)
+    try:
+        document = json.loads(
+            text, object_pairs_hook=_Object, parse_float=_Number, parse_int=_Number,
+            parse_constant=_no_constant,
+        )
+    except (ValueError, RecursionError):
+        return refuse("the baseline request body is not well-formed JSON")
+    if not isinstance(document, _Object):
+        return refuse("the baseline request body is not a JSON object")
+    names = [name for name, _ in document]
+    if len(set(names)) != len(names):
+        return refuse("the baseline JSON object repeats a member name")
+    members: list[tuple[str, str]] = []
+    for name, value in document:
+        if isinstance(value, list):  # an array or a nested object
+            return refuse("the baseline JSON object is not flat (a member is an object or array)")
+        members.append((name, str(value) if isinstance(value, _Number) else json.dumps(value)))
+    return content_type, tuple(members)
 
 
 def _glob(pattern: str, value: str) -> bool:
@@ -134,6 +259,7 @@ def resolve_baseline(
     the same run (masked, scope-checked by the store). Reads only: nothing is sent."""
     call_id = str(arguments["baseline_call_id"])
     target_param = str(arguments["target_param"])
+    location = str(arguments.get("location", "query"))
     record: Mapping[str, Any] | None = store.get(context.run_id, call_id)
     owned = record is not None
     if record is None:
@@ -179,9 +305,16 @@ def resolve_baseline(
         )
     method = str(request.get("method", "")).upper()
     if method not in spec.methods or method not in methods:
+        allowed = "/".join(item for item in spec.methods if item in methods) or "no"
         return BaselineError(
             BASELINE_METHOD_UNSUPPORTED,
-            f"oracle kind {spec.kind} replays {'/'.join(spec.methods)} requests only",
+            f"oracle kind {spec.kind} replays {allowed} requests only in this run",
+        )
+    if LOCATION_METHODS.get(location) != method:
+        return BaselineError(
+            BASELINE_LOCATION_MISMATCH,
+            f"location {location} is replayed from a recorded "
+            f"{LOCATION_METHODS.get(location, 'supported')} request; the baseline is a {method}",
         )
     if not in_approved_scope(approval_url, url):
         return BaselineError(
@@ -196,14 +329,36 @@ def resolve_baseline(
     ):
         return BaselineError(BASELINE_NOT_A_REAL_EXCHANGE, "the baseline query is not recorded")
     query = tuple((item["name"], item["value"]) for item in raw_query)
-    occurrences = sum(1 for name, _ in query if name == target_param)
-    if occurrences == 0:
+    body: tuple[tuple[str, str], ...] = ()
+    body_content_type = ""
+    if location != "query":
+        if query:
+            # One place for the parameter, and the approval covers the URL without a query.
+            return BaselineError(
+                BASELINE_BODY_UNSUPPORTED,
+                "a POST baseline whose URL has a query string is not replayed",
+            )
+        fields = _body_fields(request, location)
+        if isinstance(fields, BaselineError):
+            return fields
+        body_content_type, body = fields
+    where = "query" if location == "query" else "body"
+    found = [value for name, value in (query if where == "query" else body)
+             if name == target_param]
+    if not found:
         return BaselineError(
-            TARGET_PARAM_NOT_FOUND, "target_param is not a query parameter of the baseline"
+            TARGET_PARAM_NOT_FOUND,
+            "target_param is not a query parameter of the baseline" if where == "query"
+            else "target_param is not a top-level field of the baseline body",
         )
-    if occurrences > 1:
+    if len(found) > 1:
         return BaselineError(
-            TARGET_PARAM_REPEATED, "target_param occurs more than once in the baseline query"
+            TARGET_PARAM_REPEATED, f"target_param occurs more than once in the baseline {where}"
+        )
+    if location == "json_body" and _json_string(found[0]) is None:
+        return BaselineError(
+            BASELINE_BODY_UNSUPPORTED,
+            "target_param must be a string member of the baseline JSON object",
         )
     headers = tuple(
         (name, value)
@@ -222,6 +377,9 @@ def resolve_baseline(
         headers=headers,
         status=status,
         content_type=_header(response.get("headers"), "Content-Type"),
+        location=location,
+        body=body,
+        body_content_type=body_content_type,
     )
 
 
@@ -266,9 +424,26 @@ def is_replayable(baseline: BaselineRequest, known_secrets: Sequence[str] = ()) 
     """False when the host must not rebuild the request for a child process: a masking mark
     stands where a value the replay needs was (a reference copy), or the path itself holds a
     secret. The path is given to the child and written into the capsule, unlike credentials,
-    so a secret in it has no safe way through."""
+    so a secret in it has no safe way through.
+
+    A recorded body is held to more: the host would send it again as a state-changing request,
+    so a field with a credential name (password, token, secret), a known secret of the run or
+    a value the redaction rules mask makes the whole baseline unreplayable."""
     return (
         MASK not in baseline.path
         and not any(MASK in name or MASK in value for name, value in baseline.query)
         and not path_holds_secret(baseline.path, known_secrets)
+        and MASK not in baseline.body_content_type
+        and not any(
+            MASK in name
+            or MASK in text
+            or is_sensitive_name(name)
+            or mask_known_secrets(text, known_secrets) != text
+            or mask_text(text) != text
+            for name, literal in baseline.body
+            for text in (
+                (_json_string(literal) or literal)
+                if baseline.location == "json_body" else literal,
+            )
+        )
     )

@@ -1,6 +1,7 @@
 """The `pentest_oracle` tool: one bounded machine-oracle run over a recorded request.
 
-The model names a recorded request, one query parameter and an oracle kind. Everything else is
+The model names a recorded request, one parameter of it (a query parameter of a GET, or a
+top-level field of a POST JSON or form body) and an oracle kind. Everything else is
 the host's: it resolves the request, asks for approval of the resolved URL, replays the
 baseline, runs the pinned ptai recipe in a child process behind a loopback gateway that records
 every request, checks what the child returned, decides from host records (`verdict.decide`)
@@ -24,7 +25,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -48,6 +48,7 @@ from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 from .baseline import BaselineError, BaselineRequest, is_replayable, resolve_baseline
 from .capsule import OracleOutputInvalid, portable_capsule, seal, validate_result
 from .catalog import (
+    LOCATION_METHODS,
     ORACLE_KINDS,
     OracleKindSpec,
     kinds_for_bundles,
@@ -163,6 +164,8 @@ def pentest_oracle_tool(
 
     `authorize` is called with the resolved method and URL (no query) and the worker run ID
     before anything is sent; `approval_url` bounds which recorded requests may be a baseline.
+    The method is the recorded one, so a POST baseline is sent only under a POST approval;
+    `methods` (the methods the run holds approvals for) also limits the offered locations.
     `processes` lets the owner stop children that are still alive when a run is closed."""
     require_pinned_version(settings.ptai_version)
     n = replay_count(settings.intensity)
@@ -257,7 +260,10 @@ def pentest_oracle_tool(
     # ------------------------------------------------------------------ sending
 
     def _send(run: _Run, auth_id: str | None, deadline: float) -> Callable[..., Record]:
-        def send(transaction_id: str, url: str, headers: Mapping[str, str], role: str) -> Record:
+        def send(
+            transaction_id: str, url: str, headers: Mapping[str, str], role: str,
+            body: str | None = None,
+        ) -> Record:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("oracle call deadline passed")
@@ -267,7 +273,7 @@ def pentest_oracle_tool(
             if auth_id is not None:
                 request["auth_context_id"] = auth_id
             record = send_recorded(
-                request, None,
+                request, body,
                 ToolContext(
                     run_id=run.context.run_id, call_id=transaction_id,
                     timeout_s=min(UPSTREAM_TIMEOUT_S, remaining),
@@ -283,10 +289,11 @@ def pentest_oracle_tool(
     def _execute(run: _Run, auth_id: str | None, deadline: float) -> None:
         send = _send(run, auth_id, deadline)
         baseline = run.baseline
+        url, body = baseline.rebuilt()
         try:
             run.replay = send(
-                run.context.call_id, _full_url(baseline), dict(baseline.headers),
-                ROLE_BASELINE_REPLAY,
+                run.context.call_id, url, dict(baseline.replay_headers),
+                ROLE_BASELINE_REPLAY, body,
             )
         except (RecordedSendRefused, TimeoutError):
             return
@@ -415,8 +422,10 @@ def pentest_oracle_tool(
                     "method": baseline.method,
                     "origin": baseline.origin,
                     "path": baseline.path,
+                    "location": baseline.location,
                     "query_names": [name for name, _ in baseline.query],
-                    "header_names": [name for name, _ in baseline.headers],
+                    "body_names": [name for name, _ in baseline.body],
+                    "header_names": [name for name, _ in baseline.replay_headers],
                 },
                 "oracle_kind": run.spec.kind,
                 "ptai_oracle": run.spec.ptai_oracle,
@@ -436,7 +445,12 @@ def pentest_oracle_tool(
                 # Masked first, then sealed: the portable copy verifies as written.
                 portable = portable_capsule(
                     result.capsule or {}, baseline, run.gateway_url,
-                    replayable_without_harness=auth_id is None and len(baseline.query) == 1,
+                    # The capsule shows what the child sent: a GET with one parameter. A
+                    # recorded POST is not that request, so its copy never replays alone.
+                    replayable_without_harness=(
+                        auth_id is None and baseline.location == "query"
+                        and len(baseline.query) == 1
+                    ),
                 )
                 files["capsule.portable.json"] = _json_bytes(seal(run.mask(portable)))
         for name, data in files.items():
@@ -481,6 +495,10 @@ def pentest_oracle_tool(
         return _sha256(data)
 
     kinds = sorted(enabled)
+    # Only the locations whose recorded method this run holds an approval for.
+    locations = [
+        location for location, method in LOCATION_METHODS.items() if method in methods
+    ]
     return ToolSpec(
         name=PENTEST_ORACLE_TOOL,
         description=load_prompt("tools/pentest_oracle/description.md"),
@@ -490,7 +508,7 @@ def pentest_oracle_tool(
                 "baseline_call_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "source_worker_run_id": {"type": "string", "minLength": 1, "maxLength": 64},
                 "target_param": {"type": "string", "minLength": 1, "maxLength": 128},
-                "location": {"type": "string", "enum": ["query"]},
+                "location": {"type": "string", "enum": locations},
                 "oracle_kind": {"type": "string", "enum": kinds},
                 "auth_context_id": {"type": "string", "minLength": 1, "maxLength": 64},
             },
@@ -504,11 +522,6 @@ def pentest_oracle_tool(
         # The handler asks the guard for the URL it resolved from the baseline record.
         self_authorizing=True,
     )
-
-
-def _full_url(baseline: BaselineRequest) -> str:
-    query = urlencode(list(baseline.query), quote_via=quote, safe="")
-    return f"{baseline.url_without_query}?{query}"
 
 
 class _Run:
