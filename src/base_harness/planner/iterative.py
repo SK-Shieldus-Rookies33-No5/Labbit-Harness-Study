@@ -807,12 +807,25 @@ def build_decision_messages(
             }
         )
 
+    latest_assessments = {}
+    assessment_attempts: dict[str, int] = {}
+    for assessment in state.candidate_assessments:
+        latest_assessments[assessment.candidate_id] = assessment
+        assessment_attempts[assessment.candidate_id] = (
+            assessment_attempts.get(assessment.candidate_id, 0) + 1
+        )
     # Keep a bounded, structured inventory separate from prose summaries. These
     # leads come from previous workers and their call IDs are not valid evidence
-    # identifiers in a new worker run.
+    # identifiers in a new worker run. Unassessed candidates come first in a stable
+    # priority order, so the window rotates past assessed ones and every candidate
+    # (including those ranked beyond the window) is eventually shown.
     ranked_input_candidates = sorted(
         state.input_candidates,
-        key=lambda item: (-item.priority_score, item.candidate_id),
+        key=lambda item: (
+            item.candidate_id in latest_assessments,
+            -item.priority_score,
+            item.candidate_id,
+        ),
     )
     candidate_limit = 50
     input_candidates = [
@@ -834,13 +847,6 @@ def build_decision_messages(
         }
         for item in ranked_input_candidates[:candidate_limit]
     ]
-    latest_assessments = {}
-    assessment_attempts: dict[str, int] = {}
-    for assessment in state.candidate_assessments:
-        latest_assessments[assessment.candidate_id] = assessment
-        assessment_attempts[assessment.candidate_id] = (
-            assessment_attempts.get(assessment.candidate_id, 0) + 1
-        )
     candidate_assessments = [
         {
             "candidate_id": candidate["candidate_id"],
