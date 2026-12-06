@@ -14,6 +14,16 @@ from dataclasses import dataclass, field
 _SIGNAL = "__HARNESS_SIGNAL__"
 _PROBE_ID = re.compile(r"__xss_probe_[A-Za-z0-9_]{12,48}\Z")
 _CONTEXTS = frozenset({"html_text", "quoted_attr", "dom_query", "dom_fragment"})
+
+
+def stored_img_onerror_canary(probe_id: str) -> str:
+    """The automatic stored-probe value `xss_probe_plan` (mode stored) emits for a probe ID:
+    a malformed data image whose error handler sets one window property. No network, no
+    interaction, no data leaves the page."""
+    if _PROBE_ID.fullmatch(probe_id) is None:
+        raise ValueError("invalid stored probe ID")
+    return f'<img src="data:image/png;base64,AA" onerror="window.{probe_id}=1">'
+
 _HTML_CONTEXTS = frozenset({"html_text", "quoted_attr"})
 _ALL_CONTEXTS = _CONTEXTS
 _TAGS = frozenset({"script", "img", "svg", "audio", "video", "iframe", "details"})

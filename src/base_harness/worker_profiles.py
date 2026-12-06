@@ -333,6 +333,10 @@ PRIVATE_VERIFIER_TOOLS: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyT
     "sqli": ("sqli_proof", frozenset({SQLMAP_SCAN_TOOL})),
 })
 PENTEST_ORACLE_TOOL = "pentest_oracle"
+# The one-call stored XSS host verifier of the xss_proof profile. Unlike the two private tools
+# it is a run-registry tool the profile lists; like them its PASS/FAIL counts only under the
+# loop's host attestation of that exact call.
+XSS_STORED_FLOW_TOOL = "xss_verify_stored_flow"
 
 
 @dataclass(frozen=True, slots=True)
@@ -353,6 +357,9 @@ HOST_VERIFIER_TOOLS: Mapping[str, HostVerifierBinding] = MappingProxyType({
         PENTEST_ORACLE_TOOL,
         "pentest_oracle",
         frozenset({"sqli", "unescaped_reflection", "open_redirect", "ssti"}),
+    ),
+    XSS_STORED_FLOW_TOOL: HostVerifierBinding(
+        XSS_STORED_FLOW_TOOL, "xss_proof", frozenset({"xss", "stored_xss"})
     ),
 })
 

@@ -1,6 +1,7 @@
 """기본 HTTP 수집·파일 조회·판정 기록 도구를 제공한다."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -8,7 +9,7 @@ import httpx
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
-from base_harness.protocols import PolicyGuard
+from base_harness.protocols import OracleAuthorize, PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolSpec
@@ -91,6 +92,7 @@ from .xss.reflected_dom import (
     xss_verify_dom_tool,
     xss_verify_reflected_tool,
 )
+from .xss.stored_flow import xss_verify_stored_flow_tool
 from .xss.stored_generic import (
     xss_browser_observe_stored_generic_tool,
     xss_verify_stored_generic_tool,
@@ -154,6 +156,7 @@ __all__ = [
     "xss_verify_dom_tool",
     "xss_verify_stored_tool",
     "xss_verify_stored_generic_tool",
+    "xss_verify_stored_flow_tool",
     "xss_browser_observe_stored_generic_tool",
     "xss_admin_stored_probe_plan_tool",
     "xss_browser_observe_admin_stored_tool",
@@ -182,6 +185,10 @@ def default_tools(
     xss_admin_http_policy: PolicyConfig | None = None,
     xss_repeat_safe_target_check: Callable[[str], bool] | None = None,
     xss_stored_write_target_check: Callable[[str, str, str], bool] | None = None,
+    xss_stored_flow_authorize: OracleAuthorize | None = None,
+    xss_stored_flow_available: Callable[[str, str, str], bool] | None = None,
+    xss_stored_flow_artifact_root: Path | None = None,
+    xss_stored_flow_secrets: Callable[[], Sequence[str]] | None = None,
     xss_fire_public_base_url: str | None = None,
     xss_fire_store: XssFireStoreProtocol | None = None,
     file_download_case: TraversalCase | None = None,
@@ -431,6 +438,31 @@ def default_tools(
                     xss_browser_observer,
                     policy=xss_browser_policy,
                     auth_store=auth_store,
+                ),
+                # The one-call stored verifier: only when the composition root supplies the
+                # own-name approval check, the spend and a private artifact root.
+                *(
+                    [
+                        xss_verify_stored_flow_tool(
+                            store, observations, xss_browser_observer,
+                            policy=xss_browser_policy,
+                            limits=limits,
+                            artifact_root=xss_stored_flow_artifact_root,
+                            authorize=xss_stored_flow_authorize,
+                            available=xss_stored_flow_available,
+                            http_policy=xss_admin_http_policy,
+                            auth_store=auth_store,
+                            admin_observer=xss_admin_browser_observer,
+                            repeat_safe_target_check=xss_repeat_safe_target_check,
+                            transport=transport, proxy=proxy,
+                            network_budget=xss_network_budget,
+                            extra_secrets=xss_stored_flow_secrets,
+                        )
+                    ]
+                    if xss_stored_flow_authorize is not None
+                    and xss_stored_flow_available is not None
+                    and xss_stored_flow_artifact_root is not None
+                    else []
                 ),
                 *(
                     [

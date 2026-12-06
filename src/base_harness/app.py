@@ -283,6 +283,7 @@ from base_harness.verdict_tiers import (
 from base_harness.worker_profiles import (
     HOST_VERIFIER_TOOLS,
     PENTEST_ORACLE_TOOL,
+    XSS_STORED_FLOW_TOOL,
     CapabilitySnapshot,
     WorkerProfileDefinition,
     effective_tools,
@@ -3367,6 +3368,14 @@ class Harness:
                 )) is not None else None
             )
         )
+        # The one-call stored XSS verifier is offered only where it can run: a live browser,
+        # an operator approval record of its own name, and no forward proxy (behind it the
+        # write would also need an http_proxy approval, as for a POST oracle).
+        stored_flow_enabled = (
+            xss_browser is not None
+            and not self._use_http_proxy
+            and any(item.tool == XSS_STORED_FLOW_TOOL for item in scoped_policy.approvals)
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
@@ -3412,6 +3421,18 @@ class Harness:
                         method, url, worker_run_id=worker_run_id,
                     )
                 ),
+                xss_stored_flow_authorize=(
+                    _xss_stored_flow_authorize(run_guard) if stored_flow_enabled else None
+                ),
+                xss_stored_flow_available=(
+                    (lambda method, url, worker_run_id: run_guard.has_available_approval(
+                        XSS_STORED_FLOW_TOOL, method, url, worker_run_id=worker_run_id,
+                    )) if stored_flow_enabled else None
+                ),
+                xss_stored_flow_artifact_root=(
+                    run_dir / "xss_flow" if stored_flow_enabled else None
+                ),
+                xss_stored_flow_secrets=self._literal_secrets,
                 file_download_profile=self._config.file_download_profile,
             )
         )
@@ -3479,6 +3500,7 @@ class Harness:
                 timeout_s=self._private_sqlmap[2], auth_store=run_auth_store,
             ) if self._private_sqlmap else None),
             private_oracle_tool=oracle_tool,
+            xss_stored_flow_tool=run_registry.get(XSS_STORED_FLOW_TOOL),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
             extra_secrets=self._literal_secrets,
@@ -3613,6 +3635,29 @@ class Harness:
             assurance_policy=assurance_policy,
             checklist=self._checklist_binding,
         )
+
+
+def _xss_stored_flow_authorize(
+    guard: DefaultPolicyGuard,
+) -> Callable[[str, str, str], PolicyDecision]:
+    """The spend of one xss_verify_stored_flow write approval.
+
+    The model-facing spec has no URL of the write, so its handler asks the run's guard for
+    the URL it resolved from the recorded request: an internal mutating spec of the same name
+    goes through the guard with the calling worker's run ID, as for pentest_oracle."""
+    guarded = ToolSpec(
+        name=XSS_STORED_FLOW_TOOL,
+        description="internal: the write a stored flow call resolved",
+        parameters={"type": "object"},
+        handler=lambda arguments, context: "",
+        mutating=True,
+        url_params=("url",),
+    )
+
+    def authorize(method: str, url: str, worker_run_id: str) -> PolicyDecision:
+        return guard.check(guarded, {"method": method, "url": url}, worker_run_id=worker_run_id)
+
+    return authorize
 
 
 def _proxy_policy(policy: PolicyConfig) -> PolicyConfig:
@@ -4537,6 +4582,7 @@ class _LoopIntentWorker:
         candidate_policy: PolicyConfig | None = None,
         private_sqlmap_tool: ToolSpec | None = None,
         private_oracle_tool: ToolSpec | None = None,
+        xss_stored_flow_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
@@ -4564,6 +4610,9 @@ class _LoopIntentWorker:
         self._candidate_policy = candidate_policy
         self._private_sqlmap_tool = private_sqlmap_tool
         self._private_oracle_tool = private_oracle_tool
+        # The run-registry spec of xss_verify_stored_flow (None when the run has none): a
+        # public tool of the xss_proof profile, trusted for host attestation by identity.
+        self._xss_stored_flow_tool = xss_stored_flow_tool
         self._model = model
         self._worker_profile_models = dict(worker_profile_models or {})
         self._registry = registry
@@ -4812,7 +4861,10 @@ class _LoopIntentWorker:
                     # binds it to this engine run.
                     trusted_host_verifiers={
                         tool.name: tool
-                        for tool in (self._private_sqlmap_tool, self._private_oracle_tool)
+                        for tool in (
+                            self._private_sqlmap_tool, self._private_oracle_tool,
+                            self._xss_stored_flow_tool,
+                        )
                         if tool is not None
                     } or None,
                     host_run_id=run_id,

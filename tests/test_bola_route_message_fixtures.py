@@ -290,7 +290,7 @@ _POST_REFACTOR_SHA256 = {
     "profiles/workers/sqli_proof.json":
         "f9218cdc15ddececbdf07fa8bd72d2aacd67c5a9bfe6e8627e42b1f771e4d323",
     "profiles/workers/xss_proof.json":
-        "364e21e800b855fd97af16f98d3651d1cef875abc258e5bd4a345ba03ae34856",
+        "0ed826b018bd83e70fd74e17495783c10f31cb30c66a161ce3d229d7c0914ba8",
 }
 
 

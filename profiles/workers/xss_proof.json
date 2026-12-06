@@ -34,6 +34,7 @@
     "xss_verify_stored",
     "xss_browser_observe_stored_generic",
     "xss_verify_stored_generic",
+    "xss_verify_stored_flow",
     "xss_admin_stored_probe_plan",
     "xss_send_png_attachment",
     "xss_browser_observe_admin_stored",
