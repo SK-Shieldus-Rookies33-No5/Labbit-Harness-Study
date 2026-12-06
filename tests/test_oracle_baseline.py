@@ -293,6 +293,9 @@ def test_form_post_becomes_a_baseline_whose_one_field_the_host_replaces() -> Non
     ("json_body", JSON_TYPE, '{"q": "a", "page": 1, "page": 2}', "q", "BASELINE_BODY_UNSUPPORTED"),
     ("form_body", FORM_TYPE, "q=1&flag", "q", "BASELINE_BODY_UNSUPPORTED"),
     ("form_body", FORM_TYPE, "q=%ff", "q", "BASELINE_BODY_UNSUPPORTED"),
+    # A stray % is kept literally by the parser but written back as %25: a sibling would change.
+    ("form_body", FORM_TYPE, "q=a&note=100%", "q", "BASELINE_BODY_UNSUPPORTED"),
+    ("form_body", FORM_TYPE, "q=a&note=%ZZ", "q", "BASELINE_BODY_UNSUPPORTED"),
     # Not flat: the target lies deeper, or a sibling is an object or an array.
     ("json_body", JSON_TYPE, '{"filter": {"q": "a"}}', "q", "BASELINE_BODY_UNSUPPORTED"),
     ("json_body", JSON_TYPE, '{"q": "a", "filter": {"x": 1}}', "q", "BASELINE_BODY_UNSUPPORTED"),

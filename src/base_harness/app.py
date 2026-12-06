@@ -1351,6 +1351,13 @@ class Harness:
         self._active_captures: list[ExchangeCapture] = []
         self._use_http_proxy = bool(use_http_proxy or proxy_config is not None)
         self._proxy_config = proxy_config
+        if private_oracle is not None and self._use_http_proxy and any(
+            item.method != "GET" for item in oracle_approvals
+        ):
+            # Behind the forward proxy a state-changing oracle request needs an http_proxy
+            # approval of its own: it would spend the pentest_oracle approval and then be refused
+            # (reported as a block by the target), or spend a mirrored http_send approval.
+            raise ValueError("private_oracle POST cannot run behind the HTTP forward proxy")
         # An injected `model` serves both roles and `config.planner_model` AND
         # `config.worker_profile_models` are ignored (no client is created for profiles).
         # Otherwise the worker uses `config.model` and the planner uses

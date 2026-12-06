@@ -401,3 +401,34 @@ def test_a_run_needs_the_oracle_approval(tmp_path, monkeypatch) -> None:
     # The reviewer was shown exactly the records the run would hold; nothing was started.
     assert asked == [cfg.oracle_approvals()]
     assert not started.exists() and not (tmp_path / "runs").exists()
+
+
+def test_a_post_oracle_is_refused_behind_the_bola_forward_proxy(tmp_path, monkeypatch) -> None:
+    """Contract: run_plan.run_experiment. The forward proxy holds no approval for the oracle's
+    POST requests, so each call would spend its pentest_oracle approval and be refused (reported
+    as a target block) or spend an http_send approval mirrored to the proxy. Refused before any
+    process, reviewer or directory; a GET-only oracle stays allowed past this check."""
+    install_oracle_profile(tmp_path, monkeypatch)
+    started = tmp_path / "started"
+    python = fake_interpreter(tmp_path, probe=f'echo x > "{started}"; echo 1.6.2')
+    review = tmp_path / "review"
+    review.mkdir()
+    asked: list[tuple[Approval, ...]] = []
+
+    def refuse(approvals):
+        asked.append(approvals)
+        return False
+
+    post = load_experiment(write(tmp_path, document(python, methods=["GET", "POST"])))
+    with pytest.raises(ExperimentError, match="POST cannot run with --bola-use-http-proxy"):
+        run_experiment(post, model=object(), permission_reviewer=refuse,
+                       out_dir=tmp_path / "runs", capture_model_exchanges=False,
+                       bola_use_http_proxy=True, bola_operator_review_dir=str(review))
+    assert asked == [] and not started.exists() and not (tmp_path / "runs").exists()
+    # The paired GET-only run passes this check and stops at the approval it was refused.
+    get = load_experiment(write(tmp_path, document(python, methods=["GET"])))
+    with pytest.raises(ExperimentError, match="private pentest_oracle approval was not"):
+        run_experiment(get, model=object(), permission_reviewer=refuse,
+                       out_dir=tmp_path / "runs", capture_model_exchanges=False,
+                       bola_use_http_proxy=True, bola_operator_review_dir=str(review))
+    assert asked == [get.oracle_approvals()]

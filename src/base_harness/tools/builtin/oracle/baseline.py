@@ -127,6 +127,17 @@ def _json_string(literal: str) -> str | None:
     return decoded if isinstance(decoded, str) else None
 
 
+_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def _stray_percent(text: str) -> bool:
+    """True when a % is not followed by two hex digits."""
+    return any(
+        ch == "%" and not (len(text) > i + 2 and text[i + 1] in _HEX and text[i + 2] in _HEX)
+        for i, ch in enumerate(text)
+    )
+
+
 class _Object(list):  # type: ignore[type-arg]
     """The members of one JSON object, in order and with repeated names kept."""
 
@@ -168,6 +179,9 @@ def _body_fields(
         }:
             return refuse("the baseline request body is not UTF-8")
     if location == "form_body":
+        if _stray_percent(text):
+            # Kept literally by parse_qsl but written back as %25: a sibling would change.
+            return refuse("the baseline request body is not a well-formed form")
         try:
             pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=True, errors="strict")
         except ValueError:

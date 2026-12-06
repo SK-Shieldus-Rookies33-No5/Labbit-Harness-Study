@@ -289,6 +289,22 @@ def test_harness_refuses_an_oracle_it_could_never_run(tmp_path: Path) -> None:
             llm_admission="review_only").close()
 
 
+def test_harness_refuses_a_post_oracle_behind_the_forward_proxy(tmp_path: Path) -> None:
+    """Contract: Harness.__init__. Behind the forward proxy an oracle POST would spend its
+    approval and be refused by the proxy (or spend an http_send approval mirrored to it). The
+    same POST approval without the proxy, and a GET approval with it, are accepted."""
+    model = ScriptedClient([])
+    post = Approval("EXPERIMENT-ORACLE-POST", TOOL, "POST", "http://127.0.0.1:9/*", max_calls=1)
+    get = Approval(REF, TOOL, "GET", "http://127.0.0.1:9/*", max_calls=1)
+    for approvals in ((post,), (get, post)):
+        with pytest.raises(ValueError, match="forward proxy"):
+            Harness(_config(tmp_path, approvals), model=model, private_oracle=SETTINGS,
+                    use_http_proxy=True)
+    Harness(_config(tmp_path, (get, post)), model=model, private_oracle=SETTINGS).close()
+    Harness(_config(tmp_path, (get,)), model=model, private_oracle=SETTINGS,
+            use_http_proxy=True).close()
+
+
 def test_closing_the_harness_stops_oracle_children_still_running(tmp_path: Path) -> None:
     approval = Approval(REF, TOOL, "GET", "http://127.0.0.1:9/*", max_calls=1)
     harness = Harness(_config(tmp_path, (approval,)), model=ScriptedClient([]),

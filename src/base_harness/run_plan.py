@@ -2120,6 +2120,14 @@ def run_experiment(
         raise ExperimentError("BOLA proxy requires --bola-operator-review-dir")
     if bola_proxy_upstream_ca_file is not None and not bola_use_http_proxy:
         raise ExperimentError("BOLA upstream CA requires --bola-use-http-proxy")
+    if (bola_use_http_proxy and cfg.oracle_settings() is not None
+            and cfg.private_oracle is not None and "POST" in cfg.private_oracle.methods):
+        # The proxy holds no approval for the oracle's POST requests: each call would spend
+        # its approval and be refused, or spend an http_send approval mirrored to the proxy.
+        raise ExperimentError(
+            f"private_tools.{PENTEST_ORACLE_TOOL}.methods POST cannot run with "
+            "--bola-use-http-proxy"
+        )
     proxy_config = None
     ca_file = None
     if bola_use_http_proxy and bola_proxy_upstream_ca_file is not None:
