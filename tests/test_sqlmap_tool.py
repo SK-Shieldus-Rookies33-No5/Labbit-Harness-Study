@@ -1003,7 +1003,8 @@ def test_blocked_or_failing_probe_responses_never_make_a_pass(tmp_path):
         assert "scanner probes received HTTP" in finding.rationale
     for status in (407, 429):
         finding = _negative(tmp_path, (status,))
-        assert finding.verdict is Verdict.REVIEW and "baseline request returned" in finding.rationale
+        assert finding.verdict is Verdict.REVIEW
+        assert "baseline request returned" in finding.rationale
     # An error-based confirmation that comes with a 500 stays a FAIL.
     confirmed = _negative(tmp_path, (500, 500), techniques=[{
         "place": "POST", "parameter": "password", "technique": "error-based",
@@ -1057,3 +1058,107 @@ def test_parameter_cannot_reach_credentials_cookies_or_sqlmap_header_aliases():
         _validate_arguments(agent, urlsplit(agent["url"]))
     header_only = dict(args, url="http://127.0.0.1:9/items", parameter="User-Agent")
     _validate_arguments(header_only, urlsplit(header_only["url"]))
+
+
+# --------------------------------------------------------------------------- final review fixes
+
+
+def test_parameter_scan_refuses_a_request_carrying_an_injection_mark(tmp_path, monkeypatch):
+    # sqlmap tests a '*' it finds in the request and ignores -p. Seen with sqlmap 1.10.11:
+    # /items?fields=*&id=1 with a vulnerable id returned "not injectable", which became PASS.
+    approval = Approval("A-1", "sqlmap_sqli_scan", "GET", "http://127.0.0.1:9/items", 1)
+    call, scans = baseline_kit(tmp_path, monkeypatch, approval)
+    direct = {"url": "http://127.0.0.1:9/items?id=1", "method": "GET", "parameter": "id",
+              "technique": "auto", "max_requests": 10}
+    for call_id, change in (
+        ("query", {"url": "http://127.0.0.1:9/items?fields=*&id=1"}),
+        ("path", {"url": "http://127.0.0.1:9/items*?id=1"}),
+        ("header", {"headers": {"Accept": "text/html, image/*"}}),
+        ("header-name", {"headers": {"X-*": "1"}}),
+        ("body", {"method": "POST", "body": "id=1&q=*", "url": "http://127.0.0.1:9/items"}),
+    ):
+        refused = call(call_id, {**direct, **change})
+        assert refused.status is ToolStatus.INVALID_ARGS, call_id
+        assert "must not contain '*'" in refused.content and refused.approval_ref == ""
+    assert scans == []
+    # Paired allow: an Accept of */* is not a mark to sqlmap, and the one approval is intact.
+    allowed = call("ok", dict(direct, headers={"Accept": "text/html, */*;q=0.8"}))
+    assert allowed.approval_ref == "A-1" and len(scans) == 1
+
+
+def test_baseline_header_named_like_a_credential_is_never_silently_dropped(
+    tmp_path, monkeypatch
+):
+    # Seen with sqlmap 1.10.11: a baseline sent with X-Auth-Token was scanned without it,
+    # the target answered 200 "please log in" to every probe, and a vulnerable id got PASS.
+    def record(*headers):
+        made = baseline_record()
+        made["request"]["headers"].extend({"name": n, "value": v} for n, v in headers)
+        return made
+
+    approval = Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 5)
+    for extra, named in (
+        (("X-Auth-Token", "recorded-token"), "x-auth-token"),
+        (("X-CSRF-Token", "recorded-csrf"), "x-csrf-token"),
+        (("X-Tenant-Pass", "[masked]"), "x-tenant-pass"),  # masked by the record's redaction
+    ):
+        call, scans = baseline_kit(tmp_path, monkeypatch, approval, record=record(extra))
+        refused = call(f"bare-{named}", BASELINE_CALL)
+        assert refused.status is ToolStatus.INVALID_ARGS and refused.approval_ref == "", named
+        assert f"credential headers ({named})" in refused.content
+        assert "recorded-" not in refused.content and scans == []
+        # A fresh call id each round: the artifact directory of a call id is used once.
+        restated = call(f"restated-{named}", dict(BASELINE_CALL, headers={extra[0]: "typed"}))
+        assert restated.approval_ref == "A-1"
+        assert scans[0]["headers"][extra[0]] == "typed"
+    # Paired allow: an ordinary header the host does not carry (X-Trace) needs no restating,
+    # and a carried header that holds a '*' mark is left out instead of refusing the call.
+    made = record(("X-Tenant", "5"))
+    made["request"]["headers"][1] = {"name": "Accept", "value": "text/html, image/*"}
+    call, scans = baseline_kit(tmp_path, monkeypatch, approval, record=made)
+    assert call("plain", BASELINE_CALL).approval_ref == "A-1"
+    assert scans[0]["headers"] == {"Content-Type": "application/json"}
+
+
+def test_an_unusable_auth_context_spends_no_approval(tmp_path, monkeypatch):
+    approval = Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 1)
+    auth = AuthContextStore()
+    auth.register("ctx", origin="http://127.0.0.1:9", headers={"Authorization": "Bearer t"})
+    for store in (auth, None):
+        call, scans = baseline_kit(tmp_path, monkeypatch, approval, auth=store)
+        refused = call("unknown", dict(BASELINE_CALL, auth_context_id="secret-looking-name"))
+        assert refused.status is ToolStatus.INVALID_ARGS and refused.approval_ref == ""
+        assert "does not name an auth context" in refused.content
+        assert "secret-looking-name" not in refused.content and scans == []
+    # Paired allow: the registered context goes through and uses the one approval.
+    call, scans = baseline_kit(tmp_path, monkeypatch, approval, auth=auth)
+    assert call("known", dict(BASELINE_CALL, auth_context_id="ctx")).approval_ref == "A-1"
+    assert scans[0]["headers"]["Authorization"] == "Bearer t"
+
+
+def test_every_sqlmap_header_alias_is_refused_as_a_parameter():
+    # USER_AGENT_ALIASES and REFERER_ALIASES of sqlmap: -p useragent / -p referrer also test
+    # the User-Agent / Referer header, beside the query field of that name.
+    url = "http://127.0.0.1:9/items?ua=1&useragent=1&ref=1&referrer=1&id=1"
+    args = dict(ARGS, method="GET", body="", url=url, headers={"Referer": "http://a/"})
+    for alias in ("ua", "useragent", "UserAgent", "ref", "referrer"):
+        with pytest.raises(ValueError, match="sqlmap header alias"):
+            _validate_arguments(dict(args, parameter=alias), urlsplit(url))
+    _validate_arguments(dict(args, parameter="id"), urlsplit(url))
+    _validate_arguments(dict(args, parameter="Referer"), urlsplit(url))
+
+
+def test_path_segment_scan_is_confined_to_the_uri_place(tmp_path):
+    # Without -p sqlmap also tests every body field (seen with sqlmap 1.10.11 on a POST with
+    # a form or JSON body), so a path-segment scan is limited to the URI place.
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=recording_scanner(tmp_path),
+        artifact_root=tmp_path / "artifacts",
+    )
+    posted = dict(PATH_ARGS, method="POST", body="note=hello&x=2")
+    tool.handler(posted, ToolContext("run", "path", timeout_s=3))
+    argv = seen(tmp_path)["argv"]
+    assert "--param-filter=URI" in argv and "-p" not in argv
+    tool.handler(ARGS, ToolContext("run", "parameter", timeout_s=3))
+    argv = seen(tmp_path)["argv"]
+    assert "-p" in argv and not any(option.startswith("--param-filter") for option in argv)

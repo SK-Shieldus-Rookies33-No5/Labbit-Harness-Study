@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
+from base_harness.redaction import is_sensitive_name
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import SCHEMA_VERSION, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
@@ -62,7 +63,8 @@ _BASELINE_HEADERS = (
 _RECORD_MASKS = (_MASK, "[redacted]")
 # sqlmap -p aliases that select a header place (lib/core/settings.py USER_AGENT_ALIASES,
 # REFERER_ALIASES): `-p ua` would inject into User-Agent besides any query field named `ua`.
-_SQLMAP_HEADER_ALIASES = frozenset({"ua", "ref"})
+# The real header names (`user-agent`, `referer`) stay testable and are counted as headers.
+_SQLMAP_HEADER_ALIASES = frozenset({"ua", "useragent", "ref", "referrer"})
 # Responses that mean the scanner did not exercise the input: unauthenticated, forbidden,
 # proxy-auth, rate-limited. 5xx is handled alongside (a server or gateway failure).
 _BLOCKED_STATUSES = frozenset({401, 403, 407, 429})
@@ -92,7 +94,13 @@ def sqlmap_scan_tool(
         raise ValueError("max_request_cap must be positive")
 
     def resolve(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
-        return _resolve_request(store, arguments, context)
+        resolved = _resolve_request(store, arguments, context)
+        # An auth context the handler could not inject must not cost an approval. The id is
+        # not echoed: a free-form context name can itself be a credential.
+        context_id = resolved.get("auth_context_id")
+        if context_id is not None and (auth_store is None or not auth_store.exists(context_id)):
+            raise ValueError("auth_context_id does not name an auth context of this run")
+        return resolved
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         # The gateway may send traffic even if the HAR is absent or unparsable.
@@ -307,6 +315,8 @@ def _resolve_request(
             and _HEADER_NAME.fullmatch(name)
             and not any(char in value for char in "\r\n\x00")
             and not any(mask in value for mask in _RECORD_MASKS)
+            # A `*` would become a second injection point (an Accept of `image/*`).
+            and "*" not in value.replace("*/*", "")
         ):
             carried[name] = value
             taken.add(lowered)
@@ -338,7 +348,7 @@ def _require_baseline_credentials(
     credentials = {
         str(item.get("name", "")).lower()
         for item in (recorded_headers if isinstance(recorded_headers, list) else [])
-        if isinstance(item, dict) and str(item.get("name", "")).lower() in _SECRET_HEADERS
+        if isinstance(item, dict) and _credential_header(item)
     }
     missing = sorted(credentials - given_headers)
     if missing:
@@ -346,6 +356,21 @@ def _require_baseline_credentials(
             f"the baseline carried credential headers ({', '.join(missing)}) that are never "
             "copied from the record; pass auth_context_id or those headers explicitly"
         )
+
+
+def _credential_header(item: dict[str, Any]) -> bool:
+    """A recorded request header the scan must not silently lose: a standard credential
+    header, one named like a credential (`X-Auth-Token`, `X-CSRF-Token`), or one whose value
+    the record's redaction masked. The headers the host carries itself are not credentials."""
+    name, value = str(item.get("name", "")), str(item.get("value", ""))
+    lowered = name.lower()
+    if lowered in _BASELINE_HEADERS:
+        return False
+    return (
+        lowered in _SECRET_HEADERS
+        or is_sensitive_name(name)
+        or any(mask in value for mask in _RECORD_MASKS)
+    )
 
 
 class _ScanResult:
@@ -433,8 +458,13 @@ def _run_scan(
                 "-r",
                 str(request_path),
                 # A path-segment scan has no -p: the `*` marker in the request line is the
-                # only injection point.
-                *(["-p", arguments["parameter"]] if segment_index is None else []),
+                # only injection point. Without -p sqlmap would also test every body field,
+                # so the scan is confined to the URI place.
+                *(
+                    ["-p", arguments["parameter"]]
+                    if segment_index is None
+                    else ["--param-filter=URI"]
+                ),
                 f"--technique={_technique_letters(arguments['technique'])}",
                 f"--level={arguments.get('level', 1)}",
                 "--risk=1",
@@ -875,10 +905,17 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
         if lowered in _UNTESTABLE_HEADERS or lowered in _SQLMAP_HEADER_ALIASES:
             raise ValueError(
                 "parameter must not name a credential or gateway-owned header or a sqlmap "
-                "header alias (ua, ref)"
+                "header alias (ua, useragent, ref, referrer)"
             )
         if lowered in _cookie_names(headers):
             raise ValueError("parameter must not name a cookie; cookies are not scanned")
+        # With a `*` anywhere in the request sqlmap tests that mark and ignores -p, so the
+        # named parameter would go untested and a clean result would say nothing about it.
+        _refuse_injection_marks(
+            arguments,
+            "the request must not contain '*': sqlmap would test that mark instead of the "
+            "named parameter; write it as %2A or leave that header out",
+        )
     if arguments.get("technique") not in _TECHNIQUES:
         raise ValueError(f"technique must be one of {', '.join(sorted(_TECHNIQUES))}")
     ca_bundle = arguments.get("ca_bundle", "")
@@ -905,11 +942,20 @@ def _validate_path_segment(arguments: dict[str, Any], parts: Any, index: Any) ->
             "a path-segment scan needs a URL path without dot segments or encoded separators"
         )
     # sqlmap treats every `*` as an injection point; only the one the host places may exist.
-    marked = [arguments["url"], arguments.get("body", "")] + [
-        value.replace("*/*", "") for value in arguments.get("headers", {}).values()
+    _refuse_injection_marks(
+        arguments, "a path-segment scan request must not contain '*' of its own"
+    )
+
+
+def _refuse_injection_marks(arguments: dict[str, Any], message: str) -> None:
+    """Refuse a request that carries sqlmap's custom injection mark (`*`) in its URL, body,
+    a header name or a header value. `*/*` in a header value is not a mark to sqlmap."""
+    headers = arguments.get("headers", {})
+    marked = [arguments["url"], arguments.get("body", ""), *headers] + [
+        value.replace("*/*", "") for value in headers.values()
     ]
     if any("*" in value for value in marked):
-        raise ValueError("a path-segment scan request must not contain '*' of its own")
+        raise ValueError(message)
 
 
 def _parameter_occurrences(arguments: dict[str, Any], parameter: str) -> int:
