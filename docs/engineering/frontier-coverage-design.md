@@ -1,5 +1,6 @@
 # Evidence coverage for recorded web assessments
 작성 일시: 2026-12-06 21:14 KST (UTC+09:00)
+수정 일시: 2026-12-06 21:46 KST (UTC+09:00)
 
 The review answers “Which routes mentioned in this closed archive have baseline or assessment evidence?” Its denominator is the observed inventory in the configured target origin. The total number of routes in the application is unknown.
 
@@ -24,7 +25,9 @@ The projection retains a run-scoped traffic sequence, public record digest, extr
 
 The observation key includes node, sequence, event and source location. Replaying it with a different payload fails the transaction. A SQLite savepoint covers each input batch. The `coverage` view gives each identity one state, using recorded sequence order for blocks and visits. Checked, out-of-scope, non-applicable, ever-blocked and unknown-context counts can overlap. The view flags mixed dispositions. Checked observations carry an item reference and method. A single assessed template cannot establish coverage of every parameter or literal value. The archive reader brings in individually cited contract checks. Out-of-scope and non-applicable require explicit evidence at the reducer boundary. Generic skips and HTTP failures supply neither disposition.
 
-Origin normalization lowers host casing and removes default ports. Paths preserve casing and encoded separators. Query values and pagination parameters are excluded from identity. Recognized hash routes preserve the document path and route. Declared OpenAPI path templates take precedence within the method and context. Whole-segment placeholders become `{id}`. Otherwise, numeric, UUID and 32/40/64-digit hexadecimal segments are grouped immediately after the literal API collection names `items`, `records`, `objects`, `orders` and `users`. Other positions retain their literal path. Ambiguous declarations have a separate counter.
+Origin normalization lowers host casing and removes default ports. Paths preserve casing and encoded separators. Query values and pagination parameters are excluded from identity. Recognized hash routes preserve the document path and route. Declared OpenAPI path templates take precedence within the method and context. Whole-segment placeholders become `{id}`. Otherwise, UUID and 32/40/64-digit hexadecimal segments become `{id}` at any position in every kind, and bare numeric segments are grouped only immediately after the literal API collection names `items`, `records`, `objects`, `orders` and `users`. Other positions retain their literal path. Ambiguous declarations have a separate counter.
+
+A path segment that is a sensitive *name* (`auth`, `token`, `session`, `password`) is a route name and stays in the inventory. A segment shaped like a credential *value* rejects the whole reference: a JWT prefix, a piece of 16 or more characters mixing letters and digits that is not a grouped identifier, or a segment after a sensitive name that is neither a plain lowercase word nor a grouped identifier. Earlier, every sensitive-name segment was rejected, which removed `/api/auth/*` from the inventory while JWT path segments were kept.
 
 ## 3. Passive sources
 
@@ -34,7 +37,7 @@ Origin normalization lowers host casing and removes default ports. Paths preserv
 | Archived HTML | Anchors, script citations and GET/POST forms with names of associated controls. Explicit form ownership overrides nesting and can refer to a later form. Documents with an explicit base or ambiguous nested forms are skipped. |
 | Archived JavaScript | A bounded subset of literal fetch calls and static hash-route properties. A hash route is resolved against a citing document. Recognized unsupported expressions increment a counter. A script citation without captured bytes stays unavailable. |
 
-The pure adapters reuse the existing endpoint parser, URL checks, API inventory checks and JavaScript lexer. Each reference is resolved and checked against its document origin. Body extraction requires complete captured text, with a limit of 65,536 characters. Unavailable, redacted and truncated bodies have separate counters. The parser does not execute JavaScript or fetch resources. An unfamiliar framework, transport or shell can escape recognition. The in-memory identity and citation sets grow with the archive.
+The pure adapters reuse the existing endpoint parser, URL checks, API inventory checks and JavaScript lexer. Each reference is resolved and checked against its document origin. Body extraction requires complete captured text, with a limit of 65,536 characters. Unavailable, redacted and truncated bodies have separate counters and are not parsed. A captured body in which the traffic writer masked individual values (`[masked]`, `[redacted]`, `[path]`) is still parsed and counted under `masked_value_body`; a reference that contains a marker is rejected on its own. In the archived bank run, 33 JSON responses carried one masked field each and were previously discarded whole. The parser does not execute JavaScript or fetch resources. An unfamiliar framework, transport or shell can escape recognition. The in-memory identity and citation sets grow with the archive.
 
 ## 4. Coverage at termination
 

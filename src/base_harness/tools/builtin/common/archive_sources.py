@@ -24,6 +24,41 @@ class Reference:
 LIMIT = 65536
 MARKERS = ("[masked]", "[redacted]", "[path]")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+# Object identifiers that the report layer groups into "{id}" before anything is stored.
+_IDENTIFIER = re.compile(
+    r"[0-9]+|[a-fA-F0-9]{32}|[a-fA-F0-9]{40}|[a-fA-F0-9]{64}|"
+    r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"
+)
+_JWT = re.compile(r"eyJ[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_=-]*)?")
+_SLUG = re.compile(r"[a-z]{1,32}(?:[-_][a-z]{1,32}){0,4}")
+
+
+def _credential_shaped(segment, after_sensitive_name):
+    """A path segment that may carry a credential value rather than name a route.
+
+    A sensitive *name* such as `auth` or `token` is a route name and stays. A value is
+    refused when it looks like a JWT or a long mixed letter/digit token, or when it follows a
+    sensitive name without being a plain lowercase word or an identifier grouped later.
+    """
+    if _IDENTIFIER.fullmatch(segment):
+        return False
+    if _JWT.match(segment):
+        return True
+    if any(
+        len(piece) >= 16 and re.search(r"[0-9]", piece) and re.search(r"[A-Za-z]", piece)
+        for piece in re.split(r"[-_.~+]", segment)
+    ):
+        return True
+    return after_sensitive_name and not _SLUG.fullmatch(segment)
+
+
+def _unsafe_segments(segments):
+    after_sensitive = False
+    for segment in segments:
+        if segment in {".", ".."} or _credential_shaped(segment, after_sensitive):
+            return True
+        after_sensitive = is_sensitive_name(segment)
+    return False
 
 
 def parameter_names(url):
@@ -57,7 +92,7 @@ def safe_reference(raw, base):
     if (
         any(m in decoded.lower() for m in MARKERS)
         or re.search(r"[\x00-\x20\x7f\\;=?@]", decoded)
-        or any(s in {".", ".."} or is_sensitive_name(s) for s in decoded.split("/") if s)
+        or _unsafe_segments([s for s in re.split(r"[/#!]", decoded) if s])
     ):
         return None
     return absolute
@@ -68,11 +103,7 @@ def archived_body(response):
     if not isinstance(body, dict):
         return None, "unavailable_body"
     value = body.get("text")
-    if (
-        body.get("state") == "redacted"
-        or body.get("redacted")
-        or (isinstance(value, str) and any(m in value[:LIMIT].lower() for m in MARKERS))
-    ):
+    if body.get("state") == "redacted" or body.get("redacted"):
         return None, "redacted_body"
     if body.get("truncated") or isinstance(value, str) and len(value) > LIMIT:
         return None, "truncated_body"
@@ -82,6 +113,10 @@ def archived_body(response):
         or not isinstance(value, str)
     ):
         return None, "unavailable_body"
+    # A masked field value does not hide the document's structure. References that contain a
+    # marker are refused one by one in safe_reference, so the rest of the body stays usable.
+    if any(m in value.lower() for m in MARKERS):
+        return value, "masked_value_body"
     return value, None
 
 

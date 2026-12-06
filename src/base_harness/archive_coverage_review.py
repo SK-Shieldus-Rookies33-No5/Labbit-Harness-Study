@@ -20,6 +20,7 @@ from base_harness.redaction import MASK, public_record_digest
 from base_harness.report.approval_revision_read import read_verified_approval_revision
 from base_harness.report.archive_coverage import (
     METHODS,
+    VARIABLE,
     Node,
     Observation,
     Projection,
@@ -280,6 +281,13 @@ def _normalized_observations(observations, forms, declarations, skipped):
         ):
             result.append(replace(obs, node=replace(node, kind="form_action")))
         matches = set()
+        # UUID and 32/40/64-digit hexadecimal segments are object identifiers at any position;
+        # bare numbers stay literal except after a known collection name below.
+        opaque = [
+            i
+            for i, segment in enumerate(node.path_template.split("/"))
+            if segment and not segment.isdigit() and VARIABLE.fullmatch(segment)
+        ]
         if node.kind == "api_endpoint":
             for declared in declarations.get((node.auth_context_partition, node.method), ()):
                 try:
@@ -293,7 +301,11 @@ def _normalized_observations(observations, forms, declarations, skipped):
                 for i, segment in enumerate(segments)
                 if segment in {"items", "records", "objects", "orders", "users"}
             ]
-            matches.add(path_template(node.path_template, variable_positions=positions))
+            matches.add(
+                path_template(node.path_template, variable_positions=sorted({*positions, *opaque}))
+            )
+        if not matches and opaque:
+            matches.add(path_template(node.path_template, variable_positions=opaque))
         if len(matches) == 1:
             obs = replace(obs, node=replace(node, path_template=matches.pop()))
         elif matches:

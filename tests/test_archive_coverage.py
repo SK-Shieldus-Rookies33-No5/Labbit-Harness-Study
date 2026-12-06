@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from dataclasses import replace
 
@@ -143,7 +144,14 @@ def test_detached_archive_evidence(tmp_path):
         ("/api/items?page=1", "application/json", '{"href":"/api/next?token=SECRET"}', {}),
         ("/api/items?page=2", "application/json", "{}", {}),
         ("/partial", "text/html", '<a href="/truncated">x</a>', {"truncated": True}),
-        ("/masked", "text/html", '<a href="/redact">[masked]</a>', {}),
+        ("/masked", "text/html", '<a href="/redact">x</a>', {"redacted": True}),
+        (
+            "/partly",
+            "text/html",
+            '<a href="/kept">[masked]</a><a href="/x/[masked]">y</a>'
+            '<a href="/v/eyJhbGciOi.e30.s">j</a>',
+            {},
+        ),
         ("/nobody", "text/html", "", {"state": "missing"}),
     ]
     with TrafficStore(archive.path) as traffic:
@@ -195,10 +203,10 @@ def test_detached_archive_evidence(tmp_path):
         "scope": "observed archive inventory",
         "stop_reason": "max_rounds",
         "evidence": "available",
-        "observations": 10,
-        "states": {"discovered": 7, "visited": 1, "assessed": 0, "blocked": 0},
+        "observations": 12,
+        "states": {"discovered": 8, "visited": 2, "assessed": 0, "blocked": 0},
         "counts": {
-            "unknown_context": 8,
+            "unknown_context": 10,
             "blocked": 0,
             "checked": 0,
             "out_of_scope": 0,
@@ -209,13 +217,21 @@ def test_detached_archive_evidence(tmp_path):
             "unavailable_script": 1,
             "unavailable_body": 1,
             "redacted_body": 1,
+            "masked_value_body": 1,
             "truncated_body": 1,
-            "rejected_reference": 1,
+            "rejected_reference": 3,
         },
     }
     assert report == (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode()
-    for secret in (b"SECRET", b"SAMPLE", b"HIDDEN", b"password", b"elsewhere.test"):
+    for secret in (b"SECRET", b"SAMPLE", b"HIDDEN", b"password", b"elsewhere.test", b"eyJ"):
         assert secret not in report and secret not in dest.read_bytes()
+    with closing(sqlite3.connect(dest)) as db:
+        # One masked field value leaves the rest of the document usable.
+        assert db.execute("SELECT state FROM coverage WHERE path_template='/kept'").fetchall() == [
+            ("discovered",)
+        ]
+        masked = "SELECT 1 FROM node WHERE instr(path_template, '[masked]')"
+        assert not db.execute(masked).fetchall()
     assert review_archive_coverage(copied, tmp_path / "again", cfg) == report
     with pytest.raises(FileExistsError):
         review_archive_coverage(copied, dest, cfg)
@@ -426,3 +442,55 @@ def test_closed_archive_partitions_templates_and_later_response(tmp_path):
             ("/schema", "GET", "visited", 1),
         ]
     assert b"alice" not in dest.read_bytes()
+
+
+def test_route_names_stay_and_credential_shaped_segments_are_refused():
+    """Regression: '/api/auth/*' vanished as an unusable record; a JWT path segment was kept."""
+    from base_harness.tools.builtin.common.archive_sources import safe_reference
+
+    base = "https://example.test/"
+    for kept in (
+        "/api/auth/login",
+        "/api/auth/challenge",
+        "/api/users/password",
+        "/api/token/refresh",
+        "/api/session/e664180b-bf44-4d2d-a10d-ba91826f94a1",
+        "/#/auth/login",
+    ):
+        assert safe_reference(kept, base) == "https://example.test" + kept
+    for refused in (
+        "/verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+        "/reset/AbCdEf0123456789XyZ",
+        "/api/session/AbCdEf01",
+        "/#/token/Zx81kQ",
+        "/files/[masked]/x",
+    ):
+        assert safe_reference(refused, base) is None, refused
+
+
+def test_opaque_identifiers_group_at_any_position():
+    from base_harness.archive_coverage_review import _normalized_observations
+
+    uuid = "e664180b-bf44-4d2d-a10d-ba91826f94a1"
+    cases = [
+        ("api_endpoint", f"/api/accounts/{uuid}", "/api/accounts/{id}"),
+        ("page_route", f"/accounts/{uuid}/edit", "/accounts/{id}/edit"),
+        ("page_route", f"/files/{'a' * 40}", "/files/{id}"),
+        ("api_endpoint", "/api/accounts/42", "/api/accounts/42"),
+        ("api_endpoint", "/api/users/42/orders/7", "/api/users/{id}/orders/{id}"),
+        ("page_route", "/users/42", "/users/42"),
+        ("page_route", "/v2/2000/7", "/v2/2000/7"),
+    ]
+    skipped = Counter()
+    observations = [
+        Observation(
+            Node("run", 0, "anonymous", "https://example.test", kind, "GET", path),
+            1,
+            "discovered",
+            "http",
+        )
+        for kind, path, _ in cases
+    ]
+    result = _normalized_observations(observations, set(), {}, skipped)
+    assert [obs.node.path_template for obs in result] == [expected for *_, expected in cases]
+    assert not skipped
