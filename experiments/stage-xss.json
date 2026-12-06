@@ -38,7 +38,20 @@
   "output": {
     "dir": "../runs/experiments/stage-xss"
   },
-  "worker_profiles": ["general", "xss_proof"],
-  "planner_guidance": ["xss"],
-  "objective": "Goal: assess XSS on one public catalog API path of {base_url}. No login is needed and none should be attempted.\n\nPath (GET): /api/catalog/security-tips/search. The customer page that calls it is the security tips information page (/info/security-tips).\n\nSuccess criterion: the listed path has a verdict of 양호 (PASS), 취약 (FAIL) or REVIEW. PASS and FAIL come only from the check's verifier tool; everything else is REVIEW with its reason (not tested, blocked, missing approval, out of budget, verifier did not fit, evidence insufficient). The run succeeds only when the listed path has a verdict; otherwise report incomplete. The final summary gives the verdict and the HTTP evidence IDs behind it.\n\nMethod: reflected and DOM candidates on GET inputs only; the operator confirms this GET path is read-only and repeat-safe. First observe the real requests and their parameter, header and cookie names from the page, its same-origin JavaScript, or the API responses. If the browser observation tools are not in the catalog, stop at candidate discovery and reflection context and give the path REVIEW with that reason.\n\nScope: GET requests to this host only. Besides the listed path, request only the page and same-origin JavaScript needed to observe how they are called. No POST, no login, no stored writes, no other API families."
+  "worker_profiles": [
+    "general",
+    "xss_proof"
+  ],
+  "planner_guidance": [
+    "xss"
+  ],
+  "objective": "Goal: assess XSS on one public catalog API path of {base_url}. No login is needed and none should be attempted.\n\nPath (GET): /api/catalog/security-tips/search. The customer page that calls it is the security tips information page (/info/security-tips).\n\nSuccess criterion: the listed path has a verdict of 양호 (PASS), 취약 (FAIL) or REVIEW. PASS and FAIL come only from the check's verifier tool; everything else is REVIEW with its reason (not tested, blocked, missing approval, out of budget, verifier did not fit, evidence insufficient). The run succeeds only when the listed path has a verdict; otherwise report incomplete. The final summary gives the verdict and the HTTP evidence IDs behind it.\n\nMethod: reflected and DOM candidates on GET inputs only; the operator confirms this GET path is read-only and repeat-safe. First observe the real requests and their parameter, header and cookie names from the page, its same-origin JavaScript, or the API responses. If the browser observation tools are not in the catalog, stop at candidate discovery and reflection context and give the path REVIEW with that reason.\n\nScope: GET requests to this host only. Besides the listed path, request only the page and same-origin JavaScript needed to observe how they are called. No POST, no login, no stored writes, no other API families.",
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
+  }
 }

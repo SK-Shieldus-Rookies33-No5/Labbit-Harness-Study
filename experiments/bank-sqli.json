@@ -1,8 +1,14 @@
 {
   "schema_version": "experiment-1",
   "name": "bank-sqli",
-  "worker_profiles": ["general", "sqli_proof", "sqli_exposure"],
-  "planner_guidance": ["sqli"],
+  "worker_profiles": [
+    "general",
+    "sqli_proof",
+    "sqli_exposure"
+  ],
+  "planner_guidance": [
+    "sqli"
+  ],
   "objective": "Goal: run the configured read-only input-validation review on the test environment {base_url}, using only bank.ctype.cloud.\n\nDone when: every observed candidate input has a verifier verdict or a recorded reason it was not checked; otherwise report incomplete and list what was not checked.\n\nLogin: authenticate before running any endpoint verification checks. Test account: ID={{ENV:BANK_SQLI_TEST_ID}}, log in with credential_id sqli. A prior run observed that the second tab, button[role=tab]:nth-of-type(2), revealed the login inputs while no activation showed zero inputs; confirm this again before using it as form_activation_selector. The account locks after five failed logins: request the login POST permission with room for one corrected retry, retry at most once with corrected selectors, never repeat a failed call unchanged, and do not change the password. Continue only after browser_login returns authenticated=true and an auth_context_id, and pass that ID in every authenticated request, including those of later workers. If login stays unsuccessful, mark the authenticated assessment incomplete and report the exact failure stage.\n\nDiscovery: follow only observed same-origin links or API references and identify real requests that each carry one candidate input. Do not guess endpoints, parameters, credentials, or backend details.\n\nVerification: if no built-in verifier profile fits an observed repeat-safe candidate, the sqli_proof worker may run its configured private verifier tool (sqlmap_sqli_scan) once on the observed method and parameter in bounded read-only mode; never extract bulk records.\n\nScope context: post-finding exposure review is in scope once a confirmed verifier defect is evidenced; assign it as a separate sqli_exposure task for the same input and authorization context.",
   "target": {
     "base_url": "https://bank.ctype.cloud/",
@@ -53,5 +59,13 @@
       ],
       "max_calls": 1
     }
+  },
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
   }
 }

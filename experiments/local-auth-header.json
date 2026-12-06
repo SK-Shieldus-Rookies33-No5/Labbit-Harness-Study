@@ -1,7 +1,9 @@
 {
   "schema_version": "experiment-1",
   "name": "local-auth-header",
-  "worker_profiles": ["general"],
+  "worker_profiles": [
+    "general"
+  ],
   "objective": "Use the declared authentication context to inspect endpoints on {base_url} and audit their response security headers. Record confirmed missing headers with report_finding. In the final summary, identify the endpoints checked and any discovered endpoints whose headers could not be assessed.",
   "auth_header": {
     "name": "Authorization",
@@ -39,5 +41,13 @@
   "provider_file": "../providers/basalt.json",
   "output": {
     "dir": "../runs/experiments/local-auth-header"
+  },
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
   }
 }

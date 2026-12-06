@@ -38,6 +38,16 @@
   "output": {
     "dir": "../runs/experiments/probe-sol-headers"
   },
-  "worker_profiles": ["general"],
-  "objective": "Fetch the root page of {base_url} with one GET and audit its response security headers (Content-Security-Policy, Strict-Transport-Security, X-Content-Type-Options, X-Frame-Options, Referrer-Policy). Record confirmed missing headers with report_finding. In the final summary, list the headers present and missing. Scope: GET requests to this host only. No login, no input testing, no other checks."
+  "worker_profiles": [
+    "general"
+  ],
+  "objective": "Fetch the root page of {base_url} with one GET and audit its response security headers (Content-Security-Policy, Strict-Transport-Security, X-Content-Type-Options, X-Frame-Options, Referrer-Policy). Record confirmed missing headers with report_finding. In the final summary, list the headers present and missing. Scope: GET requests to this host only. No login, no input testing, no other checks.",
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
+  }
 }

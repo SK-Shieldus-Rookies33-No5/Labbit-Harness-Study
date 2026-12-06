@@ -2,8 +2,13 @@
   "schema_version": "experiment-1",
   "name": "bank-file-download",
   "auto_criteria": true,
-  "worker_profiles": ["general", "file_download_proof"],
-  "planner_guidance": ["file_download"],
+  "worker_profiles": [
+    "general",
+    "file_download_proof"
+  ],
+  "planner_guidance": [
+    "file_download"
+  ],
   "objective": "Goal: on the test environment {base_url}, find the board pages and their attachment download links, then run the configured read-only path-validation check on one observed attachment download.\n\nDone when: one observed attachment has a verdict from file_download_verify, or every observed board has been explored and no attachment exists. Otherwise mark the objective incomplete and name the board or attachment that was not covered.\n\nFinding entry points: start with a GET of the root page. Request only URLs that appear in observed responses, in the rendered page's navigation, or in route and API definitions inside same-origin JavaScript; a route or API path string found in a JavaScript bundle counts as observed. Search large JavaScript bodies for route, board, attachment and API patterns instead of reading them in order. If static responses show no navigation, inspect the rendered page and its menu. Confirm each candidate endpoint by requesting it. Do not invent board paths, API names, query parameters or login selectors that no evidence supports.\n\nIf blocked: end discovery as incomplete only after the root HTML, the rendered navigation and the same-origin bundles have all been checked, and list what was checked. If a worker reaches max_steps or max_tool_calls, read its partial results and assign only the remaining work to a new intent; do not restart completed discovery or repeat an identical blocked call.\n\nLogin: if a board needs authentication, find the login route, inspect the rendered form and the login POST endpoint without submitting credentials, request approval for that exact POST URL, then call browser_login with the observed selectors and continue with the returned auth_context_id. Test account: log in as test2 with credential_id test2. The account locks after five failed logins: retry at most once with corrected selectors, never repeat a failed call unchanged, and do not change the password.\n\nVerification: when a real downloadable attachment is found, assign one worker http_request, file_download_find_candidates, file_download_plan and file_download_verify; prefer a filename-shaped input and run the configured bounded probes and the restoring normal request with HTTP IDs from that same worker.\n\nScope: use only this host. Send no state-changing request other than the approved login POST. Do not request guessed private files, system files outside the configured probes, or unrelated users' attachments.\n\nReporting: record exact HTTP evidence IDs, request and response differences, and authentication or discovery gaps. Report REVIEW unless the dedicated verifier produces a supported verdict; do not infer PASS or FAIL from status codes alone. Separate completed probes from untested candidates in the final summary.",
   "file_download": {
     "target_path": "/etc/passwd",
@@ -48,5 +53,13 @@
   "provider_file": "../providers/openai-gpt-6-luna.json",
   "output": {
     "dir": "../runs/experiments/bank-file-download"
+  },
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
   }
 }

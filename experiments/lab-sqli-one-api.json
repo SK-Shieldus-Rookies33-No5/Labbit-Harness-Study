@@ -42,7 +42,20 @@
   "output": {
     "dir": "../runs/experiments/lab-sqli-one-api"
   },
-  "worker_profiles": ["general", "sqli_proof"],
-  "planner_guidance": ["sqli"],
-  "objective": "Goal: run the configured read-only input-validation check on one public catalog API path of the test environment {base_url}. No login is needed and none should be attempted.\n\nPath (GET): /api/catalog/branches/items. The page that calls it is the branches information page (/info/branches).\n\nSuccess criterion: the listed path has a verdict of 양호 (PASS), 취약 (FAIL) or REVIEW. PASS and FAIL come only from the harness's built-in verifier tool; everything else is REVIEW with its reason (not tested, blocked, missing approval, out of budget, verifier did not fit, evidence insufficient). The run succeeds only when the path has a verdict; otherwise report incomplete. The final summary gives the verdict and the HTTP evidence IDs behind it.\n\nMethod: no source files are attached to this run, so note in the summary that source review is not applicable. This public catalog GET endpoint is confirmed to be read-only and repeat-safe, and live HTTP observation plus the harness's built-in verifier check are assigned and permitted for it. First observe the real request and its parameter, header and cookie names from /info/branches, its same-origin JavaScript, or a normal API response; then run the matching built-in verifier tool only on the observed inputs. Do not guess unlisted parameters or backend details.\n\nScope: GET requests to this host only. Besides /api/catalog/branches/items, request only /info/branches and the same-origin JavaScript needed to observe how it is called. No POST, no login, no other API families."
+  "worker_profiles": [
+    "general",
+    "sqli_proof"
+  ],
+  "planner_guidance": [
+    "sqli"
+  ],
+  "objective": "Goal: run the configured read-only input-validation check on one public catalog API path of the test environment {base_url}. No login is needed and none should be attempted.\n\nPath (GET): /api/catalog/branches/items. The page that calls it is the branches information page (/info/branches).\n\nSuccess criterion: the listed path has a verdict of 양호 (PASS), 취약 (FAIL) or REVIEW. PASS and FAIL come only from the harness's built-in verifier tool; everything else is REVIEW with its reason (not tested, blocked, missing approval, out of budget, verifier did not fit, evidence insufficient). The run succeeds only when the path has a verdict; otherwise report incomplete. The final summary gives the verdict and the HTTP evidence IDs behind it.\n\nMethod: no source files are attached to this run, so note in the summary that source review is not applicable. This public catalog GET endpoint is confirmed to be read-only and repeat-safe, and live HTTP observation plus the harness's built-in verifier check are assigned and permitted for it. First observe the real request and its parameter, header and cookie names from /info/branches, its same-origin JavaScript, or a normal API response; then run the matching built-in verifier tool only on the observed inputs. Do not guess unlisted parameters or backend details.\n\nScope: GET requests to this host only. Besides /api/catalog/branches/items, request only /info/branches and the same-origin JavaScript needed to observe how it is called. No POST, no login, no other API families.",
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
+  }
 }
