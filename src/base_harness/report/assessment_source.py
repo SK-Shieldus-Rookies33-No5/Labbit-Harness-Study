@@ -101,9 +101,10 @@ class AssessmentSource:
     unfinished: tuple[str, ...]
     evidence: tuple[AssessmentSourceEvidence, ...]
     omitted_kinds: tuple[str, ...]
-    # Coverage runs only: unfinished coverage items (unit or gap IDs of a verifiable ledger,
-    # the generic `coverage:coverage_<check>:unverified` marker, legacy BOLA intent IDs) and
-    # file-download work, kept apart from `unfinished`, which stays the required_work keys.
+    # Unfinished coverage items (unit or gap IDs of a verifiable ledger, the generic
+    # `coverage:coverage_<check>:unverified` marker, and the record-backed BOLA intent IDs of a
+    # run without the bola ledger, declared or not) and file-download work, kept apart from
+    # `unfinished`, which stays the required_work keys.
     coverage_unfinished: tuple[str, ...] = ()
     file_download_unfinished: tuple[str, ...] = ()
     # Checks whose individual item IDs were replaced by the generic marker because the receipt
@@ -438,6 +439,23 @@ def _download_items(decision, criteria, records):
     return tuple(fu)
 
 
+def _legacy_bola_items(supplied, declarations, records):
+    """Split a run without a coverage_ledger rule: (engine BOLA items, remaining unfinished).
+
+    Such a run's settlement writes no `coverage_unfinished` key, yet the engine still settles
+    the open items of a guidance-selected BOLA assessment into `unfinished`. An item is one of
+    them only when it is not a declared required_work key and an incomplete-work record of the
+    same report carries it under one of the engine's BOLA reasons. Everything else stays in
+    the list, where the required_work check refuses any ID it does not know."""
+    _require(isinstance(supplied, list) and all(_text(item) for item in supplied))
+    backed = {
+        record["intent_id"] for record in records
+        if isinstance(record.get("reason"), str) and record["reason"] in _LEGACY_BOLA_REASONS
+    }
+    legacy = {item for item in supplied if item not in declarations and item in backed}
+    return tuple(sorted(legacy)), [item for item in supplied if item not in legacy]
+
+
 def _coverage(db, run, decision, criteria, ledger, records):
     """Split a coverage run's unfinished list into its sources and bind each to evidence."""
     unfinished = decision.get("unfinished", [])
@@ -753,6 +771,7 @@ def _v2(db, run, revision, head, current, with_provenance):
         if "contract" in decision:
             download = _download_items(decision, criteria, records)
             supplied = [item for item in supplied if item not in download]
+        coverage, supplied = _legacy_bola_items(supplied, declared, records)
     if ledger or "contract" in decision:
         _settlement_chain(db, run, decision, criteria_text)
     unfinished = _v2_unfinished(records, view, declared, summaries, abbreviated, supplied)

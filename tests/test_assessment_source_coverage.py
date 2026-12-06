@@ -1053,3 +1053,121 @@ def test_selected_receipt_requires_strict_integer_completed_flag_across_revision
         conn.execute("UPDATE receipts SET completed=? WHERE run=?", (bad_completed, RUN))
     for revision in (0, 1):
         _assert_invalid(bad_corr, RUN, revision)
+
+
+# --- BOLA items of a run without any coverage_ledger rule ------------------------------------
+# Contract owner: report/assessment_source.py. A guidance-selected BOLA assessment (no
+# coverage_checks) settles its open items into `unfinished` under reason coverage_unfinished and
+# writes no `coverage_unfinished` key (engine/runtime.py, settlement.settle). Observed in the
+# live run bank-full-checklist-basalt-qwen4-oracle-2f9eac8e, whose read failed before the fix.
+
+UNLEDGERED = {
+    "bola_2158a3b400a9e6ae": "bola_post_lead_review",
+    "bola_a52994e94a6d9da8": "bola_candidate_unassessed",
+    "worker-1:call_70d484875bfc4bb0a2c6adf3": "bola_inventory_unfinished",
+    "bola-inventory-partial:worker-1": "bola_inventory_partial",
+}
+
+
+def _unledgered(tmp_path, **kwargs):
+    built = build(tmp_path, [], (), coverage_unfinished=list(UNLEDGERED), **kwargs)
+    assert "coverage_unfinished" not in built.saved
+    assert built.saved["unfinished"] == sorted(UNLEDGERED)
+    assert built.saved["reason"] == "coverage_unfinished"
+    return built
+
+
+def _records(items=UNLEDGERED):
+    return [{"intent_id": item, "reason": reason} for item, reason in items.items()]
+
+
+@pytest.mark.parametrize("status,stop,required", [
+    ("failed", "planner_error", ("review",)),
+    ("completed", "planner_completed", ()),
+])
+def test_unledgered_bola_items_are_read_as_coverage_apart_from_required_work(
+    tmp_path, status, stop, required,
+):
+    built = _unledgered(tmp_path, status=status, stop=stop)
+    path = built.copy(tmp_path)
+    fullreport(path, _records())
+    before = directory_snapshot(path.parent)
+    source = _read(path, RUN, 0)
+    assert source.coverage_unfinished == tuple(sorted(UNLEDGERED))
+    assert source.unfinished == required
+    assert source.file_download_unfinished == source.contract_unfinished == ()
+    assert source.coverage_identities_unverified == ()
+    assert source.objective_outcome == ("failed" if status == "failed" else "incomplete")
+    assert directory_snapshot(path.parent) == before
+    assert read_assessment_source(
+        path, run_id=RUN, revision=0, expected_sha256=source.snapshot_sha256,
+        with_provenance=True,
+    ).coverage_unfinished == source.coverage_unfinished
+
+
+def test_unledgered_bola_item_without_a_matching_bola_record_is_refused(tmp_path):
+    built = _unledgered(tmp_path, status="failed", stop="planner_error")
+    first = next(iter(UNLEDGERED))
+    rest = {item: reason for item, reason in UNLEDGERED.items() if item != first}
+    for name, records in (
+        # The terminal receipt lists no incomplete work at all.
+        ("no-records", None),
+        ("missing", _records(rest)),
+        ("other-reason", _records(rest | {first: "budget"})),
+        ("required-reason", _records(rest | {first: "required_work_unfinished"})),
+        ("other-intent", [*_records(rest), {"intent_id": "bola_ffffffffffffffff",
+                                            "reason": UNLEDGERED[first]}]),
+    ):
+        path = built.copy(tmp_path, name)
+        if records is not None:
+            fullreport(path, records)
+        _assert_invalid(path, RUN, 0)
+
+
+@pytest.mark.parametrize("forged", [
+    "bola_ffffffffffffffff", "anything", "sqli:" + U1, "coverage:coverage_bola:unverified",
+])
+def test_unledgered_run_refuses_a_forged_unfinished_id(tmp_path, forged):
+    built = _unledgered(tmp_path, status="failed", stop="planner_error")
+    path = built.copy(tmp_path)
+    fullreport(path, _records())
+    rewrite(path, built.saved["id"], lambda body: body.update(
+        unfinished=sorted([*body["unfinished"], forged])
+    ))
+    _assert_invalid(path, RUN, 0)
+    # The same ID is accepted only with its own BOLA record: the refusal is about backing.
+    backed = built.copy(tmp_path, "backed")
+    fullreport(backed, [*_records(), {"intent_id": forged, "reason": "bola_candidate_limit"}])
+    rewrite(backed, built.saved["id"], lambda body: body.update(
+        unfinished=sorted([*body["unfinished"], forged])
+    ))
+    assert forged in _read(backed, RUN, 0).coverage_unfinished
+
+
+def test_unledgered_run_still_refuses_coverage_keys_and_an_achieved_outcome(tmp_path):
+    built = _unledgered(tmp_path)
+    for name, change in (
+        ("key", lambda body: body.update(coverage_unfinished=sorted(UNLEDGERED))),
+        ("achieved", lambda body: body.update(objective_outcome="achieved")),
+        ("complete", lambda body: body.update(
+            objective_outcome="achieved", assessment="complete",
+        )),
+    ):
+        path = built.copy(tmp_path, name)
+        fullreport(path, _records())
+        rewrite(path, built.saved["id"], change)
+        _assert_invalid(path, RUN, 0)
+
+
+def test_unledgered_required_work_key_is_not_reclassified_by_a_bola_record(tmp_path):
+    # A declared required_work key stays required work even if a BOLA record names it.
+    built = build(
+        tmp_path, [], (), status="failed", stop="planner_error", unfinished=["review"],
+        coverage_unfinished=list(UNLEDGERED),
+    )
+    assert built.saved["reason"] == "required_work_unfinished"
+    path = built.copy(tmp_path)
+    fullreport(path, [*_records(), {"intent_id": "review", "reason": "bola_candidate_limit"}])
+    source = _read(path, RUN, 0)
+    assert source.unfinished == ("review",)
+    assert source.coverage_unfinished == tuple(sorted(UNLEDGERED))
