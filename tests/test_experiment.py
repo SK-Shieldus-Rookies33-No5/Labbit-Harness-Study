@@ -1757,9 +1757,16 @@ def _load_shipped(tmp_path, filename):
     path = ROOT / "experiments" / filename
     raw = json.loads(path.read_text(encoding="utf-8"))
     if "private_tools" in raw:
-        stub = tmp_path / "sqlmap.py"
-        stub.write_text("# fixture\n", encoding="utf-8")
-        raw["private_tools"]["sqlmap_sqli_scan"]["executable"] = str(stub)
+        private = raw["private_tools"]
+        if "sqlmap_sqli_scan" in private:
+            stub = tmp_path / "sqlmap.py"
+            stub.write_text("# fixture\n", encoding="utf-8")
+            private["sqlmap_sqli_scan"]["executable"] = str(stub)
+        if "pentest_oracle" in private:
+            py_stub = tmp_path / "ptai-python"
+            py_stub.write_text("#!/bin/sh\n", encoding="utf-8")
+            py_stub.chmod(0o755)
+            private["pentest_oracle"]["python"] = str(py_stub)
         path = write(tmp_path, raw, filename)
     return raw, load_experiment(path)
 
