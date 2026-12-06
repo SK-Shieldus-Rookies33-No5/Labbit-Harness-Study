@@ -317,13 +317,37 @@ def _project_with_registry(scoped, declared_secrets):
     return project_selected_evidence(scoped.source, declared_secrets=declared_secrets)
 
 
-def project_selected_evidence(source, *, declared_secrets):
+def harvest_selected_secrets(source, *, declared_secrets):
+    """Return every secret a selection declares or exposes, or None when it cannot be read safely.
+
+    A caller that projects a selection in smaller slices passes the result as
+    `observed_secrets` so each slice is still masked with the whole selection's secrets.
+    """
+    _validate_declared_secrets(declared_secrets)
+    try:
+        transactions = tuple(
+            tx for row in source.evidence for tx in _transactions(row.kind, _decode_json(row.data))
+        )
+    except RevisionReadError:
+        raise AssessmentSourceError() from None
+    try:
+        return _secrets(transactions, declared_secrets)
+    except (ValueError, RecursionError):
+        return None
+
+
+def project_selected_evidence(source, *, declared_secrets, observed_secrets=()):
     """Mask a caller-selected revision slice and return its private output-redaction registry.
 
     Callers establish their own evidence selection. The result is private until
     their corresponding publication or disclosure gate admits individual copies.
+    `observed_secrets` are values `harvest_selected_secrets` found in a wider selection.
     """
     _validate_declared_secrets(declared_secrets)
+    if not isinstance(observed_secrets, tuple) or any(
+        type(value) is not str for value in observed_secrets
+    ):
+        raise AssessmentSecretRegistryError()
     omitted = set(source.omitted_kinds)
     try:
         candidates = tuple((row, _decode_json(row.data)) for row in source.evidence)
@@ -332,7 +356,7 @@ def project_selected_evidence(source, *, declared_secrets):
     transactions = tuple(tx for row, data in candidates for tx in _transactions(row.kind, data))
     items = []
     try:
-        secrets = _secrets(transactions, declared_secrets)
+        secrets = _secrets(transactions, (*declared_secrets, *observed_secrets))
         variants = _variants(secrets)
     except (ValueError, RecursionError):
         omitted.update(row.kind for row, _ in candidates)

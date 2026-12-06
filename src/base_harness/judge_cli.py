@@ -21,7 +21,7 @@ from .judge import MAX_HANDLES, JudgeCandidate, build_judge_packet, canonical, e
 from .model.exchanges import ExchangeCapture
 from .model.openai_compat import OpenAICompatClient
 from .redaction import mask_text, sanitize_output_text
-from .report.assessment_projection import project_selected_evidence
+from .report.assessment_projection import harvest_selected_secrets, project_selected_evidence
 from .report.assessment_source import AssessmentSourceError, read_assessment_source
 
 CAVEAT = (
@@ -70,6 +70,51 @@ def _summary_slice(data):
     return summary
 
 
+# Rows projected per call. A judged item needs a handful; a wider selection is
+# split so that no run size reaches the projection's whole-selection cap.
+_SLICE = 64
+
+
+class _ItemProjection:
+    """Project one item's evidence at a time, masked with the secrets of the whole run."""
+
+    def __init__(self, source, rows, declared):
+        self._source = replace(source, evidence=())
+        self._declared = declared
+        self._observed = harvest_selected_secrets(
+            replace(source, evidence=rows), declared_secrets=declared
+        )
+        if self._observed is None:
+            raise AssessmentSourceError()
+        self.rows = rows
+        self.registry = self._project(())[1]
+        # (private row, public copy) of each summary that survives its own projection.
+        self.summaries = tuple(
+            (row, copy)
+            for row in rows
+            if row.kind == "worker_summary"
+            for copy in self.items((row,))
+        )
+
+    def _project(self, rows):
+        projection, registry = project_selected_evidence(
+            replace(self._source, evidence=tuple(rows)),
+            declared_secrets=self._declared,
+            observed_secrets=self._observed,
+        )
+        if registry is None:
+            raise AssessmentSourceError()
+        return projection.items, registry
+
+    def items(self, rows):
+        rows = list(rows)
+        return [
+            copy
+            for start in range(0, len(rows), _SLICE)
+            for copy in self._project(rows[start : start + _SLICE])[0]
+        ]
+
+
 def _project(source, api_key):
     # The verified reader permits a worker ID in the inner run field. Bind that
     # legacy shape to its verified outer owner for projection only.
@@ -85,35 +130,37 @@ def _project(source, api_key):
         elif row.kind == "worker_summary":
             row = replace(row, data=canonical(_summary_slice(json.loads(row.data))).encode())
         rows.append(row)
-    selected = replace(source, evidence=tuple(rows))
     declared = (api_key,) if len(api_key) >= 8 else ()
-    projection, registry = project_selected_evidence(selected, declared_secrets=declared)
-    if registry is None:
-        raise AssessmentSourceError()
-    return projection, tuple(sorted(registry | {api_key}, key=len, reverse=True))
+    projection = _ItemProjection(source, tuple(rows), declared)
+    return projection, tuple(sorted(projection.registry | {api_key}, key=len, reverse=True))
+
+
+def _request_url(row):
+    data = json.loads(row.data)
+    request = data.get("request") if isinstance(data, dict) else None
+    return request.get("url") if isinstance(request, dict) else None
 
 
 def _packets(source, projection, limit):
     if source.contract_run:
         return
     raw = {(r.worker_run_id, r.id): r for r in source.evidence if r.kind == "traffic"}
-    traffic = {(r.worker_run_id, r.id): r for r in projection.items if r.kind == "traffic"}
-    snapshots = {}
-    for row in projection.items:
-        if row.kind == "snapshot":
+    owned, anchors = {}, {}
+    for row in projection.rows:
+        if row.kind == "traffic":
+            owned.setdefault(row.worker_run_id, []).append(row)
+        elif row.kind == "snapshot":
             snap = json.loads(row.data)
-            key = (
-                row.worker_run_id,
-                snap.get("intent_id"),
-                snap.get("finding_check"),
-                snap.get("finding_target"),
-                snap.get("call_id"),
-            )
-            snapshots.setdefault(key, []).append(snap)
-    for row in projection.items:
-        if row.kind != "worker_summary":
-            continue
+            if isinstance(snap, dict) and isinstance(snap.get("call_id"), str):
+                anchors.setdefault((row.worker_run_id, snap["call_id"]), []).append(
+                    (row, snap.get("transaction_id"))
+                )
+    for private, row in projection.summaries:
         summary = json.loads(row.data)
+        cited = [
+            {ref["call_id"] for ref in finding["evidence"]}
+            for finding in json.loads(private.data)["findings"]
+        ]
         worker, intent = row.worker_run_id, summary.get("intent_id")
         # The engine persists its assigned intent in the execution summary. If
         # planner history survives, require a single consistent host assignment.
@@ -149,17 +196,41 @@ def _packets(source, projection, limit):
                 or "VERIFIER" in finding.get("reason_code", "").upper()
             ):
                 continue
+            # Project only this finding's rows: the snapshots its references name,
+            # their transactions, and the owner's other traffic to the same target.
+            calls = cited[ordinal] if ordinal < len(cited) else set()
+            pinned = [entry for call in calls for entry in anchors.get((worker, call), [])]
+            wanted = calls | {transaction for _, transaction in pinned}
+            same_target = {
+                r.id
+                for r in owned.get(worker, [])
+                if r.intent_id == intent and _request_url(raw[worker, r.id]) == target
+            }
+            public = projection.items(
+                [r for r, _ in pinned]
+                + [r for r in owned.get(worker, []) if r.id in wanted or r.id in same_target]
+            )
+            traffic = {(r.worker_run_id, r.id): r for r in public if r.kind == "traffic"}
+            snapshots = {}
+            for copy in public:
+                if copy.kind == "snapshot":
+                    snap = json.loads(copy.data)
+                    key = (
+                        copy.worker_run_id,
+                        snap.get("intent_id"),
+                        snap.get("finding_check"),
+                        snap.get("finding_target"),
+                        snap.get("call_id"),
+                    )
+                    snapshots.setdefault(key, []).append(snap)
             # Unknown archive omissions (including historical cutoff) remain global.
             # A known projection loss is relevant only to the same owner and target.
             reasons = ["partial_" + k for k in source.omitted_kinds]
-            for key in raw.keys() - traffic.keys():
-                omitted = raw[key]
-                if (
-                    key[0] == worker
-                    and omitted.intent_id == intent
-                    and json.loads(omitted.data).get("request", {}).get("url") == target
-                ):
-                    reasons.append("partial_item_traffic")
+            reasons += [
+                "partial_item_traffic"
+                for transaction in same_target
+                if (worker, transaction) not in traffic
+            ]
             candidates = []
             for ref in finding.get("evidence", []):
                 matches = snapshots.get((worker, intent, check, target, ref.get("call_id")), [])
@@ -168,8 +239,8 @@ def _packets(source, projection, limit):
                     continue
                 snap = matches[0]
                 key = worker, snap["transaction_id"]
-                original, public = raw[key], traffic[key]
-                captured = json.loads(public.data)
+                original, public_copy = raw[key], traffic[key]
+                captured = json.loads(public_copy.data)
                 witness = snap.get("masked_transaction") or {}
                 if (
                     snap.get("run_id") != source.run_id
@@ -182,7 +253,7 @@ def _packets(source, projection, limit):
                 ):
                     reasons.append("snapshot_mismatch")
                     continue
-                if public.traffic.url != target:
+                if public_copy.traffic.url != target:
                     reasons.append("target_mismatch")
                     continue
                 activities = [
@@ -201,7 +272,7 @@ def _packets(source, projection, limit):
                         original.id,
                         original.source,
                         original.data,
-                        public.data,
+                        public_copy.data,
                     )
                 )
             yield build_judge_packet(
@@ -304,7 +375,7 @@ def run(args):
         host = f"[{host}]"
     origin = f"{endpoint.scheme}://{host}" + (f":{endpoint.port}" if endpoint.port else "")
     counts = Counter(a["verdict"] for a in assessments)
-    projected_summary_ids = {r.id for r in projection.items if r.kind == "worker_summary"}
+    projected_summary_ids = {copy.id for _, copy in projection.summaries}
     document = {
         "schema_version": "judge-assessment-2",
         "provider": {

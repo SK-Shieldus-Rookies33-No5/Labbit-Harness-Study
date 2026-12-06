@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-05 20:36 KST (UTC+09:00)
+수정 일시: 2026-12-06 17:05 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -574,6 +574,16 @@ Claude 독립 구현 검토(task_de6e5c554250)는 b246d79를 승인했다. 별�
 인수 기준은 v1 게시 전 조회 오류, 정상 v2 게시 전 호환, 게시된 v2 결정 손상 시 오류, 유효한 승인 워크플로 리비전·v2 바이트 보존이다. 요약과 목표 결과는 하나의 SQLite 읽기 스냅샷에서 결정 소유자·ID·본문과 게시 헤드를 대조한다. v2는 기존 게시 판정 검사기를, 승인 워크플로는 기존 리비전 검증기를 사용한다. CLI 요약은 이 결과를 그대로 반환한다. 현재 상세 조회기가 지원하지 않는 v1 게시물을 우회해 판정을 노출하지 않는다.
 
 소스 디렉터리를 `PYTHONPATH`로 지정한 프로젝트 Python 3.12에서 `python -m pytest -q tests/test_{assessment_initialization,assessment_cancellation,assessment_input_audit,assessment_projection,assessment_source,assessment_source_store,run_db_cli,objective_settlement,revision_settlement,revision_exports,approval_revision_cli,portable_run}.py`를 실행했다. 정상 원본과 분리한 백업에서 입력 당시 JSON·Markdown 바이트, 손상된 결정 거부, 실제 승인 워크플로 교정 결과를 확인했다. 초기화·투영 시험은 고정된 증거 사본·해시, 비밀 거부와 필수 작업의 원본 종료 사실 보존을 검증한다. 기존 v2 예산 종료 방어가 있으며 v1의 네 단계 수신증 정산, 예산 종료 보증, 첫 평가 게시물 및 이후 교정의 종단 간 성공은 입증되지 않았다. 실제 제공자는 실행하지 않았다. Claude 설계 검토는 거절 후 결과가 없고 별도 구현 검토도 진행하지 못했다.
+
+### 12월 6일 — 증거가 256행을 넘는 실행에서 Layer 3 judge 가 모든 항목을 잃음
+
+`judge_cli._project()` 가 선택한 리비전의 증거 전체를 `project_selected_evidence()` 한 번에 넘겼다. 공개 사본 수가 `assessment_projection._COPY_COUNT`(256)을 넘으면 투영기가 사본을 모두 비우므로, judge 는 워커 요약을 읽지 못한 상태를 판정할 항목이 없는 상태로 보고했다. 실제 전체 사이트 실행 `bank-full-checklist-basalt-qwen4-oracle-bf53cf25`(traffic 252 + snapshot 242 + worker_summary 32 = 526행)에서 `eligible_items: 0`, 요약 32건 전부 `summary_unavailable_after_public_projection` 으로 나왔다.
+
+- **상태:** **수정됨. 독립 설계·구현 검토는 받지 않았다.**
+- **수정:** judge 가 실행 전체에서 비밀 값을 한 번 수집하고(`harvest_selected_secrets`), 워커 요약은 한 행씩, REVIEW 항목은 그 항목이 인용한 스냅샷·해당 거래·같은 소유자의 같은 대상 거래만 골라 투영한다. 조각마다 실행 전체의 비밀 값을 `observed_secrets` 로 넘기므로 다른 워커의 거래에서만 드러난 자격 증명도 가려진다. `_COPY_COUNT` 와 `project_selected_evidence()` 의 기존 호출 계약은 그대로다. 요약은 자기 행의 투영이 실패했을 때만 `unavailable_worker_summaries` 에 오른다.
+- **검증 환경·명령·관찰:** Linux, 프로젝트 `.venv` Python, `PYTHONPATH=<작업 트리>/src`. `python -m pytest -q -p no:cacheprovider tests/test_judge.py tests/test_judge_post_run.py tests/test_judge_provider_config.py tests/test_architecture.py tests/test_assessment_projection.py` 는 254건 중 248건 통과, 6건 실패했다. 실패 6건은 모두 `tests/test_architecture.py` 이고 수정 전 같은 명령에서도 같은 6건이 실패했다(`tools`·`planner`·`engine`·`traffic` 모듈 의존, `run_db` 공유 계약, `ui_document_analysis.py` 의 `os.environ`). 새 회귀 시험 `test_run_larger_than_one_projection_is_judged_item_by_item`(실제 SQLite, 621행)은 수정 전 소스에서 요약 21건 전부 조회 불가로 실패하고 수정 후 통과한다. 조각 투영에서 실행 전체 비밀 값을 빼면 같은 시험이 실패하는 것도 확인했다.
+- **실제 아카이브 대조:** 위 실행의 `run.sqlite3`(SHA-256 `972170101fdd…`) 사본을 판독기로 열어 `_project`·`_packets` 만 실행했다. 수정 전 패킷 0건·요약 조회 불가 32건, 수정 후 패킷 18건·조회 불가 0건이다. 18건 중 인용 가능한 거래가 있는 패킷은 2건(거래 3건)이고, 나머지는 `target_mismatch` 26, `missing_anchor` 20, `snapshot_mismatch` 5, `partial_item_traffic` 1 사유로 근거가 빠졌다. 수정 전 코드에서 상한만 해제해 만든 패킷과 전체 필드가 일치했다.
+- **미검증 범위:** 실제 judge 제공자는 호출하지 않았다. 패킷 18건의 판정 결과, 256행을 넘는 승인 워크플로 아카이브, 한 항목이 수백 건을 인용하는 경우는 확인하지 않았다. 전체 pytest 스위트는 실행하지 않았다.
 
 ## 6. 테스트 자체의 결함과 재현 조건
 

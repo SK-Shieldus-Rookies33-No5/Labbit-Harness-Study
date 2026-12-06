@@ -665,6 +665,125 @@ def test_multi_worker_oversize_evidence_is_scoped(tmp_path, monkeypatch, same_ow
     assert "caller_supplied_sha256" in (out / "judge_assessment.md").read_text()
 
 
+def test_run_larger_than_one_projection_is_judged_item_by_item(tmp_path, monkeypatch):
+    from copy import deepcopy
+
+    root, path, _ = archive(tmp_path)
+    secret = "observed-session-token-7731"
+    owners = [("worker-a", "intent-a")] + [
+        (f"worker-{n:02}", f"intent-{n:02}") for n in range(1, 20)
+    ]
+    captures = []
+
+    def capture(worker, intent, tx):
+        data = record() | {"run_id": worker, "worker_run_id": worker, "transaction_id": tx}
+        if (worker, tx) == ("worker-01", "tx-5"):
+            # The only place that identifies the value as a credential: another owner's
+            # request that no finding cites.
+            data["request"]["headers"] = [{"name": "Authorization", "value": "Bearer " + secret}]
+        if (worker, tx) == ("worker-02", "tx-0"):
+            data["response"]["body"]["text"] = "denied for session " + secret
+        captures.append((worker, intent, tx, data))
+        return data
+
+    def edit(doc):
+        first = doc["state"]["summaries"][0]
+        entry, snap = doc["worker_summaries"]["intent-a"], doc["evidence_snapshots"][0]
+        for worker, intent in owners:
+            ids = ["public-tx" if worker == "worker-a" else "tx-0"] + [
+                f"tx-{i}" for i in range(1, 15)
+            ]
+            summary = first if worker == "worker-a" else deepcopy(first)
+            summary.update(worker_run_id=worker, intent_id=intent, transaction_ids=ids)
+            summary["findings"][0]["evidence"] = [{"call_id": ids[0]}]
+            summary["tool_activities"] = [{"status": "ok", "call_id": ids[0]}]
+            if worker != "worker-a":
+                doc["state"]["summaries"].append(summary)
+                doc["worker_summaries"][intent] = deepcopy(entry) | {
+                    "worker_run_id": worker,
+                    "intent_id": intent,
+                    "summary": summary,
+                }
+            for tx in ids:
+                if tx == "public-tx":
+                    continue
+                doc["evidence_snapshots"].append(
+                    deepcopy(snap)
+                    | {
+                        "snapshot_id": f"{worker}-{tx}",
+                        "worker_run_id": worker,
+                        "intent_id": intent,
+                        "call_id": tx,
+                        "transaction_id": tx,
+                        "masked_transaction": capture(worker, intent, tx),
+                    }
+                )
+        # One summary that cannot be published on its own account.
+        large = deepcopy(first)
+        large.update(worker_run_id="worker-large", intent_id="intent-large", transaction_ids=[])
+        large["findings"][0]["title"] = "t" * 17000
+        doc["state"]["summaries"].append(large)
+        doc["worker_summaries"]["intent-large"] = deepcopy(entry) | {
+            "worker_run_id": "worker-large",
+            "intent_id": "intent-large",
+            "summary": large,
+        }
+
+    edit_report(path, edit)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+            "source,created_at,record_json) VALUES(?,?,?,?,'tool','fixed',?)",
+            [
+                (RUN, intent, worker, tx, encoded(data).decode())
+                for worker, intent, tx, data in captures
+            ],
+        )
+    fixed = judge_cli.read_assessment_source(
+        path,
+        run_id=RUN,
+        revision=0,
+        expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        with_provenance=True,
+    )
+    kinds = [row.kind for row in fixed.evidence]
+    assert [kinds.count(k) for k in ("traffic", "snapshot", "worker_summary")] == [300, 300, 21]
+    large_digest = next(row.sha256 for row in fixed.evidence if row.id == "worker-large")
+
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    sent = []
+
+    def handler(request):
+        sent.append(request.content.decode())
+        return response(body(json.dumps(ANSWER)))
+
+    monkeypatch.setattr(judge_cli, "OpenAICompatClient", lambda *a, **k: model(handler))
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    assert doc["unavailable_worker_summaries"] == [
+        {"source_digest": large_digest, "reason": "summary_unavailable_after_public_projection"}
+    ]
+    assert doc["summary"]["eligible_items"] == len(doc["assessments"]) == len(sent) == 20
+    assert [m["item_id"] for m in doc["packet_manifests"]] == [
+        f"{worker}/finding/0" for worker, _ in sorted(owners)
+    ]
+    assert all(
+        m["included_count"] == 1 and not m["omitted_reasons"] for m in doc["packet_manifests"]
+    )
+    by_owner = {a["item_id"].split("/")[0]: a for a in doc["assessments"]}
+    # The cited capture of worker-02 lost the credential that worker-01 exposed, so its
+    # denial stays unassessed; every complete capture is judged.
+    assert by_owner.pop("worker-02")["reason_code"] == "JUDGE_INCOMPLETE_EVIDENCE"
+    assert {(a["verdict"], a["reason_code"]) for a in by_owner.values()} == {
+        ("PASS", "JUDGE_ASSESSED")
+    }
+    assert sum("denied for session [masked]" in text for text in sent) == 1
+    assert not any(secret in text for text in sent)
+    for file in out.rglob("*"):
+        if file.is_file():
+            assert secret.encode() not in file.read_bytes()
+
+
 def test_item_deadline_keeps_late_exchange_separate(tmp_path, monkeypatch):
     from threading import Event
 
