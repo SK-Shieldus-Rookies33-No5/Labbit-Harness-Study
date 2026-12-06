@@ -1,0 +1,12 @@
+{
+  "schema_version": "provider-1",
+  "base_url": "https://basalt.ctype.cloud/v1",
+  "model": "qwen4-35b-a3b",
+  "api_key_env": "BASALT_API_KEY",
+  "timeout_s": 600,
+  "max_output_tokens": 0,
+  "reasoning": {
+    "effort": "high"
+  },
+  "max_retries": 2
+}

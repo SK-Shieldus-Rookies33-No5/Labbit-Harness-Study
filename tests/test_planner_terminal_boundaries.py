@@ -118,7 +118,8 @@ def test_other_with_tool_calls_is_rejected_before_dispatch(
         ([_call("one"), *([_text("{")] * 3)], 4, 1, "planner_error"),
         ([ModelError("failed")], 1, 0, "planner_error"),
         ([RuntimeError("failed")], 1, 0, "planner_error"),
-        ([replace(_text("partial"), finish_reason=FinishReason.LENGTH)], 1, 0, "planner_error"),
+        # A truncated response is retried twice (each a charged step) before the round fails.
+        ([replace(_text("partial"), finish_reason=FinishReason.LENGTH)] * 3, 3, 0, "planner_error"),
         ([_call("one"), ModelError("failed")], 2, 1, "planner_error"),
         ([DeadlineExceeded()], 0, 0, "deadline_exceeded"),
         ([COMPLETE], 1, 0, "planner_completed"),

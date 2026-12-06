@@ -1429,19 +1429,53 @@ def build_finalize_messages(
     return [Message("system", system_prompt), Message("user", serialized)]
 
 
+# A response cut off at the output-token limit is discarded and asked for again, at most this
+# many times per planner round (each retry is an ordinary, charged planner step) and once for
+# the final synthesis.
+_MAX_LENGTH_RETRIES = 2
+_MAX_FINALIZE_LENGTH_RETRIES = 1
+_LENGTH_RECOVERY_NUDGE = (
+    "The previous response was cut off at the output token limit before it was complete, so "
+    "it was discarded. Answer again for this same round. Keep any reasoning brief and return "
+    "exactly one compact, complete JSON decision object: shorter rationale and summaries, and "
+    "fewer intents if needed."
+)
+_FINALIZE_LENGTH_RECOVERY_NUDGE = (
+    "The previous response was cut off at the output token limit before it was complete, so "
+    "it was discarded. Answer again. Keep any reasoning brief and return exactly one compact, "
+    "complete JSON object with a shorter summary."
+)
+
+
 def run_finalize_call(
     model: ModelClient,
     messages: list[Message],
     max_chars: int,
     error_cls: type[ValueError],
+    *,
+    length_retries: int = _MAX_FINALIZE_LENGTH_RETRIES,
+    on_length_retry: Callable[[FinishReason], None] | None = None,
 ) -> str:
-    """One tool-free model call; reject tool calls, non-STOP finish, or blank/oversized text."""
-    try:
-        response = complete_phase(model, "planner_finalize", messages, [])
-    except DeadlineExceeded:
-        raise  # a time budget is not a planner failure: the engine classifies it
-    except ModelError as exc:
-        raise error_cls(f"final synthesis model failed: {exc}") from exc
+    """A tool-free model call; reject tool calls, non-STOP finish, or blank/oversized text.
+
+    A response truncated at the output limit is asked for again with a concise nudge, at most
+    `length_retries` times; `on_length_retry` is called before each such extra call so the
+    caller can meter it. The caller's `messages` list is not changed."""
+    length_retries = max(0, min(length_retries, _MAX_FINALIZE_LENGTH_RETRIES))
+    for attempt in range(length_retries + 1):
+        try:
+            response = complete_phase(model, "planner_finalize", messages, [])
+        except DeadlineExceeded:
+            raise  # a time budget is not a planner failure: the engine classifies it
+        except ModelError as exc:
+            raise error_cls(f"final synthesis model failed: {exc}") from exc
+        if response.finish_reason is not FinishReason.LENGTH or attempt == length_retries:
+            break
+        # Close the truncated call's audit record before the next call opens its own.
+        decision_outcome(model, "not_checked", "rejected")
+        if on_length_retry is not None:
+            on_length_retry(response.finish_reason)
+        messages = [*messages, Message("user", _FINALIZE_LENGTH_RECOVERY_NUDGE)]
     if response.finish_reason is not FinishReason.STOP:
         decision_outcome(model, "not_checked", "rejected")
         raise error_cls(f"final synthesis did not finish normally: {response.finish_reason}")
@@ -1470,7 +1504,8 @@ class PlannerContextRecovery:
     does not offer a withdrawn tool again or re-read a page the round already received.
     `withdrawn` maps a tool name to its withdrawal reason, `read_ranges` holds the
     [after, next_after) cursor ranges each paged tool returned, and `decision_required`
-    records that the round was moved to tool-free decision steps.
+    records that the round was moved to tool-free decision steps. `length_retries` counts
+    the responses of this round that were cut off at the output limit and asked for again.
     """
 
     compactions: int = 0
@@ -1479,6 +1514,7 @@ class PlannerContextRecovery:
     withdrawn: dict[str, str] = field(default_factory=dict)
     read_ranges: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     decision_required: bool = False
+    length_retries: int = 0
 
 
 def run_planner_conversation(
@@ -1610,11 +1646,38 @@ def run_planner_conversation(
         reactive_compacted_this_turn = False
         return response
 
+    def retry_truncated(response: ModelResponse, step: int) -> bool:
+        """Discard a response cut off at the output limit and ask again, within the limits.
+
+        The truncated message is not kept (its JSON or tool arguments are incomplete); the
+        round's append-only history gains one user nudge. The retry is the next ordinary
+        planner step, so it needs a step left in this round."""
+        if (
+            response.finish_reason is not FinishReason.LENGTH
+            or recovery.length_retries >= _MAX_LENGTH_RETRIES
+            or step >= max_steps
+        ):
+            return False
+        recovery.length_retries += 1
+        # Close the truncated call's audit record before the next call opens its own.
+        decision_outcome(model, "not_checked", "rejected")
+        if event_sink is not None:
+            event_sink.emit(
+                EventType.MODEL_ERROR,
+                phase="planner_decision_truncated",
+                attempt=recovery.length_retries,
+                error=f"planner decision did not finish normally: {response.finish_reason}",
+                retrying=True,
+                step=step,
+            )
+        messages.append(Message("user", _LENGTH_RECOVERY_NUDGE))
+        return True
+
     planner_tools = spec.constraints.planner_tools
     if not planner_tools:
         for step in range(1, max_steps + 1):
             response = complete([], step)
-            if response is not None:
+            if response is not None and not retry_truncated(response, step):
                 break
         else:
             raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
@@ -1719,6 +1782,8 @@ def run_planner_conversation(
             # tool is removed from the list the model receives.
             response = complete([] if decision_only else offered, step)
         if response is None:
+            continue
+        if retry_truncated(response, step):
             continue
         if response.finish_reason is FinishReason.LENGTH:
             decision_outcome(model, "not_checked", "rejected")

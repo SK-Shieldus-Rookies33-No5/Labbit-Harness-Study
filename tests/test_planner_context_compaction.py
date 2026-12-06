@@ -596,9 +596,12 @@ def test_decide_context_error_at_deadline_records_cost_and_does_not_retry():
 
 @pytest.mark.parametrize("with_tools", [False, True])
 def test_decide_preserves_length_rejection_without_context_retry(with_tools):
+    # A truncated decision gets two bounded length retries (each a charged step, covered in
+    # test_iterative_planner_length_recovery.py); it is still rejected, and it never takes the
+    # context-compaction retry path.
     audit = _RoundAudit()
     partial = replace(_ROUND_DONE, finish_reason=FinishReason.LENGTH)
-    model = _RoundModel([partial, _ROUND_DONE], audit)
+    model = _RoundModel([partial] * 3 + [_ROUND_DONE], audit)
     catalog = ToolRegistry()
     catalog.register(ToolSpec("read_note", "Read local note", {"type": "object"}, lambda *_: ""))
     spec = _round_spec(planner_tools=("read_note",) if with_tools else ())
@@ -613,9 +616,12 @@ def test_decide_preserves_length_rejection_without_context_retry(with_tools):
             spec, _round_state(), executor=UnusedExecutor(), event_sink=audit,
         )
 
-    assert len(model.requests) == 1
-    assert audit.costs == [(1, 0)]
-    assert audit.records(EventType.MODEL_ERROR) == []
+    assert len(model.requests) == 3
+    assert audit.costs == [(1, 0)] * 3
+    assert [
+        (data["phase"], data["attempt"], data["retrying"])
+        for data in audit.records(EventType.MODEL_ERROR)
+    ] == [("planner_decision_truncated", 1, True), ("planner_decision_truncated", 2, True)]
 
 
 # --- Track B regression tests (TB-*) -------------------------------------------------

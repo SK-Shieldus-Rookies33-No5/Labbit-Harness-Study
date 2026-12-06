@@ -2071,7 +2071,10 @@ class ExplorationEngine:
         deadline: Deadline | None = None,
         token: CancellationToken | None = None,
     ) -> None:
-        """Assess existing results with at most one metered, tool-free call."""
+        """Assess existing results with one metered, tool-free call.
+
+        The planner may repeat a synthesis that was cut off at the output limit once, while a
+        step remains; it reports that extra call through the sink and it is metered too."""
         constraints = objective_spec.constraints
         rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
         finalize = getattr(self._planner, "finalize", None)
@@ -2107,7 +2110,8 @@ class ExplorationEngine:
             outcome, payload, _ = self._call_bounded(assess, bound, token)
             status = SynthesisStatus.FAILED
             if isinstance(sink, _PlannerEventAdapter):
-                sink.close()
+                # Steps beyond the one charged above: a length-truncation retry.
+                acc.record_planner_cost(sink.close()[0], 0)
             if outcome == "cancelled" or (token is not None and token.is_cancelled()):
                 detail = "final synthesis stopped after cancellation"
             elif outcome == "timeout" or isinstance(payload, DeadlineExceeded) or bound.expired():

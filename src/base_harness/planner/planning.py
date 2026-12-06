@@ -1845,8 +1845,29 @@ class Planner:
             remaining_steps=remaining_steps,
             input_budget=input_token_budget(getattr(self._model, "model_config", None)),
         )
+        # A truncated synthesis is asked for once more, as one more metered planner step, and
+        # only while the run has a step left for it.
+        record_cost = getattr(event_sink, "_record_planner_cost", None)
+        extra_steps = 0
+
+        def on_length_retry(finish_reason: FinishReason) -> None:
+            nonlocal extra_steps
+            extra_steps += 1
+            if record_cost is not None:
+                record_cost(steps=1)
+            if event_sink is not None:
+                event_sink.emit(
+                    EventType.MODEL_ERROR,
+                    phase="planner_finalize_truncated",
+                    attempt=extra_steps,
+                    error=f"final synthesis did not finish normally: {finish_reason}",
+                    retrying=True,
+                )
+
         text = run_finalize_call(
-            self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError
+            self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError,
+            length_retries=1 if remaining_steps is None or remaining_steps >= 1 else 0,
+            on_length_retry=on_length_retry,
         )
         try:
             data = parse_strict_json(text, normalized_spec.constraints.max_plan_chars, PlannerError)
@@ -1865,6 +1886,7 @@ class Planner:
         decision_outcome(self._model, "valid", "accepted")
         return PlannerFinalization(
             text=data["summary"].strip(),
+            planner_steps=1 + extra_steps,
             objective_outcome=ObjectiveOutcome(data["objective_outcome"]),
         )
 
