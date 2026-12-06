@@ -314,6 +314,7 @@ class ExperimentConfig:
     # Keyword-only optional fields preserve the existing positional constructor signature.
     judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
     xss_browser: XssBrowserConfig | None = dataclasses.field(default=None, kw_only=True)
+    archive_coverage_report: bool = dataclasses.field(default=False, kw_only=True)
     private_oracle: PrivateOracleConfig | None = dataclasses.field(default=None, kw_only=True)
     # How a finding no host verifier attested is admitted (verdict tiers). `None`: not stated
     # in the JSON or on the command line, which is "admit" and is refused with pentest_oracle.
@@ -776,6 +777,7 @@ def _validate_experiment(
             "criteria",
             "auto_criteria",
             "coverage_checks",
+            "archive_coverage_report",
             "contract_checks",
             "checklist_pdf",
             "private_tools",
@@ -798,6 +800,9 @@ def _validate_experiment(
             raise r.fail("$.scan_profiles", "is the legacy name of worker_profiles; use one")
         top = {**top, "worker_profiles": top["scan_profiles"]}
 
+    report_config = r.obj(top.get("archive_coverage_report", {"enabled": False}),
+                          "$.archive_coverage_report", required=("enabled",))
+    coverage_enabled = r.boolean(report_config["enabled"], "$.archive_coverage_report.enabled")
     target = _load_target(r, top["target"])
     xss_browser = _load_xss_browser(r, top["xss_browser"], target) if "xss_browser" in top else None
     private_sqlmap = None
@@ -1043,6 +1048,7 @@ def _validate_experiment(
     except ValueError as exc:  # 방어용: 범위 검사를 통과했는데 라이브러리가 거부하는 경우
         raise ExperimentError(f"{source}: {exc}") from None
     return ExperimentConfig(
+        archive_coverage_report=coverage_enabled,
         name=name,
         objective=objective,
         criteria=criteria,
