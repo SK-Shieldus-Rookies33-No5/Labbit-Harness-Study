@@ -1600,11 +1600,15 @@ def _passive_grade(rule, sample):
     if not _stimulated(rule, sample):
         return "neither", ""
     body = sample.response.get("body")
-    if sample.response.get("truncated") or (isinstance(body, Mapping) and body.get("truncated")):
+    # Header-only rules decide from complete headers; a cut body does not hide their fields.
+    header_rule = rule.kind in ("cors_credentials", "cookie_attributes")
+    if not header_rule and (
+        sample.response.get("truncated") or (isinstance(body, Mapping) and body.get("truncated"))
+    ):
         return "", "body_truncated"
     if rule.kind == "directory_listing":
         return _listing(sample), ""
-    if rule.kind in ("cors_credentials", "cookie_attributes"):
+    if header_rule:
         if sample.response.get("headers_truncated") or _header_pairs(sample.response) is None:
             return "", "response_unclassified"
         if rule.kind == "cors_credentials":

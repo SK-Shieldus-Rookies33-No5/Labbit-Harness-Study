@@ -199,6 +199,10 @@ def test_truncation_missing_stimulus_and_old_version(kind):
     assert grade(cat, record).verdict == "REVIEW"
     record["record"]["request"]["url"] += "?view=fixture"
     record["record"]["response"]["body"]["truncated"] = True
+    if kind in ("cors_credentials", "cookie_attributes"):
+        # Header-only rules still decide from complete headers when the body was cut.
+        assert grade(cat, record).verdict == "FAIL"
+        record["record"]["response"]["headers_truncated"] = True
     assert grade(cat, record).verdict == "REVIEW"
     with pytest.raises(ContractCatalogError, match="version"):
         parse_catalog(dict(cat.to_json(), version=1))

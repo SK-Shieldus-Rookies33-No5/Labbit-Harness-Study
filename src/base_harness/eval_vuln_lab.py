@@ -59,8 +59,13 @@ def read_truth(path):
 
 def _directory_state(root):
     path = root / "run.sqlite3"
-    wal = root / "run.sqlite3-wal"
-    if path.is_symlink() or not path.is_file() or (wal.exists() and wal.stat().st_size):
+    # An immutable open silently ignores both an uncheckpointed WAL and a hot rollback journal.
+    sidecars = (root / f"run.sqlite3-{suffix}" for suffix in ("wal", "journal"))
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or any(side.exists() and side.stat().st_size for side in sidecars)
+    ):
         raise ValueError("a closed regular run.sqlite3 is required")
     return file_hash(path), tuple(sorted(p.name for p in root.iterdir()))
 

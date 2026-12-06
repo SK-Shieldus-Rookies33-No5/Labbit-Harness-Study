@@ -40,6 +40,26 @@ assert not set(sys.modules).intersection({
     )
 
 
+@pytest.mark.parametrize("suffix", ["wal", "journal"])
+def test_non_empty_sqlite_sidecar_is_rejected_and_empty_one_is_not(tmp_path, suffix):
+    """An immutable open ignores a WAL and a hot rollback journal, so either is an input error."""
+    from base_harness.eval_vuln_lab import _directory_state
+
+    root = tmp_path / "archive"
+    root.mkdir()
+    path = root / "run.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE t (x)")
+    side = root / f"run.sqlite3-{suffix}"
+    side.write_bytes(b"")
+    assert _directory_state(root)[0] == file_hash(path)
+    side.write_bytes(b"uncommitted pages")
+    before = (file_hash(path), side.read_bytes())
+    with pytest.raises(ValueError, match="closed"):
+        load_archive(root, None, "https://lab")
+    assert (file_hash(path), side.read_bytes()) == before
+
+
 def test_edition_and_empty_score(truth, tmp_path):
     out = tmp_path / "out"
     assert main(["--truth", str(TRUTH), "--output-dir", str(out)]) == 0

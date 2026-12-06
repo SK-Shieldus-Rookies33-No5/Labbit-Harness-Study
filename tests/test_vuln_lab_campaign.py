@@ -8,6 +8,27 @@ from base_harness.eval_vuln_lab import canonical, file_hash
 from base_harness.vuln_lab_campaign import main
 
 
+def test_campaign_import_isolation():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+import base_harness.vuln_lab_campaign
+assert not set(sys.modules).intersection({
+    'base_harness.app','base_harness.engine','base_harness.model',
+    'base_harness.traffic.proxy','httpx','openai','playwright'
+})
+""",
+        ],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize("page_size", [1, 32, 51])
 def test_campaign_paging_resume_and_merge(tmp_path, page_size, capsys):
     from test_assessment_source import RUN, _v2_case
