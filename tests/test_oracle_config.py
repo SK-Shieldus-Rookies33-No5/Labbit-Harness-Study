@@ -105,6 +105,8 @@ def test_stated_values_replace_the_defaults(tmp_path, python) -> None:
     assert (settings.bundles, settings.intensity, settings.max_requests, settings.timeout_s) == (
         ("xss",), "safe", 100, 600.0)
     assert (cfg.private_oracle.max_calls, cfg.llm_admission) == (50, "admit")
+    high = load_experiment(write(tmp_path, document(python, max_calls=500)))
+    assert high.private_oracle.max_calls == 500
     low = load_experiment(write(tmp_path, document(python, timeout_s=10, max_calls=1)))
     assert (low.private_oracle.settings.timeout_s, low.private_oracle.max_calls) == (10.0, 1)
 
@@ -145,7 +147,6 @@ def _not_executable(tmp_path: Path) -> str:
     ({"timeout_s": 9}, "timeout_s", "out of range"),
     ({"timeout_s": 601}, "timeout_s", "out of range"),
     ({"max_calls": 0}, "max_calls", "out of range"),
-    ({"max_calls": 51}, "max_calls", "out of range"),
     ({"runner": "/tmp/r.py"}, "pentest_oracle", "unknown field"),    # the runner is not a setting
     ({"executable": "/usr/bin/ptai"}, "pentest_oracle", "unknown field"),
 ])

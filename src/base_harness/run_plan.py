@@ -741,7 +741,7 @@ def _load_private_oracle(
         ),
         approval_url=approval_url,
         methods=methods,
-        max_calls=r.integer(raw.get("max_calls", 5), f"{prefix}.max_calls", 1, 50),
+        max_calls=r.integer(raw.get("max_calls", 5), f"{prefix}.max_calls", 1, None),
     )
 
 
