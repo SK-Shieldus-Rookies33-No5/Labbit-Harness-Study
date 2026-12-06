@@ -288,7 +288,7 @@ _POST_REFACTOR_SHA256 = {
     "skills/bola_idor/SKILL.md":
         "b518e3aa6702b788a0ee8f8353cce77573c648e80b5be78e5f9bb12ad8e0695a",
     "profiles/workers/sqli_proof.json":
-        "2c93fc8031cd0384072bb81d5be0bb3adce42e1c2dc332e7ead92bd42aa1ed9c",
+        "f9218cdc15ddececbdf07fa8bd72d2aacd67c5a9bfe6e8627e42b1f771e4d323",
     "profiles/workers/xss_proof.json":
         "364e21e800b855fd97af16f98d3651d1cef875abc258e5bd4a345ba03ae34856",
 }

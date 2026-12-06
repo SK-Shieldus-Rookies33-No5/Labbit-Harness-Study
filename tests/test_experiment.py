@@ -285,6 +285,31 @@ def test_private_sqlmap_is_explicit_and_target_scoped(tmp_path):
         load_experiment(write(tmp_path, mutated(private_tools={"sqlmap_sqli_scan": invalid})))
 
 
+def test_private_sqlmap_call_count_is_unbounded_and_request_cap_is_200(tmp_path):
+    (tmp_path / "sqlmap.py").write_text("# fixture\n")
+    settings = {
+        "executable": "sqlmap.py", "approval_url": "http://127.0.0.1:9/*", "methods": ["GET"],
+    }
+
+    def load(**changes):
+        return load_experiment(write(
+            tmp_path, mutated(private_tools={"sqlmap_sqli_scan": {**settings, **changes}})
+        )).private_sqlmap
+
+    defaults = load()
+    assert (defaults.max_calls, defaults.max_requests) == (1, 40)
+    # One scan per input: the author sets the call count, as for pentest_oracle.
+    assert load(max_calls=11).max_calls == 11
+    assert load(max_calls=250).max_calls == 250
+    assert load(max_requests=200).max_requests == 200
+    for invalid, path in (
+        ({"max_calls": 0}, "max_calls"), ({"max_calls": True}, "max_calls"),
+        ({"max_requests": 201}, "max_requests"), ({"max_requests": 0}, "max_requests"),
+    ):
+        with pytest.raises(ExperimentError, match=rf"sqlmap_sqli_scan\.{path}"):
+            load(**invalid)
+
+
 def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
     (tmp_path / "sqlmap.py").write_text("# fixture\n")
     data = mutated(private_tools={"sqlmap_sqli_scan": {

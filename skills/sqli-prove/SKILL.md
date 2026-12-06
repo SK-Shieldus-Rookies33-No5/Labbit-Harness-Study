@@ -1,18 +1,35 @@
 ---
 name: sqli-prove
-description: Black-box-first verification of one SQL injection input with the deterministic SQLi verifiers. Not for data-exposure assessment.
+description: Black-box-first verification of one SQL injection input. The host-run sqlmap scan is the primary one-call verifier when configured; the deterministic SQLi verifiers are the fallback. Not for data-exposure assessment.
 ---
 
 # SQLi HTTP 검증 (블랙박스 우선)
 
-승인 범위 안에서 입력 하나를 위의 SQLi HTTP 검증 규칙대로 검증한다. 데이터 노출 평가는 `sqli-exposure`가 맡는다.
+승인 범위 안에서 입력 하나를 검증한다. 데이터 노출 평가는 `sqli-exposure`가 맡는다. 도구 목록에 `sqlmap_sqli_scan`이 있으면 아래 1차 경로를 쓰고, 없을 때만 대체 경로를 쓴다. 한 입력에 두 경로를 섞지 않는다.
+
+## 1차 경로: `sqlmap_sqli_scan` 1회 호출
+
+호스트가 승인된 요청 하나로 sqlmap을 실행하고 `PASS / FAIL / REVIEW` 판정 하나를 직접 기록한다. 입력 하나당 한 번 호출하고, `sqli_plan` 절차나 `report_finding`을 덧붙이지 않는다.
+
+1. **요청 지정**: 이 워커의 정상 캡처가 있으면 `baseline_call_id`로 넘긴다. 호스트가 그 기록에서 URL·메서드·본문과 비밀이 아닌 헤더를 읽는다(이전 워커의 캡처면 `source_worker_run_id`도 준다). 캡처가 없으면 `url`과 `method`, 필요한 `headers`·`body`를 직접 적는다. 인증은 토큰을 적지 않고 `auth_context_id`로 넘긴다.
+2. **주입 지점 하나**: `parameter` 또는 `path_segment_index` 중 하나만 준다.
+   - `parameter`: GET 쿼리, POST 폼 필드, POST JSON 키, 요청 헤더 이름 가운데 요청에 정확히 한 번 나오는 이름.
+   - `path_segment_index`: URL 경로의 비어 있지 않은 세그먼트를 0부터 센 번호(`/api/users/5`의 `5`는 `2`). 호스트가 그 세그먼트에만 주입 표시를 두고 나머지 경로는 고정한다.
+3. **기법**: 기본은 `technique: "auto"`(오류·Boolean·UNION을 한 번에). 한 기법만 확인하거나 요청 상한이 작으면 `error`, `boolean`, `union` 중 하나를 고른다. 시간 기반·스택 쿼리 탐침은 제공되지 않으며 요청하지 않는다.
+4. **상한**: `max_requests`는 도구 스키마가 허용하는 상한 안에서 정한다.
+5. **판정 보고**: 도구가 기록한 판정과 사유 코드를 그대로 보고한다. 전송 실패, 범위 차단, 요청 상한·제한 시간 초과, 기준 응답 401/403/5xx는 `REVIEW`로 남는다. 같은 요청을 되풀이하지 말고 사유와 부족한 조건을 적는다.
+
+## 대체 경로: `sqli_plan` / `blind_sqli_plan` (`sqlmap_sqli_scan`이 없을 때만)
+
+위의 SQLi HTTP 검증 규칙대로 진행한다.
 
 1. **기준선 확인**: 승인된 정상 요청의 응답 형태로 프로필을 고른다. JSON `rows` GET 쿼리는 `sqli_plan`, Boolean 응답 오라클이 관찰된 입력은 `blind_sqli_plan`이다. 이 워커의 기존 정상 캡처는 `sqli_review_captures`로 살핀다(요청 없음).
 2. **계획된 요청**: 계획이 반환한 요청만 순서대로 `http_request`(blind는 `http_send`도 가능)로 보낸다. 한 워커 실행에서 두 프로필을 섞지 않는다.
 3. **검증기 1회 호출**: `sqli_verify` 또는 `blind_sqli_verify`의 판정을 그대로 보고한다. 맞는 프로필이 없으면 깨끗한 기준선·비교 캡처와 관찰한 응답 형태를 남기고 재시도 없이 `REVIEW`로 마친다.
 
-- 소스가 범위에 제공된 경우에만 `read_file`로 입력→SQL 구성→DB 호출 경로를 확인해 `양호 / 결함 / 미확인`과 `file:line`을 덧붙인다. 소스가 없으면 바로 라이브 검증을 진행한다.
-- `sqlmap_sqli_scan`이 제공되면 승인된 단일 요청에 오류·Boolean 기법만, 요청 상한과 제한 시간을 정해 쓰고, 인증은 토큰 대신 `auth_context_id`로 넘긴다.
+## 소스가 제공된 경우
+
+소스가 범위에 제공된 경우에만 `read_file`로 입력→SQL 구성→DB 호출 경로를 확인해 `양호 / 결함 / 미확인`과 `file:line`을 덧붙인다. 소스가 없으면 바로 라이브 검증을 진행한다.
 
 ## 결과
 

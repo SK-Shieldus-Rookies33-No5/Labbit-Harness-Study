@@ -2,7 +2,11 @@
 
 OWASP Benchmark 사례, 정답 라벨, 특정 DBMS 오류 문구를 알지 않는다. 승인된 HTTP 요청 하나를
 외부 sqlmap 실행기에 전달하고 JSON 판정과 HAR 원문을 공통 Finding/Transaction 계약으로 바꾼다.
-시간 기반 기법은 의도적으로 인터페이스에서 제외한다.
+오류·Boolean·UNION 기법과 그 셋을 한 번에 도는 `auto`만 제공한다. 시간 기반(T)과 스택 쿼리(S)
+기법은 의도적으로 인터페이스에서 제외한다.
+
+주입 지점은 이름 있는 파라미터 하나(쿼리·폼·JSON·헤더) 또는 URL 경로 세그먼트 하나다. 요청은
+직접 적거나(`url`/`method`) 이 실행에 기록된 정상 요청(`baseline_call_id`)에서 호스트가 읽는다.
 """
 
 from __future__ import annotations
@@ -25,13 +29,18 @@ from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import SCHEMA_VERSION, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
-_TECHNIQUES = {"error": "E", "boolean": "B"}
+# sqlmap --technique letters. Only error (E), boolean (B) and UNION (U) probes are offered;
+# `auto` runs those three in one call. Time-based (T), stacked (S) and inline (Q) are prohibited.
+_TECHNIQUES = {"error": "E", "boolean": "B", "union": "U", "auto": "EBU"}
+_PERMITTED_TECHNIQUE_LETTERS = frozenset("EBU")
+if any(set(letters) - _PERMITTED_TECHNIQUE_LETTERS for letters in _TECHNIQUES.values()):
+    raise RuntimeError("sqlmap technique table offers a prohibited technique")
 _SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
 _MASK = "[masked]"
 _HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
@@ -39,6 +48,18 @@ _PARAMETER = re.compile(r"^[^,\s=\x00-\x1f\x7f]+$")
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SENSITIVE_NAME = re.compile(r"(?:passw(?:or)?d|token|secret|api[_-]?key|session|auth)", re.I)
 _CLEANUP_GRACE_S = 5.0
+_MAX_PATH_SEGMENT_INDEX = 63
+# Headers sqlmap must not be pointed at: credentials and the ones the gateway owns.
+_UNTESTABLE_HEADERS = _SECRET_HEADERS | {
+    "host", "content-length", "connection", "content-type", "transfer-encoding",
+}
+# Request headers of a recorded baseline the host may carry into the scan. Credentials never
+# come from the record: they come from `auth_context_id` or an explicit header.
+_BASELINE_HEADERS = (
+    "content-type", "accept", "accept-language", "user-agent", "referer", "origin",
+    "x-requested-with",
+)
+_RECORD_MASKS = (_MASK, "[redacted]")
 
 
 def sqlmap_scan_tool(
@@ -50,15 +71,21 @@ def sqlmap_scan_tool(
     max_request_cap: int = 100,
     timeout_s: float = 600,
 ) -> ToolSpec:
-    """승인된 단일 요청을 오류 또는 불리언 기반으로 검사하는 ToolSpec을 만든다."""
+    """승인된 단일 요청을 오류·불리언·UNION 기반으로 검사하는 ToolSpec을 만든다."""
 
     if max_request_cap < 1:
         raise ValueError("max_request_cap must be positive")
+
+    def resolve(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        return _resolve_request(store, arguments, context)
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         # The gateway may send traffic even if the HAR is absent or unparsable.
         # Sanitized artifacts cannot attest every raw credential-bearing request.
         store.mark_run_secret_coverage_incomplete(context.run_id)
+        # The executor already resolved the call before the policy guard saw it; resolving
+        # again is idempotent and refuses a URL or method that differs from the baseline.
+        arguments = resolve(arguments, context)
         scan_arguments = {k: v for k, v in arguments.items() if k != "auth_context_id"}
         if "auth_context_id" in arguments:
             if auth_store is None:
@@ -101,16 +128,35 @@ def sqlmap_scan_tool(
         name="sqlmap_sqli_scan",
         description=(
             "Run one approved, bounded active SQL injection scan with sqlmap and RECORD exactly "
-            "one PASS, FAIL, or REVIEW finding. Supports error-based or boolean-based testing; "
-            "time-based testing is unavailable. Stores sanitized HAR/JSON/console artifacts and "
-            "imports HTTP exchanges into the common transaction store. Do not call "
-            "report_finding after this tool."
+            "one PASS, FAIL, or REVIEW finding. technique: auto (error+boolean+UNION in one "
+            "call), error, boolean, or union; time-based and stacked-query testing are "
+            "unavailable. Name exactly one injection point: parameter (a query, form, JSON, or "
+            "header name) or path_segment_index (0-based non-empty URL path segment). Give the "
+            "request as url+method (with headers/body), or as baseline_call_id of a recorded "
+            "normal request, from which the host reads URL, method, body and non-secret "
+            "headers. Stores sanitized HAR/JSON/console artifacts and imports HTTP exchanges "
+            "into the common transaction store. Do not call report_finding after this tool."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "url": {"type": "string", "minLength": 1},
                 "method": {"type": "string", "enum": ["GET", "POST"]},
+                "baseline_call_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": (
+                        "Recorded normal request to scan instead of url/method/body. "
+                        "url and method may be omitted; if given they must equal the record."
+                    ),
+                },
+                "source_worker_run_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Earlier worker that captured baseline_call_id, if any.",
+                },
                 "headers": {
                     "type": "object",
                     "propertyNames": {
@@ -129,6 +175,15 @@ def sqlmap_scan_tool(
                     "type": "string",
                     "minLength": 1,
                     "pattern": r"^[^,\s=\u0000-\u001f\u007f]+$",
+                },
+                "path_segment_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": _MAX_PATH_SEGMENT_INDEX,
+                    "description": (
+                        "0-based index of the non-empty URL path segment to test, instead of "
+                        "parameter (/api/users/5 -> 2 tests the 5)."
+                    ),
                 },
                 "technique": {"type": "string", "enum": sorted(_TECHNIQUES)},
                 "level": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
@@ -150,7 +205,9 @@ def sqlmap_scan_tool(
                     "maximum": max_request_cap,
                 },
             },
-            "required": ["url", "method", "parameter", "technique", "max_requests"],
+            # url+method or baseline_call_id, and parameter or path_segment_index: checked by
+            # `resolve_arguments` before the policy guard, so the schema stays flat.
+            "required": ["technique", "max_requests"],
             "additionalProperties": False,
         },
         handler=handler,
@@ -158,7 +215,86 @@ def sqlmap_scan_tool(
         timeout_s=timeout_s + _CLEANUP_GRACE_S,
         url_params=("url",),
         path_params=("ca_bundle",),
+        resolve_arguments=resolve,
     )
+
+
+def _resolve_request(
+    store: TransactionStore, arguments: dict[str, Any], context: ToolContext
+) -> dict[str, Any]:
+    """Turn a call into the direct form (`url`, `method`, headers, body). Reads only.
+
+    A direct call is returned unchanged. With `baseline_call_id` the URL and method come from
+    the recorded request: this worker's own capture first, else a read-only, scope-checked
+    reference to an earlier worker's capture of the same run. The policy guard then checks the
+    resolved URL and method exactly as it checks a direct call."""
+    if ("parameter" in arguments) == ("path_segment_index" in arguments):
+        raise ValueError("give exactly one of parameter or path_segment_index")
+    if "baseline_call_id" not in arguments:
+        if "source_worker_run_id" in arguments:
+            raise ValueError("source_worker_run_id is only valid with baseline_call_id")
+        if "url" not in arguments or "method" not in arguments:
+            raise ValueError("url and method are required unless baseline_call_id is given")
+        return arguments
+    call_id = arguments["baseline_call_id"]
+    record: Any = store.get(context.run_id, call_id)
+    if record is None:
+        record, reason = store.resolve_reference(
+            context.run_id, call_id, arguments.get("source_worker_run_id")
+        )
+        if record is None:
+            raise ValueError(f"baseline_call_id could not be resolved: {reason}")
+    request = record.get("request")
+    response = record.get("response")
+    execution = record.get("execution")
+    status = response.get("status") if isinstance(response, dict) else None
+    if (
+        record.get("synthetic")
+        or not isinstance(request, dict)
+        or type(status) is not int
+        or not 100 <= status <= 599
+        or not isinstance(execution, dict)
+        or execution.get("error") is not None
+        or execution.get("timeout")
+    ):
+        raise ValueError("the baseline must be a recorded request with a real HTTP response")
+    url = request.get("url")
+    method = str(request.get("method", "")).upper()
+    if not isinstance(url, str) or not url or any(mask in url for mask in _RECORD_MASKS):
+        raise ValueError("the baseline URL is masked or missing; pass url and method directly")
+    for name, recorded in (("url", url), ("method", method)):
+        if name in arguments and arguments[name] != recorded:
+            raise ValueError(
+                f"{name} differs from the baseline transaction; omit it or use the recorded value"
+            )
+    resolved = {**arguments, "url": url, "method": method}
+    if "body" not in arguments:
+        body = request.get("body")
+        captured = isinstance(body, dict) and body.get("state") == "captured"
+        text = str(body.get("text", "")) if captured else ""
+        if (captured and body.get("truncated")) or any(mask in text for mask in _RECORD_MASKS):
+            raise ValueError("the baseline body is truncated or masked; pass body explicitly")
+        resolved["body"] = text
+    explicit = dict(arguments.get("headers", {}))
+    taken = {name.lower() for name in explicit}
+    carried: dict[str, str] = {}
+    recorded_headers = request.get("headers")
+    for item in recorded_headers if isinstance(recorded_headers, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name, value = str(item.get("name", "")), str(item.get("value", ""))
+        lowered = name.lower()
+        if (
+            lowered in _BASELINE_HEADERS
+            and lowered not in taken
+            and _HEADER_NAME.fullmatch(name)
+            and not any(char in value for char in "\r\n\x00")
+            and not any(mask in value for mask in _RECORD_MASKS)
+        ):
+            carried[name] = value
+            taken.add(lowered)
+    resolved["headers"] = {**carried, **explicit}
+    return resolved
 
 
 class _ScanResult:
@@ -229,20 +365,26 @@ def _run_scan(
         raw_console_path = temp / "console.log"
         started = time.monotonic()
         timed_out = False
+        segment_index = arguments.get("path_segment_index")
         with _BoundedGateway(
-            parts, arguments["method"], request_limit, arguments.get("ca_bundle", "")
+            parts,
+            arguments["method"],
+            request_limit,
+            arguments.get("ca_bundle", ""),
+            path_segment_index=segment_index,
         ) as gateway:
             raw_request = _raw_request(arguments, authority=gateway.authority)
-            _validate_raw_request_scope(raw_request, parts, gateway.authority)
+            _validate_raw_request_scope(raw_request, parts, gateway.authority, segment_index)
             request_path.write_bytes(raw_request)
             command = [
                 sys.executable,
                 str(executable),
                 "-r",
                 str(request_path),
-                "-p",
-                arguments["parameter"],
-                f"--technique={_TECHNIQUES[arguments['technique']]}",
+                # A path-segment scan has no -p: the `*` marker in the request line is the
+                # only injection point.
+                *(["-p", arguments["parameter"]] if segment_index is None else []),
+                f"--technique={_technique_letters(arguments['technique'])}",
                 f"--level={arguments.get('level', 1)}",
                 "--risk=1",
                 "--batch",
@@ -329,6 +471,12 @@ def _run_scan(
         "techniques": techniques,
         "files": [p.name for p in directory.iterdir() if p.is_file()],
     }
+    # Keys of the newer call forms appear only when used, so a parameter scan of a directly
+    # given request keeps the manifest it always had.
+    if segment_index is not None:
+        manifest["path_segment_index"] = segment_index
+    if "baseline_call_id" in arguments:
+        manifest["baseline_call_id"] = arguments["baseline_call_id"]
     _atomic_json(directory / "manifest.json", manifest)
     manifest_sha256 = hashlib.sha256((directory / "manifest.json").read_bytes()).hexdigest()
     return _ScanResult(
@@ -363,12 +511,75 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=2)
 
 
+def _technique_letters(technique: str) -> str:
+    letters = _TECHNIQUES[technique]
+    if not letters or set(letters) - _PERMITTED_TECHNIQUE_LETTERS:
+        raise ValueError("prohibited sqlmap technique")
+    return letters
+
+
+def _segment_position(path: str, index: int) -> int:
+    """Position in `path.split("/")` of the 0-based `index`-th non-empty segment."""
+    positions = [position for position, piece in enumerate(path.split("/")) if piece]
+    if not 0 <= index < len(positions):
+        raise ValueError("path_segment_index is outside the URL path")
+    return positions[index]
+
+
+def _segment_escapes(piece: str) -> bool:
+    """True when a path segment, at any level of percent-decoding, could leave its position:
+    an empty or dot segment (also with a `;` path parameter), a path separator, a control
+    byte, or an overlong UTF-8 dot or slash. Decoding that does not settle is refused."""
+    if not piece:
+        return True
+    raw = piece.encode("utf-8", errors="surrogatepass")
+    for _ in range(5):
+        if (
+            raw.split(b";", 1)[0] in {b"", b".", b".."}
+            or any(byte in raw for byte in (b"/", b"\\", b"\xc0\xae", b"\xc0\xaf", b"\xc1\x9c"))
+            or any(byte < 0x20 or byte == 0x7F for byte in raw)
+        ):
+            return True
+        decoded = unquote_to_bytes(raw)
+        if decoded == raw:
+            return False
+        raw = decoded
+    return True
+
+
+def _request_target(parts: Any, segment_index: int | None) -> str:
+    """The request line target; a path-segment scan carries sqlmap's `*` on that segment only."""
+    path = parts.path or "/"
+    if segment_index is not None:
+        pieces = path.split("/")
+        pieces[_segment_position(path, segment_index)] += "*"
+        path = "/".join(pieces)
+    if parts.query:
+        path += "?" + parts.query
+    return path
+
+
 class _GatewayState:
-    def __init__(self, parts: Any, method: str, limit: int, ca_bundle: str) -> None:
+    def __init__(
+        self,
+        parts: Any,
+        method: str,
+        limit: int,
+        ca_bundle: str,
+        *,
+        path_segment_index: int | None = None,
+    ) -> None:
         self.parts = parts
         self.method = method
         self.limit = limit
         self.ca_bundle = ca_bundle
+        # Path-segment scans: the baseline path split on "/" and the one position that may vary.
+        self._pieces = (parts.path or "/").split("/")
+        self._segment_position = (
+            None
+            if path_segment_index is None
+            else _segment_position(parts.path or "/", path_segment_index)
+        )
         self._request_count = 0
         self._lock = threading.Lock()
         self.budget_exceeded = False
@@ -385,7 +596,7 @@ class _GatewayState:
             if parsed.scheme or parsed.netloc:
                 self.scope_violation = self.scope_violation or "blocked absolute redirect target"
                 return False
-            if method != self.method or (parsed.path or "/") != (self.parts.path or "/"):
+            if method != self.method or not self._path_admitted(parsed.path or "/"):
                 self.scope_violation = self.scope_violation or (
                     f"blocked gateway request {method} {parsed.path or '/'}"
                 )
@@ -395,6 +606,22 @@ class _GatewayState:
                 return False
             self._request_count += 1
             return True
+
+    def _path_admitted(self, path: str) -> bool:
+        if self._segment_position is None:
+            return path == (self.parts.path or "/")
+        # Same segment count, every other segment verbatim, and a tested segment that cannot
+        # turn into a separator or a dot segment on the way to the target.
+        pieces = path.split("/")
+        return (
+            len(pieces) == len(self._pieces)
+            and all(
+                piece == expected
+                for position, (piece, expected) in enumerate(zip(pieces, self._pieces, strict=True))
+                if position != self._segment_position
+            )
+            and not _segment_escapes(pieces[self._segment_position])
+        )
 
 
 class _GatewayServer(http.server.ThreadingHTTPServer):
@@ -491,8 +718,18 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
 
 
 class _BoundedGateway:
-    def __init__(self, parts: Any, method: str, limit: int, ca_bundle: str) -> None:
-        self._state = _GatewayState(parts, method, limit, ca_bundle)
+    def __init__(
+        self,
+        parts: Any,
+        method: str,
+        limit: int,
+        ca_bundle: str,
+        *,
+        path_segment_index: int | None = None,
+    ) -> None:
+        self._state = _GatewayState(
+            parts, method, limit, ca_bundle, path_segment_index=path_segment_index
+        )
         self._server = _GatewayServer(self._state)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -557,11 +794,17 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
             raise ValueError(f"invalid HTTP header name: {name!r}")
         if not isinstance(value, str) or any(char in value for char in "\r\n\x00"):
             raise ValueError(f"invalid HTTP header value for {name!r}")
-    parameter = arguments.get("parameter", "")
-    if not isinstance(parameter, str) or not _PARAMETER.fullmatch(parameter):
-        raise ValueError("parameter must name exactly one parameter and contain no delimiters")
+    segment_index = arguments.get("path_segment_index")
+    if segment_index is not None:
+        if "parameter" in arguments:
+            raise ValueError("give exactly one of parameter or path_segment_index")
+        _validate_path_segment(arguments, parts, segment_index)
+    else:
+        parameter = arguments.get("parameter", "")
+        if not isinstance(parameter, str) or not _PARAMETER.fullmatch(parameter):
+            raise ValueError("parameter must name exactly one parameter and contain no delimiters")
     if arguments.get("technique") not in _TECHNIQUES:
-        raise ValueError("technique must be boolean or error")
+        raise ValueError(f"technique must be one of {', '.join(sorted(_TECHNIQUES))}")
     ca_bundle = arguments.get("ca_bundle", "")
     if not isinstance(ca_bundle, str):
         raise ValueError("ca_bundle must be a path string")
@@ -569,16 +812,39 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
         raise ValueError("ca_bundle must identify a readable file")
     if ca_bundle and parts.scheme != "https":
         raise ValueError("ca_bundle is only valid for HTTPS targets")
-    if _parameter_occurrences(arguments, parameter) != 1:
+    if segment_index is None and _parameter_occurrences(arguments, parameter) != 1:
         raise ValueError(
-            "the named parameter must occur exactly once in the URL query, form body, or JSON body"
+            "the named parameter must occur exactly once in the URL query, form body, JSON body, "
+            "or request header names"
         )
+
+
+def _validate_path_segment(arguments: dict[str, Any], parts: Any, index: Any) -> None:
+    if type(index) is not int or not 0 <= index <= _MAX_PATH_SEGMENT_INDEX:
+        raise ValueError("path_segment_index must be a non-negative integer")
+    path = parts.path or "/"
+    _segment_position(path, index)
+    if any(_segment_escapes(piece) for piece in path.split("/") if piece):
+        raise ValueError(
+            "a path-segment scan needs a URL path without dot segments or encoded separators"
+        )
+    # sqlmap treats every `*` as an injection point; only the one the host places may exist.
+    marked = [arguments["url"], arguments.get("body", "")] + [
+        value.replace("*/*", "") for value in arguments.get("headers", {}).values()
+    ]
+    if any("*" in value for value in marked):
+        raise ValueError("a path-segment scan request must not contain '*' of its own")
 
 
 def _parameter_occurrences(arguments: dict[str, Any], parameter: str) -> int:
     count = sum(
         name == parameter
         for name, _ in parse_qsl(urlsplit(arguments["url"]).query, keep_blank_values=True)
+    )
+    # sqlmap matches -p against header names too, case-insensitively.
+    count += sum(
+        name.lower() == parameter.lower() and name.lower() not in _UNTESTABLE_HEADERS
+        for name in arguments.get("headers", {})
     )
     body = arguments.get("body", "")
     if not body:
@@ -619,7 +885,9 @@ def _authority(parts: Any) -> str:
     return f"{host}:{parts.port}" if parts.port and parts.port != default_port else host
 
 
-def _validate_raw_request_scope(raw: bytes, parts: Any, authority: str) -> None:
+def _validate_raw_request_scope(
+    raw: bytes, parts: Any, authority: str, segment_index: int | None = None
+) -> None:
     head, separator, _ = raw.partition(b"\r\n\r\n")
     if not separator:
         raise ValueError("serialized request has no header terminator")
@@ -627,10 +895,7 @@ def _validate_raw_request_scope(raw: bytes, parts: Any, authority: str) -> None:
     if len(lines[0].split(" ", 2)) != 3:
         raise ValueError("serialized request line is invalid")
     _, target, _ = lines[0].split(" ", 2)
-    expected_target = parts.path or "/"
-    if parts.query:
-        expected_target += "?" + parts.query
-    if target != expected_target:
+    if target != _request_target(parts, segment_index):
         raise ValueError("serialized request target differs from approved URL")
     hosts = [
         line.partition(":")[2].strip() for line in lines[1:] if line.lower().startswith("host:")
@@ -666,10 +931,7 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def _raw_request(arguments: dict[str, Any], *, authority: str) -> bytes:
-    parts = urlsplit(arguments["url"])
-    path = parts.path or "/"
-    if parts.query:
-        path += "?" + parts.query
+    path = _request_target(urlsplit(arguments["url"]), arguments.get("path_segment_index"))
     headers = {
         name: value
         for name, value in arguments.get("headers", {}).items()
@@ -986,8 +1248,13 @@ def _finding(
             ),
             limitations=(
                 scope,
-                "The verdict covers only the named parameter, request context, "
-                "and selected technique.",
+                (
+                    "The verdict covers only the named parameter, request context, "
+                    "and selected technique."
+                    if arguments.get("path_segment_index") is None
+                    else f"The verdict covers only URL path segment "
+                    f"{arguments['path_segment_index']}, request context, and selected technique."
+                ),
                 f"Sanitized scanner artifacts: {result.directory}",
             ),
             missing_evidence=missing,
@@ -1056,7 +1323,17 @@ def _finding(
         "all tested parameters do not appear to be injectable" in str(error)
         for error in report_errors
     )
-    if result.report and result.report.get("success") and standard_negative and not heuristic:
+    # A clean result needs a usable baseline: an unauthenticated, forbidden or failing first
+    # response means the scanner never exercised the input it was pointed at.
+    baseline_status = int(records[0]["response"].get("status", 0))
+    baseline_blocked = baseline_status in {401, 403} or baseline_status >= 500
+    if (
+        result.report
+        and result.report.get("success")
+        and standard_negative
+        and not heuristic
+        and not baseline_blocked
+    ):
         return finding(
             Verdict.PASS,
             "NO_SQLI_OBSERVED_IN_SCOPE",
@@ -1064,6 +1341,11 @@ def _finding(
             next_checks=("Other SQLi techniques require separately approved scans.",),
         )
     reasons = []
+    if baseline_blocked:
+        reasons.append(
+            f"the baseline request returned HTTP {baseline_status}; a negative result on a "
+            "blocked or failing baseline is not accepted"
+        )
     if heuristic:
         reasons.append("heuristic evidence suggested possible injection without confirmation")
     if report_errors:

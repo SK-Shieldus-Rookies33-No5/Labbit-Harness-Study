@@ -850,12 +850,13 @@ def _validate_experiment(
         private_sqlmap = PrivateSqlmapConfig(
             executable=executable,
             max_requests=r.integer(raw_scan.get("max_requests", 40),
-                                   f"{prefix}.max_requests", 1, 100),
+                                   f"{prefix}.max_requests", 1, 200),
             timeout_s=r.number(raw_scan.get("timeout_s", 540),
                                f"{prefix}.timeout_s", 0, 600),
             approval_url=approval_url,
             methods=methods,
-            max_calls=r.integer(raw_scan.get("max_calls", 1), f"{prefix}.max_calls", 1, 10),
+            # No upper bound, as for pentest_oracle: the experiment author sets the call count.
+            max_calls=r.integer(raw_scan.get("max_calls", 1), f"{prefix}.max_calls", 1, None),
         )
     auth_header = None
     if "auth_header" in top:

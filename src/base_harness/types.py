@@ -253,6 +253,11 @@ class ToolSpec:
     # resolves at run time). The executor accepts `ToolOutput.approval_ref`,
     # `approval_remaining` and `policy_blocked` from such a spec and from no other.
     self_authorizing: bool = False
+    # Host-side expansion of the call arguments (for example a recorded baseline request into
+    # its URL and method). The executor runs it after schema validation and before the policy
+    # guard, so the guard and the handler both see the resolved arguments. It only reads; an
+    # exception ends the call as invalid arguments with nothing checked, spent or sent.
+    resolve_arguments: Callable[[dict[str, Any], ToolContext], dict[str, Any]] | None = None
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""

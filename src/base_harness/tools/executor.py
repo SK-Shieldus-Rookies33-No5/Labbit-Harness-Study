@@ -115,6 +115,16 @@ class DefaultToolExecutor:
                 or not self._http_request_url_check(url)
             ):
                 return result(ToolStatus.BLOCKED, "blocked by XSS exact GET scope")
+        arguments = call.arguments
+        if spec.resolve_arguments is not None:
+            # The guard below decides on what the host resolved, never on a call that names
+            # its URL only indirectly. Nothing is spent when resolution fails.
+            try:
+                arguments = spec.resolve_arguments(call.arguments, context)
+            except Exception as exc:
+                return result(
+                    ToolStatus.INVALID_ARGS, f"invalid arguments: {type(exc).__name__}: {exc}"
+                )
         try:
             # 설정된 도구 타임아웃을 현재 단계의 남은 시간으로만 줄인다(요청 상한은 적용 안 함).
             # 시간이 없으면 정책 검사·승인 소비 전에 시작하지 않는다.
@@ -144,7 +154,7 @@ class DefaultToolExecutor:
             try:
                 output_queue.put(
                     spec.handler(
-                        call.arguments,
+                        arguments,
                         replace(
                             context,
                             timeout_s=timeout,
@@ -159,9 +169,9 @@ class DefaultToolExecutor:
             # 승인 소비 전에 대기 중인 데몬 스레드의 시작을 확인한다.
             Thread(target=run, daemon=True).start()
             decision = (
-                self.guard.check(spec, call.arguments, worker_run_id=context.run_id)
+                self.guard.check(spec, arguments, worker_run_id=context.run_id)
                 if isinstance(self.guard, DefaultPolicyGuard)
-                else self.guard.check(spec, call.arguments)
+                else self.guard.check(spec, arguments)
             )
             if not decision.allowed:
                 if read_reserved:

@@ -16,7 +16,7 @@
   ],
   "skill_paths": ["sqli-prove/SKILL.md"],
   "selection": {
-    "purpose": "Verify one SQL input black-box first: live HTTP baseline, then the deterministic SQLi verifiers. The SQLi skill and any configured private SQLi scan attach only to this profile.",
+    "purpose": "Verify one SQL input black-box first: one sqlmap_sqli_scan call when configured, else the deterministic SQLi verifiers. The SQLi skill and any configured private SQLi scan attach only to this profile.",
     "deliverable": "Verifier-recorded live HTTP verdict per input, or REVIEW with clean baseline/comparison captures; 양호/결함/미확인 with file:line only when source was supplied.",
     "prerequisites": "A same-worker normal HTTP capture of the input and approvals for the planned requests. Source is optional.",
     "not_for": "Assessing data exposure or table contents (use sqli_exposure), time-based tests not explicitly requested, or other vulnerability classes."
