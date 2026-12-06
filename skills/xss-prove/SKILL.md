@@ -68,7 +68,7 @@ JSON 본문 POST(`json_body`)는 원래 출처의 브라우저 문서로 재현�
 `xss_verify_stored_flow`가 도구 목록에 있고 쓰기 요청의 호출 ID(`write_baseline_call_id`)와 표시 경로(`display_url`)를 알면 아래 "저장형 검증 순서" 대신 이 도구를 **한 번** 호출한다.
 
 1. **탐색**: 이 실행에서 기록된 정상 쓰기 요청(POST, 중첩 없는 JSON 또는 폼 본문)과 그 값이 보이는 query 없는 반복 안전 표시 경로를 찾는다.
-2. **검증**: 인자는 `write_baseline_call_id`, `location`(`json_body`/`form_body`), `target_field`, `display_url`이다. 값이 페이지가 읽는 JSON API 응답에만 있으면 그 GET을 `read_url`로 준다. 로그인이 필요하면 `write_auth_context_id`(쓰기)와 `display_auth_context_id`(표시)에 불투명 ID만 준다. 표시 맥락을 생략하면 익명 브라우저다.
+2. **검증**: 인자는 `write_baseline_call_id`, `location`(`json_body`/`form_body`), `target_field`, `display_url`이다. 값이 페이지가 읽는 JSON API 응답에만 있으면 그 GET을 `read_url`로 준다. 로그인이 필요하면 `write_auth_context_id`(쓰기)와 `display_auth_context_id`(표시)에 불투명 ID만 준다. 기록된 쓰기가 인증된 요청이면 `write_auth_context_id`가 필수다(없으면 `XSS_FLOW_WRITE_AUTH_REQUIRED`, 승인 미소비). 표시 맥락을 생략하면 익명 브라우저다.
 3. 호스트가 쓰기 전 관찰 → 한 필드만 바꾼 쓰기 1회 → 표시·새로고침 관찰 → 판정을 수행하고 Finding을 직접 기록한다. 쓰기 URL·본문·페이로드·프로브 ID·판정을 인자로 만들지 않으며 `report_finding`을 다시 호출하지 않는다.
 4. 쓰기 승인은 이 도구 이름과 정확한 쓰기 URL로 운영자가 준 것만 쓰며, 쓰기를 보내는 순간에만 소비된다. `BLOCKED`이면 부족한 승인·표시 경로를 보고하고 재시도하지 않는다. `REVIEW`이면 `reason_code`와 `write_sent`를 요약에 적고 같은 승인으로 쓰기를 반복하지 않는다.
 5. 표시 경로를 이 실행에서 열 수 없으면(`XSS_FLOW_AUTH_SEPARATION`, `XSS_FLOW_DISPLAY_NOT_LINKED`) 결과의 `handoff` 값으로 위 "관리형 지연 발화 프로브" 절차로 넘긴다.

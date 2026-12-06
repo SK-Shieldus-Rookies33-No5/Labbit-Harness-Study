@@ -192,6 +192,7 @@ class Kit:
         self, tmp_path: Path, *, app: App | None = None, body: str = JSON_BODY,
         content_type: str = JSON_TYPE, approvals: tuple[Approval, ...] | None = None,
         secrets: tuple[str, ...] = (), with_auth: bool = False,
+        recorded_auth: bool | None = None,
         repeat_safe: tuple[str, ...] = (DISPLAY, ADMIN_DISPLAY, SHELL, API_READ),
     ) -> None:
         self.app = app or App()
@@ -239,6 +240,8 @@ class Kit:
         self.registry = ToolRegistry()
         self.registry.register(self.tool)
         self.executor = DefaultToolExecutor(self.registry, self.guard, ToolLimits())
+        # The normal write carries a credential header when the run has auth contexts.
+        self.recorded_auth = with_auth if recorded_auth is None else recorded_auth
         self.record(body, content_type)
 
     def available_for(self, method: str, url: str, worker_run_id: str) -> bool:
@@ -249,14 +252,20 @@ class Kit:
         """Whether the write approval is still unspent (reads only)."""
         return self.available_for("POST", WRITE, WORKER)
 
-    def record(self, body: str, content_type: str, call_id: str = BASE) -> dict[str, Any]:
+    def record(
+        self, body: str, content_type: str, call_id: str = BASE,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         """The worker's normal write, recorded through the HTTP tools' sending path."""
+        headers = {
+            "Content-Type": content_type, "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest", "User-Agent": "recorder",
+        }
+        if self.recorded_auth:
+            headers["Authorization"] = f"Bearer {RECORDED_TOKEN}"
+        headers.update(extra_headers or {})
         record = send_recorded(
-            {"method": "POST", "url": WRITE, "headers": {
-                "Content-Type": content_type, "Accept": "application/json",
-                "X-Requested-With": "XMLHttpRequest", "User-Agent": "recorder",
-                "Authorization": f"Bearer {RECORDED_TOKEN}",
-            }},
+            {"method": "POST", "url": WRITE, "headers": headers},
             body, ToolContext(WORKER, call_id, timeout_s=5.0),
             store=self.store, limits=self.limits, transport=self.transport, proxy=None,
             auth_store=None,
@@ -639,7 +648,8 @@ def _approval(tool: str = TOOL, url: str = WRITE, **changes: Any) -> Approval:
     (_approval(url=ORIGIN + "/api/other"),),
     (_approval(expires_at="2000-01-01T00:00:00+00:00"),),
     (Approval(REF, TOOL, "PUT", WRITE),),
-], ids=["none", "http_send", "wildcard", "other_url", "expired", "other_method"])
+    (Approval(REF, TOOL, "GET", WRITE),),
+], ids=["none", "http_send", "wildcard", "other_url", "expired", "other_method", "get"])
 def test_missing_own_name_post_approval_blocks_before_anything_is_sent(
     tmp_path: Path, approvals
 ) -> None:
@@ -736,6 +746,96 @@ def test_customer_write_and_admin_display_use_separate_contexts(tmp_path: Path) 
     for secret in (CUSTOMER_TOKEN, ADMIN_TOKEN, RECORDED_TOKEN):
         assert secret not in published
     assert (output.approval_ref, output.approval_remaining) == (REF, 0)
+
+
+def test_authenticated_recorded_write_without_a_write_context_is_review_unsent(
+    tmp_path: Path,
+) -> None:
+    """A write recorded with a credential is never replayed anonymously: the anonymous
+    replay would be refused (401/403) after the max_calls=1 approval was spent."""
+    kit = Kit(tmp_path, with_auth=True)
+    output = kit.call()
+
+    finding = _finding(output)
+    assert (finding.verdict, finding.reason_code) == (
+        Verdict.REVIEW, "XSS_FLOW_WRITE_AUTH_REQUIRED")
+    assert kit.app.requests == [] and kit.observer.requests == [] and kit.authorized == []
+    assert kit.available() and output.approval_ref == ""
+    assert _summary(output)["write_sent"] is False
+    assert kit.manifest()["approvals"] == [] and kit.manifest()["write_sent"] is False
+    # Allow twin: the same call naming the write context sends the write with it.
+    allowed = Kit(tmp_path / "allowed", with_auth=True)
+    twin = allowed.call(write_auth_context_id="customer")
+    assert _finding(twin).verdict is Verdict.FAIL and twin.approval_ref == REF
+    (post,) = allowed.app.posts()
+    assert post.headers["authorization"] == f"Bearer {CUSTOMER_TOKEN}"
+
+
+def test_recorded_write_with_a_cookie_is_review_without_a_write_context(
+    tmp_path: Path,
+) -> None:
+    kit = Kit(tmp_path, recorded_auth=False)
+    kit.record(JSON_BODY, JSON_TYPE, call_id="w2", extra_headers={"Cookie": "sid=s3cr3t-v"})
+    output = kit.call(write_baseline_call_id="w2")
+    assert _finding(output).reason_code == "XSS_FLOW_WRITE_AUTH_REQUIRED"
+    assert kit.app.requests == [] and kit.available() and output.approval_ref == ""
+    assert "s3cr3t-v" not in output.content + kit.artifact_text()
+
+
+def test_recorded_write_with_a_csrf_header_is_unreplayable_and_spends_nothing(
+    tmp_path: Path,
+) -> None:
+    """The host never copies an anti-CSRF header, so the replay would be refused after the
+    spend; the call stops before anything is sent."""
+    kit = Kit(tmp_path, with_auth=True)
+    kit.record(JSON_BODY, JSON_TYPE, call_id="w2", extra_headers={"X-CSRF-Token": "c1"})
+    output = kit.call(write_baseline_call_id="w2", write_auth_context_id="customer")
+    assert _finding(output).reason_code == "XSS_FLOW_BASELINE_UNREPLAYABLE"
+    assert kit.app.requests == [] and kit.observer.requests == []
+    assert kit.available() and output.approval_ref == ""
+
+
+def test_recorded_credentials_are_read_from_header_names_of_a_masked_copy() -> None:
+    from base_harness.tools.builtin.xss.stored_flow import _recorded_credentials
+
+    def record(**request: Any) -> dict[str, Any]:
+        return {"request": request}
+
+    masked = [{"name": "Authorization", "value": "[MASKED]"}]
+    assert _recorded_credentials(record(headers=masked)) == (True, False)
+    assert _recorded_credentials(record(headers=[], auth_context_id="c")) == (True, False)
+    assert _recorded_credentials(record(headers=[], session_id="s")) == (True, False)
+    assert _recorded_credentials(
+        record(headers=[{"name": "X-XSRF-TOKEN", "value": "x"}])) == (False, True)
+    assert _recorded_credentials(
+        record(headers=[{"name": "Accept", "value": "*/*"}])) == (False, False)
+    assert _recorded_credentials(None) == (False, False)
+
+
+@pytest.mark.parametrize("approval", [
+    Approval(REF, TOOL, "GET", WRITE),
+    Approval(REF, TOOL, "POST", ORIGIN + "/api/other"),
+    Approval(REF, "http_send", "POST", WRITE),
+], ids=["get_method", "other_url", "other_tool"])
+def test_spend_matches_tool_method_and_url_even_if_the_precheck_lies(
+    tmp_path: Path, approval: Approval,
+) -> None:
+    """The spend is the guard's own decision for the resolved POST URL: an approval of
+    another method, URL or tool never authorizes the write."""
+    kit = Kit(tmp_path, approvals=(approval,))
+    tool = xss_verify_stored_flow_tool(
+        kit.store, kit.observations, kit.observer, policy=kit.policy, limits=kit.limits,
+        artifact_root=kit.artifact_root,
+        authorize=lambda m, u, w: kit.guard.check(
+            ToolSpec(name=TOOL, description="", parameters={}, handler=lambda a, c: "",
+                     mutating=True, url_params=("url",)),
+            {"method": m, "url": u}, worker_run_id=w),
+        available=lambda method, url, worker: True, transport=kit.transport,
+        probe_id_factory=lambda: PROBE,
+    )
+    output = tool.handler(kit.arguments(), ToolContext(WORKER, CALL, timeout_s=90.0))
+    assert output.policy_blocked and "XSS_FLOW_WRITE_NOT_APPROVED" in output.content
+    assert kit.app.posts() == [] and output.approval_ref == ""
 
 
 def test_omitted_display_context_is_an_anonymous_browser(tmp_path: Path) -> None:

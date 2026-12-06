@@ -98,6 +98,7 @@ XSS_FLOW_WRITE_NOT_APPROVED = "XSS_FLOW_WRITE_NOT_APPROVED"
 XSS_FLOW_DISPLAY_NOT_REPEAT_SAFE = "XSS_FLOW_DISPLAY_NOT_REPEAT_SAFE"
 XSS_FLOW_BASELINE_UNREPLAYABLE = "XSS_FLOW_BASELINE_UNREPLAYABLE"
 XSS_FLOW_AUTH_SEPARATION = "XSS_FLOW_AUTH_SEPARATION"
+XSS_FLOW_WRITE_AUTH_REQUIRED = "XSS_FLOW_WRITE_AUTH_REQUIRED"
 XSS_FLOW_BASELINE_READ_FAILED = "XSS_FLOW_BASELINE_READ_FAILED"
 XSS_FLOW_BASELINE_SIGNAL_PRESENT = "XSS_FLOW_BASELINE_SIGNAL_PRESENT"
 XSS_FLOW_BASELINE_BROWSER_INCOMPLETE = "XSS_FLOW_BASELINE_BROWSER_INCOMPLETE"
@@ -198,6 +199,32 @@ def _status(record: Mapping[str, Any]) -> int:
     response = record.get("response")
     status = response.get("status") if isinstance(response, Mapping) else None
     return status if type(status) is int else 0
+
+
+# Request header names of an anti-CSRF token. The host never copies one, and no auth context
+# supplies it, so a recorded write that carried one would be answered 4xx after the spend.
+_CSRF_HEADER_MARKS = ("csrf", "xsrf")
+
+
+def _recorded_credentials(record: Any) -> tuple[bool, bool]:
+    """(authenticated, csrf) of a recorded write: whether it was sent with an auth context,
+    a cookie session or a credential header, and whether it carried an anti-CSRF header.
+    Names only; a reference copy keeps them while its values are masked."""
+    request = record.get("request") if isinstance(record, Mapping) else None
+    if not isinstance(request, Mapping):
+        return False, False
+    headers = request.get("headers")
+    names = [
+        str(item.get("name", "")).lower()
+        for item in (headers if isinstance(headers, Sequence) and not isinstance(headers, str)
+                     else ())
+        if isinstance(item, Mapping)
+    ]
+    csrf = [name for name in names if any(mark in name for mark in _CSRF_HEADER_MARKS)]
+    authenticated = bool(request.get("auth_context_id") or request.get("session_id")) or any(
+        is_sensitive_name(name) for name in names if name not in csrf
+    )
+    return authenticated, bool(csrf)
 
 
 def _plain_display_url(name: str, value: Any) -> str:
@@ -310,6 +337,19 @@ def xss_verify_stored_flow_tool(
     write_policy = http_policy if http_policy is not None else policy
     mint = probe_id_factory or (lambda: PROBE_PREFIX + _secrets.token_hex(6))
 
+    def _source_record(
+        arguments: Mapping[str, Any], context: ToolContext
+    ) -> Mapping[str, Any] | None:
+        """The recorded write as resolve_baseline finds it: this worker's own record first,
+        else the masked reference copy of another worker's."""
+        call_id = str(arguments["write_baseline_call_id"])
+        recorded = store.get(context.run_id, call_id)
+        if recorded is None:
+            recorded, _ = store.resolve_reference(
+                context.run_id, call_id, arguments.get("source_worker_run_id")
+            )
+        return recorded
+
     def _baseline(
         arguments: Mapping[str, Any], context: ToolContext
     ) -> BaselineRequest | BaselineError:
@@ -317,9 +357,7 @@ def xss_verify_stored_flow_tool(
         source = arguments.get("source_worker_run_id")
         # The origin of the record bounds nothing here: the write URL is held to the run's
         # scope and to an exact own-name approval before anything is sent.
-        recorded = store.get(context.run_id, call_id)
-        if recorded is None:
-            recorded, _ = store.resolve_reference(context.run_id, call_id, source)
+        recorded = _source_record(arguments, context)
         request = recorded.get("request") if isinstance(recorded, Mapping) else None
         url = request.get("url") if isinstance(request, Mapping) else None
         try:
@@ -432,6 +470,23 @@ def xss_verify_stored_flow_tool(
                 "호스트가 이 요청을 다시 보내지 않았습니다.",
                 "모든 값이 읽을 수 있고 비밀값이 없는, 이 워커가 기록한 쓰기 요청",
                 "이 워커에서 정상 쓰기 요청을 다시 기록하거나 기존 다단계 저장형 절차를 쓴다.",
+            ))
+        authenticated, csrf = _recorded_credentials(_source_record(arguments, context))
+        if csrf:
+            return _conclude(flow, directory, _Stop(
+                XSS_FLOW_BASELINE_UNREPLAYABLE,
+                "기록된 쓰기 요청에 CSRF 토큰 헤더가 있어 호스트가 복사하지 않는 값 없이는 "
+                "거부되므로 다시 보내지 않았습니다.",
+                "CSRF 토큰 헤더 없이 성공한, 이 실행이 기록한 쓰기 요청",
+                "기존 다단계 저장형 절차(xss_send_planned_post)를 쓴다.",
+            ))
+        if authenticated and flow.write_auth_id is None:
+            return _conclude(flow, directory, _Stop(
+                XSS_FLOW_WRITE_AUTH_REQUIRED,
+                "기록된 쓰기 요청은 인증된 요청이었으나 write_auth_context_id가 없어 익명으로 "
+                "다시 보내지 않았습니다. 승인은 소비하지 않았습니다.",
+                "기록된 쓰기와 같은 사용자의 쓰기용 인증 맥락(write_auth_context_id)",
+                "쓰기를 기록한 사용자의 인증 맥락 ID를 write_auth_context_id로 주고 다시 호출한다.",
             ))
         session = _display_session(flow)
         if isinstance(session, _Stop):

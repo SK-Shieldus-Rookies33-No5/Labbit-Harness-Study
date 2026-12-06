@@ -1,6 +1,7 @@
 # Host-Executed 1-Call Stored XSS Verifier (`xss_verify_stored_flow`) — Design
 
 작성 일시: 2026-12-07 00:08 KST (UTC+09:00)
+수정 일시: 2026-12-07 00:40 KST (UTC+09:00)
 
 Design written 2026-12-06 KST (task task_f88ce4d72aae) and copied here unchanged apart from this header and section 9. Status: **phase 1 implemented (POST, no restore); sections 0–8 are the design as written before any code existed, section 9 records what the implementation does and where it differs.**
 Read against: `ctype-lab/pentest-ai-oracle` working tree at `2310639` plus the other worker's then-uncommitted edits (`oracle/baseline.py` stray-percent check, `app.py`, `run_plan.py`). Those edits were committed as `cb89d71` while this document was being written; the content read is believed to be that commit's, but the cited line numbers were not re-checked against it. No file in that worktree was touched by this task.
@@ -189,7 +190,7 @@ The one `Finding`: `check="xss"` (rebound by `bind_xss_scan_finding(variant="sto
 | 0 | `INVALID_ARGS` | codes of 2.2 | nothing | no |
 | 0 | `BLOCKED` | `XSS_FLOW_WRITE_NOT_APPROVED`, `XSS_FLOW_DISPLAY_NOT_REPEAT_SAFE` | nothing | no |
 | 0 | tool error | `XSS_FLOW_OBSERVER_UNAVAILABLE`, `XSS_FLOW_ARTIFACT_CONFLICT` | nothing | no |
-| 0 | REVIEW | `XSS_FLOW_BASELINE_UNREPLAYABLE`, `XSS_FLOW_AUTH_SEPARATION` | nothing | no |
+| 0 | REVIEW | `XSS_FLOW_BASELINE_UNREPLAYABLE` (also: recorded anti-CSRF header, see 9.5), `XSS_FLOW_WRITE_AUTH_REQUIRED` (9.5), `XSS_FLOW_AUTH_SEPARATION` | nothing | no |
 | 1 | REVIEW | `XSS_FLOW_BASELINE_READ_FAILED` (non-2xx, redirect, truncated, error, timeout) | GET | no |
 | 1 | REVIEW | `XSS_FLOW_BASELINE_SIGNAL_PRESENT` (probe marker in body or any baseline signal true) | GET, browser | no |
 | 1 | REVIEW | `XSS_FLOW_BASELINE_BROWSER_INCOMPLETE` (observer exception, invalid result, blocked requests) | GET, browser | no |
@@ -396,4 +397,13 @@ Phase 2 of section 6 (chain `stored_flow` in `XSS_CHAINS`/`CHAIN_TOOLS`) is **no
 - What the scan report, the retrospective activity list, the XSS performance report, the frontier and the vuln-lab score do with a finding produced by this tool name.
 - Cross-origin admin display with a verified cookie session (positive case).
 - 7-Q1 is as recommended: a flow FAIL produces no `xss_verified_execution` settlement row.
+
+### 9.5 Review fix after `8b76e65`
+
+Found in the independent review of `8b76e65` (report: `reports/stored-xss-one-call-opus-review.md` in the LLM-Scanner workspace). The handler reads the recorded write's request header **names** and its `auth_context_id`/`session_id` keys (a reference copy keeps the names while masking the values) and stops at step 0, before the display read, the browser and the spend:
+
+- The recorded write was authenticated (an auth context, a cookie session, or a credential-named header such as `Authorization`, `Cookie`, `X-API-Key`) and the call gives no `write_auth_context_id` → REVIEW `XSS_FLOW_WRITE_AUTH_REQUIRED` (new reason code). Before the fix the host replayed it anonymously after spending the approval, and the target's 401/403 ended the call as `XSS_FLOW_WRITE_REJECTED` with the `max_calls=1` approval gone.
+- The recorded write carried an anti-CSRF header (name containing `csrf` or `xsrf`) → REVIEW `XSS_FLOW_BASELINE_UNREPLAYABLE`. The host never copies that header and no auth context supplies it, so the replay was predictably refused after the spend (2.4 had accepted that outcome as `XSS_FLOW_WRITE_REJECTED`).
+
+Not checked: whether the named `write_auth_context_id` is the same principal as the recorded write; a different principal is the model's choice and is still sent.
 
