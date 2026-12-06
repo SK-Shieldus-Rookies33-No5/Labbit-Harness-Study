@@ -73,6 +73,14 @@ from .bola_queue import (
     functional_route,
     rejected_same_source_ids,
 )
+from .frontier import (
+    FrontierCoverageGate,
+    budget_left,
+    build_frontier,
+    gate_verdict,
+    reprompt_text,
+    stagnant_rounds,
+)
 from .iterative import (
     PlannerContextRecovery,
     build_decision_messages,
@@ -433,8 +441,15 @@ class Planner:
         operator_family_role_provider: Callable[[str, str], tuple[str, str] | None] | None = None,
         output_guard: OutputGuard | None = None,
         checklist_status: Mapping[str, Any] | None = None,
+        frontier_gate: FrontierCoverageGate | None = None,
     ) -> None:
         self._model = model
+        # Opt-in experiment setting. None (the default) keeps every prompt and decision as before.
+        self._frontier_gate = (
+            frontier_gate if frontier_gate is not None and frontier_gate.enabled else None
+        )
+        # Early completions the gate rejected and re-prompted, over the whole run.
+        self.frontier_gate_overrides = 0
         # Bounded, fenced inventory of a bound checklist PDF (None for every other run). It is
         # planner input only: it is never copied into an intent or a worker message.
         self._checklist_status = checklist_status
@@ -803,6 +818,14 @@ class Planner:
             remaining_tool_calls,
         )
         input_budget = input_token_budget(getattr(self._model, "model_config", None))
+        gate = self._frontier_gate
+        frontier = frontier_summary = None
+        stagnant = 0
+        if gate is not None:
+            frontier = build_frontier(normalized_state, normalized_spec.scope)
+            stagnant = stagnant_rounds(normalized_state, normalized_spec.scope)
+            frontier_summary = frontier.summary(gate.top_k, stagnant_rounds=stagnant)
+        gate_reprompted = False
         original_payload: dict[str, Any] = {}
         messages = build_decision_messages(
             normalized_spec,
@@ -816,6 +839,7 @@ class Planner:
             input_budget=input_budget,
             payload_out=original_payload,
             checklist_status=self._checklist_status,
+            frontier_summary=frontier_summary,
         )
         system_prompt = messages[0].content
 
@@ -1684,6 +1708,35 @@ class Planner:
                             summary=decision.summary + "; selected scan categories not assessed: "
                             + ", ".join(missing),
                         )
+                # Opt-in frontier coverage gate: only COMPLETE is gated; ABORT always passes.
+                if gate is not None and frontier is not None and (
+                    decision.action is PlannerAction.COMPLETE
+                ):
+                    verdict = gate_verdict(
+                        gate, frontier, stagnant, budget_left=budget_left(budgets)
+                    )
+                    can_reprompt = (
+                        not gate_reprompted
+                        and attempt < _MAX_DECISION_ATTEMPTS
+                        and planner_steps
+                        < normalized_spec.constraints.max_planner_steps_per_round
+                    )
+                    if verdict.reject and can_reprompt:
+                        gate_reprompted = True
+                        self.frontier_gate_overrides += 1
+                        decision_outcome(self._model, "valid", "rejected")
+                        messages.extend((
+                            Message("assistant", content),
+                            Message("user", reprompt_text(verdict, frontier, gate.top_k)),
+                        ))
+                        continue
+                    decision = replace(decision, summary=(
+                        decision.summary + "; "
+                        + verdict.note(
+                            overrides=self.frontier_gate_overrides,
+                            declined=verdict.reject,
+                        )
+                    ))
                 # JavaScript route hints cannot be inspected in a fresh worker:
                 # api_inventory/http_extract only see that worker's captures.
                 # Keep them as unresolved leads until a normal request is

@@ -722,6 +722,7 @@ def build_decision_messages(
     input_budget: int | None = None,
     payload_out: dict[str, Any] | None = None,
     checklist_status: Mapping[str, Any] | None = None,
+    frontier_summary: Mapping[str, Any] | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round."""
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
@@ -1065,6 +1066,9 @@ def build_decision_messages(
         # Checklist runs only, and in the user payload, so messages[0] and every other run's
         # payload stay as they were.
         user_payload["checklist_status"] = dict(checklist_status)
+    if frontier_summary is not None:
+        # Opt-in frontier_coverage_gate runs only: bounded counts and top-K remaining templates.
+        user_payload["frontier_summary"] = dict(frontier_summary)
     # Domain guidance rides in the user payload so messages[0] stays fixed for the run.
     guidance = run_guidance | _state_guidance(state, dispatchable)
     if "bola" in guidance:

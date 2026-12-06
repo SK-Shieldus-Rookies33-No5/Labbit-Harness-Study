@@ -74,6 +74,12 @@ from base_harness.config import (
 from base_harness.contracts import ContractCatalog, ContractCatalogError, parse_catalog
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError, _CancellationClosed
+from base_harness.planner.frontier import (
+    DEFAULT_TOP_K,
+    MAX_STAGNANT_ROUNDS,
+    MAX_TOP_K,
+    FrontierCoverageGate,
+)
 from base_harness.planner.iterative import (
     FILE_DOWNLOAD_METADATA_KEY,
     FILE_DOWNLOAD_METADATA_VALUE,
@@ -315,6 +321,10 @@ class ExperimentConfig:
     judge_provider_file: Path | None = dataclasses.field(default=None, kw_only=True)
     xss_browser: XssBrowserConfig | None = dataclasses.field(default=None, kw_only=True)
     archive_coverage_report: bool = dataclasses.field(default=False, kw_only=True)
+    # Opt-in planner frontier coverage gate; None (absent from the JSON) keeps it disabled.
+    frontier_coverage_gate: FrontierCoverageGate | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     private_oracle: PrivateOracleConfig | None = dataclasses.field(default=None, kw_only=True)
     # How a finding no host verifier attested is admitted (verdict tiers). `None`: not stated
     # in the JSON or on the command line, which is "admit" and is refused with pentest_oracle.
@@ -411,6 +421,18 @@ class ExperimentConfig:
                 if self.xss_browser is not None else {}
             ),
             **({"criteria": dataclasses.asdict(self.criteria)} if self.criteria.rules else {}),
+            **(
+                {"archive_coverage_report": {"enabled": True}}
+                if self.archive_coverage_report else {}
+            ),
+            **(
+                {"frontier_coverage_gate": {
+                    "enabled": True,
+                    "max_stagnant_rounds": self.frontier_coverage_gate.max_stagnant_rounds,
+                    "top_k": self.frontier_coverage_gate.top_k,
+                }}
+                if self.frontier_coverage_gate is not None else {}
+            ),
             **({"auto_criteria": True} if self.auto_criteria else {}),
             **(
                 {"coverage_checks": json.loads(canonical(self.coverage_checks))}
@@ -778,6 +800,7 @@ def _validate_experiment(
             "auto_criteria",
             "coverage_checks",
             "archive_coverage_report",
+            "frontier_coverage_gate",
             "contract_checks",
             "checklist_pdf",
             "private_tools",
@@ -803,6 +826,10 @@ def _validate_experiment(
     report_config = r.obj(top.get("archive_coverage_report", {"enabled": False}),
                           "$.archive_coverage_report", required=("enabled",))
     coverage_enabled = r.boolean(report_config["enabled"], "$.archive_coverage_report.enabled")
+    frontier_gate = (
+        _load_frontier_coverage_gate(r, top["frontier_coverage_gate"])
+        if "frontier_coverage_gate" in top else None
+    )
     target = _load_target(r, top["target"])
     xss_browser = _load_xss_browser(r, top["xss_browser"], target) if "xss_browser" in top else None
     private_sqlmap = None
@@ -1049,6 +1076,7 @@ def _validate_experiment(
         raise ExperimentError(f"{source}: {exc}") from None
     return ExperimentConfig(
         archive_coverage_report=coverage_enabled,
+        frontier_coverage_gate=frontier_gate,
         name=name,
         objective=objective,
         criteria=criteria,
@@ -1456,6 +1484,20 @@ def _load_target(r: _Reader, raw: Any) -> TargetConfig:
             f"must include the target host {parts.hostname!r} (or {parts.netloc!r})",
         )
     return TargetConfig(base_url, hosts)
+
+
+def _load_frontier_coverage_gate(r: _Reader, raw: Any) -> FrontierCoverageGate | None:
+    """`{"enabled": bool, "max_stagnant_rounds"?: 1..20, "top_k"?: 1..50}`; disabled -> None."""
+    path = "$.frontier_coverage_gate"
+    value = r.obj(raw, path, required=("enabled",), optional=("max_stagnant_rounds", "top_k"))
+    enabled = r.boolean(value["enabled"], f"{path}.enabled")
+    stagnant = r.integer(
+        value.get("max_stagnant_rounds", 2), f"{path}.max_stagnant_rounds", 1, MAX_STAGNANT_ROUNDS
+    )
+    top_k = r.integer(value.get("top_k", DEFAULT_TOP_K), f"{path}.top_k", 1, MAX_TOP_K)
+    if not enabled:
+        return None
+    return FrontierCoverageGate(enabled=True, max_stagnant_rounds=stagnant, top_k=top_k)
 
 
 def _load_xss_browser(
@@ -2321,6 +2363,7 @@ def run_experiment(
         ),
         contract_catalog=cfg.contract_checks,
         checklist_catalog=checklist.catalog if checklist is not None else None,
+        frontier_coverage_gate=cfg.frontier_coverage_gate,
     )
     spec = ObjectiveSpec(
         objective=objective,

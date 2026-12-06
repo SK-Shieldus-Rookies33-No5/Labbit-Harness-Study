@@ -60,6 +60,7 @@ from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import OpenAICompatClient
 from base_harness.model.exchanges import ExchangeCapture
 from base_harness.planner import (
+    FrontierCoverageGate,
     Plan,
     Planner,
     PlannerError,
@@ -1236,6 +1237,7 @@ class Harness:
         ) = None,
         contract_catalog: ContractCatalog | None = None,
         checklist_catalog: ChecklistCatalog | None = None,
+        frontier_coverage_gate: FrontierCoverageGate | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -1278,6 +1280,8 @@ class Harness:
         # bounded id inventory and the report a coverage matrix; workers, tools, profiles and
         # settlement never see it.
         self._checklist_status = planner_checklist_status(checklist_catalog)
+        # Opt-in iterative-run planner gate (experiment `frontier_coverage_gate`); None = off.
+        self._frontier_coverage_gate = frontier_coverage_gate
         self._checklist_binding = (
             checklist_binding(checklist_catalog) if checklist_catalog is not None else None
         )
@@ -2944,6 +2948,7 @@ class Harness:
                 bola_routes=BANK_ROUTES,
                 output_guard=self._output_guard,
                 checklist_status=self._checklist_status,
+                frontier_gate=self._frontier_coverage_gate,
             )
             worker = _LoopIntentWorker(
                 snapshot=snapshot,
@@ -3434,6 +3439,7 @@ class Harness:
             operator_family_role_provider=self._operator_family_role_provider,
             output_guard=self._output_guard,
             checklist_status=self._checklist_status,
+            frontier_gate=self._frontier_coverage_gate,
         )
 
         def pin_observed_sources(worker_id: str, parent_run: str, intent_id: str) -> None:
