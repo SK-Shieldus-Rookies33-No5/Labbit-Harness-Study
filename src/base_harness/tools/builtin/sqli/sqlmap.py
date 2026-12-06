@@ -60,6 +60,21 @@ _BASELINE_HEADERS = (
     "x-requested-with",
 )
 _RECORD_MASKS = (_MASK, "[redacted]")
+# sqlmap -p aliases that select a header place (lib/core/settings.py USER_AGENT_ALIASES,
+# REFERER_ALIASES): `-p ua` would inject into User-Agent besides any query field named `ua`.
+_SQLMAP_HEADER_ALIASES = frozenset({"ua", "ref"})
+# Responses that mean the scanner did not exercise the input: unauthenticated, forbidden,
+# proxy-auth, rate-limited. 5xx is handled alongside (a server or gateway failure).
+_BLOCKED_STATUSES = frozenset({401, 403, 407, 429})
+# Byte sequences that some servers or frameworks normalise into a dot or a separator:
+# overlong UTF-8 (2- and 3-byte) and fullwidth forms of '.', '/' and '\\'.
+_ESCAPING_SEQUENCES = (
+    b"/", b"\\",
+    b"\xc0\xae", b"\xc0\xaf", b"\xc1\x9c",
+    b"\xe0\x80\xae", b"\xe0\x80\xaf", b"\xe0\x81\x9c",
+    b"\xef\xbc\x8e", b"\xef\xbc\x8f", b"\xef\xbc\xbc",
+)
+_PERCENT_U_ESCAPE = re.compile(rb"%u(?:002e|002f|005c|ff0e|ff0f|ff3c)", re.I)
 
 
 def sqlmap_scan_tool(
@@ -235,6 +250,8 @@ def _resolve_request(
             raise ValueError("source_worker_run_id is only valid with baseline_call_id")
         if "url" not in arguments or "method" not in arguments:
             raise ValueError("url and method are required unless baseline_call_id is given")
+        # Refuse a call the handler would refuse before the guard can spend an approval on it.
+        _validate_arguments(arguments, urlsplit(arguments["url"]))
         return arguments
     call_id = arguments["baseline_call_id"]
     record: Any = store.get(context.run_id, call_id)
@@ -294,7 +311,41 @@ def _resolve_request(
             carried[name] = value
             taken.add(lowered)
     resolved["headers"] = {**carried, **explicit}
+    _require_baseline_credentials(request, arguments, taken)
+    # Same pre-guard refusal as a direct call: a recorded PUT, a non-HTTP URL or a parameter
+    # absent from the record must not reach the approval ledger.
+    _validate_arguments(resolved, urlsplit(url))
     return resolved
+
+
+def _require_baseline_credentials(
+    request: dict[str, Any], arguments: dict[str, Any], given_headers: set[str]
+) -> None:
+    """Never scan a credentialed baseline without credentials. The record's own credential
+    values are not carried, so the call must name the same auth context, or the credential
+    headers explicitly; otherwise the scan would silently run unauthenticated."""
+    recorded_context = request.get("auth_context_id")
+    if recorded_context:
+        if arguments.get("auth_context_id") != recorded_context:
+            raise ValueError(
+                f"the baseline was sent with auth_context_id {recorded_context!r}; pass the "
+                "same auth_context_id so the scan keeps the baseline's credentials"
+            )
+        return
+    if "auth_context_id" in arguments:
+        return
+    recorded_headers = request.get("headers")
+    credentials = {
+        str(item.get("name", "")).lower()
+        for item in (recorded_headers if isinstance(recorded_headers, list) else [])
+        if isinstance(item, dict) and str(item.get("name", "")).lower() in _SECRET_HEADERS
+    }
+    missing = sorted(credentials - given_headers)
+    if missing:
+        raise ValueError(
+            f"the baseline carried credential headers ({', '.join(missing)}) that are never "
+            "copied from the record; pass auth_context_id or those headers explicitly"
+        )
 
 
 class _ScanResult:
@@ -536,7 +587,8 @@ def _segment_escapes(piece: str) -> bool:
     for _ in range(5):
         if (
             raw.split(b";", 1)[0] in {b"", b".", b".."}
-            or any(byte in raw for byte in (b"/", b"\\", b"\xc0\xae", b"\xc0\xaf", b"\xc1\x9c"))
+            or any(sequence in raw for sequence in _ESCAPING_SEQUENCES)
+            or _PERCENT_U_ESCAPE.search(raw)
             or any(byte < 0x20 or byte == 0x7F for byte in raw)
         ):
             return True
@@ -580,6 +632,8 @@ class _GatewayState:
             if path_segment_index is None
             else _segment_position(parts.path or "/", path_segment_index)
         )
+        # A path-segment scan varies the path only: the query must keep its decoded pairs.
+        self._query = parse_qsl(parts.query, keep_blank_values=True)
         self._request_count = 0
         self._lock = threading.Lock()
         self.budget_exceeded = False
@@ -596,7 +650,11 @@ class _GatewayState:
             if parsed.scheme or parsed.netloc:
                 self.scope_violation = self.scope_violation or "blocked absolute redirect target"
                 return False
-            if method != self.method or not self._path_admitted(parsed.path or "/"):
+            if (
+                method != self.method
+                or not self._path_admitted(parsed.path or "/")
+                or not self._query_admitted(parsed)
+            ):
                 self.scope_violation = self.scope_violation or (
                     f"blocked gateway request {method} {parsed.path or '/'}"
                 )
@@ -606,6 +664,13 @@ class _GatewayState:
                 return False
             self._request_count += 1
             return True
+
+    def _query_admitted(self, parsed: Any) -> bool:
+        if self._segment_position is None:
+            return True
+        return not parsed.fragment and (
+            parse_qsl(parsed.query, keep_blank_values=True) == self._query
+        )
 
     def _path_admitted(self, path: str) -> bool:
         if self._segment_position is None:
@@ -803,6 +868,17 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
         parameter = arguments.get("parameter", "")
         if not isinstance(parameter, str) or not _PARAMETER.fullmatch(parameter):
             raise ValueError("parameter must name exactly one parameter and contain no delimiters")
+        # sqlmap matches -p against header names, its header aliases and cookie names too,
+        # whatever else carries the name: a credential or gateway-owned header, an alias or a
+        # cookie must never become an injection point through a same-named query field.
+        lowered = parameter.lower()
+        if lowered in _UNTESTABLE_HEADERS or lowered in _SQLMAP_HEADER_ALIASES:
+            raise ValueError(
+                "parameter must not name a credential or gateway-owned header or a sqlmap "
+                "header alias (ua, ref)"
+            )
+        if lowered in _cookie_names(headers):
+            raise ValueError("parameter must not name a cookie; cookies are not scanned")
     if arguments.get("technique") not in _TECHNIQUES:
         raise ValueError(f"technique must be one of {', '.join(sorted(_TECHNIQUES))}")
     ca_bundle = arguments.get("ca_bundle", "")
@@ -846,6 +922,11 @@ def _parameter_occurrences(arguments: dict[str, Any], parameter: str) -> int:
         name.lower() == parameter.lower() and name.lower() not in _UNTESTABLE_HEADERS
         for name in arguments.get("headers", {})
     )
+    # sqlmap sends its own User-Agent when the request has none, and -p user-agent tests it.
+    if parameter.lower() == "user-agent" and not any(
+        name.lower() == "user-agent" for name in arguments.get("headers", {})
+    ):
+        count += 1
     body = arguments.get("body", "")
     if not body:
         return count
@@ -865,6 +946,17 @@ def _parameter_occurrences(arguments: dict[str, Any], parameter: str) -> int:
             raise ValueError("JSON scan body is invalid") from exc
         return count + _json_key_count(document, parameter)
     raise ValueError("only query, form, and JSON parameters are supported")
+
+
+def _cookie_names(headers: dict[str, str]) -> set[str]:
+    names: set[str] = set()
+    for name, value in headers.items():
+        if name.lower() == "cookie":
+            for pair in str(value).split(";"):
+                cookie = pair.partition("=")[0].strip().lower()
+                if cookie:
+                    names.add(cookie)
+    return names
 
 
 def _json_key_count(value: Any, parameter: str) -> int:
@@ -1303,10 +1395,24 @@ def _finding(
             "The scan did not preserve complete observable HTTP request/response evidence.",
             missing=("At least one complete, untruncated HTTP exchange is required.",),
         )
-    if result.techniques:
+    in_scope = [item for item in result.techniques if _technique_in_scope(item, arguments)]
+    if result.techniques and not in_scope:
+        reported = "; ".join(
+            f"{item['place']} {item['parameter']} [{item['technique']}]"
+            for item in result.techniques
+        )
+        return finding(
+            Verdict.REVIEW,
+            "SQLMAP_INCONCLUSIVE",
+            "sqlmap reported an injection point other than the one this scan was approved "
+            f"for: {reported}",
+            missing=("A confirmation on the requested injection point is required.",),
+            next_checks=("Review the saved HAR and report.json.",),
+        )
+    if in_scope:
         description = "; ".join(
             f"{item['parameter']} [{item['technique']}]: {item['title']}"
-            for item in result.techniques
+            for item in in_scope
         )
         return finding(
             Verdict.FAIL,
@@ -1325,14 +1431,19 @@ def _finding(
     )
     # A clean result needs a usable baseline: an unauthenticated, forbidden or failing first
     # response means the scanner never exercised the input it was pointed at.
-    baseline_status = int(records[0]["response"].get("status", 0))
-    baseline_blocked = baseline_status in {401, 403} or baseline_status >= 500
+    statuses = [int(record["response"].get("status", 0)) for record in records]
+    baseline_status = statuses[0]
+    baseline_blocked = _blocked_status(baseline_status)
+    # The same holds for the probes: a WAF, an expired session, rate limiting or a failing
+    # upstream (the gateway answers 502) on payload requests is not evidence of absence.
+    probe_blocked = sorted({status for status in statuses[1:] if _blocked_status(status)})
     if (
         result.report
         and result.report.get("success")
         and standard_negative
         and not heuristic
         and not baseline_blocked
+        and not probe_blocked
     ):
         return finding(
             Verdict.PASS,
@@ -1345,6 +1456,12 @@ def _finding(
         reasons.append(
             f"the baseline request returned HTTP {baseline_status}; a negative result on a "
             "blocked or failing baseline is not accepted"
+        )
+    if probe_blocked:
+        reasons.append(
+            "scanner probes received HTTP "
+            f"{', '.join(map(str, probe_blocked))}; a negative result with blocked, "
+            "rate-limited or failing probe responses is not accepted"
         )
     if heuristic:
         reasons.append("heuristic evidence suggested possible injection without confirmation")
@@ -1364,6 +1481,20 @@ def _finding(
             "Run another SQLi technique only as a separate approved scan.",
         ),
     )
+
+
+def _blocked_status(status: int) -> bool:
+    return status in _BLOCKED_STATUSES or status >= 500
+
+
+def _technique_in_scope(item: dict[str, Any], arguments: dict[str, Any]) -> bool:
+    """Whether a reported injection point is the one the scan was approved for."""
+    if arguments.get("path_segment_index") is not None:
+        return str(item.get("place", "")).strip().upper() == "URI"
+    reported = str(item.get("parameter", "")).strip().lower()
+    wanted = str(arguments.get("parameter", "")).lower()
+    # sqlmap prefixes JSON body fields ("JSON id"); the name itself must still match.
+    return bool(wanted) and (reported == wanted or reported.endswith(" " + wanted))
 
 
 def _observable_records(records: list[dict[str, Any]]) -> bool:

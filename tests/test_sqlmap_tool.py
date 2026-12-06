@@ -174,7 +174,7 @@ def test_policy_requires_exact_approval_even_for_get(tmp_path):
         DefaultPolicyGuard(PolicyConfig(allowed_hosts=("example.test",))),
         ToolLimits(timeout_s=1),
     )
-    args = dict(ARGS, method="GET", body="", url="https://example.test/?id=1")
+    args = dict(ARGS, method="GET", body="", url="https://example.test/?id=1", parameter="id")
     result = executor.execute(ToolCall("scan", tool.name, args), ToolContext("run", "scan"))
     assert result.status is ToolStatus.BLOCKED
     assert "no approval record" in result.content
@@ -491,9 +491,10 @@ def path_gateway(method: str = "GET") -> _GatewayState:
 @pytest.mark.parametrize("target", [
     "/api/users/5/orders?sort=asc",
     "/api/users/5%27%20AND%201%3D1--%20-/orders?sort=asc",
-    "/api/users/5'%20UNION%20ALL%20SELECT%20NULL,NULL/orders",
+    "/api/users/5'%20UNION%20ALL%20SELECT%20NULL,NULL/orders?sort=asc",
     "/api/users/-7431/orders?sort=asc",
-    "/api/users/5%25/orders",
+    "/api/users/5%25/orders?sort=asc",
+    "/api/users/5/orders?sort=%61sc",  # the same decoded query
 ])
 def test_path_segment_gateway_admits_a_mutated_target_segment(target):
     state = path_gateway()
@@ -520,23 +521,52 @@ def test_path_segment_gateway_admits_a_mutated_target_segment(target):
     "/api/users/5%252fadmin/orders",
     "/api/users/%c0%ae%c0%ae/orders",  # overlong dots
     "/api/users/5%00/orders",
+    "/api/users/%e0%80%ae%e0%80%ae/orders",  # 3-byte overlong dots
+    "/api/users/5%e0%80%afadmin/orders",     # 3-byte overlong slash
+    "/api/users/5%ef%bc%8fadmin/orders",     # fullwidth slash
+    "/api/users/%ef%bc%8e%ef%bc%8e/orders",  # fullwidth dots
+    "/api/users/%u002e%u002e/orders",        # IIS %u escapes
+    "/api/users/5%u2215admin%u002fx/orders",
     "/api/../api/users/5/orders",
     "http://127.0.0.1:9/api/users/5/orders",
     "//other.example/api/users/5/orders",
 ])
 def test_path_segment_gateway_blocks_everything_outside_the_tested_segment(target):
+    # The approved query is kept, so only the path decides here.
+    if "?" not in target:
+        target += "?sort=asc"
     state = path_gateway()
     assert not state.admit("GET", target)
     assert state.scope_violation and state.request_count == 0
     # The gateway is not simply closed: the baseline request is still admitted.
-    assert state.admit("GET", "/api/users/5/orders")
+    assert state.admit("GET", "/api/users/5/orders?sort=asc")
 
 
 def test_path_segment_gateway_requires_the_same_method():
     state = path_gateway("GET")
-    assert not state.admit("POST", "/api/users/5/orders")
+    assert not state.admit("POST", "/api/users/5/orders?sort=asc")
     assert state.scope_violation == "blocked gateway request POST /api/users/5/orders"
-    assert path_gateway("POST").admit("POST", "/api/users/5/orders")
+    assert path_gateway("POST").admit("POST", "/api/users/5/orders?sort=asc")
+
+
+@pytest.mark.parametrize("target", [
+    "/api/users/5/orders",                       # query dropped
+    "/api/users/5/orders?sort=desc",             # query value changed
+    "/api/users/5/orders?sort=asc&admin=1",      # parameter smuggled in
+    "/api/users/5/orders?sort=asc%27",           # the scanner moved into the query
+    "/api/users/5%27/orders?sort=asc#frag",      # fragment forwarded upstream
+    "/api/users/5?x=/orders?sort=asc",           # a literal '?' cut the tested segment
+])
+def test_path_segment_gateway_keeps_the_approved_query(target):
+    state = path_gateway()
+    assert not state.admit("GET", target)
+    assert state.scope_violation.startswith("blocked gateway request GET ")
+    assert state.request_count == 0
+    # A parameter scan still varies the query: only its path is fixed.
+    parameter_scan = _GatewayState(
+        urlsplit(PATH_ARGS["url"]), "GET", 100, ""
+    )
+    assert parameter_scan.admit("GET", "/api/users/5/orders?sort=desc&admin=1")
 
 
 def test_parameter_scan_gateway_keeps_exact_path_equality():
@@ -552,7 +582,8 @@ def test_path_segment_scan_is_stopped_when_the_scanner_leaves_the_segment(tmp_pa
     tool = sqlmap_scan_tool(
         store,
         executable=recording_scanner(
-            tmp_path, targets=("/api/users/5%27/orders", "/api/users/../orders"),
+            tmp_path,
+            targets=("/api/users/5%27/orders?sort=asc", "/api/users/../orders?sort=asc"),
         ),
         artifact_root=tmp_path / "artifacts",
     )
@@ -611,9 +642,11 @@ def test_header_names_are_parameters_but_credentials_and_ambiguous_names_are_not
     parts = urlsplit(args["url"])
     _validate_arguments(dict(args, parameter="id"), parts)
     _validate_arguments(dict(args, parameter="x-forwarded-for"), parts)
-    for name in ("Authorization", "Host", "X-Absent"):
-        with pytest.raises(ValueError, match="exactly once"):
+    for name in ("Authorization", "Host"):
+        with pytest.raises(ValueError, match="credential or gateway-owned header"):
             _validate_arguments(dict(args, parameter=name), parts)
+    with pytest.raises(ValueError, match="exactly once"):
+        _validate_arguments(dict(args, parameter="X-Absent"), parts)
     with pytest.raises(ValueError, match="exactly once"):
         _validate_arguments(dict(args, parameter="id", headers={"ID": "7"}), parts)
 
@@ -650,8 +683,13 @@ BASELINE_URL = "http://127.0.0.1:9/api/items?id=7&view=full"
 
 
 def baseline_record(call_id: str = "base", *, method: str = "POST", url: str = BASELINE_URL,
-                    body: str = '{"name": "kim", "note": "n"}') -> dict:
-    return {
+                    body: str = '{"name": "kim", "note": "n"}', credentials: bool = False,
+                    auth_context_id: str = "") -> dict:
+    credential_headers = [
+        {"name": "Authorization", "value": "Bearer recorded-secret"},
+        {"name": "Cookie", "value": "sid=recorded-cookie"},
+    ] if credentials else []
+    record = {
         "schema_version": "1",
         "transaction_id": call_id,
         "run_id": "run",
@@ -661,8 +699,7 @@ def baseline_record(call_id: str = "base", *, method: str = "POST", url: str = B
             "headers": [
                 {"name": "Content-Type", "value": "application/json"},
                 {"name": "Accept", "value": "application/json"},
-                {"name": "Authorization", "value": "Bearer recorded-secret"},
-                {"name": "Cookie", "value": "sid=recorded-cookie"},
+                *credential_headers,
                 {"name": "X-Trace", "value": "not-carried"},
             ],
             "query": [],
@@ -673,6 +710,9 @@ def baseline_record(call_id: str = "base", *, method: str = "POST", url: str = B
         "timing": {"duration_ms": 1},
         "execution": {"sent_at": "", "redirects": [], "error": None, "timeout": False},
     }
+    if auth_context_id:
+        record["request"]["auth_context_id"] = auth_context_id
+    return record
 
 
 BASELINE_CALL = {
@@ -680,7 +720,10 @@ BASELINE_CALL = {
 }
 
 
-def baseline_kit(tmp_path, monkeypatch, *approvals: Approval, auth: AuthContextStore | None = None):
+def baseline_kit(
+    tmp_path, monkeypatch, *approvals: Approval, auth: AuthContextStore | None = None,
+    record: dict | None = None,
+):
     import base_harness.tools.builtin.sqli.sqlmap as module
 
     scans: list[dict] = []
@@ -694,7 +737,7 @@ def baseline_kit(tmp_path, monkeypatch, *approvals: Approval, auth: AuthContextS
 
     monkeypatch.setattr(module, "_run_scan", capture)
     store = TransactionStore()
-    store.add("run", baseline_record())
+    store.add("run", record or baseline_record())
     tool = sqlmap_scan_tool(
         store, executable=tmp_path / "sqlmap.py", artifact_root=tmp_path / "artifacts",
         auth_store=auth,
@@ -721,7 +764,7 @@ def test_baseline_call_resolves_the_recorded_request_before_the_approval_check(
     call, scans = baseline_kit(
         tmp_path, monkeypatch,
         Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items"),
-        auth=auth,
+        auth=auth, record=baseline_record(credentials=True),
     )
     result = call("scan", dict(BASELINE_CALL, auth_context_id="ctx"))
     # The scan itself is replaced by a capture, so the handler ends in that error: what
@@ -853,3 +896,164 @@ def test_baseline_call_can_name_a_path_segment(tmp_path):
     assert "-p" not in recorded["argv"] and "--technique=U" in recorded["argv"]
     manifest = json.loads((tmp_path / "artifacts/run/scan/manifest.json").read_text())
     assert manifest["baseline_call_id"] == "base" and manifest["path_segment_index"] == 2
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def test_credentialed_baseline_is_never_scanned_without_credentials(tmp_path, monkeypatch):
+    auth = AuthContextStore()
+    auth.register("ctx", origin="http://127.0.0.1:9",
+                  headers={"Authorization": "Bearer injected-token"})
+    approval = Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 5)
+    # The baseline was sent with explicit credential headers the record does not hand over.
+    call, scans = baseline_kit(
+        tmp_path, monkeypatch, approval, auth=auth, record=baseline_record(credentials=True),
+    )
+    refused = call("bare", BASELINE_CALL)
+    assert refused.status is ToolStatus.INVALID_ARGS and refused.approval_ref == ""
+    assert "credential headers (authorization, cookie)" in refused.content
+    partial = call("partial", dict(BASELINE_CALL, headers={"Authorization": "Bearer x"}))
+    assert partial.status is ToolStatus.INVALID_ARGS and "(cookie)" in partial.content
+    assert scans == []
+    # Naming an auth context, or restating every credential header, is accepted.
+    assert call("ctx", dict(BASELINE_CALL, auth_context_id="ctx")).approval_ref == "A-1"
+    restated = dict(BASELINE_CALL, headers={"Authorization": "Bearer x", "Cookie": "sid=y"})
+    assert call("restated", restated).approval_ref == "A-1"
+    assert len(scans) == 2
+
+
+def test_baseline_sent_with_an_auth_context_needs_the_same_context(tmp_path, monkeypatch):
+    auth = AuthContextStore()
+    for context_id in ("ctx", "other"):
+        auth.register(context_id, origin="http://127.0.0.1:9",
+                      headers={"Authorization": f"Bearer {context_id}-token"})
+    call, scans = baseline_kit(
+        tmp_path, monkeypatch,
+        Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 5),
+        auth=auth, record=baseline_record(auth_context_id="ctx"),
+    )
+    for call_id, arguments in (
+        ("dropped", BASELINE_CALL),
+        ("other", dict(BASELINE_CALL, auth_context_id="other")),
+        ("header", dict(BASELINE_CALL, headers={"Authorization": "Bearer typed"})),
+    ):
+        refused = call(call_id, arguments)
+        assert refused.status is ToolStatus.INVALID_ARGS, call_id
+        assert "auth_context_id 'ctx'" in refused.content and refused.approval_ref == ""
+    assert scans == []
+    assert call("same", dict(BASELINE_CALL, auth_context_id="ctx")).approval_ref == "A-1"
+    (scan,) = scans
+    assert scan["headers"]["Authorization"] == "Bearer ctx-token"
+
+
+def test_a_call_the_handler_would_refuse_spends_no_approval(tmp_path, monkeypatch):
+    # A recorded PUT resolves to a method the scan cannot send; before the fix the guard
+    # spent the PUT approval and only then did the handler refuse the method.
+    call, scans = baseline_kit(
+        tmp_path, monkeypatch,
+        Approval("A-PUT", "sqlmap_sqli_scan", "PUT", "http://127.0.0.1:9/api/items", 1),
+        Approval("A-POST", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 1),
+        record=baseline_record(method="PUT"),
+    )
+    refused = call("put", BASELINE_CALL)
+    assert refused.status is ToolStatus.INVALID_ARGS and refused.approval_ref == ""
+    assert "method must be GET or POST" in refused.content
+    # A direct call naming a parameter the request does not carry is refused the same way.
+    direct = dict(BASELINE_CALL, url="http://127.0.0.1:9/api/items", method="POST",
+                  body='{"name": "kim"}', headers={"Content-Type": "application/json"},
+                  parameter="absent")
+    del direct["baseline_call_id"]
+    absent = call("absent", direct)
+    assert absent.status is ToolStatus.INVALID_ARGS and "exactly once" in absent.content
+    assert absent.approval_ref == "" and scans == []
+    # The POST approval was not touched by either refusal.
+    assert call("ok", dict(direct, parameter="name")).approval_ref == "A-POST"
+
+
+def _negative(tmp_path, statuses, *, arguments=None, techniques=()):
+    report = {
+        "success": True,
+        "error": [] if techniques else ["all tested parameters do not appear to be injectable"],
+        "meta": {"sqlmap_version": "fake/1"},
+    }
+    records = [
+        {
+            "transaction_id": "scan" if index == 0 else f"scan.http.{index:04d}",
+            "producer_call_id": "scan",
+            "response": {"status": status, "body": {"text": "x", "truncated": False}},
+            "execution": {"error": None},
+        }
+        for index, status in enumerate(statuses)
+    ]
+    return _finding(arguments or ARGS, _ScanResult(
+        report=report, console="clean", har=None, request_count=len(statuses), return_code=0,
+        timed_out=False, budget_exceeded=False, scope_violation="", transport_mismatch=False,
+        techniques=list(techniques), version="fake/1", directory=tmp_path,
+    ), records)
+
+
+def test_blocked_or_failing_probe_responses_never_make_a_pass(tmp_path):
+    for statuses in ((200, 200, 200), (200, 404, 400, 302)):
+        assert _negative(tmp_path, statuses).verdict is Verdict.PASS, statuses
+    for statuses in ((200, 500), (200, 200, 403), (200, 429), (200, 502), (200, 401), (200, 407)):
+        finding = _negative(tmp_path, statuses)
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "SQLMAP_INCONCLUSIVE"), statuses
+        assert "scanner probes received HTTP" in finding.rationale
+    for status in (407, 429):
+        finding = _negative(tmp_path, (status,))
+        assert finding.verdict is Verdict.REVIEW and "baseline request returned" in finding.rationale
+    # An error-based confirmation that comes with a 500 stays a FAIL.
+    confirmed = _negative(tmp_path, (500, 500), techniques=[{
+        "place": "POST", "parameter": "password", "technique": "error-based",
+        "title": "MySQL error-based", "payload": "password=bar' AND EXTRACTVALUE(1,1)",
+    }])
+    assert (confirmed.verdict, confirmed.reason_code) == (Verdict.FAIL, "SQLMAP_CONFIRMED_SQLI")
+
+
+def test_a_confirmation_counts_only_on_the_requested_injection_point(tmp_path):
+    def technique(place, parameter):
+        return {"place": place, "parameter": parameter, "technique": "boolean-based blind",
+                "title": "AND boolean", "payload": "x"}
+
+    other = _negative(tmp_path, (200, 200), techniques=[technique("GET", "user")])
+    assert (other.verdict, other.reason_code) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert "GET user" in other.rationale
+    for reported in ("password", "PASSWORD", "JSON password"):
+        found = _negative(tmp_path, (200, 200), techniques=[technique("POST", reported)])
+        assert found.verdict is Verdict.FAIL, reported
+    mixed = _negative(tmp_path, (200,), techniques=[
+        technique("GET", "user"), technique("POST", "password"),
+    ])
+    assert mixed.verdict is Verdict.FAIL and "user" not in mixed.rationale
+    path_scan = dict(PATH_ARGS)
+    assert _negative(tmp_path, (200,), arguments=path_scan,
+                     techniques=[technique("URI", "#1*")]).verdict is Verdict.FAIL
+    assert _negative(tmp_path, (200,), arguments=path_scan,
+                     techniques=[technique("GET", "sort")]).verdict is Verdict.REVIEW
+
+
+def test_parameter_cannot_reach_credentials_cookies_or_sqlmap_header_aliases():
+    url = "http://127.0.0.1:9/items?id=1&authorization=a&cookie=c&host=h&ua=u&ref=r&sid=s"
+    args = dict(ARGS, method="GET", body="", url=url,
+                headers={"Cookie": "sid=secret; theme=dark", "Authorization": "Bearer t"})
+    parts = urlsplit(url)
+    _validate_arguments(dict(args, parameter="id"), parts)
+    # A same-named query field does not open the credential header up to -p.
+    for name in ("authorization", "Cookie", "host", "proxy-authorization", "x-api-key"):
+        with pytest.raises(ValueError, match="credential or gateway-owned header"):
+            _validate_arguments(dict(args, parameter=name), parts)
+    for alias in ("ua", "REF"):
+        with pytest.raises(ValueError, match="sqlmap header alias"):
+            _validate_arguments(dict(args, parameter=alias), parts)
+    for cookie in ("sid", "theme"):
+        with pytest.raises(ValueError, match="must not name a cookie"):
+            _validate_arguments(dict(args, parameter=cookie), parts)
+    # sqlmap supplies a User-Agent when the request has none, so a query field of that name
+    # plus the implicit header is two injection points; the header alone is one.
+    agent = dict(args, url="http://127.0.0.1:9/items?user-agent=x", parameter="user-agent")
+    with pytest.raises(ValueError, match="exactly once"):
+        _validate_arguments(agent, urlsplit(agent["url"]))
+    header_only = dict(args, url="http://127.0.0.1:9/items", parameter="User-Agent")
+    _validate_arguments(header_only, urlsplit(header_only["url"]))

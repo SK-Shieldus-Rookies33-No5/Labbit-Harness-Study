@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import replace
 from itertools import islice
 from queue import Empty, Queue
@@ -120,10 +121,26 @@ class DefaultToolExecutor:
             # The guard below decides on what the host resolved, never on a call that names
             # its URL only indirectly. Nothing is spent when resolution fails.
             try:
-                arguments = spec.resolve_arguments(call.arguments, context)
+                # A copy: the call as the model made it stays the audited call.
+                arguments = spec.resolve_arguments(deepcopy(call.arguments), context)
             except Exception as exc:
                 return result(
                     ToolStatus.INVALID_ARGS, f"invalid arguments: {type(exc).__name__}: {exc}"
+                )
+            if not isinstance(arguments, dict):
+                return result(
+                    ToolStatus.INVALID_ARGS, "invalid arguments: resolution returned no object"
+                )
+            # What the host resolved meets the same schema as a direct call (method enum,
+            # header patterns, bounds) before the guard sees it.
+            errors = list(islice(Draft202012Validator(spec.parameters).iter_errors(arguments), 5))
+            if errors:
+                messages = [
+                    f"{'.'.join(map(str, error.absolute_path)) or '$'}: {error.message[:400]}"
+                    for error in errors
+                ]
+                return result(
+                    ToolStatus.INVALID_ARGS, "invalid resolved arguments: " + "; ".join(messages)
                 )
         try:
             # 설정된 도구 타임아웃을 현재 단계의 남은 시간으로만 줄인다(요청 상한은 적용 안 함).

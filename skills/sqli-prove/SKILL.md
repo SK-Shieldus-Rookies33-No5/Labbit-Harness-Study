@@ -11,13 +11,13 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 호스트가 승인된 요청 하나로 sqlmap을 실행하고 `PASS / FAIL / REVIEW` 판정 하나를 직접 기록한다. 입력 하나당 한 번 호출하고, `sqli_plan` 절차나 `report_finding`을 덧붙이지 않는다.
 
-1. **요청 지정**: 이 워커의 정상 캡처가 있으면 `baseline_call_id`로 넘긴다. 호스트가 그 기록에서 URL·메서드·본문과 비밀이 아닌 헤더를 읽는다(이전 워커의 캡처면 `source_worker_run_id`도 준다). 캡처가 없으면 `url`과 `method`, 필요한 `headers`·`body`를 직접 적는다. 인증은 토큰을 적지 않고 `auth_context_id`로 넘긴다.
+1. **요청 지정**: 이 워커의 정상 캡처가 있으면 `baseline_call_id`로 넘긴다. 호스트가 그 기록에서 URL·메서드·본문과 비밀이 아닌 헤더를 읽는다(이전 워커의 캡처면 `source_worker_run_id`도 준다). 캡처가 없으면 `url`과 `method`, 필요한 `headers`·`body`를 직접 적는다. 인증은 토큰을 적지 않고 `auth_context_id`로 넘긴다. 기록의 인증 정보는 복사되지 않으므로, 캡처가 `auth_context_id`로 보낸 요청이면 같은 `auth_context_id`를 반드시 주고, 인증 헤더(`Authorization`·`Cookie` 등)가 있던 캡처면 `auth_context_id`나 그 헤더를 준다. 빠지면 호출이 거부된다.
 2. **주입 지점 하나**: `parameter` 또는 `path_segment_index` 중 하나만 준다.
-   - `parameter`: GET 쿼리, POST 폼 필드, POST JSON 키, 요청 헤더 이름 가운데 요청에 정확히 한 번 나오는 이름.
-   - `path_segment_index`: URL 경로의 비어 있지 않은 세그먼트를 0부터 센 번호(`/api/users/5`의 `5`는 `2`). 호스트가 그 세그먼트에만 주입 표시를 두고 나머지 경로는 고정한다.
+   - `parameter`: GET 쿼리, POST 폼 필드, POST JSON 키, 요청 헤더 이름 가운데 요청에 정확히 한 번 나오는 이름. 인증·게이트웨이 헤더(`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `Host` 등), 쿠키 이름, sqlmap 별칭 `ua`·`ref`는 지정할 수 없다.
+   - `path_segment_index`: URL 경로의 비어 있지 않은 세그먼트를 0부터 센 번호(`/api/users/5`의 `5`는 `2`). 호스트가 그 세그먼트에만 주입 표시를 두고 나머지 경로와 쿼리는 고정한다.
 3. **기법**: 기본은 `technique: "auto"`(오류·Boolean·UNION을 한 번에). 한 기법만 확인하거나 요청 상한이 작으면 `error`, `boolean`, `union` 중 하나를 고른다. 시간 기반·스택 쿼리 탐침은 제공되지 않으며 요청하지 않는다.
 4. **상한**: `max_requests`는 도구 스키마가 허용하는 상한 안에서 정한다.
-5. **판정 보고**: 도구가 기록한 판정과 사유 코드를 그대로 보고한다. 전송 실패, 범위 차단, 요청 상한·제한 시간 초과, 기준 응답 401/403/5xx는 `REVIEW`로 남는다. 같은 요청을 되풀이하지 말고 사유와 부족한 조건을 적는다.
+5. **판정 보고**: 도구가 기록한 판정과 사유 코드를 그대로 보고한다. 전송 실패, 범위 차단, 요청 상한·제한 시간 초과, 기준 응답이나 탐침 응답의 401/403/407/429/5xx, 요청한 주입 지점이 아닌 곳의 확인은 `REVIEW`로 남는다. 같은 요청을 되풀이하지 말고 사유와 부족한 조건을 적는다.
 
 ## 대체 경로: `sqli_plan` / `blind_sqli_plan` (`sqlmap_sqli_scan`이 없을 때만)
 
