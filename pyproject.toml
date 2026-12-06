@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.scripts]
+eval_vuln_lab = "base_harness.eval_vuln_lab:main"
 run-worker = "base_harness.run_worker:main"
 run-plan = "base_harness.run_plan:main"
 run-contract = "base_harness.contract_cli:main"
