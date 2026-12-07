@@ -8,11 +8,16 @@ supplies those inputs and nothing else decides:
     written before assurance tiers keeps the reader state `not_recorded`; no tier is inferred
     for it. A detached `run-judge` document lives outside the run and is never read here.
   * Only an explicit host-owned item attribution (`attributions`: finding id -> item ids) lets
-    a finding decide a row. `verifier_attributions` is the one producer: a `FAIL` that a host
-    verifier tool attested (`specialist_verifier`, producer in `HOST_VERIFIER_TOOLS`) for a
-    check the table below gives an item to. A `PASS` or `REVIEW` is never attributed: one
-    request's result is not the item's, so every other applicable item stays `REVIEW` /
+    a finding decide a row. `verifier_attributions` is the one producer. It attributes a `FAIL`
+    in the `specialist_verifier` tier whose producer is a verifier tool of that check (a tool of
+    `HOST_VERIFIER_TOOLS`, or the browser XSS and file download verifiers), and a `FAIL` of a
+    passive host contract rule (`result.contract`, tier `host_contract`), each only for a check
+    or rule kind the tables below give an item to. A `PASS` or `REVIEW` is never attributed:
+    one request's result is not the item's, so every other applicable item stays `REVIEW` /
     `unassessed`.
+  * A contract item is not a finding row. A failed one enters the matrix as the evidence
+    `contract:<item id>` only when it is attributed; every other contract item stays in the
+    report's own contract section.
   * The host table below is a display hint only. A finding whose check belongs to exactly one
     family is listed beneath the one catalog title that family names, with its own verdict,
     tier and verified scope, as supporting evidence. A title match says nothing about which
@@ -38,7 +43,7 @@ from base_harness.checklist_pdf import (
 )
 from base_harness.types import EngineRunResult, RevalidationStatus, VulnerabilityRecord
 from base_harness.verdict_tiers import public_scope, read_assurance_tier
-from base_harness.worker_profiles import HOST_VERIFIER_TOOLS
+from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, VERIFIER_GATES
 
 from .summary import detail_unavailable
 
@@ -80,6 +85,22 @@ _FAIL_ATTRIBUTION: Mapping[str, str] = {
     "sqli": "sqli",
     "open_redirect": "open_redirect",
     "ssti": "ssti",
+    # `xss_verify_stored_flow`, the one host verifier tool whose binding holds these checks.
+    "xss": "xss",
+    "stored_xss": "xss",
+}
+
+# Verifier tools outside `HOST_VERIFIER_TOOLS` whose `specialist_verifier` FAIL fails the one
+# item of their family: family -> (producer tools, check predicate). The tier is the proof (the
+# engine keeps it only under the verifier's own execution proof); the tool and the check only
+# select the item. The SQLi and BOLA gate verifiers are absent on purpose and keep the paths
+# they had (`sqli_verify` decides no row; BOLA has `_READ_FAIL_ATTRIBUTION`).
+_GATE_FAIL_ATTRIBUTION: Mapping[str, tuple[frozenset[str], Callable[[str], bool]]] = {
+    "xss": (
+        VERIFIER_GATES["xss"][1] | {"xss_verify_admin_stored", "xss_api_spa_verify"},
+        lambda check: check != "unescaped_reflection" and is_xss_check(check),
+    ),
+    "file_download": (VERIFIER_GATES["file_download"][1], is_file_download_check),
 }
 
 # The attested GET read FAIL of the BOLA gate verifier (experiment `bola_read_attestation`):
@@ -90,6 +111,18 @@ _FAIL_ATTRIBUTION: Mapping[str, str] = {
 _READ_FAIL_ATTRIBUTION: Mapping[tuple[str, str, str], re.Pattern[str]] = {
     ("bola_verify_case", "bola", "BOLA_CASE_READ_CONFIRMED"): re.compile(r"^부적절한이용자인가$"),
 }
+
+# A FAIL of a passive host contract rule (contract catalog v2): rule kind -> the title of the
+# one item it fails. `cookie_attributes` is absent on purpose: a missing cookie flag is not
+# cookie tampering, so it never fails the cookie tampering item. `identifier_sequence` is
+# advisory and absent too.
+_CONTRACT_FAIL_ATTRIBUTION: Mapping[str, re.Pattern[str]] = {
+    "sensitive_value": re.compile(r"^화면내중요정보평문노출"),
+    "directory_listing": re.compile(r"^디렉토리목록노출"),
+    "debug_disclosure": re.compile(r"^시스템운영정보노출"),
+    "cors_credentials": re.compile(r"^시스템운영정보노출"),
+}
+CONTRACT_FINDING_PREFIX = "contract:"
 
 
 def strip_control_format(text: str) -> str:
@@ -169,18 +202,64 @@ def _row_index(binding: Mapping[str, Any]) -> ChecklistCatalog:
     )
 
 
+def _titled(catalog: ChecklistCatalog, pattern: re.Pattern[str]) -> str | None:
+    """The one item whose normalized title the pattern names; None for no item or several."""
+    hits = [
+        item.item_id
+        for item in catalog.items
+        if pattern.search("".join(unicodedata.normalize("NFKC", item.title).split()))
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
 def _family_items(catalog: ChecklistCatalog) -> dict[str, str]:
     """Family -> the one item whose title it names. Two matching controls bind neither."""
     owners: dict[str, str] = {}
     for family, pattern, _ in _BINDINGS:
-        hits = [
-            item.item_id
-            for item in catalog.items
-            if pattern.search("".join(unicodedata.normalize("NFKC", item.title).split()))
-        ]
-        if len(hits) == 1:
-            owners[family] = hits[0]
+        item_id = _titled(catalog, pattern)
+        if item_id is not None:
+            owners[family] = item_id
     return owners
+
+
+def _fail_family(producer_tool: str, check: str) -> str | None:
+    """The family whose item a verifier FAIL of this tool and check fails, if any."""
+    binding = HOST_VERIFIER_TOOLS.get(producer_tool)
+    if binding is not None:
+        return _FAIL_ATTRIBUTION.get(check) if check in binding.checks else None
+    families = [family for family, _, belongs in _BINDINGS if belongs(check)]
+    for family, (tools, belongs) in _GATE_FAIL_ATTRIBUTION.items():
+        # A check that names two families is ambiguous and decides neither.
+        if producer_tool in tools and belongs(check) and families == [family]:
+            return family
+    return None
+
+
+def _contract_fails(result: EngineRunResult) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    """(evidence id, rule kind, title, record hashes) of each failed host contract item.
+
+    Read from the published contract payload of this result. The refs are the public record
+    hashes of the cited transactions the evaluator graded `fail`; a FAIL that cites none, or a
+    contract evaluation that ended in an error, yields nothing.
+    """
+    contract = result.contract
+    if not contract or contract.get("error"):
+        return []
+    failed = []
+    for item in contract.get("items", ()):
+        if item.get("verdict") != "FAIL" or not str(item.get("id", "")).strip():
+            continue
+        refs = tuple(dict.fromkeys(
+            str(cite["record_sha256"])
+            for cite in item.get("citations", ())
+            if cite.get("outcome") == "fail" and str(cite.get("record_sha256") or "").strip()
+        ))
+        if refs:
+            failed.append((
+                CONTRACT_FINDING_PREFIX + str(item["id"]), str(item.get("kind", "")),
+                str(item.get("title") or ""), refs,
+            ))
+    return failed
 
 
 def scope_summary(vuln: VulnerabilityRecord) -> str:
@@ -249,17 +328,34 @@ def checklist_evidence(
     """One reducer input per finalized vulnerability record of this result, in record order.
 
     `item_ids` comes only from `attributions` (host-owned, finding id -> catalog item ids);
-    without one a finding is attributed to no item.
+    without one a finding is attributed to no item. A failed host contract item follows the
+    records, as `contract:<item id>` in the `host_contract` tier, only when it is attributed:
+    it is not a finding, so an unattributed one is not listed or counted here.
     """
     known = {item.item_id for item in catalog.items}
     chosen = attributions or {}
-    return tuple(
+    evidence = [
         _evidence_input(
             vuln,
             tuple(item for item in chosen.get(vuln.vulnerability_id, ()) if item in known),
         )
         for vuln in result.vulnerabilities
-    )
+    ]
+    for finding_id, kind, title, refs in _contract_fails(result):
+        item_ids = tuple(item for item in chosen.get(finding_id, ()) if item in known)
+        if item_ids:
+            evidence.append(ChecklistEvidenceInput(
+                finding_id=finding_id,
+                item_ids=item_ids,
+                check=kind,
+                verdict="FAIL",
+                assurance_tier="host_contract",
+                scope_summary=display_text(
+                    "contract: " + title if title else "contract", MAX_SCOPE_CHARS
+                ),
+                evidence_refs=refs,
+            ))
+    return tuple(evidence)
 
 
 def verifier_attributions(
@@ -268,11 +364,17 @@ def verifier_attributions(
     """Finding id -> the one item a host verifier FAIL fails. Every condition must hold.
 
     The verdict is FAIL, the persisted tier is `specialist_verifier`, the producer is a tool of
-    `HOST_VERIFIER_TOOLS` that may decide this exact check, the check has a family in
-    `_FAIL_ATTRIBUTION`, and that family's title pattern names exactly one catalog item. The
-    attested BOLA GET read FAIL of `_READ_FAIL_ATTRIBUTION` is the other producer, under the
-    same tier and single-item conditions. A disputed finding or a FAIL without a snapshot is
-    still dropped by `_evidence_input`.
+    `HOST_VERIFIER_TOOLS` that may decide this exact check and the check has a family in
+    `_FAIL_ATTRIBUTION` (or the producer is a browser XSS or file download verifier of
+    `_GATE_FAIL_ATTRIBUTION` and the check is of that one family), and that family's title
+    pattern names exactly one catalog item. The attested BOLA GET read FAIL of
+    `_READ_FAIL_ATTRIBUTION` is another producer, under the same tier and single-item
+    conditions. A disputed finding or a FAIL without a snapshot is still dropped by
+    `_evidence_input`.
+
+    A failed passive host contract item (`contract:<item id>`) is attributed the same way from
+    its rule kind (`_CONTRACT_FAIL_ATTRIBUTION`): only a FAIL that cites a failing record, and
+    only when the title pattern names exactly one catalog item.
     """
     owners = _family_items(catalog)
     chosen: dict[str, tuple[str, ...]] = {}
@@ -287,21 +389,19 @@ def verifier_attributions(
             (assessment.producer_tool, check, vuln.finding.reason_code)
         )
         if read_title is not None:
-            hits = [
-                item.item_id for item in catalog.items
-                if read_title.search(
-                    "".join(unicodedata.normalize("NFKC", item.title).split())
-                )
-            ]
-            if len(hits) == 1:
-                chosen[vuln.vulnerability_id] = (hits[0],)
+            item_id = _titled(catalog, read_title)
+            if item_id is not None:
+                chosen[vuln.vulnerability_id] = (item_id,)
             continue
-        binding = HOST_VERIFIER_TOOLS.get(assessment.producer_tool)
-        if binding is None or check not in binding.checks:
-            continue
-        item_id = owners.get(_FAIL_ATTRIBUTION.get(check, ""))
+        item_id = owners.get(_fail_family(assessment.producer_tool, check) or "")
         if item_id is not None:
             chosen[vuln.vulnerability_id] = (item_id,)
+    for finding_id, kind, _, _ in _contract_fails(result):
+        pattern = _CONTRACT_FAIL_ATTRIBUTION.get(kind)
+        item_id = None if pattern is None else _titled(catalog, pattern)
+        # A contract evidence id never replaces the attribution of a finding of the same id.
+        if item_id is not None and finding_id not in chosen:
+            chosen[finding_id] = (item_id,)
     return chosen
 
 
@@ -400,8 +500,9 @@ def checklist_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list
         "뜻이며 적합 판정이 아니다. supporting_evidence의 finding은 점검 계열이 같은 참고 "
         "증거이고, 함께 적힌 판정·등급·범위는 그 finding 자체의 것이다. 계열 일치만으로는 "
         "항목을 FAIL로 판정하지 않으며, 호스트가 항목에 명시적으로 귀속한 finding만 항목 "
-        "판정에 쓰인다. 호스트가 귀속하는 것은 호스트 검증 도구가 확정한 FAIL뿐이고, 요청 "
-        "하나의 PASS는 항목의 PASS가 아니다. `NOT_APPLICABLE`은 "
+        "판정에 쓰인다. 호스트가 귀속하는 것은 호스트 검증 도구가 확정한 FAIL과 호스트 계약 "
+        "규칙(`contract:` 증거)의 FAIL뿐이고, 요청 하나의 PASS는 항목의 PASS가 아니다. "
+        "`NOT_APPLICABLE`은 "
         "target_kind에 해당하지 않는 항목이며 증거가 있어도 판정하지 않는다. 이 표는 실행의 "
         "정산 판정과 종료 코드에 영향을 주지 않는다.",
     ]
