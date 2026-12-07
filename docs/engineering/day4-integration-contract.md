@@ -94,7 +94,7 @@ registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}
 
 `bola_verify_case`는 경로·쿼리·폼·JSON·헤더·GraphQL 변수에서 요청 식별자를 확인한다. 읽기에서는 선택적 제3 사용자 대조와 본문 다이제스트 비교를 지원하고, 변경에서는 JSON 상태 증거를 요구한다. 공용 HTTP가 기록한 `auth_context_id`는 클라이언트가 주입에 사용한 인증 문맥을 나타낸다. 서버가 그 요청을 어느 사용자로 인증했는지에 대한 독립적인 증거는 제공하지 않는다. 원본은 조건을 충족하면 `PASS`·`FAIL`을 반환하지만, 현재 도구는 두 판정 모두 `AUTHENTICATION_UNVERIFIED` 사유의 `REVIEW`로 변환한다. 제출 형식이나 수집 순서가 잘못된 경우에는 판정을 생성하기 전에 오류를 반환한다.
 
-실험 JSON이 `"bola_read_attestation": true`를 선언한 실행에서만(기본값은 꺼짐, 환경 변수 없음) GET 읽기 사례가 `PASS`·`FAIL`을 낼 수 있다. 판정 주체는 `bola_verify_case` 코드이고, 근거는 모두 호스트가 기록한 값이다.
+`bola_read_attestation`은 기본으로 켜져 있어(기본값 `true`, 환경 변수 없음) GET 읽기 사례가 `PASS`·`FAIL`을 낼 수 있다. 실험 JSON이 `"bola_read_attestation": false`를 명시한 실행에서는 모든 GET 읽기 사례가 기존 `REVIEW`로 남는다. 판정 주체는 `bola_verify_case` 코드이고, 근거는 모두 호스트가 기록한 값이다.
 
 - **주체:** `browser_login`이 만든 두 로그인 문맥의 신원 GET을 `auth_context_handoff publish`가 게시했고(`AuthContextStore.host_verified_principal`), 두 문맥의 자격 증명과 게시된 주체가 서로 다르다. 이 값은 사이트가 토큰에 대해 응답한 신원이며 운영자 계정 명부와 대조한 것이 아니다.
 - **요청:** 소유자 기준, 요청자 기준, 교차 요청 세 건이 모두 GET이고, 공용 HTTP 도구가 각 요청에 기록한 `auth_context_id`와 `auth_snapshot_id`가 해당 문맥의 현재 자격 증명과 일치한다. 응답은 잘림·캐시 가능·Challenge가 없어야 하고 두 기준 응답은 `200`이다.

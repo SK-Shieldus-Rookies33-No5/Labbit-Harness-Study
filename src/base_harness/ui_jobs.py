@@ -3296,6 +3296,8 @@ class UiJobService:
                 xss_browser_observer=(
                     self._xss_browser_observer if cfg.xss_browser is not None else None
                 ),
+                # Built in (default on); an explicit `"bola_read_attestation": false` turns it off.
+                bola_read_attestation=cfg.bola_read_attestation,
             )
             spec = ObjectiveSpec(
                 objective=objective,

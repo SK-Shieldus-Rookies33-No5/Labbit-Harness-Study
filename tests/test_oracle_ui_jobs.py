@@ -13,8 +13,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from oracle_support import fake_interpreter, install_oracle_profile
 
+from base_harness import ui_jobs
 from base_harness.ui_jobs import UiJobServer, UiJobService
 from tests.test_ui_existing_jobs import _http_json, _ScriptedModel
 from tests.test_ui_job_edit_guards import (
@@ -130,6 +132,49 @@ def test_verification_options_are_shown_read_only_and_survive_an_unrelated_edit(
         status, out = _put(srv, "default", _sheet_edit(tmp_path, _get(srv, "default")))
         assert status == 200, out
         assert "bola_read_attestation" not in _stored(tmp_path, "default")
+
+
+def test_start_passes_the_bola_read_attestation_setting_to_the_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The run a UI start builds must honour the experiment file: built in by default, and an
+    # explicit `false` must not fall back to the Harness default.
+    cases = {"default": {}, "on": {"bola_read_attestation": True},
+             "off": {"bola_read_attestation": False}}
+    for job, extra in cases.items():
+        _output_fixture(tmp_path, job, None, **extra)
+    # One model per job, so each Harness built is attributed to the job that started it.
+    models = {job: _ScriptedModel() for job in cases}
+    built: dict[str, tuple[Any, bool]] = {}
+    real_harness = ui_jobs.Harness
+
+    def recording_harness(config, *, model, **kwargs):  # noqa: ANN001
+        harness = real_harness(config, model=model, **kwargs)
+        job = next(name for name, item in models.items() if item is model)
+        built[job] = (kwargs.get("bola_read_attestation"), harness._bola_read_attestation)
+        return harness
+
+    monkeypatch.setattr(ui_jobs, "Harness", recording_harness)
+
+    def model_for(cfg):  # noqa: ANN001
+        return models[cfg.name]
+
+    service = UiJobService(
+        experiments_dir=tmp_path / "experiments", providers_dir=tmp_path / "providers",
+        out_dir=tmp_path / "runs", model_factory=model_for, auto_approve_in_scope=True,
+    )
+    try:
+        with UiJobServer(service, port=0) as server:
+            for index, job in enumerate(cases):
+                status, out = _http_json(
+                    f"{server.url}/jobs/{job}/start", method="POST",
+                    body={"start_request_id": f"req-bola-attest-{index:04d}"},
+                )
+                assert status == 201, out
+    finally:
+        service.close()
+    # (keyword passed by start_job, value the built Harness holds)
+    assert built == {"default": (True, True), "on": (True, True), "off": (False, False)}
 
 
 def test_a_request_cannot_declare_the_oracle(tmp_path: Path) -> None:
