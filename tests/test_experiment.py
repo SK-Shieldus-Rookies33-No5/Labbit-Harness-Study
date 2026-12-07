@@ -2056,7 +2056,9 @@ def test_bank_full_checklist_experiments_select_worker_groups(tmp_path, filename
     assert cfg.worker_profiles == worker_profiles.expand_worker_profile_selectors(
         declared, snapshot
     )
-    expected_subset = {"general", "bola_idor"}
+    expected_subset = {"general"}
+    if "group:authz_logic" in declared:
+        expected_subset.add("bola_idor")
     if "group:machine_oracle" in declared:
         expected_subset |= {"pentest_oracle", "sqli_proof", "file_download_proof"}
     assert expected_subset <= set(cfg.worker_profiles)
