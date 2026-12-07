@@ -586,26 +586,38 @@ def write_group(root: Path, name: str, **changes: object) -> Path:
     return path
 
 
+_BASELINE_GROUPS = ("recon_auth", "machine_oracle", "browser_verify", "authz_logic",
+                    "evidence_review")
+_BASELINE_LEAF_GROUPS = {
+    "general": "recon_auth",
+    "pentest_oracle": "machine_oracle",
+    "sqli_proof": "machine_oracle",
+    "file_download_proof": "machine_oracle",
+    "xss_proof": "browser_verify",
+    "bola_idor": "authz_logic",
+    "sqli_exposure": "evidence_review",
+    "capture_graph_review": "evidence_review",
+    "document_summary": "evidence_review",
+    "document_comparison": "evidence_review",
+}
+
+
 def test_shipped_groups_cover_every_shipped_leaf() -> None:
+    # Subset checks: adding a profiles/groups/*.json or a leaf file must not break this test.
     snapshot = worker_profiles.load_snapshot()
-    assert [g.id for g in snapshot.groups_in_order()] == [
-        "recon_auth", "machine_oracle", "browser_verify", "authz_logic", "evidence_review",
-    ]
-    assert {pid: p.group for pid, p in snapshot.profiles.items()} == {
-        "general": "recon_auth",
-        "pentest_oracle": "machine_oracle",
-        "sqli_proof": "machine_oracle",
-        "file_download_proof": "machine_oracle",
-        "xss_proof": "browser_verify",
-        "bola_idor": "authz_logic",
-        "sqli_exposure": "evidence_review",
-        "capture_graph_review": "evidence_review",
-        "document_summary": "evidence_review",
-        "document_comparison": "evidence_review",
-    }
-    assert snapshot.group_members("machine_oracle") == (
-        "file_download_proof", "pentest_oracle", "sqli_proof",
+    ordered = snapshot.groups_in_order()
+    assert set(_BASELINE_GROUPS) <= set(snapshot.groups)
+    assert [(g.display_order, g.id) for g in ordered] == sorted(
+        (g.display_order, g.id) for g in snapshot.groups.values()
     )
+    # The baseline groups keep their relative display order.
+    baseline_order = [g.id for g in ordered if g.id in _BASELINE_GROUPS]
+    assert baseline_order == list(_BASELINE_GROUPS)
+    shipped = {pid: p.group for pid, p in snapshot.profiles.items()}
+    assert _BASELINE_LEAF_GROUPS.items() <= shipped.items()
+    assert set(snapshot.group_members("machine_oracle")) >= {
+        "file_download_proof", "pentest_oracle", "sqli_proof",
+    }
 
 
 def test_root_without_groups_dir_loads_no_groups(roots: tuple[Path, Path]) -> None:

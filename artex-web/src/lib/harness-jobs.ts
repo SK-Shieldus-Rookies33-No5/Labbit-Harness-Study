@@ -1,4 +1,4 @@
-import type { WorkerProfile } from "./worker-profiles";
+import type { WorkerGroup, WorkerProfile } from "./worker-profiles";
 
 export type SafeId = string;
 
@@ -548,6 +548,8 @@ export function profileOverrideRows(
   job: Pick<HarnessJobSummary, "worker_profile_provider_ids" | "worker_profile_providers"> | undefined,
   workerProfiles: (Pick<WorkerProfile, "id"> & { group?: string | null })[] | null,
   providers: Pick<HarnessProviderSummary, "provider_id">[],
+  /** Loaded `profiles/groups` catalog; a listed group with no member leaves is still known. */
+  workerGroups: readonly Pick<WorkerGroup, "id">[] | null = null,
 ): ProfileOverrideRow[] {
   const declared = job ? declaredProfileProviderIds(job as HarnessJobSummary) : new Map<string, string>();
   const groupOf = new Map((workerProfiles ?? []).map((p) => [p.id, p.group ?? null] as const));
@@ -567,9 +569,11 @@ export function profileOverrideRows(
       : [],
   );
   const known = workerProfiles === null ? null : new Set(workerProfiles.map((p) => p.id));
-  const knownGroups = new Set(
-    (workerProfiles ?? []).flatMap((p) => (p.group ? [GROUP_KEY_PREFIX + p.group] : [])),
-  );
+  // Known groups: those the catalog lists (even with no member leaves) and those leaves name.
+  const knownGroups = new Set([
+    ...(workerGroups ?? []).map((g) => GROUP_KEY_PREFIX + g.id),
+    ...(workerProfiles ?? []).flatMap((p) => (p.group ? [GROUP_KEY_PREFIX + p.group] : [])),
+  ]);
   const ids = new Set<string>([...(known ?? []), ...knownGroups, ...declared.keys(), ...external]);
   const providerIds = new Set(providers.map((p) => p.provider_id));
   const isGroupKey = (id: string) => id.startsWith(GROUP_KEY_PREFIX);

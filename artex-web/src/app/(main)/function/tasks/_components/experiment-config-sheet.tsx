@@ -48,7 +48,7 @@ import {
   workerScopeDisplay,
   workerScopeOf,
 } from "@/lib/scan-profiles";
-import type { WorkerProfile } from "@/lib/worker-profiles";
+import type { WorkerGroup, WorkerProfile } from "@/lib/worker-profiles";
 
 const DOCUMENT_PROFILES = new Set(["document_summary", "document_comparison"]);
 
@@ -89,6 +89,7 @@ export function ExperimentConfigSheet({
   providers,
   providersUnavailable = false,
   workerProfiles,
+  workerGroups = null,
   onSaved,
   startOpen = false,
 }: {
@@ -97,6 +98,8 @@ export function ExperimentConfigSheet({
   /** The provider catalog could not be loaded; declared selections are kept as they are. */
   providersUnavailable?: boolean;
   workerProfiles: WorkerProfile[] | null;
+  /** Loaded task-nature groups (empty groups included); null when unknown. */
+  workerGroups?: WorkerGroup[] | null;
   onSaved: (savedJobId: string) => void;
   startOpen?: boolean;
 }) {
@@ -121,7 +124,7 @@ export function ExperimentConfigSheet({
   // 시트를 연 시점의 상태. revision 은 열 때만 갱신한다(폴링으로 job 이 바뀌어도 유지).
   const [state, setState] = React.useState<SheetState>(() => initialSheetState(job));
   const [providerSelections, setProviderSelections] = React.useState<Record<string, string>>(
-    () => initialProviderSelections(job, workerProfiles, providers),
+    () => initialProviderSelections(job, workerProfiles, providers, workerGroups),
   );
   const patch = (next: Partial<SheetState>) => setState((current) => ({ ...current, ...next }));
   const {
@@ -157,7 +160,7 @@ export function ExperimentConfigSheet({
     if (!open) return;
     setError(null);
     setState(initialSheetState(job));
-    setProviderSelections(initialProviderSelections(job, workerProfiles, providers));
+    setProviderSelections(initialProviderSelections(job, workerProfiles, providers, workerGroups));
   }, [open, job?.job_id]);
 
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -211,7 +214,7 @@ export function ExperimentConfigSheet({
     }
   }
 
-  const defaults = sheetFieldDefaults(job, workerProfiles, providers);
+  const defaults = sheetFieldDefaults(job, workerProfiles, providers, workerGroups);
   // Provider selects are controlled and keep the value captured at open (or the operator's
   // choice) whatever the catalog does afterwards; options always include the current value.
   const selectionOf = (name: string, fallback = "") => providerSelections[name] ?? defaults[name] ?? fallback;
@@ -220,7 +223,7 @@ export function ExperimentConfigSheet({
   const sqlmapDormant = sqlmapIsDormant(job);
 
   const fd = job?.file_download as { max_depth?: number } | null;
-  const overrideRows = profileOverrideRows(job, workerProfiles, providers);
+  const overrideRows = profileOverrideRows(job, workerProfiles, providers, workerGroups);
 
   return (
     <Sheet open={open} onOpenChange={setOpen}>

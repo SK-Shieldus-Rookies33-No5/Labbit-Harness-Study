@@ -21,6 +21,8 @@ import {
   promptLayersLocked,
   SELECTION_KEYS,
   SELECTION_MAX_LENGTH,
+  sectionDomId,
+  sectionKey,
   type WorkerGroup,
   type WorkerProfile,
   type WorkerProfileCatalog,
@@ -341,12 +343,12 @@ export default function WorkerProfilesPage() {
         ) : (
           groupProfiles(result.profiles, result.groups).map((section) => (
             <section
-              key={section.group?.id ?? "__ungrouped__"}
-              aria-labelledby={`worker-group-${section.group?.id ?? "ungrouped"}`}
+              key={sectionKey(section.group)}
+              aria-labelledby={sectionDomId(section.group)}
               className="space-y-2"
             >
               <header className="space-y-1">
-                <h2 id={`worker-group-${section.group?.id ?? "ungrouped"}`} className="font-semibold text-lg">
+                <h2 id={sectionDomId(section.group)} className="font-semibold text-lg">
                   {section.group ? section.group.title : t("ungrouped")}
                   {section.group && <code className="ml-2 text-muted-foreground text-xs">{section.group.id}</code>}
                   {section.group?.suggested_tier && (

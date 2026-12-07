@@ -10,6 +10,8 @@ import {
   parseWorkerProfileCatalog,
   parseWorkerProfileList,
   promptLayersLocked,
+  sectionDomId,
+  sectionKey,
 } from "./worker-profiles.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -174,4 +176,14 @@ test("payload sends group only when set or cleared", () => {
   const plain = draftFromProfile(parseWorkerProfile(profile({ id: "c" })));
   assert.equal("group" in buildWorkerProfilePayload(plain).payload, false);
   assert.equal("group" in buildWorkerProfilePayload({ ...emptyDraft(), id: "n" }).payload, false);
+});
+
+test("section keys and DOM ids never collide with a group named like the fallback", () => {
+  const groups = [{ id: "ungrouped" }, { id: "__ungrouped__" }, { id: "section-ungrouped" }];
+  const keys = [...groups.map(sectionKey), sectionKey(null)];
+  const ids = [...groups.map(sectionDomId), sectionDomId(null)];
+  assert.equal(new Set(keys).size, keys.length);
+  assert.equal(new Set(ids).size, ids.length);
+  assert.equal(sectionKey({ id: "ungrouped" }), "group:ungrouped");
+  assert.equal(sectionDomId(null), "section-ungrouped");
 });

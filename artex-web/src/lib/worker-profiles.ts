@@ -222,6 +222,19 @@ export function groupProfiles<P extends Pick<WorkerProfile, "id" | "group">>(
   return sections;
 }
 
+/**
+ * React key / DOM id of a profile section. Group ids share the profile-id alphabet (no ":"),
+ * so the "group:" / "section-group-" namespaces never meet the fallback section's values, even
+ * for a user-added group named "ungrouped".
+ */
+export function sectionKey(group: Pick<WorkerGroup, "id"> | null): string {
+  return group ? `group:${group.id}` : "__ungrouped__";
+}
+
+export function sectionDomId(group: Pick<WorkerGroup, "id"> | null): string {
+  return group ? `section-group-${group.id}` : "section-ungrouped";
+}
+
 export const emptySelection = (): Selection => ({ purpose: "", deliverable: "", prerequisites: "", not_for: "" });
 
 export const emptyDraft = (): WorkerProfileDraft => ({

@@ -561,3 +561,17 @@ test("group rows come first and leaves routed by a declared group are not extern
   assert.equal(find(unavailable, "file_download_proof"), undefined);
   assert.equal(find(unavailable, "sqli_proof").external, false);
 });
+
+test("a catalog group with no member leaves is known, not deleted", () => {
+  const job = { worker_profile_provider_ids: { "group:empty_group": "p1", "group:gone": "p2" } };
+  const leaves = [{ id: "general", group: "recon_auth" }];
+  const groups = [{ id: "recon_auth" }, { id: "empty_group" }];
+  const rows = profileOverrideRows(job, leaves, providers, groups);
+  assert.equal(find(rows, "group:empty_group").deleted, false);
+  assert.equal(find(rows, "group:empty_group").current, "p1");
+  assert.equal(find(rows, "group:gone").deleted, true);
+  // An empty catalog group is offered as a row even when nothing declares it yet.
+  assert.ok(find(profileOverrideRows(undefined, leaves, providers, groups), "group:empty_group"));
+  // Without the catalog (older callers) the empty group cannot be told apart.
+  assert.equal(find(profileOverrideRows(job, leaves, providers), "group:empty_group").deleted, true);
+});

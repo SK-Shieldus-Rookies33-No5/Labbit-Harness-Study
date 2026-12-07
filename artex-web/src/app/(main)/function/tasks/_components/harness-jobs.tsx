@@ -49,7 +49,7 @@ import {
   verificationOptionLabels,
 } from "@/lib/harness-jobs";
 import { workerScopeDisplay, xssCredentialsAvailable } from "@/lib/scan-profiles";
-import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
+import { parseWorkerProfileCatalog, type WorkerGroup, type WorkerProfile } from "@/lib/worker-profiles";
 
 import { nextProviderCatalog } from "@/lib/job-sheet";
 
@@ -128,6 +128,7 @@ export function HarnessJobsPanel({
   const [providers, setProviders] = React.useState<HarnessProviderSummary[]>([]);
   const [providersUnavailable, setProvidersUnavailable] = React.useState(false);
   const [workerProfiles, setWorkerProfiles] = React.useState<WorkerProfile[] | null>(null);
+  const [workerGroups, setWorkerGroups] = React.useState<WorkerGroup[] | null>(null);
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
   const [now, setNow] = React.useState(() => Date.now());
@@ -173,7 +174,7 @@ export function HarnessJobsPanel({
     setLoadError(null);
     try {
       const profilesPromise = fetch("/api/harness/worker-profiles", { credentials: "omit" })
-        .then(async (res) => (res.ok ? parseWorkerProfileList(await res.json()) : null))
+        .then(async (res) => (res.ok ? parseWorkerProfileCatalog(await res.json()) : null))
         .catch(() => null);
       const [jobsRes, runsRes, provRes] = await Promise.all([
         fetch("/api/harness/jobs", { credentials: "omit" }),
@@ -199,7 +200,9 @@ export function HarnessJobsPanel({
       // A transient failed refresh keeps the catalog already loaded (an open sheet keeps its options).
       setProviders((previous) => nextProviderCatalog(previous, providerCatalog));
       setProvidersUnavailable(providerCatalog.unavailable);
-      setWorkerProfiles(await profilesPromise);
+      const profileCatalog = await profilesPromise;
+      setWorkerProfiles(profileCatalog?.profiles ?? null);
+      setWorkerGroups(profileCatalog?.groups ?? null);
       setSelectedJobId((prev) =>
         prev && validJobs.some((j) => j.job_id === prev) ? prev :
           (validJobs.find((j) => j.job_id === requestedJobId)?.job_id ?? validJobs[0]?.job_id ?? ""),
@@ -393,6 +396,7 @@ export function HarnessJobsPanel({
               providers={providers}
               providersUnavailable={providersUnavailable}
               workerProfiles={workerProfiles}
+              workerGroups={workerGroups}
               onSaved={(savedId) => {
                 setSelectedJobId(savedId);
                 void loadCatalogAndRuns();
@@ -404,6 +408,7 @@ export function HarnessJobsPanel({
                 providers={providers}
                 providersUnavailable={providersUnavailable}
                 workerProfiles={workerProfiles}
+                workerGroups={workerGroups}
                 onSaved={(savedId) => {
                   setSelectedJobId(savedId);
                   void loadCatalogAndRuns();

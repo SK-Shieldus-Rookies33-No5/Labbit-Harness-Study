@@ -94,3 +94,57 @@ def test_runtime_provider_key_is_private_scoped_and_clearable(tmp_path: Path, mo
         assert restarted.get_provider("sample")["runtime_key_configured"] is False
     finally:
         restarted.close()
+
+
+
+def test_group_routed_leaf_uses_the_group_route_cached_key(tmp_path: Path, monkeypatch) -> None:
+    """A leaf routed only by `group:<id>` gets its group provider's cached UI key at start."""
+    from test_ui_existing_jobs import _SPLIT_TARGET, _write_provider
+
+    from base_harness import ui_jobs
+    from base_harness.errors import ConfigError
+
+    for name in ("UI_GROUP_KEY_A", "UI_GROUP_KEY_B", "UI_GROUP_KEY_W"):
+        monkeypatch.delenv(name, raising=False)
+    providers = tmp_path / "providers"
+    _write_provider(providers, "prov-group", "UI_GROUP_KEY_A")
+    _write_provider(providers, "prov-leaf", "UI_GROUP_KEY_B")
+    _write_provider(providers, "prov-worker", "UI_GROUP_KEY_W")
+    service = UiJobService(
+        experiments_dir=tmp_path / "experiments", providers_dir=providers, out_dir=tmp_path / "runs",
+    )
+    captured: dict = {}
+
+    def capture(selections, **kwargs):
+        captured["profiles"] = dict(selections.worker_profiles)
+        captured.update(kwargs)
+        raise ConfigError("stop after key resolution")
+
+    monkeypatch.setattr(ui_jobs, "harness_config_for_selections", capture)
+    try:
+        service.create_job({
+            "job_id": "grp-keys", "name": "grp-keys", "objective": "Audit {base_url}/",
+            "target": _SPLIT_TARGET, "worker_provider_id": "prov-worker",
+            "worker_profiles": ["general", "sqli_proof", "file_download_proof"],
+            "worker_profile_provider_ids": {
+                "group:machine_oracle": "prov-group", "sqli_proof": "prov-leaf",
+            },
+        })
+        service.set_provider_key("prov-group", {"api_key": "group-runtime-key-001"})
+        service.set_provider_key("prov-leaf", {"api_key": "leaf-runtime-key-002"})
+        try:
+            service.start_job("alice", "grp-keys", "req-group-keys-0001")
+        except ui_jobs.UiJobApiError as exc:
+            assert exc.code == "provider_config_error"
+        else:
+            raise AssertionError("start was expected to stop at the captured config call")
+    finally:
+        service.close()
+    assert {pid: path.name for pid, (_, path) in captured["profiles"].items()} == {
+        "file_download_proof": "prov-group.json", "sqli_proof": "prov-leaf.json",
+    }
+    # The group-routed leaf resolves the group's cached key; the explicit leaf keeps its own.
+    assert captured["worker_profile_api_key_overrides"] == {
+        "file_download_proof": "group-runtime-key-001",
+        "sqli_proof": "leaf-runtime-key-002",
+    }

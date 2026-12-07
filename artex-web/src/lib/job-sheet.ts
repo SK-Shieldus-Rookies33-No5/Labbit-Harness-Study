@@ -25,7 +25,7 @@ import {
   type ScanProfileId,
   workerScopeOf,
 } from "./scan-profiles";
-import type { WorkerProfile } from "./worker-profiles";
+import type { WorkerGroup, WorkerProfile } from "./worker-profiles";
 
 export const PROFILE_FIELD_PREFIX = "wpp:";
 
@@ -172,8 +172,9 @@ export function initialProviderSelections(
   job: HarnessJobSummary | undefined,
   workerProfiles: Pick<WorkerProfile, "id">[] | null,
   providers: Pick<HarnessProviderSummary, "provider_id">[] = [],
+  workerGroups: readonly Pick<WorkerGroup, "id">[] | null = null,
 ): Record<string, string> {
-  const defaults = sheetFieldDefaults(job, workerProfiles, providers);
+  const defaults = sheetFieldDefaults(job, workerProfiles, providers, workerGroups);
   return Object.fromEntries(providerSelectNames(defaults).map((name) => [name, defaults[name]]));
 }
 
@@ -196,6 +197,7 @@ export function sheetFieldDefaults(
   job: HarnessJobSummary | undefined,
   workerProfiles: Pick<WorkerProfile, "id">[] | null,
   providers: Pick<HarnessProviderSummary, "provider_id">[] = [],
+  workerGroups: readonly Pick<WorkerGroup, "id">[] | null = null,
 ): Record<string, string> {
   const fd = job?.file_download as { max_depth?: number; expected_markers?: string[] } | null | undefined;
   const sm = storedSqlmap(job);
@@ -233,7 +235,7 @@ export function sheetFieldDefaults(
       ? ""
       : fieldValue(job?.timeouts?.[key], def);
   }
-  for (const row of profileOverrideRows(job, workerProfiles, providers)) {
+  for (const row of profileOverrideRows(job, workerProfiles, providers, workerGroups)) {
     out[`${PROFILE_FIELD_PREFIX}${row.profileId}`] = row.current;
   }
   return out;
