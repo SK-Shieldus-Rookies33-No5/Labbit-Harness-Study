@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "general",
+  "group": "recon_auth",
   "allowed_tools": [
     "http_request",
     "http_send",

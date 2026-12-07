@@ -152,3 +152,125 @@ def test_tool_using_profile_selection_crud_and_xss_proof_is_runtime_immutable(
             assert request(url + "/general", "DELETE")[0] == 409
     finally:
         svc.close()
+
+
+
+def _grouped_root(tmp_path: Path, monkeypatch) -> Path:
+    root = tmp_path / "capabilities"
+    profiles = root / "profiles" / "workers"
+    groups = root / "profiles" / "groups"
+    (root / "skills").mkdir(parents=True)
+    profiles.mkdir(parents=True)
+    groups.mkdir(parents=True)
+    for gid, order in (("late_group", 7), ("early_group", 2)):
+        (groups / f"{gid}.json").write_text(json.dumps({
+            "schema_version": 1, "id": gid, "title": gid.replace("_", " ").title(),
+            "description": f"{gid} work", "display_order": order, "suggested_tier": "strong",
+        }), encoding="utf-8")
+    (profiles / "general.json").write_text(json.dumps({
+        "schema_version": 1, "id": "general", "group": "early_group",
+        "allowed_tools": None, "skill_paths": [],
+    }), encoding="utf-8")
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    return profiles
+
+
+def test_profile_catalog_lists_groups_in_order_and_leaf_groups(
+    tmp_path: Path, monkeypatch
+) -> None:
+    profiles = _grouped_root(tmp_path, monkeypatch)
+    svc = UiJobService(experiments_dir=tmp_path / "experiments", out_dir=tmp_path / "runs")
+    try:
+        with UiJobServer(svc, port=0) as server:
+            url = server.url + "/worker-profiles"
+            draft = {"id": "custom", "allowed_tools": ["read_file"], "skill_paths": [],
+                     "group": "late_group"}
+            assert request(url, "POST", {**draft, "group": "no_group"})[0] == 400
+            assert request(url, "POST", {**draft, "group": "early_group", "id": "early_group"})[0] == 400
+            assert not (profiles / "custom.json").exists()
+            assert not (profiles / "early_group.json").exists()
+            assert request(url, "POST", draft) == (201, {"id": "custom"})
+            assert json.loads((profiles / "custom.json").read_text())["group"] == "late_group"
+            status, listed = request(url)
+            assert status == 200
+            assert listed["groups"] == [
+                {"id": "early_group", "title": "Early Group", "description": "early_group work",
+                 "display_order": 2, "suggested_tier": "strong", "members": ["general"]},
+                {"id": "late_group", "title": "Late Group", "description": "late_group work",
+                 "display_order": 7, "suggested_tier": "strong", "members": ["custom"]},
+            ]
+            by_id = {p["id"]: p for p in listed["profiles"]}
+            assert by_id["custom"]["group"] == "late_group"
+            assert by_id["general"]["group"] == "early_group"
+            # Editing without the key keeps the stored group; an explicit null clears it.
+            edit = {k: v for k, v in draft.items() if k != "group"}
+            assert request(url + "/custom", "PUT", edit) == (200, {"id": "custom"})
+            assert json.loads((profiles / "custom.json").read_text())["group"] == "late_group"
+            assert request(url + "/custom", "PUT", {**edit, "group": None})[0] == 200
+            assert "group" not in json.loads((profiles / "custom.json").read_text())
+            listed = request(url)[1]
+            assert next(p for p in listed["profiles"] if p["id"] == "custom")["group"] is None
+            assert listed["groups"][1]["members"] == []
+    finally:
+        svc.close()
+
+
+def test_profile_catalog_without_groups_dir_lists_no_groups(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "capabilities"
+    (root / "profiles" / "workers").mkdir(parents=True)
+    (root / "skills").mkdir()
+    (root / "profiles" / "workers" / "general.json").write_text(json.dumps({
+        "schema_version": 1, "id": "general", "allowed_tools": None, "skill_paths": []
+    }), encoding="utf-8")
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    svc = UiJobService(experiments_dir=tmp_path / "experiments", out_dir=tmp_path / "runs")
+    try:
+        listed = svc.list_worker_profiles()
+        assert listed["groups"] == []
+        assert listed["profiles"][0]["group"] is None
+    finally:
+        svc.close()
+
+
+def test_job_group_provider_ids_roundtrip_and_reject_unknown_groups(tmp_path: Path) -> None:
+    from test_ui_existing_jobs import _SPLIT_TARGET, _save, _split_service, _write_provider
+
+    from base_harness.ui_jobs import UiJobApiError
+
+    providers = tmp_path / "providers"
+    _write_provider(providers, "prov-a", "UI_GROUP_KEY")
+    _write_provider(providers, "prov-b", "UI_GROUP_KEY")
+    service = _split_service(tmp_path)
+    body = {"name": "grp-job", "objective": "Audit {base_url}/", "target": _SPLIT_TARGET,
+            "worker_profiles": ["general", "sqli_proof", "file_download_proof"]}
+    try:
+        summary = _save(service, "grp-job", {
+            **body,
+            "worker_profile_provider_ids": {"group:machine_oracle": "prov-a",
+                                            "sqli_proof": "prov-b"},
+        })
+        assert summary["worker_profile_provider_ids"] == {
+            "group:machine_oracle": "prov-a", "sqli_proof": "prov-b",
+        }
+        # Effective per-leaf routes: the group default for file_download_proof, the leaf key
+        # for sqli_proof; pentest_oracle is not selected.
+        assert {pid: v["file_name"] for pid, v in summary["worker_profile_providers"].items()} == {
+            "file_download_proof": "prov-a.json", "sqli_proof": "prov-b.json",
+        }
+        doc = json.loads((tmp_path / "experiments" / "grp-job.json").read_text())
+        assert sorted(doc["worker_profile_provider_files"]) == [
+            "group:machine_oracle", "sqli_proof",
+        ]
+        before = (tmp_path / "experiments" / "grp-job.json").read_bytes()
+        try:
+            service.update_job("grp-job", {
+                **body, "worker_profile_provider_ids": {"group:nope": "prov-a"},
+            })
+        except UiJobApiError as exc:
+            assert exc.status == 400
+            assert "unknown worker group" in str(exc.message)
+        else:
+            raise AssertionError("unknown group key was accepted")
+        assert (tmp_path / "experiments" / "grp-job.json").read_bytes() == before
+    finally:
+        service.close()

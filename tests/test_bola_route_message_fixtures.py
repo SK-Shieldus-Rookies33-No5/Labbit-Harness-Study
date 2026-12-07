@@ -288,10 +288,13 @@ _POST_REFACTOR_SHA256 = {
     "skills/bola_idor/SKILL.md":
         "b518e3aa6702b788a0ee8f8353cce77573c648e80b5be78e5f9bb12ad8e0695a",
     "profiles/workers/sqli_proof.json":
-        "f9218cdc15ddececbdf07fa8bd72d2aacd67c5a9bfe6e8627e42b1f771e4d323",
+        "519ea6cc8b72406bf41120b67396c819c77f76796d5a820e45d390fb18276785",
     "profiles/workers/xss_proof.json":
-        "0ed826b018bd83e70fd74e17495783c10f31cb30c66a161ce3d229d7c0914ba8",
+        "f9896ab0f2522c0ebf0b1323db9034ddf9c00d4b104d48f960af54a0c4652e9d",
 }
+# Reviewed 2026-12-07: sqli_proof.json and xss_proof.json gained only a top-level "group"
+# member (task-nature group label, profiles/groups/*.json). Their selection cards, tools and
+# prompt layers are byte-identical, and the group never reaches the planner card text.
 
 
 def _current(name: str) -> str:

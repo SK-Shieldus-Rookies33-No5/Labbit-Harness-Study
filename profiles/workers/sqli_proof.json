@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "sqli_proof",
+  "group": "machine_oracle",
   "prompt_layers": ["base", "web_common", "sqli_live"],
   "allowed_tools": [
     "read_file",

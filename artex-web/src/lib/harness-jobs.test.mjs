@@ -523,3 +523,41 @@ test("a published revision keeps its JSON for the unified report view", () => {
   assert.equal(view.state, "published");
   assert.equal(view.report, report);
 });
+
+
+test("group rows come first and leaves routed by a declared group are not external", () => {
+  const grouped = [
+    { id: "sqli_proof", group: "machine_oracle" },
+    { id: "file_download_proof", group: "machine_oracle" },
+    { id: "general", group: "recon_auth" },
+  ];
+  const job = {
+    worker_profile_provider_ids: { "group:machine_oracle": "p1", sqli_proof: "p2", "group:gone": "p1" },
+    worker_profile_providers: {
+      sqli_proof: { source: "config", file_name: "p2.json", exists: true },
+      file_download_proof: { source: "config", file_name: "p1.json", exists: true },
+    },
+  };
+  const rows = profileOverrideRows(job, grouped, providers);
+  assert.deepEqual(rows.map((row) => row.profileId), [
+    "group:gone",
+    "group:machine_oracle",
+    "group:recon_auth",
+    "file_download_proof",
+    "general",
+    "sqli_proof",
+  ]);
+  assert.equal(find(rows, "group:machine_oracle").current, "p1");
+  assert.equal(find(rows, "group:machine_oracle").isGroup, true);
+  assert.equal(find(rows, "group:machine_oracle").deleted, false);
+  assert.equal(find(rows, "group:gone").deleted, true);
+  assert.equal(find(rows, "file_download_proof").external, false);
+  assert.equal(find(rows, "file_download_proof").viaGroup, "machine_oracle");
+  assert.equal(find(rows, "sqli_proof").viaGroup, null);
+  assert.equal(find(rows, "general").viaGroup, null);
+  // A declared group key survives a failed profile list and suppresses the external flag.
+  const unavailable = profileOverrideRows(job, null, providers);
+  assert.equal(find(unavailable, "group:machine_oracle").current, "p1");
+  assert.equal(find(unavailable, "file_download_proof"), undefined);
+  assert.equal(find(unavailable, "sqli_proof").external, false);
+});

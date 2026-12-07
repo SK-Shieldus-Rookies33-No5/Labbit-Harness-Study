@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "xss_proof",
+  "group": "browser_verify",
   "prompt_layers": ["base", "web_common"],
   "allowed_tools": [
     "http_request",

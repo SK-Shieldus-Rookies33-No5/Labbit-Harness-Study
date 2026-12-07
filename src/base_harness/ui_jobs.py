@@ -171,7 +171,8 @@ _RUNTIME_PROFILE_IDS = frozenset({
     "document_summary", "document_comparison", "file_download_proof", "xss_proof",
 })
 _PROFILE_PAYLOAD_KEYS = frozenset(
-    {"id", "allowed_tools", "private_tools", "skill_paths", "selection", "prompt_layers"}
+    {"id", "allowed_tools", "private_tools", "skill_paths", "selection", "prompt_layers",
+     "group"}
 )
 _IMMUTABLE_PROFILE_IDS = frozenset({
     "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
@@ -770,17 +771,31 @@ def _resolve_worker_profile_provider_files(
     if not active:
         return {}
     try:
-        known = worker_profiles.load_snapshot().profiles
+        snapshot = worker_profiles.load_snapshot()
     except (OSError, ValueError) as exc:
         raise UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY,
             "invalid_worker_profiles",
             "Worker profile configuration could not be loaded.",
         ) from exc
+    known = snapshot.profiles
     out: dict[str, str] = {}
     for pid, raw_prov_id in active.items():
         shown = sanitize_output_text(str(pid)[:64])
-        if not (
+        # `group:<id>` routes every selected leaf of a task-nature group (leaf keys win).
+        group_id = (
+            pid.removeprefix(worker_profiles.GROUP_PROVIDER_PREFIX)
+            if isinstance(pid, str) and pid.startswith(worker_profiles.GROUP_PROVIDER_PREFIX)
+            else None
+        )
+        if group_id is not None:
+            if group_id not in snapshot.groups:
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_job_config",
+                    f"unknown worker group in worker_profile_provider_ids: {shown}",
+                )
+        elif not (
             isinstance(pid, str)
             and WORKER_PROFILE_ID_RE.fullmatch(pid)
             and pid != REVIEW_PROFILE_ID
@@ -970,7 +985,12 @@ def public_job_summary(
         }
     # 프로필 ID(session_fixation 등)가 마스킹되지 않도록 sanitize 이후에 주입한다.
     declared_ids: dict[str, str] = {}
-    for pid, declared_path in cfg.worker_profile_provider_files.items():
+    declared_profile_files = (
+        cfg.worker_profile_provider_declared
+        if cfg.worker_profile_provider_declared is not None
+        else cfg.worker_profile_provider_files
+    )
+    for pid, declared_path in declared_profile_files.items():
         declared = _declared_id(declared_path)
         if declared is not None:
             declared_ids[pid] = declared
@@ -2771,9 +2791,21 @@ class UiJobService:
                 "Worker profile configuration could not be loaded.",
             ) from exc
         return {
+            "groups": [
+                {
+                    "id": group.id,
+                    "title": group.title,
+                    "description": group.description,
+                    "display_order": group.display_order,
+                    "suggested_tier": group.suggested_tier,
+                    "members": list(snapshot.group_members(group.id)),
+                }
+                for group in snapshot.groups_in_order()
+            ],
             "profiles": [
                 {
                     "id": profile.id,
+                    "group": profile.group,
                     "allowed_tools": profile.allowed_tools,
                     "private_tools": profile.private_tools,
                     "skill_paths": profile.skill_paths,
@@ -2827,6 +2859,12 @@ class UiJobService:
             raise UiJobApiError(
                 400, "invalid_profile", "The general profile always uses the full worker prompt."
             )
+        group_given = "group" in payload
+        group = payload.get("group")
+        if group is not None and (
+            not isinstance(group, str) or worker_profiles._ID.fullmatch(group) is None
+        ):
+            raise UiJobApiError(400, "invalid_profile", "Group must be null or a group id.")
         selection = payload.get("selection")
         if selection is not None and (
             not isinstance(selection, dict)
@@ -2863,7 +2901,13 @@ class UiJobService:
                 raise UiJobApiError(409, "unsafe_profile_path", "Profile path is unavailable.")
             if not layers_given and existing is not None:
                 layers = existing.prompt_layers  # Editing without the key keeps the stored layers.
+            if not group_given and existing is not None:
+                group = existing.group  # Editing without the key keeps the stored group.
+            if group is not None and group not in snapshot.groups:
+                raise UiJobApiError(400, "invalid_profile", f"Unknown worker group: {group}")
             document = {"schema_version": 1, "id": profile_id, "allowed_tools": tools, "skill_paths": paths}
+            if group is not None:
+                document["group"] = group
             if layers is not None:
                 document["prompt_layers"] = list(layers)
             if private:
@@ -2872,7 +2916,7 @@ class UiJobService:
                 document["selection"] = selection
             with tempfile.TemporaryDirectory(prefix="worker-profile-check-") as staging:
                 candidate_root = Path(staging)
-                for directory in ("profiles/workers", "skills", "text_tools"):
+                for directory in ("profiles/groups", "profiles/workers", "skills", "text_tools"):
                     source = worker_profiles.ROOT / directory
                     if source.exists():
                         shutil.copytree(source, candidate_root / directory, symlinks=True)
@@ -3117,7 +3161,25 @@ class UiJobService:
                 )
                 worker_provider_path = selections.worker[1]
                 profile_keys: dict[str, str] = {}
+                leaf_groups: dict[str, str | None] = {}
+                if any(
+                    key.startswith("profile:" + worker_profiles.GROUP_PROVIDER_PREFIX)
+                    for key in declared
+                ):
+                    # A failed reload only drops cached keys (the provider env var applies).
+                    with suppress(OSError, ValueError):
+                        leaf_groups = {
+                            pid: p.group
+                            for pid, p in worker_profiles.load_snapshot().profiles.items()
+                        }
                 for profile_id, (_, profile_path) in selections.worker_profiles.items():
+                    # A leaf routed by its group's default has no leaf key of its own.
+                    route_key = f"profile:{profile_id}"
+                    if route_key not in declared and leaf_groups.get(profile_id):
+                        route_key = (
+                            f"profile:{worker_profiles.GROUP_PROVIDER_PREFIX}"
+                            f"{leaf_groups[profile_id]}"
+                        )
                     same_worker_provider = (
                         worker_provider_path is not None
                         and profile_path.resolve() == worker_provider_path.resolve()
@@ -3125,9 +3187,7 @@ class UiJobService:
                     profile_key = (
                         api_key
                         if api_key is not None and same_worker_provider
-                        else self._declared_key_for(
-                            declared.get(f"profile:{profile_id}"), profile_path
-                        )
+                        else self._declared_key_for(declared.get(route_key), profile_path)
                     )
                     if profile_key is not None:
                         profile_keys[profile_id] = profile_key

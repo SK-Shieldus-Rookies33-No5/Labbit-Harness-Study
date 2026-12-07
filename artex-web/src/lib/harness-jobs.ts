@@ -500,6 +500,9 @@ export function isHarnessJobSummary(value: unknown): value is HarnessJobSummary 
 }
 
 const PROFILE_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+/** `group:<id>` routes every selected leaf of a task-nature group (an explicit leaf key wins). */
+export const GROUP_KEY_PREFIX = "group:";
+const DECLARED_KEY_RE = /^(group:)?[A-Za-z0-9_-]{1,64}$/;
 
 function plainRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -511,7 +514,7 @@ function declaredProfileProviderIds(job: HarnessJobSummary): Map<string, string>
   const out = new Map<string, string>();
   const raw = plainRecord(job.worker_profile_provider_ids);
   for (const [key, value] of Object.entries(raw ?? {})) {
-    if (PROFILE_KEY_RE.test(key) && typeof value === "string" && value.trim()) out.set(key, value);
+    if (DECLARED_KEY_RE.test(key) && typeof value === "string" && value.trim()) out.set(key, value);
   }
   return out;
 }
@@ -535,30 +538,56 @@ export interface ProfileOverrideRow {
   profileListUnavailable: boolean;
   /** providers 목록에 없는 현재 값을 유지하기 위한 합성 옵션. */
   missingOption: { value: string; label: string } | null;
+  /** `group:<id>` 행: 그룹에 속한 선택된 모든 프로필의 기본 제공자. */
+  isGroup: boolean;
+  /** 자기 선언 없이 그룹 기본값(`group:<id>`)을 따르는 프로필 행의 그룹 id. */
+  viaGroup: string | null;
 }
 
 export function profileOverrideRows(
   job: Pick<HarnessJobSummary, "worker_profile_provider_ids" | "worker_profile_providers"> | undefined,
-  workerProfiles: Pick<WorkerProfile, "id">[] | null,
+  workerProfiles: (Pick<WorkerProfile, "id"> & { group?: string | null })[] | null,
   providers: Pick<HarnessProviderSummary, "provider_id">[],
 ): ProfileOverrideRow[] {
   const declared = job ? declaredProfileProviderIds(job as HarnessJobSummary) : new Map<string, string>();
+  const groupOf = new Map((workerProfiles ?? []).map((p) => [p.id, p.group ?? null] as const));
+  const declaresGroup = [...declared.keys()].some((key) => key.startsWith(GROUP_KEY_PREFIX));
+  const viaGroupOf = (id: string): string | null => {
+    const group = groupOf.get(id);
+    return group && declared.has(GROUP_KEY_PREFIX + group) ? group : null;
+  };
+  // A leaf resolved through its group's default is not an external route. Without a profile
+  // list the leaf's group is unknown, so a declared group key suppresses the flag.
   const external = new Set(
-    job ? resolvedProfileProviderIds(job as HarnessJobSummary).filter((id) => !declared.has(id)) : [],
+    job
+      ? resolvedProfileProviderIds(job as HarnessJobSummary).filter(
+          (id) =>
+            !declared.has(id) && viaGroupOf(id) === null && !(workerProfiles === null && declaresGroup),
+        )
+      : [],
   );
   const known = workerProfiles === null ? null : new Set(workerProfiles.map((p) => p.id));
-  const ids = new Set<string>([...(known ?? []), ...declared.keys(), ...external]);
+  const knownGroups = new Set(
+    (workerProfiles ?? []).flatMap((p) => (p.group ? [GROUP_KEY_PREFIX + p.group] : [])),
+  );
+  const ids = new Set<string>([...(known ?? []), ...knownGroups, ...declared.keys(), ...external]);
   const providerIds = new Set(providers.map((p) => p.provider_id));
-  return [...ids].sort().map((profileId) => {
+  const isGroupKey = (id: string) => id.startsWith(GROUP_KEY_PREFIX);
+  // Group defaults first, then leaves (each sorted).
+  const ordered = [...[...ids].filter(isGroupKey).sort(), ...[...ids].filter((id) => !isGroupKey(id)).sort()];
+  return ordered.map((profileId) => {
     const current = declared.get(profileId) ?? "";
+    const isGroup = isGroupKey(profileId);
     return {
       profileId,
       current,
-      deleted: known !== null && !known.has(profileId),
+      deleted: known !== null && (isGroup ? !knownGroups.has(profileId) : !known.has(profileId)),
       external: external.has(profileId),
       profileListUnavailable: known === null,
       missingOption:
         current && !providerIds.has(current) ? { value: current, label: `${current} (목록에 없음)` } : null,
+      isGroup,
+      viaGroup: isGroup || current ? null : viaGroupOf(profileId),
     };
   });
 }

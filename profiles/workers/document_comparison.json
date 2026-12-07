@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "id": "document_comparison",
+  "group": "evidence_review",
   "prompt_layers": ["base"],
   "allowed_tools": [],
   "private_tools": ["text_compare_documents"],

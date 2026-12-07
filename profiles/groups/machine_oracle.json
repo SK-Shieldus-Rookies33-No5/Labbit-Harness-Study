@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "machine_oracle",
+  "title": "Machine Oracle",
+  "description": "Deterministic host verifiers and scanners whose PASS/FAIL comes from tool output, not model judgement.",
+  "display_order": 2,
+  "suggested_tier": "fast"
+}

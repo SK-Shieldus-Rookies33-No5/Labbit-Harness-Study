@@ -24,8 +24,20 @@ export const SELECTION_KEYS = ["purpose", "deliverable", "prerequisites", "not_f
 export const SELECTION_MAX_LENGTH = 320;
 export type Selection = { purpose: string; deliverable: string; prerequisites: string; not_for: string };
 
+/** Task-nature group from `profiles/groups/*.json` (backend `WorkerGroupDefinition`). */
+export type WorkerGroup = {
+  id: string;
+  title: string;
+  description: string;
+  display_order: number;
+  suggested_tier: string | null;
+  members: string[];
+};
+
 export type WorkerProfile = {
   id: string;
+  /** Task-nature group id; null for an ungrouped (custom) leaf or an older server. */
+  group: string | null;
   allowed_tools: string[] | null;
   private_tools: string[];
   skill_paths: string[];
@@ -45,6 +57,10 @@ export type WorkerProfileDraft = {
   selection: Selection | null;
   layerMode: LayerMode;
   layers: PromptLayerId[];
+  /** Group id ("" = ungrouped). */
+  group: string;
+  /** Group the profile had when the draft was opened ("" for none or a new profile). */
+  initialGroup: string;
 };
 
 export type WorkerProfilePayload = {
@@ -54,6 +70,8 @@ export type WorkerProfilePayload = {
   skill_paths: string[];
   selection: Selection | null;
   prompt_layers?: PromptLayers;
+  /** Sent only when a group is set or cleared, so older servers keep accepting the payload. */
+  group?: string | null;
 };
 
 export type DraftError = "invalidId" | "invalidSelection" | "invalidPromptLayers";
@@ -110,8 +128,12 @@ export function parseWorkerProfile(value: unknown): WorkerProfile | null {
   const selection = parseSelection(p.selection);
   const promptLayers = parsePromptLayers(p.prompt_layers);
   if (selection === undefined || promptLayers === null) return null;
+  // Older servers omit the key; their profiles are all ungrouped.
+  if (!(p.group === undefined || p.group === null || (typeof p.group === "string" && PROFILE_ID.test(p.group))))
+    return null;
   return {
     id: p.id,
+    group: typeof p.group === "string" ? p.group : null,
     allowed_tools: p.allowed_tools,
     private_tools: p.private_tools,
     skill_paths: p.skill_paths,
@@ -130,6 +152,76 @@ export function parseWorkerProfileList(body: unknown): WorkerProfile[] | null {
   return profiles.every((profile): profile is WorkerProfile => profile !== null) ? profiles : null;
 }
 
+function parseWorkerGroup(value: unknown): WorkerGroup | null {
+  if (!value || typeof value !== "object") return null;
+  const g = value as Record<string, unknown>;
+  if (
+    typeof g.id !== "string" ||
+    !PROFILE_ID.test(g.id) ||
+    typeof g.title !== "string" ||
+    typeof g.description !== "string" ||
+    typeof g.display_order !== "number" ||
+    !Number.isInteger(g.display_order) ||
+    !(g.suggested_tier === null || g.suggested_tier === undefined || typeof g.suggested_tier === "string") ||
+    !(g.members === undefined || isStringList(g.members))
+  )
+    return null;
+  return {
+    id: g.id,
+    title: g.title,
+    description: g.description,
+    display_order: g.display_order,
+    suggested_tier: typeof g.suggested_tier === "string" ? g.suggested_tier : null,
+    members: g.members ?? [],
+  };
+}
+
+export type WorkerProfileCatalog = { profiles: WorkerProfile[]; groups: WorkerGroup[] };
+
+/**
+ * Parses `{ groups?: [...], profiles: [...] }`. Groups come back sorted by `display_order`;
+ * an older server without `groups` yields an empty list. Returns null when anything is malformed.
+ */
+export function parseWorkerProfileCatalog(body: unknown): WorkerProfileCatalog | null {
+  const profiles = parseWorkerProfileList(body);
+  if (!profiles) return null;
+  const raw = (body as { groups?: unknown }).groups;
+  if (raw === undefined) return { profiles, groups: [] };
+  if (!Array.isArray(raw)) return null;
+  const groups = raw.map(parseWorkerGroup);
+  if (!groups.every((group): group is WorkerGroup => group !== null)) return null;
+  return { profiles, groups: sortGroups(groups) };
+}
+
+export function sortGroups(groups: readonly WorkerGroup[]): WorkerGroup[] {
+  return [...groups].sort((a, b) => a.display_order - b.display_order || a.id.localeCompare(b.id));
+}
+
+export type ProfileSection<P extends Pick<WorkerProfile, "id" | "group">> = {
+  /** null for the fallback section of ungrouped or unknown-group leaves. */
+  group: WorkerGroup | null;
+  profiles: P[];
+};
+
+/**
+ * Leaves under their task-nature group headings (groups in display order, leaves by id), then
+ * one fallback section for ungrouped/custom leaves and leaves naming a group the catalog lacks.
+ * Groups without leaves are omitted.
+ */
+export function groupProfiles<P extends Pick<WorkerProfile, "id" | "group">>(
+  profiles: readonly P[],
+  groups: readonly WorkerGroup[],
+): ProfileSection<P>[] {
+  const byId = (a: P, b: P) => a.id.localeCompare(b.id);
+  const known = new Set(groups.map((group) => group.id));
+  const sections: ProfileSection<P>[] = sortGroups(groups)
+    .map((group) => ({ group, profiles: profiles.filter((p) => p.group === group.id).sort(byId) }))
+    .filter((section) => section.profiles.length > 0);
+  const rest = profiles.filter((p) => !p.group || !known.has(p.group)).sort(byId);
+  if (rest.length > 0) sections.push({ group: null, profiles: rest });
+  return sections;
+}
+
 export const emptySelection = (): Selection => ({ purpose: "", deliverable: "", prerequisites: "", not_for: "" });
 
 export const emptyDraft = (): WorkerProfileDraft => ({
@@ -141,6 +233,8 @@ export const emptyDraft = (): WorkerProfileDraft => ({
   selection: null,
   layerMode: "legacy_full",
   layers: ["base"],
+  group: "",
+  initialGroup: "",
 });
 
 export function draftFromProfile(p: WorkerProfile): WorkerProfileDraft {
@@ -153,6 +247,8 @@ export function draftFromProfile(p: WorkerProfile): WorkerProfileDraft {
     selection: p.selection ? { ...p.selection } : null,
     layerMode: p.prompt_layers === LEGACY_FULL ? "legacy_full" : "custom",
     layers: p.prompt_layers === LEGACY_FULL ? ["base"] : canonicalLayers(p.prompt_layers),
+    group: p.group ?? "",
+    initialGroup: p.group ?? "",
   };
 }
 
@@ -189,6 +285,8 @@ export function buildWorkerProfilePayload(
     skill_paths: splitLines(draft.skills),
     selection: draft.selection,
   };
+  if (draft.group && !PROFILE_ID.test(draft.group)) return { ok: false, error: "invalidId" };
+  if (draft.group || draft.initialGroup) payload.group = draft.group || null;
   if (!promptLayersLocked(draft.id)) {
     if (draft.layerMode === "legacy_full") {
       payload.prompt_layers = LEGACY_FULL;

@@ -140,7 +140,12 @@ from base_harness.types import (
     ScopeSpec,
     objective_exit_code,
 )
-from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, PENTEST_ORACLE_TOOL
+from base_harness.worker_profiles import (
+    GROUP_PROVIDER_PREFIX,
+    HOST_VERIFIER_TOOLS,
+    PENTEST_ORACLE_TOOL,
+    expand_group_provider_files,
+)
 
 SCHEMA_VERSION = "experiment-1"
 CONFIG_ERROR_EXIT = 64  # 설정 오류(EX_USAGE). argparse 사용법 오류는 2, 목표 INCOMPLETE도 2다.
@@ -310,6 +315,8 @@ class ExperimentConfig:
     planner_provider_file: Path | None = None
     worker_provider_file: Path | None = None
     # `{profile_id: provider-1 path}` (absolute, key-sorted, read-only); empty when unset.
+    # Leaf-level routes: `group:<id>` declarations are already expanded to the selected leaves
+    # of that group, and an explicit leaf key wins over its group's default.
     worker_profile_provider_files: Mapping[str, Path] = dataclasses.field(
         default_factory=lambda: MappingProxyType({})
     )
@@ -334,6 +341,12 @@ class ExperimentConfig:
     bola_read_attestation: bool = dataclasses.field(default=False, kw_only=True)
     # Declared checklist PDF (syntax only); None when not declared. Bound by `bind_checklist`.
     checklist_pdf: ChecklistPdfSpec | None = dataclasses.field(default=None, kw_only=True)
+    # `$.worker_profile_provider_files` as declared (leaf and `group:<id>` keys, resolved
+    # paths); None when it holds no group key, in which case the leaf map above is the
+    # declaration itself. `to_dict` writes this form back so a reload expands it again.
+    worker_profile_provider_declared: Mapping[str, Path] | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -476,9 +489,14 @@ class ExperimentConfig:
             role_path = getattr(self, role_key)
             if role_path is not None:
                 result[role_key] = str(role_path)
-        if self.worker_profile_provider_files:
+        declared_profile_files = (
+            self.worker_profile_provider_declared
+            if self.worker_profile_provider_declared is not None
+            else self.worker_profile_provider_files
+        )
+        if declared_profile_files:
             result["worker_profile_provider_files"] = {
-                pid: str(path) for pid, path in sorted(self.worker_profile_provider_files.items())
+                pid: str(path) for pid, path in sorted(declared_profile_files.items())
             }
         if self.file_download is not None:
             result["file_download"] = {
@@ -1048,8 +1066,18 @@ def _validate_experiment(
         selected_profiles = _load_worker_profiles(
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
             private_oracle=private_oracle is not None,
-            file_download=file_download is not None, profile_files=worker_profile_files,
+            file_download=file_download is not None,
+            profile_files={
+                pid: p for pid, p in worker_profile_files.items()
+                if not pid.startswith(GROUP_PROVIDER_PREFIX)
+            },
         )
+        declared_profile_files: Mapping[str, Path] | None = None
+        if any(pid.startswith(GROUP_PROVIDER_PREFIX) for pid in worker_profile_files):
+            declared_profile_files = worker_profile_files
+            worker_profile_files = _expand_group_provider_files(
+                r, worker_profile_files, selected_profiles
+            )
         if (xss_browser is not None and selected_profiles is not None
                 and "xss_proof" not in selected_profiles):
             raise r.fail("$.xss_browser", "requires xss_proof in worker_profiles")
@@ -1108,6 +1136,7 @@ def _validate_experiment(
         worker_provider_file=role_providers["worker_provider_file"],
         judge_provider_file=role_providers["judge_provider_file"],
         worker_profile_provider_files=worker_profile_files,
+        worker_profile_provider_declared=declared_profile_files,
         source=source,
         file_download=file_download,
         private_sqlmap=private_sqlmap,
@@ -1443,7 +1472,11 @@ def coverage_metadata(cfg: ExperimentConfig) -> dict[str, str]:
 def _load_worker_profile_provider_files(
     r: _Reader, base: Path, raw: Any
 ) -> Mapping[str, Path]:
-    """Syntax-only check of `$.worker_profile_provider_files` (no profile snapshot I/O)."""
+    """Syntax-only check of `$.worker_profile_provider_files` (no profile snapshot I/O).
+
+    Keys are leaf profile ids or `group:<group_id>`; group ids are checked against the
+    snapshot by `_expand_group_provider_files`.
+    """
     path = "$.worker_profile_provider_files"
     if raw is None:
         return MappingProxyType({})
@@ -1453,6 +1486,13 @@ def _load_worker_profile_provider_files(
         raise r.fail(path, f"must have at most {MAX_WORKER_PROFILE_PROVIDERS} entries")
     resolved: dict[str, Path] = {}
     for profile_id in sorted(raw):
+        group_id = profile_id.removeprefix(GROUP_PROVIDER_PREFIX)
+        if group_id != profile_id:
+            if not WORKER_PROFILE_ID_RE.fullmatch(group_id):
+                raise r.fail(f"{path}.{profile_id[:64]}", "invalid worker group id")
+            value = r.string(raw[profile_id], f"{path}.{profile_id}", max_len=1024)
+            resolved[profile_id] = _resolve(base, value)
+            continue
         if not WORKER_PROFILE_ID_RE.fullmatch(profile_id):
             raise r.fail(f"{path}.{profile_id[:64]}", "invalid worker profile id")
         if profile_id == REVIEW_PROFILE_ID:
@@ -1462,6 +1502,24 @@ def _load_worker_profile_provider_files(
         value = r.string(raw[profile_id], f"{path}.{profile_id}", max_len=1024)
         resolved[profile_id] = _resolve(base, value)
     return MappingProxyType(resolved)
+
+
+def _expand_group_provider_files(
+    r: _Reader, declared: Mapping[str, Path], selected: tuple[str, ...] | None
+) -> Mapping[str, Path]:
+    """Leaf routes for a declaration holding `group:<id>` keys (reads the profile snapshot)."""
+    path = "$.worker_profile_provider_files"
+    try:
+        snapshot = worker_profiles.load_snapshot()
+    except (OSError, ValueError) as exc:
+        raise r.fail(path, f"cannot load worker profiles: {exc}") from None
+    for key in declared:
+        group_id = key.removeprefix(GROUP_PROVIDER_PREFIX)
+        if group_id != key and group_id not in snapshot.groups:
+            known = ", ".join(sorted(snapshot.groups)) or "none"
+            raise r.fail(f"{path}.{key}", f"unknown worker group {group_id!r}; known: {known}")
+    expanded = expand_group_provider_files(declared, snapshot, selected)
+    return MappingProxyType(dict(sorted(expanded.items())))
 
 
 def _resolve(base: Path, value: str) -> Path:

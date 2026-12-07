@@ -568,3 +568,142 @@ def test_one_shot_schema_profile_field_has_no_tools_in_cards():
     assert cards and all("tools" not in card for card in cards)
     # The one-shot task still selects tools itself.
     assert "tools" in task["properties"]
+
+
+# ---------------------------------------------------------------- task-nature groups
+
+
+def write_group(root: Path, name: str, **changes: object) -> Path:
+    groups = root / "profiles" / "groups"
+    groups.mkdir(parents=True, exist_ok=True)
+    data = {
+        "schema_version": 1, "id": name, "title": name.title(), "description": "d",
+        "display_order": 1, "suggested_tier": "balanced",
+    }
+    data.update(changes)
+    path = groups / f"{name}.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_shipped_groups_cover_every_shipped_leaf() -> None:
+    snapshot = worker_profiles.load_snapshot()
+    assert [g.id for g in snapshot.groups_in_order()] == [
+        "recon_auth", "machine_oracle", "browser_verify", "authz_logic", "evidence_review",
+    ]
+    assert {pid: p.group for pid, p in snapshot.profiles.items()} == {
+        "general": "recon_auth",
+        "pentest_oracle": "machine_oracle",
+        "sqli_proof": "machine_oracle",
+        "file_download_proof": "machine_oracle",
+        "xss_proof": "browser_verify",
+        "bola_idor": "authz_logic",
+        "sqli_exposure": "evidence_review",
+        "capture_graph_review": "evidence_review",
+        "document_summary": "evidence_review",
+        "document_comparison": "evidence_review",
+    }
+    assert snapshot.group_members("machine_oracle") == (
+        "file_download_proof", "pentest_oracle", "sqli_proof",
+    )
+
+
+def test_root_without_groups_dir_loads_no_groups(roots: tuple[Path, Path]) -> None:
+    profiles, _ = roots
+    write_profile(profiles, "plain")
+    snapshot = worker_profiles.load_snapshot()
+    assert dict(snapshot.groups) == {}
+    assert snapshot.profiles["plain"].group is None
+
+
+def test_new_group_and_leaf_files_load_without_code_changes(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    profiles, _ = roots
+    write_group(tmp_path, "cloud_misconfig", display_order=9, suggested_tier=None)
+    write_group(tmp_path, "first_group", display_order=0)
+    write_profile(profiles, "bucket_policy", group="cloud_misconfig", allowed_tools=["read"])
+    write_profile(profiles, "loose")
+    before = worker_profiles.load_snapshot()
+    assert [g.id for g in before.groups_in_order()] == ["first_group", "cloud_misconfig"]
+    group = before.groups["cloud_misconfig"]
+    assert (group.title, group.display_order, group.suggested_tier) == (
+        "Cloud_Misconfig", 9, None,
+    )
+    assert before.profiles["bucket_policy"].group == "cloud_misconfig"
+    assert before.profiles["loose"].group is None
+    assert before.group_members("cloud_misconfig") == ("bucket_policy",)
+    # Group files are capability files: editing one changes the snapshot digest.
+    write_group(tmp_path, "first_group", display_order=3)
+    assert worker_profiles.load_snapshot().digest != before.digest
+
+
+def test_leaf_naming_a_missing_group_fails(roots: tuple[Path, Path], tmp_path: Path) -> None:
+    profiles, _ = roots
+    write_group(tmp_path, "known")
+    write_profile(profiles, "ok", group="known")
+    worker_profiles.load_snapshot()
+    write_profile(profiles, "orphan", group="missing")
+    with pytest.raises(ValueError, match="orphan.json: unknown group 'missing'"):
+        worker_profiles.load_snapshot()
+    write_profile(profiles, "orphan", group=7)
+    with pytest.raises(ValueError, match="unknown group 7"):
+        worker_profiles.load_snapshot()
+
+
+def test_group_id_colliding_with_leaf_id_fails(roots: tuple[Path, Path], tmp_path: Path) -> None:
+    profiles, _ = roots
+    write_profile(profiles, "shared")
+    write_group(tmp_path, "other")
+    worker_profiles.load_snapshot()
+    write_group(tmp_path, "shared")
+    with pytest.raises(ValueError, match="'shared' collides with group"):
+        worker_profiles.load_snapshot()
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"schema_version": 2}, "schema_version must be 1"),
+        ({"title": ""}, "title must be a short nonempty text"),
+        ({"description": 5}, "description must be"),
+        ({"display_order": "1"}, "display_order must be an integer"),
+        ({"display_order": True}, "display_order must be an integer"),
+        ({"suggested_tier": "Not A Tier"}, "suggested_tier"),
+        ({"members": ["x"]}, "unknown \\['members'\\]"),
+        ({"id": "other_name"}, "must match the file name"),
+        ({"id": "bad id"}, "invalid group id"),
+    ],
+)
+def test_invalid_group_file_fails(
+    roots: tuple[Path, Path], tmp_path: Path, change: dict, message: str
+) -> None:
+    write_group(tmp_path, "grp", **change)
+    with pytest.raises(ValueError, match=message):
+        worker_profiles.load_snapshot()
+
+
+def test_group_file_missing_required_key_fails(roots: tuple[Path, Path], tmp_path: Path) -> None:
+    path = write_group(tmp_path, "grp")
+    data = json.loads(path.read_text())
+    del data["display_order"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing \\['display_order'\\]"):
+        worker_profiles.load_snapshot()
+
+
+def test_group_provider_defaults_expand_and_leaf_keys_win() -> None:
+    snapshot = worker_profiles.load_snapshot()
+    declared = {"group:machine_oracle": "oracle.json", "sqli_proof": "sqli.json"}
+    assert worker_profiles.expand_group_provider_files(declared, snapshot, None) == {
+        "pentest_oracle": "oracle.json",
+        "file_download_proof": "oracle.json",
+        "sqli_proof": "sqli.json",
+    }
+    # Only selected leaves receive the group default.
+    selected = ("general", "sqli_proof", "file_download_proof")
+    assert worker_profiles.expand_group_provider_files(declared, snapshot, selected) == {
+        "file_download_proof": "oracle.json", "sqli_proof": "sqli.json",
+    }
+    with pytest.raises(ValueError, match="unknown worker group 'nope'"):
+        worker_profiles.expand_group_provider_files({"group:nope": "x"}, snapshot, None)

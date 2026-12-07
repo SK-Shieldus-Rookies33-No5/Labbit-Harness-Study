@@ -352,8 +352,8 @@ export function ExperimentConfigSheet({
                 {overrideRows.map((row) => (
                   <Field key={row.profileId}>
                     <FieldLabel htmlFor={`${formId}-wpp-${row.profileId}`}>
-                      {row.profileId}
-                      {row.deleted && " (삭제된 프로필 — 해제 필요)"}
+                      {row.isGroup ? `그룹 기본값 · ${row.profileId.slice("group:".length)}` : row.profileId}
+                      {row.deleted && (row.isGroup ? " (삭제된 그룹 — 해제 필요)" : " (삭제된 프로필 — 해제 필요)")}
                     </FieldLabel>
                     <NativeSelect
                       id={`${formId}-wpp-${row.profileId}`}
@@ -372,6 +372,10 @@ export function ExperimentConfigSheet({
                       ))}
                     </NativeSelect>
                     {row.external && <FieldDescription>외부 경로 — 이 화면에서 저장할 수 없음 (파일 직접 수정)</FieldDescription>}
+                    {row.isGroup && (
+                      <FieldDescription>이 그룹에 속한 선택된 모든 프로필에 적용됩니다. 프로필별 지정이 우선합니다.</FieldDescription>
+                    )}
+                    {row.viaGroup && <FieldDescription>그룹 기본값(group:{row.viaGroup})을 따릅니다.</FieldDescription>}
                     {DOCUMENT_PROFILES.has(row.profileId) && (
                       <FieldDescription>첨부 문서 내용이 이 제공자로 전송됩니다</FieldDescription>
                     )}

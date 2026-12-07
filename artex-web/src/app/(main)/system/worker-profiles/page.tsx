@@ -14,13 +14,16 @@ import {
   draftFromProfile,
   emptyDraft,
   emptySelection,
+  groupProfiles,
   LEGACY_FULL,
   PROMPT_LAYER_IDS,
-  parseWorkerProfileList,
+  parseWorkerProfileCatalog,
   promptLayersLocked,
   SELECTION_KEYS,
   SELECTION_MAX_LENGTH,
+  type WorkerGroup,
   type WorkerProfile,
+  type WorkerProfileCatalog,
   type WorkerProfileDraft,
 } from "@/lib/worker-profiles";
 
@@ -30,7 +33,7 @@ type Draft = WorkerProfileDraft;
 export default function WorkerProfilesPage() {
   const title = useTranslations("nav.item")("worker-profiles");
   const t = useTranslations("Aegis.workerProfiles");
-  const [result, setResult] = useState<Profile[] | "loading" | "unavailable">("loading");
+  const [result, setResult] = useState<WorkerProfileCatalog | "loading" | "unavailable">("loading");
   const [refresh, setRefresh] = useState(0);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [creating, setCreating] = useState(false);
@@ -47,9 +50,9 @@ export default function WorkerProfilesPage() {
           signal: controller.signal,
         });
         if (!response.ok) throw new Error("Profile list unavailable");
-        const profiles = parseWorkerProfileList(await response.json());
-        if (!profiles) throw new Error("Invalid profile list");
-        if (!controller.signal.aborted) setResult(profiles);
+        const catalog = parseWorkerProfileCatalog(await response.json());
+        if (!catalog) throw new Error("Invalid profile list");
+        if (!controller.signal.aborted) setResult(catalog);
       } catch {
         if (!controller.signal.aborted) setResult("unavailable");
       }
@@ -115,6 +118,82 @@ export default function WorkerProfilesPage() {
     }
   }
 
+  function renderProfile(profile: Profile) {
+    return (
+      <li key={profile.id} className="min-w-0">
+        <Card className="h-full">
+          <CardHeader>
+            <CardTitle className="wrap-anywhere">{profile.id}</CardTitle>
+            {!profile.editable && <p className="text-muted-foreground text-xs">{t("readOnlyProfile")}</p>}
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <dl className="space-y-3 text-sm">
+              <div>
+                <dt className="font-medium">{t("tools")}</dt>
+                <dd className="wrap-anywhere">
+                  {profile.allowed_tools === null
+                    ? t("noProfileFilter")
+                    : profile.allowed_tools.join(", ") || t("none")}
+                </dd>
+              </div>
+              <div>
+                <dt className="font-medium">{t("privateTools")}</dt>
+                <dd className="wrap-anywhere">{profile.private_tools.join(", ") || t("none")}</dd>
+              </div>
+              <div>
+                <dt className="font-medium">{t("skills")}</dt>
+                <dd className="wrap-anywhere">{profile.skill_paths.join(", ") || t("none")}</dd>
+              </div>
+              <div>
+                <dt className="font-medium">{t("promptLayers")}</dt>
+                <dd className="wrap-anywhere">
+                  {profile.prompt_layers === LEGACY_FULL ? t("promptLayersLegacy") : profile.prompt_layers.join(", ")}
+                  {promptLayersLocked(profile.id, profile.editable) && (
+                    <span className="ml-2 text-muted-foreground text-xs">({t("readOnly")})</span>
+                  )}
+                </dd>
+              </div>
+              {profile.selection && (
+                <div>
+                  <dt className="font-medium">{t("selectionCard")}</dt>
+                  <dd className="space-y-1">
+                    {SELECTION_KEYS.map((key) => (
+                      <p key={key} className="wrap-anywhere">
+                        <strong>{t(key)}:</strong> {profile.selection?.[key]}
+                      </p>
+                    ))}
+                  </dd>
+                </div>
+              )}
+            </dl>
+            <div className="flex gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy || !profile.editable}
+                onClick={() => {
+                  setCreating(false);
+                  setDraft(draftFromProfile(profile));
+                  setError("");
+                }}
+              >
+                {t("edit")}
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={busy || !profile.deletable}
+                onClick={() => void remove(profile)}
+              >
+                {t("delete")}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      </li>
+    );
+  }
+
   return (
     <section aria-labelledby="worker-profiles-title" className="mx-auto w-full max-w-5xl space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-2">
@@ -158,6 +237,23 @@ export default function WorkerProfilesPage() {
                 maxLength={64}
                 onChange={(e) => setDraft({ ...draft, id: e.target.value })}
               />
+            </label>
+            <label htmlFor="profile-group" className="block space-y-1 text-sm">
+              <span>{t("group")}</span>
+              <select
+                id="profile-group"
+                className="h-9 w-full rounded-md border bg-transparent px-2 text-sm"
+                value={draft.group}
+                disabled={busy}
+                onChange={(e) => setDraft({ ...draft, group: e.target.value })}
+              >
+                <option value="">{t("ungrouped")}</option>
+                {groupOptions(typeof result === "string" ? [] : result.groups, draft.group).map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.title} ({group.id})
+                  </option>
+                ))}
+              </select>
             </label>
             <label className="flex items-center gap-2 text-sm">
               <input
@@ -239,87 +335,33 @@ export default function WorkerProfilesPage() {
         </Card>
       )}
       {typeof result === "string" && <p role="status">{t(result)}</p>}
-      {Array.isArray(result) &&
-        (result.length === 0 ? (
+      {typeof result !== "string" &&
+        (result.profiles.length === 0 ? (
           <p role="status">{t("empty")}</p>
         ) : (
-          <ul className="grid gap-4 md:grid-cols-2">
-            {result.map((profile) => (
-              <li key={profile.id} className="min-w-0">
-                <Card className="h-full">
-                  <CardHeader>
-                    <CardTitle className="wrap-anywhere">{profile.id}</CardTitle>
-                    {!profile.editable && <p className="text-muted-foreground text-xs">{t("readOnlyProfile")}</p>}
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    <dl className="space-y-3 text-sm">
-                      <div>
-                        <dt className="font-medium">{t("tools")}</dt>
-                        <dd className="wrap-anywhere">
-                          {profile.allowed_tools === null
-                            ? t("noProfileFilter")
-                            : profile.allowed_tools.join(", ") || t("none")}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="font-medium">{t("privateTools")}</dt>
-                        <dd className="wrap-anywhere">{profile.private_tools.join(", ") || t("none")}</dd>
-                      </div>
-                      <div>
-                        <dt className="font-medium">{t("skills")}</dt>
-                        <dd className="wrap-anywhere">{profile.skill_paths.join(", ") || t("none")}</dd>
-                      </div>
-                      <div>
-                        <dt className="font-medium">{t("promptLayers")}</dt>
-                        <dd className="wrap-anywhere">
-                          {profile.prompt_layers === LEGACY_FULL
-                            ? t("promptLayersLegacy")
-                            : profile.prompt_layers.join(", ")}
-                          {promptLayersLocked(profile.id, profile.editable) && (
-                            <span className="ml-2 text-muted-foreground text-xs">({t("readOnly")})</span>
-                          )}
-                        </dd>
-                      </div>
-                      {profile.selection && (
-                        <div>
-                          <dt className="font-medium">{t("selectionCard")}</dt>
-                          <dd className="space-y-1">
-                            {SELECTION_KEYS.map((key) => (
-                              <p key={key} className="wrap-anywhere">
-                                <strong>{t(key)}:</strong> {profile.selection?.[key]}
-                              </p>
-                            ))}
-                          </dd>
-                        </div>
-                      )}
-                    </dl>
-                    <div className="flex gap-2">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy || !profile.editable}
-                        onClick={() => {
-                          setCreating(false);
-                          setDraft(draftFromProfile(profile));
-                          setError("");
-                        }}
-                      >
-                        {t("edit")}
-                      </Button>
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        disabled={busy || !profile.deletable}
-                        onClick={() => void remove(profile)}
-                      >
-                        {t("delete")}
-                      </Button>
-                    </div>
-                  </CardContent>
-                </Card>
-              </li>
-            ))}
-          </ul>
+          groupProfiles(result.profiles, result.groups).map((section) => (
+            <section
+              key={section.group?.id ?? "__ungrouped__"}
+              aria-labelledby={`worker-group-${section.group?.id ?? "ungrouped"}`}
+              className="space-y-2"
+            >
+              <header className="space-y-1">
+                <h2 id={`worker-group-${section.group?.id ?? "ungrouped"}`} className="font-semibold text-lg">
+                  {section.group ? section.group.title : t("ungrouped")}
+                  {section.group && <code className="ml-2 text-muted-foreground text-xs">{section.group.id}</code>}
+                  {section.group?.suggested_tier && (
+                    <span className="ml-2 rounded border px-1.5 py-0.5 font-normal text-muted-foreground text-xs">
+                      {t("suggestedTier")}: {section.group.suggested_tier}
+                    </span>
+                  )}
+                </h2>
+                <p className="text-muted-foreground text-sm">
+                  {section.group ? section.group.description : t("ungroupedDescription")}
+                </p>
+              </header>
+              <ul className="grid gap-4 md:grid-cols-2">{section.profiles.map(renderProfile)}</ul>
+            </section>
+          ))
         ))}
     </section>
   );
@@ -399,4 +441,10 @@ function PromptLayersEditor({
       )}
     </fieldset>
   );
+}
+
+/** Catalog groups for the editor, keeping a stored group the catalog no longer lists. */
+function groupOptions(groups: readonly WorkerGroup[], current: string): Pick<WorkerGroup, "id" | "title">[] {
+  if (!current || groups.some((group) => group.id === current)) return [...groups];
+  return [...groups, { id: current, title: current }];
 }

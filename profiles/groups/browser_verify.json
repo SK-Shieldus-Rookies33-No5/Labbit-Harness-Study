@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "browser_verify",
+  "title": "Browser Verify",
+  "description": "Browser-observed proof such as XSS execution, with HTTP and browser evidence.",
+  "display_order": 3,
+  "suggested_tier": "balanced"
+}

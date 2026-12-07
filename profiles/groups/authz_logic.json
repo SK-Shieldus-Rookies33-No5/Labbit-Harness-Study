@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "authz_logic",
+  "title": "Authz & Logic",
+  "description": "Authorization and business-logic checks such as BOLA/IDOR that need principal-aware reasoning.",
+  "display_order": 4,
+  "suggested_tier": "strong"
+}

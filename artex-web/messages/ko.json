@@ -4492,7 +4492,11 @@
       "readOnly": "읽기 전용",
       "readOnlyProfile": "런타임 고정 프로필이라 수정할 수 없습니다.",
       "saveFailed": "프로필을 저장할 수 없습니다.",
-      "deleteFailed": "프로필을 삭제할 수 없습니다."
+      "deleteFailed": "프로필을 삭제할 수 없습니다.",
+      "group": "작업 성격 그룹",
+      "ungrouped": "그룹 없음 (사용자 정의)",
+      "ungroupedDescription": "작업 성격 그룹이 지정되지 않았거나 목록에 없는 그룹을 가리키는 프로필입니다.",
+      "suggestedTier": "권장 모델 등급"
     },
     "license": {
       "title": "라이선스",

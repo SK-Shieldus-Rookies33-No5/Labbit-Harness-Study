@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "id": "recon_auth",
+  "title": "Recon & Auth",
+  "description": "Discovery, authentication, crawling and API policy checks that prepare later specialist work.",
+  "display_order": 1,
+  "suggested_tier": "balanced"
+}

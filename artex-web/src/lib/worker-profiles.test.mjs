@@ -3,9 +3,11 @@ import {
   canonicalLayers,
   draftFromProfile,
   emptyDraft,
+  groupProfiles,
   LEGACY_FULL,
   PROMPT_LAYER_IDS,
   parseWorkerProfile,
+  parseWorkerProfileCatalog,
   parseWorkerProfileList,
   promptLayersLocked,
 } from "./worker-profiles.ts";
@@ -113,4 +115,63 @@ test("prompt_layers serialization for legacy, custom and locked drafts", () => {
   assert.equal(general.ok, true);
   assert.equal("prompt_layers" in general.payload, false);
   assert.equal(buildWorkerProfilePayload({ ...base, unrestricted: true }).payload.allowed_tools, null);
+});
+
+const catalogBody = {
+  groups: [
+    { id: "late", title: "Late", description: "l", display_order: 5, suggested_tier: null, members: ["b"] },
+    { id: "early", title: "Early", description: "e", display_order: 1, suggested_tier: "strong", members: ["a"] },
+    { id: "empty", title: "Empty", description: "x", display_order: 3, suggested_tier: null, members: [] },
+  ],
+  profiles: [
+    profile({ id: "b", group: "late" }),
+    profile({ id: "custom" }),
+    profile({ id: "a", group: "early" }),
+    profile({ id: "stale", group: "removed_group" }),
+  ],
+};
+
+test("catalog parses groups in display order and leaf group labels", () => {
+  const catalog = parseWorkerProfileCatalog(catalogBody);
+  assert.deepEqual(
+    catalog.groups.map((g) => g.id),
+    ["early", "empty", "late"],
+  );
+  assert.equal(catalog.groups[0].suggested_tier, "strong");
+  assert.equal(catalog.profiles.find((p) => p.id === "a").group, "early");
+  assert.equal(catalog.profiles.find((p) => p.id === "custom").group, null);
+});
+
+test("an older server without groups still parses", () => {
+  const catalog = parseWorkerProfileCatalog({ profiles: [profile()] });
+  assert.deepEqual(catalog.groups, []);
+  assert.equal(catalog.profiles[0].group, null);
+  assert.equal(parseWorkerProfileCatalog({ profiles: [profile()], groups: [{ id: "x" }] }), null);
+  assert.equal(parseWorkerProfile(profile({ group: 5 })), null);
+});
+
+test("groupProfiles lists leaves under group headings with an ungrouped fallback last", () => {
+  const catalog = parseWorkerProfileCatalog(catalogBody);
+  const sections = groupProfiles(catalog.profiles, catalog.groups);
+  assert.deepEqual(
+    sections.map((s) => [s.group?.id ?? null, s.profiles.map((p) => p.id)]),
+    [
+      ["early", ["a"]],
+      ["late", ["b"]],
+      [null, ["custom", "stale"]],
+    ],
+  );
+  assert.deepEqual(
+    groupProfiles([profile({ id: "x", group: null })], []).map((s) => s.group),
+    [null],
+  );
+});
+
+test("payload sends group only when set or cleared", () => {
+  const grouped = draftFromProfile(parseWorkerProfile(profile({ id: "c", group: "early" })));
+  assert.equal(buildWorkerProfilePayload(grouped).payload.group, "early");
+  assert.equal(buildWorkerProfilePayload({ ...grouped, group: "" }).payload.group, null);
+  const plain = draftFromProfile(parseWorkerProfile(profile({ id: "c" })));
+  assert.equal("group" in buildWorkerProfilePayload(plain).payload, false);
+  assert.equal("group" in buildWorkerProfilePayload({ ...emptyDraft(), id: "n" }).payload, false);
 });

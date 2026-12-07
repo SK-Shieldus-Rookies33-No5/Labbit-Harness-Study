@@ -1842,3 +1842,60 @@ def test_run_experiment_always_materializes_report_md(tmp_path):
     with pytest.raises(ConfigError, match="symlink"):
         exp._materialize_markdown_report(result.run_dir, result.run_id)
     assert victim.read_text(encoding="utf-8") == "keep"
+
+
+
+def test_group_provider_key_routes_selected_leaves_and_leaf_key_wins(tmp_path):
+    cfg = _profile_cfg(
+        tmp_path,
+        {"group:machine_oracle": "oracle.json", "sqli_proof": "sqli.json",
+         "group:authz_logic": "authz.json", "bola_idor": "bola.json"},
+        worker_profiles=["general", "sqli_proof", "file_download_proof", "bola_idor"],
+    )
+    # pentest_oracle belongs to machine_oracle but is not selected, so it gets no route.
+    assert dict(cfg.worker_profile_provider_files) == {
+        "bola_idor": (tmp_path / "bola.json").resolve(),
+        "file_download_proof": (tmp_path / "oracle.json").resolve(),
+        "sqli_proof": (tmp_path / "sqli.json").resolve(),
+    }
+    selections = exp.resolve_provider_selections(cfg)
+    assert {pid: path for pid, (_, path) in selections.worker_profiles.items()} == dict(
+        cfg.worker_profile_provider_files
+    )
+    # The declaration round-trips with its group keys, and a reload expands it the same way.
+    declared = cfg.to_dict()["worker_profile_provider_files"]
+    assert declared == {
+        "bola_idor": str((tmp_path / "bola.json").resolve()),
+        "group:authz_logic": str((tmp_path / "authz.json").resolve()),
+        "group:machine_oracle": str((tmp_path / "oracle.json").resolve()),
+        "sqli_proof": str((tmp_path / "sqli.json").resolve()),
+    }
+    again = _profile_cfg(
+        tmp_path, declared, name="again.json",
+        worker_profiles=["general", "sqli_proof", "file_download_proof", "bola_idor"],
+    )
+    assert again.worker_profile_provider_files == cfg.worker_profile_provider_files
+
+
+def test_group_provider_key_without_selection_covers_every_group_leaf(tmp_path):
+    cfg = _profile_cfg(tmp_path, {"group:evidence_review": "review.json"})
+    assert sorted(cfg.worker_profile_provider_files) == [
+        "capture_graph_review", "document_comparison", "document_summary", "sqli_exposure",
+    ]
+    assert set(cfg.worker_profile_provider_files.values()) == {(tmp_path / "review.json").resolve()}
+    # Without a group key the leaf map is the declaration itself (no group bookkeeping).
+    plain = _profile_cfg(tmp_path, {"sqli_proof": "p.json"}, name="plain.json")
+    assert plain.worker_profile_provider_declared is None
+
+
+@pytest.mark.parametrize(
+    ("declared", "message"),
+    [
+        ({"group:no_such_group": "x.json"}, r"group:no_such_group: unknown worker group"),
+        ({"group:bad id": "x.json"}, r"group:bad id: invalid worker group id"),
+        ({"group:authz_logic": ""}, r"group:authz_logic"),
+    ],
+)
+def test_bad_group_provider_keys_are_rejected_at_load(tmp_path, declared, message):
+    with pytest.raises(ExperimentError, match=message):
+        _profile_cfg(tmp_path, declared)

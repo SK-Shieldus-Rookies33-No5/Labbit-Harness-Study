@@ -40,6 +40,23 @@ class SelectionCard:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerGroupDefinition:
+    """One task-nature group (`profiles/groups/<id>.json`): a UI/routing label for leaves.
+
+    A group grants nothing: tools, skills and prompts stay on the leaf profiles. It only names
+    a family of leaves so the UI can list them together and an experiment can route every
+    selected leaf of the group to one provider (`group:<id>` in worker_profile_provider_files).
+    """
+
+    id: str
+    title: str
+    description: str
+    display_order: int
+    suggested_tier: str | None
+    source: Path
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerProfileDefinition:
     id: str
     allowed_tools: tuple[str, ...] | None
@@ -49,6 +66,8 @@ class WorkerProfileDefinition:
     private_tools: tuple[str, ...] = ()
     # Worker prompt layers in canonical order; None means legacy_full (DEFAULT_SYSTEM_PROMPT).
     prompt_layers: tuple[str, ...] | None = None
+    # Task-nature group id (profiles/groups/<id>.json); None for an ungrouped leaf.
+    group: str | None = None
 
     def tools_for(self, task_tools: tuple[str, ...]) -> tuple[str, ...]:
         if self.allowed_tools is None:
@@ -81,6 +100,15 @@ class CapabilitySnapshot:
     digest: str
     # Relative path ("skills/..." or "prompts/...") -> SHA-256 of the bytes folded into digest.
     prompt_assets: Mapping[str, str] = MappingProxyType({})
+    # Task-nature groups by id (profiles/groups/*.json); empty when the directory is absent.
+    groups: Mapping[str, WorkerGroupDefinition] = MappingProxyType({})
+
+    def groups_in_order(self) -> tuple[WorkerGroupDefinition, ...]:
+        return tuple(sorted(self.groups.values(), key=lambda g: (g.display_order, g.id)))
+
+    def group_members(self, group_id: str) -> tuple[str, ...]:
+        """Leaf profile ids of one group (sorted); empty for an unknown group."""
+        return tuple(sorted(p.id for p in self.profiles.values() if p.group == group_id))
 
 
 def _unique(pairs):
@@ -117,16 +145,59 @@ def _files(directory, digest, *, bounded=False, root=None):
         yield path, data
 
 
+_GROUP_KEYS = frozenset(
+    {"schema_version", "id", "title", "description", "display_order", "suggested_tier"}
+)
+_GROUP_REQUIRED = _GROUP_KEYS - {"suggested_tier"}
+
+
+def _load_groups(root: Path, digest) -> dict[str, WorkerGroupDefinition]:
+    """Parse `profiles/groups/*.json`; a root without that directory has no groups."""
+    if not (root / "profiles" / "groups").is_dir():
+        return {}
+    groups: dict[str, WorkerGroupDefinition] = {}
+    for path, data in _files("profiles/groups", digest, bounded=True, root=root):
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: group must be an object")
+        missing, unknown = _GROUP_REQUIRED - set(data), set(data) - _GROUP_KEYS
+        if missing or unknown:
+            raise ValueError(f"{path}: missing {sorted(missing)}, unknown {sorted(unknown)}")
+        if type(data["schema_version"]) is not int or data["schema_version"] != 1:
+            raise ValueError(f"{path}: schema_version must be 1")
+        group_id = data["id"]
+        if not isinstance(group_id, str) or not _ID.fullmatch(group_id):
+            raise ValueError(f"{path}: invalid group id {group_id!r}")
+        if path.stem != group_id:
+            raise ValueError(f"{path}: group id {group_id!r} must match the file name")
+        if group_id in groups:
+            raise ValueError(f"{path}: duplicate group id {group_id!r}")
+        for key in ("title", "description"):
+            value = data[key]
+            if not isinstance(value, str) or not value.strip() or len(value) > 320:
+                raise ValueError(f"{path}: {key} must be a short nonempty text")
+        order = data["display_order"]
+        if type(order) is not int or not 0 <= order <= 10_000:
+            raise ValueError(f"{path}: display_order must be an integer 0..10000")
+        tier = data.get("suggested_tier")
+        if tier is not None and (not isinstance(tier, str) or not _ID.fullmatch(tier)):
+            raise ValueError(f"{path}: suggested_tier must be null or a short id")
+        groups[group_id] = WorkerGroupDefinition(
+            group_id, data["title"], data["description"], order, tier, path
+        )
+    return groups
+
+
 def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
     root = ROOT if root is None else root
     digest = hashlib.sha256()
     skill_root = root / "skills"
+    groups = _load_groups(root, digest)
     profiles: dict[str, WorkerProfileDefinition] = {}
     for path, data in _files("profiles/workers", digest, root=root):
         if not isinstance(data, dict):
             raise ValueError(f"{path}: profile must be an object")
         required = {"schema_version", "id", "allowed_tools", "skill_paths"}
-        unknown = set(data) - required - {"selection", "private_tools", "prompt_layers"}
+        unknown = set(data) - required - {"selection", "private_tools", "prompt_layers", "group"}
         if required - set(data) or unknown:
             raise ValueError(
                 f"{path}: missing {sorted(required - set(data))}, unknown {sorted(unknown)}"
@@ -142,6 +213,13 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
             raise ValueError(
                 f"{path}: duplicate id {profile_id!r} (also {profiles[profile_id].source})"
             )
+        if profile_id in groups:
+            raise ValueError(
+                f"{path}: profile id {profile_id!r} collides with group {groups[profile_id].source}"
+            )
+        group = data.get("group")
+        if group is not None and (not isinstance(group, str) or group not in groups):
+            raise ValueError(f"{path}: unknown group {group!r}; known: {sorted(groups)}")
         tools = data["allowed_tools"]
         if tools is not None and (
             not isinstance(tools, list)
@@ -197,7 +275,7 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
                 raise ValueError(f"{path}: prompt_layers list is not allowed for {profile_id!r}")
         profiles[profile_id] = WorkerProfileDefinition(
             profile_id, None if tools is None else tuple(tools), tuple(paths), path, card,
-            tuple(private), layers,
+            tuple(private), layers, group,
         )
     manifests = {}
     for path, data in _files("text_tools", digest, bounded=True, root=root):
@@ -222,7 +300,7 @@ def load_snapshot(*, root: Path | None = None) -> CapabilitySnapshot:
     assets = _prompt_assets(root, profiles.values(), digest)
     return CapabilitySnapshot(
         MappingProxyType(profiles), MappingProxyType(manifests), digest.hexdigest(),
-        MappingProxyType(assets),
+        MappingProxyType(assets), MappingProxyType(groups),
     )
 
 
@@ -453,6 +531,38 @@ def planner_profile_field(snapshot: CapabilitySnapshot) -> dict:
             {"id": p.id, **asdict(p.selection)} for p in profiles.values() if p.selection
         ],
     }
+
+
+GROUP_PROVIDER_PREFIX = "group:"
+
+
+def expand_group_provider_files(
+    declared: Mapping[str, Any],
+    snapshot: CapabilitySnapshot,
+    selected: Iterable[str] | None,
+) -> dict[str, Any]:
+    """Leaf-level provider routes from a declaration that may hold `group:<id>` keys.
+
+    A `group:<id>` value is the default for every selected leaf of that group (every leaf of
+    the group when `selected` is None); an explicit leaf key always wins. Raises ValueError
+    for an unknown group id. Leaf keys pass through unchanged (unknown leaves are reported by
+    the existing run-time check).
+    """
+    chosen = None if selected is None else set(selected)
+    leaves: dict[str, Any] = {}
+    defaults: dict[str, Any] = {}
+    for key, value in declared.items():
+        if not key.startswith(GROUP_PROVIDER_PREFIX):
+            leaves[key] = value
+            continue
+        group_id = key[len(GROUP_PROVIDER_PREFIX):]
+        if group_id not in snapshot.groups:
+            known = ", ".join(sorted(snapshot.groups)) or "none"
+            raise ValueError(f"unknown worker group {group_id!r}; known: {known}")
+        for leaf in snapshot.group_members(group_id):
+            if chosen is None or leaf in chosen:
+                defaults[leaf] = value
+    return {**defaults, **leaves}
 
 
 def select_profile(profile_id: str) -> WorkerProfileDefinition:
