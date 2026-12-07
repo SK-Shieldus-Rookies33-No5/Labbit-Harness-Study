@@ -713,3 +713,10 @@ def test_setting_is_an_explicit_boolean_of_the_experiment_file(tmp_path):
             tmp_path, bola_read_attestation=True, worker_profiles=["general"],
         ))
 
+
+def test_bank_checklist_experiment_opts_in():
+    cfg = load_experiment(
+        ROOT / "experiments" / "bank-full-checklist-basalt-qwen4-oracle.json"
+    )
+    assert cfg.bola_read_attestation is True
+    assert "bola_idor" in cfg.worker_profiles

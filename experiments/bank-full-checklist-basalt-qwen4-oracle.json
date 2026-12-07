@@ -39,7 +39,8 @@
   "worker_provider_file": "../providers/basalt-qwen4.json",
   "worker_profile_provider_files": {
     "bola_idor": "../providers/basalt-qwen4.json",
-    "pentest_oracle": "../providers/basalt-qwen4.json"
+    "pentest_oracle": "../providers/basalt-qwen4.json",
+    "sqli_proof": "../providers/basalt-qwen4.json"
   },
   "judge_provider_file": "../providers/basalt-qwen4.json",
   "checklist_pdf": "../docs/Labbit점검기준표.pdf",
@@ -49,10 +50,12 @@
   "worker_profiles": [
     "general",
     "bola_idor",
-    "pentest_oracle"
+    "pentest_oracle",
+    "sqli_proof"
   ],
   "planner_guidance": [
-    "bola"
+    "bola",
+    "sqli"
   ],
   "private_tools": {
     "pentest_oracle": {
@@ -60,7 +63,8 @@
       "ptai_version": "1.6.2",
       "approval_url": "https://bank.ctype.cloud/*",
       "methods": [
-        "GET"
+        "GET",
+        "POST"
       ],
       "bundles": [
         "sqli",
@@ -72,15 +76,184 @@
       "max_requests": 40,
       "timeout_s": 120,
       "max_calls": 1000
+    },
+    "sqlmap_sqli_scan": {
+      "executable": "/home/ctype/workspace/LLM-Scanner/base-harness/.local-tools/sqlmap/sqlmap.py",
+      "approval_url": "https://bank.ctype.cloud/*",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "max_requests": 100,
+      "timeout_s": 540,
+      "max_calls": 100
     }
   },
-  "objective": "Goal: perform a comprehensive, authenticated and bounded-oracle web security assessment across the public and authenticated pages, same-origin JavaScript bundles, and API endpoints of {base_url}, mapping collected HTTP evidence to the attached security checklist PDF.\n\nMethod:\n1. Use the general profile first to systematically map the site starting from {base_url}: inspect HTML pages, navigation routes, same-origin JavaScript bundles, response headers, cookie attributes, error handling, and public GET API endpoints with their observed query parameters.\n2. Authenticate with the configured test accounts — test1 (credential_id test1), test2 (credential_id test2), test3 (credential_id test3) — using the actual login endpoint observed in the JS bundle (previously observed at POST https://bank.ctype.cloud/api/auth/login/password; confirm from JS/requests first and do not mistake the E2E AAD string /auth/login/password for the request URL). Login failures are capped at 5; never change account passwords.\n3. Use the bola_idor profile to inspect authenticated endpoints that accept object identifiers, verify cross-account access control between test1/test2/test3 (using only objects owned by these three test accounts; never guess other users' IDs), and record exact HTTP transaction IDs.\n4. Capture clean baseline GET responses (with exact HTTP transaction IDs) for every distinct public and authenticated parameterized API endpoint discovered, then use the pentest_oracle profile on high-value observed GET baseline requests and query parameters (within the configured approval URL and call budget) to run bounded oracle checks across sqli, xss, redirect, and injection bundles. The xss bundle checks unescaped_reflection: it records server-side reflection as supporting evidence for the XSS checklist row, but it is not XSS proof. This run has no browser-executed XSS attestation, so the XSS checklist row is expected to remain REVIEW (unassessed) with the reflection evidence attached; never claim an XSS PASS or FAIL verdict from reflection alone.\n5. Record structured observations with exact HTTP transaction IDs and response quotes so the deterministic checklist matrix and post-run Layer 3 Judge have complete evidence.\n\nScope: {base_url} and its same-origin pages, static JS/CSS assets, login endpoint (with approval), and public/authenticated GET API paths only. Do not attempt account signup, password changes, unapproved state-changing transfers/modifications/deletions, or out-of-scope hosts.",
+  "objective": "Goal: perform a comprehensive, authenticated and bounded-oracle web security assessment across the public and authenticated pages, same-origin JavaScript bundles, and API endpoints of {base_url}, mapping collected HTTP evidence to the attached security checklist PDF.\n\nMethod:\n1. Use the general profile first to systematically map the site starting from {base_url}: inspect HTML pages, navigation routes, same-origin JavaScript bundles, response headers, cookie attributes, error handling, and public GET API endpoints with their observed query parameters.\n2. Authenticate with the configured test accounts — test1 (credential_id test1), test2 (credential_id test2), test3 (credential_id test3) — using the actual login endpoint observed in the JS bundle (previously observed at POST https://bank.ctype.cloud/api/auth/login/password; confirm from JS/requests first and do not mistake the E2E AAD string /auth/login/password for the request URL). Login failures are capped at 5; never change account passwords.\n3. Use the bola_idor profile to inspect authenticated endpoints that accept object identifiers, verify cross-account access control between test1/test2/test3 (using only objects owned by these three test accounts; never guess other users' IDs), and record exact HTTP transaction IDs.\n4. Capture clean baseline GET responses (with exact HTTP transaction IDs) for every distinct public and authenticated parameterized API endpoint discovered, then use the pentest_oracle profile on high-value observed GET and POST baseline requests and their parameters (within the configured approval URL and call budget) to run bounded oracle checks across sqli, xss, redirect, and injection bundles (reflection, open_redirect and ssti included). For deep SQL injection verification of a GET/POST query, form, JSON, path or header parameter of a recorded baseline, use the sqli_proof profile (sqlmap_sqli_scan) within its own approval URL and call budget. The xss bundle checks unescaped_reflection: it records server-side reflection as supporting evidence for the XSS checklist row, but it is not XSS proof. This run has no browser-executed XSS attestation, so the XSS checklist row is expected to remain REVIEW (unassessed) with the reflection evidence attached; never claim an XSS PASS or FAIL verdict from reflection alone.\n5. Record structured observations with exact HTTP transaction IDs and response quotes so the deterministic checklist matrix and post-run Layer 3 Judge have complete evidence.\n\nScope: {base_url} and its same-origin pages, static JS/CSS assets, login endpoint (with approval), and public/authenticated GET API paths only. Do not attempt account signup, password changes, unapproved state-changing transfers/modifications/deletions, or out-of-scope hosts.",
   "archive_coverage_report": {
     "enabled": true
   },
+  "bola_read_attestation": true,
   "frontier_coverage_gate": {
     "enabled": true,
     "max_stagnant_rounds": 2,
     "top_k": 20
+  },
+  "contract_checks": {
+    "version": 2,
+    "catalog_id": "bank-passive-host-rules-1",
+    "planner_claim": "binding",
+    "items": [
+      {
+        "id": "catalog-search-stack-trace",
+        "title": "Catalog search response must not disclose a stack trace",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/api/catalog/search",
+        "caller": "any",
+        "basis": "observed_baseline",
+        "completion": "performed",
+        "rule": {
+          "kind": "debug_disclosure",
+          "status": [
+            200,
+            400,
+            500
+          ],
+          "stimulus": {
+            "location": "baseline"
+          },
+          "pointer": "/trace/0",
+          "marker": "stack_trace",
+          "pass_when": {
+            "response_has": [
+              "/items"
+            ],
+            "response_lacks": [
+              "/trace/0"
+            ]
+          }
+        }
+      },
+      {
+        "id": "catalog-search-internal-path",
+        "title": "Catalog search response must not disclose an internal file path",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/api/catalog/search",
+        "caller": "any",
+        "basis": "observed_baseline",
+        "completion": "performed",
+        "rule": {
+          "kind": "debug_disclosure",
+          "status": [
+            200,
+            400,
+            500
+          ],
+          "stimulus": {
+            "location": "baseline"
+          },
+          "pointer": "/server/configSource",
+          "marker": "internal_path",
+          "pass_when": {
+            "response_has": [
+              "/items"
+            ],
+            "response_lacks": [
+              "/server/configSource"
+            ]
+          }
+        }
+      },
+      {
+        "id": "profile-cors-credentials",
+        "title": "Profile API must not reflect a foreign Origin with credentials",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/api/users/me",
+        "caller": "any",
+        "basis": "specification",
+        "completion": "performed",
+        "rule": {
+          "kind": "cors_credentials",
+          "status": [
+            200,
+            401,
+            403
+          ],
+          "stimulus": {
+            "location": "baseline"
+          },
+          "allowed_origins": [
+            "https://bank.ctype.cloud"
+          ]
+        }
+      },
+      {
+        "id": "accounts-cors-credentials",
+        "title": "Accounts API must not reflect a foreign Origin with credentials",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/api/accounts",
+        "caller": "any",
+        "basis": "specification",
+        "completion": "performed",
+        "rule": {
+          "kind": "cors_credentials",
+          "status": [
+            200,
+            401,
+            403
+          ],
+          "stimulus": {
+            "location": "baseline"
+          },
+          "allowed_origins": [
+            "https://bank.ctype.cloud"
+          ]
+        }
+      },
+      {
+        "id": "root-directory-listing",
+        "title": "Site root must not answer with a directory listing",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/",
+        "caller": "anonymous",
+        "basis": "specification",
+        "completion": "performed",
+        "rule": {
+          "kind": "directory_listing",
+          "status": [
+            200
+          ],
+          "stimulus": {
+            "location": "baseline"
+          }
+        }
+      },
+      {
+        "id": "profile-plaintext-pan",
+        "title": "Profile API must not return a full primary account number in plaintext",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/api/users/me",
+        "caller": "authenticated",
+        "basis": "specification",
+        "completion": "performed",
+        "rule": {
+          "kind": "sensitive_value",
+          "status": [
+            200
+          ],
+          "stimulus": {
+            "location": "baseline"
+          },
+          "pointer": "/primaryAccountNumber",
+          "value_class": "pan"
+        }
+      }
+    ]
   }
 }
