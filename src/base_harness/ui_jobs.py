@@ -869,9 +869,16 @@ def public_job_summary(
         "has_criteria": bool(cfg.criteria.rules),
         "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
         "auto_criteria": cfg.auto_criteria,
+        # The declared list (it may hold `group:<id>` selectors) is what an untouched save
+        # keeps; the leaf ids it resolves to are a read-only companion for the editor.
         **(
-            {"worker_profiles": list(cfg.worker_profiles)}
-            if cfg.worker_profiles is not None else {}
+            {"worker_profiles": list(cfg.declared_worker_profiles)}
+            if cfg.declared_worker_profiles is not None else {}
+        ),
+        **(
+            {"worker_profiles_resolved": list(cfg.worker_profiles)}
+            if cfg.worker_profiles_declared is not None and cfg.worker_profiles is not None
+            else {}
         ),
         **(
             {"planner_guidance": list(cfg.planner_guidance)}

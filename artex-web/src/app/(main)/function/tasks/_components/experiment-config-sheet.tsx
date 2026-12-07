@@ -106,7 +106,7 @@ export function ExperimentConfigSheet({
   const isEdit = Boolean(job);
   // "제한 없음"은 worker_profiles 를 생략한 경우뿐이다. 체크박스로 표현할 수 없는 명시 목록은 읽기 전용.
   const scope = workerScopeOf(job?.worker_profiles);
-  const scopeDisplay = workerScopeDisplay(job?.worker_profiles);
+  const scopeDisplay = workerScopeDisplay(job?.worker_profiles, job?.worker_profiles_resolved);
   const scopeReadOnly = isEdit && scope.kind === "explicit";
   const unrestrictedEdit = isEdit && scope.kind === "unrestricted";
   const routeLines = isEdit ? routeIssueLines(job) : [];
@@ -427,6 +427,11 @@ export function ExperimentConfigSheet({
                       </span>
                     ))}
                   </div>
+                  {scopeDisplay.expandedTo && scopeDisplay.expandedTo.length > 0 && (
+                    <p className="text-muted-foreground">
+                      실행 프로필: <span className="font-mono">{scopeDisplay.expandedTo.join(", ")}</span>
+                    </p>
+                  )}
                   <p className="text-muted-foreground">
                     이 목록은 4개 점검 유형 선택으로 그대로 표현할 수 없어 이 화면에서 변경하지 않습니다. 저장해도 그대로
                     유지됩니다.

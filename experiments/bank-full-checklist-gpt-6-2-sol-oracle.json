@@ -48,11 +48,9 @@
     "dir": "../runs/experiments/bank-full-checklist-gpt-6-2-sol-oracle"
   },
   "worker_profiles": [
-    "general",
-    "bola_idor",
-    "pentest_oracle",
-    "sqli_proof",
-    "file_download_proof"
+    "group:recon_auth",
+    "group:machine_oracle",
+    "group:authz_logic"
   ],
   "private_tools": {
     "pentest_oracle": {

@@ -93,8 +93,14 @@ def test_restrict_snapshot_rejects_unusable_selection(selection, reason):
 
 
 def test_every_repository_experiment_declares_known_profiles():
-    known = set(load_snapshot().profiles)
+    from base_harness.worker_profiles import expand_worker_profile_selectors
+
+    snapshot = load_snapshot()
     for path in sorted((ROOT / "experiments").glob("*.json")):
         selected = json.loads(path.read_text("utf-8")).get("worker_profiles")
-        assert selected and selected[0] == "general", path.name
-        assert set(selected) <= known, path.name
+        assert selected, path.name
+        # `group:<id>` selectors stand for their leaves; the expansion raises on any unknown
+        # group or leaf id, and general must still be the first leaf the run selects.
+        leaves = expand_worker_profile_selectors(selected, snapshot)
+        assert leaves[0] == "general", path.name
+        assert set(leaves) <= set(snapshot.profiles), path.name

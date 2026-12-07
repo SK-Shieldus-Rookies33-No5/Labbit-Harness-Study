@@ -11,6 +11,7 @@ import {
   normalizeTargetUrl,
   selectedScanProfiles,
   workerProfileLabel,
+  resolvedWorkerProfiles,
   workerScopeOf,
   xssCredentialsAvailable,
 } from "./scan-profiles.ts";
@@ -121,4 +122,20 @@ test("general alone no longer keeps specialist planner guidance", () => {
   assert.deepEqual(keptPlannerGuidance(["sqli", "xss"], ["general", "sqli_proof"]), ["sqli"]);
   assert.deepEqual(keptPlannerGuidance(["bola"], undefined), ["bola"]);
   assert.equal(keptPlannerGuidance(undefined, ["general"]), undefined);
+});
+
+test("group:<id> selectors are an explicit scope resolved through the server's leaf list", () => {
+  const declared = ["group:machine_oracle", "sqli_proof", "general"];
+  const resolved = ["file_download_proof", "pentest_oracle", "sqli_proof", "general"];
+  assert.equal(workerScopeOf(declared).kind, "explicit");
+  assert.deepEqual(resolvedWorkerProfiles(declared, resolved), resolved);
+  // Without the companion a group list resolves to nothing rather than to its raw selectors.
+  assert.deepEqual(resolvedWorkerProfiles(declared, undefined), []);
+  assert.deepEqual(resolvedWorkerProfiles(["general"], undefined), ["general"]);
+  assert.equal(resolvedWorkerProfiles(undefined, resolved), undefined);
+  // An edit keeps the stored list (no field sent) and judges guidance on the resolved leaves.
+  const fields = buildWorkerScopeFields({ isEdit: true, stored: declared, selected: [], touched: false });
+  assert.deepEqual(fields, {});
+  assert.deepEqual(effectiveWorkerProfiles(fields, true, declared, resolved), resolved);
+  assert.deepEqual(keptPlannerGuidance(["sqli", "bola"], effectiveWorkerProfiles(fields, true, declared, resolved)), ["sqli"]);
 });

@@ -145,6 +145,8 @@ from base_harness.worker_profiles import (
     HOST_VERIFIER_TOOLS,
     PENTEST_ORACLE_TOOL,
     expand_group_provider_files,
+    expand_worker_profile_selectors,
+    has_group_selector,
 )
 
 SCHEMA_VERSION = "experiment-1"
@@ -308,7 +310,8 @@ class ExperimentConfig:
     auth_header: AuthHeaderDeclaration | None = None
     # Declared coverage checks, e.g. {"bola": {"methods": ["GET"]}}; None when not declared.
     coverage_checks: Mapping[str, Any] | None = None
-    # Worker profiles the run may use; None (field omitted) means every profile.
+    # Worker profiles the run may use, as concrete leaf ids (`group:<id>` selectors already
+    # expanded); None (field omitted) means every profile.
     worker_profiles: tuple[str, ...] | None = None
     # Explicit domain guidance packs for the iterative planner (independent of objective wording).
     planner_guidance: tuple[str, ...] = ()
@@ -348,6 +351,12 @@ class ExperimentConfig:
     worker_profile_provider_declared: Mapping[str, Path] | None = dataclasses.field(
         default=None, kw_only=True
     )
+    # `$.worker_profiles` as declared when it holds a `group:<id>` selector; None otherwise, in
+    # which case `worker_profiles` is the declaration itself. `to_dict` writes this form back so
+    # a reload expands it again against the catalog of that time.
+    worker_profiles_declared: tuple[str, ...] | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     @property
     def scan_profiles(self) -> tuple[str, ...] | None:
@@ -359,6 +368,13 @@ class ExperimentConfig:
         """
         if self.worker_profiles is None or "general" in self.worker_profiles:
             return None
+        return self.worker_profiles
+
+    @property
+    def declared_worker_profiles(self) -> tuple[str, ...] | None:
+        """`$.worker_profiles` as written (may hold `group:<id>`); None when omitted."""
+        if self.worker_profiles_declared is not None:
+            return self.worker_profiles_declared
         return self.worker_profiles
 
     @property
@@ -466,8 +482,8 @@ class ExperimentConfig:
                 if self.checklist_pdf is not None else {}
             ),
             **(
-                {"worker_profiles": list(self.worker_profiles)}
-                if self.worker_profiles is not None else {}
+                {"worker_profiles": list(self.declared_worker_profiles)}
+                if self.declared_worker_profiles is not None else {}
             ),
             **(
                 {"planner_guidance": list(self.planner_guidance)}
@@ -1065,7 +1081,7 @@ def _validate_experiment(
             r, top, criteria=criteria, auto_criteria=auto_criteria,
             private_sqlmap=private_sqlmap is not None,
         )
-        selected_profiles = _load_worker_profiles(
+        selected_profiles, declared_profiles = _load_worker_profiles(
             r, top, coverage_checks=coverage_checks, private_sqlmap=private_sqlmap is not None,
             private_oracle=private_oracle is not None,
             file_download=file_download is not None,
@@ -1149,6 +1165,7 @@ def _validate_experiment(
         xss_browser=xss_browser,
         coverage_checks=coverage_checks,
         worker_profiles=selected_profiles,
+        worker_profiles_declared=declared_profiles,
         planner_guidance=planner_guidance,
         contract_checks=contract_checks,
         checklist_pdf=checklist_pdf,
@@ -1299,17 +1316,39 @@ def _load_worker_profiles(
     r: _Reader, top: dict[str, Any], *, coverage_checks: Mapping[str, Any] | None,
     private_sqlmap: bool, file_download: bool, profile_files: Mapping[str, Path],
     private_oracle: bool = False,
-) -> tuple[str, ...] | None:
-    """Syntax and cross-field check of `$.worker_profiles` (no profile snapshot I/O)."""
+) -> tuple[tuple[str, ...] | None, tuple[str, ...] | None]:
+    """Syntax and cross-field check of `$.worker_profiles`.
+
+    Returns `(leaf ids, declaration)`: the declaration is None unless it holds a
+    `group:<id>` selector, which is expanded against the profile snapshot (the only case that
+    reads it). Every cross-field rule below checks the expanded leaf ids.
+    """
     if "worker_profiles" not in top:
-        return None
+        return None, None
     path = "$.worker_profiles"
-    selected = r.strings(top["worker_profiles"], path)
-    for index, profile_id in enumerate(selected):
-        if not WORKER_PROFILE_ID_RE.fullmatch(profile_id):
-            raise r.fail(f"{path}[{index}]", "must be a worker profile id")
-    if len(set(selected)) != len(selected):
+    declared = r.strings(top["worker_profiles"], path)
+    for index, item in enumerate(declared):
+        group_id = item.removeprefix(GROUP_PROVIDER_PREFIX)
+        if not WORKER_PROFILE_ID_RE.fullmatch(group_id):
+            raise r.fail(
+                f"{path}[{index}]",
+                "must be a worker profile id or group:<group id>"
+                if group_id != item else "must be a worker profile id",
+            )
+    if len(set(declared)) != len(declared):
         raise r.fail(path, "must not repeat a profile")
+    selected = declared
+    declaration: tuple[str, ...] | None = None
+    if has_group_selector(declared):
+        try:
+            snapshot = worker_profiles.load_snapshot()
+        except (OSError, ValueError) as exc:
+            raise r.fail(path, f"cannot load worker profiles: {exc}") from None
+        try:
+            selected = expand_worker_profile_selectors(declared, snapshot)
+        except ValueError as exc:
+            raise r.fail(path, str(exc)) from None
+        declaration = tuple(declared)
     scan_only = "general" not in selected
     if scan_only:
         # Without general the run is a scan-only run over the scan families.
@@ -1340,7 +1379,7 @@ def _load_worker_profiles(
         raise r.fail(
             path, f"must include the profiles of worker_profile_provider_files: {', '.join(extra)}"
         )
-    return selected
+    return tuple(selected), declaration
 
 
 def unknown_selected_profile_ids(cfg: ExperimentConfig) -> tuple[str, ...]:

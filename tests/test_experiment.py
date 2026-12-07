@@ -1787,7 +1787,10 @@ def test_shipped_experiments_declare_only_families_they_can_dispatch(tmp_path, f
     from base_harness.types import PLANNER_GUIDANCE_PROFILE
 
     raw, cfg = _load_shipped(tmp_path, filename)
-    profiles = raw.get("worker_profiles")
+    # Compare against the leaf ids the run dispatches: a `group:<id>` selector in the raw list
+    # stands for its members, so raw membership would miss them.
+    assert ("worker_profiles" in raw) == (cfg.worker_profiles is not None), filename
+    profiles = cfg.worker_profiles
     for family in cfg.planner_guidance:
         assert profiles is None or PLANNER_GUIDANCE_PROFILE[family] in profiles, (
             filename, family,
@@ -1905,3 +1908,136 @@ def test_group_provider_key_without_selection_covers_every_group_leaf(tmp_path):
 def test_bad_group_provider_keys_are_rejected_at_load(tmp_path, declared, message):
     with pytest.raises(ExperimentError, match=message):
         _profile_cfg(tmp_path, declared)
+
+
+# ---------------------------------------------------------------- worker_profiles group selectors
+
+BANK_FULL_CHECKLIST = (
+    "bank-full-checklist-basalt-qwen4-oracle.json",
+    "bank-full-checklist-gpt-6-2-sol-oracle.json",
+)
+_BANK_GROUP_SELECTION = ["group:recon_auth", "group:machine_oracle", "group:authz_logic"]
+
+
+@pytest.fixture
+def isolated_groups(tmp_path, monkeypatch):
+    """A tmp_path catalog shaped like the shipped groups, so exact expansions cannot drift."""
+    from base_harness import worker_profiles
+
+    root = tmp_path / "catalog"
+    (root / "profiles" / "workers").mkdir(parents=True)
+    (root / "profiles" / "groups").mkdir()
+    (root / "skills").mkdir()
+    for order, group in enumerate(
+        ("recon_auth", "machine_oracle", "browser_verify", "authz_logic", "empty_grp"), 1
+    ):
+        (root / "profiles" / "groups" / f"{group}.json").write_text(json.dumps({
+            "schema_version": 1, "id": group, "title": group, "description": "d",
+            "display_order": order, "suggested_tier": "balanced",
+        }), encoding="utf-8")
+    for leaf, group in (
+        ("general", "recon_auth"), ("pentest_oracle", "machine_oracle"),
+        ("sqli_proof", "machine_oracle"), ("file_download_proof", "machine_oracle"),
+        ("xss_proof", "browser_verify"), ("bola_idor", "authz_logic"),
+    ):
+        (root / "profiles" / "workers" / f"{leaf}.json").write_text(json.dumps({
+            "schema_version": 1, "id": leaf, "allowed_tools": None, "skill_paths": [],
+            "group": group,
+        }), encoding="utf-8")
+    monkeypatch.setattr(worker_profiles, "ROOT", root)
+    return root
+
+
+def test_group_worker_profiles_expand_and_round_trip_declared(tmp_path, isolated_groups):
+    cfg = load_experiment(write(tmp_path, mutated(
+        worker_profiles=_BANK_GROUP_SELECTION, planner_guidance=["bola", "sqli"],
+    )))
+    assert cfg.worker_profiles == (
+        "general", "file_download_proof", "pentest_oracle", "sqli_proof", "bola_idor",
+    )
+    assert cfg.worker_profiles_declared == tuple(_BANK_GROUP_SELECTION)
+    # Every leaf-level rule sees the expansion: general is in, so this is not a scan-only run.
+    assert cfg.scan_profiles is None
+    assert cfg.scan_enabled("bola_idor") and not cfg.scan_enabled("xss_proof")
+    # The declaration (not the expansion) is written back, and a reload expands it again.
+    dumped = cfg.to_dict()
+    assert dumped["worker_profiles"] == _BANK_GROUP_SELECTION
+    again = load_experiment(write(tmp_path, {**dumped, "name": "again"}, "again.json"))
+    assert again.worker_profiles == cfg.worker_profiles
+    assert again.to_dict()["worker_profiles"] == _BANK_GROUP_SELECTION
+    # A plain leaf list keeps no separate declaration and writes itself back.
+    plain = load_experiment(write(tmp_path, mutated(worker_profiles=["general"]), "plain.json"))
+    assert plain.worker_profiles_declared is None
+    assert plain.to_dict()["worker_profiles"] == ["general"]
+
+
+def test_mixed_group_and_leaf_worker_profiles_dedupe_in_order(tmp_path, isolated_groups):
+    cfg = load_experiment(write(tmp_path, mutated(
+        worker_profiles=["group:machine_oracle", "sqli_proof", "general"],
+    )))
+    assert cfg.worker_profiles == ("file_download_proof", "pentest_oracle", "sqli_proof", "general")
+    assert cfg.to_dict()["worker_profiles"] == ["group:machine_oracle", "sqli_proof", "general"]
+
+
+@pytest.mark.parametrize(
+    ("declared", "message"),
+    [
+        (["group:nonexistent", "general"],
+         r"\$\.worker_profiles: unknown worker group 'nonexistent'"),
+        (["group:empty_grp"], r"\$\.worker_profiles: selects no worker profile"),
+        (["group:recon_auth", "no_such_leaf"],
+         r"\$\.worker_profiles: unknown worker profile id 'no_such_leaf'"),
+        (["group:bad id"], r"\$\.worker_profiles\[0\]: must be a worker profile id or group"),
+        (["group:recon_auth", "group:recon_auth"], r"must not repeat a profile"),
+    ],
+)
+def test_bad_group_worker_profiles_are_rejected_at_load(
+    tmp_path, isolated_groups, declared, message
+):
+    with pytest.raises(ExperimentError, match=message):
+        load_experiment(write(tmp_path, mutated(worker_profiles=declared)))
+
+
+def test_group_worker_profiles_gate_guidance_and_declarations_on_leaves(tmp_path, isolated_groups):
+    # planner_guidance needs the family's leaf, which the group must actually contain.
+    with pytest.raises(ExperimentError, match=r"must include bola_idor because planner_guidance"):
+        load_experiment(write(tmp_path, mutated(
+            worker_profiles=["group:recon_auth", "group:machine_oracle"],
+            planner_guidance=["bola"],
+        )))
+    # An explicit bola_read_attestation is satisfied by bola_idor coming from authz_logic ...
+    cfg = load_experiment(write(tmp_path, mutated(
+        worker_profiles=["general", "group:authz_logic"], bola_read_attestation=True,
+    ), "attest.json"))
+    assert cfg.bola_read_attestation and "bola_idor" in cfg.worker_profiles
+    # ... and refused when no selected group holds it.
+    with pytest.raises(ExperimentError, match=r"requires bola_idor in worker_profiles"):
+        load_experiment(write(tmp_path, mutated(
+            worker_profiles=["group:recon_auth"], bola_read_attestation=True,
+        ), "no-attest.json"))
+    # Per-leaf provider routes resolve against the expanded selection.
+    routed = load_experiment(write(tmp_path, mutated(
+        worker_profiles=["group:recon_auth", "group:machine_oracle"],
+        worker_profile_provider_files={"group:machine_oracle": "oracle.json"},
+    ), "routed.json"))
+    assert set(routed.worker_profile_provider_files) == {
+        "file_download_proof", "pentest_oracle", "sqli_proof",
+    }
+
+
+@pytest.mark.parametrize("filename", BANK_FULL_CHECKLIST)
+def test_bank_full_checklist_experiments_select_worker_groups(tmp_path, filename):
+    from base_harness import worker_profiles
+
+    raw, cfg = _load_shipped(tmp_path, filename)
+    assert raw["worker_profiles"] == _BANK_GROUP_SELECTION
+    assert cfg.to_dict()["worker_profiles"] == _BANK_GROUP_SELECTION
+    # Live catalog: the expansion is exactly what the shared helper derives from the same
+    # snapshot, and the leaves this run was written for are a subset of it.
+    snapshot = worker_profiles.load_snapshot()
+    assert cfg.worker_profiles == worker_profiles.expand_worker_profile_selectors(
+        _BANK_GROUP_SELECTION, snapshot
+    )
+    assert {
+        "general", "bola_idor", "pentest_oracle", "sqli_proof", "file_download_proof",
+    } <= set(cfg.worker_profiles)

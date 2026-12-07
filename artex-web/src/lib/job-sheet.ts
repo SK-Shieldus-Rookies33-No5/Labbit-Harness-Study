@@ -22,6 +22,7 @@ import {
   initialScanCheckboxes,
   keptPlannerGuidance,
   normalizeTargetUrl,
+  resolvedWorkerProfiles,
   type ScanProfileId,
   workerScopeOf,
 } from "./scan-profiles";
@@ -326,7 +327,9 @@ export function buildJobSavePayload(args: {
     touched: state.scanProfilesTouched,
   });
   Object.assign(payload, scopeFields);
-  const effective = effectiveWorkerProfiles(scopeFields, isEdit, job?.worker_profiles);
+  const effective = effectiveWorkerProfiles(
+    scopeFields, isEdit, job?.worker_profiles, job?.worker_profiles_resolved,
+  );
   const keptGuidance = keptPlannerGuidance(job?.planner_guidance, effective);
   if (keptGuidance) payload.planner_guidance = keptGuidance;
   if (!isEdit) payload.job_id = jobId;
@@ -463,7 +466,7 @@ export function buildJobSavePayload(args: {
 
 /** A stored default SQLMap declaration that the current scope will not run (kept on save). */
 export function sqlmapIsDormant(job: HarnessJobSummary | undefined): boolean {
-  const profiles = job?.worker_profiles;
+  const profiles = resolvedWorkerProfiles(job?.worker_profiles, job?.worker_profiles_resolved);
   return Boolean(job && storedSqlmap(job) && profiles && !profiles.includes("general") &&
     !profiles.includes("sqli_proof"));
 }

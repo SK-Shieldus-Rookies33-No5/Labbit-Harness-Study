@@ -565,6 +565,40 @@ def expand_group_provider_files(
     return {**defaults, **leaves}
 
 
+def has_group_selector(selectors: Iterable[str]) -> bool:
+    """Whether a `worker_profiles` declaration holds any `group:<id>` selector."""
+    return any(item.startswith(GROUP_PROVIDER_PREFIX) for item in selectors)
+
+
+def expand_worker_profile_selectors(
+    selectors: Iterable[str], snapshot: CapabilitySnapshot
+) -> tuple[str, ...]:
+    """Leaf profile ids of a `worker_profiles` declaration that may hold `group:<id>` selectors.
+
+    A `group:<id>` selector stands for every leaf of that group in catalog order
+    (`CapabilitySnapshot.group_members`); a leaf id stands for itself. The result keeps the
+    first occurrence of each leaf, in declaration order. Raises ValueError for an unknown group,
+    an unknown leaf id, or a declaration that expands to no leaf at all (a group with no members
+    contributes nothing on its own).
+    """
+    expanded: dict[str, None] = {}
+    for item in selectors:
+        if item.startswith(GROUP_PROVIDER_PREFIX):
+            group_id = item[len(GROUP_PROVIDER_PREFIX):]
+            if group_id not in snapshot.groups:
+                known = ", ".join(sorted(snapshot.groups)) or "none"
+                raise ValueError(f"unknown worker group {group_id!r}; known: {known}")
+            for leaf in snapshot.group_members(group_id):
+                expanded.setdefault(leaf, None)
+            continue
+        if item not in snapshot.profiles:
+            raise ValueError(f"unknown worker profile id {item!r}")
+        expanded.setdefault(item, None)
+    if not expanded:
+        raise ValueError("selects no worker profile (every selected group is empty)")
+    return tuple(expanded)
+
+
 def select_profile(profile_id: str) -> WorkerProfileDefinition:
     profiles = load_profiles()
     try:

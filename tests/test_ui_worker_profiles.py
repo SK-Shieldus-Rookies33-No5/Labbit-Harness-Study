@@ -274,3 +274,80 @@ def test_job_group_provider_ids_roundtrip_and_reject_unknown_groups(tmp_path: Pa
         assert (tmp_path / "experiments" / "grp-job.json").read_bytes() == before
     finally:
         service.close()
+
+
+def test_job_group_worker_profiles_survive_untouched_saves(tmp_path: Path) -> None:
+    from test_ui_existing_jobs import _SPLIT_TARGET, _save, _split_service, _write_provider
+
+    from base_harness.ui_jobs import UiJobApiError
+
+    _write_provider(tmp_path / "providers", "prov-a", "UI_GROUP_SCOPE_KEY")
+    service = _split_service(tmp_path)
+    declared = ["group:recon_auth", "group:machine_oracle", "group:authz_logic"]
+    body = {"name": "grp-scope", "objective": "Audit {base_url}/", "target": _SPLIT_TARGET,
+            "worker_profile_provider_ids": {"group:machine_oracle": "prov-a"}}
+    path = tmp_path / "experiments" / "grp-scope.json"
+    try:
+        summary = _save(service, "grp-scope", {**body, "worker_profiles": declared})
+        # The editor gets the declaration verbatim plus the leaves it resolves to (live catalog:
+        # exactly the shared helper's expansion, with the baseline leaves a subset of it).
+        assert summary["worker_profiles"] == declared
+        expected = worker_profiles.expand_worker_profile_selectors(
+            declared, worker_profiles.load_snapshot()
+        )
+        assert summary["worker_profiles_resolved"] == list(expected)
+        assert {"general", "bola_idor", "pentest_oracle", "sqli_proof",
+                "file_download_proof"} <= set(summary["worker_profiles_resolved"])
+        assert json.loads(path.read_text())["worker_profiles"] == declared
+
+        # An untouched save omits the explicit list: the stored group selectors stay as written.
+        kept = service.update_job("grp-scope", {**body, "name": "grp-scope-renamed"})
+        assert kept["worker_profiles"] == declared
+        assert json.loads(path.read_text())["worker_profiles"] == declared
+        # Echoing the same declaration back is also accepted unchanged.
+        echoed = service.update_job("grp-scope", {**body, "worker_profiles": declared})
+        assert json.loads(path.read_text())["worker_profiles"] == declared
+        assert echoed["worker_profiles_resolved"] == list(expected)
+
+        # The checkboxes cannot represent group selectors, so replacing them is refused with the
+        # stored bytes unchanged.
+        before = path.read_bytes()
+        try:
+            service.update_job("grp-scope", {**body, "worker_profiles": ["sqli_proof"]})
+        except UiJobApiError as exc:
+            assert exc.status == 409
+            assert exc.code == "job_scope_unrepresentable"
+        else:
+            raise AssertionError("a group-selector scope was overwritten by the checkbox editor")
+        assert path.read_bytes() == before
+
+        # A leaf-only scope has no resolved companion.
+        plain = _save(service, "plain-scope", {
+            **body, "name": "plain-scope", "worker_profiles": ["general", "sqli_proof"],
+            "worker_profile_provider_ids": {},
+        })
+        assert plain["worker_profiles"] == ["general", "sqli_proof"]
+        assert "worker_profiles_resolved" not in plain
+    finally:
+        service.close()
+
+
+def test_job_unknown_group_worker_profile_is_rejected_without_writing(tmp_path: Path) -> None:
+    from test_ui_existing_jobs import _SPLIT_TARGET, _save, _split_service
+
+    from base_harness.ui_jobs import UiJobApiError
+
+    service = _split_service(tmp_path)
+    try:
+        try:
+            _save(service, "bad-grp", {
+                "name": "bad-grp", "objective": "Audit {base_url}/", "target": _SPLIT_TARGET,
+                "worker_profiles": ["group:nonexistent", "general"],
+            })
+        except UiJobApiError as exc:
+            assert exc.status in (400, 422)
+        else:
+            raise AssertionError("an unknown group selector was saved")
+        assert not (tmp_path / "experiments" / "bad-grp.json").exists()
+    finally:
+        service.close()

@@ -729,3 +729,57 @@ def test_group_provider_defaults_expand_and_leaf_keys_win(
     }
     with pytest.raises(ValueError, match="unknown worker group 'nope'"):
         worker_profiles.expand_group_provider_files({"group:nope": "x"}, snapshot, None)
+
+
+# ---------------------------------------------------------------- worker_profiles group selectors
+
+
+def _selector_catalog(tmp_path: Path, profiles: Path) -> worker_profiles.CapabilitySnapshot:
+    """Isolated catalog shaped like the shipped groups, plus one group with no members."""
+    write_group(tmp_path, "recon_auth", display_order=1)
+    write_group(tmp_path, "machine_oracle", display_order=2)
+    write_group(tmp_path, "browser_verify", display_order=3)
+    write_group(tmp_path, "authz_logic", display_order=4)
+    write_group(tmp_path, "empty_grp", display_order=9)
+    for leaf, group in (
+        ("general", "recon_auth"), ("pentest_oracle", "machine_oracle"),
+        ("sqli_proof", "machine_oracle"), ("file_download_proof", "machine_oracle"),
+        ("xss_proof", "browser_verify"), ("bola_idor", "authz_logic"),
+    ):
+        write_profile(profiles, leaf, group=group)
+    return worker_profiles.load_snapshot()
+
+
+def test_group_selectors_expand_to_leaves_in_catalog_order(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    snapshot = _selector_catalog(tmp_path, roots[0])
+    expand = worker_profiles.expand_worker_profile_selectors
+    # Each group contributes its members in catalog order (sorted ids), groups in declared order.
+    assert expand(
+        ["group:recon_auth", "group:machine_oracle", "group:authz_logic"], snapshot
+    ) == ("general", "file_download_proof", "pentest_oracle", "sqli_proof", "bola_idor")
+    # Leaves pass through; a leaf already brought in by a group keeps its first position.
+    assert expand(["group:machine_oracle", "sqli_proof", "general"], snapshot) == (
+        "file_download_proof", "pentest_oracle", "sqli_proof", "general",
+    )
+    assert expand(["bola_idor", "general"], snapshot) == ("bola_idor", "general")
+    # An empty group adds nothing; alone it selects nothing, which is refused.
+    assert expand(["group:empty_grp", "general"], snapshot) == ("general",)
+    with pytest.raises(ValueError, match="selects no worker profile"):
+        expand(["group:empty_grp"], snapshot)
+
+
+@pytest.mark.parametrize(
+    ("selectors", "message"),
+    [
+        (["group:nonexistent"], r"unknown worker group 'nonexistent'; known: authz_logic"),
+        (["general", "no_such_leaf"], r"unknown worker profile id 'no_such_leaf'"),
+    ],
+)
+def test_group_selector_expansion_rejects_unknown_ids(
+    roots: tuple[Path, Path], tmp_path: Path, selectors: list[str], message: str
+) -> None:
+    snapshot = _selector_catalog(tmp_path, roots[0])
+    with pytest.raises(ValueError, match=message):
+        worker_profiles.expand_worker_profile_selectors(selectors, snapshot)

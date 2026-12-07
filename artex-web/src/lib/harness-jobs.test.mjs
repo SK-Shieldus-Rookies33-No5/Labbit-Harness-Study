@@ -575,3 +575,54 @@ test("a catalog group with no member leaves is known, not deleted", () => {
   // Without the catalog (older callers) the empty group cannot be told apart.
   assert.equal(find(profileOverrideRows(job, leaves, providers), "group:empty_group").deleted, true);
 });
+
+test("group:<id> worker_profiles survive an untouched sheet save and gate guidance on resolved leaves", async () => {
+  const { registerHooks } = await import("node:module");
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const mapped = { "./harness-jobs": "./harness-jobs.ts", "./scan-profiles": "./scan-profiles.ts" }[specifier];
+      return nextResolve(mapped ?? specifier, context);
+    },
+  });
+  const { buildJobSavePayload, initialSheetState, sqlmapIsDormant } = await import("./job-sheet.ts");
+  const { workerScopeDisplay, xssCredentialsAvailable } = await import("./scan-profiles.ts");
+  hooks.deregister();
+
+  const declared = ["group:recon_auth", "group:machine_oracle", "group:authz_logic"];
+  const resolved = ["general", "file_download_proof", "pentest_oracle", "sqli_proof", "bola_idor"];
+  const job = {
+    job_id: "bank-full", name: "bank-full", schema_version: "experiment-1",
+    objective: "Audit {base_url}",
+    target: { base_url: "https://bank.example/", allowed_hosts: ["bank.example"] },
+    budgets: {}, loop: {}, timeouts: {}, has_criteria: false, auto_criteria: false,
+    revision: "b".repeat(64), output_subdir: "bank-full",
+    provider: { source: "json", file_name: "luna.json", exists: true },
+    auth_header: null, file_download: null, private_tools: null,
+    edit_guards: { routes: [], output_custom: false, private_tools_custom: false },
+    worker_profiles: declared,
+    worker_profiles_resolved: resolved,
+    planner_guidance: ["bola", "sqli"],
+  };
+  const fields = { base_url: "https://bank.example/", allowed_hosts: "bank.example" };
+  const result = buildJobSavePayload({
+    job,
+    state: initialSheetState(job),
+    value: (name) => fields[name] ?? "",
+    entries: Object.entries(fields),
+    newJobId: () => "unused",
+  });
+  assert.equal(result.ok, true);
+  // The explicit list is omitted, so the server keeps the stored group selectors verbatim ...
+  assert.equal("worker_profiles" in result.payload, false);
+  // ... and guidance is kept because the groups resolve to bola_idor and sqli_proof.
+  assert.deepEqual(result.payload.planner_guidance, ["bola", "sqli"]);
+
+  const display = workerScopeDisplay(declared, resolved);
+  assert.equal(display.kind, "explicit");
+  assert.deepEqual(display.items.map((item) => item.id), declared);
+  assert.deepEqual(display.expandedTo, resolved);
+  assert.equal(xssCredentialsAvailable(declared, resolved), false);
+  assert.equal(xssCredentialsAvailable(["group:browser_verify"], ["xss_proof"]), true);
+  // general comes from group:recon_auth, so a stored sqlmap declaration is not dormant.
+  assert.equal(sqlmapIsDormant({ ...job, private_tools: { sqlmap_sqli_scan: {} } }), false);
+});

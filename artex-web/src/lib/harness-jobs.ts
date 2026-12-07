@@ -214,7 +214,10 @@ export interface HarnessJobSummary {
   job_id: string;
   name: string;
   schema_version: "experiment-1";
+  /** As declared; may hold `group:<id>` selectors, kept verbatim by an untouched save. */
   worker_profiles?: string[];
+  /** Leaf profile IDs a declaration with `group:<id>` selectors expands to (read-only). */
+  worker_profiles_resolved?: string[];
   planner_guidance?: string[];
   objective: string;
   target: {

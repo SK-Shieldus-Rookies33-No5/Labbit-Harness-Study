@@ -415,7 +415,7 @@ export function HarnessJobsPanel({
                 }}
               />
             )}
-            {selectedJob && xssCredentialsAvailable(selectedJob.worker_profiles) && (
+            {selectedJob && xssCredentialsAvailable(selectedJob.worker_profiles, selectedJob.worker_profiles_resolved) && (
               <XssCredentialSheet key={selectedJob.job_id} jobId={selectedJob.job_id} />
             )}
             <Button variant="outline" size="sm" onClick={() => void loadCatalogAndRuns()} disabled={loading}>
@@ -521,7 +521,10 @@ export function HarnessJobsPanel({
                     {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
                     {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
                   </div>
-                  <WorkerScopeBadges workerProfiles={selectedJob.worker_profiles} />
+                  <WorkerScopeBadges
+                    workerProfiles={selectedJob.worker_profiles}
+                    resolved={selectedJob.worker_profiles_resolved}
+                  />
                   <p className="text-muted-foreground whitespace-pre-wrap break-words">{selectedJob.objective}</p>
                   <dl className="grid grid-cols-1 gap-1 text-xs sm:grid-cols-2">
                     <div>
@@ -1203,8 +1206,8 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
 }
 
 /** 선언된 실행 범위. "유형 제한 없음"은 worker_profiles 를 생략한 경우에만 표시한다. */
-function WorkerScopeBadges({ workerProfiles }: { workerProfiles?: string[] }) {
-  const display = workerScopeDisplay(workerProfiles);
+function WorkerScopeBadges({ workerProfiles, resolved }: { workerProfiles?: string[]; resolved?: string[] }) {
+  const display = workerScopeDisplay(workerProfiles, resolved);
   return (
     <div
       className="flex flex-wrap items-center gap-1.5 text-xs"
@@ -1218,6 +1221,11 @@ function WorkerScopeBadges({ workerProfiles }: { workerProfiles?: string[] }) {
         </Badge>
       ))}
       {display.note && <span className="text-muted-foreground">{display.note}</span>}
+      {display.expandedTo && display.expandedTo.length > 0 && (
+        <span className="text-muted-foreground">
+          실행 프로필: <span className="font-mono">{display.expandedTo.join(", ")}</span>
+        </span>
+      )}
     </div>
   );
 }

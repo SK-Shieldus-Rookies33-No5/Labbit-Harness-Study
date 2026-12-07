@@ -21,6 +21,26 @@ export type WorkerScope =
 
 const SCAN_PROFILE_IDS: readonly string[] = SCAN_PROFILES.map(({ id }) => id);
 
+/** A `worker_profiles` entry that stands for every leaf profile of a task-nature group. */
+export const WORKER_GROUP_SELECTOR_PREFIX = "group:";
+
+export function isWorkerGroupSelector(id: string): boolean {
+  return id.startsWith(WORKER_GROUP_SELECTOR_PREFIX);
+}
+
+/**
+ * The leaf profile IDs a declared list runs. A list with `group:<id>` selectors is expanded by
+ * the server (`worker_profiles_resolved`); without that companion the declaration is the answer.
+ */
+export function resolvedWorkerProfiles(
+  declared: readonly string[] | undefined | null,
+  resolved: readonly string[] | undefined | null,
+): readonly string[] | undefined {
+  if (declared === undefined || declared === null) return undefined;
+  if (declared.some(isWorkerGroupSelector)) return resolved ?? [];
+  return declared;
+}
+
 export function workerScopeOf(workerProfiles: readonly string[] | undefined | null): WorkerScope {
   if (workerProfiles === undefined || workerProfiles === null) return { kind: "unrestricted" };
   const representable = workerProfiles.length > 0 &&
@@ -32,9 +52,13 @@ export function workerScopeOf(workerProfiles: readonly string[] | undefined | nu
 }
 
 /** Show XSS credentials only when the declared worker scope can run xss_proof. */
-export function xssCredentialsAvailable(workerProfiles: readonly string[] | undefined | null): boolean {
+export function xssCredentialsAvailable(
+  workerProfiles: readonly string[] | undefined | null,
+  resolved?: readonly string[] | null,
+): boolean {
   const scope = workerScopeOf(workerProfiles);
-  return scope.kind === "unrestricted" || scope.ids.includes("xss_proof");
+  if (scope.kind === "unrestricted") return true;
+  return (resolvedWorkerProfiles(workerProfiles, resolved) ?? []).includes("xss_proof");
 }
 
 export interface WorkerScopeDisplay {
@@ -43,10 +67,15 @@ export interface WorkerScopeDisplay {
   badge: string | null;
   note: string;
   items: { id: string; label: string }[];
+  /** Leaf IDs a list with `group:<id>` selectors expands to; absent when it has none. */
+  expandedTo?: string[];
 }
 
 /** What Tasks detail and the sheet show for a declared scope (one source for both views). */
-export function workerScopeDisplay(workerProfiles: readonly string[] | undefined | null): WorkerScopeDisplay {
+export function workerScopeDisplay(
+  workerProfiles: readonly string[] | undefined | null,
+  resolved?: readonly string[] | null,
+): WorkerScopeDisplay {
   const scope = workerScopeOf(workerProfiles);
   if (scope.kind === "unrestricted") {
     return {
@@ -59,11 +88,15 @@ export function workerScopeDisplay(workerProfiles: readonly string[] | undefined
   if (scope.kind === "scan") {
     return { kind: scope.kind, badge: null, note: "", items: scope.ids.map((id) => ({ id, label: workerProfileLabel(id) })) };
   }
+  const hasGroups = scope.ids.some(isWorkerGroupSelector);
   return {
     kind: scope.kind,
     badge: "명시 프로필 목록",
-    note: "이 목록의 프로필만 실행합니다.",
+    note: hasGroups
+      ? "이 목록의 프로필만 실행합니다. group:<id> 항목은 그 그룹의 모든 프로필로 확장됩니다."
+      : "이 목록의 프로필만 실행합니다.",
     items: scope.ids.map((id) => ({ id, label: id })),
+    ...(hasGroups ? { expandedTo: [...(resolvedWorkerProfiles(workerProfiles, resolved) ?? [])] } : {}),
   };
 }
 
@@ -102,9 +135,11 @@ export function effectiveWorkerProfiles(
   fields: { worker_profiles?: string[] },
   isEdit: boolean,
   stored: readonly string[] | undefined | null,
+  storedResolved?: readonly string[] | null,
 ): readonly string[] | undefined {
   if (fields.worker_profiles) return fields.worker_profiles;
-  return isEdit && stored ? stored : undefined;
+  // A kept list with `group:<id>` selectors runs the leaves the server resolved it to.
+  return isEdit && stored ? resolvedWorkerProfiles(stored, storedResolved) : undefined;
 }
 
 const GUIDANCE_PROFILE: Record<string, string> = {
