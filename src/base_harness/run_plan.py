@@ -336,9 +336,10 @@ class ExperimentConfig:
     # How a finding no host verifier attested is admitted (verdict tiers). `None`: not stated
     # in the JSON or on the command line, which is "admit" and is refused with pentest_oracle.
     llm_admission_declared: str | None = dataclasses.field(default=None, kw_only=True)
-    # Opt-in: bola_verify_case may decide a GET read case PASS/FAIL from host-verified login
-    # principals (`$.bola_read_attestation`). Off keeps every BOLA read case REVIEW.
-    bola_read_attestation: bool = dataclasses.field(default=False, kw_only=True)
+    # Built in, default on: bola_verify_case may decide a GET read case PASS/FAIL from
+    # host-verified login principals. An explicit `$.bola_read_attestation: false` turns it off
+    # and keeps every BOLA read case REVIEW.
+    bola_read_attestation: bool = dataclasses.field(default=True, kw_only=True)
     # Declared checklist PDF (syntax only); None when not declared. Bound by `bind_checklist`.
     checklist_pdf: ChecklistPdfSpec | None = dataclasses.field(default=None, kw_only=True)
     # `$.worker_profile_provider_files` as declared (leaf and `group:<id>` keys, resolved
@@ -450,7 +451,8 @@ class ExperimentConfig:
                 if self.frontier_coverage_gate is not None else {}
             ),
             **({"auto_criteria": True} if self.auto_criteria else {}),
-            **({"bola_read_attestation": True} if self.bola_read_attestation else {}),
+            # Default on: only an explicit opt-out is written back.
+            **({} if self.bola_read_attestation else {"bola_read_attestation": False}),
             **(
                 {"coverage_checks": json.loads(canonical(self.coverage_checks))}
                 if self.coverage_checks is not None else {}
@@ -857,7 +859,7 @@ def _validate_experiment(
         if "frontier_coverage_gate" in top else None
     )
     bola_read_attestation = r.boolean(
-        top.get("bola_read_attestation", False), "$.bola_read_attestation"
+        top.get("bola_read_attestation", True), "$.bola_read_attestation"
     )
     target = _load_target(r, top["target"])
     xss_browser = _load_xss_browser(r, top["xss_browser"], target) if "xss_browser" in top else None
@@ -1081,7 +1083,8 @@ def _validate_experiment(
         if (xss_browser is not None and selected_profiles is not None
                 and "xss_proof" not in selected_profiles):
             raise r.fail("$.xss_browser", "requires xss_proof in worker_profiles")
-        if (bola_read_attestation and selected_profiles is not None
+        # Only an explicit `true` is a declaration; the built-in default needs no bola_idor.
+        if (top.get("bola_read_attestation") is True and selected_profiles is not None
                 and "bola_idor" not in selected_profiles):
             raise r.fail("$.bola_read_attestation", "requires bola_idor in worker_profiles")
         planner_guidance = _load_planner_guidance(r, top, selected_profiles=selected_profiles)

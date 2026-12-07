@@ -104,7 +104,7 @@ _GATE_FAIL_ATTRIBUTION: Mapping[str, tuple[frozenset[str], Callable[[str], bool]
     "file_download": (VERIFIER_GATES["file_download"][1], is_file_download_check),
 }
 
-# The attested GET read FAIL of the BOLA gate verifier (experiment `bola_read_attestation`):
+# The attested GET read FAIL of the BOLA gate verifier (built-in `bola_read_attestation`):
 # (producer tool, exact check, reason code) -> the title of the one item it fails. It names the
 # object-level authorization item directly because the `bola` family of `_BINDINGS` also
 # matches the transaction ownership item, and a family with two items binds neither. A read of

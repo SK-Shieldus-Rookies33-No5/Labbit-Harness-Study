@@ -1446,7 +1446,8 @@ def _bola_read_proofs(run, workers, snapshots):
     """(worker_run_id, verifier_call_id, finding_index) of every attested bola_verify_case GET
     read PASS/FAIL whose loop record still matches the accepted artifact.
 
-    Only a run with `bola_read_attestation` has such records. The loop record, the finding
+    Only a run with `bola_read_attestation` (on unless an experiment turns it off) has such
+    records. The loop record, the finding
     and the stored captures must agree: one record per finding and per call, the same verdict
     and reason code, the finding's own attestation and matching chain evaluation, and exactly
     the three cited captures. Each capture is an earlier successful HTTP call of the same

@@ -51,7 +51,7 @@ Collect in the same worker, in order, with no other HTTP request between them:
 1. `owner_baseline`: A's object with A's context.
 2. `requester_own_baseline`: B's object with B's context.
 3. `cross_user_read`: A's object with B's context.
-4. Anonymous control fetch: send one unauthenticated GET to A's exact URL (no `auth_context_id`, no cookie/auth header) in the same worker when approved, so host-attested read verification (`bola_read_attestation`) can confirm the route is not public (401/403). Keep `transaction_ids` to the 3 authenticated transactions `[owner_baseline, requester_own_baseline, cross_user_read]` — the verifier automatically reads the same worker's anonymous control capture.
+4. Anonymous control fetch: send one unauthenticated GET to A's exact URL (no `auth_context_id`, no cookie/auth header) in the same worker when approved, so the built-in host-attested read verification can confirm the route is not public (401/403). Without this control the verifier keeps the read case REVIEW (`ANONYMOUS_CONTROL_MISSING`). Keep `transaction_ids` to the 3 authenticated transactions `[owner_baseline, requester_own_baseline, cross_user_read]` — the verifier automatically reads the same worker's anonymous control capture.
 
 Change only the authentication principal and object ID; keep method, path, query names and order, body, and nonsecret headers identical. Preserve original transaction IDs in collection order and never mix in another worker's IDs.
 
@@ -76,7 +76,7 @@ A change case runs only through `bola_observed_post_case` with an operator-bound
 
 | Verdict | Required evidence | When this harness can issue it |
 |---|---|---|
-| FAIL | Reliable evidence that B is not authorized for A's object, normal baselines for both accounts, a B-to-A request, actual exposure of A's object or a state change, and no evidence that refutes the finding. | From the verifier of an operator-configured observed POST case, or from `bola_verify_case` on a GET read when host-attested read mode (`bola_read_attestation`) is enabled with distinct host-published principals and an unauthenticated 401/403 control capture. |
+| FAIL | Reliable evidence that B is not authorized for A's object, normal baselines for both accounts, a B-to-A request, actual exposure of A's object or a state change, and no evidence that refutes the finding. | From the verifier of an operator-configured observed POST case, or from `bola_verify_case` on a GET read through its standard host-attested read verification: distinct host-published principals, distinct non-empty non-trivial baselines, an unauthenticated 401/403 control capture, and a matching `chain_evaluation`. |
 | PASS | Within the observed scope of a planned case, B-to-A access was denied and the target object was neither exposed nor changed. | Same as FAIL. |
 | REVIEW | Evidence is missing or conflicting, or a request was blocked. Specify what evidence is missing. | All other cases. Generic stored HTTP captures cannot independently prove which principal sent each request, so generic read/write cases produce only REVIEW when the tool returns `AUTHENTICATION_UNVERIFIED`. Without operator-confirmed inventory, ownership and delegation are not registered with the verifier, so record the missing evidence and report REVIEW. |
 

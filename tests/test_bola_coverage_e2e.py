@@ -104,10 +104,14 @@ def test_two_accounts_three_requests_close_the_route_and_the_run_is_achieved(tmp
         "pass": 0, "fail": 0, "review_verifier": 1, "unassessed": 0, "gaps": 0,
         "out_of_scope": 0, "details": [["BOLA_CASE_READ_CONFIRMED", 1]],
     }
-    # The public verdict is untouched: still REVIEW under the verifier's own reason.
+    # The public verdict is untouched: still REVIEW under the verifier's own reason. The
+    # built-in read attestation ran and refused to decide: the worker sent no anonymous control.
     finding = worker.artifacts["case"].result.findings[0]
     assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "AUTHENTICATION_UNVERIFIED")
-    assert finding.collection == {"chain_evaluation": "BOLA_CASE_READ_CONFIRMED"}
+    assert finding.collection == {
+        "chain_evaluation": "BOLA_CASE_READ_CONFIRMED",
+        "read_attestation": {"status": "not_attested", "reason": "ANONYMOUS_CONTROL_MISSING"},
+    }
     # Expected receipt bytes from inputs fixed before the run: the route and the worker's calls.
     expected = _csv((UNIT, "review", "verifier_review", "case-worker", "verify"))
     assert _ledger_bytes(store) == expected

@@ -1240,7 +1240,7 @@ class Harness:
         contract_catalog: ContractCatalog | None = None,
         checklist_catalog: ChecklistCatalog | None = None,
         frontier_coverage_gate: FrontierCoverageGate | None = None,
-        bola_read_attestation: bool = False,
+        bola_read_attestation: bool = True,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -1285,8 +1285,8 @@ class Harness:
         self._checklist_status = planner_checklist_status(checklist_catalog)
         # Opt-in iterative-run planner gate (experiment `frontier_coverage_gate`); None = off.
         self._frontier_coverage_gate = frontier_coverage_gate
-        # Opt-in host-attested GET read verdicts of bola_verify_case (experiment
-        # `bola_read_attestation`); off keeps every BOLA read case REVIEW.
+        # Built-in host-attested GET read verdicts of bola_verify_case (experiment
+        # `bola_read_attestation`, default on); an explicit off keeps every BOLA read case REVIEW.
         self._bola_read_attestation = bola_read_attestation
         self._checklist_binding = (
             checklist_binding(checklist_catalog) if checklist_catalog is not None else None
@@ -4625,7 +4625,7 @@ class _LoopIntentWorker:
         # The run-registry spec of xss_verify_stored_flow (None when the run has none): a
         # public tool of the xss_proof profile, trusted for host attestation by identity.
         self._xss_stored_flow_tool = xss_stored_flow_tool
-        # The run-registry spec of bola_verify_case in a `bola_read_attestation` run, else None.
+        # The run-registry spec of bola_verify_case; None when `bola_read_attestation` is off.
         self._bola_read_verifier_tool = bola_read_verifier_tool
         self._model = model
         self._worker_profile_models = dict(worker_profile_models or {})

@@ -69,10 +69,11 @@ def bola_case_tools(
     operator_post_audit_reviewer: (
         Callable[[str, str, tuple[str, ...], str], dict[str, Any] | None] | None
     ) = None,
-    read_attestation: bool = False,
+    read_attestation: bool = True,
 ) -> list[ToolSpec]:
-    """`read_attestation` (experiment `bola_read_attestation`, default off) lets a GET read
-    case decide PASS/FAIL from host-verified principals; see `_attested_read`."""
+    """`read_attestation` (experiment `bola_read_attestation`, built in and on by default) lets
+    a GET read case decide PASS/FAIL from host-verified principals; see `_attested_read`.
+    `False` (an explicit `"bola_read_attestation": false`) keeps every read case REVIEW."""
 
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not validator.is_valid(args):
@@ -368,7 +369,7 @@ def _read_claim_review() -> Finding:
     )
 
 
-# Opt-in host-attested GET read mode (experiment `bola_read_attestation`).
+# Built-in host-attested GET read mode (experiment `bola_read_attestation`, default on).
 READ_ATTESTATION_KEY = "read_attestation"
 # Reason codes of an attested outcome, and the legacy REVIEW codes it may replace: the two that
 # say only "the principal or the ownership roster is not trusted". Every other REVIEW stands.

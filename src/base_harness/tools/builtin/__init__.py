@@ -219,7 +219,7 @@ def default_tools(
     discovery_seed_tools: tuple[ToolSpec, ...] = (),
     sqli_binding: SqliVerifierBinding | None = None,
     verifier_requirements: VerifierRequirements | None = None,
-    bola_read_attestation: bool = False,
+    bola_read_attestation: bool = True,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     if sqli_binding is not None and sqli_binding.store is not store:

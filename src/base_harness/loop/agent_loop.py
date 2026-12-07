@@ -248,8 +248,8 @@ class AgentLoop:
         # run (identity), and the engine run the worker belongs to.
         self._trusted_host_verifiers: Mapping[str, ToolSpec] = dict(trusted_host_verifiers or {})
         self._host_run_id = host_run_id
-        # The exact bola_verify_case spec of a run with `bola_read_attestation` (identity);
-        # None in every other run, where that tool never returns PASS/FAIL.
+        # The exact bola_verify_case spec of a run with `bola_read_attestation` (on by default;
+        # identity); None in a run that turned it off, where that tool never returns PASS/FAIL.
         self._trusted_bola_read_verifier = trusted_bola_read_verifier
         self._enable_budget_warnings = enable_budget_warnings
         self._enable_wrapup = enable_wrapup

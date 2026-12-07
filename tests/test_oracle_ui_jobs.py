@@ -99,12 +99,19 @@ def test_verification_options_are_shown_read_only_and_survive_an_unrelated_edit(
         "frontier_coverage_gate": {"enabled": True, "max_stagnant_rounds": 3, "top_k": 7},
     }
     _output_fixture(tmp_path, "on", None, **options)
-    _output_fixture(tmp_path, "off", None)
+    _output_fixture(tmp_path, "default", None)
+    # BOLA read attestation is built in: only an explicit `false` turns it off.
+    _output_fixture(tmp_path, "off", None, bola_read_attestation=False)
     with _server(tmp_path) as (_svc, srv):
         assert _get(srv, "on")["verification_options"] == {
             "bola_read_attestation": True,
             "archive_coverage_report": True,
             "frontier_coverage_gate": {"max_stagnant_rounds": 3, "top_k": 7},
+        }
+        assert _get(srv, "default")["verification_options"] == {
+            "bola_read_attestation": True,
+            "archive_coverage_report": False,
+            "frontier_coverage_gate": None,
         }
         assert _get(srv, "off")["verification_options"] == {
             "bola_read_attestation": False,
@@ -115,6 +122,14 @@ def test_verification_options_are_shown_read_only_and_survive_an_unrelated_edit(
         assert status == 200, out
         stored = _stored(tmp_path, "on")
         assert {key: stored.get(key) for key in options} == options
+        # An unrelated edit keeps the explicit opt-out instead of reverting to the default.
+        status, out = _put(srv, "off", _sheet_edit(tmp_path, _get(srv, "off")))
+        assert status == 200, out
+        assert _stored(tmp_path, "off")["bola_read_attestation"] is False
+        assert _get(srv, "off")["verification_options"]["bola_read_attestation"] is False
+        status, out = _put(srv, "default", _sheet_edit(tmp_path, _get(srv, "default")))
+        assert status == 200, out
+        assert "bola_read_attestation" not in _stored(tmp_path, "default")
 
 
 def test_a_request_cannot_declare_the_oracle(tmp_path: Path) -> None:

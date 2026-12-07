@@ -1,11 +1,12 @@
-"""Opt-in host-attested GET read verdicts of bola_verify_case (experiment `bola_read_attestation`).
+"""Built-in host-attested GET read verdicts of bola_verify_case (`bola_read_attestation`).
 
 Contract owner: tools/builtin/bola/case.py (`_attested_read`), with the loop record
 (loop/agent_loop.py), the engine proof (settlement.py `_bola_read_proofs`) and the checklist
 attribution (report/checklist_matrix.py).
 
-Off (the default) nothing changes: a read case is REVIEW `AUTHENTICATION_UNVERIFIED` whatever
-the target answered. On, the same stored evidence decides FAIL or a scoped PASS, and only when
+On by default (built in); an explicit `"bola_read_attestation": false` keeps the legacy mode, where
+a read case is REVIEW `AUTHENTICATION_UNVERIFIED` whatever the target answered. On, the same
+stored evidence decides FAIL or a scoped PASS, and only when
 the host itself verified both principals, recorded all three requests under them, and can show
 the route refuses an unauthenticated caller. If this breaks, a reader sees either a cross-user
 read reported as "needs review" forever, or a FAIL for a claim nobody verified.
@@ -185,25 +186,28 @@ def not_attested(finding) -> str:
     return state["reason"]
 
 
-# --------------------------------------------------------------------------- off by default
+# --------------------------------------------------------------------------- on by default
 
 
 @pytest.mark.parametrize("cross", [200, 403, 404])
-def test_disabled_keeps_every_read_case_review_and_enabled_decides_the_same_evidence(cross):
+def test_explicit_off_keeps_every_read_case_review_and_the_default_decides_the_same_evidence(
+    cross,
+):
     off = Case(Bank(cross), attestation=False).finding()
     assert outcome(off) == ("REVIEW", "AUTHENTICATION_UNVERIFIED")
     assert ATTESTATION not in (off.collection or {})
     assert off.missing_evidence
-    # The default of the tool factory is off as well.
+    on = Case(Bank(cross), attestation=True).finding()
+    assert on.verdict is (Verdict.FAIL if cross == 200 else Verdict.PASS)
+    # The tool factory's default is the built-in attested mode: same evidence, same outcome
+    # and attestation record as an explicit `read_attestation=True`.
     case = Case(Bank(cross), attestation=False)
     default_tool = bola_case_tools(case.traffic, case.auth)[0]
     (default,) = default_tool.handler(
         case.args, ToolContext(WORKER, "verify", frozenset(case.traffic.ids(WORKER)))
     ).findings
-    assert outcome(default) == outcome(off) and default.collection == off.collection
-    # Paired: the same target and the same requests decide once the experiment opts in.
-    on = Case(Bank(cross), attestation=True).finding()
-    assert on.verdict is (Verdict.FAIL if cross == 200 else Verdict.PASS)
+    assert outcome(default) == outcome(on) and default.collection == on.collection
+    assert default.collection[ATTESTATION]["status"] == "attested"
 
 
 # --------------------------------------------------------------------------- attested outcomes
@@ -697,29 +701,48 @@ def _experiment(tmp_path, **top):
     return path
 
 
-def test_setting_is_an_explicit_boolean_of_the_experiment_file(tmp_path):
-    assert load_experiment(_experiment(tmp_path)).bola_read_attestation is False
-    assert "bola_read_attestation" not in load_experiment(
-        _experiment(tmp_path)
-    ).to_dict()
+def test_setting_is_built_in_and_only_an_explicit_false_turns_it_off(tmp_path):
+    default = load_experiment(_experiment(tmp_path))
+    assert default.bola_read_attestation is True
+    assert "bola_read_attestation" not in default.to_dict()
     on = load_experiment(_experiment(tmp_path, bola_read_attestation=True))
     assert on.bola_read_attestation is True
-    assert on.to_dict()["bola_read_attestation"] is True
-    for value in ("true", 1, None):
+    assert "bola_read_attestation" not in on.to_dict()
+    off = load_experiment(_experiment(tmp_path, bola_read_attestation=False))
+    assert off.bola_read_attestation is False
+    assert off.to_dict()["bola_read_attestation"] is False
+    # Round trip: the serialized opt-out loads as the same opt-out.
+    reloaded = load_experiment(_experiment(tmp_path, **{
+        "bola_read_attestation": off.to_dict()["bola_read_attestation"],
+    }))
+    assert reloaded.bola_read_attestation is False
+    for value in ("true", "false", 1, 0, None):
         with pytest.raises(ExperimentError, match="bola_read_attestation"):
             load_experiment(_experiment(tmp_path, bola_read_attestation=value))
+    # An explicit `true` still declares a bola_idor run; the default and `false` do not.
     with pytest.raises(ExperimentError, match="requires bola_idor"):
         load_experiment(_experiment(
             tmp_path, bola_read_attestation=True, worker_profiles=["general"],
         ))
+    assert load_experiment(
+        _experiment(tmp_path, worker_profiles=["general"])
+    ).bola_read_attestation is True
+    assert load_experiment(_experiment(
+        tmp_path, bola_read_attestation=False, worker_profiles=["general"],
+    )).bola_read_attestation is False
 
 
-def test_bank_checklist_experiment_opts_in():
-    cfg = load_experiment(
-        ROOT / "experiments" / "bank-full-checklist-basalt-qwen4-oracle.json"
-    )
+@pytest.mark.parametrize("name", [
+    "bank-full-checklist-basalt-qwen4-oracle.json",
+    "bank-full-checklist-gpt-6-2-sol-oracle.json",
+])
+def test_bank_checklist_experiments_use_the_built_in_default(name):
+    path = ROOT / "experiments" / name
+    assert "bola_read_attestation" not in json.loads(path.read_text(encoding="utf-8"))
+    cfg = load_experiment(path)
     assert cfg.bola_read_attestation is True
     assert "bola_idor" in cfg.worker_profiles
+    assert "file_download_proof" in cfg.worker_profiles
 
 
 def test_body_digest_subresource_read_attests_fail_and_pass():
