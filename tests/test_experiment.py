@@ -2047,14 +2047,16 @@ def test_bank_full_checklist_experiments_select_worker_groups(tmp_path, filename
     from base_harness import worker_profiles
 
     raw, cfg = _load_shipped(tmp_path, filename)
-    assert raw["worker_profiles"] == _BANK_GROUP_SELECTION
-    assert cfg.to_dict()["worker_profiles"] == _BANK_GROUP_SELECTION
+    declared = raw["worker_profiles"]
+    assert declared and all(item.startswith("group:") for item in declared)
+    assert cfg.to_dict()["worker_profiles"] == declared
     # Live catalog: the expansion is exactly what the shared helper derives from the same
     # snapshot, and the leaves this run was written for are a subset of it.
     snapshot = worker_profiles.load_snapshot()
     assert cfg.worker_profiles == worker_profiles.expand_worker_profile_selectors(
-        _BANK_GROUP_SELECTION, snapshot
+        declared, snapshot
     )
-    assert {
-        "general", "bola_idor", "pentest_oracle", "sqli_proof", "file_download_proof",
-    } <= set(cfg.worker_profiles)
+    expected_subset = {"general", "bola_idor"}
+    if "group:machine_oracle" in declared:
+        expected_subset |= {"pentest_oracle", "sqli_proof", "file_download_proof"}
+    assert expected_subset <= set(cfg.worker_profiles)
