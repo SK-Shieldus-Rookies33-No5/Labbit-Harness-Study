@@ -593,3 +593,32 @@ def test_builders_do_not_modify_their_inputs():
     _decision_payload(state, spec)
     _finalize_payload(state, spec)
     assert (summary, state, spec) == snapshot
+
+
+def test_projection_bounds_probe_assets_ids_and_activities():
+    probe_urls = tuple(
+        f"https://bank.example/api/notices/search?keyword=p{i}" for i in range(150)
+    ) + tuple(f"https://bank.example/api/r{i}" for i in range(30))
+    tx_ids = tuple(f"call_{i:03d}" for i in range(120))
+    ev_ids = tuple(f"ev_{i:03d}" for i in range(80))
+    acts = tuple(_act(f"ok_{i}", ToolStatus.OK) for i in range(25)) + (
+        _act("err_1", ToolStatus.ERROR, "failed"),
+        _act("err_2", ToolStatus.TIMEOUT, "timed out"),
+    )
+    summary = _summary(
+        discovered_assets=probe_urls,
+        transaction_ids=tx_ids,
+        evidence_ids=ev_ids,
+        tool_activities=acts,
+    )
+    data, omitted = _project_summary(summary)
+    assert omitted is True
+    assert len(data["discovered_assets"]) == 20
+    assert data["discovered_assets"][0] == "https://bank.example/api/notices/search"
+    assert len(data["transaction_ids"]) == 20
+    assert data["transaction_ids"][0] == "call_000"
+    assert len(data["evidence_ids"]) == 20
+    assert data["evidence_ids"][0] == "ev_000"
+    assert len(data["tool_activities"]) == 20
+    act_ids = {a["call_id"] for a in data["tool_activities"]}
+    assert {"err_1", "err_2"} <= act_ids

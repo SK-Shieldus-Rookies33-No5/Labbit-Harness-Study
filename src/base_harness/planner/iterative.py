@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator
@@ -1238,6 +1239,72 @@ _PLANNER_FINAL_TEXT_CHARS = 1200
 _PLANNER_ERROR_CHARS = 300
 _PLANNER_ACTIVITY_TARGET_CHARS = 300
 _PLANNER_ACTIVITY_NOTE_CHARS = 200
+_PLANNER_DISCOVERED_ASSETS_LIMIT = 20
+_PLANNER_ID_LIST_LIMIT = 20
+_PLANNER_ACTIVITY_LIMIT = 20
+
+
+def _planner_discovered_assets(assets: Sequence[str]) -> tuple[list[str], bool]:
+    """Deduplicate query-variant probe URLs by origin+path and cap per-worker asset list."""
+    kept: list[str] = []
+    seen_paths: set[str] = set()
+    omitted = False
+    for raw in assets:
+        if not isinstance(raw, str):
+            continue
+        parsed = urlsplit(raw)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            key = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
+            if key in seen_paths:
+                omitted = True
+                continue
+            seen_paths.add(key)
+            value = key if parsed.query else raw
+            if parsed.query:
+                omitted = True
+        else:
+            if raw in seen_paths:
+                omitted = True
+                continue
+            seen_paths.add(raw)
+            value = raw
+        if len(kept) >= _PLANNER_DISCOVERED_ASSETS_LIMIT:
+            omitted = True
+            break
+        kept.append(value)
+    return kept, omitted
+
+
+def _planner_bounded_ids(values: Sequence[str]) -> tuple[list[str], bool]:
+    """Keep the first N transaction/evidence IDs (baselines first), dropping scanner probe floods."""
+    items = list(values)
+    if len(items) <= _PLANNER_ID_LIST_LIMIT:
+        return items, False
+    return items[:_PLANNER_ID_LIST_LIMIT], True
+
+
+def _planner_activities(tool_activities: Sequence[Any]) -> tuple[list[dict[str, Any]], bool]:
+    """Project worker tool activities, preserving non-ok calls first and capping total count."""
+    visible = [a for a in tool_activities if not a.tool_name.startswith("text_")]
+    if len(visible) <= _PLANNER_ACTIVITY_LIMIT:
+        selected = visible
+        truncated = False
+    else:
+        non_ok = [a for a in visible if a.status is not ToolStatus.OK]
+        ok = [a for a in visible if a.status is ToolStatus.OK]
+        chosen = set(id(a) for a in non_ok[:_PLANNER_ACTIVITY_LIMIT])
+        remaining = _PLANNER_ACTIVITY_LIMIT - len(chosen)
+        if remaining > 0:
+            chosen.update(id(a) for a in ok[:remaining])
+        selected = [a for a in visible if id(a) in chosen]
+        truncated = True
+    activities: list[dict[str, Any]] = []
+    omitted = truncated
+    for activity in selected:
+        item, item_cut = _planner_activity(activity)
+        activities.append(item)
+        omitted = omitted or item_cut
+    return activities, omitted
 
 
 def _bounded_text(text: str, cap: int, label: str) -> tuple[str, bool]:
@@ -1293,15 +1360,11 @@ def _project_summary(summary, incomplete_ids=frozenset()) -> tuple[dict[str, Any
         elif name == "error":
             data[name], cut = _bounded_text(summary.error, _PLANNER_ERROR_CHARS, "error")
         elif name == "tool_activities":
-            activities = []
-            cut = False
-            for activity in summary.tool_activities:
-                if activity.tool_name.startswith("text_"):
-                    continue
-                item, item_cut = _planner_activity(activity)
-                activities.append(item)
-                cut = cut or item_cut
-            data[name] = activities
+            data[name], cut = _planner_activities(summary.tool_activities)
+        elif name == "discovered_assets":
+            data[name], cut = _planner_discovered_assets(summary.discovered_assets)
+        elif name in {"transaction_ids", "evidence_ids"}:
+            data[name], cut = _planner_bounded_ids(getattr(summary, name))
         elif name == "findings":
             data[name], cut = _planner_findings(summary.findings), False
         else:
