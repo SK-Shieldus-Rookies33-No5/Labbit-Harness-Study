@@ -53,10 +53,6 @@
     "pentest_oracle",
     "sqli_proof"
   ],
-  "planner_guidance": [
-    "bola",
-    "sqli"
-  ],
   "private_tools": {
     "pentest_oracle": {
       "python": "/home/ctype/.local/share/pipx/venvs/ptai/bin/python",
