@@ -616,8 +616,9 @@ _BUDGET_RANGES: dict[str, tuple[int, int | None]] = {
     "max_rounds": (1, 100),
     "max_intents_per_round": (1, None),
     "max_total_intents": (1, None),
-    "max_total_steps": (1, 10_000),
-    "max_total_tool_calls": (1, 10_000),
+    # Sized for a 24-hour run: about 440 steps and 525 tool calls an hour were observed.
+    "max_total_steps": (1, 100_000),
+    "max_total_tool_calls": (1, 100_000),
     "min_intent_steps": (0, 200),
     "min_intent_tool_calls": (0, 1000),
     "max_concurrency": (1, 16),

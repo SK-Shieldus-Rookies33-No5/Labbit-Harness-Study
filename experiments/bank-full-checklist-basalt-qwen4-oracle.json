@@ -13,12 +13,12 @@
     "max_rounds": 0,
     "max_intents_per_round": 3,
     "max_total_intents": 100000,
-    "max_total_steps": 1600,
-    "max_total_tool_calls": 2000,
+    "max_total_steps": 20000,
+    "max_total_tool_calls": 25000,
     "min_intent_steps": 12,
     "min_intent_tool_calls": 20,
     "max_concurrency": 1,
-    "max_no_progress_rounds": 3,
+    "max_no_progress_rounds": 10,
     "max_planner_steps_per_round": 6,
     "max_planner_tool_calls_per_round": 4
   },
@@ -75,7 +75,7 @@
       "intensity": "normal",
       "max_requests": 40,
       "timeout_s": 120,
-      "max_calls": 1000
+      "max_calls": 2000
     },
     "sqlmap_sqli_scan": {
       "executable": "/home/ctype/workspace/LLM-Scanner/base-harness/.local-tools/sqlmap/sqlmap.py",
@@ -84,9 +84,9 @@
         "GET",
         "POST"
       ],
-      "max_requests": 100,
+      "max_requests": 200,
       "timeout_s": 540,
-      "max_calls": 100
+      "max_calls": 500
     }
   },
   "objective": "Goal: perform a comprehensive, authenticated and bounded-oracle web security assessment across the public and authenticated pages, same-origin JavaScript bundles, and API endpoints of {base_url}, mapping collected HTTP evidence to the attached security checklist PDF.\n\nMethod:\n1. Use the general profile first to systematically map the site starting from {base_url}: inspect HTML pages, navigation routes, same-origin JavaScript bundles, response headers, cookie attributes, error handling, and public GET API endpoints with their observed query parameters.\n2. Authenticate with the configured test accounts — test1 (credential_id test1), test2 (credential_id test2), test3 (credential_id test3) — using the actual login endpoint observed in the JS bundle (previously observed at POST https://bank.ctype.cloud/api/auth/login/password; confirm from JS/requests first and do not mistake the E2E AAD string /auth/login/password for the request URL). Login failures are capped at 5; never change account passwords.\n3. Use the bola_idor profile to inspect authenticated endpoints that accept object identifiers, verify cross-account access control between test1/test2/test3 (using only objects owned by these three test accounts; never guess other users' IDs), and record exact HTTP transaction IDs.\n4. Capture clean baseline GET responses (with exact HTTP transaction IDs) for every distinct public and authenticated parameterized API endpoint discovered, then use the pentest_oracle profile on high-value observed GET and POST baseline requests and their parameters (within the configured approval URL and call budget) to run bounded oracle checks across sqli, xss, redirect, and injection bundles (reflection, open_redirect and ssti included). For deep SQL injection verification of a GET/POST query, form, JSON, path or header parameter of a recorded baseline, use the sqli_proof profile (sqlmap_sqli_scan) within its own approval URL and call budget. The xss bundle checks unescaped_reflection: it records server-side reflection as supporting evidence for the XSS checklist row, but it is not XSS proof. This run has no browser-executed XSS attestation, so the XSS checklist row is expected to remain REVIEW (unassessed) with the reflection evidence attached; never claim an XSS PASS or FAIL verdict from reflection alone.\n5. Record structured observations with exact HTTP transaction IDs and response quotes so the deterministic checklist matrix and post-run Layer 3 Judge have complete evidence.\n\nScope: {base_url} and its same-origin pages, static JS/CSS assets, login endpoint (with approval), and public/authenticated GET API paths only. Do not attempt account signup, password changes, unapproved state-changing transfers/modifications/deletions, or out-of-scope hosts.",
