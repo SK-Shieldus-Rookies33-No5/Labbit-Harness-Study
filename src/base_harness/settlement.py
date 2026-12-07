@@ -1436,7 +1436,9 @@ def _sqli_proofs(run, workers, snapshots):
 
 
 _BOLA_READ_OUTCOMES = frozenset({
-    ("FAIL", "BOLA_CASE_READ_CONFIRMED"), ("PASS", "BOLA_CASE_DENIED_IN_SCOPE"),
+    ("FAIL", "BOLA_CASE_READ_CONFIRMED"),
+    ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED"),
+    ("PASS", "BOLA_CASE_DENIED_IN_SCOPE"),
 })
 
 

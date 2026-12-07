@@ -481,8 +481,8 @@ def _may_overlap(left: Predicate, right: Predicate) -> bool:
 _SENSITIVE_FIELDS = {
     "pan": {"pan", "cardnumber", "primaryaccountnumber"},
     "cvc": {"cvc", "cvv", "cardsecuritycode"},
-    "phone": {"holderphone", "customerphone", "mobilephone"},
-    "account": {"accountnumber", "accountno", "bankaccountnumber"},
+    "phone": {"holderphone", "customerphone", "mobilephone", "phonenumber"},
+    "account": {"accountnumber", "accountno", "bankaccountnumber", "primaryaccountnumber"},
 }
 
 

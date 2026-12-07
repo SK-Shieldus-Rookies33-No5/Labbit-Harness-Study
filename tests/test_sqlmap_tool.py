@@ -677,6 +677,53 @@ def test_negative_result_on_a_blocked_or_failing_baseline_is_review(tmp_path):
         assert verdict(status) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
 
 
+def test_probe_sql_error_4xx_and_empty_collection_baseline_never_pass(tmp_path):
+    report = {
+        "success": True,
+        "error": ["all tested parameters do not appear to be injectable"],
+        "meta": {"sqlmap_version": "fake/1"},
+    }
+
+    def run_finding(records: list[dict], technique: str = "auto") -> tuple[Verdict, str]:
+        args = {**ARGS, "technique": technique}
+        finding = _finding(args, _ScanResult(
+            report=report, console="clean", har=None, request_count=len(records), return_code=0,
+            timed_out=False, budget_exceeded=False, scope_violation="",
+            transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+        ), records)
+        return finding.verdict, finding.reason_code
+
+    non_empty = {
+        "transaction_id": "base", "producer_call_id": "scan",
+        "response": {"status": 200, "body": {"text": '{"items":[{"id":1}]}', "truncated": False}},
+        "execution": {"error": None},
+    }
+    clean_probe = {
+        "transaction_id": "p1", "producer_call_id": "scan",
+        "response": {"status": 200, "body": {"text": '{"items":[]}', "truncated": False}},
+        "execution": {"error": None},
+    }
+    sql_error_400 = {
+        "transaction_id": "p2", "producer_call_id": "scan",
+        "response": {
+            "status": 400,
+            "body": {"text": '{"code":"SQL_QUERY_FAILED","message":"fail"}', "truncated": False},
+        },
+        "execution": {"error": None},
+    }
+    empty_base = {
+        "transaction_id": "base", "producer_call_id": "scan",
+        "response": {"status": 200, "body": {"text": '{"items":[],"keyword":"test"}', "truncated": False}},
+        "execution": {"error": None},
+    }
+
+    assert run_finding([non_empty, clean_probe]) == (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")
+    assert run_finding([non_empty, sql_error_400]) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert run_finding([empty_base, clean_probe], technique="auto") == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert run_finding([empty_base, clean_probe], technique="boolean") == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert run_finding([empty_base, clean_probe], technique="error") == (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")
+
+
 # --------------------------------------------------------------------------- baseline_call_id
 
 BASELINE_URL = "http://127.0.0.1:9/api/items?id=7&view=full"

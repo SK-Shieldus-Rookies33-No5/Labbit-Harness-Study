@@ -234,7 +234,7 @@
         }
       },
       {
-        "id": "profile-plaintext-pan",
+        "id": "profile-plaintext-account",
         "title": "Profile API must not return a full primary account number in plaintext",
         "origin": "https://bank.ctype.cloud",
         "method": "GET",
@@ -251,7 +251,28 @@
             "location": "baseline"
           },
           "pointer": "/primaryAccountNumber",
-          "value_class": "pan"
+          "value_class": "account"
+        }
+      },
+      {
+        "id": "profile-plaintext-phone",
+        "title": "Profile API must not return an unmasked phone number in plaintext",
+        "origin": "https://bank.ctype.cloud",
+        "method": "GET",
+        "route": "/api/users/me",
+        "caller": "authenticated",
+        "basis": "specification",
+        "completion": "performed",
+        "rule": {
+          "kind": "sensitive_value",
+          "status": [
+            200
+          ],
+          "stimulus": {
+            "location": "baseline"
+          },
+          "pointer": "/phoneNumber",
+          "value_class": "phone"
         }
       }
     ]

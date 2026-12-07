@@ -111,6 +111,7 @@ _GATE_FAIL_ATTRIBUTION: Mapping[str, tuple[frozenset[str], Callable[[str], bool]
 # another user's object says nothing about a financial transaction, so that item is not failed.
 _READ_FAIL_ATTRIBUTION: Mapping[tuple[str, str, str], re.Pattern[str]] = {
     ("bola_verify_case", "bola", "BOLA_CASE_READ_CONFIRMED"): re.compile(r"^부적절한이용자인가$"),
+    ("bola_verify_case", "bola", "BOLA_CASE_FILE_READ_CONFIRMED"): re.compile(r"^부적절한이용자인가$"),
 }
 
 # A FAIL of a passive host contract rule (contract catalog v2): rule kind -> the title of the

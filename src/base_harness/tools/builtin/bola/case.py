@@ -372,7 +372,11 @@ def _read_claim_review() -> Finding:
 READ_ATTESTATION_KEY = "read_attestation"
 # Reason codes of an attested outcome, and the legacy REVIEW codes it may replace: the two that
 # say only "the principal or the ownership roster is not trusted". Every other REVIEW stands.
-ATTESTED_READ_CODES = frozenset({"BOLA_CASE_READ_CONFIRMED", "BOLA_CASE_DENIED_IN_SCOPE"})
+ATTESTED_READ_CODES = frozenset({
+    "BOLA_CASE_READ_CONFIRMED",
+    "BOLA_CASE_FILE_READ_CONFIRMED",
+    "BOLA_CASE_DENIED_IN_SCOPE",
+})
 _ATTESTABLE_REVIEW_CODES = frozenset({"AUTHENTICATION_UNVERIFIED", "AUTHORIZATION_UNKNOWN"})
 # A 401 says the requester was not authenticated at all, so it is no authorization denial.
 ATTESTED_DENIED = frozenset({403, 404})
@@ -494,8 +498,11 @@ def _attested_read(
     """
     if len(records) != 3:
         return "TRANSACTION_COUNT"
+    evidence_mode = args.get("evidence_mode", "json_object")
     pointer = args.get("object_pointer")
-    if args.get("evidence_mode", "json_object") != "json_object" or not pointer:
+    if evidence_mode not in {"json_object", "body_digest"}:
+        return "EVIDENCE_MODE"
+    if evidence_mode == "json_object" and not pointer:
         return "EVIDENCE_MODE"
     owner, requester_own, cross = records
     owner_context, requester_context = args["owner_context_id"], args["requester_context_id"]
@@ -538,17 +545,25 @@ def _attested_read(
         return "NOT_OBSERVABLE"
     if any(_challenge_reason(record) for record in records):
         return "CHALLENGE_RESPONSE_NOT_DATA"
-    owner_object = resolve_pointer(_json_body(owner), pointer)
-    requester_object = resolve_pointer(_json_body(requester_own), pointer)
-    if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
-        return "OBJECT_ID_UNOBSERVED"
-    if str(owner_object) == str(requester_object):
-        return "CONFLICTING_CONTEXT"
-    if (
-        str(_request_value(owner, args)) != str(owner_object)
-        or str(_request_value(requester_own, args)) != str(requester_object)
-    ):
-        return "BASELINE_OBJECT_MISMATCH"
+    if evidence_mode == "json_object":
+        owner_object = resolve_pointer(_json_body(owner), pointer)
+        requester_object = resolve_pointer(_json_body(requester_own), pointer)
+        if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
+            return "OBJECT_ID_UNOBSERVED"
+        if str(owner_object) == str(requester_object):
+            return "CONFLICTING_CONTEXT"
+        if (
+            str(_request_value(owner, args)) != str(owner_object)
+            or str(_request_value(requester_own, args)) != str(requester_object)
+        ):
+            return "BASELINE_OBJECT_MISMATCH"
+    else:
+        owner_object = _request_value(owner, args)
+        requester_object = _request_value(requester_own, args)
+        if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
+            return "OBJECT_ID_UNOBSERVED"
+        if str(owner_object) == str(requester_object) or _same_body(owner, requester_own):
+            return "CONFLICTING_CONTEXT"
     if (
         str(_request_value(cross, args)) != str(owner_object)
         or cross["request"]["url"] != owner["request"]["url"]
@@ -574,9 +589,15 @@ def _attested_read(
         basis = OWNERSHIP_INVENTORY
 
     status = cross["response"]["status"]
-    exposed = _body_object(cross, pointer)
+    exposed = (
+        _body_object(cross, pointer)
+        if evidence_mode == "json_object"
+        else _same_body(owner, cross)
+    )
     if status in ATTESTED_DENIED:
-        if exposed == owner_object:
+        if (evidence_mode == "json_object" and exposed == owner_object) or (
+            evidence_mode == "body_digest" and exposed is True
+        ):
             return "CONFLICTING"
         verdict, code = Verdict.PASS, "BOLA_CASE_DENIED_IN_SCOPE"
         reason = (
@@ -584,10 +605,18 @@ def _attested_read(
             "대상 객체가 노출되지 않음."
         )
         scope = ("이 객체와 이 요청자, GET 한 건에 한정된 판정이며 경로 전체의 통과가 아님",)
-    elif 200 <= status < 300 and exposed == owner_object:
-        if not _owner_view_corroborated(owner, cross):
+    elif 200 <= status < 300 and (
+        (evidence_mode == "json_object" and exposed == owner_object)
+        or (evidence_mode == "body_digest" and exposed is True)
+    ):
+        if evidence_mode == "json_object" and not _owner_view_corroborated(owner, cross):
             return "OWNER_VIEW_NOT_CORROBORATED"
-        verdict, code = Verdict.FAIL, "BOLA_CASE_READ_CONFIRMED"
+        verdict = Verdict.FAIL
+        code = (
+            "BOLA_CASE_FILE_READ_CONFIRMED"
+            if evidence_mode == "body_digest"
+            else "BOLA_CASE_READ_CONFIRMED"
+        )
         reason = "호스트가 신원을 확인한 비소유자 주체의 인증으로 소유자 객체가 반환됨."
         scope = ()
     else:

@@ -51,12 +51,12 @@ Collect in the same worker, in order, with no other HTTP request between them:
 1. `owner_baseline`: A's object with A's context.
 2. `requester_own_baseline`: B's object with B's context.
 3. `cross_user_read`: A's object with B's context.
-4. Optional control fetch by a third principal, to assess whether the object is public or shared.
+4. Anonymous control fetch: send one unauthenticated GET to A's exact URL (no `auth_context_id`, no cookie/auth header) in the same worker when approved, so host-attested read verification (`bola_read_attestation`) can confirm the route is not public (401/403). Keep `transaction_ids` to the 3 authenticated transactions `[owner_baseline, requester_own_baseline, cross_user_read]` — the verifier automatically reads the same worker's anonymous control capture.
 
 Change only the authentication principal and object ID; keep method, path, query names and order, body, and nonsecret headers identical. Preserve original transaction IDs in collection order and never mix in another worker's IDs.
 
 - `bola_plan` (when available) orders the comparison from distinct registered contexts and two observed object URLs for supported path or query ID cases. `bola_replay_plan` changes one identifier of a saved normal request; check its output against scope and approval before sending.
-- `bola_verify_case`: pass the IDs in original order (two baselines, the cross request, any control). Set `object_pointer` to the object identifier in the JSON response, use `body_digest` for supported file bodies, and give the ID position with `location` plus `name`, `pointer`, or `path_index`.
+- `bola_verify_case`: pass the 3 authenticated IDs in original order (`[owner_baseline, requester_own_baseline, cross_user_read]`). For JSON object responses that echo the requested object ID, use `evidence_mode: "json_object"` with `object_pointer` pointing to that ID. For sub-resource collection JSON responses whose body does not echo the requested path/query object ID (e.g., `/api/accounts/{id}/transactions`) or file bodies, use `evidence_mode: "body_digest"` (omit `object_pointer`) once both accounts have distinct non-empty baseline bodies. Always give the ID position with `location` plus `name`, `pointer`, or `path_index`.
 
 ## Request order for a change case
 
@@ -76,7 +76,7 @@ A change case runs only through `bola_observed_post_case` with an operator-bound
 
 | Verdict | Required evidence | When this harness can issue it |
 |---|---|---|
-| FAIL | Reliable evidence that B is not authorized for A's object, normal baselines for both accounts, a B-to-A request, actual exposure of A's object or a state change, and no evidence that refutes the finding. | Only from the verifier of an operator-configured observed POST case (below). |
+| FAIL | Reliable evidence that B is not authorized for A's object, normal baselines for both accounts, a B-to-A request, actual exposure of A's object or a state change, and no evidence that refutes the finding. | From the verifier of an operator-configured observed POST case, or from `bola_verify_case` on a GET read when host-attested read mode (`bola_read_attestation`) is enabled with distinct host-published principals and an unauthenticated 401/403 control capture. |
 | PASS | Within the observed scope of a planned case, B-to-A access was denied and the target object was neither exposed nor changed. | Same as FAIL. |
 | REVIEW | Evidence is missing or conflicting, or a request was blocked. Specify what evidence is missing. | All other cases. Generic stored HTTP captures cannot independently prove which principal sent each request, so generic read/write cases produce only REVIEW when the tool returns `AUTHENTICATION_UNVERIFIED`. Without operator-confirmed inventory, ownership and delegation are not registered with the verifier, so record the missing evidence and report REVIEW. |
 

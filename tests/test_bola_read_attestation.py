@@ -720,3 +720,24 @@ def test_bank_checklist_experiment_opts_in():
     )
     assert cfg.bola_read_attestation is True
     assert "bola_idor" in cfg.worker_profiles
+
+
+def test_body_digest_subresource_read_attests_fail_and_pass():
+    case_fail = Case(Bank(200), attestation=True)
+    case_fail.args.pop("object_pointer", None)
+    case_fail.args["evidence_mode"] = "body_digest"
+    finding_fail = case_fail.finding()
+    assert outcome(finding_fail) == ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")
+    assert finding_fail.collection["chain_evaluation"] == "BOLA_CASE_FILE_READ_CONFIRMED"
+    assert finding_fail.collection[ATTESTATION]["status"] == "attested"
+
+    case_pass = Case(Bank(403), attestation=True)
+    case_pass.args.pop("object_pointer", None)
+    case_pass.args["evidence_mode"] = "body_digest"
+    finding_pass = case_pass.finding()
+    assert outcome(finding_pass) == ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")
+    assert finding_pass.collection[ATTESTATION]["status"] == "attested"
+
+    # Checklist matrix attribution for BOLA_CASE_FILE_READ_CONFIRMED
+    file_result = bound(_bola(code="BOLA_CASE_FILE_READ_CONFIRMED"), titles=TITLES)
+    assert verifier_attributions(file_result, catalog(TITLES)) == {"v1": ("I-2",)}

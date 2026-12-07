@@ -1483,6 +1483,12 @@ def _finding(
     # The same holds for the probes: a WAF, an expired session, rate limiting or a failing
     # upstream (the gateway answers 502) on payload requests is not evidence of absence.
     probe_blocked = sorted({status for status in statuses[1:] if _blocked_status(status)})
+    probe_sql_error_4xx = _probe_sql_error_4xx(baseline_status, records)
+    empty_baseline = (
+        arguments["technique"] in {"boolean", "union", "auto"}
+        and 200 <= baseline_status < 300
+        and _empty_collection_baseline(records[0])
+    )
     if (
         result.report
         and result.report.get("success")
@@ -1490,6 +1496,8 @@ def _finding(
         and not heuristic
         and not baseline_blocked
         and not probe_blocked
+        and not probe_sql_error_4xx
+        and not empty_baseline
     ):
         return finding(
             Verdict.PASS,
@@ -1508,6 +1516,16 @@ def _finding(
             "scanner probes received HTTP "
             f"{', '.join(map(str, probe_blocked))}; a negative result with blocked, "
             "rate-limited or failing probe responses is not accepted"
+        )
+    if probe_sql_error_4xx:
+        reasons.append(
+            "scanner probes returned HTTP 4xx with a SQL query error indicator while the "
+            "baseline succeeded; a negative result is not accepted"
+        )
+    if empty_baseline:
+        reasons.append(
+            "the baseline response returned an empty JSON collection; differential SQLi "
+            "absence cannot be concluded without a non-empty baseline"
         )
     if heuristic:
         reasons.append("heuristic evidence suggested possible injection without confirmation")
@@ -1529,8 +1547,50 @@ def _finding(
     )
 
 
+_SQL_ERROR_4XX_RE = re.compile(
+    r"\b(?:sql_query_failed|sql\s*syntax|sql\s*error|sqlstate|sqlexception|"
+    r"syntax\s+error\s+at\s+or\s+near|unterminated\s+quoted\s+string|"
+    r"ora-\d{4,5}|pg_query|sqlite3?\.|mysql_|jdbc|hibernate|bad\s+sql\s+grammar)\b",
+    re.IGNORECASE,
+)
+
+
 def _blocked_status(status: int) -> bool:
     return status in _BLOCKED_STATUSES or status >= 500
+
+
+def _probe_sql_error_4xx(baseline_status: int, records: list[dict[str, Any]]) -> bool:
+    """True when a 2xx baseline is followed by a 4xx probe carrying a SQL error indicator."""
+    if not (200 <= baseline_status < 300):
+        return False
+    for record in records[1:]:
+        response = record.get("response") or {}
+        status = int(response.get("status", 0))
+        if not (400 <= status < 500):
+            continue
+        body = response.get("body")
+        text = body.get("text", "") if isinstance(body, dict) else ""
+        if isinstance(text, str) and _SQL_ERROR_4XX_RE.search(text):
+            return True
+    return False
+
+
+def _empty_collection_baseline(record: dict[str, Any]) -> bool:
+    """True when the baseline response is an empty JSON list or has only empty list fields."""
+    body = (record.get("response") or {}).get("body")
+    text = body.get("text", "") if isinstance(body, dict) else ""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return False
+    if isinstance(parsed, list):
+        return len(parsed) == 0
+    if isinstance(parsed, dict):
+        list_values = [v for v in parsed.values() if isinstance(v, list)]
+        return bool(list_values) and all(len(v) == 0 for v in list_values)
+    return False
 
 
 def _technique_in_scope(item: dict[str, Any], arguments: dict[str, Any]) -> bool:
