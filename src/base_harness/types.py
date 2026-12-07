@@ -634,7 +634,13 @@ def to_jsonable(value: Any) -> Any:
         if is_dataclass(value) and not isinstance(value, type):
             return {
                 item.name: to_jsonable(getattr(value, item.name))
-                for item in fields(value) if item.metadata.get("serialize", True)
+                for item in fields(value)
+                if item.metadata.get("serialize", True)
+                and not (
+                    # Additive opt-in fields stay out of published bytes while at their default.
+                    item.metadata.get("omit_default")
+                    and getattr(value, item.name) == item.default
+                )
             }
         if isinstance(value, Mapping):
             return {str(to_jsonable(key)): to_jsonable(item) for key, item in value.items()}
@@ -823,6 +829,9 @@ class RunConstraints:
     request_timeout_s: float | None = None
     finalize_reserve_s: float = 120.0
     max_permission_revisions: int = 1
+    # Opt-in round-level planner recovery; 0 (default) keeps fail-immediately behaviour and is
+    # left out of serialized constraints so existing report bytes stay unchanged.
+    max_consecutive_planner_errors: int = dc_field(default=0, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         positive_ints = (
@@ -873,6 +882,11 @@ class RunConstraints:
             1,
         ):
             raise ValueError("max_permission_revisions must be 0 or 1")
+        if (
+            type(self.max_consecutive_planner_errors) is not int
+            or not 0 <= self.max_consecutive_planner_errors <= 10
+        ):
+            raise ValueError("max_consecutive_planner_errors must be an integer in 0..10")
         raw_tools = self.planner_tools
         if not isinstance(raw_tools, (tuple, list)) or any(
             not isinstance(name, str) or not name.strip() for name in raw_tools
@@ -1873,6 +1887,7 @@ class EngineEventType(StrEnum):
     REVALIDATION_COMPLETED = "revalidation_completed"
     LATE_RESULT_DISCARDED = "late_result_discarded"
     PLANNER_ROUND_TIMEOUT = "planner_round_timeout"
+    PLANNER_ROUND_RETRY = "planner_round_retry"
 
 
 @dataclass(frozen=True, slots=True)

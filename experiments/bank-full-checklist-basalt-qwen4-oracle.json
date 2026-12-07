@@ -20,7 +20,8 @@
     "max_concurrency": 1,
     "max_no_progress_rounds": 10,
     "max_planner_steps_per_round": 6,
-    "max_planner_tool_calls_per_round": 4
+    "max_planner_tool_calls_per_round": 4,
+    "max_consecutive_planner_errors": 3
   },
   "loop": {
     "max_steps": 80,

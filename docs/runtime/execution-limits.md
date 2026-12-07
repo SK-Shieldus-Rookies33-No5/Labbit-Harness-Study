@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-12-02 15:34 KST (UTC+09:00)
+수정 일시: 2026-12-08 00:16 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -52,6 +52,7 @@
 | `planner_round_timeout_s` | 300 | 플래너 결정 1회의 한도 (`None` = 비활성) |
 | `request_timeout_s` | `None` | 모델 호출 1회의 추가 상한 (`None`이면 provider `timeout_s`만 적용) |
 | `finalize_reserve_s` | 120 | 최종 합성용으로 `max_run_seconds`에서 떼어 두는 시간 |
+| `max_consecutive_planner_errors` | 0 | 같은 라운드에서 연속으로 복구할 플래너 오류 수 (`0..10`, `0`이면 즉시 실패). 아래 "플래너 라운드 복구" 참고. 기본값 `0`은 직렬화한 제약에서 생략한다 |
 
 기본값 변경 기록: `max_run_seconds` 1800초는 이전에 시간 제한이 없던 라이브러리 호출자에게 새 동작이다. 30분을 넘는 실행은 `deadline_exceeded`로 끝난다. 무제한이 필요하면 `None`(실험 JSON은 `run_s: null`)을 쓴다. 플래너 라운드 상한 `max_planner_steps_per_round`·`max_planner_tool_calls_per_round`의 기본값은 예전 2/2에서 8/8로 바뀌었다. 2/2는 플래너 도구 사용을 사실상 막았다.
 
@@ -173,7 +174,9 @@
 
 **워커 `StopReason`** (루프 단위): `completed`, `max_steps`, `max_tool_calls`, `model_error`, `model_refused`, `model_exchange_capture_failed`, `output_truncated`, `timeout`.
 
-**이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
+**플래너 라운드 복구** (`engine/runtime.py`): `max_consecutive_planner_errors`가 양수일 때만 동작한다. 엔진은 플래너 스레드가 정상 반환한 오류(`outcome == "error"`) 중 `__cause__` 사슬 전체(순환이면 거부)에 재시도 가능한 `ModelError`가 있고 `XssWorkflowPlanError`·`PlannerRefusalError`·`PlannerRoundBudgetExhausted`·`ModelContextLimitError`·`DeadlineExceeded`가 하나도 없는 경우만 같은 `round_index`로 다시 시도한다. 버려진 스레드, 라운드·실행 마감, 취소, 모델 교환 기록 실패, 스키마 검증 오류는 이전처럼 바로 끝난다. 실패한 시도의 단계는 실행 예산에 남고 미완료 작업·라운드 수·`planner_round_started`는 늘지 않는다. 대기 시간은 `min(15 × 2^(n-1), 60)`초이며 폴링 간격마다 취소를 확인한다. 남은 작업 시간이 대기 시간 + 1초보다 짧으면 기다리지 않고 `failed`/`planner_error`로 끝난다. 대기 뒤 라운드 예산·마감 검사를 다시 통과해야 `planner_round_retry`(`round_index`, `attempt`, `cooldown_s`, 300자로 자른 `error`)를 기록하고 다시 호출한다. 결정이 접수되면 연속 횟수를 0으로 되돌린다. 한도만큼 복구한 뒤 다시 실패하면 `failed`/`planner_error`이며 `error`에 연속 복구 횟수를 적는다.
+
+**이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `planner_round_retry`(위 플래너 라운드 복구), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
 
 **CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 

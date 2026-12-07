@@ -71,16 +71,20 @@ from base_harness.coverage import (
 from base_harness.coverage import scope_hash as coverage_scope_hash
 from base_harness.deadline import (
     ABANDON_GRACE_SECONDS,
+    MIN_PHASE_SECONDS,
     Clock,
     Deadline,
     DeadlineExceeded,
     deadline_scope,
 )
 from base_harness.errors import (
+    ModelContextLimitError,
+    ModelError,
     ModelExchangeCaptureError,
     PermissionDenialCode,
     PermissionRequestDenied,
     PlannerError,
+    PlannerRefusalError,
     PlannerRoundBudgetExhausted,
     XssWorkflowPlanError,
 )
@@ -156,6 +160,45 @@ def _expired_at(deadline: Deadline, returned_at: float) -> bool:
 
 
 _POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
+_PLANNER_RETRY_BASE_S = 15.0  # first recovery cooldown; doubles per consecutive failure
+_PLANNER_RETRY_MAX_S = 60.0
+_PLANNER_RETRY_ERROR_CHARS = 300
+# Cooldown slice sleeper; tests replace it (module attribute or engine argument) to run fast.
+_cooldown_sleep: Callable[[float], None] = time.sleep
+# Any of these anywhere in the cause chain keeps a planner failure terminal.
+_TERMINAL_PLANNER_CAUSES = (
+    XssWorkflowPlanError,
+    PlannerRefusalError,
+    PlannerRoundBudgetExhausted,
+    ModelContextLimitError,
+    DeadlineExceeded,
+)
+
+
+def _recoverable_planner_error(payload: object) -> bool:
+    """Fail closed: true only for a transient model failure with no terminal cause.
+
+    Walks the whole `__cause__` chain. A cycle, a terminal cause, or the absence of a
+    `ModelError` marked retryable (schema/validation errors, length, input too large,
+    foreign exceptions) keeps the failure terminal.
+    """
+    if not isinstance(payload, BaseException) or isinstance(payload, XssWorkflowPlanError):
+        return False
+    seen: set[int] = set()
+    retryable = False
+    exc: BaseException | None = payload
+    while exc is not None:
+        if id(exc) in seen:
+            return False
+        seen.add(id(exc))
+        if isinstance(exc, _TERMINAL_PLANNER_CAUSES):
+            return False
+        if isinstance(exc, ModelError) and exc.retryable is True:
+            retryable = True
+        exc = exc.__cause__
+    return retryable
+
+
 _MAX_PREREQUISITE_OUTPUT_CHARS = 4096
 _PREREQUISITE_TRUNCATED_SUFFIX = "\n...[truncated]"
 
@@ -296,7 +339,10 @@ class ExplorationEngine:
         contract_runner: ContractRunner | None = None,
         assurance_policy: AssurancePolicy | None = None,
         checklist: Mapping[str, Any] | None = None,
+        cooldown_sleep: Callable[[float], None] | None = None,
     ) -> None:
+        # Planner-recovery cooldown sleeper; None uses the module default at call time.
+        self._sleep_override = cooldown_sleep
         # Bound checklist PDF (provenance and row index), published with the result as is. The
         # engine never reads it: it adds no rule, receipt or completion condition.
         self._checklist = checklist
@@ -320,6 +366,9 @@ class ExplorationEngine:
         self._document_reader = document_reader
         self._permission_approval_mode = permission_approval_mode
         self._clock = clock
+
+    def _cooldown_sleep(self, seconds: float) -> None:
+        (self._sleep_override or _cooldown_sleep)(seconds)
 
     def _timestamp(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
@@ -631,169 +680,245 @@ class ExplorationEngine:
                 self._model_capture.prepare()
             except ModelExchangeCaptureError:
                 capture_failed()
+        consecutive_planner_errors = 0
         rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
         for round_index in rounds:
-            if capture_failed():
-                break
-            if token.is_cancelled():
-                handle_cancel()
-                break
-            if work_deadline.insufficient():
-                final_reason = EngineStopReason.DEADLINE_EXCEEDED
-                final_error = f"time budget exhausted before planner round {round_index}"
-                acc.add_incomplete(
-                    f"planner-round-{round_index}", round_index, "timeout", final_error
-                )
-                break
-
-            rem_intents = (
-                constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
-            )
-            rem_steps = work_step_limit - acc.steps_used - acc.reserved_steps
-            rem_tools = (
-                constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
-            )
-            if rem_intents <= 0:
-                final_reason = EngineStopReason.MAX_TOTAL_INTENTS
-                break
-            if rem_steps <= 0:
-                final_reason = EngineStopReason.MAX_TOTAL_STEPS
-                break
-            if rem_tools <= 0 and acc.tool_calls_used > 0:
-                final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
-                break
-
-            rounds_started += 1
-            emit(
-                EngineEventType.PLANNER_ROUND_STARTED,
-                round_index=round_index,
-                remaining_intents=rem_intents,
-                remaining_steps=rem_steps,
-                remaining_tool_calls=rem_tools,
-            )
-            current_state = acc.build_state()
-            sink = _PlannerEventAdapter(emit, round_index)
-            round_spec = replace(
-                objective_spec,
-                constraints=replace(
-                    constraints,
-                    max_planner_steps_per_round=min(
-                        constraints.max_planner_steps_per_round, rem_steps
-                    ),
-                    max_planner_tool_calls_per_round=min(
-                        constraints.max_planner_tool_calls_per_round, rem_tools
-                    ),
-                ),
-            )
-            # Advertise the normal planner cost. A decision-validation retry is charged before
-            # intent fitting, so the effective worker plan still respects the shared budget.
-            planner_max_steps = (
-                round_spec.constraints.max_planner_steps_per_round
-                if constraints.planner_tools
-                else 1
-            )
-            planner_max_tools = (
-                round_spec.constraints.max_planner_tool_calls_per_round
-                if constraints.planner_tools
-                else 0
-            )
-            round_deadline = work_deadline.child(
-                constraints.planner_round_timeout_s, label="planner_round"
-            )
-            decide = partial(
-                self._planner.decide, round_spec, current_state,
-                remaining_intents=rem_intents,
-                remaining_steps=max(0, rem_steps - planner_max_steps),
-                remaining_tool_calls=max(0, rem_tools - planner_max_tools),
-                executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
-            )
-
-            outcome, payload, returned_at = self._call_bounded(decide, round_deadline, token)
-            cost = sink.close()
-            exhaustion = payload.__cause__ if type(payload) is PlannerError else payload
-            if outcome == "ok":
-                cost = (payload.planner_steps, payload.planner_tool_calls)
-            elif isinstance(exhaustion, PlannerRoundBudgetExhausted):
-                cost = (exhaustion.steps, exhaustion.tool_calls)
-            acc.record_planner_cost(*cost)
-            if capture_failed():
-                break
-            round_expired = _expired_at(round_deadline, returned_at)
-            whole_run = _expired_at(work_deadline, returned_at)
-            if outcome != "ok" or (round_expired and not token.is_cancelled()):
+            # A recoverable planner error retries the same round after a cooldown (bounded by
+            # max_consecutive_planner_errors); every other path leaves this loop to stop the run.
+            planner_retry: dict[str, Any] | None = None
+            round_decided = False
+            while True:
+                if capture_failed():
+                    break
                 if token.is_cancelled():
                     handle_cancel()
                     break
-                timed_out_round = outcome == "timeout" or (
-                    isinstance(payload, DeadlineExceeded)
-                    or round_expired
-                    or whole_run
-                )
-                if timed_out_round:
-                    round_expired = outcome == "timeout" or round_expired
+                if work_deadline.insufficient():
                     final_reason = EngineStopReason.DEADLINE_EXCEEDED
-                    if whole_run:
-                        detail = "run time budget exhausted"
-                    elif round_expired:
-                        detail = f"round timeout ({constraints.planner_round_timeout_s:g}s)"
-                    else:  # a model call refused to start/retry: the round time is not used up
-                        detail = f"time budget refused the model call ({payload})"
-                    final_error = f"planner round {round_index} stopped: {detail}"
+                    final_error = f"time budget exhausted before planner round {round_index}"
                     acc.add_incomplete(
-                        f"planner-round-{round_index}",
-                        round_index,
-                        "timeout" if whole_run else "round_timeout",
-                        final_error,
-                    )
-                    emit(
-                        EngineEventType.PLANNER_ROUND_TIMEOUT,
-                        round_index=round_index,
-                        reason="run_deadline" if whole_run else "round_timeout",
-                        abandoned=outcome == "timeout",
+                        f"planner-round-{round_index}", round_index, "timeout", final_error
                     )
                     break
-                if isinstance(payload, XssWorkflowPlanError):
-                    final_status = RunLifecycleStatus.COMPLETED
-                    final_reason = EngineStopReason.XSS_REVIEW
-                    acc.add_incomplete(
-                        f"planner-round-{round_index}", round_index,
-                        "xss_workflow_plan", str(payload),
+
+                rem_intents = (
+                    constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
+                )
+                rem_steps = work_step_limit - acc.steps_used - acc.reserved_steps
+                rem_tools = (
+                    constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
+                )
+                if rem_intents <= 0:
+                    final_reason = EngineStopReason.MAX_TOTAL_INTENTS
+                    break
+                if rem_steps <= 0:
+                    final_reason = EngineStopReason.MAX_TOTAL_STEPS
+                    break
+                if rem_tools <= 0 and acc.tool_calls_used > 0:
+                    final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
+                    break
+
+                if planner_retry is None:
+                    rounds_started += 1
+                    emit(
+                        EngineEventType.PLANNER_ROUND_STARTED,
+                        round_index=round_index,
+                        remaining_intents=rem_intents,
+                        remaining_steps=rem_steps,
+                        remaining_tool_calls=rem_tools,
                     )
-                    notify_state()
-                else:
-                    if isinstance(exhaustion, PlannerRoundBudgetExhausted):
-                        final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
+                current_state = acc.build_state()
+                sink = _PlannerEventAdapter(emit, round_index)
+                round_spec = replace(
+                    objective_spec,
+                    constraints=replace(
+                        constraints,
+                        max_planner_steps_per_round=min(
+                            constraints.max_planner_steps_per_round, rem_steps
+                        ),
+                        max_planner_tool_calls_per_round=min(
+                            constraints.max_planner_tool_calls_per_round, rem_tools
+                        ),
+                    ),
+                )
+                # Advertise the normal planner cost. A decision-validation retry is charged before
+                # intent fitting, so the effective worker plan still respects the shared budget.
+                planner_max_steps = (
+                    round_spec.constraints.max_planner_steps_per_round
+                    if constraints.planner_tools
+                    else 1
+                )
+                planner_max_tools = (
+                    round_spec.constraints.max_planner_tool_calls_per_round
+                    if constraints.planner_tools
+                    else 0
+                )
+                round_deadline = work_deadline.child(
+                    constraints.planner_round_timeout_s, label="planner_round"
+                )
+                decide = partial(
+                    self._planner.decide, round_spec, current_state,
+                    remaining_intents=rem_intents,
+                    remaining_steps=max(0, rem_steps - planner_max_steps),
+                    remaining_tool_calls=max(0, rem_tools - planner_max_tools),
+                    executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
+                )
+
+                if planner_retry is not None:
+                    # Emitted only once the cooldown and every re-entry check have passed.
+                    emit(
+                        EngineEventType.PLANNER_ROUND_RETRY,
+                        round_index=round_index,
+                        **planner_retry,
+                    )
+                outcome, payload, returned_at = self._call_bounded(decide, round_deadline, token)
+                cost = sink.close()
+                exhaustion = payload.__cause__ if type(payload) is PlannerError else payload
+                if outcome == "ok":
+                    cost = (payload.planner_steps, payload.planner_tool_calls)
+                elif isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                    cost = (exhaustion.steps, exhaustion.tool_calls)
+                acc.record_planner_cost(*cost)
+                if capture_failed():
+                    break
+                round_expired = _expired_at(round_deadline, returned_at)
+                whole_run = _expired_at(work_deadline, returned_at)
+                if outcome != "ok" or (round_expired and not token.is_cancelled()):
+                    if token.is_cancelled():
+                        handle_cancel()
+                        break
+                    timed_out_round = outcome == "timeout" or (
+                        isinstance(payload, DeadlineExceeded)
+                        or round_expired
+                        or whole_run
+                    )
+                    if timed_out_round:
+                        round_expired = outcome == "timeout" or round_expired
+                        final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                        if whole_run:
+                            detail = "run time budget exhausted"
+                        elif round_expired:
+                            detail = f"round timeout ({constraints.planner_round_timeout_s:g}s)"
+                        else:  # a model call refused to start/retry: the round time is not used up
+                            detail = f"time budget refused the model call ({payload})"
+                        final_error = f"planner round {round_index} stopped: {detail}"
                         acc.add_incomplete(
-                            f"planner-round-{round_index}", round_index, "budget",
-                            f"{exhaustion.steps} planner steps, "
-                            f"{exhaustion.tool_calls} tool calls; {payload}",
+                            f"planner-round-{round_index}",
+                            round_index,
+                            "timeout" if whole_run else "round_timeout",
+                            final_error,
                         )
-                        configured_limit = constraints.max_planner_steps_per_round
-                        effective_limit = round_spec.constraints.max_planner_steps_per_round
-                        planner_failure = PlannerRoundFailure(
+                        emit(
+                            EngineEventType.PLANNER_ROUND_TIMEOUT,
                             round_index=round_index,
-                            configured_limit=configured_limit,
-                            effective_limit=effective_limit,
-                            attempt_limit=exhaustion.attempt_limit,
-                            limited_by=(
-                                PlannerRoundLimitSource.ROUND
-                                if effective_limit == configured_limit
-                                else PlannerRoundLimitSource.REMAINING_RUN_STEPS
-                            ),
+                            reason="run_deadline" if whole_run else "round_timeout",
+                            abandoned=outcome == "timeout",
+                        )
+                        break
+                    if (
+                        outcome == "error"
+                        and constraints.max_consecutive_planner_errors > 0
+                        and not whole_run
+                        and not round_expired
+                        and not token.is_cancelled()
+                        and _recoverable_planner_error(payload)
+                    ):
+                        if capture_failed():
+                            break
+                        error_text = str(payload) or type(payload).__name__
+                        if (
+                            consecutive_planner_errors
+                            >= constraints.max_consecutive_planner_errors
+                        ):
+                            final_status = RunLifecycleStatus.FAILED
+                            final_reason = EngineStopReason.PLANNER_ERROR
+                            final_error = (
+                                f"{error_text} (planner round {round_index} still failing after "
+                                f"{consecutive_planner_errors} consecutive recovery attempts)"
+                            )
+                            break
+                        consecutive_planner_errors += 1
+                        cooldown_s = min(
+                            _PLANNER_RETRY_BASE_S * (2 ** (consecutive_planner_errors - 1)),
+                            _PLANNER_RETRY_MAX_S,
+                        )
+                        remaining = work_deadline.remaining()
+                        if remaining is not None and remaining < cooldown_s + MIN_PHASE_SECONDS:
+                            final_status = RunLifecycleStatus.FAILED
+                            final_reason = EngineStopReason.PLANNER_ERROR
+                            final_error = (
+                                f"{error_text} (recovery cooldown {cooldown_s:g}s exceeds the "
+                                f"remaining run time)"
+                            )
+                            break
+                        waited = 0.0
+                        interrupted = False
+                        while waited < cooldown_s:
+                            if token.is_cancelled():
+                                handle_cancel()
+                                interrupted = True
+                                break
+                            if capture_failed():
+                                interrupted = True
+                                break
+                            slice_s = min(_POLL_S, cooldown_s - waited)
+                            self._cooldown_sleep(slice_s)
+                            waited += slice_s
+                        if interrupted:
+                            break
+                        planner_retry = {
+                            "attempt": consecutive_planner_errors,
+                            "cooldown_s": cooldown_s,
+                            "error": error_text[:_PLANNER_RETRY_ERROR_CHARS],
+                        }
+                        continue
+                    if isinstance(payload, XssWorkflowPlanError):
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.XSS_REVIEW
+                        acc.add_incomplete(
+                            f"planner-round-{round_index}", round_index,
+                            "xss_workflow_plan", str(payload),
                         )
                         notify_state()
                     else:
-                        final_status = RunLifecycleStatus.FAILED
-                        final_reason = EngineStopReason.PLANNER_ERROR
-                        final_error = str(payload) or type(payload).__name__
-                break
-            decision = payload
-            if self._model_capture is not None:
-                try:
-                    self._model_capture.accept_decision(decision)
-                except ModelExchangeCaptureError:
-                    capture_failed()
+                        if isinstance(exhaustion, PlannerRoundBudgetExhausted):
+                            final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
+                            acc.add_incomplete(
+                                f"planner-round-{round_index}", round_index, "budget",
+                                f"{exhaustion.steps} planner steps, "
+                                f"{exhaustion.tool_calls} tool calls; {payload}",
+                            )
+                            configured_limit = constraints.max_planner_steps_per_round
+                            effective_limit = round_spec.constraints.max_planner_steps_per_round
+                            planner_failure = PlannerRoundFailure(
+                                round_index=round_index,
+                                configured_limit=configured_limit,
+                                effective_limit=effective_limit,
+                                attempt_limit=exhaustion.attempt_limit,
+                                limited_by=(
+                                    PlannerRoundLimitSource.ROUND
+                                    if effective_limit == configured_limit
+                                    else PlannerRoundLimitSource.REMAINING_RUN_STEPS
+                                ),
+                            )
+                            notify_state()
+                        else:
+                            final_status = RunLifecycleStatus.FAILED
+                            final_reason = EngineStopReason.PLANNER_ERROR
+                            final_error = str(payload) or type(payload).__name__
                     break
+                decision = payload
+                if self._model_capture is not None:
+                    try:
+                        self._model_capture.accept_decision(decision)
+                    except ModelExchangeCaptureError:
+                        capture_failed()
+                        break
+                consecutive_planner_errors = 0
+                round_decided = True
+                break
+            if not round_decided:
+                break
 
             decision = replace(decision, round_index=round_index)
             acc.round_index = round_index

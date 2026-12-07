@@ -428,6 +428,9 @@ class ExperimentConfig:
             "finalize_reserve_s",
         ):
             c.pop(key)
+        # Opt-in recovery: the default 0 is left out so existing serializations stay unchanged.
+        if not c["max_consecutive_planner_errors"]:
+            c.pop("max_consecutive_planner_errors")
         target = {
             "base_url": self.target.base_url,
             "allowed_hosts": list(self.target.allowed_hosts),
@@ -662,6 +665,7 @@ _BUDGET_RANGES: dict[str, tuple[int, int | None]] = {
     "max_planner_steps_per_round": (1, 100),
     "max_planner_tool_calls_per_round": (0, 100),
     "max_permission_revisions": (0, 1),
+    "max_consecutive_planner_errors": (0, 10),
 }
 _TIME_FIELDS: dict[str, str] = {  # timeouts JSON 키 -> RunConstraints 필드 (모두 초)
     "run_s": "max_run_seconds",
