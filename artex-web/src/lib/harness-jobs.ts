@@ -153,6 +153,41 @@ export interface HarnessCoverageChecks {
 }
 
 /** 커버리지 선언 중 편집 시트가 표시하는 점검(`bola`)을 뺀 나머지가 있는지. */
+export interface HarnessVerificationOptions {
+  bola_read_attestation?: boolean;
+  archive_coverage_report?: boolean;
+  frontier_coverage_gate?: { max_stagnant_rounds: number; top_k: number } | null;
+}
+
+function declaredMethods(value: unknown): string {
+  const methods = (value as { methods?: unknown } | null)?.methods;
+  return Array.isArray(methods) && methods.length > 0 && methods.every((m) => typeof m === "string")
+    ? methods.join("/")
+    : "GET";
+}
+
+/**
+ * 작업이 켠 호스트 검증 옵션의 표시 문구. 판정 등급(specialist_verifier·host_contract)에 영향을 주는
+ * 선언만 나열하고, 꺼진 옵션은 표시하지 않는다.
+ */
+export function verificationOptionLabels(
+  job: Pick<HarnessJobSummary, "private_tools" | "verification_options" | "llm_admission">,
+): string[] {
+  const labels: string[] = [];
+  const tools = job.private_tools ?? {};
+  if ("sqlmap_sqli_scan" in tools) labels.push(`sqlmap_sqli_scan (${declaredMethods(tools.sqlmap_sqli_scan)})`);
+  if ("pentest_oracle" in tools) labels.push(`pentest_oracle (${declaredMethods(tools.pentest_oracle)})`);
+  const options = job.verification_options;
+  if (options?.bola_read_attestation === true) labels.push("BOLA 읽기 호스트 증명 (bola_read_attestation)");
+  if (options?.archive_coverage_report === true) labels.push("보관본 커버리지 보고 (archive_coverage_report)");
+  const gate = options?.frontier_coverage_gate;
+  if (gate) {
+    labels.push(`프런티어 커버리지 게이트 (정체 ${gate.max_stagnant_rounds}라운드, top_k ${gate.top_k})`);
+  }
+  if (typeof job.llm_admission === "string" && job.llm_admission) labels.push(`LLM 판정 수용: ${job.llm_admission}`);
+  return labels;
+}
+
 export function hasUndisplayedCoverage(job: { coverage_checks?: HarnessCoverageChecks | null } | undefined): boolean {
   const checks = job?.coverage_checks;
   return Boolean(checks) && Object.keys(checks as object).some((key) => key !== "bola");
@@ -226,6 +261,10 @@ export interface HarnessJobSummary {
     external_static_origins: string[];
   } | null;
   private_tools: Record<string, unknown> | null;
+  /** 실험 파일의 opt-in 검증 스위치. 읽기 전용 표시이며 편집 저장 때 보내지 않는다. */
+  verification_options?: HarnessVerificationOptions | null;
+  /** 호스트 검증기가 확인하지 않은 모델 판정의 수용 방식(admit/review_only). */
+  llm_admission?: string;
   /** 저장본과 현재 제공자 카탈로그에서 서버가 계산한 편집 가능 여부. */
   edit_guards?: HarnessJobEditGuards;
 }

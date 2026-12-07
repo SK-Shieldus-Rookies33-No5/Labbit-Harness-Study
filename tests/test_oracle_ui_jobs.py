@@ -89,6 +89,34 @@ def test_an_unrelated_edit_keeps_the_declaration_and_its_admission_mode(tmp_path
         assert _stored(tmp_path, "j")["private_tools"] == declared["private_tools"]
 
 
+def test_verification_options_are_shown_read_only_and_survive_an_unrelated_edit(
+    tmp_path: Path,
+) -> None:
+    # The Artex job panel shows these switches; only the experiment file sets them.
+    options = {
+        "bola_read_attestation": True,
+        "archive_coverage_report": {"enabled": True},
+        "frontier_coverage_gate": {"enabled": True, "max_stagnant_rounds": 3, "top_k": 7},
+    }
+    _output_fixture(tmp_path, "on", None, **options)
+    _output_fixture(tmp_path, "off", None)
+    with _server(tmp_path) as (_svc, srv):
+        assert _get(srv, "on")["verification_options"] == {
+            "bola_read_attestation": True,
+            "archive_coverage_report": True,
+            "frontier_coverage_gate": {"max_stagnant_rounds": 3, "top_k": 7},
+        }
+        assert _get(srv, "off")["verification_options"] == {
+            "bola_read_attestation": False,
+            "archive_coverage_report": False,
+            "frontier_coverage_gate": None,
+        }
+        status, out = _put(srv, "on", _sheet_edit(tmp_path, _get(srv, "on")))
+        assert status == 200, out
+        stored = _stored(tmp_path, "on")
+        assert {key: stored.get(key) for key in options} == options
+
+
 def test_a_request_cannot_declare_the_oracle(tmp_path: Path) -> None:
     python = fake_interpreter(tmp_path)
     path = _output_fixture(tmp_path, "plain", None)

@@ -904,6 +904,19 @@ def public_job_summary(
         ),
         "file_download": eff.get("file_download"),
         "xss_browser": eff.get("xss_browser"),
+        # Read-only opt-in verification switches of the experiment file (shown, never edited here).
+        "verification_options": {
+            "bola_read_attestation": cfg.bola_read_attestation,
+            "archive_coverage_report": cfg.archive_coverage_report,
+            "frontier_coverage_gate": (
+                {
+                    "max_stagnant_rounds": cfg.frontier_coverage_gate.max_stagnant_rounds,
+                    "top_k": cfg.frontier_coverage_gate.top_k,
+                }
+                if cfg.frontier_coverage_gate is not None
+                else None
+            ),
+        },
         "private_tools": (
             {
                 **(
@@ -1583,6 +1596,11 @@ def _save_job_locked(
     # cannot vouch for never reaches this line: `_enforce_edit_guards` refused it above.
     if not create_only and "checklist_pdf" in stored:
         doc["checklist_pdf"] = stored["checklist_pdf"]
+    # Opt-in verification switches are shown read-only (`verification_options`) and not in
+    # allowed_top. An unrelated edit keeps them as written instead of silently turning them off.
+    for key in ("bola_read_attestation", "archive_coverage_report", "frontier_coverage_gate"):
+        if not create_only and key in stored:
+            doc[key] = stored[key]
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
         relpath = _resolve_ui_provider_relpath(

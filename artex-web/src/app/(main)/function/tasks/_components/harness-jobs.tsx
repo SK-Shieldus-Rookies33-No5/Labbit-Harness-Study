@@ -46,6 +46,7 @@ import {
   remainingRunSeconds,
   resetForExplicitNewRun,
   type StartFlowState,
+  verificationOptionLabels,
 } from "@/lib/harness-jobs";
 import { workerScopeDisplay, xssCredentialsAvailable } from "@/lib/scan-profiles";
 import { parseWorkerProfileList, type WorkerProfile } from "@/lib/worker-profiles";
@@ -553,6 +554,18 @@ export function HarnessJobsPanel({
                       <div className="sm:col-span-2">
                         <dt className="inline font-medium">프로필 오버라이드: </dt>
                         <dd className="inline font-mono">{profileOverrideSummary(selectedJob)}</dd>
+                      </div>
+                    )}
+                    {verificationOptionLabels(selectedJob).length > 0 && (
+                      <div className="sm:col-span-2">
+                        <dt className="inline font-medium">검증 옵션: </dt>
+                        <dd className="inline-flex flex-wrap gap-1 align-middle">
+                          {verificationOptionLabels(selectedJob).map((label) => (
+                            <Badge key={label} variant="outline" className="font-normal">
+                              {label}
+                            </Badge>
+                          ))}
+                        </dd>
                       </div>
                     )}
                     {selectedJob.auth_header && (

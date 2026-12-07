@@ -22,6 +22,7 @@ import {
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
+  verificationOptionLabels,
 } from "./harness-jobs.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -483,6 +484,29 @@ test("invalid definition diagnostics are parsed defensively", () => {
     [{ job_id: "historic", error: "$.worker_profiles: must include file_download_proof" }],
   );
 });
+
+test("verification option labels list only the switches a job turned on", () => {
+  assert.deepEqual(verificationOptionLabels({ private_tools: null, verification_options: null }), []);
+  assert.deepEqual(
+    verificationOptionLabels({
+      private_tools: { sqlmap_sqli_scan: { methods: ["GET", "POST"] }, pentest_oracle: { methods: ["POST"] } },
+      verification_options: {
+        bola_read_attestation: true,
+        archive_coverage_report: false,
+        frontier_coverage_gate: { max_stagnant_rounds: 3, top_k: 7 },
+      },
+      llm_admission: "review_only",
+    }),
+    [
+      "sqlmap_sqli_scan (GET/POST)",
+      "pentest_oracle (POST)",
+      "BOLA 읽기 호스트 증명 (bola_read_attestation)",
+      "프런티어 커버리지 게이트 (정체 3라운드, top_k 7)",
+      "LLM 판정 수용: review_only",
+    ],
+  );
+});
+
 test("a published revision keeps its JSON for the unified report view", () => {
   const report = {
     run_id: "run-1",
