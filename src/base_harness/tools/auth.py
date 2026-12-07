@@ -796,6 +796,36 @@ class AuthContextStore:
         with self._lock:
             return self._get(context_id).observed_principal_id
 
+    def host_verified_principal(self, context_id: str) -> str:
+        """Identity the host itself observed and published for a login context, or "".
+
+        Nonempty only for a context that `browser_login` bound to one run account and whose
+        identity GET `auth_context_handoff` published: the account still maps to this context,
+        the context was not invalidated, no revalidation is pending, and the published
+        principal is still bound to this account alone. The lease may have run out since:
+        `inject` refuses every non-identity request of an expired lease, so a stored request
+        of this context was sent while it held, and a context never changes its principal.
+
+        This is the token's observed identity. It is no operator roster and no ownership
+        statement; callers that need either must not read it as one.
+        """
+        with self._lock:
+            context = self._get(context_id)
+            principal = context.observed_principal_id
+            if (
+                not context.account_id or not context.run_id or context.invalidated
+                or context.revalidation_pending or not principal
+                or not context.verified_identity_proof_id
+                or self._account_contexts.get(
+                    (context.run_id, context.origin, context.account_id)
+                ) != context_id
+                or self._principal_accounts.get(
+                    (context.run_id, context.origin, principal)
+                ) != context.account_id
+            ):
+                return ""
+            return principal
+
     def distinct(self, left: str, right: str) -> bool:
         return self.credential_relation(left, right) == "distinct"
 

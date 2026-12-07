@@ -49,6 +49,7 @@ from base_harness.types import (
     ToolSpec,
     ToolStatus,
     Verdict,
+    VerifiedBolaReadExecution,
     VerifiedFileDownloadExecution,
     VerifiedSqliExecution,
     VerifiedXssExecution,
@@ -65,6 +66,10 @@ from base_harness.worker_profiles import HOST_VERIFIER_TOOLS
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
 _MAX_REACTIVE_COMPACTIONS_PER_RUN = 3
+_BOLA_READ_OUTCOMES = frozenset({
+    (Verdict.FAIL, "BOLA_CASE_READ_CONFIRMED"),
+    (Verdict.PASS, "BOLA_CASE_DENIED_IN_SCOPE"),
+})
 _SQLI_CLOSING_OUTCOMES = frozenset({
     (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE"),
     (Verdict.FAIL, "SQLI_REPRODUCED_ERROR_CONTROL"),
@@ -167,6 +172,7 @@ class _RunState:
     verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
     verified_sqli_executions: list[VerifiedSqliExecution] = field(default_factory=list)
     attested_sqli_reviews: list[AttestedSqliReview] = field(default_factory=list)
+    verified_bola_read_executions: list[VerifiedBolaReadExecution] = field(default_factory=list)
     host_attestations: list[HostVerifierAttestation] = field(default_factory=list)
     assessments: list[FindingAssessment] = field(default_factory=list)
     verified_file_download_executions: list[VerifiedFileDownloadExecution] = field(
@@ -210,6 +216,7 @@ class AgentLoop:
         trusted_file_download_verifiers: bool = False,
         trusted_sqli_verifier: ToolSpec | None = None,
         trusted_host_verifiers: Mapping[str, ToolSpec] | None = None,
+        trusted_bola_read_verifier: ToolSpec | None = None,
         host_run_id: str = "",
         enable_budget_warnings: bool = False,
         enable_wrapup: bool = False,
@@ -240,6 +247,9 @@ class AgentLoop:
         # run (identity), and the engine run the worker belongs to.
         self._trusted_host_verifiers: Mapping[str, ToolSpec] = dict(trusted_host_verifiers or {})
         self._host_run_id = host_run_id
+        # The exact bola_verify_case spec of a run with `bola_read_attestation` (identity);
+        # None in every other run, where that tool never returns PASS/FAIL.
+        self._trusted_bola_read_verifier = trusted_bola_read_verifier
         self._enable_budget_warnings = enable_budget_warnings
         self._enable_wrapup = enable_wrapup
 
@@ -858,6 +868,8 @@ class AgentLoop:
                 attested = self._attest_sqli(state, call, result, finding) or attested
             if self._trusted_host_verifiers:
                 attested = self._attest_host_verifier(state, call, result, finding) or attested
+            if self._trusted_bola_read_verifier is not None:
+                attested = self._attest_bola_read(state, call, result, finding) or attested
             published = finding
             if self._assurance_policy is not None:
                 # The worker's finding stays the private settlement input. The event carries the
@@ -982,6 +994,65 @@ class AgentLoop:
             )
             return True
         return False
+
+    def _attest_bola_read(
+        self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> bool:
+        """Record an attested GET read PASS/FAIL of the trusted bola_verify_case spec.
+
+        Only the spec object built for this run counts, called for a read case, with a
+        successful, complete, non-synthetic result that carries exactly this one finding. The
+        finding must state its own attestation, cite exactly the three transactions of the
+        call in order, and each of them must be an HTTP capture this worker made itself. The
+        outcome is read from the finding the handler returned and compared with the output."""
+        args = call.arguments
+        if (
+            result.dispatched_spec is not self._trusted_bola_read_verifier
+            or call.name != "bola_verify_case"
+            or not isinstance(args, dict)
+            or args.get("operation") != "read"
+            or result.call_id != call.id
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or result.truncated
+            or len(result.findings) != 1
+            or finding.check != "bola"
+            or finding.verdict not in (Verdict.PASS, Verdict.FAIL)
+            or (finding.verdict, finding.reason_code) not in _BOLA_READ_OUTCOMES
+            or finding.missing_evidence
+            or ((finding.collection or {}).get("read_attestation") or {}).get("status")
+            != "attested"
+        ):
+            return False
+        ids = args.get("transaction_ids")
+        if (
+            not isinstance(ids, list)
+            or len(ids) != 3
+            or len(set(ids)) != 3
+            or any(not isinstance(value, str) for value in ids)
+            or any(
+                state.evidence_tool_names.get(value) not in {"http_request", "http_send"}
+                for value in ids
+            )
+            or [ref.call_id for ref in finding.evidence] != ids
+        ):
+            return False
+        try:
+            if json.loads(result.content) != json.loads(json.dumps(asdict(finding))):
+                return False
+        except (TypeError, ValueError):
+            return False
+        state.verified_bola_read_executions.append(
+            VerifiedBolaReadExecution(
+                verifier_call_id=call.id,
+                finding_index=len(state.findings),
+                verdict=finding.verdict,
+                reason_code=finding.reason_code,
+                evidence_call_ids=tuple(ids),
+            )
+        )
+        return True
 
     def _attest_host_verifier(
         self, state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
@@ -1224,6 +1295,7 @@ class AgentLoop:
             verified_file_download_executions=tuple(state.verified_file_download_executions),
             verified_sqli_executions=tuple(state.verified_sqli_executions),
             attested_sqli_reviews=tuple(state.attested_sqli_reviews),
+            verified_bola_read_executions=tuple(state.verified_bola_read_executions),
             host_attestations=tuple(state.host_attestations),
             assessments=tuple(state.assessments),
         )

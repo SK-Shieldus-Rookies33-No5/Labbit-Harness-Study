@@ -329,6 +329,9 @@ class ExperimentConfig:
     # How a finding no host verifier attested is admitted (verdict tiers). `None`: not stated
     # in the JSON or on the command line, which is "admit" and is refused with pentest_oracle.
     llm_admission_declared: str | None = dataclasses.field(default=None, kw_only=True)
+    # Opt-in: bola_verify_case may decide a GET read case PASS/FAIL from host-verified login
+    # principals (`$.bola_read_attestation`). Off keeps every BOLA read case REVIEW.
+    bola_read_attestation: bool = dataclasses.field(default=False, kw_only=True)
     # Declared checklist PDF (syntax only); None when not declared. Bound by `bind_checklist`.
     checklist_pdf: ChecklistPdfSpec | None = dataclasses.field(default=None, kw_only=True)
 
@@ -434,6 +437,7 @@ class ExperimentConfig:
                 if self.frontier_coverage_gate is not None else {}
             ),
             **({"auto_criteria": True} if self.auto_criteria else {}),
+            **({"bola_read_attestation": True} if self.bola_read_attestation else {}),
             **(
                 {"coverage_checks": json.loads(canonical(self.coverage_checks))}
                 if self.coverage_checks is not None else {}
@@ -803,6 +807,7 @@ def _validate_experiment(
             "coverage_checks",
             "archive_coverage_report",
             "frontier_coverage_gate",
+            "bola_read_attestation",
             "contract_checks",
             "checklist_pdf",
             "private_tools",
@@ -831,6 +836,9 @@ def _validate_experiment(
     frontier_gate = (
         _load_frontier_coverage_gate(r, top["frontier_coverage_gate"])
         if "frontier_coverage_gate" in top else None
+    )
+    bola_read_attestation = r.boolean(
+        top.get("bola_read_attestation", False), "$.bola_read_attestation"
     )
     target = _load_target(r, top["target"])
     xss_browser = _load_xss_browser(r, top["xss_browser"], target) if "xss_browser" in top else None
@@ -1044,6 +1052,9 @@ def _validate_experiment(
         if (xss_browser is not None and selected_profiles is not None
                 and "xss_proof" not in selected_profiles):
             raise r.fail("$.xss_browser", "requires xss_proof in worker_profiles")
+        if (bola_read_attestation and selected_profiles is not None
+                and "bola_idor" not in selected_profiles):
+            raise r.fail("$.bola_read_attestation", "requires bola_idor in worker_profiles")
         planner_guidance = _load_planner_guidance(r, top, selected_profiles=selected_profiles)
         contract_checks = _load_contract_checks(
             r, top, criteria=criteria, auto_criteria=auto_criteria,
@@ -1079,6 +1090,7 @@ def _validate_experiment(
     return ExperimentConfig(
         archive_coverage_report=coverage_enabled,
         frontier_coverage_gate=frontier_gate,
+        bola_read_attestation=bola_read_attestation,
         name=name,
         objective=objective,
         criteria=criteria,
@@ -2374,6 +2386,7 @@ def run_experiment(
         contract_catalog=cfg.contract_checks,
         checklist_catalog=checklist.catalog if checklist is not None else None,
         frontier_coverage_gate=cfg.frontier_coverage_gate,
+        bola_read_attestation=cfg.bola_read_attestation,
     )
     spec = ObjectiveSpec(
         objective=objective,

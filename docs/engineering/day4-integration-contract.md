@@ -1,5 +1,7 @@
 # Day 4 웹/API 점검 통합 계약
 
+수정 일시: 2026-12-07 13:04 KST (UTC+09:00)
+
 이 문서는 현재 코드가 실제로 제공하는 공통 수집·보고 계층과 취약점별 판정 계층의 경계를
 고정한다. `Finding.check`의 예시 문자열이나 통합 보고서 테스트에 등장하는 이름은 해당
 취약점 구현이 존재한다는 뜻이 아니다.
@@ -91,6 +93,15 @@ registry.register(xss_browser_fixture_tool({"sample": {"probe_executed": False}}
 `origin/BOLA/IDOR`의 `bola_verify`는 두 주체의 객체 읽기·변경 증거를 검토하는 역할이 `bola_verify_case`와 겹쳐 별도 등록하지 않는다. 원본은 소유자와 요청자의 기준 GET, 소유자 URL과 교차 요청 URL의 일치를 확인한다. 객체 ID는 기준 응답의 JSON Pointer에서 읽고 등록된 소유·위임 목록과 대조한다. 증거 선택 기준도 다르다. 원본은 같은 실행에서 두 인증 문맥과 해당 엔드포인트 계열에 속하는 **모든** 기록을 수집 순서대로 요구한다. 현재 도구는 실행 전체의 수집 순서에서 제출한 기록들이 **연속된 구간**인지 검사한다.
 
 `bola_verify_case`는 경로·쿼리·폼·JSON·헤더·GraphQL 변수에서 요청 식별자를 확인한다. 읽기에서는 선택적 제3 사용자 대조와 본문 다이제스트 비교를 지원하고, 변경에서는 JSON 상태 증거를 요구한다. 공용 HTTP가 기록한 `auth_context_id`는 클라이언트가 주입에 사용한 인증 문맥을 나타낸다. 서버가 그 요청을 어느 사용자로 인증했는지에 대한 독립적인 증거는 제공하지 않는다. 원본은 조건을 충족하면 `PASS`·`FAIL`을 반환하지만, 현재 도구는 두 판정 모두 `AUTHENTICATION_UNVERIFIED` 사유의 `REVIEW`로 변환한다. 제출 형식이나 수집 순서가 잘못된 경우에는 판정을 생성하기 전에 오류를 반환한다.
+
+실험 JSON이 `"bola_read_attestation": true`를 선언한 실행에서만(기본값은 꺼짐, 환경 변수 없음) GET 읽기 사례가 `PASS`·`FAIL`을 낼 수 있다. 판정 주체는 `bola_verify_case` 코드이고, 근거는 모두 호스트가 기록한 값이다.
+
+- **주체:** `browser_login`이 만든 두 로그인 문맥의 신원 GET을 `auth_context_handoff publish`가 게시했고(`AuthContextStore.host_verified_principal`), 두 문맥의 자격 증명과 게시된 주체가 서로 다르다. 이 값은 사이트가 토큰에 대해 응답한 신원이며 운영자 계정 명부와 대조한 것이 아니다.
+- **요청:** 소유자 기준, 요청자 기준, 교차 요청 세 건이 모두 GET이고, 공용 HTTP 도구가 각 요청에 기록한 `auth_context_id`와 `auth_snapshot_id`가 해당 문맥의 현재 자격 증명과 일치한다. 응답은 잘림·캐시 가능·Challenge가 없어야 하고 두 기준 응답은 `200`이다.
+- **소유권:** 운영자 인벤토리가 있으면 그것을 쓴다. 없으면 두 주체가 각자 다른 객체를 정상 조회했고, 같은 워커가 인증 없이 보낸 같은 URL의 GET을 대상이 `401`·`403`으로 거부했다는 기록에서 도출한다. 도출한 경우 판정의 `limitations`에 그 사실과 "업무상 공유 자원일 가능성은 배제하지 못함"을 남긴다.
+- **결과:** 요청자가 소유자 객체를 소유자 응답과 같은 내용으로 받으면 `FAIL`(`BOLA_CASE_READ_CONFIRMED`), `403`·`404`로 거부되고 객체가 없으면 그 객체·요청자에 한정된 `PASS`(`BOLA_CASE_DENIED_IN_SCOPE`)다. 요청자의 `401`은 인가 거부로 보지 않는다. 조건 하나라도 확인되지 않으면 기존 `REVIEW`를 유지하고 `collection.read_attestation.reason`에 빠진 조건을 기록한다. 제3 사용자 대조(4건), 본문 다이제스트 비교, 변경형 사례는 이 방식의 대상이 아니다.
+
+이 `PASS`·`FAIL`은 Agent Loop가 해당 실행의 도구 객체가 낸 결과임을 기록하고, 엔진이 저장된 거래와 다시 대조한 경우에만 `specialist_verifier` 등급으로 게시된다(`settlement._bola_read_proofs`). 점검 기준표에서는 `FAIL`만 「부적절한 이용자 인가」 항목 하나를 실패로 만들고, `PASS`는 항목을 통과시키지 않는다.
 
 ## 계층 경계
 

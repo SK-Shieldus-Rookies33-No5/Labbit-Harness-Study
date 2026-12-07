@@ -69,7 +69,11 @@ def bola_case_tools(
     operator_post_audit_reviewer: (
         Callable[[str, str, tuple[str, ...], str], dict[str, Any] | None] | None
     ) = None,
+    read_attestation: bool = False,
 ) -> list[ToolSpec]:
+    """`read_attestation` (experiment `bola_read_attestation`, default off) lets a GET read
+    case decide PASS/FAIL from host-verified principals; see `_attested_read`."""
+
     def verify(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         if not validator.is_valid(args):
             return ToolOutput("Invalid case arguments", is_error=True)
@@ -191,6 +195,19 @@ def bola_case_tools(
                     "두 등록 인증 문맥의 신뢰된 사용자 식별 근거",
                     *finding.missing_evidence,
                 ),
+            )
+        if read_attestation and args["operation"] == "read":
+            cited = set(ids)
+            finding = _with_read_attestation(
+                finding, records, args, auth_store,
+                # The worker's other direct captures: where the host looks for the anonymous
+                # control of the cross URL. The model does not choose it.
+                [
+                    control for item in order
+                    if item not in cited
+                    and (control := store.get(context.run_id, item)) is not None
+                ],
+                context.run_id,
             )
         if isinstance(attested_claim, BolaFamilyClaim):
             assert family_pair is not None
@@ -348,6 +365,273 @@ def _read_claim_review() -> Finding:
         evidence=(), remediation="인증 주체와 객체 소유권을 서버 측에서 검사한다.",
         reason_code="BOLA_READ_BINDING_MISMATCH",
         missing_evidence=("선택 후보와 두 원본 목록 영수증에 결합된 세 거래",),
+    )
+
+
+# Opt-in host-attested GET read mode (experiment `bola_read_attestation`).
+READ_ATTESTATION_KEY = "read_attestation"
+# Reason codes of an attested outcome, and the legacy REVIEW codes it may replace: the two that
+# say only "the principal or the ownership roster is not trusted". Every other REVIEW stands.
+ATTESTED_READ_CODES = frozenset({"BOLA_CASE_READ_CONFIRMED", "BOLA_CASE_DENIED_IN_SCOPE"})
+_ATTESTABLE_REVIEW_CODES = frozenset({"AUTHENTICATION_UNVERIFIED", "AUTHORIZATION_UNKNOWN"})
+# A 401 says the requester was not authenticated at all, so it is no authorization denial.
+ATTESTED_DENIED = frozenset({403, 404})
+ANONYMOUS_DENIED = frozenset({401, 403})
+# What the worker can do about a missing invariant; every other reason needs no new request.
+_ATTESTATION_NEXT_CHECKS = {
+    "ANONYMOUS_CONTROL_MISSING": (
+        "같은 워커에서 auth_context_id 없이 교차 요청과 같은 URL을 GET한 뒤, "
+        "같은 세 거래로 다시 검증한다"
+    ),
+    "PRINCIPAL_UNVERIFIED": (
+        "두 계정 모두 browser_login 뒤 신원 GET을 auth_context_handoff publish로 게시한 "
+        "문맥으로 세 요청을 새로 보낸다"
+    ),
+}
+OWNERSHIP_INVENTORY = "operator_inventory"
+OWNERSHIP_BASELINES = "disjoint_authenticated_baselines"
+
+
+def _with_read_attestation(
+    finding: Finding, records: list[dict], args: dict[str, Any], auth_store: AuthContextStore,
+    controls: list[dict], run_id: str,
+) -> Finding:
+    """The attested PASS/FAIL of this read case, or the given REVIEW with the reason it stands.
+
+    Fail closed: anything `_attested_read` cannot establish, and any error while reading the
+    stored evidence, leaves the verdict REVIEW.
+    """
+    if finding.verdict is not Verdict.REVIEW or finding.reason_code not in _ATTESTABLE_REVIEW_CODES:
+        outcome: Finding | str = finding.reason_code or "REVIEW"
+    else:
+        try:
+            outcome = _attested_read(records, args, auth_store, controls, run_id)
+        except (
+            AuthContextError, PointerError, AttributeError, KeyError, IndexError, TypeError,
+            ValueError, RecursionError,
+        ):
+            outcome = "EVIDENCE_INVALID"
+    collection = dict(finding.collection or {})
+    if isinstance(outcome, str):
+        collection[READ_ATTESTATION_KEY] = {"status": "not_attested", "reason": outcome}
+        hint = _ATTESTATION_NEXT_CHECKS.get(outcome)
+        return replace(
+            finding,
+            collection=collection,
+            limitations=(
+                *finding.limitations,
+                f"호스트 검증 읽기 판정 조건을 충족하지 못해 REVIEW로 둠: {outcome}",
+            ),
+            next_checks=(*finding.next_checks, *((hint,) if hint else ())),
+        )
+    if collection.get("chain_evaluation") != outcome.reason_code:
+        # The independent chain marker must reach the same conclusion.
+        collection[READ_ATTESTATION_KEY] = {"status": "not_attested", "reason": "CHAIN_DISAGREES"}
+        return replace(finding, collection=collection)
+    return replace(outcome, collection={**collection, **(outcome.collection or {})})
+
+
+def _anonymous_control(url: str, controls: list[dict], run_id: str) -> dict | str:
+    """The worker's own unauthenticated GET of `url` that the target refused, or why not.
+
+    It shows the route is not public. One readable anonymous answer makes the object public
+    whatever another attempt returned.
+    """
+    refused: dict | None = None
+    for record in controls:
+        request = record.get("request")
+        if (
+            not isinstance(request, dict)
+            or REFERENCE_KEY in record
+            or record.get("run_id") != run_id
+            or request.get("method") != "GET"
+            or request.get("url") != url
+            or "auth_context_id" in request
+        ):
+            continue
+        headers = request.get("headers")
+        if not isinstance(headers, list) or any(
+            not isinstance(item, dict) or str(item.get("name", "")).lower() in SECRET_HEADERS
+            for item in headers
+        ):
+            continue  # a request that carried a credential is no anonymous control
+        if _unobservable([record], require_no_store=False) or _challenge_reason(record):
+            continue
+        status = record["response"]["status"]
+        if 200 <= status < 300:
+            return "PUBLIC_OR_SHARED_RESOURCE"
+        if status in ANONYMOUS_DENIED and refused is None:
+            refused = record
+    return refused if refused is not None else "ANONYMOUS_CONTROL_MISSING"
+
+
+def _attested_read(
+    records: list[dict], args: dict[str, Any], auth_store: AuthContextStore,
+    controls: list[dict], run_id: str,
+) -> Finding | str:
+    """PASS/FAIL of a GET read case under host-verified principals, or the missing invariant.
+
+    Every condition is read from host records, never from a label the model supplied:
+
+    1. Principals. Owner and requester are two login contexts whose identity the host
+       published (`AuthContextStore.host_verified_principal`), with different credentials and
+       different published principals.
+    2. Requests. Exactly owner baseline, requester baseline and cross request, all GET, each
+       recorded by the host under the expected context, on that context's origin, with the
+       credential snapshot the context still holds. Responses are complete, uncached,
+       unchallenged, and both baselines are 200.
+    3. Objects. Each baseline returns the object its own request addressed, the two objects
+       differ, and the cross request is the owner's URL sent by the requester.
+    4. Ownership. Either the operator inventory states it (owner, owner, none), or it is
+       derived: two principals each read a different object of their own on a route the
+       target refuses to an unauthenticated caller (`_anonymous_control`). The derived basis
+       is recorded as a limitation; it is weaker than a roster and cannot rule out a
+       resource the business shares between users.
+
+    The outcome is FAIL when the requester received the owner's object with the owner's own
+    view, and PASS, scoped to this object and requester, when the target answered 403/404
+    without the object.
+    """
+    if len(records) != 3:
+        return "TRANSACTION_COUNT"
+    pointer = args.get("object_pointer")
+    if args.get("evidence_mode", "json_object") != "json_object" or not pointer:
+        return "EVIDENCE_MODE"
+    owner, requester_own, cross = records
+    owner_context, requester_context = args["owner_context_id"], args["requester_context_id"]
+    if (
+        owner_context == requester_context
+        or auth_store.credential_relation(owner_context, requester_context) == "same"
+    ):
+        return "SAME_PRINCIPAL"
+    principals = (
+        auth_store.host_verified_principal(owner_context),
+        auth_store.host_verified_principal(requester_context),
+    )
+    if not all(principals):
+        return "PRINCIPAL_UNVERIFIED"
+    if principals[0] == principals[1]:
+        return "SAME_PRINCIPAL"
+    for record, expected in (
+        (owner, owner_context), (requester_own, requester_context), (cross, requester_context),
+    ):
+        request, execution = record["request"], record["execution"]
+        url = resolve_http_url(request.get("url"))
+        if request.get("method") != "GET" or not url:
+            return "REQUEST_NOT_GET"
+        parts = urlsplit(url)
+        if (
+            record.get("run_id") != run_id
+            or request.get("auth_context_id") != expected
+            or f"{parts.scheme}://{parts.netloc}" != auth_store.metadata(expected)["origin"]
+        ):
+            return "CONFLICTING_CONTEXT"
+        snapshot = execution.get("auth_snapshot_id")
+        if (
+            not isinstance(snapshot, str) or not snapshot
+            or snapshot != auth_store.snapshot_id(expected, url)
+        ):
+            return "CREDENTIAL_SNAPSHOT_MISMATCH"
+    if _unobservable(records) or any(
+        r["response"]["status"] != 200 for r in (owner, requester_own)
+    ):
+        return "NOT_OBSERVABLE"
+    if any(_challenge_reason(record) for record in records):
+        return "CHALLENGE_RESPONSE_NOT_DATA"
+    owner_object = resolve_pointer(_json_body(owner), pointer)
+    requester_object = resolve_pointer(_json_body(requester_own), pointer)
+    if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
+        return "OBJECT_ID_UNOBSERVED"
+    if str(owner_object) == str(requester_object):
+        return "CONFLICTING_CONTEXT"
+    if (
+        str(_request_value(owner, args)) != str(owner_object)
+        or str(_request_value(requester_own, args)) != str(requester_object)
+    ):
+        return "BASELINE_OBJECT_MISMATCH"
+    if (
+        str(_request_value(cross, args)) != str(owner_object)
+        or cross["request"]["url"] != owner["request"]["url"]
+    ):
+        return "CONFLICTING_CONTEXT"
+    access = (
+        auth_store.object_access(owner_context, owner_object),
+        auth_store.object_access(requester_context, requester_object),
+        auth_store.object_access(requester_context, owner_object),
+    )
+    control: dict | None = None
+    if "unknown" in access:
+        basis = OWNERSHIP_BASELINES
+        found = _anonymous_control(cross["request"]["url"], controls, run_id)
+        if isinstance(found, str):
+            return found
+        control = found
+    elif access[:2] != ("owner", "owner"):
+        return "CONFLICTING_CONTEXT"
+    elif access[2] != "none":
+        return "AUTHORIZED_ACCESS"
+    else:
+        basis = OWNERSHIP_INVENTORY
+
+    status = cross["response"]["status"]
+    exposed = _body_object(cross, pointer)
+    if status in ATTESTED_DENIED:
+        if exposed == owner_object:
+            return "CONFLICTING"
+        verdict, code = Verdict.PASS, "BOLA_CASE_DENIED_IN_SCOPE"
+        reason = (
+            f"호스트가 신원을 확인한 비소유자 주체의 요청이 HTTP {status}로 차단되고 "
+            "대상 객체가 노출되지 않음."
+        )
+        scope = ("이 객체와 이 요청자, GET 한 건에 한정된 판정이며 경로 전체의 통과가 아님",)
+    elif 200 <= status < 300 and exposed == owner_object:
+        if not _owner_view_corroborated(owner, cross):
+            return "OWNER_VIEW_NOT_CORROBORATED"
+        verdict, code = Verdict.FAIL, "BOLA_CASE_READ_CONFIRMED"
+        reason = "호스트가 신원을 확인한 비소유자 주체의 인증으로 소유자 객체가 반환됨."
+        scope = ()
+    else:
+        return "SUSPECTED_UNCONFIRMED"
+    ownership = (
+        ("객체 소유권은 등록된 운영자 객체 인벤토리 기준",)
+        if basis == OWNERSHIP_INVENTORY else (
+            "객체 소유권은 운영자 명부가 아니라 호스트가 신원을 확인한 두 주체의 서로 다른 "
+            "인증 기준 응답과 비인증 요청 거부에서 도출함",
+            "업무상 사용자 간 공유·위임되는 자원일 가능성은 운영자 인벤토리 없이 배제하지 못함",
+        )
+    )
+    return Finding(
+        check="bola",
+        verdict=verdict,
+        title="BOLA/IDOR 범용 객체 수준 인가 점검",
+        target="BOLA case",
+        rationale=reason,
+        evidence=tuple(ref for record in records if (ref := _evidence(record)) is not None),
+        remediation=(
+            "모든 객체 읽기·변경 경로에서 인증 주체와 객체 소유권 또는 명시적 위임 "
+            "권한을 서버 측 조회 조건으로 함께 검사한다."
+        ),
+        reason_code=code,
+        limitations=(
+            "요청 주체는 사이트의 신원 응답을 호스트가 게시한 값이며 운영자 계정 명부와 "
+            "대조한 것은 아님",
+            *ownership,
+            *scope,
+        ),
+        collection={
+            READ_ATTESTATION_KEY: {
+                "status": "attested",
+                "principal_basis": "host_published_identity",
+                "ownership_basis": basis,
+                **(
+                    {
+                        "anonymous_control_transaction_id": control["transaction_id"],
+                        "anonymous_control_status": control["response"]["status"],
+                    }
+                    if control is not None else {}
+                ),
+            },
+        },
     )
 
 

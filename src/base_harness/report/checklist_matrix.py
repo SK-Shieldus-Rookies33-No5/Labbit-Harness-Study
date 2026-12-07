@@ -82,6 +82,15 @@ _FAIL_ATTRIBUTION: Mapping[str, str] = {
     "ssti": "ssti",
 }
 
+# The attested GET read FAIL of the BOLA gate verifier (experiment `bola_read_attestation`):
+# (producer tool, exact check, reason code) -> the title of the one item it fails. It names the
+# object-level authorization item directly because the `bola` family of `_BINDINGS` also
+# matches the transaction ownership item, and a family with two items binds neither. A read of
+# another user's object says nothing about a financial transaction, so that item is not failed.
+_READ_FAIL_ATTRIBUTION: Mapping[tuple[str, str, str], re.Pattern[str]] = {
+    ("bola_verify_case", "bola", "BOLA_CASE_READ_CONFIRMED"): re.compile(r"^부적절한이용자인가$"),
+}
+
 
 def strip_control_format(text: str) -> str:
     """Drop control (Cc) and format (Cf) characters; tab and line breaks become a space."""
@@ -260,8 +269,10 @@ def verifier_attributions(
 
     The verdict is FAIL, the persisted tier is `specialist_verifier`, the producer is a tool of
     `HOST_VERIFIER_TOOLS` that may decide this exact check, the check has a family in
-    `_FAIL_ATTRIBUTION`, and that family's title pattern names exactly one catalog item. A
-    disputed finding or a FAIL without a snapshot is still dropped by `_evidence_input`.
+    `_FAIL_ATTRIBUTION`, and that family's title pattern names exactly one catalog item. The
+    attested BOLA GET read FAIL of `_READ_FAIL_ATTRIBUTION` is the other producer, under the
+    same tier and single-item conditions. A disputed finding or a FAIL without a snapshot is
+    still dropped by `_evidence_input`.
     """
     owners = _family_items(catalog)
     chosen: dict[str, tuple[str, ...]] = {}
@@ -271,6 +282,19 @@ def verifier_attributions(
         if assessment is None or vuln.finding.verdict.value != "FAIL":
             continue
         if read_assurance_tier(vuln) != "specialist_verifier":
+            continue
+        read_title = _READ_FAIL_ATTRIBUTION.get(
+            (assessment.producer_tool, check, vuln.finding.reason_code)
+        )
+        if read_title is not None:
+            hits = [
+                item.item_id for item in catalog.items
+                if read_title.search(
+                    "".join(unicodedata.normalize("NFKC", item.title).split())
+                )
+            ]
+            if len(hits) == 1:
+                chosen[vuln.vulnerability_id] = (hits[0],)
             continue
         binding = HOST_VERIFIER_TOOLS.get(assessment.producer_tool)
         if binding is None or check not in binding.checks:

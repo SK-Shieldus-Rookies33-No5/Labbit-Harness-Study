@@ -379,6 +379,20 @@ class VerifiedSqliExecution:
     evidence_call_ids: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedBolaReadExecution:
+    """Loop record of one attested bola_verify_case GET read PASS/FAIL (verdict tier only).
+
+    Written by the agent loop for the trusted spec of a run with `bola_read_attestation`, and
+    read by engine finalization. Never public and never a settlement or coverage input."""
+
+    verifier_call_id: str
+    finding_index: int
+    verdict: Verdict  # PASS or FAIL
+    reason_code: str
+    evidence_call_ids: tuple[str, ...]  # owner baseline, requester baseline, cross request
+
+
 HOST_ATTESTATION_VERSION = "host-verifier-1"
 
 
@@ -550,6 +564,11 @@ class RunResult:
     # Internal provenance of the trusted sqli_verify spec (coverage_sqli); never public.
     verified_sqli_executions: tuple[VerifiedSqliExecution, ...] = ()
     attested_sqli_reviews: tuple[AttestedSqliReview, ...] = ()
+    # Internal provenance of the trusted bola_verify_case spec of a `bola_read_attestation` run
+    # (verdict tier only); never public and never serialized.
+    verified_bola_read_executions: tuple[VerifiedBolaReadExecution, ...] = dc_field(
+        default=(), metadata={"serialize": False}
+    )
     # Internal provenance of the trusted host verifier specs (sqlmap_sqli_scan, pentest_oracle;
     # verdict tier only); never public and never serialized.
     host_attestations: tuple[HostVerifierAttestation, ...] = dc_field(

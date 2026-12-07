@@ -1435,17 +1435,162 @@ def _sqli_proofs(run, workers, snapshots):
     return rows
 
 
+_BOLA_READ_OUTCOMES = frozenset({
+    ("FAIL", "BOLA_CASE_READ_CONFIRMED"), ("PASS", "BOLA_CASE_DENIED_IN_SCOPE"),
+})
+
+
+def _bola_read_proofs(run, workers, snapshots):
+    """(worker_run_id, verifier_call_id, finding_index) of every attested bola_verify_case GET
+    read PASS/FAIL whose loop record still matches the accepted artifact.
+
+    Only a run with `bola_read_attestation` has such records. The loop record, the finding
+    and the stored captures must agree: one record per finding and per call, the same verdict
+    and reason code, the finding's own attestation and matching chain evaluation, and exactly
+    the three cited captures. Each capture is an earlier successful HTTP call of the same
+    worker with a real response; owner baseline and cross request are one URL, sent under two
+    different host context references, and the requester's two requests share one. The cross
+    status fits the verdict. Ownership derived without an operator inventory also needs the
+    recorded anonymous control: an unauthenticated GET of that URL the target refused. Every
+    cited capture has a snapshot of this finding."""
+    rows = set()
+    for artifact in workers.values():
+        result, summary = artifact.result, artifact.summary
+        if (
+            summary is None
+            or result.run_id != artifact.worker_run_id
+            or summary.worker_run_id != artifact.worker_run_id
+            or summary.intent_id != artifact.intent_id
+        ):
+            continue
+        activities = [item for item in summary.tool_activities if item.status.value == "ok"]
+        positions = {item.call_id: index for index, item in enumerate(activities)}
+        by_id = {item.call_id: item for item in activities}
+        transactions = artifact.masked_transactions
+        proofs = tuple(getattr(result, "verified_bola_read_executions", ()))
+
+        def capture(call_id, transactions=transactions, artifact=artifact):
+            """(method, url, context reference, status) of a direct capture of this worker."""
+            record = transactions.get(call_id)
+            if (
+                not isinstance(record, Mapping)
+                or record.get("run_id") != artifact.worker_run_id
+                or record.get("transaction_id") != call_id
+            ):
+                return None
+            request, response = record.get("request"), record.get("response")
+            execution = record.get("execution") or {}
+            if (
+                not isinstance(request, Mapping) or not isinstance(response, Mapping)
+                or execution.get("error") or execution.get("timeout")
+                or type(response.get("status")) is not int
+            ):
+                return None
+            ref = request.get("context_ref")
+            return (
+                request.get("method"), request.get("url"),
+                ref if isinstance(ref, str) else "", response["status"],
+            )
+
+        for proof in proofs:
+            index, ids = proof.finding_index, tuple(proof.evidence_call_ids)
+            verifier = by_id.get(proof.verifier_call_id)
+            if (
+                type(index) is not int
+                or not 0 <= index < len(result.findings)
+                or verifier is None
+                or verifier.tool_name != "bola_verify_case"
+                or len(ids) != 3
+                or len(set(ids)) != 3
+                or sum(1 for other in proofs if other.finding_index == index) != 1
+                or sum(
+                    1 for other in proofs if other.verifier_call_id == proof.verifier_call_id
+                ) != 1
+            ):
+                continue
+            finding = result.findings[index]
+            collection = finding.collection or {}
+            attestation = collection.get("read_attestation") or {}
+            if (
+                finding.check != "bola"
+                or (finding.verdict.value, finding.reason_code) not in _BOLA_READ_OUTCOMES
+                or proof.verdict is not finding.verdict
+                or proof.reason_code != finding.reason_code
+                or finding.missing_evidence
+                or tuple(ref.call_id for ref in finding.evidence) != ids
+                or collection.get("chain_evaluation") != finding.reason_code
+                or not isinstance(attestation, Mapping)
+                or attestation.get("status") != "attested"
+                or attestation.get("ownership_basis")
+                not in ("operator_inventory", "disjoint_authenticated_baselines")
+            ):
+                continue
+            if any(
+                (activity := by_id.get(call_id)) is None
+                or activity.tool_name not in {"http_request", "http_send"}
+                or positions[call_id] >= positions[proof.verifier_call_id]
+                for call_id in ids
+            ):
+                continue
+            captures = [capture(call_id) for call_id in ids]
+            if any(item is None or item[0] != "GET" for item in captures):
+                continue
+            owner, requester, cross = captures
+            if (
+                not all(isinstance(item[1], str) and item[1] for item in captures)
+                or owner[1] != cross[1] or owner[1] == requester[1]
+                or "" in (owner[2], requester[2])
+                or owner[2] == requester[2] or requester[2] != cross[2]
+                or owner[3] != 200 or requester[3] != 200
+                or (finding.verdict.value == "FAIL" and not 200 <= cross[3] < 300)
+                or (finding.verdict.value == "PASS" and cross[3] not in (403, 404))
+            ):
+                continue
+            if attestation.get("ownership_basis") == "disjoint_authenticated_baselines":
+                control_id = attestation.get("anonymous_control_transaction_id")
+                control = capture(control_id) if isinstance(control_id, str) else None
+                if (
+                    control is None
+                    or control_id in ids
+                    or by_id.get(control_id) is None
+                    or by_id[control_id].tool_name not in {"http_request", "http_send"}
+                    or positions[control_id] >= positions[proof.verifier_call_id]
+                    or control[0] != "GET" or control[1] != cross[1]
+                    or control[2] != "" or control[3] not in (401, 403)
+                    or "context_ref" in transactions[control_id]["request"]
+                    or "auth_context_id" in transactions[control_id]["request"]
+                ):
+                    continue
+            if not all(
+                any(
+                    snap.run_id == run
+                    and snap.worker_run_id == artifact.worker_run_id
+                    and snap.intent_id == artifact.intent_id
+                    and snap.call_id == call_id
+                    and snap.transaction_id == call_id
+                    and snap.finding_check == finding.check
+                    and snap.finding_target == finding.target
+                    for snap in snapshots
+                )
+                for call_id in ids
+            ):
+                continue
+            rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
+    return rows
+
+
 def specialist_proof_accepted(run, artifact, finding_index, verifier_call_id, snapshots):
     """Whether the proof predicate of a specialist verifier accepts this finding occurrence.
 
     The XSS and file-download predicates are the ones that write the settlement verifier
-    receipts (including the file-download call order); SQLi has the matching per-finding
-    check of its loop attestation. BOLA and blind SQLi have no per-finding proof yet."""
+    receipts (including the file-download call order); SQLi and the attested BOLA GET read
+    have the matching per-finding check of their loop attestation. BOLA write and observed
+    POST cases and blind SQLi have no per-finding proof yet."""
     workers = {artifact.intent_id: artifact}
     wanted = (artifact.worker_run_id, verifier_call_id, finding_index)
     return any(
         wanted in proofs(run, workers, snapshots)
-        for proofs in (_xss_proofs, _file_download_proofs, _sqli_proofs)
+        for proofs in (_xss_proofs, _file_download_proofs, _sqli_proofs, _bola_read_proofs)
     )
 
 

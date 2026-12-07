@@ -1239,6 +1239,7 @@ class Harness:
         contract_catalog: ContractCatalog | None = None,
         checklist_catalog: ChecklistCatalog | None = None,
         frontier_coverage_gate: FrontierCoverageGate | None = None,
+        bola_read_attestation: bool = False,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -1283,6 +1284,9 @@ class Harness:
         self._checklist_status = planner_checklist_status(checklist_catalog)
         # Opt-in iterative-run planner gate (experiment `frontier_coverage_gate`); None = off.
         self._frontier_coverage_gate = frontier_coverage_gate
+        # Opt-in host-attested GET read verdicts of bola_verify_case (experiment
+        # `bola_read_attestation`); off keeps every BOLA read case REVIEW.
+        self._bola_read_attestation = bola_read_attestation
         self._checklist_binding = (
             checklist_binding(checklist_catalog) if checklist_catalog is not None else None
         )
@@ -3386,6 +3390,7 @@ class Harness:
                 auth_store=run_auth_store,
                 bola_list_registry=run_list_registry,
                 bola_read_gate=run_read_gate,
+                bola_read_attestation=self._bola_read_attestation,
                 operator_read_proof_reviewer=review_read_claim,
                 operator_post_audit_reviewer=review_post_audit,
                 normal_flow_tool=normal_flow_tool,
@@ -3501,6 +3506,9 @@ class Harness:
             ) if self._private_sqlmap else None),
             private_oracle_tool=oracle_tool,
             xss_stored_flow_tool=run_registry.get(XSS_STORED_FLOW_TOOL),
+            bola_read_verifier_tool=(
+                run_registry.get("bola_verify_case") if self._bola_read_attestation else None
+            ),
             document_hashes=spec.document_hashes,
             provider_keys=capture.keys if capture is not None else (),
             extra_secrets=self._literal_secrets,
@@ -4583,6 +4591,7 @@ class _LoopIntentWorker:
         private_sqlmap_tool: ToolSpec | None = None,
         private_oracle_tool: ToolSpec | None = None,
         xss_stored_flow_tool: ToolSpec | None = None,
+        bola_read_verifier_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
         trusted_xss_verifiers: bool = False,
@@ -4613,6 +4622,8 @@ class _LoopIntentWorker:
         # The run-registry spec of xss_verify_stored_flow (None when the run has none): a
         # public tool of the xss_proof profile, trusted for host attestation by identity.
         self._xss_stored_flow_tool = xss_stored_flow_tool
+        # The run-registry spec of bola_verify_case in a `bola_read_attestation` run, else None.
+        self._bola_read_verifier_tool = bola_read_verifier_tool
         self._model = model
         self._worker_profile_models = dict(worker_profile_models or {})
         self._registry = registry
@@ -4867,6 +4878,7 @@ class _LoopIntentWorker:
                         )
                         if tool is not None
                     } or None,
+                    trusted_bola_read_verifier=self._bola_read_verifier_tool,
                     host_run_id=run_id,
                     enable_budget_warnings=True,
                     enable_wrapup=True,
@@ -4934,6 +4946,7 @@ class _LoopIntentWorker:
                 verified_file_download_executions=(),
                 verified_sqli_executions=(),
                 attested_sqli_reviews=(),
+                verified_bola_read_executions=(),
                 host_attestations=(),
                 assessments=(),
                 error="document_worker_failed" if result.error else "",
