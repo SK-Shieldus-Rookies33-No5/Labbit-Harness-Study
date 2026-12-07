@@ -4,6 +4,8 @@
   "model": "qwen4-35b-a3b",
   "api_key_env": "BASALT_API_KEY",
   "timeout_s": 600,
+  "context_window_tokens": 524280,
+  "context_output_reserve_tokens": 32768,
   "max_output_tokens": 0,
   "reasoning": {
     "effort": "high"
