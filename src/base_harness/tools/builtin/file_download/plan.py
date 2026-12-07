@@ -87,7 +87,15 @@ def file_download_plan_tool(
                     probe_values=list(profile.probes()) if profile else arguments["probe_values"],
                     profile=profile,
                 )
-            except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
+            except ValueError as exc:
+                detail = str(exc).strip()
+                msg = (
+                    f"Invalid observed download evidence or selector: {detail}"
+                    if detail
+                    else "Invalid observed download evidence or selector"
+                )
+                return ToolOutput(msg, is_error=True)
+            except (AttributeError, KeyError, TypeError, StopIteration):
                 return ToolOutput("Invalid observed download evidence or selector", is_error=True)
             if coverage is not None and coverage.covered(
                 store,

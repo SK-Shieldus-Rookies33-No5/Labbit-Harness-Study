@@ -13,7 +13,8 @@
     "http_request",
     "http_send",
     "http_extract",
-    "http_compare"
+    "http_compare",
+    "auth_context_handoff"
   ],
   "skill_paths": ["sqli-prove/SKILL.md"],
   "selection": {

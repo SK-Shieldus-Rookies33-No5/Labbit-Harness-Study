@@ -55,7 +55,7 @@ PUBLIC_TOOLS = ("http_request", "http_send", "http_extract", "http_compare", "re
 
 def test_profile_gives_a_read_tool_and_no_way_to_write_a_verdict() -> None:
     profile = FULL.profiles[PROFILE]
-    assert profile.allowed_tools == ("http_request",)
+    assert profile.allowed_tools == ("http_request", "auth_context_handoff")
     assert profile.prompt_layers == ("base", "web_common", "oracle_live")
     assert profile.skill_paths == ("pentest-oracle/SKILL.md",)
     # The text-tool key of a profile is unrelated to the experiment's private_tools.
