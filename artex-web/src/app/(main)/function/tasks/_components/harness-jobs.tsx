@@ -6,6 +6,7 @@ import Link from "next/link";
 
 import { ArrowLeftIcon, PaperclipIcon, PlayIcon, RefreshCwIcon, SearchCheckIcon, ShieldAlertIcon } from "lucide-react";
 
+import { PublishedReportView } from "@/components/harness-report/published-report";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -1166,9 +1167,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                       <Badge variant="outline">{publication.outcomeLabel}</Badge>
                       <code className="text-xs">{String(publication.settlement.id)}</code>
                     </div>
-                    <pre className="overflow-x-auto rounded-md border bg-muted/30 p-3 text-xs whitespace-pre-wrap">
-                      {publication.markdown}
-                    </pre>
+                    <PublishedReportView report={publication.report} markdown={publication.markdown} />
                   </div>
                 )}
               </CardContent>

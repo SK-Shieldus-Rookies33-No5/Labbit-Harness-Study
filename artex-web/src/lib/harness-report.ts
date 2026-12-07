@@ -1,0 +1,511 @@
+/**
+ * Read model of a published harness report (`.../published/json`) for the Artex UI.
+ *
+ * It mirrors the presentation contract of the Python report (`report/target_summary.py`,
+ * `report/checklist_matrix.py`) without deciding anything: every verdict, tier and reason is
+ * the one the host published. Display labels are UI-only; the JSON keeps PASS/FAIL/REVIEW.
+ */
+
+export type VerdictClass = "FAIL" | "AI_CANDIDATE" | "REVIEW" | "PASS" | "OTHER";
+
+export const VERDICT_LABELS: Record<Exclude<VerdictClass, "OTHER">, string> = {
+  FAIL: "취약 (FAIL)",
+  AI_CANDIDATE: "AI_CANDIDATE (AI 추정·미검증)",
+  REVIEW: "미확인 (REVIEW)",
+  PASS: "양호 (PASS)",
+};
+
+export const VERDICT_SHORT_LABELS: Record<VerdictClass, string> = {
+  FAIL: "취약",
+  AI_CANDIDATE: "AI 추정·미검증",
+  REVIEW: "미확인",
+  PASS: "양호",
+  OTHER: "검증 등급 없음",
+};
+
+export const ASSURANCE_TIERS = ["specialist_verifier", "host_contract", "llm_assessed", "unassessed"] as const;
+
+export const TIER_LABELS: Record<string, string> = {
+  specialist_verifier: "전문 검증기",
+  host_contract: "호스트 계약",
+  llm_assessed: "LLM 평가",
+  unassessed: "미평가",
+  not_recorded: "등급 기록 없음",
+};
+
+export const TIER_DESCRIPTIONS: Record<string, string> = {
+  specialist_verifier: "호스트의 전문 검증 도구가 확정한 판정",
+  host_contract: "호스트 계약 규칙(수동 관측)이 확정한 판정",
+  llm_assessed: "모델이 평가했고 호스트 검증기가 확인하지 않은 판정",
+  unassessed: "검증 등급이 부여되지 않은 판정",
+  not_recorded: "검증 등급 도입 전 기록이라 등급이 없음",
+};
+
+/** Host-attested FAIL reason codes the UI calls out; the list is display-only. */
+export const HOST_ATTESTED_FAIL_CODES: Record<string, string> = {
+  BOLA_CASE_READ_CONFIRMED: "BOLA 교차 사용자 읽기 확인",
+  BOLA_CASE_FILE_READ_CONFIRMED: "BOLA 교차 사용자 파일 읽기 확인",
+  SQLMAP_CONFIRMED_SQLI: "sqlmap SQL 인젝션 확인",
+};
+
+export const LLM_VERDICT_NOT_ADMITTED = "LLM_VERDICT_NOT_ADMITTED";
+const VERIFIED_TIERS = new Set(["specialist_verifier", "host_contract"]);
+const MATRIX_VERDICTS = ["PASS", "FAIL", "REVIEW", "NOT_APPLICABLE"] as const;
+const CELL_LIMIT = 96;
+
+type Json = Record<string, unknown>;
+
+function obj(value: unknown): Json | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null;
+}
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+/** Whitespace-collapsed, bounded text as in the Markdown summary cells. */
+export function summaryCell(value: unknown): string {
+  const text = str(value).split(/\s+/u).filter(Boolean).join(" ");
+  if (!text) return "—";
+  return text.length > CELL_LIMIT ? `${text.slice(0, CELL_LIMIT - 1)}…` : text;
+}
+
+/** Tier of a published vulnerability record; pre-tier records read as `not_recorded`. */
+export function assuranceTier(record: unknown): string {
+  const assessment = obj(obj(record)?.assessment);
+  const tier = assessment?.assurance_tier;
+  return typeof tier === "string" && tier ? tier : "not_recorded";
+}
+
+export function isAiCandidate(record: unknown): boolean {
+  const finding = obj(obj(record)?.finding);
+  return (
+    finding?.verdict === "REVIEW" &&
+    (finding.reason_code === LLM_VERDICT_NOT_ADMITTED || assuranceTier(record) === "llm_assessed")
+  );
+}
+
+/** Rank and class of one issued decision, exactly as `target_summary_lines` orders them. */
+export function classifyVerdict(verdict: string, tier: string, candidate = false): { rank: number; cls: VerdictClass } {
+  const verified = VERIFIED_TIERS.has(tier);
+  if (candidate) return { rank: 1, cls: "AI_CANDIDATE" };
+  if (verdict === "REVIEW") return { rank: 2, cls: "REVIEW" };
+  if (verified && verdict === "FAIL") return { rank: 0, cls: "FAIL" };
+  if (verified && verdict === "PASS") return { rank: 3, cls: "PASS" };
+  // An LLM or pre-tier PASS/FAIL keeps its issued verdict visible, ranked with REVIEW.
+  return { rank: 2, cls: "OTHER" };
+}
+
+export function verdictLabel(cls: VerdictClass, verdict: string): string {
+  return cls === "OTHER" ? verdict || "—" : VERDICT_LABELS[cls];
+}
+
+export interface TargetSummaryRow {
+  key: string;
+  rowId: string;
+  source: "finding" | "contract";
+  rank: number;
+  cls: VerdictClass;
+  verdict: string;
+  label: string;
+  target: string;
+  check: string;
+  tier: string;
+  reason: string;
+  reasonCode: string;
+  hostAttested: string | null;
+}
+
+function compareRows(a: TargetSummaryRow, b: TargetSummaryRow): number {
+  if (a.rank !== b.rank) return a.rank - b.rank;
+  for (const key of ["target", "check", "rowId"] as const) {
+    if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+  }
+  return 0;
+}
+
+/** `## 점검 대상별 결과 요약`: FAIL → AI_CANDIDATE → REVIEW → PASS, then target, check, id. */
+export function targetSummaryRows(report: unknown): TargetSummaryRow[] {
+  const doc = obj(report);
+  if (!doc) return [];
+  const rows: TargetSummaryRow[] = [];
+  list(doc.vulnerabilities).forEach((record, index) => {
+    const finding = obj(obj(record)?.finding);
+    if (!finding) return;
+    const verdict = str(finding.verdict);
+    const tier = assuranceTier(record);
+    const { rank, cls } = classifyVerdict(verdict, tier, isAiCandidate(record));
+    const rowId = str(obj(record)?.vulnerability_id);
+    const reasonCode = str(finding.reason_code);
+    rows.push({
+      key: `finding:${index}:${rowId}`,
+      rowId,
+      source: "finding",
+      rank,
+      cls,
+      verdict,
+      label: verdictLabel(cls, verdict),
+      target: summaryCell(finding.target),
+      check: summaryCell(finding.check),
+      tier,
+      reason: summaryCell(reasonCode || finding.rationale),
+      reasonCode,
+      hostAttested: cls === "FAIL" ? (HOST_ATTESTED_FAIL_CODES[reasonCode] ?? null) : null,
+    });
+  });
+  const contract = obj(doc.contract);
+  list(contract?.items).forEach((value, index) => {
+    const item = obj(value);
+    const verdict = str(item?.verdict);
+    if (!item || !["PASS", "FAIL", "REVIEW"].includes(verdict)) return;
+    const rowId = str(item.id) || str(item.item_id);
+    const { rank, cls } = classifyVerdict(verdict, "host_contract");
+    rows.push({
+      key: `contract:${index}:${rowId}`,
+      rowId,
+      source: "contract",
+      rank,
+      cls,
+      verdict,
+      label: verdictLabel(cls, verdict),
+      target: summaryCell(str(item.target) || str(contract?.catalog_id) || "계약 범위"),
+      check: summaryCell(str(item.title) || str(item.kind) || rowId),
+      tier: "host_contract",
+      reason: summaryCell(str(item.reason) || str(item.claim)),
+      reasonCode: "",
+      hostAttested: null,
+    });
+  });
+  return rows.sort(compareRows);
+}
+
+/** Whether the Markdown table shows the tier column (an assurance policy or any recorded tier). */
+export function showsTierColumn(report: unknown, rows: TargetSummaryRow[]): boolean {
+  return obj(report)?.assurance_policy != null || rows.some((row) => row.tier !== "not_recorded");
+}
+
+export function verdictCounts(rows: TargetSummaryRow[]): Record<VerdictClass, number> {
+  const counts: Record<VerdictClass, number> = { FAIL: 0, AI_CANDIDATE: 0, REVIEW: 0, PASS: 0, OTHER: 0 };
+  for (const row of rows) counts[row.cls] += 1;
+  return counts;
+}
+
+export interface TierTally {
+  tier: string;
+  PASS: number;
+  FAIL: number;
+  REVIEW: number;
+}
+
+/** `summary.by_assurance` as published; empty for a report written before tiers. */
+export function assuranceTally(report: unknown): TierTally[] {
+  const byTier = obj(obj(obj(report)?.summary)?.by_assurance);
+  if (!byTier) return [];
+  return Object.keys(byTier)
+    .sort((a, b) => {
+      const order = (tier: string) => {
+        const index = (ASSURANCE_TIERS as readonly string[]).indexOf(tier);
+        return index < 0 ? ASSURANCE_TIERS.length : index;
+      };
+      return order(a) - order(b) || (a < b ? -1 : 1);
+    })
+    .map((tier) => {
+      const counts = obj(byTier[tier]);
+      const n = (key: string) => (typeof counts?.[key] === "number" ? (counts[key] as number) : 0);
+      return { tier, PASS: n("PASS"), FAIL: n("FAIL"), REVIEW: n("REVIEW") };
+    });
+}
+
+export interface MatrixEvidence {
+  findingId: string;
+  check: string;
+  verdict: string;
+  cls: VerdictClass;
+  label: string;
+  tier: string;
+  scope: string;
+  attribution: string;
+  evidenceRefs: string[];
+}
+
+export interface MatrixRow {
+  itemId: string;
+  section: string;
+  title: string;
+  pages: number[];
+  verdict: string;
+  tier: string;
+  reasonCode: string;
+  evidence: MatrixEvidence[];
+  omitted: number;
+}
+
+export interface ChecklistMatrixView {
+  title: string;
+  sourceName: string;
+  pdfSha256: string;
+  catalogDigest: string;
+  targetKind: string;
+  bindingVersion: string;
+  summary: Record<(typeof MATRIX_VERDICTS)[number], number>;
+  detailAvailable: boolean;
+  unattributed: number;
+  rows: MatrixRow[];
+}
+
+/** The published checklist matrix, or null for a run without a bound checklist. */
+export function checklistMatrixView(report: unknown): ChecklistMatrixView | null {
+  const doc = obj(report);
+  const matrix = obj(doc?.checklist_matrix);
+  if (!matrix) return null;
+  const candidates = new Set(
+    list(doc?.vulnerabilities)
+      .filter(isAiCandidate)
+      .map((record) => str(obj(record)?.vulnerability_id)),
+  );
+  const tally = obj(matrix.summary);
+  const summary = Object.fromEntries(
+    MATRIX_VERDICTS.map((verdict) => [verdict, typeof tally?.[verdict] === "number" ? tally[verdict] : 0]),
+  ) as ChecklistMatrixView["summary"];
+  return {
+    title: str(matrix.title),
+    sourceName: str(matrix.source_name),
+    pdfSha256: str(matrix.pdf_sha256),
+    catalogDigest: str(matrix.catalog_digest),
+    targetKind: str(matrix.target_kind),
+    bindingVersion: str(matrix.binding_version),
+    summary,
+    detailAvailable: matrix.finding_detail_available !== false,
+    unattributed: typeof matrix.unattributed_finding_count === "number" ? matrix.unattributed_finding_count : 0,
+    rows: list(matrix.rows).flatMap((value) => {
+      const row = obj(value);
+      if (!row) return [];
+      return [
+        {
+          itemId: str(row.item_id),
+          section: str(row.section),
+          title: str(row.title),
+          pages: list(row.pages).filter((page): page is number => typeof page === "number"),
+          verdict: str(row.verdict),
+          tier: str(row.assurance_tier),
+          reasonCode: str(row.reason_code),
+          omitted:
+            typeof row.supporting_evidence_omitted_count === "number" ? row.supporting_evidence_omitted_count : 0,
+          evidence: list(row.supporting_evidence).flatMap((entry) => {
+            const item = obj(entry);
+            if (!item) return [];
+            const verdict = str(item.verdict);
+            const findingId = str(item.finding_id);
+            const cls: VerdictClass =
+              verdict === "REVIEW" && candidates.has(findingId)
+                ? "AI_CANDIDATE"
+                : verdict === "FAIL" || verdict === "PASS" || verdict === "REVIEW"
+                  ? verdict
+                  : "OTHER";
+            return [
+              {
+                findingId,
+                check: str(item.check),
+                verdict,
+                cls,
+                label: verdictLabel(cls, verdict),
+                tier: str(item.assurance_tier),
+                scope: str(item.scope_summary),
+                attribution: str(item.attribution),
+                evidenceRefs: list(item.evidence_refs).filter((ref): ref is string => typeof ref === "string"),
+              },
+            ];
+          }),
+        },
+      ];
+    }),
+  };
+}
+
+export interface ContractItemView {
+  key: string;
+  id: string;
+  title: string;
+  kind: string;
+  verdict: string;
+  cls: VerdictClass;
+  reason: string;
+}
+
+export interface ContractView {
+  catalogId: string;
+  items: ContractItemView[];
+}
+
+/** Host contract checks (`contract`), sorted like the summary: FAIL, REVIEW, PASS. */
+export function contractView(report: unknown): ContractView | null {
+  const contract = obj(obj(report)?.contract);
+  if (!contract) return null;
+  const items = list(contract.items).flatMap((value, index) => {
+    const item = obj(value);
+    if (!item) return [];
+    const verdict = str(item.verdict);
+    const { rank, cls } = ["PASS", "FAIL", "REVIEW"].includes(verdict)
+      ? classifyVerdict(verdict, "host_contract")
+      : { rank: 4, cls: "OTHER" as const };
+    const id = str(item.id) || str(item.item_id);
+    return [
+      {
+        rank,
+        view: {
+          key: `${index}:${id}`,
+          id,
+          title: str(item.title),
+          kind: str(item.kind),
+          verdict,
+          cls,
+          reason: str(item.reason) || str(item.claim),
+        },
+      },
+    ];
+  });
+  items.sort((a, b) => a.rank - b.rank || (a.view.id < b.view.id ? -1 : a.view.id > b.view.id ? 1 : 0));
+  return { catalogId: str(contract.catalog_id), items: items.map((item) => item.view) };
+}
+
+export interface SnapshotView {
+  snapshotId: string;
+  method: string;
+  url: string;
+  status: number | null;
+  note: string;
+  field: string;
+  quote: string;
+}
+
+export interface FindingView {
+  id: string;
+  title: string;
+  check: string;
+  target: string;
+  verdict: string;
+  cls: VerdictClass;
+  label: string;
+  tier: string;
+  reasonCode: string;
+  rationale: string;
+  producerTool: string;
+  status: string;
+  revalidation: string;
+  remediation: string;
+  limitations: string[];
+  snapshots: SnapshotView[];
+  missingSnapshots: number;
+}
+
+function snapshotView(value: unknown): SnapshotView | null {
+  const snap = obj(value);
+  if (!snap) return null;
+  const tx = obj(snap.masked_transaction);
+  const request = obj(tx?.request);
+  const response = obj(tx?.response);
+  const status = response?.status ?? response?.status_code;
+  return {
+    snapshotId: str(snap.snapshot_id),
+    method: str(request?.method),
+    url: str(request?.url),
+    status: typeof status === "number" ? status : null,
+    note: str(snap.note),
+    field: str(snap.field),
+    quote: str(snap.quote),
+  };
+}
+
+/** Findings ordered like the summary, each with the published snapshots it cites. */
+export function findingViews(report: unknown): FindingView[] {
+  const doc = obj(report);
+  const snapshots = new Map<string, SnapshotView>();
+  for (const value of list(doc?.evidence_snapshots)) {
+    const view = snapshotView(value);
+    if (view?.snapshotId) snapshots.set(view.snapshotId, view);
+  }
+  const views = list(doc?.vulnerabilities).flatMap((record, index) => {
+    const vuln = obj(record);
+    const finding = obj(vuln?.finding);
+    if (!vuln || !finding) return [];
+    const verdict = str(finding.verdict);
+    const tier = assuranceTier(record);
+    const { rank, cls } = classifyVerdict(verdict, tier, isAiCandidate(record));
+    const ids = list(vuln.snapshot_ids).filter((id): id is string => typeof id === "string");
+    const cited = ids.flatMap((id) => {
+      const view = snapshots.get(id);
+      return view ? [view] : [];
+    });
+    return [
+      {
+        rank,
+        index,
+        view: {
+          id: str(vuln.vulnerability_id),
+          title: str(finding.title),
+          check: str(finding.check),
+          target: str(finding.target),
+          verdict,
+          cls,
+          label: verdictLabel(cls, verdict),
+          tier,
+          reasonCode: str(finding.reason_code),
+          rationale: str(finding.rationale),
+          producerTool: str(obj(vuln.assessment)?.producer_tool),
+          status: str(vuln.status),
+          revalidation: str(vuln.revalidation_status),
+          remediation: str(finding.remediation),
+          limitations: list(finding.limitations).filter((item): item is string => typeof item === "string"),
+          snapshots: cited,
+          missingSnapshots: ids.length - cited.length,
+        },
+      },
+    ];
+  });
+  views.sort((a, b) => a.rank - b.rank || a.index - b.index);
+  return views.map((item) => item.view);
+}
+
+export interface ReportOverview {
+  status: string;
+  stopReason: string;
+  objectiveOutcome: string;
+  objective: string;
+  verdicts: { PASS: number; FAIL: number; REVIEW: number } | null;
+  incompleteWork: { intentId: string; reason: string; detail: string }[];
+  finalSynthesis: string;
+  synthesisStatus: string;
+  confirmedImpact: string[];
+  potentialImpact: string[];
+}
+
+export function reportOverview(report: unknown): ReportOverview {
+  const doc = obj(report);
+  const summary = obj(doc?.summary);
+  const verdicts = obj(summary?.verdicts);
+  const impact = obj(doc?.impact_scope);
+  const count = (key: string) => (typeof verdicts?.[key] === "number" ? (verdicts[key] as number) : 0);
+  const impactText = (value: unknown) =>
+    list(value).map((entry) =>
+      typeof entry === "string" ? entry : str(obj(entry)?.description) || JSON.stringify(entry),
+    );
+  return {
+    status: str(doc?.status),
+    stopReason: str(doc?.stop_reason),
+    objectiveOutcome: str(doc?.objective_outcome),
+    objective: str(obj(doc?.objective)?.objective),
+    verdicts: verdicts ? { PASS: count("PASS"), FAIL: count("FAIL"), REVIEW: count("REVIEW") } : null,
+    incompleteWork: list(doc?.incomplete_work).flatMap((value) => {
+      const work = obj(value);
+      return work ? [{ intentId: str(work.intent_id), reason: str(work.reason), detail: str(work.detail) }] : [];
+    }),
+    finalSynthesis: str(doc?.final_synthesis),
+    synthesisStatus: str(doc?.synthesis_status),
+    confirmedImpact: impactText(impact?.confirmed),
+    potentialImpact: impactText(impact?.potential),
+  };
+}

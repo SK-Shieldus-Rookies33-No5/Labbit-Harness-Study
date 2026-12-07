@@ -1,0 +1,804 @@
+{
+  "schema_version": "base-harness-export-1",
+  "run_id": "run",
+  "status": "completed",
+  "stop_reason": "planner_completed",
+  "completed": false,
+  "objective_outcome": "incomplete",
+  "settlement": null,
+  "planner_terminal": {
+    "round_index": 1,
+    "action": "complete",
+    "proposed_outcome": "incomplete",
+    "stop_reason": "finished",
+    "summary": "done"
+  },
+  "exit_code": 2,
+  "final_synthesis": "",
+  "impact_scope": {
+    "confirmed": [],
+    "potential": [],
+    "assessed": []
+  },
+  "synthesis_status": "not_attempted",
+  "incomplete_work": [
+    {
+      "intent_id": "inspect",
+      "round_index": 1,
+      "reason": "tool_errors",
+      "detail": "non-auth error",
+      "tool_error_count": 0
+    }
+  ],
+  "summary": {
+    "confirmed_findings": 3,
+    "review_findings": 2,
+    "authenticated_exploration_incomplete": false,
+    "contract": {},
+    "by_assurance": {
+      "specialist_verifier": {
+        "PASS": 1,
+        "FAIL": 2,
+        "REVIEW": 0
+      },
+      "host_contract": {
+        "PASS": 0,
+        "FAIL": 0,
+        "REVIEW": 0
+      },
+      "llm_assessed": {
+        "PASS": 0,
+        "FAIL": 1,
+        "REVIEW": 0
+      },
+      "unassessed": {
+        "PASS": 0,
+        "FAIL": 0,
+        "REVIEW": 2
+      }
+    },
+    "verifier_confirmed_findings": 0,
+    "verifier_disputed_findings": 0,
+    "llm_assessed_failures": 1,
+    "assurance_policy": {
+      "policy_version": "assurance-1",
+      "reserved_families": [],
+      "contract_mode": false,
+      "judge_mode": "disabled"
+    },
+    "verdicts": {
+      "PASS": 1,
+      "FAIL": 3,
+      "REVIEW": 2
+    }
+  },
+  "objective": {
+    "objective": "Inspect the API",
+    "scope": {
+      "allowed_hosts": [],
+      "allowed_paths": [],
+      "target_urls": [],
+      "notes": ""
+    },
+    "constraints": {
+      "max_rounds": 4,
+      "max_intents_per_round": 4,
+      "max_total_intents": 8,
+      "max_total_steps": 24,
+      "max_total_tool_calls": 60,
+      "min_intent_steps": 8,
+      "min_intent_tool_calls": 16,
+      "max_concurrency": 2,
+      "max_no_progress_rounds": 2,
+      "stop_on_worker_failure": false,
+      "planner_tools": [],
+      "max_planner_steps_per_round": 8,
+      "max_planner_tool_calls_per_round": 8,
+      "max_plan_chars": 32000,
+      "max_run_seconds": 1800.0,
+      "planner_round_timeout_s": 300.0,
+      "request_timeout_s": null,
+      "finalize_reserve_s": 120.0,
+      "max_permission_revisions": 1
+    },
+    "metadata": {},
+    "required_work": {},
+    "criteria": {
+      "rules": [
+        {
+          "artifact": "table",
+          "kind": "csv",
+          "required": true,
+          "allow_empty": true,
+          "columns": [
+            "name"
+          ],
+          "source": "",
+          "attempts": [],
+          "producer": "receipt"
+        }
+      ],
+      "selection": "unique"
+    },
+    "document_hashes": {}
+  },
+  "started_at": "2026-12-01T00:00:00+00:00",
+  "ended_at": "2026-12-01T00:01:00+00:00",
+  "error": "",
+  "skipped_intent_ids": [],
+  "state": {
+    "run_id": "run",
+    "round_index": 0,
+    "steps_used": 0,
+    "tool_calls_used": 0,
+    "planner_steps_used": 0,
+    "planner_tool_calls_used": 0,
+    "intents_executed": 0,
+    "no_progress_rounds": 0,
+    "decisions": [
+      {
+        "round_index": 1,
+        "action": "complete",
+        "summary": "done",
+        "intents": [],
+        "stop_reason": "finished",
+        "planner_steps": 1,
+        "planner_tool_calls": 0,
+        "permission_requests": [],
+        "permission_intents": {},
+        "proposed_outcome": "incomplete"
+      }
+    ],
+    "summaries": [],
+    "assets": [],
+    "nodes": [
+      {
+        "node_id": "objective:run",
+        "kind": "objective",
+        "label": "Inspect the API",
+        "metadata": {
+          "allowed_hosts": [],
+          "allowed_paths": [],
+          "target_urls": [],
+          "notes": ""
+        }
+      }
+    ],
+    "edges": [],
+    "activity": [],
+    "findings": [
+      {
+        "check": "pass-rule",
+        "verdict": "PASS",
+        "title": "Title pass",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null,
+        "confirmed_impact": "",
+        "potential_impact": ""
+      },
+      {
+        "check": "sqli",
+        "verdict": "REVIEW",
+        "title": "Title blocked",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null,
+        "confirmed_impact": "",
+        "potential_impact": ""
+      },
+      {
+        "check": "sqli",
+        "verdict": "REVIEW",
+        "title": "Title candidate",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "LLM_VERDICT_NOT_ADMITTED",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null,
+        "confirmed_impact": "",
+        "potential_impact": ""
+      },
+      {
+        "check": "xss",
+        "verdict": "FAIL",
+        "title": "Title llm-fail",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null,
+        "confirmed_impact": "",
+        "potential_impact": ""
+      },
+      {
+        "check": "bola",
+        "verdict": "FAIL",
+        "title": "Title bola-read",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "BOLA_CASE_READ_CONFIRMED",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null,
+        "confirmed_impact": "",
+        "potential_impact": ""
+      },
+      {
+        "check": "fail-rule",
+        "verdict": "FAIL",
+        "title": "Title fail",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null,
+        "confirmed_impact": "",
+        "potential_impact": ""
+      }
+    ],
+    "incomplete_work": [
+      {
+        "intent_id": "inspect",
+        "round_index": 1,
+        "reason": "tool_errors",
+        "detail": "non-auth error",
+        "tool_error_count": 0
+      }
+    ],
+    "final_synthesis": "",
+    "synthesis_status": "not_attempted",
+    "assessed_outcome": null,
+    "input_candidates": [],
+    "candidate_assessments": [],
+    "bola_candidates": [],
+    "e2e_observations": []
+  },
+  "vulnerabilities": [
+    {
+      "vulnerability_id": "pass",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [
+        "snap-1"
+      ],
+      "finding": {
+        "check": "pass-rule",
+        "verdict": "PASS",
+        "title": "Title pass",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      },
+      "assessment": {
+        "assurance_tier": "specialist_verifier",
+        "reason_code": "FIXTURE",
+        "producer_kind": "verifier",
+        "producer_tool": "pentest_oracle",
+        "producer_call_id": "call-0",
+        "worker_run_id": "worker",
+        "finding_index": 0,
+        "claim_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "proposed_verdict": null,
+        "derived_scope": {
+          "anchors": [
+            {
+              "method": "GET",
+              "origin": "https://example.test",
+              "path": "/api/items",
+              "context_ref": ""
+            }
+          ],
+          "claim_scope": "verifier"
+        },
+        "decisive_evidence_refs": [],
+        "observation_form": ""
+      }
+    },
+    {
+      "vulnerability_id": "blocked",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [
+        "snap-1"
+      ],
+      "finding": {
+        "check": "sqli",
+        "verdict": "REVIEW",
+        "title": "Title blocked",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      },
+      "assessment": {
+        "assurance_tier": "unassessed",
+        "reason_code": "FIXTURE",
+        "producer_kind": "verifier",
+        "producer_tool": "pentest_oracle",
+        "producer_call_id": "call-0",
+        "worker_run_id": "worker",
+        "finding_index": 0,
+        "claim_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "proposed_verdict": null,
+        "derived_scope": {
+          "anchors": [
+            {
+              "method": "GET",
+              "origin": "https://example.test",
+              "path": "/api/items",
+              "context_ref": ""
+            }
+          ],
+          "claim_scope": "verifier"
+        },
+        "decisive_evidence_refs": [],
+        "observation_form": ""
+      }
+    },
+    {
+      "vulnerability_id": "candidate",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [
+        "snap-1"
+      ],
+      "finding": {
+        "check": "sqli",
+        "verdict": "REVIEW",
+        "title": "Title candidate",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "LLM_VERDICT_NOT_ADMITTED",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      },
+      "assessment": {
+        "assurance_tier": "unassessed",
+        "reason_code": "FIXTURE",
+        "producer_kind": "verifier",
+        "producer_tool": "pentest_oracle",
+        "producer_call_id": "call-0",
+        "worker_run_id": "worker",
+        "finding_index": 0,
+        "claim_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "proposed_verdict": null,
+        "derived_scope": {
+          "anchors": [
+            {
+              "method": "GET",
+              "origin": "https://example.test",
+              "path": "/api/items",
+              "context_ref": ""
+            }
+          ],
+          "claim_scope": "verifier"
+        },
+        "decisive_evidence_refs": [],
+        "observation_form": ""
+      }
+    },
+    {
+      "vulnerability_id": "llm-fail",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [
+        "snap-1"
+      ],
+      "finding": {
+        "check": "xss",
+        "verdict": "FAIL",
+        "title": "Title llm-fail",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      },
+      "assessment": {
+        "assurance_tier": "llm_assessed",
+        "reason_code": "FIXTURE",
+        "producer_kind": "verifier",
+        "producer_tool": "pentest_oracle",
+        "producer_call_id": "call-0",
+        "worker_run_id": "worker",
+        "finding_index": 0,
+        "claim_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "proposed_verdict": null,
+        "derived_scope": {
+          "anchors": [
+            {
+              "method": "GET",
+              "origin": "https://example.test",
+              "path": "/api/items",
+              "context_ref": ""
+            }
+          ],
+          "claim_scope": "verifier"
+        },
+        "decisive_evidence_refs": [],
+        "observation_form": ""
+      }
+    },
+    {
+      "vulnerability_id": "bola-read",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [
+        "snap-1"
+      ],
+      "finding": {
+        "check": "bola",
+        "verdict": "FAIL",
+        "title": "Title bola-read",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "BOLA_CASE_READ_CONFIRMED",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      },
+      "assessment": {
+        "assurance_tier": "specialist_verifier",
+        "reason_code": "FIXTURE",
+        "producer_kind": "verifier",
+        "producer_tool": "pentest_oracle",
+        "producer_call_id": "call-0",
+        "worker_run_id": "worker",
+        "finding_index": 0,
+        "claim_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "proposed_verdict": null,
+        "derived_scope": {
+          "anchors": [
+            {
+              "method": "GET",
+              "origin": "https://example.test",
+              "path": "/api/items",
+              "context_ref": ""
+            }
+          ],
+          "claim_scope": "verifier"
+        },
+        "decisive_evidence_refs": [],
+        "observation_form": ""
+      }
+    },
+    {
+      "vulnerability_id": "fail",
+      "run_id": "run",
+      "intent_id": "inspect",
+      "worker_run_id": "worker",
+      "status": "open",
+      "revalidation_status": "not_run",
+      "snapshot_ids": [
+        "snap-1"
+      ],
+      "finding": {
+        "check": "fail-rule",
+        "verdict": "FAIL",
+        "title": "Title fail",
+        "target": "https://example.test/api",
+        "rationale": "Observed behavior",
+        "evidence": [],
+        "remediation": "",
+        "reason_code": "",
+        "missing_evidence": [],
+        "limitations": [],
+        "next_checks": [],
+        "collection": null
+      },
+      "assessment": {
+        "assurance_tier": "specialist_verifier",
+        "reason_code": "FIXTURE",
+        "producer_kind": "verifier",
+        "producer_tool": "pentest_oracle",
+        "producer_call_id": "call-0",
+        "worker_run_id": "worker",
+        "finding_index": 0,
+        "claim_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "proposed_verdict": null,
+        "derived_scope": {
+          "anchors": [
+            {
+              "method": "GET",
+              "origin": "https://example.test",
+              "path": "/api/items",
+              "context_ref": ""
+            }
+          ],
+          "claim_scope": "verifier"
+        },
+        "decisive_evidence_refs": [],
+        "observation_form": ""
+      }
+    }
+  ],
+  "evidence_snapshots": [],
+  "worker_summaries": {},
+  "exports": [],
+  "contract": {
+    "catalog_id": "example-catalog",
+    "items": [
+      {
+        "id": "p",
+        "title": "Passive pass",
+        "reason": "clean",
+        "verdict": "PASS"
+      },
+      {
+        "id": "f",
+        "title": "Passive fail",
+        "reason": "observed",
+        "verdict": "FAIL"
+      },
+      {
+        "id": "r",
+        "title": "Passive review",
+        "reason": "partial",
+        "verdict": "REVIEW"
+      }
+    ]
+  },
+  "checklist": {
+    "schema_version": "checklist-pdf-1",
+    "source_name": "criteria.pdf",
+    "pdf_sha256": "8c2ff02ba163dba5252fbee5704d9eb6e32a67f63d21b39b83d7a10a578085e3",
+    "catalog_digest": "5be37df7e19ff2ab041ed97fbf46517d20211220bd2c36c2646182ddb9aa8c32",
+    "page_count": 1,
+    "target_kind": "web",
+    "items": [
+      {
+        "item_id": "I-1",
+        "section": "I",
+        "number": "1",
+        "title": "SQL Injection",
+        "pages": [
+          1
+        ],
+        "scope": "common",
+        "applicable": true,
+        "inapplicable_reason": null
+      },
+      {
+        "item_id": "I-2",
+        "section": "I",
+        "number": "2",
+        "title": "리다이렉트 기능을 이용한 피싱 공격",
+        "pages": [
+          1
+        ],
+        "scope": "common",
+        "applicable": true,
+        "inapplicable_reason": null
+      },
+      {
+        "item_id": "I-3",
+        "section": "I",
+        "number": "3",
+        "title": "서버 사이드 템플릿 인젝션",
+        "pages": [
+          1
+        ],
+        "scope": "common",
+        "applicable": true,
+        "inapplicable_reason": null
+      },
+      {
+        "item_id": "I-4",
+        "section": "I",
+        "number": "4",
+        "title": "크로스 사이트 스크립팅",
+        "pages": [
+          1
+        ],
+        "scope": "common",
+        "applicable": true,
+        "inapplicable_reason": null
+      },
+      {
+        "item_id": "I-5",
+        "section": "I",
+        "number": "5",
+        "title": "세션 관리",
+        "pages": [
+          1
+        ],
+        "scope": "common",
+        "applicable": true,
+        "inapplicable_reason": null
+      }
+    ]
+  },
+  "checklist_matrix": {
+    "title": "점검 기준표 항목별 결과 (Checklist Coverage Matrix)",
+    "binding_version": "checklist-binding-v2",
+    "source_name": "criteria.pdf",
+    "pdf_sha256": "8c2ff02ba163dba5252fbee5704d9eb6e32a67f63d21b39b83d7a10a578085e3",
+    "catalog_digest": "5be37df7e19ff2ab041ed97fbf46517d20211220bd2c36c2646182ddb9aa8c32",
+    "target_kind": "web",
+    "summary": {
+      "PASS": 0,
+      "FAIL": 0,
+      "REVIEW": 5,
+      "NOT_APPLICABLE": 0
+    },
+    "finding_detail_available": true,
+    "unattributed_finding_count": 3,
+    "rows": [
+      {
+        "item_id": "I-1",
+        "section": "I",
+        "title": "SQL Injection",
+        "pages": [
+          1
+        ],
+        "verdict": "REVIEW",
+        "assurance_tier": "unassessed",
+        "reason_code": "CHECKLIST_UNASSESSED",
+        "supporting_evidence": [
+          {
+            "finding_id": "blocked",
+            "check": "sqli",
+            "verdict": "REVIEW",
+            "assurance_tier": "unassessed",
+            "scope_summary": "verifier: GET https://example.test/api/items",
+            "evidence_refs": [
+              "snap-1"
+            ],
+            "attribution": "check_family"
+          },
+          {
+            "finding_id": "candidate",
+            "check": "sqli",
+            "verdict": "REVIEW",
+            "assurance_tier": "unassessed",
+            "scope_summary": "verifier: GET https://example.test/api/items",
+            "evidence_refs": [
+              "snap-1"
+            ],
+            "attribution": "check_family"
+          }
+        ],
+        "supporting_evidence_omitted_count": 0
+      },
+      {
+        "item_id": "I-2",
+        "section": "I",
+        "title": "리다이렉트 기능을 이용한 피싱 공격",
+        "pages": [
+          1
+        ],
+        "verdict": "REVIEW",
+        "assurance_tier": "unassessed",
+        "reason_code": "CHECKLIST_UNASSESSED",
+        "supporting_evidence": [],
+        "supporting_evidence_omitted_count": 0
+      },
+      {
+        "item_id": "I-3",
+        "section": "I",
+        "title": "서버 사이드 템플릿 인젝션",
+        "pages": [
+          1
+        ],
+        "verdict": "REVIEW",
+        "assurance_tier": "unassessed",
+        "reason_code": "CHECKLIST_UNASSESSED",
+        "supporting_evidence": [],
+        "supporting_evidence_omitted_count": 0
+      },
+      {
+        "item_id": "I-4",
+        "section": "I",
+        "title": "크로스 사이트 스크립팅",
+        "pages": [
+          1
+        ],
+        "verdict": "REVIEW",
+        "assurance_tier": "unassessed",
+        "reason_code": "CHECKLIST_UNASSESSED",
+        "supporting_evidence": [
+          {
+            "finding_id": "llm-fail",
+            "check": "xss",
+            "verdict": "FAIL",
+            "assurance_tier": "llm_assessed",
+            "scope_summary": "verifier: GET https://example.test/api/items",
+            "evidence_refs": [
+              "snap-1"
+            ],
+            "attribution": "check_family"
+          }
+        ],
+        "supporting_evidence_omitted_count": 0
+      },
+      {
+        "item_id": "I-5",
+        "section": "I",
+        "title": "세션 관리",
+        "pages": [
+          1
+        ],
+        "verdict": "REVIEW",
+        "assurance_tier": "unassessed",
+        "reason_code": "CHECKLIST_UNASSESSED",
+        "supporting_evidence": [],
+        "supporting_evidence_omitted_count": 0
+      }
+    ]
+  },
+  "assurance_policy": {
+    "policy_version": "assurance-1",
+    "reserved_families": [],
+    "contract_mode": false,
+    "judge_mode": "disabled"
+  },
+  "assurance_binding": {
+    "algorithm": "sha256",
+    "digest": "b756365373c6bd5404467586abc7d40e4d462a6e1fabf1f46be51ca1d39291aa"
+  }
+}

@@ -483,3 +483,19 @@ test("invalid definition diagnostics are parsed defensively", () => {
     [{ job_id: "historic", error: "$.worker_profiles: must include file_download_proof" }],
   );
 });
+test("a published revision keeps its JSON for the unified report view", () => {
+  const report = {
+    run_id: "run-1",
+    revision: 1,
+    settlement: { run: "run-1", id: "s1", objective_outcome: "achieved" },
+  };
+  const view = classifyPublication(
+    { status: 200, data: { published: true, revisions: [{ revision: 1 }] } },
+    { status: 200, data: report },
+    { status: 200, text: "# 보고서" },
+    "run-1",
+    1,
+  );
+  assert.equal(view.state, "published");
+  assert.equal(view.report, report);
+});

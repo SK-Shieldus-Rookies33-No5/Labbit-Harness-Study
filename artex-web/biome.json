@@ -39,6 +39,7 @@
       "!.next",
       "!dist",
       "!out",
+      "!src/lib/fixtures",
       "!src/components/ui",
       "!src/components/calendar"
     ]

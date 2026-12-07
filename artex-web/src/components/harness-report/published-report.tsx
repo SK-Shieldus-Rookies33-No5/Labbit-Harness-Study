@@ -1,0 +1,465 @@
+"use client";
+
+import * as React from "react";
+
+import { CheckIcon, CopyIcon } from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  assuranceTally,
+  checklistMatrixView,
+  contractView,
+  findingViews,
+  reportOverview,
+  showsTierColumn,
+  type TargetSummaryRow,
+  TIER_LABELS,
+  targetSummaryRows,
+  VERDICT_LABELS,
+  type VerdictClass,
+  verdictCounts,
+} from "@/lib/harness-report";
+import { copyText } from "@/lib/utils";
+
+import { ReportMarkdown } from "./report-markdown";
+import { TierBadge, VerdictBadge } from "./verdict-badge";
+
+const SUMMARY_ORDER: Exclude<VerdictClass, "OTHER">[] = ["FAIL", "AI_CANDIDATE", "REVIEW", "PASS"];
+
+const MATRIX_VERDICT_CLASS: Record<string, VerdictClass> = { FAIL: "FAIL", REVIEW: "REVIEW", PASS: "PASS" };
+
+function Empty({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="rounded-md border border-dashed px-3 py-6 text-center text-muted-foreground text-sm">{children}</p>
+  );
+}
+
+function VerdictTotals({ rows }: { rows: TargetSummaryRow[] }) {
+  const counts = verdictCounts(rows);
+  return (
+    <ul className="grid grid-cols-2 gap-2 sm:grid-cols-5" aria-label="판정별 개수">
+      {SUMMARY_ORDER.map((cls) => (
+        <li key={cls} className="rounded-md border p-2.5">
+          <VerdictBadge
+            cls={cls}
+            verdict={cls === "AI_CANDIDATE" ? "REVIEW" : cls}
+            className="h-auto max-w-full flex-wrap whitespace-normal"
+          />
+          <p className="mt-1 font-semibold text-2xl tabular-nums">{counts[cls]}</p>
+          <p className="text-muted-foreground text-xs">{VERDICT_LABELS[cls]}</p>
+        </li>
+      ))}
+      {counts.OTHER > 0 && (
+        <li className="rounded-md border p-2.5">
+          <VerdictBadge cls="OTHER" verdict="PASS/FAIL" />
+          <p className="mt-1 font-semibold text-2xl tabular-nums">{counts.OTHER}</p>
+          <p className="text-muted-foreground text-xs">호스트 검증 없는 PASS/FAIL</p>
+        </li>
+      )}
+    </ul>
+  );
+}
+
+function TargetSummary({ report }: { report: unknown }) {
+  const rows = React.useMemo(() => targetSummaryRows(report), [report]);
+  const tiers = assuranceTally(report);
+  const showTier = showsTierColumn(report, rows);
+  const overview = reportOverview(report);
+  return (
+    <div className="grid gap-4">
+      <VerdictTotals rows={rows} />
+      <section aria-labelledby="target-summary-heading" className="grid gap-2">
+        <h3 id="target-summary-heading" className="font-medium text-sm">
+          점검 대상별 결과 요약
+        </h3>
+        <p className="text-muted-foreground text-xs">
+          취약(FAIL) → AI 추정·미검증 → 미확인(REVIEW) → 양호(PASS) 순서입니다. 호스트 검증 등급
+          (specialist_verifier·host_contract)이 없는 PASS/FAIL은 발행된 판정 그대로 미확인과 함께 표시합니다.
+        </p>
+        {rows.length === 0 ? (
+          <Empty>기록된 점검 결과 없음.</Empty>
+        ) : (
+          <div className="overflow-x-auto rounded-md border">
+            <Table aria-label="점검 대상별 결과 요약">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>점검 대상</TableHead>
+                  <TableHead>점검 항목</TableHead>
+                  <TableHead>결과</TableHead>
+                  {showTier && <TableHead>검증 등급</TableHead>}
+                  <TableHead>사유/근거</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rows.map((row) => (
+                  <TableRow key={row.key} data-verdict={row.cls}>
+                    <TableCell className="max-w-64 whitespace-normal break-all font-mono text-xs">
+                      {row.target}
+                    </TableCell>
+                    <TableCell className="max-w-48 whitespace-normal break-words">
+                      {row.check}
+                      {row.source === "contract" && (
+                        <Badge variant="outline" className="ml-1 font-normal">
+                          계약
+                        </Badge>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <VerdictBadge cls={row.cls} verdict={row.verdict} />
+                    </TableCell>
+                    {showTier && (
+                      <TableCell>
+                        <TierBadge tier={row.tier} />
+                      </TableCell>
+                    )}
+                    <TableCell className="max-w-96 whitespace-normal break-words text-xs">
+                      {row.hostAttested && <span className="mr-1 font-medium">{row.hostAttested} ·</span>}
+                      <span className={row.reasonCode ? "font-mono" : undefined}>{row.reason}</span>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </section>
+      {tiers.length > 0 && (
+        <section aria-labelledby="tier-tally-heading" className="grid gap-2">
+          <h3 id="tier-tally-heading" className="font-medium text-sm">
+            검증 등급별 판정 수
+          </h3>
+          <div className="overflow-x-auto rounded-md border">
+            <Table aria-label="검증 등급별 판정 수">
+              <TableHeader>
+                <TableRow>
+                  <TableHead>검증 등급</TableHead>
+                  <TableHead className="text-right">FAIL</TableHead>
+                  <TableHead className="text-right">REVIEW</TableHead>
+                  <TableHead className="text-right">PASS</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {tiers.map((row) => (
+                  <TableRow key={row.tier}>
+                    <TableCell>
+                      <TierBadge tier={row.tier} />
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{row.FAIL}</TableCell>
+                    <TableCell className="text-right tabular-nums">{row.REVIEW}</TableCell>
+                    <TableCell className="text-right tabular-nums">{row.PASS}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </section>
+      )}
+      {overview.incompleteWork.length > 0 && (
+        <section aria-labelledby="incomplete-heading" className="grid gap-1.5 text-sm">
+          <h3 id="incomplete-heading" className="font-medium">
+            미완료 작업
+          </h3>
+          <ul className="grid gap-1 text-xs">
+            {overview.incompleteWork.map((work, index) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: the published list has no unique key.
+              <li key={index} className="rounded border px-2 py-1">
+                <code>{work.intentId}</code> · {work.reason}
+                {work.detail && <span className="text-muted-foreground"> · {work.detail}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function ChecklistMatrix({ report }: { report: unknown }) {
+  const matrix = React.useMemo(() => checklistMatrixView(report), [report]);
+  if (!matrix) return <Empty>이 실행에는 점검 기준표가 바인딩되지 않았습니다.</Empty>;
+  return (
+    <div className="grid gap-3 text-sm">
+      <div className="grid gap-1">
+        <h3 className="font-medium">{matrix.title || "점검 기준표 항목별 결과"}</h3>
+        <p className="break-all text-muted-foreground text-xs">
+          기준표 <code>{matrix.sourceName}</code> · target_kind <code>{matrix.targetKind}</code> · pdf sha256{" "}
+          <code>{matrix.pdfSha256.slice(0, 16)}…</code> · catalog <code>{matrix.catalogDigest.slice(0, 16)}…</code> ·{" "}
+          {matrix.bindingVersion}
+        </p>
+        <div className="flex flex-wrap gap-1.5">
+          {(["FAIL", "REVIEW", "PASS", "NOT_APPLICABLE"] as const).map((verdict) => (
+            <Badge key={verdict} variant="outline" className="tabular-nums">
+              {verdict} {matrix.summary[verdict]}
+            </Badge>
+          ))}
+          <Badge variant="outline">어느 항목에도 표시되지 않은 finding {matrix.unattributed}</Badge>
+        </div>
+        <p className="text-muted-foreground text-xs">
+          REVIEW·unassessed는 호스트가 항목 전체 범위를 검증하지 못했다는 뜻이며 적합 판정이 아닙니다. 항목 판정에는
+          호스트가 명시적으로 귀속한 finding(host_item)만 쓰이고, 점검 계열이 같은 참고 증거(check_family)는 판정하지
+          않습니다. 이 표는 실행의 정산 판정에 영향을 주지 않습니다.
+        </p>
+        {!matrix.detailAvailable && (
+          <p className="text-amber-700 text-xs dark:text-amber-300">
+            이 게시본에는 finding 상세가 없어 증거 칸이 비어 있습니다.
+          </p>
+        )}
+      </div>
+      <div className="overflow-x-auto rounded-md border">
+        <Table aria-label="점검 기준표 항목별 결과">
+          <TableHeader>
+            <TableRow>
+              <TableHead>항목</TableHead>
+              <TableHead>제목</TableHead>
+              <TableHead>판정</TableHead>
+              <TableHead>검증 등급</TableHead>
+              <TableHead>근거 finding</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {matrix.rows.map((row) => (
+              <TableRow key={row.itemId} data-verdict={row.verdict}>
+                <TableCell className="font-mono text-xs">
+                  {row.itemId}
+                  <span className="block text-muted-foreground">{row.section}</span>
+                </TableCell>
+                <TableCell className="max-w-56 whitespace-normal break-words">
+                  {row.title}
+                  {row.pages.length > 0 && (
+                    <span className="block text-muted-foreground text-xs">p. {row.pages.join(", ")}</span>
+                  )}
+                </TableCell>
+                <TableCell>
+                  {MATRIX_VERDICT_CLASS[row.verdict] ? (
+                    <VerdictBadge cls={MATRIX_VERDICT_CLASS[row.verdict]} verdict={row.verdict} />
+                  ) : (
+                    <Badge variant="outline">{row.verdict}</Badge>
+                  )}
+                  {row.reasonCode && (
+                    <span className="block font-mono text-[11px] text-muted-foreground">{row.reasonCode}</span>
+                  )}
+                </TableCell>
+                <TableCell>
+                  <TierBadge tier={row.tier} />
+                </TableCell>
+                <TableCell className="min-w-64 whitespace-normal">
+                  {row.evidence.length === 0 ? (
+                    <span className="text-muted-foreground">-</span>
+                  ) : (
+                    <ul className="grid gap-1 text-xs">
+                      {row.evidence.map((item) => (
+                        <li key={`${item.findingId}:${item.attribution}`} className="flex flex-wrap items-center gap-1">
+                          <code>{item.findingId}</code>
+                          <span>{item.check}</span>
+                          <VerdictBadge cls={item.cls} verdict={item.verdict} />
+                          <span className="text-muted-foreground">{TIER_LABELS[item.tier] ?? item.tier}</span>
+                          <Badge
+                            variant={item.attribution === "host_item" ? "secondary" : "outline"}
+                            className="font-normal"
+                          >
+                            {item.attribution === "host_item" ? "호스트 귀속" : "참고 증거"}
+                          </Badge>
+                          {item.scope && <span className="break-all text-muted-foreground">{item.scope}</span>}
+                        </li>
+                      ))}
+                      {row.omitted > 0 && <li className="text-muted-foreground">외 {row.omitted}건</li>}
+                    </ul>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+    </div>
+  );
+}
+
+function ContractChecks({ report }: { report: unknown }) {
+  const contract = React.useMemo(() => contractView(report), [report]);
+  if (!contract) return <Empty>이 실행에는 호스트 계약 점검(contract_checks)이 없습니다.</Empty>;
+  return (
+    <div className="grid gap-2 text-sm">
+      <p className="text-muted-foreground text-xs">
+        카탈로그 <code>{contract.catalogId || "—"}</code> · 수동 관측 규칙(sensitive_value, debug_disclosure,
+        cors_credentials, directory_listing 등)의 판정은 host_contract 등급입니다.
+      </p>
+      {contract.items.length === 0 ? (
+        <Empty>게시된 계약 항목이 없습니다.</Empty>
+      ) : (
+        <div className="overflow-x-auto rounded-md border">
+          <Table aria-label="호스트 계약 점검">
+            <TableHeader>
+              <TableRow>
+                <TableHead>항목</TableHead>
+                <TableHead>규칙</TableHead>
+                <TableHead>판정</TableHead>
+                <TableHead>사유</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {contract.items.map((item) => (
+                <TableRow key={item.key}>
+                  <TableCell className="whitespace-normal">
+                    <code className="text-xs">{item.id}</code>
+                    {item.title && <span className="block">{item.title}</span>}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">{item.kind || "—"}</TableCell>
+                  <TableCell>
+                    <VerdictBadge cls={item.cls} verdict={item.verdict} />
+                  </TableCell>
+                  <TableCell className="max-w-96 whitespace-normal break-words text-xs">{item.reason || "—"}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Findings({ report }: { report: unknown }) {
+  const findings = React.useMemo(() => findingViews(report), [report]);
+  if (findings.length === 0) return <Empty>기록된 취약점이 없습니다.</Empty>;
+  return (
+    <ul className="grid gap-2">
+      {findings.map((finding) => (
+        <li key={finding.id} className="grid gap-1.5 rounded-md border p-3 text-sm" data-verdict={finding.cls}>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <VerdictBadge cls={finding.cls} verdict={finding.verdict} />
+            <TierBadge tier={finding.tier} />
+            <span className="font-medium">{finding.title || finding.check}</span>
+            <code className="text-muted-foreground text-xs">{finding.id}</code>
+          </div>
+          <p className="break-all font-mono text-xs">
+            {finding.check} · {finding.target}
+          </p>
+          <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-0.5 text-xs">
+            {finding.reasonCode && (
+              <>
+                <dt className="text-muted-foreground">사유 코드</dt>
+                <dd className="font-mono">{finding.reasonCode}</dd>
+              </>
+            )}
+            {finding.producerTool && (
+              <>
+                <dt className="text-muted-foreground">판정 도구</dt>
+                <dd className="font-mono">{finding.producerTool}</dd>
+              </>
+            )}
+            <dt className="text-muted-foreground">상태</dt>
+            <dd>
+              {finding.status || "—"} · 재검증 {finding.revalidation || "—"}
+            </dd>
+            {finding.rationale && (
+              <>
+                <dt className="text-muted-foreground">근거</dt>
+                <dd className="whitespace-pre-wrap break-words">{finding.rationale}</dd>
+              </>
+            )}
+            {finding.limitations.length > 0 && (
+              <>
+                <dt className="text-muted-foreground">한계</dt>
+                <dd>
+                  <ul className="list-disc pl-4">
+                    {finding.limitations.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </dd>
+              </>
+            )}
+            {finding.remediation && (
+              <>
+                <dt className="text-muted-foreground">조치</dt>
+                <dd className="whitespace-pre-wrap break-words">{finding.remediation}</dd>
+              </>
+            )}
+          </dl>
+          <div className="grid gap-1 border-t pt-1.5 text-xs">
+            <span className="text-muted-foreground">
+              저장된 HTTP 증거 스냅샷 {finding.snapshots.length}건
+              {finding.missingSnapshots > 0 && ` · 게시본에 없는 스냅샷 참조 ${finding.missingSnapshots}건`}
+            </span>
+            {finding.snapshots.map((snap) => (
+              <div key={snap.snapshotId} className="grid gap-0.5 rounded bg-muted/40 px-2 py-1">
+                <span className="flex flex-wrap gap-2 font-mono">
+                  <span>{snap.snapshotId}</span>
+                  {snap.method && <span>{snap.method}</span>}
+                  {snap.status !== null && <span>{snap.status}</span>}
+                  <span className="break-all">{snap.url}</span>
+                </span>
+                {(snap.note || snap.field || snap.quote) && (
+                  <span className="break-words text-muted-foreground">
+                    {[snap.field, snap.note].filter(Boolean).join(" · ")}
+                    {snap.quote && <q className="ml-1">{snap.quote}</q>}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function MarkdownView({ markdown }: { markdown: string }) {
+  const [copied, setCopied] = React.useState(false);
+  async function copy() {
+    if (await copyText(markdown)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }
+  }
+  return (
+    <div className="grid gap-2">
+      <div className="flex justify-end">
+        <Button type="button" size="sm" variant="outline" onClick={() => void copy()}>
+          {copied ? <CheckIcon /> : <CopyIcon />} Markdown 복사
+        </Button>
+      </div>
+      <div className="report-markdown max-h-[70vh] overflow-auto rounded-md border bg-muted/20 p-4">
+        <ReportMarkdown text={markdown} />
+      </div>
+    </div>
+  );
+}
+
+/**
+ * One published report revision: the structured JSON and its Markdown, read from the same
+ * revision. The report's own verdicts are shown as published; nothing here re-decides them.
+ */
+export function PublishedReportView({ report, markdown }: { report: unknown; markdown: string }) {
+  return (
+    <Tabs defaultValue="summary" className="grid gap-3">
+      <TabsList aria-label="게시 보고서 보기" className="flex-wrap">
+        <TabsTrigger value="summary">결과 요약</TabsTrigger>
+        <TabsTrigger value="checklist">점검 기준표</TabsTrigger>
+        <TabsTrigger value="contract">계약 점검</TabsTrigger>
+        <TabsTrigger value="findings">취약점·증거</TabsTrigger>
+        <TabsTrigger value="markdown">Markdown 보고서</TabsTrigger>
+      </TabsList>
+      <TabsContent value="summary">
+        <TargetSummary report={report} />
+      </TabsContent>
+      <TabsContent value="checklist">
+        <ChecklistMatrix report={report} />
+      </TabsContent>
+      <TabsContent value="contract">
+        <ContractChecks report={report} />
+      </TabsContent>
+      <TabsContent value="findings">
+        <Findings report={report} />
+      </TabsContent>
+      {/* Kept mounted so the published Markdown stays in the document while another view is open. */}
+      <TabsContent value="markdown" forceMount className="data-[state=inactive]:hidden">
+        <MarkdownView markdown={markdown} />
+      </TabsContent>
+    </Tabs>
+  );
+}

@@ -732,6 +732,8 @@ export type PublicationView =
       settlement: Record<string, unknown>;
       outcomeLabel: string;
       markdown: string;
+      /** The revision's published JSON, read with the Markdown (unified report view). */
+      report: Record<string, unknown>;
     };
 
 export function classifyPublication(
@@ -792,5 +794,6 @@ export function classifyPublication(
     settlement,
     outcomeLabel: outcomeLabels[String(settlement.objective_outcome)] ?? "목표 미달",
     markdown,
+    report,
   };
 }
