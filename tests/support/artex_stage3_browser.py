@@ -8,7 +8,7 @@ from time import monotonic, sleep
 
 from artex_stage2_browser import PAGE, Browser, relay
 from test_artex_published_report import BASE, LEGACY, OTHER, RUN, archive_reports
-from test_read_runs import read_service, snapshot, synthetic_upstream, web_service
+from test_read_runs import artex_service, read_service, snapshot, synthetic_upstream
 
 OLD_MD = BASE + "/0/published/markdown"
 
@@ -60,7 +60,7 @@ def check_archived(browser, web, expected):
     )
     for revision in (0, 1):
         for fmt in ("json", "markdown"):
-            assert "/api" + BASE + f"/{revision}/published/{fmt}" in received
+            assert "/api/harness-read" + BASE + f"/{revision}/published/{fmt}" in received
 
 
 def check_declared_states(browser, web):
@@ -188,7 +188,7 @@ def check_transitions(browser, web, hold, overrides):
         select_revision(browser, 1)
         browser.wait("리비전 목표 판정")
         slow.release.set()
-        await_late_reply(browser, "/api" + OLD_MD, status)
+        await_late_reply(browser, "/api/harness-read" + OLD_MD, status)
         assert fields(browser)["리비전 목표 판정"] == "목표 달성"
         assert "잠시 후 다시 시도하세요" not in browser.text()
     overrides.clear()
@@ -200,7 +200,7 @@ def check_transitions(browser, web, hold, overrides):
     browser.open_id(OTHER)
     browser.wait("리비전 목표 판정")
     slow.release.set()
-    await_late_reply(browser, "/api" + OLD_MD, 200)
+    await_late_reply(browser, "/api/harness-read" + OLD_MD, 200)
     report = browser.evaluate("[document.querySelector('.report-markdown').innerText]")[0]
     assert "다른 실행 보고서" in report and "과거 보고서 표본" not in report
     assert browser.evaluate("[location.search]") == [f"?id={OTHER}"]
@@ -221,7 +221,7 @@ def main():
                 with (
                     read_service(root, "--mount", str(mount)) as (api, _),
                     relay(api, overrides) as (upstream, hold),
-                    web_service(upstream) as (web, _),
+                    artex_service(upstream) as web,
                 ):
                     check_archived(browser, web, expected[RUN])
                     check_declared_states(browser, web)

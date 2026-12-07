@@ -1,28 +1,43 @@
+import { createActivityReader, parseActivityPage, readActivityStream } from "./activity-view.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createActivityReader, parseActivityPage, readActivityStream } from "../lib/activity-view.mjs";
-
 const run = "local-fixture";
 const event = (seq, values = {}) => ({
-  run_id: run, seq, ts: "2026-11-26T00:02:00.000000+00:00", event: "worker_event", round_index: 1,
-  intent_id: "intent-local", worker_run_id: "worker-local", ...values,
+  run_id: run,
+  seq,
+  ts: "2026-11-26T00:02:00.000000+00:00",
+  event: "worker_event",
+  round_index: 1,
+  intent_id: "intent-local",
+  worker_run_id: "worker-local",
+  ...values,
 });
 const page = (events, next_cursor, has_more = false) => ({ run_id: run, events, next_cursor, has_more });
 const json = (value, status = 200) => Response.json(value, { status });
 const frame = (name, id, value) => `event: ${name}\r\nid: ${id}\r\ndata: ${JSON.stringify(value)}\r\n\r\n`;
 const row = (value) => frame(value.event, value.seq, value);
-const end = (last_seq) => frame("stream_end", last_seq, {
-  run_id: run, last_seq, reason: "terminal", status: "completed",
-});
-const timeout = (next_cursor) => frame("stream_timeout", next_cursor, {
-  run_id: run, next_cursor, reason: "max_stream_duration_reached",
-});
+const end = (last_seq) =>
+  frame("stream_end", last_seq, {
+    run_id: run,
+    last_seq,
+    reason: "terminal",
+    status: "completed",
+  });
+const timeout = (next_cursor) =>
+  frame("stream_timeout", next_cursor, {
+    run_id: run,
+    next_cursor,
+    reason: "max_stream_duration_reached",
+  });
 const stream = (text) => new Response(text, { headers: { "content-type": "text/event-stream; charset=utf-8" } });
 
 test("history binds every row and the cursor to its run, increasing seq, and public fields", () => {
   assert.deepEqual(parseActivityPage(page([event(1, { data: { internal: "fixture" } }), event(3)], 3), run, 0), {
-    events: [event(1), event(3)], cursor: 3, gap: true, hasMore: false,
+    events: [event(1), event(3)],
+    cursor: 3,
+    gap: true,
+    hasMore: false,
   });
   assert.equal(parseActivityPage(page([], 4), run, 4).cursor, 4);
   for (const value of [
@@ -41,7 +56,9 @@ test("history binds every row and the cursor to its run, increasing seq, and pub
 test("split named SSE preserves accepted rows, consumes future event names and closes on exact end", async () => {
   const one = event(1);
   const two = event(2, { event: "new_public_event", ts: "", worker_run_id: "" });
-  const bytes = new TextEncoder().encode(`: keep-alive\n\n${row(one)}${row(one)}${row(two)}${row(one)}${end(2)}${row(event(3))}`);
+  const bytes = new TextEncoder().encode(
+    `: keep-alive\n\n${row(one)}${row(one)}${row(two)}${row(one)}${end(2)}${row(event(3))}`,
+  );
   const size = 11;
   let pos = 0;
   let canceled = false;
@@ -50,7 +67,9 @@ test("split named SSE preserves accepted rows, consumes future event names and c
       if (pos < bytes.length) controller.enqueue(bytes.slice(pos, pos + size));
       pos += size;
     },
-    cancel() { canceled = true; },
+    cancel() {
+      canceled = true;
+    },
   });
   const seen = [];
   assert.equal(await readActivityStream(source, run, 0, (value) => seen.push(value)), "ended");
@@ -60,27 +79,46 @@ test("split named SSE preserves accepted rows, consumes future event names and c
 
 test("wrong run, event name, frame id, or control cursor cannot advance the SSE cursor", async () => {
   for (const text of [
-    row(event(1, { run_id: "other-run" })), frame("worker_event", 2, event(1)),
-    frame("wrong_name", 1, event(1)), frame("worker_event", "01", event(1)),
-    frame("worker_event", 1, "malformed_record"), end(1), timeout(1),
+    row(event(1, { run_id: "other-run" })),
+    frame("worker_event", 2, event(1)),
+    frame("wrong_name", 1, event(1)),
+    frame("worker_event", "01", event(1)),
+    frame("worker_event", 1, "malformed_record"),
+    end(1),
+    timeout(1),
   ]) {
     const seen = [];
-    await assert.rejects(readActivityStream(stream(text).body, run, 0, (value) => seen.push(value)), /invalid_response/);
+    await assert.rejects(
+      readActivityStream(stream(text).body, run, 0, (value) => seen.push(value)),
+      /invalid_response/,
+    );
     assert.deepEqual(seen, []);
   }
-  await assert.rejects(readActivityStream(stream(row(event(2))).body, run, 0, () => {}), /stream_gap/);
-  await assert.rejects(readActivityStream(stream(row(event(1)).slice(0, -2)).body, run, 0, () => {
-    assert.fail("unterminated frame was accepted");
-  }), /stream_closed/);
+  await assert.rejects(
+    readActivityStream(stream(row(event(2))).body, run, 0, () => undefined),
+    /stream_gap/,
+  );
+  await assert.rejects(
+    readActivityStream(stream(row(event(1)).slice(0, -2)).body, run, 0, () => {
+      assert.fail("unterminated frame was accepted");
+    }),
+    /stream_closed/,
+  );
 });
 
 test("reader recovers once from the accepted cursor and closes on the terminal cursor", async () => {
   const calls = [];
-  const replies = [json(page([event(1)], 1)), stream(row(event(2)) + row(event(2)) + timeout(2)),
-    json(page([event(3)], 3)), stream(row(event(4)) + end(4))];
+  const replies = [
+    json(page([event(1)], 1)),
+    stream(row(event(2)) + row(event(2)) + timeout(2)),
+    json(page([event(3)], 3)),
+    stream(row(event(4)) + end(4)),
+  ];
   const views = [];
   const reader = createActivityReader(run, {
-    stream: true, signal: new AbortController().signal, onChange: (view) => views.push(view),
+    stream: true,
+    signal: new AbortController().signal,
+    onChange: (view) => views.push(view),
     fetcher: async (path, options) => {
       calls.push(path);
       assert.equal(options.credentials, "omit");
@@ -91,27 +129,51 @@ test("reader recovers once from the accepted cursor and closes on the terminal c
   });
   await reader.advance();
   assert.deepEqual(calls, [
-    `/api/runs/${run}/events?after_seq=0&limit=100`, `/api/runs/${run}/events/stream?after_seq=1`,
-    `/api/runs/${run}/events?after_seq=2&limit=100`, `/api/runs/${run}/events/stream?after_seq=3`,
+    `/api/harness-read/runs/${run}/events?after_seq=0&limit=100`,
+    `/api/harness-read/runs/${run}/events/stream?after_seq=1`,
+    `/api/harness-read/runs/${run}/events?after_seq=2&limit=100`,
+    `/api/harness-read/runs/${run}/events/stream?after_seq=3`,
   ]);
   assert.ok(views.some(({ stream, coverage }) => stream === "recovering" && coverage === "partial"));
-  assert.deepEqual(views.at(-1).events.map(({ seq }) => seq), [1, 2, 3, 4]);
+  assert.deepEqual(
+    views.at(-1).events.map(({ seq }) => seq),
+    [1, 2, 3, 4],
+  );
   assert.equal(views.at(-1).stream, "ended");
   assert.equal(views.at(-1).coverage, "complete");
 });
 
 test("unpublished, bounded connection failure, and page-only history are distinct", async () => {
   for (const plan of [
-    { stream: true, replies: [json(page([event(1)], 1)), json({ error: { code: "run_not_finished" } }, 409)],
-      mode: "unpublished", coverage: "complete", error: null },
-    { stream: true, replies: [json(page([event(1)], 1)), json({}, 429), json(page([], 1)), json({}, 429)],
-      mode: "error", coverage: "partial", error: /429/ },
-    { stream: false, replies: [json(page([event(1)], 1, true)), json(page([event(3)], 3))],
-      mode: "idle", coverage: "partial", error: null },
+    {
+      stream: true,
+      replies: [json(page([event(1)], 1)), json({ error: { code: "run_not_finished" } }, 409)],
+      mode: "unpublished",
+      coverage: "complete",
+      error: null,
+    },
+    {
+      stream: true,
+      replies: [json(page([event(1)], 1)), json({}, 429), json(page([], 1)), json({}, 429)],
+      mode: "error",
+      coverage: "partial",
+      error: /429/,
+    },
+    {
+      stream: false,
+      replies: [json(page([event(1)], 1, true)), json(page([event(3)], 3))],
+      mode: "idle",
+      coverage: "partial",
+      error: null,
+    },
   ]) {
     let latest;
     const reader = createActivityReader(run, {
-      stream: plan.stream, signal: new AbortController().signal, onChange: (view) => { latest = view; },
+      stream: plan.stream,
+      signal: new AbortController().signal,
+      onChange: (view) => {
+        latest = view;
+      },
       fetcher: async (path) => {
         if (!plan.stream) assert.doesNotMatch(path, /\/stream/);
         return plan.replies.shift();
@@ -124,7 +186,10 @@ test("unpublished, bounded connection failure, and page-only history are distinc
     assert.equal(latest.coverage, plan.coverage);
     if (plan.error) assert.match(latest.error, plan.error);
     else assert.equal(latest.error, null);
-    assert.deepEqual(latest.events.map(({ seq }) => seq), plan.stream ? [1] : [1, 3]);
+    assert.deepEqual(
+      latest.events.map(({ seq }) => seq),
+      plan.stream ? [1] : [1, 3],
+    );
   }
 });
 
@@ -133,8 +198,13 @@ test("reader cancellation rejects late page responses and cancels an open SSE bo
   const views = [];
   let resolvePage;
   const reader = createActivityReader(run, {
-    stream: true, signal: late.signal, onChange: (view) => views.push(view),
-    fetcher: () => new Promise((resolve) => { resolvePage = resolve; }),
+    stream: true,
+    signal: late.signal,
+    onChange: (view) => views.push(view),
+    fetcher: () =>
+      new Promise((resolve) => {
+        resolvePage = resolve;
+      }),
   });
   const advancing = reader.advance();
   late.abort();
@@ -145,7 +215,11 @@ test("reader cancellation rejects late page responses and cancels an open SSE bo
 
   const open = new AbortController();
   let canceled = false;
-  const body = new ReadableStream({ cancel() { canceled = true; } });
+  const body = new ReadableStream({
+    cancel() {
+      canceled = true;
+    },
+  });
   const reading = readActivityStream(body, run, 0, () => assert.fail("canceled stream emitted a row"), open.signal);
   open.abort();
   await assert.rejects(reading, { name: "AbortError" });

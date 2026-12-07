@@ -24,15 +24,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _root(tmp_path: Path, *, assets: bool = False) -> Path:
+def _root(tmp_path: Path) -> Path:
     root = tmp_path / "project"
     root.mkdir(parents=True)
     shutil.copyfile(REPO / "start-server.sh", root / "start-server.sh")
-    if assets:
-        (root / "web" / "out-mounted" / "runs").mkdir(parents=True)
-        (root / "web" / "out-mounted" / "index.html").write_text("<html></html>", encoding="utf-8")
-        detail = root / "web" / "out-mounted" / "runs" / "detail.html"
-        detail.write_text("<html></html>", encoding="utf-8")
     return root
 
 
@@ -74,31 +69,29 @@ def test_distinct_ports_print_viewer_url_apart_from_reader_origin(tmp_path: Path
     read_port = _free_port()
     result = _ports(_root(tmp_path), ARTEX_UI_PORT="3100", HARNESS_READ_PORT=str(read_port))
     assert result.returncode == 0, result.stderr
-    assert "화면 주소 (UI 서버에 마운트): http://127.0.0.1:3100/harness-viewer/" in result.stdout
+    assert "화면 주소 (Artex UI에 통합): http://127.0.0.1:3100/function/archive/" in result.stdout
     reader = f"조회 서버 원본 (별도 실행, run-read-server): http://127.0.0.1:{read_port}"
     assert reader in result.stdout
 
 
-def test_missing_mounted_assets_are_reported_with_the_build_command(tmp_path: Path) -> None:
+def test_archive_viewer_needs_no_separate_build(tmp_path: Path) -> None:
     result = _ports(_root(tmp_path))
     assert result.returncode == 0, result.stderr
-    assert "화면 빌드: 없음" in result.stdout
-    assert "npm --prefix web run build:mounted" in result.stdout
+    assert "화면 빌드" not in result.stdout
+    assert "build:mounted" not in result.stdout and "harness-viewer" not in result.stdout
 
 
-def test_offline_reader_is_reported_separately_from_assets(tmp_path: Path) -> None:
+def test_offline_reader_is_reported(tmp_path: Path) -> None:
     read_port = _free_port()
-    result = _ports(_root(tmp_path, assets=True), HARNESS_READ_PORT=str(read_port))
+    result = _ports(_root(tmp_path), HARNESS_READ_PORT=str(read_port))
     assert result.returncode == 0, result.stderr
-    assert "화면 빌드: 있음" in result.stdout
-    assert "build:mounted" not in result.stdout
     assert f"조회 서버: 포트 {read_port} 응답 없음" in result.stdout
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         port = listener.getsockname()[1]
-        result = _ports(_root(tmp_path / "online", assets=True), HARNESS_READ_PORT=str(port))
+        result = _ports(_root(tmp_path / "online"), HARNESS_READ_PORT=str(port))
     assert f"조회 서버: 포트 {port} 응답함" in result.stdout
 
 

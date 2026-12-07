@@ -1,7 +1,6 @@
+import { publishedConclusion, reportError, revisionNumbers } from "./report-view.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-
-import { publishedConclusion, reportError, revisionNumbers } from "../lib/report-view.mjs";
 
 const runId = "007";
 const seed = {
@@ -84,14 +83,26 @@ const downgrade = {
 
 test("approval publications display the selected settlement, including revision zero", () => {
   assert.deepEqual(publishedConclusion(approval, runId, 0), {
-    label: "목표 달성", settlement: approval.settlement,
+    label: "목표 달성",
+    settlement: approval.settlement,
   });
   assert.deepEqual(publishedConclusion(downgrade, runId, 1), {
-    label: "목표 미달", settlement: downgrade.settlement,
+    label: "목표 미달",
+    settlement: downgrade.settlement,
   });
-  assert.equal(publishedConclusion({
-    ...downgrade, status: "completed", stop_reason: "planner_completed", objective_outcome: "incomplete",
-  }, runId, 1)?.label, "목표 미달");
+  assert.equal(
+    publishedConclusion(
+      {
+        ...downgrade,
+        status: "completed",
+        stop_reason: "planner_completed",
+        objective_outcome: "incomplete",
+      },
+      runId,
+      1,
+    )?.label,
+    "목표 미달",
+  );
 });
 
 test("approval conclusions require explicit identity and consistent verdicts", () => {

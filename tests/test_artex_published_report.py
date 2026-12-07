@@ -15,7 +15,9 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from playwright.sync_api import expect, sync_playwright
 from test_read_runs import (
-    NEXT_BUILT,
+    GATEWAY_READY,
+    UI_BUILT,
+    artex_service,
     audit_codes,
     listening,
     read_service,
@@ -942,8 +944,8 @@ def test_read_only_reader_copies_inactive_wal_without_source_changes(tmp_path, m
         assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
-def test_report_tab_through_next_with_and_without_revision_files(tmp_path):
+@pytest.mark.skipif(not UI_BUILT, reason="build artex-web first")
+def test_report_tab_through_artex_with_and_without_revision_files(tmp_path):
     root, mount, published = archive_reports(tmp_path)
     before = snapshot(tmp_path)
     with sync_playwright() as playwright:
@@ -954,11 +956,11 @@ def test_report_tab_through_next_with_and_without_revision_files(tmp_path):
             for portable, serve in ((False, read_service), (True, portable_reader)):
                 with (
                     serve(root, "--mount", str(mount)) as (api, _),
-                    web_service(api) as (web, _),
+                    artex_service(api) as web,
                     httpx.Client(base_url=web, trust_env=False) as client,
                 ):
                     for run_id, revisions in published.items():
-                        path = f"/api/runs/{run_id}/report/revisions"
+                        path = f"/api/harness-read/runs/{run_id}/report/revisions"
                         listing = client.get(path).json()
                         assert listing.get("latest_only", False) is portable
                         numbers = [row["revision"] for row in listing["revisions"]]
@@ -970,9 +972,12 @@ def test_report_tab_through_next_with_and_without_revision_files(tmp_path):
                                 assert response.content == content
                     page = browser.new_page()
                     try:
-                        page.goto(f"{web}/runs/detail?id={RUN}")
-                        panel = page.locator("#run-panel-report")
+                        page.goto(f"{web}/function/archive/detail/?id={RUN}")
+                        panel = page.get_by_role("tabpanel", name="보고서")
                         expect(panel.get_by_text("목표 달성", exact=True)).to_be_visible()
+                        summary = panel.get_by_role("table", name="점검 대상별 결과 요약")
+                        expect(summary.or_(panel.get_by_text("기록된 점검 결과 없음."))).to_be_visible()
+                        panel.get_by_role("tab", name="Markdown 보고서").click()
                         report_heading = panel.get_by_role("heading", name="반복 탐색 보고서")
                         expect(report_heading).to_be_visible()
                         picker = panel.get_by_role("combobox", name="게시 리비전")
@@ -989,7 +994,7 @@ def test_report_tab_through_next_with_and_without_revision_files(tmp_path):
     assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_published_archives_and_legacy_through_both_http_boundaries(tmp_path):
     root, mount, published = archive_reports(tmp_path)
     limit = 10 << 20

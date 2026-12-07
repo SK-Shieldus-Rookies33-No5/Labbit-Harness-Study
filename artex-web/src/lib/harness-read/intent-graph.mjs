@@ -23,8 +23,13 @@ function isRecordId(value) {
 }
 
 export function isGraphState(state, runId) {
-  return isRunId(runId) && state?.run_id === runId &&
-    Array.isArray(state.nodes) && Array.isArray(state.edges) && Array.isArray(state.summaries);
+  return (
+    isRunId(runId) &&
+    state?.run_id === runId &&
+    Array.isArray(state.nodes) &&
+    Array.isArray(state.edges) &&
+    Array.isArray(state.summaries)
+  );
 }
 
 export function buildIntentGraph(runId, state, events = []) {
@@ -56,7 +61,8 @@ export function buildIntentGraph(runId, state, events = []) {
       const worker = addNode(workerId, "worker", record.worker_run_id);
       if (source === "summary") {
         const stopReason = workerStopReasons.has(record.stop_reason) ? record.stop_reason : null;
-        const roundIndex = Number.isSafeInteger(record.round_index) && record.round_index >= 0 ? record.round_index : null;
+        const roundIndex =
+          Number.isSafeInteger(record.round_index) && record.round_index >= 0 ? record.round_index : null;
         if (worker.summary === undefined) worker.summary = { stopReason, roundIndex };
         else if (worker.summary?.stopReason !== stopReason || worker.summary?.roundIndex !== roundIndex) {
           worker.summary = null;
@@ -73,14 +79,22 @@ export function buildIntentGraph(runId, state, events = []) {
       const id = node?.node_id;
       if (node?.kind === "objective" && id === objectiveId) {
         addNode(id, "objective", id);
-      } else if (node?.kind === "intent" && typeof id === "string" &&
-        id.startsWith("intent:") && isRecordId(id.slice("intent:".length))) {
+      } else if (
+        node?.kind === "intent" &&
+        typeof id === "string" &&
+        id.startsWith("intent:") &&
+        isRecordId(id.slice("intent:".length))
+      ) {
         addNode(id, "intent", id);
       }
     }
     for (const edge of state.edges) {
-      if (edge?.relation === "scheduled" && edge.source_id === objectiveId &&
-        nodes.has(objectiveId) && nodes.get(edge.target_id)?.kind === "intent") {
+      if (
+        edge?.relation === "scheduled" &&
+        edge.source_id === objectiveId &&
+        nodes.has(objectiveId) &&
+        nodes.get(edge.target_id)?.kind === "intent"
+      ) {
         addEdge(edge.source_id, edge.target_id, "scheduled", "state");
       }
     }
@@ -91,8 +105,13 @@ export function buildIntentGraph(runId, state, events = []) {
     for (const event of events) {
       if (event?.run_id !== runId) continue;
       const intent = addWorkerRecord(event, "event");
-      if (intent && typeof event.event === "string" && Object.hasOwn(INTENT_EVENT_LABELS, event.event) &&
-        Number.isSafeInteger(event.seq) && event.seq > (intent.lastEvent?.seq ?? 0)) {
+      if (
+        intent &&
+        typeof event.event === "string" &&
+        Object.hasOwn(INTENT_EVENT_LABELS, event.event) &&
+        Number.isSafeInteger(event.seq) &&
+        event.seq > (intent.lastEvent?.seq ?? 0)
+      ) {
         intent.lastEvent = { kind: event.event, seq: event.seq };
       }
     }
@@ -141,8 +160,7 @@ export function computeIntentLayout(nodes, edges) {
     }
   }
 
-  const columnCount = edges.some((edge) => layer.get(edge.target) === 2) ? 3 :
-    edges.length ? 2 : 1;
+  const columnCount = edges.some((edge) => layer.get(edge.target) === 2) ? 3 : edges.length ? 2 : 1;
   const columns = Array.from({ length: columnCount }, () => []);
   for (const id of order) columns[layer.get(id)].push(id);
 

@@ -7,26 +7,11 @@ import { usePathname } from "next/navigation";
 import { useTranslations } from "next-intl";
 
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { isFullBleed, isInteractivePage } from "@/lib/page-modes";
 import { cn } from "@/lib/utils";
 
 import { LayoutControls } from "./sidebar/layout-controls";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
-
-const supportedPages = new Set([
-  "/dashboard",
-  "/offensive",
-  "/function/tasks",
-  "/function/tasks/detail",
-  "/function/assets",
-  "/function/findings",
-  "/function/findings/detail",
-  "/function/traffic",
-  "/system/llm",
-  "/system/agents",
-  "/system/agents/detail",
-  "/system/skills",
-  "/system/worker-profiles",
-]);
 
 function DemoNotice() {
   const t = useTranslations("localMode");
@@ -39,24 +24,9 @@ function DemoNotice() {
   );
 }
 
-// 任务详情页保持原样：它自带头部/Tabs 与内边距，这里不再叠加全局头部和 padding。
-function isFullBleed(pathname: string) {
-  const p = (() => {
-    try {
-      return decodeURIComponent(pathname);
-    } catch {
-      return pathname;
-    }
-  })();
-  // 静态导出开了 trailingSlash，列表页自身的 pathname 是 "/function/tasks/"，
-  // 先去掉尾斜杠再判前缀，否则列表页会被误判成详情页而丢掉全局头部。
-  const normalized = p.replace(/\/+$/, "");
-  return normalized.startsWith("/function/tasks/");
-}
-
 export function MainContent({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const displayOnly = !supportedPages.has(pathname.replace(/\/+$/, ""));
+  const displayOnly = !isInteractivePage(pathname);
   const content = displayOnly ? <div inert>{children}</div> : children;
 
   if (isFullBleed(pathname)) {

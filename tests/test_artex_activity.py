@@ -10,7 +10,7 @@ from threading import Event, Thread
 
 import httpx
 import pytest
-from test_read_runs import NEXT_BUILT, audit_codes, read_service, request, snapshot, web_service
+from test_read_runs import GATEWAY_READY, audit_codes, read_service, request, snapshot, web_service
 
 from base_harness.engine import RunManager
 from base_harness.run_db import MAX_REPORT, NAME, RunDB
@@ -222,7 +222,7 @@ def archive_activity(directory, *, many=False):
     return root, mount, source
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_activity_archives_through_both_gates(tmp_path):
     root, mount, _ = archive_activity(tmp_path)
     before = snapshot(tmp_path)
@@ -367,7 +367,7 @@ def test_activity_archives_through_both_gates(tmp_path):
     assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_traffic_masking_snapshot_and_coverage(tmp_path):
     root, mount, source = archive_activity(tmp_path, many=True)
     author = RunDB(source / f"{RUN}.db")
@@ -413,7 +413,7 @@ def test_traffic_masking_snapshot_and_coverage(tmp_path):
         assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_independent_reader_rejects_a_live_wal_on_every_activity_path(tmp_path):
     root, _mount, _ = archive_activity(tmp_path)
     file = root / EMPTY / NAME
@@ -439,7 +439,7 @@ def test_independent_reader_rejects_a_live_wal_on_every_activity_path(tmp_path):
         assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_sse_gateway_forwards_before_upstream_eof_and_aborts_upstream_on_disconnect():
     ended, release = Event(), Event()
     upstream_headers = []
@@ -480,7 +480,7 @@ def test_sse_gateway_forwards_before_upstream_eof_and_aborts_upstream_on_disconn
         assert bad.json()["error"]["code"] == "upstream_content_type"
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_readonly_distinguishes_unpublished_missing_and_damaged(tmp_path):
     root, _, _ = archive_activity(tmp_path)
     for run_id, damage in (
@@ -525,7 +525,7 @@ def test_readonly_distinguishes_unpublished_missing_and_damaged(tmp_path):
     assert snapshot(tmp_path) == before
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 @pytest.mark.parametrize("change", ["unchanged", "wal", "replace"])
 def test_real_sse_does_not_mix_archives_or_append_http_errors(tmp_path, change):
     run_id = "stream-archive"

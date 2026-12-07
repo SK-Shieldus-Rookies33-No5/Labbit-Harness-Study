@@ -59,8 +59,10 @@ export async function readReportResource(path, kind, signal, filename) {
   }
   const expected = kind === "markdown" ? "text/markdown" : "application/json";
   const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-  if (type !== expected || (filename !== undefined &&
-      response.headers.get("content-disposition") !== `attachment; filename="${filename}"`)) {
+  if (
+    type !== expected ||
+    (filename !== undefined && response.headers.get("content-disposition") !== `attachment; filename="${filename}"`)
+  ) {
     return { status: 422, code: "invalid_export" };
   }
   try {
@@ -77,8 +79,14 @@ export function revisionNumbers(history, runId) {
   const numbers = new Set();
   for (const entry of history.revisions) {
     const number = entry?.revision;
-    if (entry?.run_id !== runId || entry.registered !== true ||
-        !Number.isInteger(number) || number < 0 || number > 9999 || numbers.has(number)) {
+    if (
+      entry?.run_id !== runId ||
+      entry.registered !== true ||
+      !Number.isInteger(number) ||
+      number < 0 ||
+      number > 9999 ||
+      numbers.has(number)
+    ) {
       return null;
     }
     numbers.add(number);
@@ -89,36 +97,47 @@ export function revisionNumbers(history, runId) {
 export function publishedConclusion(report, runId, revision) {
   if (report?.run_id !== runId) return null;
   const settlement = report.settlement;
-  if (settlement?.run !== runId || !settlement.id || typeof settlement.id !== "string" ||
-      typeof settlement.stop_reason !== "string" ||
-      !["complete", "incomplete"].includes(settlement.assessment)) {
+  if (
+    settlement?.run !== runId ||
+    !settlement.id ||
+    typeof settlement.id !== "string" ||
+    typeof settlement.stop_reason !== "string" ||
+    !["complete", "incomplete"].includes(settlement.assessment)
+  ) {
     return null;
   }
   const approval = report.schema_version === "base-harness-approval-workflow-rev-1";
   const sharedFields = ["status", "stop_reason", "objective_outcome"];
-  if (sharedFields.some((key) =>
-    (!approval || Object.hasOwn(report, key)) && report[key] !== settlement[key])) {
+  if (sharedFields.some((key) => (!approval || Object.hasOwn(report, key)) && report[key] !== settlement[key])) {
     return null;
   }
   const achieved = settlement.objective_outcome === "achieved";
   if (approval) {
-    if (!Number.isInteger(report.revision) || report.revision < 0 || report.revision > 9999 ||
-        report.revision !== revision || settlement.version !== "approval-workflow-v1" ||
-        settlement.assessment !== (achieved ? "complete" : "incomplete") ||
-        (achieved && settlement.stop_reason !== "planner_completed") ||
-        (revision > 0 && (settlement.objective_outcome !== "incomplete" ||
-          settlement.stop_reason !== "planner_completed"))) {
+    if (
+      !Number.isInteger(report.revision) ||
+      report.revision < 0 ||
+      report.revision > 9999 ||
+      report.revision !== revision ||
+      settlement.version !== "approval-workflow-v1" ||
+      settlement.assessment !== (achieved ? "complete" : "incomplete") ||
+      (achieved && settlement.stop_reason !== "planner_completed") ||
+      (revision > 0 &&
+        (settlement.objective_outcome !== "incomplete" || settlement.stop_reason !== "planner_completed"))
+    ) {
       return null;
     }
   } else {
     const number = Object.hasOwn(report, "revision") ? report.revision : 0;
     const exportSchema = report.schema_version === "base-harness-export-1";
-    const expectedSchema = revision === 0 ||
-      (exportSchema && typeof settlement.parent === "string" && settlement.parent.length > 0)
-      ? "base-harness-export-1" : "base-harness-report-rev-1";
-    if (number !== revision || report.schema_version !== expectedSchema ||
-        (achieved && (settlement.assessment !== "complete" ||
-          settlement.stop_reason === "planner_round_budget"))) {
+    const expectedSchema =
+      revision === 0 || (exportSchema && typeof settlement.parent === "string" && settlement.parent.length > 0)
+        ? "base-harness-export-1"
+        : "base-harness-report-rev-1";
+    if (
+      number !== revision ||
+      report.schema_version !== expectedSchema ||
+      (achieved && (settlement.assessment !== "complete" || settlement.stop_reason === "planner_round_budget"))
+    ) {
       return null;
     }
   }
@@ -127,8 +146,8 @@ export function publishedConclusion(report, runId, revision) {
 }
 
 export function legacySummary(view, runId, revision) {
-  if (view?.run_id !== runId || view.revision !== revision || !view.conclusion ||
-      !Array.isArray(view.items)) return null;
+  if (view?.run_id !== runId || view.revision !== revision || !view.conclusion || !Array.isArray(view.items))
+    return null;
   return {
     note: typeof view.note === "string" && view.note !== "legacy_unknown" ? view.note : null,
     items: view.items

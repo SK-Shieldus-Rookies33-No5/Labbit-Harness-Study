@@ -7,6 +7,7 @@ const dashboard = ["dashboard", "/dashboard/"];
 const offensive = [
   ["offensive-overview", "/offensive/"],
   ["tasks", "/function/tasks/"],
+  ["archive", "/function/archive/"],
 ];
 const system = [
   ["llm", "/system/llm/"],
@@ -45,4 +46,11 @@ test("the Offensive task link opens the existing Tasks screen with a harness exe
   assert.equal(tasks.title, "Run harness task");
   const messages = JSON.parse(readFileSync(new URL("../../messages/ko.json", import.meta.url), "utf8"));
   assert.match(messages.nav.item.tasks, /하네스 작업 실행/);
+});
+
+test("the Offensive archive link opens the unified archive and report viewer", () => {
+  const archive = sidebarItems[0].items[1].subItems.find((item) => item.id === "archive");
+  assert.equal(archive.url, "/function/archive/");
+  const messages = JSON.parse(readFileSync(new URL("../../messages/ko.json", import.meta.url), "utf8"));
+  assert.match(messages.nav.item.archive, /보관본·보고서/);
 });

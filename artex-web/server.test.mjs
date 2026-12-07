@@ -46,6 +46,7 @@ async function startServer(t) {
   });
   for (const file of [
     "server.mjs",
+    "read-gateway.mjs",
     "hmr-upgrade.mjs",
     "task-catalog.mjs",
     "package.json",

@@ -24,8 +24,12 @@ export async function getRunJSON(path, signal) {
 }
 
 export function isRunSnapshot(run) {
-  return isRunId(run?.run_id) && typeof run.objective?.objective === "string" &&
-    typeof run.status === "string" && typeof run.is_terminal === "boolean";
+  return (
+    isRunId(run?.run_id) &&
+    typeof run.objective?.objective === "string" &&
+    typeof run.status === "string" &&
+    typeof run.is_terminal === "boolean"
+  );
 }
 
 export function lifecycleLabel(status) {

@@ -1,4 +1,4 @@
-import { viewerPath } from "./run-routes.mjs";
+import { readApiPath } from "./run-routes.mjs";
 
 const PAGE_LIMIT = 100;
 const STREAM_BYTES = 16 * 1024 * 1024;
@@ -9,10 +9,10 @@ const isCursor = (value) => Number.isSafeInteger(value) && value >= 0;
 const matches = (pattern, value) => typeof value === "string" && pattern.exec(value)?.[0] === value;
 const isEventName = (value) => matches(/^[a-z][a-z0-9_]{0,63}$/, value);
 const isPublicId = (value) => matches(/^[A-Za-z0-9_-]{0,64}$/, value);
-const isTimestamp = (value) => value === "" || (
-  matches(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/, value) &&
-  Number.isFinite(Date.parse(value))
-);
+const isTimestamp = (value) =>
+  value === "" ||
+  (matches(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/, value) &&
+    Number.isFinite(Date.parse(value)));
 
 class ActivityError extends Error {
   constructor(code, status = 0) {
@@ -22,10 +22,18 @@ class ActivityError extends Error {
 }
 
 function publicEvent(row, runId) {
-  if (row?.run_id !== runId || !isCursor(row.seq) || row.seq === 0 ||
-      !isEventName(row.event) || row.event === "stream_end" || row.event === "stream_timeout" ||
-      !isTimestamp(row.ts) || !isCursor(row.round_index) ||
-      !isPublicId(row.intent_id) || !isPublicId(row.worker_run_id)) {
+  if (
+    row?.run_id !== runId ||
+    !isCursor(row.seq) ||
+    row.seq === 0 ||
+    !isEventName(row.event) ||
+    row.event === "stream_end" ||
+    row.event === "stream_timeout" ||
+    !isTimestamp(row.ts) ||
+    !isCursor(row.round_index) ||
+    !isPublicId(row.intent_id) ||
+    !isPublicId(row.worker_run_id)
+  ) {
     throw new ActivityError(INVALID);
   }
   const { seq, ts, event, round_index, intent_id, worker_run_id } = row;
@@ -33,8 +41,13 @@ function publicEvent(row, runId) {
 }
 
 export function parseActivityPage(body, runId, afterSeq) {
-  if (body?.run_id !== runId || !Array.isArray(body.events) || body.events.length > PAGE_LIMIT ||
-      typeof body.has_more !== "boolean" || (body.has_more && body.events.length === 0)) {
+  if (
+    body?.run_id !== runId ||
+    !Array.isArray(body.events) ||
+    body.events.length > PAGE_LIMIT ||
+    typeof body.has_more !== "boolean" ||
+    (body.has_more && body.events.length === 0)
+  ) {
     throw new ActivityError(INVALID);
   }
   let cursor = afterSeq;
@@ -64,9 +77,13 @@ function parseFrame(frame, runId, cursor) {
   }
   if (name === "stream_end" || name === "stream_timeout") {
     const ended = name === "stream_end";
-    if (body?.run_id !== runId || Number(id) !== cursor ||
-        (ended ? body.last_seq !== cursor || body.reason !== "terminal" || !TERMINAL_STATUSES.has(body.status) :
-          body.next_cursor !== cursor || body.reason !== "max_stream_duration_reached")) {
+    if (
+      body?.run_id !== runId ||
+      Number(id) !== cursor ||
+      (ended
+        ? body.last_seq !== cursor || body.reason !== "terminal" || !TERMINAL_STATUSES.has(body.status)
+        : body.next_cursor !== cursor || body.reason !== "max_stream_duration_reached")
+    ) {
       throw new ActivityError(INVALID);
     }
     return { end: ended ? "ended" : "timeout" };
@@ -86,7 +103,9 @@ export async function readActivityStream(body, runId, afterSeq, onEvent, signal)
   let pending = "";
   let frame = { data: [] };
 
-  const cancel = () => { void reader.cancel().catch(() => {}); };
+  const cancel = () => {
+    void reader.cancel().catch(() => undefined);
+  };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
     while (!signal?.aborted) {
@@ -100,8 +119,7 @@ export async function readActivityStream(body, runId, afterSeq, onEvent, signal)
         throw new ActivityError(INVALID);
       }
       let start = 0;
-      let newline;
-      while ((newline = pending.indexOf("\n", start)) !== -1) {
+      for (let newline = pending.indexOf("\n", start); newline !== -1; newline = pending.indexOf("\n", start)) {
         const line = pending.slice(start, newline).replace(/\r$/, "");
         start = newline + 1;
         if (line.startsWith(":")) continue;
@@ -141,11 +159,13 @@ export async function readActivityStream(body, runId, afterSeq, onEvent, signal)
 async function requireResponse(response, type) {
   if (response.status !== 200) {
     const data = await response.json().catch(() => null);
-    throw new ActivityError(data?.error?.code === "run_not_finished" ? "run_not_finished" : "http_error",
-      response.status);
+    throw new ActivityError(
+      data?.error?.code === "run_not_finished" ? "run_not_finished" : "http_error",
+      response.status,
+    );
   }
   if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== type) {
-    void response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => undefined);
     throw new ActivityError(INVALID);
   }
   return response;
@@ -153,26 +173,40 @@ async function requireResponse(response, type) {
 
 function activityError(error, stream) {
   switch (error?.status) {
-    case 404: return "실행을 찾을 수 없습니다.";
-    case 409: return "보관 기록의 현재 상태에서 이 조회를 열 수 없습니다.";
-    case 429: return "활동 스트림의 동시 연결 한도에 도달했습니다 (429).";
-    case 502: return "활동 조회 서버의 응답을 받을 수 없습니다 (502).";
-    case 503: return "활동 저장소를 지금 읽을 수 없습니다 (503).";
+    case 404:
+      return "실행을 찾을 수 없습니다.";
+    case 409:
+      return "보관 기록의 현재 상태에서 이 조회를 열 수 없습니다.";
+    case 429:
+      return "활동 스트림의 동시 연결 한도에 도달했습니다 (429).";
+    case 502:
+      return "활동 조회 서버의 응답을 받을 수 없습니다 (502).";
+    case 503:
+      return "활동 저장소를 지금 읽을 수 없습니다 (503).";
   }
   switch (error?.message) {
-    case INVALID: return "공개 활동 응답을 검증할 수 없습니다.";
-    case "stream_gap": return "활동 스트림의 순서에 기록 누락이 있습니다.";
-    case "stream_timeout": return "활동 스트림의 조회 시간이 끝났습니다.";
-    default: return stream ? "활동 스트림 연결이 끊겼습니다." : "활동 기록을 읽을 수 없습니다.";
+    case INVALID:
+      return "공개 활동 응답을 검증할 수 없습니다.";
+    case "stream_gap":
+      return "활동 스트림의 순서에 기록 누락이 있습니다.";
+    case "stream_timeout":
+      return "활동 스트림의 조회 시간이 끝났습니다.";
+    default:
+      return stream ? "활동 스트림 연결이 끊겼습니다." : "활동 기록을 읽을 수 없습니다.";
   }
 }
 
 export const initialActivity = {
-  events: [], coverage: "loading", stream: "idle", error: null, hasMore: false, loadingMore: false,
+  events: [],
+  coverage: "loading",
+  stream: "idle",
+  error: null,
+  hasMore: false,
+  loadingMore: false,
 };
 
 export function createActivityReader(runId, { stream, onChange, signal, fetcher = fetch }) {
-  const path = viewerPath(`/api/runs/${runId}/events`);
+  const path = readApiPath(`/runs/${runId}/events`);
   let view = initialActivity;
   let cursor = 0;
   let hasGap = false;
@@ -187,10 +221,17 @@ export function createActivityReader(runId, { stream, onChange, signal, fetcher 
 
   async function page() {
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
-    const response = await requireResponse(await fetcher(`${path}?after_seq=${cursor}&limit=${PAGE_LIMIT}`, {
-      signal: requestSignal, credentials: "omit", redirect: "error",
-    }), "application/json");
-    const body = await response.json().catch(() => { throw new ActivityError(INVALID); });
+    const response = await requireResponse(
+      await fetcher(`${path}?after_seq=${cursor}&limit=${PAGE_LIMIT}`, {
+        signal: requestSignal,
+        credentials: "omit",
+        redirect: "error",
+      }),
+      "application/json",
+    );
+    const body = await response.json().catch(() => {
+      throw new ActivityError(INVALID);
+    });
     requestSignal.throwIfAborted();
     const result = parseActivityPage(body, runId, cursor);
     cursor = result.cursor;
@@ -206,16 +247,27 @@ export function createActivityReader(runId, { stream, onChange, signal, fetcher 
   async function follow() {
     publish({ stream: "connecting" });
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(40000)]);
-    const response = await requireResponse(await fetcher(`${path}/stream?after_seq=${cursor}`, {
-      signal: requestSignal, credentials: "omit", redirect: "error",
-    }), "text/event-stream");
+    const response = await requireResponse(
+      await fetcher(`${path}/stream?after_seq=${cursor}`, {
+        signal: requestSignal,
+        credentials: "omit",
+        redirect: "error",
+      }),
+      "text/event-stream",
+    );
     requestSignal.throwIfAborted();
     if (!response.body) throw new ActivityError(INVALID);
     publish({ stream: "reading" });
-    const end = await readActivityStream(response.body, runId, cursor, (event) => {
-      cursor = event.seq;
-      publish({ events: view.events.concat(event) });
-    }, requestSignal);
+    const end = await readActivityStream(
+      response.body,
+      runId,
+      cursor,
+      (event) => {
+        cursor = event.seq;
+        publish({ events: view.events.concat(event) });
+      },
+      requestSignal,
+    );
     if (end === "timeout") throw new ActivityError("stream_timeout");
     publish({ stream: "ended" });
   }

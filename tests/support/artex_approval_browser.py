@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from artex_stage2_browser import PAGE, Browser
 from artex_stage3_browser import fields, select_revision
 from test_approval_publication_roundtrip import _build_public_copies
-from test_read_runs import read_service, snapshot, web_service
+from test_read_runs import artex_service, read_service, snapshot
 
 
 def check_approval(browser, web, initial, correction):
@@ -41,7 +41,7 @@ def check_approval(browser, web, initial, correction):
         'performance.getEntriesByType("resource").map(({name}) => new URL(name).pathname)'
     )
     for revision in (0, 1):
-        path = f"/api/runs/{initial.run}/report/revisions/{revision}/published"
+        path = f"/api/harness-read/runs/{initial.run}/report/revisions/{revision}/published"
         for fmt in ("json", "markdown"):
             assert f"{path}/{fmt}" in received
 
@@ -60,7 +60,7 @@ def main():
         try:
             with (
                 read_service(root, "--mount", str(copies[1])) as (api, _),
-                web_service(api) as (web, _),
+                artex_service(api) as web,
             ):
                 check_approval(browser, web, initial, correction)
         finally:

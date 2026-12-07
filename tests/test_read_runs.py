@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 import select
 import shutil
 import signal
@@ -11,6 +10,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,9 +34,12 @@ from base_harness.types import ObjectiveSpec
 RUN = "001-fixture"
 DETAIL = f"/runs/{RUN}"
 REVISIONS = DETAIL + "/report/revisions"
-WEB = Path(__file__).resolve().parents[1] / "web"
+WEB = Path(__file__).resolve().parents[1] / "artex-web"
+GATEWAY = WEB / "read-gateway.mjs"
 NODE = shutil.which("node")
-NEXT_BUILT = NODE and (WEB / "out/index.html").is_file()
+# The read gateway is plain Node; only the Artex UI pages need a Next build.
+GATEWAY_READY = bool(NODE) and GATEWAY.is_file()
+UI_BUILT = GATEWAY_READY and (WEB / ".next/BUILD_ID").is_file() and (WEB / "node_modules").is_dir()
 PYTHON_ENTRY = [
     sys.executable,
     "-m",
@@ -253,16 +256,51 @@ def audit_codes(process):
 
 
 def web_service(upstream, *, stop=signal.SIGTERM):
+    """The archive read gateway of artex-web, standalone (`/api/...`, no pages)."""
     env = {
         **os.environ,
         "HARNESS_READ_PORT": str(urlsplit(upstream).port),
         "HARNESS_UI_PORT": "0",
     }
-    return listening([NODE, "server.mjs"], cwd=WEB, env=env, stop=stop)
+    return listening([NODE, str(GATEWAY)], cwd=WEB, env=env, stop=stop)
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
-def test_next_gateway_with_real_read_service(archives):
+@contextmanager
+def artex_service(upstream):
+    """The built Artex UI (`node server.mjs`) reading `upstream` through /api/harness-read."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        jobs_port = sock.getsockname()[1]
+    env = {
+        **os.environ,
+        "ARTEX_UI_PORT": str(port),
+        "HARNESS_JOBS_PORT": str(jobs_port),
+        "HARNESS_READ_PORT": str(urlsplit(upstream).port),
+    }
+    with subprocess.Popen(
+        [NODE, "server.mjs"], cwd=WEB, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 30
+            while True:  # Next.js may print notices before the ready line
+                remaining = deadline - time.monotonic()
+                assert remaining > 0 and select.select([process.stdout], [], [], remaining)[0]
+                line = process.stdout.readline()
+                assert line or process.poll() is None, "artex-web exited before it was ready"
+                if "Artex local UI:" in line:
+                    break
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
+def test_read_gateway_with_real_read_service(archives):
     root, mount, expected = archives
     empty_root = root / "empty"
     empty_root.mkdir()
@@ -272,11 +310,8 @@ def test_next_gateway_with_real_read_service(archives):
         web_service(api, stop=signal.SIGINT) as (web, frontend),
         httpx.Client(base_url=web, trust_env=False) as client,
     ):
-        page = client.get("/")
-        assert "하네스 실행 조회" in page.text
-        assets = re.findall(r'(?:src|href)="(/_next/static/[^"]+)"', page.text)
-        assert assets
-        assert all(client.get(asset).status_code == 200 for asset in assets)
+        # Pages are artex-web's (/function/archive/); the gateway serves only the read API.
+        assert client.get("/").status_code == 404
         initial = client.get("/api/runs")
         assert initial.status_code == 200 and initial.json()["total"] == 1
         assert client.get("/api/runs?status=running").json() == {"runs": [], "total": 0}
@@ -453,7 +488,7 @@ def synthetic_upstream():
             thread.join(timeout=2)
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_gateway_fails_closed_and_filters_headers():
     with (
         synthetic_upstream() as (upstream, calls),
@@ -461,7 +496,7 @@ def test_gateway_fails_closed_and_filters_headers():
         httpx.Client(base_url=web, trust_env=False, timeout=16) as client,
     ):
         assert_denials(web, "/api")
-        assert client.get("/?_rsc=sample").status_code == 400
+        assert client.get("/?_rsc=sample").status_code == 404
         for target in ("/_next/image", "/_next/data/example", "/index.html"):
             assert client.get(target).status_code == 404
         assert request(web, "POST", "/", headers=[("Next-Action", "test")])[0] == 405
@@ -508,7 +543,7 @@ def test_gateway_fails_closed_and_filters_headers():
     assert audit_codes(frontend) >= {"upgrade_not_allowed", "method_not_allowed"}
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_gateway_distinguishes_unreachable_reader_and_stops_with_partial_request():
     with socket.socket() as no_listener, socket.socket() as partial:
         no_listener.bind(("127.0.0.1", 0))
@@ -521,7 +556,7 @@ def test_gateway_distinguishes_unreachable_reader_and_stops_with_partial_request
             partial.sendall(b"GET /api/runs HTTP/1.1\r\n")
 
 
-@pytest.mark.skipif(not NEXT_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_gateway_invalid_port_and_bind_failure(tmp_path):
     with socket.socket() as occupied:
         occupied.bind(("127.0.0.1", 0))
@@ -537,7 +572,7 @@ def test_gateway_invalid_port_and_bind_failure(tmp_path):
                 **overrides,
             }
             result = subprocess.run(
-                [NODE, str(WEB / "server.mjs")],
+                [NODE, str(GATEWAY)],
                 cwd=tmp_path,
                 env=env,
                 capture_output=True,

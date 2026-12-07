@@ -4,6 +4,8 @@ import { createServer, request as httpRequest } from "node:http";
 import { fileURLToPath } from "node:url";
 
 import { allowHmrUpgrade } from "./hmr-upgrade.mjs";
+import { createReadGateway, isReadGatewayPath } from "./read-gateway.mjs";
+import { ARCHIVE_PAGE, RUN_DETAIL_PAGE, runIdFromQuery } from "./src/lib/harness-read/run-routes.mjs";
 import { loadTaskCatalog } from "./task-catalog.mjs";
 
 const host = "127.0.0.1";
@@ -27,9 +29,22 @@ const app = next({
   turbopack: dev,
 });
 const handle = app.getRequestHandler();
-const isViewerPath = (path) => path === "/harness-viewer" || path.startsWith("/harness-viewer/");
+// The archive viewer is part of this UI (/function/archive/). Its read API is the gateway to
+// the separately started run-read-server; the former standalone viewer paths redirect here.
+const READ_API_PREFIX = "/api/harness-read";
+const LEGACY_VIEWER = "/harness-viewer";
+const isLegacyViewerPath = (path) => path === LEGACY_VIEWER || path.startsWith(`${LEGACY_VIEWER}/`);
 const allowedHost = port === 80 ? host : `${host}:${port}`;
-let viewer;
+let readGateway;
+
+function legacyViewerLocation(path, query) {
+  if (path === LEGACY_VIEWER || path === `${LEGACY_VIEWER}/`) return query ? null : ARCHIVE_PAGE;
+  if (path === `${LEGACY_VIEWER}/runs/detail`) {
+    const runId = runIdFromQuery(query);
+    return runId === null ? null : `${RUN_DETAIL_PAGE}?id=${runId}`;
+  }
+  return null;
+}
 
 function reply(res, status, body, headers) {
   res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...headers });
@@ -285,27 +300,16 @@ async function dispatch(req, res) {
         "X-Content-Type-Options": "nosniff",
       });
     }
-    if (isViewerPath(path)) {
-      if (req.method !== "GET") {
-        console.error(JSON.stringify({ event: "read_request_denied", status: 405, code: "method_not_allowed" }));
-        return reply(res, 405, "GET required", { Allow: "GET" });
-      }
-      viewer ??= import("../web/server.mjs").then(({ createReadViewer }) => createReadViewer({ mounted: true }));
-      let serve;
-      try {
-        serve = await viewer;
-      } catch (error) {
-        viewer = undefined;
-        if (error.code !== "ENOENT" && error.code !== "ERR_MODULE_NOT_FOUND") throw error;
-        // Missing build output, not an offline reader: that one answers 502 from the viewer itself.
-        console.error(JSON.stringify({ event: "archive_viewer_unavailable", code: "viewer_assets_missing" }));
-        return reply(
-          res,
-          503,
-          "Archive viewer assets are missing (web/out-mounted). Build them with npm --prefix web run build:mounted.",
-        );
-      }
-      return await serve(req, res);
+    if (isReadGatewayPath(path, READ_API_PREFIX)) {
+      readGateway ??= createReadGateway({ prefix: READ_API_PREFIX });
+      return await readGateway(req, res);
+    }
+    if (isLegacyViewerPath(path)) {
+      if (req.method !== "GET" && req.method !== "HEAD") return reply(res, 405, "GET required", { Allow: "GET, HEAD" });
+      const location = legacyViewerLocation(path, query);
+      if (location === null) return reply(res, 404, "Archive viewer moved to /function/archive/");
+      res.writeHead(308, { Location: location, "Cache-Control": "no-store" });
+      return res.end();
     }
     if (path.startsWith("/api/harness/")) {
       return await proxyHarnessApi(req, res, path, query);
@@ -336,5 +340,5 @@ await app.prepare();
 server.listen(port, host, () => {
   console.log(`Artex local UI: http://${host}:${port}/`);
   const readPort = process.env.HARNESS_READ_PORT ?? "8765";
-  console.log(`Archive viewer: http://${host}:${port}/harness-viewer/ (reader origin http://127.0.0.1:${readPort}, started separately)`);
+  console.log(`Archive viewer: http://${host}:${port}${ARCHIVE_PAGE} (reader origin http://127.0.0.1:${readPort}, started separately)`);
 });

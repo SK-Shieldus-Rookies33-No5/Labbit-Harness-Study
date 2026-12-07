@@ -50,16 +50,11 @@ port_open() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
-# 마운트된 보관본 화면(/harness-viewer/)은 UI 포트에서 열리며, 빌드 산출물과 조회 서버가 따로 필요하다.
+# 보관본 조회 화면(/function/archive/)은 Artex UI에 통합돼 있다. 별도 빌드 없이 조회 서버만 따로 띄운다.
 print_viewer_status() {
   echo "[보관본 조회]"
-  echo "  - 화면 주소 (UI 서버에 마운트): http://127.0.0.1:$ARTEX_UI_PORT/harness-viewer/"
+  echo "  - 화면 주소 (Artex UI에 통합): http://127.0.0.1:$ARTEX_UI_PORT/function/archive/"
   echo "  - 조회 서버 원본 (별도 실행, run-read-server): http://127.0.0.1:$HARNESS_READ_PORT (HARNESS_READ_PORT)"
-  if [[ -f web/out-mounted/index.html && -f web/out-mounted/runs/detail.html ]]; then
-    echo "  - 화면 빌드: 있음 (web/out-mounted)"
-  else
-    echo "  - 화면 빌드: 없음 (web/out-mounted). npm --prefix web run build:mounted 로 빌드하세요."
-  fi
   if port_open "$HARNESS_READ_PORT"; then
     echo "  - 조회 서버: 포트 $HARNESS_READ_PORT 응답함"
   else

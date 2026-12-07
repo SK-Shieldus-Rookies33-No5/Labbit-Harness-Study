@@ -24,7 +24,7 @@ from test_artex_activity import (
     wait_for_stream_disconnect,
     write_frame,
 )
-from test_read_runs import read_service, snapshot, web_service
+from test_read_runs import artex_service, read_service, snapshot
 
 
 def tab(browser, name):
@@ -206,7 +206,7 @@ def check_controlled(browser, web, controls):
     controls.foreign_state = False
     controls.delay_state = True
     tab(browser, "보고서")
-    target = json.dumps(f"/api/runs/{RUN}/state")
+    target = json.dumps(f"/api/harness-read/runs/{RUN}/state")
     browser.evaluate(f"""(() => {{
       const original = window.fetch.bind(window);
       window.lateGraphReply = false;
@@ -254,10 +254,10 @@ def main():
             root, mount, _ = archive_activity(root_path, many=True)
             before = snapshot(root_path)
             with read_service(root, "--mount", str(mount)) as (api, _):
-                with web_service(api) as (web, _):
+                with artex_service(api) as web:
                     check_archives(browser, web)
                 controls = ControlledActivity(api)
-                with activity_relay(controls) as upstream, web_service(upstream) as (web, _):
+                with activity_relay(controls) as upstream, artex_service(upstream) as web:
                     check_controlled(browser, web, controls)
             assert snapshot(root_path) == before
         print(

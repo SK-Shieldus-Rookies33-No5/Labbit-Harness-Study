@@ -2,11 +2,19 @@
 
 import json
 from hashlib import sha256
-from pathlib import Path
 
 import httpx
 import pytest
-from test_read_runs import read_service, request, snapshot, synthetic_upstream, web_service
+from test_read_runs import (
+    GATEWAY_READY,
+    UI_BUILT,
+    artex_service,
+    read_service,
+    request,
+    snapshot,
+    synthetic_upstream,
+    web_service,
+)
 
 from base_harness.run_db import NAME, RunDB
 from base_harness.server.api import _serialize_snapshot
@@ -19,7 +27,6 @@ PUBLISHED = {
     "failed-2": ("실패한 실행 표본", "failed", "worker_failed", "failed"),
     "cancelled-2": ("취소한 실행 표본", "cancelled", "cancelled", "cancelled"),
 }
-NEXT_DETAIL_BUILT = (Path(__file__).resolve().parents[1] / "web/out/runs/detail.html").is_file()
 
 
 def publish_archives(directory):
@@ -116,48 +123,56 @@ def fixed_snapshots():
     }
 
 
-@pytest.mark.skipif(
-    not NEXT_DETAIL_BUILT,
-    reason="build the Next app first",
+INVALID_DETAIL_QUERIES = (
+    "",
+    "?",
+    "?id=",
+    "?id=007&id=1e3",
+    "?id=%30%30%37",
+    "?id=0+7",
+    "?id=x..y",
+    "?id=007&_rsc=1",
+    "?other=007",
+    "?id=" + "a" * 65,
 )
-def test_detail_html_is_local_and_accepts_only_one_canonical_id():
-    with (
-        synthetic_upstream() as (upstream, calls),
-        web_service(upstream) as (web, _),
-        httpx.Client(base_url=web, trust_env=False) as client,
-    ):
-        page = client.get("/runs/detail?id=007")
-        assert page.status_code == 200 and "실행 상세" in page.text
-        assert client.get("/runs/detail?id=1e3").content == page.content
-        for query in (
-            "",
-            "?",
-            "?id=",
-            "?id=007&id=1e3",
-            "?id=%30%30%37",
-            "?id=0+7",
-            "?id=x..y",
-            "?id=007&_rsc=1",
-            "?other=007",
-            "?id=" + "a" * 65,
-        ):
-            response = request(web, "GET", "/runs/detail" + query)
-            assert response[0] == 400
-            assert json.loads(response[1])["error"]["code"] == "invalid_query_param"
-        for url in (
-            "/runs/detail/",
-            "/runs/detail.html",
-            "/runs/detail.txt",
-            "/runs/detail/__next.__PAGE__.txt",
-            "/runs/detail/?id=007",
-        ):
+
+
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
+def test_read_gateway_serves_no_pages():
+    # The detail page is artex-web's /function/archive/detail/; the gateway is API only.
+    with synthetic_upstream() as (upstream, calls), web_service(upstream) as (web, _):
+        for url in ("/runs/detail?id=007", "/runs/detail", "/", "/index.html"):
             assert request(web, "GET", url)[0] == 404
         assert request(web, "POST", "/runs/detail?id=007")[0] == 405
         assert request(web, "GET", "/runs/detail?id=007", hosts=["invalid.example"])[0] == 403
         assert calls == []
 
 
-@pytest.mark.skipif(not NEXT_DETAIL_BUILT, reason="build the Next app first")
+@pytest.mark.skipif(not UI_BUILT, reason="build artex-web first")
+def test_artex_archive_pages_and_legacy_viewer_redirects():
+    with (
+        synthetic_upstream() as (upstream, calls),
+        artex_service(upstream) as web,
+        httpx.Client(base_url=web, trust_env=False) as client,
+    ):
+        page = client.get("/function/archive/detail/?id=007")
+        assert page.status_code == 200 and "실행 상세" in page.text
+        assert "하네스 실행 조회" in client.get("/function/archive/").text
+        for legacy, location in (
+            ("/harness-viewer", "/function/archive/"),
+            ("/harness-viewer/", "/function/archive/"),
+            ("/harness-viewer/runs/detail?id=007", "/function/archive/detail/?id=007"),
+        ):
+            response = client.get(legacy)
+            assert (response.status_code, response.headers["location"]) == (308, location)
+        for query in INVALID_DETAIL_QUERIES:
+            assert request(web, "GET", "/harness-viewer/runs/detail" + query)[0] == 404
+        assert request(web, "GET", "/harness-viewer/index.html")[0] == 404
+        assert request(web, "POST", "/harness-viewer/")[0] == 405
+        assert calls == []
+
+
+@pytest.mark.skipif(not GATEWAY_READY, reason="node is required for the read gateway")
 def test_snapshot_contract_through_next_with_published_archives(tmp_path):
     root, mount = publish_archives(tmp_path)
     original = snapshot(tmp_path)

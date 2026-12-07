@@ -1,12 +1,4 @@
-import {
-  Bot,
-  Brain,
-  IdCard,
-  LayoutDashboard,
-  type LucideIcon,
-  Sparkles,
-  Target,
-} from "lucide-react";
+import { Archive, Bot, Brain, IdCard, LayoutDashboard, type LucideIcon, Sparkles, Target } from "lucide-react";
 
 export type NavBadge = "new" | "soon";
 
@@ -59,6 +51,7 @@ export const sidebarItems: NavGroup[] = [
         subItems: [
           { id: "offensive-overview", title: "Offensive overview", url: "/offensive/", icon: LayoutDashboard },
           { id: "tasks", title: "Run harness task", url: "/function/tasks/", icon: Target },
+          { id: "archive", title: "Run archive & reports", url: "/function/archive/", icon: Archive },
         ],
       },
     ],

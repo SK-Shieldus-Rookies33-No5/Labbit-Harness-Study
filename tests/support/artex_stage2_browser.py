@@ -13,9 +13,9 @@ from threading import Event, Thread
 
 import httpx
 from test_artex_run_navigation import PUBLISHED, fixed_snapshots, publish_archives
-from test_read_runs import read_service, snapshot, web_service
+from test_read_runs import artex_service, read_service, snapshot
 
-PAGE = "/runs/detail?id="
+PAGE = "/function/archive/detail/?id="
 
 
 class DelayedResponse:
@@ -247,7 +247,7 @@ def check_transitions(browser, web, hold):
         browser.open_id("1e3")
         browser.wait("목표 달성")
         slow.release.set()
-        needle = json.dumps([f"/api/runs/{old_run}", fixture_status])
+        needle = json.dumps([f"/api/harness-read/runs/{old_run}", fixture_status])
         assert browser.evaluate(f"""(async () => {{
           const expected = JSON.stringify({needle});
           for (let attempt = 0; attempt < 100; attempt += 1) {{
@@ -274,16 +274,16 @@ def check_transitions(browser, web, hold):
     assert browser.evaluate("[window.testDocument, location.search]") == ["same-detail", "?id=1e3"]
     paths = browser.evaluate("window.testRequests.filter(path => path.split('/').length === 4)")
     assert paths == [
-        "/api/runs/007",
-        "/api/runs/1e3",
-        "/api/runs/007",
-        "/api/runs/1e3",
-        "/api/runs/late-missing",
-        "/api/runs/1e3",
-        "/api/runs/late-unavailable",
-        "/api/runs/1e3",
-        "/api/runs/late-unavailable",
-        "/api/runs/1e3",
+        "/api/harness-read/runs/007",
+        "/api/harness-read/runs/1e3",
+        "/api/harness-read/runs/007",
+        "/api/harness-read/runs/1e3",
+        "/api/harness-read/runs/late-missing",
+        "/api/harness-read/runs/1e3",
+        "/api/harness-read/runs/late-unavailable",
+        "/api/harness-read/runs/1e3",
+        "/api/harness-read/runs/late-unavailable",
+        "/api/harness-read/runs/1e3",
     ]
     assert (
         browser.evaluate("""performance.getEntriesByType("resource").filter(({name}) => {
@@ -307,12 +307,12 @@ def main():
             with (
                 read_service(root, "--mount", str(mount)) as (api, _),
                 relay(api) as (delayed_api, hold),
-                web_service(delayed_api) as (web, _),
+                artex_service(delayed_api) as web,
             ):
                 check_published(browser, web, directory, mount)
                 check_fixed(browser, web)
                 check_transitions(browser, web, hold)
-            with read_service(root) as (api, _), web_service(api) as (web, _):
+            with read_service(root) as (api, _), artex_service(api) as web:
                 browser.visit(web + "/")
                 browser.wait("등록·마운트된 실행 0건")
             assert snapshot(directory) == before
