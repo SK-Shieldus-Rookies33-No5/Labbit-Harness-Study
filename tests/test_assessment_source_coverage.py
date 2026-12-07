@@ -16,8 +16,13 @@ from dataclasses import replace
 import pytest
 from test_assessment_initialization import _approved_input, _initialize, _rows
 from test_assessment_source import _assert_invalid, _read
+from test_contracts import DC01, contract_store, respond, run_rows
+from test_contracts import RUN as CONTRACT_RUN
+from test_contracts import catalog as contract_catalog
+from test_contracts import settle as contract_settle
 from test_run_db_cli import snapshot as directory_snapshot
 
+from base_harness.contracts import parse_catalog
 from base_harness.report.assessment_source import AssessmentSourceError, read_assessment_source
 from base_harness.run_db import RunDB
 from base_harness.settlement import (
@@ -160,12 +165,12 @@ def items(*units, check="sqli"):
     return [f"{check}:{unit}" for unit in units]
 
 
-def fullreport(path, records=()):
+def fullreport(path, records=(), run=RUN):
     """Turn the abbreviated terminal receipt into a full report that lists incomplete work."""
     with closing(sqlite3.connect(path)) as db, db:
         raw, meta = db.execute("SELECT json,meta FROM public_reports WHERE revision=0").fetchone()
         doc, meta = json.loads(raw), json.loads(meta)
-        doc["state"] = {"run_id": RUN, "summaries": [], "incomplete_work": list(records)}
+        doc["state"] = {"run_id": run, "summaries": [], "incomplete_work": list(records)}
         doc["worker_summaries"] = {}
         meta.pop("note", None)
         db.execute(
@@ -1171,3 +1176,142 @@ def test_unledgered_required_work_key_is_not_reclassified_by_a_bola_record(tmp_p
     source = _read(path, RUN, 0)
     assert source.unfinished == ("review",)
     assert source.coverage_unfinished == tuple(sorted(UNLEDGERED))
+
+
+# --- contract run with a guidance-selected BOLA assessment and no coverage ledger ---------------
+#
+# contract_checks together with the bola guidance (and no coverage_checks) settles the engine's
+# open BOLA items into `unfinished` under reason coverage_unfinished, next to the contract items,
+# and still writes no `coverage_unfinished` key. Observed in the live run
+# bank-full-checklist-basalt-qwen4-oracle-bdb641b8: the reason check of the settlement chain
+# counted the record-backed BOLA items as required work and refused the whole archive.
+
+CONTRACT_ITEM = "contract:DC-01"
+
+
+def _contract_bola(
+    tmp_path, *, status="failed", contract_open=True, bola=UNLEDGERED, records=None, **settle,
+):
+    """A published contract run whose settlement also carries unledgered BOLA items."""
+    root = tmp_path / "original"
+    root.mkdir(parents=True)
+    rows = run_rows()
+    if contract_open:
+        respond(rows[1], 500)  # unmatched: the decided contract item stays open
+    store, evaluation = contract_store(
+        root, parse_catalog(contract_catalog(DC01, claim="advisory")), rows,
+    )
+    saved = contract_settle(
+        store, evaluation, status=status,
+        planner_outcome="achieved" if status == "completed" else None,
+        coverage_unfinished=list(bola), **settle,
+    )
+    assert "coverage_unfinished" not in saved
+    RunDB(store.path).publish_summary(EngineRunResult(
+        CONTRACT_RUN, ObjectiveSpec(
+            "Assess contracts and BOLA",
+            required_work={} if status == "completed" else {"review": ("intent-a",)},
+        ),
+        RunLifecycleStatus(status),
+        EngineStopReason("planner_completed" if status == "completed" else "planner_error"),
+        ExplorationState(run_id=CONTRACT_RUN), settlement=saved,
+    ))
+    fullreport(store.path, _records(bola) if records is None else records, run=CONTRACT_RUN)
+    return Built(store, saved, root)
+
+
+@pytest.mark.parametrize("status,required", [("failed", ("review",)), ("completed", ())])
+def test_contract_run_reads_unledgered_bola_items_as_coverage(tmp_path, status, required):
+    built = _contract_bola(tmp_path, status=status)
+    assert built.saved["reason"] == "coverage_unfinished"
+    assert built.saved["contract_unfinished"] == [CONTRACT_ITEM]
+    assert built.saved["unfinished"] == sorted([*UNLEDGERED, CONTRACT_ITEM])
+    path = built.copy(tmp_path)
+    before = directory_snapshot(path.parent)
+    source = _read(path, CONTRACT_RUN, 0)
+    assert source.coverage_unfinished == tuple(sorted(UNLEDGERED))
+    assert source.contract_unfinished == (CONTRACT_ITEM,)
+    assert source.unfinished == required
+    assert source.file_download_unfinished == ()
+    assert source.objective_outcome == ("failed" if status == "failed" else "incomplete")
+    assert directory_snapshot(path.parent) == before
+    assert read_assessment_source(
+        path, run_id=CONTRACT_RUN, revision=0, expected_sha256=source.snapshot_sha256,
+        with_provenance=True,
+    ).coverage_unfinished == source.coverage_unfinished
+
+
+def test_contract_run_with_only_bola_items_open_reads_coverage_unfinished(tmp_path):
+    built = _contract_bola(tmp_path, status="completed", contract_open=False)
+    assert built.saved["reason"] == "coverage_unfinished"
+    assert built.saved["contract_unfinished"] == []
+    source = _read(built.copy(tmp_path), CONTRACT_RUN, 0)
+    assert source.coverage_unfinished == tuple(sorted(UNLEDGERED))
+    assert source.contract_unfinished == ()
+
+
+def test_contract_run_bola_item_without_a_matching_bola_record_is_refused(tmp_path):
+    first = next(iter(UNLEDGERED))
+    rest = {item: reason for item, reason in UNLEDGERED.items() if item != first}
+    for name, records in (
+        ("no-records", []),
+        ("missing", _records(rest)),
+        ("other-reason", _records(rest | {first: "budget"})),
+        ("required-reason", _records(rest | {first: "required_work_unfinished"})),
+    ):
+        built = _contract_bola(tmp_path / name, records=records)
+        _assert_invalid(built.copy(tmp_path / name), CONTRACT_RUN, 0)
+
+
+@pytest.mark.parametrize("forged", ["bola_ffffffffffffffff", "anything", "contract:forged"])
+def test_contract_run_refuses_a_forged_unfinished_id(tmp_path, forged):
+    def add(body):
+        body.update(unfinished=sorted([*body["unfinished"], forged]))
+
+    built = _contract_bola(tmp_path)
+    path = built.copy(tmp_path)
+    rewrite(path, built.saved["id"], add)
+    _assert_invalid(path, CONTRACT_RUN, 0)
+    # The same ID is accepted only with its own BOLA record: the refusal is about backing.
+    backed = built.copy(tmp_path, "backed")
+    fullreport(
+        backed, [*_records(), {"intent_id": forged, "reason": "bola_candidate_limit"}],
+        run=CONTRACT_RUN,
+    )
+    rewrite(backed, built.saved["id"], add)
+    assert forged in _read(backed, CONTRACT_RUN, 0).coverage_unfinished
+
+
+@pytest.mark.parametrize("reason", [
+    "contract_unfinished", "required_work_unfinished", "file_download_unfinished", "free text",
+])
+def test_contract_run_reason_must_follow_the_settlement_precedence(tmp_path, reason):
+    built = _contract_bola(tmp_path)
+    path = built.copy(tmp_path)
+    rewrite(path, built.saved["id"], lambda body: body.update(reason=reason))
+    _assert_invalid(path, CONTRACT_RUN, 0)
+
+
+def test_contract_only_run_cannot_claim_the_coverage_reason(tmp_path):
+    # Without a BOLA item the first settlement's reason stays contract_unfinished.
+    built = _contract_bola(tmp_path, status="completed", bola={})
+    assert built.saved["reason"] == "contract_unfinished"
+    path = built.copy(tmp_path)
+    assert _read(path, CONTRACT_RUN, 0).coverage_unfinished == ()
+    forged = built.copy(tmp_path, "forged")
+    rewrite(forged, built.saved["id"], lambda body: body.update(reason="coverage_unfinished"))
+    _assert_invalid(forged, CONTRACT_RUN, 0)
+
+
+def test_contract_run_required_work_still_outranks_bola_and_contract_items(tmp_path):
+    built = _contract_bola(tmp_path, unfinished=["review"])
+    assert built.saved["reason"] == "required_work_unfinished"
+    path = built.copy(tmp_path)
+    source = _read(path, CONTRACT_RUN, 0)
+    assert source.unfinished == ("review",)
+    assert source.coverage_unfinished == tuple(sorted(UNLEDGERED))
+    assert source.contract_unfinished == (CONTRACT_ITEM,)
+    # Required work cannot be relabelled as coverage to soften the reason.
+    forged = built.copy(tmp_path, "forged")
+    rewrite(forged, built.saved["id"], lambda body: body.update(reason="coverage_unfinished"))
+    _assert_invalid(forged, CONTRACT_RUN, 0)

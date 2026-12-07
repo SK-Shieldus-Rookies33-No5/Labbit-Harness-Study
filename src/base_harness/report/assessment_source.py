@@ -515,21 +515,27 @@ def _lineage(db, run, decision):
     return bodies
 
 
-def _settlement_chain(db, run, decision, criteria_text):
-    """Reason and correction rules of design 8.3 for a coverage or contract run's decision."""
+def _settlement_chain(db, run, decision, criteria_text, legacy_bola=()):
+    """Reason and correction rules of design 8.3 for a coverage or contract run's decision.
+
+    `legacy_bola` holds the record-backed engine BOLA items of a contract run without a coverage
+    ledger (`_legacy_bola_items`). `settle` counts them as coverage when it picks the reason but
+    writes no `coverage_unfinished` key for such a run, so they are named here by the caller.
+    Only items the root settlement itself lists count; any other ID stays required work."""
     bodies = _lineage(db, run, decision)
     root = bodies[-1]
     unfinished = root.get("unfinished", [])
+    legacy = set(legacy_bola) & set(unfinished)
     covered = (
         set(root.get("coverage_unfinished", [])) | set(root.get("file_download_unfinished", []))
-        | set(root.get("contract_unfinished", []))
+        | set(root.get("contract_unfinished", [])) | legacy
     )
     if unfinished:
         required = [item for item in unfinished if item not in covered]
         expected = (
             "required_work_unfinished" if required
             else "file_download_unfinished" if root.get("file_download_unfinished")
-            else "coverage_unfinished" if root.get("coverage_unfinished")
+            else "coverage_unfinished" if root.get("coverage_unfinished") or legacy
             else "contract_unfinished"
         )
         _require(root.get("reason") == expected)
@@ -773,7 +779,9 @@ def _v2(db, run, revision, head, current, with_provenance):
             supplied = [item for item in supplied if item not in download]
         coverage, supplied = _legacy_bola_items(supplied, declared, records)
     if ledger or "contract" in decision:
-        _settlement_chain(db, run, decision, criteria_text)
+        # A ledger run lists its coverage items in the decision; only a run without one needs
+        # the record-backed BOLA split made above.
+        _settlement_chain(db, run, decision, criteria_text, () if ledger else coverage)
     unfinished = _v2_unfinished(records, view, declared, summaries, abbreviated, supplied)
     outcome = decision.get("objective_outcome")
     _decision_shape(decision, status)
