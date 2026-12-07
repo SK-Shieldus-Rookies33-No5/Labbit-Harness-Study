@@ -81,6 +81,10 @@ class XssWorkflowPlanError(PlannerError):
     """An XSS verification decision lacks the minimum approved evidence chain."""
 
 
+class PlannerRefusalError(PlannerError):
+    """The planner model explicitly refused (finish_reason refusal); never salvaged."""
+
+
 class EngineError(HarnessError):
     """반복 탐색 엔진 또는 실행 관리자 오류."""
 

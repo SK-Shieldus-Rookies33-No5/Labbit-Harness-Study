@@ -100,6 +100,7 @@ class ExchangeCapture:
         self._ready = False
         self._keys: set[str] = set()
         self._decisions: dict[int, tuple[object, LogicalCall]] = {}
+        self._salvaged: tuple[object, LogicalCall] | None = None
 
     @property
     def keys(self) -> tuple[str, ...]:
@@ -203,11 +204,31 @@ class ExchangeCapture:
         with self._lock:
             self._decisions[id(decision)] = (decision, call)
 
+    def await_salvaged(self, decision: object, call: LogicalCall) -> None:
+        """Mark `call` ("invalid", "salvaged") if the engine accepts `decision`.
+
+        One slot only: it is replaced by the next salvage and cleared when the next planner
+        decision call starts, so an unaccepted salvaged decision is never retained.
+        """
+        with self._lock:
+            self._salvaged = (decision, call)
+
+    def clear_salvaged(self) -> None:
+        with self._lock:
+            self._salvaged = None
+
     def accept_decision(self, decision: object) -> None:
         with self._lock:
             pending = self._decisions.pop(id(decision), None)
+            salvaged = self._salvaged
+            if salvaged is not None and salvaged[0] is decision:
+                self._salvaged = None
+            else:
+                salvaged = None
         if pending is not None:
             pending[1].outcome("valid", "accepted")
+        if salvaged is not None:
+            salvaged[1].outcome("invalid", "salvaged")
 
     @staticmethod
     def supports(model: ModelClient) -> bool:
@@ -439,6 +460,8 @@ class _AuditedModel:
         prompt_cache_key: str | None = None,
     ) -> ModelResponse:
         self._capture.prepare()
+        if phase == "planner_decision":
+            self._capture.clear_salvaged()  # a new round's decision: drop an unaccepted one
         call = LogicalCall(self._capture, phase, self._logical_call_id or uuid4().hex)
         context = active_call.set(call)
         try:
@@ -462,13 +485,20 @@ class _AuditedModel:
 
     def decision_outcome(
         self, validation: str, disposition: str, *, pending: object | None = None
-    ) -> None:
+    ) -> LogicalCall | None:
         call = _decision_call.get()
         if call is not None and call.capture is self._capture:
             _decision_call.set(None)
             call.outcome(validation, disposition)
             if pending is not None:
                 call.capture.await_decision(pending, call)
+            return call
+        return None
+
+    def await_salvaged_decision(self, decision: object, source: object) -> None:
+        """On acceptance, mark the rejected source response of a salvaged decision."""
+        if isinstance(source, LogicalCall) and source.capture is self._capture:
+            self._capture.await_salvaged(decision, source)
 
 
 def read_exchanges(run_dir: Path) -> list[dict]:

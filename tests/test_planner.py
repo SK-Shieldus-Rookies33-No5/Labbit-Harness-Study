@@ -1720,8 +1720,9 @@ def test_iterative_decision_prompt_forbids_markdown_and_retains_strict_validatio
     )
     assert "without markdown" in msgs_with_tools[0].content
 
+    # A single outer code fence is stripped locally (tests/test_planner_intent_repair.py);
+    # prose around the JSON, empty text and truncation are still rejected.
     for bad_response in (
-        text('```json\n{"action":"complete","proposed_outcome":"achieved","summary":"done","intents":[]}\n```'),
         text(""),
         text("Here is the plan: {\"action\":\"complete\",\"summary\":\"done\",\"intents\":[]}"),
         ModelResponse(

@@ -829,3 +829,67 @@ def test_run_planned_masks_other_profile_keys_in_exchange_db(tmp_path):
     assert "[redacted]" in dumped and PRIVATE in dumped
     for key in (KEY_W, KEY_A, KEY_B):
         assert key not in dumped
+
+
+
+def _salvage_intent(identifier, **changes):
+    return {
+        "id": identifier, "profile_id": "general", "intent": f"Inspect {identifier}",
+        "task": f"Do {identifier}", "instructions": f"Steps for {identifier}",
+        "max_steps": 2, "max_tool_calls": 1, **changes,
+    }
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_salvaged_decision_marks_its_source_exchange_only_when_accepted(tmp_path, accepted):
+    """Planner Stage-2 salvage: the rejected response the executed decision came from is
+    recorded as salvaged (its validation stays invalid) once the engine accepts it; the
+    failed retry keeps no decision outcome."""
+    decision_text = json.dumps({
+        "action": "continue", "summary": "synthetic",
+        "intents": [_salvage_intent("kept"), _salvage_intent("broken", max_steps=0)],
+    })
+    replies = iter([
+        response(body(decision_text)),
+        httpx2.Response(502, content=b'{"error":{"message":"synthetic bad gateway"}}'),
+    ])
+    capture = ExchangeCapture(tmp_path)
+    planner = Planner(
+        ExchangeCapture.bind(model(lambda _: next(replies)), capture), ToolRegistry()
+    )
+    decision = planner.decide("synthetic")
+    assert [intent.id for intent in decision.intents] == ["kept"]
+    if accepted:
+        capture.accept_decision(decision)
+    rows = [(r["attempt"], r["decision_validation"], r["disposition"])
+            for r in read_exchanges(tmp_path)]
+    source = ("invalid", "salvaged") if accepted else ("invalid", "rejected")
+    assert rows == [(1, *source), (1, None, None)]
+
+
+
+def test_unaccepted_salvaged_decision_is_released_by_the_next_planner_decision(tmp_path):
+    """The salvaged-decision slot holds at most one decision and is cleared when the next
+    planner decision call starts; a stale decision can then never mark its source row."""
+    decision_text = json.dumps({
+        "action": "continue", "summary": "synthetic",
+        "intents": [_salvage_intent("kept"), _salvage_intent("broken", max_steps=0)],
+    })
+    replies = iter([
+        response(body(decision_text)),
+        httpx2.Response(502, content=b'{"error":{"message":"synthetic bad gateway"}}'),
+        response(body(DECISION)),
+    ])
+    capture = ExchangeCapture(tmp_path)
+    planner = Planner(
+        ExchangeCapture.bind(model(lambda _: next(replies)), capture), ToolRegistry()
+    )
+    salvaged = planner.decide("synthetic")
+    assert capture._salvaged is not None and capture._salvaged[0] is salvaged
+    complete = planner.decide("synthetic")  # the next decision call clears the stale slot
+    assert capture._salvaged is None
+    capture.accept_decision(salvaged)  # stale: no effect
+    capture.accept_decision(complete)
+    assert capture._decisions == {}
+    rows = [(r["decision_validation"], r["disposition"]) for r in read_exchanges(tmp_path)]
+    assert rows == [("invalid", "rejected"), (None, None), ("valid", "accepted")]

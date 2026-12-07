@@ -985,7 +985,10 @@ def test_cancel_preserves_completed_and_failed_terminal_statuses(tmp_path: Path)
     "response",
     [
         _text("{"),
-        _text('```json\n{"action":"complete","proposed_outcome":"achieved","summary":"x","intents":[]}\n```'),
+        # A single outer fence is now stripped (test_planner_intent_repair.py); garbage after
+        # the fence is not.
+        _text('```json\n{"action":"complete","proposed_outcome":"achieved","summary":"x",'
+              '"intents":[]}\n``` trailing'),
         _text('{"action":"complete","action":"abort","summary":"x","intents":[]}'),
         ModelResponse(
             Message("assistant", json.dumps({"action": "complete", "proposed_outcome": "achieved",

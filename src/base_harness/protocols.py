@@ -74,7 +74,7 @@ class AuditedModelClient(ModelClient, Protocol):
 
     def decision_outcome(
         self, validation: str, disposition: str, *, pending: object | None = None
-    ) -> None: ...
+    ) -> object | None: ...
 
 
 def accepted_model_kwargs(
@@ -153,9 +153,26 @@ def complete_phase(
 
 def decision_outcome(
     model: ModelClient, validation: str, disposition: str, *, pending: object | None = None
-) -> None:
+) -> object | None:
+    """Record the outcome of the latest planner decision response.
+
+    Returns an opaque handle to the recorded exchange (None when nothing was recorded),
+    usable with `await_salvaged_decision`.
+    """
     if isinstance(model, AuditedModelClient):
-        model.decision_outcome(validation, disposition, pending=pending)
+        return model.decision_outcome(validation, disposition, pending=pending)
+    return None
+
+
+def await_salvaged_decision(model: ModelClient, decision: object, source: object | None) -> None:
+    """Mark the exchange `source` as salvaged once the engine accepts `decision`.
+
+    `source` is the handle `decision_outcome` returned for the rejected response the
+    decision was salvaged from. Models without exchange capture ignore it.
+    """
+    hook = getattr(model, "await_salvaged_decision", None)
+    if source is not None and isinstance(model, AuditedModelClient) and hook is not None:
+        hook(decision, source)
 
 
 class RunModelAudit(Protocol):

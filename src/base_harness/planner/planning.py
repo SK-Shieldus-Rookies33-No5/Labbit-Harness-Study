@@ -31,6 +31,7 @@ from base_harness.deadline import DeadlineExceeded
 from base_harness.errors import (
     ModelError,
     PlannerError,
+    PlannerRefusalError,
     PlannerRoundBudgetExhausted,
     XssWorkflowPlanError,
 )
@@ -42,6 +43,7 @@ from base_harness.protocols import (
     OutputGuard,
     ToolCatalog,
     ToolExecutor,
+    await_salvaged_decision,
     complete_phase,
     decision_outcome,
 )
@@ -82,19 +84,49 @@ from .frontier import (
     stagnant_rounds,
 )
 from .iterative import (
+    IntentSalvage,
     PlannerContextRecovery,
     build_decision_messages,
     build_finalize_messages,
     compute_budgets,
     decision_to_json,
+    load_decision_data,
     parse_strict_json,
     run_finalize_call,
     run_planner_conversation,
+    salvage_continue_intents,
     validate_decision_payload,
 )
 from .restricted import RestrictedCatalog
 
 _MAX_DECISION_ATTEMPTS = 3
+
+
+_UNPARSEABLE = object()
+
+
+class _CostTally:
+    """Forwards planner events and cost to the round sink (if any) while counting the cost.
+
+    A failed planner attempt returns no cost; the tally lets a salvaged decision report
+    the steps and tool calls that attempt consumed, with or without a sink.
+    """
+
+    def __init__(self, sink: EventSink | None) -> None:
+        self._sink = sink
+        self.steps = 0
+        self.tool_calls = 0
+
+    def emit(self, event: EventType, **data: Any) -> None:
+        if self._sink is not None:
+            self._sink.emit(event, **data)
+
+    def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
+        self.steps += steps
+        self.tool_calls += tool_calls
+        record = getattr(self._sink, "_record_planner_cost", None)
+        if record is not None:
+            record(steps=steps, tool_calls=tool_calls)
 _DISCOVERY_BUDGETS = {
     "list": (8, 8), "detail": (5, 4), "transactions": (8, 8),
     "inquiry_list": (8, 8), "inquiry_family": (8, 8),
@@ -108,6 +140,21 @@ _DISCOVERY_STAGE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "inquiry_list": ("http_request", "auth_context_handoff", "bola_seed_inquiry_list"),
     "inquiry_family": ("http_request", "auth_context_handoff", "bola_pin_inquiry_family"),
 })
+
+
+def _emit_repairs(
+    event_sink: EventSink | None, attempt: int, repairs: list[str], *, payload_valid: bool
+) -> None:
+    """Record Stage-1 local repairs applied to one planner decision response."""
+    if repairs and event_sink is not None:
+        event_sink.emit(
+            EventType.GUARD,
+            kind="planner_decision_repaired",
+            scope="planner",
+            attempt=attempt,
+            repairs=list(repairs),
+            payload_valid=payload_valid,
+        )
 
 
 def _missing_selected_scan_profiles(
@@ -1306,57 +1353,96 @@ class Planner:
             and activity.status.value == "ok" and activity.target
             and activity.call_id in summary.transaction_ids
         }
-        for attempt in range(1, _MAX_DECISION_ATTEMPTS + 1):
-            steps_left = normalized_spec.constraints.max_planner_steps_per_round - planner_steps
-            if steps_left < 1:
-                break
-            attempt_spec = replace(
-                normalized_spec,
-                constraints=replace(
-                    normalized_spec.constraints,
-                    max_planner_steps_per_round=steps_left,
-                    max_planner_tool_calls_per_round=(
-                        normalized_spec.constraints.max_planner_tool_calls_per_round
-                        - planner_tool_calls
+        # Stage-2 partial salvage: the latest rejected continue decision (after the Stage-1
+        # repairs) of this round. Used only when a correction retry fails in the model or the
+        # retries run out; the reduced decision then passes the same validation and
+        # post-validation below, and any rejection raises the original error (fail closed).
+        # The candidate is cleared whenever a later response supersedes it: an XSS workflow
+        # rejection, a parseable terminal decision, or a response that passes validation.
+        salvage_source: Any = None
+        salvage_call: object | None = None  # private exchange record of salvage_source
+        salvage_error: PlannerError | None = None
+        salvage: IntentSalvage | None = None
+        salvage_attempt = 0
+        tally = _CostTally(event_sink)
+        # One extra iteration checks a salvage started after the last attempt.
+        for attempt in range(1, _MAX_DECISION_ATTEMPTS + 2):
+            if salvage_error is None:
+                if attempt > _MAX_DECISION_ATTEMPTS:
+                    break
+                steps_left = (
+                    normalized_spec.constraints.max_planner_steps_per_round - planner_steps
+                )
+                if steps_left < 1:
+                    break
+                attempt_spec = replace(
+                    normalized_spec,
+                    constraints=replace(
+                        normalized_spec.constraints,
+                        max_planner_steps_per_round=steps_left,
+                        max_planner_tool_calls_per_round=(
+                            normalized_spec.constraints.max_planner_tool_calls_per_round
+                            - planner_tool_calls
+                        ),
                     ),
-                ),
-            )
-            try:
-                content, steps, calls = run_planner_conversation(
-                    self._model,
-                    self._catalog,
-                    attempt_spec,
-                    messages,
-                    executor=executor,
-                    event_sink=event_sink,
-                    run_id=normalized_state.run_id,
-                    error_cls=PlannerError,
-                    reproject_initial_user=reproject_initial_user,
-                    context_recovery=context_recovery,
-                    output_guard=self._output_guard,
                 )
-            except PlannerError as exc:
-                if isinstance(exc, PlannerRoundBudgetExhausted):
-                    exc.steps += planner_steps
-                    exc.tool_calls += planner_tool_calls
-                if previous_error is None:
-                    raise
-                if event_sink is not None:
-                    event_sink.emit(
-                        EventType.MODEL_ERROR,
-                        phase="planner_decision_retry",
-                        attempt=attempt,
-                        error=str(exc),
-                        retrying=False,
+                tallied = (tally.steps, tally.tool_calls)
+                try:
+                    content, steps, calls = run_planner_conversation(
+                        self._model,
+                        self._catalog,
+                        attempt_spec,
+                        messages,
+                        executor=executor,
+                        event_sink=tally,
+                        run_id=normalized_state.run_id,
+                        error_cls=PlannerError,
+                        reproject_initial_user=reproject_initial_user,
+                        context_recovery=context_recovery,
+                        output_guard=self._output_guard,
                     )
-                error_type = (
-                    XssWorkflowPlanError
-                    if isinstance(previous_error, XssWorkflowPlanError)
-                    else PlannerError
-                )
-                raise error_type(f"{previous_error}; retry failed: {exc}") from exc
-            planner_steps += steps
-            planner_tool_calls += calls
+                except PlannerError as exc:
+                    if isinstance(exc, PlannerRoundBudgetExhausted):
+                        exc.steps += planner_steps
+                        exc.tool_calls += planner_tool_calls
+                    if previous_error is None:
+                        raise
+                    if event_sink is not None:
+                        event_sink.emit(
+                            EventType.MODEL_ERROR,
+                            phase="planner_decision_retry",
+                            attempt=attempt,
+                            error=str(exc),
+                            retrying=False,
+                        )
+                    error_type = (
+                        XssWorkflowPlanError
+                        if isinstance(previous_error, XssWorkflowPlanError)
+                        else PlannerError
+                    )
+                    error = error_type(f"{previous_error}; retry failed: {exc}")
+                    # A round budget stop keeps its engine classification, an XSS workflow
+                    # rejection its XSS review stop, and an explicit model refusal is final;
+                    # only a model or transport failure of the retry falls back to salvage.
+                    salvage = (
+                        None
+                        if isinstance(exc, (PlannerRoundBudgetExhausted, PlannerRefusalError))
+                        or isinstance(previous_error, XssWorkflowPlanError)
+                        else self._salvage_intents(
+                            normalized_spec, normalized_state, salvage_source,
+                            round_index=round_index,
+                        )
+                    )
+                    if salvage is None:
+                        raise error from exc
+                    error.__cause__ = exc
+                    salvage_error, content, salvage_attempt = error, salvage.content, attempt
+                    planner_steps += tally.steps - tallied[0]
+                    planner_tool_calls += tally.tool_calls - tallied[1]
+                else:
+                    planner_steps += steps
+                    planner_tool_calls += calls
+            repairs: list[str] = []
             try:
                 decision = self.parse_decision(
                     normalized_spec,
@@ -1368,9 +1454,17 @@ class Planner:
                     round_index=round_index,
                     planner_steps=planner_steps,
                     planner_tool_calls=planner_tool_calls,
+                    repairs_out=repairs,
                 )
             except PlannerError as exc:
-                decision_outcome(self._model, "invalid", "rejected")
+                if salvage_error is not None:
+                    # The salvaged decision is not a model response: no exchange outcome.
+                    # An XSS workflow rejection keeps its own type (the engine's XSS review).
+                    if isinstance(exc, XssWorkflowPlanError):
+                        raise
+                    raise salvage_error from exc
+                rejected_call = decision_outcome(self._model, "invalid", "rejected")
+                _emit_repairs(event_sink, attempt, repairs, payload_valid=False)
                 can_retry = attempt < _MAX_DECISION_ATTEMPTS and (
                     planner_steps < normalized_spec.constraints.max_planner_steps_per_round
                 )
@@ -1384,6 +1478,22 @@ class Planner:
                         planner_steps=planner_steps,
                         planner_tool_calls=planner_tool_calls,
                     )
+                if isinstance(exc, XssWorkflowPlanError):
+                    salvage_source = salvage_call = None
+                else:
+                    candidate = self._continue_candidate(normalized_spec, content)
+                    if candidate is not _UNPARSEABLE:
+                        salvage_source = candidate
+                        salvage_call = rejected_call if candidate is not None else None
+                if not can_retry and not isinstance(exc, XssWorkflowPlanError):
+                    salvage = self._salvage_intents(
+                        normalized_spec, normalized_state, salvage_source,
+                        round_index=round_index,
+                    )
+                    if salvage is None:
+                        raise
+                    salvage_error, content, salvage_attempt = exc, salvage.content, attempt
+                    continue
                 if not can_retry:
                     raise
                 previous_error = exc
@@ -1403,6 +1513,11 @@ class Planner:
                     )
                 )
             else:
+                if salvage_error is None:
+                    # A response that passes validation supersedes any earlier candidate;
+                    # a later post-check or gate retry must not resurrect it.
+                    salvage_source = salvage_call = None
+                    _emit_repairs(event_sink, attempt, repairs, payload_valid=True)
                 initial_get = next((candidate for candidate in normalized_state.bola_candidates
                     if self._account_read(candidate)
                     and candidate.candidate_id not in closed_bola and any(
@@ -1483,6 +1598,8 @@ class Planner:
                             or "REVIEW" not in decision.summary
                             or reason not in decision.summary):
                         issue = "terminal omits the blocked discovery route and REVIEW reason"
+                if issue and salvage_error is not None:
+                    raise salvage_error
                 if issue:
                     blocked_candidate = (
                         rejected_selected or family_candidate or pending_get or initial_get
@@ -1742,12 +1859,82 @@ class Planner:
                 # Keep them as unresolved leads until a normal request is
                 # captured; otherwise one empty worker is spent per hint and
                 # login/discovery work is starved by the intent budget.
+                if salvage is not None and salvage_error is not None:
+                    if decision.action is not PlannerAction.CONTINUE or not decision.intents:
+                        raise salvage_error
+                    if event_sink is not None:
+                        event_sink.emit(
+                            EventType.GUARD,
+                            kind="planner_intents_salvaged",
+                            scope="planner",
+                            attempt=salvage_attempt,
+                            kept=list(salvage.kept),
+                            dropped=[
+                                {"intent": label, "reason": reason}
+                                for label, reason in salvage.dropped
+                            ],
+                            error=str(salvage_error),
+                        )
+                    # The private exchange of the source response is marked salvaged when the
+                    # engine accepts this decision (its validation stays invalid).
+                    await_salvaged_decision(self._model, decision, salvage_call)
+                    return decision
                 if event_sink is None:
                     decision_outcome(self._model, "valid", "accepted")
                 else:
                     decision_outcome(self._model, "valid", "validated", pending=decision)
                 return decision
         raise PlannerError("planner step budget exhausted before a valid decision")
+
+    def _continue_candidate(self, spec: ObjectiveSpec, content: str) -> Any:
+        """Repaired data of a rejected continue decision.
+
+        None when the response parses but is not a continue decision (it supersedes any
+        earlier candidate, as does an oversized response, whose action cannot be trusted);
+        _UNPARSEABLE when it is not strict JSON (the earlier one stays).
+        """
+        if not isinstance(content, str) or len(content) > spec.constraints.max_plan_chars:
+            return None
+        try:
+            data, _ = load_decision_data(
+                content, spec.constraints.max_plan_chars, self._loop_limits, PlannerError
+            )
+        except PlannerError:
+            return _UNPARSEABLE
+        if isinstance(data, dict) and data.get("action") == PlannerAction.CONTINUE.value:
+            return data
+        return None
+
+    def _salvage_intents(
+        self,
+        spec: ObjectiveSpec,
+        state: ExplorationState,
+        data: Any,
+        *,
+        round_index: int,
+    ) -> IntentSalvage | None:
+        """Reduce a rejected continue decision to its independently valid intents."""
+        if data is None:
+            return None
+
+        def validate(content: str) -> object:
+            return validate_decision_payload(
+                spec,
+                content,
+                state,
+                self._catalog,
+                self._loop_limits,
+                remaining_intents=None,
+                remaining_steps=None,
+                remaining_tool_calls=None,
+                round_index=round_index,
+                planner_steps=0,
+                planner_tool_calls=0,
+                error_cls=PlannerError,
+                snapshot=self.snapshot,
+            )
+
+        return salvage_continue_intents(data, validate)
 
     def revise_permission(
         self,
@@ -1902,6 +2089,7 @@ class Planner:
         round_index: int | None = None,
         planner_steps: int = 1,
         planner_tool_calls: int = 0,
+        repairs_out: list[str] | None = None,
     ) -> PlannerDecision:
         """Parse and validate a serialized iterative PlannerDecision."""
         normalized_spec, normalized_state = self._normalize_inputs(spec, state)
@@ -1919,6 +2107,7 @@ class Planner:
             planner_tool_calls=planner_tool_calls,
             error_cls=PlannerError,
             snapshot=self.snapshot,
+            repairs_out=repairs_out,
         )
         issue = xss_workflow_issue(normalized_spec, decision, state=normalized_state)
         if issue is not None:

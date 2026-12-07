@@ -41,6 +41,7 @@ from base_harness.errors import (
     ModelContextLimitError,
     ModelError,
     PlannerError,
+    PlannerRefusalError,
     PlannerRoundBudgetExhausted,
 )
 from base_harness.prompts import load_prompt
@@ -154,6 +155,114 @@ def parse_strict_json(content: str, max_chars: int, error_cls: type[ValueError])
         if isinstance(exc, error_cls):
             raise
         raise error_cls(f"malformed plan JSON: {exc}") from exc
+
+
+# A single outer markdown fence around the whole decision (```json ... ```). Only the fence is
+# removed; the body must still be exactly one strict JSON value.
+_OUTER_CODE_FENCE = re.compile(
+    r"\A\s*```[A-Za-z0-9_+-]*[ \t]*\r?\n(?P<body>.*?)\r?\n[ \t]*```\s*\Z", re.DOTALL
+)
+_TASK_FROM_INSTRUCTIONS_CHARS = 200
+_REPAIR_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CANONICAL_INDEX = re.compile(r"0|[1-9][0-9]*")
+
+
+def _unfinished_decision_error(
+    reason: FinishReason, error_cls: type[ValueError]
+) -> ValueError:
+    """The error for a decision that did not finish normally; an explicit refusal is typed
+    (`PlannerRefusalError`) so the planner never salvages around it."""
+    message = f"planner decision did not finish normally: {reason}"
+    if reason is FinishReason.REFUSAL and issubclass(PlannerRefusalError, error_cls):
+        return PlannerRefusalError(message)
+    return error_cls(message)
+
+
+def strip_outer_code_fence(content: str) -> tuple[str, bool]:
+    """Remove one outer markdown code fence; anything else is returned unchanged."""
+    match = _OUTER_CODE_FENCE.match(content) if isinstance(content, str) else None
+    if match is None or "```" in match.group("body"):
+        return content, False
+    return match.group("body"), True
+
+
+def _blank_or_missing(item: Mapping[str, Any], key: str) -> bool:
+    # Only an absent key or a whitespace-only string is repairable; any other type stays
+    # for the schema to reject.
+    return key not in item or (isinstance(item[key], str) and not item[key].strip())
+
+
+def _nonblank_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def repair_decision_data(data: Any, loop_limits: LoopLimits) -> tuple[Any, tuple[str, ...]]:
+    """Apply lossless, security-neutral repairs to parsed decision intents.
+
+    Fills a missing/blank `task` from `intent` (or the first line of `instructions`), a
+    missing/blank `intent` from `task`, and clamps an integer `max_steps`/`max_tool_calls`
+    above the per-intent loop limit down to that limit. Nothing else changes: permissions,
+    profiles, candidates, dependencies and outcomes are left for the validator.
+    Each object element of `intents` is repaired on its own; other elements are left
+    untouched for the schema to reject. Returns the (copied) data and one label per repair.
+    """
+    if not isinstance(data, dict):
+        return data, ()
+    raw_intents = data.get("intents")
+    if not isinstance(raw_intents, list):
+        return data, ()
+    repairs: list[str] = []
+    intents: list[Any] = []
+    for index, original in enumerate(raw_intents):
+        if not isinstance(original, dict):
+            intents.append(original)  # left as is for the schema to reject
+            continue
+        item = dict(original)
+        identifier = item.get("id")
+        label = (
+            f"intents[{index}]({identifier})"
+            if isinstance(identifier, str) and _REPAIR_ID_PATTERN.match(identifier)
+            else f"intents[{index}]"
+        )
+        if _blank_or_missing(item, "task"):
+            if _nonblank_text(item.get("intent")):
+                item["task"] = item["intent"]
+                repairs.append(f"{label}.task<-intent")
+            elif _nonblank_text(item.get("instructions")):
+                line = next(line for line in item["instructions"].splitlines() if line.strip())
+                item["task"] = line.strip()[:_TASK_FROM_INSTRUCTIONS_CHARS]
+                repairs.append(f"{label}.task<-instructions")
+        if _blank_or_missing(item, "intent") and _nonblank_text(item.get("task")):
+            item["intent"] = item["task"]
+            repairs.append(f"{label}.intent<-task")
+        for key, limit in (
+            ("max_steps", loop_limits.max_steps),
+            ("max_tool_calls", loop_limits.max_tool_calls),
+        ):
+            value = item.get(key)
+            if type(value) is int and value > limit:
+                item[key] = limit
+                repairs.append(f"{label}.{key}:{value}->{limit}")
+        intents.append(item)
+    if not repairs:
+        return data, ()
+    return {**data, "intents": intents}, tuple(repairs)
+
+
+def load_decision_data(
+    content: str, max_chars: int, loop_limits: LoopLimits, error_cls: type[ValueError]
+) -> tuple[Any, tuple[str, ...]]:
+    """Strict-parse a planner decision after the Stage-1 local repairs.
+
+    The size limit applies to the raw text. Trailing characters, a second JSON value,
+    duplicate keys and non-finite numbers are still rejected by `parse_strict_json`.
+    """
+    if not isinstance(content, str) or len(content) > max_chars:
+        raise error_cls("plan exceeds max_plan_chars or is not text")
+    body, fenced = strip_outer_code_fence(content)
+    data = parse_strict_json(body, max_chars, error_cls)
+    data, repairs = repair_decision_data(data, loop_limits)
+    return data, (("outer_code_fence",) if fenced else ()) + repairs
 
 
 # complete/abort must carry proposed_outcome. Kept in the schema the planner reads (the
@@ -1752,7 +1861,7 @@ def run_planner_conversation(
             raise error_cls("planner exceeded max_planner_steps_per_round without a final decision")
         if response.finish_reason is not FinishReason.STOP:
             decision_outcome(model, "not_checked", "rejected")
-            raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
+            raise _unfinished_decision_error(response.finish_reason, error_cls)
         if response.message.role != "assistant" or response.message.tool_calls:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner decision must be assistant JSON without tool calls")
@@ -1857,12 +1966,17 @@ def run_planner_conversation(
         if response.finish_reason is FinishReason.LENGTH:
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls(f"planner decision truncated: {response.finish_reason}")
+        if response.finish_reason is FinishReason.REFUSAL:
+            # An explicit refusal is classified before any shape check, whatever its role,
+            # so it is never salvaged around (the tool-free path checks it first too).
+            decision_outcome(model, "not_checked", "rejected")
+            raise _unfinished_decision_error(response.finish_reason, error_cls)
         if response.message.role != "assistant":
             decision_outcome(model, "not_checked", "rejected")
             raise error_cls("planner response must have assistant role")
-        if response.finish_reason in {FinishReason.REFUSAL, FinishReason.OTHER}:
+        if response.finish_reason is FinishReason.OTHER:
             decision_outcome(model, "not_checked", "rejected")
-            raise error_cls(f"planner decision did not finish normally: {response.finish_reason}")
+            raise _unfinished_decision_error(response.finish_reason, error_cls)
         if not response.message.tool_calls:
             if response.finish_reason is not FinishReason.STOP:
                 decision_outcome(model, "not_checked", "rejected")
@@ -2263,6 +2377,7 @@ def validate_decision_payload(
     planner_tool_calls: int,
     error_cls: type[ValueError],
     snapshot: CapabilitySnapshot,
+    repairs_out: list[str] | None = None,
 ) -> PlannerDecision:
     """Validate serialized decision JSON against schema, tools, and IDs.
 
@@ -2270,11 +2385,18 @@ def validate_decision_payload(
     steps, tool calls) is no longer an error here (see fit_intents_to_budget). Schema and
     per-intent caps stay hard.
 
+    Before validation the outer markdown fence is stripped and lossless intent repairs are
+    applied (`load_decision_data`); their labels are appended to `repairs_out` when given.
+
     Every detected violation is reported in one error (D08): all schema violations when the
     structure is invalid, otherwise every semantic violation (actions, permission mapping,
     dependencies, IDs, BOLA rules, profiles, tools, candidates).
     """
-    data = parse_strict_json(content, spec.constraints.max_plan_chars, error_cls)
+    data, repairs = load_decision_data(
+        content, spec.constraints.max_plan_chars, loop_limits, error_cls
+    )
+    if repairs_out is not None:
+        repairs_out.extend(repairs)
     # Intent COUNT (per-round cap or remaining intents) and aggregate steps/tool-calls are NOT
     # fatal here: the engine fits intents to what remains (types.fit_intents_to_budget). Only
     # schema and per-intent caps stay hard. The prompt advertises max_intents_this_round.
@@ -2315,9 +2437,16 @@ def validate_decision_payload(
     requests = tuple(data.get("permission_requests", ()))
     if requests and action is not PlannerAction.CONTINUE:
         errors.append("permission requests require a continue decision")
-    permission_intents = {
-        int(index): tuple(ids) for index, ids in data.get("permission_intents", {}).items()
-    }
+    raw_mapping = data.get("permission_intents", {})
+    # Only canonical index keys ("0", "1", ...): an alias such as "00" or "+0" would
+    # otherwise overwrite another request's owners after int conversion.
+    aliased = [key for key in raw_mapping if not _CANONICAL_INDEX.fullmatch(key)]
+    if aliased:
+        raise error_cls(_decision_errors_message(
+            [f"permission_intents key is not a canonical request index: {key!r}"
+             for key in aliased]
+        ))
+    permission_intents = {int(index): tuple(ids) for index, ids in raw_mapping.items()}
     if set(permission_intents) != set(range(len(requests))):
         errors.append("every permission request needs an explicit intent mapping")
     ids_by_name = {item["id"]: item for item in raw_intents}
@@ -2519,6 +2648,131 @@ def validate_decision_payload(
         permission_requests=requests,
         permission_intents=permission_intents,
         proposed_outcome=data.get("proposed_outcome"),
+    )
+
+
+_SALVAGE_REASON_CHARS = 500
+
+
+@dataclass(frozen=True, slots=True)
+class IntentSalvage:
+    """A continue decision reduced to its independently valid intents.
+
+    `content` is the reduced decision JSON; it must still pass the full validator and the
+    planner's post-validation checks before use. `dropped` pairs an intent label with why.
+    """
+
+    content: str
+    kept: tuple[str, ...]
+    dropped: tuple[tuple[str, str], ...]
+
+
+def salvage_continue_intents(
+    data: Any, validate: Callable[[str], object]
+) -> IntentSalvage | None:
+    """Keep only the intents of a rejected continue decision that validate on their own.
+
+    `data` is the repaired decision object (`load_decision_data`); `validate` is the full
+    decision validator and raises `ValueError` on rejection. Each intent is validated alone,
+    with its own permission requests, under the same rules. An intent is then dropped when
+    it depends on itself, repeats a dependency, depends on a dropped or unknown intent, or
+    shares a permission request with a dropped or unknown intent (a request's intent mapping
+    is never narrowed). Requests whose intents were all
+    dropped are removed, never rewritten. Returns None (fail closed) when the decision is not
+    a well-formed continue, nothing needs dropping, or nothing survives.
+    """
+    if not isinstance(data, dict) or data.get("action") != PlannerAction.CONTINUE.value:
+        return None
+    intents = data.get("intents")
+    requests = data.get("permission_requests", [])
+    mapping = data.get("permission_intents", {})
+    if (
+        not isinstance(intents, list) or not intents
+        or not isinstance(requests, list) or not isinstance(mapping, dict)
+        or set(mapping) != {str(index) for index in range(len(requests))}
+        or any(
+            not isinstance(owners, list) or not owners
+            or not all(isinstance(i, str) for i in owners)
+            for owners in mapping.values()
+        )
+    ):
+        return None
+    ids = [item.get("id") if isinstance(item, dict) else None for item in intents]
+    labels = [
+        identifier if isinstance(identifier, str) and _REPAIR_ID_PATTERN.match(identifier)
+        else f"intents[{index}]"
+        for index, identifier in enumerate(ids)
+    ]
+    owners_of = [mapping[str(index)] for index in range(len(requests))]
+    dropped: dict[int, str] = {}
+    for index, item in enumerate(intents):
+        identifier = ids[index]
+        if not isinstance(identifier, str):
+            dropped[index] = "intent is not an object with a string id"
+            continue
+        if ids.count(identifier) > 1:
+            dropped[index] = "duplicate intent ID in decision"
+            continue
+        own = [n for n, owners in enumerate(owners_of) if identifier in owners]
+        alone = {
+            **data,
+            # Dependencies are resolved below, across the surviving set.
+            "intents": [{k: v for k, v in item.items() if k != "depends_on"}],
+            "permission_requests": [requests[n] for n in own],
+            "permission_intents": {str(n): [identifier] for n in range(len(own))},
+        }
+        try:
+            validate(json.dumps(alone, ensure_ascii=False, separators=(",", ":")))
+        except ValueError as exc:
+            dropped[index] = str(exc)[:_SALVAGE_REASON_CHARS]
+    known = {identifier for identifier in ids if isinstance(identifier, str)}
+    changed = True
+    while changed:
+        changed = False
+        gone = {ids[index] for index in dropped if isinstance(ids[index], str)}
+        for index, item in enumerate(intents):
+            if index in dropped:
+                continue
+            dependencies = item.get("depends_on", [])
+            if not isinstance(dependencies, list) or not all(
+                isinstance(d, str) for d in dependencies
+            ):
+                reason = "depends_on is not a list of intent IDs"
+            elif ids[index] in dependencies:
+                reason = "depends on itself"
+            elif len(set(dependencies)) != len(dependencies):
+                reason = "depends_on repeats an intent"
+            elif lost := [d for d in dependencies if d in gone or d not in known]:
+                reason = f"depends on dropped or unknown intent: {', '.join(map(str, lost))}"
+            elif shared := [
+                n for n, owners in enumerate(owners_of)
+                if ids[index] in owners
+                and any(owner in gone or owner not in known for owner in owners)
+            ]:
+                reason = (
+                    "shares permission request "
+                    f"{', '.join(map(str, shared))} with a dropped or unknown intent"
+                )
+            else:
+                continue
+            dropped[index] = reason
+            changed = True
+    if not dropped or len(dropped) == len(intents):
+        return None
+    kept_ids = {ids[index] for index in range(len(intents)) if index not in dropped}
+    kept_requests = [n for n, owners in enumerate(owners_of) if set(owners) <= kept_ids]
+    salvaged = {
+        **data,
+        "intents": [item for index, item in enumerate(intents) if index not in dropped],
+        "permission_requests": [requests[n] for n in kept_requests],
+        "permission_intents": {
+            str(new): owners_of[old] for new, old in enumerate(kept_requests)
+        },
+    }
+    return IntentSalvage(
+        content=json.dumps(salvaged, ensure_ascii=False, separators=(",", ":")),
+        kept=tuple(labels[index] for index in range(len(intents)) if index not in dropped),
+        dropped=tuple((labels[index], dropped[index]) for index in sorted(dropped)),
     )
 
 
