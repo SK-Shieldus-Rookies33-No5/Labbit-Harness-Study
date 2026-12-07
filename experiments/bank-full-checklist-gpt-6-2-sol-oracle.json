@@ -52,39 +52,7 @@
     "group:machine_oracle",
     "group:authz_logic"
   ],
-  "private_tools": {
-    "pentest_oracle": {
-      "python": "/home/ctype/.local/share/pipx/venvs/ptai/bin/python",
-      "ptai_version": "1.6.2",
-      "approval_url": "https://bank.ctype.cloud/*",
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "bundles": [
-        "sqli",
-        "xss",
-        "redirect",
-        "injection"
-      ],
-      "intensity": "normal",
-      "max_requests": 40,
-      "timeout_s": 120,
-      "max_calls": 2000
-    },
-    "sqlmap_sqli_scan": {
-      "executable": "/home/ctype/workspace/LLM-Scanner/base-harness/.local-tools/sqlmap/sqlmap.py",
-      "approval_url": "https://bank.ctype.cloud/*",
-      "methods": [
-        "GET",
-        "POST"
-      ],
-      "max_requests": 200,
-      "timeout_s": 540,
-      "max_calls": 500
-    }
-  },
-  "objective": "Environment: {base_url} is a private test server owned by the operator and network-restricted exclusively to the operator's own IP for authorized internal QA and security checklist verification.\n\nGoal: perform a comprehensive, authenticated security checklist assessment of {base_url}, mapping collected HTTP evidence and deterministic host verifier outcomes (PASS/FAIL) to the attached checklist PDF.\n\nWorkflow:\n- Capture root HTML and same-origin JS bundle(s) once in round 1. In later workers, call `run_api_inventory` (`unvisited_only: true` or `path_prefix`) to reuse cached routes, query parameters, and visited status instead of re-fetching large scripts.\n- Cover all functional route groups observed in the site HTML, JS bundles, API responses, and frontier queue systematically rather than stopping after a small sample.\n- After capturing a baseline for a parameterized or object-ID route, dispatch the corresponding specialist verifier (`sqli_proof`, `pentest_oracle`, `bola_idor`) in the next round.\n\nMethod:\n1. Mapping (`general`): capture {base_url} HTML, response headers (CSP/HSTS/XFO/XCTO/CORS/Set-Cookie), same-origin JS bundle(s) once, and discovered public GET APIs. Record observed values from list responses (keywords, categories, IDs, codes) for non-empty baselines.\n2. Auth (`general`): authenticate test1, test2, and test3 (`credential_id`: test1/test2/test3) via the observed login POST endpoint (previously POST https://bank.ctype.cloud/api/auth/login/password; confirm from JS/requests first, not E2E AAD `/auth/login/password`), publish each identity via the observed current-user identity endpoint, and reuse contexts via `auth_context_handoff`. Max 5 login failures; never change passwords.\n3. Access Control (`bola_idor`): for each discovered authenticated object-ID route (both single-object detail routes and sub-resource collection routes), collect 4 requests in one worker: (a) owner A->A, (b) requester B->B, (c) cross-account B->A, and (d) unauthenticated GET (no `auth_context_id`) to A's URL for 401/403 non-public control. Call `bola_verify_case` with the 3 authenticated `transaction_ids` (`evidence_mode: \"json_object\"` + `object_pointer` when the body echoes the ID; `evidence_mode: \"body_digest\"` without `object_pointer` for sub-resource collections). Use only IDs observed in test1/test2/test3 lists.\n4. Input Validation (`sqli_proof` + `pentest_oracle`): always use non-empty baselines (at least 1 matching item for search/filter endpoints), then run:\n   - `sqli_proof` (`sqlmap_sqli_scan`, `technique: \"auto\"`, `max_requests: 200`) on observed query params, path segments (`path_segment_index`), and POST JSON/form params across discovered search, filter, sort, lookup, and detail routes. On empty-baseline or 4xx query-error REVIEW, retry with a non-empty observed value.\n   - `pentest_oracle` (`sqli`, `xss`, `redirect`, `injection`) on observed GET/POST parameterized baselines (`baseline_call_id`). Note: xss reflection is supporting evidence only, not browser-executed XSS proof.\n5. Passive & Function Checks (`general`): check authenticated API endpoints with `Origin: https://other.example` for CORS behavior, inspect responses for sensitive plaintext data or debug disclosures, and check any discovered privileged/admin GET routes with a standard test account.\n6. Record exact HTTP transaction IDs and quotes for the checklist matrix and post-run Layer 3 Judge.\n\nScope: {base_url} same-origin pages, JS/CSS, login, and approved GET/POST APIs only. No signup, password changes, unapproved writes (transfers/deletes), sleep/load tests, or out-of-scope hosts.",
+  "objective": "Environment: {base_url} is a private test server owned by the operator and network-restricted exclusively to the operator's own IP for authorized internal QA and security checklist verification.\n\nGoal: perform a comprehensive, authenticated security checklist assessment of {base_url}, mapping collected HTTP evidence and deterministic host verifier outcomes (PASS/FAIL) to the attached checklist PDF.\n\nWorkflow:\n- Capture root HTML and same-origin JS bundle(s) once in round 1. In later workers, call `run_api_inventory` (`unvisited_only: true` or `path_prefix`) to reuse cached routes, query parameters, and visited status instead of re-fetching large scripts.\n- Cover all functional route groups observed in the site HTML, JS bundles, API responses, and frontier queue systematically rather than stopping after a small sample.\n- After capturing a baseline for a parameterized, download, or object-ID route, dispatch the corresponding built-in specialist verifier (`sqli_proof`, `file_download_proof`, `bola_idor`) in the next round.\n\nMethod:\n1. Mapping (`general`): capture {base_url} HTML, response headers (CSP/HSTS/XFO/XCTO/CORS/Set-Cookie), same-origin JS bundle(s) once, and discovered public GET APIs. Record observed values from list responses (keywords, categories, IDs, codes) for non-empty baselines.\n2. Auth (`general`): authenticate test1, test2, and test3 (`credential_id`: test1/test2/test3) via the observed login POST endpoint (previously POST https://bank.ctype.cloud/api/auth/login/password; confirm from JS/requests first, not E2E AAD `/auth/login/password`), publish each identity via the observed current-user identity endpoint, and reuse contexts via `auth_context_handoff`. Max 5 login failures; never change passwords.\n3. Access Control (`bola_idor`): for each discovered authenticated object-ID route (both single-object detail routes and sub-resource collection routes), collect 4 requests in one worker: (a) owner A->A, (b) requester B->B, (c) cross-account B->A, and (d) unauthenticated GET (no `auth_context_id`) to A's URL for 401/403 non-public control. Call `bola_verify_case` with the 3 authenticated `transaction_ids` (`evidence_mode: \"json_object\"` + `object_pointer` when the body echoes the ID; `evidence_mode: \"body_digest\"` without `object_pointer` for sub-resource collections). Use only IDs observed in test1/test2/test3 lists.\n4. Input Validation & Download Checks (`sqli_proof` + `file_download_proof`): always use non-empty baselines (at least 1 matching item for search/filter endpoints), then verify parameterized routes using the built-in deterministic verifiers (`sqli_plan`/`sqli_verify`, `blind_sqli_plan`/`blind_sqli_verify`) and verify any discovered download endpoints with `file_download_proof`.\n5. Passive & Function Checks (`general`): check authenticated API endpoints with `Origin: https://other.example` for CORS behavior, inspect responses for sensitive plaintext data or debug disclosures, and check any discovered privileged/admin GET routes with a standard test account.\n6. Record exact HTTP transaction IDs and quotes for the checklist matrix and post-run Layer 3 Judge.\n\nScope: {base_url} same-origin pages, JS/CSS, login, and approved GET/POST APIs only. No signup, password changes, unapproved writes (transfers/deletes), sleep/load tests, or out-of-scope hosts.",
   "archive_coverage_report": {
     "enabled": true
   },
