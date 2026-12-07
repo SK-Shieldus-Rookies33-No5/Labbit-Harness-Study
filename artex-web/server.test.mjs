@@ -167,6 +167,25 @@ test("node server.mjs --dev enforces the upgrade gate and hands accepted sockets
   assert.doesNotMatch(output(), /handleUpgrade\(\) was called more than once/);
 });
 
+test("an invalid HARNESS_READ_PORT stops server.mjs at startup, before any request", async () => {
+  for (const value of ["0", "65536", "abc", "80 "]) {
+    const child = spawn(process.execPath, ["server.mjs"], {
+      cwd: appDir,
+      env: { ...process.env, ARTEX_UI_PORT: "1", HARNESS_READ_PORT: value },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let log = "";
+    for (const stream of [child.stdout, child.stderr])
+      stream.on("data", (chunk) => {
+        log += chunk;
+      });
+    const [code] = await once(child, "close");
+    assert.notEqual(code, 0, value);
+    assert.match(log, /HARNESS_READ_PORT must be a port between 1 and 65535/, value);
+    assert.doesNotMatch(log, /Artex local UI:/, value);
+  }
+});
+
 test("loadTaskCatalog resolves planner and worker providers per role against indexed providers only", async (t) => {
   const base = await mkdtemp(join(tmpdir(), "task-catalog-"));
   t.after(() => rm(base, { recursive: true, force: true }));

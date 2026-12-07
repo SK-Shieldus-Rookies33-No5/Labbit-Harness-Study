@@ -16,7 +16,7 @@
 | `runs/` | 생성되는 산출물 (git 비추적) |
 | `work/` | XSS URL 점검 등 로컬 실습 산출물 (git 비추적) |
 | [artex-web/](docs/artex-ui.md#전체-artex-ui-시작하기) | 로컬 Artex 대시보드, 작업 추적, 모델 프로필 설정 |
-| [web/](docs/artex-ui.md#실제-하네스-보관본-연결하기) | 실행 목록·보고서·활동·마스킹 트래픽·인텐트 그래프를 보는 조회 전용 UI |
+| [artex-web/ 보관본 조회](docs/artex-ui.md#실제-하네스-보관본-연결하기) | Artex의 `/function/archive/`: 실행 목록·보고서·활동·마스킹 트래픽·인텐트 그래프 조회 (예전 `web/` 통합) |
 | `.env` | 비밀값·`HARNESS_*`·`LLM_PROVIDER_FILE`/`LLM_PLANNER_PROVIDER_FILE`/`LLM_WORKER_PROVIDER_FILE` (git 비추적, `.env.example` 참고) |
 | `tests/` | 테스트. `tests/support/`는 테스트 전용 loopback 픽스처와 유지보수자 수용 검증 CLI |
 | `docs/` | 정본 문서: [execution-limits](docs/runtime/execution-limits.md)(실행 한도: 기본값·시간 자르기·중단 사유·종료 코드의 단일 출처), [planner](docs/runtime/planner.md), [traffic](docs/api/traffic.md), [reporter](docs/api/reporter.md), [server](docs/api/server.md), [adapters](docs/runtime/adapters.md), [backend-example](docs/api/backend-example.md), [day4-integration-contract](docs/engineering/day4-integration-contract.md) |

@@ -2,30 +2,27 @@
 
 import * as React from "react";
 
+import { useRouter } from "next/navigation";
+
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { isRunId, RUN_DETAIL_PAGE } from "@/lib/harness-read/run-routes.mjs";
+import { submitRunId } from "@/lib/harness-read/run-id-submit.mjs";
 
 export function RunIdForm({ initialId = "", onOpen }: { initialId?: string; onOpen?: (runId: string) => void }) {
   const [value, setValue] = React.useState(initialId);
   const [error, setError] = React.useState(false);
   const inputId = React.useId();
   const errorId = React.useId();
+  const router = useRouter();
 
+  // No native submission: the CSP sets form-action 'none'.
   function submit(event: React.FormEvent<HTMLFormElement>) {
-    if (!isRunId(value)) {
-      event.preventDefault();
-      setError(true);
-      return;
-    }
-    if (onOpen) {
-      event.preventDefault();
-      onOpen(value);
-    }
+    const outcome = submitRunId(event, value, { onOpen, navigate: (href: string) => router.push(href) });
+    setError(outcome === "invalid");
   }
 
   return (
-    <form action={RUN_DETAIL_PAGE} method="get" className="grid gap-1.5" onSubmit={submit}>
+    <form className="grid gap-1.5" onSubmit={submit}>
       <label htmlFor={inputId} className="font-medium text-sm">
         실행 ID로 직접 열기
       </label>

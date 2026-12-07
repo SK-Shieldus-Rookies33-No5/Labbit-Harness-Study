@@ -19,7 +19,7 @@ const ACTIVITY_QUERIES = new Map([
 ]);
 let activeStreams = 0;
 
-function portFromEnv(name, fallback, minimum) {
+export function portFromEnv(name, fallback, minimum) {
   const value = process.env[name] ?? String(fallback);
   const port = Number(value);
   if (!/^\d+$/.test(value) || port < minimum || port > 65535) {

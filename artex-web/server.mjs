@@ -4,7 +4,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { fileURLToPath } from "node:url";
 
 import { allowHmrUpgrade } from "./hmr-upgrade.mjs";
-import { createReadGateway, isReadGatewayPath } from "./read-gateway.mjs";
+import { createReadGateway, isReadGatewayPath, portFromEnv } from "./read-gateway.mjs";
 import { ARCHIVE_PAGE, RUN_DETAIL_PAGE, runIdFromQuery } from "./src/lib/harness-read/run-routes.mjs";
 import { loadTaskCatalog } from "./task-catalog.mjs";
 
@@ -14,6 +14,8 @@ const port = Number(portValue);
 if (!/^\d+$/.test(portValue) || port < 1 || port > 65535) {
   throw new Error("ARTEX_UI_PORT must be a port between 1 and 65535");
 }
+// Checked at startup, like the other ports: a bad value must not wait for the first archive request.
+const readPort = portFromEnv("HARNESS_READ_PORT", 8765, 1);
 const jobsPortValue = process.env.HARNESS_JOBS_PORT ?? "8766";
 const jobsPort = Number(jobsPortValue);
 if (!/^\d+$/.test(jobsPortValue) || jobsPort < 1 || jobsPort > 65535) {
@@ -35,7 +37,7 @@ const READ_API_PREFIX = "/api/harness-read";
 const LEGACY_VIEWER = "/harness-viewer";
 const isLegacyViewerPath = (path) => path === LEGACY_VIEWER || path.startsWith(`${LEGACY_VIEWER}/`);
 const allowedHost = port === 80 ? host : `${host}:${port}`;
-let readGateway;
+const readGateway = createReadGateway({ prefix: READ_API_PREFIX, upstreamPort: readPort });
 
 function legacyViewerLocation(path, query) {
   if (path === LEGACY_VIEWER || path === `${LEGACY_VIEWER}/`) return query ? null : ARCHIVE_PAGE;
@@ -301,7 +303,6 @@ async function dispatch(req, res) {
       });
     }
     if (isReadGatewayPath(path, READ_API_PREFIX)) {
-      readGateway ??= createReadGateway({ prefix: READ_API_PREFIX });
       return await readGateway(req, res);
     }
     if (isLegacyViewerPath(path)) {
@@ -339,6 +340,5 @@ server.on("upgrade", (req, socket) => {
 await app.prepare();
 server.listen(port, host, () => {
   console.log(`Artex local UI: http://${host}:${port}/`);
-  const readPort = process.env.HARNESS_READ_PORT ?? "8765";
   console.log(`Archive viewer: http://${host}:${port}${ARCHIVE_PAGE} (reader origin http://127.0.0.1:${readPort}, started separately)`);
 });

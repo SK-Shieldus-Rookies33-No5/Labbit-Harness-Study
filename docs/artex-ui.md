@@ -76,4 +76,4 @@ Python 3.12 이상과 `uv`가 필요합니다. 조회 서버는 하네스가 저
 | 저장소를 지금 읽을 수 없음 또는 `503 traffic_store_busy` | SQLite 곁파일이 있거나 읽는 동안 사본이 바뀌었을 수 있습니다. 닫힌 단독 DB나 저장소 소유자가 만든 일관된 백업을 사용합니다. 별도 CLI가 실행 중일 때 UI가 보여 주는 범위는 읽을 수 있는 보존 사본입니다. |
 | 조회 서버에 연결할 수 없음 | Python 조회 서버가 실행 중인지, `HARNESS_READ_PORT`가 해당 서버의 포트인지 확인합니다. 설정이 맞으면 목록에서 **새로 고침**을 누릅니다. |
 
-파일 백업과 복구는 [보관·백업 계약](engineering/portable-run-storage.md#백업과-조회), HTTP 확인은 [조회 전용 보관 서버의 활동·상태 계약](api/server.md#조회-전용-보관-서버의-활동상태-계약)을 참고합니다. 구현 검증과 Artex 출처는 [4단계 검증 기록](engineering/artex-ui-stage4.md)과 [원본 및 라이선스 고지](../web/NOTICE.md)에 있습니다.
+파일 백업과 복구는 [보관·백업 계약](engineering/portable-run-storage.md#백업과-조회), HTTP 확인은 [조회 전용 보관 서버의 활동·상태 계약](api/server.md#조회-전용-보관-서버의-활동상태-계약)을 참고합니다. 구현 검증과 Artex 출처는 [4단계 검증 기록](engineering/artex-ui-stage4.md)과 [원본 및 라이선스 고지](../artex-web/NOTICE.md)에 있습니다.
