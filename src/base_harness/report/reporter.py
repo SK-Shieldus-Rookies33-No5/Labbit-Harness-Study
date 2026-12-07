@@ -76,6 +76,7 @@ from .summary import (
     sqli_finding_evidence_notes,
     summarize_findings,
 )
+from .target_summary import target_summary_lines
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -889,6 +890,7 @@ def _render_revision_markdown(
     if result.error:
         lines.append(f"| 오류 | {_cell(result.error)} |")
 
+    lines.extend(target_summary_lines(result))
     lines.extend(["", "## 요약", "", "| 분류 | 항목 | 개수 |", "| --- | --- | --- |"])
     for verdict in Verdict:
         count = findings_summary.verdict_counts[verdict.value]
@@ -936,10 +938,11 @@ def _render_revision_markdown(
     else:
         for vuln in result.vulnerabilities:
             finding = vuln.finding
+            badge = assurance_badge(vuln, show_tier=tally is not None)
             lines.extend(
                 [
                     f"### `{_cell(vuln.vulnerability_id)}` {_cell(finding.title)} "
-                    f"[{assurance_badge(vuln) if tally is not None else finding.verdict.value}]",
+                    f"[{badge}]",
                     "",
                     "- **저장된 HTTP 증거:**",
                 ]

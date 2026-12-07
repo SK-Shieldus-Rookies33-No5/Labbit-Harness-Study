@@ -71,6 +71,7 @@ from .summary import (
     sqli_finding_evidence_notes,
     summarize_findings,
 )
+from .target_summary import target_summary_lines
 from .xss_document_link_leads import public_document_link_review_candidates
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
@@ -764,6 +765,7 @@ def render_report_markdown(
         lines.append(
             "- **건너뛴 작업:** " + ", ".join(cell(i) for i in result.skipped_intent_ids)
         )
+    lines.extend(target_summary_lines(result))
     if result.incomplete_work:
         lines.extend(["", "## 미완료 작업", ""])
         for work in result.incomplete_work:
@@ -802,7 +804,7 @@ def render_report_markdown(
     else:
         snaps_by_id = {snap.snapshot_id: snap for snap in result.evidence_snapshots}
         for v in result.vulnerabilities:
-            badge = assurance_badge(v) if tally is not None else v.finding.verdict.value
+            badge = assurance_badge(v, show_tier=tally is not None)
             lines.append(
                 f"- `{cell(v.vulnerability_id)}` [{badge}] "
                 f"**{cell(v.finding.check)}** on `{cell(v.finding.target, redact_paths=False)}` "

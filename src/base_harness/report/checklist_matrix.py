@@ -46,6 +46,7 @@ from base_harness.verdict_tiers import public_scope, read_assurance_tier
 from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, VERIFIER_GATES
 
 from .summary import detail_unavailable
+from .target_summary import AI_CANDIDATE, is_ai_candidate
 
 CHECKLIST_MATRIX_TITLE = "점검 기준표 항목별 결과 (Checklist Coverage Matrix)"
 CHECKLIST_BINDING_VERSION = "checklist-binding-v2"
@@ -513,13 +514,18 @@ def checklist_lines(result: EngineRunResult, cell: Callable[[Any], str]) -> list
         "| item_id | section | title | verdict | assurance_tier | supporting_evidence |",
         "| --- | --- | --- | --- | --- | --- |",
     ])
+    candidates = {v.vulnerability_id for v in result.vulnerabilities if is_ai_candidate(v)}
     for row in matrix["rows"]:
-        shown = [
-            f"`{cell(item['finding_id'])}` {cell(item['check'])} · {cell(item['verdict'])} · "
-            f"{cell(item['assurance_tier'])}"
-            + (f" · {cell(item['scope_summary'])}" if item["scope_summary"] else "")
-            for item in row["supporting_evidence"]
-        ]
+        shown = []
+        for item in row["supporting_evidence"]:
+            verdict = item["verdict"]
+            if verdict == "REVIEW" and item["finding_id"] in candidates:
+                verdict = AI_CANDIDATE
+            shown.append(
+                f"`{cell(item['finding_id'])}` {cell(item['check'])} · {cell(verdict)} · "
+                f"{cell(item['assurance_tier'])}"
+                + (f" · {cell(item['scope_summary'])}" if item["scope_summary"] else "")
+            )
         if row["supporting_evidence_omitted_count"]:
             shown.append(f"외 {row['supporting_evidence_omitted_count']}건")
         lines.append(

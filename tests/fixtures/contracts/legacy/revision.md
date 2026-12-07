@@ -22,6 +22,13 @@
 | 별도 보관 원본 참조 | 제출 참조 없음 |
 | 개정 메모 | legacy |
 
+## 점검 대상별 결과 요약
+
+| 점검 대상 | 점검 항목 | 결과 | 사유/근거 |
+| --- | --- | --- | --- |
+| https://example.test/api | api-response-fields | FAIL | Observed behavior |
+| https://example.test/api | api-response-fields | 미확인 (REVIEW) | Observed behavior |
+
 ## 요약
 
 | 분류 | 항목 | 개수 |

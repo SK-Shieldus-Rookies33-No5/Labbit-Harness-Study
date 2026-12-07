@@ -19,6 +19,13 @@
 - **추가 확인 필요 (REVIEW):** 1
 - **증거 스냅샷:** 0
 
+## 점검 대상별 결과 요약
+
+| 점검 대상 | 점검 항목 | 결과 | 사유/근거 |
+| --- | --- | --- | --- |
+| https://example.test/api | api-response-fields | FAIL | Observed behavior |
+| https://example.test/api | api-response-fields | 미확인 (REVIEW) | Observed behavior |
+
 ## 미완료 작업
 
 - 라운드 1 `inspect` (tool_errors): non-auth error

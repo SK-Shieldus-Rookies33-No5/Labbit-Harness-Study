@@ -24,6 +24,8 @@ from base_harness.verdict_tiers import (
     tier_matrix,
 )
 
+from .target_summary import AI_CANDIDATE, is_ai_candidate
+
 FAIL_TALLY_LABEL = "FAIL 판정 수 (Finding verdict 집계)"
 
 
@@ -301,9 +303,13 @@ def assurance_tally(result: EngineRunResult) -> dict[str, Any] | None:
 _DISPUTED = (RevalidationStatus.REFUTED, RevalidationStatus.INCONCLUSIVE)
 
 
-def assurance_badge(vuln: VulnerabilityRecord) -> str:
+def assurance_badge(vuln: VulnerabilityRecord, *, show_tier: bool = True) -> str:
     """Verdict and tier side by side, e.g. `FAIL · specialist_verifier`."""
-    return f"{vuln.finding.verdict.value} · {read_assurance_tier(vuln)}"
+    if is_ai_candidate(vuln):
+        return AI_CANDIDATE
+    if show_tier:
+        return f"{vuln.finding.verdict.value} · {read_assurance_tier(vuln)}"
+    return vuln.finding.verdict.value
 
 
 def assurance_header_rows(tally: Mapping[str, Any]) -> list[tuple[str, str]]:
