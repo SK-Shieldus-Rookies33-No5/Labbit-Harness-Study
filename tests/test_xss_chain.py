@@ -34,10 +34,12 @@ ALL_XSS_TOOLS = sorted(
 )
 
 
-def _planner() -> Planner:
+def _planner(mutating: frozenset[str] = frozenset()) -> Planner:
     registry = ToolRegistry()
     for name in ALL_XSS_TOOLS:
-        registry.register(ToolSpec(name, name, {"type": "object"}, lambda *_: "ok"))
+        registry.register(ToolSpec(
+            name, name, {"type": "object"}, lambda *_: "ok", mutating=name in mutating,
+        ))
     return Planner(None, registry)
 
 
@@ -215,7 +217,9 @@ def test_permission_outside_the_stamped_chain_is_rejected() -> None:
     payload = json.loads(_payload("stored_post"))
     payload["permission_requests"] = [send]
     payload["permission_intents"] = {"0": ["proof"]}
-    (intent,) = _planner().parse_decision(
+    # http_send is mutating in the real registry; the validator applies the approval gate's
+    # tool/method rules, so a read-only stub could not take this POST grant.
+    (intent,) = _planner(mutating=frozenset({"http_send"})).parse_decision(
         ObjectiveSpec("Goal"), json.dumps(payload), ExplorationState(run_id="r"),
     ).intents
     assert "http_send" in intent.tools

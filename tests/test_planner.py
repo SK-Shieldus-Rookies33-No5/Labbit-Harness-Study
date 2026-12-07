@@ -1514,7 +1514,10 @@ def test_xss_stored_post_parser_checks_observed_candidate_write_path():
     )
     registry = ToolRegistry()
     registry.register_all(
-        ToolSpec(name, name, {"type": "object"}, lambda _a, _c: "ok")
+        # http_send is mutating in the real registry; the planner validator applies the
+        # approval gate's tool/method rules, so a read-only stub could not take POST.
+        ToolSpec(name, name, {"type": "object"}, lambda _a, _c: "ok",
+                 mutating=name == "http_send")
         for name in names
     )
     plan = Planner(ScriptedClient([]), registry)

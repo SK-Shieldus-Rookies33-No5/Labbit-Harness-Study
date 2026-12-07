@@ -77,6 +77,7 @@ from base_harness.types import (
     ToolCall,
     ToolContext,
     ToolResult,
+    ToolSpec,
     ToolStatus,
     discovery_followers,
     discovery_records,
@@ -2462,6 +2463,10 @@ def validate_decision_payload(
     requests = tuple(data.get("permission_requests", ()))
     if requests and action is not PlannerAction.CONTINUE:
         errors.append("permission requests require a continue decision")
+    for index, request in enumerate(requests):
+        spec_tool = catalog.get(request["tool"])
+        if spec_tool is not None:
+            errors.extend(_permission_method_errors(index, request, spec_tool))
     raw_mapping = data.get("permission_intents", {})
     # Only canonical index keys ("0", "1", ...): an alias such as "00" or "+0" would
     # otherwise overwrite another request's owners after int conversion.
@@ -2674,6 +2679,58 @@ def validate_decision_payload(
         permission_intents=permission_intents,
         proposed_outcome=data.get("proposed_outcome"),
     )
+
+
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_POST_ONLY_PERMISSION_TOOLS = frozenset({
+    "xss_browser_probe_post", "xss_send_marker_post",
+    "xss_send_planned_post", "xss_send_png_attachment",
+})
+
+
+def _permission_method_errors(
+    index: int, request: Mapping[str, Any], tool: ToolSpec
+) -> list[str]:
+    """Static tool/method rules of the run's approval gate for one permission request.
+
+    Mirrors the method checks of the permission gate in `app.py` exactly (mutating tools
+    take POST/PUT/PATCH/DELETE, read-only tools GET/HEAD/OPTIONS; POST-only XSS senders; the
+    exact-one-use BOLA preview and query-bearing `http_send`), so a request the gate would
+    deny with `method_not_allowed` is returned to the planner as a correctable validation
+    error instead of ending the run. The gate keeps enforcing the same rules.
+    """
+    name, method, max_calls = request["tool"], request["method"], request["max_calls"]
+    label = f"permission_requests[{index}] ({name} {method})"
+    errors: list[str] = []
+    allowed = _MUTATING_METHODS if tool.mutating else _READ_ONLY_METHODS
+    if method not in allowed:
+        message = (
+            f"{label}: method {method} is not allowed for "
+            f"{'mutating' if tool.mutating else 'read-only'} tool {name}; "
+            f"allowed methods: {', '.join(sorted(allowed))}"
+        )
+        if name == "http_request" and method in _MUTATING_METHODS:
+            message += (
+                "; http_request is read-only: use browser_login for a login POST or "
+                "http_send for an approved mutating request"
+            )
+        errors.append(message)
+    if name == "bola_send_normal_post_preview" and (method != "POST" or max_calls != 1):
+        errors.append(f"{label}: bola_send_normal_post_preview requires POST and max_calls 1")
+    if name in _POST_ONLY_PERMISSION_TOOLS and method != "POST":
+        errors.append(f"{label}: {name} requires method POST")
+    if name == "http_send":
+        try:
+            has_query = bool(urlsplit(request["url"]).query)
+        except ValueError:
+            has_query = False  # the gate denies the malformed URL itself (invalid_url)
+        if has_query and (method != "POST" or max_calls != 1):
+            errors.append(
+                f"{label}: http_send to a URL with a query string requires POST and "
+                "max_calls 1 (exact one-use request)"
+            )
+    return errors
 
 
 _SALVAGE_REASON_CHARS = 500

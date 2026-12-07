@@ -36,6 +36,7 @@ from base_harness.types import (
     PlannerAction,
     PlannerDecision,
     ToolSpec,
+    to_jsonable,
 )
 
 LIMITS = LoopLimits()  # max_steps=12, max_tool_calls=30
@@ -700,3 +701,158 @@ def test_a_non_assistant_refusal_on_retry_is_never_salvaged(planner_tools):
     planner, _ = _planner([refusal])
     with pytest.raises(PlannerRefusalError, match="refusal"):
         planner.decide(spec, executor=NeverExecutes())
+
+
+# --------------------------------------------------------------------------- tool/method parity
+# Live runs 4528ca01 (round 4) and a308b319 (round 39): the planner asked for
+# {"tool": "http_request", "method": "POST", ...}; the validator accepted it and the run's
+# approval gate (app.py permission_gate) then ended the whole run with permission_denied
+# (method_not_allowed). The validator now applies the gate's static tool/method rules, so the
+# planner gets a correction retry (or Stage-2 salvage) instead. The gate is unchanged.
+
+LOGIN = "https://bank.test/login"
+MUTATING_TOOLS = (
+    "http_send", "browser_login", "xss_browser_cookie_login", "xss_browser_probe_post",
+    "xss_send_marker_post", "xss_send_planned_post", "xss_send_png_attachment",
+    "bola_send_normal_post_preview",
+)
+
+
+def _method_registry():
+    registry = ToolRegistry()
+    registry.register_all([
+        ToolSpec(name, name, {"type": "object"}, lambda args, ctx: "ok",
+                 mutating=name in MUTATING_TOOLS)
+        for name in ("read", "http_request", *MUTATING_TOOLS)
+    ])
+    return registry
+
+
+def _method_planner(responses):
+    model = ScriptedClient(responses)
+    planner = Planner(model, _method_registry(), snapshot=unrestricted_general_snapshot())
+    return planner, model
+
+
+def _grant(tool, method, url=LOGIN, max_calls=1):
+    return {"tool": tool, "method": method, "url": url, "max_calls": max_calls}
+
+
+def _one_grant(request, identifier="login"):
+    return _decision([_intent(identifier)], requests=[request], mapping={"0": [identifier]})
+
+
+def _parse_method(request):
+    planner, _ = _method_planner([])
+    return planner.parse_decision(
+        ObjectiveSpec("check"), json.dumps(_one_grant(request)), ExplorationState("run"),
+    )
+
+
+# (request, rejected-by-validator). Expected values come from the gate's rules in
+# app.py permission_gate: mutating tools POST/PUT/PATCH/DELETE, read-only GET/HEAD/OPTIONS,
+# POST-only XSS senders, one-use POST for the BOLA preview and query-bearing http_send.
+METHOD_CASES = [
+    (_grant("http_request", "GET", max_calls=2), False),
+    (_grant("http_request", "HEAD"), False),
+    (_grant("http_request", "POST", max_calls=2), True),  # the live-run shape
+    (_grant("http_request", "DELETE"), True),
+    (_grant("http_send", "POST", max_calls=3), False),
+    (_grant("http_send", "PUT"), False),
+    (_grant("http_send", "GET"), True),
+    (_grant("http_send", "POST", url=LOGIN + "?step=1"), False),
+    (_grant("http_send", "POST", url=LOGIN + "?step=1", max_calls=2), True),
+    (_grant("http_send", "PUT", url=LOGIN + "?step=1"), True),
+    (_grant("bola_send_normal_post_preview", "POST"), False),
+    (_grant("bola_send_normal_post_preview", "POST", max_calls=2), True),
+    (_grant("bola_send_normal_post_preview", "PUT"), True),
+    (_grant("bola_send_normal_post_preview", "GET"), True),
+    (_grant("browser_login", "POST", max_calls=2), False),
+    (_grant("browser_login", "PUT"), False),  # parity: only spec.mutating applies
+    (_grant("browser_login", "GET"), True),
+    (_grant("xss_browser_cookie_login", "PATCH"), False),
+    (_grant("xss_browser_cookie_login", "GET"), True),
+    *[(_grant(tool, "POST"), False) for tool in (
+        "xss_browser_probe_post", "xss_send_marker_post",
+        "xss_send_planned_post", "xss_send_png_attachment",
+    )],
+    *[(_grant(tool, method), True) for tool in (
+        "xss_browser_probe_post", "xss_send_marker_post",
+        "xss_send_planned_post", "xss_send_png_attachment",
+    ) for method in ("PUT", "DELETE", "GET")],
+]
+
+
+def _case_id(case):
+    request, rejected = case
+    query = "?q" if "?" in request["url"] else ""
+    verdict = "rejected" if rejected else "allowed"
+    return f"{request['tool']}-{request['method']}{query}-x{request['max_calls']}-{verdict}"
+
+
+@pytest.mark.parametrize("request_, rejected", METHOD_CASES,
+                         ids=[_case_id(case) for case in METHOD_CASES])
+def test_validator_applies_the_gate_tool_method_rules(request_, rejected):
+    if not rejected:
+        decision = _parse_method(request_)
+        assert decision.permission_requests == (request_,)
+        return
+    with pytest.raises(PlannerError) as caught:
+        _parse_method(request_)
+    message = str(caught.value)
+    assert "permission_requests[0]" in message
+    assert f"({request_['tool']} {request_['method']})" in message
+
+
+def test_http_request_post_error_names_the_allowed_methods_and_alternatives():
+    with pytest.raises(PlannerError) as caught:
+        _parse_method(_grant("http_request", "POST", max_calls=2))
+    message = str(caught.value)
+    assert "permission_requests[0] (http_request POST)" in message
+    assert "allowed methods: GET, HEAD, OPTIONS" in message
+    assert "browser_login" in message and "http_send" in message
+
+
+def test_rejected_http_request_post_gets_a_correction_retry_to_browser_login():
+    planner, model = _method_planner([
+        _response(_one_grant(_grant("http_request", "POST", max_calls=2))),
+        _response(_one_grant(_grant("browser_login", "POST"))),
+    ])
+    log = MemoryEventLog("run")
+    decision = planner.decide(ObjectiveSpec("check"), event_sink=log)
+    assert len(model.calls) == 2
+    assert decision.permission_requests == (_grant("browser_login", "POST"),)
+    assert decision.permission_intents == {0: ("login",)}
+    assert not _guards(log, "planner_intents_salvaged")
+    (rejection,) = [e["data"] for e in log.of_type(EventType.MODEL_ERROR)]
+    assert rejection["phase"] == "planner_decision_validation"
+    # The correction retry shows the model what to change.
+    retry_prompt = json.dumps(to_jsonable(model.calls[1]), ensure_ascii=False)
+    assert "http_request is read-only" in retry_prompt
+
+
+def test_salvage_drops_only_the_intent_with_the_wrong_method():
+    payload = _decision(
+        [_intent("login"), _intent("profile")],
+        requests=[_grant("http_request", "POST", max_calls=2), GRANT],
+        mapping={"0": ["login"], "1": ["profile"]},
+    )
+    planner, _ = _method_planner([_response(payload), BAD_GATEWAY])
+    log = MemoryEventLog("run")
+    decision = planner.decide(ObjectiveSpec("check"), event_sink=log)
+    assert [item.id for item in decision.intents] == ["profile"]
+    assert decision.permission_requests == (GRANT,)
+    assert decision.permission_intents == {0: ("profile",)}
+    (event,) = _guards(log, "planner_intents_salvaged")
+    (dropped,) = event["dropped"]
+    assert dropped["intent"] == "login" and "http_request POST" in dropped["reason"]
+
+
+def test_unknown_permission_tool_keeps_its_existing_rejection():
+    planner = Planner(ScriptedClient([]), _registry(), snapshot=unrestricted_general_snapshot())
+    payload = _one_grant(_grant("http_send", "GET"))
+    with pytest.raises(PlannerError) as caught:
+        planner.parse_decision(
+            ObjectiveSpec("check"), json.dumps(payload), ExplorationState("run"),
+        )
+    assert "permission_requests[0] (http_send GET)" not in str(caught.value)
