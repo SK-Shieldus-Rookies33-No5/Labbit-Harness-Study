@@ -1164,13 +1164,15 @@ def _digest_payload_observed(record: dict, args: dict[str, Any]) -> bool:
 
 # Envelope keys whose values describe the response or the request, not the object read.
 _DIGEST_ENVELOPE_KEYS = frozenset({
-    "status", "code", "message", "msg", "result", "success", "ok", "error", "errors",
+    "status", "code", "message", "msg", "success", "ok", "error", "errors",
     "detail", "path", "url", "uri", "href", "self", "method", "timestamp", "time",
     "request_id", "requestid", "trace_id", "traceid", "meta", "metadata", "page",
     "pagination", "paging", "links", "_links", "size", "total", "count", "offset",
     "limit", "version",
 })
-# Scalars a static envelope returns whatever object was addressed.
+# Scalars a static envelope returns whatever object was addressed. "result" is deliberately not
+# an envelope key: `{"result": [...]}` carries data, while `"result": "ok"`/`true` stays
+# trivial through these values.
 _DIGEST_TRIVIAL_VALUES = frozenset({
     "ok", "success", "succeeded", "true", "false", "null", "none", "0", "200", "done",
 })

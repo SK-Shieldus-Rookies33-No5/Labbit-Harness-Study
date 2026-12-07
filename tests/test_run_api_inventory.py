@@ -376,3 +376,21 @@ def test_origin_matching_a_run_secret_is_never_echoed():
     out = tool.handler({"origin": "https://hostsecret91.example"}, ToolContext("worker-1", "c2"))
     assert out.is_error
     assert "hostsecret91" not in out.content
+
+
+def test_incomplete_secret_index_returns_structured_withheld_payload_without_origin():
+    store = TransactionStore()
+    store.bind_worker("worker-1", "run-1", "recon")
+    store.add("worker-1", _record(
+        "tx-1", "worker-1", "https://hostsecret44.example/api/x", "{}"))
+    store.mark_run_secret_coverage_incomplete("worker-1")
+    assert store.run_secret_index_state("worker-1")[0] is False
+    out = run_api_inventory_tool(store).handler(
+        {"origin": "https://hostsecret44.example"}, ToolContext("worker-1", "c1"))
+    assert not out.is_error
+    assert "hostsecret44" not in out.content
+    data = json.loads(out.content)
+    assert data["origin"] is None and data["origin_withheld"] is True
+    assert data["analysis_status"] == "partial"
+    assert data["endpoints"] == [] and data["cached_scripts"] == []
+    assert "run-wide secret coverage is incomplete" in " ".join(data["issues"])

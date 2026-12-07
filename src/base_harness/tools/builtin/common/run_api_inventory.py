@@ -162,8 +162,6 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
         origin = _origin(args["origin"])
         if origin is None:
             return ToolOutput("Expected a bare HTTP(S) origin", is_error=True)
-        if not releasable(context, origin):
-            return ToolOutput(_ORIGIN_WITHHELD, is_error=True)
         path_prefix = str(args.get("path_prefix") or "").strip()
         method_filter = str(args.get("method") or "").strip().upper()
         unvisited_only = bool(args.get("unvisited_only", False))
@@ -172,8 +170,16 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
         issues = _secret_coverage_issues(store, context)
         if issues:
             # Secret coverage is incomplete or unverifiable: release no candidate at all.
+            # An origin that matches a run secret is still refused without echo; one the
+            # index cannot verify is omitted from the structured withheld payload.
+            if any(
+                store.candidate_contains_run_secret(context.run_id, form) is True
+                for form in dict.fromkeys((origin, unquote(origin), unquote_plus(origin)))
+            ):
+                return ToolOutput(_ORIGIN_WITHHELD, is_error=True)
             withheld = {
-                "origin": origin,
+                "origin": origin if releasable(context, origin) else None,
+                "origin_withheld": not releasable(context, origin),
                 "analysis_status": "partial",
                 "summary": {
                     "scanned_transactions": 0,
@@ -196,6 +202,8 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 ),
             }
             return ToolOutput(json.dumps(withheld, ensure_ascii=False, indent=2))
+        if not releasable(context, origin):
+            return ToolOutput(_ORIGIN_WITHHELD, is_error=True)
 
         binding = store.get_worker_binding(context.run_id)
         durable_run_id = binding[0] if binding is not None else context.run_id

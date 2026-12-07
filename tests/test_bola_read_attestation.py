@@ -857,3 +857,33 @@ def test_body_digest_envelope_with_object_data_still_attests(cross, expected):
         }).encode()
 
     assert outcome(_digest_case(_BodyBank(cross, body)).finding()) == expected
+
+
+@pytest.mark.parametrize(
+    ("cross", "expected"),
+    [
+        (200, ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")),
+        (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    ],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        lambda oid: {"result": [{"id": f"tx-{oid}", "amount": 100}]},
+        lambda oid: {"status": "ok", "result": {"transactions": [{"memo": f"m-{oid}"}]}},
+    ],
+)
+def test_body_digest_data_under_result_key_still_attests(cross, expected, shape):
+    finding = _digest_case(
+        _BodyBank(cross, lambda oid: json.dumps(shape(oid)).encode())
+    ).finding()
+    assert outcome(finding) == expected
+
+
+@pytest.mark.parametrize("cross", [200, 403])
+def test_body_digest_trivial_result_status_stays_review(cross):
+    def body(oid: str) -> bytes:
+        return json.dumps({"result": "ok", "success": True, "items": [], "id": oid}).encode()
+
+    finding = _digest_case(_BodyBank(cross, body)).finding()
+    assert not_attested(finding) == "OBJECT_PAYLOAD_UNOBSERVED"
