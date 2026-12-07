@@ -1209,3 +1209,51 @@ def test_path_segment_scan_is_confined_to_the_uri_place(tmp_path):
     tool.handler(ARGS, ToolContext("run", "parameter", timeout_s=3))
     argv = seen(tmp_path)["argv"]
     assert "-p" in argv and not any(option.startswith("--param-filter") for option in argv)
+
+
+@pytest.mark.parametrize(
+    ("text", "empty"),
+    [
+        ("[]", True),
+        ('{"items":[]}', True),
+        ('{"items":[],"keyword":"test"}', True),
+        ('{"data":[],"total":0}', True),
+        ('{"id": 1, "name": "kim", "tags": []}', False),
+        ('{"id": 1, "warnings": []}', False),
+        ('{"tags": []}', False),
+        ('{"items": [], "related": [{"id": 2}]}', False),
+        ('{"items": [], "owner": {"id": 2, "name": "kim"}}', False),
+        ('{"items":[{"id":1}]}', False),
+    ],
+)
+def test_empty_collection_baseline_requires_known_collection_key(text, empty):
+    from base_harness.tools.builtin.sqli.sqlmap import _empty_collection_baseline
+
+    record = {"response": {"status": 200, "body": {"text": text, "truncated": False}}}
+    assert _empty_collection_baseline(record) is empty
+
+
+def test_detail_object_with_empty_metadata_list_is_not_an_empty_baseline(tmp_path):
+    report = {
+        "success": True,
+        "error": ["all tested parameters do not appear to be injectable"],
+        "meta": {"sqlmap_version": "fake/1"},
+    }
+    detail = {
+        "transaction_id": "base", "producer_call_id": "scan",
+        "response": {"status": 200, "body": {
+            "text": '{"id": 1, "name": "kim", "tags": []}', "truncated": False}},
+        "execution": {"error": None},
+    }
+    probe = {
+        "transaction_id": "p1", "producer_call_id": "scan",
+        "response": {"status": 200, "body": {
+            "text": '{"id": 1, "name": "kim", "tags": []}', "truncated": False}},
+        "execution": {"error": None},
+    }
+    finding = _finding({**ARGS, "technique": "auto"}, _ScanResult(
+        report=report, console="clean", har=None, request_count=2, return_code=0,
+        timed_out=False, budget_exceeded=False, scope_violation="",
+        transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+    ), [detail, probe])
+    assert (finding.verdict, finding.reason_code) == (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")

@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from jsonschema import Draft202012Validator
 
@@ -543,6 +543,12 @@ def _attested_read(
         r["response"]["status"] != 200 for r in (owner, requester_own)
     ):
         return "NOT_OBSERVABLE"
+    if evidence_mode == "body_digest" and any(
+        not r["response"]["body"]["text"].strip() for r in (owner, requester_own)
+    ):
+        # An empty baseline proves no readable object; a digest match or a denial
+        # against it can decide neither FAIL nor PASS.
+        return "NOT_OBSERVABLE"
     if any(_challenge_reason(record) for record in records):
         return "CHALLENGE_RESPONSE_NOT_DATA"
     if evidence_mode == "json_object":
@@ -564,6 +570,8 @@ def _attested_read(
             return "OBJECT_ID_UNOBSERVED"
         if str(owner_object) == str(requester_object) or _same_body(owner, requester_own):
             return "CONFLICTING_CONTEXT"
+        if not all(_digest_payload_observed(r, args) for r in (owner, requester_own)):
+            return "OBJECT_PAYLOAD_UNOBSERVED"
     if (
         str(_request_value(cross, args)) != str(owner_object)
         or cross["request"]["url"] != owner["request"]["url"]
@@ -1127,6 +1135,41 @@ def _body_object(record: dict, pointer: str) -> Any:
         return resolve_pointer(_json_body(record), pointer)
     except (ValueError, PointerError):
         return None
+
+
+def _digest_payload_observed(record: dict, args: dict[str, Any]) -> bool:
+    """Whether a body_digest baseline carries object data beyond echoing its own request.
+
+    Non-JSON bodies (files) are compared by digest only. A JSON body must hold at least one
+    non-empty scalar that is not the requested URL, path, path segment or object identifier;
+    an empty object/collection or a bare echo of the request cannot show whose object it is.
+    """
+    text = record["response"]["body"]["text"]
+    try:
+        document = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return True
+    url = record["request"]["url"]
+    parts = urlsplit(url)
+    echoes = {
+        url, parts.path, unquote(parts.path), parts.path.rstrip("/"),
+        unquote(parts.path).rstrip("/"), str(_request_value(record, args)).strip(),
+        *(segment for segment in parts.path.split("/") if segment),
+        *(unquote(segment) for segment in parts.path.split("/") if segment),
+        *(value for _, value in parse_qsl(parts.query)),
+    }
+    return _json_has_payload(document, echoes)
+
+
+def _json_has_payload(value: Any, echoes: set[str]) -> bool:
+    if isinstance(value, dict):
+        return any(_json_has_payload(item, echoes) for item in value.values())
+    if isinstance(value, list):
+        return any(_json_has_payload(item, echoes) for item in value)
+    if value is None or isinstance(value, bool):
+        return False
+    text = str(value).strip()
+    return bool(text) and text not in echoes
 
 
 def _same_body(owner: dict, cross: dict) -> bool:

@@ -29,26 +29,34 @@ _PAGE_SIZE = 500
 _MAX_SCAN_ENTRIES = 5000
 
 
+class _RunRecords:
+    """Records gathered for one inventory build and how complete the durable read was."""
+
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+        self.durable_ok = True
+        self.scan_truncated = False
+
+
 def _iter_run_records(
     store: TransactionStore, context: ToolContext, origin: str
-) -> tuple[str, int, list[dict[str, Any]]]:
+) -> _RunRecords:
     """Collect masked durable run-wide records plus any unpersisted current-worker records."""
     binding = store.get_worker_binding(context.run_id)
     durable_run_id = binding[0] if binding is not None else context.run_id
     sink = store.durable_sink
-    records: list[dict[str, Any]] = []
+    result = _RunRecords()
+    records = result.records
     seen_keys: set[tuple[str, str]] = set()
-    last_seq = 0
 
     if sink is not None:
         try:
-            last_seq = int(sink.last_seq(durable_run_id))
             offset = 0
             while offset < _MAX_SCAN_ENTRIES:
                 batch = sink.search(
                     run_id=durable_run_id,
                     url_prefix=origin,
-                    limit=_PAGE_SIZE,
+                    limit=min(_PAGE_SIZE, _MAX_SCAN_ENTRIES - offset),
                     offset=offset,
                 )
                 if not batch:
@@ -61,12 +69,19 @@ def _iter_run_records(
                         continue
                     seen_keys.add(key)
                     records.append(dict(entry.masked_record))
-                if len(batch) < _PAGE_SIZE:
+                if len(batch) < min(_PAGE_SIZE, _MAX_SCAN_ENTRIES - offset):
                     break
-                offset += _PAGE_SIZE
+                offset += len(batch)
+            else:
+                # The cap stopped the scan; report it only when entries remain beyond it.
+                result.scan_truncated = bool(
+                    sink.search(
+                        run_id=durable_run_id, url_prefix=origin, limit=1, offset=offset
+                    )
+                )
         except Exception:
-            # Fall back to current-worker local records if durable sink is unavailable.
-            last_seq = 0
+            # Fall back to current-worker local records; the caller must not cache this.
+            result.durable_ok = False
 
     for tx_id in store.ids(context.run_id):
         key = (context.run_id, tx_id)
@@ -81,7 +96,40 @@ def _iter_run_records(
             seen_keys.add(key)
             records.append(record)
 
-    return durable_run_id, last_seq, records
+    return result
+
+
+def _secret_coverage_issues(store: TransactionStore, context: ToolContext) -> list[str]:
+    """Same run-wide secret index completeness check as `api_inventory`; empty when verified."""
+    issues: list[str] = []
+    index_complete, indexed_count = store.run_secret_index_state(context.run_id)
+    coverage_unknown = not index_complete
+    sink = store.durable_sink
+    if sink is not None:
+        binding = store.get_worker_binding(context.run_id)
+        durable_run_id = binding[0] if binding is not None else context.run_id
+        local_count = len(store.ids(context.run_id))
+        try:
+            total_count = sink.count(run_id=durable_run_id)
+            current_count = sink.count(run_id=durable_run_id, worker_run_id=context.run_id)
+            reference_count = sink.count(run_id=durable_run_id, source="reference")
+            current_reference_count = sink.count(
+                run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
+            )
+            # A proxy-only or otherwise unindexed capture may have contained a secret.
+            coverage_unknown |= (
+                total_count - reference_count != indexed_count
+                or current_count - current_reference_count > local_count
+            )
+        except Exception:
+            coverage_unknown = True
+            issues.append("durable capture coverage could not be verified")
+    if coverage_unknown:
+        issues.append(
+            "endpoint and script candidates withheld because run-wide secret coverage "
+            "is incomplete"
+        )
+    return issues
 
 
 def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
@@ -90,8 +138,19 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
     # Cache parsed JS bundle candidates by content SHA-256 so large SPA bundles
     # (e.g. 400KB+) are parsed at most once across all workers in the run.
     js_parse_cache: dict[str, tuple[tuple[str, str, str], ...]] = {}
-    # Cache aggregated inventory by (durable_run_id, origin, last_seq, local_count).
-    snapshot_cache: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+    # Cache aggregated inventory by (durable_run_id, origin, last_seq, worker, local_count).
+    # The worker slot is "" only for a durable-only snapshot (no local captures), which is the
+    # one view every worker of the run shares; otherwise it is the worker's own run ID.
+    snapshot_cache: dict[tuple[str, str, int, str, int], dict[str, Any]] = {}
+
+    def releasable(context: ToolContext, value: str) -> bool:
+        """Re-check one emitted string against the live run secret index."""
+        return store.candidate_contains_run_secret(context.run_id, value) is False
+
+    def script_releasable(context: ToolContext, url: str) -> bool:
+        parts = urlsplit(url)
+        decoded = unquote(parts.path) + ("?" + unquote(parts.query) if parts.query else "")
+        return releasable(context, url) and releasable(context, decoded)
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         origin = _origin(args["origin"])
@@ -102,21 +161,54 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
         unvisited_only = bool(args.get("unvisited_only", False))
         max_results = int(args.get("max_results", 150))
 
+        issues = _secret_coverage_issues(store, context)
+        if issues:
+            # Secret coverage is incomplete or unverifiable: release no candidate at all.
+            withheld = {
+                "origin": origin,
+                "analysis_status": "partial",
+                "summary": {
+                    "scanned_transactions": 0,
+                    "total_endpoints": 0,
+                    "visited_endpoints": 0,
+                    "unvisited_endpoints": 0,
+                    "cached_script_count": 0,
+                    "unfetched_script_count": 0,
+                    "matched_endpoints": 0,
+                    "truncated": False,
+                },
+                "scan_truncated": False,
+                "issues": issues,
+                "cached_scripts": [],
+                "unfetched_scripts": [],
+                "endpoints": [],
+                "note": (
+                    "Run-wide inventory withheld: secret coverage could not be verified, so "
+                    "no endpoint or script candidate is released. Leads grant no HTTP approval."
+                ),
+            }
+            return ToolOutput(json.dumps(withheld, ensure_ascii=False, indent=2))
+
         binding = store.get_worker_binding(context.run_id)
         durable_run_id = binding[0] if binding is not None else context.run_id
         sink = store.durable_sink
         last_seq = 0
+        cacheable = True
         if sink is not None:
             try:
                 last_seq = int(sink.last_seq(durable_run_id))
             except Exception:
-                last_seq = 0
+                cacheable = False
         local_count = len(store.ids(context.run_id))
-        cache_key = (durable_run_id, origin, last_seq, local_count)
+        cache_key = (
+            durable_run_id, origin, last_seq, context.run_id if local_count else "", local_count,
+        )
 
-        cached = snapshot_cache.get(cache_key)
+        cached = snapshot_cache.get(cache_key) if cacheable else None
         if cached is None:
-            _, _, records = _iter_run_records(store, context, origin)
+            gathered = _iter_run_records(store, context, origin)
+            records = gathered.records
+            cacheable = cacheable and gathered.durable_ok
             endpoints: dict[tuple[str, str], dict[str, Any]] = {}
             cached_scripts: dict[str, dict[str, Any]] = {}
             referenced_scripts: set[str] = set()
@@ -177,7 +269,12 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 resolved_full = resolve_http_url(raw, base_url)
                 if resolved_full:
                     for name in parameter_names(resolved_full):
-                        item["query_params"].add(name)
+                        if (
+                            mask_text(name) == name
+                            and store.candidate_contains_run_secret(context.run_id, name)
+                            is False
+                        ):
+                            item["query_params"].add(name)
 
             for record in records:
                 request = record.get("request") or {}
@@ -279,10 +376,44 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 "cached_scripts": sorted(cached_scripts.values(), key=lambda s: s["url"]),
                 "unfetched_scripts": sorted(referenced_scripts - set(cached_scripts)),
                 "all_endpoints": all_items,
+                "durable_ok": gathered.durable_ok and cacheable,
+                "scan_truncated": gathered.scan_truncated,
             }
-            snapshot_cache[cache_key] = cached
+            if cacheable:
+                snapshot_cache[cache_key] = cached
 
-        filtered = cached["all_endpoints"]
+        # Re-verify every emitted string against the live index: a secret registered after
+        # the snapshot was cached must never be released from it.
+        all_endpoints = []
+        secret_withheld = 0
+        for item in cached["all_endpoints"]:
+            if not releasable(context, unquote(item["path"])):
+                secret_withheld += 1
+                continue
+            params = [name for name in item["query_params"] if releasable(context, name)]
+            all_endpoints.append({**item, "query_params": params})
+        cached_script_items = [
+            s for s in cached["cached_scripts"] if script_releasable(context, s["url"])
+        ]
+        unfetched = [u for u in cached["unfetched_scripts"] if script_releasable(context, u)]
+        secret_withheld += (
+            len(cached["cached_scripts"]) - len(cached_script_items)
+            + len(cached["unfetched_scripts"]) - len(unfetched)
+        )
+        if not cached["durable_ok"]:
+            issues.append(
+                "durable run-wide captures could not be read; only current-worker captures "
+                "were scanned"
+            )
+        if cached["scan_truncated"]:
+            issues.append(
+                f"durable scan stopped at {_MAX_SCAN_ENTRIES} entries; later captures were "
+                "not inventoried"
+            )
+        if secret_withheld:
+            issues.append(f"{secret_withheld} candidate(s) withheld by the run secret index")
+
+        filtered = all_endpoints
         if path_prefix:
             filtered = [e for e in filtered if e["path"].startswith(path_prefix)]
         if method_filter:
@@ -292,21 +423,28 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
 
         truncated = len(filtered) > max_results
         shown = filtered[:max_results]
-        visited_count = sum(1 for e in cached["all_endpoints"] if e["visited"])
+        visited_count = sum(1 for e in all_endpoints if e["visited"])
         payload = {
             "origin": cached["origin"],
+            "analysis_status": (
+                "partial"
+                if not cached["durable_ok"] or cached["scan_truncated"]
+                else "completed"
+            ),
             "summary": {
                 "scanned_transactions": cached["scanned_transactions"],
-                "total_endpoints": len(cached["all_endpoints"]),
+                "total_endpoints": len(all_endpoints),
                 "visited_endpoints": visited_count,
-                "unvisited_endpoints": len(cached["all_endpoints"]) - visited_count,
-                "cached_script_count": len(cached["cached_scripts"]),
-                "unfetched_script_count": len(cached["unfetched_scripts"]),
+                "unvisited_endpoints": len(all_endpoints) - visited_count,
+                "cached_script_count": len(cached_script_items),
+                "unfetched_script_count": len(unfetched),
                 "matched_endpoints": len(filtered),
                 "truncated": truncated,
             },
-            "cached_scripts": cached["cached_scripts"],
-            "unfetched_scripts": cached["unfetched_scripts"],
+            "scan_truncated": cached["scan_truncated"],
+            "issues": issues,
+            "cached_scripts": cached_script_items,
+            "unfetched_scripts": unfetched,
             "endpoints": shown,
             "note": (
                 "Read-only run-wide discovery cache across all prior workers. "

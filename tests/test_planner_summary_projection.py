@@ -622,3 +622,10 @@ def test_projection_bounds_probe_assets_ids_and_activities():
     assert len(data["tool_activities"]) == 20
     act_ids = {a["call_id"] for a in data["tool_activities"]}
     assert {"err_1", "err_2"} <= act_ids
+
+
+def test_projection_skips_malformed_discovered_asset_url():
+    summary = _summary(discovered_assets=("https://[", "https://bank.example/api/a"))
+    data, omitted = _project_summary(summary)
+    assert data["discovered_assets"] == ["https://bank.example/api/a"]
+    assert omitted is True

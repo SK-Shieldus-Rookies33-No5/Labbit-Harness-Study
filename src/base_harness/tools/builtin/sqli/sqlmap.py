@@ -1575,8 +1575,19 @@ def _probe_sql_error_4xx(baseline_status: int, records: list[dict[str, Any]]) ->
     return False
 
 
+_EMPTY_COLLECTION_KEYS = frozenset({
+    "items", "data", "results", "rows", "records", "list", "entries", "content",
+    "accounts", "notices", "faqs", "transactions",
+})
+
+
 def _empty_collection_baseline(record: dict[str, Any]) -> bool:
-    """True when the baseline response is an empty JSON list or has only empty list fields."""
+    """True when the baseline is an empty JSON list or an envelope whose collection is empty.
+
+    A detail object that merely carries an empty metadata list (`{"id": 1, "tags": []}`)
+    is not an empty collection: a dict qualifies only when a known collection key holds an
+    empty list and no other list or nested object carries payload.
+    """
     body = (record.get("response") or {}).get("body")
     text = body.get("text", "") if isinstance(body, dict) else ""
     if not isinstance(text, str) or not text.strip():
@@ -1588,8 +1599,14 @@ def _empty_collection_baseline(record: dict[str, Any]) -> bool:
     if isinstance(parsed, list):
         return len(parsed) == 0
     if isinstance(parsed, dict):
-        list_values = [v for v in parsed.values() if isinstance(v, list)]
-        return bool(list_values) and all(len(v) == 0 for v in list_values)
+        if not any(
+            key in _EMPTY_COLLECTION_KEYS and isinstance(value, list) and not value
+            for key, value in parsed.items()
+        ):
+            return False
+        return not any(
+            isinstance(value, (list, dict)) and value for value in parsed.values()
+        )
     return False
 
 

@@ -741,3 +741,84 @@ def test_body_digest_subresource_read_attests_fail_and_pass():
     # Checklist matrix attribution for BOLA_CASE_FILE_READ_CONFIRMED
     file_result = bound(_bola(code="BOLA_CASE_FILE_READ_CONFIRMED"), titles=TITLES)
     assert verifier_attributions(file_result, catalog(TITLES)) == {"v1": ("I-2",)}
+
+
+# ------------------------------------------- Astra review: body_digest baselines must hold data
+
+
+class _BodyBank(Bank):
+    """Serves authorized object reads with a fixed body per object (empty, echo, or rich)."""
+
+    def __init__(self, cross, bodies):
+        super().__init__(cross)
+        self.bodies = bodies
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        path = request.url.path
+        if path != "/api/users/me" and token:
+            object_id = path.rsplit("/", 1)[-1]
+            if OWNERS[object_id] == token or self.cross == 200:
+                return httpx.Response(
+                    200,
+                    headers={"Cache-Control": self.cache, "Content-Type": "application/json"},
+                    content=self.bodies(object_id),
+                )
+        return super().__call__(request)
+
+
+def _digest_case(bank: Bank) -> Case:
+    case = Case(bank, attestation=True)
+    case.args.pop("object_pointer", None)
+    case.args["evidence_mode"] = "body_digest"
+    return case
+
+
+@pytest.mark.parametrize("cross", [200, 403])
+@pytest.mark.parametrize("empty_owner", ["a", "b"])
+@pytest.mark.parametrize("blank", [b"", b"  \n\t "])
+def test_body_digest_empty_baseline_is_not_observable(cross, empty_owner, blank):
+    def bodies(object_id: str) -> bytes:
+        if OWNERS[object_id] == empty_owner:
+            return blank
+        return json.dumps({"id": object_id, "statement": "balance 900"}).encode()
+
+    finding = _digest_case(_BodyBank(cross, bodies)).finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "NOT_OBSERVABLE"
+
+
+@pytest.mark.parametrize("cross", [200, 403])
+@pytest.mark.parametrize(
+    "echo",
+    [
+        lambda oid: {"id": oid},
+        lambda oid: {"path": f"/api/accounts/{oid}", "id": oid, "ok": True},
+        lambda oid: {"url": f"{ORIGIN}/api/accounts/{oid}", "items": [], "meta": {}},
+        lambda oid: [oid, None],
+    ],
+)
+def test_body_digest_json_that_only_echoes_the_request_stays_review(cross, echo):
+    finding = _digest_case(
+        _BodyBank(cross, lambda oid: json.dumps(echo(oid)).encode())
+    ).finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "OBJECT_PAYLOAD_UNOBSERVED"
+
+
+@pytest.mark.parametrize(
+    ("cross", "expected"),
+    [
+        (200, ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")),
+        (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    ],
+)
+def test_body_digest_substantive_json_and_file_bodies_still_attest(cross, expected):
+    rich = _digest_case(_BodyBank(
+        cross, lambda oid: json.dumps({"id": oid, "statement": f"owner {OWNERS[oid]}"}).encode()
+    )).finding()
+    assert outcome(rich) == expected
+    file_body = _digest_case(_BodyBank(
+        cross, lambda oid: f"%PDF-1.4 statement for {OWNERS[oid]}".encode()
+    )).finding()
+    assert outcome(file_body) == expected

@@ -1252,7 +1252,12 @@ def _planner_discovered_assets(assets: Sequence[str]) -> tuple[list[str], bool]:
     for raw in assets:
         if not isinstance(raw, str):
             continue
-        parsed = urlsplit(raw)
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            # Malformed URL (e.g. "https://[") is dropped from the projection, not raised.
+            omitted = True
+            continue
         if parsed.scheme in {"http", "https"} and parsed.netloc:
             key = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
             if key in seen_paths:
