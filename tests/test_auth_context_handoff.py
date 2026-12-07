@@ -802,3 +802,93 @@ def test_unknown_context_identity_request_returns_tool_error_without_dispatch() 
     record = traffic.get("worker", "unknown-context")
     assert record["response"] is None
     assert record["execution"]["error"] == "AuthContextError"
+
+
+def test_expired_account_refused_by_acquire_logs_in_again_through_browser_login(
+    monkeypatch,
+) -> None:
+    """Live run bdb641b8: expired token and lease left neither acquire nor login available."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    logins: list[str] = []
+    expired: set[str] = set()
+
+    def fake_login(args, policy, timeout, **kwargs):
+        logins.append(args["context_id"])
+        return "secret-for-" + args["context_id"]
+
+    monkeypatch.setattr(browser_login, "_browser_login", fake_login)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        token = request.headers["Authorization"].removeprefix("Bearer secret-for-")
+        if token in expired:
+            return httpx.Response(401, json={"code": "UNAUTHORIZED"})
+        return httpx.Response(200, json={"id": str(uuid5(NAMESPACE_DNS, "test2"))})
+
+    login_tool = browser_login.browser_login_tool(
+        auth, PolicyConfig(allowed_hosts=("bank.test",)), traffic
+    )
+    handoff = auth_context_handoff_tool(auth, traffic)
+    request_tool = http_tools(
+        traffic, ToolLimits(), auth_store=auth, transport=httpx.MockTransport(respond)
+    )[0]
+    for worker in ("worker-1", "worker-2"):
+        traffic.bind_worker(worker, "planner-run")
+
+    def login(worker: str, context_id: str):
+        return login_tool.handler(
+            {"url": ORIGIN + "/login", "context_id": context_id, "user_id": "test2",
+             "password": "private-password"},
+            ToolContext(worker, "login-" + context_id),
+        )
+
+    def publish(worker: str, context_id: str) -> None:
+        call = "identity-" + context_id
+        assert not request_tool.handler(
+            {"url": ORIGIN + "/api/users/me", "auth_context_id": context_id},
+            ToolContext(worker, call),
+        ).is_error
+        assert not handoff.handler(
+            {"action": "publish", "origin": ORIGIN, "account_id": "test2",
+             "auth_context_id": context_id, "transaction_id": call, "identity_field": "id"},
+            ToolContext(worker, "publish-" + context_id),
+        ).is_error
+
+    def acquire(call: str):
+        return handoff.handler(
+            {"action": "acquire", "origin": ORIGIN, "account_id": "test2"},
+            ToolContext("worker-2", call),
+        )
+
+    first = login("worker-1", "first")
+    assert not first.is_error
+    first_id = json.loads(first.content)["auth_context_id"]
+    publish("worker-1", first_id)
+    # While the context is verified a second login is refused and acquire is the way in.
+    duplicate = login("worker-2", "duplicate")
+    assert duplicate.is_error
+    assert duplicate.content == "account context already exists; use auth_context_handoff"
+    assert json.loads(acquire("active").content)["auth_context_id"] == first_id
+    assert logins == ["first"]
+
+    # The token expires on object calls (not identity checks, so nothing invalidates the
+    # context) and the five minute lease runs out.
+    expired.add("first")
+    denied = request_tool.handler(
+        {"url": ORIGIN + "/api/accounts", "auth_context_id": first_id},
+        ToolContext("worker-2", "object-401"),
+    )
+    assert "HTTP/1.1 401 Unauthorized" in denied.content
+    now = auth_module.time.monotonic()
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now + 301)
+    stale = acquire("stale")
+    assert stale.is_error and stale.content == "No verified account context is available"
+
+    again = login("worker-2", "second")
+    assert not again.is_error, again.content
+    second_id = json.loads(again.content)["auth_context_id"]
+    assert second_id != first_id
+    publish("worker-2", second_id)
+    assert json.loads(acquire("fresh").content)["auth_context_id"] == second_id
+    assert logins == ["first", "second"]
+    assert "secret-for" not in again.content + stale.content + duplicate.content
+

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import re
 import time
 from copy import copy
@@ -37,6 +38,31 @@ _FORBIDDEN = {"host", "content-length", "transfer-encoding", "connection"}
 _SECRET = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
 # These routes are identity endpoints, never object or user-supplied echo routes.
 _IDENTITY_FIELDS = {"/api/users/me": "id"}
+# One initial login and one refresh: the cap of a store built without a run length.
+DEFAULT_ACCOUNT_LOGINS = 2
+MAX_ACCOUNT_LOGINS = 200
+# A login that was never published keeps its reservation this long, so the worker that logged
+# in can publish it; after that nobody can acquire it and another login is the only way on.
+_ACCOUNT_PUBLISH_GRACE_S = 300.0
+_ACCOUNT_REFRESH_INTERVAL_S = 600.0
+
+
+def account_login_budget(run_seconds: float | None) -> int:
+    """Successful logins one account may complete in a run of this length.
+
+    One initial login plus one refresh per ten minutes of run time, never below the default of
+    two and never above MAX_ACCOUNT_LOGINS. A run without a wall-clock limit gets the maximum.
+    Only completed logins are counted; rejected attempts are capped by the login tools."""
+    if run_seconds is None:
+        return MAX_ACCOUNT_LOGINS
+    if isinstance(run_seconds, bool) or not isinstance(run_seconds, (int, float)) or not (
+        math.isfinite(run_seconds) and run_seconds >= 0
+    ):
+        raise ValueError("run_seconds must be a non-negative finite number or None")
+    return min(
+        MAX_ACCOUNT_LOGINS,
+        max(DEFAULT_ACCOUNT_LOGINS, 1 + math.ceil(run_seconds / _ACCOUNT_REFRESH_INTERVAL_S)),
+    )
 
 
 def _credential_values(headers: dict[str, str], cookies: httpx.Cookies) -> tuple[str, ...]:
@@ -69,6 +95,7 @@ class _AuthContext:
     observed_principal_id: str = ""
     run_id: str = ""
     account_id: str = ""
+    account_login_at: float = 0.0
     spa_storage_key: str = field(default="", repr=False)
     spa_token_field: str = field(default="", repr=False)
     spa_user_id: str = field(default="", repr=False)
@@ -116,7 +143,14 @@ class AuthContextStore:
     def __init__(
         self, *, secret_observer: Callable[[tuple[str, ...]], None] | None = None,
         transaction_store: TransactionStore | None = None,
+        max_account_logins: int = DEFAULT_ACCOUNT_LOGINS,
     ) -> None:
+        if (
+            isinstance(max_account_logins, bool) or not isinstance(max_account_logins, int)
+            or max_account_logins < 1
+        ):
+            raise ValueError("max_account_logins must be a positive integer")
+        self._max_account_logins = max_account_logins
         self._lock = RLock()
         self._contexts: dict[str, _AuthContext] = {}
         self._secret_observer = secret_observer
@@ -262,7 +296,13 @@ class AuthContextStore:
             return tuple(result)
 
     def begin_account_login(self, run_id: str, origin: str, account_id: str) -> None:
-        """Reserve one account login; one initial login and one expired-session refresh."""
+        """Reserve one account login, up to `max_account_logins` completed logins per account.
+
+        A login is refused while the account's context can still be used through
+        auth_context_handoff: its verification lease is current, or it was just logged in and
+        is still inside the publish grace. Once `acquire_account` would refuse the context
+        (invalidated, lease expired, or never published in time) a new login is allowed, so a
+        worker is never left with neither an acquirable context nor a permitted login."""
         if not run_id or not account_id:
             raise AuthContextError("run and account are required")
         key = (run_id, _origin(origin), account_id)
@@ -271,9 +311,16 @@ class AuthContextStore:
             current = self._contexts.get(current_id) if current_id else None
             if key in self._logins_in_progress:
                 raise AuthContextError("account login is already in progress")
-            if current is not None and not current.invalidated:
+            now = time.monotonic()
+            if current is not None and not current.invalidated and (
+                current.verified_until > now
+                or (
+                    not current.observed_principal_id
+                    and now - current.account_login_at < _ACCOUNT_PUBLISH_GRACE_S
+                )
+            ):
                 raise AuthContextError("account context already exists; use auth_context_handoff")
-            if self._login_counts.get(key, 0) >= 2:
+            if self._login_counts.get(key, 0) >= self._max_account_logins:
                 raise AuthContextError("account login refresh limit reached")
             self._logins_in_progress.add(key)
 
@@ -286,6 +333,7 @@ class AuthContextStore:
             if context_id is not None:
                 context = self._get(context_id)
                 context.run_id, context.account_id = run_id, account_id
+                context.account_login_at = time.monotonic()
                 self._clear_trusted_principal(context)
                 self._account_contexts[key] = context_id
                 self._login_counts[key] = self._login_counts.get(key, 0) + 1

@@ -142,6 +142,7 @@ from base_harness.tools.auth import (
     OPERATOR_PHP_AUTH_CONTEXT_ID,
     AuthContextError,
     AuthContextStore,
+    account_login_budget,
     canonical_http_origin,
     validate_php_session_value,
 )
@@ -3011,6 +3012,8 @@ class Harness:
                 run_dir.name, *values
             ),
             transaction_store=run_store,
+            # A long run outlives many token lifetimes; the refresh budget follows its length.
+            max_account_logins=account_login_budget(spec.constraints.max_run_seconds),
         )
 
         def discovery_approval_lookup(

@@ -110,8 +110,11 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             "Later workers acquire by account_id and origin. "
             "After five minutes, use "
             "revalidate to obtain the old context for another identity GET and publish its "
-            "new transaction; do not log in again. A 401 invalidates the context and allows "
-            "one bounded login refresh. No token, cookie, or password is returned."
+            "new transaction; do not log in again while revalidate can still succeed. A 401 on "
+            "the identity GET invalidates the context. When the context is invalidated, or "
+            "acquire reports no verified account context because its lease expired, "
+            "browser_login may log the account in again within the run's bounded refresh "
+            "budget. No token, cookie, or password is returned."
         ),
         parameters={
             "type": "object",
