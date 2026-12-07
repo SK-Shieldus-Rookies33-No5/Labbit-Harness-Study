@@ -142,7 +142,9 @@ class ModelConfig:
     temperature: float = 0.0
     max_output_tokens: int | None = None
     reasoning_effort: str = "none"  # 빈 문자열이면 요청에 넣지 않는다
-    max_retries: int = 2  # 일시적 오류(연결, 429, 5xx) 재시도 횟수
+    max_retries: int = 2  # 일시적 오류(연결, 408, 429, 5xx) 재시도 횟수
+    retry_backoff_base_s: float = 1.0  # 재시도 지수 백오프 초기 대기(초)
+    retry_backoff_max_s: float = 60.0  # 재시도 대기 상한(초)
     api_key_env: str = field(default="LLM_API_KEY", compare=False)
     provider_file: str = field(default="", compare=False)
     context_window_tokens: int | None = None
@@ -160,6 +162,21 @@ class ModelConfig:
         where = f"provider file {self.provider_file} " if self.provider_file else ""
         if type(self.supports_tool_choice_none) is not bool:
             raise ConfigError(f"{where}supports_tool_choice_none must be a boolean")
+        for key, value in (
+            ("retry_backoff_base_s", self.retry_backoff_base_s),
+            ("retry_backoff_max_s", self.retry_backoff_max_s),
+        ):
+            if (
+                type(value) is bool
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) <= 0.0
+            ):
+                raise ConfigError(f"{where}{key} must be a positive finite number")
+        if float(self.retry_backoff_max_s) < float(self.retry_backoff_base_s):
+            raise ConfigError(
+                f"{where}retry_backoff_max_s must be greater than or equal to retry_backoff_base_s"
+            )
         if self.prompt_cache_key is not None:
             validate_prompt_cache_key(self.prompt_cache_key, where=where)
             if self.api_key and self.prompt_cache_key == self.api_key:
@@ -858,6 +875,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "context_output_reserve_tokens",
         "reasoning",
         "max_retries",
+        "retry_backoff_base_s",
+        "retry_backoff_max_s",
         "prompt_cache_key",
         "supports_tool_choice_none",
     }
@@ -988,6 +1007,12 @@ def parse_model_config(
         reasoning_effort=reasoning_effort,
         max_retries=_provider_integer(
             document, where, "max_retries", defaults.max_retries, minimum=0
+        ),
+        retry_backoff_base_s=_provider_number(
+            document, where, "retry_backoff_base_s", defaults.retry_backoff_base_s, minimum=0.0
+        ),
+        retry_backoff_max_s=_provider_number(
+            document, where, "retry_backoff_max_s", defaults.retry_backoff_max_s, minimum=0.0
         ),
         api_key_env=api_key_env,
         provider_file=source,

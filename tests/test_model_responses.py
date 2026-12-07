@@ -701,3 +701,79 @@ def test_tool_choice_and_cache_key_reach_responses_wire() -> None:
     assert second["prompt_cache_key"] == "k2"
     assert second["tool_choice"] == "none"
     assert second["tools"] == first["tools"]
+
+
+def test_configurable_exponential_backoff_and_cap():
+    req = httpx.Request("POST", "https://provider.example.invalid/v1/responses")
+    err = openai.InternalServerError(
+        "bad gateway", response=httpx.Response(502, request=req), body=None
+    )
+    fake, _ = fake_client(err, err, err, err, response(text("recovered")))
+    sleep = Mock()
+    client = OpenAICompatClient(
+        ModelConfig(max_retries=4, retry_backoff_base_s=5.0, retry_backoff_max_s=25.0),
+        client=fake,
+        sleep=sleep,
+    )
+    out = client.complete([Message("user", "hi")], [])
+    assert out.message.content == "recovered"
+    assert [call.args[0] for call in sleep.call_args_list] == [5.0, 10.0, 20.0, 25.0]
+
+
+def test_http_408_is_retried_and_respects_retry_after_capped():
+    req = httpx.Request("POST", "https://provider.example.invalid/v1/responses")
+    err_408 = openai.APIStatusError(
+        "request timeout",
+        response=httpx.Response(408, headers={"Retry-After": "12"}, request=req),
+        body=None,
+    )
+    err_408_huge = openai.APIStatusError(
+        "request timeout",
+        response=httpx.Response(408, headers={"Retry-After": "999"}, request=req),
+        body=None,
+    )
+    fake, _ = fake_client(err_408, err_408_huge, response(text("ok")))
+    sleep = Mock()
+    client = OpenAICompatClient(
+        ModelConfig(max_retries=2, retry_backoff_base_s=5.0, retry_backoff_max_s=30.0),
+        client=fake,
+        sleep=sleep,
+    )
+    out = client.complete([Message("user", "hi")], [])
+    assert out.message.content == "ok"
+    assert [call.args[0] for call in sleep.call_args_list] == [12.0, 30.0]
+
+
+def test_http_408_exhaustion_raises_retryable_model_error():
+    req = httpx.Request("POST", "https://provider.example.invalid/v1/responses")
+    err_408 = openai.APIStatusError(
+        "request timeout", response=httpx.Response(408, request=req), body=None
+    )
+    fake, _ = fake_client(err_408, err_408)
+    sleep = Mock()
+    client = OpenAICompatClient(
+        ModelConfig(max_retries=1, retry_backoff_base_s=3.0, retry_backoff_max_s=30.0),
+        client=fake,
+        sleep=sleep,
+    )
+    with pytest.raises(ModelError) as exc_info:
+        client.complete([Message("user", "hi")], [])
+    assert exc_info.value.retryable is True
+    sleep.assert_called_once_with(3.0)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"retry_backoff_base_s": 0.0},
+        {"retry_backoff_base_s": -1.0},
+        {"retry_backoff_base_s": True},
+        {"retry_backoff_max_s": 0.0},
+        {"retry_backoff_base_s": 10.0, "retry_backoff_max_s": 5.0},
+    ],
+)
+def test_invalid_retry_backoff_config_rejected(kwargs):
+    from base_harness.errors import ConfigError
+
+    with pytest.raises(ConfigError):
+        ModelConfig(**kwargs)

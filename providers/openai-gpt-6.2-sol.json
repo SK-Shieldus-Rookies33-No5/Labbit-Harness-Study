@@ -9,5 +9,7 @@
   "reasoning": {
     "effort": "medium"
   },
-  "max_retries": 2
+  "max_retries": 4,
+  "retry_backoff_base_s": 5.0,
+  "retry_backoff_max_s": 60.0
 }

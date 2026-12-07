@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -257,10 +258,15 @@ class OpenAICompatClient:
             ) as exc:
                 if attempt == self._config.max_retries:
                     raise ModelError(self._error_text(exc), retryable=True) from exc
-                self._backoff(attempt)
+                self._backoff(attempt, exc)
             except openai.APIError as exc:
                 message = self._error_text(exc)
                 status = getattr(exc, "status_code", None)
+                if status == 408:
+                    if attempt == self._config.max_retries:
+                        raise ModelError(message, retryable=True) from exc
+                    self._backoff(attempt, exc)
+                    continue
                 if status not in {401, 403, 404, 429} and not (
                     isinstance(status, int) and status >= 500
                 ):
@@ -298,11 +304,33 @@ class OpenAICompatClient:
             return payload
         return {**payload, "timeout": timeout}
 
-    def _backoff(self, attempt: int) -> None:
-        delay = 2.0**attempt
+    def _backoff(self, attempt: int, exc: Exception | None = None) -> None:
+        base = float(self._config.retry_backoff_base_s)
+        cap = float(self._config.retry_backoff_max_s)
+        delay = min(base * (2.0**attempt), cap)
+        retry_after = _retry_after_seconds(exc)
+        if retry_after is not None:
+            delay = min(max(delay, retry_after), cap)
         deadline = current_deadline()
         if deadline is not None:
             remaining = deadline.remaining()
             if remaining is not None and remaining <= delay:
                 raise DeadlineExceeded(f"{deadline.label} deadline leaves no time to retry")
         self._sleep(delay)
+
+
+def _retry_after_seconds(exc: Exception | None) -> float | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    raw = headers.get("retry-after")
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return value
