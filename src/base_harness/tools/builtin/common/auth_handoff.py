@@ -35,12 +35,37 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             run_id = traffic.cookie_run_id(context.run_id)
             origin = canonical_http_origin(args["origin"])
             account_id = args["account_id"]
-            if not account_id or args["origin"] != origin:
+            if args["origin"] != origin:
+                return ToolOutput(
+                    f"origin must be canonical with no trailing slash or path (use {origin!r})",
+                    is_error=True,
+                )
+            if not account_id:
                 raise ValueError("invalid account or origin")
             if args["action"] == "acquire":
-                context_id = auth.acquire_account(run_id, origin, account_id)
+                try:
+                    context_id = auth.acquire_account(run_id, origin, account_id)
+                except AuthContextError:
+                    actual_account = auth.describe_handoff_context_id(run_id, origin, account_id)
+                    if actual_account:
+                        return ToolOutput(
+                            "account_id received an auth_context_id instead of a login account_id; "
+                            f"retry auth_context_handoff with account_id={actual_account!r}",
+                            is_error=True,
+                        )
+                    raise
             elif args["action"] == "revalidate":
-                context_id = auth.revalidation_candidate(run_id, origin, account_id)
+                try:
+                    context_id = auth.revalidation_candidate(run_id, origin, account_id)
+                except AuthContextError:
+                    actual_account = auth.describe_handoff_context_id(run_id, origin, account_id)
+                    if actual_account:
+                        return ToolOutput(
+                            "account_id received an auth_context_id instead of a login account_id; "
+                            f"retry auth_context_handoff with account_id={actual_account!r}",
+                            is_error=True,
+                        )
+                    raise
             elif args["action"] == "publish":
                 context_id = args["auth_context_id"]
                 proof_context_id = context_id

@@ -892,3 +892,43 @@ def test_expired_account_refused_by_acquire_logs_in_again_through_browser_login(
     assert logins == ["first", "second"]
     assert "secret-for" not in again.content + stale.content + duplicate.content
 
+
+def test_handoff_explains_context_id_passed_as_account_id_and_trailing_slash_origin():
+    auth = AuthContextStore()
+    traffic = TransactionStore()
+    traffic.bind_worker("worker-1", "parent-run")
+    traffic.bind_worker("worker-2", "parent-run")
+    handoff = auth_context_handoff_tool(auth, traffic)
+
+    auth.begin_account_login("parent-run", ORIGIN, "test1")
+    ctx_id = "parent-run-test1"
+    auth.register(ctx_id, origin=ORIGIN, headers={"Authorization": "Bearer secret-tok"})
+    auth.finish_account_login("parent-run", ORIGIN, "test1", ctx_id)
+
+    # Worker mistakenly passes auth_context_id in account_id for acquire and revalidate
+    for action in ("acquire", "revalidate"):
+        wrong = handoff.handler(
+            {"action": action, "origin": ORIGIN, "account_id": ctx_id},
+            ToolContext("worker-2", f"wrong-{action}"),
+        )
+        assert wrong.is_error
+        assert "auth_context_id instead of a login account_id" in wrong.content
+        assert "account_id='test1'" in wrong.content
+        assert "secret-tok" not in wrong.content
+
+    # Worker passes trailing slash in origin
+    slash = handoff.handler(
+        {"action": "acquire", "origin": ORIGIN + "/", "account_id": "test1"},
+        ToolContext("worker-2", "trailing-slash"),
+    )
+    assert slash.is_error
+    assert "canonical" in slash.content
+    assert ORIGIN in slash.content
+
+    # Unknown account still returns generic message
+    unknown = handoff.handler(
+        {"action": "acquire", "origin": ORIGIN, "account_id": "nonexistent"},
+        ToolContext("worker-2", "unknown"),
+    )
+    assert unknown.is_error and unknown.content == "No verified account context is available"
+

@@ -400,6 +400,24 @@ class AuthContextStore:
                 raise AuthContextError("no current verified account context")
             return context_id
 
+    def describe_handoff_context_id(
+        self, run_id: str, origin: str, maybe_context_id: str
+    ) -> str | None:
+        """If maybe_context_id is an existing context ID for this run/origin, return its account_id."""
+        if not run_id or not maybe_context_id:
+            return None
+        target_origin = _origin(origin)
+        with self._lock:
+            context = self._contexts.get(maybe_context_id)
+            if (
+                context is None
+                or context.run_id != run_id
+                or context.origin != target_origin
+                or not context.account_id
+            ):
+                return None
+            return context.account_id
+
     def acquire_spa_session(
         self, run_id: str, origin: str, account_id: str,
     ) -> tuple[str, str, str, str]:
