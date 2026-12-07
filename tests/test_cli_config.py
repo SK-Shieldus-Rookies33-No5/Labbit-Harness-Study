@@ -17,9 +17,24 @@ PROVIDER = {
 }
 
 
-def test_plan_check_without_posix_export_primitives():
+def test_plan_check_without_posix_export_primitives(tmp_path):
+    provider = tmp_path / "provider.json"
+    provider.write_text(json.dumps({"provider": "openai", "model": "stub"}), encoding="utf-8")
+    exp_path = tmp_path / "local-baseline.json"
+    exp_path.write_text(
+        json.dumps({
+            "schema_version": "experiment-1",
+            "name": "local-baseline",
+            "provider_file": str(provider),
+            "target": {"base_url": "http://127.0.0.1:8080/", "allowed_hosts": ["127.0.0.1:8080"]},
+            "budgets": {"max_rounds": 3, "max_intents_per_round": 1, "max_concurrency": 1},
+            "output": {"dir": str(tmp_path / "out")},
+            "objective": "Baseline check.",
+        }),
+        encoding="utf-8",
+    )
     # Start a new interpreter so already imported report modules cannot mask the regression.
-    script = """
+    script = f"""
 import os
 import runpy
 import sys
@@ -28,7 +43,7 @@ sys.modules["fcntl"] = None
 for flag in ("O_DIRECTORY", "O_NOFOLLOW"):
     if hasattr(os, flag):
         delattr(os, flag)
-sys.argv = ["app.py", "check", "experiments/local-baseline.json"]
+sys.argv = ["app.py", "check", {str(exp_path)!r}]
 runpy.run_path("app.py", run_name="__main__")
 """
     result = subprocess.run(

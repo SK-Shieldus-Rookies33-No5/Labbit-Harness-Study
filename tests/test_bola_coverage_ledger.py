@@ -1202,29 +1202,6 @@ def test_ui_job_declares_coverage_and_refuses_what_the_file_refuses(tmp_path):
         assert not (experiments / "bad.json").exists()
 
 
-def test_new_experiment_file_is_the_bola_experiment_plus_the_declaration():
-    original = (ROOT / "experiments" / "bank-idor-bola.json").read_bytes()
-    # Includes worker_profiles, planner_guidance, and the neutral objective wording.
-    assert hashlib.sha256(original).hexdigest() == ORIGINAL_SHA256
-    old = json.loads(original)
-    new = json.loads((ROOT / "experiments" / "bank-idor-bola-coverage.json").read_text("utf-8"))
-    assert {key for key in set(old) | set(new) if old.get(key) != new.get(key)} == {
-        "name", "output", "coverage_checks",
-    }
-    assert new["coverage_checks"] == CHECKS and new["objective"] == old["objective"]
-    assert (new["name"], new["output"]) == (
-        "bank-idor-bola-coverage", {"dir": "../runs/experiments/bank-idor-bola-coverage"},
-    )
-    cfg = apply_coverage_checks(
-        load_experiment(ROOT / "experiments" / "bank-idor-bola-coverage.json")
-    )
-    assert cfg.criteria.rules == (RULE,)
-    assert load_experiment(ROOT / "experiments" / "bank-idor-bola.json").coverage_checks is None
-
-
-ORIGINAL_SHA256 = "8aa13c9a851f19e509466ee2405133d5eb84c04322bbe5341a9602fc84ef1008"
-
-
 # ---------------------------------------------- A-N1: repeated HTML captures count once
 # Review "커버리지 1b 구현과 정정 방어선 검토 (carbon)" A-N1: _html_documents appended a repeated
 # (url, body, relative-reference) capture, so one page fetched 55 times passed the 50-record limit

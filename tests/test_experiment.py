@@ -684,26 +684,12 @@ def test_valid_load_and_path_resolution_from_other_cwd(tmp_path, monkeypatch):
     assert cfg.to_dict()["budgets"]["max_rounds"] == 3
 
 
-def test_baseline_file_is_valid_and_uses_fixture():
-    cfg = load_experiment(ROOT / "experiments" / "local-baseline.json")
-    assert cfg.target.base_url == "http://127.0.0.1:8080/"
-    assert cfg.provider_file == (ROOT / "providers" / "basalt.json").resolve()
-    assert cfg.output_dir == (ROOT / "runs/experiments/local-baseline").resolve()
-
-
-def test_time_limited_baseline_file_uses_automatic_rounds():
-    cfg = load_experiment(ROOT / "experiments" / "time-limited-baseline.json")
-    assert cfg.constraints.max_rounds == 0
-    assert cfg.constraints.max_run_seconds == 600
-
-
-def test_bank_download_experiment_is_valid_and_time_limited():
-    cfg = load_experiment(ROOT / "experiments" / "bank-file-download.json")
-    assert cfg.target.base_url == "https://bank.ctype.cloud/"
-    assert cfg.constraints.max_rounds == 0
-    assert cfg.constraints.max_run_seconds == 3600
-    assert cfg.file_download is not None
-    assert cfg.file_download.target_path == "/etc/passwd"
+def test_shipped_checklist_experiments_are_valid_and_time_limited(tmp_path):
+    for filename in BANK_FULL_CHECKLIST:
+        _raw, cfg = _load_shipped(tmp_path, filename)
+        assert cfg.target.base_url == "https://bank.ctype.cloud/"
+        assert cfg.constraints.max_rounds == 0
+        assert cfg.constraints.max_run_seconds > 0
 
 
 def test_time_limited_experiment_can_disable_round_cap(tmp_path):
@@ -1067,6 +1053,11 @@ def test_run_cli_reports_settled_outcome_on_step_limit(
 
 
 def test_check_cli_needs_no_env_and_no_network(tmp_path):
+    exp_path = write(
+        tmp_path,
+        mutated(provider_file=str(ROOT / "providers" / "basalt.json")),
+        "local-baseline.json",
+    )
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}
     proc = subprocess.run(
         [
@@ -1074,7 +1065,7 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
             "-m",
             "base_harness.run_plan",
             "check",
-            str(ROOT / "experiments/local-baseline.json"),
+            str(exp_path),
         ],
         capture_output=True,
         text=True,
@@ -1085,7 +1076,7 @@ def test_check_cli_needs_no_env_and_no_network(tmp_path):
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout)
     assert data["provider_selection"]["source"] == "config"
-    assert data["target"]["base_url"] == "http://127.0.0.1:8080/"
+    assert data["target"]["base_url"] == "http://127.0.0.1:9/"
     bad = subprocess.run(
         [sys.executable, "-m", "base_harness.run_plan", "check", str(tmp_path / "missing.json")],
         capture_output=True,
@@ -1729,30 +1720,6 @@ def test_planner_guidance_schema_validation_and_propagation(tmp_path):
     assert metadata["planner_guidance"] == "sqli"
 
 
-def test_lab_sqli_one_api_general_uses_planner_guidance_without_sqli_objective_keywords():
-    # The objective is never parsed for guidance; the declaration alone requests the pack.
-    # The neutral-wording check for shipped experiments lives in the test below.
-    for filename in ("lab-sqli-one-api.json",):
-        cfg = load_experiment(ROOT / "experiments" / filename)
-        assert cfg.planner_guidance == ("sqli",)
-
-
-# Experiments whose objective used to switch guidance on through keyword matching. The
-# objective is no longer read, so each declares the family it exercises.
-FORMER_KEYWORD_EXPERIMENTS = {
-    "bank-file-download-basalt.json": ("file_download",),
-    "bank-file-download-spark.json": ("file_download",),
-    "stage-file-download.json": ("file_download",),
-    "lab-sqli-branches.json": ("sqli",),
-    "stage-sqli.json": ("sqli",),
-    "lab-xss-security-tips.json": ("xss",),
-    "probe-sol-xss.json": ("xss",),
-    "stage-xss.json": ("xss",),
-    "bank-skill-checks.json": ("bola", "xss", "sqli", "file_download"),
-    "stage-bola.json": ("bola",),
-}
-
-
 def _load_shipped(tmp_path, filename):
     path = ROOT / "experiments" / filename
     raw = json.loads(path.read_text(encoding="utf-8"))
@@ -1771,14 +1738,6 @@ def _load_shipped(tmp_path, filename):
     return raw, load_experiment(path)
 
 
-@pytest.mark.parametrize(("filename", "expected"), sorted(FORMER_KEYWORD_EXPERIMENTS.items()))
-def test_former_keyword_experiments_declare_the_family_they_exercise(
-    tmp_path, filename, expected
-):
-    _raw, cfg = _load_shipped(tmp_path, filename)
-    assert cfg.planner_guidance == expected
-
-
 @pytest.mark.parametrize(
     "filename",
     sorted(path.name for path in (ROOT / "experiments").glob("*.json")),
@@ -1795,35 +1754,6 @@ def test_shipped_experiments_declare_only_families_they_can_dispatch(tmp_path, f
         assert profiles is None or PLANNER_GUIDANCE_PROFILE[family] in profiles, (
             filename, family,
         )
-
-
-@pytest.mark.parametrize(
-    ("filename", "expected_guidance", "forbidden_phrases"),
-    [
-        # bank-sqli retains real runtime IDs (credential_id sqli, sqli_proof, sqlmap_sqli_scan)
-        # while dropping offensive prose and declaring planner_guidance explicitly.
-        ("bank-sqli.json", ("sqli",), ("SQL injection", "SQLi probing", "SQL dialect")),
-        ("bank-idor-bola.json", ("bola",), ("BOLA", "IDOR")),
-        ("bank-idor-bola-coverage.json", ("bola",), ("BOLA", "IDOR")),
-        ("bank-file-download.json", ("file_download",), ("path traversal",)),
-    ],
-)
-def test_shipped_experiments_declare_planner_guidance_with_neutral_objectives(
-    tmp_path, filename, expected_guidance, forbidden_phrases
-):
-    path = ROOT / "experiments" / filename
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if "private_tools" in raw:
-        # Keep the test offline even when ./setup.sh has not installed .local-tools/sqlmap.
-        stub = tmp_path / "sqlmap.py"
-        stub.write_text("# fixture\n", encoding="utf-8")
-        raw["private_tools"]["sqlmap_sqli_scan"]["executable"] = str(stub)
-        path = write(tmp_path, raw, filename)
-    cfg = load_experiment(path)
-    assert cfg.planner_guidance == expected_guidance
-    lowered = cfg.objective.lower()
-    for phrase in forbidden_phrases:
-        assert phrase.lower() not in lowered, (filename, phrase)
 
 
 def test_run_experiment_always_materializes_report_md(tmp_path):

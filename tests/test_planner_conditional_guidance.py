@@ -556,20 +556,38 @@ def _general_rounds(*rounds: tuple[str, tuple[str, ...]]) -> tuple[PlannerDecisi
 
 
 @pytest.mark.parametrize(
-    "experiment",
-    ["bank-file-download.json", "bank-file-download-basalt.json",
-     "bank-file-download-spark.json"],
+    "extra",
+    [
+        {"file_download": {"target_path": "/etc/passwd"}, "planner_guidance": ["file_download"]},
+        {"planner_guidance": ["file_download"]},
+    ],
 )
-def test_repository_file_download_experiments_load_guidance_before_first_proof(experiment):
-    """B-1: the checked-in experiments, read as they are, turn the signal on from round 1.
+def test_repository_file_download_experiments_load_guidance_before_first_proof(tmp_path, extra):
+    """B-1: file_download experiments turn the signal on from round 1.
 
-    basalt/spark declare no file_download block and no auto_criteria; their
-    `planner_guidance: ["file_download"]` declaration is the only signal. The objective
-    wording ("attachment download links ... path traversal") is not read.
+    Either a file_download block or a `planner_guidance: ["file_download"]` declaration
+    alone activates the guidance; objective wording is not read.
     """
     from base_harness.run_plan import _runtime_objective, load_experiment
 
-    cfg = load_experiment(prompts_root().parent / "experiments" / experiment)
+    provider = tmp_path / "provider.json"
+    provider.write_text(json.dumps({"provider": "openai", "model": "stub"}), encoding="utf-8")
+    exp_path = tmp_path / "file-download.json"
+    exp_path.write_text(
+        json.dumps({
+            "schema_version": "experiment-1",
+            "name": "file-download-test",
+            "provider_file": str(provider),
+            "target": {"base_url": "https://bank.ctype.cloud/", "allowed_hosts": ["bank.ctype.cloud"]},
+            "budgets": {"max_rounds": 3, "max_intents_per_round": 1, "max_concurrency": 1},
+            "output": {"dir": str(tmp_path / "out")},
+            "objective": "Review attachment download responses for authorized QA.",
+            "worker_profiles": ["general", "file_download_proof"],
+            **extra,
+        }),
+        encoding="utf-8",
+    )
+    cfg = load_experiment(exp_path)
     spec = ObjectiveSpec(
         _runtime_objective(cfg, cfg.target.base_url.rstrip("/")),
         metadata={
