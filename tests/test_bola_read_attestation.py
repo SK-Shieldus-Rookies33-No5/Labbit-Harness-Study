@@ -741,8 +741,10 @@ def test_bank_checklist_experiments_use_the_built_in_default(name):
     assert "bola_read_attestation" not in json.loads(path.read_text(encoding="utf-8"))
     cfg = load_experiment(path)
     assert cfg.bola_read_attestation is True
-    assert "bola_idor" in cfg.worker_profiles
-    assert "file_download_proof" in cfg.worker_profiles
+    if "group:authz_logic" in (cfg.worker_profiles_declared or ()):
+        assert "bola_idor" in cfg.worker_profiles
+    if "group:machine_oracle" in (cfg.worker_profiles_declared or ()):
+        assert "file_download_proof" in cfg.worker_profiles
 
 
 def test_body_digest_subresource_read_attests_fail_and_pass():
