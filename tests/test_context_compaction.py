@@ -16,6 +16,7 @@ from base_harness.context_compaction import (
     compact_planner_payload,
     effective_output_reserve,
     estimate_client_input_tokens,
+    estimate_message_content_tokens,
     estimate_messages_tokens,
     estimate_tokens,
     estimate_wire_tokens,
@@ -322,7 +323,8 @@ def test_payload_projection_preserves_harness_contract(compact):
     assert payload == original
     assert result.compacted and not result.fits_budget
     assert json.loads(result.serialized) == result.payload
-    assert result.after_tokens_est == estimate_tokens(result.serialized)
+    # Sized on the wire form of the user message, as the send gate measures it.
+    assert result.after_tokens_est == estimate_message_content_tokens("user", result.serialized)
     assert result.after_chars < result.before_chars
     assert result.omitted_items > 0
     for key in (
@@ -368,7 +370,7 @@ def test_payload_projection_preserves_harness_contract(compact):
 
 def test_payload_uses_system_and_tool_budget_for_exact_fit():
     payload = {"objective": "fixed", "prior_summaries": [{"final_text": "latest"}]}
-    cost = estimate_tokens(json.dumps(payload, ensure_ascii=False)) + 12 + 5
+    cost = estimate_message_content_tokens("user", json.dumps(payload, ensure_ascii=False)) + 17
     result = compact_planner_payload(payload, target_tokens=cost, system_tokens=12, tool_tokens=5)
     assert result.fits_budget and not result.compacted
     failed = compact_planner_payload(
@@ -390,7 +392,7 @@ def test_aggressive_payload_trims_finding_prose_without_changing_evidence():
         "evidence": [{"call_id": "test", "field": "/result/text", "quote": "exact proof"}],
     }
     result = compact_finalize_payload(
-        {"findings": [finding]}, target_tokens=200, system_tokens=20, aggressive=True
+        {"findings": [finding]}, target_tokens=230, system_tokens=20, aggressive=True
     )
     assert result.strategy == "aggressive_trim" and result.fits_budget
     projected = result.payload["findings"][0]

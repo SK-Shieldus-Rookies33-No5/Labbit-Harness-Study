@@ -435,8 +435,9 @@ def test_guidance_stays_accurate_when_historical_compaction_replaces_harness_mar
     ))
     payload = _decision_payload(state)
     assert GUIDANCE_KEY in payload
+    # Sized on the wire form (quote-heavy text escapes), where the prose trim alone fits.
     compacted = compact_planner_payload(
-        payload, target_tokens=8500, system_tokens=200, tool_tokens=100,
+        payload, target_tokens=11000, system_tokens=200, tool_tokens=100,
     ).payload
     assert GUIDANCE_KEY in compacted
     i0_text = compacted["prior_summaries"][0]["final_text"]
@@ -512,20 +513,23 @@ def test_finalize_wire_estimate_fits_a_fixed_adapter_budget_with_headroom():
     assert estimate_client_input_tokens(None, messages, []) <= budget
 
 
-def test_finalize_raw_vs_wire_gap_is_an_open_limitation():
-    # Review D-4 / design R5: finalize has no preflight on the wire estimate. Quote-heavy
-    # text inflates the JSON-in-JSON wire form, so a payload that fits the raw estimate is
-    # accepted uncompacted although its wire estimate exceeds the adapter budget. This
-    # pins the known gap; a finalize preflight would turn this assertion around.
+def test_finalize_sizes_quote_heavy_input_on_the_wire_form():
+    # Review D-4 / design R5, closed by C4: finalize compaction is sized on the wire form.
+    # Quote-heavy text inflates the JSON-in-JSON wire form; the same input that used to fit
+    # only the raw estimate (and then exceed the adapter budget) is now compacted until the
+    # wire estimate fits.
     budget = input_token_budget(_ADAPTER_CONFIG)
     assert budget == 7000
+    uncompacted = build_finalize_messages(SPEC, _quote_state(), remaining_steps=2)
+    raw = estimate_tokens(uncompacted[0].content) + estimate_tokens(uncompacted[1].content)
+    assert raw <= budget < estimate_client_input_tokens(None, uncompacted, [])
     messages = build_finalize_messages(
         SPEC, _quote_state(), remaining_steps=2, input_budget=budget
     )
-    raw = estimate_tokens(messages[0].content) + estimate_tokens(messages[1].content)
-    wire = estimate_client_input_tokens(None, messages, [])
-    assert raw <= budget < wire
-    for data in json.loads(messages[1].content)["prior_summaries"]:
+    assert estimate_client_input_tokens(None, messages, []) <= budget
+    summaries = json.loads(messages[1].content)["prior_summaries"]
+    assert [data["intent_id"] for data in summaries] == ["i0", "i1", "i2", "i3"]
+    for data in summaries:
         assert len(data["final_text"]) <= _PLANNER_FINAL_TEXT_CHARS
 
 

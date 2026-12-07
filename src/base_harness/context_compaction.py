@@ -1225,17 +1225,23 @@ def _trim_history(payload: dict[str, Any], cap: int) -> None:
 
 
 def _history_metadata(entry: dict[str, Any]) -> dict[str, Any]:
-    projected = {key: value for key, value in entry.items() if key in _HISTORY_METADATA}
+    # Counts an earlier step already computed (finding_count, *_omitted_count, ...) describe
+    # the full record and are kept; a count is derived here only when none exists yet.
+    projected = {
+        key: value
+        for key, value in entry.items()
+        if key in _HISTORY_METADATA or key.endswith("_count")
+    }
     for key, cap in _SHORT_PROSE.items():
         if isinstance(projected.get(key), str):
             projected[key] = _truncate_text(projected[key], cap)
     evidence = entry.get("evidence_ids", entry.get("evidence"))
     if isinstance(evidence, list):
-        projected["evidence_count"] = len(evidence)
+        projected.setdefault("evidence_count", len(evidence))
     if isinstance(entry.get("discovered_assets"), list):
-        projected["discovered_assets_count"] = len(entry["discovered_assets"])
+        projected.setdefault("discovered_assets_count", len(entry["discovered_assets"]))
     if isinstance(entry.get("findings"), list):
-        projected["finding_count"] = len(entry["findings"])
+        projected.setdefault("finding_count", len(entry["findings"]))
     activities = []
     for activity in entry.get("tool_activities") or ():
         if not isinstance(activity, dict):
@@ -1263,6 +1269,8 @@ def _project_history(payload: dict[str, Any], list_cap: int) -> int:
         folded = 0
         for index in _historical_indices(entries):
             entry = entries[index]
+            if key == "prior_summaries" and _is_digest(entry):
+                continue  # already reduced further than this fold, and already counted
             if isinstance(entry, dict):
                 projected = _history_metadata(entry)
                 if len(_json_text(projected)) < len(_json_text(entry)):
@@ -1352,6 +1360,421 @@ def _trim_optional_prose(payload: dict[str, Any]) -> None:
             _trim_fields(finding, _FINDING_PROSE, 256)
 
 
+# --- Long-run state ladder ------------------------------------------------------------
+# Stages that run only after the prose trims and the turn rollup still leave the planner or
+# finalize payload over budget. Each stage starts from the previous stage's result, so the
+# ladder is monotonic; a payload that already fits never reaches it and keeps its bytes.
+_DIGEST_WINDOWS = (24, 12, 6, 0)
+_DIGEST_ID_HEAD = 6
+_DIGEST_SHORT_TEXT = {"intent": 160, "target": 200, "error": 200, "status": 80}
+_DIGEST_DROP = {
+    "final_text",
+    "findings",
+    "discovered_assets",
+    "discovered_input_candidates",
+    "discovered_bola_candidates",
+    "completed_js_inventories",
+    "bola_completed_script_urls",
+    "bola_inventory_pending_fetches",
+    "e2e_observations",
+    "evidence",
+    "evidence_refs",
+    "tool_activities",
+}
+_DIGEST_ID_LISTS = ("transaction_ids", "evidence_ids", "evidence_call_ids", "observed_js_captures")
+_DIGEST_COUNTED_LISTS = ("bola_read_verifications", "bola_post_verifications")
+_FINDING_OWNER_KEYS = ("intent_id", "worker_run_id", "round_index")
+_FINDING_KEPT = ("check", "verdict", "reason_code", "title", "target", "collection")
+_FINDING_TEXT_CAPS = {"title": 160, "target": 300}
+_FINDING_DETAIL_ITEMS = 3
+_FINDING_DETAIL_CHARS = 200
+_FINDING_EVIDENCE_LIMIT = 10
+_FINDING_COLLECTION_CHARS = 600
+_HARD_FINDINGS_PER_CLASS = 20
+_HARD_FINDING_GROUPS = 20
+_HARD_SUMMARIES = 6
+_HARD_DECISIONS = 6
+_HARD_SUMMARY_PROSE = {"final_text": 400, "error": 200}
+# Top-level per-intent lists the terminal step caps to their newest items.
+_HARD_TAIL_LISTS = {
+    "executed_intent_ids": ("executed_intent_ids_omitted_count", 100),
+    "worker_budget_stops": ("worker_budget_stops_omitted_count", 20),
+    "failed_candidates": ("failed_candidates_omitted_count", 20),
+}
+_COMPACTION_GUIDANCE_KEY = "state_compaction_guidance"
+_COMPACTION_GUIDANCE = (
+    "Context compaction reduced this long-run state. Each finding keeps check, verdict,"
+    " reason_code, a bounded title and target, its owner intent_id, worker_run_id and"
+    " round_index when known, and its evidence call_ids; missing_evidence and next_checks are"
+    " kept only for recent rounds. Older prior_summaries keep their IDs, stop_reason,"
+    " required_work_clean, non_ok_call_ids, finding_count and the first transaction_ids;"
+    " prior_summaries_rollup and findings_omitted_summary count records removed entirely."
+    " Omitted is not the same as not performed: do not guess omitted content and do not"
+    " reassign work only because its details were omitted."
+)
+_PRIOR_SUMMARIES_GUIDANCE_PROMPT = "planner/prior_summaries_guidance.md"
+
+
+def estimate_message_content_tokens(role: str, content: str) -> int:
+    """Wire-form token estimate of one text message, as `estimate_messages_tokens` counts it."""
+    fields = {"role": role, "content": content}
+    return estimate_wire_tokens(12 + len(_json_text(fields).encode("utf-8")))
+
+
+def _round_of(entry: Any) -> int | None:
+    if isinstance(entry, dict) and type(entry.get("round_index")) is int:
+        return entry["round_index"]
+    return None
+
+
+def _latest_round(entries: list[Any]) -> int | None:
+    return max((r for r in map(_round_of, entries) if r is not None), default=None)
+
+
+def _is_recent(round_index: int | None, latest: int | None, window: int) -> bool:
+    """A record of the latest round, or of the last `window` rounds, is recent."""
+    if latest is None or round_index is None:
+        return window > 0
+    return round_index == latest or round_index > latest - window
+
+
+def _finding_key(finding: dict[str, Any]) -> str:
+    # Prose fields may already be trimmed on the top-level copy; identity is the rest.
+    return _json_text({k: v for k, v in finding.items() if k not in _FINDING_PROSE})
+
+
+def _dedupe_summary_findings(payload: dict[str, Any]) -> None:
+    """Stamp owners on top-level findings and drop their embedded duplicates (lossless).
+
+    A top-level finding without an owning summary stays as it is; an embedded finding without
+    a top-level copy stays in its summary.
+    """
+    findings = payload.get("findings")
+    summaries = payload.get("prior_summaries")
+    if not isinstance(findings, list) or not isinstance(summaries, list):
+        return
+    unclaimed: dict[str, list[int]] = {}
+    for index, finding in enumerate(findings):
+        if isinstance(finding, dict):
+            unclaimed.setdefault(_finding_key(finding), []).append(index)
+    for entry in summaries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("findings"), list):
+            continue
+        embedded = entry["findings"]
+        entry.setdefault("finding_count", len(embedded))
+        remaining = []
+        for finding in embedded:
+            slots = unclaimed.get(_finding_key(finding)) if isinstance(finding, dict) else None
+            if not slots:
+                remaining.append(finding)
+                continue
+            owned = findings[slots.pop(0)]
+            for key in _FINDING_OWNER_KEYS:
+                if key in entry and key not in owned:
+                    owned[key] = entry[key]
+        if remaining:
+            entry["findings"] = remaining
+        else:
+            del entry["findings"]
+
+
+def _bounded_items(values: Any, items: int, chars: int) -> list[Any]:
+    if not isinstance(values, list):
+        return []
+    return [
+        _truncate_text(value, chars) if isinstance(value, str) else value
+        for value in values[:items]
+    ]
+
+
+def _compact_finding(finding: dict[str, Any], *, recent: bool) -> dict[str, Any]:
+    compact = {key: finding[key] for key in _FINDING_KEPT if key in finding}
+    for key, cap in _FINDING_TEXT_CAPS.items():
+        if isinstance(compact.get(key), str):
+            compact[key] = _truncate_text(compact[key], cap)
+    collection = compact.get("collection")
+    if isinstance(collection, str):
+        # Already bounded text from an earlier step: re-encoding it would escape it again.
+        compact["collection"] = _truncate_text(collection, _FINDING_COLLECTION_CHARS)
+    elif collection is not None and len(_json_text(collection)) > _FINDING_COLLECTION_CHARS:
+        compact["collection"] = _truncate_text(_json_text(collection), _FINDING_COLLECTION_CHARS)
+    for key in _FINDING_OWNER_KEYS:
+        if key in finding:
+            compact[key] = finding[key]
+    evidence = finding.get("evidence")
+    if isinstance(evidence, list):
+        refs = []
+        for ref in evidence:
+            if isinstance(ref, dict):
+                refs.append({k: ref[k] for k in ("call_id", "field") if ref.get(k)})
+            elif isinstance(ref, str):
+                refs.append({"call_id": ref})
+        compact["evidence"] = refs[:_FINDING_EVIDENCE_LIMIT]
+        if len(refs) > _FINDING_EVIDENCE_LIMIT:
+            compact["evidence_omitted_count"] = len(refs) - _FINDING_EVIDENCE_LIMIT
+    if type(finding.get("evidence_omitted_count")) is int:
+        compact["evidence_omitted_count"] = (
+            compact.get("evidence_omitted_count", 0) + finding["evidence_omitted_count"]
+        )
+    if recent:
+        for key in ("missing_evidence", "next_checks"):
+            kept = _bounded_items(finding.get(key), _FINDING_DETAIL_ITEMS, _FINDING_DETAIL_CHARS)
+            if kept:
+                compact[key] = kept
+    return compact
+
+
+def _digest_summary(entry: dict[str, Any]) -> dict[str, Any]:
+    """Bounded digest of one older worker summary; a digest of a digest is the same digest."""
+    digest: dict[str, Any] = {}
+    for key, value in entry.items():
+        if key in _DIGEST_DROP or (
+            key not in _HISTORY_METADATA
+            and key not in _DIGEST_SHORT_TEXT
+            and not key.endswith("_count")
+        ):
+            continue
+        if key in _DIGEST_COUNTED_LISTS and isinstance(value, list):
+            digest[f"{key.removesuffix('s')}_count"] = len(value)
+            continue
+        digest[key] = value
+    for key, cap in _DIGEST_SHORT_TEXT.items():
+        if isinstance(digest.get(key), str):
+            digest[key] = _truncate_text(digest[key], cap)
+    for key in ("required_work_clean", "non_ok_call_ids"):
+        if key in entry:
+            digest[key] = entry[key]
+    for key in _DIGEST_ID_LISTS:
+        values = digest.get(key)
+        if isinstance(values, list) and len(values) > _DIGEST_ID_HEAD:
+            digest[key] = values[:_DIGEST_ID_HEAD]
+            _add_omissions(digest, f"{key}_omitted_count", len(values) - _DIGEST_ID_HEAD)
+    findings = entry.get("findings")
+    if isinstance(findings, list):
+        digest.setdefault("finding_count", len(findings))
+        # Findings still embedded here have no top-level copy (dedupe moved the rest): keep
+        # them, compacted and bounded, instead of dropping them with the summary prose.
+        kept = [
+            _compact_finding(f, recent=False) if isinstance(f, dict) else f
+            for f in findings[:_EMBEDDED_FINDING_LIMIT]
+        ]
+        if kept:
+            digest["findings"] = kept
+        if len(findings) > _EMBEDDED_FINDING_LIMIT:
+            _add_omissions(
+                digest, "embedded_findings_omitted_count", len(findings) - _EMBEDDED_FINDING_LIMIT
+            )
+    evidence = entry.get("evidence_ids", entry.get("evidence"))
+    if isinstance(evidence, list):
+        digest.setdefault("evidence_count", len(evidence))
+    if isinstance(entry.get("discovered_assets"), list):
+        digest.setdefault("discovered_assets_count", len(entry["discovered_assets"]))
+    activities = entry.get("tool_activities")
+    if isinstance(activities, list):
+        ok = 0
+        non_ok = []
+        for activity in activities:
+            if not isinstance(activity, dict):
+                continue
+            if activity.get("status") == ToolStatus.OK.value:
+                ok += 1
+                continue
+            row = {
+                key: activity[key]
+                for key in _ACTIVITY_METADATA | {"preview", "reason", "rule"}
+                if key in activity
+            }
+            for key in ("preview", "reason", "target"):
+                if isinstance(row.get(key), str):
+                    row[key] = _truncate_text(row[key], 160)
+            non_ok.append(row)
+        _add_omissions(digest, "ok_tool_activity_count", ok)
+        if non_ok:
+            digest["tool_activities"] = non_ok[:_NON_OK_ACTIVITY_LIMIT]
+            if len(non_ok) > _NON_OK_ACTIVITY_LIMIT:
+                _add_omissions(
+                    digest, "non_ok_tool_activity_omitted_count",
+                    len(non_ok) - _NON_OK_ACTIVITY_LIMIT,
+                )
+    return digest
+
+
+_NON_OK_ACTIVITY_LIMIT = 10
+_EMBEDDED_FINDING_LIMIT = 10
+# The prose field whose absence marks a history record as already reduced (folded or
+# digested), so it is in *_omitted_count once and not again when a later step drops it.
+_FULL_MARKER = {"prior_summaries": "final_text", "prior_decisions": "summary"}
+
+
+def _unreduced(entries: list[Any], key: str) -> int:
+    marker = _FULL_MARKER[key]
+    return sum(1 for entry in entries if not isinstance(entry, dict) or marker in entry)
+
+
+def _is_digest(entry: Any) -> bool:
+    """True for a summary that is already its own digest (a fixed point of the digest)."""
+    return isinstance(entry, dict) and "final_text" not in entry and _digest_summary(entry) == entry
+
+
+def _mark_compacted_state(payload: dict[str, Any]) -> None:
+    if "prior_summaries_guidance" not in payload and isinstance(
+        payload.get("prior_summaries"), list
+    ):
+        try:
+            from base_harness.prompts import load_prompt
+
+            payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE_PROMPT)
+        except Exception:  # noqa: BLE001 - the compaction notice below still applies
+            pass
+    payload[_COMPACTION_GUIDANCE_KEY] = _COMPACTION_GUIDANCE
+
+
+def _digest_history(payload: dict[str, Any], window: int) -> int:
+    """Dedupe and compact findings; digest summaries older than `window` rounds."""
+    _dedupe_summary_findings(payload)
+    summaries = payload.get("prior_summaries")
+    entries = summaries if isinstance(summaries, list) else []
+    latest = _latest_round(entries)
+    digested = 0
+    counted = 0
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        if index == len(entries) - 1 or _is_recent(_round_of(entry), latest, window):
+            continue
+        digest = _digest_summary(entry)
+        if digest != entry:
+            entries[index] = digest
+            digested += 1
+            if _FULL_MARKER["prior_summaries"] in entry:
+                counted += 1  # first reduction of this record; a fold may have counted others
+    if counted:
+        _add_omissions(payload, "prior_summaries_omitted_count", counted)
+    findings = payload.get("findings")
+    if isinstance(findings, list):
+        payload["findings"] = [
+            _compact_finding(
+                finding, recent=_is_recent(_round_of(finding), latest, window)
+            )
+            if isinstance(finding, dict)
+            else finding
+            for finding in findings
+        ]
+        if findings:
+            payload["findings_compacted"] = True
+    _mark_compacted_state(payload)
+    return digested
+
+
+def _cap_tail(payload: dict[str, Any], key: str, count_key: str, cap: int) -> int:
+    entries = payload.get(key)
+    if not isinstance(entries, list) or len(entries) <= cap:
+        return 0
+    omitted = len(entries) - cap
+    payload[key] = entries[-cap:] if cap else []
+    _add_omissions(payload, count_key, omitted)
+    payload[count_key.removesuffix("_count") + "_from"] = "oldest"
+    return omitted
+
+
+def _hard_bound(payload: dict[str, Any]) -> int:
+    """Terminal step: a fixed ceiling on findings, summaries and decisions at any run length."""
+    omitted = 0
+    findings = payload.get("findings")
+    if isinstance(findings, list) and len(findings) > 2 * _HARD_FINDINGS_PER_CLASS:
+        fail = [
+            i for i, f in enumerate(findings) if isinstance(f, dict) and f.get("verdict") == "FAIL"
+        ]
+        fail_set = set(fail)
+        other = [i for i in range(len(findings)) if i not in fail_set]
+        keep = set(fail[-_HARD_FINDINGS_PER_CLASS:]) | set(other[-_HARD_FINDINGS_PER_CLASS:])
+        groups: Counter[tuple[str, str]] = Counter()
+        for index, finding in enumerate(findings):
+            if index in keep:
+                continue
+            record = finding if isinstance(finding, dict) else {}
+            groups[(str(record.get("verdict", "")), str(record.get("reason_code", "")))] += 1
+        payload["findings"] = [findings[i] for i in sorted(keep)]
+        dropped = len(findings) - len(keep)
+        _add_omissions(payload, "findings_omitted_count", dropped)
+        ranked = sorted(groups.items(), key=lambda item: (-item[1], item[0]))
+        summary = payload.get("findings_omitted_summary")
+        summary = list(summary) if isinstance(summary, list) else []
+        summary.extend(
+            {"verdict": verdict, "reason_code": reason, "count": count}
+            for (verdict, reason), count in ranked[:_HARD_FINDING_GROUPS]
+        )
+        rest = sum(count for _, count in ranked[_HARD_FINDING_GROUPS:])
+        if rest:
+            summary.append({"verdict": "*", "reason_code": "*", "count": rest})
+        payload["findings_omitted_summary"] = summary[-(_HARD_FINDING_GROUPS + 1):]
+        payload["findings_compacted"] = True
+        omitted += dropped
+    summaries = payload.get("prior_summaries")
+    if isinstance(summaries, list) and len(summaries) > _HARD_SUMMARIES:
+        latest = _latest_round(summaries)
+        keep_from = len(summaries) - _HARD_SUMMARIES
+        keep = [
+            index
+            for index, entry in enumerate(summaries)
+            if index >= keep_from or (latest is not None and _round_of(entry) == latest)
+        ]
+        kept_set = set(keep)
+        dropped_entries = [e for i, e in enumerate(summaries) if i not in kept_set]
+        rollup = payload.get("prior_summaries_rollup")
+        rollup = dict(rollup) if isinstance(rollup, dict) else {}
+        stops: Counter[str] = Counter(rollup.get("stop_reason_counts") or {})
+        rounds = [r for r in map(_round_of, dropped_entries) if r is not None]
+        previous = rollup.get("rounds_covered")
+        if isinstance(previous, list) and len(previous) == 2:
+            rounds.extend(r for r in previous if type(r) is int)
+        not_clean = int(rollup.get("not_clean_count", 0) or 0)
+        finding_total = int(rollup.get("finding_count", 0) or 0)
+        for entry in dropped_entries:
+            record = entry if isinstance(entry, dict) else {}
+            stops[str(record.get("stop_reason", "unknown"))] += 1
+            if record.get("required_work_clean") is False:
+                not_clean += 1
+            count = record.get("finding_count")
+            finding_total += count if type(count) is int else 0
+        payload["prior_summaries_rollup"] = {
+            "omitted_count": int(rollup.get("omitted_count", 0) or 0) + len(dropped_entries),
+            "rounds_covered": [min(rounds), max(rounds)] if rounds else None,
+            "stop_reason_counts": dict(sorted(stops.items())),
+            "not_clean_count": not_clean,
+            "finding_count": finding_total,
+        }
+        payload["prior_summaries"] = [summaries[i] for i in keep]
+        # A record a fold or digest already reduced was counted then; count only the rest.
+        _add_omissions(
+            payload, "prior_summaries_omitted_count", _unreduced(dropped_entries, "prior_summaries")
+        )
+        omitted += len(dropped_entries)
+    decisions = payload.get("prior_decisions")
+    if isinstance(decisions, list) and len(decisions) > _HARD_DECISIONS:
+        dropped = len(decisions) - _HARD_DECISIONS
+        payload["prior_decisions"] = decisions[-_HARD_DECISIONS:]
+        _add_omissions(
+            payload,
+            "prior_decisions_omitted_count",
+            _unreduced(decisions[:dropped], "prior_decisions"),
+        )
+        omitted += dropped
+    for key, (count_key, cap) in _HARD_TAIL_LISTS.items():
+        omitted += _cap_tail(payload, key, count_key, cap)
+    # Kept summaries, the latest round included, keep only a bounded head of their prose.
+    for entry in payload.get("prior_summaries") or ():
+        if not isinstance(entry, dict):
+            continue
+        for key, cap in _HARD_SUMMARY_PROSE.items():
+            _trim_fields(entry, {key}, cap)
+        for activity in entry.get("tool_activities") or ():
+            if isinstance(activity, dict):
+                _trim_fields(activity, {"preview"}, 160)
+    _mark_compacted_state(payload)
+    return omitted
+
+
 def _compact_payload(
     payload: Mapping[str, Any],
     *,
@@ -1363,7 +1786,8 @@ def _compact_payload(
     original = deepcopy(dict(payload))
     serialized = _json_text(original)
     before_chars = len(serialized)
-    before_tokens = estimate_tokens(serialized)
+    # Sized on the wire form of the user message (C4), the form the send gate measures.
+    before_tokens = estimate_message_content_tokens("user", serialized)
     result = PayloadCompactionResult(
         original,
         serialized,
@@ -1389,7 +1813,7 @@ def _compact_payload(
     def consider(candidate: dict[str, Any], strategy: str, *, omitted: int = 0) -> None:
         nonlocal result
         text = _json_text(candidate)
-        tokens = estimate_tokens(text)
+        tokens = estimate_message_content_tokens("user", text)
         if len(text) >= result.after_chars or tokens > result.after_tokens_est:
             return
         result = replace(
@@ -1405,18 +1829,40 @@ def _compact_payload(
             fits_budget=_fits(fixed_tokens + tokens, target_tokens),
         )
 
+    def digest(window: int) -> None:
+        candidate = deepcopy(result.payload)
+        digested = _digest_history(candidate, window)
+        consider(
+            candidate, f"history_digest_k{window}", omitted=result.omitted_items + digested
+        )
+
+    # Every step starts from the previous result and runs only while the payload is still
+    # over budget, so the ladder is monotonic and a payload that fits keeps its bytes.
     if needs_compaction():
         candidate = deepcopy(result.payload)
         _trim_history(candidate, 256 if aggressive else 768)
         consider(candidate, "tool_condense")
-    if needs_compaction():
-        candidate = deepcopy(result.payload)
-        omitted = _project_history(candidate, 6 if aggressive else 12)
-        consider(candidate, "turn_rollup", omitted=omitted)
     if aggressive and needs_compaction():
         candidate = deepcopy(result.payload)
         _trim_optional_prose(candidate)
         consider(candidate, "aggressive_trim", omitted=result.omitted_items)
+    # Long-run history next (C1-C3): the duplicate embedded findings and the bulk of
+    # summaries older than the recent window go before the turn rollup folds recent rounds.
+    first, *narrower = _DIGEST_WINDOWS
+    if needs_compaction():
+        digest(first)
+    if needs_compaction():
+        candidate = deepcopy(result.payload)
+        omitted = _project_history(candidate, 6 if aggressive else 12)
+        consider(candidate, "turn_rollup", omitted=result.omitted_items + omitted)
+    for window in narrower:  # C5: shrink the recent window step by step
+        if needs_compaction():
+            digest(window)
+    if needs_compaction():  # C6: fixed ceiling, fail-closed when even that does not fit
+        candidate = deepcopy(result.payload)
+        _digest_history(candidate, 0)  # idempotent; the ceiling applies to digested records
+        dropped = _hard_bound(candidate)
+        consider(candidate, "hard_bound", omitted=result.omitted_items + dropped)
     return result
 
 

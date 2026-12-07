@@ -23,6 +23,7 @@ from base_harness.config import LoopLimits
 from base_harness.context_compaction import (
     PayloadCompactionResult,
     compact_planner_payload,
+    estimate_message_content_tokens,
     estimate_tokens,
     input_token_budget,
 )
@@ -896,7 +897,7 @@ class Planner:
             return compact_planner_payload(
                 original_payload,
                 target_tokens=input_budget,
-                system_tokens=estimate_tokens(system_prompt),
+                system_tokens=estimate_message_content_tokens("system", system_prompt),
                 tool_tokens=estimate_tokens(json.dumps(schemas, ensure_ascii=False)),
                 aggressive=True,
                 mode="reactive",

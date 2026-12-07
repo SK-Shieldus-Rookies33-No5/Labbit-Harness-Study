@@ -31,6 +31,7 @@ from base_harness.context_compaction import (
     PayloadCompactionResult,
     compact_finalize_payload,
     compact_planner_payload,
+    estimate_message_content_tokens,
     estimate_tokens,
     input_token_budget,
     project_conversation,
@@ -1227,14 +1228,25 @@ def build_decision_messages(
     if input_budget is None:
         serialized = json.dumps(user_payload, ensure_ascii=False)
     else:
+        system_tokens = estimate_message_content_tokens("system", system_prompt)
+        tool_tokens = estimate_tokens(json.dumps(planner_schemas, ensure_ascii=False))
         projection = compact_planner_payload(
             user_payload,
             target_tokens=input_budget,
-            system_tokens=estimate_tokens(system_prompt),
-            tool_tokens=estimate_tokens(json.dumps(planner_schemas, ensure_ascii=False)),
+            system_tokens=system_tokens,
+            tool_tokens=tool_tokens,
             aggressive=False,
             mode="proactive",
         )
+        if not projection.fits_budget:
+            projection = compact_planner_payload(
+                user_payload,
+                target_tokens=input_budget,
+                system_tokens=system_tokens,
+                tool_tokens=tool_tokens,
+                aggressive=True,
+                mode="proactive",
+            )
         if not projection.fits_budget:
             raise PlannerError(_PLANNER_INPUT_TOO_LARGE)
         serialized = projection.serialized
@@ -1592,13 +1604,25 @@ def build_finalize_messages(
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
     else:
+        # The finalize request carries no tools; the send gate still counts their empty list.
+        system_tokens = estimate_message_content_tokens("system", system_prompt) + estimate_tokens(
+            json.dumps([])
+        )
         projection = compact_finalize_payload(
             payload,
             target_tokens=input_budget,
-            system_tokens=estimate_tokens(system_prompt),
+            system_tokens=system_tokens,
             aggressive=False,
             mode="proactive",
         )
+        if not projection.fits_budget:
+            projection = compact_finalize_payload(
+                payload,
+                target_tokens=input_budget,
+                system_tokens=system_tokens,
+                aggressive=True,
+                mode="proactive",
+            )
         if not projection.fits_budget:
             raise PlannerError(
                 "final synthesis input exceeds configured context window even after compaction"
@@ -1770,8 +1794,9 @@ def run_planner_conversation(
         if result.plan_changed:
             recovery.plan = result.plan
         if not result.fits_budget and compact_for_retry(schemas, budget):
-            # The initial payload was sized on its raw text, this request on its estimated
-            # wire form. An input that fits the first and not the second is reduced here,
+            # The initial payload is sized on the wire form of its own message; a model whose
+            # own byte estimate is larger can still find the request over budget. Such an
+            # input is reduced here,
             # before anything is sent: no model step is charged and no reactive compaction
             # is counted. compact_for_retry runs at most once per request.
             result = project(schemas, budget, "proactive")
