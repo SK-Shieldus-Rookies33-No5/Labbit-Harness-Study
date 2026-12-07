@@ -38,9 +38,9 @@
   "planner_provider_file": "../providers/openai-gpt-6.2-sol.json",
   "worker_provider_file": "../providers/openai-gpt-6.2-sol.json",
   "worker_profile_provider_files": {
-    "bola_idor": "../providers/openai-gpt-6.2-sol.json",
-    "pentest_oracle": "../providers/openai-gpt-6.2-sol.json",
-    "sqli_proof": "../providers/openai-gpt-6.2-sol.json"
+    "group:recon_auth": "../providers/openai-gpt-6.2-sol.json",
+    "group:machine_oracle": "../providers/openai-gpt-6.2-sol.json",
+    "group:authz_logic": "../providers/openai-gpt-6.2-sol.json"
   },
   "judge_provider_file": "../providers/openai-gpt-6.2-sol.json",
   "checklist_pdf": "../docs/Labbit점검기준표.pdf",

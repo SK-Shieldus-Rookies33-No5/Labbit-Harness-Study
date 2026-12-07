@@ -38,9 +38,9 @@
   "planner_provider_file": "../providers/basalt-qwen4.json",
   "worker_provider_file": "../providers/basalt-qwen4.json",
   "worker_profile_provider_files": {
-    "bola_idor": "../providers/basalt-qwen4.json",
-    "pentest_oracle": "../providers/basalt-qwen4.json",
-    "sqli_proof": "../providers/basalt-qwen4.json"
+    "group:recon_auth": "../providers/basalt-qwen4.json",
+    "group:machine_oracle": "../providers/basalt-qwen4.json",
+    "group:authz_logic": "../providers/basalt-qwen4.json"
   },
   "judge_provider_file": "../providers/basalt-qwen4.json",
   "checklist_pdf": "../docs/Labbit점검기준표.pdf",
