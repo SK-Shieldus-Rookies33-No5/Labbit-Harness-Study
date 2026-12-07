@@ -9,6 +9,7 @@
     "read_file",
     "discover_endpoints",
     "api_inventory",
+    "run_api_inventory",
     "record_discovery",
     "report_finding",
     "prepare_e2e_body",

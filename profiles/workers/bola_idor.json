@@ -21,6 +21,7 @@
     "bola_seed_inquiry_list",
     "bola_pin_inquiry_family",
     "api_inventory",
+    "run_api_inventory",
     "bola_find_candidates",
     "bola_register_inventory",
     "bola_plan",

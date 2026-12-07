@@ -38,6 +38,7 @@ from .common.api_checks import (
     api_verify_response_fields_tool,
 )
 from .common.api_inventory import api_inventory_tool
+from .common.run_api_inventory import run_api_inventory_tool
 from .common.api_lifecycle import api_verify_lifecycle_tool
 from .common.auth_handoff import auth_context_handoff_tool
 from .common.browser_login import browser_login_tool
@@ -106,6 +107,7 @@ __all__ = [
     "browser_login_tool",
     "prepare_e2e_body_tool",
     "api_inventory_tool",
+    "run_api_inventory_tool",
     "api_verify_public_access_tool",
     "api_verify_field_rule_tool",
     "api_verify_rate_limit_tool",
@@ -310,6 +312,7 @@ def default_tools(
         ),
         file_download_verify_tool(store, file_download_case, download_plans, download_coverage),
         api_inventory_tool(store),
+        run_api_inventory_tool(store),
         api_verify_public_access_tool(store),
         api_verify_field_rule_tool(store),
         api_verify_rate_limit_tool(store),
