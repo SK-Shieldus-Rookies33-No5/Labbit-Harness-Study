@@ -1581,12 +1581,20 @@ _EMPTY_COLLECTION_KEYS = frozenset({
 })
 
 
+_EMPTY_ENVELOPE_META_KEYS = frozenset({
+    "page", "meta", "metadata", "pagination", "paging", "pageable", "pageinfo", "page_info",
+    "links", "_links", "sort", "cursor",
+})
+
+
 def _empty_collection_baseline(record: dict[str, Any]) -> bool:
     """True when the baseline is an empty JSON list or an envelope whose collection is empty.
 
     A detail object that merely carries an empty metadata list (`{"id": 1, "tags": []}`)
     is not an empty collection: a dict qualifies only when a known collection key holds an
-    empty list and no other list or nested object carries payload.
+    empty list and no other list or nested object carries payload. Pagination/meta objects
+    (`{"items": [], "page": {"size": 10, "total": 0}}`) stay part of an empty envelope as
+    long as they hold no non-empty list.
     """
     body = (record.get("response") or {}).get("body")
     text = body.get("text", "") if isinstance(body, dict) else ""
@@ -1604,9 +1612,22 @@ def _empty_collection_baseline(record: dict[str, Any]) -> bool:
             for key, value in parsed.items()
         ):
             return False
-        return not any(
-            isinstance(value, (list, dict)) and value for value in parsed.values()
-        )
+        for key, value in parsed.items():
+            if isinstance(value, list) and value:
+                return False
+            if isinstance(value, dict) and value and (
+                key.lower() not in _EMPTY_ENVELOPE_META_KEYS or _holds_nonempty_list(value)
+            ):
+                return False
+        return True
+    return False
+
+
+def _holds_nonempty_list(value: Any) -> bool:
+    if isinstance(value, list):
+        return bool(value)
+    if isinstance(value, dict):
+        return any(_holds_nonempty_list(item) for item in value.values())
     return False
 
 

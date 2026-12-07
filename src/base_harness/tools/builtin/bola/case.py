@@ -1141,8 +1141,9 @@ def _digest_payload_observed(record: dict, args: dict[str, Any]) -> bool:
     """Whether a body_digest baseline carries object data beyond echoing its own request.
 
     Non-JSON bodies (files) are compared by digest only. A JSON body must hold at least one
-    non-empty scalar that is not the requested URL, path, path segment or object identifier;
-    an empty object/collection or a bare echo of the request cannot show whose object it is.
+    non-empty scalar that is not the requested URL, path, path segment or object identifier,
+    not a trivial status value, and not under a status/meta/pagination envelope key; an
+    empty object/collection, a static envelope or a bare echo cannot show whose object it is.
     """
     text = record["response"]["body"]["text"]
     try:
@@ -1161,15 +1162,33 @@ def _digest_payload_observed(record: dict, args: dict[str, Any]) -> bool:
     return _json_has_payload(document, echoes)
 
 
+# Envelope keys whose values describe the response or the request, not the object read.
+_DIGEST_ENVELOPE_KEYS = frozenset({
+    "status", "code", "message", "msg", "result", "success", "ok", "error", "errors",
+    "detail", "path", "url", "uri", "href", "self", "method", "timestamp", "time",
+    "request_id", "requestid", "trace_id", "traceid", "meta", "metadata", "page",
+    "pagination", "paging", "links", "_links", "size", "total", "count", "offset",
+    "limit", "version",
+})
+# Scalars a static envelope returns whatever object was addressed.
+_DIGEST_TRIVIAL_VALUES = frozenset({
+    "ok", "success", "succeeded", "true", "false", "null", "none", "0", "200", "done",
+})
+
+
 def _json_has_payload(value: Any, echoes: set[str]) -> bool:
     if isinstance(value, dict):
-        return any(_json_has_payload(item, echoes) for item in value.values())
+        return any(
+            _json_has_payload(item, echoes)
+            for key, item in value.items()
+            if str(key).strip().lower() not in _DIGEST_ENVELOPE_KEYS
+        )
     if isinstance(value, list):
         return any(_json_has_payload(item, echoes) for item in value)
     if value is None or isinstance(value, bool):
         return False
     text = str(value).strip()
-    return bool(text) and text not in echoes
+    return bool(text) and text not in echoes and text.lower() not in _DIGEST_TRIVIAL_VALUES
 
 
 def _same_body(owner: dict, cross: dict) -> bool:

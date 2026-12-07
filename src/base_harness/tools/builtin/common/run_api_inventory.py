@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from base_harness.redaction import mask_text, mask_url
 from base_harness.tools.transactions import TransactionStore
@@ -27,6 +27,9 @@ from .endpoints import _candidates
 
 _PAGE_SIZE = 500
 _MAX_SCAN_ENTRIES = 5000
+_ORIGIN_WITHHELD = (
+    "run_api_inventory withheld: the origin could not be verified free of run secrets"
+)
 
 
 class _RunRecords:
@@ -144,18 +147,23 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
     snapshot_cache: dict[tuple[str, str, int, str, int], dict[str, Any]] = {}
 
     def releasable(context: ToolContext, value: str) -> bool:
-        """Re-check one emitted string against the live run secret index."""
-        return store.candidate_contains_run_secret(context.run_id, value) is False
+        """Re-check one emitted string, raw and %/+-decoded, against the live run secret index."""
+        return all(
+            store.candidate_contains_run_secret(context.run_id, form) is False
+            for form in dict.fromkeys((value, unquote(value), unquote_plus(value)))
+        )
 
     def script_releasable(context: ToolContext, url: str) -> bool:
         parts = urlsplit(url)
-        decoded = unquote(parts.path) + ("?" + unquote(parts.query) if parts.query else "")
-        return releasable(context, url) and releasable(context, decoded)
+        raw = parts.path + ("?" + parts.query if parts.query else "")
+        return releasable(context, url) and releasable(context, raw)
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         origin = _origin(args["origin"])
         if origin is None:
             return ToolOutput("Expected a bare HTTP(S) origin", is_error=True)
+        if not releasable(context, origin):
+            return ToolOutput(_ORIGIN_WITHHELD, is_error=True)
         path_prefix = str(args.get("path_prefix") or "").strip()
         method_filter = str(args.get("method") or "").strip().upper()
         unvisited_only = bool(args.get("unvisited_only", False))
@@ -217,10 +225,7 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 url = _safe_endpoint(raw, base, origin, set())
                 if url is None:
                     return None
-                contains_secret = store.candidate_contains_run_secret(
-                    context.run_id, unquote(urlsplit(url).path)
-                )
-                return url if contains_secret is False else None
+                return url if releasable(context, urlsplit(url).path) else None
 
             def safe_script(raw: str, base: str) -> str | None:
                 if safe_url(raw, base) is None:
@@ -231,8 +236,8 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 parts = urlsplit(url)
                 if "%" in parts.query:
                     return None
-                decoded = unquote(parts.path) + ("?" + unquote(parts.query) if parts.query else "")
-                return url if store.candidate_contains_run_secret(context.run_id, decoded) is False else None
+                raw_target = parts.path + ("?" + parts.query if parts.query else "")
+                return url if releasable(context, raw_target) else None
 
             def add_endpoint(
                 method: str,
@@ -271,8 +276,7 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                     for name in parameter_names(resolved_full):
                         if (
                             mask_text(name) == name
-                            and store.candidate_contains_run_secret(context.run_id, name)
-                            is False
+                            and releasable(context, name)
                         ):
                             item["query_params"].add(name)
 
@@ -387,7 +391,7 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
         all_endpoints = []
         secret_withheld = 0
         for item in cached["all_endpoints"]:
-            if not releasable(context, unquote(item["path"])):
+            if not releasable(context, item["path"]) or not releasable(context, item["method"]):
                 secret_withheld += 1
                 continue
             params = [name for name in item["query_params"] if releasable(context, name)]
@@ -412,6 +416,9 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
             )
         if secret_withheld:
             issues.append(f"{secret_withheld} candidate(s) withheld by the run secret index")
+
+        if not releasable(context, cached["origin"]):
+            return ToolOutput(_ORIGIN_WITHHELD, is_error=True)
 
         filtered = all_endpoints
         if path_prefix:

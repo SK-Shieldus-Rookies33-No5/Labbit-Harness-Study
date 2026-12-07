@@ -822,3 +822,38 @@ def test_body_digest_substantive_json_and_file_bodies_still_attest(cross, expect
         cross, lambda oid: f"%PDF-1.4 statement for {OWNERS[oid]}".encode()
     )).finding()
     assert outcome(file_body) == expected
+
+
+@pytest.mark.parametrize("cross", [200, 403])
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        lambda oid: {"status": "ok", "items": [], "path": f"/api/accounts/{oid}"},
+        lambda oid: {"success": True, "code": 200, "data": [], "id": oid},
+        lambda oid: {"result": "success", "meta": {"requestId": f"r-{oid}"}, "items": []},
+        lambda oid: {"status": "OK", "message": "done", "content": {}, "url": oid},
+    ],
+)
+def test_body_digest_static_envelope_with_empty_collection_stays_review(cross, envelope):
+    finding = _digest_case(
+        _BodyBank(cross, lambda oid: json.dumps(envelope(oid)).encode())
+    ).finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "OBJECT_PAYLOAD_UNOBSERVED"
+
+
+@pytest.mark.parametrize(
+    ("cross", "expected"),
+    [
+        (200, ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")),
+        (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    ],
+)
+def test_body_digest_envelope_with_object_data_still_attests(cross, expected):
+    def body(oid: str) -> bytes:
+        return json.dumps({
+            "status": "ok", "path": f"/api/accounts/{oid}",
+            "items": [{"memo": f"statement for {OWNERS[oid]}", "amount": 1500}],
+        }).encode()
+
+    assert outcome(_digest_case(_BodyBank(cross, body)).finding()) == expected

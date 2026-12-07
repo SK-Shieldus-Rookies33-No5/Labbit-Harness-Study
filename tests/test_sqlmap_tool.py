@@ -1224,6 +1224,11 @@ def test_path_segment_scan_is_confined_to_the_uri_place(tmp_path):
         ('{"items": [], "related": [{"id": 2}]}', False),
         ('{"items": [], "owner": {"id": 2, "name": "kim"}}', False),
         ('{"items":[{"id":1}]}', False),
+        ('{"items": [], "page": {"size": 10, "total": 0}}', True),
+        ('{"items": [], "meta": {"total": 0, "links": {"self": "/api/x"}}}', True),
+        ('{"results": [], "pagination": {"page": 1, "per_page": 20}}', True),
+        ('{"items": [], "meta": {"related": [1]}}', False),
+        ('{"id": 1, "name": "kim", "tags": [], "meta": {"v": 1}}', False),
     ],
 )
 def test_empty_collection_baseline_requires_known_collection_key(text, empty):

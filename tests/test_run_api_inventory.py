@@ -318,3 +318,61 @@ def test_scan_cap_is_reported_as_scan_truncated(tmp_path: Path, monkeypatch):
         assert exact["summary"]["scanned_transactions"] == 3
     finally:
         traffic.close()
+
+
+# ------------------------------------- gpt-6.2-sol review: decoded forms, method and origin
+
+
+def test_plus_encoded_secret_never_survives_in_script_lists():
+    store = TransactionStore()
+    store.bind_worker("worker-1", "run-1", "recon")
+    secret = "alpha beta7x9"
+    store.add("worker-1", _record(
+        "tx-html", "worker-1", "https://bank.example/",
+        '<script src="/assets/app.js?v=alpha+beta7x9"></script>'
+        '<script src="/assets/alpha+beta7x9.js"></script>'
+        '<script src="/assets/main.js"></script>',
+        content_type="text/html",
+    ))
+    store.add("worker-1", _record(
+        "tx-js", "worker-1", "https://bank.example/assets/alpha+beta7x9.js",
+        'fetch("/api/accounts", {method: "GET"});', content_type="application/javascript",
+    ))
+    store.register_run_secrets("worker-1", secret)
+    out = run_api_inventory_tool(store).handler(
+        {"origin": "https://bank.example"}, ToolContext("worker-1", "c1"),
+    ).content
+    assert "beta7x9" not in out
+    data = json.loads(out)
+    assert data["unfetched_scripts"] == ["https://bank.example/assets/main.js"]
+    assert data["cached_scripts"] == []
+
+
+def test_secret_in_observed_method_is_withheld():
+    store = TransactionStore()
+    store.bind_worker("worker-1", "run-1", "recon")
+    store.add("worker-1", _record(
+        "tx-1", "worker-1", "https://bank.example/api/x", "{}", method="PURGEQ7XZ"))
+    store.add("worker-1", _record("tx-2", "worker-1", "https://bank.example/api/y", "{}"))
+    tool = run_api_inventory_tool(store)
+    first = tool.handler({"origin": "https://bank.example"}, ToolContext("worker-1", "c1"))
+    assert "PURGEQ7XZ" in first.content
+    store.register_run_secrets("worker-1", "PURGEQ7XZ")
+    out = tool.handler({"origin": "https://bank.example"}, ToolContext("worker-1", "c2")).content
+    assert "PURGEQ7XZ" not in out
+    assert [(e["method"], e["path"]) for e in json.loads(out)["endpoints"]] == [("GET", "/api/y")]
+
+
+def test_origin_matching_a_run_secret_is_never_echoed():
+    store = TransactionStore()
+    store.bind_worker("worker-1", "run-1", "recon")
+    store.add("worker-1", _record(
+        "tx-1", "worker-1", "https://hostsecret91.example/api/x", "{}"))
+    tool = run_api_inventory_tool(store)
+    allowed = tool.handler(
+        {"origin": "https://hostsecret91.example"}, ToolContext("worker-1", "c1"))
+    assert not allowed.is_error
+    store.register_run_secrets("worker-1", "hostsecret91")
+    out = tool.handler({"origin": "https://hostsecret91.example"}, ToolContext("worker-1", "c2"))
+    assert out.is_error
+    assert "hostsecret91" not in out.content

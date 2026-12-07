@@ -1254,8 +1254,9 @@ def _planner_discovered_assets(assets: Sequence[str]) -> tuple[list[str], bool]:
             continue
         try:
             parsed = urlsplit(raw)
+            parsed.port  # noqa: B018 - raises ValueError for an invalid port
         except ValueError:
-            # Malformed URL (e.g. "https://[") is dropped from the projection, not raised.
+            # Malformed URL ("https://[", "http://h:99999/") is dropped, not raised or kept.
             omitted = True
             continue
         if parsed.scheme in {"http", "https"} and parsed.netloc:

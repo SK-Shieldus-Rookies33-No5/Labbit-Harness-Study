@@ -629,3 +629,13 @@ def test_projection_skips_malformed_discovered_asset_url():
     data, omitted = _project_summary(summary)
     assert data["discovered_assets"] == ["https://bank.example/api/a"]
     assert omitted is True
+
+
+@pytest.mark.parametrize(
+    "bad", ["http://example.com:99999/a", "http://example.com:abc/a", "https://[::1/a"],
+)
+def test_projection_skips_discovered_asset_with_invalid_port(bad):
+    summary = _summary(discovered_assets=(bad, "https://bank.example/api/a"))
+    data, omitted = _project_summary(summary)
+    assert data["discovered_assets"] == ["https://bank.example/api/a"]
+    assert omitted is True
