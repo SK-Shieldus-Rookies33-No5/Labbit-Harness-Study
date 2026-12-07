@@ -704,18 +704,28 @@ def test_group_file_missing_required_key_fails(roots: tuple[Path, Path], tmp_pat
         worker_profiles.load_snapshot()
 
 
-def test_group_provider_defaults_expand_and_leaf_keys_win() -> None:
+def test_group_provider_defaults_expand_and_leaf_keys_win(
+    roots: tuple[Path, Path], tmp_path: Path
+) -> None:
+    # Isolated catalog: exact member sets cannot drift when the repository adds leaves.
+    profiles, _ = roots
+    write_group(tmp_path, "oracle_grp")
+    write_group(tmp_path, "other_grp")
+    for leaf in ("leaf_a", "leaf_b", "leaf_c"):
+        write_profile(profiles, leaf, group="oracle_grp")
+    write_profile(profiles, "outsider", group="other_grp")
+    write_profile(profiles, "general")
     snapshot = worker_profiles.load_snapshot()
-    declared = {"group:machine_oracle": "oracle.json", "sqli_proof": "sqli.json"}
+    declared = {"group:oracle_grp": "oracle.json", "leaf_b": "leaf_b.json"}
     assert worker_profiles.expand_group_provider_files(declared, snapshot, None) == {
-        "pentest_oracle": "oracle.json",
-        "file_download_proof": "oracle.json",
-        "sqli_proof": "sqli.json",
+        "leaf_a": "oracle.json",
+        "leaf_b": "leaf_b.json",
+        "leaf_c": "oracle.json",
     }
     # Only selected leaves receive the group default.
-    selected = ("general", "sqli_proof", "file_download_proof")
+    selected = ("general", "leaf_a", "leaf_b", "outsider")
     assert worker_profiles.expand_group_provider_files(declared, snapshot, selected) == {
-        "file_download_proof": "oracle.json", "sqli_proof": "sqli.json",
+        "leaf_a": "oracle.json", "leaf_b": "leaf_b.json",
     }
     with pytest.raises(ValueError, match="unknown worker group 'nope'"):
         worker_profiles.expand_group_provider_files({"group:nope": "x"}, snapshot, None)

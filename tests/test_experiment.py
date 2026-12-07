@@ -1878,10 +1878,16 @@ def test_group_provider_key_routes_selected_leaves_and_leaf_key_wins(tmp_path):
 
 
 def test_group_provider_key_without_selection_covers_every_group_leaf(tmp_path):
+    from base_harness import worker_profiles
+
     cfg = _profile_cfg(tmp_path, {"group:evidence_review": "review.json"})
-    assert sorted(cfg.worker_profile_provider_files) == [
+    # Live catalog: the expansion is exactly the group's current members (read from the same
+    # snapshot), and the shipped baseline members are a subset, so adding a leaf stays green.
+    members = worker_profiles.load_snapshot().group_members("evidence_review")
+    assert set(cfg.worker_profile_provider_files) == set(members)
+    assert {
         "capture_graph_review", "document_comparison", "document_summary", "sqli_exposure",
-    ]
+    } <= set(cfg.worker_profile_provider_files)
     assert set(cfg.worker_profile_provider_files.values()) == {(tmp_path / "review.json").resolve()}
     # Without a group key the leaf map is the declaration itself (no group bookkeeping).
     plain = _profile_cfg(tmp_path, {"sqli_proof": "p.json"}, name="plain.json")
