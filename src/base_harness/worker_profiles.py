@@ -545,8 +545,8 @@ def expand_group_provider_files(
 
     A `group:<id>` value is the default for every selected leaf of that group (every leaf of
     the group when `selected` is None); an explicit leaf key always wins. Raises ValueError
-    for an unknown group id. Leaf keys pass through unchanged (unknown leaves are reported by
-    the existing run-time check).
+    for an unknown group id or a group with no active members. Leaf keys pass through
+    unchanged (unknown leaves are reported by the existing run-time check).
     """
     chosen = None if selected is None else set(selected)
     leaves: dict[str, Any] = {}
@@ -559,9 +559,12 @@ def expand_group_provider_files(
         if group_id not in snapshot.groups:
             known = ", ".join(sorted(snapshot.groups)) or "none"
             raise ValueError(f"unknown worker group {group_id!r}; known: {known}")
-        for leaf in snapshot.group_members(group_id):
-            if chosen is None or leaf in chosen:
-                defaults[leaf] = value
+        members = [
+            leaf for leaf in snapshot.group_members(group_id) if chosen is None or leaf in chosen
+        ]
+        if not members:
+            raise ValueError(f"{key}: has no active members in worker_profiles")
+        defaults.update(dict.fromkeys(members, value))
     return {**defaults, **leaves}
 
 

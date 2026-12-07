@@ -1948,6 +1948,23 @@ def isolated_groups(tmp_path, monkeypatch):
     return root
 
 
+@pytest.mark.parametrize(
+    ("group", "selection"),
+    [
+        ("machine_oracle", {"worker_profiles": ["general"]}),
+        ("machine_oracle", {"worker_profiles": ["group:recon_auth", "group:authz_logic"]}),
+        ("empty_grp", {}),
+    ],
+    ids=["leaf-selection", "group-selection", "empty-group-without-selection"],
+)
+def test_group_provider_key_requires_an_active_member(tmp_path, isolated_groups, group, selection):
+    with pytest.raises(
+        ExperimentError,
+        match=rf"\$\.worker_profile_provider_files: group:{group}: has no active members",
+    ):
+        _profile_cfg(tmp_path, {f"group:{group}": "provider.json"}, **selection)
+
+
 def test_group_worker_profiles_expand_and_round_trip_declared(tmp_path, isolated_groups):
     cfg = load_experiment(write(tmp_path, mutated(
         worker_profiles=_BANK_GROUP_SELECTION, planner_guidance=["bola", "sqli"],

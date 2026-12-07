@@ -1560,7 +1560,10 @@ def _expand_group_provider_files(
         if group_id != key and group_id not in snapshot.groups:
             known = ", ".join(sorted(snapshot.groups)) or "none"
             raise r.fail(f"{path}.{key}", f"unknown worker group {group_id!r}; known: {known}")
-    expanded = expand_group_provider_files(declared, snapshot, selected)
+    try:
+        expanded = expand_group_provider_files(declared, snapshot, selected)
+    except ValueError as exc:
+        raise r.fail(path, str(exc)) from None
     return MappingProxyType(dict(sorted(expanded.items())))
 
 

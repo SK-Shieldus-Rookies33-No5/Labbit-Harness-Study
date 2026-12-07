@@ -750,6 +750,22 @@ def _selector_catalog(tmp_path: Path, profiles: Path) -> worker_profiles.Capabil
     return worker_profiles.load_snapshot()
 
 
+@pytest.mark.parametrize(
+    ("group", "selected"),
+    [("machine_oracle", ("general", "bola_idor")), ("empty_grp", None)],
+    ids=["unselected-group", "empty-group-without-selection"],
+)
+def test_group_provider_route_requires_an_active_member(
+    roots: tuple[Path, Path], tmp_path: Path, group: str, selected: tuple[str, ...] | None
+) -> None:
+    profiles, _ = roots
+    snapshot = _selector_catalog(tmp_path, profiles)
+    with pytest.raises(ValueError, match=rf"group:{group}: has no active members"):
+        worker_profiles.expand_group_provider_files(
+            {f"group:{group}": "provider.json"}, snapshot, selected
+        )
+
+
 def test_group_selectors_expand_to_leaves_in_catalog_order(
     roots: tuple[Path, Path], tmp_path: Path
 ) -> None:
