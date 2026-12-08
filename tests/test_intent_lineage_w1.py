@@ -952,7 +952,8 @@ def test_t1_7_rejection_table_and_allow_control():
         fx.private_record(round_index=5, entry_seq=2, intent_id="r5_private",
                           worker_run_id="w-doc"),
     )
-    not_clean_summary = replace(fx.R3_SUMMARY, intent_id="r5_failed", tool_error_count=1)
+    not_clean_summary = replace(fx.R3_SUMMARY, intent_id="r5_failed", round_index=5,
+                                worker_run_id="w-5fail", tool_error_count=1)
     failed = ic.build_record(
         root_run_id=RUN, round_index=5, entry_seq=3, attempt=1,
         task=fx._task("r5_failed", "f", fx.SEARCH), summary=not_clean_summary,
@@ -988,12 +989,13 @@ def test_t1_7_rejection_table_and_allow_control():
 def test_t1_8_private_producers_and_consumers():
     reporter = fx.private_record(round_index=5, entry_seq=2, intent_id="p_audit",
                                  profile_id="reporting_audit", worker_run_id="w-aud")
+    inputs_summary = replace(fx.R3_SUMMARY, intent_id="p_inputs", round_index=5,
+                             worker_run_id="w-in")
     with_inputs = build_entry_record(
         root_run_id=RUN, round_index=5, entry_seq=3, attempt=1,
         task=replace(fx._task("p_inputs", "x", fx.SEARCH), inputs=("doc1",)),
-        skip_kind=SkipKind.NONE, reason_code="", summary=replace(
-            fx.R3_SUMMARY, intent_id="p_inputs", worker_run_id="w-in"),
-        artifact=fx.artifact_for(fx.R3_SUMMARY), vulnerabilities=(),
+        skip_kind=SkipKind.NONE, reason_code="", summary=inputs_summary,
+        artifact=fx.artifact_for(inputs_summary), vulnerabilities=(),
         assurance_policy_present=True)
     x, h, *_ = fx.issue((*fx.round6_records(), reporter, with_inputs), for_round=6)
     assert _disclose(x, h, "p_audit").rejection is RejectionCode.PRODUCER_PRIVATE
@@ -1280,6 +1282,15 @@ def test_t1_14_intent_context_imports_no_persistence():
 # =========================================================================== T1-15
 
 
+RUN_PLAN_EXPORT_HUNK = [
+    "+        # Like to_jsonable: additive opt-in fields stay out of the export at their default, so",  # noqa: E501
+    "+        # a loaded plan still round-trips through this module's unchanged parser.",
+    "+        for item in dataclasses.fields(self.constraints):",
+    "+            if item.metadata.get(\"omit_default\") and c.get(item.name, item) == item.default:",  # noqa: E501
+    "+                c.pop(item.name)",
+]
+
+
 def test_t1_15_flag_exists_but_no_input_parser_knows_it():
     with pytest.raises(ValueError, match="context_mode must be one of legacy, intent_lineage"):
         RunConstraints(context_mode="x")
@@ -1288,9 +1299,16 @@ def test_t1_15_flag_exists_but_no_input_parser_knows_it():
     import subprocess
 
     diff = subprocess.run(
-        ["git", "diff", "--quiet", fx.BASE_COMMIT, "--", "src/base_harness/run_plan.py",
-         "src/base_harness/server/api.py"], cwd=ROOT)
+        ["git", "diff", "--quiet", fx.BASE_COMMIT, "--", "src/base_harness/server/api.py"],
+        cwd=ROOT)
     assert diff.returncode == 0
+    # run_plan.py: the parser is untouched; the one W1 change (review finding 1) is the export
+    # honouring omit_default metadata, so a loaded plan round-trips. Nothing else may differ.
+    changed = subprocess.run(
+        ["git", "diff", "-U0", fx.BASE_COMMIT, "--", "src/base_harness/run_plan.py"],
+        cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+    body = [line for line in changed if line[:1] in "+-" and line[:3] not in ("+++", "---")]
+    assert body == RUN_PLAN_EXPORT_HUNK
     for path in ("run_plan.py", "server/api.py"):
         assert "context_mode" not in (SRC / path).read_text()
 
@@ -1439,3 +1457,586 @@ def test_t1_16_reference_matrix_examples_of_section_6_4():
     folds = [r for r in result if r.get("fold")]
     assert (len(plain), len(folds), sum(f["count"] for f in folds), omitted) == (130, 20, 65, 5)
     assert (folds[-1]["verdict"], folds[-1]["profile"]) == ("PASS", "sqli_proof")
+
+
+
+# =========================================================================== Wave 1 review
+# Regression tests for the 12 findings of Astra's adversarial Wave 1 review of a5b293a. Each
+# rejection is paired with an allow control; each repro was observed failing before the fix.
+
+
+def _baseline_fields(class_name: str) -> set[str]:
+    """Field names of a types.py dataclass at the entry-gate commit (from git, not from code)."""
+    import ast
+    import subprocess
+
+    source = subprocess.run(
+        ["git", "show", f"{fx.BASE_COMMIT}:src/base_harness/types.py"], cwd=ROOT,
+        capture_output=True, text=True, check=True).stdout
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            return {item.target.id for item in node.body if isinstance(item, ast.AnnAssign)}
+    raise AssertionError(class_name)
+
+
+@pytest.mark.parametrize("name", ["bank-full-checklist-gpt-6-2-sol-oracle",
+                                  "bank-full-checklist-basalt-qwen4-oracle"])
+def test_review_f1_checked_in_experiment_export_round_trips(tmp_path, name):
+    import copy
+
+    from base_harness.run_plan import ExperimentError, load_experiment
+
+    cfg = load_experiment(ROOT / "experiments" / f"{name}.json")
+    doc = cfg.to_dict()
+    assert "context_mode" not in doc["budgets"]
+    # Baseline-key control: every exported budget key is a RunConstraints field of 298520b.
+    assert set(doc["budgets"]) <= _baseline_fields("RunConstraints")
+    path = tmp_path / "exported.json"
+    path.write_text(json.dumps(doc))
+    assert load_experiment(path).to_dict() == doc                  # load -> to_dict -> load
+    # The parser gate stays closed: the same document naming the key is still rejected.
+    gated = copy.deepcopy(doc)
+    gated["budgets"]["context_mode"] = CONTEXT_MODE_LEGACY
+    path.write_text(json.dumps(gated))
+    with pytest.raises(ExperimentError):
+        load_experiment(path)
+    # An opt-in value is not dropped silently by the export.
+    lineage = replace(cfg, constraints=replace(cfg.constraints, context_mode=LINEAGE))
+    assert lineage.to_dict()["budgets"]["context_mode"] == LINEAGE
+    errors = replace(cfg, constraints=replace(cfg.constraints, max_consecutive_planner_errors=2))
+    assert errors.to_dict()["budgets"]["max_consecutive_planner_errors"] == 2
+
+
+def _r5_kwargs(**changes):
+    base = dict(root_run_id=RUN, round_index=5, entry_seq=0, attempt=1,
+                task=fx.R5_PARAMS_LINEAGE, vulnerabilities=(), assurance_policy_present=True)
+    base.update(changes)
+    return base
+
+
+def test_review_f2_source_objects_must_name_one_attempt():
+    errored = replace(fx.R5_SUMMARY, error="worker crashed", stop_reason=StopReason.MODEL_ERROR)
+    foreign_clean = fx.artifact_for(fx.R3_SUMMARY, ("call_4",))      # round 3, w-77aa, clean
+    assert ic.artifact_clean(foreign_clean)
+    store = IntentContextStore(RUN, POLICY_1, True)
+    bad = {
+        "foreign artifact": dict(summary=errored, artifact=foreign_clean),
+        "artifact of another worker": dict(
+            summary=fx.R5_SUMMARY,
+            artifact=replace(fx.artifact_for(fx.R5_SUMMARY), worker_run_id="w-other")),
+        "artifact summary of another attempt": dict(
+            summary=fx.R5_SUMMARY,
+            artifact=replace(fx.artifact_for(fx.R5_SUMMARY),
+                             summary=replace(fx.R5_SUMMARY, round_index=4))),
+        "summary of another round": dict(
+            summary=replace(fx.R5_SUMMARY, round_index=4),
+            artifact=fx.artifact_for(replace(fx.R5_SUMMARY, round_index=4))),
+        "summary of another intent": dict(
+            summary=replace(fx.R5_SUMMARY, intent_id="r5_export"),
+            artifact=fx.artifact_for(fx.R5_SUMMARY)),
+    }
+    for case, sources in bad.items():
+        with pytest.raises(LineageContractError):
+            ic.build_record(**_r5_kwargs(**sources))
+        with pytest.raises(LineageContractError):
+            build_entry_record(**_r5_kwargs(skip_kind=SkipKind.NONE, reason_code="", **sources))
+        assert len(store) == 0, case
+    private_task = replace(fx.R5_PARAMS_LINEAGE, inputs=("doc1",))
+    with pytest.raises(LineageContractError):
+        build_entry_record(**_r5_kwargs(task=private_task, skip_kind=SkipKind.NONE,
+                                        reason_code="", summary=errored, artifact=foreign_clean))
+    with pytest.raises(LineageContractError):   # a skipped attempt carries no worker sources
+        build_entry_record(**_r5_kwargs(skip_kind=SkipKind.UNSTARTED, reason_code="budget",
+                                        summary=fx.R5_SUMMARY, artifact=None))
+    # Allow control: the attempt's own artifact; selectors are its own keys under its worker.
+    own = ic.build_record(**_r5_kwargs(summary=fx.R5_SUMMARY,
+                                       artifact=fx.artifact_for(fx.R5_SUMMARY, ("call_17",))))
+    assert own.visibility is Visibility.SHAREABLE and own.error_code == ""
+    assert {(p.owner_worker_run_id, p.reference_id) for p in own.pointers
+            if p.reference_kind is ReferenceKind.TRANSACTION} == {("w-9f0c", "call_17")}
+    # An engine-enriched summary that reports an error is not clean, whatever the artifact says.
+    enriched = ic.build_record(**_r5_kwargs(summary=replace(fx.R5_SUMMARY, error="late"),
+                                            artifact=fx.artifact_for(fx.R5_SUMMARY)))
+    assert (enriched.visibility, enriched.card.clean, enriched.error_code) == (
+        Visibility.NOT_CLEAN, False, "error")
+    x, h, *_ = fx.issue((fx.round6_records()[0], enriched), for_round=6)
+    assert _disclose(x, h, "r5_params_notices").rejection is RejectionCode.PRODUCER_NOT_CLEAN
+    assert _disclose(x, h, "r3_recon_notices").view is not None
+    with pytest.raises(LineageContractError, match="no error code"):
+        replace(own, error_code="error")
+
+
+def _labelled(intent_id="r4_probe"):
+    return fx.synthetic_record(4, 0, intent_id=intent_id)   # label "work r4_probe"
+
+
+def test_review_f3_projection_is_bound_to_the_run_and_rechecked_at_issue():
+    record = _labelled()
+    other_run = fx.FakeLineageHost(run_id="run-other").exclusion_state("run-other")
+    store = IntentContextStore(RUN, POLICY_1, True)
+    with pytest.raises(LineageFault) as caught:
+        ic.reproject(record, other_run)
+    assert caught.value.fault is SnapshotFault.EXCLUSION
+    with pytest.raises(LineageFault):
+        ic.append_projected(store, (record,), other_run)
+    with pytest.raises(LineageFault):
+        store.issue_round_input(for_round=5, exclusion=other_run, accounts=None)
+    assert len(store) == 0
+
+    host = fx.FakeLineageHost(context_ids={"work r4"})
+    real = host.exclusion_state(RUN)
+    # A same-run state with the same epoch values that excludes nothing (a substitution).
+    forged = ExclusionState(RUN, real.epoch, frozenset({"unrelated"}), lambda text: False)
+    ic.append_projected(store, (record,), forged)
+    direct = IntentContextStore(RUN, POLICY_1, True)
+    direct.append_sealed((record,), real.epoch)          # low level: an unchecked epoch claim
+    for target in (store, direct):
+        issued = target.issue_round_input(for_round=5, exclusion=real, accounts=None)
+        card = issued.snapshot.records[0].card
+        assert (card.label, card.suppressed) == ("", 1)
+        assert "work r4_probe" not in ref.dumps(ref.segment(issued, decide=False))
+    # Positive control: a genuinely equivalent fresh read gives the same bytes and snapshot.
+    proper = IntentContextStore(RUN, POLICY_1, True)
+    ic.append_projected(proper, (record,), real)
+    first = proper.issue_round_input(for_round=5, exclusion=real, accounts=None)
+    again = proper.issue_round_input(for_round=5, exclusion=host.exclusion_state(RUN),
+                                     accounts=None)
+    assert again.snapshot.snapshot_id == first.snapshot.snapshot_id
+    assert first.snapshot.records == issued.snapshot.records
+    # A stale state (older than one the store already met) is refused; the newer one works.
+    host.register("late-id")
+    newer = host.exclusion_state(RUN)
+    proper.issue_round_input(for_round=5, exclusion=newer, accounts=None)
+    with pytest.raises(LineageFault) as caught:
+        proper.issue_round_input(for_round=5, exclusion=real, accounts=None)
+    assert caught.value.fault is SnapshotFault.EXCLUSION
+    proper.issue_round_input(for_round=5, exclusion=host.exclusion_state(RUN), accounts=None)
+
+
+def _seventeen_outcomes():
+    """16 model FAILs, one host PASS (finding 16) and one more model FAIL (finding 17)."""
+    worker, target = "w-many", fx.SEARCH
+    task = fx._task("r4_many", "many", target)
+    findings = [
+        Finding(check=f"m{n:02d}", verdict=Verdict.FAIL, title="t", target=target,
+                rationale="r", reason_code="MODEL")
+        for n in range(16)
+    ] + [
+        Finding(check="hostcheck", verdict=Verdict.PASS, title="t", target=target,
+                rationale="r", reason_code="BLOCKED_BY_WAF_X"),
+        Finding(check="m17", verdict=Verdict.FAIL, title="t", target=target, rationale="r",
+                reason_code="BLOCKED_BY_WAF_Z"),
+    ]
+    summary = IntentExecutionSummary(
+        intent_id="r4_many", worker_run_id=worker, round_index=4, intent="many",
+        target=target, stop_reason=StopReason.COMPLETED, final_text="done", steps=1,
+        tool_calls=1, findings=tuple(findings),
+    )
+    vulns = [
+        fx.vulnerability("r4_many", worker, finding, fx.assessed(worker, n) if n == 16
+                         else fx.assessed(worker, n, tier="llm_assessed", kind="model"), number=n)
+        for n, finding in enumerate(findings)
+    ]
+    return ic.build_record(
+        root_run_id=RUN, round_index=4, entry_seq=0, attempt=1, task=task, summary=summary,
+        artifact=fx.artifact_for(summary), vulnerabilities=vulns, assurance_policy_present=True,
+    )
+
+
+def test_review_f9_card_priority_is_independent_of_the_record_cap():
+    record = _seventeen_outcomes()
+    assert [f.finding_index for f in record.outcomes] == list(range(16))   # 16 FAILs, view order
+    assert record.outcomes_omitted == 2
+    card = record.card
+    assert [f.finding_index for f in card.outcomes] == [16, 0, 1, 2, 3, 4, 5, 6]   # host first
+    assert card.outcomes[0].check == "hostcheck" and card.outcomes_omitted == 18 - 8
+    assert 16 not in {f.finding_index for f in record.outcomes}
+    # Outcome blockers come from emitted facts only: finding 16 (card) yes, finding 17 no.
+    assert ("waf", "BLOCKED_BY_WAF_X") in card.blockers
+    assert all(code != "BLOCKED_BY_WAF_Z" for _, code in card.blockers)
+
+
+def _with_label(record, label):
+    return replace(record, card=replace(record.card, label=label))
+
+
+def test_review_f4_exemptions_follow_source_field_and_visibility():
+    host = fx.FakeLineageHost(context_ids={"document work", "hostcheck", "permission_denied"})
+    state = host.exclusion_state(RUN)
+    public = _with_label(_labelled(), ic.PRIVATE_LABEL)    # data that spells the marker
+    projected = ic.reproject(public, state)
+    assert (projected.card.label, projected.card.suppressed) == ("", 1)
+    private = ic.reproject(fx.private_record(), state)     # the fixed marker of a private record
+    assert (private.card.label, private.card.suppressed, private.visibility) == (
+        ic.PRIVATE_LABEL, 0, Visibility.PRIVATE_DOCUMENT)
+    # A card-only outcome is checked on its own, not looked up in the record's rows.
+    many = ic.reproject(_seventeen_outcomes(), state)
+    assert many.card.outcomes[0].check == "other"
+    assert "hostcheck" not in ref.dumps(ref.card_json(many))
+    # Blocker codes: a data tool name spelled like a fixed code is data; the fixed rows stay.
+    blocked = fx.synthetic_record(4, 0, blocked_tools=("permission_denied",))
+    assert ("policy_blocked", "permission_denied") in blocked.card.blockers
+    assert ("policy_blocked", "other") in ic.reproject(blocked, state).card.blockers
+    denied = fx.synthetic_record(4, 1, skip=SkipKind.NOT_ADMITTED, skip_reason="permission_denied")
+    assert ic.reproject(denied, state).card.blockers == (
+        ("permission_denied", "permission_denied"),)
+    # Tombstones keep their visibility; a private tombstone still answers producer_private.
+    host.register("w-doc")
+    tomb = ic.reproject(fx.private_record(), host.exclusion_state(RUN))
+    assert tomb.redacted and tomb.visibility is Visibility.PRIVATE_DOCUMENT
+
+
+def test_review_f5_account_rows_are_checked_under_the_issuing_state():
+    rows = [(fx.ORIGIN, "alice", "lease_fresh"), (fx.ORIGIN, "bob", "lease_fresh"),
+            ("https://other.example", "carol", "lease_fresh")]
+    host = fx.FakeLineageHost(accounts=rows)
+    store = IntentContextStore(RUN, POLICY_1, True)
+    stale = collect_account_states(host, RUN, 1, (fx.ORIGIN,), host.exclusion_state(RUN))
+    assert [row.account for row in stale.rows] == ["alice", "bob", "carol"]
+    host.register("alice", "other.example")     # an alias and an origin, after the read
+    state = host.exclusion_state(RUN)
+    issued = store.issue_round_input(for_round=1, exclusion=state, accounts=stale)
+    assert [row.account for row in issued.accounts.rows] == ["bob"]
+    assert (issued.accounts.total, issued.accounts.omitted_count) == (3, 2)
+    facts = ref.dumps(ref.pinned_facts(issued, decide=True))
+    assert "alice" not in facts and "other.example" not in facts and "bob" in facts
+    # Independently constructed rows with an excluded alias cannot be bound into an input.
+    snapshot = issued.snapshot
+
+    def construct(account):
+        accounts = AccountStates(RUN, 1, (ic.AccountStateRow(fx.ORIGIN, account, "lease_fresh"),),
+                                 1, 0)
+        binding = ic.compute_binding(
+            run_id=RUN, round_index=1, policy_id=POLICY_1_ID, assurance_policy_present=True,
+            epoch=state.epoch, snapshot_id=snapshot.snapshot_id,
+            membership=issued.membership, accounts=accounts)
+        return LineageRoundInput(RUN, 1, POLICY_1_ID, True, state, issued.membership, snapshot,
+                                 accounts, binding)
+
+    with pytest.raises(LineageContractError, match="excluded"):
+        construct("alice")
+    assert construct("bob").accounts.rows[0].account == "bob"      # allow control
+
+
+def _unchecked(record, **changes):
+    """A record object that skipped its constructor (only reachable by bypassing Python)."""
+    out = object.__new__(type(record))
+    for item in dataclasses.fields(record):
+        object.__setattr__(out, item.name, changes.get(item.name, getattr(record, item.name)))
+    return out
+
+
+def _direct_input(records, policy, for_round=6):
+    host = fx.FakeLineageHost()
+    state = host.exclusion_state(RUN)
+    workers = tuple(r.worker_run_id for r in records)
+    snapshot = IntentContextSnapshot(
+        RUN, for_round, policy, state.epoch, tuple(records), workers,
+        ic._snapshot_id(RUN, for_round, policy.policy_id, state.epoch, tuple(records)))
+    membership = snapshot.membership()
+    round_input = LineageRoundInput(
+        RUN, for_round, policy.policy_id, True, state, membership, snapshot, None,
+        ic.compute_binding(run_id=RUN, round_index=for_round, policy_id=policy.policy_id,
+                           assurance_policy_present=True, epoch=state.epoch,
+                           snapshot_id=snapshot.snapshot_id, membership=membership,
+                           accounts=None))
+    handoff = freeze_handoff(round_input, run_id=RUN, round_index=for_round,
+                             policy_id=policy.policy_id, assurance_policy_present=True,
+                             journal_membership=membership, exclusion=state)
+    return round_input, handoff
+
+
+def test_review_f6_private_profiles_are_never_shareable():
+    recon = fx.round6_records()[0]
+    assert recon.visibility is Visibility.SHAREABLE and recon.profile_id == "general"
+    for visibility in (Visibility.SHAREABLE, Visibility.NOT_CLEAN):
+        with pytest.raises(LineageContractError, match="SHARING_PROFILES"):
+            replace(recon, profile_id="document_reader", visibility=visibility, card=replace(
+                recon.card, profile_id="document_reader", visibility=visibility,
+                clean=visibility is Visibility.SHAREABLE))
+    skipped = fx.round6_records()[2]
+    with pytest.raises(LineageContractError, match="SHARING_PROFILES"):
+        replace(skipped, profile_id="document_reader",
+                card=replace(skipped.card, profile_id="document_reader"))
+    # Disclosure refuses independently of the constructor and of a custom policy grant.
+    forged = _unchecked(recon, profile_id="document_reader",
+                        card=_unchecked(recon.card, profile_id="document_reader"))
+    grant = ic.build_policy([("document_reader", "general"), ("general", "general")])
+    x, h = _direct_input((forged,), grant)
+    assert x.policy_id == grant.policy_id
+    assert _disclose(x, h, "r3_recon_notices", policy_id=grant.policy_id).rejection is (
+        RejectionCode.PRODUCER_PRIVATE)
+    y, yh = _direct_input((recon,), grant)                          # allow control
+    assert _disclose(y, yh, "r3_recon_notices", policy_id=grant.policy_id).view is not None
+
+
+def test_review_f7_appends_that_would_break_issue_are_refused_before_mutation():
+    host = fx.FakeLineageHost()
+    state = host.exclusion_state(RUN)
+    good = fx.synthetic_record(1, 0)
+    store = IntentContextStore(RUN, POLICY_1, True)
+    executed_tomb = ic.tombstone(fx.synthetic_record(1, 0))
+    with pytest.raises(LineageContractError, match="non-empty sealed worker"):
+        store.append_sealed((executed_tomb,), state.epoch, sealed_workers=("",))
+    bad_worker = ic.build_record(  # an unrepresentable worker: tombstoned at build
+        root_run_id=RUN, round_index=1, entry_seq=0, attempt=1,
+        task=fx._task("s1_0", "x", fx.SEARCH),
+        summary=replace(fx.R3_SUMMARY, intent_id="s1_0", round_index=1, worker_run_id="bad id!"),
+        artifact=fx.artifact_for(replace(fx.R3_SUMMARY, intent_id="s1_0", round_index=1,
+                                         worker_run_id="bad id!")),
+        vulnerabilities=(), assurance_policy_present=True)
+    assert bad_worker.redacted
+    with pytest.raises(LineageContractError):
+        ic.append_projected(store, (bad_worker,), state)
+    skipped = fx.synthetic_record(1, 1, skip=SkipKind.UNSTARTED)
+    with pytest.raises(LineageContractError, match="worker"):
+        store.append_sealed((skipped,), state.epoch, sealed_workers=("w-x",))
+    private_skipped = fx.private_record(entry_seq=1, skip_kind=SkipKind.UNSTARTED,
+                                        reason_code="budget", worker_run_id="w-doc")
+    with pytest.raises(LineageContractError, match="no worker"):
+        ic.append_projected(store, (good, private_skipped), state)    # whole batch refused
+    assert len(store) == 0
+    # Allow control: the store still issues, and a valid batch then issues the next round.
+    store.issue_round_input(for_round=2, exclusion=state, accounts=None)
+    assert ic.append_projected(store, (good, skipped), state) == 2
+    issued = store.issue_round_input(for_round=2, exclusion=state, accounts=None)
+    assert issued.membership.executed == (("s1_0", "w-1-0", 1),)
+    assert issued.membership.skipped == (("s1_1", 1, SkipKind.UNSTARTED),)
+
+
+def test_review_f8_totals_and_kind_caps_are_checked_before_rendering():
+    with pytest.raises(LineageContractError, match="kept \\+ omitted"):
+        _max_view(outcomes_omitted=9_999_999)
+    _max_view(outcomes_omitted=9_999_999 - 16)                     # allow control
+    pointer = ic.OwnedPointer("w-1", ReferenceKind.TRANSACTION, "tx")
+    counts = {k: 0 for k in ReferenceKind}
+
+    def with_pointers(n, omitted):
+        return _max_view(
+            pointers=tuple(replace(pointer, reference_id=f"tx{i}") for i in range(n)),
+            pointers_omitted=tuple(PointerOmission(k, omitted if k is ReferenceKind.TRANSACTION
+                                                   else counts[k]) for k in ReferenceKind))
+
+    with pytest.raises(LineageContractError, match="kept \\+ omitted"):
+        with_pointers(16, 9_999_984)
+    with pytest.raises(LineageContractError, match="more than 16"):
+        with_pointers(17, 0)
+    view = with_pointers(16, 9_999_983)
+    for budget in (2048, 900, 600):
+        text = render_worker_view(view, max_bytes=budget)
+        if text is RejectionCode.VIEW_TOO_LARGE:
+            continue
+        data = json.loads(text[1])
+        assert data["outcomes_omitted"] + len(data["outcomes"]) == 9_999_999
+        assert data["pointers_omitted"]["transaction"] + len(data["pointers"]) == 9_999_999
+    record = fx.wide_scan_record()
+    with pytest.raises(LineageContractError, match="kept \\+ omitted"):
+        replace(record, outcomes_omitted=9_999_999)
+    with pytest.raises(LineageContractError, match="kept \\+ omitted"):
+        replace(record, card=replace(record.card, outcomes_omitted=9_999_999))
+
+
+def test_review_f10_prior_intent_refs_never_alias_a_caller_list():
+    refs = ["r3_recon_notices", 7, "bad id!"]
+    task = fx._task("c1", "x", fx.SEARCH, prior_intent_refs=refs)
+    refs.append("r5_params_notices")
+    refs[0] = "changed"
+    assert task.prior_intent_refs == ("r3_recon_notices", 7, "bad id!")
+    assert type(task.prior_intent_refs) is tuple
+    x, h, *_ = _round6()
+    assert _refs(x, h, task.prior_intent_refs) == (
+        (1, RejectionCode.MALFORMED), (2, RejectionCode.MALFORMED))    # positions kept
+    plain = fx._task("c2", "x", fx.SEARCH, prior_intent_refs=("r3_recon_notices",))
+    assert plain.prior_intent_refs == ("r3_recon_notices",)        # tuples are kept as given
+    assert "prior_intent_refs" not in to_jsonable(fx._task("c3", "x", fx.SEARCH))
+
+
+_LEGAL_ENDS = sorted(
+    [item.value for item in StopReason][:8]
+    + [ic.SKIPPED_PREFIX + code for code in ic.SKIP_REASON_CODES][:8]
+    + [ic.PRIVATE_COMPLETED, ic.PRIVATE_FAILED, ic.REDACTED]
+)
+
+
+def _end_card(end, round_index=1):
+    return {"round": round_index, "end": end, "outcomes": [], "vis": "shareable", "skip": ""}
+
+
+def test_review_f11_repeated_rollups_conserve_end_counts():
+    assert len(_LEGAL_ENDS) == len(set(_LEGAL_ENDS)) == 19
+    assert all(ic._valid_end(end) for end in _LEGAL_ENDS)
+    first = ref._rollup([_end_card(end) for end in _LEGAL_ENDS])
+    # Hand-derived (section 6.2): 19 keys of count 1 -> 11 named by key order, 8 under other.
+    assert first["end_counts"] == {**{end: 1 for end in _LEGAL_ENDS[:11]}, "other": 8}
+    second = ref._rollup([first] + [_end_card(end, 2) for end in _LEGAL_ENDS])
+    assert second["count"] == 38 and sum(second["end_counts"].values()) == 38
+    # The 11 named keys now count 2; the other 8 tokens join the reserved bucket once.
+    assert second["end_counts"] == {**{end: 2 for end in _LEGAL_ENDS[:11]}, "other": 16}
+    third = ref._rollup([second, first])
+    assert third["count"] == 57 and sum(third["end_counts"].values()) == 57
+    assert len(third["end_counts"]) <= 12 and list(third["end_counts"])[-1] == "other"
+
+
+def test_review_f12_named_seams_have_protocols_and_working_fakes():
+    from base_harness.protocols import LineageOps, PayloadBuilder
+
+    for fake, protocol in ((fx.FakePayloadBuilder(), PayloadBuilder),
+                           (fx.FakeLineageOps(), LineageOps)):
+        assert isinstance(fake, protocol)
+        for name, member in inspect.getmembers(protocol, inspect.isfunction):
+            if name.startswith("_"):
+                continue
+            assert list(inspect.signature(getattr(fake, name)).parameters) == list(
+                inspect.signature(member).parameters)[1:], name
+    # payload_builder reproduces the committed decide/finalize bytes from the legacy payload.
+    builder = fx.FakePayloadBuilder()
+    host = fx.FakeLineageHost(accounts=[(fx.ORIGIN, "alice", "lease_fresh")])
+    x, h, *_ = _round6(host=host, read_accounts=True)
+    legacy = json.loads(fx.load_legacy("legacy_decide_round6")["user"])
+    frozen = json.dumps(legacy)
+    out = builder.decide_payload(
+        legacy, x, h, expected_run_id=RUN, round_index=6, expected_policy_id=POLICY_1_ID,
+        open_required_work={"login_and_list": fx.SPEC.required_work["login_and_list"]})
+    assert ref.dumps(out) == fx.load_fixture("decide_normal")["expected_user"]
+    assert json.dumps(legacy) == frozen
+    e, eh, *_ = fx.issue((), for_round=1)
+    empty = builder.finalize_payload(
+        json.loads(fx.load_legacy("legacy_finalize_empty")["user"]), e, eh, expected_run_id=RUN,
+        round_index=1, expected_policy_id=POLICY_1_ID, open_required_work={})
+    assert ref.dumps(empty) == fx.load_fixture("finalize_empty")["expected_user"]
+    with pytest.raises(LineageFault) as caught:
+        builder.decide_payload(legacy, x, h, expected_run_id=RUN, round_index=7,
+                               expected_policy_id=POLICY_1_ID, open_required_work={})
+    assert caught.value.fault is SnapshotFault.WRONG_ROUND
+
+
+def _round6_journal():
+    journal = fx.FakeJournal()
+    journal.executed(3, fx.R3_RECON, fx.R3_SUMMARY, fx.artifact_for(fx.R3_SUMMARY, ("call_4",)))
+    journal.executed(5, fx.R5_PARAMS_LINEAGE, fx.R5_SUMMARY,
+                     fx.artifact_for(fx.R5_SUMMARY, ("call_17", "call_18")),
+                     [fx.vulnerability("r5_params_notices", "w-9f0c", fx.R5_FINDING,
+                                       fx.R5_ASSESSMENT)])
+    journal.skipped(5, fx.R5_EXPORT, SkipKind.NOT_ADMITTED, "budget")
+    return journal
+
+
+def test_review_f12_lineage_ops_fake_seals_issues_and_admits():
+    ops, journal = fx.FakeLineageOps(), _round6_journal()
+    host = fx.FakeLineageHost(accounts=[(fx.ORIGIN, "alice", "lease_fresh")])
+    store = IntentContextStore(RUN, POLICY_1, True)
+    kwargs = dict(host=host, known_secrets=(), cancelled=False)
+    assert ops.seal_round(store, journal, through_round=5, **kwargs) == 3
+    assert ops.seal_round(store, journal, through_round=5, **kwargs) == 0
+    x, h = ops.issue_round(store, journal, round_index=6, host=host, origins=(fx.ORIGIN,))
+    seg = ref.segment(x, decide=True, required_work=fx.SPEC.required_work,
+                      open_work=frozenset({"login_and_list"}))
+    assert ref.dumps(seg) == fx.load_fixture("decide_normal")["segment"]
+    decision = fx.PlannerDecision(
+        round_index=6, action=fx.PlannerAction.CONTINUE, summary="s", intents=(
+            fx._task("c1", "x", fx.SEARCH, prior_intent_refs=("r3_recon_notices",)),
+            fx._task("c2", "x", fx.SEARCH, prior_intent_refs=("r5_export",)),
+            fx._task("r3_recon_notices", "again", fx.SEARCH),
+        ))
+    working, admission = ops.receive_decision(
+        decision, round_index=6, round_input=x, handoff=h,
+        final_ids=frozenset({"r3_recon_notices", "r5_params_notices"}), journal=journal)
+    assert [t.id for t in working.intents] == ["c1", "c2"]
+    assert admission.receipts[2] == (2, "lineage:r6:i2", RejectionCode.ID_FINAL)
+    admitted, rejections = ops.admit_round(working, admission, context_mode=LINEAGE,
+                                           expected_run_id=RUN, round_index=6)
+    assert [t.id for t in admitted.intents] == ["c1"]
+    assert [(r.intent_id, r.codes) for r in rejections] == [
+        ("c2", ((0, RejectionCode.NOT_EXECUTED),))]
+    # The handoff's membership comes from the journal, not from the store it is checked against.
+    store.append_sealed((fx.synthetic_record(5, 2),), x.exclusion.epoch)
+    with pytest.raises(LineageFault) as caught:
+        ops.issue_round(store, journal, round_index=6, host=host, origins=(fx.ORIGIN,))
+    assert caught.value.fault is SnapshotFault.MEMBERSHIP
+
+
+def _compaction_specs():
+    """The 70 records of lineage_fakes.compaction_records, restated from its docstring rules:
+    (round, seq, end, not_clean, skipped, fail, review). No reference code is used."""
+    verdicts = ("FAIL", "REVIEW", "PASS")
+    specs = []
+    for round_index in range(1, 11):
+        for seq in range(7):
+            n = len(specs)
+            rows = [verdicts[(n + j) % 3] for j in range(4)] if seq < 3 else []
+            if seq == 6:
+                end = "skipped:budget"
+            elif seq == 3 and round_index >= 7:
+                end = "max_steps"
+            else:
+                end = "completed"
+            specs.append((round_index, seq, end, end == "max_steps", seq == 6,
+                          rows.count("FAIL"), rows.count("REVIEW")))
+    return specs
+
+
+def _hand_rollup(specs):
+    ends = {}
+    for spec in specs:
+        ends[spec[2]] = ends.get(spec[2], 0) + 1
+    return {
+        "rounds": [min(s[0] for s in specs), max(s[0] for s in specs)], "count": len(specs),
+        "end_counts": dict(sorted(ends.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "fail": sum(s[5] for s in specs), "review": sum(s[6] for s in specs),
+        "not_clean": sum(s[3] for s in specs), "skipped": sum(s[4] for s in specs),
+        "redacted": 0,
+    }
+
+
+def test_review_f12_compaction_step_fixtures_match_a_hand_derivation():
+    specs = _compaction_specs()
+    assert len(specs) == 70
+
+    def seg(name):
+        return json.loads(fx.load_fixture(name)["segment"])
+
+    def split(s):
+        ledger = s["intent_ledger"]
+        return ([r for r in ledger if r.get("rollup")], [r for r in ledger if not r.get("rollup")])
+
+    # Step 1: detail outside the latest round (10) is cut to 768 characters; round 10 untouched.
+    for item in seg("decide_compacted_step1")["active_intent_contexts"]:
+        assert len(item["detail_text"]) == (len(fx.LONG) if item["round"] == 10 else 768)
+    # Step 5: no overlay record of rank 4 (O1 older) or 5 (O2 only) is left.
+    for item in seg("decide_compacted_step5")["active_intent_contexts"]:
+        assert "o3" in item["active_by"] or item["round"] == 10
+    # Step 6: matrix re-folded to (40, 20), blockers to 10; totals are never rewritten.
+    facts = seg("decide_compacted_step6")["pinned_facts"]
+    fails = sum(s[5] for s in specs)
+    plain = [r for r in facts["test_matrix"] if not r.get("fold")]
+    folds = [r for r in facts["test_matrix"] if r.get("fold")]
+    assert fails == 40 and len(plain) == 40 and {r["verdict"] for r in plain} == {"FAIL"}
+    expected_folds = {}
+    for s in specs:
+        if s[1] < 3:    # seq 0, 1, 2 -> profiles general, sqli_exposure, sqli_proof (n % 7)
+            profile = ("general", "sqli_exposure", "sqli_proof")[s[1]]
+            for verdict, count in (("REVIEW", s[6]), ("PASS", 4 - s[5] - s[6])):
+                key = (verdict, profile)
+                expected_folds[key] = expected_folds.get(key, 0) + count
+    assert {(r["verdict"], r["profile"]): r["count"] for r in folds} == expected_folds
+    assert (facts["test_matrix_total"], facts["test_matrix_omitted_count"]) == (120, 0)
+    assert (len(facts["blockers"]), facts["blockers_omitted_count"], facts["blockers_total"]) == (
+        10, 10, 20)
+    # Step 8: one aligned chunk of the 32 oldest cards; the newest 38 stay as cards.
+    rollups, cards = split(seg("decide_compacted_step8"))
+    assert [{k: v for k, v in r.items() if k != "rollup"} for r in rollups] == [
+        _hand_rollup(specs[:32])]
+    assert len(cards) == 38 and (cards[0]["round"], cards[0]["id"]) == (5, "s5_4")
+    # Step 9 (and finalize): one rollup of everything but the newest 12 cards.
+    for name in ("decide_compacted_step9", "finalize_compacted", "decide_compacted_twice"):
+        rollups, cards = split(seg(name))
+        assert [{k: v for k, v in r.items() if k != "rollup"} for r in rollups] == [
+            _hand_rollup(specs[:58])], name
+        assert [c["id"] for c in cards] == [f"s{s[0]}_{s[1]}" for s in specs[58:]]
+        overlay = seg(name)["active_intent_contexts"]
+        assert len(overlay) <= 6 and all(len(i["detail_text"]) <= 400 for i in overlay)
+    # Every rollup in every committed fixture conserves its count (finding 11).
+    for name in ("decide_compacted_step8", "decide_compacted_step9", "decide_compacted_twice",
+                 "finalize_compacted"):
+        for rollup in split(seg(name))[0]:
+            assert sum(rollup["end_counts"].values()) == rollup["count"]

@@ -465,9 +465,15 @@ def _rollup(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         totals["not_clean"] += item["vis"] == "not_clean"
         totals["skipped"] += item["skip"] != ""
         totals["redacted"] += item["end"] == "redacted"
+    # One overflow bucket, reserved: a prior rollup's "other" is accumulated exactly once and
+    # never ranks among the named keys, so repeated folds conserve sum(end_counts) == count.
+    other = ends.pop("other", 0)
     ordered = sorted(ends.items(), key=lambda pair: (-pair[1], pair[0]))
-    if len(ordered) > 12:
-        ordered = ordered[:11] + [("other", sum(count for _, count in ordered[11:]))]
+    if len(ordered) + (1 if other else 0) > 12:
+        other += sum(count for _, count in ordered[11:])
+        ordered = ordered[:11]
+    if other:
+        ordered.append(("other", other))
     return {
         "rollup": True, "rounds": [min(rounds), max(rounds)], "count": totals["count"],
         "end_counts": dict(ordered), "fail": totals["fail"], "review": totals["review"],

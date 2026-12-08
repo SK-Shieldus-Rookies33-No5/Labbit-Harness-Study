@@ -114,8 +114,6 @@ BLOCKER_RETRY: Mapping[str, str] = {
     "baseline_unreachable": "a new baseline under a current context",
     "tool_unavailable": "a different profile, or valid inputs",
 }
-# Fixed blocker codes: schema constants, never passed to the exclusion check.
-_CONSTANT_BLOCKER_CODES = frozenset({"permission_denied", "unknown_tool", "input_unavailable"})
 ACCOUNT_STATES: tuple[str, ...] = (
     "unpublished", "lease_fresh", "revalidation_pending", "needs_revalidate", "invalidated",
 )
@@ -299,6 +297,14 @@ def _enum(name: str, value: object, enum: type[StrEnum]) -> None:
         _fail(f"{name} must be a {enum.__name__} member")
 
 
+def _totals_fit(*rows: tuple[str, int, int]) -> None:
+    """kept + omitted is a total and must itself be a wire integer (section 6.2): a count
+    that renders after reduction never exceeds 7 digits."""
+    for name, kept, omitted in rows:
+        if kept + omitted > MAX_WIRE_INT:
+            _fail(f"{name}: kept + omitted exceeds {MAX_WIRE_INT}")
+
+
 def _hex64(name: str, value: object) -> None:
     if type(value) is not str or not _HEX64.match(value):
         _fail(f"{name} must be 64 lowercase hex characters")
@@ -465,6 +471,11 @@ class IntentCompactCard:
             _int(name, getattr(self, name))
         if self.discovery_count < len(self.discovery_ids):
             _fail("discovery_count is the total and cannot be below the listed IDs")
+        _totals_fit(
+            ("outcomes", len(self.outcomes), self.outcomes_omitted),
+            ("blockers", len(self.blockers), self.blockers_omitted),
+            ("parents", len(self.parents), self.parents_omitted),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,6 +530,12 @@ class IntentContextRecord:
         _int("detail_omitted_bytes", self.detail_omitted_bytes)
         if type(self.error_code) is not str or self.error_code not in ERROR_CODES:
             _fail("unknown error_code")
+        _totals_fit(("outcomes", len(self.outcomes), self.outcomes_omitted), *(
+            (f"{item.reference_kind.value} pointers",
+             sum(1 for p in self.pointers if p.reference_kind is item.reference_kind), item.count)
+            for item in self.pointers_omitted
+        ))
+        _totals_fit(("detail bytes", _utf8_len(self.detail_text), self.detail_omitted_bytes))
         card = self.card
         if (card.attempt, card.round_index, card.visibility) != (
             self.attempt, self.round_index, self.visibility,
@@ -547,6 +564,15 @@ class IntentContextRecord:
             _fail("record and card disagree on intent_id, profile_id or worker_run_id")
         if card.clean != (self.visibility is Visibility.SHAREABLE):
             _fail("clean is true exactly for a SHAREABLE record")
+        if self.visibility is Visibility.SHAREABLE and self.error_code:
+            _fail("a SHAREABLE record has no error code")
+        if (
+            self.visibility is not Visibility.PRIVATE_DOCUMENT
+            and self.profile_id not in SHARING_PROFILES
+        ):
+            # Section 3.2 / 4.2: a profile outside the sharing set is private, whatever a
+            # caller or a custom policy says.
+            _fail("a profile outside SHARING_PROFILES is always PRIVATE_DOCUMENT")
         if self.visibility is Visibility.PRIVATE_DOCUMENT:
             self._check_private()
 
@@ -727,6 +753,9 @@ class WorkerPriorIntentView:
             _tuple("outcomes", self.outcomes, OutcomeFact, MAX_RECORD_OUTCOMES)
             _int("outcomes_omitted", self.outcomes_omitted)
             _bool("outcomes_available", self.outcomes_available)
+            assert self.outcomes is not None and self.outcomes_omitted is not None
+            # Reduction moves rows into the omitted count; the sum is what renders at worst.
+            _totals_fit(("outcomes", len(self.outcomes), self.outcomes_omitted))
         elif (self.outcomes, self.outcomes_omitted, self.outcomes_available) != (None, None, None):
             _fail("outcome fields must be None when the outcome class is not granted")
         kinds = tuple(
@@ -741,6 +770,12 @@ class WorkerPriorIntentView:
                 _fail("a pointer of an ungranted kind")
             if tuple(item.reference_kind for item in self.pointers_omitted) != kinds:
                 _fail("pointers_omitted lists exactly the granted kinds")
+            for item in self.pointers_omitted:
+                held = sum(1 for p in self.pointers if p.reference_kind is item.reference_kind)
+                if held > _POINTER_CAPS[item.reference_kind]:
+                    _fail(f"more than {_POINTER_CAPS[item.reference_kind]} "
+                          f"{item.reference_kind.value} pointers")
+                _totals_fit((f"{item.reference_kind.value} pointers", held, item.count))
         elif (self.pointers, self.pointers_omitted) != (None, None):
             _fail("pointer fields must be None when no pointer kind is granted")
 
@@ -1061,6 +1096,11 @@ class LineageRoundInput:
                 self.run_id, self.round_index,
             ):
                 _fail("account rows were read for another run or round")
+            excluded = self.exclusion.excluded
+            if any(excluded(row.origin) or excluded(row.account) for row in self.accounts.rows):
+                # Section 3.4: account origins and aliases are data values, checked under the
+                # state this input is issued under, not only when the rows were read.
+                _fail("an account row holds a value excluded under the input's state")
         _hex64("binding", self.binding)
         expected = compute_binding(
             run_id=self.run_id, round_index=self.round_index, policy_id=self.policy_id,
@@ -1389,6 +1429,52 @@ def _outcome_blockers(facts: Iterable[OutcomeFact]) -> list[tuple[str, str]]:
     return rows
 
 
+def _check_sources(
+    *, round_index: int, task: IntentTask, summary: IntentExecutionSummary | None,
+    artifact: WorkerExecutionArtifact | None,
+) -> None:
+    """Every source object of one journal entry names the same (intent_id, round_index,
+    worker_run_id) before anything is derived from it (I5, section 4.3).
+
+    The artifact decides cleanliness and owns the transaction keys; the summary (possibly
+    enriched by the engine after execution) owns identity, error status and the other fields.
+    A foreign artifact or summary would let one worker's result authorize or label another's.
+    """
+    if not isinstance(task, IntentTask):
+        raise LineageContractError("task must be an IntentTask")
+    if summary is not None:
+        if not isinstance(summary, IntentExecutionSummary):
+            raise LineageContractError("summary must be an IntentExecutionSummary")
+        if summary.intent_id != task.id:
+            raise LineageContractError("summary belongs to another intent")
+        if summary.round_index != round_index:
+            raise LineageContractError("summary belongs to another round")
+    if artifact is None:
+        return
+    if not isinstance(artifact, WorkerExecutionArtifact):
+        raise LineageContractError("artifact must be a WorkerExecutionArtifact")
+    if summary is None:
+        raise LineageContractError("an artifact needs the summary of the same attempt")
+    if artifact.intent_id != task.id:
+        raise LineageContractError("artifact belongs to another intent")
+    if artifact.worker_run_id != summary.worker_run_id:
+        raise LineageContractError("artifact and summary name different workers")
+    own = artifact.summary
+    if own is not None and (own.intent_id, own.round_index, own.worker_run_id) != (
+        summary.intent_id, summary.round_index, summary.worker_run_id,
+    ):
+        raise LineageContractError("artifact summary belongs to another attempt")
+
+
+def _summary_clean(summary: IntentExecutionSummary) -> bool:
+    """The effective summary's half of the clean rule: an enriched summary that reports an
+    error never yields a SHAREABLE record, whatever the artifact says."""
+    return (
+        summary.stop_reason is StopReason.COMPLETED and not summary.error
+        and not summary.tool_error_count
+    )
+
+
 def build_record(
     *, root_run_id: str, round_index: int, entry_seq: int, attempt: int, task: IntentTask,
     summary: IntentExecutionSummary, artifact: WorkerExecutionArtifact | None,
@@ -1402,7 +1488,8 @@ def build_record(
     """
     if is_private_task(task):
         raise LineageContractError("a private task is built by build_private_record")
-    clean = artifact_clean(artifact)
+    _check_sources(round_index=round_index, task=task, summary=summary, artifact=artifact)
+    clean = artifact_clean(artifact) and _summary_clean(summary)
     visibility = Visibility.SHAREABLE if clean else Visibility.NOT_CLEAN
     worker = summary.worker_run_id
     worker_ok = isinstance(worker, str) and bool(SAFE_TOKEN.match(worker))
@@ -1416,14 +1503,15 @@ def build_record(
     by_view = sorted(facts, key=_view_order)
     record_outcomes = tuple(by_view[:MAX_RECORD_OUTCOMES])
     record_omitted = outcomes_omitted + max(0, len(by_view) - MAX_RECORD_OUTCOMES)
-    by_card = sorted(facts, key=_card_order)
-    card_outcomes = tuple(
-        fact for fact in by_card if fact in record_outcomes
-    )[:MAX_CARD_OUTCOMES]
+    # The card has its own priority and cap (section 6.2): it selects from every eligible fact,
+    # independently of the record's 16-row view order.
+    card_outcomes = tuple(sorted(facts, key=_card_order)[:MAX_CARD_OUTCOMES])
     card_omitted = len(facts) + outcomes_omitted - len(card_outcomes)
     if assurance_policy_present:
+        # Outcome blockers come from the outcomes this record emits (card or record rows).
+        emitted = list(dict.fromkeys((*record_outcomes, *card_outcomes)))
         blockers, blockers_omitted = _ordered_blockers(
-            _activity_blockers(summary) + _outcome_blockers(facts)
+            _activity_blockers(summary) + _outcome_blockers(emitted)
         )
     else:
         blockers, blockers_omitted = (), 0
@@ -1484,6 +1572,9 @@ def build_entry_record(
     private task's content never reaches a builder that could copy it."""
     if not isinstance(skip_kind, SkipKind):
         raise LineageContractError("skip_kind must be a SkipKind")
+    _check_sources(round_index=round_index, task=task, summary=summary, artifact=artifact)
+    if skip_kind is not SkipKind.NONE and (summary is not None or artifact is not None):
+        raise LineageContractError("a skipped attempt has no summary and no artifact")
     if is_private_task(task):
         worker = summary.worker_run_id if summary is not None else ""
         worker_ok = isinstance(worker, str) and (worker == "" or bool(SAFE_TOKEN.match(worker)))
@@ -1556,10 +1647,30 @@ def tombstone(record: IntentContextRecord) -> IntentContextRecord:
     )
 
 
+# Fixed blocker rows: (class, code, skipped) -> a schema constant only from that source. The same
+# spelling in any other slot (a policy_blocked tool name, a WAF or baseline reason code) is data.
+_CONSTANT_BLOCKERS = frozenset({
+    ("permission_denied", "permission_denied", True),
+    ("tool_unavailable", "input_unavailable", True),
+    ("tool_unavailable", "unknown_tool", False),
+})
+
+
+def _constant_blocker(blocker_class: str, code: str, skipped: bool) -> bool:
+    return code == OTHER or (blocker_class, code, skipped) in _CONSTANT_BLOCKERS
+
+
 def reproject(record: IntentContextRecord, exclusion: ExclusionState) -> IntentContextRecord:
     """Apply section 3.4 to one record. It only removes content, so applying it to the current
-    form under a later state equals applying it to the sealed form."""
+    form under a later state equals applying it to the sealed form.
+
+    Exemptions follow the source field and the record's visibility, never the spelling alone:
+    `private document work` is a constant only as a private record's label, and a blocker code
+    is a constant only in the fixed rows of section 6.4. Every emitted outcome (record rows and
+    card rows, which section 6.2 selects independently) is checked on its own."""
     if not isinstance(exclusion, ExclusionState):
+        raise LineageFault(SnapshotFault.EXCLUSION)
+    if exclusion.run_id != record.root_run_id:
         raise LineageFault(SnapshotFault.EXCLUSION)
     if record.redacted:
         return record
@@ -1573,25 +1684,33 @@ def reproject(record: IntentContextRecord, exclusion: ExclusionState) -> IntentC
     card = record.card
     suppressed = card.suppressed
     label, subject = card.label, card.subject
-    if label != PRIVATE_LABEL and excluded(label):
+    private = record.visibility is Visibility.PRIVATE_DOCUMENT
+    if not (private and label == PRIVATE_LABEL) and excluded(label):
         label, suppressed = "", suppressed + 1
     if excluded(subject):
         subject, suppressed = "", suppressed + 1
 
-    mapping: dict[OutcomeFact, OutcomeFact] = {}
-    for fact in record.outcomes:
+    projected: dict[OutcomeFact, OutcomeFact] = {}
+
+    def project(fact: OutcomeFact) -> OutcomeFact:
+        nonlocal suppressed
+        if fact in projected:   # one fact on the card and in the record is one value
+            return projected[fact]
         check, reason = fact.check, fact.reason_code
         if check != OTHER and excluded(check):
             check, suppressed = OTHER, suppressed + 1
         if reason != OTHER and excluded(reason):
             reason, suppressed = OTHER, suppressed + 1
-        mapping[fact] = replace(fact, check=check, reason_code=reason)
-    outcomes = tuple(mapping[fact] for fact in record.outcomes)
-    card_outcomes = tuple(mapping.get(fact, fact) for fact in card.outcomes)
+        projected[fact] = replace(fact, check=check, reason_code=reason)
+        return projected[fact]
 
+    outcomes = tuple(project(fact) for fact in record.outcomes)
+    card_outcomes = tuple(project(fact) for fact in card.outcomes)
+
+    skipped = card.skip_kind is not SkipKind.NONE
     blockers: list[tuple[str, str]] = []
     for blocker_class, code in card.blockers:
-        if code not in _CONSTANT_BLOCKER_CODES and code != OTHER and excluded(code):
+        if not _constant_blocker(blocker_class, code, skipped) and excluded(code):
             code, suppressed = OTHER, suppressed + 1
         blockers.append((blocker_class, code))
 
@@ -1690,6 +1809,17 @@ class IntentContextStore:
         `sealed_workers` gives, per record, the worker run ID the journal entry was sealed
         with. It is required for a record that is already a tombstone (whose worker field is
         empty), and must equal the record's own worker otherwise. It is never emitted.
+
+        Precondition (low level): the records were projected under an exclusion state of this
+        run at `epoch` (`append_projected` does exactly that). The store does not rely on it:
+        `issue_round_input` re-checks every stored record under the issuing state, so a wrong
+        assertion here can never reach a snapshot.
+
+        Every record is validated before the store changes. An executed entry (skip kind
+        none) needs a non-empty, pattern-valid sealed worker, because round membership names
+        it; a skipped entry has no worker at all. An executed attempt whose worker is not
+        representable therefore cannot be sealed: the append raises and the store is left as
+        it was (fail closed, section 6.2), instead of holding an entry it cannot issue.
         """
         if not isinstance(epoch, ExclusionEpoch):
             _fail("epoch must be an ExclusionEpoch")
@@ -1710,6 +1840,10 @@ class IntentContextStore:
                 _fail("a tombstone of an executed attempt needs its sealed worker")
             if not record.redacted and worker != record.worker_run_id:
                 _fail("sealed worker differs from the record's worker")
+            if executed and not worker:
+                _fail("an executed attempt needs a non-empty sealed worker")
+            if not executed and (worker or record.worker_run_id or record.card.worker_run_id):
+                _fail("a skipped attempt has no worker")
         with self._lock:
             staged: dict[tuple[int, int], _StoredEntry] = {}
             view = dict(self._entries)
@@ -1741,15 +1875,29 @@ class IntentContextStore:
         if not isinstance(exclusion, ExclusionState):
             raise LineageFault(SnapshotFault.EXCLUSION)
         if exclusion.run_id != self._root:
-            _fail("exclusion state of another run")
+            raise LineageFault(SnapshotFault.EXCLUSION)
+        accounts = _scrub_accounts(accounts, exclusion)
         with self._lock:
+            for entry in self._entries.values():
+                if entry.epoch.advanced_from(exclusion.epoch):
+                    # A state older than one the store already met is stale (section 3.4).
+                    raise LineageFault(SnapshotFault.EXCLUSION)
+            staged: dict[tuple[int, int], _StoredEntry] = {}
             for key in sorted(self._entries):
                 entry = self._entries[key]
-                if entry.epoch != exclusion.epoch:
-                    current = reproject(entry.current, exclusion)
-                    self._entries[key] = _StoredEntry(
-                        entry.sealed, current, exclusion.epoch, record_digest(current),
+                # The issue boundary establishes that the stored bytes are safe under this
+                # state; it never trusts the epoch an earlier projection or append claimed.
+                # Re-projection is idempotent and only removes content, so a genuinely
+                # equivalent state leaves the bytes (and the snapshot) unchanged.
+                current = reproject(entry.current, exclusion)
+                if current == entry.current:
+                    current = entry.current
+                if current is not entry.current or entry.epoch != exclusion.epoch:
+                    staged[key] = _StoredEntry(
+                        entry.sealed, current, exclusion.epoch,
+                        entry.digest if current is entry.current else record_digest(current),
                     )
+            self._entries.update(staged)
             ordered = [self._entries[key] for key in sorted(self._entries)]
         records = tuple(entry.current for entry in ordered)
         sealed_workers = tuple(entry.sealed[2] for entry in ordered)
@@ -1781,6 +1929,8 @@ def append_projected(
     This is the only correct way to seal freshly built records: `append_sealed` trusts that its
     records were already checked under the epoch it is given."""
     if not isinstance(state, ExclusionState):
+        raise LineageFault(SnapshotFault.EXCLUSION)
+    if not isinstance(store, IntentContextStore) or state.run_id != store.root_run_id:
         raise LineageFault(SnapshotFault.EXCLUSION)
     records = tuple(batch)
     workers = tuple(record.worker_run_id for record in records)
@@ -1943,7 +2093,12 @@ def disclose_prior_intent(
     )
     if record is None:
         return _reject(producer_intent_id, sid, RejectionCode.NOT_EXECUTED)
-    if record.visibility is Visibility.PRIVATE_DOCUMENT:
+    if (
+        record.visibility is Visibility.PRIVATE_DOCUMENT
+        or (not record.redacted and record.profile_id not in SHARING_PROFILES)
+    ):
+        # Unconditional (section 4.2): a producer outside the sharing set is never disclosed,
+        # independently of the record's stated visibility and of any policy grant.
         return _reject(producer_intent_id, sid, RejectionCode.PRODUCER_PRIVATE)
     if record.visibility is Visibility.NOT_CLEAN:
         return _reject(producer_intent_id, sid, RejectionCode.PRODUCER_NOT_CLEAN)
@@ -2106,6 +2261,30 @@ def check_prior_intent_refs(
 
 
 # --------------------------------------------------------------------------- accounts
+
+
+def _scrub_accounts(
+    accounts: AccountStates | None, exclusion: ExclusionState,
+) -> AccountStates | None:
+    """Rows bound into a round input are re-checked under the issuing state: rows collected
+    under an earlier state (a same-round reissue) or built independently lose every row whose
+    origin or alias is now excluded; the row is counted in omitted_count, total unchanged."""
+    if accounts is None:
+        return None
+    if not isinstance(accounts, AccountStates):
+        raise LineageContractError("accounts must be AccountStates or None")
+    if accounts.run_id != exclusion.run_id:
+        raise LineageContractError("account rows were read for another run")
+    kept = tuple(
+        row for row in accounts.rows
+        if not exclusion.excluded(row.origin) and not exclusion.excluded(row.account)
+    )
+    if len(kept) == len(accounts.rows):
+        return accounts
+    return AccountStates(
+        run_id=accounts.run_id, round_index=accounts.round_index, rows=kept,
+        total=accounts.total, omitted_count=accounts.total - len(kept),
+    )
 
 
 def collect_account_states(

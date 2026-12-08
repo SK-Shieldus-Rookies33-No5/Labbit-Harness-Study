@@ -812,3 +812,207 @@ def write_lineage_fixtures() -> list[Path]:
         path.write_text(json.dumps(fixture, ensure_ascii=False, indent=1) + "\n")
         written.append(path)
     return written
+
+
+# =========================================================================== Wave 2 seams (9.2)
+# Named fakes for the two seams W1 defines in `base_harness.protocols`: `payload_builder`
+# (PayloadBuilder, slice A -> slice B) and `lineage_ops` (LineageOps, engine -> slice D). Slice
+# tests use these; production implementations are wired in Wave 3 (section 9.4).
+
+import copy  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+
+from base_harness.intent_context import (  # noqa: E402
+    LineageRejection,
+    RejectionCode,
+    RoundMembership,
+    build_entry_record,
+    check_prior_intent_refs,
+    classify_own_id,
+    rejected_id_placeholder,
+    require_round_input,
+)
+
+_REPLACED_LEGACY_KEYS = ("executed_intent_ids", "prior_summaries_guidance")
+
+
+class FakePayloadBuilder:
+    """A PayloadBuilder over the reference serializer (section 6, no compaction)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, int]] = []
+
+    def _build(
+        self, legacy_payload: Any, round_input: LineageRoundInput, handoff: LineageHandoff, *,
+        decide: bool, expected_run_id: str, round_index: int, expected_policy_id: str,
+        open_required_work: Any,
+    ) -> dict[str, Any]:
+        import lineage_wire_reference as ref
+
+        verified = require_round_input(
+            round_input, handoff, expected_run_id=expected_run_id, round_index=round_index,
+            expected_policy_id=expected_policy_id,
+        )
+        work = {key: tuple(ids) for key, ids in open_required_work.items()}
+        seg = ref.segment(verified, decide=decide, required_work=work, open_work=frozenset(work))
+        self.calls.append(("decide" if decide else "finalize", round_index))
+        out: dict[str, Any] = {}
+        for key, value in legacy_payload.items():
+            if key == "prior_summaries":
+                out.update(copy.deepcopy(seg))
+            elif key not in _REPLACED_LEGACY_KEYS:
+                out[key] = copy.deepcopy(value)
+        return out
+
+    def decide_payload(self, legacy_payload, round_input, handoff, *, expected_run_id,
+                       round_index, expected_policy_id, open_required_work):
+        return self._build(
+            legacy_payload, round_input, handoff, decide=True, expected_run_id=expected_run_id,
+            round_index=round_index, expected_policy_id=expected_policy_id,
+            open_required_work=open_required_work,
+        )
+
+    def finalize_payload(self, legacy_payload, round_input, handoff, *, expected_run_id,
+                         round_index, expected_policy_id, open_required_work):
+        return self._build(
+            legacy_payload, round_input, handoff, decide=False, expected_run_id=expected_run_id,
+            round_index=round_index, expected_policy_id=expected_policy_id,
+            open_required_work=open_required_work,
+        )
+
+
+@dataclass
+class FakeJournalEntry:
+    round_index: int
+    entry_seq: int
+    attempt: int
+    task: IntentTask
+    skip_kind: SkipKind
+    reason_code: str = ""
+    summary: IntentExecutionSummary | None = None
+    artifact: WorkerExecutionArtifact | None = None
+    vulnerabilities: tuple[VulnerabilityRecord, ...] = ()
+
+    @property
+    def worker(self) -> str:
+        return self.summary.worker_run_id if self.summary is not None else ""
+
+
+@dataclass
+class FakeJournal:
+    """The engine-side journal of section 5.6, reduced to what the seams read."""
+
+    run_id: str = RUN_ID
+    policy: DisclosurePolicy = POLICY_1
+    assurance: bool = True
+    entries: list[FakeJournalEntry] = field(default_factory=list)
+
+    def _add(self, round_index: int, task: IntentTask, **fields: Any) -> FakeJournalEntry:
+        entry = FakeJournalEntry(
+            round_index=round_index,
+            entry_seq=sum(1 for e in self.entries if e.round_index == round_index),
+            attempt=1 + sum(1 for e in self.entries if e.task.id == task.id), task=task,
+            **fields,
+        )
+        self.entries.append(entry)
+        return entry
+
+    def executed(self, round_index: int, task: IntentTask, summary: IntentExecutionSummary,
+                 artifact: WorkerExecutionArtifact, vulnerabilities: Sequence[Any] = ()):
+        return self._add(round_index, task, skip_kind=SkipKind.NONE, summary=summary,
+                         artifact=artifact, vulnerabilities=tuple(vulnerabilities))
+
+    def skipped(self, round_index: int, task: IntentTask, skip_kind: SkipKind, reason: str):
+        return self._add(round_index, task, skip_kind=skip_kind, reason_code=reason)
+
+    def ledger(self, through_round: int) -> list[FakeJournalEntry]:
+        return sorted((e for e in self.entries if e.round_index <= through_round),
+                      key=lambda e: (e.round_index, e.entry_seq))
+
+    def membership(self, through_round: int) -> RoundMembership:
+        rows = self.ledger(through_round)
+        return RoundMembership(
+            tuple((e.task.id, e.worker, e.attempt) for e in rows if e.skip_kind is SkipKind.NONE),
+            tuple((e.task.id, e.attempt, e.skip_kind) for e in rows
+                  if e.skip_kind is not SkipKind.NONE),
+        )
+
+
+@dataclass
+class FakeAdmission:
+    round_input: LineageRoundInput
+    handoff: LineageHandoff
+    receipts: tuple[tuple[int, str, Any], ...]     # (intent_index, public_id, code or None)
+
+
+class FakeLineageOps:
+    """A LineageOps that follows sections 5.5 and 5.6 over a FakeJournal."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def seal_round(self, store, journal, *, through_round, host, known_secrets, cancelled):
+        self.calls.append("seal_round")
+        state = host.exclusion_state(journal.run_id)          # the one state of this seal
+        batch = []
+        for e in journal.ledger(through_round):
+            if store.check_identity(e.round_index, e.entry_seq, intent_id=e.task.id,
+                                    attempt=e.attempt, worker_run_id=e.worker,
+                                    skip_kind=e.skip_kind):
+                continue
+            batch.append(build_entry_record(
+                root_run_id=journal.run_id, round_index=e.round_index, entry_seq=e.entry_seq,
+                attempt=e.attempt, task=e.task, skip_kind=e.skip_kind, reason_code=e.reason_code,
+                summary=e.summary, artifact=e.artifact, vulnerabilities=e.vulnerabilities,
+                assurance_policy_present=journal.assurance, known_secrets=known_secrets,
+            ))
+        return append_projected(store, batch, state)
+
+    def issue_round(self, store, journal, *, round_index, host, origins):
+        self.calls.append("issue_round")
+        state = host.exclusion_state(journal.run_id)
+        accounts = collect_account_states(host, journal.run_id, round_index, origins, state)
+        round_input = store.issue_round_input(
+            for_round=round_index, exclusion=state, accounts=accounts,
+        )
+        handoff = freeze_handoff(
+            round_input, run_id=journal.run_id, round_index=round_index,
+            policy_id=journal.policy.policy_id, assurance_policy_present=journal.assurance,
+            journal_membership=journal.membership(round_index - 1), exclusion=state,
+        )
+        return round_input, handoff
+
+    def receive_decision(self, decision, *, round_index, round_input, handoff, final_ids,
+                         journal):
+        self.calls.append("receive_decision")
+        receipts, kept, seen = [], [], set()
+        for index, task in enumerate(decision.intents):
+            code = classify_own_id(task.id, exclusion=round_input.exclusion, final_ids=final_ids)
+            if code is None and task.id in seen:
+                code = RejectionCode.ID_MALFORMED
+            seen.add(task.id)
+            public = task.id if code is None else rejected_id_placeholder(round_index, index)
+            receipts.append((index, public, code))
+            if code is None:
+                kept.append(task)
+        return replace(decision, intents=tuple(kept)), FakeAdmission(
+            round_input, handoff, tuple(receipts),
+        )
+
+    def admit_round(self, decision, admission, *, context_mode, expected_run_id, round_index):
+        self.calls.append("admit_round")
+        round_ids = frozenset(task.id for task in decision.intents)
+        kept, rejections = [], []
+        for index, task in enumerate(decision.intents):
+            codes = check_prior_intent_refs(
+                context_mode=context_mode, round_input=admission.round_input,
+                handoff=admission.handoff, expected_run_id=expected_run_id,
+                round_index=round_index, expected_policy_id=admission.handoff.policy_id,
+                intent_id=task.id, refs=task.prior_intent_refs, round_intent_ids=round_ids,
+                consumer_profile=task.profile_id, consumer_has_private_inputs=bool(task.inputs),
+            )
+            if codes:
+                rejections.append(LineageRejection(index, task.id, "g1", codes))
+            else:
+                kept.append(task)
+        return replace(decision, intents=tuple(kept)), tuple(rejections)

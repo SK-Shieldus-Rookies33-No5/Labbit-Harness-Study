@@ -432,6 +432,11 @@ class ExperimentConfig:
         # Opt-in recovery: the default 0 is left out so existing serializations stay unchanged.
         if not c["max_consecutive_planner_errors"]:
             c.pop("max_consecutive_planner_errors")
+        # Like to_jsonable: additive opt-in fields stay out of the export at their default, so
+        # a loaded plan still round-trips through this module's unchanged parser.
+        for item in dataclasses.fields(self.constraints):
+            if item.metadata.get("omit_default") and c.get(item.name, item) == item.default:
+                c.pop(item.name)
         target = {
             "base_url": self.target.base_url,
             "allowed_hosts": list(self.target.allowed_hosts),

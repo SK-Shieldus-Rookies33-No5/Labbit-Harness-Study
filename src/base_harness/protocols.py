@@ -9,12 +9,14 @@ from __future__ import annotations
 import inspect
 import re
 import ssl
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.intent_context import (
     ExclusionState,
+    IntentContextStore,
     LineageHandoff,
+    LineageRejection,
     LineageRoundInput,
 )
 from base_harness.types import (
@@ -368,6 +370,71 @@ class LineageHost(Protocol):
     def account_lease_states(
         self, run_id: str, origins: Sequence[str]
     ) -> tuple[tuple[str, str, str], ...] | None: ...
+
+
+@runtime_checkable
+class PayloadBuilder(Protocol):
+    """Seam `payload_builder` (RFC v6, sections 9.2 and 9.3): planner functions of slice A call
+    it after the legacy payload is complete and before `payload_out.update`; slice B owns the
+    production implementation (section 6). Wave 2 tests use the fake in `tests/lineage_fakes`.
+
+    Both methods are pure functions of their arguments. They verify the pair first
+    (`require_round_input`, raising `LineageFault` with the actual fault) and then return a new
+    payload: the legacy keys in order, `prior_summaries` replaced in place by the nine lineage
+    keys, `executed_intent_ids` and `prior_summaries_guidance` removed (section 6.1).
+    `legacy_payload` is never mutated. `open_required_work` maps every still-open entry of
+    `spec.required_work` to its listed intent IDs, in spec order (`_required_work_status`).
+    """
+
+    def decide_payload(
+        self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,
+        handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
+        expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
+    ) -> dict[str, Any]: ...
+
+    def finalize_payload(
+        self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,
+        handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
+        expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
+    ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class LineageOps(Protocol):
+    """Seam `lineage_ops` (RFC v6, sections 9.2 and 9.3): the engine calls lineage bookkeeping
+    only through it; slice D owns the production implementation (`engine/lineage.py`, sections
+    5.5 and 5.6). `journal` is the run accumulator's lineage journal (slice D's type).
+
+    - `seal_round`: settle, read one exclusion state, build every unsealed record-bearing entry
+      with `round_index <= through_round` under it, append atomically; returns the number
+      appended. A second call with unchanged history appends nothing.
+    - `issue_round`: read a fresh state, read the account rows for `origins` under it, issue the
+      round input and freeze the handoff with the membership derived from the journal itself,
+      never from the issued input (a store that disagrees with the journal raises
+      `LineageFault(MEMBERSHIP)`).
+    - `receive_decision` (G0) and `admit_round` (G1): see section 5.5; neither raises for a ref
+      or ID problem, and `admit_round` lets `LineageFault` propagate.
+    """
+
+    def seal_round(
+        self, store: IntentContextStore, journal: Any, *, through_round: int,
+        host: LineageHost, known_secrets: tuple[str, ...], cancelled: bool,
+    ) -> int: ...
+
+    def issue_round(
+        self, store: IntentContextStore, journal: Any, *, round_index: int, host: LineageHost,
+        origins: Sequence[str],
+    ) -> tuple[LineageRoundInput, LineageHandoff]: ...
+
+    def receive_decision(
+        self, decision: PlannerDecision, *, round_index: int, round_input: LineageRoundInput,
+        handoff: LineageHandoff, final_ids: frozenset[str], journal: Any,
+    ) -> tuple[PlannerDecision, Any]: ...
+
+    def admit_round(
+        self, decision: PlannerDecision, admission: Any, *, context_mode: str,
+        expected_run_id: str, round_index: int,
+    ) -> tuple[PlannerDecision, tuple[LineageRejection, ...]]: ...
 
 
 @runtime_checkable

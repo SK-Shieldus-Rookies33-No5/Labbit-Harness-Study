@@ -11,7 +11,7 @@ import copy
 import hashlib
 import math
 import re
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableSequence, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
 from dataclasses import field as dc_field
 from enum import Enum, StrEnum
@@ -1172,6 +1172,14 @@ class IntentTask:
     # Planner-declared, host-validated references to intents of earlier rounds (intent-lineage
     # mode only); omitted from serialized output at its default.
     prior_intent_refs: tuple[str, ...] = dc_field(default=(), metadata={"omit_default": True})
+
+    def __post_init__(self) -> None:
+        # A frozen task must not change through a caller-owned list. Mutable sequences are
+        # copied into a tuple element by element, so a malformed element keeps its position
+        # and validation can still report it there; other types are left for validation.
+        refs = self.prior_intent_refs
+        if type(refs) is not tuple and isinstance(refs, (MutableSequence, tuple)):
+            object.__setattr__(self, "prior_intent_refs", tuple(refs))
 
 
 class PlannerAction(StrEnum):
