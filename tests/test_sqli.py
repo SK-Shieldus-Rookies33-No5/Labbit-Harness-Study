@@ -226,3 +226,33 @@ def test_model_cannot_override_sqli_verifier(verdict):
         ToolContext("run", "report", frozenset(ids)),
     )
     assert output.is_error and not output.findings
+
+
+def test_plan_carries_the_auth_context_of_an_authenticated_baseline():
+    """B12: planned requests keep the baseline's real auth context; masked ones are dropped."""
+    from base_harness.tools.builtin.sqli import sqli_tools
+
+    def plan_for(context_id):
+        store = TransactionStore()
+        specs = {spec.name: spec for spec in sqli_tools(store)}
+        base = "http://localhost/items?id=alpha"
+        request = {"method": "GET", "url": base, "headers": []}
+        if context_id is not None:
+            request["auth_context_id"] = context_id
+        store.add("run", {
+            "transaction_id": "b1", "request": request,
+            "response": {"status": 200, "headers": [], "body": {"state": "captured",
+                                                                 "text": "{}"}},
+            "execution": {"error": None, "timeout": False},
+        })
+        output = specs["sqli_plan"].handler({"url": base, "parameter": "id"},
+                                            ToolContext("run", "p"))
+        assert not output.is_error, output.content
+        return json.loads(output.content)
+
+    planned = plan_for("ctx-owner")
+    assert [item.get("auth_context_id") for item in planned["requests"]] == ["ctx-owner"] * 9
+    assert "auth_context_id" in planned["instructions"]
+    for unauthenticated in (None, "[masked]"):
+        planned = plan_for(unauthenticated)
+        assert all("auth_context_id" not in item for item in planned["requests"])

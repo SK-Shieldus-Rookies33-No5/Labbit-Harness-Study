@@ -61,7 +61,8 @@
     "file_download"
   ],
   "file_download": {
-    "target_path": "/etc/passwd"
+    "target_path": "/etc/passwd",
+    "expected_markers": ["root:x:0:0:", "daemon:x:"]
   },
   "private_tools": {
     "pentest_oracle": {

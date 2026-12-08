@@ -29,11 +29,11 @@ from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
-from base_harness.redaction import is_sensitive_name
+from base_harness.redaction import binds_recorded_context, is_sensitive_name
 from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.transactions import SCHEMA_VERSION, TransactionStore
+from base_harness.tools.transactions import REFERENCE_KEY, SCHEMA_VERSION, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
 # sqlmap --technique letters. Only error (E), boolean (B) and UNION (U) probes are offered;
@@ -97,8 +97,14 @@ def sqlmap_scan_tool(
         resolved = _resolve_request(store, arguments, context)
         # An auth context the handler could not inject must not cost an approval. The id is
         # not echoed: a free-form context name can itself be a credential.
+        # It must also be usable here: this run, the scanned origin, not invalidated.
         context_id = resolved.get("auth_context_id")
-        if context_id is not None and (auth_store is None or not auth_store.exists(context_id)):
+        if context_id is not None and (
+            auth_store is None
+            or not auth_store.usable_for(
+                context_id, run_id=store.cookie_run_id(context.run_id), origin=resolved["url"]
+            )
+        ):
             raise ValueError("auth_context_id does not name an auth context of this run")
         return resolved
 
@@ -321,7 +327,15 @@ def _resolve_request(
             carried[name] = value
             taken.add(lowered)
     resolved["headers"] = {**carried, **explicit}
-    _require_baseline_credentials(request, arguments, taken)
+    # The run the durable copy's context_ref was issued under: the capturing worker's.
+    reference = record.get(REFERENCE_KEY)
+    # Fail closed: a reference without its source worker binds no masked context (no
+    # substitute run is guessed for the context_ref).
+    if isinstance(reference, dict):
+        scope = str(reference.get("source_worker_run_id") or "").strip()
+    else:
+        scope = context.run_id
+    _require_baseline_credentials(request, arguments, taken, scope)
     # Same pre-guard refusal as a direct call: a recorded PUT, a non-HTTP URL or a parameter
     # absent from the record must not reach the approval ledger.
     _validate_arguments(resolved, urlsplit(url))
@@ -329,17 +343,24 @@ def _resolve_request(
 
 
 def _require_baseline_credentials(
-    request: dict[str, Any], arguments: dict[str, Any], given_headers: set[str]
+    request: dict[str, Any], arguments: dict[str, Any], given_headers: set[str],
+    context_scope: str = "",
 ) -> None:
     """Never scan a credentialed baseline without credentials. The record's own credential
     values are not carried, so the call must name the same auth context, or the credential
-    headers explicitly; otherwise the scan would silently run unauthenticated."""
+    headers explicitly; otherwise the scan would silently run unauthenticated.
+
+    An own record holds the raw context id; another worker's (durable, masked) record holds
+    the mask and a context_ref, matched against the given id under `context_scope`. The
+    recorded id is never echoed: a free-form context name can itself be a credential."""
     recorded_context = request.get("auth_context_id")
     if recorded_context:
-        if arguments.get("auth_context_id") != recorded_context:
+        if not binds_recorded_context(
+            request, arguments.get("auth_context_id"), context_scope
+        ):
             raise ValueError(
-                f"the baseline was sent with auth_context_id {recorded_context!r}; pass the "
-                "same auth_context_id so the scan keeps the baseline's credentials"
+                "the baseline was sent with an auth context; pass the auth_context_id it was "
+                "sent with so the scan keeps the baseline's credentials"
             )
         return
     if "auth_context_id" in arguments:
@@ -407,6 +428,22 @@ class _ScanResult:
         self.manifest_sha256 = manifest_sha256
 
 
+def _ascii_url(url: str) -> str:
+    """Percent-encode (UTF-8) non-ASCII characters of the path and query once.
+
+    sqlmap's request file, the gateway's request line and http.client are ASCII/Latin-1 on
+    the wire; a raw `keyword=고객` would never match the approved target. ASCII text is
+    returned unchanged, so existing percent-escapes are not encoded again."""
+    if url.isascii():
+        return url
+    parts = urlsplit(url)
+
+    def encode(text: str) -> str:
+        return re.sub(r"[^\x00-\x7f]+", lambda match: quote(match.group(), safe=""), text)
+
+    return urlunsplit(parts._replace(path=encode(parts.path), query=encode(parts.query)))
+
+
 def _run_scan(
     arguments: dict[str, Any],
     context: ToolContext,
@@ -416,6 +453,7 @@ def _run_scan(
     request_limit: int,
     scan_timeout_s: float,
 ) -> _ScanResult:
+    arguments = {**arguments, "url": _ascii_url(arguments["url"])}
     parts = urlsplit(arguments["url"])
     _validate_arguments(arguments, parts)
     if not executable.is_file():
@@ -1029,7 +1067,8 @@ def _validate_raw_request_scope(
     head, separator, _ = raw.partition(b"\r\n\r\n")
     if not separator:
         raise ValueError("serialized request has no header terminator")
-    lines = head.decode("iso-8859-1").split("\r\n")
+    # _raw_request encodes UTF-8; decode the same way so a non-ASCII target compares equal.
+    lines = head.decode("utf-8").split("\r\n")
     if len(lines[0].split(" ", 2)) != 3:
         raise ValueError("serialized request line is invalid")
     _, target, _ = lines[0].split(" ", 2)
@@ -1093,11 +1132,42 @@ def _mask_headers(headers: dict[str, str]) -> dict[str, str]:
     }
 
 
+# A cookie value shorter than this is not scrubbed on its own: masking every occurrence of a
+# short cookie value ("1", "en", "true") would corrupt unrelated artifact text.
+_MIN_CREDENTIAL_PART = 8
+# The credential after an Authorization scheme is a secret by construction; only a value too
+# short to be told from ordinary text (under 4 characters) is left to the whole-header mask.
+_MIN_AUTH_CREDENTIAL = 4
+
+
+def _credential_parts(name: str, value: str) -> list[str]:
+    """A secret header value, plus the parts that can appear without it in an artifact: the
+    credential after an auth scheme (`Bearer <tok>` -> `<tok>`, at least
+    _MIN_AUTH_CREDENTIAL characters) and each cookie value (`a=x; b=y` -> `x`, `y`, at
+    least _MIN_CREDENTIAL_PART characters)."""
+    if not value:
+        return []
+    lowered = name.lower()
+    parts: list[str] = []
+    if lowered in {"authorization", "proxy-authorization"}:
+        _, separator, credential = value.strip().partition(" ")
+        credential = credential.strip()
+        if separator and len(credential) >= _MIN_AUTH_CREDENTIAL:
+            parts.append(credential)
+    elif lowered == "cookie":
+        for pair in value.split(";"):
+            _, separator, cookie = pair.strip().partition("=")
+            cookie = cookie.strip().strip('"')
+            if separator and len(cookie) >= _MIN_CREDENTIAL_PART:
+                parts.append(cookie)
+    return [value, *parts]
+
+
 def _sensitive_values(arguments: dict[str, Any]) -> list[str]:
     values = [str(value) for value in arguments.get("sensitive_values", []) if value]
     for name, value in arguments.get("headers", {}).items():
         if name.lower() in _SECRET_HEADERS and value:
-            values.append(value)
+            values.extend(_credential_parts(name, value))
     for name, value in parse_qsl(urlsplit(arguments["url"]).query, keep_blank_values=True):
         if _SENSITIVE_NAME.search(name) and value:
             values.append(value)
@@ -1133,7 +1203,7 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
                 name = str(header.get("name", "")).lower()
                 value = str(header.get("value", ""))
                 if name in _SECRET_HEADERS and value:
-                    found.append(value)
+                    found.extend(_credential_parts(name, value))
                 elif name == "set-cookie" and value:
                     cookie = value.split(";", 1)[0].partition("=")[2]
                     if cookie:
@@ -1144,10 +1214,10 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
                 if cookie.get("value")
             )
     for match in re.finditer(
-        r"(?im)^(?:authorization|proxy-authorization|cookie|x-api-key)\s*:\s*(.+)$",
+        r"(?im)^(authorization|proxy-authorization|cookie|x-api-key)\s*:\s*(.+)$",
         traffic,
     ):
-        found.append(match.group(1).strip())
+        found.extend(_credential_parts(match.group(1), match.group(2).strip()))
     for match in re.finditer(r"(?im)^set-cookie\s*:\s*[^=;\r\n]+=([^;\r\n]*)", traffic):
         if match.group(1):
             found.append(match.group(1))
@@ -1155,7 +1225,9 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
 
 
 def _redact_text(text: str, secrets: list[str]) -> str:
-    for secret in secrets:
+    # Longest first: a token that is also part of its own "Bearer <token>" header value must
+    # not be masked first, which would leave the longer value unmatched around the mask.
+    for secret in sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True):
         text = text.replace(secret, _MASK)
     return text
 

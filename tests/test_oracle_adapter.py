@@ -32,10 +32,13 @@ from oracle_support import (
 )
 
 from base_harness.config import ToolLimits
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.common.http import send_recorded
 from base_harness.tools.builtin.oracle import adapter
 from base_harness.tools.builtin.oracle.capsule import capsule_integrity
 from base_harness.tools.builtin.oracle.catalog import ORACLE_KINDS, REFLECT_TOKEN
-from base_harness.types import EventType, Verdict
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import EventType, ToolContext, Verdict
 from base_harness.verdict_tiers import owned_http_anchor
 
 KINDS = sorted(ORACLE_KINDS)
@@ -754,3 +757,148 @@ def test_baseline_with_a_secret_in_its_path_is_review_without_a_request(
         # Paired: the same parameter on a path without the secret runs.
         ran = kit.call("reflection", call_id="o2", baseline_call_id="h2")
         assert _finding(ran).verdict is Verdict.FAIL and len(kit.authorized) == 1
+
+
+# --------------------------------------------------------------------------- auth binding (B2)
+# A baseline recorded with an auth context is replayed only under that context: never
+# unauthenticated, never under another account, and any context must be live and belong to
+# this run and the baseline's origin. Refusals send nothing and spend no approval.
+
+
+def _auth_store(target: Target) -> AuthContextStore:
+    auth = AuthContextStore()
+    for context_id in ("ctx", "other"):
+        auth.register(context_id, operator_static=True, origin=target.url,
+                      headers={"Authorization": f"Bearer {context_id}-token-0123456789"})
+    auth.register("elsewhere", operator_static=True, origin="http://127.0.0.1:1",
+                  headers={"Authorization": "Bearer elsewhere-token-0123"})
+    return auth
+
+
+def _record_with_context(store, auth, target: Target, worker: str, context_id: str) -> None:
+    send_recorded(
+        {"method": "GET", "url": target.url + "/search?q=books&page=2",
+         "headers": {"Accept": "text/html"}, "auth_context_id": context_id},
+        None, ToolContext(worker, BASE, timeout_s=5.0),
+        store=store, limits=ToolLimits(), transport=None, proxy=None, auth_store=auth,
+    )
+
+
+def _refused(kit: Kit, target: Target, call_id: str, **arguments) -> None:
+    before = len(target.requests)
+    output = kit.call("reflection", call_id=call_id, **arguments)
+    assert output.is_error, call_id
+    assert output.content.startswith("AUTH_CONTEXT_UNAVAILABLE: "), output.content
+    assert "'ctx'" not in output.content
+    assert len(target.requests) == before and kit.authorized == []
+
+
+def test_authenticated_own_baseline_is_replayed_only_with_its_own_context(
+    tmp_path: Path,
+) -> None:
+    with Target(vulnerable) as target:
+        auth = _auth_store(target)
+        kit = Kit(tmp_path, target, auth_store=auth, baseline=None)
+        _record_with_context(kit.store, auth, target, WORKER, "ctx")
+        _refused(kit, target, "omitted")
+        _refused(kit, target, "other-account", auth_context_id="other")
+        _refused(kit, target, "other-origin", auth_context_id="elsewhere")
+        # Paired allow: the recorded context replays the baseline authenticated.
+        finding = _finding(kit.call("reflection", auth_context_id="ctx"))
+        assert finding.verdict is Verdict.FAIL
+        assert all(r["headers"].get("authorization") == "Bearer ctx-token-0123456789"
+                   for r in target.requests[-3:])
+        auth.invalidate("ctx")
+        kit.authorized.clear()
+        _refused(kit, target, "invalidated", auth_context_id="ctx")
+
+
+def test_context_for_an_unauthenticated_baseline_must_match_run_and_origin(
+    tmp_path: Path,
+) -> None:
+    with Target(vulnerable) as target:
+        auth = _auth_store(target)
+        kit = Kit(tmp_path, target, auth_store=auth)
+        _refused(kit, target, "other-origin", auth_context_id="elsewhere")
+        auth._get("other").run_id = "another-run"
+        _refused(kit, target, "other-run", auth_context_id="other")
+        auth._get("other").run_id = WORKER  # an unbound worker is its own cookie run
+        assert _finding(kit.call("reflection", auth_context_id="other")).verdict is Verdict.FAIL
+
+
+def test_masked_baseline_of_an_earlier_worker_binds_the_context_by_context_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import oracle_support
+
+    from base_harness.traffic import TrafficStore
+
+    shared = TransactionStore(durable_sink=TrafficStore(":memory:"))
+    monkeypatch.setattr(oracle_support, "TransactionStore", lambda: shared)
+
+    def allow(_url):
+        return True, ""
+
+    with Target(vulnerable) as target:
+        auth = _auth_store(target)
+        kit = Kit(tmp_path, target, auth_store=auth, baseline=None)
+        assert kit.store is shared
+        with shared.worker_binding("w-src", "run-1", "intent-src", allow):
+            _record_with_context(shared, auth, target, "w-src", "ctx")
+        shared.discard("w-src")
+        with shared.worker_binding(WORKER, "run-1", "intent-oracle", allow):
+            reference, _ = shared.resolve_reference(WORKER, BASE, "w-src")
+            assert reference["request"]["auth_context_id"] == "[masked]"
+            assert reference["request"]["context_ref"].startswith("cr1-")
+            _refused(kit, target, "omitted", source_worker_run_id="w-src")
+            _refused(kit, target, "other-account", source_worker_run_id="w-src",
+                     auth_context_id="other")
+            _refused(kit, target, "mask", source_worker_run_id="w-src",
+                     auth_context_id="[masked]")
+            # Paired allow: the context the earlier worker used is bound through context_ref.
+            output = kit.call("reflection", source_worker_run_id="w-src", auth_context_id="ctx")
+            assert not output.is_error, output.content
+            assert kit.authorized and kit.authorized[0][3].allowed
+
+
+def test_masked_reference_without_its_source_worker_binds_no_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+
+    import oracle_support
+
+    from base_harness.redaction import projected_arguments
+    from base_harness.tools.transactions import REFERENCE_KEY
+    from base_harness.traffic import TrafficStore
+
+    shared = TransactionStore(durable_sink=TrafficStore(":memory:"))
+    monkeypatch.setattr(oracle_support, "TransactionStore", lambda: shared)
+
+    def allow(_url):
+        return True, ""
+
+    resolve = shared.resolve_reference
+
+    def without_source(*args, **kwargs):
+        reference, reason = resolve(*args, **kwargs)
+        if reference is None:
+            return reference, reason
+        reference = copy.deepcopy(reference)
+        del reference[REFERENCE_KEY]["source_worker_run_id"]
+        # A reference the parent run would issue: no substitute scope may make it bind.
+        reference["request"]["context_ref"] = projected_arguments(
+            {"auth_context_id": "ctx"}, "run-1"
+        )["context_ref"]
+        return reference, reason
+
+    with Target(vulnerable) as target:
+        auth = _auth_store(target)
+        kit = Kit(tmp_path, target, auth_store=auth, baseline=None)
+        with shared.worker_binding("w-src", "run-1", "intent-src", allow):
+            _record_with_context(shared, auth, target, "w-src", "ctx")
+        shared.discard("w-src")
+        monkeypatch.setattr(shared, "resolve_reference", without_source)
+        with shared.worker_binding(WORKER, "run-1", "intent-oracle", allow):
+            _refused(kit, target, "no-source", source_worker_run_id="w-src",
+                     auth_context_id="ctx")

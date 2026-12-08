@@ -47,7 +47,8 @@ FULL = load_snapshot()
 WITHOUT = restrict_snapshot(FULL, tuple(p for p in FULL.profiles if p != PROFILE))
 CARD_FIELDS = ("purpose", "deliverable", "prerequisites", "not_for")
 PUBLIC_TOOLS = ("http_request", "http_send", "http_extract", "http_compare", "report_finding",
-                "read_file", "sqli_verify", "xss_verify_reflected", "bola_verify_case")
+                "read_file", "sqli_verify", "xss_verify_reflected", "bola_verify_case",
+                "auth_context_handoff")
 
 
 # --------------------------------------------------------------------------- the profile
@@ -61,7 +62,7 @@ def test_profile_gives_a_read_tool_and_no_way_to_write_a_verdict() -> None:
     # The text-tool key of a profile is unrelated to the experiment's private_tools.
     assert profile.private_tools == ()
     # Whatever the run registers, the worker's public tools are the read tool alone.
-    assert profile.resolve_tools((), PUBLIC_TOOLS) == ("http_request",)
+    assert profile.resolve_tools((), PUBLIC_TOOLS) == ("http_request", "auth_context_handoff")
     assert profile.resolve_tools((), ("report_finding", "http_send")) == ()
     assert profile.tools_for(("report_finding", "http_request", "http_send")) == (
         "http_request",)

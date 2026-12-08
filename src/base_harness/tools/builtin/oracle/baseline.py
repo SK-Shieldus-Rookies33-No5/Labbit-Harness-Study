@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 
@@ -53,6 +53,12 @@ class BaselineRequest:
     # `5`, `true`, `null`): the object is flat, so every member is a scalar.
     body: tuple[tuple[str, str], ...] = ()
     body_content_type: str = ""  # the recorded request Content-Type, sent again unchanged
+    # The auth context the baseline was sent with, as recorded: the raw id in an own record,
+    # the mask in a reference copy (then `context_ref` names it under `context_scope`, the
+    # capturing worker run). Never replayed or shown; the adapter binds the caller's id to it.
+    auth_context_id: str = field(default="", repr=False)
+    context_ref: str = field(default="", repr=False)
+    context_scope: str = field(default="", repr=False)
 
     @property
     def origin(self) -> str:
@@ -394,7 +400,25 @@ def resolve_baseline(
         location=location,
         body=body,
         body_content_type=body_content_type,
+        auth_context_id=_text(request.get("auth_context_id")),
+        context_ref=_text(request.get("context_ref")),
+        context_scope=(
+            _context_scope(record, context) if _text(request.get("auth_context_id")) else ""
+        ),
     )
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _context_scope(record: Mapping[str, Any], context: ToolContext) -> str:
+    """The run a durable copy's context_ref was issued under: the capturing worker's run for
+    a reference copy, this worker's run for an own record (whose id is raw anyway)."""
+    reference = record.get(REFERENCE_KEY)
+    if isinstance(reference, Mapping):
+        return _text(reference.get("source_worker_run_id"))
+    return context.run_id
 
 
 _BASE64URL = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")

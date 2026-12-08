@@ -396,3 +396,51 @@ def test_configured_target_without_matching_content_is_review():
         _record(f"http-{index}", request["url"]) for index, request in enumerate(case.plan(), 1)
     ]
     assert evaluate_observed(case, records, 0).verdict is Verdict.REVIEW
+
+
+def test_plan_error_echoes_only_allowlisted_static_messages():
+    """B10: a urlsplit error quotes the netloc; only the known constant messages are echoed."""
+    store = TransactionStore()
+    specs = {tool.name: tool for tool in default_tools(store, ToolLimits())}
+    plan = specs["file_download_plan"]
+    store.add("worker-1", _record("leaky", "https://secret-host\u2100.internal/attachments/a.pdf"))
+    store.add("worker-1", _record("seed", "https://example.test/attachments/normal.pdf"))
+    context = ToolContext("worker-1", "plan", frozenset({"leaky", "seed"}))
+    args = {
+        "baseline_transaction_id": "leaky",
+        "mutation_location": "path_segment",
+        "path_segment_index": 2,
+        "probe_values": ["../normal.pdf"],
+    }
+    leaked = plan.handler(args, context)
+    assert leaked.is_error
+    assert leaked.content == "Invalid observed download evidence or selector"
+    assert "secret-host" not in leaked.content
+    # Paired allow: the constant diagnostics still reach the model.
+    index = plan.handler({**args, "baseline_transaction_id": "seed", "path_segment_index": 9},
+                         context)
+    assert index.content == (
+        "Invalid observed download evidence or selector: Invalid path segment index"
+    )
+    probes = plan.handler(
+        {**args, "baseline_transaction_id": "seed", "probe_values": ["../unrelated.pdf"]}, context
+    )
+    assert probes.content == (
+        "Invalid observed download evidence or selector: "
+        "Use 1..8 bounded variations of the observed file value"
+    )
+
+
+def test_selector_error_allowlist_names_only_messages_the_code_raises():
+    from pathlib import Path
+
+    from base_harness.tools.builtin.file_download import plan as plan_module
+
+    root = Path(plan_module.__file__).parent
+    sources = {name: (root / name).read_text(encoding="utf-8")
+               for name in ("observed.py", "surface.py", "case.py", "plan.py")}
+    for message in plan_module._PUBLIC_SELECTOR_ERRORS:
+        assert any(
+            f'raise ValueError("{message}")' in text or f'error = "{message}"' in text
+            for text in sources.values()
+        ), message

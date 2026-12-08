@@ -282,3 +282,81 @@ def test_generous_login_cap_does_not_loosen_the_rejected_login_retry_block(monke
     ok = tool.handler(_ref_args(context_id="ok"), ToolContext("run-cap-ok", "c1"))
     assert not ok.is_error, ok.content
 
+
+# --- revalidation is idempotent while pending (B7) and context binding helper (B2) ----------------
+# A revalidate whose identity GET was never published left revalidation_pending set, and every
+# later revalidate failed until a new login; sqli_proof/pentest_oracle workers cannot log in.
+
+
+def test_revalidation_candidate_returns_the_same_context_while_pending(clock):
+    store = AuthContextStore()
+    _login(store, "test2", "first")
+    _publish(store, "test2", "first")
+    clock(301)
+    assert store.revalidation_candidate("run", BANK, "test2") == "first"
+    # The first revalidating worker ended without publishing; the next one gets the context.
+    assert store.revalidation_candidate("run", BANK, "test2") == "first"
+    assert store.revalidation_candidate("run", BANK, "test2") == "first"
+    # It can complete the identity check and publish, which clears the pending state.
+    proof = "worker:revalidated"
+    store.inject("first", BANK + "/api/users/me", {}, identity_proof_id=proof)
+    store.finish_identity_attempt("first", proof, complete=True)
+    store.verify_account(
+        "run", BANK, "test2", "first",
+        principal_id=str(uuid5(NAMESPACE_DNS, "test2")), proof_id=proof,
+    )
+    assert store.acquire_account("run", BANK, "test2") == "first"
+    with pytest.raises(AuthContextError, match="does not need revalidation"):
+        store.revalidation_candidate("run", BANK, "test2")
+
+
+def test_pending_revalidation_keeps_the_identity_attempt_cap_and_invalidation(clock):
+    store = AuthContextStore()
+    _login(store, "test2", "first")
+    _publish(store, "test2", "first")
+    clock(301)
+    for attempt in range(3):
+        assert store.revalidation_candidate("run", BANK, "test2") == "first"
+        proof = f"worker:attempt-{attempt}"
+        store.inject("first", BANK + "/api/users/me", {}, identity_proof_id=proof)
+        store.finish_identity_attempt("first", proof, complete=False)
+    assert store.revalidation_candidate("run", BANK, "test2") == "first"
+    with pytest.raises(AuthContextError, match="identity check retry limit reached"):
+        store.inject("first", BANK + "/api/users/me", {}, identity_proof_id="worker:attempt-3")
+    store.invalidate("first")
+    with pytest.raises(AuthContextError, match="does not need revalidation"):
+        store.revalidation_candidate("run", BANK, "test2")
+
+
+def test_unbound_login_context_of_another_run_is_never_usable():
+    """A login registers its context before finish_account_login binds the run: in that
+    window run_id is empty, and it must not pass as a run-free operator context."""
+    store = AuthContextStore()
+    store.begin_account_login("run-a", BANK, "test2")
+    store.register("pending-login", origin=BANK, headers={"Authorization": "Bearer pending-a"})
+    for run_id in ("run-b", "run-a", ""):
+        assert not store.usable_for("pending-login", run_id=run_id, origin=BANK), run_id
+    # A plain register() without the operator flag is no run-free context either.
+    store.register("plain", origin=BANK, headers={"Authorization": "Bearer plain-token"})
+    assert not store.usable_for("plain", run_id="run-b", origin=BANK)
+    # Paired allow: once bound, the context serves its own run only.
+    store.finish_account_login("run-a", BANK, "test2", "pending-login")
+    assert store.usable_for("pending-login", run_id="run-a", origin=BANK)
+    assert not store.usable_for("pending-login", run_id="run-b", origin=BANK)
+
+
+def test_usable_for_binds_run_origin_and_liveness():
+    store = AuthContextStore()
+    _login(store, "test2", "first")
+    assert store.usable_for("first", run_id="run", origin=BANK + "/api/accounts?code=1")
+    assert not store.usable_for("first", run_id="other-run", origin=BANK)
+    assert not store.usable_for("first", run_id="run", origin="https://other.test")
+    assert not store.usable_for("missing", run_id="run", origin=BANK)
+    assert not store.usable_for("first", run_id="run", origin="not a url")
+    # An operator-configured context has no run: it serves every worker of the run.
+    store.register("configured", origin=BANK, headers={"Authorization": "Bearer configured"},
+                   operator_static=True)
+    assert store.usable_for("configured", run_id="any-run", origin=BANK)
+    assert not store.usable_for("configured", run_id="", origin=BANK)
+    store.invalidate("first")
+    assert not store.usable_for("first", run_id="run", origin=BANK)

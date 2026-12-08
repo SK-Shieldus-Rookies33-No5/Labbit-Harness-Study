@@ -78,6 +78,30 @@ def projected_arguments(arguments: dict, run_id: str) -> dict:
     return projected
 
 
+def binds_recorded_context(
+    request: Mapping[str, Any], auth_context_id: object, context_scope: str
+) -> bool:
+    """Whether `auth_context_id` is the auth context a recorded request was sent with.
+
+    A worker's own record holds the raw id: it must be equal. A durable or reference copy
+    holds the mask plus the writer's `context_ref`: the reference this process would issue
+    for `auth_context_id` under the writer's `context_scope` (the capturing worker run)
+    must be the recorded one. Neither form reveals the recorded id to the caller."""
+    recorded = request.get("auth_context_id")
+    if not isinstance(auth_context_id, str) or not auth_context_id.strip():
+        return False
+    if recorded in (MASK, "[redacted]"):
+        ref = request.get("context_ref")
+        if (
+            not isinstance(ref, str) or _CONTEXT_REF.fullmatch(ref) is None
+            or not isinstance(context_scope, str) or not context_scope.strip()
+        ):
+            return False
+        issued = projected_arguments({"auth_context_id": auth_context_id}, context_scope)
+        return hmac.compare_digest(str(issued.get("context_ref", "")), ref)
+    return isinstance(recorded, str) and bool(recorded) and recorded == auth_context_id
+
+
 def public_transaction(
     record: Mapping[str, Any], run_id: str, *, max_body_bytes: int | None = None,
     reference_copy: bool = False,

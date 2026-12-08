@@ -1992,3 +1992,11 @@ def test_bank_full_checklist_experiments_select_worker_groups(tmp_path, filename
     if "group:machine_oracle" in declared:
         expected_subset |= {"pentest_oracle", "sqli_proof", "file_download_proof"}
     assert expected_subset <= set(cfg.worker_profiles)
+
+
+def test_basalt_checklist_file_download_can_return_fail(tmp_path):
+    """B4: file_download FAIL needs at least two expected markers of the target file."""
+    _raw, cfg = _load_shipped(tmp_path, "bank-full-checklist-basalt-qwen4-oracle.json")
+    assert cfg.file_download is not None
+    assert cfg.file_download.target_path == "/etc/passwd"
+    assert cfg.file_download.expected_markers == ("root:x:0:0:", "daemon:x:")

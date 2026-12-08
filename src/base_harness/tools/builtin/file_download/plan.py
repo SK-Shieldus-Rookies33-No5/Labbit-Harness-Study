@@ -15,6 +15,24 @@ from .observed import ObservedDownloadCase, TraversalProfile
 
 DownloadCase = TraversalCase | ObservedDownloadCase
 
+# The constant ValueError messages of the observed-download path that may be shown to the
+# model. Any other text (urlsplit errors can quote the netloc) is replaced by the generic
+# message alone. Sources: observed.py from_record, surface.validate_download_url,
+# case.py nested-encoding check, and the path segment check below.
+_PUBLIC_SELECTOR_ERRORS = frozenset(
+    {
+        "A successful observed GET download is required",
+        "Select a file input from the observed download URL",
+        "Use 1..8 bounded variations of the observed file value",
+        "A probe must differ from the observed file value",
+        "Invalid authentication context",
+        "A credential-free, unambiguous observed HTTP(S) URL is required",
+        "Nested encoding exceeds the controlled-file profile",
+        "Invalid path segment index",
+    }
+)
+_INVALID_SELECTOR = "Invalid observed download evidence or selector"
+
 
 class DownloadPlans:
     """Keep an immutable download case for each run."""
@@ -90,13 +108,13 @@ def file_download_plan_tool(
             except ValueError as exc:
                 detail = str(exc).strip()
                 msg = (
-                    f"Invalid observed download evidence or selector: {detail}"
-                    if detail
-                    else "Invalid observed download evidence or selector"
+                    f"{_INVALID_SELECTOR}: {detail}"
+                    if detail in _PUBLIC_SELECTOR_ERRORS
+                    else _INVALID_SELECTOR
                 )
                 return ToolOutput(msg, is_error=True)
             except (AttributeError, KeyError, TypeError, StopIteration):
-                return ToolOutput("Invalid observed download evidence or selector", is_error=True)
+                return ToolOutput(_INVALID_SELECTOR, is_error=True)
             if coverage is not None and coverage.covered(
                 store,
                 context.run_id,

@@ -31,7 +31,13 @@ import httpx
 from base_harness.config import PentestOracleSettings, ToolLimits
 from base_harness.prompts import load_prompt
 from base_harness.protocols import OracleAuthorize
-from base_harness.redaction import MASK, is_sensitive_name, mask_known_secrets, mask_text
+from base_harness.redaction import (
+    MASK,
+    binds_recorded_context,
+    is_sensitive_name,
+    mask_known_secrets,
+    mask_text,
+)
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.http import (
     ProxySource,
@@ -192,6 +198,9 @@ def pentest_oracle_tool(
         )
         if isinstance(baseline, BaselineError):
             return _error(baseline.code, baseline.detail)
+        refused = _auth_binding_error(baseline, auth_id, context)
+        if refused is not None:
+            return _error(AUTH_CONTEXT_UNAVAILABLE, refused)
         try:
             directory = artifact_directory(artifact_root, context.run_id, context.call_id)
         except (OSError, ValueError) as exc:
@@ -256,6 +265,38 @@ def pentest_oracle_tool(
             except OSError:
                 return _error(ORACLE_ARTIFACT_CONFLICT, "artifact directory could not be created")
         return _conclude(run, replayable, directory, auth_id)
+
+    def _auth_binding_error(
+        baseline: BaselineRequest, auth_id: str | None, context: ToolContext
+    ) -> str | None:
+        """Why `auth_id` may not replay this baseline, or None. A baseline sent with an auth
+        context is replayed only with that context (an own record: the same id; another
+        worker's: the id its context_ref was issued for), never unauthenticated or under
+        another account; any context must belong to this run and the baseline's origin and
+        not be invalidated. No message names the recorded id."""
+        if baseline.auth_context_id:
+            if auth_id is None:
+                return (
+                    "the baseline was sent with an auth context; pass the auth_context_id it "
+                    "was sent with"
+                )
+            recorded = {
+                "auth_context_id": baseline.auth_context_id,
+                "context_ref": baseline.context_ref,
+            }
+            if not binds_recorded_context(recorded, auth_id, baseline.context_scope):
+                return "auth_context_id is not the auth context the baseline was sent with"
+        if auth_id is not None and (
+            auth_store is None
+            or not auth_store.usable_for(
+                auth_id, run_id=store.cookie_run_id(context.run_id), origin=baseline.origin
+            )
+        ):
+            return (
+                "auth_context_id is not usable for this run and the baseline origin "
+                "(another run or origin, or invalidated)"
+            )
+        return None
 
     # ------------------------------------------------------------------ sending
 

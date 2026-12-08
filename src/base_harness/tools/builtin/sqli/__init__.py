@@ -131,6 +131,7 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
                 current = new_plan(args["url"], args["parameter"], urls, context)
                 plans[context.run_id] = current
         decidable = not current.prior_probe_ids
+        auth_context_id = _baseline_auth_context(store, context.run_id, current)
         instructions = (
             "Send all 9 requests in order with http_request, then call sqli_verify once. "
             "Requests sent to this endpoint before this plan are listed in the finding but "
@@ -145,6 +146,11 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
                 " Earlier manual quote probes to this parameter exist in this run, so this "
                 "plan can only record REVIEW; hand a decisive check to a fresh worker."
             )
+        if auth_context_id:
+            instructions += (
+                " The baseline was sent with an auth context: send every request with the "
+                "auth_context_id given on it."
+            )
         return ToolOutput(
             json.dumps(
                 {
@@ -157,7 +163,11 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
                         "decidable": decidable,
                     },
                     "requests": [
-                        {"url": url, "headers": {"Cache-Control": "no-cache"}}
+                        {
+                            "url": url,
+                            "headers": {"Cache-Control": "no-cache"},
+                            **({"auth_context_id": auth_context_id} if auth_context_id else {}),
+                        }
                         for url in current.expected
                     ],
                     "instructions": instructions,
@@ -275,6 +285,32 @@ def sqli_tools(store: TransactionStore) -> list[ToolSpec]:
             verify,
         ),
     ]
+
+
+def _baseline_auth_context(store: TransactionStore, run_id: str, plan: Plan) -> str:
+    """The auth context of this worker's latest pre-plan GET of exactly the planned URL.
+
+    Planned requests sent without it would compare an unauthenticated mutation against an
+    authenticated baseline. Only a real id of an own record is carried: a masked reference
+    copy names no context the worker could send. "" when the baseline had none."""
+    for cid in reversed(plan.pre_plan_ids):
+        record = store.get(run_id, cid)
+        request = record.get("request") if isinstance(record, dict) else None
+        if (
+            not isinstance(request, dict)
+            or request.get("method", "GET") != "GET"
+            or request.get("url") != plan.url
+        ):
+            continue
+        context_id = request.get("auth_context_id")
+        if (
+            isinstance(context_id, str)
+            and context_id.strip()
+            and context_id not in (MASK, "[redacted]")
+        ):
+            return context_id
+        return ""
+    return ""
 
 
 _PRIOR_PROBE = "PRIOR_PROBE_OUTSIDE_PLAN"

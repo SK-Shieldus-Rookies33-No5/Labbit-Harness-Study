@@ -13,10 +13,13 @@ from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.sqli.sqlmap import (
     _TECHNIQUES,
+    _artifact_secrets,
     _finding,
     _GatewayState,
+    _redact_text,
     _resolve_request,
     _ScanResult,
+    _sensitive_values,
     _validate_arguments,
     sqlmap_scan_tool,
 )
@@ -119,7 +122,7 @@ def test_auth_context_is_injected_without_model_supplied_secret(tmp_path, monkey
     import base_harness.tools.builtin.sqli.sqlmap as module
 
     auth = AuthContextStore()
-    auth.register("ctx", origin="http://127.0.0.1:9",
+    auth.register("ctx", operator_static=True, origin="http://127.0.0.1:9",
                   headers={"Authorization": "Bearer private-token"})
     seen = {}
 
@@ -806,7 +809,7 @@ def test_baseline_call_resolves_the_recorded_request_before_the_approval_check(
     tmp_path, monkeypatch
 ):
     auth = AuthContextStore()
-    auth.register("ctx", origin="http://127.0.0.1:9",
+    auth.register("ctx", operator_static=True, origin="http://127.0.0.1:9",
                   headers={"Authorization": "Bearer injected-token"})
     call, scans = baseline_kit(
         tmp_path, monkeypatch,
@@ -950,7 +953,7 @@ def test_baseline_call_can_name_a_path_segment(tmp_path):
 
 def test_credentialed_baseline_is_never_scanned_without_credentials(tmp_path, monkeypatch):
     auth = AuthContextStore()
-    auth.register("ctx", origin="http://127.0.0.1:9",
+    auth.register("ctx", operator_static=True, origin="http://127.0.0.1:9",
                   headers={"Authorization": "Bearer injected-token"})
     approval = Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 5)
     # The baseline was sent with explicit credential headers the record does not hand over.
@@ -973,7 +976,7 @@ def test_credentialed_baseline_is_never_scanned_without_credentials(tmp_path, mo
 def test_baseline_sent_with_an_auth_context_needs_the_same_context(tmp_path, monkeypatch):
     auth = AuthContextStore()
     for context_id in ("ctx", "other"):
-        auth.register(context_id, origin="http://127.0.0.1:9",
+        auth.register(context_id, operator_static=True, origin="http://127.0.0.1:9",
                       headers={"Authorization": f"Bearer {context_id}-token"})
     call, scans = baseline_kit(
         tmp_path, monkeypatch,
@@ -987,7 +990,9 @@ def test_baseline_sent_with_an_auth_context_needs_the_same_context(tmp_path, mon
     ):
         refused = call(call_id, arguments)
         assert refused.status is ToolStatus.INVALID_ARGS, call_id
-        assert "auth_context_id 'ctx'" in refused.content and refused.approval_ref == ""
+        assert "sent with an auth context" in refused.content and refused.approval_ref == ""
+        # B1: the recorded context id is never echoed (a free-form name can be a credential).
+        assert "'ctx'" not in refused.content
     assert scans == []
     assert call("same", dict(BASELINE_CALL, auth_context_id="ctx")).approval_ref == "A-1"
     (scan,) = scans
@@ -1170,7 +1175,8 @@ def test_baseline_header_named_like_a_credential_is_never_silently_dropped(
 def test_an_unusable_auth_context_spends_no_approval(tmp_path, monkeypatch):
     approval = Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 1)
     auth = AuthContextStore()
-    auth.register("ctx", origin="http://127.0.0.1:9", headers={"Authorization": "Bearer t"})
+    auth.register("ctx", operator_static=True,
+                  origin="http://127.0.0.1:9", headers={"Authorization": "Bearer t"})
     for store in (auth, None):
         call, scans = baseline_kit(tmp_path, monkeypatch, approval, auth=store)
         refused = call("unknown", dict(BASELINE_CALL, auth_context_id="secret-looking-name"))
@@ -1262,3 +1268,200 @@ def test_detail_object_with_empty_metadata_list_is_not_an_empty_baseline(tmp_pat
         transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
     ), [detail, probe])
     assert (finding.verdict, finding.reason_code) == (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")
+
+
+# --------------------------------------------------------------------------- audit fixes
+# Contract owner: tools/builtin/sqli/sqlmap.py. Broken, an authenticated baseline of an earlier
+# worker can never be scanned (B1), a context of another run/origin or an invalidated one spends
+# an approval (B2), a bare Bearer token or cookie value survives in the artifacts (B5), or a
+# baseline with a Korean query value is refused (B9).
+
+
+def _durable_reference_kit(tmp_path, monkeypatch, auth):
+    """A real durable TrafficStore: worker w-src records an authenticated baseline, which the
+    writer masks to [masked] + context_ref; the scan runs later in worker w-scan."""
+    import base_harness.tools.builtin.sqli.sqlmap as module
+    from base_harness.traffic import TrafficStore
+
+    scans: list[dict] = []
+
+    class Captured(Exception):
+        pass
+
+    def capture(arguments, *_args, **_kwargs):
+        scans.append(dict(arguments))
+        raise Captured
+
+    monkeypatch.setattr(module, "_run_scan", capture)
+    store = TransactionStore(durable_sink=TrafficStore(":memory:"))
+
+    def allow(_url):
+        return True, ""
+
+    with store.worker_binding("w-src", "run-1", "intent-src", allow):
+        store.add("w-src", baseline_record(auth_context_id="ctx"))
+    store.discard("w-src")
+    tool = sqlmap_scan_tool(
+        store, executable=tmp_path / "sqlmap.py", artifact_root=tmp_path / "artifacts",
+        auth_store=auth,
+    )
+    return store, tool, scans, allow, Captured
+
+
+def test_masked_baseline_of_an_earlier_worker_binds_the_context_by_context_ref(
+    tmp_path, monkeypatch
+):
+    auth = AuthContextStore()
+    for context_id in ("ctx", "other"):
+        auth.register(context_id, operator_static=True, origin="http://127.0.0.1:9",
+                      headers={"Authorization": f"Bearer {context_id}-token-0123456789"})
+    store, tool, scans, allow, captured = _durable_reference_kit(tmp_path, monkeypatch, auth)
+    call = dict(BASELINE_CALL, source_worker_run_id="w-src")
+    with store.worker_binding("w-scan", "run-1", "intent-scan", allow):
+        context = ToolContext("w-scan", "scan", timeout_s=3)
+        reference, _ = store.resolve_reference("w-scan", "base", "w-src")
+        # The path under test: the durable copy holds the mask and the writer's reference.
+        assert reference["request"]["auth_context_id"] == "[masked]"
+        assert reference["request"]["context_ref"].startswith("cr1-")
+        for arguments in (call, dict(call, auth_context_id="other"),
+                          dict(call, auth_context_id="[masked]")):
+            with pytest.raises(ValueError, match="sent with an auth context") as refused:
+                tool.resolve_arguments(arguments, context)
+            assert "'ctx'" not in str(refused.value)
+        # Paired allow: the context the earlier worker sent the baseline with is accepted
+        # (before the fix it was compared with "[masked]" and always refused).
+        resolved = tool.resolve_arguments(dict(call, auth_context_id="ctx"), context)
+        assert resolved["url"] == BASELINE_URL and resolved["auth_context_id"] == "ctx"
+        with pytest.raises(captured):
+            tool.handler(dict(call, auth_context_id="ctx"), context)
+    (scan,) = scans
+    assert scan["headers"]["Authorization"] == "Bearer ctx-token-0123456789"
+
+
+def test_scan_auth_context_must_belong_to_this_run_and_origin_and_be_live(tmp_path, monkeypatch):
+    auth = AuthContextStore()
+    auth.register("ctx", operator_static=True,
+                  origin="http://127.0.0.1:9", headers={"Authorization": "Bearer t"})
+    auth.register("elsewhere", operator_static=True, origin="http://127.0.0.1:10",
+                  headers={"Authorization": "Bearer e"})
+    approval = Approval("A-1", "sqlmap_sqli_scan", "POST", "http://127.0.0.1:9/api/items", 5)
+    call, scans = baseline_kit(tmp_path, monkeypatch, approval, auth=auth)
+
+    def refused(call_id, context_id):
+        result = call(call_id, dict(BASELINE_CALL, auth_context_id=context_id))
+        assert result.status is ToolStatus.INVALID_ARGS and result.approval_ref == "", call_id
+        assert "does not name an auth context of this run" in result.content
+
+    refused("origin", "elsewhere")
+    auth._get("ctx").run_id = "another-run"
+    refused("run", "ctx")
+    # Paired allow: the same context bound to this run (the worker's cookie run) is used.
+    auth._get("ctx").run_id = "run"
+    assert call("live", dict(BASELINE_CALL, auth_context_id="ctx")).approval_ref == "A-1"
+    auth.invalidate("ctx")
+    refused("invalidated", "ctx")
+    assert len(scans) == 1
+
+
+def test_standalone_bearer_token_and_cookie_values_are_scrubbed():
+    token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlLXZhbHVl"
+    cookie = "s3ss10n-c00kie-value"
+    arguments = dict(ARGS, headers={
+        "Authorization": f"Bearer {token}", "Cookie": f"sid={cookie}; lang=en",
+    })
+    secrets = _sensitive_values(arguments)
+    console = f"[INFO] token {token} echoed; cookie value {cookie}; language en"
+    redacted = _redact_text(console, secrets)
+    assert redacted == "[INFO] token [masked] echoed; cookie value [masked]; language en"
+    # Values under 8 characters are not scrubbed on their own.
+    assert "en" not in secrets
+    har = {"log": {"entries": [{"request": {"headers": [
+        {"name": "Authorization", "value": f"Bearer {token}"},
+        {"name": "Cookie", "value": f"sid={cookie}; lang=en"},
+    ]}, "response": {"headers": []}}]}}
+    traffic = f"GET / HTTP/1.1\nAuthorization: Bearer {token}\nCookie: sid={cookie}; lang=en\n"
+    for found in (_artifact_secrets(har, ""), _artifact_secrets(None, traffic)):
+        assert token in found and cookie in found and "en" not in found
+        assert _redact_text(f"body {token} {cookie}", found) == "body [masked] [masked]"
+
+
+def test_redaction_masks_the_longest_secret_first():
+    secrets = ["abcdefgh", "Bearer abcdefgh-0123456789"]
+    assert _redact_text("Authorization: Bearer abcdefgh-0123456789", secrets) == (
+        "Authorization: [masked]"
+    )
+    assert _redact_text("raw abcdefgh", secrets) == "raw [masked]"
+
+
+def test_baseline_with_a_korean_query_value_reaches_sqlmap_percent_encoded(tmp_path):
+    url = "http://127.0.0.1:9/api/notices?keyword=고객&page=1"
+    store = TransactionStore()
+    store.add("run", baseline_record(method="GET", url=url, body=""))
+    tool = sqlmap_scan_tool(
+        store, executable=recording_scanner(tmp_path), artifact_root=tmp_path / "artifacts",
+    )
+    output = tool.handler(
+        {"baseline_call_id": "base", "parameter": "keyword", "technique": "boolean",
+         "max_requests": 5},
+        ToolContext("run", "scan", timeout_s=3),
+    )
+    recorded = seen(tmp_path)
+    assert recorded["request"].split("\r\n", 1)[0] == (
+        "GET /api/notices?keyword=%EA%B3%A0%EA%B0%9D&page=1 HTTP/1.1"
+    )
+    assert recorded["argv"][recorded["argv"].index("-p") + 1] == "keyword"
+    assert "serialized request target differs" not in output.content
+
+
+def test_short_standalone_bearer_token_is_scrubbed_but_short_cookie_values_are_not():
+    for token in ("tk5x", "abc1234"):
+        arguments = dict(ARGS, headers={
+            "Authorization": f"Bearer {token}", "Cookie": "remember=true; sid=s3ss10n-c00kie",
+        })
+        secrets = _sensitive_values(arguments)
+        assert _redact_text(f"echo {token}; remember=true", secrets) == (
+            "echo [masked]; remember=true"
+        )
+        traffic = f"Authorization: Bearer {token}\nCookie: remember=true\n"
+        found = _artifact_secrets(None, traffic)
+        assert token in found and "true" not in found
+
+
+def test_masked_reference_without_its_source_worker_binds_no_context():
+    """A cross-worker masked record must name the worker its context_ref was issued under; no
+    other run (such as the scanning worker's or the parent run) is substituted."""
+    from base_harness.redaction import projected_arguments
+    from base_harness.tools.transactions import REFERENCE_KEY
+
+    record = baseline_record(auth_context_id="[masked]")
+    # The reference the old fallback would have accepted: issued under the scanning run.
+    record["request"]["context_ref"] = projected_arguments(
+        {"auth_context_id": "ctx"}, "run"
+    )["context_ref"]
+    record[REFERENCE_KEY] = {"kind": "read_only_reference", "source_intent_id": "i"}
+
+    class ReferenceOnlyStore:
+        def get(self, run_id, transaction_id):
+            return None
+
+        def resolve_reference(self, worker_run_id, transaction_id, source_worker_run_id=None):
+            return record, ""
+
+        def cookie_run_id(self, worker_run_id):
+            return "run"
+
+    with pytest.raises(ValueError, match="sent with an auth context"):
+        _resolve_request(
+            ReferenceOnlyStore(), dict(BASELINE_CALL, auth_context_id="ctx"),
+            ToolContext("run", "scan"),
+        )
+    # Paired allow: with its source worker named, the same reference binds.
+    record[REFERENCE_KEY]["source_worker_run_id"] = "w-src"
+    record["request"]["context_ref"] = projected_arguments(
+        {"auth_context_id": "ctx"}, "w-src"
+    )["context_ref"]
+    resolved = _resolve_request(
+        ReferenceOnlyStore(), dict(BASELINE_CALL, auth_context_id="ctx"),
+        ToolContext("run", "scan"),
+    )
+    assert resolved["auth_context_id"] == "ctx"

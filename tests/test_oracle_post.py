@@ -424,7 +424,7 @@ def test_auth_context_is_injected_into_the_rebuilt_post_and_stays_in_the_host(
     registered: set[str] = set()
     auth = AuthContextStore(secret_observer=registered.update)
     with Target(_echo) as target:
-        auth.register("ctx", origin=target.url, headers={
+        auth.register("ctx", origin=target.url, operator_static=True, headers={
             "Cookie": f"sid={COOKIE}", "Authorization": f"Bearer {TOKEN}"})
         kit = _kit(tmp_path, target, location, auth_store=auth,
                    scenario={"dump": str(dump)}, extra_secrets=lambda: tuple(registered))

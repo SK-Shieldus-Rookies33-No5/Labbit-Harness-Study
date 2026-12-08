@@ -115,6 +115,7 @@ class ProxyCookieHandoff:
                     self.context_id,
                     origin=self.origin,
                     headers={"Cookie": f"PHPSESSID={matches[0]}"},
+                    operator_static=True,
                 )
             except AuthContextError:
                 return

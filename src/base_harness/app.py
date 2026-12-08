@@ -3321,7 +3321,9 @@ class Harness:
         run_xss_observations = XssObservationStore()
         if self._worker_auth_header is not None:
             name, value, origin = self._worker_auth_header
-            run_auth_store.register("experiment_auth", origin=origin, headers={name: value})
+            run_auth_store.register(
+                "experiment_auth", origin=origin, headers={name: value}, operator_static=True
+            )
         active_proxy_url: HttpForwardProxy | None = None
 
         def proxy_url_source() -> HttpForwardProxy | None:
@@ -3783,6 +3785,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             OPERATOR_PHP_AUTH_CONTEXT_ID,
             origin=canonical_origin,
             headers={"Cookie": f"PHPSESSID={session_value}"},
+            operator_static=True,
         )
         self._worker.enable_operator_php_session(canonical_origin)
         return OPERATOR_PHP_AUTH_CONTEXT_ID

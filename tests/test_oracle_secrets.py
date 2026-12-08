@@ -41,7 +41,7 @@ def _kit(tmp_path: Path, target: Target, dump: Path) -> Kit:
     # run hands them to the tool as registered secrets.
     registered: set[str] = set()
     auth = AuthContextStore(secret_observer=registered.update)
-    auth.register("ctx", origin=target.url, headers={
+    auth.register("ctx", origin=target.url, operator_static=True, headers={
         "Cookie": f"sid={COOKIE}", "Authorization": f"Bearer {TOKEN}"})
     return Kit(
         tmp_path, target, auth_store=auth, scenario={"dump": str(dump)},

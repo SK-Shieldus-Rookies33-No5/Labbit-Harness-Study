@@ -102,6 +102,9 @@ class _AuthContext:
     verified_until: float = 0.0
     invalidated: bool = False
     revalidation_pending: bool = False
+    # Registered by the operator for the whole run (configured header, operator session),
+    # never by a login. Only such a context may be used without a run binding.
+    operator_static: bool = False
     identity_attempts: int = 0
     identity_proof_id: str = ""
     identity_reserved_at: float = 0.0
@@ -469,7 +472,10 @@ class AuthContextStore:
                 or context.verified_until > time.monotonic()):
                 raise AuthContextError("account context does not need revalidation")
             if context.revalidation_pending:
-                raise AuthContextError("account revalidation already in progress")
+                # Idempotent while pending: a revalidation that was never published (worker
+                # ended, lease ran out) must not lock the account until a new login. The
+                # identity GETs on this context stay capped at 3 attempts (see inject).
+                return context_id
             context.revalidation_pending = True
             self._clear_trusted_principal(context)
             return context_id
@@ -741,7 +747,11 @@ class AuthContextStore:
         spa_storage_key: str = "",
         spa_token_field: str = "",
         spa_user_id: str = "",
+        operator_static: bool = False,
     ) -> None:
+        """`operator_static`: an operator-configured context that serves the whole run with
+        no run binding. Login flows leave it False; their context is unusable elsewhere until
+        `finish_account_login` binds it to a run."""
         if not context_id or context_id in self._contexts:
             raise AuthContextError("auth context id must be nonempty and unique")
         canonical = _origin(origin)
@@ -799,10 +809,40 @@ class AuthContextStore:
                 spa_storage_key=spa_storage_key,
                 spa_token_field=spa_token_field,
                 spa_user_id=spa_user_id,
+                operator_static=operator_static,
             )
 
     def exists(self, context_id: str) -> bool:
         return context_id in self._contexts
+
+    def usable_for(self, context_id: object, *, run_id: str, origin: str) -> bool:
+        """True when `context_id` may authenticate a replay of a request to `origin` in
+        `run_id` (the planner run that owns account contexts, `cookie_run_id`).
+
+        The context must exist, be bound to the same canonical origin and not be
+        invalidated, and belong to `run_id`. Only a context registered with
+        `operator_static=True` and no run binding serves any run: a login context that is
+        registered but not yet bound (`finish_account_login`) has no run and never passes.
+        Lease freshness is left to `inject`, which may require an identity GET first."""
+        if not isinstance(context_id, str) or not context_id:
+            return False
+        if not isinstance(run_id, str) or not run_id:
+            return False
+        try:
+            canonical = _origin(origin)
+        except (AuthContextError, ValueError):
+            return False
+        with self._lock:
+            context = self._contexts.get(context_id)
+            return (
+                context is not None
+                and not context.invalidated
+                and context.origin == canonical
+                and (
+                    context.run_id == run_id
+                    or (context.operator_static and not context.run_id)
+                )
+            )
 
     def principal_id(self, context_id: str) -> str:
         """Return the trusted principal registered for an auth context."""
