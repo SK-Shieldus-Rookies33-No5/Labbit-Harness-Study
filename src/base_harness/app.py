@@ -3412,6 +3412,7 @@ class Harness:
                 secret_registrar=self._register_literal_secret,
                 proxy=proxy_url_source,
                 browser_login_policy=scoped_policy,
+                browser_e2e_guard=run_guard,
                 browser_login_local_signer_status=(
                     xss_browser is not None
                     and spec.metadata.get("xss_local_signer_status") == "enabled"

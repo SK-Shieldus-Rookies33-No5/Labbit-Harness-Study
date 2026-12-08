@@ -9,6 +9,7 @@ import httpx
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
+from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import OracleAuthorize, PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
@@ -38,9 +39,15 @@ from .common.api_checks import (
     api_verify_response_fields_tool,
 )
 from .common.api_inventory import api_inventory_tool
-from .common.run_api_inventory import run_api_inventory_tool
 from .common.api_lifecycle import api_verify_lifecycle_tool
 from .common.auth_handoff import auth_context_handoff_tool
+from .common.browser_e2e_discover import (
+    BrowserE2ECatalog,
+    browser_e2e_catalog_tool,
+    browser_e2e_discover_tool,
+)
+from .common.browser_e2e_flow import browser_e2e_flow_tool
+from .common.browser_e2e_probe import browser_e2e_probe_tool
 from .common.browser_login import browser_login_tool
 from .common.discoveries import record_discovery_tool
 from .common.e2e_body import prepare_e2e_body_tool
@@ -51,6 +58,7 @@ from .common.http import ProxySource, http_tools
 from .common.param_discover import param_discover_tool
 from .common.param_discover_post import param_discover_post_tool
 from .common.request_budget import NetworkRequestBudget
+from .common.run_api_inventory import run_api_inventory_tool
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
 from .file_download.coverage import VerifiedDownloadSurfaces
@@ -63,18 +71,18 @@ from .sqli import SqliVerifierBinding, sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.capture_review import sqli_review_captures_tool
 from .sqli.sqlmap import sqlmap_scan_tool
-from .xss.api_spa import (
-    xss_api_spa_plan_tool,
-    xss_api_spa_verify_tool,
-    xss_spa_inspect_tool,
-)
+from .xss.admin_page import xss_admin_page_inspect_tool
 from .xss.admin_stored import (
     xss_admin_stored_probe_plan_tool,
     xss_browser_observe_admin_stored_tool,
     xss_verify_admin_stored_tool,
 )
-from .xss.admin_page import xss_admin_page_inspect_tool
 from .xss.admin_surface import xss_admin_surface_inspect_tool
+from .xss.api_spa import (
+    xss_api_spa_plan_tool,
+    xss_api_spa_verify_tool,
+    xss_spa_inspect_tool,
+)
 from .xss.browser_runtime import BrowserObserver, xss_browser_observe_tool
 from .xss.capability import xss_capability_tools
 from .xss.cookie_login import (
@@ -200,6 +208,7 @@ def default_tools(
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
+    browser_e2e_guard: DefaultPolicyGuard | None = None,
     browser_login_local_signer_status: bool = False,
     xss_network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
@@ -271,6 +280,7 @@ def default_tools(
                 bola_post_gate=bola_post_gate, extra_secrets=param_discover_secrets,
             ),
         ]
+    browser_e2e_catalog = BrowserE2ECatalog()
     return [
         *([normal_flow_tool] if normal_flow_tool is not None else []),
         *([preview_sender_tool] if preview_sender_tool is not None else []),
@@ -301,6 +311,26 @@ def default_tools(
         ),
         *([auth_context_handoff_tool(auth_store, store)] if auth_store is not None else []),
         *(
+            [browser_e2e_discover_tool(
+                browser_login_policy, browser_e2e_guard, store,
+                login_credentials, browser_e2e_catalog,
+            ), browser_e2e_catalog_tool(store, browser_e2e_catalog),
+             browser_e2e_probe_tool(
+                 browser_login_policy, browser_e2e_guard, store,
+                 login_credentials, browser_e2e_catalog,
+             )]
+            if browser_login_policy is not None and browser_e2e_guard is not None
+            and login_credentials else []
+        ),
+        *(
+            [browser_e2e_flow_tool(
+                browser_login_policy, browser_e2e_guard, store, login_credentials,
+                browser_e2e_catalog,
+            )]
+            if browser_login_policy is not None and browser_e2e_guard is not None
+            and login_credentials else []
+        ),
+        *(
             [
                 xss_browser_cookie_login_tool(
                     auth_store, browser_login_policy, store, xss_login_credentials,
@@ -327,6 +357,7 @@ def default_tools(
                 prepare_e2e_body_tool(
                     browser_login_policy,
                     store,
+                    auth_store=auth_store,
                     secret_registrar=secret_registrar,
                 )
             ]
