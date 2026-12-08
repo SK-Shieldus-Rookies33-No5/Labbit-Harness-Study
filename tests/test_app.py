@@ -774,7 +774,6 @@ def test_openai_compat_client_closes_only_owned_sdk_client(monkeypatch):
 
 
 def _owned_harness(monkeypatch, tmp_path, base_url):
-    import base_harness.app as app
     from base_harness.config import ModelConfig
 
     made = []
@@ -784,7 +783,7 @@ def _owned_harness(monkeypatch, tmp_path, base_url):
             super().__init__()
             made.append(self)
 
-    monkeypatch.setattr(app, "OpenAICompatClient", FakeClient)
+    monkeypatch.setattr("base_harness.model.OpenAICompatClient", FakeClient)
     config = HarnessConfig(
         model=ModelConfig(model="m", api_key="k", base_url=base_url), log_dir=tmp_path
     )
@@ -897,13 +896,12 @@ def test_identical_non_openai_config_shares_one_client(monkeypatch, tmp_path):
 
 
 def test_injected_model_with_split_config_builds_no_clients(monkeypatch, tmp_path):
-    import base_harness.app as app
     from base_harness.config import ModelConfig
 
     def boom(*_a, **_k):
         raise AssertionError("OpenAICompatClient must not be constructed")
 
-    monkeypatch.setattr(app, "OpenAICompatClient", boom)
+    monkeypatch.setattr("base_harness.model.OpenAICompatClient", boom)
     config = HarnessConfig(
         model=ModelConfig(model="w", api_key="kw"),
         planner_model=ModelConfig(model="p", api_key="kp", base_url=OPENAI_URL),
@@ -917,7 +915,6 @@ def test_injected_model_with_split_config_builds_no_clients(monkeypatch, tmp_pat
 
 
 def test_split_harness_routes_planner_and_worker_to_their_own_clients(monkeypatch, tmp_path):
-    import base_harness.app as app
     from base_harness.config import ModelConfig
 
     built = []
@@ -929,7 +926,7 @@ def test_split_harness_routes_planner_and_worker_to_their_own_clients(monkeypatc
             self.kwargs = kwargs
             built.append(self)
 
-    monkeypatch.setattr(app, "OpenAICompatClient", FakeClient)
+    monkeypatch.setattr("base_harness.model.OpenAICompatClient", FakeClient)
     config = HarnessConfig(
         model=ModelConfig(model="worker-m", api_key="kw", base_url=OTHER_URL),
         planner_model=ModelConfig(model="planner-m", api_key="kp", base_url=OPENAI_URL),
@@ -955,7 +952,6 @@ def _profile_cfg(name, base_url=OTHER_URL, key="k"):
 
 
 def _fake_clients(monkeypatch):
-    import base_harness.app as app
 
     made = []
 
@@ -966,7 +962,7 @@ def _fake_clients(monkeypatch):
             self.kwargs = kwargs
             made.append(self)
 
-    monkeypatch.setattr(app, "OpenAICompatClient", FakeClient)
+    monkeypatch.setattr("base_harness.model.OpenAICompatClient", FakeClient)
     return made
 
 
@@ -1025,12 +1021,11 @@ def test_non_openai_planner_client_is_never_reused_by_profile(monkeypatch, tmp_p
 
 
 def test_injected_model_ignores_worker_profile_models(monkeypatch, tmp_path):
-    import base_harness.app as app
 
     def boom(*_a, **_k):
         raise AssertionError("OpenAICompatClient must not be constructed")
 
-    monkeypatch.setattr(app, "OpenAICompatClient", boom)
+    monkeypatch.setattr("base_harness.model.OpenAICompatClient", boom)
     config = HarnessConfig(
         worker_profile_models={"sqli_proof": _profile_cfg("p")},
         planner_model=_profile_cfg("pl", OPENAI_URL),

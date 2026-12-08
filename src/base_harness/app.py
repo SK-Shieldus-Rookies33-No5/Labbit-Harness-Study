@@ -57,7 +57,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
 )
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
-from base_harness.model import OpenAICompatClient
+from base_harness.model import AnthropicClient, OpenAICompatClient, build_model_client
 from base_harness.model.exchanges import ExchangeCapture
 from base_harness.planner import (
     FrontierCoverageGate,
@@ -1368,7 +1368,7 @@ class Harness:
         # `config.worker_profile_models` are ignored (no client is created for profiles).
         # Otherwise the worker uses `config.model` and the planner uses
         # `config.effective_planner_model` (a separate client when it differs).
-        self._model = model if model is not None else OpenAICompatClient(
+        self._model = model if model is not None else build_model_client(
             config.model, capture_transport=config.capture_model_exchanges
         )
         if model is not None:
@@ -1383,7 +1383,7 @@ class Harness:
             self._planner_model = (
                 self._model
                 if planner_cfg == config.model and not needs_json
-                else OpenAICompatClient(
+                else build_model_client(
                     planner_cfg,
                     capture_transport=config.capture_model_exchanges,
                     **({"response_format": {"type": "json_object"}} if needs_json else {}),
@@ -1397,7 +1397,7 @@ class Harness:
             for profile_id, profile_cfg in config.worker_profile_models.items():
                 client = worker_pool.get(profile_cfg)
                 if client is None:
-                    client = OpenAICompatClient(
+                    client = build_model_client(
                         profile_cfg, capture_transport=config.capture_model_exchanges
                     )
                     worker_pool[profile_cfg] = client
@@ -2116,7 +2116,8 @@ class Harness:
                 *self._worker_profile_models.values(),
                 *(worker_profile_models or {}).values(),
             )
-            if type(model) is OpenAICompatClient and model.can_capture_exchanges
+            if type(model) in (OpenAICompatClient, AnthropicClient)
+            and model.can_capture_exchanges
         })
 
     def create_manager(

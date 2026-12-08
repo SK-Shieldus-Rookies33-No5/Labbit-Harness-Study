@@ -26,8 +26,8 @@ from .judge import (
     canonical,
     evaluate_judge_packet,
 )
+from .model import build_model_client
 from .model.exchanges import ExchangeCapture
-from .model.openai_compat import OpenAICompatClient
 from .redaction import mask_text, sanitize_output_text
 from .report.assessment_projection import harvest_selected_secrets, project_selected_evidence
 from .report.assessment_source import AssessmentSourceError, read_assessment_source
@@ -472,7 +472,7 @@ def run(args):
     capture.add_keys(secrets)
     capture.prepare()
     assessments = []
-    with closing(OpenAICompatClient(config, capture_transport=True)) as client:
+    with closing(build_model_client(config, capture_transport=True)) as client:
         end = time.monotonic() + args.timeout_s
         # max_items bounds the packets that can reach the model. A packet without any
         # admissible entry is recorded without a request and does not spend that budget.

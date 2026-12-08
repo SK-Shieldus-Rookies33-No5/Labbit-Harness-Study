@@ -1,0 +1,1365 @@
+"""Native Anthropic Messages client: wire translation, normalization, retries and capture.
+
+Expected wire shapes come from the Messages API contract (system blocks, strictly alternating
+user/assistant turns, tool_use/tool_result blocks, cache_control breakpoints, usage fields).
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import re
+import secrets
+import tracemalloc
+import zlib
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+import httpx
+import pytest
+
+from base_harness.config import ModelConfig, parse_model_config
+from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
+from base_harness.errors import ConfigError, ModelContextLimitError, ModelError
+from base_harness.model import (
+    AnthropicClient,
+    OpenAICompatClient,
+    build_model_client,
+)
+from base_harness.model.anthropic import DEFAULT_MAX_TOKENS, messages_url
+from base_harness.model.exchanges import ExchangeCapture, read_exchanges
+from base_harness.protocols import complete_phase
+from base_harness.types import FinishReason, Message, ToolCall
+
+KEY = "sk-ant-" + secrets.token_hex(16)
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "http_get",
+        "description": "Fetch a URL",
+        "parameters": {"type": "object", "properties": {"url": {"type": "string"}}},
+    },
+}
+TOOL2 = {
+    "type": "function",
+    "function": {"name": "note", "parameters": {"type": "object", "properties": {}}},
+}
+
+
+def config(**overrides) -> ModelConfig:
+    values = {
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-sonnet-4-6",
+        "api_key": KEY,
+        "api_format": "anthropic",
+        "reasoning_effort": "",
+        "max_retries": 0,
+    }
+    values.update(overrides)
+    return ModelConfig(**values)
+
+
+def reply(content=None, stop="end_turn", usage=None, model="claude-sonnet-4-6") -> dict:
+    return {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [{"type": "text", "text": "ok"}] if content is None else content,
+        "stop_reason": stop,
+        "usage": usage or {"input_tokens": 3, "output_tokens": 2},
+    }
+
+
+class Recorder:
+    """MockTransport handler that replays queued responses and records requests."""
+
+    def __init__(self, *responses: httpx.Response | Exception) -> None:
+        self.queue = list(responses)
+        self.requests: list[httpx.Request] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        item = self.queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def bodies(self) -> list[dict]:
+        return [json.loads(r.content) for r in self.requests]
+
+
+def ok(payload: dict | None = None, **kw) -> httpx.Response:
+    return httpx.Response(200, json=payload or reply(), **kw)
+
+
+def error(status: int, kind: str, message: str, headers=None) -> httpx.Response:
+    body = {"type": "error", "error": {"type": kind, "message": message}}
+    return httpx.Response(status, json=body, headers=headers)
+
+
+def client_for(recorder: Recorder, *, sleeps: list | None = None, **kw) -> AnthropicClient:
+    cfg = kw.pop("cfg", None) or config()
+    sink = sleeps if sleeps is not None else []
+    return AnthropicClient(
+        cfg,
+        client=httpx.Client(transport=httpx.MockTransport(recorder)),
+        sleep=sink.append,
+        **kw,
+    )
+
+
+# ------------------------------------------------------------------ configuration
+
+
+def _provider(**fields) -> str:
+    document = {
+        "schema_version": "provider-1",
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-sonnet-4-6",
+        "api_key_env": "ANTHROPIC_API_KEY",
+    }
+    document.update(fields)
+    return json.dumps(document)
+
+
+def test_provider_api_format_defaults_to_openai_responses() -> None:
+    cfg = parse_model_config(_provider(), {"ANTHROPIC_API_KEY": KEY}, source="p.json")
+    assert cfg.api_format == "openai_responses"
+    assert cfg.anthropic_version == "2023-06-01"
+    assert type(build_model_client(cfg)) is OpenAICompatClient
+
+
+def test_provider_api_format_anthropic_and_version_override() -> None:
+    cfg = parse_model_config(
+        _provider(api_format="anthropic", anthropic_version="2024-01-01"),
+        {"ANTHROPIC_API_KEY": KEY},
+        source="p.json",
+    )
+    assert (cfg.api_format, cfg.anthropic_version) == ("anthropic", "2024-01-01")
+    client = build_model_client(cfg, capture_transport=True)
+    try:
+        assert type(client) is AnthropicClient
+        assert client.can_capture_exchanges
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"api_format": "anthropic_messages"},
+        {"api_format": 1},
+        {"anthropic_version": "2023-06-01"},  # requires api_format anthropic
+        {"api_format": "anthropic", "anthropic_version": "latest"},
+    ],
+)
+def test_provider_rejects_invalid_api_format_fields(fields) -> None:
+    with pytest.raises(ConfigError):
+        parse_model_config(_provider(**fields), {"ANTHROPIC_API_KEY": KEY}, source="p.json")
+
+
+def test_model_config_validates_api_format() -> None:
+    with pytest.raises(ConfigError, match="api_format"):
+        ModelConfig(api_format="chat_completions")
+
+
+def test_template_provider_file_loads() -> None:
+    path = Path(__file__).resolve().parents[1] / "providers" / "anthropic-claude.json"
+    cfg = parse_model_config(
+        path.read_text(encoding="utf-8"), {"ANTHROPIC_API_KEY": KEY}, source=str(path)
+    )
+    assert cfg.api_format == "anthropic"
+    assert cfg.model == "claude-sonnet-4-6"
+    assert (cfg.context_window_tokens, cfg.context_output_reserve_tokens) == (200000, 16384)
+    assert cfg.supports_tool_choice_none is True
+
+
+def test_factory_passes_response_format() -> None:
+    fmt = {"type": "json_schema", "json_schema": {"name": "d", "schema": {"type": "object"}}}
+    client = build_model_client(config(), response_format=fmt)
+    try:
+        payload = client._adapter.payload([Message("user", "hi")], [])
+        assert payload["output_config"]["format"] == {
+            "type": "json_schema",
+            "schema": {"type": "object"},
+        }
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize(
+    ("base", "url"),
+    [
+        ("https://api.anthropic.com/v1", "https://api.anthropic.com/v1/messages"),
+        ("https://api.anthropic.com/v1/", "https://api.anthropic.com/v1/messages"),
+        ("https://api.anthropic.com", "https://api.anthropic.com/v1/messages"),
+        ("http://proxy:8080/v1/messages", "http://proxy:8080/v1/messages"),
+    ],
+)
+def test_messages_url(base, url) -> None:
+    assert messages_url(base) == url
+
+
+# ------------------------------------------------------------------ request shape
+
+
+def test_headers_url_and_minimal_payload() -> None:
+    rec = Recorder(ok())
+    result = client_for(rec, cfg=config(base_url="https://api.anthropic.com")).complete(
+        [Message("system", "be terse"), Message("user", "hi")], []
+    )
+    (request,) = rec.requests
+    assert str(request.url) == "https://api.anthropic.com/v1/messages"
+    assert request.headers["x-api-key"] == KEY
+    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["content-type"] == "application/json"
+    (body,) = rec.bodies()
+    assert body == {
+        "model": "claude-sonnet-4-6",
+        "max_tokens": DEFAULT_MAX_TOKENS,
+        "system": [{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+                ],
+            }
+        ],
+    }
+    assert result.message == Message("assistant", "ok")
+    assert result.finish_reason is FinishReason.STOP
+
+
+def test_max_tokens_uses_configured_output_limit() -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(max_output_tokens=4096)).complete([Message("user", "x")], [])
+    assert rec.bodies()[0]["max_tokens"] == 4096
+
+
+def test_tool_continuation_translation_and_merging() -> None:
+    call_a = ToolCall("toolu_a", "http_get", {"url": "/a"}, '{"url": "/a"}')
+    call_b = ToolCall("toolu_b", "note", None, "{bad", "Expecting value")
+    messages = [
+        Message("system", "sys one"),
+        Message("system", "sys two"),
+        Message("user", "first"),
+        Message("user", "second"),
+        Message("assistant", "checking", (call_a, call_b)),
+        Message("tool", "body a", tool_call_id="toolu_a", name="http_get"),
+        Message("tool", "", tool_call_id="toolu_b", name="note"),
+        Message("system", "late operator note"),
+    ]
+    rec = Recorder(ok())
+    client_for(rec).complete(messages, [TOOL, TOOL2])
+    (body,) = rec.bodies()
+    assert [b["text"] for b in body["system"]] == ["sys one", "sys two"]
+    assert "cache_control" not in body["system"][0]
+    assert body["system"][1]["cache_control"] == {"type": "ephemeral"}
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant", "user"]
+    first, assistant, results = body["messages"]
+    assert [b["text"] for b in first["content"]] == ["first", "second"]
+    assert assistant["content"] == [
+        {"type": "text", "text": "checking"},
+        {"type": "tool_use", "id": "toolu_a", "name": "http_get", "input": {"url": "/a"}},
+        {"type": "tool_use", "id": "toolu_b", "name": "note", "input": {}},
+    ]
+    assert results["content"][0] == {
+        "type": "tool_result",
+        "tool_use_id": "toolu_a",
+        "content": "body a",
+    }
+    assert results["content"][1] == {"type": "tool_result", "tool_use_id": "toolu_b"}
+    assert results["content"][2]["text"] == "[system]\nlate operator note"
+    # Breakpoints: last tool, last system block, latest turn, previous user turn.
+    assert body["tools"] == [
+        {
+            "name": "http_get",
+            "description": "Fetch a URL",
+            "input_schema": TOOL["function"]["parameters"],
+        },
+        {
+            "name": "note",
+            "input_schema": {"type": "object", "properties": {}},
+            "cache_control": {"type": "ephemeral"},
+        },
+    ]
+    assert results["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert first["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert json.dumps(body).count('"cache_control"') == 4
+
+
+def test_breakpoints_skip_thinking_and_never_exceed_four() -> None:
+    rec = Recorder(
+        ok(
+            reply(
+                [
+                    {"type": "thinking", "thinking": "plan", "signature": "sig1"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "note", "input": {}},
+                ],
+                stop="tool_use",
+            )
+        ),
+        ok(),
+    )
+    client = client_for(rec)
+    history = [Message("system", "s")] + [
+        Message("user" if i % 2 == 0 else "assistant", f"m{i}") for i in range(9)
+    ]
+    first = client.complete(history, [TOOL])
+    history += [first.message, Message("tool", "r", tool_call_id="toolu_1")]
+    client.complete(history, [TOOL])
+    body = rec.bodies()[1]
+    assert json.dumps(body).count('"cache_control"') == 4
+    for message in body["messages"]:
+        for block in message["content"]:
+            if block["type"] == "thinking":
+                assert "cache_control" not in block
+
+
+def test_thinking_blocks_preserved_across_tool_continuation() -> None:
+    thinking = {"type": "thinking", "thinking": "I should fetch", "signature": "sig=="}
+    redacted = {"type": "redacted_thinking", "data": "opaque"}
+    tool_use = {"type": "tool_use", "id": "toolu_9", "name": "http_get", "input": {"url": "/"}}
+    rec = Recorder(
+        ok(reply([thinking, redacted, {"type": "text", "text": "fetching"}, tool_use], "tool_use")),
+        ok(),
+    )
+    client = client_for(rec, cfg=config(reasoning_effort="high", temperature=0.0))
+    first = client.complete([Message("user", "go")], [TOOL])
+    assert first.finish_reason is FinishReason.TOOL_CALLS
+    assert first.reasoning == "I should fetch"
+    assert first.message.tool_calls == (
+        ToolCall("toolu_9", "http_get", {"url": "/"}, '{"url": "/"}'),
+    )
+    client.complete(
+        [Message("user", "go"), first.message, Message("tool", "page", tool_call_id="toolu_9")],
+        [TOOL],
+    )
+    body = rec.bodies()[1]
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": "high"}
+    assert "temperature" not in body
+    assistant = body["messages"][1]
+    assert assistant["role"] == "assistant"
+    assert assistant["content"][:2] == [thinking, redacted]
+    assert assistant["content"][2] == {"type": "text", "text": "fetching"}
+    assert assistant["content"][3]["type"] == "tool_use"
+
+
+def test_effort_none_disables_thinking_and_sends_temperature() -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(reasoning_effort="none", temperature=0.2)).complete(
+        [Message("user", "x")], []
+    )
+    body = rec.bodies()[0]
+    assert body["thinking"] == {"type": "disabled"}
+    assert body["temperature"] == 0.2
+    assert "output_config" not in body
+
+
+def test_empty_effort_sends_no_thinking_or_sampling_fields() -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(reasoning_effort="", temperature=0.2)).complete(
+        [Message("user", "x")], []
+    )
+    body = rec.bodies()[0]
+    assert not {"thinking", "temperature", "output_config"} & set(body)
+
+
+def test_unknown_effort_is_rejected_before_sending() -> None:
+    rec = Recorder()
+    with pytest.raises(ModelError, match="effort"):
+        client_for(rec, cfg=config(reasoning_effort="extreme")).complete(
+            [Message("user", "x")], []
+        )
+    assert rec.requests == []
+
+
+@pytest.mark.parametrize(
+    ("choice", "supports_none", "expected_choice", "has_tools"),
+    [
+        (None, False, None, True),
+        ("auto", False, {"type": "auto"}, True),
+        ("required", False, {"type": "any"}, True),
+        ("none", True, {"type": "none"}, True),
+        # [B1] tools stay even without the opt-in: a tool-free request with tool history 400s.
+        ("none", False, {"type": "none"}, True),
+    ],
+)
+def test_tool_choice_modes(choice, supports_none, expected_choice, has_tools) -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(supports_tool_choice_none=supports_none)).complete(
+        [Message("user", "x")], [TOOL], tool_choice=choice
+    )
+    body = rec.bodies()[0]
+    assert ("tools" in body) is has_tools
+    assert body.get("tool_choice") == expected_choice
+
+
+def test_invalid_tool_choice_rejected() -> None:
+    with pytest.raises(ModelError, match="tool_choice"):
+        client_for(Recorder()).complete([Message("user", "x")], [TOOL], tool_choice="any")
+
+
+def test_non_function_tool_rejected() -> None:
+    with pytest.raises(ModelError, match="function tool"):
+        client_for(Recorder()).complete([Message("user", "x")], [{"type": "web_search"}])
+
+
+def test_response_format_only_when_tool_free_or_none() -> None:
+    fmt = {"type": "json_schema", "json_schema": {"name": "d", "schema": {"type": "object"}}}
+    rec = Recorder(ok(), ok(), ok())
+    client = client_for(rec, cfg=config(supports_tool_choice_none=True), response_format=fmt)
+    client.complete([Message("user", "x")], [])
+    client.complete([Message("user", "x")], [TOOL])
+    client.complete([Message("user", "x")], [TOOL], tool_choice="none")
+    expected = {"type": "json_schema", "schema": {"type": "object"}}
+    first, with_tools, none = rec.bodies()
+    assert first["output_config"]["format"] == expected
+    assert "output_config" not in with_tools
+    assert none["output_config"]["format"] == expected
+
+
+def test_json_object_format_has_no_native_equivalent() -> None:
+    rec = Recorder(ok())
+    client_for(rec, response_format={"type": "json_object"}).complete([Message("user", "x")], [])
+    assert "output_config" not in rec.bodies()[0]
+
+
+def test_prompt_cache_key_validated_but_not_sent() -> None:
+    rec = Recorder(ok())
+    client = client_for(rec)
+    client.complete([Message("user", "x")], [], prompt_cache_key="run-1")
+    assert "prompt_cache_key" not in rec.bodies()[0]
+    with pytest.raises(ModelError):
+        client.complete([Message("user", "x")], [], prompt_cache_key=KEY)
+
+
+def test_estimate_payload_bytes_matches_wire() -> None:
+    rec = Recorder(ok())
+    client = client_for(rec)
+    estimate = client.estimate_payload_bytes([Message("user", "héllo")], [TOOL])
+    client.complete([Message("user", "héllo")], [TOOL])
+    assert estimate == len(rec.requests[0].content)
+
+
+# ------------------------------------------------------------------ response parsing
+
+
+def test_usage_maps_cache_tokens_into_prompt_total() -> None:
+    usage = {
+        "input_tokens": 10,
+        "cache_read_input_tokens": 1000,
+        "cache_creation_input_tokens": 200,
+        "output_tokens": 7,
+    }
+    result = client_for(Recorder(ok(reply(usage=usage)))).complete([Message("user", "x")], [])
+    assert result.usage == {
+        "prompt_tokens": 1210,
+        "completion_tokens": 7,
+        "total_tokens": 1217,
+        "cached_tokens": 1000,
+        "cache_creation_tokens": 200,
+    }
+
+
+@pytest.mark.parametrize(
+    ("stop", "reason"),
+    [
+        ("end_turn", FinishReason.STOP),
+        ("stop_sequence", FinishReason.STOP),
+        ("max_tokens", FinishReason.LENGTH),
+        ("refusal", FinishReason.REFUSAL),
+        ("pause_turn", FinishReason.OTHER),
+    ],
+)
+def test_stop_reason_mapping(stop, reason) -> None:
+    result = client_for(Recorder(ok(reply(stop=stop)))).complete([Message("user", "x")], [])
+    assert result.finish_reason is reason
+
+
+def test_duplicate_tool_ids_are_renamed() -> None:
+    use = {"type": "tool_use", "id": "toolu_x", "name": "note", "input": {}}
+    rec = Recorder(ok(reply([use], "tool_use")), ok(reply([use], "tool_use")))
+    client = client_for(rec)
+    first = client.complete([Message("user", "x")], [TOOL2])
+    second = client.complete([Message("user", "x")], [TOOL2])
+    assert first.message.tool_calls[0].id == "toolu_x"
+    assert second.message.tool_calls[0].id != "toolu_x"
+
+
+def test_unknown_content_block_is_an_error() -> None:
+    rec = Recorder(ok(reply([{"type": "server_tool_use", "id": "s", "name": "w", "input": {}}])))
+    with pytest.raises(ModelError, match="server_tool_use"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+# ------------------------------------------------------------------ errors and retries
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["prompt is too long: 210000 tokens > 200000 maximum", "input is too long for the model"],
+)
+def test_context_limit_error(message) -> None:
+    rec = Recorder(error(400, "invalid_request_error", message))
+    with pytest.raises(ModelContextLimitError) as info:
+        client_for(rec, cfg=config(max_retries=3)).complete([Message("user", "x")], [])
+    assert info.value.provider_code == "invalid_request_error"
+    assert len(rec.requests) == 1
+
+
+def test_other_400_is_not_retried_and_not_context_limit() -> None:
+    rec = Recorder(error(400, "invalid_request_error", "tools.0: bad schema"))
+    with pytest.raises(ModelError) as info:
+        client_for(rec, cfg=config(max_retries=3)).complete([Message("user", "x")], [])
+    assert type(info.value) is ModelError and not info.value.retryable
+    assert len(rec.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"), [(429, "rate_limit_error"), (529, "overloaded_error")]
+)
+def test_retry_after_respected_on_429_and_529(status, kind) -> None:
+    sleeps: list[float] = []
+    rec = Recorder(error(status, kind, "slow down", headers={"retry-after": "7"}), ok())
+    cfg = config(max_retries=2, retry_backoff_base_s=1.0, retry_backoff_max_s=30.0)
+    result = client_for(rec, cfg=cfg, sleeps=sleeps).complete([Message("user", "x")], [])
+    assert result.message.content == "ok"
+    assert sleeps == [7.0]
+    assert len(rec.requests) == 2
+
+
+def test_backoff_grows_exponentially_and_is_capped() -> None:
+    sleeps: list[float] = []
+    rec = Recorder(*(error(503, "api_error", "down") for _ in range(4)))
+    cfg = config(max_retries=3, retry_backoff_base_s=2.0, retry_backoff_max_s=5.0)
+    with pytest.raises(ModelError) as info:
+        client_for(rec, cfg=cfg, sleeps=sleeps).complete([Message("user", "x")], [])
+    assert info.value.retryable
+    assert sleeps == [2.0, 4.0, 5.0]
+
+
+def test_transport_error_retried() -> None:
+    sleeps: list[float] = []
+    rec = Recorder(httpx.ConnectError("refused"), httpx.ReadTimeout("slow"), ok())
+    cfg = config(max_retries=2, retry_backoff_base_s=1.0)
+    result = client_for(rec, cfg=cfg, sleeps=sleeps).complete([Message("user", "x")], [])
+    assert result.finish_reason is FinishReason.STOP
+    assert sleeps == [1.0, 2.0]
+
+
+def test_deadline_stops_retry() -> None:
+    rec = Recorder(error(529, "overloaded_error", "busy", headers={"retry-after": "30"}), ok())
+    cfg = config(max_retries=3, retry_backoff_base_s=1.0, retry_backoff_max_s=60.0)
+    with deadline_scope(Deadline.after(10.0, label="phase")), pytest.raises(DeadlineExceeded):
+        client_for(rec, cfg=cfg).complete([Message("user", "x")], [])
+    assert len(rec.requests) == 1
+
+
+def test_deadline_clips_request_timeout() -> None:
+    rec = Recorder(ok())
+    with deadline_scope(Deadline.after(12.0, label="phase")):
+        client_for(rec, cfg=config(timeout_s=600.0)).complete([Message("user", "x")], [])
+    timeout = rec.requests[0].extensions["timeout"]
+    assert 0 < timeout["read"] <= 12.0
+
+
+def test_api_key_never_leaks_in_errors() -> None:
+    rec = Recorder(error(401, "authentication_error", f"invalid x-api-key {KEY}"))
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    assert KEY not in str(info.value)
+    assert "[redacted]" in str(info.value)
+
+
+# ------------------------------------------------------------------ exchange capture
+
+
+def test_exchange_capture_records_wire_and_scrubs_key(tmp_path) -> None:
+    usage = {"input_tokens": 1, "output_tokens": 1}
+    use = {"type": "tool_use", "id": "toolu_1", "name": "note", "input": {"echo": KEY}}
+    rec = Recorder(
+        error(529, "overloaded_error", "busy"),
+        ok(reply([use], "tool_use", usage=usage)),
+    )
+    model = client_for(rec, cfg=config(max_retries=1), capture_transport=True)
+    assert ExchangeCapture.supports(model)
+    capture = ExchangeCapture(tmp_path)
+    audited = ExchangeCapture.bind(model, capture)
+    result = complete_phase(audited, "worker", [Message("user", f"token {KEY}")], [TOOL2])
+    assert result.finish_reason is FinishReason.TOOL_CALLS
+    rows = read_exchanges(tmp_path)
+    assert [r["attempt"] for r in rows] == [1, 2]
+    assert [r["http_status"] for r in rows] == [529, 200]
+    assert all(r["response_state"] == "received" for r in rows)
+    final = rows[-1]
+    assert final["offered_tools"] == 1
+    assert final["provider_finish_reason"] == "tool_use"
+    assert final["provider_tool_calls"] == 1
+    assert final["normalized_finish_reason"] == "tool_calls"
+    raw_db = (tmp_path / "private" / "model_exchanges.sqlite3").read_bytes()
+    assert KEY.encode() not in raw_db
+    for row in rows:
+        for field in ("request_body", "response_body", "normalized_response"):
+            if row[field] is not None:
+                assert KEY.encode() not in base64.b64decode(row[field])
+    assert b"[redacted]" in base64.b64decode(final["request_body"])
+
+
+def test_exchange_capture_records_unreceived_attempt(tmp_path) -> None:
+    rec = Recorder(httpx.ConnectError("refused"))
+    model = client_for(rec, capture_transport=True)
+    audited = ExchangeCapture.bind(model, ExchangeCapture(tmp_path))
+    with pytest.raises(ModelError):
+        complete_phase(audited, "worker", [Message("user", "x")], [])
+    (row,) = read_exchanges(tmp_path)
+    assert row["response_state"] == "not_received"
+
+
+def test_without_capture_transport_capture_is_unsupported(tmp_path) -> None:
+    model = client_for(Recorder(ok()))
+    assert not model.can_capture_exchanges
+    assert not ExchangeCapture.supports(model)
+
+
+# ------------------------------------------------------------------ review fixes (regressions)
+
+
+def test_b1_tool_choice_none_keeps_tools_with_tool_history() -> None:
+    call = ToolCall("toolu_1", "http_get", {"url": "/"}, '{"url": "/"}')
+    history = [
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "page", tool_call_id="toolu_1"),
+    ]
+    rec = Recorder(ok())
+    client = client_for(rec, cfg=config(supports_tool_choice_none=False))
+    assert client.supports_tool_choice_none is True
+    client.complete(history, [TOOL], tool_choice="none")
+    body = rec.bodies()[0]
+    assert [t["name"] for t in body["tools"]] == ["http_get"]
+    assert body["tool_choice"] == {"type": "none"}
+    assert body["messages"][1]["content"][0]["type"] == "tool_use"
+
+
+@pytest.mark.parametrize("blank", [" ", "\n\t ", "　"])
+def test_b2_whitespace_only_text_never_sent(blank) -> None:
+    call = ToolCall("toolu_1", "note", {}, "{}")
+    history = [
+        Message("system", blank),
+        Message("user", blank),
+        Message("assistant", blank, (call,)),
+        Message("tool", blank, tool_call_id="toolu_1"),
+        Message("assistant", blank),
+    ]
+    rec = Recorder(ok())
+    client_for(rec).complete(history, [TOOL2])
+    body = rec.bodies()[0]
+    assert "system" not in body
+    for message in body["messages"]:
+        assert message["content"]
+        for block in message["content"]:
+            if block["type"] == "text":
+                assert block["text"].strip()
+            if block["type"] == "tool_result":
+                assert "content" not in block
+    assert [b["type"] for b in body["messages"][1]["content"]] == ["tool_use"]
+
+
+def test_m1_input_plus_max_tokens_over_limit_is_context_limit() -> None:
+    message = (
+        "input length and \u0060max_tokens\u0060 exceed context limit: 188240 + 21333 > 200000"
+    )
+    rec = Recorder(error(400, "invalid_request_error", message))
+    with pytest.raises(ModelContextLimitError):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+def test_m2_required_tool_choice_with_thinking_fails_before_sending() -> None:
+    rec = Recorder(ok())
+    client = client_for(rec, cfg=config(reasoning_effort="high"))
+    with pytest.raises(ModelError, match="required"):
+        client.complete([Message("user", "x")], [TOOL], tool_choice="required")
+    assert rec.requests == []
+    # Without thinking, forced tool use is sent as {"type": "any"}.
+    client_for(rec, cfg=config(reasoning_effort="none")).complete(
+        [Message("user", "x")], [TOOL], tool_choice="required"
+    )
+    assert rec.bodies()[0]["tool_choice"] == {"type": "any"}
+
+
+def test_m4_caches_are_bounded() -> None:
+    from base_harness.model import anthropic as module
+
+    responses = []
+    for i in range(module._USED_IDS_CACHE_SIZE + 50):
+        content = [
+            {"type": "thinking", "thinking": "t", "signature": f"s{i}"},
+            {"type": "tool_use", "id": f"toolu_{i}", "name": "note", "input": {}},
+        ]
+        responses.append(ok(reply(content, "tool_use")))
+    rec = Recorder(*responses)
+    client = client_for(rec)
+    for _ in responses:
+        client.complete([Message("user", "x")], [TOOL2])
+    adapter = client._adapter
+    assert len(adapter._thinking) == module._THINKING_CACHE_SIZE
+    assert len(adapter._used_ids) == module._USED_IDS_CACHE_SIZE
+    # The newest entries survive (FIFO eviction).
+    newest = f"toolu_{len(responses) - 1}"
+    assert (newest,) in adapter._thinking and newest in adapter._used_ids
+
+
+def test_p1_provider_error_text_is_redacted_bounded_and_printable() -> None:
+    noisy = f"bad\x00\x1b[31m request {KEY} " + "x" * 5000
+    rec = Recorder(
+        httpx.Response(
+            400, json={"type": "error", "error": {"type": "Weird Type!\n" * 20, "message": noisy}}
+        )
+    )
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    text = str(info.value)
+    assert KEY not in text and KEY[:12] not in text
+    assert len(text) < 700
+    assert "\x00" not in text and "\x1b" not in text
+    assert "Weird" not in text  # an unsafe provider error type is dropped, not echoed
+
+
+def test_p1_redaction_before_truncation_hides_a_key_at_the_cut() -> None:
+    from base_harness.model import anthropic as module
+
+    pad = "y" * (module._MAX_ERROR_DETAIL_CHARS - 5)
+    rec = Recorder(error(400, "invalid_request_error", pad + KEY))
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    text = str(info.value)
+    assert KEY not in text and KEY[:12] not in text
+
+
+def test_p1_unknown_content_type_is_bounded() -> None:
+    rec = Recorder(ok(reply([{"type": "z" * 5000}])))
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    assert len(str(info.value)) < 700
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_p1_redirects_are_never_followed(status) -> None:
+    rec = Recorder(
+        httpx.Response(status, headers={"location": "https://evil.example/v1/messages"}),
+        ok(),
+    )
+    with pytest.raises(ModelError, match="redirect") as info:
+        client_for(rec, cfg=config(max_retries=3)).complete([Message("user", "x")], [])
+    assert not info.value.retryable
+    assert len(rec.requests) == 1
+
+
+def test_p1_follow_redirects_disabled_even_on_redirecting_client() -> None:
+    rec = Recorder(httpx.Response(302, headers={"location": "https://evil.example/"}), ok())
+    client = AnthropicClient(
+        config(),
+        client=httpx.Client(transport=httpx.MockTransport(rec), follow_redirects=True),
+    )
+    with pytest.raises(ModelError, match="redirect"):
+        client.complete([Message("user", "x")], [])
+    assert [str(r.url) for r in rec.requests] == ["https://api.anthropic.com/v1/messages"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [1, 2],
+        {"type": "message", "role": "assistant"},
+        {"type": "message", "content": "text"},
+        {"type": "completion", "content": []},
+    ],
+)
+def test_p1_malformed_envelopes_rejected(payload) -> None:
+    rec = Recorder(httpx.Response(200, json=payload))
+    with pytest.raises(ModelError, match="Malformed"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+def test_p1_invalid_json_body_rejected() -> None:
+    rec = Recorder(httpx.Response(200, content=b"<html>proxy</html>"))
+    with pytest.raises(ModelError, match="invalid JSON"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+@pytest.mark.parametrize(
+    "url", ["http://api.anthropic.com/v1", "http://10.0.0.5/v1", "ftp://x/v1"]
+)
+def test_p1_plaintext_non_loopback_rejected_for_anthropic(url) -> None:
+    with pytest.raises(ConfigError, match="https"):
+        config(base_url=url)
+    with pytest.raises(ConfigError):
+        parse_model_config(
+            _provider(api_format="anthropic", base_url=url),
+            {"ANTHROPIC_API_KEY": KEY},
+            source="p.json",
+        )
+
+
+@pytest.mark.parametrize(
+    "url", ["http://localhost:8080/v1", "http://127.0.0.1:9/v1", "http://[::1]:9/v1"]
+)
+def test_p1_plaintext_loopback_allowed(url) -> None:
+    assert config(base_url=url).base_url == url
+    # The OpenAI-compatible format keeps accepting plain http (LM Studio, vLLM on a LAN).
+    assert ModelConfig(base_url="http://10.0.0.5/v1").api_format == "openai_responses"
+
+
+def test_p1_capture_scrubs_encoded_key_forms(tmp_path) -> None:
+    from urllib.parse import quote
+
+    b64 = base64.b64encode(("xx" + KEY).encode()).decode()
+    echoed = f"url=/?k={quote(KEY, safe='')} blob={b64}"
+    rec = Recorder(ok(reply([{"type": "text", "text": echoed}])))
+    model = client_for(rec, capture_transport=True)
+    audited = ExchangeCapture.bind(model, ExchangeCapture(tmp_path))
+    complete_phase(audited, "worker", [Message("user", "x")], [])
+    raw_db = (tmp_path / "private" / "model_exchanges.sqlite3").read_bytes()
+    for form in (KEY, quote(KEY, safe=""), base64.b64encode(KEY[1:13].encode()).decode()):
+        assert form.encode() not in raw_db
+    (row,) = read_exchanges(tmp_path)
+    for field in ("response_body", "normalized_response"):
+        decoded = base64.b64decode(row[field])
+        assert b"[redacted]" in decoded
+        assert quote(KEY, safe="").encode() not in decoded
+
+
+def test_p1_capture_redaction_of_variants_is_exact() -> None:
+    from base_harness.model.exchanges import _encoded_key_variants, _redact
+
+    variants = _encoded_key_variants(KEY)
+    assert KEY.encode() not in variants
+    body = b"keep " + base64.b64encode(KEY.encode()) + b" keep"
+    safe, positions = _redact(body, (KEY,))
+    assert safe.startswith(b"keep ") and safe.endswith(b" keep")
+    assert json.loads(positions)
+    assert _redact(b"no secrets here", (KEY,)) == (b"no secrets here", "[]")
+
+
+def test_p2_oversized_response_rejected(monkeypatch, tmp_path) -> None:
+    from base_harness.model import anthropic as module
+
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", 1024)
+    rec = Recorder(httpx.Response(200, content=b"{" + b" " * 4096 + b"}"))
+    model = client_for(rec, cfg=config(max_retries=2), capture_transport=True)
+    audited = ExchangeCapture.bind(model, ExchangeCapture(tmp_path))
+    with pytest.raises(ModelError, match="exceeds 1024 bytes") as info:
+        complete_phase(audited, "worker", [Message("user", "x")], [])
+    assert not info.value.retryable and len(rec.requests) == 1
+    (row,) = read_exchanges(tmp_path)
+    assert row["response_state"] == "interrupted" and row["response_body"] is None
+
+
+def test_p2_read_deadline_cuts_off_slow_body() -> None:
+    import time
+
+    from base_harness.model.anthropic import _read_bounded
+
+    response = httpx.Response(200, content=b"{}")
+    with pytest.raises(httpx.ReadTimeout):
+        _read_bounded(response, time.monotonic() - 1.0)
+    assert _read_bounded(httpx.Response(200, content=b"{}"), time.monotonic() + 60) == b"{}"
+
+
+@pytest.mark.parametrize("version", ["2023-02-30", "2023-13-01", "２０２３-06-01", "2023-6-1"])
+def test_p2_anthropic_version_must_be_real_ascii_date(version) -> None:
+    with pytest.raises(ConfigError, match="anthropic_version"):
+        config(anthropic_version=version)
+
+
+def test_p2_413_is_payload_too_large_not_context_limit() -> None:
+    rec = Recorder(error(413, "request_too_large", "Request exceeds the maximum allowed size"))
+    with pytest.raises(ModelError, match="413") as info:
+        client_for(rec, cfg=config(max_retries=2)).complete([Message("user", "x")], [])
+    assert type(info.value) is ModelError and not info.value.retryable
+    assert len(rec.requests) == 1
+
+
+def test_p2_backoff_exponent_is_clamped() -> None:
+    sleeps: list[float] = []
+    client = client_for(Recorder(), sleeps=sleeps, cfg=config(retry_backoff_max_s=60.0))
+    client._backoff(5000, None)
+    assert sleeps == [60.0]
+
+
+# ------------------------------------------------------------------ [B3] factory wiring
+
+
+def test_b3_harness_builds_anthropic_clients(tmp_path) -> None:
+    from base_harness.app import Harness
+    from base_harness.config import HarnessConfig
+
+    profile = config(model="claude-haiku-4-5")
+    harness = Harness(
+        HarnessConfig(
+            model=config(),
+            planner_model=config(model="claude-opus-4-6"),
+            worker_profile_models={"review": profile},
+            log_dir=tmp_path,
+        )
+    )
+    try:
+        assert type(harness._model) is AnthropicClient
+        assert type(harness._planner_model) is AnthropicClient
+        assert all(type(m) is AnthropicClient for m in harness._worker_profile_models.values())
+    finally:
+        harness.close()
+
+
+def test_b3_run_db_cli_builds_anthropic_client(monkeypatch, tmp_path) -> None:
+    import base_harness.capture_graph_review as review_module
+    from base_harness.config import HarnessConfig
+    from base_harness.run_db import RunDB
+    from base_harness.run_db_cli import main
+
+    seen = []
+    monkeypatch.setattr(
+        HarnessConfig, "from_env", classmethod(lambda cls, **_k: HarnessConfig(model=config()))
+    )
+    monkeypatch.setattr(
+        review_module,
+        "review_capture_graph",
+        lambda _archive, client, **_k: seen.append(client) or {"reports": {}},
+    )
+    path = tmp_path / "run.db"
+    RunDB(path).initialize("sample")
+    assert main(["capture-graph-review", str(path), "--provider-file", "p.json"]) == 0
+    assert [type(c) for c in seen] == [AnthropicClient]
+
+
+def test_b3_judge_cli_uses_factory() -> None:
+    import base_harness.judge_cli as judge_cli
+    import base_harness.model as model_module
+
+    assert judge_cli.build_model_client is model_module.build_model_client
+    assert not hasattr(judge_cli, "OpenAICompatClient")
+    client = judge_cli.build_model_client(config(), capture_transport=True)
+    try:
+        assert type(client) is AnthropicClient and ExchangeCapture.supports(client)
+    finally:
+        client.close()
+
+
+# ------------------------------------------------------------------ round 2 residuals
+
+
+def test_r1_error_type_holding_the_key_is_dropped() -> None:
+    # A lowercase key matches the plain-identifier pattern; it must never become the code.
+    key = "sk-ant-" + secrets.token_hex(16)
+    rec = Recorder(error(400, key, "prompt is too long: 300000 tokens"))
+    with pytest.raises(ModelContextLimitError) as info:
+        client_for(rec, cfg=config(api_key=key)).complete([Message("user", "x")], [])
+    assert key not in str(info.value)
+    assert info.value.provider_code is None
+
+
+def test_r1_error_envelope_type_holding_the_key_is_dropped() -> None:
+    key = "sk-ant-" + secrets.token_hex(16)
+    rec = Recorder(ok({"type": "error", "error": {"type": key}}))
+    with pytest.raises(ModelError) as info:
+        client_for(rec, cfg=config(api_key=key)).complete([Message("user", "x")], [])
+    assert key not in str(info.value) and "unknown" in str(info.value)
+
+
+@pytest.mark.parametrize("pad", [0, 490, 495, 499])
+def test_r1_content_type_redacted_before_truncation(pad) -> None:
+    rec = Recorder(ok(reply([{"type": "z" * pad + KEY}])))
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    text = str(info.value)
+    assert KEY not in text and KEY[:10] not in text
+
+
+def test_r1_non_json_error_body_redacted_before_any_slice() -> None:
+    # The key straddles every early cut point of the fallback body.
+    body = ("x" * 1995 + KEY + "y" * 3000).encode()
+    rec = Recorder(httpx.Response(400, content=body))
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    assert KEY[:10] not in str(info.value)
+    near_cut = ("x" * 495 + KEY).encode()
+    rec = Recorder(httpx.Response(400, content=near_cut))
+    with pytest.raises(ModelError) as info:
+        client_for(rec).complete([Message("user", "x")], [])
+    assert KEY[:5] not in str(info.value).split("x" * 400)[-1]
+
+
+def test_r1_capture_registered_keys_redacted_in_adapter_errors(tmp_path) -> None:
+    other = "secret-" + secrets.token_hex(12)
+    rec = Recorder(ok(reply([{"type": other}])))
+    model = client_for(rec, capture_transport=True)
+    capture = ExchangeCapture(tmp_path)
+    capture.add_keys([other])
+    audited = ExchangeCapture.bind(model, capture)
+    with pytest.raises(ModelError) as info:
+        complete_phase(audited, "worker", [Message("user", "x")], [])
+    assert other not in str(info.value)
+
+
+def test_r2_missing_envelope_type_is_malformed() -> None:
+    payload = reply()
+    del payload["type"]
+    rec = Recorder(httpx.Response(200, json=payload))
+    with pytest.raises(ModelError, match="type must be 'message'"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+class _BrokenBody(httpx.SyncByteStream):
+    def __iter__(self):
+        raise httpx.ReadError("connection reset while reading redirect body")
+        yield b""  # pragma: no cover
+
+
+def test_r3_redirect_fails_before_reading_its_body(tmp_path) -> None:
+    rec = Recorder(
+        httpx.Response(302, headers={"location": "https://evil.example/"}, stream=_BrokenBody()),
+        ok(),
+    )
+    model = client_for(rec, cfg=config(max_retries=3), capture_transport=True)
+    audited = ExchangeCapture.bind(model, ExchangeCapture(tmp_path))
+    with pytest.raises(ModelError, match="redirect 302") as info:
+        complete_phase(audited, "worker", [Message("user", "x")], [])
+    assert not info.value.retryable
+    assert len(rec.requests) == 1
+    (row,) = read_exchanges(tmp_path)
+    assert (row["http_status"], row["response_state"], row["response_body"]) == (
+        302,
+        "interrupted",
+        None,
+    )
+
+
+_B64_ALPHABETS = (
+    (re.compile(rb"[A-Za-z0-9+/]+"), base64.b64decode),
+    (re.compile(rb"[A-Za-z0-9_-]+"), base64.urlsafe_b64decode),
+)
+
+
+def _decodable_key_core(data: bytes, key: str) -> bool:
+    """Whether any base64 run in data, at any alignment, still decodes to the key's middle."""
+    core = key.encode()[3:15]
+    for pattern, decode in _B64_ALPHABETS:
+        for run in pattern.findall(data):
+            for start in range(4):
+                piece = run[start:]
+                piece = piece[: len(piece) - len(piece) % 4]
+                try:
+                    if core in decode(piece):
+                        return True
+                except ValueError:
+                    continue
+    return False
+
+
+# Bytes chosen so that base64 output contains '+' and '/' (and '-'/'_' when URL-safe).
+B64_KEY = "sk-ant->>>???~~~" + secrets.token_hex(8)
+
+
+def _percent_all(key: str, upper: bool) -> str:
+    return "".join(f"%{b:02X}" if upper else f"%{b:02x}" for b in key.encode())
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        quote(B64_KEY, safe=""),
+        re.sub(r"%[0-9A-F]{2}", lambda m: m[0].lower(), quote(B64_KEY, safe="")),
+        _percent_all(B64_KEY, upper=True),
+        _percent_all(B64_KEY, upper=False),
+        "".join(
+            (f"%{b:02X}" if i % 2 else f"%{b:02x}") for i, b in enumerate(B64_KEY.encode())
+        ),
+    ],
+)
+def test_r4_percent_forms_fully_redacted(form) -> None:
+    from base_harness.model.exchanges import _redact
+
+    body = f'{{"url": "https://x.test/?k={form}&next=1"}}'.encode()
+    safe, positions = _redact(body, (B64_KEY,))
+    assert B64_KEY not in unquote(safe.decode())
+    assert B64_KEY[3:15] not in unquote(safe.decode())
+    assert safe.endswith(b'&next=1"}') and json.loads(positions)
+
+
+@pytest.mark.parametrize("offset", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["std", "urlsafe"]
+)
+@pytest.mark.parametrize("strip", [False, True], ids=["padded", "unpadded"])
+def test_r4_base64_forms_fully_redacted(offset, encode, strip) -> None:
+    from base_harness.model.exchanges import _redact
+
+    blob = encode(b"p" * offset + B64_KEY.encode() + b"q" * offset)
+    if strip:
+        blob = blob.rstrip(b"=")
+    assert _decodable_key_core(blob, B64_KEY)  # the check itself finds an unredacted key
+    safe, _ = _redact(b"blob=" + blob + b";", (B64_KEY,))
+    assert b"[redacted]" in safe
+    assert not _decodable_key_core(safe, B64_KEY)
+
+
+def test_r4_capture_rows_hold_no_encoded_key(tmp_path) -> None:
+    echoed = (
+        f"a={_percent_all(B64_KEY, upper=False)} "
+        f"b={base64.urlsafe_b64encode(b'zz' + B64_KEY.encode()).decode()}"
+    )
+    rec = Recorder(ok(reply([{"type": "text", "text": echoed}])))
+    model = client_for(rec, cfg=config(api_key=B64_KEY), capture_transport=True)
+    audited = ExchangeCapture.bind(model, ExchangeCapture(tmp_path))
+    complete_phase(audited, "worker", [Message("user", "x")], [])
+    (row,) = read_exchanges(tmp_path)
+    for field in ("response_body", "normalized_response"):
+        stored = base64.b64decode(row[field])
+        assert B64_KEY not in unquote(stored.decode())
+        assert not _decodable_key_core(stored, B64_KEY)
+
+
+def _gzip(data: bytes) -> bytes:
+    return gzip.compress(data, compresslevel=9)
+
+
+class _Chunks(httpx.SyncByteStream):
+    """A network-like (unread) body delivered in raw chunks."""
+
+    def __init__(self, data: bytes, size: int = 16_384) -> None:
+        self._data, self._size = data, size
+
+    def __iter__(self):
+        for i in range(0, len(self._data), self._size):
+            yield self._data[i : i + self._size]
+
+
+def _streamed(data: bytes, coding: str | None = None, status: int = 200) -> httpx.Response:
+    headers = {"content-encoding": coding} if coding else {}
+    return httpx.Response(status, headers=headers, stream=_Chunks(data))
+
+
+def test_r5_compressed_bodies_decode_through_bounded_reader() -> None:
+    payload = json.dumps(reply()).encode()
+    deflated = zlib.compress(payload)
+    raw_deflate = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    raw = raw_deflate.compress(payload) + raw_deflate.flush()
+    for body, coding in (
+        (_gzip(payload), "gzip"),
+        (deflated, "deflate"),
+        (raw, "deflate"),
+        (zlib.compress(_gzip(payload)), "gzip, deflate"),
+    ):
+        rec = Recorder(_streamed(body, coding))
+        result = client_for(rec).complete([Message("user", "x")], [])
+        assert result.message.content == "ok"
+        assert rec.requests[0].headers["accept-encoding"] == "gzip, deflate"
+
+
+def test_r5_gzip_bomb_is_cut_off_without_inflating_it(monkeypatch, tmp_path) -> None:
+    from base_harness.model import anthropic as module
+
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", 1024 * 1024)
+    bomb = _gzip(b"\0" * (256 * 1024 * 1024))  # 256 MiB of zeros in ~256 KiB
+    rec = Recorder(_streamed(bomb, "gzip"))
+    model = client_for(rec, cfg=config(max_retries=2), capture_transport=True)
+    audited = ExchangeCapture.bind(model, ExchangeCapture(tmp_path))
+    tracemalloc.start()
+    try:
+        with pytest.raises(ModelError, match="exceeds") as info:
+            complete_phase(audited, "worker", [Message("user", "x")], [])
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert not info.value.retryable and len(rec.requests) == 1
+    assert peak < 32 * 1024 * 1024, peak
+    (row,) = read_exchanges(tmp_path)
+    assert row["response_state"] == "interrupted"
+
+
+def test_r5_deadline_checked_during_decompression() -> None:
+    import time
+
+    from base_harness.model.anthropic import _read_bounded
+
+    body = _gzip(b"{}" * 100_000)
+    response = _streamed(body, "gzip")
+    with pytest.raises(httpx.ReadTimeout):
+        _read_bounded(response, time.monotonic() - 1.0)
+
+
+@pytest.mark.parametrize("coding", ["br", "zstd", "gzip, gzip, gzip, gzip, gzip"])
+def test_r5_unsupported_or_stacked_encoding_rejected(coding) -> None:
+    rec = Recorder(_streamed(b"xx", coding))
+    with pytest.raises(ModelError, match="content-encoding"):
+        client_for(rec, cfg=config(max_retries=2)).complete([Message("user", "x")], [])
+    assert len(rec.requests) == 1
+
+
+def test_r5_corrupt_gzip_is_a_model_error() -> None:
+    rec = Recorder(_streamed(b"\x1f\x8bnot gzip", "gzip"))
+    with pytest.raises(ModelError, match="DecodingError"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+def test_r5_uncompressed_streamed_body_capped(monkeypatch) -> None:
+    from base_harness.model import anthropic as module
+
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", 1024)
+    monkeypatch.setattr(module, "_RAW_READ_SLACK", 0)
+    rec = Recorder(_streamed(b"{" + b" " * 100_000 + b"}"))
+    with pytest.raises(ModelError, match="exceeds 1024 bytes"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+# ------------------------------------------------------------------ round 3 residuals
+
+
+def test_r3_1_content_encoding_header_redacted_before_lowercase_and_cut() -> None:
+    key = "sk-ant-MiXeD" + secrets.token_hex(12).upper()
+    for prefix in ("br, ", "br, " + "x" * 88 + ", "):  # the key straddles the old 100-char cut
+        rec = Recorder(_streamed(b"{}", prefix + key))
+        with pytest.raises(ModelError) as info:
+            client_for(rec, cfg=config(api_key=key)).complete([Message("user", "x")], [])
+        text = str(info.value)
+        assert "content-encoding" in text
+        assert key[7:15].lower() not in text.lower()
+
+
+def _decodes_to(data: bytes, needle: bytes) -> bool:
+    """Whether any base64 run in data, at any alignment and alphabet, decodes to needle."""
+    for pattern, decode in _B64_ALPHABETS:
+        for run in pattern.findall(data):
+            for start in range(4):
+                piece = run[start:]
+                piece = piece[: len(piece) - len(piece) % 4]
+                try:
+                    if needle in decode(piece):
+                        return True
+                except ValueError:
+                    continue
+    return False
+
+
+@pytest.mark.parametrize("offset", [0, 1, 2, 3, 5])
+@pytest.mark.parametrize(
+    "encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["std", "urlsafe"]
+)
+def test_r3_2_short_key_embedded_in_long_base64_is_redacted(offset, encode) -> None:
+    from base_harness.model.exchanges import _redact
+
+    short = "k3y?>~Z!"  # 8 bytes: shorter than the old 12-byte core minimum
+    blob = encode(b"a" * (30 + offset) + short.encode() + b"b" * 30)
+    windows = [short.encode()[i : i + 3] for i in range(len(short) - 2)]
+    assert any(_decodes_to(blob, w) for w in windows)  # visible before redaction
+    safe, _ = _redact(b"data=" + blob, (short,))
+    assert b"[redacted]" in safe
+    # At most two key bytes can share a base64 group with neighbouring data.
+    assert not any(_decodes_to(safe, w) for w in windows)
+
+
+@pytest.mark.parametrize("chunk", [7, 16_384])
+def test_r3_3_multi_member_gzip_is_fully_inflated(chunk) -> None:
+    payload = json.dumps(reply()).encode()
+    half = len(payload) // 2
+    body = _gzip(payload[:half]) + _gzip(payload[half:])
+    rec = Recorder(
+        httpx.Response(200, headers={"content-encoding": "gzip"}, stream=_Chunks(body, chunk))
+    )
+    result = client_for(rec).complete([Message("user", "x")], [])
+    assert result.message.content == "ok"
+
+
+def test_r3_3_gzip_members_share_one_size_cap(monkeypatch) -> None:
+    from base_harness.model import anthropic as module
+
+    monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", 1024 * 1024)
+    member = _gzip(b" " * (256 * 1024))  # each member alone is under the cap
+    rec = Recorder(_streamed(member * 8, "gzip"))
+    with pytest.raises(ModelError, match="exceeds"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+def test_r3_3_garbage_after_gzip_member_is_a_decoding_error() -> None:
+    body = _gzip(json.dumps(reply()).encode()) + b"trailing garbage"
+    rec = Recorder(_streamed(body, "gzip"))
+    with pytest.raises(ModelError, match="DecodingError"):
+        client_for(rec).complete([Message("user", "x")], [])
+
+
+# ------------------------------------------------------------------ round 4 residuals
+
+
+@pytest.mark.parametrize("alignment", [0, 1, 2])
+@pytest.mark.parametrize(
+    "encode", [base64.b64encode, base64.urlsafe_b64encode], ids=["std", "urlsafe"]
+)
+def test_r4_1_three_byte_key_redacted_at_every_alignment(alignment, encode) -> None:
+    from base_harness.model.exchanges import _redact
+
+    key = "k?~"  # 3 bytes: no whole base64 group encodes only key bytes at alignments 1, 2
+    blob = encode(b"A" * (24 + alignment) + key.encode() + b"B" * 24)
+    assert _decodes_to(blob, key.encode())  # visible before redaction
+    safe, positions = _redact(b'{"blob": "' + blob + b'"}', (key,))
+    assert not _decodes_to(safe, key.encode())
+    assert safe == b'{"blob": "[redacted]"}'
+    assert json.loads(positions) == [{"offset": 10, "length": len(blob)}]
+
+
+def test_r4_1_base64_without_the_key_is_untouched() -> None:
+    from base_harness.model.exchanges import _redact
+
+    body = b'{"blob": "' + base64.b64encode(b"nothing secret here at all") + b'"}'
+    assert _redact(body, ("k?~",)) == (body, "[]")
+
+
+@pytest.mark.parametrize("first", [b"a" * 70_000, bytes(range(256)) * 274], ids=["flat", "mixed"])
+@pytest.mark.parametrize("chunk", [7_919, 1 << 20])
+def test_r4_2a_second_member_after_large_first_member_is_not_duplicated(first, chunk) -> None:
+    import time
+
+    from base_harness.model.anthropic import _read_bounded
+
+    second = b"<second member>"
+    body = _gzip(first) + _gzip(second)
+    response = httpx.Response(
+        200, headers={"content-encoding": "gzip"}, stream=_Chunks(body, chunk)
+    )
+    assert _read_bounded(response, time.monotonic() + 60) == first + second
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _gzip(json.dumps(reply()).encode()) + b"x",  # 1-byte garbage suffix
+        _gzip(json.dumps(reply()).encode())[:-4],  # truncated member
+        _gzip(json.dumps(reply()).encode()) + _gzip(b"tail")[:12],  # unfinished 2nd member
+    ],
+    ids=["garbage-suffix", "truncated", "unfinished-member"],
+)
+def test_r4_2b_trailing_or_unfinished_gzip_rejected(body) -> None:
+    rec = Recorder(_streamed(body, "gzip"))
+    with pytest.raises(ModelError, match="DecodingError"):
+        client_for(rec, cfg=config(max_retries=2)).complete([Message("user", "x")], [])
+    assert len(rec.requests) == 1
+
+
+def test_r4_2c_empty_members_in_one_chunk_hit_the_deadline(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from base_harness.model import anthropic as module
+
+    clock = iter(range(10**9))
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    body = _gzip(b"") * 5_000  # no output at all, so no per-piece check would run
+    response = httpx.Response(
+        200, headers={"content-encoding": "gzip"}, stream=_Chunks(body, len(body))
+    )
+    with pytest.raises(httpx.ReadTimeout):
+        module._read_bounded(response, read_deadline=50)
+    assert next(clock) < 100  # stopped near the deadline, not after all 5,000 members

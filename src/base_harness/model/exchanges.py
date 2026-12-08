@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import json
 import os
 import re
@@ -232,10 +233,11 @@ class ExchangeCapture:
 
     @staticmethod
     def supports(model: ModelClient) -> bool:
+        from base_harness.model.anthropic import AnthropicClient
         from base_harness.model.openai_compat import OpenAICompatClient
 
         return type(model) is ScriptedClient or (
-            type(model) is OpenAICompatClient and model.can_capture_exchanges
+            type(model) in (OpenAICompatClient, AnthropicClient) and model.can_capture_exchanges
         )
 
     @staticmethod
@@ -260,13 +262,64 @@ class ExchangeCapture:
         return None
 
 
+_UNRESERVED = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+
+def _percent_key_pattern(key: str) -> bytes:
+    """Any percent-encoding of `key`: each byte literal (when unreserved) or %XX in either
+    hex case, so upper, lower and mixed-case encoders are all matched."""
+    parts = []
+    for byte in key.encode():
+        hexed = f"{byte:02x}"
+        escaped = b"%" + b"".join(
+            b"[" + c.encode() + c.upper().encode() + b"]" if c.isalpha() else c.encode()
+            for c in hexed
+        )
+        if byte in _UNRESERVED:
+            parts.append(b"(?:" + re.escape(bytes([byte])) + b"|" + escaped + b")")
+        elif bytes([byte]) == b" ":
+            parts.append(b"(?:\\+|" + escaped + b")")
+        else:
+            parts.append(escaped)
+    return b"".join(parts)
+
+
+def _encoded_key_variants(key: str) -> set[bytes]:
+    """Base64 and URL-safe base64 forms of `key` that differ from the key itself.
+
+    The exact encodings (padded and unpadded) cover a key encoded on its own. Inside larger
+    encoded data the output depends on the key's offset modulo 3, so each alignment also
+    contributes the run of whole 4-character groups that encode only key bytes, however
+    short the key.
+    """
+    raw = key.encode()
+    variants: set[bytes] = set()
+    for encode in (base64.b64encode, base64.urlsafe_b64encode):
+        exact = encode(raw)
+        variants.update({exact, exact.rstrip(b"=")})
+        for skip in range(3):
+            aligned = raw[skip:]
+            aligned = aligned[: len(aligned) - len(aligned) % 3]
+            if aligned:
+                variants.add(encode(aligned))
+    variants.discard(raw)
+    return {variant for variant in variants if variant}
+
+
 def _redact(body: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
     if not keys:
         return body, "[]"
-    # The key may appear verbatim or escaped one or more times inside a JSON string.
+    # The key may appear verbatim or escaped one or more times inside a JSON string, and
+    # percent- or base64-encoded (for example echoed inside a URL or an encoded blob).
     patterns = []
     for key in keys:
         patterns.append(re.escape(key.encode()))
+        patterns.append(_percent_key_pattern(key))
+        # Longest first so a padded exact encoding wins over its aligned core.
+        patterns.extend(
+            re.escape(variant)
+            for variant in sorted(_encoded_key_variants(key), key=len, reverse=True)
+        )
         for depth in range(1, 4):
             character_patterns = []
             for char in key:
@@ -288,13 +341,69 @@ def _redact(body: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
                 )
             patterns.append(b"".join(character_patterns))
     pattern = re.compile(b"|".join(patterns))
+    spans = [match.span() for match in pattern.finditer(body)]
+    spans.extend(_base64_runs_holding(body, keys))
+    if not spans:
+        return body, "[]"
+    # Union of overlapping spans; offsets and lengths refer to the original body.
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out = bytearray()
     positions = []
+    cursor = 0
+    for start, end in merged:
+        out += body[cursor:start] + b"[redacted]"
+        positions.append({"offset": start, "length": end - start})
+        cursor = end
+    out += body[cursor:]
+    return bytes(out), json.dumps(positions)
 
-    def replace(match: re.Match[bytes]) -> bytes:
-        positions.append({"offset": match.start(), "length": len(match[0])})
-        return b"[redacted]"
 
-    return pattern.sub(replace, body), json.dumps(positions)
+_B64_RUNS = (
+    (re.compile(rb"[A-Za-z0-9+/]+=*"), b"+/"),
+    (re.compile(rb"[A-Za-z0-9_-]+=*"), b"-_"),
+)
+
+
+def _b64_decode_loose(chars: bytes, alphabet: bytes) -> bytes:
+    chars = chars.rstrip(b"=")
+    chars = chars[: len(chars) - 1] if len(chars) % 4 == 1 else chars
+    if alphabet == b"-_":
+        chars = chars.translate(bytes.maketrans(b"-_", b"+/"))
+    try:
+        return binascii.a2b_base64(chars + b"=" * (-len(chars) % 4))
+    except (binascii.Error, ValueError):
+        return b""
+
+
+def _base64_runs_holding(body: bytes, keys: tuple[str, ...]) -> list[tuple[int, int]]:
+    """Spans of base64 or URL-safe base64 runs whose decoding contains a key.
+
+    Every run is decoded from each of its four character alignments, so a key of any
+    length (even shorter than one 4-character group) is found wherever it sits in the
+    encoded bytes. The whole run is masked: partial groups at its edges also carry key bits.
+    """
+    needles = [key.encode() for key in keys if key]
+    if not needles:
+        return []
+    shortest = min(len(needle) for needle in needles)
+    min_chars = -(-shortest * 4 // 3)
+    spans = []
+    for run_pattern, alphabet in _B64_RUNS:
+        for match in run_pattern.finditer(body):
+            run = match[0]
+            if len(run) < min_chars:
+                continue
+            for start in range(4):
+                decoded = _b64_decode_loose(run[start:], alphabet)
+                if any(needle in decoded for needle in needles):
+                    spans.append(match.span())
+                    break
+    return spans
 
 
 @dataclass
@@ -341,6 +450,12 @@ class LogicalCall:
         incomplete = obj.get("incomplete_details")
         incomplete_reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
         output = obj.get("output")
+        tool_type = "function_call"
+        if obj.get("type") == "message" and "output" not in obj:
+            # Anthropic Messages API: stop_reason and tool_use content blocks.
+            reason = obj.get("stop_reason")
+            output = obj.get("content")
+            tool_type = "tool_use"
         self.capture.write(
             "UPDATE attempts SET response_state=?, http_status=?, content_encoding=?, "
             "response_bytes=?, response_wire_bytes=?, response_encoding_observation=?, "
@@ -361,7 +476,7 @@ class LogicalCall:
                 reason if isinstance(reason, str) else None,
                 incomplete_reason if isinstance(incomplete_reason, str) else None,
                 sum(
-                    isinstance(item, dict) and item.get("type") == "function_call"
+                    isinstance(item, dict) and item.get("type") == tool_type
                     for item in output
                 )
                 if isinstance(output, list)

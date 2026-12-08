@@ -9,6 +9,7 @@ HARNESS_*·LABBIT_XSS_FIRE_* 설정, provider 선택자(`LLM_PROVIDER_FILE`,
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -154,6 +155,10 @@ class ModelConfig:
     # True인 제공자에서만 tool_choice="none" 요청이 tools 배열을 유지한다(캐시 프리픽스 보존).
     # False(기본)이면 tool_choice="none" 요청은 기존처럼 도구 없는 요청으로 보낸다.
     supports_tool_choice_none: bool = False
+    # 요청 형식. "openai_responses"(기본, OpenAI Responses 호환) 또는 "anthropic"(Messages API).
+    api_format: str = "openai_responses"
+    # api_format="anthropic"일 때 보내는 anthropic-version 헤더 값.
+    anthropic_version: str = "2023-06-01"
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -162,6 +167,17 @@ class ModelConfig:
         where = f"provider file {self.provider_file} " if self.provider_file else ""
         if type(self.supports_tool_choice_none) is not bool:
             raise ConfigError(f"{where}supports_tool_choice_none must be a boolean")
+        if self.api_format not in API_FORMATS:
+            raise ConfigError(
+                f"{where}api_format must be one of {sorted(API_FORMATS)}, got {self.api_format!r}"
+            )
+        if not _is_calendar_date(self.anthropic_version):
+            raise ConfigError(f"{where}anthropic_version must be an ASCII YYYY-MM-DD date")
+        if self.api_format == "anthropic" and not _secure_credential_url(self.base_url):
+            raise ConfigError(
+                f"{where}base_url must use https for api_format 'anthropic' "
+                "(plain http is allowed only for loopback hosts)"
+            )
         for key, value in (
             ("retry_backoff_base_s", self.retry_backoff_base_s),
             ("retry_backoff_max_s", self.retry_backoff_max_s),
@@ -203,6 +219,39 @@ class ModelConfig:
                 "must be less than context_window_tokens"
             )
 
+
+API_FORMATS = frozenset({"openai_responses", "anthropic"})
+_ANTHROPIC_VERSION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+
+
+def _is_calendar_date(value: object) -> bool:
+    if not isinstance(value, str) or not value.isascii():
+        return False
+    if not _ANTHROPIC_VERSION.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _secure_credential_url(base_url: object) -> bool:
+    """https, or plain http to a loopback host only (credentials never cross a network)."""
+    if not isinstance(base_url, str):
+        return False
+    parts = urlsplit(base_url)
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    host = (parts.hostname or "").rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 _PROMPT_CACHE_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}\Z")
 
@@ -879,6 +928,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "retry_backoff_max_s",
         "prompt_cache_key",
         "supports_tool_choice_none",
+        "api_format",
+        "anthropic_version",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -993,6 +1044,14 @@ def parse_model_config(
     )
     if type(supports_tool_choice_none) is not bool:
         raise ConfigError(f"{where} supports_tool_choice_none must be a boolean")
+    api_format = document.get("api_format", defaults.api_format)
+    if not isinstance(api_format, str) or api_format not in API_FORMATS:
+        raise ConfigError(f"{where} api_format must be one of {sorted(API_FORMATS)}")
+    anthropic_version = defaults.anthropic_version
+    if "anthropic_version" in document:
+        if api_format != "anthropic":
+            raise ConfigError(f"{where} anthropic_version requires api_format 'anthropic'")
+        anthropic_version = _provider_string(document, where, "anthropic_version")
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -1020,6 +1079,8 @@ def parse_model_config(
         context_output_reserve_tokens=document.get("context_output_reserve_tokens"),
         prompt_cache_key=prompt_cache_key,
         supports_tool_choice_none=supports_tool_choice_none,
+        api_format=api_format,
+        anthropic_version=anthropic_version,
     )
 
 

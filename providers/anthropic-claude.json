@@ -1,0 +1,13 @@
+{
+  "schema_version": "provider-1",
+  "api_format": "anthropic",
+  "base_url": "https://api.anthropic.com/v1",
+  "model": "claude-sonnet-4-6",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "context_window_tokens": 200000,
+  "context_output_reserve_tokens": 16384,
+  "max_retries": 5,
+  "retry_backoff_base_s": 5.0,
+  "retry_backoff_max_s": 60.0,
+  "supports_tool_choice_none": true
+}

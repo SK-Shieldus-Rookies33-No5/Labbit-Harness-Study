@@ -306,13 +306,13 @@ def main(argv=None):
             from base_harness.capture_graph_review import review_capture_graph
             from base_harness.config import HarnessConfig
             from base_harness.errors import HarnessError
-            from base_harness.model import OpenAICompatClient
+            from base_harness.model import build_model_client
 
             try:
                 # The review is planner work; its free-text report stage must not get the
                 # planner JSON response_format hint.
                 config = HarnessConfig.from_env(provider_file=args.provider_file, role="planner")
-                client = OpenAICompatClient(
+                client = build_model_client(
                     config.model, capture_transport=config.capture_model_exchanges
                 )
                 try:

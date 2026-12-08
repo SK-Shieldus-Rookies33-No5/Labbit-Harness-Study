@@ -409,7 +409,7 @@ def test_cli_capture_failure_has_no_accepted_report(tmp_path, monkeypatch):
     monkeypatch.setattr(judge_cli.ExchangeCapture, "write", fail_write)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **kw: model(lambda req: response(body(json.dumps(ANSWER)))),
     )
     assert judge_cli.main(args) == 1
@@ -433,7 +433,7 @@ def test_cli_historical_revision_and_late_capture(tmp_path, monkeypatch):
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **kw: model(lambda req: response(body(json.dumps(ANSWER)))),
     )
     assert judge_cli.main(args + ["--revision", "0"]) == 0
@@ -556,7 +556,7 @@ def test_reserved_rows_issue_zero_requests(tmp_path, monkeypatch, field, label):
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
     )
     assert judge_cli.main(args) == 0
@@ -582,7 +582,7 @@ def test_contract_run_skips_review_rows(tmp_path, monkeypatch):
     args, out = cli_args(path.parent, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
     )
     assert (
@@ -649,7 +649,7 @@ def test_multi_worker_oversize_evidence_is_scoped(tmp_path, monkeypatch, same_ow
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: response(body(json.dumps(ANSWER)))),
     )
     assert judge_cli.main(args) == 0
@@ -757,7 +757,7 @@ def test_run_larger_than_one_projection_is_judged_item_by_item(tmp_path, monkeyp
         sent.append(request.content.decode())
         return response(body(json.dumps(ANSWER)))
 
-    monkeypatch.setattr(judge_cli, "OpenAICompatClient", lambda *a, **k: model(handler))
+    monkeypatch.setattr(judge_cli, "build_model_client", lambda *a, **k: model(handler))
     assert judge_cli.main(args) == 0
     doc = json.loads((out / "judge_assessment.json").read_bytes())
     assert doc["unavailable_worker_summaries"] == [
@@ -806,7 +806,7 @@ def test_item_deadline_keeps_late_exchange_separate(tmp_path, monkeypatch):
             released.set()
         return response(body(json.dumps(ANSWER)))
 
-    monkeypatch.setattr(judge_cli, "OpenAICompatClient", lambda *a, **k: model(handler))
+    monkeypatch.setattr(judge_cli, "build_model_client", lambda *a, **k: model(handler))
     try:
         assert judge_cli.main(args + ["--item-timeout-s", "0.25", "--timeout-s", "5"]) == 0
     finally:
@@ -828,7 +828,7 @@ def test_publication_cleanup_on_markdown_rename_error(tmp_path, monkeypatch):
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: response(body(json.dumps(ANSWER)))),
     )
     original = Path.replace
@@ -870,7 +870,7 @@ def test_host_assignment_ambiguity_and_specialist_profile_skip(tmp_path, monkeyp
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: pytest.fail("unexpected request")),
     )
     assert judge_cli.main(args) == 0
@@ -998,7 +998,7 @@ def test_cli_annotated_target_keeps_captured_evidence(tmp_path, monkeypatch, tar
     sent = []
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: sent.append(r) or response(body(json.dumps(ANSWER)))),
     )
     assert judge_cli.main(args) == 0
@@ -1027,7 +1027,7 @@ def test_cli_foreign_target_is_mismatch_and_sends_nothing(tmp_path, monkeypatch,
     args, out = cli_args(root, tmp_path, monkeypatch)
     monkeypatch.setattr(
         judge_cli,
-        "OpenAICompatClient",
+        "build_model_client",
         lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
     )
     assert judge_cli.main(args + ["--max-items", "1"]) == 0
