@@ -1291,44 +1291,76 @@ RUN_PLAN_EXPORT_HUNK = [
 ]
 
 
-def test_t1_15_flag_exists_but_no_input_parser_knows_it():
+def test_t1_15_flag_exists_and_only_the_enabling_branch_reaches_the_parsers():
+    # Wave 3 enabling commit (RFC v6 sections 8 and 9.4, INT-2): before it no parser knew the
+    # key (checked on the parent commit); after it the only parser change since 298520b, beside
+    # the W1 export hunk, is the context_mode enum branch of each parser.
     with pytest.raises(ValueError, match="context_mode must be one of legacy, intent_lineage"):
         RunConstraints(context_mode="x")
     assert RunConstraints(context_mode=LINEAGE).context_mode == LINEAGE
     assert RunConstraints().context_mode == CONTEXT_MODE_LEGACY
     import subprocess
 
-    diff = subprocess.run(
-        ["git", "diff", "--quiet", fx.BASE_COMMIT, "--", "src/base_harness/server/api.py"],
-        cwd=ROOT)
-    assert diff.returncode == 0
-    # run_plan.py: the parser is untouched; the one W1 change (review finding 1) is the export
-    # honouring omit_default metadata, so a loaded plan round-trips. Nothing else may differ.
-    changed = subprocess.run(
-        ["git", "diff", "-U0", fx.BASE_COMMIT, "--", "src/base_harness/run_plan.py"],
-        cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
-    body = [line for line in changed if line[:1] in "+-" and line[:3] not in ("+++", "---")]
-    assert body == RUN_PLAN_EXPORT_HUNK
-    for path in ("run_plan.py", "server/api.py"):
-        assert "context_mode" not in (SRC / path).read_text()
+    def changed(path: str) -> list[str]:
+        out = subprocess.run(
+            ["git", "diff", "-U0", fx.BASE_COMMIT, "--", path],
+            cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+        return [line for line in out if line[:1] in "+-" and line[:3] not in ("+++", "---")]
+
+    assert changed("src/base_harness/run_plan.py") == (
+        ["+    CONTEXT_MODES,"] + RUN_PLAN_EXPORT_HUNK + RUN_PLAN_ENABLING_HUNK)
+    assert changed("src/base_harness/server/api.py") == API_ENABLING_HUNK
 
 
-def test_t1_15_http_constraints_reject_the_key_like_any_unknown_key():
+RUN_PLAN_ENABLING_HUNK = [
+    '-        top.get("budgets", {}), "$.budgets", optional=(*_BUDGET_RANGES, "stop_on_worker_failure")',  # noqa: E501
+    '+        top.get("budgets", {}),',
+    '+        "$.budgets",',
+    '+        optional=(*_BUDGET_RANGES, "stop_on_worker_failure", "context_mode"),',
+    '+    if "context_mode" in b:',
+    "+        # RFC v6 section 8: an enum string only; the fixed message never echoes the value.",
+    '+        if type(b["context_mode"]) is not str or b["context_mode"] not in CONTEXT_MODES:',
+    '+            raise r.fail("$.budgets.context_mode", "must be one of " + ", ".join(CONTEXT_MODES))',  # noqa: E501
+    '+        budget["context_mode"] = b["context_mode"]',
+]
+API_ENABLING_HUNK = [
+    "+    CONTEXT_MODES,",
+    '+        "context_mode",',
+    '+    if "context_mode" in raw:',
+    "+        # RFC v6 section 8: an enum string only; the fixed message never echoes the value.",
+    '+        if type(raw["context_mode"]) is not str or raw["context_mode"] not in CONTEXT_MODES:',
+    "+            raise _HttpApiError(",
+    "+                HTTPStatus.BAD_REQUEST,",
+    '+                "invalid_constraints",',
+    '+                "context_mode must be one of " + ", ".join(CONTEXT_MODES),',
+    "+            )",
+    '+        kwargs["context_mode"] = raw["context_mode"]',
+]
+CONTEXT_MODE_ERROR = "context_mode must be one of legacy, intent_lineage"
+REJECTED_MODES = (None, 0, 1, True, "unknown", "LEGACY", "intent_lineage ", ["legacy"])
+
+
+def test_t1_15_http_constraints_accept_exactly_the_two_modes():
     from base_harness.server import api
 
     assert api._parse_constraints({"max_rounds": 2}).max_rounds == 2   # allow control
-    seen = set()
-    for key, value in [("context_mode", v) for v in ("legacy", LINEAGE, 1, None)] + [
-        ("zz_unknown_key", "legacy"),
-    ]:
+    assert api._parse_constraints({}).context_mode == CONTEXT_MODE_LEGACY
+    assert api._parse_constraints({"context_mode": "legacy"}).context_mode == CONTEXT_MODE_LEGACY
+    assert api._parse_constraints({"context_mode": LINEAGE}).context_mode == LINEAGE
+    for value in REJECTED_MODES:
         with pytest.raises(api._HttpApiError) as caught:
-            api._parse_constraints({key: value})
+            api._parse_constraints({"context_mode": value})
         error = caught.value
-        seen.add((error.status, error.code, str(error).replace(key, "<key>")))
-    assert len(seen) == 1, seen
+        assert (error.status, error.code, str(error)) == (400, "invalid_constraints",
+                                                          CONTEXT_MODE_ERROR), value
+    # Any other unknown key is still rejected by the unknown-field check.
+    with pytest.raises(api._HttpApiError) as caught:
+        api._parse_constraints({"zz_unknown_key": "legacy"})
+    assert caught.value.code == "unknown_field"
+    assert "context_mode" not in api._CONSTRAINT_NONNEG_INTS
 
 
-def test_t1_15_run_plan_rejects_the_key_like_any_unknown_key(tmp_path):
+def test_t1_15_run_plan_accepts_exactly_the_two_modes(tmp_path):
     import copy
 
     from base_harness.run_plan import ExperimentError, load_experiment
@@ -1341,18 +1373,32 @@ def test_t1_15_run_plan_rejects_the_key_like_any_unknown_key(tmp_path):
     }
     path = tmp_path / "ok.json"
     path.write_text(json.dumps(base))
-    assert load_experiment(path).constraints.max_rounds == 3   # allow control
-    seen = set()
-    for n, (key, value) in enumerate([("context_mode", v) for v in ("legacy", LINEAGE, 1, None)]
-                                     + [("zz_unknown_key", "legacy")]):
+    default = load_experiment(path)
+    assert default.constraints.max_rounds == 3   # allow control
+    assert default.constraints.context_mode == CONTEXT_MODE_LEGACY
+    assert "context_mode" not in default.to_dict()["budgets"]
+    for n, value in enumerate(("legacy", LINEAGE)):
         data = copy.deepcopy(base)
-        data["budgets"][key] = value
-        path = tmp_path / f"plan{n}.json"
+        data["budgets"]["context_mode"] = value
+        path = tmp_path / f"mode{n}.json"
+        path.write_text(json.dumps(data))
+        cfg = load_experiment(path)
+        assert cfg.constraints.context_mode == value
+        assert ("context_mode" in cfg.to_dict()["budgets"]) is (value == LINEAGE)
+    for n, value in enumerate(REJECTED_MODES):
+        data = copy.deepcopy(base)
+        data["budgets"]["context_mode"] = value
+        path = tmp_path / f"bad{n}.json"
         path.write_text(json.dumps(data))
         with pytest.raises(ExperimentError) as caught:
             load_experiment(path)
-        seen.add(str(caught.value).replace(str(path), "<path>").replace(key, "<key>"))
-    assert len(seen) == 1, seen
+        assert str(caught.value) == f"{path}: $.budgets.context_mode: must be one of legacy, intent_lineage"  # noqa: E501
+    data = copy.deepcopy(base)
+    data["budgets"]["zz_unknown_key"] = "legacy"
+    path = tmp_path / "unknown.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ExperimentError, match="unknown field"):
+        load_experiment(path)
 
 
 # =========================================================================== T1-16
@@ -1494,9 +1540,13 @@ def test_review_f1_checked_in_experiment_export_round_trips(tmp_path, name):
     path = tmp_path / "exported.json"
     path.write_text(json.dumps(doc))
     assert load_experiment(path).to_dict() == doc                  # load -> to_dict -> load
-    # The parser gate stays closed: the same document naming the key is still rejected.
+    # Since the Wave 3 enabling commit the parser knows the key: an explicit legacy value loads
+    # and exports exactly as the document without it; an invalid value is still rejected.
     gated = copy.deepcopy(doc)
     gated["budgets"]["context_mode"] = CONTEXT_MODE_LEGACY
+    path.write_text(json.dumps(gated))
+    assert load_experiment(path).to_dict() == doc
+    gated["budgets"]["context_mode"] = "unknown"
     path.write_text(json.dumps(gated))
     with pytest.raises(ExperimentError):
         load_experiment(path)

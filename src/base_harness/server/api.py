@@ -54,6 +54,7 @@ from base_harness.settlement import (
     COVERAGE_SCOPE_METADATA_KEY,
 )
 from base_harness.types import (
+    CONTEXT_MODES,
     CSV_COLUMNS,
     REQUIRED_WORK_UNSUPPORTED,
     EngineEvent,
@@ -508,6 +509,7 @@ def _parse_constraints(raw: Any) -> RunConstraints:
         "max_planner_tool_calls_per_round",
         "stop_on_worker_failure",
         "planner_tools",
+        "context_mode",
         *_CONSTRAINT_TIMES,
     }
     _check_keys(raw, allowed, "constraints")
@@ -570,6 +572,15 @@ def _parse_constraints(raw: Any) -> RunConstraints:
         kwargs["stop_on_worker_failure"] = raw["stop_on_worker_failure"]
     if "planner_tools" in raw:
         kwargs["planner_tools"] = _parse_str_list(raw["planner_tools"], "constraints.planner_tools")
+    if "context_mode" in raw:
+        # RFC v6 section 8: an enum string only; the fixed message never echoes the value.
+        if type(raw["context_mode"]) is not str or raw["context_mode"] not in CONTEXT_MODES:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_constraints",
+                "context_mode must be one of " + ", ".join(CONTEXT_MODES),
+            )
+        kwargs["context_mode"] = raw["context_mode"]
     try:
         return RunConstraints(**kwargs)
     except ValueError as exc:

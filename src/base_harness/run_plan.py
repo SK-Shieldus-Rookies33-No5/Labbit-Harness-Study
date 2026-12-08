@@ -126,6 +126,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
 )
 from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
+    CONTEXT_MODES,
     LLM_ADMISSION_MODES,
     ORACLE_KINDS_METADATA_KEY,
     PLANNER_GUIDANCE_FAMILIES,
@@ -992,7 +993,9 @@ def _validate_experiment(
             raise r.fail("$.file_download", str(exc)) from None
 
     b = r.obj(
-        top.get("budgets", {}), "$.budgets", optional=(*_BUDGET_RANGES, "stop_on_worker_failure")
+        top.get("budgets", {}),
+        "$.budgets",
+        optional=(*_BUDGET_RANGES, "stop_on_worker_failure", "context_mode"),
     )
     budget: dict[str, Any] = {
         k: r.integer(v, f"$.budgets.{k}", *_BUDGET_RANGES[k])
@@ -1005,6 +1008,11 @@ def _validate_experiment(
         budget["stop_on_worker_failure"] = r.boolean(
             b["stop_on_worker_failure"], "$.budgets.stop_on_worker_failure"
         )
+    if "context_mode" in b:
+        # RFC v6 section 8: an enum string only; the fixed message never echoes the value.
+        if type(b["context_mode"]) is not str or b["context_mode"] not in CONTEXT_MODES:
+            raise r.fail("$.budgets.context_mode", "must be one of " + ", ".join(CONTEXT_MODES))
+        budget["context_mode"] = b["context_mode"]
     lp = r.obj(top.get("loop", {}), "$.loop", optional=tuple(_LOOP_RANGES))
     loop_kwargs = {k: r.integer(v, f"$.loop.{k}", *_LOOP_RANGES[k]) for k, v in lp.items()}
 
