@@ -585,25 +585,30 @@ def test_owner_stamp_refuses_an_id_the_exclusion_state_excludes(excluded):
     an excluded record into a tombstone (previous tests), so the end-to-end path cannot reach
     an excluded ID on a live record. The helper is checked directly with a live snapshot and
     an exclusion state that refuses the ID, with a paired allow case."""
-    from types import SimpleNamespace
+    from base_harness.planner.lineage_payload import (
+        _owner_stamp,
+        _resolve_finding_attribution,
+    )
 
-    from base_harness.planner.lineage_payload import _owner_stamp
-
+    records = records_through(1)
     row = finding_row(1, Verdict.PASS)
     owner = summary_entry(1, [row])
-    allow = SimpleNamespace(exclusion=fx.FakeLineageHost().exclusion_state(RUN))
-    assert _owner_stamp(row, owner, allow, frozenset()) == {
+    attribution = _resolve_finding_attribution(row, owner, records)
+    assert attribution is not None and attribution.round_index == 1
+    allow = fx.FakeLineageHost().exclusion_state(RUN)
+    assert _owner_stamp(attribution, allow, frozenset()) == {
         "intent_id": "s1_0", "worker_run_id": "w-1-0"}
     secrets = ["s1_0", "w-1-0"] if excluded == "both" else [excluded]
-    refuse = SimpleNamespace(exclusion=fx.FakeLineageHost(secrets=secrets).exclusion_state(RUN))
-    assert _owner_stamp(row, owner, refuse, frozenset()) == {}
+    refuse = fx.FakeLineageHost(secrets=secrets).exclusion_state(RUN)
+    assert _owner_stamp(attribution, refuse, frozenset()) == {}
     # An excluded ID the row already carries also blocks stamping the other one.
     worker_row = {**row, "worker_run_id": "w-1-0"}
-    worker_only = SimpleNamespace(
-        exclusion=fx.FakeLineageHost(secrets=["w-1-0"]).exclusion_state(RUN))
-    assert _owner_stamp(worker_row, owner, worker_only, frozenset()) == {}
+    worker_attribution = _resolve_finding_attribution(worker_row, owner, records)
+    assert worker_attribution is not None and worker_attribution.stampable == ("intent_id",)
+    worker_only = fx.FakeLineageHost(secrets=["w-1-0"]).exclusion_state(RUN)
+    assert _owner_stamp(worker_attribution, worker_only, frozenset()) == {}
     # The tombstone set alone also refuses.
-    assert _owner_stamp(row, owner, allow, frozenset({"s1_0"})) == {}
+    assert _owner_stamp(attribution, allow, frozenset({"s1_0"})) == {}
 
 
 def test_compaction_keeps_the_stamped_owner_keys():

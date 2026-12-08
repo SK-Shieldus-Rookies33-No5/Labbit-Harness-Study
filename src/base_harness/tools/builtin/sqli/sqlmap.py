@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import http.server
 import json
+import math
 import os
 import re
 import signal
@@ -669,6 +670,8 @@ def _run_scan(
         raw_traffic = _read_text(raw_traffic_path)
         raw_report = _read_json(raw_report_path)
         raw_har = _read_json(raw_har_path)
+        # Counted before `_canonicalize_har` drops a malformed (non-dict) entry in place.
+        raw_entry_count = len(_har_entry_list(raw_har))
         # Before sanitizing: _sanitize_har masks the raw HAR in place.
         raw_secrets = _attest_raw_har(raw_har, context, request_count, timed_out)
         if raw_secrets is not None and on_raw_secrets is not None:
@@ -702,8 +705,14 @@ def _run_scan(
                 _redact_text(_read_text(raw_har_path), secrets),
             )
 
-    har_entries = (har or {}).get("log", {}).get("entries", [])
-    transport_mismatch = not isinstance(har_entries, list) or len(har_entries) != request_count
+    har_log = (har or {}).get("log", {})
+    har_entries = har_log.get("entries", []) if isinstance(har_log, dict) else []
+    # An entry the sanitizer dropped is a transport record the artifact HAR no longer holds.
+    transport_mismatch = (
+        not isinstance(har_entries, list)
+        or len(har_entries) != request_count
+        or len(har_entries) != raw_entry_count
+    )
     techniques = _techniques(report)
     version = str((report or {}).get("meta", {}).get("sqlmap_version", "unknown"))
     manifest = {
@@ -805,6 +814,10 @@ def _attestable_entry(entry: Any) -> bool:
     status = response.get("status")
     if type(status) is not int or status <= 0:
         return False
+    # The record import reads an unreadable duration as 0 (`_har_int`) so the masking harvest
+    # still reaches the entry's credentials; the duration itself is then not attested.
+    if "time" in entry and _strict_int(entry["time"]) is None:
+        return False
     fields: list[dict[str, Any]] = []
     for section in (request, response):
         headers = section.get("headers", [])
@@ -842,9 +855,10 @@ def _attestable_entry(entry: Any) -> bool:
 # ---------------------------------------------------------------------------------------------
 # HAR body codec
 #
-# One primitive (`_b64_bytes`) and four policies on top of it. They differ on purpose:
+# One primitive (`_b64_bytes`) and five policies on top of it. They differ on purpose:
 # attestation is strict, artifact masking reads a MIME-wrapped body, and the record import
-# never drops a body. Pinned by tests/test_sqlmap_characterization.py.
+# never drops a body (an unreadable response body is recorded empty and incomplete). Pinned
+# by tests/test_sqlmap_characterization.py.
 #
 # | Function             | Non-str       | MIME whitespace       | Non-UTF-8       | Bad base64 |
 # |----------------------|---------------|-----------------------|-----------------|------------|
@@ -852,7 +866,9 @@ def _attestable_entry(entry: Any) -> bool:
 # | _lenient_utf8_base64 | None          | stripped (ASCII only) | None            | None       |
 # | _request_body_text   | str()-coerced | rejected -> raw text  | U+FFFD replaced | raw text   |
 # | _whole_text          | False         | rejected              | True (validity) | False      |
+# | _response_body_text  | str()-coerced | stripped (ASCII only) | U+FFFD replaced | incomplete |
 #
+# `_mark_incomplete_bodies` reads `_b64_bytes` strictly (validity only), as `_whole_text` does.
 # "Bad base64" includes bad padding and any non-ASCII character (U+00A0 too). An empty string
 # is valid base64 of no bytes.
 # ---------------------------------------------------------------------------------------------
@@ -931,6 +947,19 @@ def _request_body_text(post: Any) -> str:
     return text if data is None else data.decode("utf-8", errors="replace")
 
 
+def _response_body_text(text: str) -> tuple[str, bool]:
+    """The text of a base64 HAR response body for the record import, and whether it read.
+
+    MIME line breaks are tolerated (as the non-validating decoder this replaced did), other
+    characters outside the alphabet are not: a body that is not valid base64 is recorded
+    empty and incomplete, never as bytes the decoder guessed. Bytes that are not UTF-8 are
+    replaced (the record keeps the response)."""
+    data = _b64_bytes(text, mime_whitespace=True)
+    if data is None:
+        return "", False
+    return data.decode("utf-8", errors="replace"), True
+
+
 # ---------------------------------------------------------------------------------------------
 # Raw-HAR secret sources
 #
@@ -944,7 +973,10 @@ def _request_body_text(post: Any) -> str:
 _MIN_HAR_SECRET = 4
 # What a malformed raw HAR raises while it is read; the whole-HAR harvest fails attestation
 # on it, the per-entry harvest drops that entry.
-_HARVEST_ERRORS = (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError)
+# OverflowError: a JSON number past the float range (`1e400`) loads as inf, and int(inf) raises.
+_HARVEST_ERRORS = (
+    AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError, UnicodeError
+)
 
 
 @dataclass(slots=True, kw_only=True, frozen=True)
@@ -1296,25 +1328,21 @@ def _mark_incomplete_bodies(har_path: Path) -> None:
     """Set `content.truncated` on HAR responses whose text holds fewer bytes than their
     recorded size (or whose base64 does not decode), so the import keeps them incomplete."""
     har = _read_json(har_path)
-    entries = (har or {}).get("log", {}).get("entries")
-    if not isinstance(entries, list):
-        return
     changed = False
-    for entry in entries:
+    for entry in _har_entry_list(har):
         response = entry.get("response") if isinstance(entry, dict) else None
         content = response.get("content") if isinstance(response, dict) else None
         if not isinstance(content, dict) or content.get("truncated") is True:
             continue
         text = content.get("text", "")
         size = content.get("size")
-        try:
-            data = (
-                base64.b64decode(str(text), validate=True)
-                if content.get("encoding") == "base64"
-                else str(text).encode("utf-8")
-            )
-        except (ValueError, TypeError):
-            data = None
+        if content.get("encoding") == "base64":
+            data = _b64_bytes(str(text), mime_whitespace=False)
+        else:
+            try:
+                data = str(text).encode("utf-8")
+            except UnicodeEncodeError:  # a lone surrogate JSON can carry ("\ud800")
+                data = None
         if data is None or (type(size) is int and size > len(data)):
             content["truncated"] = True
             changed = True
@@ -1799,7 +1827,12 @@ def _atomic_text(path: Path, content: str) -> None:
 
 
 def _atomic_json(path: Path, value: Any) -> None:
-    _atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2))
+    """Write strict JSON: a non-finite number (`1e400` in a raw report or HAR loads as inf)
+    becomes null in place (`_drop_non_finite`), never the bare `Infinity`/`NaN` literal.
+    The values written are the redacted copies (`_redact_json`), never the raw ones."""
+    _atomic_text(
+        path, json.dumps(_drop_non_finite(value), ensure_ascii=False, indent=2, allow_nan=False)
+    )
 
 
 def _read_text(path: Path) -> str:
@@ -1909,16 +1942,121 @@ def _collect_json_secrets(value: Any, found: list[str]) -> None:
             _collect_json_secrets(item, found)
 
 
+# A bearer credential anywhere in the text of a malformed HAR section, not only on a header
+# line (a request list item "token: Bearer <tok>", a raw response quoting one).
+_BEARER_TEXT = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9\-._~+/]+=*)")
+
+
+def _malformed_section(section: Any) -> bool:
+    """A HAR request or response that is present but not an object (a list, a string, a
+    number). Null is absent, not malformed: it carries nothing."""
+    return section is not None and not isinstance(section, dict)
+
+
+# Bounds on JSON serialized into a string leaf of a malformed HAR section (a `postData.text`
+# or a bare JSON string): the longest string decoded, and how many decodes may nest (JSON in a
+# string in JSON). The walk is iterative and `json.loads` raising RecursionError on a deeply
+# nested document is caught, so a hostile section cannot exhaust the stack.
+_MAX_EMBEDDED_JSON_CHARS = 1 << 20
+_MAX_EMBEDDED_JSON_DECODES = 4
+# A "Name: Value" header line in the text of a malformed section (RFC 9110 token names).
+_HEADER_LINE = re.compile(r"(?m)^([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*:[ \t]*(.*?)[ \t\r]*$")
+
+
+def _embedded_json(text: str) -> Any:
+    """The object or array a string leaf serializes, or None: only a bounded string that
+    starts with `{` or `[` is decoded, and a decode error is not a harvest error."""
+    stripped = text.strip()
+    if not stripped.startswith(("{", "[")) or len(stripped) > _MAX_EMBEDDED_JSON_CHARS:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
+def _section_text(section: Any) -> tuple[list[str], list[str]]:
+    """The text lines a malformed HAR section holds, in order, and the values under its
+    sensitive JSON keys. Each string leaf is split into lines, each {"name", "value"} item is
+    read as the header line "name: value", and a string leaf serializing a JSON object or
+    array is walked the same way (Astra Iter4 R3 #1)."""
+    lines: list[str] = []
+    keyed: list[str] = []
+    stack: list[tuple[Any, int]] = [(section, 0)]
+    while stack:
+        value, decodes = stack.pop()
+        if isinstance(value, str):
+            lines.extend(value.splitlines())
+            if decodes < _MAX_EMBEDDED_JSON_DECODES:
+                parsed = _embedded_json(value)
+                if parsed is not None:
+                    stack.append((parsed, decodes + 1))
+        elif isinstance(value, dict):
+            if "name" in value and "value" in value:
+                lines.append(f"{value['name']}: {value['value']}")
+            for name, item in value.items():
+                if _SENSITIVE_NAME.search(str(name)) and isinstance(item, (str, int, float)):
+                    keyed.append(str(item))
+            stack.extend((item, decodes) for item in reversed(list(value.values())))
+        elif isinstance(value, list):
+            stack.extend((item, decodes) for item in reversed(value))
+    return lines, keyed
+
+
+def _header_text_secrets(text: str) -> list[str]:
+    """Credential header and Set-Cookie values on the header lines of raw HTTP text."""
+    found: list[str] = []
+    for match in re.finditer(
+        r"(?im)^(authorization|proxy-authorization|cookie|x-api-key)\s*:\s*(.+)$",
+        text,
+    ):
+        found.extend(_credential_parts(match.group(1), match.group(2).strip()))
+    for match in re.finditer(r"(?im)^set-cookie\s*:\s*[^=;\r\n]+=([^;\r\n]*)", text):
+        if match.group(1):
+            found.append(match.group(1))
+    return found
+
+
+def _malformed_section_secrets(section: Any) -> list[str]:
+    """Credentials recognizable in a malformed HAR section. Its fields cannot be read as a
+    request or response, so its text is read as header lines (any credential header name,
+    as `_credential_header_name`), bearer tokens and sensitive JSON keys, including JSON
+    serialized into a string; the section itself is replaced (`_sanitize_har`), but a copy
+    echoed in another entry or field is masked with these."""
+    lines, keyed = _section_text(section)
+    text = "\n".join(lines)
+    found = _header_text_secrets(text)
+    for match in _HEADER_LINE.finditer(text):
+        name, value = match.group(1), match.group(2)
+        # The fixed secret headers and Set-Cookie are split into parts above.
+        if name.lower() in _SECRET_HEADERS or name.lower() == "set-cookie":
+            continue
+        if _credential_header_name(name) and len(value) >= _MIN_AUTH_CREDENTIAL:
+            found.append(value)
+    found.extend(
+        token for token in _BEARER_TEXT.findall(text) if len(token) >= _MIN_AUTH_CREDENTIAL
+    )
+    found.extend(keyed)
+    return found
+
+
 def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
     found: list[str] = []
-    for entry in (har or {}).get("log", {}).get("entries", []):
+    for entry in _har_entry_list(har):
         if not isinstance(entry, dict):
             continue
         for section in (entry.get("request"), entry.get("response")):
             # A HAR entry may hold a null or malformed request or response (no answer read).
+            # A malformed one is read as text (Astra Iter4 R2 #1): its fields are unreadable,
+            # but a credential it quotes may be echoed elsewhere in the HAR.
+            if _malformed_section(section):
+                found.extend(_malformed_section_secrets(section))
             if not isinstance(section, dict):
                 continue
-            for header in section.get("headers", []):
+            # A non-dict header or cookie is skipped, not harvested: `_attestable_entry`
+            # already leaves such a HAR unattested, and `_sanitize_har` drops the item.
+            for header in _dict_items(section.get("headers", [])):
                 name = str(header.get("name", "")).lower()
                 value = str(header.get("value", ""))
                 if name in _SECRET_HEADERS and value:
@@ -1929,17 +2067,10 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
                         found.append(cookie)
             found.extend(
                 str(cookie.get("value"))
-                for cookie in section.get("cookies", [])
+                for cookie in _dict_items(section.get("cookies", []))
                 if cookie.get("value")
             )
-    for match in re.finditer(
-        r"(?im)^(authorization|proxy-authorization|cookie|x-api-key)\s*:\s*(.+)$",
-        traffic,
-    ):
-        found.extend(_credential_parts(match.group(1), match.group(2).strip()))
-    for match in re.finditer(r"(?im)^set-cookie\s*:\s*[^=;\r\n]+=([^;\r\n]*)", traffic):
-        if match.group(1):
-            found.append(match.group(1))
+    found.extend(_header_text_secrets(traffic))
     return list(dict.fromkeys(value for value in found if value))
 
 
@@ -1969,10 +2100,60 @@ def _redact_traffic(text: str, secrets: list[str]) -> str:
     return text
 
 
+def _dict_items(value: Any) -> list[dict[str, Any]]:
+    """The dict items of a HAR list field; nothing when the field is not a list."""
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _keep_dict_items(section: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """Drop the non-dict items of a HAR list field (and a field that is not a list) in place.
+
+    Such an item is never harvested (`_artifact_secrets`), so the artifact cannot keep it:
+    a header written as the string "Authorization: ..." would otherwise survive unmasked."""
+    if key not in section:
+        return []
+    kept = section[key] = _dict_items(section[key])
+    return kept
+
+
+def _drop_unrepresentable_int(section: dict[str, Any], key: str) -> None:
+    """Remove a numeric HAR field `int()` cannot read (`1e400` loads as inf, NaN, text), so
+    the artifact keeps no value the record import (`_har_int`) would read as 0 anyway."""
+    if key not in section:
+        return
+    try:
+        int(section[key])
+    except (TypeError, ValueError, OverflowError):
+        del section[key]
+
+
 def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
-    for entry in har.get("log", {}).get("entries", []):
-        for section in (entry.get("request", {}), entry.get("response", {})):
-            for header in section.get("headers", []):
+    """Mask the credential fields of a canonical HAR in place.
+
+    A malformed raw HAR never makes this raise: non-dict entries are dropped (also by
+    `_canonicalize_har`), a non-dict request or response is replaced by {}, every non-finite
+    number becomes null (`_drop_non_finite`), and non-dict headers,
+    cookies and form parameters are dropped. The raw HAR stays unattested
+    (`_attestable_entry`); only the artifact is made safe to write and import."""
+    log = har.get("log")
+    if isinstance(log, dict) and isinstance(log.get("entries"), list):
+        log["entries"] = _dict_items(log["entries"])
+    for entry in _har_entry_list(har):
+        _drop_unrepresentable_int(entry, "time")
+        # A malformed request cannot tell which credentials it carried: only what
+        # `_malformed_section_secrets` recognizes is masked, so an echo of anything else in
+        # the response is withheld (as for an unreadable base64 request body).
+        unreadable_request = _malformed_section(entry.get("request"))
+        # A malformed section is never harvested, so it is replaced on the entry itself: a
+        # request list or a response string holding "Authorization: ..." would otherwise be
+        # written verbatim. An empty response keeps the exchange incomplete (`_har_records`).
+        for key in ("request", "response"):
+            if key in entry and not isinstance(entry[key], dict):
+                entry[key] = {}
+        request, response = _dict_section(entry, "request"), _dict_section(entry, "response")
+        _drop_unrepresentable_int(response, "status")
+        for section in (request, response):
+            for header in _keep_dict_items(section, "headers"):
                 name = str(header.get("name", "")).lower()
                 if name in _SECRET_HEADERS:
                     header["value"] = _MASK
@@ -1981,15 +2162,14 @@ def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
                     cookie, separator, rest = value.partition(";")
                     key, equals, _ = cookie.partition("=")
                     header["value"] = f"{key}{equals}{_MASK}{separator}{rest}"
-        for cookie in entry.get("request", {}).get("cookies", []):
-            cookie["value"] = _MASK
-        for cookie in entry.get("response", {}).get("cookies", []):
-            cookie["value"] = _MASK
-        for param in _form_params(entry):
-            if _sensitive_form_param(param):
-                param["value"] = _MASK
-        post = entry.get("request", {}).get("postData")
-        content = entry.get("response", {}).get("content")
+            for cookie in _keep_dict_items(section, "cookies"):
+                cookie["value"] = _MASK
+        post = request.get("postData")
+        if isinstance(post, dict):
+            for param in _keep_dict_items(post, "params"):
+                if _sensitive_form_param(param):
+                    param["value"] = _MASK
+        content = response.get("content")
         # A request body the masking decoder cannot read as UTF-8 text gave the masking list
         # nothing (or only what a lossy decode kept): an echo of it in the response could not
         # be redacted, so the response body is withheld too.
@@ -2001,9 +2181,33 @@ def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
         for body in (post, content):
             if isinstance(body, dict) and body.get("encoding") == "base64":
                 _unwrap_base64_body(body)
-        if opaque and isinstance(content, dict):
-            _withhold_body(content)
+        if opaque or unreadable_request:
+            if "content" in response and not isinstance(content, dict):
+                content = response["content"] = {}
+            if isinstance(content, dict):
+                _withhold_body(content)
+    _drop_non_finite(har)
     return har
+
+
+def _drop_non_finite(value: Any) -> Any:
+    """Replace every non-finite float (inf, -inf, NaN) of a JSON value by None, in place.
+
+    A JSON number past the float range (`1e400`) loads as inf anywhere in the raw HAR
+    (`timings.wait`, a custom field), and `json.dumps` would write the bare literal
+    `Infinity`, which strict JSON readers reject."""
+    if isinstance(value, dict):
+        items = list(value.items())
+    elif isinstance(value, list):
+        items = list(enumerate(value))
+    else:
+        return value
+    for key, item in items:
+        if isinstance(item, float) and not math.isfinite(item):
+            value[key] = None
+        else:
+            _drop_non_finite(item)
+    return value
 
 
 def _unwrap_base64_body(body: dict[str, Any]) -> None:
@@ -2030,8 +2234,18 @@ def _withhold_body(body: dict[str, Any]) -> None:
 
 
 def _canonicalize_har(har: dict[str, Any], parts: Any) -> dict[str, Any]:
-    for entry in har.get("log", {}).get("entries", []):
-        request = entry.get("request", {})
+    """Rewrite each entry's URL to the target authority, in place.
+
+    Non-dict entries are dropped (a raw HAR holding one is already unattested,
+    `_attestable_entry`), and an entry whose request is not a dict keeps it as is."""
+    log = har.get("log")
+    if not isinstance(log, dict) or not isinstance(log.get("entries"), list):
+        return har
+    log["entries"] = _dict_items(log["entries"])
+    for entry in log["entries"]:
+        request = entry.get("request")
+        if not isinstance(request, dict):
+            continue
         scanner_url = urlsplit(str(request.get("url", "")))
         request["url"] = urlunsplit(
             (parts.scheme, _authority(parts), scanner_url.path, scanner_url.query, "")
@@ -2113,19 +2327,19 @@ def _har_records(
     if primary_index is None:
         primary_index = _primary_har_index(entries, techniques)
     for index, entry in enumerate(entries, start=1):
-        request = entry.get("request", {})
+        # A malformed section (a list, a string, null) is read as empty: the sanitizer stores
+        # it as {} (`_sanitize_har`), and the raw HAR holding it is unattested.
+        request = _dict_section(entry, "request")
         response = entry.get("response")
         # An entry without a response is recorded, but never as a complete exchange.
         absent = not isinstance(response, dict) or not response
         response = response if isinstance(response, dict) else {}
-        content = response.get("content", {})
+        content = _dict_section(response, "content")
         body = str(content.get("text", ""))
         incomplete = absent or content.get("truncated") is True
         if content.get("encoding") == "base64":
-            try:
-                body = base64.b64decode(body).decode("utf-8", errors="replace")
-            except (ValueError, TypeError):
-                body, incomplete = "", True
+            body, readable = _response_body_text(body)
+            incomplete = incomplete or not readable
         url = str(request.get("url", ""))
         if entry.get("comment") == _CONTROL_COMMENT:
             transaction_id = context.call_id + _CONTROL_SUFFIX
@@ -2153,7 +2367,7 @@ def _har_records(
                 },
             },
             "response": {
-                "status": int(response.get("status", 0)),
+                "status": _har_int(response.get("status", 0)),
                 "reason": str(response.get("statusText", "")),
                 "http_version": str(response.get("httpVersion", "")),
                 "headers": _header_pairs(response.get("headers", [])),
@@ -2165,7 +2379,7 @@ def _har_records(
                 },
             },
             "timing": {
-                "duration_ms": int(entry.get("time", 0)),
+                "duration_ms": _har_int(entry.get("time", 0)),
                 "definition": "sqlmap HAR total client-side request time",
             },
             "execution": {
@@ -2177,6 +2391,29 @@ def _har_records(
         }
         records.append(record)
     return records
+
+
+def _dict_section(section: dict[str, Any], key: str) -> dict[str, Any]:
+    value = section.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _strict_int(value: Any) -> int | None:
+    """`int(value)`, or None when it cannot be read (`1e400` loads as inf, NaN, text, null)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _har_int(value: Any) -> int:
+    """A numeric HAR field for the record import; 0 when `int()` cannot read it.
+
+    Never raises, so one unreadable number does not cost the masking harvest the entry's
+    query, header and body credentials (`_har_record_secrets`). Attestation stays strict:
+    `_attestable_entry` refuses such a duration or status."""
+    found = _strict_int(value)
+    return 0 if found is None else found
 
 
 def _primary_har_index(entries: list[dict[str, Any]], techniques: list[dict[str, Any]]) -> int:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from base_harness.intent_context import (
@@ -36,6 +37,7 @@ from base_harness.intent_context import (
     SCHEMA_VERSION,
     TEST_MATRIX_FOLD_ROWS,
     EdgeKind,
+    ExclusionState,
     IntentContextRecord,
     LineageContractError,
     LineageHandoff,
@@ -741,24 +743,50 @@ def _finding_owners(
     return owners, frozenset(ambiguous)
 
 
-def _finding_round(
+_OWNER_ID_KEYS = ("intent_id", "worker_run_id")
+
+
+@dataclass(frozen=True, slots=True)
+class _FindingAttribution:
+    """The one resolved attribution of a top-level `findings` row (Iterations 2 and 3).
+
+    Folding eligibility reads `round_index`; owner stamping reads `intent_id`,
+    `worker_run_id` and `stampable`. Both come from `_resolve_finding_attribution`, so the
+    IDs a folded row is stamped with are exactly the IDs that located its round.
+
+    `intent_id` / `worker_run_id`: the agreed value of the row and its owning summary (the
+    row's, else the owner's); `worker_run_id` is None when neither names a worker.
+    `stampable`: the subset of `_OWNER_ID_KEYS` the owner supplies as a non-empty string and
+    the row lacks (a row that names `source_intent_id` already names its intent)."""
+
+    round_index: int
+    intent_id: str
+    worker_run_id: str | None
+    stampable: tuple[str, ...]
+
+
+def _resolve_finding_attribution(
     finding: Mapping[str, Any], owner: Mapping[str, Any] | None,
     records: Sequence[IntentContextRecord],
-) -> int | None:
-    """The round of the snapshot record that produced `finding`, or None when unknown.
+) -> _FindingAttribution | None:
+    """The attribution of `finding`, or None when it is unknown or contradicted.
 
     The intent comes from the row itself (`intent_id` / `source_intent_id`) or else from its
     owning summary; the round always comes from `snapshot.records`, preferring the attempt of the
     worker named by the row (or else by its owner) and otherwise the latest attempt of the
     intent. A named worker that no record of the intent carries is a contradiction, not a
-    preference: the round is then unknown (None) rather than taken from another attempt.
+    preference: the attribution is then unknown (None) rather than taken from another attempt.
 
     The row and its owner are one attribution, never mixed: when both name an intent, or both
-    name a worker, and the two disagree, the row's source is contradicted and the round is
-    unknown (None), so the row stays full instead of borrowing the owner's intent while
-    ignoring the owner's conflicting worker (Astra Iter2 R2 P1). Likewise the row's own intent
-    aliases must agree: a row naming both `intent_id` and `source_intent_id` with different
-    values contradicts itself, so the round is unknown (None) (Astra Iter3 P2)."""
+    name a worker, and the two disagree, the row's source is contradicted (None), so the row
+    stays full instead of borrowing the owner's intent while ignoring the owner's conflicting
+    worker (Astra Iter2 R2 P1). Likewise the row's own intent aliases must agree: a row naming
+    both `intent_id` and `source_intent_id` with different values contradicts itself (None)
+    (Astra Iter3 P2). Ambiguous occurrences (`_finding_owners`) never reach this resolver.
+
+    Consequently every string-typed intent ID among the row's aliases and the owner's
+    `intent_id` equals `intent_id`, and every string-typed worker ID equals
+    `worker_run_id`; `_owner_stamp` relies on that to check egress on the resolved IDs."""
     aliases = {finding[key] for key in ("intent_id", "source_intent_id")
                if type(finding.get(key)) is str}
     if len(aliases) > 1:
@@ -779,53 +807,46 @@ def _finding_round(
     intent_id = row_intent if row_intent is not None else owner_intent
     if intent_id is None:
         return None
-    matches = [record for record in records if record.intent_id == intent_id]
     worker = row_worker if row_worker is not None else owner_worker
-    if worker is not None:
-        matches = [record for record in matches if record.worker_run_id == worker]
-    return max((record.round_index for record in matches), default=None)
+    matches = [record for record in records if record.intent_id == intent_id
+               and (worker is None or record.worker_run_id == worker)]
+    if not matches:
+        return None
+    stampable = tuple(
+        key for key, value in (("intent_id", owner_intent), ("worker_run_id", owner_worker))
+        if value and key not in finding
+        and not (key == "intent_id" and "source_intent_id" in finding)
+    )
+    return _FindingAttribution(
+        round_index=max(record.round_index for record in matches), intent_id=intent_id,
+        worker_run_id=worker, stampable=stampable,
+    )
 
 
 def _owner_stamp(
-    finding: Mapping[str, Any], owner: Mapping[str, Any] | None,
-    round_input: LineageRoundInput, tombstoned_intents: frozenset[str],
+    attribution: _FindingAttribution, exclusion: ExclusionState,
+    tombstoned_intents: frozenset[str],
 ) -> dict[str, str]:
     """Iteration 3 (design S3 3b): the owner IDs a folded row gains, or nothing.
 
-    Called only for a row that folds, i.e. whose attribution `_finding_round` resolved without
-    ambiguity or contradiction. The owning summary's `intent_id` / `worker_run_id` are
-    stamped where the row lacks them (a row that names `source_intent_id` already names its
-    intent and gets no `intent_id`). Egress rule, as `_scrub_prior_decisions`: when any ID
-    that would be stamped, or any ID of the attribution, belongs to a tombstone record or is
-    refused by `exclusion.excluded_identifier`, nothing is stamped (all or nothing). A tombstone
-    keeps its `intent_id` but blanks its `worker_run_id`, so a worker named by the attribution
-    never matches one (`_finding_round` then keeps the row full); the intent check covers the
-    owner that names no worker."""
-    if owner is None:
+    Called only for a row that folds. The `stampable` owner IDs of its attribution are stamped
+    with their resolved values. Egress rule, as `_scrub_prior_decisions`: when any non-empty
+    ID of the attribution belongs to a tombstone record or is refused by
+    `exclusion.excluded_identifier`, nothing is stamped (all or nothing). The resolved IDs are
+    the only IDs the row and its owner carry (`_resolve_finding_attribution`), so this covers
+    every ID that would be stamped and every ID already on the row. A tombstone keeps its
+    `intent_id` but blanks its `worker_run_id`, so a worker named by the attribution never
+    matches one (the resolver then keeps the row full); the intent check covers the owner that
+    names no worker."""
+    if not attribution.stampable:
         return {}
-    stamp: dict[str, str] = {}
-    for key in ("intent_id", "worker_run_id"):
-        value = owner.get(key)
-        if type(value) is not str or not value or key in finding:
-            continue
-        if key == "intent_id" and "source_intent_id" in finding:
-            continue
-        stamp[key] = value
-    if not stamp:
-        return {}
-    intents = {value for value in (stamp.get("intent_id"), finding.get("intent_id"),
-                                   finding.get("source_intent_id"), owner.get("intent_id"))
-               if type(value) is str and value}
-    workers = {value for value in (stamp.get("worker_run_id"), finding.get("worker_run_id"),
-                                   owner.get("worker_run_id"))
-               if type(value) is str and value}
-    exclusion = round_input.exclusion
-    if (
-        intents & tombstoned_intents
-        or any(exclusion.excluded_identifier(value) for value in sorted(intents | workers))
+    ids = {value for value in (attribution.intent_id, attribution.worker_run_id) if value}
+    if ids & tombstoned_intents or any(
+        exclusion.excluded_identifier(value) for value in sorted(ids)
     ):
         return {}
-    return stamp
+    resolved = {"intent_id": attribution.intent_id, "worker_run_id": attribution.worker_run_id}
+    return {key: resolved[key] for key in attribution.stampable}
 
 
 def _fold_finding(
@@ -866,7 +887,8 @@ def _fold_findings(
     row folds, so early-round payloads keep their bytes.
 
     Iteration 3: a folded row also gains its owning summary's `intent_id` / `worker_run_id`
-    when `_owner_stamp` allows it; full rows are never stamped."""
+    when `_owner_stamp` allows it; full rows are never stamped. Both decisions read the one
+    `_resolve_finding_attribution` result."""
     findings = payload.get("findings")
     planning_round = round_input.round_index
     if not isinstance(findings, list) or planning_round <= 1 or _FINDINGS_FOLDED_KEY in payload:
@@ -881,11 +903,11 @@ def _fold_findings(
         if not isinstance(finding, dict) or finding.get("verdict") == "FAIL" or index in ambiguous:
             out_rows.append(finding)
             continue
-        round_index = _finding_round(finding, owners.get(index), records)
-        if round_index is None or round_index >= threshold:
+        attribution = _resolve_finding_attribution(finding, owners.get(index), records)
+        if attribution is None or attribution.round_index >= threshold:
             out_rows.append(finding)
             continue
-        stamp = _owner_stamp(finding, owners.get(index), round_input, tombstoned_intents)
+        stamp = _owner_stamp(attribution, round_input.exclusion, tombstoned_intents)
         out_rows.append(_fold_finding(finding, stamp))
         folded_count += 1
     if not folded_count:
