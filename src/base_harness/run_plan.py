@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import importlib.util
 import json
 import math
 import os
@@ -2200,6 +2201,65 @@ def auto_criteria_approval(cfg: ExperimentConfig, auto_criteria: bool) -> str:
     return "auto_proposed:evidence-inventory-v1"
 
 
+XSS_BROWSER_CLI_FLAG = "--enable-xss-browser"
+
+
+def xss_browser_metadata(cfg: ExperimentConfig) -> dict[str, str]:
+    """Spec metadata that binds an operator-declared xss_browser block to one run.
+
+    The same keys the UI jobs server writes; every downstream gate (exact-origin browser
+    policy, confirmed repeat-safe GETs, bounded observer, local signer server opt-in) reads
+    only these keys, so a CLI run receives no wider capability than a UI run.
+    """
+    browser = cfg.xss_browser
+    if browser is None:
+        return {}
+    return {
+        "xss_browser": "enabled",
+        "xss_repeat_safe_get": "confirmed",
+        **(
+            {"xss_customer_get_targets": json.dumps(list(browser.customer_target_urls))}
+            if browser.customer_target_urls else {}
+        ),
+        "xss_static_paths": json.dumps(list(browser.static_paths)),
+        "xss_repeat_safe_query_paths": json.dumps(
+            [
+                {"path": item.path, "parameter_names": list(item.parameter_names)}
+                for item in browser.repeat_safe_query_paths
+            ]
+        ),
+        "xss_external_static_origins": json.dumps(list(browser.external_static_origins)),
+        **({"xss_local_signer_status": "enabled"} if browser.local_signer_status else {}),
+    }
+
+
+def cli_xss_browser_observer(
+    cfg: ExperimentConfig, enabled: bool
+) -> Callable[..., Any] | None:
+    """The CLI browser observer, only when the experiment and the operator both opt in.
+
+    Default off: an experiment with an xss_browser block still fails without the explicit CLI
+    flag, and the flag without a block is a configuration error rather than a silent no-op.
+    Checked before any provider, directory, server or thread exists.
+    """
+    if not enabled:
+        if cfg.xss_browser is not None:
+            raise ExperimentError(
+                "xss_browser is UI-only unless the CLI run passes "
+                f"{XSS_BROWSER_CLI_FLAG} to bind a browser observer"
+            )
+        return None
+    if cfg.xss_browser is None:
+        raise ExperimentError(f"{XSS_BROWSER_CLI_FLAG} requires an xss_browser block")
+    if not cfg.scan_enabled("xss_proof"):
+        raise ExperimentError(f"{XSS_BROWSER_CLI_FLAG} requires the xss_proof scan profile")
+    if importlib.util.find_spec("playwright") is None:
+        raise ExperimentError(f"{XSS_BROWSER_CLI_FLAG} requires Playwright to be installed")
+    from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
+
+    return playwright_browser_observer
+
+
 def run_experiment(
     cfg: ExperimentConfig,
     *,
@@ -2218,6 +2278,7 @@ def run_experiment(
     operator_review_prompt: Callable[[str], str] | None = None,
     bola_use_http_proxy: bool = False,
     bola_proxy_upstream_ca_file: str | Path | None = None,
+    xss_browser_enabled: bool = False,
 ) -> ExperimentResult:
     """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
 
@@ -2225,8 +2286,7 @@ def run_experiment(
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
     cfg = apply_coverage_checks(cfg)
-    if cfg.xss_browser is not None:
-        raise ExperimentError("xss_browser is UI-only; CLI run cannot bind a browser observer")
+    xss_observer = cli_xss_browser_observer(cfg, xss_browser_enabled)
     require_oracle_profile(cfg)
     cfg = apply_contract_checks(cfg)
     # The checklist PDF is read, pinned and parsed here, before any provider, directory, server
@@ -2495,10 +2555,18 @@ def run_experiment(
         checklist_catalog=checklist.catalog if checklist is not None else None,
         frontier_coverage_gate=cfg.frontier_coverage_gate,
         bola_read_attestation=cfg.bola_read_attestation,
+        xss_browser_observer=xss_observer,
     )
     spec = ObjectiveSpec(
         objective=objective,
-        scope=ScopeSpec(allowed_hosts=hosts, target_urls=(f"{base_url}/",)),
+        scope=ScopeSpec(
+            allowed_hosts=hosts,
+            target_urls=(
+                cfg.xss_browser.target_urls
+                if xss_observer is not None and cfg.xss_browser is not None
+                else (f"{base_url}/",)
+            ),
+        ),
         constraints=cfg.constraints,
         metadata={
             "experiment": cfg.name,
@@ -2520,6 +2588,7 @@ def run_experiment(
             ),
             **({"declared_auth_header": cfg.auth_header.name,
                 "auth_header_status": "declared_only"} if cfg.auth_header else {}),
+            **(xss_browser_metadata(cfg) if xss_observer is not None else {}),
         },
         criteria=cfg.criteria,
     )
@@ -2746,6 +2815,11 @@ def build_parser() -> argparse.ArgumentParser:
                 "--bola-proxy-upstream-ca-file", type=Path, metavar="PEM",
                 help="로컬 프록시의 업스트림 HTTPS 검증용 PEM CA 파일",
             )
+            p.add_argument(
+                XSS_BROWSER_CLI_FLAG, action="store_true", dest="enable_xss_browser",
+                help=("실험의 xss_browser 블록을 이 CLI 실행에 바인딩해 Playwright 브라우저 "
+                      "관찰을 허용(기본 꺼짐; 반복 안전 GET 확인과 정확한 대상 범위 검사는 동일)"),
+            )
     return parser
 
 
@@ -2855,6 +2929,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             bola_operator_review_dir=args.bola_operator_review_dir,
             bola_use_http_proxy=args.bola_use_http_proxy,
             bola_proxy_upstream_ca_file=args.bola_proxy_upstream_ca_file,
+            xss_browser_enabled=args.enable_xss_browser,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)

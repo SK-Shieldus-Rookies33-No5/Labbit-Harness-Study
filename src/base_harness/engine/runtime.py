@@ -135,7 +135,7 @@ from base_harness.types import (
 )
 from base_harness.verdict_tiers import accepted_evidence_ids
 from base_harness.worker_profiles import effective_tools
-from base_harness.xss_workflow import xss_workflow_issue
+from base_harness.xss_workflow import without_unavailable_xss_chains, xss_workflow_issue
 
 from .permissions import CancellationToken as CancellationToken
 from .permissions import PermissionWindow as PermissionWindow
@@ -616,6 +616,15 @@ class ExplorationEngine:
         cancel_emitted = False
         permission_round_handled = False
         xss_replans = 0
+        unavailable_xss_decisions = 0
+        # The run catalog the planner validated against; the engine rechecks declared XSS
+        # chains (including delayed_fire, which stamps no tools) against the same names.
+        planner_catalog = getattr(self._planner, "catalog", None)
+        available_tools = (
+            frozenset(planner_catalog.names())
+            if planner_catalog is not None and callable(getattr(planner_catalog, "names", None))
+            else None
+        )
         bola_replans = 0
         blocked_bola_decisions = 0
         last_bola_pending: tuple[str, ...] = ()
@@ -1063,6 +1072,36 @@ class ExplorationEngine:
                     continue
             blocked_bola_decisions = 0
 
+            if objective_spec.metadata.get("goal_kind") != "xss_execution":
+                # Outside an XSS objective an unavailable xss_chain drops only its own intent;
+                # the XSS review stop below stays reserved for goal_kind=xss_execution.
+                decision, unavailable = without_unavailable_xss_chains(
+                    decision, available_tools
+                )
+                for intent_id, detail in unavailable:
+                    acc.skipped_intent_ids.append(intent_id)
+                    acc.add_incomplete(intent_id, round_index, "xss_chain_unavailable", detail)
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=intent_id,
+                        reason="xss_chain_unavailable",
+                    )
+                if unavailable and not decision.intents:
+                    unavailable_xss_decisions += 1
+                    acc.record_decision(decision)
+                    notify_state()
+                    if unavailable_xss_decisions >= 2:
+                        # Only unschedulable XSS work is left; like a blocked BOLA decision,
+                        # the run ends as an incomplete planner completion, not XSS review.
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        planner_terminal_outcome = "incomplete"
+                        break
+                    continue
+                # Schedulable work remains: only consecutive unavailable-only decisions count,
+                # as blocked_bola_decisions above.
+                unavailable_xss_decisions = 0
+
             # Reject an XSS verifier that would be clipped below its complete evidence chain.
             # The preview precedes the permission gate so a one-GET or underbudget proposal
             # never asks the operator to approve work that cannot reach a verdict.
@@ -1080,7 +1119,7 @@ class ExplorationEngine:
             )
             xss_issue = xss_workflow_issue(
                 objective_spec, decision, fitted_intents=preview.kept,
-                state=acc.build_state(),
+                state=acc.build_state(), available_tools=available_tools,
             )
             if xss_issue is not None:
                 if defer_xss_decision(decision, xss_issue, round_index):
@@ -1273,7 +1312,7 @@ class ExplorationEngine:
             )
             xss_issue = xss_workflow_issue(
                 objective_spec, decision, fitted_intents=fit.kept,
-                state=acc.build_state(),
+                state=acc.build_state(), available_tools=available_tools,
             )
             if xss_issue is not None:
                 if defer_xss_decision(decision, xss_issue, round_index):

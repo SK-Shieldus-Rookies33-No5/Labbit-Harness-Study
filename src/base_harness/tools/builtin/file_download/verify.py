@@ -84,14 +84,24 @@ def file_download_verify_tool(
                             ) if actual != expected),
                         min(len(observed_urls), len(expected_urls)),
                     )
+                    stopped_early = observed_urls == expected_urls[: len(observed_urls)]
                     return ToolOutput(
                         json.dumps({
                             "error": "incomplete_download_plan",
                             "first_mismatch_evidence_index": mismatch,
                             "observed_http_evidence_count": len(observed_urls),
                             "required_http_evidence_count": len(expected_urls),
+                            "missing_http_evidence_count": max(
+                                0, len(expected_urls) - len(observed_urls)
+                            ),
                             "next_action": (
-                                "The planned order was broken. Start a fresh proof worker and "
+                                (
+                                    "The sequence stopped before the planned end. "
+                                    if stopped_early
+                                    else "The planned order was broken. "
+                                )
+                                + "Start a fresh proof worker whose approval covers "
+                                "required_http_evidence_count GET calls on this endpoint and "
                                 "execute every request, including non-200 probes and restoration."
                             ),
                         }),

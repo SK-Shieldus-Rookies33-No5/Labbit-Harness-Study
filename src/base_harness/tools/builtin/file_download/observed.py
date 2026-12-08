@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from base_harness.types import EvidenceRef, Finding, Verdict
 
 from .case import decoded_input, url_key
-from .surface import inspect_download_url
+from .surface import MutationPoint, inspect_download_url
 from .verifier import CHECK, REMEDIATION
 
 _PROBE = re.compile(r"[A-Za-z0-9_./\\%-]{1,2048}\Z")
@@ -48,6 +48,50 @@ class TraversalProfile:
         values.append("....////" * self.max_depth + relative)
         return tuple(values)
 
+    @property
+    def target_name(self) -> str:
+        """The final component of the configured target, empty for a directory target."""
+        return self.target_path.rsplit("/", 1)[1]
+
+    def directory_probes(self, observed_directory: str) -> tuple[str, ...]:
+        """Directory values that, joined with `target_name`, address the configured target.
+
+        Used when an observed download splits the file path into a directory input and a
+        filename input. The same bounded depths as `probes()` are used, so a coupled plan
+        never sends more probes than a single-input plan. A trailing separator is kept only
+        when the observed directory value has one, mirroring how the server joins the two.
+        """
+        head = self.target_path.rsplit("/", 1)[0]
+        relative = head.lstrip("/")
+        raw = [
+            head or "/",
+            *("../" * depth + relative for depth in range(1, self.max_depth + 1)),
+            "....////" * self.max_depth + relative,
+        ]
+        trailing = observed_directory.endswith(("/", "\\"))
+        values = []
+        for value in raw:
+            if trailing and not value.endswith("/"):
+                value += "/"
+            elif not trailing and value != "/":
+                value = value.rstrip("/") or "/"
+            values.append(value)
+        return tuple(dict.fromkeys(values))
+
+    def plan_size(self) -> dict[str, int]:
+        """Deterministic request counts for one observed selector, before any request is sent.
+
+        `planned_send_count` is what a worker sends after the observed GET (baseline, probes,
+        restoration); `required_http_evidence_count` adds the observed GET the verifier needs.
+        Both a single-input plan and a coupled directory+filename plan use these counts.
+        """
+        probes = len(self.probes())
+        return {
+            "probe_count": probes,
+            "planned_send_count": probes + 2,
+            "required_http_evidence_count": probes + 3,
+        }
+
 
 def _headers(record: dict) -> dict[str, list[str]]:
     result: dict[str, list[str]] = {}
@@ -71,6 +115,74 @@ def is_download_response(record: dict) -> bool:
     )
 
 
+def coupled_filename_input(
+    points: tuple[MutationPoint, ...], parameter: str, profile: TraversalProfile | None
+) -> tuple[str, str, str] | None:
+    """(filename input, target name, observed filename) for a coupled directory+filename plan.
+
+    Only when the selected query input is directory-shaped and exactly one other query input
+    is filename-shaped: substituting the whole target into the directory alone would make the
+    server read `<probe>/<observed filename>`, which can never be the configured target.
+    """
+    if profile is None or not profile.target_name:
+        return None
+    selected = next(
+        (p for p in points if p.location == "query" and p.parameter == parameter), None
+    )
+    if selected is None or selected.basis != "path-shaped value":
+        return None
+    names = [
+        p for p in points
+        if p.location == "query" and p.basis == "filename-shaped value"
+        and p.parameter != parameter
+    ]
+    if len(names) != 1 or not _PROBE.fullmatch(profile.target_name):
+        return None
+    return names[0].parameter, profile.target_name, names[0].baseline_value
+
+
+def describe_selector(location: str, parameter: str, baseline_url: str) -> str:
+    """A model- and report-visible selector label; path segment values are not shown."""
+    if location == "query":
+        return f"query 매개변수 '{parameter}'"
+    index = urlsplit(baseline_url).path.split("/").index(parameter)
+    return f"경로 세그먼트 #{index}"
+
+
+def bounded_input_value(value: object) -> bool:
+    """The raw and decoded checks every value a plan writes into an observed input must pass."""
+    return (
+        isinstance(value, str)
+        and _PROBE.fullmatch(value) is not None
+        and "%" not in decoded_input(value)
+        and _PROBE.fullmatch(decoded_input(value)) is not None
+        and re.search(r"%(?![0-9A-Fa-f]{2})", value) is None
+    )
+
+
+def _tested_and_untested(case: ObservedDownloadCase) -> tuple[str, tuple[str, ...]]:
+    tested = describe_selector(case.mutation_location, case.parameter, case.baseline_url)
+    if case.companion_parameter is not None:
+        tested += (
+            f" (함께 설정 대상 파일명으로 바꾼 query 매개변수 '{case.companion_parameter}')"
+        )
+    try:
+        points = inspect_download_url(case.baseline_url)
+    except ValueError:
+        return tested, ()
+    untested = tuple(
+        describe_selector(point.location, point.parameter, case.baseline_url)
+        + (
+            "(설정 대상 파일명으로만 함께 바꿨고 자체 경로 변형 값은 보내지 않음)"
+            if point.location == "query" and point.parameter == case.companion_parameter
+            else ""
+        )
+        for point in points
+        if (point.location, point.parameter) != (case.mutation_location, case.parameter)
+    )
+    return tested, untested
+
+
 @dataclass(frozen=True)
 class ObservedDownloadCase:
     baseline_transaction_id: str
@@ -80,6 +192,10 @@ class ObservedDownloadCase:
     probe_values: tuple[str, ...]
     auth_context_id: str | None = None
     profile: TraversalProfile | None = None
+    # A filename-shaped query input set to the configured target's name in every probe, when
+    # the mutated input is a directory-shaped query value (coupled directory+filename plan).
+    companion_parameter: str | None = None
+    companion_value: str | None = None
 
     @classmethod
     def from_record(
@@ -88,9 +204,11 @@ class ObservedDownloadCase:
         *,
         location: str,
         parameter: str,
-        probe_values: list[str],
+        probe_values: list[str] | None,
         profile: TraversalProfile | None = None,
     ) -> ObservedDownloadCase:
+        """Validate one observed selector; with `profile`, `probe_values` may be None so the
+        profile's bounded values (single or coupled) are generated here."""
         request = record["request"]
         url = request["url"]
         if request.get("method") != "GET" or not is_download_response(record):
@@ -98,6 +216,11 @@ class ObservedDownloadCase:
         points = inspect_download_url(url)
         if (location, parameter) not in {(p.location, p.parameter) for p in points}:
             raise ValueError("Select a file input from the observed download URL")
+        companion = (
+            coupled_filename_input(points, parameter, profile)
+            if profile is not None and location == "query"
+            else None
+        )
         baseline = (
             next(v for k, v in parse_qsl(urlsplit(url).query) if k == parameter)
             if location == "query"
@@ -113,24 +236,30 @@ class ObservedDownloadCase:
                 parts.pop(0)
             return bool(baseline_parts) and parts == baseline_parts
 
+        if profile is not None:
+            expected = (
+                profile.directory_probes(baseline) if companion is not None else profile.probes()
+            )
+            if probe_values is None:
+                probe_values = list(expected)
+        else:
+            expected = None
         if (
             not isinstance(probe_values, list)
             or not 1 <= len(probe_values) <= 8
-            or any(
-                not isinstance(value, str) or not _PROBE.fullmatch(value) for value in probe_values
-            )
+            or any(not bounded_input_value(value) for value in probe_values)
             or len(set(probe_values)) != len(probe_values)
             or any(
-                "%" in decoded_input(value)
-                or not _PROBE.fullmatch(decoded_input(value))
-                or re.search(r"%(?![0-9A-Fa-f]{2})", value)
-                or (profile is None and not derived_from_baseline(value))
-                for value in probe_values
+                profile is None and not derived_from_baseline(value) for value in probe_values
             )
-            or (profile is not None and tuple(probe_values) != profile.probes())
+            or (expected is not None and tuple(probe_values) != expected)
+            # A coupled plan mutates two inputs; both pass the same decoded-value checks.
+            or (companion is not None and not bounded_input_value(companion[1]))
         ):
             raise ValueError("Use 1..8 bounded variations of the observed file value")
-        if baseline in probe_values:
+        # A coupled probe also changes the filename input, so it differs from the observed
+        # request even when a directory value happens to equal the observed directory.
+        if baseline in probe_values and (companion is None or companion[2] == companion[1]):
             raise ValueError("A probe must differ from the observed file value")
         auth_id = request.get("auth_context_id")
         if auth_id is not None and (not isinstance(auth_id, str) or not auth_id):
@@ -143,12 +272,40 @@ class ObservedDownloadCase:
             tuple(probe_values),
             auth_id,
             profile,
+            companion[0] if companion is not None else None,
+            companion[1] if companion is not None else None,
         )
+
+    @property
+    def selector(self) -> dict:
+        """The public selector this case mutates, in file_download_plan argument form."""
+        if self.mutation_location == "query":
+            result: dict = {"mutation_location": "query", "parameter": self.parameter}
+        else:
+            result = {
+                "mutation_location": "path_segment",
+                "path_segment_index": urlsplit(self.baseline_url).path.split("/").index(
+                    self.parameter
+                ),
+            }
+        if self.companion_parameter is not None:
+            result["coupled_parameter"] = self.companion_parameter
+        return result
 
     def probe_url(self, value: str) -> str:
         parts = urlsplit(self.baseline_url)
         if self.mutation_location == "query":
-            pairs = [(k, value if k == self.parameter else v) for k, v in parse_qsl(parts.query)]
+            pairs = [
+                (
+                    k,
+                    value if k == self.parameter
+                    else self.companion_value if k == self.companion_parameter
+                    and self.companion_value is not None
+                    else v,
+                )
+                # Unrelated blank fields stay in the request, as in the observed URL.
+                for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            ]
             return urlunsplit(parts._replace(query=urlencode(pairs)))
         segments = parts.path.split("/")
         segments[segments.index(self.parameter)] = quote(value, safe="")
@@ -218,6 +375,11 @@ def evaluate_observed(
                     quote=json.dumps(size),
                 )
             )
+    tested, untested = _tested_and_untested(case)
+    selector_limit = f"시험한 입력은 {tested}에 한정한다."
+    sibling_checks = tuple(
+        f"같은 다운로드의 미시험 입력 {label}은 별도 계획으로 확인" for label in untested
+    )
     expected_urls = [case.baseline_url, *(item["url"] for item in case.plan())]
     actual_urls = [record["request"]["url"] for record in records]
     missing = [
@@ -270,6 +432,7 @@ def evaluate_observed(
                         title="요청한 파일 내용 노출 확인",
                         target=case.baseline_url,
                         rationale=(
+                            f"시험한 입력: {tested}. "
                             "변형 요청 응답에 설정된 내용 마커가 함께 있으며 "
                             "정상 요청과 복원 요청에는 없다."
                         ),
@@ -285,7 +448,10 @@ def evaluate_observed(
                         ),
                         remediation=REMEDIATION,
                         reason_code="TRAVERSAL_TARGET_CONTENT_OBSERVED",
-                        limitations=("설정한 대상 파일 및 관측한 다운로드 입력에 한정한다.",),
+                        limitations=(
+                            "설정한 대상 파일 및 관측한 다운로드 입력에 한정한다.",
+                            selector_limit,
+                        ),
                     )
     return Finding(
         check=CHECK,
@@ -293,6 +459,7 @@ def evaluate_observed(
         title="관찰된 파일 다운로드 경로 점검",
         target=case.baseline_url,
         rationale=(
+            f"시험한 입력: {tested}. "
             "수집 순서별 응답 메타데이터: " + "; ".join(summaries) + ". "
             "설정한 내용 마커와 안정적인 정상 응답이 확인되지 않아 "
             "파일 노출이나 경로 차단을 확정할 수 없다."
@@ -308,6 +475,7 @@ def evaluate_observed(
         limitations=(
             "관찰된 GET 다운로드 한 경로와 지정한 시험 값에 한정한다.",
             "상태·크기·Content-Type 비교는 파일 내용 동일성이나 서버 경로 정책의 증거가 아니다.",
+            selector_limit,
         ),
-        next_checks=("응답 본문과 서버의 파일 선택·경로 검사를 수동 확인",),
+        next_checks=("응답 본문과 서버의 파일 선택·경로 검사를 수동 확인", *sibling_checks),
     )

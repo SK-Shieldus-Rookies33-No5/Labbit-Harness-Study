@@ -98,6 +98,7 @@ from base_harness.run_plan import (  # noqa: PLC2701
     require_ptai_install,
     resolve_provider_selections,
     unknown_worker_profile_ids,
+    xss_browser_metadata,
 )
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
 from base_harness.tools.auth import AuthContextError, AuthContextStore
@@ -3326,36 +3327,8 @@ class UiJobService:
                         else {}
                     ),
                     **cfg.oracle_metadata(),
-                    **(
-                        {
-                            "xss_browser": "enabled",
-                            "xss_repeat_safe_get": "confirmed",
-                            **(
-                                {"xss_customer_get_targets": json.dumps(
-                                    list(cfg.xss_browser.customer_target_urls)
-                                )}
-                                if cfg.xss_browser.customer_target_urls else {}
-                            ),
-                            "xss_static_paths": json.dumps(list(cfg.xss_browser.static_paths)),
-                            "xss_repeat_safe_query_paths": json.dumps(
-                                [
-                                    {
-                                        "path": item.path,
-                                        "parameter_names": list(item.parameter_names),
-                                    }
-                                    for item in cfg.xss_browser.repeat_safe_query_paths
-                                ]
-                            ),
-                            "xss_external_static_origins": json.dumps(
-                                list(cfg.xss_browser.external_static_origins)
-                            ),
-                            **(
-                                {"xss_local_signer_status": "enabled"}
-                                if cfg.xss_browser.local_signer_status else {}
-                            ),
-                        }
-                        if cfg.xss_browser is not None else {}
-                    ),
+                    # One helper builds this for the UI and the CLI opt-in alike.
+                    **xss_browser_metadata(cfg),
                     **(
                         {FILE_DOWNLOAD_METADATA_KEY: FILE_DOWNLOAD_METADATA_VALUE}
                         if cfg.file_download is not None

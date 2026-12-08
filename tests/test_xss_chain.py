@@ -30,7 +30,7 @@ SPEC = ObjectiveSpec(
 ALL_XSS_TOOLS = sorted(
     set().union(*CHAIN_TOOLS.values())
     | {"xss_probe_feedback", "http_extract", "report_finding", "xss_capability_plan",
-       "xss_fire_issue", "xss_surface_map"}
+       "xss_fire_issue", "xss_fire_bind", "xss_fire_poll", "xss_surface_map"}
 )
 
 
@@ -126,7 +126,9 @@ def test_each_declared_chain_passes_workflow_check_without_listed_tools(chain: s
     state = ExplorationState(
         run_id="r", input_candidates=(candidate,) if candidate else (),
     )
-    assert xss_workflow_issue(SPEC, _decision(intent, requests), state=state) is None
+    assert xss_workflow_issue(
+        SPEC, _decision(intent, requests), state=state, available_tools=ALL_XSS_TOOLS,
+    ) is None
 
 
 def test_incomplete_chain_budget_is_still_rejected() -> None:
@@ -147,7 +149,9 @@ def test_delayed_fire_intent_passes_and_keeps_whole_profile() -> None:
     assert CHAIN_TOOLS["delayed_fire"] == frozenset()
     intent = _intent("delayed_fire", steps=8, calls=8)
     state = ExplorationState(run_id="r")
-    assert xss_workflow_issue(SPEC, _decision(intent, []), state=state) is None
+    assert xss_workflow_issue(
+        SPEC, _decision(intent, []), state=state, available_tools=ALL_XSS_TOOLS,
+    ) is None
 
 
 def test_dom_get_on_post_candidate_is_unlinked() -> None:

@@ -11,7 +11,8 @@ from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSp
 
 from .case import TraversalCase
 from .coverage import VerifiedDownloadSurfaces, surface_keys
-from .observed import ObservedDownloadCase, TraversalProfile
+from .observed import ObservedDownloadCase, TraversalProfile, is_download_response
+from .surface import inspect_download_url
 
 DownloadCase = TraversalCase | ObservedDownloadCase
 
@@ -32,6 +33,68 @@ _PUBLIC_SELECTOR_ERRORS = frozenset(
     }
 )
 _INVALID_SELECTOR = "Invalid observed download evidence or selector"
+# Constant messages after which the valid selectors of the same baseline are listed. Selector
+# names come from the observed URL, which file_download_find_candidates already discloses.
+_SELECTOR_MISMATCH_ERRORS = frozenset(
+    {"Select a file input from the observed download URL", "Invalid path segment index"}
+)
+
+
+def valid_selectors(url: str) -> list[dict[str, Any]]:
+    """The selectors file_download_plan accepts for an observed URL, in argument form."""
+    segments = urlsplit(url).path.split("/")
+    return [
+        (
+            {"mutation_location": "query", "parameter": point.parameter}
+            if point.location == "query"
+            else {
+                "mutation_location": "path_segment",
+                "path_segment_index": segments.index(point.parameter),
+            }
+        )
+        for point in inspect_download_url(url)
+    ]
+
+
+def _eligible_download(record: dict[str, Any]) -> bool:
+    """Only a successful observed GET download may have its selector names listed."""
+    request = record.get("request") or {}
+    return request.get("method") == "GET" and is_download_response(record)
+
+
+def _selector_error(detail: str, url: str, requested: Any) -> str:
+    """Name the valid selectors so the model can correct a misspelled or quoted selector."""
+    message = f"{_INVALID_SELECTOR}: {detail}"
+    try:
+        selectors = valid_selectors(url)
+    except (TypeError, ValueError):
+        return message
+    if not selectors:
+        return message + ". No file input was observed in this baseline URL."
+    message += ". Valid selectors for this baseline: " + json.dumps(selectors)
+    names = {item.get("parameter") for item in selectors}
+    if (
+        isinstance(requested, str)
+        and requested not in names
+        and requested.strip().strip("\"'`").strip() in names
+    ):
+        message += ". Pass the parameter name without quotes or spaces."
+    return message
+
+
+def _profile_description(profile: TraversalProfile) -> str:
+    size = profile.plan_size()
+    return (
+        " A configured traversal target generates bounded probes; supply only the observed "
+        "transaction ID and one candidate selector. Do not supply probe_values."
+        f" Each plan has {size['probe_count']} probes: after the observed GET, send "
+        f"{size['planned_send_count']} GET requests (baseline, probes, restoration), so "
+        f"verification needs {size['required_http_evidence_count']} GET transactions on the "
+        "download endpoint. Confirm the approval covers them before sending any."
+        " When a directory-shaped query selector has exactly one filename-shaped sibling, "
+        "the plan also sets that sibling to the target file name (a coupled plan of the "
+        "same size)."
+    )
 
 
 class DownloadPlans:
@@ -93,6 +156,9 @@ def file_download_plan_tool(
             try:
                 parameter = arguments.get("parameter")
                 if location == "path_segment":
+                    # Eligibility first: selector hints are only for a real GET download.
+                    if not _eligible_download(record):
+                        raise ValueError("A successful observed GET download is required")
                     segments = urlsplit(record["request"]["url"]).path.split("/")
                     index = arguments["path_segment_index"]
                     if type(index) is not int or not 0 <= index < len(segments):
@@ -102,16 +168,20 @@ def file_download_plan_tool(
                     record,
                     location=location,
                     parameter=parameter,
-                    probe_values=list(profile.probes()) if profile else arguments["probe_values"],
+                    # A profile generates its own bounded values (single or coupled).
+                    probe_values=None if profile else arguments["probe_values"],
                     profile=profile,
                 )
             except ValueError as exc:
                 detail = str(exc).strip()
-                msg = (
-                    f"{_INVALID_SELECTOR}: {detail}"
-                    if detail in _PUBLIC_SELECTOR_ERRORS
-                    else _INVALID_SELECTOR
-                )
+                if detail in _SELECTOR_MISMATCH_ERRORS and _eligible_download(record):
+                    msg = _selector_error(
+                        detail, record["request"]["url"], arguments.get("parameter")
+                    )
+                elif detail in _PUBLIC_SELECTOR_ERRORS:
+                    msg = f"{_INVALID_SELECTOR}: {detail}"
+                else:
+                    msg = _INVALID_SELECTOR
                 return ToolOutput(msg, is_error=True)
             except (AttributeError, KeyError, TypeError, StopIteration):
                 return ToolOutput(_INVALID_SELECTOR, is_error=True)
@@ -131,6 +201,7 @@ def file_download_plan_tool(
             for request in requests:
                 if selected.request_headers:
                     request["headers"] = dict(selected.request_headers)
+        observed = isinstance(selected, ObservedDownloadCase)
         return ToolOutput(
             json.dumps(
                 {
@@ -143,13 +214,19 @@ def file_download_plan_tool(
                         else selected.baseline_transaction_id
                     ),
                     "target": selected.baseline_url,
+                    **({"selector": selected.selector} if observed else {}),
+                    "planned_probe_count": len(selected.probe_values),
+                    # Requests still to send; the observed GET is already spent.
+                    "planned_send_count": len(requests),
                     "requests": requests,
                     "required_http_evidence_count": (
-                        len(requests) + 1
-                        if isinstance(selected, ObservedDownloadCase)
-                        else len(requests)
+                        len(requests) + 1 if observed else len(requests)
                     ),
                     "instructions": (
+                        "Before sending, confirm the approval for this download endpoint "
+                        "covers planned_send_count more GET calls; if it does not, send none "
+                        "of them and report the required count so a sufficient approval can "
+                        "be requested, because a partial sequence cannot be verified. "
                         "Execute every request in the listed order, including probes that "
                         "return 400 or 404. Do not skip a probe or the final restoration. "
                         "Include the original observed GET plus every planned HTTP ID in "
@@ -164,12 +241,7 @@ def file_download_plan_tool(
     return ToolSpec(
         name="file_download_plan",
         description=load_prompt("tools/file_download_plan/description.md")
-        + (
-            " A configured traversal target generates bounded probes; supply only the observed "
-            "transaction ID and one candidate selector. Do not supply probe_values."
-            if profile
-            else ""
-        ),
+        + (_profile_description(profile) if profile else ""),
         parameters=(
             {"type": "object", "properties": {}, "additionalProperties": False}
             if case is not None
@@ -238,6 +310,8 @@ def file_download_plan_tool(
                 "/profile",
                 "/case_id",
                 "/target",
+                "/selector",
+                "/planned_send_count",
                 "/requests",
                 "/required_http_evidence_count",
             ),

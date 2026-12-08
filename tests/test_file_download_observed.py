@@ -420,8 +420,13 @@ def test_plan_error_echoes_only_allowlisted_static_messages():
     index = plan.handler({**args, "baseline_transaction_id": "seed", "path_segment_index": 9},
                          context)
     assert index.content == (
-        "Invalid observed download evidence or selector: Invalid path segment index"
+        "Invalid observed download evidence or selector: Invalid path segment index. "
+        'Valid selectors for this baseline: [{"mutation_location": "path_segment", '
+        '"path_segment_index": 2}]'
     )
+    # A selector mismatch on an uninspectable URL lists nothing and never quotes the host.
+    leaky_index = plan.handler({**args, "path_segment_index": 9}, context)
+    assert leaky_index.content == "Invalid observed download evidence or selector"
     probes = plan.handler(
         {**args, "baseline_transaction_id": "seed", "probe_values": ["../unrelated.pdf"]}, context
     )

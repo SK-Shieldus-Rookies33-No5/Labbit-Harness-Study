@@ -390,8 +390,14 @@ def default_tools(
         xss_discover_inputs_tool(store),
         xss_js_discover_inputs_tool(store),
         xss_surface_map_tool(store),
-        *xss_managed_fire_tools(
-            store, xss_fire_store, public_base_url=xss_fire_public_base_url
+        # Registered only with a configured collector: unconfigured, every call could only
+        # return XSS_FIRE_NOT_CONFIGURED, and the planner would plan delayed_fire for nothing.
+        *(
+            xss_managed_fire_tools(
+                store, xss_fire_store, public_base_url=xss_fire_public_base_url
+            )
+            if xss_fire_store is not None and xss_fire_public_base_url
+            else ()
         ),
         xss_probe_plan_tool(
             store,

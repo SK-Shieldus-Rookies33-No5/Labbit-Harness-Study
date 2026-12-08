@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
@@ -126,6 +127,9 @@ CHAIN_TOOLS: dict[str, frozenset[str]] = {
     "stored_get": _POST_STORED_REQUIRED - {"http_send"},
     "delayed_fire": frozenset(),
 }
+# delayed_fire stamps no tools (the worker keeps the whole xss_proof profile), but it can only
+# run when the managed fire collector registered these tools for the run.
+DELAYED_FIRE_TOOLS = frozenset({"xss_fire_issue", "xss_fire_bind", "xss_fire_poll"})
 _UNDECLARED_POST_TOOLS = frozenset({
     "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
 })
@@ -212,16 +216,114 @@ def _nickname_read_url(write_url: str) -> str | None:
     return urlunsplit((write.scheme, write.netloc, route[0] or "/", "", ""))
 
 
+def xss_chain_availability_issue(
+    decision: PlannerDecision, available_tools: Collection[str] | None = None
+) -> tuple[str, str, str] | None:
+    """Return (intent ID, reason, detail) when a declared xss_chain lacks a registered tool.
+
+    A chain whose browser or fire tools are not registered in this run (no opt-in browser
+    observer, no fire collector) can only end unassessed, so it must not be dispatched. The
+    stamped intent tools are already narrowed to the run catalog; when the caller also knows
+    the catalog (`available_tools`), it is used as well. delayed_fire carries
+    no stamped tools, so it is accepted only against a known catalog that holds the fire tools.
+    """
+    available = frozenset(available_tools) if available_tools is not None else None
+    for intent in decision.intents:
+        chain = intent.xss_chain
+        if not chain or chain not in CHAIN_TOOLS:
+            continue
+        required = CHAIN_TOOLS[chain] or (DELAYED_FIRE_TOOLS if chain == "delayed_fire" else ())
+        if chain == "delayed_fire" and available is None:
+            # It stamps no tools, so only the run catalog can show the collector exists.
+            return intent.id, "xss_chain_unavailable", (
+                "xss_chain delayed_fire cannot be accepted: the run's tool availability is "
+                "unknown, so the managed XSS fire collector cannot be confirmed. Do not "
+                "dispatch this chain; record the candidate as unassessed with this reason."
+            )
+        present: set[str] | None = None
+        if intent.tools and CHAIN_TOOLS[chain]:
+            present = set(intent.tools)
+        if available is not None:
+            present = (present & available) if present is not None else set(available)
+        if present is None:
+            continue
+        missing = sorted(set(required) - present)
+        if missing:
+            return intent.id, "xss_chain_unavailable", (
+                f"xss_chain {chain} cannot run in this run: {', '.join(missing)} "
+                + ("is" if len(missing) == 1 else "are")
+                + " not registered ("
+                + (
+                    "the managed XSS fire collector is not configured"
+                    if chain == "delayed_fire"
+                    else "browser observation is not enabled for this run"
+                )
+                + "). Do not dispatch this chain; record the candidate as unassessed "
+                "with this reason."
+            )
+    return None
+
+
+def without_unavailable_xss_chains(
+    decision: PlannerDecision, available_tools: Collection[str] | None = None
+) -> tuple[PlannerDecision, tuple[tuple[str, str], ...]]:
+    """Drop intents whose declared xss_chain cannot run; keep every other intent.
+
+    For a run whose objective is not `xss_execution`, an unavailable chain is one unschedulable
+    intent, not a reason to stop the run: the remaining intents (and permission requests mapped
+    only to them) are kept, and (intent ID, detail) is returned for each dropped intent so the
+    caller can record it. A permission request shared with a dropped intent keeps its other
+    intents; one mapped only to dropped intents is removed and the indexes are renumbered.
+    """
+    dropped: list[tuple[str, str]] = []
+    current = decision
+    while True:
+        issue = xss_chain_availability_issue(current, available_tools)
+        if issue is None:
+            break
+        intent_id, _reason, detail = issue
+        dropped.append((intent_id, detail))
+        current = replace(
+            current, intents=tuple(item for item in current.intents if item.id != intent_id)
+        )
+    if not dropped:
+        return decision, ()
+    gone = {intent_id for intent_id, _ in dropped}
+    requests: list[dict[str, Any]] = []
+    mapping: dict[int, tuple[str, ...]] = {}
+    for index, request in enumerate(decision.permission_requests):
+        owners = decision.permission_intents.get(index)
+        if owners is not None:
+            kept = tuple(owner for owner in owners if owner not in gone)
+            if not kept:
+                continue
+            mapping[len(requests)] = kept
+        requests.append(request)
+    return (
+        replace(current, permission_requests=tuple(requests), permission_intents=mapping),
+        tuple(dropped),
+    )
+
+
 def xss_workflow_issue(
     spec: ObjectiveSpec,
     decision: PlannerDecision,
     *,
     fitted_intents: Sequence[IntentTask] | None = None,
     state: ExplorationState | None = None,
+    available_tools: Collection[str] | None = None,
 ) -> tuple[str, str, str] | None:
-    """Return (intent ID, reason, detail) when an XSS verifier cannot run honestly."""
+    """Return (intent ID, reason, detail) when an XSS verifier cannot run honestly.
+
+    Only for an `xss_execution` objective, where any issue ends the run as XSS review after one
+    replan. Other runs remove an unavailable chain with `without_unavailable_xss_chains`
+    instead, so one unschedulable intent never stops unrelated work.
+    """
     if spec.metadata.get("goal_kind") != "xss_execution":
         return None
+    unavailable = xss_chain_availability_issue(decision, available_tools)
+    if unavailable is not None:
+        return unavailable
     fitted = {item.id: item for item in fitted_intents} if fitted_intents is not None else None
     for original in decision.intents:
         selected = set(original.tools) or set(CHAIN_TOOLS.get(original.xss_chain, ()))

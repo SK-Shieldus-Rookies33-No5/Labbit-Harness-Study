@@ -2110,7 +2110,13 @@ class Planner:
             snapshot=self.snapshot,
             repairs_out=repairs_out,
         )
-        issue = xss_workflow_issue(normalized_spec, decision, state=normalized_state)
+        # goal_kind=xss_execution only: there an unavailable chain is an XSS review stop.
+        # In other runs the engine drops just that intent (without_unavailable_xss_chains) and
+        # records it incomplete, so the rest of the decision and the run continue.
+        issue = xss_workflow_issue(
+            normalized_spec, decision, state=normalized_state,
+            available_tools=frozenset(self._catalog.names()),
+        )
         if issue is not None:
             _, reason, detail = issue
             raise XssWorkflowPlanError(f"{reason}: {detail}")
