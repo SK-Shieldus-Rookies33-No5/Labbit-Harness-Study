@@ -1327,7 +1327,8 @@ class ExplorationEngine:
                         planner_terminal_outcome = "incomplete"
                         break
                     continue
-                rejected_only_decisions = 0
+                # The counter is updated once the whole decision's outcome is known: G2 may
+                # still reject every fitted intent (section 5.5), so no reset here.
             elif any(item.prior_intent_refs for item in decision.intents):
                 # Legacy mode never admits refs: the intent is skipped, nothing else changes.
                 disabled = tuple(item for item in decision.intents if item.prior_intent_refs)
@@ -1440,6 +1441,9 @@ class ExplorationEngine:
                     if not decision.intents:
                         acc.record_decision(decision)
                         notify_state()
+                        if admission is not None:
+                            # Denied, not rejected-only: the decision's outcome is known.
+                            rejected_only_decisions = 0
                         continue
             if decision.permission_requests and not gate_already_handled:
                 permitted, diagnostic, review_stopped = self._initial_permission(
@@ -1558,7 +1562,16 @@ class ExplorationEngine:
                         intents=tuple(item for item in decision.intents if item.id not in gone),
                     )
                     g2_emptied = bool(fit.kept) and not g2_kept
-                    fit = replace(fit, kept=g2_kept)
+                    # The public fit: clamp records only for intents G2 kept, so no removed
+                    # (possibly suppressed) ID reaches PLANNER_DECISION_ADJUSTED.
+                    kept_ids = {item.id for item in g2_kept}
+                    fit = replace(
+                        fit, kept=g2_kept,
+                        clamped=tuple(c for c in fit.clamped if c.intent_id in kept_ids),
+                    )
+                if not g2_emptied:
+                    # The whole decision (G1 and G2) left work: not rejected-only.
+                    rejected_only_decisions = 0
             xss_issue = xss_workflow_issue(
                 objective_spec, decision, fitted_intents=fit.kept,
                 state=acc.build_state(), available_tools=available_tools,
@@ -1581,7 +1594,10 @@ class ExplorationEngine:
                     original_intents=[_intent_budget(i) for i in decision.intents],
                     effective_intents=[_intent_budget(i) for i in fit.kept],
                     kept_ids=[i.id for i in fit.kept],
-                    dropped_ids=[i.id for i in fit.dropped],
+                    dropped_ids=[
+                        admission.public_id(i.id) if admission is not None else i.id
+                        for i in fit.dropped
+                    ],
                     clamped_ids=[c.intent_id for c in fit.clamped],
                     clamps=list(fit.clamped),
                 )
@@ -1798,6 +1814,7 @@ class ExplorationEngine:
                 acc, sqli_ledger, acc.round_index, final_reason.value, SQLI_CHECK
             )
         lineage_finalize_ready = False
+        lineage_unavailable = LINEAGE_UNAVAILABLE + SnapshotFault.MISSING.value
         if lineage_store is not None:
             # Section 5.6: once after the loop, whatever ended it. A fault makes lineage
             # unavailable for finalize; it is recorded under its name and alters no settlement.
@@ -1810,12 +1827,16 @@ class ExplorationEngine:
             except (LineageContractError, IntentContextConflict) as exc:
                 text = LINEAGE_UNAVAILABLE + fault_name(exc)
                 final_error = f"{final_error}; {text}" if final_error else text
+                lineage_unavailable = text
 
-        def finalize_lineage() -> dict[str, Any]:
-            """Seal (a no-op after the post-loop seal) and issue the finalize input."""
+        def finalize_lineage() -> dict[str, Any] | str:
+            """Seal (a no-op after the post-loop seal) and issue the finalize input. A string is
+            the lineage fault text: the finalize input is unavailable, so is the synthesis."""
             nonlocal final_error
-            if lineage_store is None or not lineage_finalize_ready:
+            if lineage_store is None:
                 return {}
+            if not lineage_finalize_ready:
+                return lineage_unavailable
             try:
                 lineage_ops.seal_round(
                     lineage_store, acc, through_round=acc.round_index, host=lineage_host,
@@ -1828,7 +1849,7 @@ class ExplorationEngine:
             except (LineageContractError, IntentContextConflict) as exc:
                 text = LINEAGE_UNAVAILABLE + fault_name(exc)
                 final_error = f"{final_error}; {text}" if final_error else text
-                return {}
+                return text
             return {"intent_context": round_input, "lineage_handoff": handoff}
 
         if final_status is RunLifecycleStatus.COMPLETED:
@@ -2615,13 +2636,14 @@ class ExplorationEngine:
         stop_reason: EngineStopReason,
         deadline: Deadline | None = None,
         token: CancellationToken | None = None,
-        lineage: Callable[[], dict[str, Any]] | None = None,
+        lineage: Callable[[], dict[str, Any] | str] | None = None,
     ) -> None:
         """Assess existing results with one metered, tool-free call.
 
         The planner may repeat a synthesis that was cut off at the output limit once, while a
         step remains; it reports that extra call through the sink and it is metered too."""
-        # Lineage mode: seal first (section 5.6), then the finalize input; {} in legacy mode.
+        # Lineage mode: seal first (section 5.6), then the finalize input; {} in legacy mode. A
+        # string is the lineage fault: the finalizer is neither invoked nor charged.
         lineage_kwargs = lineage() if lineage is not None else {}
         constraints = objective_spec.constraints
         rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
@@ -2629,7 +2651,9 @@ class ExplorationEngine:
         status = SynthesisStatus.UNAVAILABLE
         text = ""
         detail = ""
-        if not callable(finalize):
+        if isinstance(lineage_kwargs, str):
+            detail = lineage_kwargs
+        elif not callable(finalize):
             detail = "planner does not support finalize"
         elif constraints.max_total_steps == 1:
             detail = "one-step budget allows only a planner decision"
@@ -3174,7 +3198,7 @@ def _emit_lineage_rejections(
 ) -> None:
     """What a rejection produces at either gate (section 5.5): an INTENT_SKIPPED event with the
     existing reason `input_unavailable`, an IncompleteWork with `prior_intent_ref:<first code>`
-    and a journal transition; the placeholder for an ID found excluded at G2."""
+    and a journal transition; the placeholder for an ID found excluded at G1 or G2."""
     if admission is None:
         return
     audit = _lineage_fence_audit(admission, rejections, fenced)

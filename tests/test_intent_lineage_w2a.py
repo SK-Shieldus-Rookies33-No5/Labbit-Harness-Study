@@ -574,6 +574,43 @@ def test_a5_host_authored_texts_never_echo_a_rejected_value(case):
             salvaged[0]["dropped"])
 
 
+def test_a5_oversized_null_refs_coalesce_to_one_max_items_line():
+    # Astra W2 #8: 1,000 nulls once fanned out to "1002 decision errors" (one type error per
+    # entry plus unique_items); the oversized array is reported by its single max-items line.
+    x, h = _pair()
+    bad = _response(_decision([
+        _intent("k_cons", task=None, prior_intent_refs=[None] * 1000),
+        _intent("ok_companion"),
+    ]))
+    log = MemoryEventLog()
+    planner, _ = _planner([bad, bad, bad])
+    decision = planner.decide(
+        LSPEC, fx.state_round6(), event_sink=log, intent_context=x, lineage_handoff=h)
+    assert [item.id for item in decision.intents] == ["ok_companion"]
+    validation_errors = [e["error"] for e in _errors(log)]
+    assert validation_errors == [
+        "invalid decision at intents.0.prior_intent_refs: max_items"] * 3
+    for error in validation_errors:
+        assert "decision errors" not in error and "more not shown" not in error
+        assert "None" not in error and "null" not in error
+
+
+def test_a5_in_limit_refs_keep_position_only_item_diagnostics():
+    # Paired allow-side control: within the limit each bad entry is still named by position.
+    x, h = _pair()
+    payload = json.dumps(_decision([
+        _intent("k_cons", task=None, prior_intent_refs=[None, "SENTp!"]),
+    ]))
+    planner, _ = _planner()
+    with pytest.raises(PlannerError) as caught:
+        planner.parse_decision(LSPEC, payload, fx.state_round6(), intent_context=x,
+                               lineage_handoff=h)
+    message = str(caught.value)
+    assert "invalid decision at intents.0.prior_intent_refs.0: type" in message
+    assert "invalid decision at intents.0.prior_intent_refs.1: pattern" in message
+    assert "max_items" not in message and "SENTp" not in message
+
+
 def test_a5_semantic_texts_name_the_intent_by_position_in_lineage_mode():
     x, h = _pair()
     planner, _ = _planner()

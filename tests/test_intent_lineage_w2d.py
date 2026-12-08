@@ -1820,3 +1820,275 @@ def test_d7_lineage_fault_at_g2_stops_dispatch_with_the_fixed_text():
     assert result.error == "intent lineage context unavailable: exclusion"
     assert sorted(s[0] for s in _skips(events)) == ["g2a", "g2b"]
     assert all(e.state is EntryState.SKIPPED for e in ops.acc.lineage_entries(1))
+
+
+# --------------------------------------------------------------------------- Wave 2 review fixes
+
+
+def test_w2r1_g0_rejected_parent_rejects_the_dependent_at_g1_before_the_gate():
+    host = FakeLineageHost()
+    host.register("xparq")
+    gate_calls: list[tuple] = []
+
+    def gate(requests, mapping):
+        gate_calls.append((tuple(requests), dict(mapping)))
+        return True
+
+    parent = _task("pa_xparq")
+    planner = Planner([
+        _go(parent, _task("kid1", depends=(parent.id,)), _task("cown1"), _task("ind1"),
+            requests=[_get("/kid"), _get("/own")],
+            owners={0: ("kid1", "cown1"), 1: ("ind1",)}),
+        _done(),
+    ])
+    worker = Worker()
+    result, events, ops = _run(planner, worker, host=host, gate=gate)
+    # The child and its permission co-owner are rejected at G1; their request never reaches
+    # the reviewer; the independent control runs.
+    assert gate_calls == [((_get("/own"),), {0: ("ind1",)})]
+    assert worker.started == ["ind1"]
+    details = {w.intent_id: w.detail for w in result.state.incomplete_work if w.round_index == 1}
+    assert details["lineage:r1:i0"] == "prior_intent_ref:id_excluded"
+    assert details["kid1"] == "prior_intent_ref:dependency_rejected"
+    assert details["cown1"] == "prior_intent_ref:shared_permission_rejected"
+    assert ("kid1", "input_unavailable") in _skips(events)
+    assert ("cown1", "input_unavailable") in _skips(events)
+    assert "ind1" not in details
+    recorded = ops.acc.decisions[0]
+    assert [t.id for t in recorded.intents] == ["ind1"]
+    assert "xparq" not in json.dumps(to_jsonable(recorded))
+    assert "xparq" not in _host_text(events)
+
+
+def test_w2r1_duplicate_of_a_usable_receipt_is_not_a_dependency_seed():
+    planner = Planner([
+        _go(_task("dup1"), _task("dup1"), _task("kid2", depends=("dup1",))),
+        _done(),
+    ])
+    worker = Worker()
+    result, events, ops = _run(planner, worker)
+    assert ops.admissions[0].rejected_seeds == frozenset()
+    assert worker.started == ["dup1", "kid2"]
+    details = {w.intent_id: w.detail for w in result.state.incomplete_work if w.round_index == 1}
+    assert details == {"lineage:r1:i1": "prior_intent_ref:id_malformed"}
+
+
+def test_w2r2_id_excluded_at_g1_by_the_live_adapter_uses_the_placeholder():
+    transactions = TransactionStore()
+    host = _RunLineageHost(None, transactions, RUN)
+    marker = "INERTMARKERq7"
+    target = f"m_{marker}"
+    events: list[Any] = []
+    cut: list[int] = []
+
+    def on_event(event):
+        events.append(event)
+        if event.event == DECISION and not cut:
+            # The first PLANNER_DECISION (after G0, before G1) registers the inert marker.
+            transactions.register_run_secrets(RUN, marker)
+            cut.append(len(events))
+
+    planner = Planner([
+        _go(_task(target), _task("dep1", depends=(target,)), _task("ind1")),
+        _done(),
+    ])
+    worker = Worker()
+    ops = RecordingOps()
+    engine = ExplorationEngine(planner, worker, lineage_host=host, lineage_ops=ops)
+    result = engine.run(ObjectiveSpec("Goal", constraints=_constraints()), run_id=RUN,
+                        on_event=on_event)
+    placeholder = "lineage:r1:i0"
+    assert worker.started == ["ind1"]
+    entry = next(e for e in ops.acc.lineage_entries(1) if e.entry_seq == 0)
+    assert (entry.intent_id, entry.attempt, entry.id_suppressed) == (target, 1, True)
+    assert entry.state is EntryState.SKIPPED
+    assert (placeholder, "input_unavailable") in _skips(events)
+    details = {w.intent_id: w.detail for w in result.state.incomplete_work if w.round_index == 1}
+    assert details[placeholder] == "prior_intent_ref:id_excluded"
+    assert details["dep1"] == "prior_intent_ref:dependency_rejected"
+    assert placeholder in result.skipped_intent_ids
+    # Stated limit: the decision event was valid when emitted; nothing after it has the marker.
+    assert marker in _host_text(events[:cut[0]])
+    assert marker not in _host_text(events[cut[0]:])
+    assert marker not in json.dumps(to_jsonable(result.state))
+    assert target not in result.skipped_intent_ids
+
+
+def test_w2r3_budget_clamp_event_carries_no_id_suppressed_at_g2():
+    host = FakeLineageHost()
+    events: list[Any] = []
+    cut: list[int] = []
+
+    def gate(requests, mapping):
+        cut.append(len(events))
+        host.register("cx_targ")
+        return True
+
+    target = _task("cx_targ1", steps=40)
+    planner = Planner([
+        _go(_task("ind1"), target, _task("drp1"),
+            requests=[_get("/c")], owners={0: (target.id,)}),
+        _done(),
+    ])
+    worker = Worker()
+    ops = RecordingOps()
+    engine = ExplorationEngine(planner, worker, lineage_host=host, lineage_ops=ops,
+                               permission_gate=gate)
+    engine.run(
+        ObjectiveSpec("Goal", constraints=_constraints(max_total_steps=20,
+                                                       max_intents_per_round=2)),
+        run_id=RUN, on_event=events.append,
+    )
+    # Before G2 the fit clamps the target and drops drp1 by count.
+    adjusted = [e for e in events if e.event == EngineEventType.PLANNER_DECISION_ADJUSTED.value]
+    assert len(adjusted) == 1
+    data = adjusted[0].data
+    assert list(data["clamps"]) == [] and list(data["clamped_ids"]) == []
+    assert list(data["kept_ids"]) == ["ind1"] and list(data["dropped_ids"]) == ["drp1"]
+    assert [item["id"] for item in data["effective_intents"]] == ["ind1"]
+    assert worker.started == ["ind1"]
+    assert ("lineage:r1:i1", "input_unavailable") in _skips(events)
+    # Every field of every event after the registration.
+    assert cut and "cx_targ" in _host_text(events[:cut[0]])
+    assert "cx_targ" not in _host_text(events[cut[0]:])
+
+
+def test_w2r3_control_clamp_without_registration_is_reported():
+    target = _task("cx_targ1", steps=40)
+    planner = Planner([_go(_task("ind1"), target), _done()])
+    _result, events, _ops = _run(planner, Worker(), max_total_steps=20)
+    adjusted = [e for e in events if e.event == EngineEventType.PLANNER_DECISION_ADJUSTED.value]
+    assert [c["intent_id"] for c in adjusted[0].data["clamps"]] == ["cx_targ1"]
+    assert list(adjusted[0].data["clamped_ids"]) == ["cx_targ1"]
+
+
+def test_w2r4_binding_outlives_the_mutating_approval_during_revocation(monkeypatch):
+    proxy = _guard()
+    post = {"tool": "http_proxy", "method": "POST", "url": ORIGIN + "/write", "max_calls": 5}
+    proxy.grant_approval(_approval("RUN-0", post), intent_id="own1")
+    arguments = {"method": "POST", "url": ORIGIN + "/write"}
+
+    def probe() -> tuple[bool, bool]:
+        owner = proxy.check(HTTP_PROXY, arguments, worker_run_id="w-own1")
+        other = proxy.check(HTTP_PROXY, arguments, worker_run_id="w-oth1")
+        return owner.allowed, other.allowed
+
+    # Before the withdrawal: the owner is served (positive control), another worker is not.
+    assert probe() == (True, False)
+    seen: list[tuple[str, tuple[bool, bool]]] = []
+    original = proxy._ledger.revoke
+
+    def revoke(ref):
+        seen.append(("ledger_live", probe()))
+        result = original(ref)
+        seen.append(("ledger_gone", probe()))
+        return result
+
+    monkeypatch.setattr(proxy._ledger, "revoke", revoke)
+    assert proxy.revoke_permission("RUN-0") == (5, 2)
+    # Throughout the transition the binding is still in force: another owner is never served.
+    assert seen == [("ledger_live", (True, False)), ("ledger_gone", (False, False))]
+    assert probe() == (False, False)
+    assert proxy.revoke_permission("RUN-0") == (0, 0)
+
+
+def test_w2r5_finalize_input_fault_makes_synthesis_unavailable_without_a_call():
+    class FaultAtFinalize(RecordingOps):
+        def issue_round(self, store, journal, **kwargs):
+            if kwargs["round_index"] == 2:
+                raise LineageFault(SnapshotFault.BINDING)
+            return super().issue_round(store, journal, **kwargs)
+
+    def run(ops):
+        planner = Planner([_go(_task("f1"))])
+        result, events, ops = _run(planner, Worker(), ops=ops, max_rounds=1)
+        return planner, result, events, ops
+
+    planner, result, events, ops = run(FaultAtFinalize())
+    control_planner, control, control_events, _ = run(RecordingOps())
+    text = "intent lineage context unavailable: binding"
+    assert planner.finalize_kwargs == []
+    synthesis = [e for e in events if e.event == EngineEventType.FINAL_SYNTHESIS.value]
+    assert len(synthesis) == 1
+    assert (synthesis[0].data["status"], synthesis[0].data["detail"]) == ("unavailable", text)
+    assert text in result.error
+    assert result.state.final_synthesis == ""
+    # Not charged: the control run's synthesis costs one step more.
+    assert len(control_planner.finalize_kwargs) == 1
+    control_synthesis = [
+        e for e in control_events if e.event == EngineEventType.FINAL_SYNTHESIS.value]
+    assert control_synthesis[0].data["status"] == "completed"
+    assert result.state.steps_used == control.state.steps_used - 1
+    # Settlement, checked independently of the synthesis: the unavailable synthesis claims no
+    # outcome, and the settled verdict is the one the control settles without lineage faults.
+    assert result.settlement is not None
+    settled = {key: result.settlement[key]
+               for key in ("assessment", "objective_outcome", "stop_reason", "status")}
+    assert settled == {"assessment": "incomplete", "objective_outcome": "incomplete",
+                       "stop_reason": "max_rounds", "status": "completed"}
+    assert settled == {key: control.settlement[key] for key in settled}
+    assert result.stop_reason is control.stop_reason is EngineStopReason.MAX_ROUNDS
+
+
+def test_w2r6_two_consecutive_g2_empty_decisions_end_incomplete():
+    host = FakeLineageHost()
+    markers = ["gxone", "gxtwo"]
+
+    def gate(requests, mapping):
+        host.register(markers.pop(0))
+        return True
+
+    planner = Planner([
+        _go(_task("ga_gxone"), requests=[_get("/a")], owners={0: ("ga_gxone",)}),
+        _go(_task("gb_gxtwo"), requests=[_get("/b")], owners={0: ("gb_gxtwo",)}),
+        _go(_task("never")),
+    ])
+    worker = Worker()
+    result, _events, ops = _run(planner, worker, host=host, gate=gate, max_rounds=5)
+    assert len(planner.calls) == 2
+    assert [d.intents for d in ops.acc.decisions] == [(), ()]
+    assert worker.started == []
+    assert (result.status, result.stop_reason) == (
+        RunLifecycleStatus.COMPLETED, EngineStopReason.PLANNER_COMPLETED)
+    assert result.settlement is not None
+
+
+def test_w2r6_g1_then_g2_rejected_only_decisions_end_incomplete():
+    host = FakeLineageHost()
+
+    def gate(requests, mapping):
+        host.register("gxtwo")
+        return True
+
+    planner = Planner([
+        _go(_task("ra", refs=("nope1",))),
+        _go(_task("gb_gxtwo"), requests=[_get("/b")], owners={0: ("gb_gxtwo",)}),
+        _go(_task("never")),
+    ])
+    worker = Worker()
+    result, _events, ops = _run(planner, worker, host=host, gate=gate, max_rounds=5)
+    assert len(planner.calls) == 2
+    assert [d.intents for d in ops.acc.decisions] == [(), ()]
+    assert worker.started == []
+    assert (result.status, result.stop_reason) == (
+        RunLifecycleStatus.COMPLETED, EngineStopReason.PLANNER_COMPLETED)
+
+
+def test_w2r6_rejected_only_then_work_then_rejected_only_does_not_end_the_run():
+    host = FakeLineageHost()
+
+    def gate(requests, mapping):
+        host.register("gxtwo")
+        return True
+
+    planner = Planner([
+        _go(_task("ra", refs=("nope1",))),
+        _go(_task("ok1")),
+        _go(_task("gb_gxtwo"), requests=[_get("/b")], owners={0: ("gb_gxtwo",)}),
+        _go(_task("ok2")),
+        _done(),
+    ])
+    worker = Worker()
+    result, _events, _ops = _run(planner, worker, host=host, gate=gate, max_rounds=6)
+    assert worker.started == ["ok1", "ok2"]
+    assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED

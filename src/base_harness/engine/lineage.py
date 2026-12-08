@@ -152,7 +152,7 @@ class RoundAdmission:
         requests: tuple[Mapping[str, Any], ...], round_input: LineageRoundInput,
         handoff: LineageHandoff, store: IntentContextStore | None = None,
         origins: Sequence[str] = (), context_mode: str = CONTEXT_MODE_INTENT_LINEAGE,
-        policy_id: str = POLICY_1_ID,
+        policy_id: str = POLICY_1_ID, rejected_seeds: Iterable[str] = (),
     ) -> None:
         self.run_id = run_id
         self.round_index = round_index
@@ -176,6 +176,11 @@ class RoundAdmission:
                 self.index_of[receipt.public_id] = receipt.intent_index
                 self.entry_seq_of[receipt.public_id] = receipt.entry_seq
         self.removed: dict[str, str] = {}
+        # Submitted IDs G0 rejected that name no received intent (never a duplicate of a usable
+        # receipt): seeds of dependency closure at G1; private, never emitted or recorded.
+        self.rejected_seeds: frozenset[str] = frozenset(
+            identifier for identifier in rejected_seeds if identifier not in self.tasks
+        )
         self.dispatched: set[str] = set()
         self.checked: dict[str, CheckedIntent] = {}
         self.round_input = round_input
@@ -276,7 +281,10 @@ class RoundAdmission:
             for identifier in self.order:
                 if identifier in self.removed or identifier in self.dispatched:
                     continue
-                if any(dep in lineage for dep in self.depends[identifier]):
+                if any(
+                    dep in lineage or dep in self.rejected_seeds
+                    for dep in self.depends[identifier]
+                ):
                     code = RejectionCode.DEPENDENCY_REJECTED
                 elif self._tainted_request(identifier, lineage):
                     code = RejectionCode.SHARED_PERMISSION_REJECTED
@@ -347,7 +355,9 @@ class RoundAdmission:
     def _rejection(
         self, intent_id: str, codes: tuple[tuple[int, RejectionCode], ...], stage: str,
     ) -> LineageRejection:
-        if codes[0][1] is RejectionCode.ID_EXCLUDED and stage == "g2":
+        if codes[0][1] is RejectionCode.ID_EXCLUDED:
+            # A received ID was usable at G0, so excluded here (G1 or G2) is newly excluded: from
+            # now on public outputs use the placeholder; receipt and attempt stay internal.
             self.suppressed.add(intent_id)
         return LineageRejection(
             self.index_of[intent_id], self.public_id(intent_id), stage, codes,
@@ -511,7 +521,7 @@ def receive_decision(
         run_id=round_input.run_id, round_index=round_index, receipts=tuple(receipts),
         tasks=received, owners=decision.permission_intents,
         requests=tuple(decision.permission_requests), round_input=round_input, handoff=handoff,
-        store=store, origins=origins,
+        store=store, origins=origins, rejected_seeds=rejected_owner,
     )
     working = replace(decision, intents=tuple(received.values()), permission_intents=public)
     return working, admission

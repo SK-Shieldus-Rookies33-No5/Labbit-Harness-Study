@@ -100,12 +100,19 @@ class DefaultPolicyGuard:
     def revoke_permission(self, approval_ref: str) -> tuple[int, int]:
         """Withdraw a grant made during this run (RFC v6, section 5.5): (max_calls, used).
 
-        Guard side, in one acquisition of the lock the read spend increments under: remove every
-        entry with this ref and its intent binding, and read the guard usage. Then, without
-        nesting the locks, the ledger side does the same under its own lock. A spend of the ref
-        either completed before a removal (and is in the value read) or is refused afterwards.
-        Unknown or already revoked ref: (0, 0) and no change. Usage counters are kept.
+        Ledger side first, under its own lock: remove the mutating approval and read its usage.
+        Then, without nesting the locks, the guard side in one acquisition of the lock the read
+        spend increments under: remove every entry with this ref and its intent binding, and
+        read the guard usage. The binding outlives the ledger approval, so a check during the
+        retirement still enforces the bound owner; it never sees an unbound live approval. A
+        spend of the ref either completed before a removal (and is in the value read) or is
+        refused afterwards. Unknown or already revoked ref: (0, 0) and no change. Usage
+        counters are kept.
         """
+        with self._permission_lock:
+            if not any(item.approval_ref == approval_ref for item in self._http_permissions):
+                return 0, 0
+        _ledger_max, ledger_used = self._ledger.revoke(approval_ref)
         with self._permission_lock:
             removed = tuple(
                 item for item in self._http_permissions if item.approval_ref == approval_ref
@@ -117,7 +124,6 @@ class DefaultPolicyGuard:
             )
             self._permission_intents.pop(approval_ref, None)
             guard_used = self._permission_used.get(approval_ref, 0)
-        _ledger_max, ledger_used = self._ledger.revoke(approval_ref)
         return sum(item.max_calls for item in removed), guard_used + ledger_used
 
     def refund_read_permission(self, approval_ref: str) -> None:

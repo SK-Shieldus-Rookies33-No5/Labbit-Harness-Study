@@ -377,6 +377,30 @@ def _lineage_schema_error_message(error: Any) -> str:
     return f"invalid decision at {path}: {keyword}"
 
 
+def _lineage_schema_error_messages(errors: Sequence[Any]) -> list[str]:
+    """Lineage schema messages with each oversized protected array coalesced (RFC v6 5.4).
+
+    An ID-bearing array over its `maxItems` is reported by its one max-items line: every
+    other error at that array or inside it (item type/pattern, uniqueness) is dropped before
+    any child diagnostic is built, so an oversized list never fans out per entry. Arrays
+    within their limit keep position-only per-item reporting.
+    """
+    oversized = {
+        tuple(error.absolute_path)
+        for error in errors
+        if error.validator == "maxItems" and _lineage_id_path(error.absolute_path) is not None
+    }
+    messages = []
+    for error in errors:
+        path = tuple(error.absolute_path)
+        if error.validator != "maxItems" and any(
+            path[:len(prefix)] == prefix for prefix in oversized
+        ):
+            continue
+        messages.append(_lineage_schema_error_message(error))
+    return messages
+
+
 NO_PERMISSION_TOOLS_TEXT = (
     "No HTTP permission tools are available in this run; do not include permission_requests."
 )
@@ -2798,11 +2822,12 @@ def validate_decision_payload(
         if lineage
         else decision_schema(catalog, loop_limits, None, snapshot)
     )
-    schema_message = _lineage_schema_error_message if lineage else _schema_error_message
-    schema_errors = [
-        schema_message(error)
-        for error in Draft202012Validator(schema).iter_errors(data)
-    ]
+    raw_schema_errors = list(Draft202012Validator(schema).iter_errors(data))
+    schema_errors = (
+        _lineage_schema_error_messages(raw_schema_errors)
+        if lineage
+        else [_schema_error_message(error) for error in raw_schema_errors]
+    )
     if schema_errors:
         raise error_cls(_decision_errors_message(schema_errors))
 

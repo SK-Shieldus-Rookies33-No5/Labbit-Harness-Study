@@ -734,6 +734,7 @@ def test_c5_indispensable_data_over_budget_fails_closed_without_shedding_it() ->
         }
         for i in range(32)
     ]
+    ref.check_identities(seg)  # 32 rows replace 32 rows: every section 6.2 identity still holds
     original = decide_payload(seg, planning)
     hard = floor(original)
     indispensable = len(dumps(original["lineage_unresolved"])) + len(
@@ -765,6 +766,27 @@ def test_c5_broken_identity_leaves_lineage_keys_untouched() -> None:
     }
     ref.check_identities(lineage_of(result.payload))
     assert not result.fits_budget
+
+
+@pytest.mark.parametrize(
+    ("section", "total"),
+    [("pinned_facts", "accounts_total"), ("lineage_unresolved", "open_required_work_total")],
+)
+def test_c5_broken_accounts_or_open_work_identity_undoes_the_action(section, total) -> None:
+    # Control: the pinned decide input is consistent and the overlay trim applies.
+    control = decide_payload(segment("decide_compaction_input"))
+    trim = (cc._lineage_overlay_trim, PLANNING_ROUND, cc._LINEAGE_OVERLAY_DETAIL)
+    assert cc._lineage_apply(control, *trim) == 10
+
+    seg = segment("decide_compaction_input")
+    seg[section][total] += 1  # kept + omitted no longer equals the total
+    broken = decide_payload(seg)
+    before = dumps(broken)
+    assert cc._lineage_apply(broken, *trim) == 0
+    assert dumps(broken) == before
+    result = floor(decide_payload(seg))
+    assert not result.fits_budget
+    assert lineage_bytes(result.payload) == lineage_bytes(decide_payload(seg))
 
 
 # =========================================================================== C-6 finalize

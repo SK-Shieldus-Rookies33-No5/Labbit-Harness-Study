@@ -1949,7 +1949,19 @@ def _lineage_identities(payload: Mapping[str, Any]) -> tuple[Any, ...]:
     blockers_total = _wire_int(facts.get("blockers_total"))
     if len(blockers) + _wire_int(facts.get("blockers_omitted_count")) != blockers_total:
         raise _LineageShapeError("blockers do not account for blockers_total")
-    return ledger_total, overlay_total, matrix_total, blockers_total
+    unresolved = _wire_dict(payload.get("lineage_unresolved"))
+    work = _wire_list(unresolved.get("open_required_work"))
+    work_total = _wire_int(unresolved.get("open_required_work_total"))
+    if len(work) + _wire_int(unresolved.get("open_required_work_omitted")) != work_total:
+        raise _LineageShapeError("open_required_work does not account for its total")
+    # The accounts keys are decide-only (section 6.4); when any is present all three must agree.
+    accounts_total = None
+    if any(key in facts for key in ("accounts", "accounts_total", "accounts_omitted_count")):
+        accounts = _wire_list(facts.get("accounts"))
+        accounts_total = _wire_int(facts.get("accounts_total"))
+        if len(accounts) + _wire_int(facts.get("accounts_omitted_count")) != accounts_total:
+            raise _LineageShapeError("accounts do not account for accounts_total")
+    return ledger_total, overlay_total, matrix_total, blockers_total, work_total, accounts_total
 
 
 def _lineage_apply(payload: dict[str, Any], action: Any, *args: Any) -> int:
