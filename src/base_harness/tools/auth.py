@@ -94,6 +94,7 @@ class _AuthContext:
     delegated_object_ids: frozenset[str] | None = None
     observed_principal_id: str = ""
     run_id: str = ""
+    owner_worker_run_id: str = ""
     account_id: str = ""
     account_login_at: float = 0.0
     spa_storage_key: str = field(default="", repr=False)
@@ -328,7 +329,13 @@ class AuthContextStore:
             self._logins_in_progress.add(key)
 
     def finish_account_login(
-        self, run_id: str, origin: str, account_id: str, context_id: str | None
+        self,
+        run_id: str,
+        origin: str,
+        account_id: str,
+        context_id: str | None,
+        *,
+        worker_run_id: str = "",
     ) -> None:
         key = (run_id, _origin(origin), account_id)
         with self._lock:
@@ -336,10 +343,41 @@ class AuthContextStore:
             if context_id is not None:
                 context = self._get(context_id)
                 context.run_id, context.account_id = run_id, account_id
+                context.owner_worker_run_id = worker_run_id
                 context.account_login_at = time.monotonic()
                 self._clear_trusted_principal(context)
                 self._account_contexts[key] = context_id
                 self._login_counts[key] = self._login_counts.get(key, 0) + 1
+
+    def release_unpublished_worker_logins(self, worker_run_id: str) -> int:
+        """Invalidate and release unpublished login contexts owned by a finished worker.
+
+        Prevents a worker that logged in but exited before `auth_context_handoff publish`
+        from holding the `_ACCOUNT_PUBLISH_GRACE_S` lock and deadlocking later workers.
+        Published contexts (`observed_principal_id` set) are preserved for handoff.
+        """
+        if not worker_run_id:
+            return 0
+        released = 0
+        with self._lock:
+            stale_keys = [
+                key
+                for key, context_id in self._account_contexts.items()
+                if (context := self._contexts.get(context_id)) is not None
+                and not context.invalidated
+                and not context.observed_principal_id
+                and context.owner_worker_run_id == worker_run_id
+            ]
+            for key in stale_keys:
+                context_id = self._account_contexts.pop(key, None)
+                if context_id is None:
+                    continue
+                context = self._contexts.get(context_id)
+                if context is not None:
+                    context.invalidated = True
+                    self._clear_trusted_principal(context)
+                    released += 1
+        return released
 
     def verify_account(
         self, run_id: str, origin: str, account_id: str, context_id: str,

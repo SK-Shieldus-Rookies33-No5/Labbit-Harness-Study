@@ -68,6 +68,13 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                     raise
             elif args["action"] == "publish":
                 context_id = args["auth_context_id"]
+                actual_account = auth.describe_handoff_context_id(run_id, origin, context_id)
+                if actual_account and actual_account != account_id:
+                    return ToolOutput(
+                        "account_id does not match this auth_context_id; "
+                        f"retry auth_context_handoff publish with account_id={actual_account!r}",
+                        is_error=True,
+                    )
                 proof_context_id = context_id
                 proof_id = f"{context.run_id}:{args['transaction_id']}"
                 record = traffic.get(context.run_id, args["transaction_id"])

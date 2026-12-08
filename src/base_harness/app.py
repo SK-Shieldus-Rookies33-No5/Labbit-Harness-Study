@@ -3542,6 +3542,7 @@ class Harness:
             contract_admission=self._contract_catalog is not None,
             assurance_policy=assurance_policy,
             sqli_binding=worker_sqli_binding,
+            auth_store=run_auth_store,
         )
         contract_traffic: dict[str, TrafficStore] = {}
 
@@ -4636,6 +4637,7 @@ class _LoopIntentWorker:
         system_prompt: str | None = None,
         worker_profile_models: Mapping[str, ModelClient] | None = None,
         sqli_binding: SqliVerifierBinding | None = None,
+        auth_store: AuthContextStore | None = None,
     ) -> None:
         if sqli_binding is not None and sqli_binding.store is not store:
             raise ValueError("sqli_binding was built for a different transaction store")
@@ -4655,6 +4657,7 @@ class _LoopIntentWorker:
         self._registry = registry
         self._executor = executor
         self._store = store
+        self._auth_store = auth_store
         self._config = config
         self._prompt_override = _normalize_override(system_prompt)
         self._run_notes: list[str] = []
@@ -4952,6 +4955,8 @@ class _LoopIntentWorker:
                 if self._bola_discovery_registry is not None else frozenset()
             )
         finally:
+            if self._auth_store is not None:
+                self._auth_store.release_unpublished_worker_logins(worker_run_id)
             if self._bola_list_registry is not None:
                 self._bola_list_registry.clear_selected_candidate(worker_run_id)
             if self._observed_post_registry is not None:

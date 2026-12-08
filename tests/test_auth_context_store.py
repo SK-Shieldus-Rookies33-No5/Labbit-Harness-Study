@@ -360,3 +360,111 @@ def test_usable_for_binds_run_origin_and_liveness():
     assert not store.usable_for("configured", run_id="", origin=BANK)
     store.invalidate("first")
     assert not store.usable_for("first", run_id="run", origin=BANK)
+
+
+def test_release_unpublished_worker_logins_clears_abandoned_reservation():
+    store = AuthContextStore()
+    store.begin_account_login("run", BANK, "test1")
+    store.register("w1-ctx", origin=BANK, headers={"Authorization": "Bearer tok-1"})
+    store.finish_account_login("run", BANK, "test1", "w1-ctx", worker_run_id="worker-1")
+
+    # While worker-1 is still running, another login is held off by the publish grace.
+    with pytest.raises(AuthContextError, match="account context already exists"):
+        store.begin_account_login("run", BANK, "test1")
+
+    # Releasing a different worker does not disturb worker-1's reservation.
+    assert store.release_unpublished_worker_logins("worker-other") == 0
+    with pytest.raises(AuthContextError, match="account context already exists"):
+        store.begin_account_login("run", BANK, "test1")
+
+    # Once worker-1 finishes without publishing, the abandoned context is invalidated
+    # and the next worker can log in immediately without waiting 300s.
+    assert store.release_unpublished_worker_logins("worker-1") == 1
+    assert not store.usable_for("w1-ctx", run_id="run", origin=BANK)
+    store.begin_account_login("run", BANK, "test1")
+    store.register("w2-ctx", origin=BANK, headers={"Authorization": "Bearer tok-2"})
+    store.finish_account_login("run", BANK, "test1", "w2-ctx", worker_run_id="worker-2")
+    assert store.usable_for("w2-ctx", run_id="run", origin=BANK)
+
+
+def test_release_unpublished_worker_logins_preserves_published_context():
+    store = AuthContextStore()
+    store.begin_account_login("run", BANK, "test1")
+    store.register("w1-ctx", origin=BANK, headers={"Authorization": "Bearer tok-1"})
+    store.finish_account_login("run", BANK, "test1", "w1-ctx", worker_run_id="worker-1")
+    _publish(store, "test1", "w1-ctx")
+
+    # Published contexts remain acquirable after the logging-in worker finishes.
+    assert store.release_unpublished_worker_logins("worker-1") == 0
+    assert store.acquire_account("run", BANK, "test1") == "w1-ctx"
+
+
+def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
+    from datetime import UTC, datetime
+    from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
+    from base_harness.tools.transactions import TransactionStore
+    from base_harness.types import ToolContext
+
+    store = AuthContextStore()
+    traffic = TransactionStore()
+    traffic.bind_worker("w1", "run", "intent-1")
+    store.begin_account_login("run", BANK, "test1")
+    store.register("w1-ctx", origin=BANK, headers={"Authorization": "Bearer tok-1"})
+    store.finish_account_login("run", BANK, "test1", "w1-ctx", worker_run_id="w1")
+
+    tx_id = "call_me_1"
+    proof_id = f"w1:{tx_id}"
+    store.inject("w1-ctx", BANK + "/api/users/me", {}, identity_proof_id=proof_id)
+    store.finish_identity_attempt("w1-ctx", proof_id, complete=True)
+    traffic.add(
+        "w1",
+        {
+            "transaction_id": tx_id,
+            "request": {
+                "method": "GET",
+                "url": BANK + "/api/users/me",
+                "auth_context_id": "w1-ctx",
+            },
+            "response": {
+                "status": 200,
+                "body": {
+                    "state": "captured",
+                    "truncated": False,
+                    "text": '{"id":"76867bce-074f-4ead-81bd-5473e6882a10"}',
+                },
+            },
+            "execution": {"sent_at": datetime.now(UTC).isoformat()},
+        },
+    )
+
+    tool = auth_context_handoff_tool(store, traffic)
+    ctx = ToolContext(run_id="w1", call_id="c1")
+    # Wrong invented label ("test1-r8") returns an actionable error without burning identity_ready.
+    bad = tool.handler(
+        {
+            "action": "publish",
+            "origin": BANK,
+            "account_id": "test1-r8",
+            "auth_context_id": "w1-ctx",
+            "transaction_id": tx_id,
+            "identity_field": "id",
+        },
+        ctx,
+    )
+    assert bad.is_error
+    assert "account_id='test1'" in bad.content
+
+    # Retrying with the real account_id and the same transaction_id succeeds immediately.
+    good = tool.handler(
+        {
+            "action": "publish",
+            "origin": BANK,
+            "account_id": "test1",
+            "auth_context_id": "w1-ctx",
+            "transaction_id": tx_id,
+            "identity_field": "id",
+        },
+        ctx,
+    )
+    assert not good.is_error
+    assert store.acquire_account("run", BANK, "test1") == "w1-ctx"
