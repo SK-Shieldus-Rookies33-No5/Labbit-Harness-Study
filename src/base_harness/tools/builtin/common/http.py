@@ -12,7 +12,8 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+import zlib
+from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from copy import copy
 from datetime import UTC, datetime
@@ -733,15 +734,121 @@ def _send_prepared(
             revoke_ticket(binding_ticket)
 
 
+# Raw (still encoded) bytes read past the decoded cap before the body is called truncated:
+# deflate can emit almost nothing per input byte, so the wire read is bounded too.
+_RAW_READ_SLACK = 65_536
+# Output bound of one decompression step, at every stage of a stacked encoding.
+_INFLATE_PIECE = 65_536
+_SUPPORTED_CODINGS = frozenset({"gzip", "x-gzip", "deflate"})
+_MAX_STACKED_CODINGS = 4
+
+
+class _BodyFull(Exception):
+    """The decoded body passed the cap."""
+
+
+class _Inflater:
+    """One bounded incremental decoder of a gzip or deflate layer."""
+
+    def __init__(self, coding: str) -> None:
+        self._gzip = coding != "deflate"
+        self._obj = zlib.decompressobj(zlib.MAX_WBITS | 16 if self._gzip else zlib.MAX_WBITS)
+        self._first = True
+
+    def pieces(self, data: bytes) -> Iterator[bytes]:
+        """The output of `data`, at most _INFLATE_PIECE bytes per piece; the rest of the input
+        waits in `unconsumed_tail` until the consumer has taken the piece."""
+        while data:
+            if self._obj.eof:
+                # The layer's stream has ended: bytes after it are dropped, never left to
+                # pile up in zlib's unused_data.
+                return
+            try:
+                piece = self._obj.decompress(data, _INFLATE_PIECE)
+            except zlib.error:
+                if self._gzip or not self._first:
+                    raise
+                # A raw deflate stream without the zlib header (as httpx accepts).
+                self._obj = zlib.decompressobj(-zlib.MAX_WBITS)
+                piece = self._obj.decompress(data, _INFLATE_PIECE)
+            self._first = False
+            data = self._obj.unconsumed_tail
+            if piece:
+                yield piece
+            elif not data:
+                break
+
+    def drain(self) -> Iterator[bytes]:
+        """What is still buffered once the input has ended, in bounded pieces."""
+        while True:
+            piece = self._obj.decompress(b"", _INFLATE_PIECE)
+            if not piece:
+                break
+            yield piece
+        rest = self._obj.flush()
+        if rest:
+            yield rest
+
+
 def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool]:
-    chunks: list[bytes] = []
-    size = 0
-    for chunk in response.iter_bytes():
-        chunks.append(chunk)
-        size += len(chunk)
-        if size > limit:
-            return b"".join(chunks)[:limit], True
-    return b"".join(chunks), False
+    """At most `limit` decoded body bytes, and whether the body was longer.
+
+    The limit holds before decompression: raw bytes are read with `iter_raw` and every layer
+    of the Content-Encoding (stacked ones too, e.g. "gzip, deflate", decoded in reverse order)
+    is inflated in pieces of at most _INFLATE_PIECE bytes that the next layer consumes before
+    more is decoded, so a small compressed response never expands past `limit` (plus one
+    piece) in memory. Encodings other than identity, gzip and deflate (which this client
+    neither advertises nor can decode) are a decoding error, as with httpx's own decoder."""
+    codings = [
+        coding.strip().lower()
+        for coding in response.headers.get_list("content-encoding", split_commas=True)
+        if coding.strip() and coding.strip().lower() != "identity"
+    ]
+    if response.is_stream_consumed:
+        # Already read in full before this point (a transport or hook read it): nothing is
+        # left to bound, only to cut.
+        content = response.content
+        return content[:limit], len(content) > limit
+    if not codings:
+        chunks: list[bytes] = []
+        size = 0
+        for chunk in response.iter_raw():
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                return b"".join(chunks)[:limit], True
+        return b"".join(chunks), False
+    if len(codings) > _MAX_STACKED_CODINGS or not set(codings) <= _SUPPORTED_CODINGS:
+        raise httpx.DecodingError(
+            f"unsupported content-encoding: {', '.join(codings)}", request=response.request
+        )
+    stages = [_Inflater(coding) for coding in reversed(codings)]
+    out = bytearray()
+
+    def emit(index: int, data: bytes) -> None:
+        if index == len(stages):
+            out.extend(data)
+            if len(out) > limit:
+                raise _BodyFull
+            return
+        for piece in stages[index].pieces(data):
+            emit(index + 1, piece)
+
+    raw_size = 0
+    try:
+        for chunk in response.iter_raw():
+            raw_size += len(chunk)
+            emit(0, chunk)
+            if raw_size > limit + _RAW_READ_SLACK:
+                return bytes(out[:limit]), True
+        for index, stage in enumerate(stages):
+            for piece in stage.drain():
+                emit(index + 1, piece)
+    except _BodyFull:
+        return bytes(out[:limit]), True
+    except zlib.error as exc:
+        raise httpx.DecodingError(str(exc), request=response.request) from exc
+    return bytes(out), False
 
 
 def _cookies_for_url(cookies: httpx.Cookies, url: str) -> httpx.Cookies:

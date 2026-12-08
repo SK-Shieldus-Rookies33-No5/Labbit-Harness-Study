@@ -24,7 +24,9 @@
     "api_verify_field_rule",
     "api_verify_rate_limit",
     "api_verify_response_fields",
-    "api_verify_lifecycle"
+    "api_verify_lifecycle",
+    "param_discover",
+    "param_discover_post"
   ],
   "skill_paths": [],
   "selection": {

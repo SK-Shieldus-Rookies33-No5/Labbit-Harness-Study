@@ -3444,6 +3444,11 @@ class Harness:
                 ),
                 xss_stored_flow_secrets=self._literal_secrets,
                 file_download_profile=self._config.file_download_profile,
+                param_discover_authorize_for=lambda http_spec: _param_discover_authorize(
+                    run_guard, http_spec
+                ),
+                param_discover_url_check=xss_http_get_check,
+                param_discover_secrets=self._literal_secrets,
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
@@ -3669,6 +3674,21 @@ def _xss_stored_flow_authorize(
 
     def authorize(method: str, url: str, worker_run_id: str) -> PolicyDecision:
         return guard.check(guarded, {"method": method, "url": url}, worker_run_id=worker_run_id)
+
+    return authorize
+
+
+def _param_discover_authorize(
+    guard: DefaultPolicyGuard, spec: ToolSpec
+) -> Callable[[str, str, str], PolicyDecision]:
+    """Spend one call of the real http_request / http_send grant for one discovery probe.
+
+    `spec` is the registry's own HTTP tool spec, so the guard applies exactly what it applies
+    to a direct call of that tool (scope, the intent-bound interactive grant and its spend):
+    a probe request carries no authority the worker's own grant does not."""
+
+    def authorize(method: str, url: str, worker_run_id: str) -> PolicyDecision:
+        return guard.check(spec, {"method": method, "url": url}, worker_run_id=worker_run_id)
 
     return authorize
 

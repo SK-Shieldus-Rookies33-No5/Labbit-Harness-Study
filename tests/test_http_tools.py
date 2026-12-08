@@ -580,3 +580,160 @@ def test_send_recorded_is_the_tool_send_path_and_names_its_producer() -> None:
     again = kit.call("http_request", call_id="tool", url="http://localhost/p?q=1")
     assert again.is_error and again.content.startswith("duplicate transaction_id in this run")
     assert len(seen) == sent
+
+
+# --------------------------------------------------------------------------- bounded decoding
+
+
+def _gzip_response(body: bytes, encoding: str = "gzip") -> httpx.Response:
+    import gzip as _gzip
+    import zlib as _zlib
+
+    encoded = {
+        "gzip": lambda data: _gzip.compress(data),
+        "deflate": lambda data: _zlib.compress(data),
+        "rawdeflate": lambda data: _zlib.compress(data)[2:-4],
+    }[encoding](body)
+    header = "deflate" if encoding == "rawdeflate" else encoding
+    return httpx.Response(200, headers={"Content-Encoding": header},
+                          stream=httpx.ByteStream(encoded),
+                          request=httpx.Request("GET", "http://t.test/"))
+
+
+def test_compressed_body_is_capped_before_it_is_decompressed() -> None:
+    import tracemalloc
+
+    from base_harness.tools.builtin.common.http import _read_capped
+
+    response = _gzip_response(b"\0" * 64_000_000)  # about 62 KiB on the wire
+    tracemalloc.start()
+    try:
+        body, truncated = _read_capped(response, 10_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert (len(body), truncated) == (10_000, True)
+    assert peak < 4_000_000, peak  # never near the 64 MB the body inflates to
+
+
+@pytest.mark.parametrize("encoding", ["gzip", "deflate", "rawdeflate"])
+def test_bounded_decoding_keeps_whole_bodies_intact(encoding: str) -> None:
+    from base_harness.tools.builtin.common.http import _read_capped
+
+    body = b"hello world " * 1000
+    assert _read_capped(_gzip_response(body, encoding), 20_000) == (body, False)
+    assert _read_capped(_gzip_response(body, encoding), 100) == (body[:100], True)
+
+
+def test_bounded_decoding_rejects_corrupt_and_unsupported_encodings() -> None:
+    from base_harness.tools.builtin.common.http import _read_capped
+
+    corrupt = httpx.Response(200, headers={"Content-Encoding": "gzip"},
+                             stream=httpx.ByteStream(b"not gzip at all"),
+                             request=httpx.Request("GET", "http://t.test/"))
+    with pytest.raises(httpx.DecodingError):
+        _read_capped(corrupt, 1000)
+    brotli = httpx.Response(200, headers={"Content-Encoding": "br"},
+                            stream=httpx.ByteStream(b"xx"),
+                            request=httpx.Request("GET", "http://t.test/"))
+    with pytest.raises(httpx.DecodingError):
+        _read_capped(brotli, 1000)
+
+
+def test_a_gzipped_response_over_the_cap_is_recorded_truncated() -> None:
+    import gzip as _gzip
+
+    from base_harness.tools.builtin.common.http import send_recorded
+
+    payload = _gzip.compress(b"a" * 5_000_000)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Encoding": "gzip",
+                                            "Content-Type": "text/plain"}, content=payload)
+
+    record = send_recorded(
+        {"url": "http://t.test/big", "method": "GET", "headers": {}}, None,
+        ToolContext("run", "gz1", timeout_s=5.0), store=TransactionStore(),
+        limits=ToolLimits(max_response_bytes=1000), transport=httpx.MockTransport(handler),
+        proxy=None, auth_store=None,
+    )
+    body = record["response"]["body"]
+    assert (body["bytes"], body["truncated"], body["text"]) == (1000, True, "a" * 1000)
+
+
+def _stacked(body: bytes) -> httpx.Response:
+    import gzip as _gzip
+    import zlib as _zlib
+
+    # "gzip, deflate": gzip was applied first, deflate on top of it.
+    encoded = _zlib.compress(_gzip.compress(body))
+    return httpx.Response(200, headers={"Content-Encoding": "gzip, deflate"},
+                          stream=httpx.ByteStream(encoded),
+                          request=httpx.Request("GET", "http://t.test/"))
+
+
+def test_stacked_gzip_deflate_is_decoded_in_reverse_order_and_bounded() -> None:
+    import tracemalloc
+
+    from base_harness.tools.builtin.common.http import _read_capped
+
+    body = b"stacked body " * 2_000
+    assert _read_capped(_stacked(body), 100_000) == (body, False)
+    assert _read_capped(_stacked(body), 50) == (body[:50], True)
+    response = _stacked(b"\0" * 64_000_000)
+    tracemalloc.start()
+    try:
+        decoded, truncated = _read_capped(response, 10_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert (len(decoded), truncated) == (10_000, True)
+    assert peak < 4_000_000, peak
+
+
+def test_stacked_encoding_through_send_recorded() -> None:
+    import gzip as _gzip
+    import zlib as _zlib
+
+    from base_harness.tools.builtin.common.http import send_recorded
+
+    payload = _zlib.compress(_gzip.compress(b"layered"))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Encoding": "gzip, deflate",
+                                            "Content-Type": "text/plain"}, content=payload)
+
+    record = send_recorded(
+        {"url": "http://t.test/s", "method": "GET", "headers": {}}, None,
+        ToolContext("run", "st1", timeout_s=5.0), store=TransactionStore(),
+        limits=ToolLimits(), transport=httpx.MockTransport(handler), proxy=None,
+        auth_store=None,
+    )
+    assert record["execution"]["error"] is None
+    assert record["response"]["body"]["text"] == "layered"
+
+
+def test_trailing_bytes_after_an_inner_stream_are_dropped_not_buffered() -> None:
+    import gzip as _gzip
+    import tracemalloc
+    import zlib as _zlib
+
+    from base_harness.tools.builtin.common.http import _read_capped
+
+    body = b"inner body " * 100
+    # "gzip, deflate": a gzip stream followed by 32 MB of trailing bytes, all deflated.
+    encoded = _zlib.compress(_gzip.compress(body) + b"\0" * 32_000_000)
+
+    def response() -> httpx.Response:
+        return httpx.Response(200, headers={"Content-Encoding": "gzip, deflate"},
+                              stream=httpx.ByteStream(encoded),
+                              request=httpx.Request("GET", "http://t.test/"))
+
+    tracemalloc.start()
+    try:
+        decoded = _read_capped(response(), 100_000)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert decoded == (body, False)
+    assert peak < 4_000_000, peak  # the trailing bytes never pile up in unused_data

@@ -48,6 +48,8 @@ from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
 from .common.http import ProxySource, http_tools
+from .common.param_discover import param_discover_tool
+from .common.param_discover_post import param_discover_post_tool
 from .common.request_budget import NetworkRequestBudget
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
@@ -130,6 +132,8 @@ __all__ = [
     "file_download_find_candidates_tool",
     "file_download_discover_urls_tool",
     "http_tools",
+    "param_discover_tool",
+    "param_discover_post_tool",
     "read_file_tool",
     "record_discovery_tool",
     "report_finding_tool",
@@ -220,6 +224,9 @@ def default_tools(
     sqli_binding: SqliVerifierBinding | None = None,
     verifier_requirements: VerifierRequirements | None = None,
     bola_read_attestation: bool = True,
+    param_discover_authorize_for: Callable[[ToolSpec], OracleAuthorize] | None = None,
+    param_discover_url_check: Callable[[str], bool] | None = None,
+    param_discover_secrets: Callable[[], Sequence[str]] | None = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     if sqli_binding is not None and sqli_binding.store is not store:
@@ -233,21 +240,44 @@ def default_tools(
     gates = verifier_requirements if verifier_requirements is not None else VerifierRequirements()
     download_plans = DownloadPlans()
     download_coverage = VerifiedDownloadSurfaces()
+    http_specs = http_tools(
+        store,
+        limits,
+        auth_store=auth_store,
+        transport=transport,
+        proxy=proxy,
+        network_budget=xss_network_budget,
+        bola_post_gate=bola_post_gate,
+        bola_read_gate=bola_read_gate,
+    )
+    # Hidden parameter discovery: only when the composition root supplies the guard check of
+    # the real http_request / http_send specs, so each probe spends one call of that grant.
+    discovery_specs: list[ToolSpec] = []
+    if param_discover_authorize_for is not None:
+        by_name = {spec.name: spec for spec in http_specs}
+        discovery_specs = [
+            param_discover_tool(
+                store, limits,
+                authorize=param_discover_authorize_for(by_name["http_request"]),
+                auth_store=auth_store, transport=transport, proxy=proxy,
+                network_budget=xss_network_budget, bola_read_gate=bola_read_gate,
+                url_check=param_discover_url_check, extra_secrets=param_discover_secrets,
+            ),
+            param_discover_post_tool(
+                store, limits,
+                authorize=param_discover_authorize_for(by_name["http_send"]),
+                auth_store=auth_store, transport=transport, proxy=proxy,
+                network_budget=xss_network_budget, bola_read_gate=bola_read_gate,
+                bola_post_gate=bola_post_gate, extra_secrets=param_discover_secrets,
+            ),
+        ]
     return [
         *([normal_flow_tool] if normal_flow_tool is not None else []),
         *([preview_sender_tool] if preview_sender_tool is not None else []),
         *([post_preview_sender_tool] if post_preview_sender_tool is not None else []),
         *discovery_seed_tools,
-        *http_tools(
-            store,
-            limits,
-            auth_store=auth_store,
-            transport=transport,
-            proxy=proxy,
-            network_budget=xss_network_budget,
-            bola_post_gate=bola_post_gate,
-            bola_read_gate=bola_read_gate,
-        ),
+        *http_specs,
+        *discovery_specs,
         xss_send_marker_post_tool(
             store, limits, auth_store=auth_store, transport=transport, proxy=proxy,
             network_budget=xss_network_budget,

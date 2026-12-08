@@ -264,28 +264,34 @@ def _header(headers: Any, name: str) -> str:
     return ""
 
 
-def resolve_baseline(
+@dataclass(frozen=True, slots=True)
+class _Exchange:
+    """A recorded real exchange: what every replay of a record starts from."""
+
+    call_id: str
+    owned: bool
+    record: Mapping[str, Any]
+    request: Mapping[str, Any]
+    response: Mapping[str, Any]
+    status: int
+    url: str
+    parts: Any
+    method: str
+
+
+def _recorded_exchange(
     store: TransactionStore,
     context: ToolContext,
-    arguments: Mapping[str, Any],
-    spec: Any,
-    *,
-    approval_url: str,
-    methods: Sequence[str] = ("GET",),
-) -> BaselineRequest | BaselineError:
-    """Turn `baseline_call_id` into the request the host may replay (design 5.3).
-
-    This worker's own record first, else a read-only reference to another worker's record of
-    the same run (masked, scope-checked by the store). Reads only: nothing is sent."""
-    call_id = str(arguments["baseline_call_id"])
-    target_param = str(arguments["target_param"])
-    location = str(arguments.get("location", "query"))
+    call_id: str,
+    source_worker_run_id: Any,
+) -> _Exchange | BaselineError:
+    """This worker's own record, else a read-only reference to another worker's record of the
+    same run (masked, scope-checked by the store), if it is a real exchange with a plain
+    HTTP(S) URL. Reads only."""
     record: Mapping[str, Any] | None = store.get(context.run_id, call_id)
     owned = record is not None
     if record is None:
-        record, reason = store.resolve_reference(
-            context.run_id, call_id, arguments.get("source_worker_run_id")
-        )
+        record, reason = store.resolve_reference(context.run_id, call_id, source_worker_run_id)
         if record is None:
             if reason.startswith("ambiguous"):
                 return BaselineError(BASELINE_AMBIGUOUS, reason)
@@ -310,6 +316,7 @@ def resolve_baseline(
             BASELINE_NOT_A_REAL_EXCHANGE,
             "the baseline must be a recorded request with a real HTTP response",
         )
+    assert isinstance(response, Mapping)
     url = request.get("url")
     parts = urlsplit(url) if isinstance(url, str) else None
     if (
@@ -323,23 +330,27 @@ def resolve_baseline(
         return BaselineError(
             BASELINE_NOT_A_REAL_EXCHANGE, "the baseline URL is not a plain HTTP(S) URL"
         )
-    method = str(request.get("method", "")).upper()
-    if method not in spec.methods or method not in methods:
-        allowed = "/".join(item for item in spec.methods if item in methods) or "no"
-        return BaselineError(
-            BASELINE_METHOD_UNSUPPORTED,
-            f"oracle kind {spec.kind} replays {allowed} requests only in this run",
-        )
-    if LOCATION_METHODS.get(location) != method:
-        return BaselineError(
-            BASELINE_LOCATION_MISMATCH,
-            f"location {location} is replayed from a recorded "
-            f"{LOCATION_METHODS.get(location, 'supported')} request; the baseline is a {method}",
-        )
-    if not in_approved_scope(approval_url, url):
-        return BaselineError(
-            BASELINE_OUT_OF_SCOPE, "the baseline request is outside the approved oracle scope"
-        )
+    assert isinstance(url, str)
+    return _Exchange(
+        call_id=call_id, owned=owned, record=record, request=request, response=response,
+        status=status, url=url, parts=parts, method=str(request.get("method", "")).upper(),
+    )
+
+
+def _location_mismatch(location: str, method: str) -> BaselineError | None:
+    if LOCATION_METHODS.get(location) == method:
+        return None
+    return BaselineError(
+        BASELINE_LOCATION_MISMATCH,
+        f"location {location} is replayed from a recorded "
+        f"{LOCATION_METHODS.get(location, 'supported')} request; the baseline is a {method}",
+    )
+
+
+def _recorded_fields(
+    request: Mapping[str, Any], location: str
+) -> tuple[tuple[tuple[str, str], ...], str, tuple[tuple[str, str], ...]] | BaselineError:
+    """The recorded query pairs, and for a body location the body Content-Type and fields."""
     raw_query = request.get("query")
     if not isinstance(raw_query, Sequence) or isinstance(raw_query, str) or not all(
         isinstance(item, Mapping)
@@ -362,6 +373,125 @@ def resolve_baseline(
         if isinstance(fields, BaselineError):
             return fields
         body_content_type, body = fields
+    return query, body_content_type, body
+
+
+def _baseline_request(
+    exchange: _Exchange,
+    context: ToolContext,
+    location: str,
+    query: tuple[tuple[str, str], ...],
+    body_content_type: str,
+    body: tuple[tuple[str, str], ...],
+) -> BaselineRequest:
+    request, parts = exchange.request, exchange.parts
+    headers = tuple(
+        (name, value)
+        for name in REPLAY_HEADERS
+        if (value := _header(request.get("headers"), name)) and MASK not in value
+    )
+    return BaselineRequest(
+        call_id=exchange.call_id,
+        owned=exchange.owned,
+        method=exchange.method,
+        scheme=parts.scheme.lower(),
+        host=parts.hostname.lower(),
+        port=int(_port(parts) or 0),
+        path=parts.path or "/",
+        query=query,
+        headers=headers,
+        status=exchange.status,
+        content_type=_header(exchange.response.get("headers"), "Content-Type"),
+        location=location,
+        body=body,
+        body_content_type=body_content_type,
+        auth_context_id=_text(request.get("auth_context_id")),
+        context_ref=_text(request.get("context_ref")),
+        context_scope=(
+            _context_scope(exchange.record, context)
+            if _text(request.get("auth_context_id")) else ""
+        ),
+    )
+
+
+def recorded_request(
+    store: TransactionStore,
+    context: ToolContext,
+    call_id: str,
+    source_worker_run_id: str | None,
+    *,
+    location: str,
+) -> BaselineRequest | BaselineError:
+    """The recorded request `call_id` reduced to what the host may replay, without the oracle's
+    method, approval-scope and target-parameter checks: a GET for `location` "query", a flat
+    JSON or form POST body for "json_body" / "form_body". Reads only: nothing is sent."""
+    resolved = recorded_request_and_record(
+        store, context, call_id, source_worker_run_id, location=location
+    )
+    return resolved if isinstance(resolved, BaselineError) else resolved[0]
+
+
+def recorded_request_and_record(
+    store: TransactionStore,
+    context: ToolContext,
+    call_id: str,
+    source_worker_run_id: str | None,
+    *,
+    location: str,
+) -> tuple[BaselineRequest, Mapping[str, Any]] | BaselineError:
+    """`recorded_request` and the record (own, or the masked reference copy) it was read from,
+    from one resolution."""
+    exchange = _recorded_exchange(store, context, call_id, source_worker_run_id)
+    if isinstance(exchange, BaselineError):
+        return exchange
+    mismatch = _location_mismatch(location, exchange.method)
+    if mismatch is not None:
+        return mismatch
+    fields = _recorded_fields(exchange.request, location)
+    if isinstance(fields, BaselineError):
+        return fields
+    return _baseline_request(exchange, context, location, *fields), exchange.record
+
+
+def resolve_baseline(
+    store: TransactionStore,
+    context: ToolContext,
+    arguments: Mapping[str, Any],
+    spec: Any,
+    *,
+    approval_url: str,
+    methods: Sequence[str] = ("GET",),
+) -> BaselineRequest | BaselineError:
+    """Turn `baseline_call_id` into the request the host may replay (design 5.3).
+
+    This worker's own record first, else a read-only reference to another worker's record of
+    the same run (masked, scope-checked by the store). Reads only: nothing is sent."""
+    call_id = str(arguments["baseline_call_id"])
+    target_param = str(arguments["target_param"])
+    location = str(arguments.get("location", "query"))
+    exchange = _recorded_exchange(
+        store, context, call_id, arguments.get("source_worker_run_id")
+    )
+    if isinstance(exchange, BaselineError):
+        return exchange
+    method = exchange.method
+    if method not in spec.methods or method not in methods:
+        allowed = "/".join(item for item in spec.methods if item in methods) or "no"
+        return BaselineError(
+            BASELINE_METHOD_UNSUPPORTED,
+            f"oracle kind {spec.kind} replays {allowed} requests only in this run",
+        )
+    mismatch = _location_mismatch(location, method)
+    if mismatch is not None:
+        return mismatch
+    if not in_approved_scope(approval_url, exchange.url):
+        return BaselineError(
+            BASELINE_OUT_OF_SCOPE, "the baseline request is outside the approved oracle scope"
+        )
+    fields = _recorded_fields(exchange.request, location)
+    if isinstance(fields, BaselineError):
+        return fields
+    query, body_content_type, body = fields
     where = "query" if location == "query" else "body"
     found = [value for name, value in (query if where == "query" else body)
              if name == target_param]
@@ -380,32 +510,7 @@ def resolve_baseline(
             BASELINE_BODY_UNSUPPORTED,
             "target_param must be a string member of the baseline JSON object",
         )
-    headers = tuple(
-        (name, value)
-        for name in REPLAY_HEADERS
-        if (value := _header(request.get("headers"), name)) and MASK not in value
-    )
-    return BaselineRequest(
-        call_id=call_id,
-        owned=owned,
-        method=method,
-        scheme=parts.scheme.lower(),
-        host=parts.hostname.lower(),
-        port=int(_port(parts) or 0),
-        path=parts.path or "/",
-        query=query,
-        headers=headers,
-        status=status,
-        content_type=_header(response.get("headers"), "Content-Type"),
-        location=location,
-        body=body,
-        body_content_type=body_content_type,
-        auth_context_id=_text(request.get("auth_context_id")),
-        context_ref=_text(request.get("context_ref")),
-        context_scope=(
-            _context_scope(record, context) if _text(request.get("auth_context_id")) else ""
-        ),
-    )
+    return _baseline_request(exchange, context, location, query, body_content_type, body)
 
 
 def _text(value: Any) -> str:

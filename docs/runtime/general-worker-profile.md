@@ -1,5 +1,5 @@
 # 범용 워커 프로필
-수정 일시: 2026-12-05 20:12 KST (UTC+09:00)
+수정 일시: 2026-12-08 10:55 KST (UTC+09:00)
 
 [`WorkerProfile.general()`](../../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
 
@@ -58,6 +58,22 @@ getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/a
 프로필 파일을 추가하거나 삭제한 결과는 다음 실행에 반영된다. 알 수 없는 ID, 중복 ID, 알 수 없는 필드, 잘못된 형식, 누락된 스킬, 중복된 정규화 경로, `skills/` 밖으로 나가는 심볼릭 링크는 오류가 된다. 누락된 스킬 오류에는 프로필 파일과 `skill_paths` 인덱스 및 경로가 포함된다.
 
 실제 예시는 [도구 정의](../../text_tools/compare_documents.json)와 [워커 프로필](../../profiles/workers/document_comparison.json)을 함께 본다. 기본 `line_diff`는 두 입력을 각각 최대 8,192자까지 받으며, 출력 상한을 따로 지정하지 않으면 전체 diff를 다음 모델 호출의 **입력**으로 보낸다. 컨텍스트가 부족하면 제공자의 오류를 반환하며 자동으로 축약하지 않는다. 공용 도구의 기본 상한과 명시적 출력 제한은 [실행 한도](execution-limits.md)를 따른다.
+
+## 숨은 파라미터 탐색 도구 `param_discover` / `param_discover_post`
+
+`general` 프로필의 `allowed_tools`에 두 도구가 있다. 하네스(`Harness`의 실행 레지스트리)가 `default_tools(param_discover_authorize_for=...)`로 인가 훅을 넘긴 레지스트리에서만 등록되고, 다른 레지스트리와 다른 프로필(`pentest_oracle`, `bola_idor`, `xss_proof` 등)에는 나타나지 않는다. 플래너 지시문은 바꾸지 않았다. 사용 안내는 각 도구 설명(`prompts/tools/param_discover*/description.md`)에만 있다.
+
+| 누가 | 무엇을 하는가 |
+|---|---|
+| 워커 | 기록된 기준 요청의 호출 ID(`baseline_transaction_id`)만 넘긴다. 다른 워커의 기록이면 `source_worker_run_id`, 인증 맥락으로 보낸 기록이면 같은 `auth_context_id`를 함께 준다. URL·헤더·값은 넘기지 않는다 |
+| 도구(호스트) | 기준 요청을 다시 보내 스스로 변하는 부분을 학습하고, 무작위 이름 대조 요청을 보낸 뒤 후보 이름을 묶음으로 보내 이분 탐색으로 반응한 이름을 분리한다. 후보는 호출자 이름, 기준 응답 JSON 키에서 유도한 이름, 고정된 공개 범용 단어 목록(`param_wordlist.json`, 출처와 SHA-256 기록) 순서다 |
+| Policy Guard | 요청 한 건마다 레지스트리의 실제 `http_request`(GET) 또는 `http_send`(POST) 사양으로 검사·소비한다. 따라서 `max_calls`는 실제로 나간 요청 수와 같고, 새 승인 도구 이름이나 권한 게이트 변경은 없다 |
+| 트랜잭션 저장소 | 모든 요청은 `send_recorded`로 이 워커의 기록에 남는다(`producer_call_id`는 탐색 호출 ID). 확인된 이름마다 그 이름 하나만 더한 요청이 `clean_transaction_id`로 남는다. 질의 파라미터와 본문 필드의 기록은 `sqlmap_sqli_scan`·`pentest_oracle`의 기준 요청으로 쓸 수 있고(다른 워커는 출력의 `worker_run_id`를 `source_worker_run_id`로 넘긴다), 헤더 결과(`usable_as_oracle_baseline: false`)는 오라클 기준 요청이 아니다 |
+| 검토자 | 도구 출력은 관찰이며 판정이 아니다. 반응한 파라미터는 취약점이 아니고 `report_finding` 근거로 단독 사용하지 않는다 |
+
+승인을 소비하지 않은 요청은 보내지 않는다. 요청 단위 승인이 없는 실행에서는 아무것도 보내지 않고 `PARAM_DISCOVER_GRANT_REQUIRED`를 반환한다. 범위 검사와 승인 검사는 HTTP 클라이언트가 실제로 보내는 정규화된 URL(점 세그먼트 해석 후)을 기준으로 한다. 경로를 바꾸는 라우팅 헤더(`X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host` 등)는 기본으로 보내지 않는다. 반응한 이름을 확정하기 전에 기준 요청(엄격 모드에서는 무작위 이름 하나를 붙인 대조 요청)을 다시 보낸다. 엔드포인트 자체가 바뀌었으면(요청 제한, 세션 만료, 내용 변경) `BASELINE_BLOCKED` 또는 `BASELINE_DRIFT`로 멈추고 그 뒤로는 아무것도 확정하지 않는다.
+
+`param_discover_post`는 요청마다 기준 POST를 되풀이하므로 반복해도 안전하다고 판단한 기준 요청에만 쓴다. 호출에 `repeat_safe: true`가 있어야 하고 기록된 기준 응답이 400 미만이어야 한다. 결과를 모르는 POST(시간 초과, 응답 없음)가 나오면 즉시 멈추고 다시 보내지 않는다. 권한 관련 키(`role`, `admin`, `permissions` 등)는 `include_privilege_keys: true`일 때만 보내며, 반응해도 `privilege_field`·`REVIEW`로만 표시한다. 실제 제공자 모델과 실제 대상에서의 동작, 플래너가 안내 없이 이 도구를 고르는지는 검증하지 않았다.
 
 ## BOLA/IDOR 전용 프로필
 
