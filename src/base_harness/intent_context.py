@@ -1789,17 +1789,13 @@ class IntentContextStore:
             return len(self._entries)
 
     def _check_epoch(self, epoch: ExclusionEpoch) -> None:
-        """Caller holds the lock. Refuses an epoch that is not monotone with respect to the
-        store's highest observed epoch: a component (context IDs, secrets) that moved backwards,
-        including an incomparable pair, or a strict advance of the stored epoch over it."""
+        """Caller holds the lock. Accepts only the stored highest epoch or a strict monotone
+        advance from it (non-decreasing counts and one-way completeness True -> False)."""
         top = self._max_epoch
         if top is None:
             return
-        if (
-            epoch.context_ids < top.context_ids or epoch.secrets < top.secrets
-            or top.advanced_from(epoch)
-        ):
-            # A state older than one the store already met is stale (section 3.4).
+        if epoch != top and not epoch.advanced_from(top):
+            # Any rollback or incomparable epoch (including completeness False -> True) is stale.
             raise LineageFault(SnapshotFault.EXCLUSION)
 
     @staticmethod

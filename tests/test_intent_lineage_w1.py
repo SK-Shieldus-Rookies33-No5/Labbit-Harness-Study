@@ -2152,6 +2152,42 @@ def test_review_r2_f3_populated_store_refuses_incomparable_and_stale_epochs():
                                _epoch_state(3, 1, complete=False)) == 1
 
 
+def test_review_r3_f3_rejects_completeness_rollback_with_count_increase():
+    def _stale(fn):
+        with pytest.raises(LineageFault) as exc:
+            fn()
+        assert exc.value.fault is SnapshotFault.EXCLUSION
+
+    incomplete = ExclusionState(
+        RUN, ExclusionEpoch(1, 0, False), frozenset({"ctx-0"}), lambda _text: None,
+    )
+    mixed_rollback = ExclusionState(
+        RUN, ExclusionEpoch(2, 0, True), frozenset({"ctx-0", "ctx-1"}), lambda _text: False,
+    )
+    assert not mixed_rollback.epoch.advanced_from(incomplete.epoch)
+    assert not incomplete.epoch.advanced_from(mixed_rollback.epoch)
+
+    accounts = AccountStates(
+        RUN, 8, (ic.AccountStateRow(fx.ORIGIN, "alice", "lease_fresh"),), 1, 0,
+    )
+    s_issue = IntentContextStore(RUN, POLICY_1, True)
+    issued = s_issue.issue_round_input(for_round=8, exclusion=incomplete, accounts=accounts)
+    assert issued.accounts is not None and issued.accounts.rows == ()
+    _stale(lambda: s_issue.issue_round_input(for_round=8, exclusion=mixed_rollback,
+                                             accounts=accounts))
+    assert len(s_issue) == 0
+
+    s_sealed = IntentContextStore(RUN, POLICY_1, True)
+    s_sealed.issue_round_input(for_round=8, exclusion=incomplete, accounts=accounts)
+    _stale(lambda: s_sealed.append_sealed((), mixed_rollback.epoch))
+    assert len(s_sealed) == 0
+
+    s_proj = IntentContextStore(RUN, POLICY_1, True)
+    s_proj.issue_round_input(for_round=8, exclusion=incomplete, accounts=accounts)
+    _stale(lambda: ic.append_projected(s_proj, (), mixed_rollback))
+    assert len(s_proj) == 0
+
+
 def test_review_r2_f12_g1_rejection_reports_the_received_decision_index():
     ops, journal = fx.FakeLineageOps(), _round6_journal()
     host = fx.FakeLineageHost()
