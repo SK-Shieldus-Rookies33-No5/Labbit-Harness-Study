@@ -1,11 +1,19 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-09 03:01 KST (UTC+09:00)
+수정 일시: 2026-12-09 07:00 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-09 (Iter5 F6) intent-lineage 결정 재시도 문장의 위치 표기 `intents[N]`
+
+근거: Mythos 5.2 아침 준비 감사 F6. 실행 `9f3928dc` R24에서 재시도 문장의 `"intent #2"`를 받은 모델이 `intents[1]`을 고쳤다. 표기만 바꾸며 모델이 쓴 ID나 값을 문장에 넣지 않는 규칙(zero-echo)은 그대로다. lineage 모드에서만 나가는 문장이라 레거시 바이트는 그대로다(I1). 이 기록 작성 시점(12월 9일 07:00)에 병렬 슬라이스가 구현 중이며, 실제 제공자 모델의 반응은 검증하지 않았다. 수정 기록은 [RFC 수정 기록](../docs/engineering/intent-context-lineage-amendments.md) Iteration 5 절에 있다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| 결정 재시도 문장(코드, `planner/iterative.py` `_lineage_id_errors`) | 위치 표기 `intent #{index}`를 `intents[{index}]`로 바꾼다. 자기 ID 오류, `depends_on[...]:id_malformed`, `prior_intent_refs rejected for ...` 줄이 모두 해당한다. 같은 파일의 다른 lineage 오류 문장은 이미 `intents[<i>]`를 쓴다 | `#N`은 1부터 세는 번호로 읽힐 수 있다. 0부터 세는 배열 위치임을 결정 JSON의 키 이름과 같은 표기로 드러낸다 |
 
 ## 2026-12-09 (Iter2/Iter3) intent-lineage 접힌 `findings`·`prior_decisions` 읽는 법
 

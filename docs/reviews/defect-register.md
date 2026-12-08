@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-09 03:01 KST (UTC+09:00)
+수정 일시: 2026-12-09 08:08 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -328,6 +328,28 @@
 - **수정:** 지침 `findings` 항목에 한 문장을 더했다. RFC v6 사본([docs/engineering/intent-context-lineage-rfc-v6.md](../engineering/intent-context-lineage-rfc-v6.md))과 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md)을 저장소에 넣고, 측정 기록과 정정을 수정 기록에 남겼다. [프롬프트 변경 기록](../../prompts/CHANGELOG.md)에 누락된 Iter2 항목과 Iter3 문장을 적었다.
 - **검증 명령·환경:** 작업 트리(`371e601` + 미커밋 Iteration 3 병렬 슬라이스 변경), `uv run pytest -q tests/test_intent_lineage_w2b.py tests/test_intent_lineage_integration.py -k "b7 or compaction"`. 결과: 종료 코드 0, 선택된 9개 통과. 처음 쓴 281자 문장에서는 `test_assembled_run_iterative_compaction_reduces_the_model_visible_request`가 실패했다(지침 원본으로 되돌리면 통과). 더한 글자 수 약 213–299자 구간에서만 실패하고 212자 이하·300자 이상은 통과해, 문장을 204자로 줄였다. 이 테스트는 플래너 창 19,200 토큰에 맞춘 길이 민감 테스트이며 여유가 약 8자뿐이다. `git diff --check` 통과, RFC 사본에 절대 홈 경로·비공개 호스트 이름 없음(`grep`).
 - **미검증 범위:** 새 문장에 대한 실제 제공자 모델의 반응, 캐시 경계 탐침(S1 0단계)과 실제 실행 재측정, S2·S3 구현의 검증. 전체 테스트 스위트는 실행하지 않았다(작업 지시).
+
+### 12월 9일 — `intent_lineage` R10 `id_excluded` 중단 (`5ce5989c`) 및 Iter1 수정 (`e586a0a`)
+
+- **증상:** 실행 `5ce5989c`(`bank-full-checklist-basalt-qwen4-intent-lineage`)에서 R4·R6·R9의 결정이 `producer_not_clean`으로 세 번 거부됐다(public_events seq 424, 724, 1149). R10에서는 재시도 문장이 `intent #0: id_excluded`뿐이라 모델이 같은 거부를 세 번 반복했고 실행이 `planner_error`로 끝났다(seq 1294–1296).
+- **원인:** (1) `sqlmap` 결과가 원본 HAR의 증명 여부와 관계없이 항상 `coverage_incomplete`로 표시됐다. (2) 카드의 공개 자격과 품질 신호가 하나로 묶여, 일부 도구 호출 오류만으로 생산자 전체가 `not_clean`이 되어 참조할 수 없었다(`producer_not_clean`). (3) `prior_decisions[].intent_ids`가 제외된 ID를 걸러내지 않고 플래너에 다시 보였다. (4) 자기 ID·라벨 검사의 진입점이 흩어져 있었다. 재시도 문장은 위치와 코드만 알려 모델이 무엇을 고칠지 알 수 없었다.
+- **수정(`e586a0a`, Astra R7 반영):** `sqlmap`은 원본 HAR에서 비밀을 먼저 등록해 증명하고 그 캡처를 `pre_attested`로 표시하며, 증명하지 못한 이유만 `CoverageGap`으로 남긴다. 카드의 `vis`(공개 자격)와 `clean`(품질 신호)을 분리했다. 제외 검사를 `ExclusionState.excluded_identifier`로 모으고 `prior_decisions[].intent_ids`에도 적용했다. 재시도 문장에 고정 안내 문장을 붙이고, 모든 자기 ID가 `id_excluded`인 결정이 두 번 연속 거부되면 `LineageFault(exclusion)`로 멈춘다. 상세는 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 1 절과 [프롬프트 변경 기록](../../prompts/CHANGELOG.md) 12월 8일 Iter1 절에 있다.
+- **확인 범위:** Mythos 5.2 아침 준비 감사(저장소 밖)가 이후 실제 실행 6건(합계 220라운드)에서 `id_excluded` 거부 0건을 보고했다. 이 항목을 쓴 작업에서는 실행 DB를 다시 읽지 않았다. **6건 모두 로그인하지 못한 인증 없는 실행이며 정산은 `incomplete`였다.** 따라서 0건은 계정 별칭·인증 컨텍스트 이름·자격 증명 값이 ID에 섞일 수 있는 상황(세션이 있는 실행)을 거치지 않은 결과다.
+- **미검증 범위:** 인증된 실제 실행에서의 ID 제외(인증 컨텍스트 이름·자격 증명 값), `pinned_facts.accounts`·`auth_context_handoff` 경로. 아래 HAR 하드닝 항목의 F8과 같다.
+
+### 12월 9일 — `sqlmap.py` HAR 하드닝 (Iter4 `34339ff` + Iter5 F1–F4, Astra Iter5 R1·R2, Mythos R3) 및 잔여 미검증 범위
+
+- **증상과 원인:** `sqlmap`이 쓴 HAR은 외부 도구 산출물이라 형식을 믿을 수 없다. 사전이 아닌 `request`·`response` 구간, 범위를 넘는 JSON 수(`1e400`), 비유한 값이 들어오면 비밀 수집·가림·쓰기 단계가 예외로 끝나거나, 읽지 못한 구간에 든 자격 증명이 다른 곳에 반사된 사본을 가리지 못할 수 있었다(Astra Iter4 R2 #1).
+- **수정(Iteration 4, `34339ff`, Astra R4 APPROVE):** 형식 오류 구간은 `{}`로 덮어쓰고 응답을 내보내지 않는다. 그 구간의 텍스트는 `_malformed_section_secrets`가 읽어 자격 증명을 가림 목록에 넣는다. `OverflowError`를 잡고, 비유한 값은 걸러 `allow_nan=False`로 쓴다. 증명(`_attestable_entry`)은 형식 오류 HAR을 증명하지 않는 쪽으로 그대로 둔다.
+- **검토 경과(Iteration 5, 기준 `34339ff`, 미커밋):** 모두 저장소 밖 기록이다.
+  1. **Mythos 5.2 아침 준비 감사(F1–F9):** F1 증명이 문자열이 아닌 필드를 받음, F2 사전이 아닌 목록 항목을 수집하지 않음, F3 짧은 값·불리언이 가림 목록에 들어감, F4 남은 예외 지점, F6 재시도 문장의 `intent #N` 표기, F7 예산 한도로 멈춘 생산자, F8 인증된 실제 실행 없음, F9 캐시 탐침의 양성 대조·400 처리·`NO_USAGE` 종료 코드. F5는 이 항목의 범위 밖이다.
+  2. **Astra Iter5 R1(4건):** #1 `name`·`value`가 문자열이 아닌 필드가 Python repr로 수집되고 산출물에 가려지지 않은 채 남음, #2 형식 오류 최상위 `log`/`entries`가 그대로 공개됨, #3 `_techniques`가 `data=None`·정수·불리언에서 `TypeError`로 `_run_scan`을 끝냄, #4 탐침 오류 본문에서 JSON 이스케이프된 키가 가려지지 않음.
+  3. **Astra Iter5 R2:** R1 반영 후 #1 회귀 하나. 목록이 아닌 쿠키 사상(`{"name": "account", "sid": "..."}`)에서 예약어 `"name"`·`"value"`를 필드 객체로만 읽어 다른 쿠키 값을 놓쳤다. 수정 후 1,184개 통과(Astra 보고).
+  4. **Mythos 5.2 3·4·5차 검토(R3-1..R3-4, R4 P1+2 P2 → R5 `APPROVE`):** R3-1 `_attestable_entry`·`_sanitize_har`가 함께 쓰는 닫힌 HAR 1.2 필드 허용 목록(`_is_valid_har_field`), R3-2 떨어뜨린 항목의 재귀적 스칼라 잎 수집기(`_dropped_leaf_secrets`, HAR 메타데이터 속성·Python repr 제외), R3-3 240-shape 시드 잎 부재 속성 테스트, R3-4 문서 동기화. 4차 검토에서 발견된 키 기반 인증 스킴(`Basic`/`Token`/`ApiKey`/`Negotiate`/`Proxy-Authorization`) 누락, `_FIELD_LABELS` 값 필터링 및 쉼표/공백 페어 절삭, `_TEXT_PAIR` 2차 시간 정규식(64 KB 6.5 s → 3 ms)을 모두 수정해 5차 검토 `APPROVE`를 받았다.
+- **수정(Iteration 5):** `sqlmap.py`는 위 F1–F4·R1 #1–#3·R2 #1·R3-1..R3-3·R4 P1+2 P2를 반영한다(`_is_valid_har_field` 공유 HAR 1.2 허용 목록, `_dropped_leaf_secrets` 키 보존·메타데이터 제외 재귀 수집기, 선형 `_TEXT_PAIR`, 형식 오류 `log`/`entries` 빈 컨테이너 치환, `_techniques` 목록 `data` 검사, 240-shape + 120-shape 시드 잎 부재 속성 테스트). `script/probe_prompt_cache.py`는 `V_POS` 양성 대조, 모양별 HTTP 400·422, `NO_USAGE` 종료 코드 3, 자르기 전 `_secret_pattern` 가림을 더했다(F9, R1 #4). `planner/iterative.py`는 재시도 문장을 `intents[<i>]`로 바꿔 RFC v6 §5.4 a′·e행을 덮어쓴다(F6). 행별 상세는 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 5 절에 있다.
+- **검증 명령·환경:** Iteration 4는 커밋 `34339ff`의 `tests/test_sqlmap_characterization.py`와 Astra R4 검토가 근거다. Iteration 5는 Mythos 5.2 Round 5 `APPROVE` 기준 관련 테스트 16개 파일 `pytest` **1,300개 통과, 3개 건너뜀**(119.81 s), 수정 `.py` 9개 `ruff check` 오류 0건, `git diff --check` 통과, 60,000-case 퍼즈 예외 0건, 5,842-case 무작위 누출 탐색 누출 0건, 실제 `sqlmap 1.10.11.91#dev` 루프백 연기 시험(`pre_attested` 유지, 누출 0건)이 근거다.
+- **미검증 범위(Iteration 5):** 전체 저장소 테스트 스위트, 인증된 실제 스캔(아래 F8), `V_POS`를 더한 탐침의 실제 제공자 실행(모의 HTTP 클라이언트로만 확인), F6 문장에 대한 실제 제공자 모델의 반응. 연기 시험은 형식이 올바른 실제 HAR 경로만 거치며 형식 오류 HAR은 테스트 입력으로만 확인했다.
+- **남은 항목(다음 스프린트):** F7 예산 한도로 멈춘 생산자 처리. F8 인증된 실제 실행: 지금까지의 실제 실행은 모두 로그인 전에 실패해(`browser_login`이 `page_navigation`에서 22 ms, 샌드박스 프록시 CA를 Chromium이 거부) 인증된 `pre_attested` sqlmap HAR을 실제로 만든 적이 없다. `sqlmap.py` 모듈 분할도 다음 스프린트로 미뤘다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

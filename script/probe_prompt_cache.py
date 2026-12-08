@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Synthetic prompt-cache probe for Responses-API providers (Mythos Iter3 S1 Step 0).
 
-Five request shapes, each sent as two requests (req1 = P + T1, req2 = P + T2) back to back:
+Six request shapes, each sent as two requests (req1 = P + T1, req2 = P + T2) back to back:
 
+- V_POS  positive control: req2 repeats req1 exactly (P + T1 twice, V0 wire shape); any
+         provider whose cache the probe can observe must report PREFIX_HIT here, otherwise
+         the COLD/SYSTEM_ONLY verdicts of the other variants are inconclusive
 - V0  one user item, one string "P + T"                        (today's wire shape, baseline)
 - V1  one user item, content: [input_text P, input_text T]     (content-part boundary)
 - V2  two user items, P then T                                 (input-item boundary)
@@ -23,7 +26,12 @@ Verdict per variant (token shares are estimated from the character shares of req
 - PREFIX_HIT   req2_cached >= system_est + 0.5 * prefix_est  (the stable user prefix was reused)
 - SYSTEM_ONLY  req2_cached >= 0.5 * system_est                (only the system prefix was reused)
 - COLD         below that
-- NO_USAGE / ERROR  no cached_tokens counter / the request failed
+- NO_USAGE     no cached_tokens counter in the response
+- HTTP_400 / HTTP_422  the provider rejected this variant's request (an unsupported content
+               shape or parameter); recorded for this variant only, later variants still run
+- ERROR        the request failed (transport, 5xx, non-JSON body), or an auth, billing, model
+               or quota error (401, 403, 404, 429) that stops the run: later variants are
+               recorded as ERROR with a "skipped:" note and are not sent
 
 prefix_est is the share of P (for V4: P, the old end of the grown ledger).
 
@@ -34,13 +42,16 @@ Usage:
     uv run python script/probe_prompt_cache.py \
         --provider-file providers/basalt-qwen4.json --variants V0,V1,V2 --json
 
-Exit codes: 0 all requested variants measured (or dry-run valid), 1 a request failed,
-2 bad arguments, provider file or payload validation.
+Exit codes: 0 every requested variant measured (or dry-run valid), 1 a request failed or was
+rejected (ERROR, HTTP_400, HTTP_422), 2 bad arguments, provider file or payload validation,
+3 every request answered but at least one variant had no cached_tokens counter (NO_USAGE).
+A run with both a failure and NO_USAGE exits 1.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -57,7 +68,8 @@ import httpx
 from base_harness.config import ModelConfig, parse_model_config, validate_prompt_cache_key
 from base_harness.errors import ConfigError
 
-VARIANTS: tuple[str, ...] = ("V0", "V1", "V2", "V3", "V4")
+POSITIVE_CONTROL = "V_POS"
+VARIANTS: tuple[str, ...] = (POSITIVE_CONTROL, "V0", "V1", "V2", "V3", "V4")
 V4_SHAPES = ("parts", "items")
 
 # Approximate sizes (about 4 characters per token for the English-like filler below).
@@ -142,6 +154,8 @@ def user_segments(variant: str, texts: ProbeTexts, request: int) -> list[str]:
     """The user text of request 1 or 2, split at the variant's cache boundaries."""
     if request not in (1, 2):
         raise ValueError("request must be 1 or 2")
+    if variant == POSITIVE_CONTROL:
+        return [texts.prefix + texts.tail1]  # req2 repeats req1 byte for byte
     tail = texts.tail1 if request == 1 else texts.tail2
     if variant in {"V0", "V3"}:
         return [texts.prefix + tail]
@@ -156,6 +170,8 @@ def user_segments(variant: str, texts: ProbeTexts, request: int) -> list[str]:
 
 def expected_user_text(variant: str, texts: ProbeTexts, request: int) -> str:
     """The V0-equivalent single string every shape must concatenate to."""
+    if variant == POSITIVE_CONTROL:
+        return texts.prefix + texts.tail1
     tail = texts.tail1 if request == 1 else texts.tail2
     if variant == "V4" and request == 2:
         return texts.prefix + texts.growth + tail
@@ -237,7 +253,7 @@ def validate_payload(
         wire = json.dumps(payload, ensure_ascii=False)
     except (TypeError, ValueError) as exc:
         return [f"{where}: not JSON serializable: {exc}"]
-    if any(secret and secret in wire for secret in secrets):
+    if any(secret and _secret_pattern(secret).search(wire) for secret in secrets):
         problems.append(f"{where}: payload contains a secret value")
     items = payload.get("input")
     if not isinstance(items, list) or not items:
@@ -331,24 +347,71 @@ def judge(result: VariantResult, texts: ProbeTexts) -> VariantResult:
         result.verdict = "SYSTEM_ONLY"
     else:
         result.verdict = "COLD"
+    if result.variant == POSITIVE_CONTROL and result.verdict != "PREFIX_HIT":
+        result.notes.append(
+            "positive control missed: an exact repeat of req1 did not reuse the user prefix, so "
+            "COLD/SYSTEM_ONLY verdicts of the other variants are inconclusive"
+        )
     return result
 
 
 class ProbeHTTPError(Exception):
-    def __init__(self, message: str, *, fatal: bool) -> None:
+    def __init__(self, message: str, *, fatal: bool, status: int | None = None) -> None:
         super().__init__(message)
         self.fatal = fatal
+        self.status = status
+
+
+# The two-character JSON escapes (RFC 8259 section 7) by the character they stand for.
+_JSON_SHORT_ESCAPES = {
+    '"': '\\"', "\\": "\\\\", "/": "\\/",
+    "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t",
+}  # fmt: skip
+
+
+def _hex4(code: int) -> str:
+    """A pattern for ``\\uXXXX``: JSON allows either case in the hex digits."""
+    return "\\\\u" + "".join(f"[{d}{d.upper()}]" if d.isalpha() else d for d in f"{code:04x}")
+
+
+@functools.lru_cache(maxsize=8)
+def _secret_pattern(secret: str) -> re.Pattern[str]:
+    """Match a secret written raw or in any JSON string encoding.
+
+    Each character may appear raw, as its two-character escape (``\\"``, ``\\\\``, ``\\/``, ...),
+    or as a ``\\uXXXX`` escape in either case (a UTF-16 surrogate pair beyond the BMP). That covers
+    Python's ``json.dumps`` with or without ``ensure_ascii``, serializers that escape ``/`` or
+    ``<>&`` (PHP, Go), any mix of them, and a JSON body that is cut short or malformed, because
+    the match needs no parse and no balanced quotes (Astra Iter5 R1 P2).
+    """
+    parts: list[str] = []
+    for char in secret:
+        forms = [re.escape(char)]
+        if char in _JSON_SHORT_ESCAPES:
+            forms.append(re.escape(_JSON_SHORT_ESCAPES[char]))
+        code = ord(char)
+        if code > 0xFFFF:
+            high, low = divmod(code - 0x10000, 0x400)
+            forms.append(_hex4(0xD800 + high) + _hex4(0xDC00 + low))
+        else:
+            forms.append(_hex4(code))
+        parts.append("(?:" + "|".join(forms) + ")")
+    return re.compile("".join(parts))
 
 
 def redact(text: str, secrets: Sequence[str]) -> str:
-    """Replace every whole occurrence of a secret.
+    """Replace every whole occurrence of a secret, raw or JSON-escaped.
+
+    A provider that echoes the key inside a JSON error body writes it escaped (``\\"`` for a
+    quote, ``\\\\`` for a backslash, ``\\u00e9`` for a non-ASCII character); replacing only the raw
+    form would leave that encoding, which decodes back to the key, in the output.
 
     Apply it to complete text before any truncation: a cut that splits a secret leaves a prefix
     that no longer matches and would escape redaction.
     """
     for secret in secrets:
         if secret:
-            text = text.replace(secret, "[REDACTED]")
+            text = _secret_pattern(secret).sub("[REDACTED]", text)
     return text
 
 
@@ -392,8 +455,12 @@ def responses_url(base_url: str) -> str:
     return base_url.rstrip("/") + "/responses"
 
 
-# Client errors that will repeat for every later request (auth, billing, bad model, bad shape).
-_FATAL_STATUS = frozenset({400, 401, 403, 404, 429})
+# Client errors that will repeat for every later request (auth, billing, bad model, quota).
+_FATAL_STATUS = frozenset({401, 403, 404, 429})
+# Client errors about one request's shape or parameter (V1 content parts, V3 prompt_cache_key):
+# recorded for that variant only, so one unsupported shape cannot hide the others.
+_VARIANT_LOCAL_STATUS = frozenset({400, 422})
+MEASURED_VERDICTS = frozenset({"PREFIX_HIT", "SYSTEM_ONLY", "COLD"})
 
 
 def post_response(
@@ -413,10 +480,13 @@ def post_response(
             redact(f"transport error: {type(exc).__name__}: {exc}", secrets), fatal=False
         ) from None
     if response.status_code >= 400:
-        # Redact the whole body first, then cut the preview (Astra Iter4 finding 5).
+        # Redact the whole body first, then cut the preview (Astra Iter4 finding 5); redact
+        # matches JSON-escaped echoes too, also in a truncated body (Astra Iter5 R1 P2).
         text = redact(response.text, secrets)[:HTTP_ERROR_PREVIEW]
         raise ProbeHTTPError(
-            f"HTTP {response.status_code}: {text}", fatal=response.status_code in _FATAL_STATUS
+            f"HTTP {response.status_code}: {text}",
+            fatal=response.status_code in _FATAL_STATUS,
+            status=response.status_code,
         )
     try:
         body = response.json()
@@ -453,12 +523,34 @@ def run_variant(
     return judge(result, texts)
 
 
+def failure_result(variant: str, exc: ProbeHTTPError, secrets: Sequence[str]) -> VariantResult:
+    """The result of a variant whose request failed; the note is the redacted error preview."""
+    message = redact(str(exc), secrets)
+    if exc.status in _VARIANT_LOCAL_STATUS:
+        return VariantResult(
+            variant,
+            verdict=f"HTTP_{exc.status}",
+            notes=[message, "rejected for this variant only; later variants still run"],
+        )
+    return VariantResult(variant, verdict="ERROR", notes=[message])
+
+
+def exit_code(results: Sequence[VariantResult]) -> int:
+    """0 every variant measured, 1 any request failed or was rejected, 3 only NO_USAGE."""
+    verdicts = {result.verdict for result in results}
+    if verdicts - MEASURED_VERDICTS - {"NO_USAGE"}:
+        return 1
+    if "NO_USAGE" in verdicts:
+        return 3
+    return 0
+
+
 def new_salt() -> str:
     return uuid.uuid4().hex[:16]
 
 
 def variant_salt(run_salt: str, variant: str) -> str:
-    return f"{run_salt}-{variant.lower()}"
+    return f"{run_salt}-{variant.lower().replace('_', '-')}"
 
 
 def parse_variants(value: str) -> list[str]:
@@ -502,7 +594,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider-file", required=True, help="provider-1 JSON file")
     parser.add_argument(
-        "--variants", type=parse_variants, default=list(VARIANTS), help="e.g. V0,V1,V2,V3,V4"
+        "--variants", type=parse_variants, default=list(VARIANTS), help="e.g. V_POS,V0,V1,V3"
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="build and validate every payload; no network"
@@ -621,7 +713,6 @@ def main(
     owned = client is None
     http = client if client is not None else httpx.Client()
     results: list[VariantResult] = []
-    failed = False
     abort: str | None = None
     try:
         for variant, texts in variant_texts.items():
@@ -642,11 +733,9 @@ def main(
                     )
                 )
             except ProbeHTTPError as exc:
-                failed = True
-                message = redact(str(exc), secrets)
-                results.append(VariantResult(variant, verdict="ERROR", notes=[message]))
+                results.append(failure_result(variant, exc, secrets))
                 if exc.fatal:
-                    abort = message
+                    abort = results[-1].notes[0]
     finally:
         if owned:
             http.close()
@@ -660,7 +749,7 @@ def main(
         banner = f"model {config.model} at {meta['endpoint_origin']} (salt {run_salt})"
         print(redact(banner, secrets), file=out)
         print(redact(format_table(results), secrets), file=out)
-    return 1 if failed else 0
+    return exit_code(results)
 
 
 if __name__ == "__main__":

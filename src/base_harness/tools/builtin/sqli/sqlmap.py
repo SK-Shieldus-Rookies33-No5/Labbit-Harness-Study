@@ -714,7 +714,8 @@ def _run_scan(
         or len(har_entries) != raw_entry_count
     )
     techniques = _techniques(report)
-    version = str((report or {}).get("meta", {}).get("sqlmap_version", "unknown"))
+    meta = (report or {}).get("meta")
+    version = str(meta.get("sqlmap_version", "unknown")) if isinstance(meta, dict) else "unknown"
     manifest = {
         "schema_version": "base-harness-sqlmap-1",
         "run_id": context.run_id,
@@ -811,6 +812,10 @@ def _attestable_entry(entry: Any) -> bool:
         return False
     if "\ufffd" in url:
         return False
+    try:
+        urlsplit(url)
+    except ValueError:  # `http://[::1/a`: the import could not read its query as sent
+        return False
     status = response.get("status")
     if type(status) is not int or status <= 0:
         return False
@@ -818,20 +823,28 @@ def _attestable_entry(entry: Any) -> bool:
     # still reaches the entry's credentials; the duration itself is then not attested.
     if "time" in entry and _strict_int(entry["time"]) is None:
         return False
+    # Every header, cookie and form parameter is a closed HAR 1.2 field object: string name and
+    # value, no member outside its kind's HAR 1.2 members, other members scalar
+    # (`_is_valid_har_field`, the rule the artifact sanitizer keeps fields by). A non-string
+    # name or value would be harvested as its Python repr (Mythos 5.2 F1); an extra member
+    # (`"sid": ...`) or a mapping without name and value is never harvested as a field at all
+    # (Mythos 5.2 R3-1).
     fields: list[dict[str, Any]] = []
     for section in (request, response):
-        headers = section.get("headers", [])
-        if not isinstance(headers, list) or not all(isinstance(h, dict) for h in headers):
-            return False
-        cookies = section.get("cookies", [])
-        if not isinstance(cookies, list) or not all(isinstance(c, dict) for c in cookies):
-            return False
-        fields.extend((*headers, *cookies))
+        for kind in ("headers", "cookies"):
+            items = section.get(kind, [])
+            if not isinstance(items, list) or not all(
+                _is_valid_har_field(item, kind) for item in items
+            ):
+                return False
+            fields.extend(items)
     post = request.get("postData", {})
     if not isinstance(post, dict) or post.get("truncated") is True:
         return False
     params = post.get("params", [])
-    if not isinstance(params, list) or not all(isinstance(p, dict) for p in params):
+    if not isinstance(params, list) or not all(
+        _is_valid_har_field(param, "params") for param in params
+    ):
         return False
     fields.extend(params)
     # A credential-bearing structured field (header, cookie, form parameter) that holds U+FFFD
@@ -1225,10 +1238,11 @@ def _send_benign_control(
     if remaining < _CONTROL_MIN_TIME_S:
         return
     har = _read_json(har_path)
-    entries = (har or {}).get("log", {}).get("entries")
+    # The HAR's own entry list (appended to below), or a new empty one when `log` is not an
+    # object or `entries` not a list: no control is then sent.
+    entries = _har_entry_list(har)
     if (
-        not isinstance(entries, list)
-        or len(entries) < 2
+        len(entries) < 2
         or len(entries) != gateway.request_count
         or gateway.request_count >= request_limit
         or gateway.budget_exceeded
@@ -1828,8 +1842,13 @@ def _atomic_text(path: Path, content: str) -> None:
 
 def _atomic_json(path: Path, value: Any) -> None:
     """Write strict JSON: a non-finite number (`1e400` in a raw report or HAR loads as inf)
-    becomes null in place (`_drop_non_finite`), never the bare `Infinity`/`NaN` literal.
-    The values written are the redacted copies (`_redact_json`), never the raw ones."""
+    becomes null in place (`_drop_non_finite`, so `value` itself is changed), never the bare
+    `Infinity`/`NaN` literal.
+
+    Two kinds of callers: the scan artifacts (`request.json`, `report.json`, `traffic.har`,
+    `manifest.json`), which are written from redacted copies (`_redact_json`), and the raw
+    HAR in the scan's temporary directory, rewritten unredacted by `_send_benign_control` and
+    `_mark_incomplete_bodies` before it is harvested. Masking is the caller's duty."""
     _atomic_text(
         path, json.dumps(_drop_non_finite(value), ensure_ascii=False, indent=2, allow_nan=False)
     )
@@ -1993,9 +2012,16 @@ def _section_text(section: Any) -> tuple[list[str], list[str]]:
                 if parsed is not None:
                     stack.append((parsed, decodes + 1))
         elif isinstance(value, dict):
-            if "name" in value and "value" in value:
-                lines.append(f"{value['name']}: {value['value']}")
+            name = value.get("name")
+            if isinstance(name, str) and "value" in value:
+                # One header line per string or number the value holds, never the value's
+                # Python repr (`Cookie: ['sid=...']` masked "['sid=...']", Mythos 5.2 R3-3). A
+                # non-string name is no header name: its leaves are read as text below.
+                lines.extend(f"{name}: {leaf}" for leaf in _scalar_leaves(value["value"]))
             for name, item in value.items():
+                # `True` is an int too: a flag is not a credential (Mythos 5.2 F3).
+                if isinstance(item, bool):
+                    continue
                 if _SENSITIVE_NAME.search(str(name)) and isinstance(item, (str, int, float)):
                     keyed.append(str(item))
             stack.extend((item, decodes) for item in reversed(list(value.values())))
@@ -2037,14 +2063,468 @@ def _malformed_section_secrets(section: Any) -> list[str]:
     found.extend(
         token for token in _BEARER_TEXT.findall(text) if len(token) >= _MIN_AUTH_CREDENTIAL
     )
-    found.extend(keyed)
+    # As the header-line and bearer values: a short keyed value (`5`, `"a"`) would corrupt
+    # unrelated artifact text (Mythos 5.2 F3).
+    found.extend(value for value in keyed if len(value) >= _MIN_AUTH_CREDENTIAL)
     return found
 
 
-def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
+# The members a HAR 1.2 header, cookie and form parameter object may hold, by list field
+# (`_is_valid_har_field`). `sameSite` is not in HAR 1.2 itself; browsers write it.
+_HAR_FIELD_MEMBERS = {
+    "headers": frozenset({"name", "value", "comment"}),
+    "cookies": frozenset({
+        "name", "value", "path", "domain", "expires", "httpOnly", "secure", "sameSite", "comment",
+    }),
+    "params": frozenset({"name", "value", "fileName", "contentType", "comment"}),
+}
+# The optional HAR members of a field object: attributes of the field, never its credential.
+# A dropped item's values under these keys are not harvested, so a cookie's domain
+# ("127.0.0.1") or path ("/account") never masks the target URL (Mythos 5.2 R3-3).
+_HAR_METADATA_KEYS = frozenset({
+    "domain", "path", "expires", "httpOnly", "secure", "sameSite", "fileName", "contentType",
+    "comment",
+})
+_METADATA_KEYS_LOWER = frozenset(key.lower() for key in _HAR_METADATA_KEYS)
+
+
+def _is_valid_har_field(item: object, kind: str) -> bool:
+    """A HAR 1.2 header, cookie or form parameter object (`kind` "headers", "cookies" or
+    "params"): a string `name` and a string `value`, no member outside the HAR 1.2 members
+    of its kind, and every other member a scalar (a string, a boolean or null).
+
+    The one shape the artifact sanitizer keeps and reads as a field, and the one shape the
+    attestation accepts (`_attestable_entry`): anything else would be read as its Python repr
+    (Mythos 5.2 F1) or carry a credential in a member the sanitizer never masks, such as
+    `{"name": "pref", "value": "x", "sid": ...}` (Mythos 5.2 R3-1). It is dropped from the
+    artifact, harvested leaf by leaf (`_dropped_leaf_secrets`), and withholds its entry's
+    response (`_sanitize_har`). sqlmap writes `{"name", "value"}` string pairs only."""
+    if not isinstance(item, dict):
+        return False
+    if not (isinstance(item.get("name"), str) and isinstance(item.get("value"), str)):
+        return False
+    allowed = _HAR_FIELD_MEMBERS[kind]
+    return all(
+        key in allowed
+        and (key in ("name", "value") or member is None or isinstance(member, (str, bool)))
+        for key, member in item.items()
+    )
+
+
+def _field_items(value: Any, kind: str) -> list[dict[str, Any]]:
+    """The valid HAR fields (`_is_valid_har_field`) of a HAR list field; nothing when the
+    field is not a list."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if _is_valid_har_field(item, kind)]
+
+
+def _dropped_items(value: Any, kind: str) -> list[Any]:
+    """What `_keep_field_items` drops from a HAR list field: the whole field when it is present
+    but not a list, else its items that are not valid HAR fields (`_is_valid_har_field`).
+    Null carries nothing (as `_malformed_section`)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return [value]
+    return [item for item in value if not _is_valid_har_field(item, kind)]
+
+
+def _malformed_post_text(post: Any) -> bool:
+    """A request `postData.text` that is present but neither a string nor null: never read
+    as a body (`_request_body_text` would read its repr), so it is harvested as text and
+    replaced (`_sanitize_har`)."""
+    text = post.get("text") if isinstance(post, dict) else None
+    return text is not None and not isinstance(text, str)
+
+
+@dataclass(slots=True, kw_only=True, frozen=True)
+class _DroppedField:
+    # What `_keep_field_items` drops from one HAR field (`_dropped_items`).
+    items: list[Any]
+    # The field itself was not a list (`cookies: {"sid": ...}`): its one item is a mapping of
+    # names to values, never a single {name, value} field object (Astra Iter5 R2 #1).
+    whole: bool
+
+
+def _dropped_field(value: Any, kind: str) -> _DroppedField:
+    return _DroppedField(
+        items=_dropped_items(value, kind), whole=value is not None and not isinstance(value, list)
+    )
+
+
+def _section_dropped_items(section: dict[str, Any], *, request: bool) -> dict[str, _DroppedField]:
+    """The dropped items (`_dropped_field`) of a well-formed section's headers, cookies and,
+    for a request, `postData.params` and a malformed `postData.text` (key "postText"), or a
+    `postData` that is not an object (kept whole), by field; a field that drops nothing is
+    left out."""
+    fields = {key: _dropped_field(section.get(key), key) for key in ("headers", "cookies")}
+    post = section.get("postData")
+    if request and isinstance(post, dict):
+        fields["params"] = _dropped_field(post.get("params"), "params")
+        if _malformed_post_text(post):
+            fields["postText"] = _DroppedField(items=[post["text"]], whole=True)
+    elif request and _malformed_section(post):
+        # A request body that is not an object (`"user=a&password=..."`) is replaced by {}.
+        fields["postData"] = _DroppedField(items=[post], whole=True)
+    return {key: dropped for key, dropped in fields.items() if dropped.items}
+
+
+# ---------------------------------------------------------------------------------------------
+# Dropped-item leaf harvester (Mythos 5.2 R3-2, R3-3)
+#
+# A dropped item is never read as a field, so nothing tells which of its values was the
+# credential: every scalar leaf of it is one, whatever shape holds it (a mapping, a pair list,
+# a nested object, a list of strings, a number). Its response is withheld (`_sanitize_har`);
+# these values mask an echo of it elsewhere in the scan's artifacts. What is not harvested:
+# values under HAR metadata keys (`_HAR_METADATA_KEYS`) and Set-Cookie attributes, which are
+# the target's own host and paths; the value of a benign header line (`Host: ...`); a field
+# label (a field object's short `name`, or a word of `_FIELD_LABELS` where a name stands: a
+# bare list item or the first of a `[name, value]` pair, never a value under a key or after
+# `=` or `:`); a value shorter than _MIN_AUTH_CREDENTIAL. Never a Python repr: a container
+# is walked, never formatted. A leaf under a key (a mapping member, the value of a field object
+# or of a pair) is also read as the header line `key: leaf`, so an Authorization scheme
+# credential (`{"Authorization": ["Basic ..."]}`) is split as in a header (Mythos 5.2 R4).
+# Every regex here is linear in the leaf's length: a hostile HAR cannot stall the scan.
+# ---------------------------------------------------------------------------------------------
+
+# Field names a dropped item may hold as a leaf (`[["Cookie", "sid=..."]]`, a bare
+# "Authorization" item). Harvesting one would mask that word in every artifact, header names
+# included, so a leaf equal to one (case-insensitively) in a name position is never harvested
+# whole. A value is harvested whatever word it is: `{"password": "secret"}` (Mythos 5.2 R4).
+_FIELD_LABELS = frozenset({
+    *_SECRET_HEADERS, "set-cookie", "x-auth-token", "x-csrf-token", "x-xsrf-token",
+    "x-session-id", "accept", "accept-encoding", "accept-language", "content-type",
+    "content-length", "user-agent", "host", "origin", "referer", "location", "connection",
+    "cache-control", "pragma", "password", "passwd", "pwd", "pass", "token", "access_token",
+    "refresh_token", "id_token", "secret", "client_secret", "api_key", "api-key", "apikey",
+    "session", "sessionid", "session_id", "phpsessid", "jsessionid", "auth", "csrf",
+    "csrf_token", "csrftoken", "xsrf", "credential", "credentials", "user", "username", "login",
+    "email",
+})
+# Header lines whose value is never a credential and often the target's own URL or host
+# (`Host: 127.0.0.1:9`, `Referer: http://...`): a dropped item's such line harvests nothing.
+_BENIGN_HEADERS = frozenset({
+    "accept", "accept-encoding", "accept-language", "accept-charset", "content-type",
+    "content-length", "content-encoding", "user-agent", "host", "origin", "referer",
+    "location", "connection", "cache-control", "pragma", "date", "server", "vary",
+    "transfer-encoding", "keep-alive", "last-modified", "expires",
+})
+# Set-Cookie attributes: the value after one is the cookie's scope, never its credential.
+_COOKIE_ATTRIBUTES = frozenset({
+    "path", "domain", "expires", "max-age", "samesite", "secure", "httponly", "priority",
+    "partitioned", "comment", "version",
+})
+# A `name=value` pair inside text (a form, a cookie string, a sentence quoting one). The
+# lookbehind starts a name only at the start of a run of name characters, so `finditer` is
+# linear on a long run without `=` (it was quadratic: 6.5 s on 64 KB, Mythos 5.2 R4). The
+# value stops at a space, comma or quote; `_text_pair_values` also reads it whole.
+_TEXT_PAIR = re.compile(r"(?<![A-Za-z0-9_.\-\[\]%])([A-Za-z0-9_.\-\[\]%]+)=([^\s;&\"',]*)")
+# A line that is an HTTP authentication scheme and its credential (`Basic dXNlcjpwYXNz`,
+# `Token ...`, `ApiKey ...`, `Negotiate ...`): the credential is harvested apart from it.
+_AUTH_SCHEME_LINE = re.compile(
+    r"(?i)(?:basic|bearer|token|apikey|api-key|negotiate|digest|ntlm|hoba|mutual|dpop|"
+    r"aws4-hmac-sha256|hawk|sharedkey)[ \t]+(\S.*)"
+)
+# Quoted text in a leaf that is not JSON (`{'sid': '...'}`, a log line quoting a value).
+_QUOTED_TEXT = re.compile(r"'([^'\r\n]{4,})'|\"([^\"\r\n]{4,})\"")
+_ABSOLUTE_URL = re.compile(r"(?i)^[a-z][a-z0-9+.-]*://\S+$")
+# A field object's `name` is a label (`pref`, `user`), harvested whole only from this length.
+_MIN_LABEL_SECRET = _MIN_CREDENTIAL_PART
+
+
+def _number_text(value: int | float) -> str:
+    """A JSON number as the text an echo of it holds; "" when it has none (an int past the
+    interpreter's digit limit)."""
+    try:
+        return str(value)
+    except ValueError:
+        return ""
+
+
+def _url_secrets(url: str) -> list[str]:
+    """The query and matrix values and the userinfo password of an absolute URL, never the URL
+    itself, its host or its path: those are the target's (Mythos 5.2 R3-3)."""
+    try:
+        parts = urlsplit(url)
+        password = parts.password
+    except ValueError:
+        return []
+    found = [password] if password else []
+    for piece in (parts.query, *parts.path.split(";")[1:]):
+        found.extend(value for _, value in parse_qsl(piece, keep_blank_values=True))
+    return found
+
+
+def _pair_value_secrets(value: str) -> tuple[list[str], bool]:
+    """The credentials of one `name=value` value (a URL value by `_url_secrets`), and
+    whether they cover it (it was harvested whole or read as a URL). A value is never a label:
+    `password=secret` harvests "secret" (Mythos 5.2 R4)."""
     found: list[str] = []
+    covered = True
+    raw = value.strip().strip('"')
+    for candidate in dict.fromkeys((raw, unquote_plus(raw))):
+        if _ABSOLUTE_URL.match(candidate):
+            found.extend(_url_secrets(candidate))
+        elif len(candidate) >= _MIN_AUTH_CREDENTIAL:
+            found.append(candidate)
+        else:
+            covered = False
+    return found, covered
+
+
+def _attribute_values(text: str) -> set[str]:
+    """The values of the Set-Cookie attributes in a text (`Path=/account`, `Domain=...`):
+    a cookie's scope, the target's own path and host, never a credential (Mythos 5.2 R3-3)."""
+    values: set[str] = set()
+    for piece in re.split(r"[;&\r\n]", text):
+        name, separator, value = piece.partition("=")
+        if separator and name.strip().lower() in _COOKIE_ATTRIBUTES:
+            values.update((value, value.strip(), value.strip().strip('"')))
+    return values
+
+
+def _scoped_header_secrets(text: str) -> list[str]:
+    """`_header_text_secrets` of a dropped item's text without the values of Set-Cookie
+    attributes it holds: `Cookie: sid=...; Domain=127.0.0.1` never masks the host."""
+    attributes = _attribute_values(text)
+    return [value for value in _header_text_secrets(text) if value not in attributes]
+
+
+def _text_pair_values(text: str) -> list[str]:
+    """The whole value of each `name=value` pair of a text, read as a cookie string (split on
+    `;` and `&`, each piece partitioned at its first `=`) and as a form (`parse_qsl` of each
+    `;` piece), Set-Cookie attributes excepted. Unlike `_TEXT_PAIR`, a value keeps its commas,
+    spaces and quotes: `sid=abcd1234,efgh5678` -> `abcd1234,efgh5678` (Mythos 5.2 R4)."""
+    values: list[str] = []
+    for piece in re.split(r"[;&\r\n]", text):
+        name, separator, value = piece.partition("=")
+        if separator and name.strip().lower() not in _COOKIE_ATTRIBUTES:
+            values.append(value)
+    for piece in re.split(r"[;\r\n]", text):
+        values.extend(
+            value
+            for name, value in parse_qsl(piece, keep_blank_values=False)
+            if name.strip().lower() not in _COOKIE_ATTRIBUTES
+        )
+    return values
+
+
+def _only_pairs(text: str) -> bool:
+    """Text that is nothing but `name=value` pairs separated by `;` or `&` (a form or a
+    cookie string), each value non-empty and not only base64 padding (`dGVzdA==` is a token,
+    not a pair)."""
+    pieces = [piece.strip() for piece in re.split(r"[;&]", text) if piece.strip()]
+    if not pieces:
+        return False
+    for piece in pieces:
+        name, separator, value = piece.partition("=")
+        pair = bool(separator and _TEXT_PAIR.fullmatch(piece) and value.strip("="))
+        # A bare Set-Cookie attribute (`Secure`, `HttpOnly`) is part of a cookie string.
+        if not pair and name.strip().lower() not in _COOKIE_ATTRIBUTES:
+            return False
+    return True
+
+
+def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
+    """The credentials of one line of a dropped item's string leaf.
+
+    A header line yields its credential parts (`_header_text_secrets`) and, unless the header
+    is benign (`_BENIGN_HEADERS`), its value read as a line; an absolute URL its query
+    values; any other text its bearer tokens, the credential after an authentication scheme
+    (`_AUTH_SCHEME_LINE`), the value of each `name=value` pair in it, cut at a space, comma or
+    quote and whole (`_text_pair_values`; Set-Cookie attributes excepted), its quoted
+    substrings, and itself unless it is nothing but pairs that were all harvested.
+
+    `role` is where the line stands: "value" (under a key, or after `:` or `=`), "item" (a
+    bare list item, the first of a `[name, value]` pair) or "label" (a field object's name).
+    Only an item or a label equal to a word of `_FIELD_LABELS` is left out, and a label is
+    harvested whole only from _MIN_LABEL_SECRET characters."""
+    text = line.strip()
+    if not text:
+        return []
+    found: list[str] = []
+    if _ABSOLUTE_URL.match(text):
+        # Before the header-line reading: `http://host/...` is no `Name: value` line.
+        return [*_BEARER_TEXT.findall(text), *_url_secrets(text)]
+    header = _HEADER_LINE.fullmatch(text) if depth < 2 else None
+    if header:
+        name, value = header.group(1), header.group(2)
+        found.extend(_scoped_header_secrets(text))
+        if name.lower() not in _BENIGN_HEADERS:
+            found.extend(_line_secrets(value, role="value", depth=depth + 1))
+        return [*found, *_BEARER_TEXT.findall(text)]
+    found.extend(_BEARER_TEXT.findall(text))
+    scheme = _AUTH_SCHEME_LINE.fullmatch(text)
+    if scheme and scheme.group(1).strip() not in found:  # `Bearer` is read above
+        found.append(scheme.group(1).strip())
+    covered = True
+    for match in _TEXT_PAIR.finditer(text):
+        if match.group(1).lower() in _COOKIE_ATTRIBUTES:
+            continue
+        values, whole = _pair_value_secrets(match.group(2))
+        found.extend(values)
+        covered = covered and whole
+    # The whole values (commas, spaces, quotes kept), only where they add to the cut ones.
+    for value in _text_pair_values(text):
+        found.extend(v for v in _pair_value_secrets(value)[0] if v not in found)
+    for single, double in _QUOTED_TEXT.findall(text):
+        found.append(single or double)
+    minimum = _MIN_LABEL_SECRET if role == "label" else _MIN_AUTH_CREDENTIAL
+    if (
+        not (covered and _only_pairs(text))
+        and (role == "value" or text.lower() not in _FIELD_LABELS)
+        and len(text) >= minimum
+    ):
+        found.append(text)
+    return found
+
+
+def _text_leaf_secrets(text: str, *, role: str, key: str | None = None) -> list[str]:
+    """The credentials of a dropped item's string leaf: each of its lines read by
+    `_line_secrets`, a multi-line leaf harvested whole too, and, under a `key` that is a
+    header name (not a benign one), each line read as the header line `key: line` as well
+    (`_header_text_secrets`: an Authorization scheme credential, a cookie value). What the
+    header reading adds is appended after the leaf's own values, never repeated."""
+    lines = text.splitlines()
+    found = [text] if len(lines) > 1 else []
+    for line in lines:
+        found.extend(_line_secrets(line, role=role))
+    if key is not None and _HEADER_NAME.fullmatch(key) and key.lower() not in _BENIGN_HEADERS:
+        seen = set(found)
+        for line in lines:
+            for value in _scoped_header_secrets(f"{key}: {line.strip()}"):
+                if value not in seen:
+                    seen.add(value)
+                    found.append(value)
+    return found
+
+
+def _member_role(key: Any, *, mapping: bool) -> str:
+    """The role of a dict member in a dropped item (`_dropped_leaf_secrets`). A `name` is a
+    name either way: a field object's label, or in a field that is a mapping (`mapping`) a
+    cookie or header named "name", whose value is still never a bare field name."""
+    if key == "name":
+        return "item" if mapping else "label"
+    return "benign" if str(key).lower() in _BENIGN_HEADERS else "value"
+
+
+# (value, embedded-JSON decodes so far, its role, the field's own mapping, the key it is under)
+_LeafFrame = tuple[Any, int, str, bool, str | None]
+
+
+def _member_frames(value: dict[str, Any], decodes: int, mapping: bool) -> list[_LeafFrame]:
+    """The members of a dict in a dropped item, in order, each under its own key; a field
+    object's `value` is under its `name` when that is a string, so
+    `{"name": "Authorization", "value": ["Basic ..."]}` is read as that header. Values under
+    a HAR metadata key (`_HAR_METADATA_KEYS`, case-insensitively) are skipped."""
+    name = value.get("name")
+    frames: list[_LeafFrame] = []
+    for key, member in value.items():
+        if str(key).lower() in _METADATA_KEYS_LOWER:
+            continue
+        under = name if key == "value" and isinstance(name, str) else str(key)
+        frames.append((member, decodes, _member_role(key, mapping=mapping), False, under))
+    return frames
+
+
+def _list_frames(
+    value: list[Any] | tuple[Any, ...], decodes: int, role: str, key: str | None
+) -> list[_LeafFrame]:
+    """The members of a list in a dropped item, in order. A `[name, value]` pair whose name
+    is a string reads its value under that name (`[["Authorization", "Basic ..."]]`), and its
+    name as an item; any other list passes its own role and key to its members."""
+    if len(value) == 2 and isinstance(value[0], str):
+        return [
+            (value[0], decodes, "item", False, None),
+            (value[1], decodes, "value", False, value[0]),
+        ]
+    return [(member, decodes, role, False, key) for member in value]
+
+
+def _dropped_leaf_secrets(item: Any, *, whole: bool) -> list[str]:
+    """Every credential a dropped item may carry, read from each scalar leaf it holds.
+
+    Dicts, lists and tuples are walked (iteratively, so a deep value cannot exhaust the
+    stack); a dict's keys are names, never leaves, and its values under a HAR metadata key
+    are skipped (`_member_frames`). A string leaf is read by `_text_leaf_secrets`, under the
+    key it sits under (a mapping member's key, a field object's name, a pair's name), and one
+    serializing a JSON object or array is walked as well (at most _MAX_EMBEDDED_JSON_DECODES
+    nested decodes); a number (never a boolean) is read as its text. The `name` member of a
+    dict inside the item is a field label; in a field that is a mapping instead of a list
+    (`whole`), `name` is a cookie or header named "name", its value a value (Astra Iter5 R2
+    #1). A value under a benign header name (`{"Host": ...}`, `_BENIGN_HEADERS`) yields only
+    the query values of a URL, never the target's host. The top-level item stands where a
+    name may ("item"): a bare "Authorization" is not harvested, a value under a key always."""
+    found: list[str] = []
+    # The role is "value", "item", "label" (under a field object's name) or "benign" (under a
+    # benign header name).
+    stack: list[_LeafFrame] = [(item, 0, "item", whole, None)]
+    while stack:
+        value, decodes, role, mapping, key = stack.pop()
+        if role == "benign":
+            if isinstance(value, str) and _ABSOLUTE_URL.match(value.strip()):
+                found.extend(_url_secrets(value.strip()))
+            elif isinstance(value, (list, tuple)):
+                stack.extend((member, decodes, role, False, key) for member in reversed(value))
+            continue
+        if isinstance(value, str):
+            found.extend(_text_leaf_secrets(value, role=role, key=key))
+            if decodes < _MAX_EMBEDDED_JSON_DECODES:
+                parsed = _embedded_json(value)
+                if parsed is not None:
+                    stack.append((parsed, decodes + 1, "item", False, None))
+        elif isinstance(value, bool) or value is None:
+            continue  # a flag or null is not a credential (Mythos 5.2 F3)
+        elif isinstance(value, (int, float)):
+            text = _number_text(value)
+            if len(text) >= (_MIN_LABEL_SECRET if role == "label" else _MIN_AUTH_CREDENTIAL):
+                found.append(text)
+        elif isinstance(value, dict):
+            stack.extend(reversed(_member_frames(value, decodes, mapping)))
+        elif isinstance(value, (list, tuple)):
+            stack.extend(reversed(_list_frames(value, decodes, role, key)))
+    return found
+
+
+def _dropped_field_secrets(dropped: _DroppedField) -> list[str]:
+    """Credentials recognizable in the items a well-formed section's field drops (Mythos 5.2
+    F2, R3-2): every leaf of every item (`_dropped_leaf_secrets`), whatever the field. Values
+    shorter than _MIN_AUTH_CREDENTIAL are left out: the item itself is dropped from the
+    artifact and its response withheld (`_sanitize_har`), so only an echo elsewhere is masked
+    with these."""
+    found: list[str] = []
+    for item in dropped.items:
+        found.extend(_dropped_leaf_secrets(item, whole=dropped.whole))
+    return [value for value in found if len(value) >= _MIN_AUTH_CREDENTIAL]
+
+
+def _scalar_leaves(value: Any) -> list[str]:
+    """The strings and numbers (as text) a JSON value holds, in order; booleans and null are
+    not credentials (Mythos 5.2 F3). Object keys are not leaves. Iterative, so a deeply nested
+    value cannot exhaust the stack."""
+    leaves: list[str] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            leaves.append(item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            leaves.append(_number_text(item))
+        elif isinstance(item, dict):
+            stack.extend(reversed(list(item.values())))
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+    return leaves
+
+
+def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
+    found = _malformed_container_secrets(har)
     for entry in _har_entry_list(har):
         if not isinstance(entry, dict):
+            # Dropped from the artifact (`_sanitize_har`); what it quotes may be echoed in
+            # another entry (Astra Iter5 R1 #2).
+            found.extend(_malformed_section_secrets(entry))
             continue
         for section in (entry.get("request"), entry.get("response")):
             # A HAR entry may hold a null or malformed request or response (no answer read).
@@ -2054,9 +2534,10 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
                 found.extend(_malformed_section_secrets(section))
             if not isinstance(section, dict):
                 continue
-            # A non-dict header or cookie is skipped, not harvested: `_attestable_entry`
-            # already leaves such a HAR unattested, and `_sanitize_har` drops the item.
-            for header in _dict_items(section.get("headers", [])):
+            # A non-dict header or cookie is not read as a field: `_attestable_entry` leaves
+            # such a HAR unattested, and `_sanitize_har` drops the item and withholds the
+            # response. What it carries is harvested as text below, for an echo elsewhere.
+            for header in _field_items(section.get("headers", []), "headers"):
                 name = str(header.get("name", "")).lower()
                 value = str(header.get("value", ""))
                 if name in _SECRET_HEADERS and value:
@@ -2067,11 +2548,28 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
                         found.append(cookie)
             found.extend(
                 str(cookie.get("value"))
-                for cookie in _dict_items(section.get("cookies", []))
+                for cookie in _field_items(section.get("cookies", []), "cookies")
                 if cookie.get("value")
             )
+            dropped = _section_dropped_items(section, request=section is entry.get("request"))
+            for field in dropped.values():
+                found.extend(_dropped_field_secrets(field))
     found.extend(_header_text_secrets(traffic))
     return list(dict.fromkeys(value for value in found if value))
+
+
+def _malformed_container_secrets(har: Any) -> list[str]:
+    """Credentials recognizable in a `log` that is not an object or `entries` that is not a
+    list (`{"log": [{"Authorization": "Bearer ..."}]}`). No entry is read from either, and
+    `_sanitize_har` replaces it by an empty one, so these mask an echo elsewhere in the scan's
+    artifacts (Astra Iter5 R1 #2)."""
+    log = har.get("log") if isinstance(har, dict) else None
+    if _malformed_section(log):
+        return _malformed_section_secrets(log)
+    entries = log.get("entries") if isinstance(log, dict) else None
+    if entries is not None and not isinstance(entries, list):
+        return _malformed_section_secrets(entries)
+    return []
 
 
 def _redact_text(text: str, secrets: list[str]) -> str:
@@ -2105,14 +2603,18 @@ def _dict_items(value: Any) -> list[dict[str, Any]]:
     return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-def _keep_dict_items(section: dict[str, Any], key: str) -> list[dict[str, Any]]:
-    """Drop the non-dict items of a HAR list field (and a field that is not a list) in place.
+def _keep_field_items(section: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """Drop the items of a HAR list field (`key` "headers", "cookies" or "params") that are
+    not valid HAR 1.2 fields (`_is_valid_har_field`), and a field that is not a list, in place.
 
-    Such an item is never harvested (`_artifact_secrets`), so the artifact cannot keep it:
-    a header written as the string "Authorization: ..." would otherwise survive unmasked."""
+    Such an item is never read as a field, only leaf by leaf (`_dropped_field_secrets`), so the
+    artifact cannot keep it: a header written as the string "Authorization: ..." or with the
+    value ["sid=..."], or a cookie carrying a sibling member `"sid": ...` beside its name and
+    value, would otherwise survive unmasked, and its entry's response is withheld
+    (`_sanitize_har`)."""
     if key not in section:
         return []
-    kept = section[key] = _dict_items(section[key])
+    kept = section[key] = _field_items(section[key], key)
     return kept
 
 
@@ -2130,14 +2632,23 @@ def _drop_unrepresentable_int(section: dict[str, Any], key: str) -> None:
 def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
     """Mask the credential fields of a canonical HAR in place.
 
-    A malformed raw HAR never makes this raise: non-dict entries are dropped (also by
+    A malformed raw HAR never makes this raise: a `log` that is not an object or `entries`
+    that is not a list is replaced by an empty one, non-dict entries are dropped (also by
     `_canonicalize_har`), a non-dict request or response is replaced by {}, every non-finite
-    number becomes null (`_drop_non_finite`), and non-dict headers,
-    cookies and form parameters are dropped. The raw HAR stays unattested
-    (`_attestable_entry`); only the artifact is made safe to write and import."""
+    number becomes null (`_drop_non_finite`), headers, cookies and form parameters that are
+    not valid HAR 1.2 fields (`_is_valid_har_field`) are dropped, and a body text that is neither a
+    string nor null becomes "". The raw HAR stays unattested (`_attestable_entry`); only the
+    artifact is made safe to write and import."""
+    # A `log` that is not an object or `entries` that is not a list holds no entry the
+    # sanitizer can read: it is replaced by an empty one, never written as it is (Astra Iter5
+    # R1 #2; its credentials are harvested by `_malformed_container_secrets`).
+    if "log" in har and not isinstance(har["log"], dict):
+        har["log"] = {"entries": []}
     log = har.get("log")
-    if isinstance(log, dict) and isinstance(log.get("entries"), list):
-        log["entries"] = _dict_items(log["entries"])
+    if isinstance(log, dict) and "entries" in log:
+        # A non-dict entry is dropped (harvested by `_artifact_secrets`).
+        entries = log["entries"]
+        log["entries"] = _dict_items(entries) if isinstance(entries, list) else []
     for entry in _har_entry_list(har):
         _drop_unrepresentable_int(entry, "time")
         # A malformed request cannot tell which credentials it carried: only what
@@ -2151,9 +2662,19 @@ def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
             if key in entry and not isinstance(entry[key], dict):
                 entry[key] = {}
         request, response = _dict_section(entry, "request"), _dict_section(entry, "response")
+        # A header, cookie or form parameter list holding what cannot be read as a field (a
+        # string, an object instead of a list, Mythos 5.2 F2; a field whose name or value is
+        # not a string, or a body text that is neither a string nor null, Astra Iter5 R1 #1) is
+        # unreadable as well: its credentials are only what `_dropped_field_secrets`
+        # recognizes. Read before `_keep_field_items` drops them; the response side too, as
+        # its Set-Cookie may be echoed.
+        unreadable_request = unreadable_request or any(
+            _section_dropped_items(section, request=section is request)
+            for section in (request, response)
+        )
         _drop_unrepresentable_int(response, "status")
         for section in (request, response):
-            for header in _keep_dict_items(section, "headers"):
+            for header in _keep_field_items(section, "headers"):
                 name = str(header.get("name", "")).lower()
                 if name in _SECRET_HEADERS:
                     header["value"] = _MASK
@@ -2162,11 +2683,19 @@ def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
                     cookie, separator, rest = value.partition(";")
                     key, equals, _ = cookie.partition("=")
                     header["value"] = f"{key}{equals}{_MASK}{separator}{rest}"
-            for cookie in _keep_dict_items(section, "cookies"):
+            for cookie in _keep_field_items(section, "cookies"):
                 cookie["value"] = _MASK
+        if _malformed_section(request.get("postData")):
+            # Never read as a body (`_request_body_text`), so never masked: replaced, as a
+            # malformed section is (its credentials harvested by `_dropped_field_secrets`).
+            request["postData"] = {}
         post = request.get("postData")
+        if _malformed_post_text(post):
+            # A body that is a list or an object is never read as one: replaced, as a
+            # malformed `postData` is (its credentials harvested by `_dropped_field_secrets`).
+            post["text"] = ""
         if isinstance(post, dict):
-            for param in _keep_dict_items(post, "params"):
+            for param in _keep_field_items(post, "params"):
                 if _sensitive_form_param(param):
                     param["value"] = _MASK
         content = response.get("content")
@@ -2246,7 +2775,14 @@ def _canonicalize_har(har: dict[str, Any], parts: Any) -> dict[str, Any]:
         request = entry.get("request")
         if not isinstance(request, dict):
             continue
-        scanner_url = urlsplit(str(request.get("url", "")))
+        try:
+            scanner_url = urlsplit(str(request.get("url", "")))
+        except ValueError:
+            # `http://[::1/a` cannot be rewritten to the target: it is replaced by the masked
+            # target path, never kept. Its query credentials were harvested (`_query` reads
+            # an unparseable URL too), and the raw HAR is unattested (`_attestable_entry`).
+            request["url"] = urlunsplit((parts.scheme, _authority(parts), f"/{_MASK}", "", ""))
+            continue
         request["url"] = urlunsplit(
             (parts.scheme, _authority(parts), scanner_url.path, scanner_url.query, "")
         )
@@ -2255,7 +2791,7 @@ def _canonicalize_har(har: dict[str, Any], parts: Any) -> dict[str, Any]:
 
 def _dbms(report: dict[str, Any] | None, console: str) -> str:
     """sqlmap이 결정한 back-end DBMS를 보고서 또는 콘솔에서 추출한다."""
-    for item in (report or {}).get("data", []):
+    for item in _report_items(report):
         if not isinstance(item, dict) or item.get("type_name") != "DBMS":
             continue
         value = item.get("value", [])
@@ -2271,10 +2807,17 @@ def _dbms(report: dict[str, Any] | None, console: str) -> str:
     return "unknown"
 
 
+def _report_items(report: Any) -> list[Any]:
+    """The `data` items of a sqlmap JSON report; none when the report is not an object or
+    its `data` not a list. Items are returned as they are (a caller skips a non-dict one)."""
+    data = report.get("data") if isinstance(report, dict) else None
+    return data if isinstance(data, list) else []
+
+
 def _techniques(report: dict[str, Any] | None) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
-    for item in (report or {}).get("data", []):
-        if item.get("type_name") != "TECHNIQUES":
+    for item in _report_items(report):
+        if not isinstance(item, dict) or item.get("type_name") != "TECHNIQUES":
             continue
         value = item.get("value", [])
         if not isinstance(value, list):
@@ -2282,7 +2825,12 @@ def _techniques(report: dict[str, Any] | None) -> list[dict[str, Any]]:
         for injection in value:
             if not isinstance(injection, dict):
                 continue
-            for technique in injection.get("data", []):
+            data = injection.get("data", [])
+            # Only a list is read: null, a number or a boolean raised TypeError out of
+            # `_run_scan` (Astra Iter5 R1 #3), and a string or an object holds no technique.
+            if not isinstance(data, list):
+                continue
+            for technique in data:
                 if isinstance(technique, dict):
                     found.append(
                         {
@@ -2323,7 +2871,8 @@ def _har_records(
     primary_index: int | None = None,
 ) -> list[dict[str, Any]]:
     records = []
-    entries = (har or {}).get("log", {}).get("entries", [])
+    # A `log` that is not an object or `entries` that is not a list holds no entry.
+    entries = _har_entry_list(har)
     if primary_index is None:
         primary_index = _primary_har_index(entries, techniques)
     for index, entry in enumerate(entries, start=1):
@@ -2456,7 +3005,13 @@ def _header_pairs(headers: Any) -> list[dict[str, str]]:
 def _query(url: str) -> list[tuple[str, str, int]]:
     seen: dict[str, int] = {}
     result = []
-    for name, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        # An unparseable URL (`http://[::1/a?token=...`) still has its query read, so the
+        # masking harvest keeps its credentials and the record import does not raise.
+        query = url.partition("#")[0].partition("?")[2]
+    for name, value in parse_qsl(query, keep_blank_values=True):
         occurrence = seen.get(name, 0)
         result.append((name, value, occurrence))
         seen[name] = occurrence + 1

@@ -1,10 +1,12 @@
 """script/probe_prompt_cache.py: payload shapes, concatenation invariants, CLI, usage parsing.
 
-Contract (Mythos Iter3 design, S1 Step 0): five synthetic request shapes V0..V4, each sent as
-req1 = P + T1 and req2 = P + T2 (V4: P + C + T2). Every shape must concatenate to the same user
-text as the V0 single string, only V3 carries prompt_cache_key, no payload carries a secret, and
---dry-run builds all ten payloads without any network call. HTTP is mocked with
-httpx.MockTransport; no test reaches a live provider.
+Contract (Mythos Iter3 design, S1 Step 0): six synthetic request shapes V_POS and V0..V4, each
+sent as req1 = P + T1 and req2 = P + T2 (V4: P + C + T2; V_POS, the positive control, repeats
+req1 exactly). Every shape must concatenate to the same user text as the V0 single string, only
+V3 carries prompt_cache_key, no payload carries a secret, and --dry-run builds all twelve payloads
+without any network call. A 400/422 is recorded for its variant only and later variants still
+run; 401/403/404/429 stop the run. Exit 0 means every variant was measured (Mythos 5.2 audit
+F9). HTTP is mocked with httpx.MockTransport; no test reaches a live provider.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -163,6 +166,31 @@ def test_v4_parts_grows_the_prefix_with_boundaries_at_old_and_new_end(texts, con
     assert len(req1) == len(req2) == 1
 
 
+def test_v_pos_req2_repeats_req1_exactly(texts, config):
+    # The positive control: an exact repeat is the best case any prefix cache can serve, so a
+    # provider whose cache the probe can observe must report PREFIX_HIT for it.
+    req1 = probe.build_payload("V_POS", texts, 1, config)
+    req2 = probe.build_payload("V_POS", texts, 2, config)
+    assert req1 == req2
+    assert req1["input"] == [
+        {"role": "system", "content": texts.system},
+        {"role": "user", "content": texts.prefix + texts.tail1},
+    ]
+    assert "prompt_cache_key" not in req1
+    # Same wire shape as V0 req1; only the salt (system prompt) differs between variants.
+    v0 = probe.build_payload("V0", texts, 1, config)
+    assert req1 == v0
+
+
+def test_v_pos_is_a_default_variant_with_its_own_valid_salt():
+    assert probe.VARIANTS[0] == probe.POSITIVE_CONTROL == "V_POS"
+    assert probe.VARIANTS[1:] == ("V0", "V1", "V2", "V3", "V4")
+    assert probe.parse_variants("v_pos,V0") == ["V_POS", "V0"]
+    salt = probe.variant_salt("run", "V_POS")
+    assert salt == "run-v-pos"
+    assert probe.build_texts(salt).system.startswith("probe-salt: run-v-pos\n")
+
+
 def test_v4_items_shape(texts, config):
     req2 = _user_items(probe.build_payload("V4", texts, 2, config, v4_shape="items"))
     assert [item["content"] for item in req2] == [texts.prefix, texts.growth, texts.tail2]
@@ -187,7 +215,8 @@ def test_every_shape_concatenates_to_the_v0_string(texts, config, variant, reque
     expected = probe.expected_user_text(variant, texts, request_no)
     assert probe.joined_user_text(payload) == expected
     if variant != "V4":
-        v0 = probe.build_payload("V0", texts, request_no, config)
+        v0_request = 1 if variant == probe.POSITIVE_CONTROL else request_no
+        v0 = probe.build_payload("V0", texts, v0_request, config)
         assert expected == v0["input"][1]["content"]
     assert probe.validate_payload(payload, variant, texts, request_no, secrets=[FAKE_KEY]) == []
     assert FAKE_KEY not in json.dumps(payload)
@@ -195,6 +224,8 @@ def test_every_shape_concatenates_to_the_v0_string(texts, config, variant, reque
 
 def test_req2_shares_the_prefix_and_diverges_only_after_it(texts, config):
     for variant in probe.VARIANTS:
+        if variant == probe.POSITIVE_CONTROL:
+            continue  # never diverges: see test_v_pos_req2_repeats_req1_exactly
         one = probe.joined_user_text(probe.build_payload(variant, texts, 1, config))
         two = probe.joined_user_text(probe.build_payload(variant, texts, 2, config))
         common = next(i for i, (a, b) in enumerate(zip(one, two, strict=False)) if a != b)
@@ -262,6 +293,34 @@ def test_verdict_thresholds(texts):
     assert warm.notes and "warm" in warm.notes[0]
 
 
+def test_positive_control_verdict_and_miss_note(texts):
+    hit = _judged(texts, 10_500, 10_368, variant="V_POS")
+    assert hit.verdict == "PREFIX_HIT" and hit.notes == []
+    for cached, verdict in ((4000, "SYSTEM_ONLY"), (0, "COLD")):
+        miss = _judged(texts, 10_500, cached, variant="V_POS")
+        assert miss.verdict == verdict
+        assert len(miss.notes) == 1 and miss.notes[0].startswith("positive control missed")
+    # The note belongs to the control only: the same counters on V0 carry no note.
+    assert _judged(texts, 10_500, 4000, variant="V0").notes == []
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "code"),
+    [
+        (["PREFIX_HIT", "SYSTEM_ONLY", "COLD"], 0),
+        (["PREFIX_HIT", "NO_USAGE"], 3),
+        (["PREFIX_HIT", "HTTP_400"], 1),
+        (["COLD", "HTTP_422"], 1),
+        (["PREFIX_HIT", "ERROR"], 1),
+        (["NO_USAGE", "ERROR"], 1),  # a failure outranks a missing counter
+        (["PENDING"], 1),  # never judged is never "measured"
+    ],
+)
+def test_exit_code_is_zero_only_when_every_variant_was_measured(verdicts, code):
+    results = [probe.VariantResult(f"V{i}", verdict=v) for i, v in enumerate(verdicts)]
+    assert probe.exit_code(results) == code
+
+
 # --- CLI ------------------------------------------------------------------------------------
 
 
@@ -269,7 +328,7 @@ def _no_network(request: httpx.Request) -> httpx.Response:  # pragma: no cover -
     raise AssertionError(f"unexpected network call to {request.url}")
 
 
-def test_dry_run_builds_ten_payloads_without_network_or_key(tmp_path):
+def test_dry_run_builds_twelve_payloads_without_network_or_key(tmp_path):
     out, err = io.StringIO(), io.StringIO()
     client = httpx.Client(transport=httpx.MockTransport(_no_network))
     code = probe.main(
@@ -281,7 +340,7 @@ def test_dry_run_builds_ten_payloads_without_network_or_key(tmp_path):
     )
     assert code == 0, err.getvalue()
     document = json.loads(out.getvalue())
-    assert document["payloads"] == 10 and document["valid"] is True
+    assert document["payloads"] == 12 and document["valid"] is True
     assert document["variants"] == list(probe.VARIANTS)
 
 
@@ -297,7 +356,7 @@ def test_dry_run_cli_subprocess_exit_zero(tmp_path):
         timeout=60,
     )  # fmt: skip
     assert completed.returncode == 0, completed.stderr
-    assert "10 payloads built and validated" in completed.stdout
+    assert "12 payloads built and validated" in completed.stdout
 
 
 def test_cli_rejects_non_responses_provider_and_bad_variants(tmp_path):
@@ -339,7 +398,8 @@ def test_live_run_with_mocked_http_reports_table_and_never_prints_the_key(tmp_pa
             return httpx.Response(200, json=_usage_body(10_000, 0))
         users = _user_items(payload)
         split = len(users) > 1 or isinstance(users[0]["content"], list)
-        return httpx.Response(200, json=_usage_body(10_500, 9984 if split else 4096))
+        repeat = payload["input"][0]["content"].startswith("probe-salt: s-v-pos\n")
+        return httpx.Response(200, json=_usage_body(10_500, 9984 if split or repeat else 4096))
 
     out, err = io.StringIO(), io.StringIO()
     sleeps: list[float] = []
@@ -353,14 +413,17 @@ def test_live_run_with_mocked_http_reports_table_and_never_prints_the_key(tmp_pa
     )
     text = out.getvalue()
     assert code == 0, err.getvalue()
-    assert len(seen) == 10 and sleeps == [probe.DEFAULT_GAP_S] * 5
-    assert [("prompt_cache_key" in p) for p in seen] == [False] * 6 + [True] * 2 + [False] * 2
+    assert len(seen) == 12 and sleeps == [probe.DEFAULT_GAP_S] * 6
+    assert seen[0] == seen[1]  # the positive control repeats req1 exactly
+    assert [("prompt_cache_key" in p) for p in seen] == [False] * 8 + [True] * 2 + [False] * 2
     assert FAKE_KEY not in text + err.getvalue()
     header = text.splitlines()[1].split()
     assert header == list(probe.COLUMNS)
     rows = {line.split()[0]: line.split() for line in text.splitlines()[3:]}
     assert rows["V0"][-1] == "SYSTEM_ONLY" and rows["V3"][-1] == "SYSTEM_ONLY"
     assert rows["V1"][-1] == rows["V2"][-1] == rows["V4"][-1] == "PREFIX_HIT"
+    assert rows["V_POS"][-1] == "PREFIX_HIT"
+    assert list(rows) == list(probe.VARIANTS)  # no note lines: the control hit
     assert rows["V0"][1:5] == ["10000", "0", "10500", "4096"]
 
 
@@ -414,15 +477,121 @@ def test_server_error_is_recorded_and_next_variant_still_runs(tmp_path):
     assert [r["verdict"] for r in results] == ["ERROR", "SYSTEM_ONLY"]
 
 
+def _uses_content_parts(payload) -> bool:
+    return any(isinstance(item["content"], list) for item in _user_items(payload))
+
+
+def _has_cache_key(payload) -> bool:
+    return "prompt_cache_key" in payload
+
+
+@pytest.mark.parametrize(
+    ("status", "rejects", "rejected"),
+    [(400, _uses_content_parts, "V1"), (422, _has_cache_key, "V3"), (400, _has_cache_key, "V3")],
+)
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_bad_request_is_variant_local_and_later_variants_still_run(
+    tmp_path, status, rejects, rejected, output
+):
+    # A provider that rejects only one shape (content parts, prompt_cache_key) must not hide the
+    # verdicts of the shapes it accepts (Mythos 5.2 audit F9).
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if rejects(payload):
+            return httpx.Response(status, text=f"unsupported parameter; key {FAKE_KEY}")
+        return httpx.Response(200, json=_usage_body(10_500, 4096))
+
+    flags = ["--json"] if output == "json" else []
+    code, out, err = _run_live(tmp_path, handler, "--variants", "V0,V1,V3,V2", *flags)
+    assert code == 1
+    _assert_no_key_material(out + err)
+    # Every variant was sent; the rejected one stopped after its first request.
+    assert len(sent) == 7
+    assert sum(1 for payload in sent if rejects(payload)) == 1
+    expected = {"V0": "SYSTEM_ONLY", "V1": "SYSTEM_ONLY", "V3": "SYSTEM_ONLY", "V2": "SYSTEM_ONLY"}
+    expected[rejected] = f"HTTP_{status}"
+    if output == "json":
+        results = {r["variant"]: r for r in json.loads(out)["results"]}
+        assert {name: r["verdict"] for name, r in results.items()} == expected
+        notes = results[rejected]["notes"]
+        assert notes[0] == f"HTTP {status}: unsupported parameter; key [REDACTED]"
+        assert notes[1] == "rejected for this variant only; later variants still run"
+        assert not any(n.startswith("skipped:") for r in results.values() for n in r["notes"])
+    else:
+        rows = {line.split()[0]: line.split()[-1] for line in out.splitlines()[3:7]}
+        assert rows == expected
+        assert f"{rejected}: HTTP {status}: unsupported parameter; key [REDACTED]" in out
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_errors_stay_fatal_and_skip_later_variants(tmp_path, status):
+    # The pair of the variant-local case: the same handler shape with an auth status stops the
+    # run, so the 400/422 continuation is not an "always continue" implementation.
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if _uses_content_parts(payload):
+            return httpx.Response(status, text=f"invalid key {FAKE_KEY}")
+        return httpx.Response(200, json=_usage_body(10_500, 4096))
+
+    code, out, err = _run_live(tmp_path, handler, "--variants", "V0,V1,V2", "--json")
+    assert code == 1
+    _assert_no_key_material(out + err)
+    assert len(sent) == 3  # V0 twice, V1 once, V2 never sent
+    results = json.loads(out)["results"]
+    assert [r["verdict"] for r in results] == ["SYSTEM_ONLY", "ERROR", "ERROR"]
+    assert results[1]["notes"] == [f"HTTP {status}: invalid key [REDACTED]"]
+    assert results[2]["notes"] == [f"skipped: HTTP {status}: invalid key [REDACTED]"]
+
+
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_missing_usage_counter_exits_non_zero(tmp_path, output):
+    # Exit 0 promises every variant was measured; a 200 without cached_tokens measured nothing.
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if _uses_content_parts(payload):
+            return httpx.Response(200, json={"status": "incomplete", "output": []})
+        return httpx.Response(200, json=_usage_body(10_500, 4096))
+
+    flags = ["--json"] if output == "json" else []
+    code, out, err = _run_live(tmp_path, handler, "--variants", "V0,V1", *flags)
+    assert code == 3, err
+    if output == "json":
+        verdicts = [r["verdict"] for r in json.loads(out)["results"]]
+    else:
+        verdicts = [line.split()[-1] for line in out.splitlines()[3:5]]
+    assert verdicts == ["SYSTEM_ONLY", "NO_USAGE"]
+    # The same run with every counter present exits 0.
+    full = _run_live(tmp_path, lambda _r: httpx.Response(200, json=_usage_body(10_500, 4096)),
+                     "--variants", "V0,V1")  # fmt: skip
+    assert full[0] == 0
+
+
+def test_missing_usage_together_with_a_failure_exits_one(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if _uses_content_parts(json.loads(request.content)):
+            return httpx.Response(503, text="overloaded")
+        return httpx.Response(200, json={"output": []})
+
+    code, out, _err = _run_live(tmp_path, handler, "--variants", "V0,V1", "--json")
+    assert code == 1
+    assert [r["verdict"] for r in json.loads(out)["results"]] == ["NO_USAGE", "ERROR"]
+
+
 # --- secret redaction in every output path (Astra Iter4 findings 4 and 5) ------------------
 
 
-def _run_live(tmp_path, handler, *extra_args, base_url="https://provider.invalid/v1"):
+def _run_live(tmp_path, handler, *extra_args, base_url="https://provider.invalid/v1", key=FAKE_KEY):
     out, err = io.StringIO(), io.StringIO()
     code = probe.main(
         ["--provider-file", str(_provider_file(tmp_path, base_url=base_url)), "--salt", "s",
          *extra_args],
-        env={"PROBE_TEST_KEY": FAKE_KEY},
+        env={"PROBE_TEST_KEY": key},
         client=httpx.Client(transport=httpx.MockTransport(handler)),
         sleep=lambda _s: None,
         stdout=out,
@@ -478,10 +647,12 @@ def test_key_crossing_the_error_preview_boundary_is_redacted_before_truncation(t
     assert code == 1
     _assert_no_key_material(out + err)
     if output == "json":
-        notes = [r["notes"][0] for r in json.loads(out)["results"]]
+        results = json.loads(out)["results"]
+        assert [r["verdict"] for r in results] == ["HTTP_400", "HTTP_400"]
+        notes = [r["notes"][0] for r in results]
     else:
-        notes = [line for line in out.splitlines() if line.startswith(("V0:", "V1:"))]
-    assert len(notes) == 2  # V0 failed (400 is fatal), V1 was skipped with the same message
+        notes = [line for line in out.splitlines() if line.startswith(("V0: HTTP", "V1: HTTP"))]
+    assert len(notes) == 2  # 400 is variant-local: V0 and V1 were each sent and each rejected
     for note in notes:
         assert "HTTP 400: " + padding in note
         assert "[REDACTED]"[: probe.HTTP_ERROR_PREVIEW - len(padding)] in note
@@ -498,6 +669,145 @@ def test_error_preview_stays_bounded_after_redaction(config):
         probe.post_response(client, config, {"model": "m"})
     assert str(caught.value) == "HTTP 500: " + "x" * probe.HTTP_ERROR_PREVIEW
     assert caught.value.fatal is False
+
+
+# --- JSON-escaped echoes of the key (Astra Iter5 R1 P2) ---------------------------------------
+
+# A key whose JSON encoding differs from its raw form: a quote, a backslash and a slash. It stays
+# ASCII because it travels in the Authorization header; wider characters are covered below.
+ESCAPED_KEY = 'sk-te"st\\probe/secret-0123456789'
+# Differs from ESCAPED_KEY in one character: an echo of it must survive redaction intact.
+NEAR_MISS_KEY = ESCAPED_KEY.replace("probe", "prove")
+
+
+def _utf16_escapes(text, upper=False):
+    """Every character as ``\\uXXXX`` (a surrogate pair beyond the BMP), the most verbose form."""
+    units = text.encode("utf-16-be")
+    hex_digits = [units[i : i + 2].hex() for i in range(0, len(units), 2)]
+    return "".join("\\u" + (h.upper() if upper else h) for h in hex_digits)
+
+
+def _key_encodings(key):
+    """The key raw, JSON-escaped and escaped again (as the CLI's own JSON writes a note), for the
+    whole key and for the 8-character prefix a truncation could leave behind."""
+    forms = {key, key[:8]}
+    for _ in range(2):
+        forms |= {json.dumps(f)[1:-1] for f in forms}
+        forms |= {json.dumps(f, ensure_ascii=False)[1:-1] for f in forms}
+    return forms
+
+
+def _assert_no_escaped_key(text, key=ESCAPED_KEY):
+    leaked = sorted(form for form in _key_encodings(key) if form in text)
+    assert not leaked, leaked
+
+
+_ESCAPED_ECHO = json.dumps(ESCAPED_KEY)[1:-1]
+_BOUNDARY_PREFIX = '{"error": {"message": "' + "." * 270
+_ESCAPED_KEY_BODIES = {
+    # Python json.dumps, ASCII and non-ASCII output.
+    "json_ascii": json.dumps({"error": {"message": f"bad key: {ESCAPED_KEY}", "code": 400}}),
+    "json_unicode": json.dumps(
+        {"error": {"message": f"bad key: {ESCAPED_KEY}"}}, ensure_ascii=False
+    ),
+    # Go/PHP-style escapes: \u0022 for the quote, \/ for the slash.
+    "json_u_escapes": '{"error": {"message": "bad key: '
+    + _ESCAPED_ECHO.replace('\\"', "\\u0022").replace("/", "\\/")
+    + '"}}',
+    # Every character escaped, upper-case hex.
+    "json_all_escaped": '{"error": "' + _utf16_escapes(ESCAPED_KEY, upper=True) + '"}',
+    # Cut off mid-string by the provider and never closed: not parseable JSON.
+    "json_truncated": '{"error": {"message": "bad key: ' + _ESCAPED_ECHO + " and then the bo",
+    # Malformed JSON: unbalanced quotes before the echo shift every string boundary.
+    "json_malformed": '{"error": "x" "y: \\"' + _ESCAPED_ECHO + '\\" }}',
+    # The escaped echo crosses the 300-character preview cut.
+    "json_across_preview": _BOUNDARY_PREFIX + _ESCAPED_ECHO + '"}}',
+}
+
+
+def test_boundary_body_puts_the_escaped_key_across_the_preview_cut():
+    assert len(_BOUNDARY_PREFIX) < probe.HTTP_ERROR_PREVIEW
+    assert len(_BOUNDARY_PREFIX) + len(_ESCAPED_ECHO) > probe.HTTP_ERROR_PREVIEW
+    assert '\\"' in _ESCAPED_ECHO and "\\\\" in _ESCAPED_ECHO  # the escaped form differs from raw
+    assert ESCAPED_KEY not in _ESCAPED_ECHO
+
+
+@pytest.mark.parametrize("body_kind", sorted(_ESCAPED_KEY_BODIES))
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_json_escaped_key_in_a_400_body_is_redacted_in_every_output(tmp_path, body_kind, output):
+    # A provider echoing a key that holds a quote or backslash inside a JSON error body writes it
+    # escaped; raw replacement alone left that encoding, which decodes back to the key, in the
+    # CLI notes (Astra Iter5 R1 P2).
+    body = _ESCAPED_KEY_BODIES[body_kind]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == f"Bearer {ESCAPED_KEY}"
+        return httpx.Response(400, text=body, headers={"content-type": "application/json"})
+
+    flags = ["--json"] if output == "json" else []
+    code, out, err = _run_live(tmp_path, handler, "--variants", "V0,V1", *flags, key=ESCAPED_KEY)
+    assert code == 1
+    _assert_no_escaped_key(out + err)
+    if output == "json":
+        results = json.loads(out)["results"]
+        assert [r["verdict"] for r in results] == ["HTTP_400", "HTTP_400"]
+        notes = [r["notes"][0] for r in results]
+        for note in notes:  # the decoded note, not only the serialized document
+            _assert_no_escaped_key(note)
+    else:
+        notes = [line for line in out.splitlines() if line.startswith(("V0: HTTP", "V1: HTTP"))]
+    assert len(notes) == 2  # 400 stays variant-local: both variants were sent and rejected
+    marker = "[REDACTED]"
+    if body_kind == "json_across_preview":
+        marker = marker[: probe.HTTP_ERROR_PREVIEW - len(_BOUNDARY_PREFIX)]
+        assert all("HTTP 400: " + _BOUNDARY_PREFIX in note for note in notes)
+    assert all(marker in note for note in notes)
+
+
+def test_echo_of_a_different_key_is_kept_verbatim(tmp_path):
+    # Paired allow case: a near miss of the key is provider text, not the secret, so redaction
+    # must not swallow it (an implementation that blanks every error body would fail here).
+    near_echo = json.dumps(NEAR_MISS_KEY)[1:-1]
+    body = '{"error": {"message": "bad key: ' + near_echo + '"}}'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text=body)
+
+    code, out, err = _run_live(tmp_path, handler, "--variants", "V0", "--json", key=ESCAPED_KEY)
+    assert code == 1
+    note = json.loads(out)["results"][0]["notes"][0]
+    assert note == "HTTP 400: " + body
+    assert "[REDACTED]" not in out
+
+
+# Every character class whose JSON encoding varies: quote, backslash, slash, a control
+# character, non-ASCII, U+2028 (escaped by Go) and a character outside the BMP.
+_WIDE_KEY = 'sk-"\\/\t\u00e9\u2028\U0001f511-tail'
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        _WIDE_KEY,
+        json.dumps(_WIDE_KEY)[1:-1],
+        json.dumps(_WIDE_KEY, ensure_ascii=False)[1:-1],
+        re.sub(
+            r"\\u[0-9a-f]{4}", lambda m: m[0].upper().replace("U", "u"), json.dumps(_WIDE_KEY)[1:-1]
+        ).replace("/", "\\/"),
+        _utf16_escapes(_WIDE_KEY),
+        _utf16_escapes(_WIDE_KEY, upper=True),
+    ],
+    ids=["raw", "ascii", "unicode", "upper_hex_and_slash", "all_u", "all_u_upper"],
+)
+def test_redact_matches_every_json_encoding_of_the_key(encoded):
+    assert encoded == _WIDE_KEY or json.loads('"' + encoded + '"') == _WIDE_KEY
+    assert probe.redact(f"before {encoded} after", [_WIDE_KEY]) == "before [REDACTED] after"
+
+
+def test_redact_keeps_text_that_only_resembles_the_key():
+    near = _WIDE_KEY.replace("tail", "tale")
+    text = "a " + json.dumps(near)[1:-1] + " b " + near + " c " + _WIDE_KEY[:-1]
+    assert probe.redact(text, [_WIDE_KEY]) == text
 
 
 # --- dry-run never discloses a credential-bearing endpoint (Astra Iter4 R2 finding 4) ------
@@ -543,7 +853,7 @@ def test_dry_run_cli_never_prints_a_key_carried_in_the_provider_url(
         assert document["endpoint_origin"] == "https://provider.invalid:8443"
         assert "base_url" not in document
     else:
-        assert "10 payloads built and validated" in completed.stdout
+        assert "12 payloads built and validated" in completed.stdout
         assert "at https://provider.invalid:8443 " in completed.stdout
 
 

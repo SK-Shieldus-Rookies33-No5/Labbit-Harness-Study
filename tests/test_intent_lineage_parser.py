@@ -357,8 +357,8 @@ def test_p1_6_id_excluded_text_carries_the_static_hint_once_and_never_the_id():
                                lineage_handoff=h)
     message = str(caught.value)
     assert message == (
-        f"2 decision errors: (1) intent #0: id_excluded: {ID_EXCLUDED_HINT}; "
-        "(2) intent #1: id_excluded"
+        f"2 decision errors: (1) intents[0]: id_excluded: {ID_EXCLUDED_HINT}; "
+        "(2) intents[1]: id_excluded"
     )
     assert CTX not in message and "SENT" not in message
     # Paired allow case: the same decision without the reserved token validates.
@@ -391,9 +391,9 @@ def test_p1_6_producer_not_clean_text_carries_the_static_hint_and_never_the_id()
     message = str(caught.value)
     # One sentence per distinct code present, once per message; no hint for codes without one.
     assert message == (
-        "2 decision errors: (1) prior_intent_refs rejected for intent #0: "
+        "2 decision errors: (1) prior_intent_refs rejected for intents[0]: "
         f"ref[0]:producer_not_clean, ref[1]:unknown. {NOT_CLEAN_HINT}; "
-        "(2) prior_intent_refs rejected for intent #1: ref[0]:producer_not_clean"
+        "(2) prior_intent_refs rejected for intents[1]: ref[0]:producer_not_clean"
     )
     assert "SENT" not in message and "unclean" not in message
     # Paired allow case: a ref to a shareable card is carried.
@@ -414,7 +414,7 @@ def test_p1_6_the_retry_message_carries_the_hint_without_the_id():
     assert [item.id for item in decision.intents] == ["a_plain_b", "ok_plain"]
     retry = model.calls[1][0][-1].content
     assert retry.startswith(
-        f"The previous planner decision was rejected: intent #0: id_excluded: {ID_EXCLUDED_HINT}. "
+        f"The previous planner decision was rejected: intents[0]: id_excluded: {ID_EXCLUDED_HINT}. "
     )
     assert CTX not in retry
 

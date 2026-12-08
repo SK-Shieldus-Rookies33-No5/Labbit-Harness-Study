@@ -19,6 +19,25 @@ HAR (a non-dict entry, header or cookie; a number past the float range) never ma
 harvested. The response-body decode of `_har_records` and `_mark_incomplete_bodies` share
 `_b64_bytes`.
 
+Iteration 5 (after `34339ff`, Mythos 5.2 F1-F4): a header, cookie or form parameter whose
+name or value is not a string leaves the HAR unattested; header, cookie and form parameter
+lists that are not lists of objects (and a `postData` that is not an object) are harvested
+as text, dropped, and withhold their entry's response; a malformed section's short or
+boolean keyed values are not harvested; a non-object `log`, non-list `entries`, malformed
+report `data`/`meta` or a URL `urlsplit` rejects never makes the wrapper raise.
+
+Iteration 5 Round 2 (Astra Iter5 R1 #1-#3): such a field (and a `postData.text` that is neither
+a string nor null) is also harvested as the field it stands for, dropped from the artifact and
+withholds its entry's response; a non-object `log`, non-list `entries` and non-object entry
+are harvested as text and never written; a TECHNIQUES `data` that is not a list is skipped.
+
+Iteration 5 Round 4 (Mythos 5.2 R3-1..R3-3): a header, cookie or form parameter is kept and
+attested only as a closed HAR 1.2 field object (`_is_valid_har_field`, one predicate for the
+attestation and the sanitizer); any other item is dropped and harvested leaf by leaf
+(`_dropped_leaf_secrets`), whatever its shape, without its HAR metadata (domain, path,
+expiry), field labels or a Python repr. A seeded property test pins zero leaks over random
+malformed shapes.
+
 Offline: `_run_scan` runs a fake scanner script that replays a fixed HAR; no network beyond
 the wrapper's own loopback gateway, which the fake never contacts.
 """
@@ -27,7 +46,9 @@ from __future__ import annotations
 
 import base64
 import json
+import random
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -580,9 +601,11 @@ def non_dict_header_har() -> dict:
 
 def test_artifact_secrets_skip_a_non_dict_header() -> None:
     # Was an unguarded AttributeError (`_run_scan` failed the scan, at dfad005). A non-dict
-    # item is skipped; the dict items beside it are still harvested.
+    # item is not read as a field; the dict items beside it are still harvested, and since
+    # Iteration 5 (Mythos 5.2 F2) the dropped items are harvested as text after them.
     assert _artifact_secrets(non_dict_header_har(), "") == [
         "Bearer dict-header-5678", "dict-header-5678", "dict-cookie-5678",
+        "Bearer str-header-1234", "str-header-1234", "str-cookie-1234",
     ]
     # Headers or cookies that are not a list at all harvest nothing and do not raise.
     for malformed in ("Authorization: x", {"Authorization": "x"}, None, 7):
@@ -619,9 +642,9 @@ def test_attest_raw_har(name: str) -> None:
     assert _attest_raw_har(HARS[name](), CONTEXT, 0, True) is None
 
 
-def _fake_scanner(directory: Path, har: dict | str) -> Path:
+def _fake_scanner(directory: Path, har: dict | str, report: object = None) -> Path:
     """`har` is a HAR object, or the HAR's JSON text as written (a number past the float
-    range, `1e400`, has no other spelling)."""
+    range, `1e400`, has no other spelling). `report`, when given, replaces the JSON report."""
     (directory / "fixture.har.json").write_text(har if isinstance(har, str) else json.dumps(har))
     (directory / "fixture.traffic.txt").write_text(TRAFFIC)
     script = directory / "fake_sqlmap.py"
@@ -636,6 +659,12 @@ def _fake_scanner(directory: Path, har: dict | str) -> Path:
         "          open(option('--report-json='), 'w'))\n"
         "print('CONSOLE-SENTINEL')\n"
     )
+    if report is not None:
+        (directory / "fixture.report.json").write_text(json.dumps(report))
+        with script.open("a") as handle:
+            handle.write(
+                "shutil.copyfile(here / 'fixture.report.json', option('--report-json='))\n"
+            )
     return script
 
 
@@ -1025,3 +1054,1138 @@ def test_scan_result_keeps_raw_secrets_out_of_repr_and_json(tmp_path: Path) -> N
     # without secrets reads back None.
     assert json.loads(payload)["version"] == "fake/1"
     assert sqlmap_module._ScanResult(**common).raw_secrets is None
+
+
+# --------------------------------------------------------------------------------------------
+# Iteration 5 (Mythos 5.2 morning-readiness audit, F1-F4)
+# --------------------------------------------------------------------------------------------
+
+F1_TOKEN = "f1-synthetic-token-4821"  # noqa: S105 - synthetic test value
+# (field list, field name, non-string value, the string value sqlmap would have written)
+F1_NON_STRING_FIELDS = {
+    "header_value_list": ("headers", "Cookie", [f"sid={F1_TOKEN}"], f"sid={F1_TOKEN}"),
+    "header_value_dict": (
+        "headers", "Authorization", {"token": F1_TOKEN}, f"Bearer {F1_TOKEN}",
+    ),
+    "cookie_value_list": ("cookies", "sid", [F1_TOKEN], F1_TOKEN),
+    "param_value_list": ("params", "password", [F1_TOKEN], F1_TOKEN),
+    "header_value_int": ("headers", "X-Api-Key", 482173905, "482173905"),
+}
+
+
+def f1_har(name: str, value: object) -> dict:
+    """One complete form POST whose header, cookie or form parameter named by `name` holds
+    `value`."""
+    where, field_name, _, _ = F1_NON_STRING_FIELDS[name]
+    field = {"name": field_name, "value": value}
+    entry = _entry(
+        "POST", "http://127.0.0.1:9/login",
+        request_headers=[_header("Content-Type", FORM), *([field] if where == "headers" else [])],
+        cookies=[field] if where == "cookies" else [],
+        post={"mimeType": FORM, "text": "user=foo",
+              "params": [field] if where == "params" else []},
+    )
+    return {"log": {"entries": [entry]}}
+
+
+@pytest.mark.parametrize("name", list(F1_NON_STRING_FIELDS))
+def test_non_string_field_keeps_the_har_unattested(name: str) -> None:
+    # Mythos 5.2 F1: such an entry attested at 34339ff and registered the value's Python repr
+    # (`['sid=...']`, `{'token': ...}`) instead of the credential that was sent.
+    _, _, non_string, string = F1_NON_STRING_FIELDS[name]
+    har = f1_har(name, non_string)
+    assert sqlmap_module._attestable_entry(har["log"]["entries"][0]) is False
+    assert _attest_raw_har(har, CONTEXT, 0, False) is None
+    # Paired: the same field holding a string attests and registers the credential itself.
+    attested = _attest_raw_har(f1_har(name, string), CONTEXT, 0, False)
+    credential = F1_TOKEN if F1_TOKEN in string else string
+    assert attested is not None and credential in attested
+    assert not any(value.startswith(("[", "{")) for value in attested)
+
+
+F2_TOKEN = "f2-synthetic-token-7310"  # noqa: S105 - synthetic test value
+# A request field that is not a list of objects: (field, value, what the artifact keeps).
+F2_MALFORMED_FIELDS = {
+    "headers_strings": ("headers", [f"Authorization: Bearer {F2_TOKEN}"], []),
+    "headers_object": ("headers", {"Authorization": f"Bearer {F2_TOKEN}"}, []),
+    "headers_cookie_object": ("headers", {"Cookie": f"sid={F2_TOKEN}"}, []),
+    "cookies_object": ("cookies", {"sid": F2_TOKEN}, []),
+    "cookies_strings": ("cookies", [f"sid={F2_TOKEN}"], []),
+    "params_strings": ("params", [f"password={F2_TOKEN}"], []),
+    "params_object": ("params", {"password": F2_TOKEN}, []),
+    "post_data_string": ("postData", f"user=a&password={F2_TOKEN}", {}),
+}
+
+
+def f2_har(name: str) -> dict:
+    """Entry 0 holds the malformed field and echoes the token in its response; entry 1 is
+    well formed and echoes it too."""
+    key, value, _ = F2_MALFORMED_FIELDS[name]
+    bad = _entry("POST", "http://127.0.0.1:9/login",
+                 post={"mimeType": FORM, "text": "user=foo", "params": []},
+                 content={"text": f"echo {F2_TOKEN}", "size": 5 + len(F2_TOKEN)})
+    if key == "params":
+        bad["request"]["postData"]["params"] = value
+    else:
+        bad["request"][key] = value
+    good = _entry("GET", "http://127.0.0.1:9/good",
+                  content={"text": f"seen {F2_TOKEN} here", "size": 10 + len(F2_TOKEN)})
+    return {"log": {"entries": [bad, good]}}
+
+
+@pytest.mark.parametrize("name", list(F2_MALFORMED_FIELDS))
+def test_artifact_secrets_harvest_a_malformed_field(name: str) -> None:
+    assert F2_TOKEN in _artifact_secrets(f2_har(name), "")
+    # Paired: the same HAR without the malformed field harvests nothing of it.
+    har = f2_har(name)
+    key, _, _ = F2_MALFORMED_FIELDS[name]
+    request = har["log"]["entries"][0]["request"]
+    if key == "params":
+        request["postData"]["params"] = []
+    else:
+        request.pop(key)
+    assert F2_TOKEN not in _artifact_secrets(har, "")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(F2_MALFORMED_FIELDS))
+def test_run_scan_harvests_and_withholds_a_malformed_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Mythos 5.2 F2: at 34339ff the field was dropped without being harvested and its entry's
+    # response kept, so the token echoed in either response was saved verbatim.
+    key, _, kept = F2_MALFORMED_FIELDS[name]
+    masking, registered, result = masking_run(tmp_path, monkeypatch, name, f2_har(name))
+    assert registered == [] and result.raw_secrets is None
+    assert F2_TOKEN in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert F2_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    request = saved[0]["request"]
+    assert (request["postData"]["params"] if key == "params" else request[key]) == kept
+    # Withheld like a malformed section's response: fail closed, not merely masked.
+    assert saved[0]["response"]["content"]["text"] == sqlmap_module._MASK
+    assert saved[0]["response"]["content"]["truncated"] is True
+    # Paired: the well-formed entry's echo is masked, its response not withheld.
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert saved[1]["response"]["content"].get("truncated") is not True
+    store = TransactionStore()
+    records = sqlmap_module._import_har(result.har, store, CONTEXT, result.techniques)
+    assert len(records) == 2 and F2_TOKEN not in json.dumps(records)
+
+
+F3_REQUEST = [{"token": 5, "password": True, "session_id": "a",
+               "api_key": "REAL_SECRET_TOKEN_99"}]
+
+
+def test_malformed_section_secrets_skip_short_and_boolean_values() -> None:
+    # Mythos 5.2 F3: `5`, `True` and `a` were harvested at 34339ff, so every "5", "True" and
+    # "a" of every artifact was masked.
+    assert sqlmap_module._malformed_section_secrets(F3_REQUEST) == ["REAL_SECRET_TOKEN_99"]
+    # Paired: the same keys holding credential-length strings are harvested.
+    assert sqlmap_module._malformed_section_secrets(
+        [{"token": "55555", "password": "True-pw", "session_id": "aaaa"}]
+    ) == ["55555", "True-pw", "aaaa"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_run_scan_masks_only_the_credential_of_a_malformed_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    har = malformed_section_har("request_list")
+    entries = har["log"]["entries"]
+    entries[0]["request"] = F3_REQUEST
+    echo = "seen REAL_SECRET_TOKEN_99 with a True flag 5"
+    entries[1]["response"]["content"] = {"text": echo, "size": len(echo)}
+    masking, registered, result = masking_run(tmp_path, monkeypatch, "f3", har)
+    assert registered == [] and result.raw_secrets is None
+    assert "REAL_SECRET_TOKEN_99" in masking
+    assert not {"5", "True", "a"} & set(masking)
+    saved = _strict_json((tmp_path / "f3" / "out" / "traffic.har").read_text())
+    assert saved["log"]["entries"][1]["response"]["content"]["text"] == (  # type: ignore[index]
+        f"seen {sqlmap_module._MASK} with a True flag 5"
+    )
+    assert "REAL_SECRET_TOKEN_99" not in _written(tmp_path, "f3")
+
+
+MALFORMED_LOGS = {"log_list": {"log": []}, "log_string": {"log": "x"},
+                  "entries_object": {"log": {"entries": {"a": 1}}}, "no_log": {}}
+
+
+@pytest.mark.parametrize("name", list(MALFORMED_LOGS))
+def test_malformed_log_shapes_do_not_raise(tmp_path: Path, name: str) -> None:
+    # Mythos 5.2 F4: `_send_benign_control` and `_har_records` raised AttributeError on a
+    # `log` that is not an object at 34339ff (`_har_records` also on `entries` an object).
+    har = MALFORMED_LOGS[name]
+    assert _har_records(har, CONTEXT, []) == []
+    path = tmp_path / "traffic.har"
+    path.write_text(json.dumps(har))
+    sqlmap_module._send_benign_control(
+        ARGUMENTS, object(), 10, path, tmp_path / "absent.json",  # type: ignore[arg-type]
+        deadline=sqlmap_module.time.monotonic() + 60,
+    )
+    assert json.loads(path.read_text()) == har  # no control appended, nothing rewritten
+
+
+def test_report_items_skip_malformed_shapes() -> None:
+    technique = {"type_name": "TECHNIQUES", "value": [
+        {"place": "GET", "parameter": "id", "data": {"1": {}}},
+        {"place": "GET", "parameter": "id",
+         "data": [{"technique": "B", "title": "t", "payload": "p"}]},
+    ]}
+    dbms = {"type_name": "DBMS", "value": [{"dbms": "SQLite"}]}
+    for report in ({"data": {"type_name": "TECHNIQUES"}}, {"data": 5}, {"data": ["x", 7, None]},
+                   {"data": None}, {}, None):
+        assert sqlmap_module._techniques(report) == []  # type: ignore[arg-type]
+        assert sqlmap_module._dbms(report, "") == "unknown"  # type: ignore[arg-type]
+    # Paired: a well-formed item beside the malformed ones is still read.
+    report = {"data": ["x", 7, None, technique, dbms]}
+    assert sqlmap_module._techniques(report) == [
+        {"place": "GET", "parameter": "id", "technique": "B", "title": "t", "payload": "p"},
+    ]
+    assert sqlmap_module._dbms(report, "") == "SQLite"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_run_scan_survives_a_malformed_log_and_report(tmp_path: Path) -> None:
+    # Mythos 5.2 F4: `_send_benign_control` (a completed scan) raised on the `log` list, and
+    # `_run_scan` on `meta` a list and `data` items that are not objects.
+    work = tmp_path / "scan"
+    (work / "out").mkdir(parents=True)
+    report = {"success": True, "meta": ["fake/1"], "data": ["x", 7, {"type_name": 5}]}
+    result = _run_scan(
+        ARGUMENTS, CONTEXT, executable=_fake_scanner(work, {"log": []}, report),
+        directory=work / "out", request_limit=10, scan_timeout_s=30,
+    )
+    assert result.raw_secrets is None and result.techniques == []
+    assert result.version == "unknown" and result.return_code == 0
+    manifest = json.loads((work / "out" / "manifest.json").read_text())
+    assert manifest["sqlmap_version"] == "unknown"
+    assert _har_records(result.har, CONTEXT, result.techniques) == []
+
+
+BAD_URL = "http://[::1/login?token=f4-url-token-6602"  # urlsplit: "Invalid IPv6 URL"
+
+
+def test_unparseable_url_is_unattested_and_its_query_still_read() -> None:
+    har = {"log": {"entries": [_entry("GET", BAD_URL)]}}
+    assert sqlmap_module._attestable_entry(har["log"]["entries"][0]) is False
+    assert _attest_raw_har(har, CONTEXT, 0, False) is None
+    assert "f4-url-token-6602" in sqlmap_module._masking_secrets(har, "", CONTEXT)
+    assert _har_records(har, CONTEXT, [])[0]["request"]["query"] == [
+        {"name": "token", "value": "f4-url-token-6602", "occurrence": 0},
+    ]
+    # Paired: the same entry with a URL urlsplit reads attests.
+    good = {"log": {"entries": [_entry("GET", BAD_URL.replace("[::1", "127.0.0.1:9"))]}}
+    assert _attest_raw_har(good, CONTEXT, 0, False) is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_run_scan_masks_an_unparseable_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Mythos 5.2 F4: `_canonicalize_har` raised ValueError at 34339ff, after the masking list
+    # was built and before any HAR artifact was written.
+    har = {"log": {"entries": [
+        _entry("GET", BAD_URL),
+        _entry("GET", "http://127.0.0.1:9/good",
+               content={"text": "seen f4-url-token-6602", "size": 22}),
+    ]}}
+    masking, registered, result = masking_run(tmp_path, monkeypatch, "url", har)
+    assert registered == [] and result.raw_secrets is None
+    assert "f4-url-token-6602" in masking
+    assert "f4-url-token-6602" not in _written(tmp_path, "url")
+    entries = result.har["log"]["entries"]
+    # Never kept: replaced by the masked target path, which the record import reads.
+    assert entries[0]["request"]["url"] == f"http://127.0.0.1:9/{sqlmap_module._MASK}"
+    assert entries[1]["request"]["url"] == "http://127.0.0.1:9/good"
+    store = TransactionStore()
+    assert len(sqlmap_module._import_har(result.har, store, CONTEXT, result.techniques)) == 2
+
+
+# --------------------------------------------------------------------------------------------
+# Iteration 5 Round 2 (Astra Iter5 R1 #1-#3)
+# --------------------------------------------------------------------------------------------
+
+# (where, the malformed field, the same field as sqlmap writes it, the credential it carries).
+# "text" is `postData.text` itself.
+F1_ECHO_FIELDS = {
+    **{
+        name: (
+            where,
+            {"name": field_name, "value": non_string},
+            {"name": field_name, "value": string},
+            F1_TOKEN if F1_TOKEN in string else string,
+        )
+        for name, (where, field_name, non_string, string) in F1_NON_STRING_FIELDS.items()
+    },
+    "header_name_list": ("headers", {"name": ["X-Api-Key"], "value": F1_TOKEN},
+                         {"name": "X-Api-Key", "value": F1_TOKEN}, F1_TOKEN),
+    "cookie_name_int": ("cookies", {"name": 7, "value": F1_TOKEN},
+                        {"name": "sid", "value": F1_TOKEN}, F1_TOKEN),
+    "param_name_list": ("params", {"name": ["password"], "value": F1_TOKEN},
+                        {"name": "password", "value": F1_TOKEN}, F1_TOKEN),
+    "post_text_list": ("text", [f"user=foo&password={F1_TOKEN}"],
+                       f"user=foo&password={F1_TOKEN}", F1_TOKEN),
+}
+
+
+def f1_echo_har(name: str, *, malformed: bool) -> dict:
+    """One complete form POST holding the field of `name` (malformed or as sqlmap writes it)
+    whose plain response echoes the credential."""
+    where, bad, good, credential = F1_ECHO_FIELDS[name]
+    field = bad if malformed else good
+    entry = _entry(
+        "POST", "http://127.0.0.1:9/login",
+        request_headers=[_header("Content-Type", FORM), *([field] if where == "headers" else [])],
+        cookies=[field] if where == "cookies" else [],
+        post={"mimeType": FORM, "text": field if where == "text" else "user=foo",
+              "params": [field] if where == "params" else []},
+        content={"text": f"echo {credential}", "size": 5 + len(credential)},
+    )
+    return {"log": {"entries": [entry]}}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(F1_ECHO_FIELDS))
+def test_run_scan_harvests_drops_and_withholds_a_non_string_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Astra Iter5 R1 #1: the field left the HAR unattested, but the sanitizer still read it as
+    # its repr and kept it, and kept its entry's response: the credential the plain response
+    # echoed was saved verbatim in traffic.har and in the imported records.
+    where, _, _, credential = F1_ECHO_FIELDS[name]
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, name, f1_echo_har(name, malformed=True)
+    )
+    assert registered == [] and result.raw_secrets is None
+    assert credential in masking
+    assert credential not in _written(tmp_path, name)
+    saved = _strict_json((tmp_path / name / "out" / "traffic.har").read_text())
+    entry = saved["log"]["entries"][0]  # type: ignore[index]
+    request = entry["request"]
+    # Dropped: only the fields sqlmap writes as strings are kept, a body text that is a list
+    # becomes "".
+    assert request["headers"] == [_header("Content-Type", FORM)]
+    assert request["cookies"] == [] and request["postData"]["params"] == []
+    assert request["postData"]["text"] == ("" if where == "text" else "user=foo")
+    # Withheld: fail closed, not merely masked.
+    assert entry["response"]["content"]["text"] == sqlmap_module._MASK
+    assert entry["response"]["content"]["truncated"] is True
+    records = sqlmap_module._import_har(result.har, TransactionStore(), CONTEXT, result.techniques)
+    assert len(records) == 1 and credential not in json.dumps(records)
+
+    # Paired: the same field written as a string attests, registers the credential, and its
+    # echo is masked in a response that is kept.
+    paired = f"{name}-string"
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, paired, f1_echo_har(name, malformed=False)
+    )
+    assert result.raw_secrets is not None and credential in result.raw_secrets
+    assert registered == [result.raw_secrets] and credential in masking
+    assert credential not in _written(tmp_path, paired)
+    saved = _strict_json((tmp_path / paired / "out" / "traffic.har").read_text())
+    content = saved["log"]["entries"][0]["response"]["content"]  # type: ignore[index]
+    assert content["text"] == f"echo {sqlmap_module._MASK}"
+    assert content.get("truncated") is not True
+
+
+C_TOKEN = "c-synthetic-token-5390"  # noqa: S105 - synthetic test value
+# A raw HAR whose `log`, `entries` or one entry cannot be read, and the `log` the artifact keeps.
+MALFORMED_CONTAINERS = {
+    "log_list": ({"log": [{"Authorization": f"Bearer {C_TOKEN}"}]}, {"entries": []}),
+    "entries_object": (
+        {"log": {"version": "1.2", "entries": {"Authorization": f"Bearer {C_TOKEN}"}}},
+        {"version": "1.2", "entries": []},
+    ),
+    "entry_string": ({"log": {"entries": [f"Authorization: Bearer {C_TOKEN}"]}}, {"entries": []}),
+}
+
+
+def test_malformed_container_is_harvested_and_replaced() -> None:
+    for name, (har, kept) in MALFORMED_CONTAINERS.items():
+        assert C_TOKEN in _artifact_secrets(har, ""), name
+        assert C_TOKEN in sqlmap_module._masking_secrets(har, "", CONTEXT), name
+        sanitized = sqlmap_module._sanitize_har(json.loads(json.dumps(har)), [])
+        assert sanitized == {"log": kept}, name
+    # Paired: the same credential in a well-formed entry keeps the entry (masked), so the
+    # sanitizer does not empty every log.
+    good = {"log": {"version": "1.2", "entries": [
+        _entry("GET", "http://127.0.0.1:9/a",
+               request_headers=[_header("Authorization", f"Bearer {C_TOKEN}")]),
+    ]}}
+    sanitized = sqlmap_module._sanitize_har(good, [])
+    assert sanitized["log"]["version"] == "1.2" and len(sanitized["log"]["entries"]) == 1
+    assert sanitized["log"]["entries"][0]["request"]["headers"] == [
+        _header("Authorization", sqlmap_module._MASK),
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(MALFORMED_CONTAINERS))
+def test_run_scan_never_writes_a_malformed_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Astra Iter5 R1 #2: `_sanitize_har` returned such a HAR unchanged and nothing harvested
+    # it, so traffic.har was published with the bearer token in it.
+    har, kept = MALFORMED_CONTAINERS[name]
+    har = json.loads(json.dumps(har))
+    echo = _entry("GET", "http://127.0.0.1:9/good", content={"text": f"seen {C_TOKEN}"})
+    if name == "entry_string":
+        har["log"]["entries"].append(echo)
+    masking, registered, result = masking_run(tmp_path, monkeypatch, name, har)
+    assert registered == [] and result.raw_secrets is None
+    assert C_TOKEN in masking
+    assert C_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json((tmp_path / name / "out" / "traffic.har").read_text())
+    if name == "entry_string":
+        # The string entry is dropped; the well-formed one is kept, its echo masked.
+        entries = saved["log"]["entries"]  # type: ignore[index]
+        assert len(entries) == 1
+        assert entries[0]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK}"
+    else:
+        assert saved == {"log": kept}
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == (1 if name == "entry_string" else 0)
+    assert C_TOKEN not in json.dumps(records)
+
+
+NON_LIST_TECHNIQUE_DATA = {"null": None, "int": 123, "bool": True}
+
+
+def _technique_report(data: object) -> dict:
+    return {"success": True, "meta": {"sqlmap_version": "fake/1"}, "data": [
+        {"type_name": "TECHNIQUES", "value": [
+            {"place": "GET", "parameter": "id", "data": data},
+            {"place": "GET", "parameter": "id",
+             "data": [{"technique": "B", "title": "t", "payload": "p"}]},
+        ]},
+    ]}
+
+
+@pytest.mark.parametrize("name", list(NON_LIST_TECHNIQUE_DATA))
+def test_techniques_skip_a_non_list_data(name: str) -> None:
+    # Astra Iter5 R1 #3: iterating null, a number or a boolean raised TypeError.
+    report = _technique_report(NON_LIST_TECHNIQUE_DATA[name])
+    # Paired: the well-formed injection beside it is still read.
+    assert sqlmap_module._techniques(report) == [
+        {"place": "GET", "parameter": "id", "technique": "B", "title": "t", "payload": "p"},
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(NON_LIST_TECHNIQUE_DATA))
+def test_run_scan_survives_a_non_list_technique_data(tmp_path: Path, name: str) -> None:
+    # Astra Iter5 R1 #3: `_run_scan` raised TypeError after every artifact but the manifest
+    # was written.
+    work = tmp_path / name
+    (work / "out").mkdir(parents=True)
+    report = _technique_report(NON_LIST_TECHNIQUE_DATA[name])
+    report["data"][0]["value"].pop()  # only the malformed injection
+    result = _run_scan(
+        ARGUMENTS, CONTEXT, executable=_fake_scanner(work, {"log": {"entries": []}}, report),
+        directory=work / "out", request_limit=10, scan_timeout_s=30,
+    )
+    assert result.techniques == [] and result.return_code == 0
+    manifest = json.loads((work / "out" / "manifest.json").read_text())
+    assert manifest["techniques"] == [] and manifest["sqlmap_version"] == "fake/1"
+
+
+R2_TOKEN = "synthetic-cookie-secret-90123"  # noqa: S105 - synthetic test value
+# `request.cookies` given as a mapping instead of a list, one name of it "name" or "value";
+# and a cookie field object of a list carrying a sibling cookie beside its name and value.
+R2_RESERVED_COOKIES = {
+    "mapping_name": {"name": "account-name", "sid": R2_TOKEN},
+    "mapping_value": {"value": "display-value", "sid": R2_TOKEN},
+    "field_sibling": [{"name": "pref", "value": ["x"], "sid": R2_TOKEN}],
+    # Paired: the mapping without a reserved name, masked since Mythos 5.2 F2.
+    "mapping_plain": {"sid": R2_TOKEN},
+}
+
+
+def r2_har(name: str) -> dict:
+    """Entry 0 holds the malformed cookies; entry 1 is well formed and echoes the token."""
+    bad = _entry("GET", "http://127.0.0.1:9/account")
+    bad["request"]["cookies"] = json.loads(json.dumps(R2_RESERVED_COOKIES[name]))
+    good = _entry("GET", "http://127.0.0.1:9/good",
+                  content={"text": f"seen {R2_TOKEN} here", "size": 10 + len(R2_TOKEN)})
+    return {"log": {"entries": [bad, good]}}
+
+
+@pytest.mark.parametrize("name", list(R2_RESERVED_COOKIES))
+def test_artifact_secrets_read_a_cookie_mapping_with_a_reserved_name(name: str) -> None:
+    # Astra Iter5 R2 #1: "name" or "value" in the mapping routed it through the single field
+    # object reading only, so the `sid` cookie was never harvested.
+    assert R2_TOKEN in _artifact_secrets(r2_har(name), "")
+    # A field object's own name is not a cookie value; a mapping's member named "name" is.
+    secrets = _artifact_secrets(r2_har(name), "")
+    assert ("account-name" in secrets) is (name == "mapping_name")
+    assert "pref" not in secrets
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(R2_RESERVED_COOKIES))
+def test_run_scan_masks_the_echo_of_a_cookie_mapping_with_a_reserved_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    # Astra Iter5 R2 #1: the echo in the well-formed second entry was saved verbatim in
+    # traffic.har and in the imported records.
+    masking, registered, result = masking_run(tmp_path, monkeypatch, name, r2_har(name))
+    assert registered == [] and result.raw_secrets is None
+    assert R2_TOKEN in masking
+    assert R2_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json((tmp_path / name / "out" / "traffic.har").read_text())
+    entries = saved["log"]["entries"]  # type: ignore[index]
+    assert entries[0]["request"]["cookies"] == []
+    assert entries[0]["response"]["content"]["text"] == sqlmap_module._MASK
+    assert entries[0]["response"]["content"]["truncated"] is True
+    # The well-formed entry is kept, its echo masked, its response not withheld.
+    assert entries[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert entries[1]["response"]["content"].get("truncated") is not True
+    records = sqlmap_module._import_har(result.har, TransactionStore(), CONTEXT, result.techniques)
+    assert len(records) == 2 and R2_TOKEN not in json.dumps(records)
+
+
+# --------------------------------------------------------------------------------------------
+# Iteration 5 Round 4 (Mythos 5.2 R3-1, R3-2, R3-3)
+# --------------------------------------------------------------------------------------------
+
+R3_TOKEN = "r3-synthetic-token-60417"  # noqa: S105 - synthetic test value
+# The closed HAR 1.2 field schema (`_is_valid_har_field`), shared by `_attestable_entry` and
+# `_sanitize_har`: (kind, item, valid).
+HAR_FIELD_SCHEMA = {
+    "header": ("headers", {"name": "Accept", "value": "*/*"}, True),
+    "header_comment": ("headers", {"name": "Accept", "value": "*/*", "comment": "c"}, True),
+    "header_domain": ("headers", {"name": "Accept", "value": "*/*", "domain": "x"}, False),
+    "cookie_attributes": ("cookies", {
+        "name": "sid", "value": "v", "path": "/", "domain": "127.0.0.1", "expires": None,
+        "httpOnly": True, "secure": False, "sameSite": "Lax", "comment": "c",
+    }, True),
+    "cookie_list_attribute": ("cookies", {"name": "sid", "value": "v", "path": ["/"]}, False),
+    "cookie_dict_attribute": ("cookies", {"name": "sid", "value": "v", "domain": {"a": 1}}, False),
+    "cookie_int_expires": ("cookies", {"name": "sid", "value": "v", "expires": 1700000000}, False),
+    "param_file": ("params", {"name": "f", "value": "v", "fileName": "a.txt",
+                              "contentType": "text/plain"}, True),
+    "param_path": ("params", {"name": "f", "value": "v", "path": "/"}, False),
+    "no_value": ("headers", {"name": "Accept"}, False),
+    "no_name": ("cookies", {"value": "v"}, False),
+    "null_value": ("params", {"name": "f", "value": None}, False),
+    "not_a_dict": ("headers", "Accept: */*", False),
+}
+
+
+@pytest.mark.parametrize("name", list(HAR_FIELD_SCHEMA))
+def test_har_field_schema_is_closed(name: str) -> None:
+    kind, item, valid = HAR_FIELD_SCHEMA[name]
+    assert sqlmap_module._is_valid_har_field(item, kind) is valid
+    # The attestation and the sanitizer apply the same rule to the same item.
+    entry = _entry("POST", "http://127.0.0.1:9/login",
+                   post={"mimeType": FORM, "text": "user=foo", "params": []})
+    target = entry["request"]["postData"]["params"] if kind == "params" else entry["request"][kind]
+    target.append(json.loads(json.dumps(item)))
+    assert sqlmap_module._attestable_entry(entry) is valid
+    sanitized = sqlmap_module._sanitize_har({"log": {"entries": [entry]}}, [])
+    request = sanitized["log"]["entries"][0]["request"]
+    kept = request["postData"]["params"] if kind == "params" else request[kind]
+    assert len(kept) == (1 if valid else 0)
+
+
+# Mythos 5.2 R3-1: each item attested at the Iteration 5 Round 2 diff and was written verbatim
+# to traffic.har (a dict with no name/value, or with a member beside them, passed
+# `_readable_field`). (section, field, items, the same items as sqlmap writes them).
+R3_1_UNCLOSED_FIELDS = {
+    "cookie_sibling": ("request", "cookies",
+                       [{"name": "pref", "value": "x", "sid": R3_TOKEN}],
+                       [{"name": "pref", "value": "x"}, {"name": "sid", "value": R3_TOKEN}]),
+    "cookie_mapping_item": ("request", "cookies", [{"sid": R3_TOKEN}],
+                            [{"name": "sid", "value": R3_TOKEN}]),
+    "header_mapping_item": ("request", "headers", [{"Cookie": f"sid={R3_TOKEN}"}],
+                            [_header("Cookie", f"sid={R3_TOKEN}")]),
+    "response_set_cookie_item": ("response", "headers",
+                                 [{"Set-Cookie": f"sid={R3_TOKEN}; Path=/"}],
+                                 [_header("Set-Cookie", f"sid={R3_TOKEN}; Path=/")]),
+    "param_mapping_item": ("request", "params", [{"password": R3_TOKEN}],
+                           [{"name": "password", "value": R3_TOKEN}]),
+}
+
+
+def r3_1_har(name: str, *, closed: bool = False) -> dict:
+    """Entry 0 holds the field and echoes the token in its response; entry 1 is well formed
+    and echoes it too."""
+    section, field, items, sent = R3_1_UNCLOSED_FIELDS[name]
+    bad = _entry("POST", "http://127.0.0.1:9/login",
+                 request_headers=[_header("Content-Type", FORM)],
+                 post={"mimeType": FORM, "text": "user=foo", "params": []},
+                 content={"text": f"echo {R3_TOKEN}", "size": 5 + len(R3_TOKEN)})
+    value = json.loads(json.dumps(sent if closed else items))
+    if field == "params":
+        bad["request"]["postData"]["params"] = value
+    else:
+        bad[section][field] = [*bad[section][field], *value]
+    good = _entry("GET", "http://127.0.0.1:9/good",
+                  content={"text": f"seen {R3_TOKEN} here", "size": 10 + len(R3_TOKEN)})
+    return {"log": {"entries": [bad, good]}}
+
+
+@pytest.mark.parametrize("name", list(R3_1_UNCLOSED_FIELDS))
+def test_unclosed_har_field_keeps_the_har_unattested(name: str) -> None:
+    har = r3_1_har(name)
+    assert sqlmap_module._attestable_entry(har["log"]["entries"][0]) is False
+    assert _attest_raw_har(har, CONTEXT, 0, False) is None
+    assert R3_TOKEN in _artifact_secrets(har, "")
+    # Paired: the same credential as sqlmap writes it (closed name/value fields) attests and
+    # is registered.
+    attested = _attest_raw_har(r3_1_har(name, closed=True), CONTEXT, 0, False)
+    assert attested is not None and R3_TOKEN in attested
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(R3_1_UNCLOSED_FIELDS))
+def test_run_scan_drops_an_unclosed_har_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    section, field, _, _ = R3_1_UNCLOSED_FIELDS[name]
+    masking, registered, result = masking_run(tmp_path, monkeypatch, name, r3_1_har(name))
+    assert registered == [] and result.raw_secrets is None
+    assert R3_TOKEN in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert R3_TOKEN not in text and R3_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    # Dropped: only the fields sqlmap writes are kept.
+    kept = (saved[0]["request"]["postData"]["params"] if field == "params"
+            else saved[0][section][field])
+    assert kept == ([_header("Content-Type", FORM)] if (section, field) == ("request", "headers")
+                    else [])
+    # Withheld (fail closed), and the well-formed entry's echo masked, not withheld.
+    assert saved[0]["response"]["content"]["text"] == sqlmap_module._MASK
+    assert saved[0]["response"]["content"]["truncated"] is True
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert saved[1]["response"]["content"].get("truncated") is not True
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 and R3_TOKEN not in json.dumps(records)
+
+
+# Mythos 5.2 R3-2: shapes the shape-specific branches of `_dropped_field_secrets` did not
+# read, so the credential echoed in a well-formed entry was saved verbatim. (field, value,
+# the credential it carries).
+R3_2_LEAF_SHAPES = {
+    "cookies_list_value": ("cookies", {"sid": [R3_TOKEN]}, R3_TOKEN),
+    "cookies_object_value": ("cookies", {"sid": {"value": R3_TOKEN}}, R3_TOKEN),
+    "cookies_int_value": ("cookies", {"sid": 9012345678901}, "9012345678901"),
+    "headers_set_cookie_list": ("headers", {"Set-Cookie": [f"sid={R3_TOKEN}; Path=/"]}, R3_TOKEN),
+    "headers_pair_list": ("headers", [["Cookie", f"sid={R3_TOKEN}"]], R3_TOKEN),
+    "params_pair_list": ("params", [["password", R3_TOKEN]], R3_TOKEN),
+    "params_csrf": ("params", {"csrf": R3_TOKEN}, R3_TOKEN),
+    "params_credential": ("params", {"credential": R3_TOKEN}, R3_TOKEN),
+    "post_data_list": ("postData", [f"user=a&password={R3_TOKEN}"], R3_TOKEN),
+}
+
+
+def r3_2_har(name: str) -> dict:
+    key, value, credential = R3_2_LEAF_SHAPES[name]
+    bad = _entry("POST", "http://127.0.0.1:9/login",
+                 post={"mimeType": FORM, "text": "user=foo", "params": []})
+    if key == "params":
+        bad["request"]["postData"]["params"] = value
+    else:
+        bad["request"][key] = value
+    good = _entry("GET", "http://127.0.0.1:9/good",
+                  response_headers=[_header("X-Echo", credential)],
+                  content={"text": f"seen {credential} here", "size": 10 + len(credential)})
+    return {"log": {"entries": [json.loads(json.dumps(bad)), good]}}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(R3_2_LEAF_SHAPES))
+def test_run_scan_masks_the_echo_of_any_dropped_leaf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    _, _, credential = R3_2_LEAF_SHAPES[name]
+    masking, registered, result = masking_run(tmp_path, monkeypatch, name, r3_2_har(name))
+    assert registered == [] and result.raw_secrets is None
+    assert credential in masking
+    # No label or repr in the masking list: the field names stay readable in every artifact.
+    assert not {"Cookie", "Set-Cookie", "password", "csrf", "credential"} & set(masking)
+    assert not any(value.startswith(("[", "{")) for value in masking)
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert credential not in text and credential not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert saved[1]["response"]["headers"] == [_header("X-Echo", sqlmap_module._MASK)]
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 and credential not in json.dumps(records)
+
+
+def test_dropped_leaf_harvest_reads_numbers_by_length() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    assert harvest({"sid": 9012345678901}, whole=True) == ["9012345678901"]
+    # Paired: a short number, a boolean and null are not credentials (Mythos 5.2 F3).
+    assert harvest({"sid": 5, "secure": True, "flag": False, "x": None}, whole=True) == []
+
+
+# Mythos 5.2 R3-3: the HAR metadata of a dropped cookie (domain, path, expiry) went into the
+# masking list, so the target's own host and path were masked in every URL; a non-string
+# value was formatted as its Python repr.
+R3_3_METADATA_COOKIES = {
+    "mapping": {"name": "sid", "value": R3_TOKEN, "domain": "127.0.0.1", "path": "/account",
+                "expires": "2027-01-01"},
+    "list_value": [{"name": "sid", "value": [R3_TOKEN], "domain": "127.0.0.1",
+                    "path": "/account"}],
+}
+
+
+def r3_3_har(name: str) -> dict:
+    bad = _entry("GET", "http://127.0.0.1:9/account?view=1")
+    bad["request"]["cookies"] = json.loads(json.dumps(R3_3_METADATA_COOKIES[name]))
+    good = _entry("GET", "http://127.0.0.1:9/account?view=2",
+                  content={"text": f"seen {R3_TOKEN} at /account on 127.0.0.1",
+                           "size": 34 + len(R3_TOKEN)})
+    return {"log": {"entries": [bad, good]}}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(R3_3_METADATA_COOKIES))
+def test_run_scan_never_masks_the_metadata_of_a_dropped_cookie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    secrets = _artifact_secrets(r3_3_har(name), "")
+    assert R3_TOKEN in secrets
+    assert not {"127.0.0.1", "/account", "2027-01-01"} & set(secrets)
+    masking, registered, result = masking_run(tmp_path, monkeypatch, name, r3_3_har(name))
+    assert registered == [] and result.raw_secrets is None
+    assert R3_TOKEN in masking
+    assert not {"127.0.0.1", "/account", "2027-01-01"} & set(masking)
+    assert not any("['" in value or value.startswith(("[", "{")) for value in masking)
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert R3_TOKEN not in text and R3_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert saved[0]["request"]["cookies"] == []
+    # The target URL and the echo's host and path survive; only the credential is masked.
+    assert [entry["request"]["url"] for entry in saved] == [
+        "http://127.0.0.1:9/account?view=1", "http://127.0.0.1:9/account?view=2",
+    ]
+    assert saved[1]["response"]["content"]["text"] == (
+        f"seen {sqlmap_module._MASK} at /account on 127.0.0.1"
+    )
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert [record["request"]["url"] for record in records] == [
+        "http://127.0.0.1:9/account?view=1", "http://127.0.0.1:9/account?view=2",
+    ]
+    assert R3_TOKEN not in json.dumps(records)
+
+
+def test_malformed_section_reads_a_non_string_value_without_its_repr() -> None:
+    # R3-3: `Cookie: ['sid=...']` put the repr "['sid=...']" and the fragment "...']" into
+    # the masking list.
+    secrets = sqlmap_module._malformed_section_secrets(
+        [{"name": "Cookie", "value": [f"sid={R3_TOKEN}"]}]
+    )
+    assert R3_TOKEN in secrets and f"sid={R3_TOKEN}" in secrets
+    assert not any("[" in value or "'" in value for value in secrets)
+    # Paired: the string value sqlmap writes harvests the same credential.
+    assert sqlmap_module._malformed_section_secrets(
+        [{"name": "Cookie", "value": f"sid={R3_TOKEN}"}]
+    ) == secrets
+
+
+def test_dropped_leaf_harvest_skips_labels_and_benign_headers() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    # A field object's short name is a label; a long one may be the credential.
+    assert harvest([{"name": "pref", "value": [R3_TOKEN]}], whole=False) == [R3_TOKEN]
+    assert harvest([{"name": R3_TOKEN, "value": [1]}], whole=False) == [R3_TOKEN]
+    # A field name as a bare leaf is never harvested (it would mask the header names).
+    assert harvest(["Authorization", f"Bearer {R3_TOKEN}"], whole=False) == [
+        R3_TOKEN, f"Bearer {R3_TOKEN}",
+    ]
+    # A benign header's host is the target; a URL there yields only its query values.
+    assert harvest({"Host": "127.0.0.1:9", "Referer": f"http://127.0.0.1:9/a?token={R3_TOKEN}"},
+                   whole=True) == [R3_TOKEN]
+    # A Set-Cookie line yields its value, never its scope.
+    assert harvest([f"Set-Cookie: sid={R3_TOKEN}; Path=/account; Domain=127.0.0.1"],
+                   whole=False) == [R3_TOKEN, R3_TOKEN]
+    # Base64 padding is no pair: the token is harvested whole.
+    assert harvest(["dGVzdC10b2tlbg=="], whole=False) == ["dGVzdC10b2tlbg=="]
+
+
+# A string leaf carrying the token, as a malformed HAR may hold one: (the leaf, the text an
+# echo repeats, every part of it that must never survive). `alt` is a second unique part of
+# a value holding a comma or a space (Mythos 5.2 R4).
+def _token_text(rng: random.Random, token: str, alt: str) -> tuple[str, str, list[str]]:
+    plain = rng.choice([
+        token,
+        f"Bearer {token}",
+        f"Basic {token}",
+        f"Token {token}",
+        f"ApiKey {token}",
+        f"Negotiate {token}",
+        f"sid={token}",
+        f"user=a&password={token}",
+        f"Cookie: sid={token}; lang=en",
+        f"Set-Cookie: sid={token}; Path=/account; Domain=127.0.0.1; HttpOnly",
+        f"Authorization: Bearer {token}",
+        f"Authorization: Basic {token}",
+        f"Proxy-Authorization: Negotiate {token}",
+        f"X-Custom-Thing: {token}",
+        f"seen password={token} here",
+        f"first line\nX-Auth-Token: {token}",
+        json.dumps({"api_key": token}),
+        json.dumps([{"name": "sid", "value": token}]),
+        f"http://127.0.0.1:9/account?next=home&code={token}",
+        None,
+    ])
+    if plain is not None:
+        return plain, token, [token]
+    compound = rng.choice([f"{token},{alt}", f"{token} {alt}", f'{token}"{alt}', f"{token}'{alt}"])
+    text = rng.choice([f"sid={compound}", f"password={compound}", f"user=a&password={compound}",
+                       f"Cookie: sid={compound}; lang=en"])
+    return text, compound, [token, alt]
+
+
+AUTH_SCHEMES = ("Basic", "Token", "ApiKey", "Negotiate")
+AUTH_HEADERS = ("Authorization", "Proxy-Authorization")
+
+
+def _auth_shape(rng: random.Random, token: str) -> object:
+    """An auth-scheme credential under an Authorization or Proxy-Authorization key: only the
+    key tells the harvester the credential follows the scheme ("Custom" is no known scheme)."""
+    name = rng.choice(AUTH_HEADERS)
+    value = f"{rng.choice([*AUTH_SCHEMES, 'Custom'])} {token}"
+    return rng.choice([
+        {name: value},
+        {name: [value]},
+        {"name": "x", name: value},
+        [name, value],
+        {"name": name, "value": [value]},
+    ])
+
+
+def _token_shape(
+    rng: random.Random, token: str, alt: str, depth: int = 0
+) -> tuple[object, str, list[str]]:
+    """A value holding the token at a value position, never under a field label, a HAR
+    metadata key or a benign header name (those are not harvested by contract); with the text
+    an echo repeats and the parts that must never survive."""
+    if depth >= 3 or rng.random() < 0.3:
+        if rng.random() < 0.2:
+            return _auth_shape(rng, token), token, [token]
+        return _token_text(rng, token, alt)
+    inner, echo, needles = _token_shape(rng, token, alt, depth + 1)
+    return rng.choice([
+        [inner],
+        {"sid": inner},
+        {"value": inner},
+        {"sid": {"value": inner}},
+        {"name": "sid", "value": [inner]},
+        {"name": "pref", "value": "x", "sid": inner},
+        ["Cookie", inner],
+        {"name": "sid", "value": inner, "domain": "127.0.0.1", "path": "/account", "x": 1},
+        {"Authorization": [inner]},
+        ["Proxy-Authorization", inner],
+    ]), echo, needles
+
+
+def _property_har(rng: random.Random, token: str) -> tuple[str, dict, list[str]]:
+    """Entry 0 holds one malformed field carrying the token; entry 1 echoes it in its URL, a
+    header and its body. Returns the field, the HAR and the parts that must never survive."""
+    field = rng.choice(["headers", "cookies", "params", "postData", "postText",
+                        "response_headers", "response_cookies"])
+    alt = "ALT_" + token.removeprefix("TOK_")
+    shape, echo, needles = _token_shape(rng, token, alt)
+    bad = _entry("POST", "http://127.0.0.1:9/login",
+                 post={"mimeType": FORM, "text": "user=foo", "params": []})
+    request, response = bad["request"], bad["response"]
+    mapping = isinstance(shape, dict) and rng.random() < 0.5
+    value = shape if mapping else [shape]
+    if field == "params":
+        request["postData"]["params"] = value
+    elif field == "postData":
+        request["postData"] = shape if isinstance(shape, (str, list)) else [shape]
+    elif field == "postText":
+        request["postData"]["text"] = shape if not isinstance(shape, str) else [shape]
+    elif field.startswith("response_"):
+        response[field.removeprefix("response_")] = value
+    else:
+        request[field] = value
+    good = _entry("GET", f"http://127.0.0.1:9/good?q={token}",
+                  response_headers=[_header("X-Echo", echo)],
+                  content={"text": f"seen {echo} here", "size": 10 + len(echo)})
+    return field, {"log": {"entries": [json.loads(json.dumps(bad)), good]}}, needles
+
+
+PROPERTY_SEED = 52023
+PROPERTY_CASES = 240
+PARTS = sqlmap_module.urlsplit(ARGUMENTS["url"])
+
+
+def test_dropped_leaves_never_leak_seeded_property() -> None:
+    # R3-2: whatever shape a dropped field takes, the token it carries is masked wherever
+    # another entry echoes it, in the sanitized HAR and in the imported records, and nothing
+    # raises. Seeded, so a failure names a reproducible case.
+    rng = random.Random(PROPERTY_SEED)
+    fields: set[str] = set()
+    for index in range(PROPERTY_CASES):
+        token = f"TOK_{index:06x}"
+        field, har, needles = _property_har(rng, token)
+        fields.add(field)
+        case = f"case {index} ({field}): {json.dumps(har['log']['entries'][0]['request'])[:300]}"
+        assert _attest_raw_har(har, CONTEXT, 0, False) is None, case
+        masking = sqlmap_module._masking_secrets(har, "", CONTEXT)
+        assert token in masking, case
+        sanitized = sqlmap_module._redact_json(
+            sqlmap_module._sanitize_har(
+                sqlmap_module._canonicalize_har(json.loads(json.dumps(har)), PARTS), masking
+            ),
+            masking,
+        )
+        text = json.dumps(sanitized)
+        assert [needle for needle in needles if needle in text] == [], case
+        records = _har_records(sanitized, CONTEXT, [])
+        dumped = json.dumps(records)
+        assert len(records) == 2 and [n for n in needles if n in dumped] == [], case
+        # The echo is masked whole: no comma, space or quote part of it survives (a value
+        # read up to the end of its sentence may also take the word after it).
+        assert sanitized["log"]["entries"][1]["response"]["content"]["text"].startswith(
+            f"seen {sqlmap_module._MASK}"
+        ), case
+        # The echo entry is kept (masked, not withheld) and its URL keeps the target path.
+        assert sanitized["log"]["entries"][1]["request"]["url"] == (
+            f"http://127.0.0.1:9/good?q={sqlmap_module._MASK}"
+        ), case
+    assert len(fields) == 7  # every field kind was drawn
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+def test_run_scan_dropped_leaves_never_leak_seeded_property(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same cases through `_run_scan` at once: one HAR, every artifact it writes.
+    rng = random.Random(PROPERTY_SEED)
+    entries: list[dict] = []
+    tokens = []
+    needles: list[str] = []
+    for index in range(PROPERTY_CASES):
+        token = f"TOK_{index:06x}"
+        tokens.append(token)
+        _, har, parts = _property_har(rng, token)
+        needles.extend(parts)
+        entries.extend(har["log"]["entries"])
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, "property", {"log": {"entries": entries}}
+    )
+    assert registered == [] and result.raw_secrets is None
+    written = _written(tmp_path, "property")
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 * PROPERTY_CASES
+    dumped = json.dumps(records)
+    assert [token for token in tokens if token not in masking] == []
+    assert [needle for needle in needles if needle in written or needle in dumped] == []
+
+
+# --------------------------------------------------------------------------------------------
+# Iteration 5 Round 5 (Mythos 5.2 R4: auth schemes under a key, label words as values, whole
+# pair values, a linear pair scan)
+# --------------------------------------------------------------------------------------------
+
+R4_TOKEN = "r4-synthetic-cred-31597"  # noqa: S105 - synthetic test value
+
+
+def _r4_auth_shapes(header: str, scheme: str) -> dict[str, tuple[str, object]]:
+    value = f"{scheme} {R4_TOKEN}"
+    return {
+        "mapping_with_name": ("headers", {"name": "x", header: value}),
+        "mapping_list_value": ("headers", {header: [value]}),
+        "list_of_mappings": ("headers", [{header: value}]),
+        "pair_list": ("headers", [[header, value]]),
+        "field_list_value": ("headers", [{"name": header, "value": [value]}]),
+    }
+
+
+R4_AUTH_CASES = {
+    f"{header}-{scheme}-{shape}": (header, scheme, shape)
+    for header in AUTH_HEADERS
+    for scheme in AUTH_SCHEMES
+    for shape in _r4_auth_shapes(header, scheme)
+}
+
+
+def r4_har(key: str, value: object, echo: str) -> dict:
+    """Entry 0 holds the dropped field; entry 1 echoes `echo` in its URL, a header and its
+    body."""
+    bad = _entry("POST", "http://127.0.0.1:9/login",
+                 post={"mimeType": FORM, "text": "user=foo", "params": []})
+    if key == "params":
+        bad["request"]["postData"]["params"] = value
+    else:
+        bad["request"][key] = value
+    good = _entry("GET", "http://127.0.0.1:9/good?view=1",
+                  response_headers=[_header("X-Echo", echo)],
+                  content={"text": f"seen {echo} here", "size": 10 + len(echo)})
+    return {"log": {"entries": [json.loads(json.dumps(bad)), good]}}
+
+
+def _sanitized_echo(har: dict) -> tuple[list[str], dict, list[dict]]:
+    """The masking list, the sanitized HAR and its records, as `_run_scan` builds them."""
+    masking = sqlmap_module._masking_secrets(har, "", CONTEXT)
+    sanitized = sqlmap_module._redact_json(
+        sqlmap_module._sanitize_har(
+            sqlmap_module._canonicalize_har(json.loads(json.dumps(har)), PARTS), masking
+        ),
+        masking,
+    )
+    return masking, sanitized, _har_records(sanitized, CONTEXT, [])
+
+
+@pytest.mark.parametrize("name", list(R4_AUTH_CASES))
+def test_auth_scheme_credential_under_a_dropped_key_is_masked(name: str) -> None:
+    # Mythos 5.2 R4 P1: the walk dropped the key a leaf sat under, and only `Bearer` was split
+    # from its credential, so "Basic <T>" was harvested whole and <T> echoed verbatim.
+    header, scheme, shape = R4_AUTH_CASES[name]
+    key, value = _r4_auth_shapes(header, scheme)[shape]
+    masking, sanitized, records = _sanitized_echo(r4_har(key, value, R4_TOKEN))
+    assert R4_TOKEN in masking
+    assert R4_TOKEN not in json.dumps(sanitized) and R4_TOKEN not in json.dumps(records)
+    echo = sanitized["log"]["entries"][1]["response"]
+    assert echo["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert echo["headers"] == [_header("X-Echo", sqlmap_module._MASK)]
+    # The header names stay readable: never harvested as credentials.
+    assert not {header, scheme, f"{scheme} "} & set(masking)
+
+
+def test_auth_scheme_credential_needs_its_key_for_an_unknown_scheme() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    # Under an Authorization key any scheme is split, as in the header itself.
+    assert R4_TOKEN in harvest({"Authorization": [f"Custom {R4_TOKEN}"]}, whole=True)
+    assert R4_TOKEN in harvest([["Proxy-Authorization", f"Custom {R4_TOKEN}"]], whole=False)
+    # Paired: under an ordinary key an unknown scheme is not split (only harvested whole)...
+    assert harvest({"X-Note": f"Custom {R4_TOKEN}"}, whole=True) == [f"Custom {R4_TOKEN}"]
+    # ...while a known scheme line is, whatever key it sits under.
+    assert R4_TOKEN in harvest({"X-Note": f"Basic {R4_TOKEN}"}, whole=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("header", AUTH_HEADERS)
+@pytest.mark.parametrize("shape", list(_r4_auth_shapes("Authorization", "Basic")))
+def test_run_scan_masks_an_auth_scheme_credential_under_a_dropped_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header: str, shape: str
+) -> None:
+    scheme = AUTH_SCHEMES[len(shape) % len(AUTH_SCHEMES)]
+    key, value = _r4_auth_shapes(header, scheme)[shape]
+    name = f"{header}-{shape}"
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, name, r4_har(key, value, R4_TOKEN)
+    )
+    assert registered == [] and result.raw_secrets is None
+    assert R4_TOKEN in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert R4_TOKEN not in text and R4_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 and R4_TOKEN not in json.dumps(records)
+
+
+# Mythos 5.2 R4 P2: a value equal to a field-name word was skipped as a label, and a pair
+# value was cut at a comma, space or quote. (field, value, the echoed credential).
+R4_VALUE_CASES = {
+    "param_label_word": ("params", {"password": "secret"}, "secret"),
+    "cookie_label_word": ("cookies", {"sid": "password"}, "password"),
+    "pair_label_word": ("params", [["password", "credential"]], "credential"),
+    "form_label_word": ("params", ["user=a&password=session"], "session"),
+    "cookie_comma": ("cookies", ["sid=abcd1234,efgh5678"], "abcd1234,efgh5678"),
+    "form_spaces": ("params", ["password=my secret pass1"], "my secret pass1"),
+    "form_plus_spaces": ("postData", ["user=a&password=my+secret+pass2"], "my secret pass2"),
+    "cookie_quote": ("cookies", ["sid=abcd'efgh5678"], "abcd'efgh5678"),
+}
+
+
+@pytest.mark.parametrize("name", list(R4_VALUE_CASES))
+def test_dropped_value_is_harvested_whole_whatever_word(name: str) -> None:
+    key, value, credential = R4_VALUE_CASES[name]
+    masking, sanitized, records = _sanitized_echo(r4_har(key, value, credential))
+    assert credential in masking
+    echo = sanitized["log"]["entries"][1]["response"]
+    # Masked whole: "[masked],efgh5678" or "my [masked]" would leak the rest.
+    assert echo["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert echo["headers"] == [_header("X-Echo", sqlmap_module._MASK)]
+    assert credential not in json.dumps(records)
+
+
+def test_field_label_words_are_skipped_only_where_a_name_stands() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    # A bare list item and the name of a pair may be field names: never harvested.
+    assert harvest(["password", "Cookie", "Set-Cookie"], whole=False) == []
+    assert harvest(["Authorization"], whole=False) == []
+    assert harvest([["password", "x"]], whole=False) == []
+    assert harvest({"name": "password"}, whole=True) == []
+    # Paired: the same words as values, under a key or after `=` or `:`, are harvested.
+    assert harvest({"password": "secret"}, whole=True) == ["secret"]
+    assert harvest([["sid", "password"]], whole=False) == ["password"]
+    assert harvest(["password=token"], whole=False) == ["token"]
+    assert harvest(["X-Note: credential"], whole=False) == ["credential"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", ["param_label_word", "cookie_comma", "form_spaces"])
+def test_run_scan_masks_a_whole_dropped_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    key, value, credential = R4_VALUE_CASES[name]
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, name, r4_har(key, value, credential)
+    )
+    assert registered == [] and credential in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert credential not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    for part in credential.replace(",", " ").split():
+        assert f" {part} " not in saved[1]["response"]["content"]["text"]
+
+
+LABEL_WORD_SEED = 52024
+
+
+def test_label_word_credentials_seeded_property() -> None:
+    # Mythos 5.2 R4 P2: a credential that is a field-name word, at any value position of any
+    # dropped field, is masked where another entry echoes it.
+    rng = random.Random(LABEL_WORD_SEED)
+    words = sorted(word for word in sqlmap_module._FIELD_LABELS if len(word) >= 4)
+    for index in range(120):
+        word = rng.choice(words)
+        value = rng.choice([
+            {"sid": word}, {"sid": [word]}, {"name": "sid", "value": [word]}, [["sid", word]],
+            [f"sid={word}"], [f"user=a&password={word}"], {"Cookie": f"sid={word}"},
+            {"Authorization": f"Basic {word}"}, [{"name": "x", "sid": {"value": word}}],
+        ])
+        key = rng.choice(["headers", "cookies", "params"])
+        _, sanitized, _ = _sanitized_echo(r4_har(key, value, word))
+        case = f"case {index}: {key}={json.dumps(value)}"
+        echo = sanitized["log"]["entries"][1]["response"]
+        assert echo["content"]["text"] == f"seen {sqlmap_module._MASK} here", case
+        assert echo["headers"] == [_header("X-Echo", sqlmap_module._MASK)], case
+
+
+LINEAR_LEAVES = {
+    "alphanumeric": "aB3x" * (1 << 14),
+    "dotted": "a." * (1 << 15),
+    "percent": "%" * (1 << 16),
+    "quoted": "'" + "a" * (1 << 16),
+    "pairs": "a=" * (1 << 15),
+}
+
+
+@pytest.mark.parametrize("name", list(LINEAR_LEAVES))
+def test_dropped_leaf_harvest_is_linear_on_a_64_kb_leaf(name: str) -> None:
+    # Mythos 5.2 R4 P2: `_TEXT_PAIR.finditer` restarted at every character of a run of name
+    # characters: 6.5 s on a 64 KB alphanumeric leaf, four times as long per doubling.
+    leaf = LINEAR_LEAVES[name]
+    assert len(leaf) >= 1 << 16
+    har = r4_har("headers", [leaf], "x")
+    started = time.perf_counter()
+    list(sqlmap_module._TEXT_PAIR.finditer(leaf))
+    sqlmap_module._dropped_leaf_secrets([leaf], whole=False)
+    sqlmap_module._masking_secrets(har, "", CONTEXT)
+    assert time.perf_counter() - started < 0.5
+    # Paired: the anchored pattern still finds a pair after a run of name characters.
+    assert [m.groups() for m in sqlmap_module._TEXT_PAIR.finditer("ab cd=ef")] == [("cd", "ef")]
+    assert [m.groups() for m in sqlmap_module._TEXT_PAIR.finditer("x.y=z")] == [("x.y", "z")]

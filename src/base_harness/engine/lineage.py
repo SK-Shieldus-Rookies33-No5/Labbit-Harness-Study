@@ -464,7 +464,7 @@ class RoundAdmission:
         return self._fence(fence, eligible)
 
     def mark_dispatched(self, ids: Iterable[str], epoch: ExclusionEpoch) -> None:
-        """Refuses (LineageContractError) any ID whose cached epoch differs from `epoch`."""
+        """Refuses (LineageFault(EXCLUSION)) any ID whose cached epoch differs from `epoch`."""
         identifiers = tuple(ids)
         for identifier in identifiers:
             cached = self.checked.get(identifier)

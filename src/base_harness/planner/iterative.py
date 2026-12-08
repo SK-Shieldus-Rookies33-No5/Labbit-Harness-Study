@@ -2771,13 +2771,13 @@ def _lineage_id_errors(
         )
         if code is RejectionCode.ID_EXCLUDED and code not in hinted:
             hinted.add(code)
-            errors.append(f"intent #{index}: {code.value}: {_ID_EXCLUDED_HINT}")
+            errors.append(f"intents[{index}]: {code.value}: {_ID_EXCLUDED_HINT}")
         elif code is not None:
-            errors.append(f"intent #{index}: {code.value}")
+            errors.append(f"intents[{index}]: {code.value}")
         dependencies = item.get("depends_on", ())
         for position, dependency in enumerate(dependencies):
             if not isinstance(dependency, str) or not INTENT_ID.match(dependency):
-                errors.append(f"intent #{index}: depends_on[{position}]:id_malformed")
+                errors.append(f"intents[{index}]: depends_on[{position}]:id_malformed")
     for request, owners in sorted(permission_intents.items()):
         for position, owner in enumerate(owners):
             if not isinstance(owner, str) or not INTENT_ID.match(owner):
@@ -2804,7 +2804,7 @@ def _lineage_id_errors(
             ]
             hinted.update(code for _, code in codes if code in _REF_CODE_HINTS)
             errors.append(
-                f"prior_intent_refs rejected for intent #{index}: "
+                f"prior_intent_refs rejected for intents[{index}]: "
                 + ", ".join(f"ref[{position}]:{code.value}" for position, code in codes)
                 + "".join(f". {hint}" for hint in hints)
             )

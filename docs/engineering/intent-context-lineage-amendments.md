@@ -1,8 +1,9 @@
 # intent-context-lineage RFC 수정 기록
 
 작성 일시: 2026-12-09 03:01 KST (UTC+09:00)
+수정 일시: 2026-12-09 08:08 KST (UTC+09:00)
 
-[RFC v6](intent-context-lineage-rfc-v6.md)을 구현한 뒤 반복(Iteration)마다 바뀐 절과 이유를 적는다. RFC 본문은 고치지 않고 여기서 덮어쓴다. 같은 절에 대해 이 문서와 RFC가 다르면 이 문서의 가장 최근 반복이 정본이다. 각 반복의 설계 원문은 Mythos 설계 메모(`mythos_iter1_design.md` 등)이고, 저장소에는 커밋과 [프롬프트 변경 기록](../../prompts/CHANGELOG.md)이 남아 있다.
+[RFC v6](intent-context-lineage-rfc-v6.md)을 구현한 뒤 반복(Iteration)마다 바뀐 절과 이유를 적는다. RFC 본문은 고치지 않고 여기서 덮어쓴다. 같은 절에 대해 이 문서와 RFC가 다르면 이 문서의 가장 최근 반복이 정본이다. 반복별 설계 메모와 감사 보고는 저장소 밖에 있다. 저장소 안에서는 각 반복의 커밋(메시지와 diff), [결함 원장](../reviews/defect-register.md)의 해당 항목, [프롬프트 변경 기록](../../prompts/CHANGELOG.md)으로 근거를 확인한다.
 
 ## Iteration 1 — `e586a0a` (Astra R7 반영)
 
@@ -25,17 +26,17 @@
 
 Iteration 2는 문장 프롬프트를 바꾸지 않았다. 플래너가 `findings_folded`와 `...[folded]`의 뜻을 듣지 못한 상태는 Iteration 3에서 지침 한 문장으로 메웠다.
 
-## Iteration 3 — 계획(`371e601` 기준, 병렬 슬라이스)
+## Iteration 3 — `dfad005` (Astra R2 APPROVE)
 
-이 절의 코드 항목은 작성 시점에 다른 슬라이스가 구현 중이며, 이 문서는 그 결과를 검증하지 않았다.
+`371e601` 기준으로 계획한 병렬 슬라이스(S2·S3·S4)는 `dfad005`로 커밋됐고 Astra R2에서 승인됐다. S1(캐시 경계)은 이 반복에서 켜지 않았다. 아래 실제 실행 수치는 Mythos 5.2 아침 준비 감사(저장소 밖)가 보고한 값이며, 이 문서를 고친 작업에서 실행 DB를 다시 읽지는 않았다.
 
 | 위치 | 변경 | 상태 |
 |---|---|---|
-| §6.5 접힌 `findings` 행 | 행의 소유자가 기존 `_finding_owners`·`_finding_round` 규칙으로 하나로 정해지고 충돌하지 않을 때만 `intent_id`·`worker_run_id`를 접힌 행에 붙인다. tombstone이거나 `excluded_identifier`가 거부하는 ID는 붙이지 않는다 | S3. 실행 `886215f7` 38라운드에서 접힌 184행을 포함한 201행 모두에 소유자 ID가 없어 플래너가 카드와 연결할 수 없었다 |
-| 레거시 `context_compaction._dedupe_summary_findings` | 공유 도우미를 만들지 않는다. lineage 페이로드에는 `prior_summaries`가 없어 레거시 경로가 돌지 않고, 레거시 바이트는 I1로 고정이다 | S3(주석과 테스트 하나) |
-| `tools/builtin/sqli/sqlmap.py` | 동작을 바꾸지 않는 정리. 특성 테스트를 먼저 고정한 뒤 base64 해석 함수 네 개를 하나의 원시 함수 위 정책으로, HAR 비밀 수집을 하나의 원천 함수로 모은다. 모듈 분할은 Iteration 4로 미룬다 | S2 |
-| 지침 문장 | `prompts/planner/intent_lineage_guidance.md`의 `findings` 항목에 접힌 행과 `...[folded]`의 뜻을 한 문장으로 더했다 | S4(이 문서와 같은 작업) |
-| 캐시 경계 | 아래 측정에 따라, 프롬프트 캐시 경계를 사용자 메시지 안에 두는 설계(S1)는 10회 요청 탐침으로 효과를 확인한 뒤에만 켠다 | S1, 탐침 미실행 |
+| §6.5 접힌 `findings` 행 | 행의 소유자가 기존 `_finding_owners`·`_finding_round` 규칙으로 하나로 정해지고 충돌하지 않을 때만 `intent_id`·`worker_run_id`를 접힌 행에 붙인다. tombstone이거나 `excluded_identifier`가 거부하는 ID는 붙이지 않는다 | S3, 반영됨. 계기는 실행 `886215f7` 38라운드에서 접힌 184행을 포함한 201행 모두에 소유자 ID가 없어 플래너가 카드와 연결할 수 없었던 것이다. 이후 실제 실행 `1761c972`에서 126/126(100%), `9f3928dc`에서 128/128(100%) 행이 소유자 ID를 가졌다 |
+| 레거시 `context_compaction._dedupe_summary_findings` | 공유 도우미를 만들지 않는다. lineage 페이로드에는 `prior_summaries`가 없어 레거시 경로가 돌지 않고, 레거시 바이트는 I1로 고정이다 | S3, 반영됨(주석과 테스트 하나) |
+| `tools/builtin/sqli/sqlmap.py` | 동작을 바꾸지 않는 정리. 특성 테스트 60개(`tests/test_sqlmap_characterization.py`)를 먼저 고정한 뒤 base64 해석 함수를 하나의 원시 함수 위 정책으로, HAR 비밀 수집을 하나의 원천 함수로 모으고 스캔 결과를 `_ScanResult` 데이터 클래스로 묶었다 | S2, 반영됨. 실제 `sqlmap 1.10.11.91`로 정리 전후 동작이 같음을 확인했다. 모듈 분할은 Iteration 4가 아니라 다음 스프린트로 미뤘다 |
+| 지침 문장 | `prompts/planner/intent_lineage_guidance.md`의 `findings` 항목에 접힌 행(`findings_folded`)과 `...[folded]`의 뜻을 한 문장으로 더했다. RFC v6 사본과 이 수정 기록도 저장소에 넣었다 | S4, 반영됨 |
+| 캐시 경계 | 아래 측정에 따라, 프롬프트 캐시 경계를 사용자 메시지 안에 두는 설계(S1)는 탐침으로 효과를 확인한 뒤에만 켠다 | S1, 켜지 않음. 탐침 스크립트와 첫 결과는 Iteration 4 절에 있다 |
 
 ### 측정 기록: 플래너 프롬프트 캐시(Mythos 설계 §1)
 
@@ -55,9 +56,45 @@ Iteration 2는 문장 프롬프트를 바꾸지 않았다. 플래너가 `finding
 
 `server/api.py`는 최상위 `context_mode`를 받고, `ui_jobs`는 `budgets.context_mode`만 받으며 모르는 최상위 필드는 거부한다(`ui_jobs._merge_context_mode`). 거부 쪽으로 닫혀 있고 웹 클라이언트는 이미 `budgets` 형식으로 보내므로 코드를 바꾸지 않는다. 두 입력 경로를 하나로 맞출지는 다음 계약 변경 때 정한다.
 
-### 검증하지 않은 것
+## Iteration 4 — `34339ff` (Astra R4 APPROVE)
 
-- 지침 문장에 대한 실제 제공자 모델의 반응. 스크립트 모델 테스트(`tests/test_intent_lineage_w2b.py`)로 조립만 확인한다.
-- 위 캐시 수치는 실행 세 건의 사후 분석이다. 캐시 경계 탐침과 실제 실행 재측정은 아직 없다.
-- S2·S3의 구현과 검토 결과. 각 슬라이스의 보고와 커밋에서 확인한다.
-- 실제 sqlmap을 사용한 S2 전후 비교 실행.
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `tools/builtin/sqli/sqlmap.py` 형식 오류 HAR | HAR 항목의 `request`·`response`가 사전이 아니면 `_sanitize_har`가 그 구간을 `{}`로 덮어쓰고 응답 본문을 내보내지 않는다. 그 구간의 텍스트는 `_malformed_section_secrets`가 헤더 줄·bearer 토큰·민감 JSON 키로 읽어 자격 증명을 수집하고, 다른 항목에 반사된 사본을 그 값으로 가린다. 범위를 넘는 JSON 수(`1e400`)가 만드는 `OverflowError`를 잡고, 비유한 값은 걸러 `allow_nan=False`로 쓴다 | 외부 도구가 만든 HAR은 형식을 믿을 수 없다. 읽지 못한 구간을 그대로 공개하거나 예외로 끝내지 않고, 증명(`_attestable_entry`)은 엄격하게 둔 채 산출물만 안전하게 만든다 |
+| `planner/lineage_payload.py` `findings` 귀속 | 접기 자격(라운드)과 소유자 표시(`intent_id`·`worker_run_id`)를 `_resolve_finding_attribution` 하나에서 정한다. 행과 소유 요약이 다른 의도나 워커를 가리키거나 행의 두 의도 별칭이 다르면 귀속을 모름(None)으로 두고 행을 접지 않는다 | 두 판단이 다른 경로로 ID를 읽으면 접힌 행이 자기 라운드를 정한 것과 다른 ID로 표시될 수 있었다. 무작위 입력 200K건과 Astra의 20.9K건에서 통합 전 경로와 결과가 같음을 확인했다 |
+| `script/probe_prompt_cache.py`(새 파일) | Responses API 제공자에 합성 요청만 보내는 독립 탐침. 다섯 요청 모양(V0 현재 모양, V1 내용 조각 경계, V2 입력 항목 경계, V3 `prompt_cache_key`, V4 덧붙이기 원장)을 각각 두 번 보내고 `req2_cached`로 `PREFIX_HIT`·`SYSTEM_ONLY`·`COLD`를 판정한다. 출력은 엔드포인트를 `endpoint_origin`(scheme://host[:port])으로만 적고, 오류 미리보기는 비밀을 가린 뒤 자른다 | Iteration 3 S1의 0단계. 실행 기록이나 프롬프트 파일은 요청에 넣지 않는다 |
+
+### 측정 기록: 캐시 탐침 첫 결과(Iteration 4)
+
+- `basalt-qwen4`: 다섯 모양 모두 `SYSTEM_ONLY`였다(`req2_cached = 5,338`, `req2` 입력의 38.3%). 시스템 프롬프트만 재사용됐고 사용자 메시지 접두사는 경계 모양과 무관하게 재사용되지 않았다.
+- **이 결과의 한계:** 모양마다 `N=1`, 두 요청 사이 간격 2초였고, Iteration 4 탐침에는 접두사 적중이 가능함을 보여 주는 양성 대조가 없었다. 따라서 "이 제공자에서는 어떤 경계도 사용자 접두사 캐시를 만들지 못한다"로 일반화하지 않는다. 서버 쪽 KV 축출(Iteration 3 측정의 basalt 정정)이나 탐침 조건 때문일 수 있다.
+- OpenAI 제공자 탐침은 API 크레딧 소진으로 실행하지 못했다.
+- 캐시 경계 설계(S1)는 계속 켜지 않는다.
+
+## Iteration 5 — `34339ff` + 미커밋 작업 트리(Astra Iter5 R1·R2, Mythos R3 반영)
+
+기준은 `34339ff`이고, 이 절은 그 위의 Iteration 5 변경을 적는다. 지적 번호 F1–F9는 Mythos 5.2 아침 준비 감사, R1 #n·R2 #n은 Astra Iter5 1·2차 검토, R3-n은 Mythos 5.2 3차 검토의 번호다(모두 저장소 밖). R3-1..R3-3(공유 `_is_valid_har_field` HAR 1.2 허용 목록, `_dropped_leaf_secrets` 메타데이터 제외 재귀 수집기, 240-shape 시드 잎 부재 속성 테스트)과 실제 `sqlmap 1.10.11.91#dev` 루프백 연기 시험까지 반영했다.
+
+| 위치 | 변경 | 근거 |
+|---|---|---|
+| `sqlmap.py` 필드 허용 목록 (F1, R1 #1, R2 #1, R3-1) | `_attestable_entry`(증명)와 `_sanitize_har`(산출물)가 헤더·쿠키·폼 매개변수를 **같은 닫힌 HAR 1.2 필드 허용 목록**으로 읽는다. `name: str`과 `value: str`이 모두 있어야 하고, 그 밖에는 HAR 1.2가 정한 멤버만 허용한다. 허용 목록을 벗어난 항목은 증명하지 않고(거부 쪽), 산출물에서 떨어뜨린 뒤 그 항목의 응답을 내보내지 않는다. `urlsplit`이 읽지 못하는 URL(`http://[::1/a`)도 증명하지 않는다 | 문자열이 아닌 `name`·`value`(목록·객체·수·null)는 Python repr로 수집돼 보낸 자격 증명과 다른 값이 가림 목록에 들어갔다(R1 #1). 두 판단이 다른 규칙을 쓰면 증명된 항목과 산출물에 남는 항목이 갈린다 |
+| `sqlmap.py` 형식 오류 컨테이너 (R1 #2) | 최상위 `log`가 객체가 아니거나 `entries`가 목록이 아니면 빈 컨테이너(`{"entries": []}`/`[]`)로 바꿔 쓴다. 바꾸기 전에 `_malformed_container_secrets`가 그 텍스트에서 자격 증명을 수집해 다른 산출물의 반사본을 가린다. 사전이 아닌 항목도 같은 방식으로 수집한 뒤 떨어뜨린다 | Iteration 4는 형식 오류 `log`/`entries`를 읽지도 바꾸지도 않아 그대로 공개될 수 있었다 |
+| `sqlmap.py` 떨어뜨린 항목의 수집 (F2, F3, R2 #1, R3-2) | 떨어뜨린 헤더·쿠키·매개변수·형식 오류 `postData`/`postData.text`의 값을 **재귀적 스칼라 잎 수집기**로 읽는다. 문자열과 수(텍스트)만 잎이고 불리언·null·객체 키는 잎이 아니다. HAR 메타데이터 속성(`domain`, `path`, `expires` 등)과 Python repr은 수집하지 않는다. 쿠키 필드가 목록이 아닌 사상(`{"name": "account", "sid": "..."}`)이면 예약어 `name`·`value`도 이름으로 읽는다(R2 #1 회귀 수정). `_MIN_AUTH_CREDENTIAL` 미만 값은 뺀다(F3) | 수집한 값은 HAR 전체의 가림 목록이 되므로, 메타데이터·불리언·짧은 값이 들어가면 무관한 텍스트까지 가리고, repr은 실제 값과 맞지 않는다 |
+| `sqlmap.py` 남은 예외 지점 (F4, R1 #3) | `_techniques`는 `data`가 목록일 때만 읽는다(`None`·수·불리언이 `_run_scan` 밖으로 `TypeError`를 냈다). `_report_items`로 보고서 `data`, `meta`가 객체가 아닌 경우, `_query`·`_canonicalize_har`의 `urlsplit` `ValueError`, `_send_benign_control`·`_har_records`의 형식 오류 `log`를 막는다 | 형식 오류 산출물이 도구 호출 전체를 예외로 끝내지 않게 한다 |
+| `tests/test_sqlmap_characterization.py` (R3-3) | 잎 부재 속성 테스트: 생성한 형식 오류 HAR에 넣은 자격 증명 잎이 쓰인 산출물에 남지 않음을 검사한다 | 사례 테스트만으로는 새 형식 오류 모양의 누출을 잡지 못한다 |
+| `script/probe_prompt_cache.py` (F9, R1 #4) | 양성 대조 `V_POS`(req2가 req1을 바이트 그대로 반복)를 더하고, `V_POS`가 `PREFIX_HIT`가 아니면 다른 모양의 `COLD`/`SYSTEM_ONLY`를 결론 없음으로 표시한다. HTTP **400과 422**는 그 모양의 결과(`HTTP_400`/`HTTP_422`)로만 기록하고 다음 모양을 계속 보낸다. 401·403·404·429는 실행을 멈춘다. 종료 코드는 0(모두 측정), 1(실패·거부), 3(모든 요청이 응답했으나 `NO_USAGE`가 하나 이상)이다. 오류 본문은 자르기 **전에** `_secret_pattern`으로 가린다. 이 패턴은 원문과 JSON 문자열 인코딩(`\"`, `\\`, `\/`, 대소문자 `\uXXXX`, BMP 밖 대리 쌍)을 모두 찾는다 | Iteration 4 결과는 양성 대조가 없어 해석이 제한됐고, 사용량 카운터 없는 응답이 성공 종료로 보였다. 키를 JSON 오류 본문에 되비추는 제공자는 키를 이스케이프해 쓰므로 원문 치환만으로는 남았다(R1 #4) |
+| `planner/iterative.py` 결정 재시도 문장 (F6) | `_lineage_id_errors`의 위치 표기 `intent #{index}`를 `intents[{index}]`로 바꾼다(자기 ID의 `id_malformed`·`id_excluded`·`id_final`, `depends_on[<n>]:id_malformed`, `prior_intent_refs rejected for intents[<i>]: ...`). `permission_intents.<k>[<n>]` 줄은 그대로다. **RFC v6 §5.4 표의 a′행과 e행(`intent-context-lineage-rfc-v6.md:844,847`)을 이 표기로 덮어쓴다** | 실행 `9f3928dc` R24에서 `"intent #2"`를 받은 모델이 `intents[1]`을 고쳤다. 0부터 세는 배열 위치임을 결정 JSON의 키 이름과 같은 표기로 드러낸다. 같은 파일의 다른 lineage 오류 문장(b, c행)은 이미 `intents[<i>]`를 쓴다. 문장 변화는 [프롬프트 변경 기록](../../prompts/CHANGELOG.md)에 있다 |
+
+### 검증 범위(Iteration 5, 구현 슬라이스·검토 보고 기준)
+
+- 작업 트리(`34339ff` + Iteration 5 변경)에서 관련 테스트 16개 파일을 `pytest`로 실행해 **1,300개 통과, 3개 건너뜀**을 확인했다(Mythos 5.2 Round 5 `APPROVE`: 90-case 값 행렬, 20+13 적대적 HAR, 64 KB 선형 시간 6,514 ms → 3 ms, 60,000-case 퍼즈 예외 0건, 5,842-case 무작위 누출 탐색 누출 0건).
+- 수정한 소스·테스트 9개 파일에 `ruff check`(오류 0건), 작업 트리에 `git diff --check` 통과.
+- 실제 `sqlmap 1.10.11.91#dev`로 루프백 대상(GET `Authorization`+`Cookie`, POST form `X-Auth-Token`, 50/49 entries) 연기 시험(smoke test)을 돌려 `pre_attested` 유지 및 누출 0건을 확인했다. 형식이 올바른 실제 HAR 경로만 거치며, 형식 오류 HAR은 테스트 입력으로만 확인한다.
+
+## 검증하지 않은 것(2026-12-09 07:35 기준)
+
+- **인증된 실제 실행이 한 번도 없다(F8).** 전체 실제 실행 다섯 건(`646a08a1`, `886215f7`, `a81f70ac`, `1761c972`, `9f3928dc`)은 모두 `failed` / `planner_aborted`로 끝났고 정산은 `settlement.assessment = incomplete`(`coverage_unfinished` 또는 `criteria_unspecified`)였다. 다섯 건 모두 로그인하지 못했다. `browser_login`이 `page_navigation` 단계에서 22 ms 만에 실패했고, 원인은 샌드박스 프록시의 CA를 Chromium이 거부한 것이다. 따라서 세션에 의존하는 lineage 경로인 `pinned_facts.accounts`, `auth_context_handoff`, `CONSUMER_PRIVATE`, 인증 컨텍스트 이름·자격 증명 값의 ID 제외, 인증된 `pre_attested` sqlmap HAR은 실제 실행 검증이 전혀 없다. 위 실행들의 수치(소유자 표시 비율, `id_excluded` 0건 등)는 인증 없는 경로에 대한 것이다. 샌드박스 밖에서 인증까지 성공한 실행이 필요하다. Iteration 5의 sqlmap 연기 시험도 인증 없는 루프백 대상이다.
+- 지침 문장(Iteration 1·3, Iteration 5 F6 재시도 문장)에 대한 실제 제공자 모델의 반응. 스크립트 모델 테스트(`tests/test_intent_lineage_w2b.py` 등)로 조립만 확인한다. F6의 효과는 `9f3928dc` R24 한 사례에 근거한다.
+- 캐시: Iteration 3 수치는 실행 세 건의 사후 분석이고, Iteration 4 탐침은 `basalt-qwen4` 한 제공자에서 모양마다 1회, 양성 대조 없이 돌았다. **`V_POS`를 더한 탐침은 아직 실제 제공자에 보낸 적이 없다**(단위 테스트의 모의 HTTP 클라이언트로만 확인). OpenAI 제공자 탐침은 API 크레딧이 돌아올 때까지 미뤘다. 캐시 경계를 바꾼 뒤 실제 실행 재측정은 없다.
+- 전체 저장소 테스트 스위트는 실행하지 않았다. 관련 16개 파일만 돌았다.
+- `sqlmap.py` 모듈 분할(다음 스프린트)과, 예산 한도로 멈춘 생산자 처리(F7)는 아직 손대지 않았다.

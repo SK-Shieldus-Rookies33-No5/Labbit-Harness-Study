@@ -881,8 +881,8 @@ def test_ae1_1_denied_consumers_never_run_in_either_direction(ae1):
                 if e["data"].get("kind") == "planner_intents_salvaged"]
     # One audit record per denial, each with the exact code and no producer or consumer ID.
     assert [(s["kept"], [d["reason"] for d in s["dropped"]]) for s in salvaged] == [
-        (["ctrl"], ["prior_intent_refs rejected for intent #0: ref[0]:producer_private"]),
-        (["orc"], ["prior_intent_refs rejected for intent #0: ref[0]:consumer_private"]),
+        (["ctrl"], ["prior_intent_refs rejected for intents[0]: ref[0]:producer_private"]),
+        (["orc"], ["prior_intent_refs rejected for intents[0]: ref[0]:consumer_private"]),
     ]
     # The independent control in the same round ran, with no view and no sentinel.
     (ctrl,) = run.worker_user("ctrl")
@@ -1339,11 +1339,11 @@ def test_ae2_2_failed_follower_is_carded_but_not_referenceable_and_old_clean_int
     assert _view(worker.blocks["late"], "k2") == _expected_view(
         "k2", round_index=2, outcomes_available=False)
     (salvage,) = [e.data for e in run.events if e.data.get("kind") == "planner_intents_salvaged"]
-    # Salvage re-validates the dropped intent alone, so its reason indexes the singleton (#0);
+    # Salvage re-validates the dropped intent alone, so its reason indexes the singleton ([0]);
     # the entry's own position names the original batch index. The fixed host hint follows the
     # code (Iteration 1 design 4.2); no model-supplied ID is echoed.
     assert [(d["intent"], d["reason"]) for d in salvage["dropped"]] == [
-        ("intents[1]", "prior_intent_refs rejected for intent #0: ref[0]:producer_not_clean. "
+        ("intents[1]", "prior_intent_refs rejected for intents[0]: ref[0]:producer_not_clean. "
          "that intent's card has vis not_clean; drop the ref or reference an intent whose vis "
          "is shareable")]
 
@@ -1830,7 +1830,7 @@ def test_ae2_1_rejected_consumer_and_independent_intent_through_every_stage():
     (salvage,) = [g for g in guards if g.get("kind") == "planner_intents_salvaged"]
     assert salvage["kept"] == ["ind2"]
     assert [(d["intent"], d["reason"]) for d in salvage["dropped"]] == [
-        ("intents[0]", "prior_intent_refs rejected for intent #0: ref[0]:unknown")]
+        ("intents[0]", "prior_intent_refs rejected for intents[0]: ref[0]:unknown")]
     # Approvals: the gate saw each decision's requests once, before G2, with the owners.
     assert seen == [
         ((_get("/c3"), _get("/i3")), {0: ("cons3",), 1: ("ind3",)}),

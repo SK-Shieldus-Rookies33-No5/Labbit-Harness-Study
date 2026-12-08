@@ -321,7 +321,7 @@ def test_a2_unknown_ref_is_reported_by_position_and_code_and_a_valid_ref_is_carr
     with pytest.raises(PlannerError) as caught:
         planner.parse_decision(LSPEC, json.dumps(bad), state, intent_context=x,
                                lineage_handoff=h)
-    assert str(caught.value) == "prior_intent_refs rejected for intent #0: ref[0]:unknown"
+    assert str(caught.value) == "prior_intent_refs rejected for intents[0]: ref[0]:unknown"
     assert "sentA2" not in str(caught.value)
     ok = planner.parse_decision(LSPEC, json.dumps(_decision([
         _intent("c_new", prior_intent_refs=["r3_recon_notices", "r5_params_notices"]),
@@ -344,7 +344,7 @@ def test_a2_each_ref_code_in_ref_order_and_the_own_id_checks():
         planner.parse_decision(LSPEC, json.dumps(bad), state, intent_context=x,
                                lineage_handoff=h)
     assert str(caught.value) == (
-        "prior_intent_refs rejected for intent #0: ref[0]:self, ref[1]:same_round, "
+        "prior_intent_refs rejected for intents[0]: ref[0]:self, ref[1]:same_round, "
         "ref[2]:not_executed, ref[4]:unknown"
     )
     # A private consumer (pinned inputs) never consumes a view.
@@ -353,7 +353,7 @@ def test_a2_each_ref_code_in_ref_order_and_the_own_id_checks():
             "d_new", profile_id="document_summary", max_tool_calls=0,
             inputs=["doc_a"], prior_intent_refs=["r3_recon_notices"],
         )])), state, intent_context=x, lineage_handoff=h)
-    assert "prior_intent_refs rejected for intent #0: ref[0]:consumer_private" in str(
+    assert "prior_intent_refs rejected for intents[0]: ref[0]:consumer_private" in str(
         caught.value)
 
 
@@ -385,7 +385,7 @@ def test_a3_salvage_keeps_the_independent_intent_and_drops_followers_with_coded_
     (event,) = _guards(log, "planner_intents_salvaged")
     assert event["kept"] == ["y_plain"]
     assert event["dropped"] == [
-        {"intent": "intents[0]", "reason": "prior_intent_refs rejected for intent #0: "
+        {"intent": "intents[0]", "reason": "prior_intent_refs rejected for intents[0]: "
                                            "ref[0]:unknown"},
         {"intent": "intents[2]", "reason": "depends_on[0]:dependency_rejected"},
         {"intent": "intents[3]",
@@ -410,7 +410,7 @@ def test_a3_same_round_ref_inside_a_singleton_is_same_round_not_unknown():
     assert salvage.kept == ("c_ok",)
     assert salvage.round_intent_ids == frozenset({"a_ref", "b_bad", "c_ok"})
     reasons = dict(salvage.dropped)
-    assert reasons["intents[0]"] == "prior_intent_refs rejected for intent #0: ref[0]:same_round"
+    assert reasons["intents[0]"] == "prior_intent_refs rejected for intents[0]: ref[0]:same_round"
     # Negative control: without the batch IDs the singleton would report unknown.
     alone = json.dumps(_decision([_intent("a_ref", prior_intent_refs=["b_bad"])]))
     with pytest.raises(PlannerError) as caught:
@@ -420,7 +420,7 @@ def test_a3_same_round_ref_inside_a_singleton_is_same_round_not_unknown():
             planner_tool_calls=0, error_cls=PlannerError, snapshot=planner.snapshot,
             intent_context=x, lineage_handoff=h,
         )
-    assert str(caught.value) == "prior_intent_refs rejected for intent #0: ref[0]:unknown"
+    assert str(caught.value) == "prior_intent_refs rejected for intents[0]: ref[0]:unknown"
 
 
 def test_a3_lineage_fault_inside_a_singleton_propagates_and_is_never_a_drop_reason():
@@ -493,7 +493,7 @@ A5_CASES = {
     "bad_id_pattern": ("SENTa", [_intent("SENTa bad!", task=None)], (), None,
                        "invalid decision at intents.0.id: pattern"),
     "id_trailing_newline": ("SENTb", [_intent("SENTb\n", task=None)], (), None,
-                            "intent #0: id_malformed"),
+                            "intents[0]: id_malformed"),
     "non_string_id": ("SENTc", [_intent({"v": "SENTc"}, task=None)], (), None,
                       "invalid decision at intents.0.id: type"),
     "bad_depends_item": ("SENTd", [_intent("d_cons", task=None, depends_on=["SENTd bad"])], (),
@@ -501,11 +501,11 @@ A5_CASES = {
     "depends_on_dropped": ("SENTe", [
         _intent("SENTe_dep", task=None, prior_intent_refs=["zz_unknown"]),
         _intent("e_follow", depends_on=["SENTe_dep"]),
-    ], (), None, "prior_intent_refs rejected for intent #0: ref[0]:unknown"),
+    ], (), None, "prior_intent_refs rejected for intents[0]: ref[0]:unknown"),
     "reused_id": ("SENTf", [_intent("SENTf_reused", task=None)], (), None,
-                  "intent #0: id_final"),
+                  "intents[0]: id_final"),
     "excluded_id": ("SENTg", [_intent("a_SENTgctx_b", task=None)], (), None,
-                    "intent #0: id_excluded"),
+                    "intents[0]: id_excluded"),
     "owner_pattern": ("SENTh", [_intent("h_owner", task=None)], [GRANT],
                       {"0": ["SENTh bad"]}, "invalid decision at permission_intents.0.0: pattern"),
     "owner_trailing_newline": ("SENTi", [_intent("i_owner", task=None)], [GRANT],
@@ -522,7 +522,7 @@ A5_CASES = {
                          (), None, "invalid decision at intents.0.prior_intent_refs.0: pattern"),
     "ref_trailing_newline": ("SENTn", [_intent("n_cons", task=None,
                                                prior_intent_refs=["SENTn\n"])], (), None,
-                             "prior_intent_refs rejected for intent #0: ref[0]:malformed"),
+                             "prior_intent_refs rejected for intents[0]: ref[0]:malformed"),
 }
 
 
@@ -662,7 +662,7 @@ def test_a5_lineage_retry_text_names_the_ledger():
                                _valid_round6()])
     planner.decide(LSPEC, fx.state_round6(), intent_context=x, lineage_handoff=h)
     retry = model.calls[1][0][-1].content
-    assert retry.startswith("The previous planner decision was rejected: intent #0: id_final. ")
+    assert retry.startswith("The previous planner decision was rejected: intents[0]: id_final. ")
     assert retry.endswith(LINEAGE_RETRY_ENDING)
     assert "r3_recon_notices" not in retry
 
