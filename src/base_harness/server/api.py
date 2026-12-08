@@ -31,6 +31,7 @@ from base_harness.errors import (
     HarnessError,
     PlanningError,
     RevisionReadError,
+    RunStateConflict,
     RunStoreUnreadable,
     TrafficReadWait,
     TrafficStoreBusy,
@@ -923,6 +924,8 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                 routes: dict[tuple[str, ...], tuple[str, Any]] = {
                     (): ("GET", lambda: self._handle_get_snapshot(run_id, query)),
                     ("cancel",): ("POST", lambda: self._handle_cancel_run(run_id, query)),
+                    ("pause",): ("POST", lambda: self._handle_pause_run(run_id, query, False)),
+                    ("resume",): ("POST", lambda: self._handle_pause_run(run_id, query, True)),
                     ("result",): ("GET", lambda: self._handle_get_result(run_id, query)),
                     ("results",): ("GET", lambda: self._handle_get_result(run_id, query)),
                     ("state",): ("GET", lambda: self._handle_get_state(run_id, query)),
@@ -1112,6 +1115,35 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
             )
         return _parse_json_object(self._read_body(allow_empty=False))
 
+    def _require_same_origin(self) -> None:
+        """Refuse browser cross-site requests to lifecycle controls (cancel/pause/resume).
+
+        These accept an empty body without a Content-Type, which a foreign page can send as a
+        CORS "simple" POST. Browsers label such requests with Origin / Sec-Fetch-Site; a
+        request without either (curl, SDKs, the local UI proxy) is unaffected. An Origin must
+        match both this server's scheme (plain http) and its authority (the Host header).
+        """
+        site = self.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if site in {"cross-site", "same-site"}:
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "cross_origin_forbidden", "cross-origin request refused"
+            )
+        origins = self.headers.get_all("Origin") or []
+        if not origins:
+            return
+        host = self.headers.get("Host", "").strip().lower()
+        parsed = urlsplit(origins[0].strip())
+        if (
+            len(origins) != 1
+            # This server speaks plain HTTP only: https://<same host:port> is another origin.
+            or parsed.scheme != "http"
+            or not host
+            or (parsed.netloc or "").lower() != host
+        ):
+            raise _HttpApiError(
+                HTTPStatus.FORBIDDEN, "cross_origin_forbidden", "cross-origin request refused"
+            )
+
     def _require_not_shutting_down(self) -> None:
         if self.server.stop_event.is_set():
             raise _HttpApiError(
@@ -1165,6 +1197,7 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
     def _handle_cancel_run(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
+        self._require_same_origin()
         payload = self._read_optional_json_object()
         _check_keys(payload, {"reason"}, "cancel")
         reason = payload.get("reason", "cancelled by caller")
@@ -1175,6 +1208,20 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         self._require_not_shutting_down()
         snap = self.server.manager.cancel_run(run_id, reason=reason.strip())
         self._send_json(HTTPStatus.OK, _serialize_snapshot(snap))
+
+    def _handle_pause_run(
+        self, run_id: str, query: dict[str, list[str]], resume: bool
+    ) -> None:
+        self._require_query(query)
+        self._require_same_origin()
+        payload = self._read_optional_json_object()
+        _check_keys(payload, set(), "resume" if resume else "pause")
+        self._require_not_shutting_down()
+        name = "resume_run" if resume else "pause_run"
+        toggle = getattr(self.server.manager, name, None)
+        if not callable(toggle):
+            raise NotImplementedError(f"{name} is not supported by this manager")
+        self._send_json(HTTPStatus.OK, _serialize_snapshot(toggle(run_id)))
 
     def _handle_get_result(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
@@ -1962,7 +2009,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
 
     def _send_engine_error(self, exc: EngineError) -> None:
         msg, low = str(exc), str(exc).lower()
-        if "unknown run_id" in low:
+        if isinstance(exc, RunStateConflict):
+            self._send_error_json(HTTPStatus.CONFLICT, "invalid_run_state", msg)
+        elif "unknown run_id" in low:
             self._send_error_json(HTTPStatus.NOT_FOUND, "run_not_found", msg)
         elif "unknown vulnerability_id" in low:
             self._send_error_json(HTTPStatus.NOT_FOUND, "vulnerability_not_found", msg)

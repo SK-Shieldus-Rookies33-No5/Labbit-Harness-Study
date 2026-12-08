@@ -422,15 +422,73 @@ export interface HarnessRunSnapshot {
   started_at: string | null;
   ended_at: string | null;
   last_event_seq: number;
+  /** Cumulative seconds the run spent parked by a pause; the engine extends its deadline by it. */
+  paused_seconds?: number;
+}
+
+/**
+ * Orders overlapping refreshes: `begin()` returns a check that stays true only while no later
+ * refresh has begun, so a slow stale response cannot overwrite newer state.
+ */
+export function createRequestSequencer(): { begin: () => () => boolean } {
+  let latest = 0;
+  return {
+    begin() {
+      const seq = ++latest;
+      return () => seq === latest;
+    },
+  };
+}
+
+export type RunControlAction = "pause" | "resume" | "cancel";
+
+/** Which lifecycle controls (일시정지 / 재개 / 중지) an active run offers right now. */
+export function runControls(run: Pick<HarnessRunSnapshot, "status" | "is_terminal" | "read_error"> | undefined) {
+  const active = Boolean(run && !run.is_terminal && !run.read_error);
+  const status = run?.status;
+  const paused = status === "paused" || status === "pause_requested";
+  return {
+    canPause: active && (status === "running" || status === "queued"),
+    canResume: active && paused,
+    canStop: active && status !== "cancel_requested",
+    paused,
+  };
+}
+
+export const RUN_CONTROL_ERRORS: Record<RunControlAction, string> = {
+  pause: "일시정지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.",
+  resume: "재개 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.",
+  cancel: "중지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.",
+};
+
+/** POST /api/harness/runs/{runId}/{action}; resolves true only on a 2xx response. */
+export async function postRunControl(runId: string, action: RunControlAction): Promise<boolean> {
+  try {
+    const response = await fetch(`/api/harness/runs/${encodeURIComponent(runId)}/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "omit",
+      body: "{}",
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
 
 export function remainingRunSeconds(job: HarnessJobSummary, run: HarnessRunSnapshot | undefined, now: number): number | null {
   const limit = job.timeouts.run_s;
-  if (!run || run.is_terminal || run.read_error || run.status === "cancel_requested" ||
+  // While parked the clock is stopped; the time is credited back once the run resumes.
+  if (!run || run.is_terminal || run.read_error || run.status === "cancel_requested" || run.status === "paused" ||
     typeof limit !== "number" || !Number.isFinite(limit) || limit <= 0 || !run.started_at) return null;
   const started = Date.parse(run.started_at);
   if (!Number.isFinite(started)) return null;
-  return Math.max(0, Math.ceil(limit - (now - started) / 1000));
+  // The engine extends its deadline by every completed pause, so the countdown adds it back.
+  const paused =
+    typeof run.paused_seconds === "number" && Number.isFinite(run.paused_seconds) && run.paused_seconds > 0
+      ? run.paused_seconds
+      : 0;
+  return Math.max(0, Math.ceil(limit + paused - (now - started) / 1000));
 }
 
 export interface PermissionRecord {

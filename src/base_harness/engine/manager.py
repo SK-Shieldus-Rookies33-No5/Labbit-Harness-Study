@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -15,7 +16,13 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
-from base_harness.errors import EngineError, PlanningError, RevisionReadError, _CancellationClosed
+from base_harness.errors import (
+    EngineError,
+    PlanningError,
+    RevisionReadError,
+    RunStateConflict,
+    _CancellationClosed,
+)
 from base_harness.protocols import RunExporter
 from base_harness.redaction import sanitize_output
 from base_harness.run_db import NAME, RunDB, active_connection, publication
@@ -41,6 +48,7 @@ from base_harness.types import (
 from base_harness.types import RunOperationResult as RunOperationResult
 
 from .managed_run import _ManagedRun as _ManagedRun
+from .pause import DEFAULT_MAX_TOTAL_PAUSE_S, PauseControl
 from .runtime import (
     CancellationToken,
     ExplorationEngine,
@@ -49,6 +57,19 @@ from .runtime import (
 
 EngineFactory = Callable[[ObjectiveSpec, Path], ExplorationEngine]
 CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]]
+
+
+def _accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
+    """Whether a (possibly custom) engine's run() accepts `name` as a keyword argument."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == name and p.kind is not inspect.Parameter.POSITIONAL_ONLY)
+        for p in params
+    )
 
 
 def _utc_now_iso() -> str:
@@ -112,6 +133,9 @@ class RunManager:
       `CANCEL_REQUESTED` and signals `CancellationToken`; already terminal runs (`COMPLETED`,
       `FAILED`, `CANCELLED`) preserve their terminal status. Blocking I/O inside an active
       handler is not forcibly terminated. A first request during publication raises EngineError.
+    - `pause_run` / `resume_run` toggle the run's `PauseControl`; the engine parks only at safe
+      checkpoints, and snapshots project `PAUSE_REQUESTED` / `PAUSED` onto an active run
+      (never terminal). `cancel_run` wakes a paused run so cancellation proceeds at once.
     """
 
     def __init__(
@@ -133,9 +157,12 @@ class RunManager:
         read_only: bool = False,
         archive_snapshot: Callable[[RunDB, str], RunSnapshot | None] | None = None,
         archive_state: Callable[[RunDB, str], ExplorationState | None] | None = None,
+        max_total_pause_s: float = DEFAULT_MAX_TOTAL_PAUSE_S,
     ) -> None:
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
             raise ValueError("max_concurrent_runs must be a positive integer")
+        PauseControl(max_total_pause_s=max_total_pause_s)  # validate once, up front
+        self._max_total_pause_s = max_total_pause_s
         self._factory: EngineFactory = (
             (lambda _spec, _dir: engine_or_factory)
             if isinstance(engine_or_factory, ExplorationEngine)
@@ -212,6 +239,7 @@ class RunManager:
                 run_dir=run_dir,
                 cancel_token=CancellationToken(),
                 engine_setup=engine_setup,
+                pause_control=PauseControl(max_total_pause_s=self._max_total_pause_s),
             )
             run_dir.mkdir(parents=True, exist_ok=True)
             if (
@@ -278,8 +306,7 @@ class RunManager:
     def managed_status(self, run_id: str) -> RunLifecycleStatus:
         """Read only the in-memory lifecycle of a managed run."""
         entry = self._require(run_id)
-        with entry.lock:
-            return entry.status
+        return entry.lifecycle_status()
 
     def get_snapshot(self, run_id: str) -> RunSnapshot:
         with self._table_lock:
@@ -345,6 +372,8 @@ class RunManager:
             if request is False:
                 return copy.deepcopy(entry.snapshot())
             entry.permission_window.close()
+            # A paused engine must not hold up cancellation: wake it now.
+            entry.pause_control.wake()
             entry.status = RunLifecycleStatus.CANCEL_REQUESTED
 
             def publish_queued_cancel():
@@ -410,6 +439,46 @@ class RunManager:
                     raise
                 finally:
                     entry.done_event.set()
+            return copy.deepcopy(entry.snapshot())
+
+    def pause_run(self, run_id: str) -> RunSnapshot:
+        """Ask an active run to pause at its next safe checkpoint.
+
+        Valid only for a queued or running run that has no pending pause or cancellation and
+        has not begun finalization/settlement (the engine closes the gate then); otherwise
+        RunStateConflict. The snapshot reads `pause_requested` until the engine
+        parks, then `paused`. Nothing in flight is interrupted.
+        """
+        entry = self._require(run_id)
+        with entry.lock:
+            status = entry.lifecycle_status()
+            with self._table_lock:
+                shutting_down = self._closed
+            if (
+                shutting_down
+                or status not in (RunLifecycleStatus.QUEUED, RunLifecycleStatus.RUNNING)
+                or entry.cancel_token.is_cancelled()
+                or not entry.pause_control.request_pause()
+            ):
+                raise RunStateConflict(
+                    f"run {run_id} cannot be paused in state {status.value}"
+                )
+            return copy.deepcopy(entry.snapshot())
+
+    def resume_run(self, run_id: str) -> RunSnapshot:
+        """Clear a pending or active pause and wake the parked engine immediately.
+
+        Valid only for a `pause_requested` or `paused` run; otherwise RunStateConflict.
+        """
+        entry = self._require(run_id)
+        with entry.lock:
+            status = entry.lifecycle_status()
+            if status not in (
+                RunLifecycleStatus.PAUSE_REQUESTED, RunLifecycleStatus.PAUSED
+            ) or not entry.pause_control.request_resume():
+                raise RunStateConflict(
+                    f"run {run_id} cannot be resumed in state {status.value}"
+                )
             return copy.deepcopy(entry.snapshot())
 
     def get_events(
@@ -774,8 +843,26 @@ class RunManager:
         )
 
     def shutdown(self, *, wait: bool = True) -> None:
+        """Stop admitting runs, then wait for (or abandon) the executing ones.
+
+        A paused run would never reach its end, so before waiting on the pool every paused or
+        pause-requested run is cancelled (an operator paused it: shutdown must not resume
+        scanning) and every pause gate is closed, so no run can park after this point.
+        """
         with self._table_lock:
             self._closed = True
+            entries = list(self._runs.values())
+        for entry in entries:
+            # Under the run lock pause_run is serialized with this check: a pause accepted
+            # before it is cancelled here, and one arriving after sees `_closed` (and the
+            # closed gate) and is refused, so no accepted pause is silently dropped.
+            with entry.lock:
+                if entry.lifecycle_status() in (
+                    RunLifecycleStatus.PAUSE_REQUESTED, RunLifecycleStatus.PAUSED
+                ):
+                    with suppress(EngineError):
+                        self.cancel_run(entry.run_id, reason="manager shutdown while paused")
+                entry.pause_control.wake()
         self._pool.shutdown(wait=wait)
 
     def _require(self, run_id: str) -> _ManagedRun:
@@ -897,16 +984,25 @@ class RunManager:
                     reports = {"run_db": str(entry.events_path)}
                 published = True
 
+            pause_kwargs = (
+                {"pause_control": entry.pause_control}
+                if _accepts_keyword(engine.run, "pause_control") else {}
+            )
+            if not pause_kwargs:
+                # A custom engine without pause support never parks: refuse pause requests.
+                entry.pause_control.wake()
             result = engine.run(
                 entry.objective,
                 run_id=entry.run_id,
                 cancel_token=entry.cancel_token,
+                **pause_kwargs,
                 settlement_store=entry.ledger,
                 publish_result=publish_result,
                 on_event=on_event,
                 on_state=on_state,
                 permission_window=entry.permission_window,
             )
+            entry.pause_control.wake()
             cancelled = entry.cancel_token._close_for_settlement()
             # A custom engine can return a legacy result without emitting the terminal event.
             if not published or deferred_finish is not None:
@@ -988,6 +1084,7 @@ class RunManager:
                 entry.error = final_result.error
                 entry.result = final_result
         except Exception as exc:
+            entry.pause_control.wake()
             entry.cancel_token._close_for_settlement()
             entry.permission_window.close()
             ended = _utc_now_iso()

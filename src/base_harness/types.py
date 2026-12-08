@@ -1781,6 +1781,10 @@ class RunLifecycleStatus(StrEnum):
 
     QUEUED = "queued"
     RUNNING = "running"
+    # Pause sub-states of an active run (never terminal). PAUSE_REQUESTED: the engine has not
+    # reached a safe checkpoint yet; PAUSED: it is parked there until resumed or cancelled.
+    PAUSE_REQUESTED = "pause_requested"
+    PAUSED = "paused"
     CANCEL_REQUESTED = "cancel_requested"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
@@ -1880,6 +1884,8 @@ class EngineEventType(StrEnum):
     INTENT_SKIPPED = "intent_skipped"
     VULNERABILITY_RECORDED = "vulnerability_recorded"
     CANCEL_REQUESTED = "cancel_requested"
+    RUN_PAUSED = "run_paused"
+    RUN_RESUMED = "run_resumed"
     ENGINE_RUN_FINISHED = "engine_run_finished"
     PLANNER_DECISION_ADJUSTED = "planner_decision_adjusted"
     FINAL_SYNTHESIS = "final_synthesis"
@@ -1943,6 +1949,9 @@ class RunSnapshot:
     error: str = ""
     out_dir: str = ""
     settlement: Mapping[str, Any] | None = None
+    # Cumulative time the run spent parked by a pause; the engine extends its run deadline
+    # by the same amount (bounded by the manager's pause allowance).
+    paused_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,6 +15,8 @@ type Jobs = ReturnType<typeof overviewJobs>;
 const badgeColors = {
   queued: "bg-muted text-muted-foreground",
   running: "bg-primary text-primary-foreground",
+  pause_requested: "border border-amber-500",
+  paused: "border border-amber-500 bg-amber-500/10",
   cancel_requested: "border border-amber-600",
   completed: "bg-secondary text-secondary-foreground",
   cancelled: "bg-muted text-muted-foreground",

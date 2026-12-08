@@ -96,7 +96,7 @@ export interface IntentLayoutResult {
   height: number;
 }
 
-const LIVE_RUN_STATUSES = new Set(["queued", "running", "cancel_requested"]);
+const LIVE_RUN_STATUSES = new Set(["queued", "running", "pause_requested", "paused", "cancel_requested"]);
 
 const WORKER_STOP_REASONS = new Set([
   "completed",

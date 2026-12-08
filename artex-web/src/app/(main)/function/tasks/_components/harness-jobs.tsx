@@ -4,7 +4,16 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { ArrowLeftIcon, PaperclipIcon, PlayIcon, RefreshCwIcon, SearchCheckIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  PaperclipIcon,
+  PauseIcon,
+  PlayIcon,
+  RefreshCwIcon,
+  SearchCheckIcon,
+  ShieldAlertIcon,
+  SquareIcon,
+} from "lucide-react";
 
 import { PublishedReportView } from "@/components/harness-report/published-report";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -22,6 +31,7 @@ import {
   canSubmitNewStart,
   classifyPublication,
   classifyRunOutcome,
+  createRequestSequencer,
   createStartRequestId,
   documentIdAt,
   formatPermissionStatus,
@@ -41,10 +51,14 @@ import {
   parseAttachmentSummaries,
   parseInvalidJobs,
   parseProviderCatalog,
+  postRunControl,
+  RUN_CONTROL_ERRORS,
   type RevisionEntry,
+  type RunControlAction,
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
+  runControls,
   type StartFlowState,
   verificationOptionLabels,
 } from "@/lib/harness-jobs";
@@ -67,6 +81,10 @@ function statusLabel(status: string): string {
       return "대기 중";
     case "running":
       return "진행 중";
+    case "pause_requested":
+      return "일시정지 요청됨";
+    case "paused":
+      return "일시정지";
     case "cancel_requested":
       return "취소 요청됨";
     case "completed":
@@ -80,6 +98,108 @@ function statusLabel(status: string): string {
     default:
       return status;
   }
+}
+
+const RUN_CONTROL_BUSY_KEY = {
+  pause: "pausingRunId",
+  resume: "resumingRunId",
+  cancel: "stoppingRunId",
+} as const;
+
+interface RunControlBusy {
+  pausingRunId: string | null;
+  resumingRunId: string | null;
+  stoppingRunId: string | null;
+}
+
+/** 일시정지/재개 and 중지 for one run; every control is disabled while any request is in flight. */
+function RunControlButtons({
+  run,
+  busy,
+  onAction,
+}: {
+  run: HarnessRunSnapshot | undefined;
+  busy: RunControlBusy;
+  onAction: (runId: string, action: RunControlAction) => void;
+}) {
+  const controls = runControls(run);
+  const inFlight = [busy.pausingRunId, busy.resumingRunId, busy.stoppingRunId].some((id) => id !== null);
+  const runId = run?.run_id ?? "";
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {controls.paused ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={!controls.canResume || inFlight}
+          onClick={() => {
+            if (run) onAction(run.run_id, "resume");
+          }}
+        >
+          <PlayIcon />
+          {busy.resumingRunId === runId ? "재개 요청 중…" : "재개"}
+        </Button>
+      ) : (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={!controls.canPause || inFlight}
+          onClick={() => {
+            if (run) onAction(run.run_id, "pause");
+          }}
+        >
+          <PauseIcon />
+          {busy.pausingRunId === runId ? "일시정지 요청 중…" : "일시정지"}
+        </Button>
+      )}
+      <Button
+        type="button"
+        size="sm"
+        variant="destructive"
+        disabled={!controls.canStop || inFlight}
+        onClick={() => {
+          if (run) onAction(run.run_id, "cancel");
+        }}
+      >
+        <SquareIcon />
+        {busy.stoppingRunId === runId ? "중지 요청 중…" : "중지"}
+      </Button>
+    </div>
+  );
+}
+
+/** In-flight state and handler for run controls; errors land in the caller's alert banner. */
+function useRunControl(onSettled: () => Promise<void> | void) {
+  const [busy, setBusy] = React.useState<RunControlBusy>({
+    pausingRunId: null,
+    resumingRunId: null,
+    stoppingRunId: null,
+  });
+  const [controlError, setControlError] = React.useState<string | null>(null);
+  const inFlight = React.useRef(false);
+
+  const runControl = React.useCallback(
+    async (runId: string, action: RunControlAction) => {
+      if (inFlight.current) return;
+      inFlight.current = true;
+      setBusy((prev) => ({ ...prev, [RUN_CONTROL_BUSY_KEY[action]]: runId }));
+      setControlError(null);
+      try {
+        if (!(await postRunControl(runId, action))) setControlError(RUN_CONTROL_ERRORS[action]);
+      } finally {
+        try {
+          await onSettled();
+        } finally {
+          setBusy({ pausingRunId: null, resumingRunId: null, stoppingRunId: null });
+          inFlight.current = false;
+        }
+      }
+    },
+    [onSettled],
+  );
+  return { busy, controlError, runControl };
 }
 
 function readPendingStart(): { jobId: string; startRequestId: string } | null {
@@ -132,8 +252,6 @@ export function HarnessJobsPanel({
   const [selectedJobId, setSelectedJobId] = React.useState<string>("");
   const [runs, setRuns] = React.useState<HarnessRunSnapshot[]>([]);
   const [now, setNow] = React.useState(() => Date.now());
-  const [stoppingRunId, setStoppingRunId] = React.useState<string | null>(null);
-  const [stopError, setStopError] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [lookingUp, setLookingUp] = React.useState(false);
@@ -169,7 +287,11 @@ export function HarnessJobsPanel({
     };
   }, [selectedJobId, clearAnalysis]);
 
+  const catalogLoads = React.useRef(createRequestSequencer());
   const loadCatalogAndRuns = React.useCallback(async () => {
+    // Refreshes overlap (3s poll, control actions, manual refresh); only the newest may write
+    // state, so a slow stale response cannot bring back outdated run statuses and controls.
+    const isLatest = catalogLoads.current.begin();
     setLoading(true);
     setLoadError(null);
     try {
@@ -181,6 +303,7 @@ export function HarnessJobsPanel({
         fetch("/api/harness/runs", { credentials: "omit" }),
         fetch("/api/harness/providers", { credentials: "omit" }),
       ]);
+      if (!isLatest()) return;
       if (!jobsRes.ok || !runsRes.ok) {
         if ([401, 403].includes(jobsRes.status) || [401, 403].includes(runsRes.status)) {
           startContext.current = Symbol();
@@ -192,6 +315,7 @@ export function HarnessJobsPanel({
       const jobsJson = (await jobsRes.json()) as { jobs?: unknown[]; invalid_jobs?: unknown };
       const runsJson = (await runsRes.json()) as { runs?: unknown[] };
       const providerCatalog = parseProviderCatalog(provRes.ok, provRes.ok ? await provRes.json().catch(() => null) : null);
+      if (!isLatest()) return;
       const validJobs = Array.isArray(jobsJson.jobs) ? jobsJson.jobs.filter(isHarnessJobSummary) : [];
       const validRuns = Array.isArray(runsJson.runs) ? runsJson.runs.filter(isHarnessRunSnapshot) : [];
       setJobs(validJobs);
@@ -201,6 +325,7 @@ export function HarnessJobsPanel({
       setProviders((previous) => nextProviderCatalog(previous, providerCatalog));
       setProvidersUnavailable(providerCatalog.unavailable);
       const profileCatalog = await profilesPromise;
+      if (!isLatest()) return;
       setWorkerProfiles(profileCatalog?.profiles ?? null);
       setWorkerGroups(profileCatalog?.groups ?? null);
       setSelectedJobId((prev) =>
@@ -208,11 +333,12 @@ export function HarnessJobsPanel({
           (validJobs.find((j) => j.job_id === requestedJobId)?.job_id ?? validJobs[0]?.job_id ?? ""),
       );
     } catch {
-      setLoadError("하네스 작업 목록을 불러오는 중 오류가 발생했습니다.");
+      if (isLatest()) setLoadError("하네스 작업 목록을 불러오는 중 오류가 발생했습니다.");
     } finally {
-      setLoading(false);
+      if (isLatest()) setLoading(false);
     }
   }, [clearAnalysis, requestedJobId]);
+  const { busy: controlBusy, controlError, runControl } = useRunControl(loadCatalogAndRuns);
 
   React.useEffect(() => {
     const pending = readPendingStart();
@@ -330,26 +456,6 @@ export function HarnessJobsPanel({
     }
   }
 
-  async function handleStopRun(runId: string) {
-    if (stoppingRunId) return;
-    setStoppingRunId(runId);
-    setStopError(null);
-    try {
-      const response = await fetch(`/api/harness/runs/${encodeURIComponent(runId)}/cancel`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "omit",
-        body: "{}",
-      });
-      if (!response.ok) throw new Error("중지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.");
-    } catch {
-      setStopError("중지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.");
-    } finally {
-      await loadCatalogAndRuns();
-      setStoppingRunId(null);
-    }
-  }
-
   async function handleLookupExistingRequest() {
     if (flow.phase !== "uncertain" || lookingUp) return;
     setLookingUp(true);
@@ -435,7 +541,7 @@ export function HarnessJobsPanel({
               <AlertDescription>{loadError}</AlertDescription>
             </Alert>
           )}
-          {stopError && <p role="alert" className="text-destructive text-sm">{stopError}</p>}
+          {controlError && <p role="alert" className="text-destructive text-sm">{controlError}</p>}
           {requestedJobId && selectedJobId === requestedJobId && (
             <p role="status" className="text-muted-foreground text-sm">
               파일 작업 {selectedJobId} 선택됨. 실행은 별도로 시작해야 합니다.
@@ -485,11 +591,11 @@ export function HarnessJobsPanel({
                           {active ? `남은 시간(설정 기준 추정): ${remaining === null ? "확인 불가" :
                             `${Math.floor(remaining / 60)}분 ${String(remaining % 60).padStart(2, "0")}초`}` : "실행 중 아님"}
                         </span>
-                        <Button type="button" size="sm" variant="destructive"
-                          disabled={!active || Boolean(stoppingRunId) || active.status === "cancel_requested"}
-                          onClick={() => { if (active) void handleStopRun(active.run_id); }}>
-                          중지
-                        </Button>
+                        <RunControlButtons
+                          run={active}
+                          busy={controlBusy}
+                          onAction={(runId, action) => void runControl(runId, action)}
+                        />
                       </div>
                     </li>
                   );
@@ -725,6 +831,7 @@ export function HarnessJobsPanel({
                   <TableHead>작업</TableHead>
                   <TableHead>상태</TableHead>
                   <TableHead>목표 판정</TableHead>
+                  <TableHead>제어</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -745,6 +852,15 @@ export function HarnessJobsPanel({
                         <Badge variant={run.read_error ? "destructive" : "outline"}>{statusLabel(run.status)}</Badge>
                       </TableCell>
                       <TableCell>{run.read_error ? "조회 오류" : outcome ? outcome.label : "진행 중"}</TableCell>
+                      <TableCell>
+                        {!run.is_terminal && !run.read_error ? (
+                          <RunControlButtons
+                            run={run}
+                            busy={controlBusy}
+                            onAction={(runId, action) => void runControl(runId, action)}
+                          />
+                        ) : null}
+                      </TableCell>
                     </TableRow>
                   );
                 })}
@@ -920,6 +1036,8 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
     },
     [runId, clearProtectedState],
   );
+  const reloadRun = React.useCallback(() => loadRun(), [loadRun]);
+  const { busy: controlBusy, controlError, runControl } = useRunControl(reloadRun);
 
   React.useEffect(() => {
     const controller = new AbortController();
@@ -1034,10 +1152,23 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                 <CardTitle>{run.objective}</CardTitle>
               </CardHeader>
               <CardContent className="grid gap-2 text-sm">
-                <div className="flex flex-wrap gap-3">
+                {controlError && (
+                  <Alert variant="destructive">
+                    <AlertTitle>실행 제어 오류</AlertTitle>
+                    <AlertDescription>{controlError}</AlertDescription>
+                  </Alert>
+                )}
+                <div className="flex flex-wrap items-center gap-3">
                   <span>
                     상태: <Badge variant={run.read_error ? "destructive" : "outline"}>{statusLabel(run.status)}</Badge>
                   </span>
+                  {!run.is_terminal && !run.read_error && (
+                    <RunControlButtons
+                      run={run}
+                      busy={controlBusy}
+                      onAction={(id, action) => void runControl(id, action)}
+                    />
+                  )}
                   {run.stop_reason && (
                     <span>
                       종료 사유: <code>{run.stop_reason}</code>

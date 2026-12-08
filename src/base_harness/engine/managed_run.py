@@ -30,6 +30,7 @@ from base_harness.types import (
 from .runtime import (
     CancellationToken,
     ExplorationEngine,
+    PauseControl,
     PermissionWindow,
 )
 
@@ -41,6 +42,7 @@ class _ManagedRun:
     run_dir: Path
     cancel_token: CancellationToken
     permission_window: PermissionWindow = field(init=False)
+    pause_control: PauseControl = field(default_factory=PauseControl)
     done_event: Event = field(default_factory=Event)
     lock: RLock = field(default_factory=RLock)
     operation_lock: RLock = field(default_factory=RLock)
@@ -70,6 +72,19 @@ class _ManagedRun:
         self.events_path = self.run_dir / NAME
         self.permission_window = PermissionWindow(self.run_dir / ".permission-review.jsonl")
 
+    def lifecycle_status(self) -> RunLifecycleStatus:
+        """`status` with the pause sub-state projected onto an active (queued/running) run."""
+        with self.lock:
+            status = self.status
+            if status not in (RunLifecycleStatus.QUEUED, RunLifecycleStatus.RUNNING):
+                return status
+            pause = self.pause_control.state
+            if pause == "paused":
+                return RunLifecycleStatus.PAUSED
+            if pause == "pause_requested":
+                return RunLifecycleStatus.PAUSE_REQUESTED
+            return status
+
     def snapshot(self) -> RunSnapshot:
         with self.lock:
             scheduled = sum(len(d.intents) for d in self.state.decisions)
@@ -77,7 +92,8 @@ class _ManagedRun:
             return RunSnapshot(
                 run_id=self.run_id,
                 objective=self.objective,
-                status=self.status,
+                status=self.lifecycle_status(),
+                paused_seconds=round(self.pause_control.paused_seconds, 3),
                 stop_reason=self.stop_reason,
                 objective_outcome=result.objective_outcome if result else None,
                 settlement=result.settlement if result else None,

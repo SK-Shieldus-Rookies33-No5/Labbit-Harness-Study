@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { get } from "node:http";
+import { createServer as createHttpServer, get, request as httpRequest } from "node:http";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,7 +31,7 @@ test("the installed Next HMR client and router agree on the gated pathname", asy
   assert.match(router, /\/_next\/hmr[`'"]/);
 });
 
-async function startServer(t) {
+async function startServer(t, extraEnv = {}) {
   // Keep Next's dev lock, generated types and cache separate from the developer's server.
   // The original config supplies the Turbopack root containing the shared dependencies.
   const dir = await mkdtemp(join(appDir, ".hmr-test-"));
@@ -67,7 +67,7 @@ async function startServer(t) {
   await new Promise((resolve) => reservation.close(resolve));
   child = spawn(process.execPath, ["server.mjs", "--dev"], {
     cwd: dir,
-    env: { ...process.env, ARTEX_UI_PORT: String(port), NEXT_TELEMETRY_DISABLED: "1" },
+    env: { ...process.env, ARTEX_UI_PORT: String(port), NEXT_TELEMETRY_DISABLED: "1", ...extraEnv },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let log = "";
@@ -314,4 +314,86 @@ test("loadTaskCatalog does not let a __proto__ profile key pollute prototypes", 
   const entry = byFile["proto.json"].worker_profile_providers;
   assert.equal(Object.getPrototypeOf(entry), Object.prototype);
   assert.deepEqual(Object.keys(entry), ["__proto__"]);
+});
+
+function proxyRequest(port, host, { method = "POST", path, headers = {}, body }) {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      { host: loopback, port, method, path, headers: { Host: host, ...headers }, signal: AbortSignal.timeout(30_000) },
+      async (res) => {
+        let text = "";
+        for await (const chunk of res) text += chunk;
+        resolve({ status: res.statusCode, text, json: () => JSON.parse(text) });
+      },
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+test("run pause and resume proxy to the harness job server like cancel", async (t) => {
+  const seen = [];
+  const replies = new Map([
+    ["/runs/run-1/pause", [200, { run_id: "run-1", status: "pause_requested", is_terminal: false }]],
+    ["/runs/run-1/resume", [200, { run_id: "run-1", status: "running", is_terminal: false }]],
+    ["/runs/run-1/cancel", [200, { run_id: "run-1", status: "cancel_requested", is_terminal: false }]],
+    ["/runs/done-1/resume", [409, { error: { code: "invalid_run_state", message: "run cannot be resumed now" } }]],
+  ]);
+  const upstream = createHttpServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    seen.push({ method: req.method, url: req.url, body, auth: req.headers.authorization ?? null });
+    const [status, payload] = replies.get(req.url) ?? [404, { error: { code: "not_found" } }];
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(payload));
+  });
+  upstream.listen(0, loopback);
+  await once(upstream, "listening");
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const { port, host } = await startServer(t, { HARNESS_JOBS_PORT: String(upstream.address().port) });
+  const json = { "Content-Type": "application/json", Authorization: "Bearer token-a" };
+
+  for (const [action, status] of [
+    ["pause", "pause_requested"],
+    ["resume", "running"],
+    ["cancel", "cancel_requested"],
+  ]) {
+    const response = await proxyRequest(port, host, {
+      path: `/api/harness/runs/run-1/${action}`,
+      headers: json,
+      body: "{}",
+    });
+    assert.equal(response.status, 200, action);
+    assert.equal(response.json().status, status, action);
+    assert.deepEqual(seen.at(-1), { method: "POST", url: `/runs/run-1/${action}`, body: "{}", auth: "Bearer token-a" });
+  }
+  const conflict = await proxyRequest(port, host, {
+    path: "/api/harness/runs/done-1/resume",
+    headers: json,
+    body: "{}",
+  });
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.json().error.code, "invalid_run_state");
+
+  const forwarded = seen.length;
+  for (const [name, request, status] of [
+    ["GET is not a control route", { method: "GET", path: "/api/harness/runs/run-1/pause" }, 404],
+    [
+      "non-JSON body",
+      { path: "/api/harness/runs/run-1/pause", headers: { "Content-Type": "text/plain" }, body: "{}" },
+      415,
+    ],
+    ["query string", { path: "/api/harness/runs/run-1/resume?x=1", headers: json, body: "{}" }, 400],
+    ["unsafe run id", { path: "/api/harness/runs/run..1/pause", headers: json, body: "{}" }, 403],
+    ["unknown action", { path: "/api/harness/runs/run-1/suspend", headers: json, body: "{}" }, 404],
+    [
+      "foreign Host",
+      { path: "/api/harness/runs/run-1/pause", headers: { ...json, Host: `localhost:${port}` }, body: "{}" },
+      403,
+    ],
+  ]) {
+    const response = await proxyRequest(port, host, request);
+    assert.equal(response.status, status, name);
+  }
+  assert.equal(seen.length, forwarded, "rejected control requests never reach the job server");
 });

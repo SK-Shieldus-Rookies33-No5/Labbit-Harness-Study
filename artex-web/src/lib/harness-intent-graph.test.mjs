@@ -14,6 +14,8 @@ test("isLiveRunStatus identifies active non-terminal statuses", () => {
   assert.equal(isLiveRunStatus("queued"), true);
   assert.equal(isLiveRunStatus("running"), true);
   assert.equal(isLiveRunStatus("cancel_requested"), true);
+  assert.equal(isLiveRunStatus("pause_requested"), true);
+  assert.equal(isLiveRunStatus("paused"), true);
   assert.equal(isLiveRunStatus("completed"), false);
   assert.equal(isLiveRunStatus("cancelled"), false);
   assert.equal(isLiveRunStatus("failed"), false);

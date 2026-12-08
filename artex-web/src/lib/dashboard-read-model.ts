@@ -9,7 +9,7 @@ export const dashboardSources = {
 
 export type DashboardSource = keyof typeof dashboardSources;
 type UnavailableReason = "authentication" | "connection" | "response";
-type ActiveRun = "queued" | "running" | "cancel_requested";
+type ActiveRun = "queued" | "running" | "pause_requested" | "paused" | "cancel_requested";
 type TerminalRun = "completed" | "cancelled" | "failed";
 type RunStatus = ActiveRun | TerminalRun | "unclassified" | "read_error";
 
@@ -104,7 +104,13 @@ function summarizeProviders(rows: unknown[]) {
 }
 
 function isActive(status: string): status is ActiveRun {
-  return status === "queued" || status === "running" || status === "cancel_requested";
+  return (
+    status === "queued" ||
+    status === "running" ||
+    status === "pause_requested" ||
+    status === "paused" ||
+    status === "cancel_requested"
+  );
 }
 
 function isTerminal(status: string): status is TerminalRun {

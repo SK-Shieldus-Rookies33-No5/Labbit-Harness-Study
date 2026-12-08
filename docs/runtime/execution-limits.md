@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-12-08 00:16 KST (UTC+09:00)
+수정 일시: 2026-12-08 13:14 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -176,7 +176,7 @@
 
 **플래너 라운드 복구** (`engine/runtime.py`): `max_consecutive_planner_errors`가 양수일 때만 동작한다. 엔진은 플래너 스레드가 정상 반환한 오류(`outcome == "error"`) 중 `__cause__` 사슬 전체(순환이면 거부)에 재시도 가능한 `ModelError`가 있고 `XssWorkflowPlanError`·`PlannerRefusalError`·`PlannerRoundBudgetExhausted`·`ModelContextLimitError`·`DeadlineExceeded`가 하나도 없는 경우만 같은 `round_index`로 다시 시도한다. 버려진 스레드, 라운드·실행 마감, 취소, 모델 교환 기록 실패, 스키마 검증 오류는 이전처럼 바로 끝난다. 실패한 시도의 단계는 실행 예산에 남고 미완료 작업·라운드 수·`planner_round_started`는 늘지 않는다. 대기 시간은 `min(15 × 2^(n-1), 60)`초이며 폴링 간격마다 취소를 확인한다. 남은 작업 시간이 대기 시간 + 1초보다 짧으면 기다리지 않고 `failed`/`planner_error`로 끝난다. 대기 뒤 라운드 예산·마감 검사를 다시 통과해야 `planner_round_retry`(`round_index`, `attempt`, `cooldown_s`, 300자로 자른 `error`)를 기록하고 다시 호출한다. 결정이 접수되면 연속 횟수를 0으로 되돌린다. 한도만큼 복구한 뒤 다시 실패하면 `failed`/`planner_error`이며 `error`에 연속 복구 횟수를 적는다.
 
-**이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `planner_round_retry`(위 플래너 라운드 복구), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
+**이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `planner_round_retry`(위 플래너 라운드 복구), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `run_paused`(`checkpoint`: `before_planner_round` 또는 `before_intent_dispatch`), `run_resumed`(`checkpoint`, `paused_seconds`, `cancelled`, `pause_limit_reached`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
 
 **CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 
@@ -188,6 +188,10 @@
 - **Python 스레드와 원격 HTTP 요청은 강제로 죽일 수 없다.** 시간 한도와 취소는 대기와 I/O 타임아웃만 줄인다.
 - 버려진 스레드가 나중에 돌려준 결과는 버린다. 실행이 열려 있으면 `late_result_discarded`를 남기고, 이미 끝났으면 조용히 센다. 결과·상태·보고서·엔진 이벤트는 바뀌지 않는다.
 - **원시 기록은 예외다.** 버려진 워커의 트래픽·트랜잭션 기록은 I/O가 끝날 때까지 실행 종료 뒤에도 추가될 수 있다. 이 기록은 실제로 보낸 요청의 증거이며 정상 결과에 합치지 않는다.
+- **일시정지**: 운영자가 `pause_run()`(HTTP `POST /runs/{id}/pause`)을 요청하면 매니저는 실행의 `PauseControl`에 요청을 기록하고 스냅샷을 `pause_requested`로 보인다. 엔진은 진행 중인 플래너 호출·워커·게시를 끊지 않고, 다음 안전 지점(플래너 라운드 직전 또는 라운드 intent 배정 직전)에 실제로 멈춘 뒤에만 `run_paused`를 기록하고 상태가 `paused`가 된다. 멈추기 전에 재개가 먼저 처리되면 이벤트도 시간 보정도 남기지 않는다. `resume_run()`은 즉시 `running`을 반환하고 엔진을 깨운다. 엔진은 실제로 멈춰 있던 시간만 작업 마감에 더하고 `run_resumed`를 기록하므로 일시정지는 시간 예산과 무진전 라운드를 소모하지 않는다. 누적 정지 시간은 스냅샷 `paused_seconds`로 공개되며 UI의 남은 시간 추정에 더한다.
+- **정지 허용량**: 한 실행의 누적 정지 시간은 `RunManager(max_total_pause_s=…)`(기본 86400초, 유한한 양수)로 제한한다. 허용량을 다 쓰면 게이트가 스스로 깨어나 닫히고, 엔진은 마감을 연장하지 않고 즉시 만료시켜 `deadline_exceeded`로 끝낸다(남은 intent는 `timeout`). 따라서 실행 전체 벽시계 상한은 `max_run_seconds + max_total_pause_s` + 위 유예다.
+- 일시정지 요청은 `queued`·`running`이고 취소·정지 요청이 없을 때만 받는다. 라운드 루프가 끝나 합성·정산이 시작되면 엔진이 게이트를 닫으므로 이후 요청과 그 밖의 잘못된 전이(종료된 실행 정지, `running` 재개 등)는 `RunStateConflict`(HTTP 409 `invalid_run_state`)다. `pause_control` 인자를 받지 않는 사용자 엔진은 정지를 거부한다.
+- 정지 중 `cancel_run()`은 게이트를 즉시 깨워 취소가 진행된다. `RunManager.shutdown()`은 풀을 기다리기 전에 `pause_requested`·`paused` 실행을 취소하고(운영자가 멈춘 점검을 재개하지 않는다) 모든 게이트를 닫으므로 `shutdown(wait=True)`가 정지된 실행 때문에 멈추지 않는다.
 - `RunManager.wait(run_id, timeout_s=…)`는 시간이 지나면 `TimeoutError`만 던지고 실행을 취소하지 않는다. 실험 러너는 `run_wait_s`가 지나면 취소하고 15초를 더 기다린 뒤, 그때도 끝나지 않았으면 현재 스냅샷으로 종료 코드 1을 돌려준다(트레이스백 없음).
 
 ## 8. 도메인별 한도 (각 문서가 정본)

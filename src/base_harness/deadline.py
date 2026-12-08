@@ -92,6 +92,19 @@ class Deadline:
         remaining = self.remaining()
         return remaining is not None and remaining < minimum
 
+    def extend(self, seconds: float) -> None:
+        """Move a bounded deadline later by `seconds` (time the run spent paused).
+
+        Only the owner of the run deadline calls this, at a pause checkpoint where no
+        child deadline derived from it is in use.
+        """
+        if self._expires_at is not None and seconds > 0:
+            self._expires_at += seconds
+
+    def expire(self) -> None:
+        """End the deadline now (the run exhausted its pause allowance)."""
+        self._expires_at = self._clock()
+
     def child(self, seconds: float | None, *, label: str) -> Deadline:
         """A deadline no later than this one; `seconds=None` just relabels it."""
         own = None if seconds is None else self._clock() + seconds

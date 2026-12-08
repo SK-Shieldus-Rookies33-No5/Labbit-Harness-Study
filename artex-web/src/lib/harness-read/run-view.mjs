@@ -3,6 +3,8 @@ import { isRunId } from "./run-routes.mjs";
 const lifecycleLabels = new Map([
   ["queued", "대기 중"],
   ["running", "진행 중"],
+  ["pause_requested", "일시정지 요청됨"],
+  ["paused", "일시정지"],
   ["cancel_requested", "취소 요청됨"],
   ["completed", "정상 종료"],
   ["cancelled", "취소됨"],

@@ -8,7 +8,7 @@ const hooks = registerHooks({
     return nextResolve(specifier === "./harness-jobs" ? "./harness-jobs.ts" : specifier, context);
   },
 });
-const { readDashboardSource, summarizeDashboardSource } = await import("./dashboard-read-model.ts");
+const { classifyRunStatus, readDashboardSource, summarizeDashboardSource } = await import("./dashboard-read-model.ts");
 hooks.deregister();
 
 const file = {
@@ -223,5 +223,12 @@ test("GET failures preserve source and failure reason without producing counts",
         signal,
       },
     ]);
+  }
+});
+
+test("paused and pause-requested runs count as active, never as terminal", () => {
+  for (const status of ["pause_requested", "paused"]) {
+    assert.equal(classifyRunStatus({ status, is_terminal: false }), status);
+    assert.equal(classifyRunStatus({ status, is_terminal: true }), "unclassified");
   }
 });

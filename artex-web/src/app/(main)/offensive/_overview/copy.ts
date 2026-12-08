@@ -22,6 +22,8 @@ export const overviewCopy = {
     status: {
       queued: "대기 중",
       running: "실행 중",
+      pause_requested: "일시정지 요청됨",
+      paused: "일시정지",
       cancel_requested: "취소 요청됨",
       completed: "실행 종료",
       cancelled: "취소됨",

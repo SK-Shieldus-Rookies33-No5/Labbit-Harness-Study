@@ -22,6 +22,9 @@ import {
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
+  RUN_CONTROL_ERRORS,
+  runControls,
+  createRequestSequencer,
   verificationOptionLabels,
 } from "./harness-jobs.ts";
 import assert from "node:assert/strict";
@@ -35,6 +38,8 @@ test("remaining run time uses the configured limit and a verified start timestam
   assert.equal(remainingRunSeconds(job, run, now + 200_000), 0);
   assert.equal(remainingRunSeconds(job, { ...run, is_terminal: true }, now), null);
   assert.equal(remainingRunSeconds(job, { ...run, status: "cancel_requested" }, now), null);
+  // A paused run's deadline is extended by the paused time; a wall-clock estimate would be wrong.
+  assert.equal(remainingRunSeconds(job, { ...run, status: "paused" }, now), null);
   assert.equal(remainingRunSeconds(job, { ...run, started_at: null }, now), null);
   assert.equal(remainingRunSeconds({ timeouts: { run_s: null } }, run, now), null);
 });
@@ -625,4 +630,52 @@ test("group:<id> worker_profiles survive an untouched sheet save and gate guidan
   assert.equal(xssCredentialsAvailable(["group:browser_verify"], ["xss_proof"]), true);
   // general comes from group:recon_auth, so a stored sqlmap declaration is not dormant.
   assert.equal(sqlmapIsDormant({ ...job, private_tools: { sqlmap_sqli_scan: {} } }), false);
+});
+
+test("run controls offer 일시정지 for active runs, 재개 for paused runs and nothing for finished runs", () => {
+  const run = (status, extra = {}) => ({ status, is_terminal: false, ...extra });
+  const pick = (r) => {
+    const { canPause, canResume, canStop, paused } = runControls(r);
+    return [canPause, canResume, canStop, paused];
+  };
+  assert.deepEqual(pick(run("running")), [true, false, true, false]);
+  assert.deepEqual(pick(run("queued")), [true, false, true, false]);
+  assert.deepEqual(pick(run("pause_requested")), [false, true, true, true]);
+  assert.deepEqual(pick(run("paused")), [false, true, true, true]);
+  assert.deepEqual(pick(run("cancel_requested")), [false, false, false, false]);
+  for (const status of ["completed", "cancelled", "failed"]) {
+    assert.deepEqual(pick(run(status, { is_terminal: true })), [false, false, false, false], status);
+  }
+  assert.deepEqual(pick(run("running", { read_error: true })), [false, false, false, false]);
+  assert.deepEqual(pick(undefined), [false, false, false, false]);
+  assert.deepEqual(Object.keys(RUN_CONTROL_ERRORS).sort(), ["cancel", "pause", "resume"]);
+});
+
+test("the countdown after a resume adds back the time the run spent paused", () => {
+  const job = { timeouts: { run_s: 120 } };
+  const run = { status: "running", started_at: "2026-01-01T00:00:00Z", is_terminal: false };
+  const now = Date.parse("2026-01-01T00:03:00Z"); // 180s wall clock, 100s of it paused
+  assert.equal(remainingRunSeconds(job, run, now), 0);
+  assert.equal(remainingRunSeconds(job, { ...run, paused_seconds: 100 }, now), 40);
+  // Still counting while the pause is only requested (the engine has not parked yet).
+  assert.equal(remainingRunSeconds(job, { ...run, status: "pause_requested", paused_seconds: 100 }, now), 40);
+  assert.equal(remainingRunSeconds(job, { ...run, status: "paused", paused_seconds: 100 }, now), null);
+  for (const bad of [-5, Number.NaN, "100", null]) {
+    assert.equal(remainingRunSeconds(job, { ...run, paused_seconds: bad }, now), 0, String(bad));
+  }
+});
+
+test("an older jobs-list refresh that resolves late is recognised as stale", async () => {
+  const loads = createRequestSequencer();
+  const applied = [];
+  const refresh = async (label, delayMs) => {
+    const isLatest = loads.begin();
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (isLatest()) applied.push(label);
+  };
+  // The older poll (with pre-pause controls) answers after the newer post-pause refresh.
+  await Promise.all([refresh("stale running", 30), refresh("fresh paused", 5)]);
+  assert.deepEqual(applied, ["fresh paused"]);
+  const only = loads.begin();
+  assert.equal(only(), true);
 });

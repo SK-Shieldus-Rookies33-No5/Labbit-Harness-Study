@@ -13,6 +13,13 @@ Cancellation: a cancelled `CancellationToken` is observed by the planner, finali
 waits too; an unfinished call gets ABANDON_GRACE_SECONDS (real time) and is then abandoned, so a
 cancelled run settles as CANCELLED without waiting for the time budget.
 
+Pause: a `PauseControl` request parks the engine thread at the next safe checkpoint (before a
+planner round, or before a round's intents are dispatched) - never inside a model call, worker or
+publication. Time spent parked is added back to the work deadline, so a pause consumes neither the
+time budget nor a no-progress round. Cancellation wakes a parked run at once. The cumulative parked
+time is capped (PauseControl.max_total_pause_s); at the cap the gate closes and the work deadline
+expires, so the run stops as deadline_exceeded. The loop's end closes the gate before finalization.
+
 Honesty: Python threads and remote requests cannot be killed. On expiry (or cancellation) the
 engine stops *waiting* after a short grace and abandons the thread; whatever it later returns is
 discarded (`late_result_discarded` event while the run is open, silently counted once it has
@@ -137,6 +144,7 @@ from base_harness.verdict_tiers import accepted_evidence_ids
 from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import without_unavailable_xss_chains, xss_workflow_issue
 
+from .pause import PauseControl as PauseControl
 from .permissions import CancellationToken as CancellationToken
 from .permissions import PermissionWindow as PermissionWindow
 from .permissions import (
@@ -477,6 +485,7 @@ class ExplorationEngine:
         settlement_store: SettlementStore | None = None,
         publish_result: Callable[[EngineRunResult], None] | None = None,
         cancel_token: CancellationToken | None = None,
+        pause_control: PauseControl | None = None,
         permission_window: PermissionWindow | None = None,
         on_event: Callable[[EngineEvent], None] | None = None,
         on_state: Callable[
@@ -506,6 +515,7 @@ class ExplorationEngine:
                     spec,
                     run_id=run_id,
                     cancel_token=cancel_token,
+                    pause_control=pause_control,
                     on_event=on_event,
                     publish_result=publish_result,
                     on_state=on_state,
@@ -651,6 +661,41 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
+        def pause_checkpoint(round_index: int, checkpoint: str) -> None:
+            """Park at a safe checkpoint while a pause is requested.
+
+            Called only where no planner call, worker or publication is in flight. The time
+            spent parked is added back to the run deadline, so a pause neither burns the time
+            budget nor counts as a no-progress round; cancellation wakes the gate at once.
+            """
+            if pause_control is None:
+                return
+            # run_paused is emitted only once the gate has actually parked this thread; a
+            # resume that wins the race leaves no events and credits no time.
+            paused_s = pause_control.wait_while_paused(
+                token.is_cancelled,
+                lambda: emit(
+                    EngineEventType.RUN_PAUSED, round_index=round_index, checkpoint=checkpoint
+                ),
+            )
+            if paused_s is None:
+                return
+            limit_reached = pause_control.limit_reached
+            if limit_reached:
+                # The pause allowance is spent: stop on the run deadline (deadline_exceeded,
+                # remaining intents skipped as timeout) instead of extending it further.
+                work_deadline.expire()
+            else:
+                work_deadline.extend(paused_s)
+            emit(
+                EngineEventType.RUN_RESUMED,
+                round_index=round_index,
+                checkpoint=checkpoint,
+                paused_seconds=round(paused_s, 3),
+                cancelled=token.is_cancelled(),
+                pause_limit_reached=limit_reached,
+            )
+
         def defer_xss_decision(
             decision: PlannerDecision, issue: tuple[str, str, str], round_index: int
         ) -> bool:
@@ -699,6 +744,10 @@ class ExplorationEngine:
             while True:
                 if capture_failed():
                     break
+                if token.is_cancelled():
+                    handle_cancel()
+                    break
+                pause_checkpoint(round_index, "before_planner_round")
                 if token.is_cancelled():
                     handle_cancel()
                     break
@@ -1390,6 +1439,8 @@ class ExplorationEngine:
                     for item in worker_intents
                     if item.discovery_ids
                 }
+            # Workers see the cancellation (if any) and skip their intents as cancelled.
+            pause_checkpoint(round_index, "before_intent_dispatch")
             round_outcome = execute_round(**round_kwargs)
 
             if capture_failed():
@@ -1494,6 +1545,9 @@ class ExplorationEngine:
 
             notify_state()
 
+        if pause_control is not None:
+            # Finalization and settlement have begun: later pause requests are refused.
+            pause_control.wake()
         if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         coverage_ledger: BolaLedger | None = None

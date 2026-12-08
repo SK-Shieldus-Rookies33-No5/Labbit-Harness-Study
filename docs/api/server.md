@@ -1,6 +1,6 @@
 # Local HTTP API, SSE Streaming & Run Exports
 
-수정 일시: 2026-11-27 14:53 KST (UTC+09:00)
+수정 일시: 2026-12-08 13:14 KST (UTC+09:00)
 
 현재 반복 실행의 공개 JSON/Markdown은 `run.sqlite3`에 게시된다. 최신 바이트는 `GET /runs/{id}/exports/{json|markdown}`, 특정 리비전의 바이트는 `GET /runs/{id}/report/revisions/{n}/published/{json|markdown}`으로 조회한다. 기존 `revisions/{n}/exports/json`은 인용 추적용 JSON이며 게시된 문서 자체와 다르다. [DB 전달 및 복구](../engineering/portable-run-storage.md).
 
@@ -92,17 +92,26 @@ The `constraints` keys, their defaults, and the time-budget rules are defined in
 Alternatively, `objective`/`scope`/`constraints`/`metadata` may be nested under `"spec": {...}` (cannot be combined with top-level spec fields). `background` defaults to `true`; `"background": false` is rejected with `400` (`sync_run_not_supported`) so HTTP request handlers do not block indefinitely on run completion. Returns `201 Created` with sanitized `RunSnapshot` (`409` on duplicate `run_id`, `413` on oversized body, `415` on non-JSON `Content-Type`).
 
 ### `GET /runs`
-Lists runs (`?status=queued|running|cancel_requested|completed|cancelled|failed` optional). Returns `200 OK`:
+Lists runs (`?status=queued|running|pause_requested|paused|cancel_requested|completed|cancelled|failed` optional). Returns `200 OK`:
 
 ```json
 {"runs": ["<RunSnapshot>"], "total": 1}
 ```
 
 ### `GET /runs/{run_id}`
-Returns `200 OK` with the sanitized `RunSnapshot` (including `"is_terminal": bool` and `objective_outcome`, `null` until terminal; excluding `out_dir`). A terminal assessment can mark a limit-stopped run `achieved` while preserving its original `stop_reason`. The result endpoint reports `completed: true` and `exit_code: 0` for achieved objectives. Returns `404` for unknown `run_id`.
+Returns `200 OK` with the sanitized `RunSnapshot` (including `"is_terminal": bool`, `objective_outcome` (`null` until terminal) and `paused_seconds` (cumulative time parked by pauses); excluding `out_dir`). `pause_requested` and `paused` are never terminal. A terminal assessment can mark a limit-stopped run `achieved` while preserving its original `stop_reason`. The result endpoint reports `completed: true` and `exit_code: 0` for achieved objectives. Returns `404` for unknown `run_id`.
 
 ### `POST /runs/{run_id}/cancel`
-Requests cooperative cancellation. Accepts an empty body or `{"reason": "..."}`. Returns `200 OK` with the updated `RunSnapshot` (preserving any already-terminal status).
+Requests cooperative cancellation. Accepts an empty body or `{"reason": "..."}`. Returns `200 OK` with the updated `RunSnapshot` (preserving any already-terminal status). Cancelling a paused run wakes it at once.
+
+### `POST /runs/{run_id}/pause` and `POST /runs/{run_id}/resume`
+The operator (through the UI or an API client) asks the `RunManager` to toggle the run's pause gate. Both accept an empty body or `{}` (any field is `400 unknown_field`; a non-JSON body is `415`) and return `200 OK` with the updated `RunSnapshot`.
+
+- `pause` is valid for a `queued` or `running` run with no pending pause or cancellation that has not begun finalization. It returns `pause_requested`; the engine finishes whatever is in flight and parks at the next safe checkpoint (before a planner round or before dispatching a round's intents), after which the status reads `paused` and a `run_paused` event is recorded.
+- `resume` is valid for a `pause_requested` or `paused` run. It returns `running` and wakes the engine at once; the engine records `run_resumed` (`paused_seconds`, `cancelled`, `pause_limit_reached`) and adds the parked time to the run deadline. Pause allowance and deadline rules are in [execution-limits.md §7](../runtime/execution-limits.md#7-취소와-버려진-작업).
+- Any other state is `409 Conflict` with `invalid_run_state`; unknown runs are `404 run_not_found`; during server shutdown `503 server_shutting_down`.
+
+The lifecycle controls (`cancel`, `pause`, `resume`) accept an empty body without a `Content-Type`, which a web page could send as a CORS "simple" request. They therefore refuse browser cross-site requests with `403 cross_origin_forbidden`: an `Origin` header whose `scheme://host:port` authority differs from the request `Host` (including `Origin: null`), or `Sec-Fetch-Site: cross-site|same-site`. Requests without those headers (curl, SDKs, the local UI proxy) are unaffected.
 
 ### `GET /runs/{run_id}/result` (alias `GET /runs/{run_id}/results`)
 Returns `200 OK` with masked, host-path-free `EngineRunResult` JSON, including `completed`, `objective_outcome` (`achieved`/`incomplete`/`failed`/`cancelled`), `exit_code` (0/2/1/130), `synthesis_status`, `final_synthesis` and `incomplete_work`. Lifecycle `completed` only means the run settled; use `objective_outcome` for success (`409 Conflict` with `run_not_finished` if still running, `404` if unknown).

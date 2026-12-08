@@ -93,6 +93,10 @@ class _CancellationClosed(EngineError):
     """The run closed cancellation admission and has not finished publishing."""
 
 
+class RunStateConflict(EngineError):
+    """A lifecycle request (pause/resume) is not valid in the run's current state."""
+
+
 class PermissionRequestDenied(HarnessError):
     """A gate rejection with a public reason code and optional zero-based batch index."""
 

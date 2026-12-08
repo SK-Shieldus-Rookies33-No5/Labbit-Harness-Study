@@ -53,6 +53,7 @@ from base_harness.errors import (
     EngineError,
     HarnessError,
     RevisionReadError,
+    RunStateConflict,
     TrafficStoreBusy,
     _CancellationClosed,
 )
@@ -184,6 +185,7 @@ _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
 _ASSET_OBSERVATIONS_RE = re.compile(r"^/runs/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/asset-observations$")
 _RUN_CANCEL_RE = re.compile(r"^/runs/([^/]+)/cancel$")
+_RUN_PAUSE_RE = re.compile(r"^/runs/([^/]+)/(pause|resume)$")
 _ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
 _RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
 _RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
@@ -2301,6 +2303,7 @@ def _serialize_ui_snapshot(
         "started_at": snap.started_at,
         "ended_at": snap.ended_at,
         "last_event_seq": snap.last_event_seq,
+        "paused_seconds": snap.paused_seconds,
     }
     return sanitize_output(payload)
 
@@ -3852,6 +3855,42 @@ class UiJobService:
             raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "cancellation is closed") from exc
         return self._get_run_snapshot(rec)
 
+    def pause_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        return self._toggle_pause(owner, run_id, resume=False)
+
+    def resume_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        return self._toggle_pause(owner, run_id, resume=True)
+
+    def _toggle_pause(self, owner: str, run_id: str, *, resume: bool) -> dict[str, Any]:
+        rec = self._authorize_run(owner, run_id)
+        current = self._get_run_snapshot(rec)
+        if current["is_terminal"] or current.get("read_error"):
+            raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "run is not active")
+        manager = self._manager_for(rec["run_id"])
+        if manager is None:
+            raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "run is not active here")
+        try:
+            if resume:
+                manager.resume_run(rec["run_id"])
+            else:
+                manager.pause_run(rec["run_id"])
+        except RunStateConflict as exc:
+            action = "resumed" if resume else "paused"
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT, "invalid_run_state", f"run cannot be {action} now"
+            ) from exc
+        try:
+            return self._get_run_snapshot(rec)
+        except TrafficStoreBusy:
+            # A resumed engine starts writing at once; the change was applied, so answer
+            # from the live manager rather than failing a request that succeeded.
+            return _serialize_ui_snapshot(
+                manager.get_snapshot(rec["run_id"]),
+                job_id=rec["job_id"],
+                public_objective=self._public_objective_for(rec),
+                settlement_missing=False,
+            )
+
     def get_run_detail(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
         snapshot = self._get_run_snapshot(rec)
@@ -4524,6 +4563,14 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 if "?" in self.path or self._read_json_body(unique_keys=True):
                     raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required")
                 return self._send_json(HTTPStatus.OK, svc.cancel_run(owner, m.group(1)))
+            if m := _RUN_PAUSE_RE.fullmatch(path):
+                if "?" in self.path or self._read_json_body(unique_keys=True):
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required"
+                    )
+                run, action = m.groups()
+                toggle = svc.resume_run if action == "resume" else svc.pause_run
+                return self._send_json(HTTPStatus.OK, toggle(owner, run))
             analysis = _ANALYZE_RE.fullmatch(path)
             if analysis is not None:
                 if "?" in self.path:
