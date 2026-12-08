@@ -1,0 +1,14 @@
+{
+ "fixture": "worker_view_minimal",
+ "source": "W-7",
+ "input": {
+  "records": "(wide_scan_record(),)",
+  "for_round": 8,
+  "policy": "wide_scan_policy()",
+  "producer": "r7_wide_scan",
+  "consumer_profile": "general",
+  "max_bytes": 290
+ },
+ "segment": "{\"v\":1,\"intent_id\":\"r7_wide_scan\",\"attempt\":1,\"round_index\":7,\"profile_id\":\"sqli_exposure\",\"end\":\"completed\",\"clean\":true,\"granted\":[\"identity\",\"outcome\",\"pointer:transaction\"],\"outcomes\":[],\"outcomes_omitted\":16,\"outcomes_available\":true,\"pointers\":[],\"pointers_omitted\":{\"transaction\":9}}",
+ "segment_sha256": "3f8d0deff150aaa833c8d77b359711ba39068ad3c5be3419b4873c3dd07c7146"
+}

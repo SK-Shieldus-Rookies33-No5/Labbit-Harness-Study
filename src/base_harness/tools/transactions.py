@@ -342,6 +342,25 @@ class TransactionStore:
                 return False
             return index.contains(decoded_path) if index.complete else None
 
+    def run_text_contains_secret(self, run_id: str, text: str) -> bool | None:
+        """Whether `text` contains a fingerprinted secret of planner run `run_id`.
+
+        Keyed by run ID; returns no value and no digest. None for an incomplete index or a text
+        longer than 8,192 characters (the caller treats None as a match)."""
+        if not isinstance(text, str) or len(text) > 8192:
+            return None
+        with self._lock:
+            index = self._run_secret_indices.get(run_id)
+            if index is None:
+                return False
+            return index.contains(text) if index.complete else None
+
+    def run_secret_epoch(self, run_id: str) -> tuple[int, bool]:
+        """(fingerprint count, complete) of the run-secret index; (0, True) without one."""
+        with self._lock:
+            index = self._run_secret_indices.get(run_id)
+            return (len(index.fingerprints), index.complete) if index is not None else (0, True)
+
     def clear_run_secret_index(self, run_id: str) -> None:
         """Discard private fingerprints and the per-run key when the planner run closes."""
         with self._lock:

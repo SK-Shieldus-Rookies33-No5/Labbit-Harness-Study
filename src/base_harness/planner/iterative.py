@@ -2880,7 +2880,10 @@ def decision_to_json(decision: PlannerDecision) -> str:
                     key: value
                     for key, value in asdict(item).items()
                     if key != "tools"
-                    and not (key in ("xss_chain", "bola_candidate_id") and not value)
+                    and not (
+                        key in ("xss_chain", "bola_candidate_id", "prior_intent_refs")
+                        and not value
+                    )
                 }
                 for item in decision.intents
             ],

@@ -10,6 +10,7 @@ regenerated from changed code: T1-9 compares the current builders with them.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -236,3 +237,578 @@ def write_legacy_fixtures() -> list[Path]:
 
 def load_legacy(name: str) -> dict[str, Any]:
     return json.loads((WIRE_DIR / f"{name}.json").read_text())
+
+
+# =========================================================================== lineage fakes
+# Everything below needs the Wave 1 lineage code; nothing above it does.
+
+from dataclasses import replace  # noqa: E402
+
+from base_harness.intent_context import (  # noqa: E402
+    POLICY_1,
+    AccountStates,
+    DisclosurePolicy,
+    ExclusionEpoch,
+    ExclusionState,
+    IntentContextRecord,
+    IntentContextStore,
+    LineageHandoff,
+    LineageRoundInput,
+    ReferenceKind,
+    SkipKind,
+    append_projected,
+    build_policy,
+    build_private_record,
+    build_record,
+    build_skipped_record,
+    collect_account_states,
+    freeze_handoff,
+)
+from base_harness.types import (  # noqa: E402
+    Discovery,
+    RunResult,
+    VulnerabilityRecord,
+    VulnerabilityStatus,
+    WorkerExecutionArtifact,
+)
+
+
+class FakeLineageHost:
+    """A LineageHost over in-memory sets: context IDs ever registered and run secrets.
+
+    `exclusion_state` returns a new immutable state each call; the probe answers None while
+    the index is incomplete (the fail-closed rule of section 3.4).
+    """
+
+    def __init__(
+        self, run_id: str = RUN_ID, *, context_ids: Iterable[str] = (),
+        secrets: Iterable[str] = (), complete: bool = True,
+        accounts: Sequence[tuple[str, str, str]] | None = None,
+    ) -> None:
+        self.run_id = run_id
+        self.context_ids = set(context_ids)
+        self.secrets = list(dict.fromkeys(secrets))
+        self.complete = complete
+        self.accounts = None if accounts is None else list(accounts)
+        self.state_reads = 0
+
+    def register(self, *context_ids: str) -> None:
+        self.context_ids.update(context_ids)
+
+    def add_secret(self, *values: str) -> None:
+        self.secrets.extend(v for v in values if v not in self.secrets)
+
+    def exclusion_state(self, run_id: str) -> ExclusionState:
+        self.state_reads += 1
+        secrets = tuple(self.secrets)
+        complete = self.complete
+
+        def probe(text: str) -> bool | None:
+            if not complete:
+                return None
+            return any(secret in text for secret in secrets)
+
+        return ExclusionState(
+            run_id, ExclusionEpoch(len(self.context_ids), len(secrets), complete),
+            frozenset(self.context_ids), probe,
+        )
+
+    def account_lease_states(
+        self, run_id: str, origins: Sequence[str],
+    ) -> tuple[tuple[str, str, str], ...] | None:
+        if self.accounts is None or run_id != self.run_id:
+            return None
+        return tuple(self.accounts)
+
+
+def artifact_for(
+    summary: IntentExecutionSummary, masked_keys: Sequence[str] = (), *, clean: bool = True,
+) -> WorkerExecutionArtifact:
+    result = RunResult(
+        run_id=summary.worker_run_id, task=summary.intent,
+        stop_reason=summary.stop_reason if clean else StopReason.MAX_STEPS,
+        final_text=summary.final_text, findings=summary.findings, steps=summary.steps,
+        tool_calls=summary.tool_calls, started_at="2026-12-08T00:00:00Z",
+        ended_at="2026-12-08T00:00:01Z",
+    )
+    return WorkerExecutionArtifact(
+        intent_id=summary.intent_id, worker_run_id=summary.worker_run_id, result=result,
+        log_path="", transactions_path="", summary=summary,
+        masked_transactions={key: {"id": key} for key in masked_keys},
+    )
+
+
+def vulnerability(
+    intent_id: str, worker: str, finding: Finding, assessment: FindingAssessment | None,
+    *, run_id: str = RUN_ID, number: int = 0,
+) -> VulnerabilityRecord:
+    return VulnerabilityRecord(
+        vulnerability_id=f"v-{intent_id}-{number}", run_id=run_id, intent_id=intent_id,
+        worker_run_id=worker, finding=finding, status=VulnerabilityStatus.OPEN,
+        assessment=assessment,
+    )
+
+
+def assessed(
+    worker: str, index: int, *, tier: str = "specialist_verifier", kind: str = "verifier",
+    reason: str = "UNVERIFIED_CANDIDATE",
+) -> FindingAssessment:
+    return FindingAssessment(
+        assurance_tier=tier, reason_code=reason, producer_kind=kind, producer_tool="verify",
+        producer_call_id=f"call-{index}", worker_run_id=worker, finding_index=index,
+        claim_digest="0" * 64,
+    )
+
+
+def round2_records(*, assurance: bool) -> tuple[IntentContextRecord, ...]:
+    """W-3 inputs: r1_scan executed with a FAIL finding, r1_admin skipped (permission)."""
+    vulns = [vulnerability(
+        "r1_scan", "w-1a2b", R1_SCAN_FINDING,
+        assessed("w-1a2b", 0, tier="llm_assessed", kind="model", reason="SQLI_ERROR_TEXT"),
+    )]
+    scan = build_record(
+        root_run_id=RUN_ID, round_index=1, entry_seq=0, attempt=1, task=R1_SCAN,
+        summary=R1_SCAN_SUMMARY, artifact=artifact_for(R1_SCAN_SUMMARY, ("call_3",)),
+        vulnerabilities=vulns, assurance_policy_present=assurance,
+    )
+    admin = build_skipped_record(
+        root_run_id=RUN_ID, round_index=1, entry_seq=1, attempt=1, task=R1_ADMIN,
+        skip_kind=SkipKind.NOT_ADMITTED, reason_code="permission_denied",
+        assurance_policy_present=assurance,
+    )
+    return scan, admin
+
+
+R5_PARAMS_LINEAGE = replace(R5_PARAMS, prior_intent_refs=("r3_recon_notices",))
+
+
+def round6_records(*, assurance: bool = True) -> tuple[IntentContextRecord, ...]:
+    """W-4 inputs: r3 executed (a BLOCKED activity), r5 executed with one assessed REVIEW and
+    a prior_intent_ref to r3, r5_export skipped for budget."""
+    recon = build_record(
+        root_run_id=RUN_ID, round_index=3, entry_seq=0, attempt=1, task=R3_RECON,
+        summary=R3_SUMMARY, artifact=artifact_for(R3_SUMMARY, ("call_4",)), vulnerabilities=(),
+        assurance_policy_present=assurance,
+    )
+    params = build_record(
+        root_run_id=RUN_ID, round_index=5, entry_seq=0, attempt=1, task=R5_PARAMS_LINEAGE,
+        summary=R5_SUMMARY, artifact=artifact_for(R5_SUMMARY, ("call_17", "call_18")),
+        vulnerabilities=[vulnerability("r5_params_notices", "w-9f0c", R5_FINDING, R5_ASSESSMENT)],
+        assurance_policy_present=assurance,
+    )
+    export = build_skipped_record(
+        root_run_id=RUN_ID, round_index=5, entry_seq=1, attempt=1, task=R5_EXPORT,
+        skip_kind=SkipKind.NOT_ADMITTED, reason_code="budget", assurance_policy_present=assurance,
+    )
+    return recon, params, export
+
+
+def wide_scan_record() -> IntentContextRecord:
+    """W-7 input: sqli_exposure producer with 16 assessed outcomes, 9 transaction, 4 evidence
+    and 2 discovery pointers."""
+    worker = "w-wide"
+    task = _task("r7_wide_scan", "wide scan", SEARCH, profile_id="sqli_exposure")
+    findings = tuple(
+        Finding(
+            check="sqli", verdict=(Verdict.FAIL, Verdict.REVIEW, Verdict.PASS)[n % 3],
+            title=f"case {n}", target=SEARCH, rationale="r", reason_code=f"CASE_{n}",
+        )
+        for n in range(16)
+    )
+    summary = IntentExecutionSummary(
+        intent_id="r7_wide_scan", worker_run_id=worker, round_index=7, intent="wide scan",
+        target=SEARCH, stop_reason=StopReason.COMPLETED, final_text="Wide scan done.", steps=9,
+        tool_calls=9, findings=findings, evidence_ids=tuple(f"ev_{n}" for n in range(4)),
+        discoveries=tuple(
+            Discovery(f"disc_00000000000{n}", "path", f"/p{n}", "r7_wide_scan", worker, "c")
+            for n in range(2)
+        ),
+    )
+    vulns = [
+        vulnerability("r7_wide_scan", worker, finding, assessed(worker, n), number=n)
+        for n, finding in enumerate(findings)
+    ]
+    return build_record(
+        root_run_id=RUN_ID, round_index=7, entry_seq=0, attempt=1, task=task, summary=summary,
+        artifact=artifact_for(summary, tuple(f"tx_{n}" for n in range(9))),
+        vulnerabilities=vulns, assurance_policy_present=True,
+    )
+
+
+def issue(
+    records: Sequence[IntentContextRecord], *, for_round: int, assurance: bool = True,
+    host: FakeLineageHost | None = None, policy: DisclosurePolicy = POLICY_1,
+    accounts: AccountStates | None = None, origins: Sequence[str] = (ORIGIN,),
+    read_accounts: bool = False,
+) -> tuple[LineageRoundInput, LineageHandoff, IntentContextStore, FakeLineageHost]:
+    """Seal `records` into a fresh store, issue the round input and freeze the handoff the way
+    the engine does (the journal membership is the sealed one)."""
+    host = host or FakeLineageHost()
+    store = IntentContextStore(RUN_ID, policy, assurance)
+    append_projected(store, records, host.exclusion_state(RUN_ID))
+    state = host.exclusion_state(RUN_ID)
+    if read_accounts:
+        accounts = collect_account_states(host, RUN_ID, for_round, origins, state)
+    round_input = store.issue_round_input(for_round=for_round, exclusion=state, accounts=accounts)
+    handoff = freeze_handoff(
+        round_input, run_id=RUN_ID, round_index=for_round, policy_id=policy.policy_id,
+        assurance_policy_present=assurance, journal_membership=round_input.membership,
+        exclusion=state,
+    )
+    return round_input, handoff, store, host
+
+
+def empty_accounts(round_index: int) -> AccountStates:
+    return AccountStates(RUN_ID, round_index, (), 0, 0)
+
+
+def identity_only_policy() -> DisclosurePolicy:
+    return build_policy([("general", "general")], outcome=False, pointer_kinds=())
+
+
+def wide_scan_policy() -> DisclosurePolicy:
+    return build_policy(
+        [("sqli_exposure", "general")], outcome=True,
+        pointer_kinds=(ReferenceKind.TRANSACTION,),
+    )
+
+
+def private_record(**fields: Any) -> IntentContextRecord:
+    base = dict(
+        root_run_id=RUN_ID, round_index=1, entry_seq=0, intent_id="p1", attempt=1,
+        profile_id="document_reader", depends_on=(), worker_run_id="w-doc",
+        skip_kind=SkipKind.NONE, reason_code="", completed_ok=True,
+    )
+    base.update(fields)
+    return build_private_record(**base)
+
+
+# --------------------------------------------------------------------------- synthetic inputs
+
+_PROFILES = ("general", "sqli_exposure", "sqli_proof", "xss_proof", "bola_idor",
+             "pentest_oracle", "file_download_proof")
+_VERDICTS = (Verdict.FAIL, Verdict.REVIEW, Verdict.PASS)
+
+
+def synthetic_record(
+    round_index: int, entry_seq: int, *, profile: str = "general",
+    outcomes: Sequence[tuple[str, Verdict, str]] = (), blocked_tools: Sequence[str] = (),
+    detail: str = "done", stop: StopReason = StopReason.COMPLETED, tool_errors: int = 0,
+    refs: Sequence[str] = (), subject_path: str | None = None, txn: int = 1,
+    skip: SkipKind | None = None, skip_reason: str = "budget", intent_id: str | None = None,
+    attempt: int = 1,
+) -> IntentContextRecord:
+    identifier = intent_id or f"s{round_index}_{entry_seq}"
+    worker = f"w-{round_index}-{entry_seq}"
+    target = ORIGIN + (subject_path or f"/api/r{round_index}/e{entry_seq}")
+    task = _task(identifier, f"work {identifier}", target, profile_id=profile,
+                 prior_intent_refs=tuple(refs))
+    if skip is not None:
+        return build_skipped_record(
+            root_run_id=RUN_ID, round_index=round_index, entry_seq=entry_seq, attempt=attempt,
+            task=task, skip_kind=skip, reason_code=skip_reason, assurance_policy_present=True,
+        )
+    findings = tuple(
+        Finding(check=check, verdict=verdict, title="t", target=target, rationale="r",
+                reason_code=reason)
+        for check, verdict, reason in outcomes
+    )
+    summary = IntentExecutionSummary(
+        intent_id=identifier, worker_run_id=worker, round_index=round_index,
+        intent=f"work {identifier}", target=target, stop_reason=stop, final_text=detail,
+        steps=1, tool_calls=1,
+        tool_activities=tuple(
+            ToolActivitySummary(f"b{n}", name, ToolStatus.BLOCKED, target)
+            for n, name in enumerate(blocked_tools)
+        ),
+        findings=findings, tool_error_count=tool_errors,
+    )
+    vulns = [
+        vulnerability(identifier, worker, finding, assessed(worker, n), number=n)
+        for n, finding in enumerate(findings)
+    ]
+    return build_record(
+        root_run_id=RUN_ID, round_index=round_index, entry_seq=entry_seq, attempt=attempt,
+        task=task, summary=summary,
+        artifact=artifact_for(
+            summary, tuple(f"t{round_index}_{entry_seq}_{n}" for n in range(txn)),
+        ),
+        vulnerabilities=vulns, assurance_policy_present=True,
+    )
+
+
+OVER_CAPS_ROUND = 11
+OVER_CAPS_WORK = {f"work_{n:02d}": (f"req_{n:02d}_a", f"req_{n:02d}_b") for n in range(40)}
+
+
+def over_caps_records() -> tuple[IntentContextRecord, ...]:
+    """17 overlay candidates (rounds 8-10), 200 test-matrix source rows, 31 executed records."""
+    records = []
+    per_round = {**{r: 2 for r in range(1, 8)}, **{8: 6, 9: 6, 10: 6}}
+    row = 0
+    for round_index, count in per_round.items():
+        for seq in range(count):
+            n = len(records)
+            outcomes = []
+            for _ in range(8):
+                if row >= 200:
+                    break
+                outcomes.append((f"c{row:03d}", _VERDICTS[row % 3], f"R_{row % 5}"))
+                row += 1
+            records.append(synthetic_record(
+                round_index, seq, profile=_PROFILES[n % 7], outcomes=outcomes,
+                blocked_tools=("http_request",) if n % 4 == 0 else (),
+            ))
+    # One round-10 entry is skipped, so exactly 17 records of rounds 8-10 are candidates.
+    records[-1] = synthetic_record(10, 5, skip=SkipKind.NOT_ADMITTED)
+    return tuple(records)
+
+
+def over_caps_accounts() -> list[tuple[str, str, str]]:
+    return [(ORIGIN, f"user{n:02d}", "lease_fresh") for n in range(33)]
+
+
+COMPACTION_ROUND = 11
+LONG = "Observed response details. " * 60   # 1,620 characters
+
+
+def compaction_records() -> tuple[IntentContextRecord, ...]:
+    """70 records over rounds 1-10: long details, retryable ends, refs, 120 matrix rows and 20
+    blocker groups, so every lineage step of section 7.1 changes something."""
+    records = []
+    for round_index in range(1, 11):
+        for seq in range(7):
+            n = len(records)
+            kwargs: dict[str, Any] = {"detail": LONG}
+            if seq < 3:
+                kwargs["outcomes"] = [
+                    (f"k{n:02d}{j}", _VERDICTS[(n + j) % 3], "R_X") for j in range(4)
+                ]
+            if seq in (2, 5):
+                kwargs["blocked_tools"] = (f"tool_{n:02d}",)
+            if seq == 3 and round_index >= 7:
+                kwargs["stop"] = StopReason.MAX_STEPS
+            if seq == 4 and round_index in (9, 10):
+                kwargs["refs"] = (f"s{round_index - 3}_0",)
+            if seq == 6:
+                kwargs["skip"] = SkipKind.NOT_ADMITTED
+            records.append(synthetic_record(round_index, seq, profile=_PROFILES[n % 7], **kwargs))
+    return tuple(records)
+
+
+# --------------------------------------------------------------------------- fixture writer
+
+FIXTURE_DIR = WIRE_DIR
+SPLICE_LEGACY = {
+    "decide_empty": "legacy_decide_empty",
+    "finalize_empty": "legacy_finalize_empty",
+    "decide_no_policy": "legacy_decide_round2",
+    "decide_normal": "legacy_decide_round6",
+    "decide_empty_no_policy": "legacy_decide_empty",
+    "finalize_empty_no_policy": "legacy_finalize_empty",
+    "decide_partial_grant": "legacy_decide_round6",
+    "decide_accounts_unavailable": "legacy_decide_round6",
+}
+W_SOURCE = {
+    "decide_empty": "W-1", "finalize_empty": "W-2", "decide_no_policy": "W-3",
+    "decide_normal": "W-4", "worker_view_full": "W-5", "worker_view_identity": "W-6",
+    "worker_view_minimal": "W-7", "tombstone_and_fold": "W-8", "decide_empty_no_policy": "W-9",
+    "finalize_empty_no_policy": "W-10",
+}
+
+
+def load_wire_lines() -> dict[str, dict[str, str]]:
+    return json.loads((WIRE_DIR / "wire_lines.json").read_text())
+
+
+def load_fixture(name: str) -> dict[str, Any]:
+    return json.loads((WIRE_DIR / f"{name}.json").read_text())
+
+
+def tombstone_example_record() -> IntentContextRecord:
+    """W-8 card input: a shareable round-4 record whose worker run ID is later registered as a
+    context ID, so re-projection turns it into a tombstone."""
+    return synthetic_record(4, 0, intent_id="r4_probe")
+
+
+def fold_example_records() -> tuple[IntentContextRecord, ...]:
+    """W-8 fold input: 100 FAIL and 100 REVIEW source rows under one profile."""
+    records = []
+    for n in range(25):
+        verdict = Verdict.FAIL if n < 12 or (n == 12) else Verdict.REVIEW
+        outcomes = []
+        for j in range(8):
+            row = n * 8 + j
+            outcomes.append((f"f{row:03d}", Verdict.FAIL if row < 100 else Verdict.REVIEW, "R"))
+        del verdict
+        records.append(synthetic_record(1 + n // 5, n % 5, outcomes=outcomes))
+    return tuple(records)
+
+
+def _sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def compute_fixtures() -> dict[str, dict[str, Any]]:
+    """Every Wave 1 wire fixture from its typed input, through the reference serializer."""
+    import lineage_wire_reference as ref
+
+    from base_harness.intent_context import (
+        POLICY_1_ID,
+        disclose_prior_intent,
+        render_worker_view,
+    )
+
+    required = dict(SPEC.required_work)
+    out: dict[str, dict[str, Any]] = {}
+
+    def add(name: str, value: Any, inputs: dict[str, Any], seg: Any = None) -> None:
+        line = value if isinstance(value, str) else ref.dumps(value)
+        fixture = {
+            "fixture": name, "source": W_SOURCE.get(name, "reference"), "input": inputs,
+            "segment": line, "segment_sha256": _sha(line),
+        }
+        if name in SPLICE_LEGACY:
+            fixture["legacy"] = SPLICE_LEGACY[name]
+            fixture["expected_user"] = ref.splice(
+                load_legacy(SPLICE_LEGACY[name])["user"], seg if seg is not None else value,
+            )
+        out[name] = fixture
+
+    def seg_case(name, ri, *, decide, open_work=frozenset(), inputs, work=None):
+        seg = ref.segment(ri, decide=decide, required_work=work or required, open_work=open_work)
+        add(name, seg, inputs)
+        return seg
+
+    def view(ri, handoff, producer, consumer, policy_id, **kw):
+        disclosure = disclose_prior_intent(
+            ri, handoff, expected_run_id=RUN_ID, consumer_round_index=ri.round_index,
+            expected_policy_id=policy_id, producer_intent_id=producer,
+            consumer_profile=consumer, consumer_has_private_inputs=False,
+        )
+        return render_worker_view(disclosure.view, **kw)[1]
+
+    base = {"policy": "POLICY_1", "open_work": [], "required_work": "SPEC.required_work"}
+    ri, *_ = issue((), for_round=1, accounts=empty_accounts(1))
+    seg_case("decide_empty", ri, decide=True, inputs={
+        **base, "records": [], "for_round": 1, "assurance_policy_present": True,
+        "accounts": "empty reader"})
+    ri, *_ = issue((), for_round=1)
+    seg_case("finalize_empty", ri, decide=False, inputs={
+        **base, "records": [], "for_round": 1, "assurance_policy_present": True,
+        "accounts": None})
+    ri, *_ = issue(round2_records(assurance=False), for_round=2, assurance=False)
+    seg_case("decide_no_policy", ri, decide=True, inputs={
+        **base, "records": "round2_records(assurance=False)", "for_round": 2,
+        "assurance_policy_present": False, "accounts": None})
+    host = FakeLineageHost(accounts=[(ORIGIN, "alice", "lease_fresh")])
+    ri, handoff, *_ = issue(round6_records(), for_round=6, host=host, read_accounts=True)
+    normal = seg_case("decide_normal", ri, decide=True, open_work=frozenset({"login_and_list"}),
+                      inputs={**base, "records": "round6_records()", "for_round": 6,
+                              "assurance_policy_present": True, "open_work": ["login_and_list"],
+                              "accounts": [[ORIGIN, "alice", "lease_fresh"]]})
+    add("worker_view_full", view(ri, handoff, "r5_params_notices", "general", POLICY_1_ID), {
+        "records": "round6_records()", "for_round": 6, "policy": "POLICY_1",
+        "producer": "r5_params_notices", "consumer_profile": "general"})
+    ri, *_ = issue((), for_round=1, assurance=False, accounts=empty_accounts(1))
+    seg_case("decide_empty_no_policy", ri, decide=True, inputs={
+        **base, "records": [], "for_round": 1, "assurance_policy_present": False,
+        "accounts": "empty reader"})
+    ri, *_ = issue((), for_round=1, assurance=False)
+    seg_case("finalize_empty_no_policy", ri, decide=False, inputs={
+        **base, "records": [], "for_round": 1, "assurance_policy_present": False,
+        "accounts": None})
+
+    policy = identity_only_policy()
+    ri, handoff, *_ = issue(round6_records(), for_round=6, policy=policy)
+    add("worker_view_identity", view(ri, handoff, "r5_params_notices", "general",
+                                     policy.policy_id), {
+        "records": "round6_records()", "for_round": 6, "policy": "identity_only_policy()",
+        "producer": "r5_params_notices", "consumer_profile": "general"})
+    policy = wide_scan_policy()
+    ri, handoff, *_ = issue((wide_scan_record(),), for_round=8, policy=policy)
+    add("worker_view_minimal", view(ri, handoff, "r7_wide_scan", "general", policy.policy_id,
+                                    max_bytes=290), {
+        "records": "(wide_scan_record(),)", "for_round": 8, "policy": "wide_scan_policy()",
+        "producer": "r7_wide_scan", "consumer_profile": "general", "max_bytes": 290})
+
+    host = FakeLineageHost()
+    ri, *_ = issue((tombstone_example_record(),), for_round=5, host=host)
+    host.register("w-4-0")
+    store_input = ri
+    _, _, store, _ = issue((tombstone_example_record(),), for_round=5, host=host)
+    del store_input
+    tomb_input = store.issue_round_input(
+        for_round=5, exclusion=host.exclusion_state(RUN_ID), accounts=None,
+    )
+    ri_fold, *_ = issue(fold_example_records(), for_round=6)
+    fold_rows, _ = ref.project_matrix(ref.matrix_source_rows(ri_fold.snapshot.records))
+    add("tombstone_and_fold", [ref.card_json(tomb_input.snapshot.records[0]), fold_rows[-1]], {
+        "card": "tombstone_example_record() after registering w-4-0",
+        "fold": "fold_example_records(): last test_matrix row"})
+
+    # Partial grant: the planner segment does not depend on grants; the view does.
+    policy = build_policy([("general", "general")], outcome=False,
+                          pointer_kinds=(ReferenceKind.TRANSACTION,))
+    host = FakeLineageHost(accounts=[(ORIGIN, "alice", "lease_fresh")])
+    ri, handoff, *_ = issue(round6_records(), for_round=6, host=host, read_accounts=True,
+                            policy=policy)
+    seg = ref.segment(ri, decide=True, required_work=required,
+                      open_work=frozenset({"login_and_list"}))
+    add("decide_partial_grant", seg, {
+        "records": "round6_records()", "for_round": 6,
+        "policy": "identity + pointer:transaction for (general, general)",
+        "open_work": ["login_and_list"], "accounts": [[ORIGIN, "alice", "lease_fresh"]]})
+    out["decide_partial_grant"]["worker_view"] = view(
+        ri, handoff, "r5_params_notices", "general", policy.policy_id)
+    out["decide_partial_grant"]["segment_equals"] = "decide_normal"
+    assert seg == normal
+
+    host = FakeLineageHost(accounts=None)
+    ri, *_ = issue(round6_records(), for_round=6, host=host, read_accounts=True)
+    seg_case("decide_accounts_unavailable", ri, decide=True,
+             open_work=frozenset({"login_and_list"}),
+             inputs={**base, "records": "round6_records()", "for_round": 6,
+                     "assurance_policy_present": True, "open_work": ["login_and_list"],
+                     "accounts": "host without an account reader"})
+
+    host = FakeLineageHost(accounts=over_caps_accounts())
+    ri, *_ = issue(over_caps_records(), for_round=OVER_CAPS_ROUND, host=host, read_accounts=True)
+    seg_case("decide_over_caps", ri, decide=True, open_work=frozenset(OVER_CAPS_WORK),
+             work=OVER_CAPS_WORK, inputs={
+                 "records": "over_caps_records()", "for_round": OVER_CAPS_ROUND,
+                 "policy": "POLICY_1", "assurance_policy_present": True,
+                 "required_work": "OVER_CAPS_WORK", "open_work": "all 40 entries",
+                 "accounts": "over_caps_accounts() (33 rows)"})
+
+    host = FakeLineageHost(accounts=[(ORIGIN, "alice", "lease_fresh")])
+    ri, *_ = issue(compaction_records(), for_round=COMPACTION_ROUND, host=host,
+                   read_accounts=True)
+    start = ref.segment(ri, decide=True, required_work=required)
+    inputs = {"records": "compaction_records()", "for_round": COMPACTION_ROUND,
+              "policy": "POLICY_1", "assurance_policy_present": True, "open_work": [],
+              "accounts": [[ORIGIN, "alice", "lease_fresh"]], "aggressive": False}
+    add("decide_compaction_input", start, inputs)
+    ladder = ref.lineage_ladder(start, COMPACTION_ROUND)
+    for step, value in ladder:
+        add(f"decide_compacted_{step}", value, {**inputs, "from": "decide_compaction_input",
+                                               "cumulative_through": step})
+    twice = ref.lineage_ladder(ladder[-1][1], COMPACTION_ROUND)[-1][1]
+    add("decide_compacted_twice", twice, {**inputs, "from": "decide_compacted_step9",
+                                          "ladder": "applied again"})
+    ri, *_ = issue(compaction_records(), for_round=COMPACTION_ROUND)
+    fstart = ref.segment(ri, decide=False, required_work=required)
+    add("finalize_compacted", ref.lineage_ladder(fstart, COMPACTION_ROUND)[-1][1], {
+        **inputs, "accounts": None, "mode": "finalize", "cumulative_through": "step9"})
+    return out
+
+
+def write_lineage_fixtures() -> list[Path]:
+    written = []
+    for name, fixture in compute_fixtures().items():
+        path = WIRE_DIR / f"{name}.json"
+        path.write_text(json.dumps(fixture, ensure_ascii=False, indent=1) + "\n")
+        written.append(path)
+    return written

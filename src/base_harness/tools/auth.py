@@ -10,8 +10,8 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable, Sequence
 from copy import copy
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from http.cookies import SimpleCookie
@@ -157,6 +157,8 @@ class AuthContextStore:
         self._max_account_logins = max_account_logins
         self._lock = RLock()
         self._contexts: dict[str, _AuthContext] = {}
+        # Append-only: every context ID ever inserted, never removed (intent-lineage exclusion).
+        self._ever_registered: set[str] = set()
         self._secret_observer = secret_observer
         self._transaction_store = transaction_store
         self._snapshot_key = token_bytes(32)
@@ -180,7 +182,10 @@ class AuthContextStore:
             current = self._contexts.get(current_id) if current_id else None
             if key in self._xss_logins_in_progress:
                 raise AuthContextError("XSS cookie login already in progress")
-            if current is not None and not current.invalidated and current.verified_until > time.monotonic():
+            if (
+                current is not None and not current.invalidated
+                and current.verified_until > time.monotonic()
+            ):
                 raise AuthContextError("verified XSS cookie session already exists")
             if self._xss_login_counts.get(key, 0) >= 2:
                 raise AuthContextError("XSS cookie login refresh limit reached")
@@ -224,13 +229,13 @@ class AuthContextStore:
                 raise AuthContextError("XSS cookie login reservation mismatch")
             if self._secret_observer is not None:
                 self._secret_observer(_credential_values({}, copied))
-            self._contexts[context_id] = _AuthContext(
+            self._insert_context(context_id, _AuthContext(
                 origin=canonical, cookies=copied, run_id=run_id,
                 verified_until=time.monotonic() + lease_seconds,
                 xss_cookie_session=True, xss_credential_id=credential_id,
                 xss_verification_url=verification_url,
                 xss_landing_url=landing_url,
-            )
+            ))
             self._xss_cookie_contexts[key] = context_id
             self._xss_login_counts[key] = self._xss_login_counts.get(key, 0) + 1
 
@@ -444,7 +449,8 @@ class AuthContextStore:
     def describe_handoff_context_id(
         self, run_id: str, origin: str, maybe_context_id: str
     ) -> str | None:
-        """If maybe_context_id is an existing context ID for this run/origin, return its account_id."""
+        """If maybe_context_id is an existing context ID for this run/origin, return its
+        account_id."""
         if not run_id or not maybe_context_id:
             return None
         target_origin = _origin(origin)
@@ -837,7 +843,7 @@ class AuthContextStore:
                 raise AuthContextError("Duplicate auth context")
             if self._secret_observer is not None:
                 self._secret_observer(_credential_values(normalized, cookies))
-            self._contexts[context_id] = _AuthContext(
+            self._insert_context(context_id, _AuthContext(
                 canonical,
                 normalized,
                 cookies,
@@ -848,7 +854,57 @@ class AuthContextStore:
                 spa_token_field=spa_token_field,
                 spa_user_id=spa_user_id,
                 operator_static=operator_static,
-            )
+            ))
+
+    def _insert_context(self, context_id: str, context: _AuthContext) -> None:
+        """The only assignment into `_contexts`: records the ID in the ever-registered set in
+        the same locked block. Callers hold `_lock` and have already checked uniqueness."""
+        with self._lock:
+            self._contexts[context_id] = context
+            self._ever_registered.add(context_id)
+
+    def ever_registered_context_ids(self) -> frozenset[str]:
+        """Every context ID ever registered in this store, including released ones."""
+        with self._lock:
+            return frozenset(self._ever_registered)
+
+    def account_lease_states(
+        self, run_id: str, origins: Sequence[str]
+    ) -> tuple[tuple[str, str, str], ...]:
+        """(canonical origin, alias, state) for each bound account of `run_id` in `origins`.
+
+        A scheduling signal only: no context ID, credential or principal is returned. A binding
+        whose context is missing (or was released) is not returned.
+        """
+        canonical: set[str] = set()
+        for origin in origins:
+            try:
+                canonical.add(_origin(origin))
+            except AuthContextError:
+                continue
+        rows: list[tuple[str, str, str]] = []
+        with self._lock:
+            now = time.monotonic()
+            for (bound_run, bound_origin, account_id), context_id in (
+                self._account_contexts.items()
+            ):
+                if bound_run != run_id or bound_origin not in canonical:
+                    continue
+                context = self._contexts.get(context_id)
+                if context is None:
+                    continue
+                if context.invalidated:
+                    state = "invalidated"
+                elif not context.observed_principal_id:
+                    state = "unpublished"
+                elif context.verified_until > now:
+                    state = "lease_fresh"
+                elif context.revalidation_pending:
+                    state = "revalidation_pending"
+                else:
+                    state = "needs_revalidate"
+                rows.append((bound_origin, account_id, state))
+        return tuple(sorted(rows))
 
     def exists(self, context_id: str) -> bool:
         return context_id in self._contexts

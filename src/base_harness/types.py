@@ -793,6 +793,13 @@ class ScopeSpec:
             raise ValueError("notes must be a string")
 
 
+# Planner context modes (RFC v6, section 8). Not selectable from any input parser until the
+# Wave 3 enabling commit; the default keeps every legacy byte unchanged.
+CONTEXT_MODE_LEGACY = "legacy"
+CONTEXT_MODE_INTENT_LINEAGE = "intent_lineage"
+CONTEXT_MODES: tuple[str, ...] = (CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE)
+
+
 @dataclass(frozen=True, slots=True)
 class RunConstraints:
     """반복 탐색 엔진의 유한 예산·동시성·무진전 보호·플래너 도구 제약.
@@ -852,8 +859,12 @@ class RunConstraints:
     # Opt-in round-level planner recovery; 0 (default) keeps fail-immediately behaviour and is
     # left out of serialized constraints so existing report bytes stay unchanged.
     max_consecutive_planner_errors: int = dc_field(default=0, metadata={"omit_default": True})
+    # Opt-in planner context mode; omitted from serialized constraints at its default.
+    context_mode: str = dc_field(default=CONTEXT_MODE_LEGACY, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
+        if type(self.context_mode) is not str or self.context_mode not in CONTEXT_MODES:
+            raise ValueError("context_mode must be one of legacy, intent_lineage")
         positive_ints = (
             "max_intents_per_round",
             "max_total_intents",
@@ -1158,6 +1169,9 @@ class IntentTask:
     discovery_ids: tuple[str, ...] = ()  # 이 intent가 이어받는 워커 발견 기록.
     # Declared XSS verification chain (xss_proof only); empty when none was declared.
     xss_chain: str = ""
+    # Planner-declared, host-validated references to intents of earlier rounds (intent-lineage
+    # mode only); omitted from serialized output at its default.
+    prior_intent_refs: tuple[str, ...] = dc_field(default=(), metadata={"omit_default": True})
 
 
 class PlannerAction(StrEnum):

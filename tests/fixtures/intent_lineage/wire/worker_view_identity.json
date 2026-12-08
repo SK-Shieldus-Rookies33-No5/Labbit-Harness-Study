@@ -1,0 +1,13 @@
+{
+ "fixture": "worker_view_identity",
+ "source": "W-6",
+ "input": {
+  "records": "round6_records()",
+  "for_round": 6,
+  "policy": "identity_only_policy()",
+  "producer": "r5_params_notices",
+  "consumer_profile": "general"
+ },
+ "segment": "{\"v\":1,\"intent_id\":\"r5_params_notices\",\"attempt\":1,\"round_index\":5,\"profile_id\":\"general\",\"end\":\"completed\",\"clean\":true,\"granted\":[\"identity\"]}",
+ "segment_sha256": "c483c36e0abda511fa3b32950f332afd1758c42a6ee13684355f6386988708ad"
+}

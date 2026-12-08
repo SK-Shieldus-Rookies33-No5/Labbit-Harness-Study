@@ -1,0 +1,17 @@
+{
+ "fixture": "decide_empty",
+ "source": "W-1",
+ "input": {
+  "policy": "POLICY_1",
+  "open_work": [],
+  "required_work": "SPEC.required_work",
+  "records": [],
+  "for_round": 1,
+  "assurance_policy_present": true,
+  "accounts": "empty reader"
+ },
+ "segment": "{\"intent_lineage_guidance\": \"@intent_lineage_guidance\", \"intent_ledger_schema\": 1, \"intent_ledger\": [], \"intent_ledger_total\": 0, \"lineage_unresolved\": {\"incomplete_intent_count\": 0, \"open_required_work\": [], \"open_required_work_total\": 0, \"open_required_work_omitted\": 0}, \"pinned_facts\": {\"accounts_available\": true, \"accounts\": [], \"accounts_total\": 0, \"accounts_omitted_count\": 0, \"test_matrix_available\": true, \"test_matrix\": [], \"test_matrix_total\": 0, \"test_matrix_omitted_count\": 0, \"blockers_available\": true, \"blockers\": [], \"blockers_total\": 0, \"blockers_omitted_count\": 0}, \"active_intent_contexts\": [], \"active_intent_contexts_total\": 0, \"active_intent_contexts_omitted\": {\"o4\": 0, \"o3\": 0, \"o1_latest\": 0, \"o1_older\": 0, \"o2\": 0, \"detail_trimmed\": 0}}",
+ "segment_sha256": "669c8b0b9b32a13a6e3d8bbf65770b3b8c180b6f197eb7e83fed1450f3c83562",
+ "legacy": "legacy_decide_empty",
+ "expected_user": "{\"objective\": \"Assess the bank.example notices API for injection flaws\", \"required_work\": {\"login_and_list\": [\"r6_login\", \"r6_list\"]}, \"scope\": {\"allowed_hosts\": [\"bank.example\"], \"allowed_paths\": [], \"target_urls\": [\"https://bank.example/\"], \"notes\": \"\"}, \"metadata\": {}, \"document_inputs\": {}, \"intent_lineage_guidance\": \"@intent_lineage_guidance\", \"intent_ledger_schema\": 1, \"intent_ledger\": [], \"intent_ledger_total\": 0, \"lineage_unresolved\": {\"incomplete_intent_count\": 0, \"open_required_work\": [], \"open_required_work_total\": 0, \"open_required_work_omitted\": 0}, \"pinned_facts\": {\"accounts_available\": true, \"accounts\": [], \"accounts_total\": 0, \"accounts_omitted_count\": 0, \"test_matrix_available\": true, \"test_matrix\": [], \"test_matrix_total\": 0, \"test_matrix_omitted_count\": 0, \"blockers_available\": true, \"blockers\": [], \"blockers_total\": 0, \"blockers_omitted_count\": 0}, \"active_intent_contexts\": [], \"active_intent_contexts_total\": 0, \"active_intent_contexts_omitted\": {\"o4\": 0, \"o3\": 0, \"o1_latest\": 0, \"o1_older\": 0, \"o2\": 0, \"detail_trimmed\": 0}, \"prior_decisions\": [], \"findings\": [], \"round_index\": 1, \"remaining_budgets\": {\"rounds\": 4, \"intents\": 8, \"max_intents_this_round\": 4, \"total_steps\": 24, \"total_tool_calls\": 60, \"per_intent_max_steps\": 12, \"per_intent_max_tool_calls\": 30, \"per_intent_min_steps\": 8, \"per_intent_min_tool_calls\": 16}, \"worker_budget_stops\": [], \"discovered_assets\": [], \"input_candidates\": [], \"input_candidate_count\": 0, \"input_candidate_omitted_count\": 0, \"candidate_assessments\": [], \"bola_candidates\": [], \"bola_candidate_count\": 0, \"bola_distinct_route_queue\": [], \"bola_candidate_omitted_count\": 0, \"bola_inventory_partial_count\": 0, \"bola_inventory_gaps\": [], \"bola_inventory_gap_omitted_count\": 0, \"incomplete_work\": [], \"failed_candidates\": [], \"candidate_guidance\": \"Do not retry failed_candidates unchanged. Select a different candidate from the remaining scope or discovered assets; complete or abort only when alternatives are exhausted or continuation is impossible.\", \"exploration_graph\": {\"nodes\": 0, \"edges\": 0, \"no_progress_rounds\": 0}}"
+}

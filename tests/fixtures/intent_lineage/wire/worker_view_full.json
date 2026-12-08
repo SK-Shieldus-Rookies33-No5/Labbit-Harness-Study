@@ -1,0 +1,13 @@
+{
+ "fixture": "worker_view_full",
+ "source": "W-5",
+ "input": {
+  "records": "round6_records()",
+  "for_round": 6,
+  "policy": "POLICY_1",
+  "producer": "r5_params_notices",
+  "consumer_profile": "general"
+ },
+ "segment": "{\"v\":1,\"intent_id\":\"r5_params_notices\",\"attempt\":1,\"round_index\":5,\"profile_id\":\"general\",\"end\":\"completed\",\"clean\":true,\"granted\":[\"identity\",\"outcome\",\"pointer:transaction\",\"pointer:evidence\",\"pointer:discovery\"],\"outcomes\":[[\"sqli\",\"REVIEW\",\"UNVERIFIED_CANDIDATE\",\"specialist_verifier\",\"verifier\"]],\"outcomes_omitted\":0,\"outcomes_available\":true,\"pointers\":[[\"w-9f0c\",\"transaction\",\"call_17\"],[\"w-9f0c\",\"transaction\",\"call_18\"],[\"w-9f0c\",\"evidence\",\"call_21\"]],\"pointers_omitted\":{\"transaction\":0,\"evidence\":0,\"discovery\":0}}",
+ "segment_sha256": "da767f1b14cb32154f314033126c7f09e40dc29d8b4ff511b824b9129179f117"
+}

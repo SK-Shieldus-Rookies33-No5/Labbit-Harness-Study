@@ -39,6 +39,7 @@ SHARED = {
     "judge",
     "check_families",
     "verdict_tiers",
+    "intent_context",
 }
 MODULES = [
     "model",

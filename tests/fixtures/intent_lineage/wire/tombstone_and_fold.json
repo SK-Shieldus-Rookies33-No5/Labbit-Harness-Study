@@ -1,0 +1,10 @@
+{
+ "fixture": "tombstone_and_fold",
+ "source": "W-8",
+ "input": {
+  "card": "tombstone_example_record() after registering w-4-0",
+  "fold": "fold_example_records(): last test_matrix row"
+ },
+ "segment": "[{\"id\": \"\", \"attempt\": 1, \"round\": 4, \"profile\": \"other\", \"worker\": \"\", \"label\": \"\", \"subject\": \"\", \"end\": \"redacted\", \"clean\": false, \"vis\": \"shareable\", \"skip\": \"\", \"outcomes\": [], \"outcomes_omitted\": 0, \"blockers\": [], \"blockers_omitted\": 0, \"txn\": 0, \"evidence\": 0, \"discoveries\": [], \"discovery_count\": 0, \"parents\": [], \"parents_omitted\": 0, \"suppressed\": 1}, {\"fold\": true, \"verdict\": \"REVIEW\", \"profile\": \"general\", \"count\": 70}]",
+ "segment_sha256": "5aa963fb19e2e0e953c5c94f2d9ed7f5e40d97dd24a48b7842f42d3d8c092256"
+}

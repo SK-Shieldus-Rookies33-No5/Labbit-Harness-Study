@@ -12,6 +12,11 @@ import ssl
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
+from base_harness.intent_context import (
+    ExclusionState,
+    LineageHandoff,
+    LineageRoundInput,
+)
 from base_harness.types import (
     EngineRunResult,
     EventType,
@@ -321,6 +326,8 @@ class IntentPlanner(Protocol):
         executor: ToolExecutor | None = None,
         event_sink: EventSink | None = None,
         run_id: str = "",
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
     ) -> PlannerDecision: ...
 
 
@@ -341,7 +348,26 @@ class IntentFinalizer(Protocol):
         remaining_steps: int | None = None,
         event_sink: EventSink | None = None,
         run_id: str = "",
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
     ) -> PlannerFinalization: ...
+
+
+@runtime_checkable
+class LineageHost(Protocol):
+    """Host exclusion inputs for intent-lineage mode (RFC v6, section 3.4).
+
+    `exclusion_state` returns a fresh immutable state read under the host's locks: every
+    context ID ever registered in the process, the run-secret index epoch and its probe.
+    `account_lease_states` returns (canonical origin, alias, state) rows, or None when no auth
+    store is bound to this run. Neither returns a credential value or a context ID row.
+    """
+
+    def exclusion_state(self, run_id: str) -> ExclusionState: ...
+
+    def account_lease_states(
+        self, run_id: str, origins: Sequence[str]
+    ) -> tuple[tuple[str, str, str], ...] | None: ...
 
 
 @runtime_checkable
