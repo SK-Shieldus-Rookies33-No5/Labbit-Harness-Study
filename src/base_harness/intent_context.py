@@ -1459,6 +1459,11 @@ def _check_sources(
         raise LineageContractError("artifact belongs to another intent")
     if artifact.worker_run_id != summary.worker_run_id:
         raise LineageContractError("artifact and summary name different workers")
+    # The nested RunResult's status authorizes sharing (artifact_clean); the worker passes its
+    # own worker_run_id as RunResult.run_id (app.py, AgentLoop.run(run_id=worker_run_id)).
+    result = artifact.result
+    if getattr(result, "run_id", None) != artifact.worker_run_id:
+        raise LineageContractError("artifact result belongs to another worker")
     own = artifact.summary
     if own is not None and (own.intent_id, own.round_index, own.worker_run_id) != (
         summary.intent_id, summary.round_index, summary.worker_run_id,
@@ -1767,6 +1772,9 @@ class IntentContextStore:
         self._assurance = assurance_policy_present
         self._lock = Lock()
         self._entries: dict[tuple[int, int], _StoredEntry] = {}
+        # The highest exclusion epoch this store has met through issue or append, kept even
+        # while the store holds no record: run-wide exclusion history never moves backwards.
+        self._max_epoch: ExclusionEpoch | None = None
 
     @property
     def root_run_id(self) -> str:
@@ -1779,6 +1787,20 @@ class IntentContextStore:
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    def _check_epoch(self, epoch: ExclusionEpoch) -> None:
+        """Caller holds the lock. Refuses an epoch that is not monotone with respect to the
+        store's highest observed epoch: a component (context IDs, secrets) that moved backwards,
+        including an incomparable pair, or a strict advance of the stored epoch over it."""
+        top = self._max_epoch
+        if top is None:
+            return
+        if (
+            epoch.context_ids < top.context_ids or epoch.secrets < top.secrets
+            or top.advanced_from(epoch)
+        ):
+            # A state older than one the store already met is stale (section 3.4).
+            raise LineageFault(SnapshotFault.EXCLUSION)
 
     @staticmethod
     def _compare(
@@ -1845,6 +1867,7 @@ class IntentContextStore:
             if not executed and (worker or record.worker_run_id or record.card.worker_run_id):
                 _fail("a skipped attempt has no worker")
         with self._lock:
+            self._check_epoch(epoch)
             staged: dict[tuple[int, int], _StoredEntry] = {}
             view = dict(self._entries)
             for record, worker in zip(records, workers, strict=True):
@@ -1867,6 +1890,7 @@ class IntentContextStore:
                 view[key] = entry
                 staged[key] = entry
             self._entries.update(staged)
+            self._max_epoch = epoch
             return len(staged)
 
     def issue_round_input(
@@ -1878,9 +1902,9 @@ class IntentContextStore:
             raise LineageFault(SnapshotFault.EXCLUSION)
         accounts = _scrub_accounts(accounts, exclusion)
         with self._lock:
+            self._check_epoch(exclusion.epoch)
             for entry in self._entries.values():
                 if entry.epoch.advanced_from(exclusion.epoch):
-                    # A state older than one the store already met is stale (section 3.4).
                     raise LineageFault(SnapshotFault.EXCLUSION)
             staged: dict[tuple[int, int], _StoredEntry] = {}
             for key in sorted(self._entries):
@@ -1898,6 +1922,7 @@ class IntentContextStore:
                         entry.digest if current is entry.current else record_digest(current),
                     )
             self._entries.update(staged)
+            self._max_epoch = exclusion.epoch
             ordered = [self._entries[key] for key in sorted(self._entries)]
         records = tuple(entry.current for entry in ordered)
         sealed_workers = tuple(entry.sealed[2] for entry in ordered)

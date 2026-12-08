@@ -1002,8 +1002,13 @@ class FakeLineageOps:
     def admit_round(self, decision, admission, *, context_mode, expected_run_id, round_index):
         self.calls.append("admit_round")
         round_ids = frozenset(task.id for task in decision.intents)
+        # intent_index is the position in the *received* decision (RFC section 3): G0 removals
+        # shift the working decision, so map each survivor back to its original index.
+        original = [index for index, _, code in admission.receipts if code is None]
+        if len(original) != len(decision.intents):
+            raise AssertionError("working decision does not match the G0 receipts")
         kept, rejections = [], []
-        for index, task in enumerate(decision.intents):
+        for index, task in zip(original, decision.intents, strict=True):
             codes = check_prior_intent_refs(
                 context_mode=context_mode, round_input=admission.round_input,
                 handoff=admission.handoff, expected_run_id=expected_run_id,

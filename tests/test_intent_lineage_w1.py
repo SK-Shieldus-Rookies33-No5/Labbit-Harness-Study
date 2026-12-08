@@ -2040,3 +2040,236 @@ def test_review_f12_compaction_step_fixtures_match_a_hand_derivation():
                  "finalize_compacted"):
         for rollup in split(seg(name))[0]:
             assert sum(rollup["end_counts"].values()) == rollup["count"]
+
+
+# ----------------------------------------------------------------- Wave 1 review, round 2
+
+
+def test_review_r2_f2_nested_result_must_name_the_artifact_worker():
+    # Outer artifact and both summaries name w-9f0c; the RunResult whose status authorizes
+    # sharing names w-77aa. app.py passes worker_run_id as RunResult.run_id, so this is foreign.
+    own = fx.artifact_for(fx.R5_SUMMARY, ("call_17",))
+    assert (own.worker_run_id, own.summary.worker_run_id, own.result.run_id) == (
+        "w-9f0c", "w-9f0c", "w-9f0c")
+    foreign = replace(own, result=replace(own.result, run_id="w-77aa"))
+    assert ic.artifact_clean(foreign)                  # the clean rule alone would share it
+    with pytest.raises(LineageContractError, match="another worker"):
+        ic.build_record(**_r5_kwargs(summary=fx.R5_SUMMARY, artifact=foreign))
+    with pytest.raises(LineageContractError, match="another worker"):
+        build_entry_record(**_r5_kwargs(skip_kind=SkipKind.NONE, reason_code="",
+                                        summary=fx.R5_SUMMARY, artifact=foreign))
+    private_task = replace(fx.R5_PARAMS_LINEAGE, inputs=("doc1",))
+    with pytest.raises(LineageContractError):
+        build_entry_record(**_r5_kwargs(task=private_task, skip_kind=SkipKind.NONE,
+                                        reason_code="", summary=fx.R5_SUMMARY, artifact=foreign))
+    # Allow control: the same attempt with its own nested result is shared and disclosed.
+    record = ic.build_record(**_r5_kwargs(summary=fx.R5_SUMMARY, artifact=own))
+    assert record.visibility is Visibility.SHAREABLE
+    x, h, *_ = fx.issue((fx.round6_records()[0], record), for_round=6)
+    assert _disclose(x, h, "r5_params_notices").view is not None
+
+
+def _epoch_state(context_ids=0, secrets=0, complete=True):
+    ids = frozenset(f"ctx-{n}" for n in range(context_ids))
+    return ExclusionState(RUN, ExclusionEpoch(context_ids, secrets, complete), ids,
+                          lambda text: False)
+
+
+def _stale(call):
+    with pytest.raises(LineageFault) as caught:
+        call()
+    assert caught.value.fault is SnapshotFault.EXCLUSION
+
+
+def test_review_r2_f3_empty_store_keeps_its_exclusion_history():
+    host = fx.FakeLineageHost(accounts=[(fx.ORIGIN, "alice", "lease_fresh"),
+                                        (fx.ORIGIN, "bob", "lease_fresh")])
+    host.register("alice")
+    newer = host.exclusion_state(RUN)
+    assert newer.epoch == ExclusionEpoch(1, 0, True)
+    store = IntentContextStore(RUN, POLICY_1, True)
+    issued = store.issue_round_input(
+        for_round=8, exclusion=newer,
+        accounts=collect_account_states(host, RUN, 8, (fx.ORIGIN,), newer))
+    assert [row.account for row in issued.accounts.rows] == ["bob"]
+    # The same round and the very same account rows under the earlier (0,0,true) state: the
+    # store holds no record, but it already met (1,0,true), so the alias cannot come back.
+    older = fx.FakeLineageHost(accounts=[(fx.ORIGIN, "alice", "lease_fresh"),
+                                         (fx.ORIGIN, "bob", "lease_fresh")])
+    stale = older.exclusion_state(RUN)
+    assert stale.epoch == ExclusionEpoch(0, 0, True)
+    _stale(lambda: store.issue_round_input(
+        for_round=8, exclusion=stale,
+        accounts=collect_account_states(older, RUN, 8, (fx.ORIGIN,), stale)))
+    assert len(store) == 0
+    # Stale appends after the newer issue are refused before mutation, through both APIs.
+    _stale(lambda: ic.append_projected(store, (fx.synthetic_record(1, 0),), stale))
+    _stale(lambda: store.append_sealed((fx.synthetic_record(1, 0),), stale.epoch))
+    assert len(store) == 0
+    # Controls: an equivalent fresh read reissues; the store still accepts the current epoch.
+    again = store.issue_round_input(
+        for_round=8, exclusion=host.exclusion_state(RUN),
+        accounts=collect_account_states(host, RUN, 8, (fx.ORIGIN,), newer))
+    assert again.snapshot.snapshot_id == issued.snapshot.snapshot_id
+    assert [row.account for row in again.accounts.rows] == ["bob"]
+    assert ic.append_projected(store, (fx.synthetic_record(1, 0),), newer) == 1
+
+
+def test_review_r2_f3_populated_store_refuses_incomparable_and_stale_epochs():
+    store = IntentContextStore(RUN, POLICY_1, True)
+    first = _epoch_state(1, 0)
+    assert ic.append_projected(store, (fx.synthetic_record(1, 0),), first) == 1
+    store.issue_round_input(for_round=2, exclusion=first, accounts=None)
+    # (1,0,true) -> (0,1,true) is not an advance: the context-ID count decreased.
+    swapped = _epoch_state(0, 1)
+    assert not swapped.epoch.advanced_from(first.epoch)
+    assert not first.epoch.advanced_from(swapped.epoch)
+    _stale(lambda: store.issue_round_input(for_round=2, exclusion=swapped, accounts=None))
+    _stale(lambda: ic.append_projected(store, (fx.synthetic_record(2, 0),), swapped))
+    _stale(lambda: store.append_sealed((fx.synthetic_record(2, 0),), swapped.epoch))
+    assert len(store) == 1
+    # Normal advance on both components; then the previous epoch is stale for every API.
+    advanced = _epoch_state(2, 1)
+    issued = store.issue_round_input(for_round=2, exclusion=advanced, accounts=None)
+    assert issued.snapshot.exclusion_epoch == ExclusionEpoch(2, 1, True)
+    for old in (first, swapped):
+        _stale(lambda old=old: store.issue_round_input(for_round=2, exclusion=old,
+                                                       accounts=None))
+        _stale(lambda old=old: ic.append_projected(store, (fx.synthetic_record(2, 0),), old))
+        _stale(lambda old=old: store.append_sealed((fx.synthetic_record(2, 0),), old.epoch))
+    assert len(store) == 1
+    # Equal-epoch appends and an equivalent reissue are accepted; an index that turns
+    # incomplete is an advance and cannot be undone.
+    assert store.append_sealed((fx.synthetic_record(2, 0),), advanced.epoch) == 1
+    reissued = store.issue_round_input(for_round=3, exclusion=_epoch_state(2, 1),
+                                       accounts=None)
+    assert len(reissued.snapshot.records) == 2
+    store.issue_round_input(for_round=3, exclusion=_epoch_state(2, 1, complete=False),
+                            accounts=None)
+    _stale(lambda: store.issue_round_input(for_round=3, exclusion=_epoch_state(2, 1),
+                                           accounts=None))
+    assert ic.append_projected(store, (fx.synthetic_record(3, 0),),
+                               _epoch_state(3, 1, complete=False)) == 1
+
+
+def test_review_r2_f12_g1_rejection_reports_the_received_decision_index():
+    ops, journal = fx.FakeLineageOps(), _round6_journal()
+    host = fx.FakeLineageHost()
+    store = IntentContextStore(RUN, POLICY_1, True)
+    ops.seal_round(store, journal, through_round=5, host=host, known_secrets=(),
+                   cancelled=False)
+    x, h = ops.issue_round(store, journal, round_index=6, host=host, origins=(fx.ORIGIN,))
+    decision = fx.PlannerDecision(
+        round_index=6, action=fx.PlannerAction.CONTINUE, summary="s", intents=(
+            fx._task("r3_recon_notices", "again", fx.SEARCH),                  # G0, index 0
+            fx._task("c1", "x", fx.SEARCH, prior_intent_refs=("no_such_intent",)),  # G1, 1
+            fx._task("c2", "x", fx.SEARCH, prior_intent_refs=("r3_recon_notices",)),
+        ))
+    working, admission = ops.receive_decision(
+        decision, round_index=6, round_input=x, handoff=h,
+        final_ids=frozenset({"r3_recon_notices", "r5_params_notices"}), journal=journal)
+    assert admission.receipts[0] == (0, "lineage:r6:i0", RejectionCode.ID_FINAL)
+    assert [t.id for t in working.intents] == ["c1", "c2"]
+    admitted, rejections = ops.admit_round(working, admission, context_mode=LINEAGE,
+                                           expected_run_id=RUN, round_index=6)
+    assert [t.id for t in admitted.intents] == ["c2"]
+    assert [(r.intent_index, r.intent_id, r.stage) for r in rejections] == [(1, "c1", "g1")]
+    assert decision.intents[rejections[0].intent_index].id == "c1"
+
+
+def _expected_compaction_chain():
+    """Expected step segments derived only from the committed uncompacted input with plain
+    JSON and the RFC section 9.2 rules for this fixture. No writer, ladder or reference code."""
+    import copy
+
+    start = json.loads(fx.load_fixture("decide_compaction_input")["segment"])
+    latest = max(item["round"] for item in start["active_intent_contexts"])
+
+    def trim(segment, limit, rounds):
+        for item in segment["active_intent_contexts"]:
+            if item["round"] in rounds:
+                raw = item["detail_text"].encode("utf-8")
+                if len(raw) > limit:
+                    whole = len(raw) + item["detail_omitted_bytes"]
+                    item["detail_text"] = raw[:limit].decode("utf-8", errors="ignore")
+                    item["detail_omitted_bytes"] = whole - len(
+                        item["detail_text"].encode("utf-8"))
+                    segment["active_intent_contexts_omitted"]["detail_trimmed"] += 1
+
+    def rollup(cards):
+        ends = {}
+        for card in cards:
+            ends[card["end"]] = ends.get(card["end"], 0) + 1
+        verdicts = [row[1] for card in cards for row in card["outcomes"]]
+        return {
+            "rollup": True,
+            "rounds": [min(c["round"] for c in cards), max(c["round"] for c in cards)],
+            "count": len(cards),
+            "end_counts": dict(sorted(ends.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "fail": verdicts.count("FAIL"), "review": verdicts.count("REVIEW"),
+            "not_clean": sum(1 for c in cards if not c["clean"] and not c["skip"]),
+            "skipped": sum(1 for c in cards if c["skip"]),
+            "redacted": sum(1 for c in cards if c.get("redacted")),
+        }
+
+    steps = {}
+    # Step 1: detail outside the latest round cut to 768 bytes.
+    seg = copy.deepcopy(start)
+    trim(seg, 768, {r for r in range(latest)})
+    steps["decide_compacted_step1"] = copy.deepcopy(seg)
+    # Step 5: drop O1-only overlay records outside the latest round (counted as o1_older).
+    keep = [i for i in seg["active_intent_contexts"]
+            if "o3" in i["active_by"] or i["round"] == latest]
+    seg["active_intent_contexts_omitted"]["o1_older"] += (
+        len(seg["active_intent_contexts"]) - len(keep))
+    seg["active_intent_contexts"] = keep
+    steps["decide_compacted_step5"] = copy.deepcopy(seg)
+    # Step 6: FAIL rows kept in order, other verdicts folded per (verdict, profile); blockers
+    # cut to 10 with the cut counted; totals untouched.
+    facts = seg["pinned_facts"]
+    rows = facts["test_matrix"]
+    folds = []
+    for verdict in ("REVIEW", "PASS"):
+        for profile in sorted({r["profile"] for r in rows if r["verdict"] == verdict}):
+            folds.append({"fold": True, "verdict": verdict, "profile": profile, "count": sum(
+                1 for r in rows if (r["verdict"], r["profile"]) == (verdict, profile))})
+    facts["test_matrix"] = [r for r in rows if r["verdict"] == "FAIL"] + folds
+    facts["blockers_omitted_count"] += len(facts["blockers"]) - 10
+    facts["blockers"] = facts["blockers"][:10]
+    steps["decide_compacted_step6"] = copy.deepcopy(seg)
+    # Step 8: the 32 oldest cards fold into one rollup.
+    cards = seg["intent_ledger"]
+    seg["intent_ledger"] = [rollup(cards[:32])] + cards[32:]
+    steps["decide_compacted_step8"] = copy.deepcopy(seg)
+    # Step 9: everything but the newest 12 cards in one rollup; overlay capped at 6 by
+    # dropping the oldest O1-only latest-round records; every detail cut to 400 bytes.
+    seg["intent_ledger"] = [rollup(cards[:58])] + cards[58:]
+    overlay = seg["active_intent_contexts"]
+    while len(overlay) > 6:
+        drop = next(i for i in overlay if i["active_by"] == ["o1"] and i["round"] == latest)
+        overlay.remove(drop)
+        seg["active_intent_contexts_omitted"]["o1_latest"] += 1
+    trim(seg, 400, {i["round"] for i in overlay})
+    steps["decide_compacted_step9"] = copy.deepcopy(seg)
+    steps["decide_compacted_twice"] = copy.deepcopy(seg)       # a fixed point
+    # Finalize carries no account facts; everything else equals the compacted decide segment.
+    final = copy.deepcopy(seg)
+    for key in ("accounts_available", "accounts", "accounts_total", "accounts_omitted_count"):
+        del final["pinned_facts"][key]
+    steps["finalize_compacted"] = final
+    return steps
+
+
+def test_review_r2_f12_compaction_fixtures_equal_independent_bytes():
+    expected = _expected_compaction_chain()
+    for name, segment in expected.items():
+        committed = fx.load_fixture(name)["segment"]
+        assert json.dumps(segment) == committed, name
+        assert hashlib.sha256(committed.encode("utf-8")).hexdigest() == (
+            fx.load_fixture(name)["segment_sha256"]), name
+    # Mutation control: a same-length change to one retained detail is caught by bytes.
+    step1 = expected["decide_compacted_step1"]
+    text = step1["active_intent_contexts"][0]["detail_text"]
+    step1["active_intent_contexts"][0]["detail_text"] = "X" * len(text)
+    assert json.dumps(step1) != fx.load_fixture("decide_compacted_step1")["segment"]
+    assert len(json.dumps(step1)) == len(fx.load_fixture("decide_compacted_step1")["segment"])
