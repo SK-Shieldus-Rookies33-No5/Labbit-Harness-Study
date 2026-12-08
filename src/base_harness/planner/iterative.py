@@ -1100,6 +1100,22 @@ def build_decision_messages(
         **(
             {"configured_credential_ids": list(credential_ids)} if credential_ids else {}
         ),
+        # Keep the largest append-only history (`prior_summaries`) immediately
+        # after the run-invariant fields and before per-round volatile fields
+        # (`round_index`, `remaining_budgets`, `prior_decisions`) so consecutive
+        # planner rounds share the maximum byte-identical KV-cache prefix.
+        "prior_summaries": prior_summaries,
+        "prior_decisions": [
+            {
+                "round_index": d.round_index,
+                "action": d.action.value,
+                "summary": d.summary,
+                "intent_ids": [i.id for i in d.intents],
+            }
+            for d in state.decisions
+        ],
+        "executed_intent_ids": [s.intent_id for s in state.summaries],
+        "findings": _planner_findings(state.findings),
         "round_index": round_index,
         "remaining_budgets": {
             "rounds": (
@@ -1116,17 +1132,6 @@ def build_decision_messages(
             "per_intent_min_steps": spec.constraints.min_intent_steps,
             "per_intent_min_tool_calls": spec.constraints.min_intent_tool_calls,
         },
-        "prior_decisions": [
-            {
-                "round_index": d.round_index,
-                "action": d.action.value,
-                "summary": d.summary,
-                "intent_ids": [i.id for i in d.intents],
-            }
-            for d in state.decisions
-        ],
-        "executed_intent_ids": [s.intent_id for s in state.summaries],
-        "prior_summaries": prior_summaries,
         "worker_budget_stops": budget_stops,
         "discovered_assets": to_jsonable(state.assets),
         "input_candidates": input_candidates,
@@ -1154,7 +1159,6 @@ def build_decision_messages(
             for intent_id, worker_id, transaction_id, url in bola_js_gaps[:50]
         ],
         "bola_inventory_gap_omitted_count": max(0, len(bola_js_gaps) - 50),
-        "findings": _planner_findings(state.findings),
         "incomplete_work": to_jsonable(state.incomplete_work),
         "failed_candidates": failed_candidates,
         "candidate_guidance": (

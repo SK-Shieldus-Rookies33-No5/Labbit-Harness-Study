@@ -555,3 +555,36 @@ def test_small_payload_under_budget_is_returned_unchanged():
         compute_budgets(SPEC, state, None, None, None), input_budget=ROUND47_BUDGET,
     )
     assert budgeted[1].content == unbudgeted[1].content == text
+
+
+def test_planner_payload_prefix_cache_ordering_across_rounds():
+    from dataclasses import replace
+
+    state_r2 = _long_run_state(2, 4, 2)
+    state_r3 = _long_run_state(3, 6, 3)
+    # Keep earlier summaries/decisions/findings identical across rounds (append-only growth).
+    state_r3 = replace(
+        state_r3,
+        decisions=state_r2.decisions + state_r3.decisions[len(state_r2.decisions):],
+        summaries=state_r2.summaries + state_r3.summaries[len(state_r2.summaries):],
+        findings=state_r2.findings + state_r3.findings[len(state_r2.findings):],
+    )
+
+    msg_r2 = build_decision_messages(
+        SPEC, state_r2, _registry(), LoopLimits(), 3, compute_budgets(SPEC, state_r2, None, None, None)
+    )[1].content
+    msg_r3 = build_decision_messages(
+        SPEC, state_r3, _registry(), LoopLimits(), 4, compute_budgets(SPEC, state_r3, None, None, None)
+    )[1].content
+
+    keys = list(json.loads(msg_r2).keys())
+    assert keys.index("objective") < keys.index("prior_summaries")
+    assert keys.index("prior_summaries") < keys.index("prior_decisions")
+    assert keys.index("prior_decisions") < keys.index("round_index")
+    assert keys.index("findings") < keys.index("round_index")
+    assert keys.index("round_index") < keys.index("remaining_budgets")
+
+    # Byte-identical prefix between consecutive rounds must span all of Round 2's prior_summaries.
+    last_r2_intent = state_r2.summaries[-1].intent_id
+    marker_idx = msg_r2.index(last_r2_intent)
+    assert msg_r3[: marker_idx + len(last_r2_intent)] == msg_r2[: marker_idx + len(last_r2_intent)]
