@@ -14,3 +14,17 @@
   values, parameter values, markers, payload text, account or file names), do not put the name
   of this harness, a tool, a model or the operator. Traceability lives in the harness record
   (call_id, transaction ID), not in the request.
+- For an authenticated E2E inventory task, use `browser_e2e_discover` only with observed login
+  selectors, URL and approved login POST. It crawls GET pages while blocking action POSTs.
+  Report `pending_page_urls`, `candidate_count`, and truncation to the planner. Page through
+  `browser_e2e_catalog` when assigned candidate follow-up, and do not omit pending candidates.
+  A form's DOM action is an unverified lead. Use `browser_e2e_probe` with approved login and
+  GETs plus safe inputs to click one candidate while aborting its action POST; it reports the
+  app-generated URL. For execution, use `browser_e2e_flow` with the observed target URL and
+  candidate_id after separate approvals; its browser owns the session state.
+- For a multi-screen action, `browser_e2e_flow` can execute bounded `action_steps` in one
+  browser session. Provide the observed intermediate POST URLs in order, secure values by
+  `HARNESS_E2E_*` references, and an exact approval for each intermediate URL as well as the
+  final URL. A `keypad` step must use `value_env`. Use `request_field` only for an observed
+  DOM-to-JSON field mapping. Check the final response and visible success marker; do not claim
+  completion from a submitted POST alone.

@@ -11,6 +11,7 @@ import threading
 import types
 
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from base_harness.config import PolicyConfig
 from base_harness.tools.builtin.common.e2e_body import (
@@ -48,7 +49,7 @@ def _fake_playwright(
     custom_post_body: bytes | str | None = None,
     custom_content_type: str = "application/json",
 ):
-    state: dict = {"routes": [], "fields": {}, "grants": [], "clicks": []}
+    state: dict = {"routes": [], "fields": {}, "grants": [], "clicks": [], "init_scripts": []}
 
     class Request:
         def __init__(self, method: str, url: str, body: bytes | str | None = None):
@@ -137,6 +138,9 @@ def _fake_playwright(
     class Page:
         url = ORIGIN + "/login"
 
+        def add_init_script(self, *, script: str):
+            state["init_scripts"].append(script)
+
         def goto(self, url: str, *, wait_until: str, timeout: int):
             state["handler"](Route(Request("GET", url)))
 
@@ -190,7 +194,62 @@ def _fake_playwright(
     fake_pkg.sync_api = fake_api
     monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
     monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_api)
+    def dispatch(method: str, url: str) -> str:
+        route = Route(Request(method, url))
+        state["handler"](route)
+        return route.action
+    state["dispatch"] = dispatch
     return state
+
+
+@pytest.mark.parametrize("token_in_body", [False, True])
+def test_authenticated_prepare_uses_verified_spa_session_without_exposing_token(
+    monkeypatch, token_in_body
+):
+    captured_body = (
+        json.dumps({"username": "test1", "encryptedPassword": "ciphertext",
+                    "extra": "verified-token-value"})
+        if token_in_body else None
+    )
+    state = _fake_playwright(monkeypatch, custom_post_body=captured_body)
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+
+    class AuthStore:
+        def acquire_spa_session(self, run_id, origin, account_id):
+            assert (run_id, origin, account_id) == ("run", ORIGIN, "test1")
+            return ("ctx-1", "session", "accessToken", "00000000-0000-0000-0000-000000000001")
+
+        def inject(self, context_id, url, headers):
+            assert (context_id, url, headers) == ("ctx-1", ORIGIN + "/login", {})
+            return {"Authorization": "Bearer verified-token-value"}
+
+    output = prepare_e2e_body_tool(POLICY, auth_store=AuthStore()).handler(
+        {"mode": "prepare", "page_url": ORIGIN + "/login", "account_id": "test1",
+         "request_url": POST, "fields": [
+             {"selector": "#user", "value": "test1"},
+             {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+         ], "submit_selector": "#submit"}, CONTEXT,
+    )
+    assert not output.is_error
+    assert "verified-token-value" not in output.content
+    result = json.loads(output.content)
+    assert result["post_sent"] is False
+    assert result["body_withheld"] is token_in_body
+    assert len(state["init_scripts"]) == 1
+    assert "verified-token-value" in state["init_scripts"][0]
+    assert state["dispatch"]("GET", ORIGIN + "/unlisted") == "aborted"
+    assert state["dispatch"]("GET", ORIGIN + "/login") == "continued"
+
+
+def test_authenticated_prepare_rejects_missing_verified_account(monkeypatch):
+    state = _fake_playwright(monkeypatch)
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "inspect", "page_url": ORIGIN + "/login", "account_id": "test1"},
+        CONTEXT,
+    )
+    assert output.is_error
+    assert "authentication" in output.content
+    assert state["routes"] == []
 
 
 def test_inspect_discovers_rendered_inputs(monkeypatch):
@@ -477,8 +536,8 @@ def test_prepare_c1_rejects_and_withholds_leaking_bodies(
     assert "private-value" not in output.content
 
 
-def test_prepare_allows_genuine_sensitive_not_sent_and_real_b64_cipher(monkeypatch):
-    # 1) Genuine not_sent returns body (per design decision)
+def test_prepare_withholds_sensitive_not_sent_and_allows_real_b64_cipher(monkeypatch):
+    # A missing sensitive value can also be an unrecognized encoding; keep the body private.
     _fake_playwright(
         monkeypatch,
         custom_post_body=json.dumps({"username": "test1"}),
@@ -500,8 +559,8 @@ def test_prepare_allows_genuine_sensitive_not_sent_and_real_b64_cipher(monkeypat
     )
     assert not not_sent_out.is_error
     not_sent_res = json.loads(not_sent_out.content)
-    assert not_sent_res["body_withheld"] is False
-    assert "body" in not_sent_res
+    assert not_sent_res["body_withheld"] is True
+    assert "body" not in not_sent_res
     assert not_sent_res["field_verdicts"][1]["verdict"] == "not_sent"
 
     # 2) Real 32B base64 ciphertext returns body with transformed
@@ -717,6 +776,90 @@ def test_live_local_app_prepares_async_body_without_sending_post(monkeypatch):
             {"selector": "#password", "verdict": "transformed"},
         ]
         assert result["post_sent"] is False
+        assert posts == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_live_local_authenticated_app_prepares_encrypted_post(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setenv("HARNESS_E2E_TEST_PIN", "123456")
+    posts: list[bytes] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/protected":
+                self.send_error(404)
+                return
+            body = b"""<!doctype html><html><body>
+            <input id="pin" type="password"><button id="submit">Send</button>
+            <script>
+            const session = JSON.parse(sessionStorage.getItem('session') || '{}');
+            if (session.accessToken !== 'verified-token-value') location.href = '/login';
+            document.querySelector('#submit').addEventListener('click', async () => {
+              const raw = document.querySelector('#pin').value;
+              const key = await crypto.subtle.importKey('raw',
+                new Uint8Array(16).fill(7), {name: 'AES-GCM'}, false, ['encrypt']);
+              const iv = crypto.getRandomValues(new Uint8Array(12));
+              const cipher = await crypto.subtle.encrypt({name: 'AES-GCM', iv},
+                key, new TextEncoder().encode(raw));
+              const hex = bytes => Array.from(new Uint8Array(bytes))
+                .map(b => b.toString(16).padStart(2, '0')).join('');
+              fetch('/api/transfer', {method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({iv: hex(iv), encryptedPin: hex(cipher)})});
+            });
+            </script></body></html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            posts.append(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        origin = f"http://127.0.0.1:{server.server_port}"
+
+        class AuthStore:
+            def acquire_spa_session(self, run_id, account_origin, account_id):
+                assert (run_id, account_origin, account_id) == ("run", origin, "test1")
+                return ("ctx", "session", "accessToken", "00000000-0000-0000-0000-000000000001")
+
+            def inject(self, context_id, url, headers):
+                assert (context_id, url, headers) == ("ctx", origin + "/protected", {})
+                return {"Authorization": "Bearer verified-token-value"}
+
+        output = prepare_e2e_body_tool(
+            PolicyConfig(allowed_hosts=("127.0.0.1",)), auth_store=AuthStore()
+        ).handler(
+            {"mode": "prepare", "page_url": origin + "/protected", "account_id": "test1",
+             "request_url": origin + "/api/transfer", "fields": [
+                 {"selector": "#pin", "value_env": "HARNESS_E2E_TEST_PIN"}],
+             "submit_selector": "#submit"},
+            ToolContext("run", "call", timeout_s=25),
+        )
+        assert not output.is_error, output.content
+        result = json.loads(output.content)
+        assert result["post_sent"] is False
+        assert result["body_withheld"] is False
+        prepared = json.loads(result["body"])
+        assert AESGCM(bytes([7]) * 16).decrypt(
+            bytes.fromhex(prepared["iv"]), bytes.fromhex(prepared["encryptedPin"]), None
+        ) == b"123456"
+        assert "verified-token-value" not in output.content
         assert posts == []
     finally:
         server.shutdown()

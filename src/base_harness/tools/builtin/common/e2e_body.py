@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from base_harness.auth_contract import AuthContextError, canonical_http_origin
 from base_harness.config import PolicyConfig, read_e2e_secret
+from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -29,6 +31,7 @@ from .login_activation import activation_selectors, unique_exact_password_tab
 _ENV_NAME = re.compile(r"HARNESS_E2E_[A-Z0-9_]{1,52}\Z")
 _SECRET_SELECTOR = re.compile(r"password|passwd|secret|token|pin", re.IGNORECASE)
 _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
+_BEARER = re.compile(r"Bearer [A-Za-z0-9._~+/=-]{8,4096}\Z")
 
 
 class E2EPreparationError(RuntimeError):
@@ -78,12 +81,66 @@ def _field_value(
     return field["value"]
 
 
+def fill_browser_control(control: Any, value: str, *, timeout_ms: int) -> None:
+    """Apply a discovered form value using the control's native browser interaction."""
+    tag = control.evaluate("element => element.tagName.toLowerCase()")
+    if tag == "select":
+        control.select_option(value=value, timeout=timeout_ms)
+    elif tag in {"input", "textarea"}:
+        control.fill(value, timeout=timeout_ms)
+    else:
+        raise E2EPreparationError("input_validation", "unsupported browser field")
+
+
+def _authenticated_bootstrap(
+    auth_store: AuthContextStore | None,
+    account_id: str,
+    run_id: str,
+    page_url: str,
+) -> tuple[str, str]:
+    """Restore only a fresh, same-run browser-login SPA session in its own origin."""
+    parts = urlsplit(page_url)
+    if parts.scheme != "https" and parts.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise E2EPreparationError(
+            "authentication", "authenticated browser requires HTTPS or loopback"
+        )
+    if auth_store is None:
+        raise E2EPreparationError("authentication", "authentication store unavailable")
+    try:
+        origin = canonical_http_origin(page_url)
+        context_id, storage_key, token_field, user_id = auth_store.acquire_spa_session(
+            run_id, origin, account_id
+        )
+        headers = auth_store.inject(context_id, page_url, {})
+    except (AuthContextError, TypeError, ValueError) as exc:
+        raise E2EPreparationError("authentication", "verified SPA session unavailable") from exc
+    authorizations = [v for k, v in headers.items() if k.lower() == "authorization"]
+    if (
+        len(headers) != 1 or len(authorizations) != 1
+        or _BEARER.fullmatch(authorizations[0]) is None
+    ):
+        raise E2EPreparationError("authentication", "Bearer-only SPA session required")
+    token = authorizations[0][7:]
+    script = (
+        "(() => {"
+        f"if (window !== window.top || location.origin !== {json.dumps(origin)}) return;"
+        "try { const pair = Object.create(null);"
+        f"pair[{json.dumps(token_field)}] = {json.dumps(token)};"
+        f"pair.user = {{id:{json.dumps(user_id)}}};"
+        f"sessionStorage.setItem({json.dumps(storage_key)},"
+        "JSON.stringify(pair)); } catch (_) {}"
+        "})();"
+    )
+    return script, token
+
+
 def _observe_app(
     args: dict[str, Any],
     policy: PolicyConfig,
     timeout_s: float,
     *,
     transaction_store: TransactionStore | None = None,
+    auth_store: AuthContextStore | None = None,
     run_id: str = "",
     secret_registrar: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -103,6 +160,29 @@ def _observe_app(
         or urlsplit(request_url).fragment
     ):
         raise E2EPreparationError("input_validation", "request URL is outside approved scope")
+
+    account_id = args.get("account_id")
+    resource_urls = args.get("resource_urls", [])
+    if not isinstance(resource_urls, list) or any(
+        not isinstance(url, str)
+        or _origin(url) != origin
+        or urlsplit(url).fragment
+        or policy.url_scope_error("resource_url", url) is not None
+        for url in resource_urls
+    ):
+        raise E2EPreparationError("input_validation", "invalid browser resource URL")
+    allowed_reads = {
+        urlsplit(page_url)._replace(fragment="").geturl(), *resource_urls
+    }
+    bootstrap = ""
+    auth_token = ""
+    if account_id is not None:
+        if not isinstance(account_id, str) or not account_id:
+            raise E2EPreparationError("input_validation", "invalid account ID")
+        owner_run_id = transaction_store.cookie_run_id(run_id) if transaction_store else run_id
+        bootstrap, auth_token = _authenticated_bootstrap(
+            auth_store, account_id, owner_run_id, page_url
+        )
 
     deadline = time.monotonic() + max(1, timeout_s - 2)
 
@@ -129,8 +209,10 @@ def _observe_app(
                 state["seen"] += 1
                 try:
                     in_scope = policy.url_scope_error("url", request.url) is None
+                    same_origin = _origin(request.url) == origin
                 except E2EPreparationError:
                     in_scope = False
+                    same_origin = False
                 if state["seen"] > 60 or not in_scope:
                     route.abort()
                 elif request.method == "POST" and request_url and request.url == request_url:
@@ -148,7 +230,8 @@ def _observe_app(
                     )
                     route.abort()  # Observe the application-produced body without transmitting it.
                 elif request.method in _READ_METHODS and (
-                    not state["inputs_started"] or _origin(request.url) == origin
+                    (same_origin and request.url in allowed_reads)
+                    if bootstrap else (not state["inputs_started"] or same_origin)
                 ):
                     route.continue_()
                 else:
@@ -160,6 +243,13 @@ def _observe_app(
                 raise E2EPreparationError("websocket_routing", "WebSocket routing is required")
             context.route_web_socket("**/*", lambda socket: socket.close())
             page = context.new_page()
+            if bootstrap:
+                try:
+                    page.add_init_script(script=bootstrap)
+                except Exception as exc:
+                    raise E2EPreparationError(
+                        "authentication", "SPA session bootstrap failed"
+                    ) from exc
             try:
                 page.goto(page_url, wait_until="domcontentloaded", timeout=remaining_ms())
             except Exception as exc:
@@ -347,11 +437,17 @@ def _observe_app(
                 "content_type": captured["content_type"],
                 "post_sent": False,
                 "field_verdicts": [fv.to_dict() for fv in verdict.fields],
-                "body_withheld": verdict.body_withheld,
+                "body_withheld": verdict.body_withheld or any(
+                    field.sensitive and result.verdict == "not_sent"
+                    for field, result in zip(field_inputs, verdict.fields, strict=True)
+                ),
             }
             if verdict_error:
                 output_payload["e2e_verdict_error"] = verdict_error
-            if not verdict.body_withheld and body_bytes is not None:
+            if not output_payload["body_withheld"] and body_bytes is not None:
+                if auth_token and auth_token.encode() in body_bytes:
+                    output_payload["body_withheld"] = True
+                    return output_payload
                 try:
                     decoded_body = body_bytes.decode("utf-8")
                 except UnicodeDecodeError:
@@ -368,6 +464,7 @@ def prepare_e2e_body_tool(
     policy: PolicyConfig,
     transaction_store: TransactionStore | None = None,
     *,
+    auth_store: AuthContextStore | None = None,
     secret_registrar: Callable[[str], None] | None = None,
 ) -> ToolSpec:
     """Expose app-driven inspection and request preparation to the planner."""
@@ -385,6 +482,7 @@ def prepare_e2e_body_tool(
                 policy,
                 context.timeout_s or 60,
                 transaction_store=transaction_store,
+                auth_store=auth_store,
                 run_id=context.run_id,
                 secret_registrar=secret_registrar,
             )
@@ -413,7 +511,12 @@ def prepare_e2e_body_tool(
             "Use mode=inspect after form activation to discover inputs and a form-associated "
             "submit_selector with submit_match_count=1, then mode=prepare with observed "
             "selectors and the exact observed POST URL when the app is ready (it returns an "
-            "app-produced body, not an authenticated session). Supply secrets through a "
+            "app-produced body). For a protected page using a JSON sessionStorage Bearer "
+            "session with a UUID user ID, pass account_id for a previously verified "
+            "browser-login SPA account; the tool restores its run-local session "
+            "without returning the Bearer token. Supply exact observed same-origin GET "
+            "resource_urls needed by that page; other authenticated GETs are blocked. "
+            "Supply secrets through a "
             "HARNESS_E2E_* environment variable named by value_env, not in the objective or "
             "tool arguments. "
             "When inspect shows no inputs, activate only observed controls with selectors "
@@ -427,14 +530,18 @@ def prepare_e2e_body_tool(
             "The result reports a per-field transport verdict (transformed, plain, not_sent, "
             "unknown) from comparing the typed values with the captured body. transformed means "
             "the typed value was not sent as typed; it does not identify the algorithm or show "
-            "that the encryption is sound. If any sensitive field is plain or unknown, the body "
-            "is withheld."
+            "that the encryption is sound. If any sensitive field is plain, unknown, or "
+            "not_sent, the body is withheld."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["inspect", "prepare"]},
                 "page_url": {"type": "string"},
+                "account_id": {"type": "string", "minLength": 1, "maxLength": 64},
+                "resource_urls": {
+                    "type": "array", "items": {"type": "string"}, "maxItems": 30,
+                },
                 "request_url": {"type": "string"},
                 "form_activation_selector": {"type": "string", "minLength": 1, "maxLength": 200},
                 "form_activation_selectors": {

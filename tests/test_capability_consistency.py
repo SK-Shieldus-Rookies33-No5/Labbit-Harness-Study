@@ -11,7 +11,7 @@ from types import MappingProxyType
 import pytest
 
 from base_harness import worker_profiles
-from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
+from base_harness.config import CredentialReference, LoopLimits, PolicyConfig, ToolLimits
 from base_harness.planner.iterative import (
     NO_PERMISSION_TOOLS_TEXT,
     build_decision_messages,
@@ -19,6 +19,7 @@ from base_harness.planner.iterative import (
     decision_schema,
     permission_tools_text,
 )
+from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.prompts import load_prompt
 from base_harness.scan_selection import scoped_snapshot
 from base_harness.tools import ToolRegistry
@@ -57,10 +58,18 @@ _TOOL_TOKEN = re.compile(r"\b(?:xss|http|bola)_[a-z0-9_]*[a-z0-9]\b")
 def _builtin_specs() -> list[ToolSpec]:
     """Default tools with every optional suite that needs no live service switched on."""
     policy = PolicyConfig(allowed_hosts=("site.test",))
+    guard = DefaultPolicyGuard(policy)
     return default_tools(
         TransactionStore(), ToolLimits(), auth_store=AuthContextStore(),
-        browser_login_policy=policy, xss_live_browser=True, xss_browser_policy=policy,
+        browser_login_policy=policy, browser_e2e_guard=guard,
+        login_credentials={"test": CredentialReference("test", "user", "password")},
+        xss_live_browser=True, xss_browser_policy=policy,
         xss_browser_observer=lambda *args, **kwargs: None,
+        param_discover_authorize_for=lambda spec: (
+            lambda method, url, worker_run_id: guard.check(
+                spec, {"method": method, "url": url}, worker_run_id=worker_run_id,
+            )
+        ),
     )
 
 
@@ -114,7 +123,10 @@ def test_permission_tool_names_single_source(registered, snapshot):
     expected = {
         "http_request", "http_send", "bola_send_normal_post_preview",
         "xss_send_marker_post", "xss_send_planned_post", "xss_browser_probe_post",
-        "browser_login", "xss_browser_cookie_login", "xss_send_png_attachment",
+        "browser_login", "browser_e2e_flow", "browser_e2e_discover",
+        "browser_e2e_probe",
+        "xss_browser_cookie_login",
+        "xss_send_png_attachment",
     }
     assert set(PERMISSION_REQUEST_TOOLS) == expected
     assert registered >= PERMISSION_REQUEST_TOOLS
@@ -244,9 +256,14 @@ def test_permission_tools_are_strictly_profile_scoped(snapshot):
     catalog = _permission_catalog()
     sqli = worker_profiles.restrict_snapshot(snapshot, ("general", "sqli_proof"))
     enum = _permission_enum(catalog, sqli)["enum"]
-    assert enum == ["browser_login", "http_request", "http_send"]
+    assert enum == [
+        "browser_e2e_discover", "browser_e2e_flow", "browser_e2e_probe",
+        "browser_login", "http_request",
+        "http_send",
+    ]
     assert (
-        "Permission requests are only for browser_login, http_request, and http_send."
+        "Permission requests are only for browser_e2e_discover, browser_e2e_flow, "
+        "browser_e2e_probe, browser_login, http_request, and http_send."
         in _system_prompt(catalog, sqli)
     )
 
@@ -363,6 +380,7 @@ _OWN_GATE_SENDERS = {
     "bola_observed_post_case": "BolaPostGate + operator-bound observed POST grants",
     # GET-only browser preview (the ToolSpec has no method argument); not a non-GET sender.
     "bola_send_normal_preview": "GET-only preview",
+    "param_discover_post": "self-authorizing through each http_send POST approval",
 }
 
 
