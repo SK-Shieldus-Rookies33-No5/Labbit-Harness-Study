@@ -1,0 +1,5 @@
+{
+ "base_commit": "298520b604b641b979a0c87b540fee1f9f22ab59",
+ "intent_task": "{\"id\": \"r5_params_notices\", \"intent\": \"param_discover on notices search\", \"task\": \"param_discover on notices search\", \"instructions\": \"do the work\", \"tools\": [], \"max_steps\": 8, \"max_tool_calls\": 16, \"target\": \"https://bank.example/api/notices/search?q=1\", \"rationale\": \"\", \"candidate_id\": \"\", \"profile_id\": \"general\", \"inputs\": [], \"depends_on\": [], \"bola_candidate_id\": \"\", \"discovery_ids\": [], \"xss_chain\": \"\"}",
+ "run_constraints": "{\"max_rounds\": 4, \"max_intents_per_round\": 4, \"max_total_intents\": 8, \"max_total_steps\": 24, \"max_total_tool_calls\": 60, \"min_intent_steps\": 8, \"min_intent_tool_calls\": 16, \"max_concurrency\": 2, \"max_no_progress_rounds\": 2, \"stop_on_worker_failure\": false, \"planner_tools\": [], \"max_planner_steps_per_round\": 8, \"max_planner_tool_calls_per_round\": 8, \"max_plan_chars\": 32000, \"max_run_seconds\": 1800.0, \"planner_round_timeout_s\": 300.0, \"request_timeout_s\": null, \"finalize_reserve_s\": 120.0, \"max_permission_revisions\": 1}"
+}
