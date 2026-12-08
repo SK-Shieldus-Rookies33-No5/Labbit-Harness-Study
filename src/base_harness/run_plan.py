@@ -698,15 +698,18 @@ def load_experiment(
     *,
     llm_admission: str | None = None,
     pentest_oracle_python: str | None = None,
+    context_mode: str | None = None,
 ) -> ExperimentConfig:
     """JSON을 읽고 완전히 검증한다. 파일 읽기 외의 부작용(서버·네트워크·환경 읽기)은 없다.
 
-    The two keyword arguments are the command-line overrides (`--llm-admission`,
-    `--pentest-oracle-python`); each replaces the JSON value before validation.
+    The keyword arguments are the command-line overrides (`--llm-admission`,
+    `--pentest-oracle-python`, `--context-mode`); each replaces the JSON value before
+    validation.
     """
     return _validate_experiment(
         *_read_experiment(path),
         llm_admission=llm_admission, pentest_oracle_python=pentest_oracle_python,
+        context_mode=context_mode,
     )
 
 
@@ -828,6 +831,7 @@ def _validate_experiment(
     *,
     llm_admission: str | None = None,
     pentest_oracle_python: str | None = None,
+    context_mode: str | None = None,
 ) -> ExperimentConfig:
     r = _Reader(source)
     base = source.parent
@@ -1008,11 +1012,16 @@ def _validate_experiment(
         budget["stop_on_worker_failure"] = r.boolean(
             b["stop_on_worker_failure"], "$.budgets.stop_on_worker_failure"
         )
-    if "context_mode" in b:
+    # `--context-mode` replaces the JSON value before validation, like `--llm-admission`.
+    has_mode, mode_value, mode_path = context_mode is not None, context_mode, "--context-mode"
+    if not has_mode and "context_mode" in b:
+        # A JSON null is a declared value and is refused below, not read as "absent".
+        has_mode, mode_value, mode_path = True, b["context_mode"], "$.budgets.context_mode"
+    if has_mode:
         # RFC v6 section 8: an enum string only; the fixed message never echoes the value.
-        if type(b["context_mode"]) is not str or b["context_mode"] not in CONTEXT_MODES:
-            raise r.fail("$.budgets.context_mode", "must be one of " + ", ".join(CONTEXT_MODES))
-        budget["context_mode"] = b["context_mode"]
+        if type(mode_value) is not str or mode_value not in CONTEXT_MODES:
+            raise r.fail(mode_path, "must be one of " + ", ".join(CONTEXT_MODES))
+        budget["context_mode"] = mode_value
     lp = r.obj(top.get("loop", {}), "$.loop", optional=tuple(_LOOP_RANGES))
     loop_kwargs = {k: r.integer(v, f"$.loop.{k}", *_LOOP_RANGES[k]) for k, v in lp.items()}
 
@@ -2801,6 +2810,11 @@ def build_parser() -> argparse.ArgumentParser:
                   "환경 변수 없음)"),
         )
         p.add_argument(
+            "--context-mode", choices=CONTEXT_MODES, default=None,
+            help=("플래너·워커 컨텍스트 구성 방식 (JSON budgets.context_mode보다 우선; "
+                  "생략 시 JSON 값 또는 legacy; 환경 변수 없음)"),
+        )
+        p.add_argument(
             "--pentest-oracle-python", default=None, metavar="PATH",
             help=("ptai가 설치된 Python 인터프리터의 절대 경로 (JSON "
                   "private_tools.pentest_oracle.python보다 우선; PATH 탐색·'~'·환경 변수 없음)"),
@@ -2885,6 +2899,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.config,
             llm_admission=args.llm_admission,
             pentest_oracle_python=args.pentest_oracle_python,
+            context_mode=args.context_mode,
         )
         if args.command == "check":
             require_oracle_profile(cfg)

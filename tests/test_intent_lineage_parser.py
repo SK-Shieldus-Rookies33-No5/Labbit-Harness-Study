@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 import pytest
 
+from base_harness import run_plan
 from base_harness.errors import EngineError
 from base_harness.run_plan import ExperimentError, load_experiment
 from base_harness.server import LocalRunServer, api
@@ -172,3 +173,74 @@ def test_run_plan_still_rejects_other_unknown_budget_keys(tmp_path):
     data["budgets"]["zz_unknown_key"] = "legacy"
     with pytest.raises(ExperimentError, match="unknown field"):
         load_experiment(_write(tmp_path, "unknown.json", data))
+
+
+# ------------------------------------------------------------------------ run-plan --context-mode
+# The CLI flag replaces `budgets.context_mode` before validation, like `--llm-admission`; when it
+# is omitted the JSON value (or the legacy default) stands. `check` prints the effective mode.
+
+
+def _check(capsys, path: Path, *flag: str) -> dict[str, Any]:
+    assert run_plan.main(["check", str(path), *flag]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("declared", [None, "legacy", LINEAGE])
+def test_cli_context_mode_overrides_the_json_value(tmp_path, capsys, declared):
+    data = copy.deepcopy(PLAN)
+    if declared is not None:
+        data["budgets"]["context_mode"] = declared
+    path = _write(tmp_path, "plan.json", data)
+    # Omitted: the JSON value (or the default) is what `check` reports and `load` returns.
+    effective = _check(capsys, path)
+    assert effective["budgets"].get("context_mode") == (LINEAGE if declared == LINEAGE else None)
+    # Each flag value wins over whatever the file declares.
+    assert _check(capsys, path, "--context-mode", LINEAGE)["budgets"]["context_mode"] == LINEAGE
+    assert "context_mode" not in _check(capsys, path, "--context-mode", "legacy")["budgets"]
+    for value in CONTEXT_MODES:
+        cfg = load_experiment(path, context_mode=value)
+        assert cfg.constraints.context_mode == value
+    assert load_experiment(path).constraints.context_mode == (declared or CONTEXT_MODE_LEGACY)
+
+
+def test_cli_context_mode_is_offered_by_check_and_run():
+    parser = run_plan.build_parser()
+    for command in ("check", "run"):
+        args = parser.parse_args([command, "plan.json", "--context-mode", LINEAGE])
+        assert args.context_mode == LINEAGE
+        assert parser.parse_args([command, "plan.json"]).context_mode is None
+
+
+@pytest.mark.parametrize("value", ["unknown", "LEGACY", ""])
+def test_cli_context_mode_rejects_other_values_before_reading_the_plan(tmp_path, capsys, value):
+    path = _write(tmp_path, "plan.json", PLAN)
+    with pytest.raises(SystemExit) as caught:
+        run_plan.main(["check", str(path), "--context-mode", value])
+    assert caught.value.code == 2
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("value", INVALID, ids=repr)
+def test_programmatic_override_rejects_other_values_without_echo(tmp_path, value):
+    path = _write(tmp_path, "plan.json", PLAN)
+    if value is None:
+        # None means "no override": the JSON value stands.
+        assert load_experiment(path, context_mode=value).constraints.context_mode == "legacy"
+        return
+    with pytest.raises(ExperimentError) as caught:
+        load_experiment(path, context_mode=value)
+    assert str(caught.value) == f"{path}: --context-mode: must be one of legacy, intent_lineage"
+    assert SENTINEL not in str(caught.value)
+
+
+def test_cli_override_replaces_an_invalid_json_value_like_llm_admission(tmp_path, capsys):
+    data = copy.deepcopy(PLAN)
+    data["budgets"]["context_mode"] = SENTINEL
+    path = _write(tmp_path, "plan.json", data)
+    # Without the flag the file is refused (exit 2, fixed message, no echo) ...
+    assert run_plan.main(["check", str(path)]) == run_plan.CONFIG_ERROR_EXIT
+    captured = capsys.readouterr()
+    assert captured.out == "" and "$.budgets.context_mode" in captured.err
+    assert SENTINEL not in captured.err
+    # ... and the flag replaces the JSON value before validation, as --llm-admission does.
+    assert _check(capsys, path, "--context-mode", LINEAGE)["budgets"]["context_mode"] == LINEAGE
