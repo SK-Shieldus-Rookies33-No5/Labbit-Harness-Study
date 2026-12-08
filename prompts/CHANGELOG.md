@@ -1,11 +1,23 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-08 19:30 KST (UTC+09:00)
+수정 일시: 2026-12-08 22:05 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-08 (Iter1) intent-lineage 참조 자격·`clean` 정의와 결정 재시도 힌트(Iteration 1 slice D)
+
+근거: Orca 작업 `task_04502ec31488`, 설계 `mythos_iter1_design.md` 2.4·4.2절. 실행 기록 근거는 `bank-full-checklist-basalt-qwen4-intent-lineage` 실행 5ce5989c다. R4·R6·R9에서 `producer_not_clean`으로 결정이 세 번 거부됐고(public_events seq 424, 724, 1149), R10에서는 재시도 문장이 `intent #0: id_excluded`뿐이라 모델이 같은 거부를 세 번 반복한 뒤 실행이 `planner_error`로 끝났다(seq 1294–1296). 두 lineage 프롬프트는 lineage 모드에서만 읽히므로 레거시 바이트는 그대로다(I1). 스크립트 모델 테스트(`tests/test_intent_lineage_parser.py`의 P1-6·P0-11)로 문장과 동작만 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/intent_lineage_guidance.md` 다섯째 줄(`prior_intent_refs` 항목) | "vis shareable 카드만 참조할 수 있고 not_clean·skipped·private_document·tombstone은 거부된다. shareable 카드의 clean=false는 일부 도구 호출이 실패했다는 뜻이며 결과는 참조할 수 있다"를 더했다 | 기존 문장은 "거부될 수 있다"고만 해서 모델이 거부를 겪고서야 규칙을 알았다 |
+| `prompts/planner/iterative_system_lineage.md` 11행 | `intent_ledger[].clean` 정의를 카드의 실제 값("오류 상태로 끝난 호출이 0개이고 워커 자체 오류가 없이 완료")으로 바꾸고, 참조 자격은 `vis`가 정하며 `clean`은 품질 신호일 뿐 required_work 충족 여부를 정하지 않는다고 적었다 | 이전 문장은 레거시 `required_work_clean` 규칙(차단·미완료 기록 포함)을 옮겨 적어 카드 값과 달랐다 |
+| 결정 재시도 문장(코드, `planner/iterative.py` `_lineage_id_errors`) | 메시지의 첫 `id_excluded` 뒤에 고정 문장 "the ID contains a reserved token (an account alias, an auth context name, a ctx-N handle, or a credential value); choose a different descriptive ID"를, `producer_not_clean`이 있는 첫 `prior_intent_refs` 줄 끝에 고정 문장 "that intent's card has vis not_clean; drop the ref or reference an intent whose vis is shareable"을 붙였다. 각 문장은 메시지당 한 번이고 모델이 쓴 ID나 값은 넣지 않는다 | 위치와 코드만으로는 모델이 무엇을 고쳐야 할지 알 수 없었다 |
+
+같은 슬라이스의 코드 변경(문장 아님): 한 라운드에서 의도가 하나 이상이고 모든 자기 ID가 `id_excluded`인 결정이 두 번 연속 거부되면 플래너가 세 번째 시도 없이 `LineageFault(exclusion)`로 멈추고, 엔진은 이를 복구 가능한 플래너 오류로 세지 않고 `intent lineage context unavailable: exclusion`으로 실행을 끝낸다.
 
 ## 2026-12-08 intent-lineage 모드 플래너 프롬프트 추가(RFC v6 6.6절, Wave 2 slice B)
 

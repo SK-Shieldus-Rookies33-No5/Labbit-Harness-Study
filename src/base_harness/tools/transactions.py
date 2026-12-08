@@ -15,7 +15,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from secrets import token_bytes
 from threading import Lock
 from typing import Any, Literal
 
@@ -28,6 +27,17 @@ from base_harness.redaction import (
     redact_traffic_record,
 )
 from base_harness.tools.cookie_sessions import CookieSessionStore
+from base_harness.tools.secret_index import (
+    _MAX_INDEXED_SECRETS as _MAX_INDEXED_SECRETS,
+)
+from base_harness.tools.secret_index import (
+    _SECRET_ANCHOR_LENGTH as _SECRET_ANCHOR_LENGTH,
+)
+from base_harness.tools.secret_index import (
+    CoverageGap,
+    _ProxySecretCapture,
+    _RunSecretIndex,
+)
 
 SCHEMA_VERSION = "base-harness-tx-1"
 TIMING_DEFINITION = (
@@ -66,61 +76,6 @@ ScopeCheck = Callable[[str], tuple[bool, str]]
 REFERENCE_SOURCE = "reference"
 REFERENCE_KEY = "reference"
 _MAX_CANDIDATES = 20
-_MAX_INDEXED_SECRETS = 4096
-_MAX_INDEXED_SECRET_LENGTHS = 32
-
-
-class _RunSecretIndex:
-    """Private, per-planner-run secret membership filter; no raw value survives add()."""
-
-    def __init__(self) -> None:
-        self.key = token_bytes(32)
-        self.fingerprints: set[tuple[int, bytes]] = set()
-        self.lengths: set[int] = set()
-        self.capture_count = 0
-        self.complete = True
-
-    def add(self, record: Record) -> None:
-        self.capture_count += 1
-        try:
-            self.add_values(harvest_record_secrets((record,), min_length=4))
-        except (TypeError, ValueError, RecursionError, UnicodeError):
-            self.complete = False
-
-    def add_values(self, secrets: tuple[str, ...]) -> None:
-        if (
-            len(self.fingerprints) + len(secrets) > _MAX_INDEXED_SECRETS
-            or len(self.lengths | {len(secret) for secret in secrets})
-            > _MAX_INDEXED_SECRET_LENGTHS
-        ):
-            self.complete = False
-            return
-        for secret in secrets:
-            encoded = secret.encode("utf-8")
-            self.fingerprints.add((len(secret), hmac.digest(self.key, encoded, "sha256")))
-            self.lengths.add(len(secret))
-
-    def contains(self, decoded_path: str) -> bool:
-        for length in self.lengths:
-            if length > len(decoded_path):
-                continue
-            for index in range(len(decoded_path) - length + 1):
-                candidate = decoded_path[index : index + length].encode("utf-8")
-                if (length, hmac.digest(self.key, candidate, "sha256")) in self.fingerprints:
-                    return True
-        return False
-
-
-@dataclass(frozen=True, slots=True)
-class _ProxySecretCapture:
-    parent_run_id: str
-    method: str
-    url: str
-    request_sha256: str
-    status: int | None
-    response_body_hmac: bytes | None = field(repr=False)
-    durable_response_hmac: bytes = field(repr=False)
-    proxy_sent_at: datetime | None
 
 
 class PointerError(LookupError):
@@ -345,21 +300,30 @@ class TransactionStore:
     def run_text_contains_secret(self, run_id: str, text: str) -> bool | None:
         """Whether `text` contains a fingerprinted secret of planner run `run_id`.
 
-        Keyed by run ID; returns no value and no digest. None for an incomplete index or a text
-        longer than 8,192 characters (the caller treats None as a match)."""
+        Keyed by run ID; returns no value and no digest. A known fingerprint is a match even
+        under a coverage gap; a miss is False only with complete coverage, else None. None for a
+        text longer than 8,192 characters (the caller treats None as a match)."""
         if not isinstance(text, str) or len(text) > 8192:
             return None
         with self._lock:
             index = self._run_secret_indices.get(run_id)
             if index is None:
                 return False
-            return index.contains(text) if index.complete else None
+            if index.contains(text):
+                return True
+            return False if index.complete else None
 
     def run_secret_epoch(self, run_id: str) -> tuple[int, bool]:
         """(fingerprint count, complete) of the run-secret index; (0, True) without one."""
         with self._lock:
             index = self._run_secret_indices.get(run_id)
             return (len(index.fingerprints), index.complete) if index is not None else (0, True)
+
+    def run_secret_coverage_gaps(self, run_id: str) -> dict[str, int]:
+        """Reason-coded gap counts of the run-secret index, first transition first; no values."""
+        with self._lock:
+            index = self._run_secret_indices.get(run_id)
+            return {str(reason): count for reason, count in index.gaps.items()} if index else {}
 
     def clear_run_secret_index(self, run_id: str) -> None:
         """Discard private fingerprints and the per-run key when the planner run closes."""
@@ -385,7 +349,7 @@ class TransactionStore:
                 and binding[0] != parent_run_id
                 or (worker_run_id, transaction_id) in self._proxy_secret_captures
             ):
-                index.complete = False
+                index.record_gap(CoverageGap.PROXY_IDENTITY_MISMATCH)
                 return
             sink = self._durable_sink
             try:
@@ -438,7 +402,7 @@ class TransactionStore:
                     != execution.get("sent_at")
                     or not isinstance(digest, str) or len(digest) != 64
                 ):
-                    index.complete = False
+                    index.record_gap(CoverageGap.PROXY_IDENTITY_MISMATCH)
                     return
                 index.add(record)
                 if (
@@ -448,7 +412,7 @@ class TransactionStore:
                     or "\ufffd" in str(request.get("body", {}).get("text", ""))
                     or "\ufffd" in str(response.get("body", {}).get("text", ""))
                 ):
-                    index.complete = False
+                    index.record_gap(CoverageGap.PROXY_CAPTURE_PARTIAL)
                 self._proxy_secret_captures[(worker_run_id, transaction_id)] = (
                     _ProxySecretCapture(
                         parent_run_id, request["method"], request["url"],
@@ -465,7 +429,7 @@ class TransactionStore:
                     )
                 )
             except (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError):
-                index.complete = False
+                index.record_gap(CoverageGap.PROXY_IDENTITY_MISMATCH)
 
     def matches_proxy_response(
         self, worker_run_id: str, transaction_id: str,
@@ -542,10 +506,13 @@ class TransactionStore:
                     raise ValueError("run secret must be a nonempty string")
                 index.add_values(secrets)
             except (TypeError, ValueError, RecursionError, UnicodeError):
-                index.complete = False
+                index.record_gap(CoverageGap.INVALID_SECRET)
 
-    def mark_run_secret_coverage_incomplete(self, worker_run_id: str) -> None:
+    def mark_run_secret_coverage_incomplete(
+        self, worker_run_id: str, reason: CoverageGap = CoverageGap.PRODUCER_UNATTESTED
+    ) -> None:
         """Fail closed when a producer cannot attest its raw credential-bearing data."""
+        reason = CoverageGap(reason)
         with self._lock:
             binding = self._worker_bindings.get(worker_run_id)
             run_id = binding[0] if binding is not None else worker_run_id
@@ -553,7 +520,7 @@ class TransactionStore:
             if index is None:
                 index = _RunSecretIndex()
                 self._run_secret_indices[run_id] = index
-            index.complete = False
+            index.record_gap(reason)
 
     def cookie_run_id(self, worker_run_id: str) -> str:
         """Resolve a worker to its planner run for explicit cookie sessions."""
@@ -581,7 +548,9 @@ class TransactionStore:
         run_id: str,
         record: Record,
         *,
-        secret_capture_provenance: Literal["raw", "sanitized", "unattested"] = "raw",
+        secret_capture_provenance: Literal[
+            "raw", "sanitized", "unattested", "pre_attested"
+        ] = "raw",
         raw_request_body: bytes | None = None,
     ) -> None:
         with self._lock:
@@ -589,7 +558,7 @@ class TransactionStore:
                 raise ValueError("'reference' provenance is written by code only, not by captures")
             if not isinstance(run_id, str) or not run_id.strip():
                 raise ValueError("run_id must be a nonempty string")
-            if secret_capture_provenance not in {"raw", "sanitized", "unattested"}:
+            if secret_capture_provenance not in {"raw", "sanitized", "unattested", "pre_attested"}:
                 raise ValueError("invalid secret capture provenance")
             if raw_request_body is not None and not isinstance(raw_request_body, bytes):
                 raise TypeError("raw_request_body must be bytes")
@@ -638,11 +607,15 @@ class TransactionStore:
                 index = _RunSecretIndex()
                 self._run_secret_indices[parent_run_id] = index
             proxy_capture = self._proxy_secret_captures.get((run_id, transaction_id))
+            # "pre_attested": the producer already registered secrets from its raw source, so
+            # this sanitized copy is counted as a capture but neither indexed nor a gap.
+            pre_attested = secret_capture_provenance == "pre_attested"
             if already_proxied and proxy_capture is not None:
-                try:
-                    index.add_values(harvest_record_secrets((record,), min_length=4))
-                except (TypeError, ValueError, RecursionError, UnicodeError):
-                    index.complete = False
+                if not pre_attested:
+                    try:
+                        index.add_values(harvest_record_secrets((record,), min_length=4))
+                    except (TypeError, ValueError, RecursionError, UnicodeError):
+                        index.record_gap(CoverageGap.HARVEST_ERROR)
                 request = record.get("request") or {}
                 response = record.get("response")
                 execution = record.get("execution") or {}
@@ -655,14 +628,21 @@ class TransactionStore:
                         response.get("status") if isinstance(response, dict) else None
                     )
                 )
+            elif pre_attested:
+                index.capture_count += 1
+                proxy_matches = False
             else:
                 index.add(record)
                 proxy_matches = False
-            if (already_proxied and not proxy_matches) or secret_capture_provenance != "raw":
+            if already_proxied and not proxy_matches:
                 # The proxy captured the actual wire request first. This tool record
                 # can lack proxy-visible credentials, including injected auth headers.
-                # Sanitized and unattested records also cannot certify raw secrets.
-                index.complete = False
+                index.record_gap(CoverageGap.PROXY_IDENTITY_MISMATCH)
+            # Sanitized and unattested records also cannot certify raw secrets.
+            if secret_capture_provenance == "sanitized":
+                index.record_gap(CoverageGap.CAPTURE_SANITIZED)
+            elif secret_capture_provenance == "unattested":
+                index.record_gap(CoverageGap.CAPTURE_UNATTESTED)
             first_worker, multiple = self._run_capture_workers.get(parent_run_id, (run_id, False))
             self._run_capture_workers[parent_run_id] = (
                 first_worker, multiple or first_worker != run_id

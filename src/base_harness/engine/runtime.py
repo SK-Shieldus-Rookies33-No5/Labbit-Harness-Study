@@ -196,8 +196,10 @@ _PLANNER_RETRY_MAX_S = 60.0
 _PLANNER_RETRY_ERROR_CHARS = 300
 # Cooldown slice sleeper; tests replace it (module attribute or engine argument) to run fast.
 _cooldown_sleep: Callable[[float], None] = time.sleep
-# Any of these anywhere in the cause chain keeps a planner failure terminal.
+# Any of these anywhere in the cause chain keeps a planner failure terminal. A LineageFault is a
+# host condition (for example the planner's all-id_excluded circuit breaker): never a recovery.
 _TERMINAL_PLANNER_CAUSES = (
+    LineageFault,
     XssWorkflowPlanError,
     PlannerRefusalError,
     PlannerRoundBudgetExhausted,
@@ -228,6 +230,18 @@ def _recoverable_planner_error(payload: object) -> bool:
             retryable = True
         exc = exc.__cause__
     return retryable
+
+
+def _lineage_fault_cause(payload: object) -> LineageFault | None:
+    """The first `LineageFault` in a planner failure's `__cause__` chain, if any."""
+    seen: set[int] = set()
+    exc = payload if isinstance(payload, BaseException) else None
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, LineageFault):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__
+    return None
 
 
 _MAX_PREREQUISITE_OUTPUT_CHARS = 4096
@@ -1041,7 +1055,14 @@ class ExplorationEngine:
                         else:
                             final_status = RunLifecycleStatus.FAILED
                             final_reason = EngineStopReason.PLANNER_ERROR
-                            final_error = str(payload) or type(payload).__name__
+                            fault = _lineage_fault_cause(payload)
+                            # A host lineage fault reports its fixed fault text, as the seal and
+                            # issue faults of this loop do; any other failure keeps its own text.
+                            final_error = (
+                                LINEAGE_UNAVAILABLE + fault.fault.value
+                                if fault is not None
+                                else str(payload) or type(payload).__name__
+                            )
                     break
                 decision = payload
                 if self._model_capture is not None:

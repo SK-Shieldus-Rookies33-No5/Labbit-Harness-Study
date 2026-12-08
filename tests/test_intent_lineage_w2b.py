@@ -166,7 +166,8 @@ def record(
         intent_id=identifier, worker_run_id=worker, round_index=round_index,
         intent=f"work {identifier}", target=target, stop_reason=stop, final_text=detail,
         steps=1, tool_calls=1,
-        tool_activities=tuple(
+        tool_activities=(ToolActivitySummary("ok0", "http_request", ToolStatus.OK, target),)
+        + tuple(
             ToolActivitySummary(f"a{n}", name, status, target)
             for n, (name, status) in enumerate(activities)
         ),
@@ -1015,3 +1016,67 @@ def test_b7_changelog_records_the_lineage_prompts():
     for name in LINEAGE_FILES:
         assert f"prompts/planner/{name}" in entry, name
     assert "lineage_profile_card_overrides()" in entry
+
+
+# =========================================================================== P1-7, egress
+
+
+def test_p1_7_o3_and_rollup_follow_vis_for_a_shareable_errored_record():
+    errored = record(3, 1, tool_errors=1)
+    failed = record(3, 2, stop=StopReason.MAX_STEPS)
+    assert (errored.visibility.value, errored.card.clean, errored.error_code) == (
+        "shareable", False, "tool_errors")
+    s = seg((errored, failed), 7)
+    assert overlay_ids(s) == {"s3_1": ["o3"], "s3_2": ["o3"]}        # still retryable
+    cards = {card["id"]: card for card in s["intent_ledger"]}
+    assert (cards["s3_1"]["vis"], cards["s3_1"]["clean"]) == ("shareable", False)
+    assert (cards["s3_2"]["vis"], cards["s3_2"]["clean"]) == ("not_clean", False)
+    from base_harness.context_compaction import _lineage_rollup
+    assert _lineage_rollup([cards["s3_1"], cards["s3_2"]])["not_clean"] == 1
+
+
+def _legacy_with_decisions(*ids: str) -> dict[str, Any]:
+    return {
+        "objective": "o",
+        "prior_summaries": [],
+        "prior_decisions": [
+            {"round_index": 1, "action": "continue", "summary": "s", "intent_ids": list(ids)},
+            {"round_index": 2, "action": "continue", "summary": "t", "intent_ids": []},
+        ],
+        "executed_intent_ids": list(ids),
+        "round_index": 5,
+    }
+
+
+@pytest.mark.parametrize("decide", [True, False])
+def test_prior_decisions_intent_ids_drop_a_late_registered_secret_id(decide):
+    # Review (independent egress defect): an ID accepted in round 1 and fingerprinted later must
+    # leave the copied legacy prior_decisions together with its ledger card.
+    late = record(1, 0, intent_id="r1_lateq9tok")
+    kept = record(1, 1, intent_id="r1_kept")
+    legacy = _legacy_with_decisions("r1_lateq9tok", "r1_kept")
+    control = build((late, kept), 5, decide=decide, legacy=legacy)
+    assert control["prior_decisions"] == legacy["prior_decisions"]       # allow control
+    host = fx.FakeLineageHost()
+    host.add_secret("lateq9tok")                                         # registered late
+    payload = build((late, kept), 5, decide=decide, legacy=legacy, host=host)
+    text = json.dumps(payload)
+    assert "lateq9tok" not in text
+    assert payload["prior_decisions"][0]["intent_ids"] == ["r1_kept"]
+    assert [c["id"] for c in payload["intent_ledger"]] == ["", "r1_kept"]   # tombstone
+    assert legacy["prior_decisions"][0]["intent_ids"] == ["r1_lateq9tok", "r1_kept"]
+    # Under a coverage gap with no known match the IDs survive (design 2.3 liveness).
+    gap = build((late, kept), 5, decide=decide, legacy=legacy,
+                host=fx.FakeLineageHost(complete=False))
+    assert gap["prior_decisions"] == legacy["prior_decisions"]
+
+
+def test_prior_decisions_intent_ids_drop_an_id_whose_record_is_a_tombstone():
+    # The ID itself matches nothing, but its record is tombstoned by its worker run ID.
+    late = record(1, 0, intent_id="r1_plain")
+    host = fx.FakeLineageHost()
+    host.register("w-1-0")
+    legacy = _legacy_with_decisions("r1_plain", "r9_unrecorded")
+    payload = build((late,), 5, legacy=legacy, host=host)
+    assert payload["intent_ledger"][0]["id"] == ""
+    assert payload["prior_decisions"][0]["intent_ids"] == ["r9_unrecorded"]

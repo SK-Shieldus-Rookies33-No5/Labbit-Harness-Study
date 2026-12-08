@@ -276,8 +276,9 @@ from base_harness.types import (  # noqa: E402
 class FakeLineageHost:
     """A LineageHost over in-memory sets: context IDs ever registered and run secrets.
 
-    `exclusion_state` returns a new immutable state each call; the probe answers None while
-    the index is incomplete (the fail-closed rule of section 3.4).
+    `exclusion_state` returns a new immutable state each call. The probe follows the membership
+    and coverage split of design 2.3: True on a hit, False on a miss with a complete index, None
+    on a miss with an incomplete one.
     """
 
     def __init__(
@@ -304,9 +305,9 @@ class FakeLineageHost:
         complete = self.complete
 
         def probe(text: str) -> bool | None:
-            if not complete:
-                return None
-            return any(secret in text for secret in secrets)
+            if any(secret in text for secret in secrets):
+                return True
+            return False if complete else None
 
         return ExclusionState(
             run_id, ExclusionEpoch(len(self.context_ids), len(secrets), complete),
@@ -419,6 +420,7 @@ def wide_scan_record() -> IntentContextRecord:
         intent_id="r7_wide_scan", worker_run_id=worker, round_index=7, intent="wide scan",
         target=SEARCH, stop_reason=StopReason.COMPLETED, final_text="Wide scan done.", steps=9,
         tool_calls=9, findings=findings, evidence_ids=tuple(f"ev_{n}" for n in range(4)),
+        tool_activities=(ToolActivitySummary("tx_0", "sqli_scan", ToolStatus.OK, SEARCH),),
         discoveries=tuple(
             Discovery(f"disc_00000000000{n}", "path", f"/p{n}", "r7_wide_scan", worker, "c")
             for n in range(2)
@@ -517,7 +519,9 @@ def synthetic_record(
         intent_id=identifier, worker_run_id=worker, round_index=round_index,
         intent=f"work {identifier}", target=target, stop_reason=stop, final_text=detail,
         steps=1, tool_calls=1,
-        tool_activities=tuple(
+        # One successful call: a SHAREABLE record needs one (artifact_disclosable, design 4.1).
+        tool_activities=(ToolActivitySummary("ok0", "http_request", ToolStatus.OK, target),)
+        + tuple(
             ToolActivitySummary(f"b{n}", name, ToolStatus.BLOCKED, target)
             for n, name in enumerate(blocked_tools)
         ),

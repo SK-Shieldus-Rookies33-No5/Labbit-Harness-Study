@@ -101,6 +101,7 @@ from .iterative import (
     compute_budgets,
     decision_to_json,
     lineage_mode,
+    lineage_own_ids_all_excluded,
     load_decision_data,
     parse_strict_json,
     run_finalize_call,
@@ -112,6 +113,10 @@ from .iterative import (
 from .restricted import RestrictedCatalog
 
 _MAX_DECISION_ATTEMPTS = 3
+# Intent-lineage circuit breaker (design P0-11): this many consecutive rejected attempts of one
+# round in which the decision named at least one intent and every own ID was id_excluded end
+# the round with a host exclusion fault instead of spending the remaining attempts.
+_EXCLUDED_ID_BREAKER_ATTEMPTS = 2
 
 
 _UNPARSEABLE = object()
@@ -1467,6 +1472,7 @@ class Planner:
         salvage_error: PlannerError | None = None
         salvage: IntentSalvage | None = None
         salvage_attempt = 0
+        excluded_streak = 0  # consecutive attempts whose every own ID was id_excluded
         tally = _CostTally(event_sink)
         # One extra iteration checks a salvage started after the last attempt.
         for attempt in range(1, _MAX_DECISION_ATTEMPTS + 2):
@@ -1577,7 +1583,17 @@ class Planner:
                     raise salvage_error from exc
                 rejected_call = decision_outcome(self._model, "invalid", "rejected")
                 _emit_repairs(event_sink, attempt, repairs, payload_valid=False)
-                can_retry = attempt < _MAX_DECISION_ATTEMPTS and (
+                excluded_streak = (
+                    excluded_streak + 1
+                    if intent_context is not None and lineage_own_ids_all_excluded(
+                        content, normalized_spec, self._loop_limits, intent_context
+                    )
+                    else 0
+                )
+                # Every own ID excluded twice running is a host exclusion condition (for
+                # example an incomplete run-secret index), not a planner mistake a retry fixes.
+                breaker_tripped = excluded_streak >= _EXCLUDED_ID_BREAKER_ATTEMPTS
+                can_retry = not breaker_tripped and attempt < _MAX_DECISION_ATTEMPTS and (
                     planner_steps < normalized_spec.constraints.max_planner_steps_per_round
                 )
                 if event_sink is not None:
@@ -1590,6 +1606,8 @@ class Planner:
                         planner_steps=planner_steps,
                         planner_tool_calls=planner_tool_calls,
                     )
+                if breaker_tripped:
+                    raise LineageFault(SnapshotFault.EXCLUSION) from exc
                 if isinstance(exc, XssWorkflowPlanError):
                     salvage_source = salvage_call = None
                 else:
@@ -1625,6 +1643,7 @@ class Planner:
                     )
                 )
             else:
+                excluded_streak = 0
                 if salvage_error is None:
                     # A response that passes validation supersedes any earlier candidate;
                     # a later post-check or gate retry must not resurrect it.

@@ -53,6 +53,7 @@ from base_harness.intent_context import (
     LineageFault,
     LineageHandoff,
     LineageRoundInput,
+    RejectionCode,
     check_prior_intent_refs,
     classify_own_id,
     require_round_input,
@@ -2695,6 +2696,52 @@ def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask
     )
 
 
+# Static retry hints of intent-lineage mode (design 2.4 and 4.2). Each is fixed host text: it
+# names the rule the model broke and never echoes a model-supplied ID or value. A hint is said
+# once per message, after the first error that carries its code.
+_ID_EXCLUDED_HINT = (
+    "the ID contains a reserved token (an account alias, an auth context name, a ctx-N handle, "
+    "or a credential value); choose a different descriptive ID"
+)
+_REF_CODE_HINTS: Mapping[RejectionCode, str] = {
+    RejectionCode.PRODUCER_NOT_CLEAN: (
+        "that intent's card has vis not_clean; drop the ref or reference an intent whose vis "
+        "is shareable"
+    ),
+}
+
+
+def lineage_own_ids_all_excluded(
+    content: str,
+    spec: ObjectiveSpec,
+    loop_limits: LoopLimits,
+    round_input: LineageRoundInput,
+) -> bool:
+    """True when a lineage decision names at least one intent and every own ID is `id_excluded`.
+
+    The input of the planner's all-excluded circuit breaker (design P0-11). An unparseable
+    response or a non-object intent is False (the ordinary validation error stands).
+    `LineageFault` from `classify_own_id` propagates.
+    """
+    try:
+        data, _ = load_decision_data(
+            content, spec.constraints.max_plan_chars, loop_limits, ValueError,
+            context_mode=spec.constraints.context_mode,
+        )
+    except ValueError:
+        return False
+    intents = data.get("intents") if isinstance(data, dict) else None
+    if not isinstance(intents, list) or not intents:
+        return False
+    return all(
+        isinstance(item, dict)
+        and classify_own_id(
+            item.get("id"), exclusion=round_input.exclusion, final_ids=frozenset()
+        ) is RejectionCode.ID_EXCLUDED
+        for item in intents
+    )
+
+
 def _lineage_id_errors(
     raw_intents: Sequence[Mapping[str, Any]],
     permission_intents: Mapping[int, Sequence[Any]],
@@ -2717,11 +2764,15 @@ def _lineage_id_errors(
         if round_intent_ids is None
         else round_intent_ids
     )
+    hinted: set[RejectionCode] = set()
     for index, item in enumerate(raw_intents):
         code = classify_own_id(
             item.get("id"), exclusion=round_input.exclusion, final_ids=final_ids
         )
-        if code is not None:
+        if code is RejectionCode.ID_EXCLUDED and code not in hinted:
+            hinted.add(code)
+            errors.append(f"intent #{index}: {code.value}: {_ID_EXCLUDED_HINT}")
+        elif code is not None:
             errors.append(f"intent #{index}: {code.value}")
         dependencies = item.get("depends_on", ())
         for position, dependency in enumerate(dependencies):
@@ -2746,9 +2797,16 @@ def _lineage_id_errors(
             consumer_has_private_inputs=bool(item.get("inputs")),
         )
         if codes:
+            hints = [
+                _REF_CODE_HINTS[code]
+                for code in dict.fromkeys(code for _, code in codes)
+                if code in _REF_CODE_HINTS and code not in hinted
+            ]
+            hinted.update(code for _, code in codes if code in _REF_CODE_HINTS)
             errors.append(
                 f"prior_intent_refs rejected for intent #{index}: "
                 + ", ".join(f"ref[{position}]:{code.value}" for position, code in codes)
+                + "".join(f". {hint}" for hint in hints)
             )
     return errors
 

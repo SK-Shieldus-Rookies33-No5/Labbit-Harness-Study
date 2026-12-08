@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from threading import Lock
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from base_harness.intent_context import (
     LineageContractError,
@@ -672,8 +672,33 @@ class _RunAccumulator:
 
         intent_node = f"intent:{intent.id}"
         new_assets = False
+
+        def url_shape(raw: str) -> tuple[str, frozenset[str]] | None:
+            # The endpoint without its query values: the URL text before "?" and after "#",
+            # and the set of query parameter names. None when the URL has no query.
+            try:
+                parts = urlsplit(raw)
+            except ValueError:
+                return None
+            if not parts.query:
+                return None
+            names = frozenset(
+                name for name, _ in parse_qsl(parts.query, keep_blank_values=True)
+            )
+            return f"{raw.partition('?')[0]}#{parts.fragment}", names
+
+        # A URL that differs from a recorded one only in its query values (pagination, a probe
+        # or attack payload) is the same endpoint for the planner: it is recorded under the
+        # first such URL, so the asset list does not grow with every value. A different set
+        # of parameter names is a different asset.
+        url_shapes: dict[tuple[str, frozenset[str]], str] = {}
+        for asset in self.assets:
+            if asset.kind == "url" and (shape := url_shape(asset.value)) is not None:
+                url_shapes.setdefault(shape, asset.value)
         for value in summary.discovered_assets:
             kind = "url" if value.startswith(("http://", "https://")) else "asset"
+            if kind == "url" and (shape := url_shape(value)) is not None:
+                value = url_shapes.setdefault(shape, value)
             if self._add_asset(
                 DiscoveredAsset(kind=kind, value=value, source_intent_id=intent.id),
                 parent_node=intent_node,

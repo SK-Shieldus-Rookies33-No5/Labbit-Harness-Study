@@ -81,7 +81,9 @@ from base_harness.types import (
     RunLifecycleStatus,
     RunResult,
     StopReason,
+    ToolActivitySummary,
     ToolSpec,
+    ToolStatus,
     WorkerExecutionArtifact,
     to_jsonable,
 )
@@ -185,7 +187,9 @@ class Worker:
         text = f"done {intent.id}"
         keys = tuple(self.transactions.get(intent.id, ()))
         summary = IntentExecutionSummary(
-            intent.id, worker, round_index, intent.intent, intent.target, stop, text, 1, 0,
+            intent.id, worker, round_index, intent.intent, intent.target, stop, text, 1, 1,
+            # One successful call: a SHAREABLE record needs one (design 4.1).
+            tool_activities=(ToolActivitySummary("c0", "http_request", ToolStatus.OK),),
             transaction_ids=keys, progressed=True,
         )
         result = RunResult(worker, intent.task, stop, text, (), 1, 0, "t0", "t1")

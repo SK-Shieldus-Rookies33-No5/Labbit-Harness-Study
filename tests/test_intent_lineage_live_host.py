@@ -1,0 +1,244 @@
+"""Iteration 1 acceptance on the real lineage host (design 6 S1; P0-1, P0-8, P0-9).
+
+The lineage suites drive `lineage_fakes.FakeLineageHost`. Here every exclusion input comes from
+the production objects a run assembles: a real `TransactionStore` (run-secret index, worker
+bindings, coverage gaps), the app's `_RunLineageHost` over it and a real `AuthContextStore`,
+the real `IntentContextStore` seal and issue path, and the `ExclusionState` the host builds.
+
+Contract (design 2.3, proposed RFC I16): no coverage state of the run-secret index alone makes a
+grammar-valid, previously unused intent ID inadmissible or tombstones a record; a gap still
+suppresses free text, and a value the index or the auth store knows is still excluded.
+Observable failure: the run 5ce5989c stall, where one unattested producer tombstoned the whole
+ledger and every later intent ID was rejected as id_excluded until the run ended.
+
+Scripted inputs only (fixed records from tests/lineage_fakes.py, a fake sqlmap executable from
+tests/test_sqlmap_attestation.py): not a provider or live-target verification.
+"""
+
+from __future__ import annotations
+
+import lineage_fakes as fx
+import pytest
+from test_sqlmap_attestation import (
+    RAW_ARGS,
+    RAW_BEARER,
+    RAW_COOKIE,
+    _raw_scanner,
+)
+
+from base_harness.app import _RunLineageHost
+from base_harness.intent_context import (
+    POLICY_1,
+    POLICY_1_ID,
+    IntentContextStore,
+    LineageHandoff,
+    LineageRoundInput,
+    RejectionCode,
+    append_projected,
+    check_prior_intent_refs,
+    classify_own_id,
+    collect_account_states,
+    disclose_prior_intent,
+    freeze_handoff,
+)
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.sqli.sqlmap import sqlmap_scan_tool
+from base_harness.tools.secret_index import CoverageGap
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import CONTEXT_MODE_INTENT_LINEAGE, ToolContext
+
+RUN = fx.RUN_ID
+ORIGIN = fx.ORIGIN
+# A run secret registered before the gap opens (browser-login style), and an auth context ID.
+SECRET = "zq7livesecret"
+CONTEXT_ID = "ctxlivealice"
+FRESH_ID = "fresh_r4_probe"
+
+
+class _Run:
+    """One planner run: the real stores and host, sealing and issuing like the engine does."""
+
+    def __init__(self) -> None:
+        self.transactions = TransactionStore()
+        self.auth = AuthContextStore()
+        self.auth.register(CONTEXT_ID, origin=ORIGIN)
+        self.host = _RunLineageHost(self.auth, self.transactions, RUN)
+        self.store = IntentContextStore(RUN, POLICY_1, True)
+
+    def bind(self, worker_run_id: str) -> None:
+        self.transactions.bind_worker(worker_run_id, RUN, "i")
+
+    def seal(self, round_index: int) -> int:
+        """Two executed general-profile records per round, each with one OK call and one
+        transaction pointer, projected under one state read for the seal."""
+        batch = [fx.synthetic_record(round_index, seq) for seq in range(2)]
+        for record in batch:
+            self.bind(record.worker_run_id)
+        return append_projected(self.store, batch, self.host.exclusion_state(RUN))
+
+    def issue(self, round_index: int) -> tuple[LineageRoundInput, LineageHandoff]:
+        state = self.host.exclusion_state(RUN)
+        accounts = collect_account_states(self.host, RUN, round_index, (ORIGIN,), state)
+        round_input = self.store.issue_round_input(
+            for_round=round_index, exclusion=state, accounts=accounts,
+        )
+        handoff = freeze_handoff(
+            round_input, run_id=RUN, round_index=round_index, policy_id=POLICY_1_ID,
+            assurance_policy_present=True, journal_membership=round_input.membership,
+            exclusion=state,
+        )
+        return round_input, handoff
+
+
+def _ids(round_input: LineageRoundInput) -> list[str]:
+    return [record.card.intent_id for record in round_input.snapshot.records]
+
+
+def _view(round_input, handoff, producer):
+    return disclose_prior_intent(
+        round_input, handoff, expected_run_id=RUN, consumer_round_index=round_input.round_index,
+        expected_policy_id=POLICY_1_ID, producer_intent_id=producer, consumer_profile="general",
+        consumer_has_private_inputs=False,
+    ).view
+
+
+def _ref_codes(round_input, handoff, intent_id, refs):
+    return check_prior_intent_refs(
+        context_mode=CONTEXT_MODE_INTENT_LINEAGE, round_input=round_input, handoff=handoff,
+        expected_run_id=RUN, round_index=round_input.round_index,
+        expected_policy_id=POLICY_1_ID, intent_id=intent_id, refs=refs,
+        round_intent_ids=frozenset({intent_id}), consumer_profile="general",
+        consumer_has_private_inputs=False,
+    )
+
+
+def _own(round_input, intent_id):
+    return classify_own_id(intent_id, exclusion=round_input.exclusion, final_ids=frozenset())
+
+
+SEALED = ["s1_0", "s1_1", "s2_0", "s2_1", "s3_0", "s3_1"]
+
+
+def _three_sealed_rounds() -> tuple[_Run, LineageRoundInput]:
+    run = _Run()
+    run.bind("w-login")
+    run.transactions.register_run_secrets("w-login", SECRET)
+    for round_index in (1, 2, 3):
+        assert run.seal(round_index) == 2
+        round_input, _ = run.issue(round_index + 1)
+        assert round_input.exclusion.epoch.complete is True
+    assert _ids(round_input) == SEALED
+    return run, round_input
+
+
+def _assert_next_round_survives(
+    round_input: LineageRoundInput, handoff: LineageHandoff, *, before: LineageRoundInput,
+) -> None:
+    """P0-1: the ledger keeps every card, a fresh ID is admitted, an earlier shareable intent
+    still yields a view, and P0-2: a known value is still excluded."""
+    assert _ids(round_input) == SEALED
+    assert not any(record.redacted for record in round_input.snapshot.records)
+    assert [record.worker_run_id for record in round_input.snapshot.records] == [
+        record.worker_run_id for record in before.snapshot.records]
+    assert [record.card.end for record in round_input.snapshot.records] == [
+        record.card.end for record in before.snapshot.records]
+    assert _own(round_input, FRESH_ID) is None
+    assert _ref_codes(round_input, handoff, FRESH_ID, ("s1_0", "s3_1")) == ()
+    for producer in ("s1_0", "s3_1"):
+        view = _view(round_input, handoff, producer)
+        assert view is not None and view.intent_id == producer
+    # Exclusion is not off: a registered run secret, an ever-registered context ID and a
+    # ctx-N handle inside an intent ID are each still id_excluded (paired with FRESH_ID above).
+    for excluded in (f"r4_{SECRET}_probe", f"probe_{CONTEXT_ID}", "probe_ctx-3"):
+        assert _own(round_input, excluded) is RejectionCode.ID_EXCLUDED, excluded
+
+
+# =========================================================================== P0-1 / P0-2 / P0-3
+
+
+def test_p0_1_gap_after_three_sealed_rounds_keeps_the_ledger_and_admits_fresh_ids():
+    run, before = _three_sealed_rounds()
+    assert all(record.card.label for record in before.snapshot.records)
+    run.transactions.mark_run_secret_coverage_incomplete("w-3-1")
+    assert run.transactions.run_secret_coverage_gaps(RUN) == {"producer_unattested": 1}
+    round_input, handoff = run.issue(4)
+    assert round_input.exclusion.epoch.complete is False
+    assert round_input.exclusion.epoch.advanced_from(before.exclusion.epoch)
+    _assert_next_round_survives(round_input, handoff, before=before)
+    # P0-3: free text has no closed grammar, so under the gap it is suppressed and counted.
+    for after, prior in zip(round_input.snapshot.records, before.snapshot.records, strict=True):
+        assert (after.card.label, after.card.subject, after.detail_text) == ("", "", "")
+        assert after.card.suppressed > prior.card.suppressed
+    state = round_input.exclusion
+    assert state.excluded("work s1_0") is True and state.excluded_identifier("s1_0") is False
+
+
+def test_p0_1_allow_control_without_a_gap_keeps_free_text():
+    run, before = _three_sealed_rounds()
+    round_input, handoff = run.issue(4)
+    assert round_input.exclusion.epoch.complete is True
+    _assert_next_round_survives(round_input, handoff, before=before)
+    assert [record.card.label for record in round_input.snapshot.records] == [
+        f"work {intent_id}" for intent_id in SEALED]
+    assert round_input.exclusion.excluded("work s1_0") is False
+
+
+def test_p0_2_secret_learned_after_sealing_tombstones_only_the_record_that_carries_it():
+    run, _ = _three_sealed_rounds()
+    # A worker run ID is a closed-grammar identifier: once its value is a known secret, the
+    # record that carries it is withdrawn even though coverage is complete for everything else.
+    run.transactions.register_run_secrets("w-login", "w-2-1")
+    run.transactions.mark_run_secret_coverage_incomplete("w-3-1")
+    round_input, handoff = run.issue(4)
+    assert [record.redacted for record in round_input.snapshot.records] == [
+        False, False, False, True, False, False]
+    assert _own(round_input, FRESH_ID) is None
+    assert _view(round_input, handoff, "s1_0") is not None
+
+
+# =========================================================================== P0-8 / P0-9
+
+
+def _scan(run: _Run, tmp_path, mode: str):
+    run.bind("w-sqlmap")
+    tool = sqlmap_scan_tool(
+        run.transactions, executable=_raw_scanner(tmp_path, mode),
+        artifact_root=tmp_path / "artifacts", timeout_s=2 if mode == "timeout" else 600,
+    )
+    return tool.handler(RAW_ARGS, ToolContext("w-sqlmap", "scan", timeout_s=5))
+
+
+def test_p0_8_attested_sqlmap_run_keeps_coverage_and_excludes_its_raw_cookie(tmp_path):
+    run, before = _three_sealed_rounds()
+    output = _scan(run, tmp_path, "ok")
+    assert not output.is_error
+    assert run.transactions.run_secret_coverage_gaps(RUN) == {}
+    # The scan's sanitized records are stored on the worker, not indexed again.
+    assert len(run.transactions.ids("w-sqlmap")) == 3
+    round_input, handoff = run.issue(4)
+    assert round_input.exclusion.epoch.complete is True
+    _assert_next_round_survives(round_input, handoff, before=before)
+    # The Set-Cookie and bearer values seen only in the raw HAR are now run secrets.
+    for value in (RAW_COOKIE, RAW_BEARER):
+        assert _own(round_input, f"r4_{value}") is RejectionCode.ID_EXCLUDED, value
+    # Labels survive: complete coverage suppresses nothing new.
+    assert [record.card.label for record in round_input.snapshot.records] == [
+        record.card.label for record in before.snapshot.records]
+
+
+@pytest.mark.parametrize("mode", ["missing", "unparsable", "timeout", "short"])
+def test_p0_9_unattested_sqlmap_run_opens_a_gap_and_the_next_round_still_plans(tmp_path, mode):
+    run, before = _three_sealed_rounds()
+    _scan(run, tmp_path, mode)
+    # One producer_unattested mark; each HAR entry the scan still imported is a sanitized
+    # capture, a gap of its own reason (design 2.1).
+    imported = {"missing": 0, "unparsable": 0, "timeout": 3, "short": 2}[mode]
+    expected = {CoverageGap.PRODUCER_UNATTESTED.value: 1}
+    if imported:
+        expected[CoverageGap.CAPTURE_SANITIZED.value] = imported
+    assert run.transactions.run_secret_coverage_gaps(RUN) == expected
+    round_input, handoff = run.issue(4)
+    assert round_input.exclusion.epoch.complete is False
+    _assert_next_round_survives(round_input, handoff, before=before)
+    for record in round_input.snapshot.records:
+        assert record.card.label == ""

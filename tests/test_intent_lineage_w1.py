@@ -484,6 +484,138 @@ def test_t1_4c_errored_public_producer_is_shown_to_the_planner_and_never_to_a_wo
     assert disclosure.rejection is RejectionCode.PRODUCER_NOT_CLEAN and disclosure.view is None
     assert _disclose(round_input, handoff, "r3_recon_notices").view is not None   # control
 
+# =========================================================================== P1 (design 4.1)
+
+
+def _p1_record(*, oks=1, errors=0, blocked=0, stop=StopReason.COMPLETED, error="",
+               final="P1_FINAL_SENTINEL", intent_id="r5_p1", entry_seq=3):
+    worker = "w-" + intent_id.replace("_", "-")
+    activities = (
+        *(ToolActivitySummary(f"call_ok{n}", "http_request", ToolStatus.OK, fx.SEARCH)
+          for n in range(oks)),
+        *(ToolActivitySummary(f"call_er{n}", "report_finding", ToolStatus.ERROR, fx.SEARCH,
+                              "P1_ERROR_SENTINEL quote not found") for n in range(errors)),
+        *(ToolActivitySummary(f"call_bl{n}", "http_request", ToolStatus.BLOCKED, fx.SEARCH,
+                              "blocked by policy") for n in range(blocked)),
+    )
+    summary = IntentExecutionSummary(
+        intent_id=intent_id, worker_run_id=worker, round_index=5, intent="P1_LABEL_SENTINEL",
+        target=fx.SEARCH, stop_reason=stop, final_text=final, steps=3,
+        tool_calls=len(activities), tool_activities=activities, tool_error_count=errors,
+        error=error, transaction_ids=("call_ok0",) if oks else (), progressed=True,
+    )
+    return ic.build_record(
+        root_run_id=RUN, round_index=5, entry_seq=entry_seq, attempt=1,
+        task=fx._task(intent_id, "P1_LABEL_SENTINEL", fx.SEARCH), summary=summary,
+        artifact=fx.artifact_for(summary, ("call_ok0",) if oks else ()), vulnerabilities=(),
+        assurance_policy_present=True,
+    )
+
+
+def test_p1_1_completed_producer_with_tool_errors_is_shareable_but_not_clean():
+    record = _p1_record(oks=35, errors=6)                  # pub_baseline_r3 shape
+    assert (record.visibility, record.card.clean, record.error_code) == (
+        Visibility.SHAREABLE, False, "tool_errors")
+    x, h, *_ = fx.issue((*fx.round6_records(), record), for_round=6)
+    view = _disclose(x, h, "r5_p1").view
+    assert view is not None and view.clean is False and view.end == "completed"
+    rendered = "\n".join(render_worker_view(view)) + repr(view)
+    for sentinel in ("P1_FINAL_SENTINEL", "P1_LABEL_SENTINEL", "P1_ERROR_SENTINEL",
+                     "quote not found"):
+        assert sentinel not in rendered, sentinel
+
+
+@pytest.mark.parametrize(("case", "kwargs", "error_code"), [
+    ("only_blocked", dict(oks=0, blocked=1), ""),                 # oracle_terms_r6 shape
+    ("all_errors", dict(oks=0, errors=3), "tool_errors"),
+    ("max_tool_calls", dict(stop=StopReason.MAX_TOOL_CALLS), "error"),
+    ("max_steps", dict(stop=StopReason.MAX_STEPS), "error"),
+    ("timeout", dict(stop=StopReason.TIMEOUT), "error"),
+    ("model_error", dict(stop=StopReason.MODEL_ERROR), "error"),
+    ("summary_error", dict(error="late"), "error"),
+    ("empty_final", dict(final="  "), ""),
+])
+def test_p1_2_and_p1_3_ineligible_producers_stay_not_clean(case, kwargs, error_code):
+    record = _p1_record(**kwargs)
+    assert (record.visibility, record.card.clean, record.error_code) == (
+        Visibility.NOT_CLEAN, False, error_code), case
+    x, h, *_ = fx.issue((*fx.round6_records(), record), for_round=6)
+    disclosure = _disclose(x, h, "r5_p1")
+    assert disclosure.rejection is RejectionCode.PRODUCER_NOT_CLEAN and disclosure.view is None
+    assert _disclose(x, h, "r3_recon_notices").view is not None      # allow control
+
+
+def test_p1_4_a_clean_completion_is_unchanged():
+    record = _p1_record(oks=2)
+    assert (record.visibility, record.card.clean, record.error_code) == (
+        Visibility.SHAREABLE, True, "")
+    x, h, *_ = fx.issue((*fx.round6_records(), record), for_round=6)
+    assert _disclose(x, h, "r5_p1").view.clean is True
+
+
+def _counted_record(*, calls, errors, result_calls=None):
+    """A completed producer whose call counts are set directly and whose activity tuple is
+    empty: the shape where activity rows are missing rather than absent."""
+    summary = IntentExecutionSummary(
+        intent_id="r5_p1", worker_run_id="w-r5-p1", round_index=5, intent="P1_LABEL_SENTINEL",
+        target=fx.SEARCH, stop_reason=StopReason.COMPLETED, final_text="P1_FINAL_SENTINEL",
+        steps=3, tool_calls=calls, tool_activities=(), tool_error_count=errors, error="",
+        transaction_ids=(), progressed=True,
+    )
+    artifact = fx.artifact_for(summary)
+    if result_calls is not None:
+        artifact = replace(artifact, result=replace(artifact.result, tool_calls=result_calls))
+    return ic.build_record(
+        root_run_id=RUN, round_index=5, entry_seq=3, attempt=1,
+        task=fx._task("r5_p1", "P1_LABEL_SENTINEL", fx.SEARCH), summary=summary,
+        artifact=artifact, vulnerabilities=(), assurance_policy_present=True,
+    )
+
+
+@pytest.mark.parametrize(("case", "kwargs", "error_code"), [
+    ("four_calls_four_errors", dict(calls=4, errors=4), "tool_errors"),   # Astra iter1 #4
+    ("calls_without_rows", dict(calls=4, errors=0), ""),
+    ("result_counts_calls", dict(calls=0, errors=0, result_calls=2), ""),
+])
+def test_p1_6_missing_activity_rows_never_grant_disclosure(case, kwargs, error_code):
+    record = _counted_record(**kwargs)
+    assert (record.visibility, record.card.clean, record.error_code) == (
+        Visibility.NOT_CLEAN, False, error_code), case
+    x, h, *_ = fx.issue((*fx.round6_records(), record), for_round=6)
+    disclosure = _disclose(x, h, "r5_p1")
+    assert disclosure.rejection is RejectionCode.PRODUCER_NOT_CLEAN and disclosure.view is None
+    assert _disclose(x, h, "r3_recon_notices").view is not None      # allow control
+
+
+def test_p1_6_genuine_zero_call_producer_stays_shareable_and_clean():
+    record = _counted_record(calls=0, errors=0)
+    assert (record.visibility, record.card.clean, record.error_code) == (
+        Visibility.SHAREABLE, True, "")
+    x, h, *_ = fx.issue((*fx.round6_records(), record), for_round=6)
+    disclosure = _disclose(x, h, "r5_p1")
+    assert disclosure.rejection is None and disclosure.view is not None
+    assert disclosure.view.clean is True
+
+
+def test_p1_5_the_record_validator_enforces_the_split():
+    shareable_errors = _p1_record(oks=2, errors=1)
+    clean = _p1_record(oks=2)
+    not_clean = _p1_record(stop=StopReason.MAX_STEPS)
+    with pytest.raises(LineageContractError, match="clean record is SHAREABLE"):
+        replace(not_clean, card=replace(not_clean.card, clean=True), error_code="")
+    with pytest.raises(LineageContractError, match="no error code but tool_errors"):
+        replace(shareable_errors, error_code="error")
+    with pytest.raises(LineageContractError, match="clean record has no error code"):
+        replace(clean, error_code="tool_errors")
+    # Allow pairs: the new combination and the unchanged ones construct.
+    assert replace(clean, card=replace(clean.card, clean=False), error_code="tool_errors")
+    assert replace(not_clean, error_code="tool_errors")
+    assert ic.artifact_disclosable(None, replace(fx.R5_SUMMARY)) is False
+    # artifact_clean (the legacy depends_on gate) is untouched by the split.
+    errored = replace(fx.R5_SUMMARY, tool_error_count=1)
+    assert ic.artifact_clean(fx.artifact_for(errored)) is False
+    assert ic.artifact_disclosable(fx.artifact_for(errored), errored) is True
+
 
 # =========================================================================== T1-5
 
@@ -699,12 +831,114 @@ def test_t1_6e_late_registration_reprojects_without_touching_sealed_identity():
     assert store.append_sealed(fx.round6_records(), host.exclusion_state(RUN).epoch) == 0
 
 
-def test_t1_6f_incomplete_index_suppresses_values_and_tombstones_records():
+def test_t1_6f_incomplete_index_suppresses_free_text_and_keeps_identifiers():
+    # Design 2.3 (amends R14): a coverage gap suppresses free text (P0-3) but no longer
+    # tombstones a record whose identifiers are closed-grammar tokens with no known match (P0-1).
+    full, *_ = _round6()
     round_input, handoff, *_ = _round6(host=fx.FakeLineageHost(complete=False))
-    assert all(record.redacted for record in round_input.snapshot.records)
     assert round_input.exclusion.epoch.complete is False
-    assert _disclose(round_input, handoff, "r5_params_notices").rejection is (
-        RejectionCode.PRODUCER_REDACTED)
+    assert not any(record.redacted for record in round_input.snapshot.records)
+    assert [r.card.intent_id for r in round_input.snapshot.records] == [
+        "r3_recon_notices", "r5_params_notices", "r5_export"]
+    # Exact counts: r3 label, subject and its policy_blocked code; r5 label, subject and the
+    # check and reason of its one outcome fact; r5_export its label.
+    assert [r.card.suppressed - f.card.suppressed for r, f in zip(
+        round_input.snapshot.records, full.snapshot.records, strict=True)] == [3, 4, 1]
+    for record in round_input.snapshot.records:
+        assert (record.card.label, record.card.subject, record.detail_text) == ("", "", "")
+    assert [r.detail_omitted_bytes for r in round_input.snapshot.records] == [23, 27, 0]
+    r3, r5, _ = round_input.snapshot.records
+    assert r3.card.blockers == (("policy_blocked", "other"),)
+    assert [(f.check, f.reason_code) for f in r5.outcomes] == [("other", "other")]
+    # Identifiers survive: pointers, edges and the worker run ID.
+    assert [p.reference_id for p in r5.pointers] == [p.reference_id for p in
+                                                     full.snapshot.records[1].pointers]
+    assert r5.edges == full.snapshot.records[1].edges and r5.worker_run_id == "w-9f0c"
+    view = _disclose(round_input, handoff, "r5_params_notices").view
+    assert view is not None and view.intent_id == "r5_params_notices"
+    assert classify_own_id("fresh_r7_probe", exclusion=round_input.exclusion,
+                           final_ids=frozenset()) is None
+    text = _emitted(round_input, handoff, ("r5_params_notices",))
+    for value in ("Listed the notices API.", "Parameter q is a candidate.", "recon of notices",
+                  "UNVERIFIED_CANDIDATE"):
+        assert value not in text, value
+
+
+_GAP_SECRET = "zq7secret"
+
+
+def _gap_host(**kw):
+    return fx.FakeLineageHost(complete=False, secrets=(_GAP_SECRET,), **kw)
+
+
+def test_p0_2_a_known_secret_is_still_excluded_under_a_coverage_gap():
+    host = _gap_host()
+    state = host.exclusion_state(RUN)
+    # Own IDs: the secret excludes, a fresh ID is admitted (paired allow).
+    assert classify_own_id(f"probe_{_GAP_SECRET}_r7", exclusion=state,
+                           final_ids=frozenset()) is RejectionCode.ID_EXCLUDED
+    assert classify_own_id("probe_fresh_r7", exclusion=state, final_ids=frozenset()) is None
+    summary = replace(fx.R3_SUMMARY, intent_id="r4_gap", round_index=4, worker_run_id="w-gap")
+    record = ic.build_record(
+        root_run_id=RUN, round_index=4, entry_seq=0, attempt=1,
+        task=fx._task("r4_gap", f"recon {_GAP_SECRET}", fx.ORIGIN + "/api/x"), summary=summary,
+        artifact=fx.artifact_for(summary, ("call_4", f"call_{_GAP_SECRET}")),
+        vulnerabilities=(), assurance_policy_present=True)
+    secret_id = ic.build_record(
+        root_run_id=RUN, round_index=4, entry_seq=1, attempt=1,
+        task=fx._task(f"r4_{_GAP_SECRET}", "x", fx.ORIGIN + "/api/y"),
+        summary=replace(summary, intent_id=f"r4_{_GAP_SECRET}", worker_run_id="w-gap2"),
+        artifact=fx.artifact_for(replace(summary, intent_id=f"r4_{_GAP_SECRET}",
+                                         worker_run_id="w-gap2"), ("call_9",)),
+        vulnerabilities=(), assurance_policy_present=True)
+    projected = ic.reproject(record, state)
+    assert not projected.redacted and projected.card.intent_id == "r4_gap"
+    assert [p.reference_id for p in projected.pointers] == ["call_4"]
+    assert dict((o.reference_kind, o.count) for o in projected.pointers_omitted)[
+        ReferenceKind.TRANSACTION] == 1
+    assert projected.card.label == ""                       # suppressed and counted
+    assert projected.card.suppressed >= 1
+    assert ic.reproject(secret_id, state).redacted          # a known match still tombstones
+    x, h, *_ = fx.issue((record, secret_id), for_round=5, host=host)
+    assert _GAP_SECRET not in _emitted(x, h, ("r4_gap",))
+    assert _disclose(x, h, "r4_gap").view is not None
+
+
+@pytest.mark.parametrize("value", [
+    "has space", "x" * 129, "ünïcode_id", "tab\tvalue", "ctx-12", "ok_token",
+    f"a_{_GAP_SECRET}", f"free text {_GAP_SECRET}",
+])
+@pytest.mark.parametrize("complete", [True, False])
+def test_p0_4_excluded_identifier_is_strict_outside_the_closed_grammar(value, complete):
+    host = fx.FakeLineageHost(complete=complete, secrets=(_GAP_SECRET,), context_ids={"ctxq"})
+    state = host.exclusion_state(RUN)
+    if ic.SAFE_TOKEN.fullmatch(value):
+        # Closed grammar: None (gap) does not exclude; a hit or a handle does.
+        expect = bool(_GAP_SECRET in value or "ctx-" in value)
+        assert state.excluded_identifier(value) is expect
+        assert state.excluded(value) is (expect or not complete)
+    else:
+        assert state.excluded_identifier(value) is state.excluded(value)
+        assert state.excluded_identifier(value) is (not complete or _GAP_SECRET in value)
+    assert state.excluded_identifier("") is False
+    assert state.excluded_identifier("my_ctxq_id") is True     # an ever-registered context ID
+    with pytest.raises(LineageContractError, match="excluded_identifier"):
+        state.excluded_identifier(None)
+
+
+@pytest.mark.parametrize("secrets", [0, 1, 65_536])
+@pytest.mark.parametrize("complete", [True, False])
+def test_p0_5_coverage_state_alone_never_makes_a_fresh_id_inadmissible(secrets, complete):
+    host = fx.FakeLineageHost(complete=complete,
+                              secrets=tuple(f"sec{n:06d}" for n in range(secrets)))
+    state = host.exclusion_state(RUN)
+    assert classify_own_id("fresh_live_r9", exclusion=state, final_ids=frozenset()) is None
+    record = fx.synthetic_record(4, 0, intent_id="fresh_live_r4")
+    assert not ic.reproject(record, state).redacted
+    # Paired deny: the same fresh ID is excluded once it carries a registered value.
+    if secrets:
+        assert classify_own_id("fresh_sec000000_r9", exclusion=state,
+                               final_ids=frozenset()) is RejectionCode.ID_EXCLUDED
 
 
 def _xss_store(store: AuthContextStore, context_id: str, run_id: str = RUN) -> None:
@@ -952,8 +1186,11 @@ def test_t1_7_rejection_table_and_allow_control():
         fx.private_record(round_index=5, entry_seq=2, intent_id="r5_private",
                           worker_run_id="w-doc"),
     )
+    # Design 4.1: a tool error alone no longer makes a producer NOT_CLEAN; a stop other than
+    # completed does.
     not_clean_summary = replace(fx.R3_SUMMARY, intent_id="r5_failed", round_index=5,
-                                worker_run_id="w-5fail", tool_error_count=1)
+                                worker_run_id="w-5fail", tool_error_count=1,
+                                stop_reason=StopReason.MAX_TOOL_CALLS)
     failed = ic.build_record(
         root_run_id=RUN, round_index=5, entry_seq=3, attempt=1,
         task=fx._task("r5_failed", "f", fx.SEARCH), summary=not_clean_summary,
@@ -1062,6 +1299,7 @@ def test_t1_9_legacy_bytes_unchanged():
 def test_t1_10_no_policy_means_no_outcome_and_no_blocker_anywhere():
     summary = replace(
         fx.R3_SUMMARY, findings=(fx.R1_SCAN_FINDING,), tool_activities=(
+            ToolActivitySummary("call_4", "http_request", ToolStatus.OK),
             ToolActivitySummary("c1", "http_request", ToolStatus.BLOCKED),
             ToolActivitySummary("c2", "ghost_tool", ToolStatus.UNKNOWN_TOOL)))
     vulns = [fx.vulnerability("r3_recon_notices", "w-77aa", fx.R1_SCAN_FINDING,
@@ -1301,14 +1539,21 @@ def test_t1_15_flag_exists_and_only_the_enabling_branch_reaches_the_parsers():
     assert RunConstraints().context_mode == CONTEXT_MODE_LEGACY
     import subprocess
 
-    def changed(path: str) -> list[str]:
+    def changed(path: str, *revs: str) -> list[str]:
         out = subprocess.run(
-            ["git", "diff", "-U0", fx.BASE_COMMIT, "--", path],
+            ["git", "diff", "-U0", *(revs or (fx.BASE_COMMIT,)), "--", path],
             cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
         return [line for line in out if line[:1] in "+-" and line[:3] not in ("+++", "---")]
 
-    assert changed("src/base_harness/run_plan.py") == (
+    # Up to the parent of the run-plan `--context-mode` commit the parser diff is exactly the
+    # enabling branch; that commit (an intentional CLI override, not a parser change of the
+    # lineage work) is pinned by its own hunk, and nothing else has touched run_plan.py since.
+    assert changed("src/base_harness/run_plan.py", fx.BASE_COMMIT, f"{RUN_PLAN_CLI_COMMIT}^") == (
         ["+    CONTEXT_MODES,"] + RUN_PLAN_EXPORT_HUNK + RUN_PLAN_ENABLING_HUNK)
+    assert changed(
+        "src/base_harness/run_plan.py", f"{RUN_PLAN_CLI_COMMIT}^", RUN_PLAN_CLI_COMMIT,
+    ) == RUN_PLAN_CLI_HUNK
+    assert changed("src/base_harness/run_plan.py", RUN_PLAN_CLI_COMMIT) == []
     assert changed("src/base_harness/server/api.py") == API_ENABLING_HUNK
 
 
@@ -1322,6 +1567,37 @@ RUN_PLAN_ENABLING_HUNK = [
     '+        if type(b["context_mode"]) is not str or b["context_mode"] not in CONTEXT_MODES:',
     '+            raise r.fail("$.budgets.context_mode", "must be one of " + ", ".join(CONTEXT_MODES))',  # noqa: E501
     '+        budget["context_mode"] = b["context_mode"]',
+]
+# fabffc6 "feat(run-plan): add --context-mode override to run-plan check/run".
+RUN_PLAN_CLI_COMMIT = "fabffc6ad1758434630e14d467bbb74a7fabd5af"
+RUN_PLAN_CLI_HUNK = [
+    "+    context_mode: str | None = None,",
+    "-    The two keyword arguments are the command-line overrides (`--llm-admission`,",
+    "-    `--pentest-oracle-python`); each replaces the JSON value before validation.",
+    "+    The keyword arguments are the command-line overrides (`--llm-admission`,",
+    "+    `--pentest-oracle-python`, `--context-mode`); each replaces the JSON value before",
+    "+    validation.",
+    "+        context_mode=context_mode,",
+    "+    context_mode: str | None = None,",
+    '-    if "context_mode" in b:',
+    "+    # `--context-mode` replaces the JSON value before validation, like `--llm-admission`.",
+    '+    has_mode, mode_value, mode_path = context_mode is not None, context_mode, "--context-mode"',  # noqa: E501
+    '+    if not has_mode and "context_mode" in b:',
+    '+        # A JSON null is a declared value and is refused below, not read as "absent".',
+    '+        has_mode, mode_value, mode_path = True, b["context_mode"], "$.budgets.context_mode"',
+    "+    if has_mode:",
+    '-        if type(b["context_mode"]) is not str or b["context_mode"] not in CONTEXT_MODES:',
+    '-            raise r.fail("$.budgets.context_mode", "must be one of " + ", ".join(CONTEXT_MODES))',  # noqa: E501
+    '-        budget["context_mode"] = b["context_mode"]',
+    "+        if type(mode_value) is not str or mode_value not in CONTEXT_MODES:",
+    '+            raise r.fail(mode_path, "must be one of " + ", ".join(CONTEXT_MODES))',
+    '+        budget["context_mode"] = mode_value',
+    "+        p.add_argument(",
+    '+            "--context-mode", choices=CONTEXT_MODES, default=None,',
+    '+            help=("플래너·워커 컨텍스트 구성 방식 (JSON budgets.context_mode보다 우선; "',
+    '+                  "생략 시 JSON 값 또는 legacy; 환경 변수 없음)"),',
+    "+        )",
+    "+            context_mode=args.context_mode,",
 ]
 API_ENABLING_HUNK = [
     "+    CONTEXT_MODES,",

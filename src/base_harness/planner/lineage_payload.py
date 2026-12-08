@@ -385,7 +385,7 @@ def _lineage_unresolved(
         total += 1
         if (
             type(work_id) is not str or not INTENT_ID.match(work_id)
-            or exclusion.excluded(work_id) or len(pairs) >= MAX_OPEN_REQUIRED_WORK
+            or exclusion.excluded_identifier(work_id) or len(pairs) >= MAX_OPEN_REQUIRED_WORK
         ):
             omitted += 1
             continue
@@ -635,6 +635,33 @@ def splice_lineage_segment(
     return out
 
 
+def _scrub_prior_decisions(
+    payload: dict[str, Any], round_input: LineageRoundInput,
+) -> dict[str, Any]:
+    """Drop from the copied legacy `prior_decisions[].intent_ids` every ID the current exclusion
+    state excludes or whose record is a tombstone, so an ID fingerprinted after it was accepted
+    leaves the planner input with its ledger card (review: independent egress defect).
+
+    `payload` is the splice output, which owns its copies; an untouched payload is returned
+    unchanged, so the wire bytes of a run without exclusions do not move."""
+    decisions = payload.get("prior_decisions")
+    if not isinstance(decisions, list):
+        return payload
+    exclusion = round_input.exclusion
+    tombstoned = frozenset(
+        record.intent_id for record in round_input.snapshot.records if record.redacted
+    )
+    for decision in decisions:
+        if not isinstance(decision, dict) or not isinstance(decision.get("intent_ids"), list):
+            continue
+        decision["intent_ids"] = [
+            item for item in decision["intent_ids"]
+            if type(item) is str and item not in tombstoned
+            and not exclusion.excluded_identifier(item)
+        ]
+    return payload
+
+
 class LineagePayloadBuilder:
     """The production `PayloadBuilder` (`protocols.PayloadBuilder`, slice B).
 
@@ -667,7 +694,7 @@ class LineagePayloadBuilder:
         )
         segment = _segment(verified, open_required_work, decide=decide,
                            guidance=self.guidance_text)
-        return splice_lineage_segment(legacy_payload, segment)
+        return _scrub_prior_decisions(splice_lineage_segment(legacy_payload, segment), verified)
 
     def decide_payload(
         self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,

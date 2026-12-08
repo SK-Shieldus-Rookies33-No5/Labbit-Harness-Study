@@ -562,10 +562,14 @@ class IntentContextRecord:
             self.intent_id, self.profile_id, self.worker_run_id,
         ):
             _fail("record and card disagree on intent_id, profile_id or worker_run_id")
-        if card.clean != (self.visibility is Visibility.SHAREABLE):
-            _fail("clean is true exactly for a SHAREABLE record")
-        if self.visibility is Visibility.SHAREABLE and self.error_code:
-            _fail("a SHAREABLE record has no error code")
+        # Design 4.1: clean is the quality signal and implies SHAREABLE; a SHAREABLE record may
+        # have had errored tool calls (error_code tool_errors) but never ended in error.
+        if card.clean and self.visibility is not Visibility.SHAREABLE:
+            _fail("a clean record is SHAREABLE")
+        if card.clean and self.error_code:
+            _fail("a clean record has no error code")
+        if self.visibility is Visibility.SHAREABLE and self.error_code not in ("", "tool_errors"):
+            _fail("a SHAREABLE record has no error code but tool_errors")
         if (
             self.visibility is not Visibility.PRIVATE_DOCUMENT
             and self.profile_id not in SHARING_PROFILES
@@ -898,6 +902,23 @@ class ExclusionState:
             return True
         return self._probe(value) is not False
 
+    def excluded_identifier(self, value: str) -> bool:
+        """`excluded` for a closed-grammar identifier (design 2.3): a value that fully matches
+        SAFE_TOKEN is excluded by an ever-registered context ID, a ctx-N handle or a probe that
+        answers True; an unknown (None) probe answer does not exclude it. Any other value is
+        free text and gets the strict `excluded` rule, which fails closed on None."""
+        if type(value) is not str:
+            raise LineageContractError("excluded_identifier() takes a str")
+        if not value:
+            return False
+        if not SAFE_TOKEN.fullmatch(value):
+            return self.excluded(value)
+        if any(context_id in value for context_id in self.context_ids):
+            return True
+        if _PUBLIC_CONTEXT_HANDLE.search(value):
+            return True
+        return self._probe(value) is True
+
 
 def _check_membership_rows(
     executed: object, skipped: object, *, name: str,
@@ -1154,6 +1175,52 @@ def artifact_clean(artifact: WorkerExecutionArtifact | None) -> bool:
         and artifact.summary.stop_reason is StopReason.COMPLETED
         and not artifact.summary.error
         and not artifact.summary.tool_error_count
+    )
+
+
+def artifact_disclosable(
+    artifact: WorkerExecutionArtifact | None, summary: IntentExecutionSummary,
+) -> bool:
+    """Disclosure eligibility of a public record (design 4.1): what `artifact_clean` and
+    `_summary_clean` require except zero tool errors, plus at least one observed successful
+    tool call when the worker made any.
+
+    `clean` stays the quality signal; this decides SHAREABLE versus NOT_CLEAN. A worker view
+    carries no prose, so a refused call does not make the producer's recorded pointers less
+    valid, while a worker whose calls all failed or were refused has nothing to share. A
+    completed worker with no tool activity at all (analysis or synthesis) stays disclosable,
+    but only when every count affirmatively says zero: an empty activity tuple next to a
+    nonzero call or error count is missing evidence, not proof of a call-free worker."""
+    return bool(
+        artifact
+        and artifact.result.stop_reason is StopReason.COMPLETED
+        and artifact.result.final_text.strip()
+        and not artifact.result.error
+        and artifact.summary is not None
+        and artifact.summary.stop_reason is StopReason.COMPLETED
+        and not artifact.summary.error
+        and summary.stop_reason is StopReason.COMPLETED
+        and not summary.error
+        and (
+            _affirmatively_tool_free(artifact, summary)
+            or any(activity.status is ToolStatus.OK for activity in summary.tool_activities)
+        )
+    )
+
+
+def _affirmatively_tool_free(
+    artifact: WorkerExecutionArtifact, summary: IntentExecutionSummary,
+) -> bool:
+    """The zero-tool exception of `artifact_disclosable`: every call count the sources carry is
+    zero and no activity row was recorded. Called only after `artifact.summary` is checked."""
+    own = artifact.summary
+    return (
+        own is not None
+        and artifact.result.tool_calls == 0
+        and own.tool_calls == 0
+        and summary.tool_calls == 0
+        and summary.tool_error_count == 0
+        and not summary.tool_activities
     )
 
 
@@ -1494,8 +1561,12 @@ def build_record(
     if is_private_task(task):
         raise LineageContractError("a private task is built by build_private_record")
     _check_sources(round_index=round_index, task=task, summary=summary, artifact=artifact)
-    clean = artifact_clean(artifact) and _summary_clean(summary)
-    visibility = Visibility.SHAREABLE if clean else Visibility.NOT_CLEAN
+    # clean (quality: completed with zero errored calls) implies disclosable, except for a worker
+    # whose calls all failed or were refused (none OK), which is neither; so clean is the
+    # conjunction of both rules. A worker whose every call count is zero is both.
+    disclosable = artifact_disclosable(artifact, summary)
+    clean = disclosable and artifact_clean(artifact) and _summary_clean(summary)
+    visibility = Visibility.SHAREABLE if disclosable else Visibility.NOT_CLEAN
     worker = summary.worker_run_id
     worker_ok = isinstance(worker, str) and bool(SAFE_TOKEN.match(worker))
     worker_value = worker if worker_ok else ""
@@ -1620,7 +1691,7 @@ def classify_own_id(
         return RejectionCode.ID_MALFORMED
     if not isinstance(exclusion, ExclusionState):
         raise LineageFault(SnapshotFault.EXCLUSION)
-    if exclusion.excluded(intent_id):
+    if exclusion.excluded_identifier(intent_id):
         return RejectionCode.ID_EXCLUDED
     if intent_id in final_ids:
         return RejectionCode.ID_FINAL
@@ -1680,10 +1751,11 @@ def reproject(record: IntentContextRecord, exclusion: ExclusionState) -> IntentC
     if record.redacted:
         return record
     excluded = exclusion.excluded
+    excluded_id = exclusion.excluded_identifier
     if (
-        excluded(record.intent_id)
-        or (record.profile_id != OTHER and excluded(record.profile_id))
-        or (record.worker_run_id and excluded(record.worker_run_id))
+        excluded_id(record.intent_id)
+        or (record.profile_id != OTHER and excluded_id(record.profile_id))
+        or (record.worker_run_id and excluded_id(record.worker_run_id))
     ):
         return tombstone(record)
     card = record.card
@@ -1722,13 +1794,13 @@ def reproject(record: IntentContextRecord, exclusion: ExclusionState) -> IntentC
     omitted = {item.reference_kind: item.count for item in record.pointers_omitted}
     pointers: list[OwnedPointer] = []
     for pointer in record.pointers:
-        if excluded(pointer.reference_id) or excluded(pointer.owner_worker_run_id):
+        if excluded_id(pointer.reference_id) or excluded_id(pointer.owner_worker_run_id):
             omitted[pointer.reference_kind] += 1
         else:
             pointers.append(pointer)
-    discovery_ids = tuple(item for item in card.discovery_ids if not excluded(item))
-    edges = tuple(edge for edge in record.edges if not excluded(edge.target_id))
-    parents = tuple(edge for edge in card.parents if not excluded(edge.target_id))
+    discovery_ids = tuple(item for item in card.discovery_ids if not excluded_id(item))
+    edges = tuple(edge for edge in record.edges if not excluded_id(edge.target_id))
+    parents = tuple(edge for edge in card.parents if not excluded_id(edge.target_id))
     parents_omitted = card.parents_omitted + len(card.parents) - len(parents)
     detail, detail_omitted = record.detail_text, record.detail_omitted_bytes
     if excluded(detail):
@@ -2104,7 +2176,7 @@ def disclose_prior_intent(
     sid = snapshot.snapshot_id
     if not isinstance(producer_intent_id, str) or not INTENT_ID.match(producer_intent_id):
         return _reject("", sid, RejectionCode.MALFORMED)
-    if verified.exclusion.excluded(PRIOR_INTENT_LABEL_PREFIX + producer_intent_id):
+    if verified.exclusion.excluded_identifier(PRIOR_INTENT_LABEL_PREFIX + producer_intent_id):
         return _reject(producer_intent_id, sid, RejectionCode.PRODUCER_REDACTED)
     attempts = [record for record in snapshot.records if record.intent_id == producer_intent_id]
     if not attempts:

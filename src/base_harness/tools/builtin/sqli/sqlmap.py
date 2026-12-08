@@ -29,10 +29,10 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
-from base_harness.redaction import binds_recorded_context, is_sensitive_name
+from base_harness.redaction import binds_recorded_context, harvest_record_secrets, is_sensitive_name
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.refusal import (
     INPUT_REJECTION_STATUSES,
@@ -132,9 +132,6 @@ def sqlmap_scan_tool(
         return resolved
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        # The gateway may send traffic even if the HAR is absent or unparsable.
-        # Sanitized artifacts cannot attest every raw credential-bearing request.
-        store.mark_run_secret_coverage_incomplete(context.run_id)
         # The executor already resolved the call before the policy guard saw it; resolving
         # again is idempotent and refuses a URL or method that differs from the baseline.
         arguments = resolve(arguments, context)
@@ -165,16 +162,51 @@ def sqlmap_scan_tool(
                 )
             )
 
-        result = _run_scan(
-            scan_arguments,
-            context,
-            executable=executable,
-            directory=directory,
-            request_limit=request_limit,
-            scan_timeout_s=timeout_s,
-            control_allowed=control_allowed,
-        )
-        records = _import_har(result.har, store, context, result.techniques)
+        # Once the scan reaches the gateway it may forward traffic even if the HAR ends up
+        # absent or unparsable. Run-secret coverage stays complete only when the raw HAR
+        # attested every forwarded request and its secrets were registered; every other path
+        # after launch, an exception included, marks the coverage incomplete. A failure before
+        # launch (a missing executable) sent nothing and leaves the coverage as it was.
+        launched = attested = registered = False
+
+        def on_launch() -> None:
+            nonlocal launched
+            launched = True
+
+        def on_raw_secrets(secrets: tuple[str, ...]) -> None:
+            # Called before the raw HAR is sanitized or any artifact is written, so a later
+            # failure still leaves every harvested credential excluded.
+            nonlocal registered
+            if secrets:
+                store.register_run_secrets(context.run_id, *secrets)
+            registered = True
+
+        try:
+            result = _run_scan(
+                scan_arguments,
+                context,
+                executable=executable,
+                directory=directory,
+                request_limit=request_limit,
+                scan_timeout_s=timeout_s,
+                control_allowed=control_allowed,
+                on_launch=on_launch,
+                on_raw_secrets=on_raw_secrets,
+            )
+            # A scan that returned a result ran, whether or not it reported its launch.
+            launched = True
+            if result.raw_secrets is not None:
+                if not registered:
+                    on_raw_secrets(result.raw_secrets)
+                attested = True
+            records = _import_har(
+                result.har, store, context, result.techniques,
+                provenance="pre_attested" if attested else "sanitized",
+                primary_index=result.primary_index,
+            )
+        finally:
+            if launched and not attested:
+                store.mark_run_secret_coverage_incomplete(context.run_id)
         # Every value the auth context injected is a secret of the finding as well, whatever
         # its header is named: an opaque header may carry the credential.
         supplied = arguments.get("headers", {})
@@ -468,6 +500,8 @@ class _ScanResult:
         version: str,
         directory: Path,
         manifest_sha256: str = "",
+        raw_secrets: tuple[str, ...] | None = None,
+        primary_index: int | None = None,
     ) -> None:
         self.report = report
         self.console = console
@@ -483,6 +517,11 @@ class _ScanResult:
         self.directory = directory
         # SHA-256 of the manifest.json bytes as written: the per-call artifact digest.
         self.manifest_sha256 = manifest_sha256
+        # Secrets harvested from the raw (unsanitized) HAR when it attests every request the
+        # gateway forwarded; None when it cannot (absent, unparsable, short, or a timeout).
+        self.raw_secrets = raw_secrets
+        # The HAR entry the report payload names, matched on the raw HAR before masking.
+        self.primary_index = primary_index
 
 
 def _ascii_url(url: str) -> str:
@@ -510,7 +549,16 @@ def _run_scan(
     request_limit: int,
     scan_timeout_s: float,
     control_allowed: Callable[[], bool] | None = None,
+    on_launch: Callable[[], None] | None = None,
+    on_raw_secrets: Callable[[tuple[str, ...]], None] | None = None,
 ) -> _ScanResult:
+    """Run sqlmap behind the bounded gateway and write the sanitized artifacts.
+
+    `on_launch` is called once the gateway has opened (its socket bound and serving), the
+    first point at which traffic becomes possible; a failure before that (a missing executable,
+    a gateway that could not bind) sent nothing. `on_raw_secrets` receives the attested raw-HAR
+    secrets before the HAR is sanitized or any traffic artifact is written; it is not called
+    when the HAR cannot attest the scan (`raw_secrets` is then None)."""
     arguments = {**arguments, "url": _ascii_url(arguments["url"])}
     parts = urlsplit(arguments["url"])
     _validate_arguments(arguments, parts)
@@ -545,6 +593,8 @@ def _run_scan(
             arguments.get("ca_bundle", ""),
             path_segment_index=segment_index,
         ) as gateway:
+            if on_launch is not None:
+                on_launch()
             raw_request = _raw_request(arguments, authority=gateway.authority)
             _validate_raw_request_scope(raw_request, parts, gateway.authority, segment_index)
             request_path.write_bytes(raw_request)
@@ -609,12 +659,25 @@ def _run_scan(
         raw_traffic = _read_text(raw_traffic_path)
         raw_report = _read_json(raw_report_path)
         raw_har = _read_json(raw_har_path)
+        # Before sanitizing: _sanitize_har masks the raw HAR in place.
+        raw_secrets = _attest_raw_har(raw_har, context, request_count, timed_out)
+        if raw_secrets is not None and on_raw_secrets is not None:
+            on_raw_secrets(raw_secrets)
         secrets.extend(_artifact_secrets(raw_har, raw_traffic))
+        # Form-only credentials too, even when another entry keeps the HAR unattested.
+        secrets.extend(
+            value for value in _har_form_secrets(_har_entry_list(raw_har)) if len(value) >= 4
+        )
+        # Body-only credentials (form or JSON text, a base64 body as sent), likewise.
+        secrets.extend(_har_body_secrets(raw_har, context))
+        # The report payload names its HAR entry on the raw values: the masking below may
+        # rewrite the very credential the payload carries, in the HAR and the report alike.
+        primary_index = _raw_primary_har_index(raw_har, raw_report)
         console = _redact_text(raw_console, secrets)
         traffic = _redact_traffic(raw_traffic, secrets)
         report = _redact_json(raw_report, secrets) if raw_report is not None else None
         har = (
-            _redact_json(_sanitize_har(_canonicalize_har(raw_har, parts)), secrets)
+            _redact_json(_sanitize_har(_canonicalize_har(raw_har, parts), secrets), secrets)
             if raw_har is not None
             else None
         )
@@ -677,7 +740,229 @@ def _run_scan(
         version=version,
         directory=directory,
         manifest_sha256=manifest_sha256,
+        raw_secrets=raw_secrets,
+        primary_index=primary_index,
     )
+
+
+def _attest_raw_har(
+    raw_har: dict[str, Any] | None,
+    context: ToolContext,
+    request_count: int,
+    timed_out: bool,
+) -> tuple[str, ...] | None:
+    """Harvest the run secrets of the raw HAR, or None when it cannot attest the traffic.
+
+    The HAR attests the scan only when it was read whole after a scan that did not time out,
+    holds at least one entry per request the gateway forwarded, and every entry is a complete
+    exchange (`_attestable_entry`). Records are built exactly as `_import_har` builds them,
+    from the unsanitized entries; the structured HAR fields the artifact sanitizer recognizes
+    (cookie arrays, credential headers) and sensitive form parameters are harvested too."""
+    if timed_out or raw_har is None:
+        return None
+    log = raw_har.get("log")
+    entries = log.get("entries") if isinstance(log, dict) else None
+    if (
+        not isinstance(entries, list)
+        or request_count > len(entries)
+        or not all(_attestable_entry(entry) for entry in entries)
+    ):
+        return None
+    try:
+        found = [
+            *harvest_record_secrets(_har_records(raw_har, context, []), min_length=4),
+            *_artifact_secrets(raw_har, ""),
+            *_har_form_secrets(entries),
+        ]
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError):
+        return None
+    unique = dict.fromkeys(value for value in found if len(value) >= 4 and value != _MASK)
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def _attestable_entry(entry: Any) -> bool:
+    """Whether a raw HAR entry is a complete exchange whose credential-bearing data is whole.
+
+    Both sides must be present (a request with its method and URL, a response with an integer
+    status), no request or response body may be marked truncated, and no plain text may hold
+    a U+FFFD replacement character (nor base64 fail to decode): the bytes behind a lossy
+    decode cannot be harvested, so their absence of secrets is not attested."""
+    if not isinstance(entry, dict):
+        return False
+    request, response = entry.get("request"), entry.get("response")
+    if not isinstance(request, dict) or not isinstance(response, dict):
+        return False
+    method, url = request.get("method"), request.get("url")
+    if not (isinstance(method, str) and method and isinstance(url, str) and url):
+        return False
+    if "\ufffd" in url:
+        return False
+    status = response.get("status")
+    if type(status) is not int or status <= 0:
+        return False
+    fields: list[dict[str, Any]] = []
+    for section in (request, response):
+        headers = section.get("headers", [])
+        if not isinstance(headers, list) or not all(isinstance(h, dict) for h in headers):
+            return False
+        cookies = section.get("cookies", [])
+        if not isinstance(cookies, list) or not all(isinstance(c, dict) for c in cookies):
+            return False
+        fields.extend((*headers, *cookies))
+    post = request.get("postData", {})
+    if not isinstance(post, dict) or post.get("truncated") is True:
+        return False
+    params = post.get("params", [])
+    if not isinstance(params, list) or not all(isinstance(p, dict) for p in params):
+        return False
+    fields.extend(params)
+    # A credential-bearing structured field (header, cookie, form parameter) that holds U+FFFD
+    # lost bytes before it was written: the harvested value would not be the one sent.
+    if any(
+        "\ufffd" in str(field.get(key, "")) for field in fields for key in ("name", "value")
+    ):
+        return False
+    if not _whole_text(post.get("text", ""), post.get("encoding")):
+        return False
+    if post.get("encoding") == "base64" and _utf8_base64(post.get("text", "")) is None:
+        # The request body is harvested as decoded text; bytes that are not UTF-8 would be
+        # replaced, so the secrets they carry could not be attested.
+        return False
+    content = response.get("content")
+    if not isinstance(content, dict) or content.get("truncated") is True:
+        return False
+    return _whole_text(content.get("text", ""), content.get("encoding"))
+
+
+def _whole_text(text: Any, encoding: Any) -> bool:
+    """A HAR text field that holds its bytes losslessly.
+
+    sqlmap base64-encodes a body that is not UTF-8 instead of decoding it lossily, so valid
+    base64 is whole (its ASCII credential bytes survive the import's decode); plain text that
+    already holds U+FFFD lost bytes before it was written."""
+    if not isinstance(text, str):
+        return False
+    if encoding == "base64":
+        try:
+            base64.b64decode(text, validate=True)
+        except (ValueError, TypeError):
+            return False
+        return True
+    return encoding in (None, "") and "\ufffd" not in text
+
+
+def _utf8_base64(text: Any) -> str | None:
+    """The UTF-8 text a base64 HAR field encodes, or None when it is not valid base64 of
+    UTF-8 bytes."""
+    try:
+        return base64.b64decode(str(text), validate=True).decode("utf-8")
+    except (ValueError, TypeError):  # binascii.Error and UnicodeDecodeError are ValueErrors
+        return None
+
+
+def _request_body_text(post: Any) -> str:
+    """The text of a HAR request body, a base64 body decoded as sqlmap sent it.
+
+    The raw HAR only attests a base64 request body that decodes to UTF-8 (`_attestable_entry`),
+    so the harvester reads the same form bytes whichever representation the HAR chose. Bytes
+    that do not decode are replaced (an unattested HAR's sanitized import keeps a record)."""
+    if not isinstance(post, dict):
+        return ""
+    text = str(post.get("text", ""))
+    if post.get("encoding") != "base64":
+        return text
+    try:
+        return base64.b64decode(text, validate=True).decode("utf-8", errors="replace")
+    except (ValueError, TypeError):
+        return text
+
+
+def _har_body_secrets(raw_har: Any, context: ToolContext) -> list[str]:
+    """Credentials the raw HAR carries in its bodies, URL and headers, for artifact masking.
+
+    Harvested per entry exactly as `_attest_raw_har` harvests them, so a malformed entry
+    drops only its own values, and an unattested HAR still masks what the others carry. A
+    value is masked even when a technique payload of the report carries it: the payload is
+    matched to its HAR entry on the raw HAR (`_raw_primary_har_index`), before masking."""
+    found: list[str] = []
+    for entry in _har_entry_list(raw_har):
+        try:
+            lenient = {"log": {"entries": [_lenient_request_entry(entry)]}}
+            records = _har_records(lenient, context, [])
+            found.extend(harvest_record_secrets(records, min_length=4))
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError, UnicodeError):
+            continue
+    return [value for value in dict.fromkeys(found) if value != _MASK]
+
+
+# Only the ASCII whitespace a MIME line break inserts: Unicode `str.split()` would also drop
+# U+00A0 and other non-ASCII spaces, which no base64 encoder writes.
+_ASCII_WHITESPACE = {9: None, 10: None, 13: None, 32: None}
+
+
+def _lenient_utf8_base64(text: object) -> str | None:
+    """The UTF-8 text a base64 HAR field encodes once ASCII whitespace (MIME line breaks)
+    is removed, or None when it is not a string, not valid base64, or not UTF-8 bytes.
+
+    For masking only, and the single decoder of it: the harvest reads exactly the text this
+    returns, and an entry whose request body it cannot read has its response withheld
+    (`_sanitize_har`). Attestation stays strict (`_attestable_entry`), so a wrapped body
+    still leaves the HAR unattested."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return base64.b64decode(text.translate(_ASCII_WHITESPACE), validate=True).decode("utf-8")
+    except ValueError:  # binascii.Error and UnicodeDecodeError are ValueErrors
+        return None
+
+
+def _lenient_request_entry(entry: Any) -> Any:
+    """A copy of a raw HAR entry whose base64 request body is re-encoded from the text
+    `_lenient_utf8_base64` reads, so the masking harvest reads the form a MIME-wrapped body
+    carries. Anything else as is (a body it cannot read gets its response withheld)."""
+    request = entry.get("request") if isinstance(entry, dict) else None
+    post = request.get("postData") if isinstance(request, dict) else None
+    if not isinstance(post, dict) or post.get("encoding") != "base64":
+        return entry
+    decoded = _lenient_utf8_base64(post.get("text", ""))
+    if decoded is None:
+        return entry
+    post = {**post, "text": base64.b64encode(decoded.encode("utf-8")).decode("ascii")}
+    return {**entry, "request": {**request, "postData": post}}
+
+
+def _har_entry_list(har: Any) -> list[Any]:
+    log = har.get("log") if isinstance(har, dict) else None
+    entries = log.get("entries") if isinstance(log, dict) else None
+    return entries if isinstance(entries, list) else []
+
+
+def _sensitive_form_param(param: Any) -> bool:
+    if not isinstance(param, dict):
+        return False
+    name = str(param.get("name", ""))
+    return bool(_SENSITIVE_NAME.search(name) or is_sensitive_name(name))
+
+
+def _form_params(entry: Any) -> list[Any]:
+    request = entry.get("request") if isinstance(entry, dict) else None
+    post = request.get("postData") if isinstance(request, dict) else None
+    params = post.get("params") if isinstance(post, dict) else None
+    return params if isinstance(params, list) else []
+
+
+def _har_form_secrets(entries: list[Any]) -> list[str]:
+    """Sensitive form values given only as HAR `postData.params` (not in `postData.text`).
+
+    Tolerates a malformed HAR: the artifact masking list is built from it even when it
+    cannot attest the scan."""
+    found: list[str] = []
+    for entry in entries:
+        for param in _form_params(entry):
+            value = param.get("value") if isinstance(param, dict) else None
+            if isinstance(value, str) and value and _sensitive_form_param(param):
+                found.append(value)
+    return found
 
 
 def _control_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
@@ -1187,7 +1472,11 @@ class _BoundedGateway:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     def __enter__(self) -> _BoundedGateway:
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            self._server.server_close()  # the with block never runs __exit__ for us
+            raise
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -1578,7 +1867,7 @@ def _redact_traffic(text: str, secrets: list[str]) -> str:
     return text
 
 
-def _sanitize_har(har: dict[str, Any]) -> dict[str, Any]:
+def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
     for entry in har.get("log", {}).get("entries", []):
         for section in (entry.get("request", {}), entry.get("response", {})):
             for header in section.get("headers", []):
@@ -1594,7 +1883,48 @@ def _sanitize_har(har: dict[str, Any]) -> dict[str, Any]:
             cookie["value"] = _MASK
         for cookie in entry.get("response", {}).get("cookies", []):
             cookie["value"] = _MASK
+        for param in _form_params(entry):
+            if _sensitive_form_param(param):
+                param["value"] = _MASK
+        post = entry.get("request", {}).get("postData")
+        content = entry.get("response", {}).get("content")
+        # A request body the masking decoder cannot read as UTF-8 text gave the masking list
+        # nothing (or only what a lossy decode kept): an echo of it in the response could not
+        # be redacted, so the response body is withheld too.
+        opaque = (
+            isinstance(post, dict)
+            and post.get("encoding") == "base64"
+            and _lenient_utf8_base64(post.get("text", "")) is None
+        )
+        for body in (post, content):
+            if isinstance(body, dict) and body.get("encoding") == "base64":
+                _unwrap_base64_body(body)
+        if opaque and isinstance(content, dict):
+            _withhold_body(content)
     return har
+
+
+def _unwrap_base64_body(body: dict[str, Any]) -> None:
+    """Leave no credential recoverable from a base64 HAR body (request or response).
+
+    A UTF-8 body is stored as its text, so the artifact redaction that follows reaches the
+    credentials inside it. Any other body is withheld and marked truncated: bytes that are
+    not UTF-8 may carry a credential in another encoding (UTF-16, latin-1, compressed) that
+    masking its UTF-8 bytes would miss, and a body that is not valid base64 could still be
+    read by a lenient decoder."""
+    decoded = _utf8_base64(body.get("text", ""))
+    if decoded is None:
+        _withhold_body(body)
+        return
+    body["text"] = decoded
+    body.pop("encoding")
+
+
+def _withhold_body(body: dict[str, Any]) -> None:
+    """Replace a HAR body's text by the mask and mark it truncated (incomplete, not empty)."""
+    body["text"] = _MASK
+    body.pop("encoding", None)
+    body["truncated"] = True
 
 
 def _canonicalize_har(har: dict[str, Any], parts: Any) -> dict[str, Any]:
@@ -1655,10 +1985,31 @@ def _import_har(
     store: TransactionStore,
     context: ToolContext,
     techniques: list[dict[str, Any]],
+    *,
+    provenance: Literal["sanitized", "pre_attested"] = "sanitized",
+    primary_index: int | None = None,
+) -> list[dict[str, Any]]:
+    """Add the sanitized HAR records; "pre_attested" once the raw HAR's secrets are registered.
+
+    `primary_index` is the entry the report payload names, matched on the raw HAR; without
+    it the entry is matched on `har` itself."""
+    records = _har_records(har, context, techniques, primary_index=primary_index)
+    for record in records:
+        store.add(context.run_id, record, secret_capture_provenance=provenance)
+    return records
+
+
+def _har_records(
+    har: dict[str, Any] | None,
+    context: ToolContext,
+    techniques: list[dict[str, Any]],
+    *,
+    primary_index: int | None = None,
 ) -> list[dict[str, Any]]:
     records = []
     entries = (har or {}).get("log", {}).get("entries", [])
-    primary_index = _primary_har_index(entries, techniques)
+    if primary_index is None:
+        primary_index = _primary_har_index(entries, techniques)
     for index, entry in enumerate(entries, start=1):
         request = entry.get("request", {})
         response = entry.get("response")
@@ -1695,7 +2046,7 @@ def _import_har(
                 ],
                 "body": {
                     "state": "captured",
-                    "text": str(request.get("postData", {}).get("text", "")),
+                    "text": _request_body_text(request.get("postData", {})),
                     "truncated": False,
                 },
             },
@@ -1722,7 +2073,6 @@ def _import_har(
                 "timeout": False,
             },
         }
-        store.add(context.run_id, record, secret_capture_provenance="sanitized")
         records.append(record)
     return records
 
@@ -1735,11 +2085,23 @@ def _primary_har_index(entries: list[dict[str, Any]], techniques: list[dict[str,
             haystack = unquote_plus(
                 str(request.get("url", ""))
                 + "\n"
-                + str(request.get("postData", {}).get("text", ""))
+                + _request_body_text(request.get("postData", {}))
             )
             if payload in haystack:
                 return index
     return 1
+
+
+def _raw_primary_har_index(raw_har: Any, raw_report: Any) -> int | None:
+    """The HAR entry the raw report's first technique payload names, matched before any
+    masking; None when the raw HAR or report is malformed (the import then matches on the
+    sanitized HAR, as it always did)."""
+    if raw_har is None:
+        return None
+    try:
+        return _primary_har_index(_har_entry_list(raw_har), _techniques(raw_report))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
 
 
 def _header_pairs(headers: Any) -> list[dict[str, str]]:

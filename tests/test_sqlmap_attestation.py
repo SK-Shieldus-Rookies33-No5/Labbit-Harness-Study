@@ -18,8 +18,10 @@ import and verdict code into a real TransactionStore. No scanner process, no net
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import socket
 import sqlite3
 from dataclasses import replace
 from functools import partial
@@ -45,8 +47,15 @@ from base_harness.run_plan import load_experiment, run_experiment
 from base_harness.server.api import _serialize_result
 from base_harness.settlement import specialist_proof_accepted
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.builtin.sqli import sqlmap as sqlmap_module
+from base_harness.tools.builtin.sqli.sqlmap import (
+    _attest_raw_har,
+    _attestable_entry,
+    _import_har,
+    _ScanResult,
+    sqlmap_scan_tool,
+)
 from base_harness.tools.builtin.sqli.sqlmap import _finding as sqlmap_finding
-from base_harness.tools.builtin.sqli.sqlmap import _import_har, _ScanResult
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import TrafficStore
 from base_harness.types import (
@@ -762,3 +771,750 @@ def test_engine_worker_trusts_exactly_the_private_scan_spec_it_dispatches(
     assert set(trusted) == {TOOL} and trusted[TOOL] is served and served.name == TOOL
     # The attestation is bound to the engine run that accepts it.
     assert host_run == outcome.run_id != ""
+
+
+
+# ------------------------------------------------------------ raw HAR run-secret attestation
+#
+# Contract (design §2.2(b), acceptance P0-8 / P0-9), owned by sqlmap.py's handler: a scan whose
+# raw (unsanitized) HAR accounts for every request the gateway forwarded registers the secrets
+# harvested from that raw HAR and imports its sanitized records as "pre_attested", so the
+# run-secret index stays complete. Any other path that could have sent traffic (HAR missing or
+# unparsable, a timeout, fewer entries than forwarded requests, an exception) marks the run's
+# coverage incomplete exactly once. A call refused before anything is launched sends nothing
+# and marks nothing. Observable failure: an incomplete index makes every later lineage ID
+# unadmissible (the planner stalls); a wrongly complete one lets a raw cookie value leak
+# into a planner-visible identifier.
+
+RAW_RUN = "raw-har-run"
+RAW_COOKIE = "raw-cookie-value-5678"
+RAW_BEARER = "raw-bearer-token-1234"
+RESPONSE_COOKIE = "response-cookie-array-9012"
+FORM_PASSWORD = "form-params-password-3456"
+RAW_ARGS = {
+    "url": "http://127.0.0.1:9/login",
+    "method": "POST",
+    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+    "body": "user=foo&password=bar",
+    "parameter": "password",
+    "technique": "boolean",
+    "level": 1,
+    "max_requests": 10,
+}
+_RAW_SCANNER = r'''
+import json, socket, sys, time
+from urllib.parse import urlsplit
+MODE = __MODE__
+PAYLOAD = "example-prefix-__FORM_PASSWORD__-suffix"
+def option(prefix):
+    return next(value.split("=", 1)[1] for value in sys.argv if value.startswith(prefix))
+request = open(sys.argv[sys.argv.index("-r") + 1]).read()
+authority = next(line.split(":", 1)[1].strip()
+                 for line in request.splitlines() if line.lower().startswith("host:"))
+gateway = urlsplit("//" + authority)
+for _ in range(3):
+    with socket.create_connection((gateway.hostname, gateway.port)) as connection:
+        connection.sendall(b"POST /login HTTP/1.1\r\nHost: " + authority.encode()
+                           + b"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        connection.recv(1024)
+entries = [{
+    "startedDateTime": f"2026-01-01T00:00:0{index}Z", "time": 2,
+    "request": {"method": "POST", "url": "http://127.0.0.1:9/login", "httpVersion": "HTTP/1.1",
+                "headers": [{"name": "Authorization", "value": "Bearer __BEARER__"}],
+                "postData": {"text": "user=foo&password=bar"}},
+    "response": {"status": 200, "statusText": "OK", "httpVersion": "HTTP/1.1",
+                 "headers": [{"name": "Set-Cookie", "value": "session=__COOKIE__; Secure"}],
+                 "content": {"text": "welcome"}},
+} for index in range(2 if MODE == "short" else 3)]
+if MODE == "empty":
+    entries[1] = {}
+elif MODE == "truncated":
+    entries[1]["response"]["content"]["truncated"] = True
+elif MODE.startswith("structured"):
+    entries[1]["response"]["cookies"] = [{"name": "sid", "value": "__RESPONSE_COOKIE__"}]
+    entries[1]["request"]["postData"] = {
+        "text": "", "params": [{"name": "password", "value": "__FORM_PASSWORD__"}]}
+    if MODE == "structured_truncated":  # another entry keeps the HAR from attesting
+        entries[2]["response"]["content"]["truncated"] = True
+elif MODE.startswith("base64_body"):
+    import base64
+    for index, form in ((1, b"user=foo&password=__FORM_PASSWORD__"), (2, b"user=foo&password=bar")):
+        entries[index]["request"]["postData"] = {
+            "encoding": "base64", "text": base64.b64encode(form).decode()}
+    if MODE.startswith("base64_body_truncated"):  # another entry keeps the HAR from attesting
+        entries[0]["response"]["content"]["truncated"] = True
+    if MODE == "base64_body_truncated_payload":  # the confirmed probe carries the password
+        entries[2]["request"]["postData"]["text"] = base64.b64encode(
+            b"user=foo&password=" + PAYLOAD.encode()).decode()
+    elif MODE.startswith("base64_body_truncated_echo"):  # the response echoes the body
+        variant = MODE.rpartition("_")[2]
+        form = b"user=foo&password=__FORM_PASSWORD__"
+        echo = {"binary": b"\xff\xfe" + form,
+                "utf16": b"\xff\xfe" + form.decode().encode("utf-16-le")}.get(variant, form)
+        echoed = base64.b64encode(echo).decode()
+        entries[1]["response"]["content"] = {
+            "encoding": "base64", "text": "!" + echoed if variant == "invalid" else echoed}
+        if variant == "utf16":
+            entries[1]["response"]["content"]["mimeType"] = "text/plain; charset=utf-16"
+    elif MODE in ("base64_body_utf16_plain_echo", "base64_body_nbsp_plain_echo"):
+        # A request the masking decoder cannot read, echoed as plain UTF-8 in the response.
+        form = "user=foo&password=__FORM_PASSWORD__"
+        if MODE == "base64_body_utf16_plain_echo":  # valid base64 of UTF-16 bytes
+            entries[1]["request"]["postData"]["text"] = base64.b64encode(
+                b"\xff\xfe" + form.encode("utf-16-le")).decode()
+        else:  # valid base64 split by U+00A0, which is not ASCII whitespace
+            sent = entries[1]["request"]["postData"]["text"]
+            entries[1]["request"]["postData"]["text"] = sent[:16] + "\u00a0" + sent[16:]
+        entries[1]["response"]["content"] = {"text": "echo: __FORM_PASSWORD__"}
+    elif MODE == "base64_body_newline_echo":  # MIME-wrapped request, echoed in the response
+        sent = entries[1]["request"]["postData"]["text"]
+        entries[1]["request"]["postData"]["text"] = sent[:16] + "\n" + sent[16:]
+        entries[1]["response"]["content"] = {
+            "encoding": "base64", "text": base64.b64encode(b"echo: __FORM_PASSWORD__").decode()}
+if MODE == "unparsable":
+    with open(option("--har="), "w") as output:
+        output.write('{"log": {"entries": [')
+elif MODE != "missing":
+    with open(option("--har="), "w") as output:
+        json.dump({"log": {"entries": entries}}, output)
+data = [{"type_name": "TECHNIQUES", "value": [{"place": "POST", "parameter": "password",
+          "data": [{"technique": "boolean", "title": "AND boolean-based blind",
+                    "payload": PAYLOAD}]}]}] if MODE.endswith("_payload") else []
+with open(option("--report-json="), "w") as output:
+    json.dump({"success": True, "error": [], "meta": {"sqlmap_version": "fake/1"}, "data": data},
+              output)
+if MODE == "timeout":
+    time.sleep(30)
+'''
+
+
+def _raw_scanner(path: Path, mode: str) -> Path:
+    script = path / f"fake_sqlmap_{mode}.py"
+    script.write_text(
+        _RAW_SCANNER.replace("__MODE__", repr(mode))
+        .replace("__BEARER__", RAW_BEARER).replace("__COOKIE__", RAW_COOKIE)
+        .replace("__RESPONSE_COOKIE__", RESPONSE_COOKIE)
+        .replace("__FORM_PASSWORD__", FORM_PASSWORD)
+    )
+    return script
+
+
+class _RecordingStore(TransactionStore):
+    """The real store, recording each provenance it was given and each coverage mark."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.provenances: list[str] = []
+        self.marks: list[str] = []
+
+    def add(self, run_id, record, *, secret_capture_provenance="raw", **kwargs):
+        self.provenances.append(secret_capture_provenance)
+        super().add(run_id, record, secret_capture_provenance=secret_capture_provenance, **kwargs)
+
+    def mark_run_secret_coverage_incomplete(self, worker_run_id, *args, **kwargs):
+        self.marks.append(worker_run_id)
+        super().mark_run_secret_coverage_incomplete(worker_run_id, *args, **kwargs)
+
+
+class _FakeStore:
+    """Only what the handler calls on a direct (non-baseline) request; records the order."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    def register_run_secrets(self, run_id, *secrets):
+        self.calls.append(("register", run_id, secrets))
+
+    def add(self, run_id, record, *, secret_capture_provenance="raw", **_kwargs):
+        self.calls.append(("add", record["transaction_id"], secret_capture_provenance))
+
+    def mark_run_secret_coverage_incomplete(self, run_id, *_args):
+        self.calls.append(("mark", run_id))
+
+
+def _raw_har(count: int = 3) -> dict:
+    return {"log": {"entries": [{
+        "request": {"method": "POST", "url": "http://127.0.0.1:9/login",
+                    "headers": [{"name": "Authorization", "value": f"Bearer {RAW_BEARER}"}]},
+        "response": {"status": 200, "headers": [
+            {"name": "Set-Cookie", "value": f"session={RAW_COOKIE}; Secure"}],
+            "content": {"text": "ok"}},
+    } for _ in range(count)]}}
+
+
+def _sanitized_har(count: int = 3) -> dict:
+    har = _raw_har(count)
+    for entry in har["log"]["entries"]:
+        entry["request"]["headers"][0]["value"] = "[MASKED]"
+        entry["response"]["headers"][0]["value"] = "session=[MASKED]; Secure"
+    return har
+
+
+def _scan_result(tmp_path: Path, *, raw_secrets, count: int = 3) -> _ScanResult:
+    return _ScanResult(
+        report={}, console="", har=_sanitized_har(count), request_count=count, return_code=0,
+        timed_out=False, budget_exceeded=False, scope_violation="", transport_mismatch=False,
+        techniques=[], version="fake/1", directory=tmp_path, raw_secrets=raw_secrets,
+    )
+
+
+def test_raw_har_attests_only_a_whole_har_covering_every_forwarded_request() -> None:
+    context = ToolContext(RAW_RUN, "scan")
+    secrets = _attest_raw_har(_raw_har(3), context, 3, False)
+    assert secrets is not None and RAW_COOKIE in secrets and RAW_BEARER in secrets
+    # A HAR with more entries than forwarded requests still accounts for every request.
+    assert _attest_raw_har(_raw_har(3), context, 2, False) == secrets
+    assert _attest_raw_har(_raw_har(0), context, 0, False) == ()
+    for har, count, timed_out in (
+        (None, 1, False),                                   # HAR missing or unparsable
+        (_raw_har(3), 3, True),                             # timeout
+        (_raw_har(2), 3, False),                            # request_count > entries
+        ({"log": {"entries": "x"}}, 0, False),              # malformed entry list
+        ({"log": None}, 0, False),
+        ({"log": {"entries": [None]}}, 0, False),           # malformed entry
+        ({"log": {"entries": [{"request": None}]}}, 1, False),
+    ):
+        assert _attest_raw_har(har, context, count, timed_out) is None
+
+
+def test_attested_scan_registers_raw_secrets_before_importing_pre_attested(
+    tmp_path, monkeypatch
+) -> None:
+    raw = (RAW_COOKIE, f"Bearer {RAW_BEARER}", RAW_BEARER)
+    monkeypatch.setattr(sqlmap_module, "_run_scan",
+                        lambda *_a, **_k: _scan_result(tmp_path, raw_secrets=raw))
+    store = _FakeStore()
+    sqlmap_scan_tool(store, executable=tmp_path / "sqlmap.py",
+                     artifact_root=tmp_path / "artifacts").handler(
+        RAW_ARGS, ToolContext(RAW_RUN, "scan"))
+    assert store.calls[0] == ("register", RAW_RUN, raw)
+    assert [call[2] for call in store.calls[1:]] == ["pre_attested"] * 3
+    assert not any(call[0] == "mark" for call in store.calls)
+
+
+def test_attested_scan_without_secrets_registers_nothing_and_opens_no_gap(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(sqlmap_module, "_run_scan",
+                        lambda *_a, **_k: _scan_result(tmp_path, raw_secrets=()))
+    store = _FakeStore()
+    sqlmap_scan_tool(store, executable=tmp_path / "sqlmap.py",
+                     artifact_root=tmp_path / "artifacts").handler(
+        RAW_ARGS, ToolContext(RAW_RUN, "scan"))
+    assert store.calls == [("add", tid, "pre_attested")
+                           for tid in ("scan", "scan.http.0002", "scan.http.0003")]
+
+
+def test_unattested_scan_marks_once_and_imports_sanitized(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(sqlmap_module, "_run_scan",
+                        lambda *_a, **_k: _scan_result(tmp_path, raw_secrets=None))
+    store = _FakeStore()
+    sqlmap_scan_tool(store, executable=tmp_path / "sqlmap.py",
+                     artifact_root=tmp_path / "artifacts").handler(
+        RAW_ARGS, ToolContext(RAW_RUN, "scan"))
+    assert [call[2] for call in store.calls if call[0] == "add"] == ["sanitized"] * 3
+    assert [call for call in store.calls if call[0] != "add"] == [("mark", RAW_RUN)]
+
+
+def test_scan_exception_after_launch_marks_coverage_incomplete(tmp_path, monkeypatch) -> None:
+    def boom(*_args, on_launch, **_kwargs):
+        on_launch()  # the gateway opened: traffic became possible
+        raise RuntimeError("scanner crashed mid-flight")
+
+    monkeypatch.setattr(sqlmap_module, "_run_scan", boom)
+    store = _RecordingStore()
+    with pytest.raises(RuntimeError):
+        sqlmap_scan_tool(store, executable=tmp_path / "sqlmap.py",
+                         artifact_root=tmp_path / "artifacts").handler(
+            RAW_ARGS, ToolContext(RAW_RUN, "scan"))
+    assert store.marks == [RAW_RUN]
+    assert store.run_secret_index_state(RAW_RUN)[0] is False
+
+
+def test_call_refused_before_launch_sends_nothing_and_marks_nothing(
+    tmp_path, monkeypatch
+) -> None:
+    def never(*_args, **_kwargs):
+        raise AssertionError("the scan must not start")
+
+    monkeypatch.setattr(sqlmap_module, "_run_scan", never)
+    store = _RecordingStore()
+    with pytest.raises(ValueError, match="technique must be one of"):
+        sqlmap_scan_tool(store, executable=tmp_path / "sqlmap.py",
+                         artifact_root=tmp_path / "artifacts").handler(
+            dict(RAW_ARGS, technique="time"), ToolContext(RAW_RUN, "scan"))
+    assert store.marks == []
+    assert store.run_secret_index_state(RAW_RUN) == (True, 0)
+
+
+def test_p0_8_valid_raw_har_keeps_coverage_complete_and_excludes_the_cookie(tmp_path) -> None:
+    store = _RecordingStore()
+    output = sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "ok"), artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert not output.is_error
+    assert store.marks == []
+    assert store.provenances == ["pre_attested"] * 3
+    assert store.run_secret_index_state(RAW_RUN)[0] is True
+    # The Set-Cookie value seen only in the raw HAR is a run secret; a fresh ID is still free.
+    assert store.run_text_contains_secret(RAW_RUN, f"intent-{RAW_COOKIE}-x") is True
+    assert store.run_text_contains_secret(RAW_RUN, f"intent-{RAW_BEARER}") is True
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is False
+    # What was stored and written is the sanitized HAR.
+    ids = store.ids(RAW_RUN)
+    assert len(ids) == 3
+    stored = json.dumps([store.get(RAW_RUN, tid) for tid in ids])
+    assert RAW_COOKIE not in stored and RAW_BEARER not in stored
+    assert RAW_COOKIE not in (tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text()
+
+
+@pytest.mark.parametrize("mode", ["missing", "unparsable", "timeout", "short"])
+def test_p0_9_unattested_raw_har_marks_the_coverage_gap(tmp_path, mode) -> None:
+    store = _RecordingStore()
+    tool = sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, mode), artifact_root=tmp_path / "artifacts",
+        timeout_s=2 if mode == "timeout" else 600,
+    )
+    tool.handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    directory = tmp_path / f"artifacts/{RAW_RUN}/scan"
+    manifest = json.loads((directory / "manifest.json").read_text())
+    # The fixture reached the failure it names, and only that one.
+    assert manifest["request_count"] == 3
+    assert manifest["timed_out"] is (mode == "timeout")
+    har_entries = {"missing": None, "unparsable": None, "timeout": 3, "short": 2}[mode]
+    if har_entries is None:
+        assert not (directory / "traffic.har").exists()
+        assert (directory / "traffic.har.invalid.txt").exists() is (mode == "unparsable")
+    else:
+        har = json.loads((directory / "traffic.har").read_text())
+        assert len(har["log"]["entries"]) == har_entries
+    assert store.marks == [RAW_RUN]
+    assert store.run_secret_index_state(RAW_RUN)[0] is False
+    assert set(store.provenances) <= {"sanitized"}
+    assert len(store.provenances) == (har_entries or 0)
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is None
+
+
+def _entry(**changes) -> dict:
+    """One complete raw HAR exchange; each change replaces a (dotted) field."""
+    entry = _raw_har(1)["log"]["entries"][0]
+    for path, value in changes.items():
+        *parents, leaf = path.split("__")
+        target = entry
+        for key in parents:
+            target = target.setdefault(key, {})
+        if value is _DROP:
+            target.pop(leaf, None)
+        else:
+            target[leaf] = value
+    return entry
+
+
+_DROP = object()
+
+
+@pytest.mark.parametrize("entry", [
+    {},                                                    # empty exchange
+    _entry(response=_DROP),                                # no response
+    _entry(response={}),                                   # empty response
+    _entry(request={}),                                    # empty request
+    _entry(request__method=""),
+    _entry(request__url=_DROP),
+    _entry(response__status="200"),                        # status not an int
+    _entry(response__status=True),
+    _entry(response__status=0),                            # no response was read
+    _entry(response__content=_DROP),
+    _entry(response__content__truncated=True),             # truncated response body
+    _entry(request__postData={"text": "a=b", "truncated": True}),
+    _entry(response__content__text="caf\ufffd"),          # lossy text decode
+    _entry(request__postData={"text": "p=\ufffd"}),
+    _entry(response__content={"text": "@@not-base64@@", "encoding": "base64"}),
+    _entry(response__headers="Set-Cookie: x"),             # malformed header list
+    _entry(response__cookies=[None]),
+    _entry(request__postData={"params": "password=x"}),
+    # U+FFFD in a structured credential field: the harvested value is not the one sent.
+    _entry(request__postData={"text": "", "params": [
+        {"name": "password", "value": "form-pass\ufffdword"}]}),
+    _entry(request__cookies=[{"name": "sid", "value": "cookie-\ufffd-value"}]),
+    # A base64 request body whose bytes are not UTF-8 cannot be harvested as sent.
+    _entry(request__postData={"encoding": "base64", "text": base64.b64encode(
+        b"password=pass\xff\xfeword").decode()}),
+])
+def test_incomplete_exchange_cannot_certify_absence(entry) -> None:
+    context = ToolContext(RAW_RUN, "scan")
+    complete = _raw_har(2)["log"]["entries"]
+    # The paired complete HAR attests; one incomplete exchange among them, counted or not
+    # by the gateway, leaves the HAR unattested.
+    assert _attest_raw_har({"log": {"entries": complete}}, context, 2, False) is not None
+    for count in (2, 3):
+        har = {"log": {"entries": [*complete, entry]}}
+        assert _attest_raw_har(har, context, count, False) is None
+
+
+def test_lossless_base64_body_still_attests() -> None:
+    context = ToolContext(RAW_RUN, "scan")
+    body = base64.b64encode(b"\xff\xfe binary " + RAW_COOKIE.encode()).decode()
+    har = {"log": {"entries": [_entry(response__content={"text": body, "encoding": "base64"})]}}
+    secrets = _attest_raw_har(har, context, 1, False)
+    assert secrets is not None and RAW_BEARER in secrets
+
+
+def test_base64_request_body_harvests_the_same_password_as_plain_text() -> None:
+    """The same form bytes, plain or base64 in the raw HAR, attest the same password.
+
+    No credential header or cookie is present, so only the request body can supply it."""
+    context = ToolContext(RAW_RUN, "scan")
+    form = f"user=foo&password={FORM_PASSWORD}"
+    plain = {"text": form}
+    encoded = {"text": base64.b64encode(form.encode()).decode(), "encoding": "base64"}
+    harvested = []
+    for post in (plain, encoded):
+        entry = _entry(request__headers=[], response__headers=[], request__postData=post)
+        secrets = _attest_raw_har({"log": {"entries": [entry]}}, context, 1, False)
+        assert secrets is not None and FORM_PASSWORD in secrets
+        harvested.append(secrets)
+    assert harvested[0] == harvested[1]
+
+
+def test_empty_base64_request_body_attests_like_an_empty_plain_body() -> None:
+    """A valid base64 encoding of zero bytes is an empty body, not a failed decode."""
+    context = ToolContext(RAW_RUN, "scan")
+    harvested = []
+    for post in ({"text": ""}, {"text": "", "encoding": "base64"}):
+        entry = _entry(request__postData=post)
+        assert _attestable_entry(entry) is True
+        secrets = _attest_raw_har({"log": {"entries": [entry]}}, context, 1, False)
+        assert secrets is not None and RAW_BEARER in secrets
+        harvested.append(secrets)
+    assert harvested[0] == harvested[1]
+    # Paired: a base64 body that does not decode still leaves the HAR unattested.
+    broken = _entry(request__postData={"text": "@@", "encoding": "base64"})
+    assert _attest_raw_har({"log": {"entries": [broken]}}, context, 1, False) is None
+
+
+def test_structured_har_credentials_are_harvested() -> None:
+    context = ToolContext(RAW_RUN, "scan")
+    entry = _entry(
+        response__cookies=[{"name": "sid", "value": RESPONSE_COOKIE}],
+        request__cookies=[{"name": "sid", "value": "request-cookie-array-7788"}],
+        request__postData={"text": "", "params": [
+            {"name": "password", "value": FORM_PASSWORD},
+            {"name": "user", "value": "ordinary-user-name"},
+        ]},
+    )
+    secrets = _attest_raw_har({"log": {"entries": [entry]}}, context, 1, False)
+    assert secrets is not None
+    assert {RESPONSE_COOKIE, "request-cookie-array-7788", FORM_PASSWORD} <= set(secrets)
+    # Only sensitive form names are credentials.
+    assert "ordinary-user-name" not in secrets
+
+
+@pytest.mark.parametrize("mode", ["empty", "truncated"])
+def test_incomplete_raw_exchange_opens_the_producer_unattested_gap(tmp_path, mode) -> None:
+    store = _RecordingStore()
+    sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, mode), artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    manifest = json.loads((tmp_path / f"artifacts/{RAW_RUN}/scan/manifest.json").read_text())
+    assert manifest["request_count"] == 3 and manifest["timed_out"] is False
+    assert store.marks == [RAW_RUN]
+    # Every exchange is imported as sanitized, never pre_attested.
+    assert store.provenances == ["sanitized"] * 3
+    assert store.run_secret_coverage_gaps(RAW_RUN) == {
+        "producer_unattested": 1, "capture_sanitized": 3,
+    }
+    assert store.run_secret_index_state(RAW_RUN)[0] is False
+    # Not a certified miss: a fresh identifier is undecidable under the gap.
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is None
+
+
+def test_structured_credentials_of_the_raw_har_are_excluded(tmp_path) -> None:
+    store = _RecordingStore()
+    output = sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "structured"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert not output.is_error
+    assert store.marks == []
+    assert store.provenances == ["pre_attested"] * 3
+    assert store.run_secret_index_state(RAW_RUN)[0] is True
+    assert store.run_text_contains_secret(RAW_RUN, f"intent-{RESPONSE_COOKIE}") is True
+    assert store.run_text_contains_secret(RAW_RUN, f"intent-{FORM_PASSWORD}") is True
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is False
+    har = (tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text()
+    assert RESPONSE_COOKIE not in har
+    assert FORM_PASSWORD not in har
+    params = json.loads(har)["log"]["entries"][1]["request"]["postData"]["params"]
+    assert params == [{"name": "password", "value": "[masked]"}]
+
+
+def test_form_password_is_masked_in_traffic_har_when_another_entry_is_unattested(
+    tmp_path,
+) -> None:
+    store = _RecordingStore()
+    sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "structured_truncated"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    # The fixture reached the failure it names: the truncated entry keeps the HAR unattested.
+    assert store.marks == [RAW_RUN]
+    assert store.provenances == ["sanitized"] * 3
+    directory = tmp_path / f"artifacts/{RAW_RUN}/scan"
+    har = (directory / "traffic.har").read_text()
+    assert json.loads(har)["log"]["entries"][2]["response"]["content"]["truncated"] is True
+    for secret in (FORM_PASSWORD, RESPONSE_COOKIE, RAW_COOKIE, RAW_BEARER):
+        assert secret not in har, secret
+        for name in ("console.log", "traffic.txt", "report.json", "manifest.json"):
+            assert secret not in (directory / name).read_text(), (secret, name)
+    stored = json.dumps([store.get(RAW_RUN, tid) for tid in store.ids(RAW_RUN)])
+    assert FORM_PASSWORD not in stored
+
+
+def test_base64_request_body_password_is_indexed_and_masked_in_the_artifact(tmp_path) -> None:
+    store = _RecordingStore()
+    output = sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "base64_body"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert not output.is_error
+    assert store.marks == []
+    assert store.provenances == ["pre_attested"] * 3
+    assert store.run_text_contains_secret(RAW_RUN, f"intent-{FORM_PASSWORD}") is True
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is False
+    # The artifact keeps the body as the text sqlmap sent, so the masking of the scanned
+    # request's own credential (RAW_ARGS password "bar") reaches it; base64 hid it before.
+    har = json.loads((tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text())
+    post = har["log"]["entries"][2]["request"]["postData"]
+    assert post == {"text": "user=foo&password=[masked]"}
+    assert base64.b64encode(b"user=foo&password=bar").decode() not in json.dumps(har)
+    # Entry 1's password is given only in its body text: the complete saved HAR masks it too.
+    saved = (tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text()
+    assert har["log"]["entries"][1]["request"]["postData"] == {
+        "text": "user=foo&password=[masked]"}
+    assert FORM_PASSWORD not in saved
+    assert base64.b64encode(f"user=foo&password={FORM_PASSWORD}".encode()).decode() not in saved
+
+
+def test_body_only_password_is_masked_in_traffic_har_when_another_entry_is_unattested(
+    tmp_path,
+) -> None:
+    store = _RecordingStore()
+    sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "base64_body_truncated"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    # The fixture reached the failure it names: the truncated entry keeps the HAR unattested.
+    assert store.marks == [RAW_RUN]
+    assert store.provenances == ["sanitized"] * 3
+    directory = tmp_path / f"artifacts/{RAW_RUN}/scan"
+    saved = (directory / "traffic.har").read_text()
+    entries = json.loads(saved)["log"]["entries"]
+    assert entries[0]["response"]["content"]["truncated"] is True
+    assert entries[1]["request"]["postData"] == {"text": "user=foo&password=[masked]"}
+    assert FORM_PASSWORD not in saved
+    assert base64.b64encode(f"user=foo&password={FORM_PASSWORD}".encode()).decode() not in saved
+    for name in ("console.log", "traffic.txt", "report.json", "manifest.json"):
+        assert FORM_PASSWORD not in (directory / name).read_text(), name
+
+
+def test_password_inside_a_technique_payload_stays_masked_in_traffic_har(tmp_path) -> None:
+    store = _RecordingStore()
+    output = sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "base64_body_truncated_payload"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert not output.is_error
+    # The fixture reached the failure it names: the truncated entry keeps the HAR unattested.
+    assert store.marks == [RAW_RUN]
+    assert json.loads(output.content)["techniques"][0]["parameter"] == "password"
+    assert output.findings[0].evidence[0].call_id == "scan"
+    # The report payload still names its HAR entry (matched on the raw HAR, before masking):
+    # the probe in the third entry, not the first, is stored under the scan's own call ID.
+    assert store.ids(RAW_RUN) == ["scan.http.0001", "scan.http.0002", "scan"]
+    directory = tmp_path / f"artifacts/{RAW_RUN}/scan"
+    saved = (directory / "traffic.har").read_text()
+    assert json.loads(saved)["log"]["entries"][1]["request"]["postData"] == {
+        "text": "user=foo&password=[masked]"}
+    assert FORM_PASSWORD not in saved
+    assert base64.b64encode(f"user=foo&password={FORM_PASSWORD}".encode()).decode() not in saved
+    for name in ("console.log", "traffic.txt", "report.json", "manifest.json"):
+        assert FORM_PASSWORD not in (directory / name).read_text(), name
+    stored = json.dumps([store.get(RAW_RUN, tid) for tid in store.ids(RAW_RUN)])
+    assert FORM_PASSWORD not in stored
+
+
+@pytest.mark.parametrize("variant", ["utf8", "binary", "utf16", "invalid"])
+def test_base64_response_echo_of_the_password_is_masked_in_traffic_har(tmp_path, variant) -> None:
+    store = _RecordingStore()
+    sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, f"base64_body_truncated_echo_{variant}"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert store.marks == [RAW_RUN]
+    form = f"user=foo&password={FORM_PASSWORD}".encode()
+    raw_forms = {
+        "utf8": base64.b64encode(form).decode(),
+        "binary": base64.b64encode(b"\xff\xfe" + form).decode(),
+        "utf16": base64.b64encode(b"\xff\xfe" + form.decode().encode("utf-16-le")).decode(),
+        "invalid": "!" + base64.b64encode(form).decode(),
+    }
+    saved = (tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text()
+    assert FORM_PASSWORD not in saved
+    for encoded in raw_forms.values():
+        assert encoded not in saved
+        assert encoded.lstrip("!") not in saved
+    content = json.loads(saved)["log"]["entries"][1]["response"]["content"]
+    if variant == "utf8":
+        assert content == {"text": "user=foo&password=[masked]"}
+    elif variant == "utf16":
+        # Bytes that are not UTF-8 are withheld whole: masking the password's UTF-8 bytes
+        # inside them would leave its UTF-16 form (or any other encoding) recoverable.
+        assert content == {
+            "text": "[masked]", "truncated": True, "mimeType": "text/plain; charset=utf-16"}
+        assert FORM_PASSWORD.encode("utf-16-le") not in saved.encode()
+        assert json.dumps(FORM_PASSWORD.encode("utf-16-le").decode("latin-1"))[1:-1] not in saved
+    else:
+        # Not UTF-8 (binary), or not valid base64 (a lenient decoder could still recover
+        # it): no byte of the body is kept.
+        assert content == {"text": "[masked]", "truncated": True}
+    stored = json.dumps([store.get(RAW_RUN, tid) for tid in store.ids(RAW_RUN)])
+    assert FORM_PASSWORD not in stored
+
+
+def test_newline_base64_request_stays_unattested_and_masks_its_response_echo(tmp_path) -> None:
+    """A MIME-wrapped base64 request body is not whole base64, so it attests nothing, yet
+    its password is still harvested for masking: the response echo is redacted too."""
+    store = _RecordingStore()
+    sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, "base64_body_newline_echo"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    # The newline alone keeps the HAR from attesting: no other entry is incomplete.
+    assert store.marks == [RAW_RUN]
+    assert store.provenances == ["sanitized"] * 3
+    assert store.run_secret_coverage_gaps(RAW_RUN)["producer_unattested"] == 1
+    saved = (tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text()
+    entry = json.loads(saved)["log"]["entries"][1]
+    assert entry["request"]["postData"] == {"text": "[masked]", "truncated": True}
+    # The echo is no form: only the request's tolerantly decoded body names the password.
+    assert entry["response"]["content"] == {"text": "echo: [masked]"}
+    encoded = base64.b64encode(f"user=foo&password={FORM_PASSWORD}".encode()).decode()
+    assert FORM_PASSWORD not in saved
+    assert encoded not in saved and encoded[16:] not in saved
+    assert base64.b64encode(f"echo: {FORM_PASSWORD}".encode()).decode() not in saved
+    stored = json.dumps([store.get(RAW_RUN, tid) for tid in store.ids(RAW_RUN)])
+    assert FORM_PASSWORD not in stored
+
+
+@pytest.mark.parametrize("variant", ["utf16", "nbsp"])
+def test_unreadable_base64_request_withholds_its_plain_response_echo(tmp_path, variant) -> None:
+    """A base64 request body the masking decoder cannot read as UTF-8 text (UTF-16 bytes, or
+    base64 split by the non-ASCII space U+00A0) names no password to mask, so the plain UTF-8
+    echo of it in the response is withheld with the request, and the HAR stays unattested."""
+    store = _RecordingStore()
+    sqlmap_scan_tool(
+        store, executable=_raw_scanner(tmp_path, f"base64_body_{variant}_plain_echo"),
+        artifact_root=tmp_path / "artifacts",
+    ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert store.marks == [RAW_RUN]
+    assert store.provenances == ["sanitized"] * 3
+    assert store.run_secret_coverage_gaps(RAW_RUN)["producer_unattested"] == 1
+    saved = (tmp_path / f"artifacts/{RAW_RUN}/scan/traffic.har").read_text()
+    entry = json.loads(saved)["log"]["entries"][1]
+    assert entry["request"]["postData"] == {"text": "[masked]", "truncated": True}
+    assert entry["response"]["content"] == {"text": "[masked]", "truncated": True}
+    form = f"user=foo&password={FORM_PASSWORD}"
+    assert FORM_PASSWORD not in saved
+    assert base64.b64encode(b"\xff\xfe" + form.encode("utf-16-le")).decode() not in saved
+    assert base64.b64encode(form.encode()).decode()[16:] not in saved
+    stored = json.dumps([store.get(RAW_RUN, tid) for tid in store.ids(RAW_RUN)])
+    assert FORM_PASSWORD not in stored
+
+
+@pytest.mark.parametrize("request_text, withheld", [
+    ("@@" + base64.b64encode(f"password={FORM_PASSWORD}".encode()).decode(), True),
+    (base64.b64encode(b"password=other-value").decode(), False),
+])
+def test_undecodable_base64_request_withholds_its_response_echo(request_text, withheld) -> None:
+    """A request body that no tolerant decode can read yields no secret to mask, so its
+    entry's response is withheld whatever its encoding; a readable request keeps it."""
+    echo = f"you sent password={FORM_PASSWORD}"
+    har = {"log": {"entries": [_entry(
+        request__postData={"encoding": "base64", "text": request_text},
+        response__content={"text": echo},
+    )]}}
+    entry = sqlmap_module._sanitize_har(har, [])["log"]["entries"][0]
+    assert entry["request"]["postData"]["text"] != request_text
+    if withheld:
+        assert entry["response"]["content"] == {"text": "[masked]", "truncated": True}
+    else:
+        assert entry["response"]["content"] == {"text": echo}
+
+
+@pytest.mark.parametrize("failing", ["traffic.har", "manifest.json"])
+def test_artifact_write_failure_after_harvest_keeps_the_credential_excluded(
+    tmp_path, monkeypatch, failing
+) -> None:
+    atomic_json = sqlmap_module._atomic_json
+
+    def failing_write(path, value):
+        if Path(path).name == failing:
+            raise OSError(f"disk full writing {failing}")
+        atomic_json(path, value)
+
+    monkeypatch.setattr(sqlmap_module, "_atomic_json", failing_write)
+    store = _RecordingStore()
+    with pytest.raises(OSError, match="disk full"):
+        sqlmap_scan_tool(
+            store, executable=_raw_scanner(tmp_path, "structured"),
+            artifact_root=tmp_path / "artifacts",
+        ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert store.marks == [RAW_RUN]
+    assert store.run_secret_coverage_gaps(RAW_RUN) == {"producer_unattested": 1}
+    assert store.provenances == []
+    # Registered before the failing write: the known hits survive the gap.
+    for secret in (RAW_COOKIE, RAW_BEARER, RESPONSE_COOKIE, FORM_PASSWORD):
+        assert store.run_text_contains_secret(RAW_RUN, f"intent-{secret}") is True
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is None
+
+
+def test_missing_executable_before_launch_keeps_coverage_complete(tmp_path, monkeypatch) -> None:
+    store = _RecordingStore()
+    with pytest.raises(FileNotFoundError, match="sqlmap executable not found"):
+        sqlmap_scan_tool(
+            store, executable=tmp_path / "absent_sqlmap.py",
+            artifact_root=tmp_path / "artifacts",
+        ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert store.marks == []
+    assert store.run_secret_index_state(RAW_RUN) == (True, 0)
+    assert store.run_secret_coverage_gaps(RAW_RUN) == {}
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is False
+    # A gateway that fails to construct (its socket never bound) sent nothing either.
+    def cannot_bind(*_args, **_kwargs):
+        raise OSError("cannot bind the gateway socket")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlmap_module, "_GatewayServer", cannot_bind)
+        with pytest.raises(OSError, match="cannot bind"):
+            sqlmap_scan_tool(
+                store, executable=_raw_scanner(tmp_path, "ok"),
+                artifact_root=tmp_path / "artifacts1",
+            ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert store.marks == []
+    assert store.run_secret_index_state(RAW_RUN) == (True, 0)
+    assert store.run_secret_coverage_gaps(RAW_RUN) == {}
+    # Paired post-open failure on the same store: the gateway opened, then the scan died.
+    def dies_after_open(arguments, *, authority):
+        host, _, port = authority.rpartition(":")
+        socket.create_connection((host, int(port)), timeout=2).close()  # it is listening
+        raise RuntimeError("scanner died after the gateway opened")
+
+    monkeypatch.setattr(sqlmap_module, "_raw_request", dies_after_open)
+    with pytest.raises(RuntimeError, match="after the gateway opened"):
+        sqlmap_scan_tool(
+            store, executable=_raw_scanner(tmp_path, "ok"),
+            artifact_root=tmp_path / "artifacts2",
+        ).handler(RAW_ARGS, ToolContext(RAW_RUN, "scan", timeout_s=5))
+    assert store.marks == [RAW_RUN]
+    assert store.run_secret_index_state(RAW_RUN)[0] is False
+    assert store.run_secret_coverage_gaps(RAW_RUN) == {"producer_unattested": 1}

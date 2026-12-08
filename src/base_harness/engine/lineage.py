@@ -331,7 +331,7 @@ class RoundAdmission:
         verified = self._verify()
         task = self.tasks[intent_id]
         codes: tuple[tuple[int, RejectionCode], ...]
-        if verified.exclusion.excluded(intent_id):
+        if verified.exclusion.excluded_identifier(intent_id):
             codes = ((-1, RejectionCode.ID_EXCLUDED),)
         elif any(
             not isinstance(dep, str) or not INTENT_ID.match(dep) for dep in task.depends_on

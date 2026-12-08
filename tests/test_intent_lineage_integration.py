@@ -85,7 +85,9 @@ from base_harness.types import (
     RunResult,
     ScopeSpec,
     StopReason,
+    ToolActivitySummary,
     ToolSpec,
+    ToolStatus,
     Verdict,
     WorkerExecutionArtifact,
 )
@@ -229,10 +231,17 @@ class ScriptWorker:
             Discovery(ident, kind, value, intent.id, worker, f"call-{ident}", in_scope=True)
             for ident, kind, value in out.discoveries
         )
+        # One successful http_request row per recorded transaction, so the reported call count
+        # has the observed activity the disclosure gate requires (artifact_disclosable).
+        activities = tuple(
+            ToolActivitySummary(key, "http_request", ToolStatus.OK, target=intent.target or "")
+            for key in out.transactions
+        )
         summary = IntentExecutionSummary(
             intent.id, worker, round_index, intent.intent, intent.target, out.stop,
             out.final_text, 1, len(out.transactions), findings=out.findings,
             transaction_ids=out.transactions, progressed=True, discoveries=discoveries,
+            tool_activities=activities,
         )
         result = RunResult(
             worker, intent.task, out.stop, out.final_text, out.findings, 1,
@@ -757,6 +766,13 @@ PROTECTED = (
     "src/base_harness/worker_profiles.py", "src/base_harness/traffic",
     "src/base_harness/tools/builtin", "profiles",
 )
+# Iteration 1 (run 5ce5989c fix design) intentionally changes two files under tools/builtin: the
+# sqlmap raw-HAR secret attestation (P0, section 2.2(b)) and the http_request non-ASCII header
+# fix (S4). They are excluded from the guard by name; the rest of tools/builtin stays protected.
+PROTECTED_ITER1_EXCEPTIONS = (
+    "src/base_harness/tools/builtin/sqli/sqlmap.py",
+    "src/base_harness/tools/builtin/common/http.py",
+)
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -766,7 +782,8 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
 def test_not_modified_paths_equal_298520b_in_the_working_tree():
     if _git("cat-file", "-e", BASE_COMMIT).returncode != 0:
         pytest.skip("base commit not available in this checkout")
-    diff = _git("diff", "--name-only", BASE_COMMIT, "--", *PROTECTED)
+    diff = _git("diff", "--name-only", BASE_COMMIT, "--", *PROTECTED,
+                *(f":(exclude){path}" for path in PROTECTED_ITER1_EXCEPTIONS))
     assert diff.returncode == 0 and diff.stdout == ""
     # Legacy prompt files: every prompt that existed at the base commit is byte-identical; the
     # lineage prompts are new files (section 9.1).
@@ -1323,9 +1340,12 @@ def test_ae2_2_failed_follower_is_carded_but_not_referenceable_and_old_clean_int
         "k2", round_index=2, outcomes_available=False)
     (salvage,) = [e.data for e in run.events if e.data.get("kind") == "planner_intents_salvaged"]
     # Salvage re-validates the dropped intent alone, so its reason indexes the singleton (#0);
-    # the entry's own position names the original batch index.
+    # the entry's own position names the original batch index. The fixed host hint follows the
+    # code (Iteration 1 design 4.2); no model-supplied ID is echoed.
     assert [(d["intent"], d["reason"]) for d in salvage["dropped"]] == [
-        ("intents[1]", "prior_intent_refs rejected for intent #0: ref[0]:producer_not_clean")]
+        ("intents[1]", "prior_intent_refs rejected for intent #0: ref[0]:producer_not_clean. "
+         "that intent's card has vis not_clean; drop the ref or reference an intent whose vis "
+         "is shareable")]
 
 
 # =========================================================================== CH1
@@ -2540,7 +2560,7 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
     tmp_path, monkeypatch, target_server,
 ):
     # Final review, finding 5. The real Harness.run_iterative assembly with a planner context
-    # window of 19,000 tokens: the composed system prompt (about 9,000 estimated tokens) and the
+    # window of 19,200 tokens: the composed system prompt (about 9,000 estimated tokens) and the
     # growing state leave too little for the uncompacted decide payload from round 14 on, so
     # the production entry point compacts the request that is actually sent.
     origin = f"http://127.0.0.1:{target_server.server_port}"
@@ -2586,7 +2606,9 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
                 "arguments": {"url": "http://outside.invalid/x"}}],
     }
     run = _assembled_run(tmp_path, rounds, origin=origin, worker_script=script,
-                         planner_window=19_000)
+                         planner_window=19_200)
+    # 19,000 until Iteration 1 slice D added about 120 tokens of vis/clean guidance (system
+    # prompt and per-round lineage guidance); 19,200 keeps rounds 14-17 compacting.
     assert run.result.stop_reason.value == "planner_completed"
     # Each decide request on the wire is exactly the serialized projection of that round.
     sent = [request["input"][1]["content"] for request in run.planner_requests

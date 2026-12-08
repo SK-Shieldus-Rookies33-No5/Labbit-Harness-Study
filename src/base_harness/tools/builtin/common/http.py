@@ -231,6 +231,7 @@ def _request_tool(
         },
         handler=handler,
         url_params=("url",),
+        resolve_arguments=_require_ascii_headers,
     )
 
 
@@ -285,6 +286,7 @@ def _send_tool(
         handler=handler,
         mutating=True,
         url_params=("url",),
+        resolve_arguments=_require_ascii_headers,
     )
 
 
@@ -426,6 +428,35 @@ def _duplicate_transaction(store: TransactionStore, context: ToolContext) -> Too
         f"duplicate transaction_id in this run: {context.call_id}; use a unique tool call id",
         is_error=True,
     )
+
+
+# RFC 9110 field-name token characters.
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def _require_ascii_headers(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+    """Reject a model-supplied header that cannot be sent, before policy or approval is spent.
+
+    httpx encodes header names and values as ASCII and raises UnicodeEncodeError otherwise;
+    HTTP/1.1 gives non-ASCII field text no defined charset. The executor reports the
+    ValueError as invalid_args. Neither the name nor the value is echoed: a header may carry
+    a credential. Non-ASCII text in the URL needs no check, as httpx percent-encodes it.
+    """
+    headers = arguments.get("headers")
+    if isinstance(headers, dict):
+        for position, (name, value) in enumerate(headers.items()):
+            if not isinstance(name, str) or not _HEADER_NAME.fullmatch(name):
+                raise ValueError(
+                    f"headers: name #{position + 1} is not an HTTP token (ASCII letters, "
+                    "digits and !#$%&'*+.^_`|~- only)"
+                )
+            if isinstance(value, str) and not value.isascii():
+                raise ValueError(
+                    f"headers: value #{position + 1} contains non-ASCII characters, which "
+                    "HTTP/1.1 header fields cannot carry; send such text percent-encoded in "
+                    "the URL or body instead"
+                )
+    return arguments
 
 
 def _session_header_conflict(arguments: dict[str, Any]) -> ToolOutput | None:
