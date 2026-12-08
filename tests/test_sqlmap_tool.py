@@ -716,15 +716,20 @@ def test_probe_sql_error_4xx_and_empty_collection_baseline_never_pass(tmp_path):
     }
     empty_base = {
         "transaction_id": "base", "producer_call_id": "scan",
-        "response": {"status": 200, "body": {"text": '{"items":[],"keyword":"test"}', "truncated": False}},
+        "response": {
+            "status": 200,
+            "body": {"text": '{"items":[],"keyword":"test"}', "truncated": False},
+        },
         "execution": {"error": None},
     }
 
     assert run_finding([non_empty, clean_probe]) == (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")
     assert run_finding([non_empty, sql_error_400]) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
-    assert run_finding([empty_base, clean_probe], technique="auto") == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
-    assert run_finding([empty_base, clean_probe], technique="boolean") == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
-    assert run_finding([empty_base, clean_probe], technique="error") == (Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")
+    review = (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert run_finding([empty_base, clean_probe], technique="auto") == review
+    assert run_finding([empty_base, clean_probe], technique="boolean") == review
+    assert run_finding([empty_base, clean_probe], technique="error") == (
+        Verdict.PASS, "NO_SQLI_OBSERVED_IN_SCOPE")
 
 
 # --------------------------------------------------------------------------- baseline_call_id
@@ -1465,3 +1470,666 @@ def test_masked_reference_without_its_source_worker_binds_no_context():
         ToolContext("run", "scan"),
     )
     assert resolved["auth_context_id"] == "ctx"
+
+
+
+# --------------------------------------------------------------------------- unusable baselines
+
+
+@pytest.mark.parametrize("status", [400, 404, 403, 500])
+def test_recorded_baseline_with_an_error_status_is_refused_before_anything_is_sent(
+    tmp_path, monkeypatch, status
+):
+    record = baseline_record()
+    record["response"]["status"] = status
+    store = TransactionStore()
+    store.add("run", record)
+    with pytest.raises(ValueError, match=f"answered with HTTP {status}.*nothing was sent"):
+        _resolve_request(store, dict(BASELINE_CALL), ToolContext("run", "scan"))
+    call, scans = baseline_kit(tmp_path, monkeypatch, record=record)
+    result = call("scan", dict(BASELINE_CALL))
+    assert result.status is not ToolStatus.OK and f"HTTP {status}" in result.content
+    assert scans == []
+
+
+@pytest.mark.parametrize("status", [200, 201, 302])
+def test_recorded_baseline_answered_normally_still_resolves(status):
+    record = baseline_record()
+    record["response"]["status"] = status
+    store = TransactionStore()
+    store.add("run", record)
+    assert _resolve_request(store, dict(BASELINE_CALL), ToolContext("run", "scan"))["url"] == (
+        BASELINE_URL
+    )
+
+
+def _scan(tmp_path, records, *, return_code=0, report=None, arguments=None):
+    if report is None:
+        report = {
+            "success": True,
+            "error": ["all tested parameters do not appear to be injectable"],
+            "meta": {"sqlmap_version": "fake/1"},
+        }
+    return _finding(arguments or ARGS, _ScanResult(
+        report=report, console="", har=None, request_count=len(records),
+        return_code=return_code, timed_out=False, budget_exceeded=False, scope_violation="",
+        transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+    ), records)
+
+
+def _rec(transaction_id, status, text="x"):
+    return {
+        "transaction_id": transaction_id, "producer_call_id": "scan",
+        "response": {"status": status, "body": {"text": text, "truncated": False}},
+        "execution": {"error": None},
+    }
+
+
+def test_sqlmap_stopping_on_a_failing_live_baseline_is_named_as_such(tmp_path):
+    finding = _scan(tmp_path, [_rec("scan", 404, '{"code":"NOT_FOUND"}')], return_code=1,
+                    report=None)
+    assert (finding.verdict, finding.reason_code) == (
+        Verdict.REVIEW, "SQLMAP_BASELINE_NOT_USABLE")
+    assert "HTTP 404" in finding.rationale and "no injection test ran" in finding.rationale
+    assert finding.missing_evidence and finding.next_checks
+    # Paired: the same exit on a baseline that answered normally is an execution failure.
+    failed = _scan(tmp_path, [_rec("scan", 200)], return_code=1, report=None)
+    assert failed.reason_code == "SQLMAP_EXECUTION_FAILED"
+
+
+# --------------------------------------------------------------------------- SQL error 4xx hint
+
+
+SQL_ERROR = '{"code":"SQL_QUERY_FAILED","message":"fail"}'
+
+
+@pytest.mark.parametrize(("level", "hint"), [(1, "level=3"), (2, "level=3"), (3, "by hand")])
+def test_sql_error_4xx_downgrade_names_the_next_step(tmp_path, level, hint):
+    arguments = {**ARGS, "level": level}
+    finding = _scan(
+        tmp_path, [_rec("scan", 200, '{"items":[1]}'), _rec("scan.http.0002", 400, SQL_ERROR)],
+        arguments=arguments,
+    )
+    assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    (step,) = [check for check in finding.next_checks if "SQL error-coded 4xx" in check]
+    assert hint in step and "identifier" in step
+    assert ("max_requests of 200 or more" in step) is (level < 3)
+    assert "without a true/false differential" in finding.rationale
+    # Paired: a plain 400 without a SQL error indicator adds no such step.
+    plain = _scan(
+        tmp_path, [_rec("scan", 200, '{"items":[1]}'), _rec("scan.http.0002", 400, "bad")],
+        arguments=arguments,
+    )
+    assert not any("SQL error-coded" in check for check in plain.next_checks)
+
+
+# --------------------------------------------------------------------------- benign control
+
+
+def test_probe_refusal_shared_by_the_benign_control_is_input_rejection_not_a_pass(tmp_path):
+    records = [_rec("scan", 200, '{"items":[1]}'), _rec("scan.http.0002", 403, ""),
+               _rec("scan.http.0003", 403, ""), _rec("scan.control", 403, "")]
+    finding = _scan(tmp_path, records)
+    assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert "does not tell the attack input from a benign one" in finding.rationale
+    assert "ban" in finding.rationale and "not a WAF block" not in finding.rationale
+    assert "attack block" not in finding.rationale
+    assert any("original request again" in check for check in finding.next_checks)
+    # Both sides of the comparison are cited: a refused probe and the control.
+    cited = [ref.call_id for ref in finding.evidence]
+    assert "scan.http.0002" in cited and "scan.control" in cited
+
+
+@pytest.mark.parametrize(
+    ("probe", "control"),
+    [
+        ((403, ""), (200, '{"items":[]}')),  # only the attack was refused
+        ((403, '{"code":"WAF_BLOCKED"}'), (403, '{"code":"WAF_BLOCKED"}')),  # names a WAF
+        ((403, "blocked"), (403, "")),  # another refusal page
+        ((429, ""), (429, "")),  # rate limiting is never about the input
+    ],
+)
+def test_probe_refusal_without_a_matching_benign_control_stays_blocked(tmp_path, probe, control):
+    records = [_rec("scan", 200, '{"items":[1]}'), _rec("scan.http.0002", *probe),
+               _rec("scan.control", *control)]
+    finding = _scan(tmp_path, records)
+    assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert "does not tell the attack input" not in finding.rationale
+    assert f"scanner probes received HTTP {probe[0]}" in finding.rationale
+    cited = [ref.call_id for ref in finding.evidence]
+    if probe[0] in (403, 406):
+        assert "scan.http.0002" in cited and "scan.control" in cited
+
+
+def test_an_accepted_benign_control_never_turns_a_clean_scan_into_review(tmp_path):
+    records = [_rec("scan", 200, '{"items":[1]}'), _rec("scan.http.0002", 200),
+               _rec("scan.control", 200)]
+    assert _scan(tmp_path, records).verdict is Verdict.PASS
+
+
+class _Upstream:
+    """A loopback target: the recorded value is answered, any other form per `answer`."""
+
+    def __init__(self, answer):
+        import http.server
+        import threading
+        from urllib.parse import parse_qs
+
+        self.values: list[str] = []
+        self.paths: list[str] = []
+        self.headers: list[dict[str, str]] = []
+        upstream = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                value = parse_qs(urlsplit(self.path).query).get("id", [""])[0]
+                upstream.values.append(value)
+                upstream.paths.append(urlsplit(self.path).path)
+                upstream.headers.append({k.lower(): v for k, v in self.headers.items()})
+                status, body = (200, b'{"items":[1]}') if value == "1" else answer(value)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def refusing_scanner(path: Path, payloads: list[str]) -> Path:
+    """A sqlmap stand-in: sends the baseline and each payload through the gateway and writes
+    a HAR of what it really received, then reports a clean negative."""
+    script = path / "refusing_sqlmap.py"
+    script.write_text(r"""
+import http.client, json, sys
+from urllib.parse import quote
+def option(prefix):
+    return next(value.split("=", 1)[1] for value in sys.argv if value.startswith(prefix))
+request = open(sys.argv[sys.argv.index("-r") + 1]).read()
+authority = next(line.split(":", 1)[1].strip()
+                 for line in request.splitlines() if line.lower().startswith("host:"))
+host, port = authority.rsplit(":", 1)
+entries = []
+for value in ["1"] + __PAYLOADS__:
+    target = "/items?id=" + quote(value, safe="")
+    connection = http.client.HTTPConnection(host, int(port))
+    connection.request("GET", target)
+    response = connection.getresponse()
+    body = response.read().decode()
+    connection.close()
+    entries.append({
+        "startedDateTime": "2026-01-01T00:00:00Z", "time": 1,
+        "request": {"method": "GET", "url": "http://" + authority + target,
+                    "httpVersion": "HTTP/1.1", "headers": []},
+        "response": {"status": response.status, "statusText": response.reason,
+                     "httpVersion": "HTTP/1.1", "headers": [], "content": {"text": body}},
+    })
+json.dump({"log": {"entries": entries}}, open(option("--har="), "w"))
+json.dump({"success": True, "meta": {"sqlmap_version": "fake/1"},
+           "error": ["all tested parameters do not appear to be injectable"], "data": []},
+          open(option("--report-json="), "w"))
+open(sys.argv[sys.argv.index("-t") + 1], "w").close()
+""".replace("__PAYLOADS__", repr(payloads)))
+    return script
+
+
+PAYLOADS = ["1) AND 1=1 AND (2=2", "1 AND 3=4"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "rejected"),
+    [
+        (lambda value: (403, b""), True),  # every non-integer form is refused the same way
+        (lambda value: (403, b'{"code":"WAF_BLOCKED"}') if " " in value
+         else (200, b'{"items":[]}'), False),  # only attack-shaped input is refused
+    ],
+)
+def test_scan_sends_one_benign_control_through_the_gateway(tmp_path, answer, rejected):
+    upstream = _Upstream(answer)
+    try:
+        store = TransactionStore()
+        tool = sqlmap_scan_tool(
+            store, executable=refusing_scanner(tmp_path, PAYLOADS),
+            artifact_root=tmp_path / "artifacts",
+        )
+        arguments = {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+                     "technique": "boolean", "max_requests": 10}
+        output = tool.handler(arguments, ToolContext("run", "scan", timeout_s=10))
+    finally:
+        upstream.close()
+    finding = output.findings[0]
+    assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "SQLMAP_INCONCLUSIVE")
+    assert upstream.values == ["1", *PAYLOADS, "bhctl7319"]
+    control = store.get("run", "scan.control")
+    assert control["request"]["url"].endswith("/items?id=bhctl7319")
+    assert control["response"]["status"] == (403 if rejected else 200)
+    assert json.loads(output.content)["requests"] == len(PAYLOADS) + 2
+    assert ("does not tell the attack input" in finding.rationale) is rejected
+    assert ("the benign control got HTTP 200, a different status" in finding.rationale) is (
+        not rejected)
+    har = json.loads((tmp_path / "artifacts/run/scan/traffic.har").read_text())
+    assert har["log"]["entries"][-1]["comment"] == "base-harness benign control"
+
+
+def test_no_benign_control_without_budget_or_refusal(tmp_path):
+    for answer, limit in (
+        (lambda value: (403, b""), len(PAYLOADS) + 1),  # the budget is spent
+        (lambda value: (200, b'{"items":[]}'), 10),  # nothing was refused
+    ):
+        upstream = _Upstream(answer)
+        try:
+            store = TransactionStore()
+            directory = tmp_path / f"limit-{limit}"
+            directory.mkdir()
+            tool = sqlmap_scan_tool(
+                store, executable=refusing_scanner(directory, PAYLOADS),
+                artifact_root=directory / "artifacts",
+            )
+            output = tool.handler(
+                {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+                 "technique": "boolean", "max_requests": limit},
+                ToolContext("run", "scan", timeout_s=10),
+            )
+        finally:
+            upstream.close()
+        assert "bhctl7319" not in upstream.values
+        assert store.get("run", "scan.control") is None
+        assert output.findings[0].reason_code != "SCAN_REQUEST_BUDGET_EXCEEDED"
+
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+@pytest.mark.parametrize("body", ["", '{"code":"WAF_BLOCKED"}', "Not Acceptable"])
+def test_a_406_probe_never_makes_a_pass(tmp_path, body):
+    base = _rec("scan", 200, '{"items":[1]}')
+    for control in ((), (_rec("scan.control", 200, '{"items":[1]}'),),
+                    (_rec("scan.control", 406, body),)):
+        finding = _scan(tmp_path, [base, _rec("scan.http.0002", 406, body), *control])
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "SQLMAP_INCONCLUSIVE"), (body, control)
+    # Paired: the same scan whose probe was answered is a scoped PASS.
+    clean = _scan(tmp_path, [base, _rec("scan.http.0002", 200, '{"items":[]}')])
+    assert clean.verdict is Verdict.PASS
+    # A 406 baseline is a blocked baseline too.
+    assert _scan(tmp_path, [_rec("scan", 406)]).verdict is Verdict.REVIEW
+
+
+def test_finding_target_never_carries_a_sensitive_query_value(tmp_path):
+    url = "http://127.0.0.1:9/api?id=1&access_token=abc%2Fsecret99&sessionId=s3ss10nvalue&q=books"
+    finding = _scan(tmp_path, [_rec("scan", 200, '{"items":[1]}'), _rec("scan.http.0002", 200)],
+                    arguments={**ARGS, "url": url, "method": "GET", "body": "", "parameter": "id",
+                               "headers": {}})
+    assert "abc" not in finding.target and "secret99" not in finding.target
+    assert "s3ss10nvalue" not in finding.target
+    assert finding.target == (
+        "http://127.0.0.1:9/api?id=1&access_token=[masked]&sessionId=[masked]&q=books")
+
+
+def _write_har(directory, statuses):
+    har = directory / "raw.har"
+    har.write_text(json.dumps({"log": {"entries": [
+        {"request": {"url": "x"}, "response": {"status": status, "content": {"text": ""}}}
+        for status in statuses
+    ]}}))
+    report = directory / "report.json"
+    report.write_text(json.dumps({"success": True, "data": []}))
+    return har, report
+
+
+class _StubGateway:
+    """The gateway attributes the control reads; requests go straight to the upstream."""
+
+    def __init__(self, upstream, count):
+        self.authority = upstream.url.split("//", 1)[1]
+        self.request_count = count
+        self.budget_exceeded = False
+        self.scope_violation = ""
+
+
+@pytest.mark.parametrize(
+    ("headers", "sent"),
+    [({}, True), ({"Cookie": "sid=abcdefgh123"}, False),
+     ({"Authorization": "Bearer abcdefgh"}, False), ({"X-Auth-Token": "tok-1234567"}, False),
+     # An opaque header may authenticate too; only the plain request headers go along.
+     ({"X-Tenant": "opaque-credential-9"}, False), ({"Accept": "application/json"}, True),
+     # Applications may trust these as a credential (CSRF or same-origin checks).
+     ({"Origin": "http://app.invalid"}, False), ({"Referer": "http://app.invalid/a"}, False),
+     ({"X-Requested-With": "XMLHttpRequest"}, False),
+     ({"User-Agent": "ua/1", "Accept-Language": "en"}, True)],
+)
+def test_path_segment_control_never_carries_credentials_to_a_changed_path(
+    tmp_path, headers, sent
+):
+    import time as clock
+
+    from base_harness.tools.builtin.sqli.sqlmap import _send_benign_control
+
+    upstream = _Upstream(lambda value: (403, b""))
+    try:
+        har, report = _write_har(tmp_path, [200, 403])
+        arguments = {"url": upstream.url + "/items/1", "method": "GET", "path_segment_index": 1,
+                     "headers": headers, "technique": "boolean", "max_requests": 10}
+        _send_benign_control(arguments, _StubGateway(upstream, 2), 10, har, report,
+                             deadline=clock.monotonic() + 10)
+    finally:
+        upstream.close()
+    assert (upstream.paths == ["/items/bhctl7319"]) is sent
+    assert len(json.loads(har.read_text())["log"]["entries"]) == (3 if sent else 2)
+
+
+@pytest.mark.parametrize(("left", "sent"), [(0.2, False), (10.0, True)])
+def test_control_respects_the_remaining_scan_deadline(tmp_path, left, sent):
+    import time as clock
+
+    from base_harness.tools.builtin.sqli.sqlmap import _send_benign_control
+
+    upstream = _Upstream(lambda value: (403, b""))
+    try:
+        har, report = _write_har(tmp_path, [200, 403])
+        arguments = {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+                     "headers": {}, "technique": "boolean", "max_requests": 10}
+        _send_benign_control(arguments, _StubGateway(upstream, 2), 10, har, report,
+                             deadline=clock.monotonic() + left)
+    finally:
+        upstream.close()
+    assert (upstream.values == ["bhctl7319"]) is sent
+
+
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_control_uses_the_auth_context_only_while_it_is_usable_and_masks_it(
+    tmp_path, invalidate
+):
+    token = "ctx-token-0123456789"
+    auth = AuthContextStore()
+    holder = {}
+
+    def answer(value):
+        if invalidate:
+            auth.invalidate("ctx")  # the context ends during the scan
+        return 403, b""
+
+    upstream = _Upstream(answer)
+    holder["url"] = upstream.url
+    auth.register("ctx", operator_static=True, origin=upstream.url,
+                  headers={"X-Auth-Token": token})
+    try:
+        store = TransactionStore()
+        tool = sqlmap_scan_tool(
+            store, executable=refusing_scanner(tmp_path, PAYLOADS),
+            artifact_root=tmp_path / "artifacts", auth_store=auth,
+        )
+        output = tool.handler(
+            {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+             "technique": "boolean", "max_requests": 10, "auth_context_id": "ctx"},
+            ToolContext("run", "scan", timeout_s=10),
+        )
+    finally:
+        upstream.close()
+    assert ("bhctl7319" in upstream.values) is not invalidate
+    control = store.get("run", "scan.control")
+    assert (control is None) is invalidate
+    if not invalidate:
+        # The live context went to the target, and nothing durable holds its value.
+        assert upstream.headers[-1]["x-auth-token"] == token
+        sent = {h["name"].lower(): h["value"] for h in control["request"]["headers"]}
+        assert sent["x-auth-token"] == "[masked]"
+    for path in (tmp_path / "artifacts").rglob("*"):
+        if path.is_file():
+            assert token not in path.read_text(errors="replace"), path
+    assert token not in json.dumps(to_jsonable(output.findings[0]))
+
+
+def test_budget_exceeded_names_a_larger_request_budget(tmp_path):
+    finding = _finding(ARGS, _ScanResult(
+        report=None, console="", har=None, request_count=10, return_code=0,
+        timed_out=False, budget_exceeded=True, scope_violation="",
+        transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+    ), [_rec("scan", 200)])
+    assert finding.reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert any("max_requests" in step and "200" in step for step in finding.next_checks)
+
+
+def test_baseline_not_usable_only_when_nothing_but_the_baseline_was_recorded(tmp_path):
+    lone = _scan(tmp_path, [_rec("scan", 500)], return_code=1, report=None)
+    assert lone.reason_code == "SQLMAP_BASELINE_NOT_USABLE"
+    probed = _scan(tmp_path, [_rec("scan", 500), _rec("scan.http.0002", 500)],
+                   return_code=1, report=None)
+    assert probed.reason_code == "SQLMAP_EXECUTION_FAILED"
+    assert "no injection test" not in probed.rationale
+
+
+def test_recorded_baseline_refusal_names_what_a_scan_needs():
+    record = baseline_record()
+    record["response"]["status"] = 500
+    store = TransactionStore()
+    store.add("run", record)
+    with pytest.raises(ValueError, match=r"2xx or 3xx") as caught:
+        _resolve_request(store, dict(BASELINE_CALL), ToolContext("run", "scan"))
+    assert "stops on a not-found" in str(caught.value)
+
+
+
+# --------------------------------------------------------------------------- round 2 residuals
+
+
+def test_finding_target_masks_values_of_the_injected_auth_context(tmp_path):
+    secret = "ctx-shared-value-4242"
+    auth = AuthContextStore()
+    upstream = _Upstream(lambda value: (200, b'{"items":[]}'))
+    auth.register("ctx", operator_static=True, origin=upstream.url,
+                  headers={"X-Api-Token": secret})
+    try:
+        tool = sqlmap_scan_tool(
+            TransactionStore(), executable=refusing_scanner(tmp_path, PAYLOADS),
+            artifact_root=tmp_path / "artifacts", auth_store=auth,
+        )
+        output = tool.handler(
+            {"url": upstream.url + f"/items?id=1&ref={secret}", "method": "GET",
+             "parameter": "id", "technique": "boolean", "max_requests": 10,
+             "auth_context_id": "ctx"},
+            ToolContext("run", "scan", timeout_s=10),
+        )
+    finally:
+        upstream.close()
+    target = output.findings[0].target
+    assert secret not in target and target.endswith("/items?id=1&ref=[masked]")
+
+
+def test_control_entry_masks_every_header_but_the_plain_ones(tmp_path):
+    import time as clock
+
+    from base_harness.tools.builtin.sqli.sqlmap import _send_benign_control
+
+    upstream = _Upstream(lambda value: (403, b""))
+    try:
+        har, report = _write_har(tmp_path, [200, 403])
+        arguments = {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+                     "headers": {"X-Tenant": "opaque-credential-9", "Accept": "text/plain"},
+                     "technique": "boolean", "max_requests": 10}
+        _send_benign_control(arguments, _StubGateway(upstream, 2), 10, har, report,
+                             deadline=clock.monotonic() + 10)
+    finally:
+        upstream.close()
+    # Sent as scanned (same path), persisted without the opaque value.
+    assert upstream.headers[-1]["x-tenant"] == "opaque-credential-9"
+    entry = json.loads(har.read_text())["log"]["entries"][-1]
+    sent = {h["name"]: h["value"] for h in entry["request"]["headers"]}
+    assert sent == {"X-Tenant": "[masked]", "Accept": "text/plain"}
+    assert "opaque-credential-9" not in har.read_text()
+
+
+@pytest.mark.parametrize("cause", ["deadline", "invalidated"])
+def test_control_rechecks_deadline_and_auth_right_before_sending(tmp_path, monkeypatch, cause):
+    import time as clock
+
+    import base_harness.tools.builtin.sqli.sqlmap as module
+
+    prepared = []
+    original = module._control_arguments
+
+    def slow_preparation(arguments):
+        clock.sleep(0.4 if cause == "deadline" else 0)
+        prepared.append(True)
+        return original(arguments)
+
+    def allowed():
+        assert prepared, "auth must be checked after the control was prepared"
+        return cause != "invalidated"
+
+    monkeypatch.setattr(module, "_control_arguments", slow_preparation)
+    upstream = _Upstream(lambda value: (403, b""))
+    try:
+        har, report = _write_har(tmp_path, [200, 403])
+        arguments = {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+                     "headers": {}, "technique": "boolean", "max_requests": 10}
+        # 1.2 s left before preparing (enough), under 1 s after the slow preparation.
+        module._send_benign_control(
+            arguments, _StubGateway(upstream, 2), 10, har, report,
+            deadline=clock.monotonic() + (1.2 if cause == "deadline" else 10),
+            allowed=allowed,
+        )
+        assert upstream.values == []
+        # Paired: time and a usable context left, the control goes out.
+        module._send_benign_control(
+            arguments, _StubGateway(upstream, 2), 10, har, report,
+            deadline=clock.monotonic() + 10, allowed=lambda: True,
+        )
+    finally:
+        upstream.close()
+    assert upstream.values == ["bhctl7319"]
+
+
+@pytest.mark.parametrize(
+    ("content", "incomplete"),
+    [
+        ({"size": 2, "text": "ok"}, False),
+        ({"text": "ok"}, False),
+        ({"size": 9, "text": "ok"}, True),  # the HAR text is shorter than the body was
+        ({"size": 3, "encoding": "base64", "text": "AAEC"}, False),
+        ({"size": 3, "encoding": "base64", "text": "not base64!"}, True),
+        ({"size": 0, "text": "", "truncated": True}, True),
+    ],
+)
+def test_incomplete_har_bodies_stay_incomplete_through_import(tmp_path, content, incomplete):
+    from base_harness.tools.builtin.sqli.sqlmap import _import_har, _mark_incomplete_bodies
+
+    har = tmp_path / "raw.har"
+    entries = [{"request": {"method": "GET", "url": "http://127.0.0.1:9/a?id=1"},
+                "response": {"status": 200, "content": content}}]
+    har.write_text(json.dumps({"log": {"entries": entries}}))
+    _mark_incomplete_bodies(har)
+    marked = json.loads(har.read_text())
+    # Masking afterwards may shorten the text; the marker set before it stays.
+    if content.get("encoding") != "base64":
+        marked["log"]["entries"][0]["response"]["content"]["text"] = "[masked]"
+    (record,) = _import_har(marked, TransactionStore(), ToolContext("run", "scan"), [])
+    assert record["response"]["body"]["truncated"] is incomplete
+    finding = _scan(tmp_path, [record])
+    assert (finding.reason_code == "SQLMAP_HTTP_EVIDENCE_INCOMPLETE") is incomplete
+
+
+def test_block_wording_states_only_what_was_observed(tmp_path):
+    base = _rec("scan", 200, '{"items":[1]}')
+    waf = '{"code":"WAF_BLOCKED"}'
+    no_control = _scan(tmp_path, [base, _rec("scan.http.0002", 403, waf)])
+    assert "names a WAF" in no_control.rationale
+    assert "benign" not in no_control.rationale and "attack block" not in no_control.rationale
+    plain = _scan(tmp_path, [base, _rec("scan.http.0002", 403, "")])
+    assert "benign" not in plain.rationale and "WAF" not in plain.rationale
+    same = _scan(tmp_path, [base, _rec("scan.http.0002", 403, waf), _rec("scan.control", 403, waf)])
+    assert "the benign control got HTTP 403, the same refusal" in same.rationale
+    other = _scan(tmp_path, [base, _rec("scan.http.0002", 403, ""), _rec("scan.control", 403, "x")])
+    assert "the same status with a different body" in other.rationale
+    accepted = _scan(tmp_path, [base, _rec("scan.http.0002", 403, ""), _rec("scan.control", 200)])
+    assert "the benign control got HTTP 200, a different status" in accepted.rationale
+
+
+
+# --------------------------------------------------------------------------- round 3 residuals
+
+
+def test_finding_target_masks_an_opaque_injected_header_value(tmp_path):
+    opaque = "tenant-77aa91"
+    auth = AuthContextStore()
+    upstream = _Upstream(lambda value: (200, b'{"items":[]}'))
+    auth.register("ctx", operator_static=True, origin=upstream.url, headers={"X-Tenant": opaque})
+    try:
+        tool = sqlmap_scan_tool(
+            TransactionStore(), executable=refusing_scanner(tmp_path, PAYLOADS),
+            artifact_root=tmp_path / "artifacts", auth_store=auth,
+        )
+        output = tool.handler(
+            {"url": upstream.url + f"/items?id=1&tenant={opaque}&q=books", "method": "GET",
+             "parameter": "id", "technique": "boolean", "max_requests": 10,
+             "auth_context_id": "ctx"},
+            ToolContext("run", "scan", timeout_s=10),
+        )
+    finally:
+        upstream.close()
+    target = output.findings[0].target
+    assert opaque not in target
+    assert target.endswith("/items?id=1&tenant=[masked]&q=books")
+
+
+@pytest.mark.parametrize("name", ["Origin", "Referer", "X-Requested-With"])
+def test_control_har_masks_origin_referer_and_requested_with(tmp_path, name):
+    import time as clock
+
+    from base_harness.tools.builtin.sqli.sqlmap import _send_benign_control
+
+    upstream = _Upstream(lambda value: (403, b""))
+    try:
+        har, report = _write_har(tmp_path, [200, 403])
+        arguments = {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+                     "headers": {name: "trusted-value-1", "Accept": "text/plain"},
+                     "technique": "boolean", "max_requests": 10}
+        _send_benign_control(arguments, _StubGateway(upstream, 2), 10, har, report,
+                             deadline=clock.monotonic() + 10)
+    finally:
+        upstream.close()
+    entry = json.loads(har.read_text())["log"]["entries"][-1]
+    assert {h["name"]: h["value"] for h in entry["request"]["headers"]} == {
+        name: "[masked]", "Accept": "text/plain"}
+
+
+@pytest.mark.parametrize(
+    ("entry_response", "incomplete"),
+    [(None, True), ({}, True), ("missing", True),
+     ({"status": 200, "content": {"size": 2, "text": "ok"}}, False)],
+)
+def test_har_entry_without_a_response_is_imported_as_incomplete(tmp_path, entry_response,
+                                                                incomplete):
+    from base_harness.tools.builtin.sqli.sqlmap import _import_har
+
+    entry = {"request": {"method": "GET", "url": "http://127.0.0.1:9/a?id=1"}}
+    if entry_response != "missing":
+        entry["response"] = entry_response
+    (record,) = _import_har({"log": {"entries": [entry]}}, TransactionStore(),
+                            ToolContext("run", "scan"), [])
+    assert record["response"]["body"]["truncated"] is incomplete
+
+
+
+def test_artifact_secrets_skip_entries_without_a_response():
+    from base_harness.tools.builtin.sqli.sqlmap import _artifact_secrets
+
+    har = {"log": {"entries": [
+        {"request": {"headers": [{"name": "Authorization", "value": "Bearer tok-123456"}]},
+         "response": None},
+        {"request": None},
+        {"request": {"headers": []},
+         "response": {"headers": [{"name": "Set-Cookie", "value": "sid=abc987; Path=/"}]}},
+    ]}}
+    found = _artifact_secrets(har, "")
+    assert "tok-123456" in found and "abc987" in found

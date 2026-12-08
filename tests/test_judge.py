@@ -890,3 +890,225 @@ def test_response_header_quote_survives_unrelated_redaction():
     a = grade(p, verdict="FAIL", citations=[citation])
     assert a.observation_form == "matching_quote" and a.verdict == "FAIL"
     assert grade(p, citations=[citation]).reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+
+
+# --- Subject binding, empty packets and the prompt contract (judge-prompt-3) ---------------
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        (URL, URL + "?page=2", True),
+        ("GET " + URL + " (JSON)", URL, True),
+        (URL.replace("sample", "SAMPLE"), "https://sample.invalid:443/check", True),
+        ("https://sample.invalid /other, /check, /third", URL + "?q=1", True),
+        ("https://sample.invalid/check (OPTIONS, Origin: https://evil.invalid)", URL, True),
+        (
+            "https://sample.invalid/check (OPTIONS, Origin: https://evil.invalid)",
+            "https://evil.invalid/",
+            False,
+        ),
+        ("https://sample.invalid /check", "https://evil.invalid/check", False),
+        (URL, "http://sample.invalid/check", False),
+        (URL, "https://sample.invalid:8443/check", False),
+        (URL, URL + "/deeper", False),
+        (URL, "https://sample.invalid/Check", False),
+        ("https://a.invalid/x and https://b.invalid /check", "https://a.invalid/check", False),
+        ("/check", URL, False),
+        ("see report", URL, False),
+    ],
+)
+def test_target_binding_is_origin_and_path(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+def test_empty_packet_has_its_own_reason_and_never_reaches_the_model():
+    data = encoded(record() | {"execution": {"error": "transport"}})
+    empty = packet(candidate(stored=data, projected=data))
+    assert not empty.entries
+    c = Client(respond())
+    for deadline in (None, 0):
+        a = evaluate_judge_packet(empty, c, model_id="t", deadline=deadline)
+        assert (a.reason_code, a.verdict, a.assurance_tier) == (
+            "JUDGE_NO_ADMISSIBLE_EVIDENCE",
+            "REVIEW",
+            "unassessed",
+        )
+        assert a.proposed_verdict is None and a.rationale == ""
+    assert not c.calls
+    # A real citation failure of the model keeps the old reason.
+    assert grade(packet(candidate()), citations=[]).reason_code == "JUDGE_UNGROUNDED_CITATION"
+
+
+def test_empty_packets_do_not_spend_max_items():
+    data = encoded(record() | {"execution": {"error": "transport"}})
+    empty = packet(candidate(stored=data, projected=data))
+    full_a, full_b = packet(candidate()), packet(candidate("b"))
+    chosen = judge_cli._selected([empty, full_a, empty, full_b], 1)
+    assert chosen == [empty, full_a, empty]
+    assert judge_cli._selected([full_a, full_b], 0) == []
+
+
+def test_prompt_states_limits_and_citable_fields():
+    from base_harness import judge
+
+    c = Client(respond())
+    a = evaluate_judge_packet(packet(candidate()), c, model_id="t")
+    assert a.prompt_version == judge.PROMPT == "judge-prompt-3"
+    system = c.calls[0][1][0].content
+    for text in (
+        "rationale 1200",
+        "missing_evidence 600",
+        "quote 1024",
+        "/response/body/text",
+        "/response/headers/<index>/value",
+        "/response/status",
+        "Request fields are not citable",
+        "PASS means",
+        "FAIL means",
+        "missing_evidence makes the result REVIEW",
+    ):
+        assert text in system
+
+
+@pytest.mark.parametrize(
+    ("key", "limit"), [("rationale", 1200), ("missing_evidence", 600)]
+)
+def test_stated_byte_limits_are_the_parser_limits(key, limit):
+    parse_judge_response(json.dumps(ANSWER | {key: "a" * limit}))
+    with pytest.raises(ValueError):
+        parse_judge_response(json.dumps(ANSWER | {key: "a" * (limit + 1)}))
+
+
+def _retarget(path, target):
+    def edit(doc):
+        doc["state"]["summaries"][0]["findings"][0]["target"] = target
+        doc["evidence_snapshots"][0]["finding_target"] = target
+
+    edit_report(path, edit)
+
+
+@pytest.mark.parametrize(
+    "target", ["GET " + URL + " (JSON)", URL + "?page=1", "https://sample.invalid /check, /x"]
+)
+def test_cli_annotated_target_keeps_captured_evidence(tmp_path, monkeypatch, target):
+    root, path, _ = archive(tmp_path)
+    _retarget(path, target)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: sent.append(r) or response(body(json.dumps(ANSWER)))),
+    )
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["omitted_reasons"] == []
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"]) == ("JUDGE_ASSESSED", "PASS")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://other.invalid/check",
+        "https://sample.invalid/elsewhere",
+        "http://sample.invalid/check",
+        "https://sample.invalid/check/deeper (GET)",
+        "/check",
+    ],
+)
+def test_cli_foreign_target_is_mismatch_and_sends_nothing(tmp_path, monkeypatch, target):
+    root, path, _ = archive(tmp_path)
+    _retarget(path, target)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "OpenAICompatClient",
+        lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
+    )
+    assert judge_cli.main(args + ["--max-items", "1"]) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"], a["exchange_call_id"]) == (
+        "JUDGE_NO_ADMISSIBLE_EVIDENCE",
+        "REVIEW",
+        None,
+    )
+    assert doc["summary"]["capped_items"] == 0
+
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        # A quoted header value is still a header value, never a subject.
+        (
+            'https://sample.invalid/check (Origin: "https://evil.invalid")',
+            "https://evil.invalid/",
+            False,
+        ),
+        (
+            "https://sample.invalid/check (Referer: 'https://evil.invalid/p')",
+            "https://evil.invalid/p",
+            False,
+        ),
+        ('https://sample.invalid/check (Origin: "https://evil.invalid")', URL, True),
+        # A URL or path cut short by a delimiter inside it binds nothing.
+        ("https://sample.invalid/check;jsessionid=1", URL, False),
+        ("https://sample.invalid/check(1)", URL, False),
+        ("https://sample.invalid/check,/x", URL, False),
+        ("https://sample.invalid /check;v=2", URL, False),
+        ("https://sample.invalid/check, /other", URL, True),
+        ("(GET https://sample.invalid/check).", URL, True),
+        ("GET https://sample.invalid/check; JSON", URL, True),
+        # A quoted header name, a bracketed value and every URL of a header's value.
+        ('https://sample.invalid/check ("Origin": "https://evil.invalid")',
+         "https://evil.invalid/", False),
+        ("https://sample.invalid/check (Origin=<https://evil.invalid>)",
+         "https://evil.invalid/", False),
+        ("https://sample.invalid/check (Link: <https://a.invalid/p>, <https://evil.invalid/q>)",
+         "https://evil.invalid/q", False),
+        ("https://sample.invalid/check (X-Forwarded-Host: https://evil.invalid)",
+         "https://evil.invalid/", False),
+        ('https://sample.invalid Origin: "https://evil.invalid" /check', URL, False),
+        ("https://sample.invalid/check (Origin: https://evil.invalid) " + URL, URL, True),
+        ("Target: " + URL, URL, True),
+        # Any non-closing text right after a delimiter means the match was cut short.
+        ("https://sample.invalid/check;?x", URL, False),
+        ("https://sample.invalid/check'b", URL, False),
+        ('"' + URL + '"', URL, True),
+        # A bare path starting in the token of a cut-short match binds nothing.
+        ("https://sample.invalid/check /items(1)/detail", "https://sample.invalid/detail", False),
+        ("https://sample.invalid/check /a,/b", "https://sample.invalid/b", False),
+        ("https://sample.invalid/check /a,/b", "https://sample.invalid/a", False),
+        ("https://sample.invalid/check and https://sample.invalid/a,/b",
+         "https://sample.invalid/b", False),
+        ("https://sample.invalid/check and https://sample.invalid/a,/b", URL, True),
+        ("https://sample.invalid/check /items(1)/detail", URL, True),
+        # Every URL of a parameterized Link list is a header value.
+        ('https://sample.invalid/check (Link: <https://a.invalid/p>; rel="next", '
+         '<https://evil.invalid/q>; rel="last")', "https://evil.invalid/q", False),
+        ('https://sample.invalid/check (Link: <https://a.invalid/p>; rel="next", '
+         '<https://evil.invalid/q>; rel="last")', URL, True),
+        ('https://sample.invalid/x Link: <https://a.invalid/p>; rel="next", <' + URL
+         + '>; rel="last"', URL, False),
+        # A quoted parameter value holding a parenthesis does not end the header value.
+        ('https://sample.invalid/check Link: <https://a.invalid>; title="page (2)", '
+         '<https://b.invalid>', "https://b.invalid/", False),
+        ('https://sample.invalid/check Link: <https://a.invalid>; title="page (2)", '
+         '<https://b.invalid>', URL, True),
+        # Port 0 is not a port and never equals the default one.
+        ("https://sample.invalid:0/check", URL, False),
+        (URL, "https://sample.invalid:0/check", False),
+        ("https://sample.invalid:99999/check", URL, False),
+        ("https://sample.invalid:443/check", URL, True),
+    ],
+)
+def test_target_binding_hardening(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound

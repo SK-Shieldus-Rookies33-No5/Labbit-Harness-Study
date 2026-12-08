@@ -489,3 +489,91 @@ def test_ssti_400_is_a_pass_only_while_the_control_still_answers_like_the_baseli
         "PASS", "NO_ORACLE_SIGNAL_IN_SCOPE")
     assert _outcome(_answer(clean, status=400, body="rejected")) == (
         "REVIEW", "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED")
+
+
+
+# --------------------------------------------------------------------------- row 12 controls
+
+
+def _all_refused(run: OracleRun, status: int, body: str) -> OracleRun:
+    for index in range(len(run.children)):
+        run = _replace_child(run, index, status=status, body=body, content_type="")
+    return run
+
+
+def _control(status: int = 403, body: str = "", **kwargs) -> dict:
+    return record(f"{CALL}.control", "ptaictlZ9173", status=status, body=body,
+                  content_type="", **kwargs)
+
+
+@pytest.mark.parametrize("status", [403, 406])
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_12a_refusal_shared_by_a_benign_control_is_input_rejection(
+    kind: str, status: int
+) -> None:
+    run = replace(_all_refused(_run(kind), status, ""), control=_control(status))
+    decision = decide(run)
+    assert (decision.verdict, decision.reason_code, decision.review_class) == (
+        Verdict.REVIEW, "NOT_OBSERVABLE:INPUT_REJECTED", "NOT_OBSERVABLE")
+    # Neutral: the same refusal for both does not say who refused or why.
+    assert "does not tell the attack input from a benign one" in decision.rationale
+    assert "ban" in decision.rationale and "not a WAF block" not in decision.rationale
+    assert any("again" in step for step in decision.next_checks)
+    assert decision.evidence_call_ids[-1] == f"{CALL}.control"
+    assert decision.missing_evidence and decision.next_checks
+    # Paired: the control was accepted, so only the attack was refused.
+    accepted = replace(run, control=_control(200, "<html>results</html>"))
+    assert _outcome(accepted) == ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_12b_without_a_matching_control_the_refusal_stays_a_block(kind: str) -> None:
+    refused = _all_refused(_run(kind), 403, "")
+    blocked = ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+    if kind != "ssti":  # the ssti kind sends its own controls, refused here too
+        assert _outcome(refused) == blocked
+    # A control refused with another body or another status: the ssti kind's own controls
+    # still match its refused attacks, a host control alone does not.
+    for control in (_control(403, "denied"), _control(406)):
+        expected = (
+            ("REVIEW", "NOT_OBSERVABLE:INPUT_REJECTED") if kind == "ssti" else blocked
+        )
+        assert _outcome(replace(refused, control=control)) == expected
+    # A control that was not fully read never matches, for any kind.
+    for control in (
+        _control(403, truncated=True),
+        _control(403, responded=False, error="ReadTimeout", timeout=True),
+    ):
+        assert _outcome(replace(refused, control=control)) == blocked
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_12b_a_waf_body_or_a_429_is_never_input_rejection(kind: str) -> None:
+    waf = '{"code":"WAF_BLOCKED","message":"blocked by security policy"}'
+    for status, body in ((403, waf), (403, "Blocked by ModSecurity"), (429, "")):
+        run = replace(_all_refused(_run(kind), status, body), control=_control(status, body))
+        assert _outcome(run) == ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+    # One attack request with a WAF page among input rejections is still a block.
+    mixed = _replace_child(
+        replace(_all_refused(_run(kind), 403, ""), control=_control()), 0, status=403, body=waf)
+    assert _outcome(mixed) == ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+
+
+def test_row_12a_ssti_uses_its_own_control_requests() -> None:
+    run = _all_refused(_run("ssti"), 403, "")
+    assert run.control is None
+    assert _outcome(run) == ("REVIEW", "NOT_OBSERVABLE:INPUT_REJECTED")
+
+
+def test_row_12a_comes_after_a_recorded_signal() -> None:
+    run = replace(_run("ssti", signal=True), control=_control())
+    run = _replace_child(run, -1, status=403, body="")
+    assert _outcome(run) == ("FAIL", "ORACLE_VERIFIED")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_row_12a_truncated_refusal_never_matches_the_control(kind: str) -> None:
+    run = replace(_all_refused(_run(kind), 403, ""), control=_control())
+    assert _outcome(run) == ("REVIEW", "NOT_OBSERVABLE:INPUT_REJECTED")
+    cut = _replace_child(run, 0, status=403, body="", content_type="", truncated=True)
+    assert _outcome(cut) == ("REVIEW", "BLOCKED_BY_WAF:ATTACK_BLOCKED")

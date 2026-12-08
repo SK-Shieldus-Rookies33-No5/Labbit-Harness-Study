@@ -207,7 +207,9 @@ def test_sqli_clean_negative_over_a_post_body_stays_review(tmp_path: Path) -> No
     (302, "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED"),   # a redirect the baseline does not make
     (500, "NOT_OBSERVABLE:RESPONSE_STATUS_CHANGED"),
     (503, "NOT_OBSERVABLE:RESPONSE_NOT_OBSERVED"),
-    (403, "BLOCKED_BY_WAF:ATTACK_BLOCKED"),
+    # Every value but the recorded one gets the same 403, the host's benign control too: the
+    # application rejects the input form, which is not an attack block.
+    (403, "NOT_OBSERVABLE:INPUT_REJECTED"),
     (429, "BLOCKED_BY_WAF:ATTACK_BLOCKED"),
 ])
 def test_post_inputs_the_application_did_not_handle_are_review_never_pass(
@@ -219,9 +221,12 @@ def test_post_inputs_the_application_did_not_handle_are_review_never_pass(
         assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, reason)
         assert finding.missing_evidence
         # The requests went out as the recorded POST and are cited; the conclusion is withheld.
-        assert target.values()[2:] == [REFLECT_TOKEN] * 3
+        # One benign control follows a 403 (never a 429, which is not about the input).
+        controlled = status == 403
+        assert target.values()[2:] == [REFLECT_TOKEN] * 3 + ["ptaictlZ9173"] * controlled
         _upstream_is_the_recorded_post(target, location)
-        assert len(finding.evidence) == 4 and kit.manifest()["verdict"] == "REVIEW"
+        assert len(finding.evidence) == 4 + controlled
+        assert kit.manifest()["verdict"] == "REVIEW"
     # Paired: the same call against a target that answers the inputs itself is a PASS.
     with Target(safe) as target:
         again = _kit(tmp_path / "again", target, location)

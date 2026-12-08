@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import re
 import sqlite3
 import sys
 import time
@@ -17,7 +18,14 @@ from uuid import uuid4
 from .check_families import specialist_check
 from .config import load_model_config, read_experiment_env
 from .errors import HarnessError
-from .judge import MAX_HANDLES, JudgeCandidate, build_judge_packet, canonical, evaluate_judge_packet
+from .judge import (
+    MAX_HANDLES,
+    NO_ADMISSIBLE_EVIDENCE,
+    JudgeCandidate,
+    build_judge_packet,
+    canonical,
+    evaluate_judge_packet,
+)
 from .model.exchanges import ExchangeCapture
 from .model.openai_compat import OpenAICompatClient
 from .redaction import mask_text, sanitize_output_text
@@ -141,6 +149,115 @@ def _request_url(row):
     return request.get("url") if isinstance(request, dict) else None
 
 
+# An absolute HTTP(S) URL in free text. A worker may write the target as a URL with a
+# method, a note, a query or several URLs and paths ("GET https://h/a?x=1 (JSON)").
+_URL_IN_TEXT = re.compile(r"https?://[^\s,;<>\"'`()\[\]{}|\\^]+", re.I)
+# A bare path in free text, bound only to the single origin the same text names.
+_PATH_IN_TEXT = re.compile(r"(?<![\w/:.\-])/[^\s,;<>\"'`()\[\]{}|\\^?#]*")
+# A header written in the text ("Origin: https://other.example", 'Referer: "https://x"',
+# '"Link": <https://a>; rel="next", <https://b>', X-Forwarded-Host=...): every URL or path inside
+# its value, up to the end of the line, a closing parenthesis or bracket, or a semicolon that does
+# not start a header parameter (`; rel="next"`), is not a subject; a quoted string inside the
+# value (`title="page (2)"`) never ends it. Known single-word URL headers
+# and any hyphenated header-like name count, the name quoted or not, the value quoted, bracketed
+# or bare.
+_HEADER_VALUE = re.compile(
+    r"(?<![\w-])[\"']?(?:origin|referr?er|location|link|refresh|host|forwarded|destination"
+    r"|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\"']?\s*[:=](?:\"[^\"\n]*\"|'[^'\n]*'|[^)\]\n;]|;(?=\s*[\w*-]+\s*=))*",
+    re.I,
+)
+# What may follow a URL or path as written: nothing, whitespace, or closing punctuation up to
+# whitespace ("/a, /b", "(GET /a).", '"/a"'). Anything else right after it ("/a;jsessionid=1",
+# "/items(1)", "/a,/b", "/a;?x") means the match was cut short at a delimiter inside it: its
+# shorter path is not what the text names, so it binds nothing.
+_ENDS_AS_WRITTEN = re.compile(r"[)\]}>,.;:!?'\"`]*(?:\s|$)")
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _url_binding(url):
+    """(scheme, host, port, path) of an absolute HTTP(S) URL, or None.
+
+    The query and fragment never take part: they vary between captures of one subject.
+    Scheme and host compare case-insensitively and a default port equals its absence; the
+    path compares exactly ("" is "/")."""
+    if not isinstance(url, str):
+        return None
+    try:
+        parts = urlsplit(url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if (
+        scheme not in _DEFAULT_PORTS
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or port == 0
+    ):
+        return None
+    return scheme, parts.hostname.lower(), port or _DEFAULT_PORTS[scheme], parts.path or "/"
+
+
+def _target_bindings(target):
+    """Every origin+path the free-text finding target names.
+
+    Absolute URLs bind as written (query ignored). A bare path ("/api/b") binds only when
+    the text names exactly one origin, and then only to that origin. A URL written as a
+    header value is ignored, quoted or not, so a CORS probe's "Origin: https://other.example"
+    never names another origin as the subject. A URL or path cut short by a delimiter inside
+    it binds nothing, and an explicit port 0 is not a port."""
+    if not isinstance(target, str):
+        return frozenset()
+    bindings, origins = set(), set()
+    headers = [match.span() for match in _HEADER_VALUE.finditer(target)]
+    urls = list(_URL_IN_TEXT.finditer(target))
+    spans = [match.span() for match in urls]
+    paths = [
+        match for match in _PATH_IN_TEXT.finditer(target)
+        if not any(start <= match.start() < end for start, end in spans)
+    ]
+    # A whitespace-delimited token holding a match that was cut short ("/items(1)/detail",
+    # "https://h/a,/b") names one thing the text did not write out; no other match starting in
+    # that token ("/detail", "/b") binds either.
+    tokens = [token.span() for token in re.finditer(r"\S+", target)]
+    tainted = {
+        span
+        for match in urls + paths
+        if not _ENDS_AS_WRITTEN.match(target, match.end())
+        for span in tokens
+        if span[0] <= match.start() < span[1]
+    }
+
+    def excluded(match):
+        return any(start <= match.start() < end for start, end in headers) or any(
+            start <= match.start() < end for start, end in tainted
+        )
+
+    for match in urls:
+        if excluded(match):
+            continue
+        bound = _url_binding(match.group().rstrip(".:!"))
+        if bound is not None:
+            bindings.add(bound)
+            origins.add(bound[:3])
+    if len(origins) == 1:
+        (origin,) = origins
+        for match in paths:
+            if excluded(match):
+                continue
+            path = match.group().rstrip(".:!")
+            if len(path) > 1:
+                bindings.add((*origin, path))
+    return frozenset(bindings)
+
+
+def _bound(url, bindings):
+    """Whether a captured URL has the same origin and path as one the target names."""
+    bound = _url_binding(url)
+    return bound is not None and bound in bindings
+
+
 def _packets(source, projection, limit):
     if source.contract_run:
         return
@@ -188,6 +305,7 @@ def _packets(source, projection, limit):
             if finding.get("verdict") != "REVIEW":
                 continue
             check, target = finding.get("check"), finding.get("target")
+            bindings = _target_bindings(target)
             if (
                 not check
                 or not target
@@ -204,7 +322,7 @@ def _packets(source, projection, limit):
             same_target = {
                 r.id
                 for r in owned.get(worker, [])
-                if r.intent_id == intent and _request_url(raw[worker, r.id]) == target
+                if r.intent_id == intent and _bound(_request_url(raw[worker, r.id]), bindings)
             }
             public = projection.items(
                 [r for r, _ in pinned]
@@ -253,7 +371,7 @@ def _packets(source, projection, limit):
                 ):
                     reasons.append("snapshot_mismatch")
                     continue
-                if public_copy.traffic.url != target:
+                if not _bound(public_copy.traffic.url, bindings):
                     reasons.append("target_mismatch")
                     continue
                 activities = [
@@ -287,6 +405,18 @@ def _packets(source, projection, limit):
                 max_transactions=limit,
                 omitted_reasons=reasons,
             )
+
+
+def _selected(packets, max_items):
+    """Packets that get an assessment: every empty packet, and the first max_items others."""
+    selected, judged = [], 0
+    for packet in packets:
+        if packet.entries:
+            if judged >= max_items:
+                continue
+            judged += 1
+        selected.append(packet)
+    return selected
 
 
 def _markdown(document):
@@ -344,7 +474,9 @@ def run(args):
     assessments = []
     with closing(OpenAICompatClient(config, capture_transport=True)) as client:
         end = time.monotonic() + args.timeout_s
-        for packet in packets[: args.max_items]:
+        # max_items bounds the packets that can reach the model. A packet without any
+        # admissible entry is recorded without a request and does not spend that budget.
+        for packet in _selected(packets, args.max_items):
             call_id = uuid4().hex
             model = capture.bind(client, capture, logical_call_id=call_id)
             capture.check()
@@ -365,7 +497,7 @@ def run(args):
                     "JUDGE_BUDGET_EXCEEDED",
                     "JUDGE_UNAVAILABLE",
                     "JUDGE_INPUT_TOO_LARGE",
-                    "JUDGE_UNGROUNDED_CITATION",
+                    NO_ADMISSIBLE_EVIDENCE,
                 },
             )
             assessments.append(asdict(replace(assessment, exchange_call_id=linked)))
@@ -393,7 +525,7 @@ def run(args):
             for row in source.evidence
             if row.kind == "worker_summary" and row.id not in projected_summary_ids
         ],
-        "packet_manifests": [asdict(p) for p in packets[: args.max_items]],
+        "packet_manifests": [asdict(p) for p in _selected(packets, args.max_items)],
         "assessments": assessments,
         "caveat": CAVEAT,
         "summary": {

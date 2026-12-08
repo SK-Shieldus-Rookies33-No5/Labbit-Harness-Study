@@ -902,3 +902,68 @@ def test_masked_reference_without_its_source_worker_binds_no_context(
         with shared.worker_binding(WORKER, "run-1", "intent-oracle", allow):
             _refused(kit, target, "no-source", source_worker_run_id="w-src",
                      auth_context_id="ctx")
+
+
+
+# --------------------------------------------------------------------------- benign control
+
+
+def _typed(request):
+    """Accepts the recorded value only and answers any other form with an empty 403."""
+    if request["params"].get("q") == "books":
+        return safe(request)
+    return 403, {}, ""
+
+
+def _waf(request):
+    if "<" in request["params"].get("q", "") or "'" in request["params"].get("q", ""):
+        return page('{"code":"WAF_BLOCKED"}', 403)
+    return safe(request)
+
+
+@pytest.mark.parametrize("kind", ["reflection", "sqli", "open_redirect"])
+def test_refusal_a_benign_control_shares_is_input_rejection(tmp_path: Path, kind: str) -> None:
+    with Target(_typed) as target:
+        kit = Kit(tmp_path, target)
+        finding = _finding(kit.call(kind))
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "NOT_OBSERVABLE:INPUT_REJECTED")
+        # One host control after the child, cited and listed in the manifest.
+        assert target.values()[-1] == "ptaictlZ9173"
+        assert target.values()[2:-1] == expected_values(kind)
+        assert _evidence(finding)[-1] == f"{CALL}.control"
+        roles = [t["role"] for t in kit.manifest()["transactions"]]
+        assert roles[0] == "baseline_replay" and roles[-1] == "benign_control"
+        assert roles.count("benign_control") == 1
+
+
+@pytest.mark.parametrize("kind", ["reflection", "sqli"])
+def test_refusal_only_of_attack_input_stays_blocked_by_waf(tmp_path: Path, kind: str) -> None:
+    with Target(_waf) as target:
+        kit = Kit(tmp_path, target)
+        finding = _finding(kit.call(kind))
+        assert (finding.verdict, finding.reason_code) == (
+            Verdict.REVIEW, "BLOCKED_BY_WAF:ATTACK_BLOCKED")
+        assert target.values()[-1] == "ptaictlZ9173"
+        assert kit.store.get(WORKER, f"{CALL}.control")["response"]["status"] == 200
+
+
+def test_no_control_is_sent_without_a_refusal(tmp_path: Path) -> None:
+    with Target(safe) as target:
+        kit = Kit(tmp_path, target)
+        assert _finding(kit.call("reflection")).verdict is Verdict.PASS
+        assert "ptaictlZ9173" not in target.values()
+        assert kit.store.get(WORKER, f"{CALL}.control") is None
+
+
+def test_no_control_after_a_latched_gateway_refusal(tmp_path: Path) -> None:
+    with Target(_typed) as target:
+        kit = Kit(tmp_path, target, scenario={"before": [{"path": "/search?page=2"}]})
+        finding = _finding(kit.call("reflection"))
+        assert finding.reason_code == "NOT_OBSERVABLE:ORACLE_SCOPE_VIOLATION_BLOCKED"
+        assert kit.manifest()["gateway"]["denied"] == 1
+        # The children were refused, but the gateway had already refused a request.
+        assert "ptaictlZ9173" not in target.values()
+        assert kit.store.get(WORKER, f"{CALL}.control") is None
+        roles = [t["role"] for t in kit.manifest()["transactions"]]
+        assert "benign_control" not in roles

@@ -46,6 +46,7 @@ from base_harness.tools.builtin.common.http import (
     display_secrets,
     send_recorded,
 )
+from base_harness.tools.builtin.common.refusal import INPUT_REJECTION_STATUSES
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
@@ -54,10 +55,12 @@ from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 from .baseline import BaselineError, BaselineRequest, is_replayable, resolve_baseline
 from .capsule import OracleOutputInvalid, portable_capsule, seal, validate_result
 from .catalog import (
+    CONTROL_VALUE,
     LOCATION_METHODS,
     ORACLE_KINDS,
     OracleKindSpec,
     kinds_for_bundles,
+    param_value,
     replay_count,
     require_pinned_version,
     response_status,
@@ -83,6 +86,10 @@ Record = dict[str, Any]
 
 MANIFEST_SCHEMA = "base-harness-oracle-1"
 ROLE_BASELINE_REPLAY = "baseline_replay"
+# The host's benign control: the baseline with the target parameter set to the inert control
+# value. Sent once, after the child, and only when an oracle request was refused.
+ROLE_BENIGN_CONTROL = "benign_control"
+CONTROL_SUFFIX = ".control"
 # Shorter than ptai's own 8 s request limit, so a request the child gave up on is never left
 # in the records as a success it did not see.
 UPSTREAM_TIMEOUT_S = 7.0
@@ -376,6 +383,36 @@ def pentest_oracle_tool(
             run.counters = gateway.counters()
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+        _send_control(run, send)
+
+    def _send_control(run: _Run, send: Callable[..., Record]) -> None:
+        """One benign control when an oracle request was refused and no control was recorded.
+
+        It tells an attack block from the application rejecting the input form (row 12).
+        Within the call's request limit and deadline; a refused or late send leaves none."""
+        children = run.children()
+        counters = run.counters
+        if (
+            # A latched gateway refusal (scope, budget, denied request) ends the call's
+            # sending: the host does not add a request the gateway would have refused.
+            counters.denied
+            or counters.scope_violation
+            or counters.budget_exceeded
+            or run.start_error
+            # A 429 is rate limiting, never an input rejection: a control cannot change it.
+            or not any(response_status(child) in INPUT_REJECTION_STATUSES for child in children)
+            or any(param_value(child, run.target_param) == CONTROL_VALUE for child in children)
+            or len(run.sent) >= settings.max_requests
+        ):
+            return
+        url, body = run.baseline.rebuilt(run.target_param, CONTROL_VALUE)
+        try:
+            run.control = send(
+                run.context.call_id + CONTROL_SUFFIX, url, dict(run.baseline.replay_headers),
+                ROLE_BENIGN_CONTROL, body,
+            )
+        except (RecordedSendRefused, TimeoutError):
+            return
 
     # ------------------------------------------------------------------ deciding
 
@@ -581,6 +618,7 @@ class _Run:
         self.known_secrets = known_secrets
         self.sent: list[tuple[str, Record]] = []
         self.replay: Record | None = None
+        self.control: Record | None = None
         self.counters = GatewayCounters()
         self.gateway_url = ""
         self.job: dict[str, Any] | None = None
@@ -634,7 +672,7 @@ class _Run:
         return OracleRun(
             spec=self.spec, n=self.n, target_param=self.target_param, baseline=self.baseline,
             baseline_replayable=replayable, replay=self.replay, children=self.children(),
-            counters=self.counters, runner=report,
+            counters=self.counters, runner=report, control=self.control,
         )
 
 

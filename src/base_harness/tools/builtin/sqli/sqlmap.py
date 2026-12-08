@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -33,6 +34,11 @@ from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsp
 
 from base_harness.redaction import binds_recorded_context, is_sensitive_name
 from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.common.refusal import (
+    INPUT_REJECTION_STATUSES,
+    names_a_waf,
+    rejected_like_control,
+)
 from base_harness.tools.transactions import REFERENCE_KEY, SCHEMA_VERSION, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
@@ -66,8 +72,9 @@ _RECORD_MASKS = (_MASK, "[redacted]")
 # The real header names (`user-agent`, `referer`) stay testable and are counted as headers.
 _SQLMAP_HEADER_ALIASES = frozenset({"ua", "useragent", "ref", "referrer"})
 # Responses that mean the scanner did not exercise the input: unauthenticated, forbidden,
-# proxy-auth, rate-limited. 5xx is handled alongside (a server or gateway failure).
-_BLOCKED_STATUSES = frozenset({401, 403, 407, 429})
+# not acceptable (a filter's refusal), proxy-auth, rate-limited. 5xx is handled alongside
+# (a server or gateway failure).
+_BLOCKED_STATUSES = frozenset({401, 403, 406, 407, 429})
 # Byte sequences that some servers or frameworks normalise into a dot or a separator:
 # overlong UTF-8 (2- and 3-byte) and fullwidth forms of '.', '/' and '\\'.
 _ESCAPING_SEQUENCES = (
@@ -77,6 +84,22 @@ _ESCAPING_SEQUENCES = (
     b"\xef\xbc\x8e", b"\xef\xbc\x8f", b"\xef\xbc\xbc",
 )
 _PERCENT_U_ESCAPE = re.compile(rb"%u(?:002e|002f|005c|ff0e|ff0f|ff3c)", re.I)
+# The host's benign control: one request after the scan, with the injection point set to an
+# inert alphanumeric value, sent when probes were refused (403/406) while the baseline was not.
+# The same refusal for it means the application rejects the input form, not the attack.
+_CONTROL_VALUE = "bhctl7319"
+_CONTROL_COMMENT = "base-harness benign control"
+_CONTROL_SUFFIX = ".control"
+# A recorded baseline answered with one of these is not scanned: sqlmap stops on a failing
+# original request (404 prompts and --batch quits) and a negative would prove nothing.
+_UNUSABLE_BASELINE_FROM = 400
+# Seconds the control needs at least; with less left before the scan deadline it is not sent.
+_CONTROL_MIN_TIME_S = 1.0
+# Request headers a control may carry, and persist in clear, when no credential is involved.
+# Origin, Referer and X-Requested-With are left out: an application may trust them as a
+# credential (CSRF or same-origin checks), so a changed-path control refuses them and the
+# control HAR masks them.
+_CONTROL_SAFE_HEADERS = frozenset({"accept", "accept-language", "user-agent", "content-type"})
 
 
 def sqlmap_scan_tool(
@@ -129,6 +152,19 @@ def sqlmap_scan_tool(
             return ToolOutput(f"artifact directory already exists: {directory}", is_error=True)
         directory.mkdir(parents=True)
         request_limit = min(arguments["max_requests"], max_request_cap)
+        context_id = arguments.get("auth_context_id")
+
+        def control_allowed() -> bool:
+            # The scan may have outlived its auth context: a control is sent with the injected
+            # credentials only while that context is still usable for this run and origin.
+            return context_id is None or (
+                auth_store is not None
+                and auth_store.usable_for(
+                    context_id, run_id=store.cookie_run_id(context.run_id),
+                    origin=arguments["url"],
+                )
+            )
+
         result = _run_scan(
             scan_arguments,
             context,
@@ -136,9 +172,22 @@ def sqlmap_scan_tool(
             directory=directory,
             request_limit=request_limit,
             scan_timeout_s=timeout_s,
+            control_allowed=control_allowed,
         )
         records = _import_har(result.har, store, context, result.techniques)
-        finding = _finding(arguments, result, records)
+        # Every value the auth context injected is a secret of the finding as well, whatever
+        # its header is named: an opaque header may carry the credential.
+        supplied = arguments.get("headers", {})
+        injected = [
+            str(value)
+            for name, value in scan_arguments.get("headers", {}).items()
+            if value and supplied.get(name) != value
+            and len(str(value)) >= _MIN_AUTH_CREDENTIAL
+        ]
+        finding = _finding(
+            arguments, result, records,
+            secrets=_sensitive_values(scan_arguments) + injected,
+        )
         summary = {
             "verdict": finding.verdict,
             "reason_code": finding.reason_code,
@@ -289,6 +338,14 @@ def _resolve_request(
         or execution.get("timeout")
     ):
         raise ValueError("the baseline must be a recorded request with a real HTTP response")
+    if status >= _UNUSABLE_BASELINE_FROM:
+        raise ValueError(
+            f"the baseline call was answered with HTTP {status}; a scan needs a baseline the "
+            "application answers normally (2xx or 3xx): sqlmap stops on a not-found original "
+            "response, and probes compared with an error response cannot show a differential. "
+            "Record the request again with values that return a normal result (for example an "
+            "existing record) and scan that call; nothing was sent"
+        )
     url = request.get("url")
     method = str(request.get("method", "")).upper()
     if not isinstance(url, str) or not url or any(mask in url for mask in _RECORD_MASKS):
@@ -452,6 +509,7 @@ def _run_scan(
     directory: Path,
     request_limit: int,
     scan_timeout_s: float,
+    control_allowed: Callable[[], bool] | None = None,
 ) -> _ScanResult:
     arguments = {**arguments, "url": _ascii_url(arguments["url"])}
     parts = urlsplit(arguments["url"])
@@ -536,6 +594,13 @@ def _run_scan(
                         break
                     time.sleep(0.05)
                 return_code = process.wait(timeout=_CLEANUP_GRACE_S)
+            if not timed_out and return_code == 0:
+                _send_benign_control(
+                    arguments, gateway, request_limit, raw_har_path, raw_report_path,
+                    deadline=started + scan_timeout_s, allowed=control_allowed,
+                )
+            # Mark bodies the HAR itself shows as incomplete before any masking changes them.
+            _mark_incomplete_bodies(raw_har_path)
             request_count = gateway.request_count
             budget_exceeded = gateway.budget_exceeded
             scope_violation = gateway.scope_violation
@@ -613,6 +678,261 @@ def _run_scan(
         directory=directory,
         manifest_sha256=manifest_sha256,
     )
+
+
+def _control_arguments(arguments: dict[str, Any]) -> dict[str, Any] | None:
+    """The scanned request with only its injection point set to the benign control value.
+
+    None when the point cannot be rewritten exactly once (the control is then not sent)."""
+    url, body = arguments["url"], arguments.get("body", "")
+    headers = dict(arguments.get("headers", {}))
+    parts = urlsplit(url)
+    segment_index = arguments.get("path_segment_index")
+    if segment_index is not None:
+        pieces = (parts.path or "/").split("/")
+        pieces[_segment_position(parts.path or "/", segment_index)] = _CONTROL_VALUE
+        return {**arguments, "url": urlunsplit(parts._replace(path="/".join(pieces)))}
+    parameter = arguments["parameter"]
+
+    def swap_pairs(text: str, separator: str) -> tuple[str, int]:
+        pieces, count = text.split(separator), 0
+        for index, piece in enumerate(pieces):
+            name, equals, _ = piece.partition("=")
+            if equals and unquote_plus(name) == parameter:
+                pieces[index] = f"{name}={_CONTROL_VALUE}"
+                count += 1
+        return separator.join(pieces), count
+
+    query, in_query = swap_pairs(parts.query, "&") if parts.query else ("", 0)
+    in_headers = [name for name in headers if name.lower() == parameter.lower()]
+    in_body = 0
+    if body:
+        content_type = next(
+            (value for name, value in headers.items() if name.lower() == "content-type"),
+            "application/x-www-form-urlencoded",
+        ).split(";", 1)[0].strip().lower()
+        if content_type == "application/x-www-form-urlencoded":
+            body, in_body = swap_pairs(body, "&")
+        elif content_type == "application/json" or content_type.endswith("+json"):
+            try:
+                document = json.loads(body)
+            except json.JSONDecodeError:
+                return None
+            in_body = _json_swap(document, parameter)
+            body = json.dumps(document, ensure_ascii=False)
+    if in_query + len(in_headers) + in_body != 1:
+        return None
+    for name in in_headers:
+        headers[name] = _CONTROL_VALUE
+    return {
+        **arguments,
+        "url": urlunsplit(parts._replace(query=query)),
+        "body": body,
+        "headers": headers,
+    }
+
+
+def _json_swap(value: Any, parameter: str) -> int:
+    """Set every member named `parameter` to the control value; the number set."""
+    count = 0
+    if isinstance(value, dict):
+        for name in list(value):
+            if name == parameter:
+                value[name] = _CONTROL_VALUE
+                count += 1
+            else:
+                count += _json_swap(value[name], parameter)
+    elif isinstance(value, list):
+        count += sum(_json_swap(item, parameter) for item in value)
+    return count
+
+
+def _credential_header_name(name: str) -> bool:
+    """A request header whose value is a credential: the fixed secret headers, any name the
+    shared redaction calls sensitive, and names such as X-Auth-Token or X-Session-Id."""
+    return (
+        name.lower() in _SECRET_HEADERS
+        or is_sensitive_name(name)
+        or bool(_SENSITIVE_NAME.search(name))
+    )
+
+
+def _masked_url(url: str, secrets: list[str]) -> str:
+    """The URL with each query value masked whose name is sensitive or whose value is a
+    known secret, matched on the decoded pair so a percent-encoded secret is caught too."""
+    parts = urlsplit(url)
+    if not parts.query:
+        return _redact_text(url, secrets)
+    pieces = parts.query.split("&")
+    known = set(secrets)
+    for index, piece in enumerate(pieces):
+        name, equals, value = piece.partition("=")
+        decoded = unquote_plus(value)
+        if equals and value and (
+            _SENSITIVE_NAME.search(unquote_plus(name))
+            or is_sensitive_name(unquote_plus(name))
+            or decoded in known
+            or value in known
+        ):
+            pieces[index] = f"{name}={_MASK}"
+    return _redact_text(urlunsplit(parts._replace(query="&".join(pieces))), secrets)
+
+
+def _har_status(entry: Any) -> int:
+    response = entry.get("response") if isinstance(entry, dict) else None
+    status = response.get("status") if isinstance(response, dict) else None
+    return status if type(status) is int else 0
+
+
+def _send_benign_control(
+    arguments: dict[str, Any],
+    gateway: _BoundedGateway,
+    request_limit: int,
+    har_path: Path,
+    report_path: Path,
+    *,
+    deadline: float,
+    allowed: Callable[[], bool] | None = None,
+) -> None:
+    """Send one benign control through the gateway and append it to sqlmap's HAR.
+
+    Only after a completed scan that confirmed nothing, whose probes were refused with 403 or
+    406 while the original request was not, with one request left in the budget and time
+    left before the scan deadline. The gateway counts it like any scanner request, so the HAR
+    and the count stay one to one. A path-segment control changes the request path, so it is
+    never sent with credentials (cookies are path-scoped, and the context was issued for the
+    scanned request). Credential header values are masked in the HAR entry it writes."""
+    remaining = deadline - time.monotonic()
+    if remaining < _CONTROL_MIN_TIME_S:
+        return
+    har = _read_json(har_path)
+    entries = (har or {}).get("log", {}).get("entries")
+    if (
+        not isinstance(entries, list)
+        or len(entries) < 2
+        or len(entries) != gateway.request_count
+        or gateway.request_count >= request_limit
+        or gateway.budget_exceeded
+        or gateway.scope_violation
+        or _techniques(_read_json(report_path))
+        or _blocked_status(_har_status(entries[0]))
+        or _har_status(entries[0]) >= _UNUSABLE_BASELINE_FROM
+        or not any(_har_status(entry) in INPUT_REJECTION_STATUSES for entry in entries[1:])
+    ):
+        return
+    control = _control_arguments(arguments)
+    if control is None:
+        return
+    parts = urlsplit(control["url"])
+    headers = {
+        name: value
+        for name, value in control.get("headers", {}).items()
+        if name.lower() not in {"host", "content-length", "connection"}
+    }
+    if (parts.path or "/") != (urlsplit(arguments["url"]).path or "/") and any(
+        name.lower() not in _CONTROL_SAFE_HEADERS for name in headers
+    ):
+        # A changed path never carries a header that may authenticate, named or opaque
+        # (cookies are path-scoped, a context was issued for the scanned request). Without
+        # them the control would not be comparable with the authenticated probes, so none
+        # is sent.
+        return
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    body = control.get("body", "")
+    if control["method"] == "POST" and body and not any(
+        name.lower() == "content-type" for name in headers
+    ):
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    host, port = gateway.authority.rsplit(":", 1)
+    # Checked again right before sending: the HAR work above takes time, and the scan's auth
+    # context may have been invalidated meanwhile.
+    if deadline - time.monotonic() < _CONTROL_MIN_TIME_S or (
+        allowed is not None and not allowed()
+    ):
+        return
+    started = time.monotonic()
+    before = gateway.request_count
+    connection = http.client.HTTPConnection(
+        host, int(port), timeout=max(0.1, min(20.0, deadline - time.monotonic()))
+    )
+    try:
+        connection.request(
+            control["method"], target, body=body.encode("utf-8") if body else None,
+            headers=headers,
+        )
+        response = connection.getresponse()
+        data = response.read()
+        status, reason = response.status, response.reason
+        response_headers = response.getheaders()
+    except (OSError, http.client.HTTPException):
+        if gateway.request_count == before:
+            return
+        # Counted by the gateway but not read: recorded without a response, so the scan's
+        # evidence is incomplete rather than silently one request short.
+        status, reason, response_headers, data = 0, "", [], b""
+    finally:
+        connection.close()
+    entries.append({
+        "comment": _CONTROL_COMMENT,
+        "startedDateTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "time": int((time.monotonic() - started) * 1000),
+        "request": {
+            "method": control["method"],
+            "url": f"http://{gateway.authority}{target}",
+            "httpVersion": "HTTP/1.1",
+            "headers": [
+                {
+                    "name": name,
+                    "value": value if name.lower() in _CONTROL_SAFE_HEADERS else _MASK,
+                }
+                for name, value in headers.items()
+            ],
+            "postData": {"text": body},
+        },
+        "response": {
+            "status": status,
+            "statusText": reason,
+            "httpVersion": "HTTP/1.1",
+            "headers": [{"name": name, "value": value} for name, value in response_headers],
+            "content": {
+                "size": len(data),
+                "text": data.decode("utf-8", errors="replace"),
+                # No response was read: the entry is recorded, but never as a complete one.
+                **({"truncated": True} if status == 0 else {}),
+            },
+        },
+    })
+    _atomic_json(har_path, har)
+
+
+def _mark_incomplete_bodies(har_path: Path) -> None:
+    """Set `content.truncated` on HAR responses whose text holds fewer bytes than their
+    recorded size (or whose base64 does not decode), so the import keeps them incomplete."""
+    har = _read_json(har_path)
+    entries = (har or {}).get("log", {}).get("entries")
+    if not isinstance(entries, list):
+        return
+    changed = False
+    for entry in entries:
+        response = entry.get("response") if isinstance(entry, dict) else None
+        content = response.get("content") if isinstance(response, dict) else None
+        if not isinstance(content, dict) or content.get("truncated") is True:
+            continue
+        text = content.get("text", "")
+        size = content.get("size")
+        try:
+            data = (
+                base64.b64decode(str(text), validate=True)
+                if content.get("encoding") == "base64"
+                else str(text).encode("utf-8")
+            )
+        except (ValueError, TypeError):
+            data = None
+        if data is None or (type(size) is int and size > len(data)):
+            content["truncated"] = True
+            changed = True
+    if changed:
+        _atomic_json(har_path, har)
 
 
 def _stop(process: subprocess.Popen[bytes]) -> None:
@@ -1168,6 +1488,9 @@ def _sensitive_values(arguments: dict[str, Any]) -> list[str]:
     for name, value in arguments.get("headers", {}).items():
         if name.lower() in _SECRET_HEADERS and value:
             values.extend(_credential_parts(name, value))
+        elif _credential_header_name(name) and len(value) >= _MIN_AUTH_CREDENTIAL:
+            # A custom credential header (X-Auth-Token, an injected context header).
+            values.append(value)
     for name, value in parse_qsl(urlsplit(arguments["url"]).query, keep_blank_values=True):
         if _SENSITIVE_NAME.search(name) and value:
             values.append(value)
@@ -1198,7 +1521,12 @@ def _collect_json_secrets(value: Any, found: list[str]) -> None:
 def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
     found: list[str] = []
     for entry in (har or {}).get("log", {}).get("entries", []):
-        for section in (entry.get("request", {}), entry.get("response", {})):
+        if not isinstance(entry, dict):
+            continue
+        for section in (entry.get("request"), entry.get("response")):
+            # A HAR entry may hold a null or malformed request or response (no answer read).
+            if not isinstance(section, dict):
+                continue
             for header in section.get("headers", []):
                 name = str(header.get("name", "")).lower()
                 value = str(header.get("value", ""))
@@ -1333,20 +1661,28 @@ def _import_har(
     primary_index = _primary_har_index(entries, techniques)
     for index, entry in enumerate(entries, start=1):
         request = entry.get("request", {})
-        response = entry.get("response", {})
+        response = entry.get("response")
+        # An entry without a response is recorded, but never as a complete exchange.
+        absent = not isinstance(response, dict) or not response
+        response = response if isinstance(response, dict) else {}
         content = response.get("content", {})
         body = str(content.get("text", ""))
+        incomplete = absent or content.get("truncated") is True
         if content.get("encoding") == "base64":
             try:
                 body = base64.b64decode(body).decode("utf-8", errors="replace")
             except (ValueError, TypeError):
-                body = ""
+                body, incomplete = "", True
         url = str(request.get("url", ""))
+        if entry.get("comment") == _CONTROL_COMMENT:
+            transaction_id = context.call_id + _CONTROL_SUFFIX
+        elif index == primary_index:
+            transaction_id = context.call_id
+        else:
+            transaction_id = f"{context.call_id}.http.{index:04d}"
         record = {
             "schema_version": SCHEMA_VERSION,
-            "transaction_id": context.call_id
-            if index == primary_index
-            else f"{context.call_id}.http.{index:04d}",
+            "transaction_id": transaction_id,
             "producer_call_id": context.call_id,
             "run_id": context.run_id,
             "request": {
@@ -1372,7 +1708,7 @@ def _import_har(
                     "state": "captured",
                     "text": body,
                     "bytes": len(body.encode("utf-8")),
-                    "truncated": False,
+                    "truncated": incomplete,
                 },
             },
             "timing": {
@@ -1427,9 +1763,14 @@ def _query(url: str) -> list[tuple[str, str, int]]:
 
 
 def _finding(
-    arguments: dict[str, Any], result: _ScanResult, records: list[dict[str, Any]]
+    arguments: dict[str, Any],
+    result: _ScanResult,
+    records: list[dict[str, Any]],
+    *,
+    secrets: list[str] | None = None,
 ) -> Finding:
     evidence = _evidence(result.techniques, records, arguments["technique"])
+    secrets = list(dict.fromkeys(_sensitive_values(arguments) + list(secrets or ())))
     scope = (
         f"sqlmap {result.version}; technique={arguments['technique']}; "
         f"level={arguments.get('level', 1)}; requests={result.request_count}; "
@@ -1443,15 +1784,16 @@ def _finding(
         *,
         missing: tuple[str, ...] = (),
         next_checks: tuple[str, ...] = (),
+        extra_evidence: tuple[EvidenceRef, ...] = (),
     ) -> Finding:
         return Finding(
             check="sqli",
             verdict=verdict,
             title=f"SQL Injection {arguments['technique']} scan",
-            target=arguments["url"],
+            target=_masked_url(arguments["url"], secrets),
             rationale=rationale,
             reason_code=code,
-            evidence=evidence,
+            evidence=evidence + extra_evidence,
             remediation=(
                 "Bind all SQL values with parameterized queries, validate request structure, "
                 "and avoid exposing database errors."
@@ -1477,6 +1819,11 @@ def _finding(
             "SCAN_REQUEST_BUDGET_EXCEEDED",
             "The active scan exceeded its HTTP request budget and was terminated.",
             missing=("A complete scan within an approved request budget is required.",),
+            next_checks=(
+                f"Repeat with a larger max_requests (this scan allowed {result.request_count}); "
+                "level 2 and 3 send several times more requests than level 1, so give them "
+                "200 or more where the cap allows, or scan one technique at a time.",
+            ),
         )
     if result.scope_violation:
         return finding(
@@ -1498,6 +1845,26 @@ def _finding(
             "SQLMAP_EVIDENCE_MISMATCH",
             "The enforcing proxy request count and captured HAR entries did not match.",
             missing=("A complete one-to-one HTTP capture is required.",),
+        )
+    baseline_status = int(records[0]["response"].get("status", 0)) if records else 0
+    if (
+        result.return_code != 0
+        and baseline_status >= _UNUSABLE_BASELINE_FROM
+        and len(records) <= 1
+    ):
+        return finding(
+            Verdict.REVIEW,
+            "SQLMAP_BASELINE_NOT_USABLE",
+            f"The original request was answered with HTTP {baseline_status}, and sqlmap stopped "
+            f"(exit status {result.return_code}) after that request alone. Only the baseline "
+            "was recorded, so no injection test ran.",
+            missing=(
+                "A scan of a baseline request the application answers normally (2xx or 3xx).",
+            ),
+            next_checks=(
+                "Record the request again with values that return a normal result (for "
+                "example an existing record) with http_request, and scan that call.",
+            ),
         )
     if result.return_code != 0:
         return finding(
@@ -1547,15 +1914,37 @@ def _finding(
         "all tested parameters do not appear to be injectable" in str(error)
         for error in report_errors
     )
+    # The host's benign control is not a scanner request: it only explains refused probes.
+    controls = [
+        record for record in records
+        if record["transaction_id"] == str(record.get("producer_call_id")) + _CONTROL_SUFFIX
+    ]
+    scanned = [record for record in records if record not in controls]
     # A clean result needs a usable baseline: an unauthenticated, forbidden or failing first
     # response means the scanner never exercised the input it was pointed at.
-    statuses = [int(record["response"].get("status", 0)) for record in records]
+    statuses = [int(record["response"].get("status", 0)) for record in scanned]
     baseline_status = statuses[0]
     baseline_blocked = _blocked_status(baseline_status)
     # The same holds for the probes: a WAF, an expired session, rate limiting or a failing
     # upstream (the gateway answers 502) on payload requests is not evidence of absence.
     probe_blocked = sorted({status for status in statuses[1:] if _blocked_status(status)})
-    probe_sql_error_4xx = _probe_sql_error_4xx(baseline_status, records)
+    # A 403/406 the benign control got as well (same status and body) is the application
+    # rejecting the input form, not a block of the attack. It is still no evidence of absence.
+    refused = [
+        (int(record["response"].get("status", 0)), _response_text(record))
+        for record in scanned[1:]
+        if int(record["response"].get("status", 0)) in INPUT_REJECTION_STATUSES
+    ]
+    input_rejected = not baseline_blocked and rejected_like_control(
+        refused,
+        [(int(r["response"].get("status", 0)), _response_text(r)) for r in controls],
+    )
+    if input_rejected:
+        probe_blocked = [
+            status for status in probe_blocked if status not in INPUT_REJECTION_STATUSES
+        ]
+    attack_refused = bool(refused) and not input_rejected
+    probe_sql_error_4xx = _probe_sql_error_4xx(baseline_status, scanned)
     empty_baseline = (
         arguments["technique"] in {"boolean", "union", "auto"}
         and 200 <= baseline_status < 300
@@ -1568,6 +1957,8 @@ def _finding(
         and not heuristic
         and not baseline_blocked
         and not probe_blocked
+        and not input_rejected
+        and not attack_refused
         and not probe_sql_error_4xx
         and not empty_baseline
     ):
@@ -1583,16 +1974,42 @@ def _finding(
             f"the baseline request returned HTTP {baseline_status}; a negative result on a "
             "blocked or failing baseline is not accepted"
         )
-    if probe_blocked:
+    if input_rejected:
         reasons.append(
             "scanner probes received HTTP "
-            f"{', '.join(map(str, probe_blocked))}; a negative result with blocked, "
-            "rate-limited or failing probe responses is not accepted"
+            f"{', '.join(sorted({str(status) for status, _ in refused}))}, and a benign "
+            "control value sent in the same parameter after the scan got the same status and "
+            "body: the refusal does not tell the attack input from a benign one. Input "
+            "validation or type conversion can cause this, and so can a block that began "
+            "during the scan and also refuses the later control (an IP or session ban). The "
+            "payloads are not shown to have reached a query, and this is not a negative result"
+        )
+    if probe_blocked:
+        observed = []
+        if attack_refused and controls:
+            control_status = int(controls[0]["response"].get("status", 0))
+            control_pair = (control_status, _response_text(controls[0]))
+            if control_pair in set(refused):
+                detail = "the same refusal"
+            elif any(status == control_status for status, _ in refused):
+                detail = "the same status with a different body"
+            else:
+                detail = "a different status"
+            observed.append(f"the benign control got HTTP {control_status}, {detail}")
+        if attack_refused and any(names_a_waf(body) for _, body in refused):
+            observed.append("a refusal page names a WAF or security filter")
+        reasons.append(
+            "scanner probes received HTTP "
+            f"{', '.join(map(str, probe_blocked))}"
+            + (f" ({'; '.join(observed)})" if observed else "")
+            + "; a negative result with blocked, rate-limited or failing probe responses is "
+            "not accepted"
         )
     if probe_sql_error_4xx:
         reasons.append(
             "scanner probes returned HTTP 4xx with a SQL query error indicator while the "
-            "baseline succeeded; a negative result is not accepted"
+            "baseline succeeded, without a true/false differential; a negative result is not "
+            "accepted"
         )
     if empty_baseline:
         reasons.append(
@@ -1607,16 +2024,66 @@ def _finding(
         reasons.append("machine-readable scanner report is missing or invalid")
     if result.return_code:
         reasons.append(f"scanner exited with status {result.return_code}")
+    level = int(arguments.get("level", 1) or 1)
+    next_checks = ["Review the saved HAR and console log."]
+    if probe_sql_error_4xx:
+        next_checks.append(
+            "A SQL error-coded 4xx answered the probes while the baseline succeeded: the value "
+            "is likely parsed as SQL in a context the level-"
+            f"{level} payloads cannot close, such as an identifier (ORDER BY or GROUP BY "
+            "column) or a numeric list (IN (...)). "
+            + (
+                "Repeat sqlmap_sqli_scan on the same request and parameter with level=3, "
+                "technique=boolean and max_requests of 200 or more where the cap allows (level "
+                "3 sends several times more requests), which adds ORDER BY/GROUP BY and "
+                "parameter-replace payloads; a sqlmap 'not injectable' at a lower level does "
+                "not close this item."
+                if level < 3
+                else "Level 3 found no differential either: confirm by hand with a balanced "
+                "versus unbalanced syntax pair around the original value (for example the "
+                "value in parentheses versus an unclosed parenthesis)."
+            )
+        )
+    if input_rejected:
+        next_checks.append(
+            "Send the original request again with http_request: if it is refused now too, a "
+            "block of this client followed the scan; if it still succeeds, find the value "
+            "type the parameter accepts (for example a number), since probes of another type "
+            "are refused before any query."
+        )
+    next_checks.append("Run another SQLi technique only as a separate approved scan.")
+    # A refusal judged against the benign control cites both: one refused probe and the control.
+    extra: tuple[EvidenceRef, ...] = ()
+    if controls and refused:
+        probe = next(
+            record for record in scanned[1:]
+            if int(record["response"].get("status", 0)) in INPUT_REJECTION_STATUSES
+        )
+        extra = tuple(
+            EvidenceRef(
+                record["transaction_id"], note, "/response/body/text",
+                _response_text(record)[:1000],
+            )
+            for record, note in (
+                (probe, f"sqlmap probe refused with HTTP {probe['response'].get('status')}"),
+                (controls[0], "host benign control sent after the scan"),
+            )
+            if record["transaction_id"] not in {ref.call_id for ref in evidence}
+        )
     return finding(
         Verdict.REVIEW,
         "SQLMAP_INCONCLUSIVE",
         "; ".join(reasons) or "The scanner did not produce a conclusive result.",
         missing=("A completed scanner confirmation or controlled negative result is required.",),
-        next_checks=(
-            "Review the saved HAR and console log.",
-            "Run another SQLi technique only as a separate approved scan.",
-        ),
+        next_checks=tuple(next_checks),
+        extra_evidence=extra,
     )
+
+
+def _response_text(record: dict[str, Any]) -> str:
+    body = (record.get("response") or {}).get("body")
+    text = body.get("text", "") if isinstance(body, dict) else ""
+    return text if isinstance(text, str) else ""
 
 
 _SQL_ERROR_4XX_RE = re.compile(

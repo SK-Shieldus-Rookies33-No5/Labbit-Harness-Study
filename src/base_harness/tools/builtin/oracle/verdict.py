@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from base_harness.tools.builtin.common.refusal import rejected_like_control
 from base_harness.types import Verdict
 
 from .catalog import (
@@ -24,6 +25,7 @@ from .catalog import (
     WitnessResult,
     is_observed,
     param_value,
+    response_body,
     response_status,
     transaction_id,
 )
@@ -58,6 +60,7 @@ ORACLE_REQUESTS_MISSING = "ORACLE_REQUESTS_MISSING"
 ORACLE_NO_SIGNAL = "ORACLE_NO_SIGNAL"
 RESPONSE_STATUS_CHANGED = "RESPONSE_STATUS_CHANGED"
 ORACLE_ERROR_RESPONSE = "ORACLE_ERROR_RESPONSE"
+INPUT_REJECTED = "INPUT_REJECTED"
 
 # An oracle request answered with one of these was not handled as the baseline was: the
 # session or the proxy credentials are gone (verdict table row 15a).
@@ -106,6 +109,9 @@ class OracleRun:
     children: tuple[Record, ...] = ()  # the child's requests, in arrival order
     counters: GatewayCounters = GatewayCounters()
     runner: RunnerReport | None = None  # None: no child process was started
+    # The host's own benign control: the baseline with the target parameter set to the inert
+    # control value, sent after a refused oracle request (None: not sent).
+    control: Record | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,10 +144,12 @@ def decide(run: OracleRun) -> OracleDecision:
     """The first matching row of the verdict table (design 6.2), top to bottom."""
     spec, n = run.spec, run.n
     replay_id = transaction_id(run.replay) if isinstance(run.replay, Mapping) else ""
+    control = run.control if isinstance(run.control, Mapping) else None
     recorded = tuple(
         call_id
         for call_id in ((replay_id,) if replay_id else ())
         + tuple(transaction_id(child) for child in run.children)
+        + ((transaction_id(control),) if control is not None else ())
         if call_id
     )
     scope = (spec.limitation_for(run.target_param, n), LIMITATION_FIXED_PAYLOADS)
@@ -274,11 +282,37 @@ def decide(run: OracleRun) -> OracleDecision:
             "A signal that repeats in every attempt.",
             "Repeat the oracle call once; an unstable signal may come from changing content.",
         )
-    # 12. An oracle request was refused while the baseline was not.
-    blocked = sorted({
-        response_status(child) for child in run.children
-        if response_status(child) in BLOCK_STATUSES
-    })
+    # 12. An oracle request was refused while the baseline was not. When a benign control value
+    # in the same parameter (the host's control, or the ssti kind's own control requests) was
+    # refused with the same status and body, the refusal does not tell the attack from benign
+    # input (12a). Otherwise it stays a block (12b). Only complete records compare: a cut or
+    # missing body never matches, so truncated evidence cannot make 12a.
+    refused = [child for child in run.children if response_status(child) in BLOCK_STATUSES]
+    blocked = sorted({response_status(child) for child in refused})
+    controls = [
+        child for child in run.children
+        if param_value(child, run.target_param) == CONTROL_VALUE
+    ] + ([control] if control is not None else [])
+    if refused and all(is_observed(item) for item in refused + controls) and rejected_like_control(
+        ((response_status(child), response_body(child)) for child in refused),
+        ((response_status(item), response_body(item)) for item in controls),
+    ):
+        return review(
+            NOT_OBSERVABLE, INPUT_REJECTED,
+            f"{said} Oracle requests were answered with {', '.join(map(str, blocked))}, and a "
+            f"benign control value in `{run.target_param}` got the same status and body while "
+            "the baseline replay did not: the refusal does not tell the attack input from a "
+            "benign one. Input validation or type conversion can cause this, and so can a "
+            "block that began with the oracle requests and also refuses a later control (an "
+            "IP or session ban). The payloads are not shown to have reached a sink.",
+            "Oracle inputs of a form the parameter accepts, or a reason for the refusal.",
+            "Send the baseline request again with http_request: if it is refused now too, a "
+            "block of this client followed the oracle requests; if it still succeeds, find "
+            "the value type the parameter accepts (for example a number), which the fixed "
+            "string payloads of this oracle cannot test.",
+            "For SQL injection in a typed (numeric or identifier) context, run the sqli_proof "
+            "profile's SQL injection scan on this request and parameter.",
+        )
     if blocked:
         return review(
             BLOCKED_BY_WAF, ATTACK_BLOCKED,
