@@ -47,6 +47,7 @@ from __future__ import annotations
 import base64
 import json
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -2189,3 +2190,398 @@ def test_dropped_leaf_harvest_is_linear_on_a_64_kb_leaf(name: str) -> None:
     # Paired: the anchored pattern still finds a pair after a run of name characters.
     assert [m.groups() for m in sqlmap_module._TEXT_PAIR.finditer("ab cd=ef")] == [("cd", "ef")]
     assert [m.groups() for m in sqlmap_module._TEXT_PAIR.finditer("x.y=z")] == [("x.y", "z")]
+
+
+# --------------------------------------------------------------------------------------------
+# Iteration 6 Slice 6A (Mythos 5.2 R5: a linear header-line scan and pair dedup, keyed lists
+# read as values, a closed HAR 1.2 `postData` and `content`)
+# --------------------------------------------------------------------------------------------
+
+R5_TOKEN = "r5-synthetic-cred-80461"  # noqa: S105 - synthetic test value
+# The header-line pattern before Mythos 5.2 R5, a reference for what a line's name and value
+# are: run on short lines only (it is quadratic on a whitespace run).
+_LAZY_HEADER_LINE = re.compile(r"(?m)^([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*:[ \t]*(.*?)[ \t\r]*$")
+HEADER_LINE_SEED = 61205
+
+WHITESPACE_LINES = {
+    "spaces": "X-Note: a" + " " * (1 << 16) + "b",
+    "tabs": "X-Note: a" + "\t" * (1 << 16) + "b",
+    "mixed": "X-Note: a" + " \t" * (1 << 15) + "b",
+    "carriage_returns": "X-Note: a" + " \r" * (1 << 15) + "b",
+    "after_colon": "X-Note:" + " " * (1 << 16) + "b",
+    "trailing": "X-Note: a" + " " * (1 << 16),
+}
+
+
+@pytest.mark.parametrize("name", list(WHITESPACE_LINES))
+def test_header_line_harvest_is_linear_on_a_64_kb_whitespace_run(name: str) -> None:
+    # Mythos 5.2 R5: the lazy value before `[ \t\r]*$` retried that run at every character
+    # of a whitespace run inside a header-like line: 5.9 s on 64 KB, four times per doubling.
+    line = WHITESPACE_LINES[name]
+    assert len(line) >= 1 << 16
+    har = r4_har("headers", [line], "x")
+    started = time.perf_counter()
+    match = sqlmap_module._HEADER_LINE.fullmatch(line)
+    list(sqlmap_module._HEADER_LINE.finditer(line))
+    sqlmap_module._dropped_leaf_secrets([line], whole=False)
+    sqlmap_module._malformed_section_secrets([line])
+    sqlmap_module._masking_secrets(har, "", CONTEXT)
+    assert time.perf_counter() - started < 0.5
+    # Paired: still read as the header line, its value without the whitespace around it.
+    assert match is not None and match.group(1) == "X-Note"
+    value = sqlmap_module._header_line_value(match)
+    assert value == line.partition(":")[2].lstrip(" \t").rstrip(" \t\r")
+
+
+def test_header_line_reads_what_the_lazy_pattern_read_seeded_property() -> None:
+    # The linear pattern finds the same lines, names and values as the pattern it replaced.
+    rng = random.Random(HEADER_LINE_SEED)
+    alphabet = ["X", "a", "-", ":", " ", " ", "\t", "\r", "\n", "b"]
+    for index in range(3000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randrange(1, 24)))
+        expected = [m.groups() for m in _LAZY_HEADER_LINE.finditer(text)]
+        found = [
+            (m.group(1), sqlmap_module._header_line_value(m))
+            for m in sqlmap_module._HEADER_LINE.finditer(text)
+        ]
+        assert found == expected, f"case {index}: {text!r}"
+        lazy = _LAZY_HEADER_LINE.fullmatch(text)
+        linear = sqlmap_module._HEADER_LINE.fullmatch(text)
+        assert (linear is None) == (lazy is None), f"case {index}: {text!r}"
+        if lazy is not None and linear is not None:
+            assert (linear.group(1), sqlmap_module._header_line_value(linear)) == lazy.groups()
+
+
+def _distinct_pairs(size: int) -> tuple[str, list[str]]:
+    values = [f"v{index:09d}" for index in range(size // 14)]
+    return "&".join(f"k{index}={value}" for index, value in enumerate(values)), values
+
+
+@pytest.mark.parametrize("kilobytes", [256, 512])
+def test_dropped_leaf_harvest_is_linear_on_distinct_pairs(kilobytes: int) -> None:
+    # Mythos 5.2 R5: each whole pair value was checked against the list of values found so
+    # far: 4.5 s on a 512 KB leaf of distinct pairs, four times as long per doubling.
+    leaf, values = _distinct_pairs(kilobytes << 10)
+    assert len(leaf) >= kilobytes << 10
+    har = r4_har("headers", [leaf], "x")
+    started = time.perf_counter()
+    found = sqlmap_module._dropped_leaf_secrets([leaf], whole=False)
+    masking = sqlmap_module._masking_secrets(har, "", CONTEXT)
+    assert time.perf_counter() - started < 1.0
+    # Paired: every value harvested once, in order (the cut and the whole reading agree).
+    assert found == values
+    assert set(values) <= set(masking)
+
+
+def test_pair_values_are_added_once_in_order() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    assert harvest(["k1=value-0001&k2=value-0002"], whole=False) == ["value-0001", "value-0002"]
+    # The whole value is added after the cut one only where it differs.
+    assert harvest(["sid=abcd1234,efgh5678"], whole=False) == [
+        "abcd1234", "abcd1234,efgh5678", "sid=abcd1234,efgh5678",
+    ]
+
+
+@pytest.mark.parametrize("depth", [200, 900])
+@pytest.mark.parametrize("with_dict", [False, True])
+def test_nested_keyed_pairs_harvest_is_linear_in_depth(depth: int, with_dict: bool) -> None:
+    # Mythos Iter6 R2 P1-R2-1: pushing a nested container twice per level in _list_frames
+    # was O(2^depth) (6.2 s at depth 20). Nested containers must be walked once in O(depth).
+    token = "deep-nested-secret-token-99"
+    node: object = token
+    for _ in range(depth):
+        node = {"k": ["a", node]} if with_dict else ["a", node]
+    payload: object = node if with_dict else {"k": node}
+    started = time.perf_counter()
+    found = sqlmap_module._dropped_leaf_secrets(payload, whole=True)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5, f"depth={depth} with_dict={with_dict} took {elapsed:.3f}s"
+    assert token in found
+
+
+# Mythos 5.2 R5: a two-item list under a key was read as a `[name, value]` pair, so its first
+# item, the credential, was skipped as a name. (field, value, the echoed credential).
+R5_KEYED_LIST_CASES = {
+    "params_password": ("params", {"password": ["secret", "x"]}, "secret"),
+    "cookies_sid": ("cookies", {"sid": ["password", "x"]}, "password"),
+    "headers_authorization": ("headers", {"Authorization": [f"Custom {R5_TOKEN}", "x"]}, R5_TOKEN),
+}
+
+
+@pytest.mark.parametrize("name", list(R5_KEYED_LIST_CASES))
+def test_keyed_two_item_list_is_read_as_values(name: str) -> None:
+    key, value, credential = R5_KEYED_LIST_CASES[name]
+    masking, sanitized, records = _sanitized_echo(r4_har(key, value, credential))
+    assert credential in masking
+    assert credential not in json.dumps(sanitized) and credential not in json.dumps(records)
+    echo = sanitized["log"]["entries"][1]["response"]
+    assert echo["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert echo["headers"] == [_header("X-Echo", sqlmap_module._MASK)]
+    # The header name and the scheme stay readable: never harvested.
+    assert not {"Authorization", "Custom", "Custom "} & set(masking)
+
+
+def test_two_item_list_is_a_pair_only_where_no_key_is_in_force() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    # Under a key every item is a value under it...
+    assert harvest({"password": ["secret", "x"]}, whole=True) == ["secret"]
+    assert harvest({"sid": ["password", "x"]}, whole=True) == ["password"]
+    assert R5_TOKEN in harvest({"Authorization": [f"Custom {R5_TOKEN}", "x"]}, whole=True)
+    assert R5_TOKEN in harvest(
+        [{"name": "Authorization", "value": [f"Custom {R5_TOKEN}", "x"]}], whole=False
+    )
+    # ...while without one a pair still names its value: the name is never harvested.
+    assert harvest([["password", "x"]], whole=False) == []
+    assert harvest([["sid", "password"]], whole=False) == ["password"]
+    assert R5_TOKEN in harvest([["Authorization", f"Custom {R5_TOKEN}"]], whole=False)
+
+
+# Mythos Iter6 R1 P1-2: under a key that names no field (a container's: "jar", "0", a field
+# object named "h"), a `[name, value]` pair was read as two values under that key, so the
+# header name was harvested and the bare credential after the scheme never split from it.
+# (field, value): each carries `Authorization: Custom <T>`.
+KEYED_PAIR_CASES = {
+    "headers_jar": ("headers", {"jar": [["Authorization", f"Custom {R5_TOKEN}"]]}),
+    "headers_index": ("headers", {"0": ["Authorization", f"Custom {R5_TOKEN}"]}),
+    "headers_field_object": (
+        "headers", [{"name": "h", "value": ["Authorization", f"Custom {R5_TOKEN}"]}],
+    ),
+}
+
+
+def test_keyed_pair_is_read_as_a_pair_and_as_values() -> None:
+    harvest = sqlmap_module._dropped_leaf_secrets
+    for _, value in KEYED_PAIR_CASES.values():
+        found = harvest(value, whole=isinstance(value, dict))
+        assert R5_TOKEN in found
+        assert "Authorization" not in found
+    # Paired: under a key that is a field name, the first item stays a value even where it
+    # is a field-name word, so the R5 keyed lists keep harvesting it...
+    assert harvest({"PHPSESSID": ["password", "x"]}, whole=True) == ["password"]
+    assert harvest({"Cookie": ["secret", "x"]}, whole=True)[0] == "secret"
+    # ...while under a container's key a field-name word is a name, never harvested.
+    assert harvest({"jar": ["password", "x"]}, whole=True) == []
+    cookie = harvest({"jar": [["Cookie", "sid=abcd1234"]]}, whole=True)
+    assert "abcd1234" in cookie and "Cookie" not in cookie
+    # A first item that is no field-name word is a value under any key.
+    assert harvest({"jar": ["abcd1234efgh", "x"]}, whole=True) == ["abcd1234efgh"]
+
+
+@pytest.mark.parametrize("name", list(KEYED_PAIR_CASES))
+def test_keyed_pair_echo_masks_the_credential_not_the_header_name(name: str) -> None:
+    key, value = KEYED_PAIR_CASES[name]
+    masking, sanitized, records = _sanitized_echo(r4_har(key, value, R5_TOKEN))
+    assert R5_TOKEN in masking
+    assert R5_TOKEN not in json.dumps(sanitized) and R5_TOKEN not in json.dumps(records)
+    echo = sanitized["log"]["entries"][1]["response"]
+    assert echo["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert echo["headers"] == [_header("X-Echo", sqlmap_module._MASK)]
+    # The header name and the scheme stay readable: never harvested.
+    assert not {"Authorization", "Custom", "Custom "} & set(masking)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(KEYED_PAIR_CASES))
+def test_run_scan_masks_the_echo_of_a_keyed_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    key, value = KEYED_PAIR_CASES[name]
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, name, r4_har(key, value, R5_TOKEN)
+    )
+    assert registered == [] and result.raw_secrets is None
+    assert R5_TOKEN in masking and "Authorization" not in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert R5_TOKEN not in text and R5_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 and R5_TOKEN not in json.dumps(records)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(R5_KEYED_LIST_CASES))
+def test_run_scan_masks_the_echo_of_a_keyed_two_item_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    key, value, credential = R5_KEYED_LIST_CASES[name]
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, name, r4_har(key, value, credential)
+    )
+    assert registered == [] and result.raw_secrets is None
+    assert credential in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert credential not in text
+    if credential != "password":
+        # The run's own request names a `password` form field (ARGUMENTS): only the HAR is
+        # free of that word.
+        assert credential not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 and credential not in json.dumps(records)
+
+
+# Mythos 5.2 R5: a member beside the body of `postData` or `response.content` attested and
+# was written to traffic.har as it was, never harvested. (section, the body, the closed body
+# the paired case attests with). A body that is not an object and a `truncated` flag that is
+# not a boolean are never read either.
+R5_BODY_CASES = {
+    "postData_sid": (
+        "postData", {"mimeType": FORM, "text": "a=1", "sid": R5_TOKEN},
+        {"mimeType": FORM, "text": "a=1"},
+    ),
+    "content_sid3": (
+        "content", {"text": "ok", "sid3": R5_TOKEN}, {"text": "ok"},
+    ),
+    "postData_truncated_text": (
+        "postData", {"mimeType": FORM, "text": "a=1", "truncated": R5_TOKEN},
+        {"mimeType": FORM, "text": "a=1", "truncated": False},
+    ),
+    "content_encoding_text": (
+        "content", {"text": "ok", "encoding": R5_TOKEN}, {"text": "ok", "encoding": ""},
+    ),
+    "content_string": ("content", f"sid={R5_TOKEN}", {"text": "ok"}),
+    # Mythos Iter6 R1 P2-1: a HAR 1.2 metadata member holding a value of another type
+    # (`_typed_body_member`), each paired with the same member well typed.
+    "content_compression_object": (
+        "content", {"text": "ok", "compression": {"sid": R5_TOKEN}},
+        {"text": "ok", "compression": 0},
+    ),
+    "content_comment_list": (
+        "content", {"text": "ok", "comment": [f"password={R5_TOKEN}"]},
+        {"text": "ok", "comment": ""},
+    ),
+    "content_mimetype_list": (
+        "content", {"text": "ok", "mimeType": [R5_TOKEN]}, {"text": "ok", "mimeType": "text/html"},
+    ),
+    "content_size_text": (
+        "content", {"text": "ok", "size": R5_TOKEN}, {"text": "ok", "size": 2},
+    ),
+    "postData_comment_object": (
+        "postData", {"mimeType": FORM, "text": "a=1", "comment": {"sid": R5_TOKEN}},
+        {"mimeType": FORM, "text": "a=1", "comment": ""},
+    ),
+    "postData_mimetype_object": (
+        "postData", {"text": "a=1", "mimeType": {"Authorization": f"Bearer {R5_TOKEN}"}},
+        {"text": "a=1", "mimeType": FORM},
+    ),
+}
+
+
+def r5_body_har(section: str, body: object) -> dict:
+    """Entry 0 carries `body` as its request `postData` or its response `content`; entry 1
+    is well formed and echoes the token in a header and its body."""
+    bad = _entry("POST", "http://127.0.0.1:9/login", post={"mimeType": FORM, "text": "a=1"})
+    if section == "postData":
+        bad["request"]["postData"] = body
+    else:
+        bad["response"]["content"] = body
+    good = _entry("GET", "http://127.0.0.1:9/good?view=1",
+                  response_headers=[_header("X-Echo", R5_TOKEN)],
+                  content={"text": f"seen {R5_TOKEN} here", "size": 10 + len(R5_TOKEN)})
+    return {"log": {"entries": [json.loads(json.dumps(bad)), good]}}
+
+
+def _saved_body(entry: dict, section: str) -> object:
+    if section == "postData":
+        return entry["request"].get("postData")
+    return entry["response"]["content"]
+
+
+@pytest.mark.parametrize("name", list(R5_BODY_CASES))
+def test_unclosed_body_is_unattested_harvested_and_dropped(name: str) -> None:
+    section, body, closed = R5_BODY_CASES[name]
+    har = r5_body_har(section, body)
+    assert _attest_raw_har(json.loads(json.dumps(har)), CONTEXT, 0, False) is None
+    # Paired: the same HAR with the closed body attests.
+    assert _attest_raw_har(r5_body_har(section, closed), CONTEXT, 0, False) is not None
+    masking, sanitized, records = _sanitized_echo(har)
+    assert R5_TOKEN in masking
+    assert R5_TOKEN not in json.dumps(sanitized) and R5_TOKEN not in json.dumps(records)
+    entries = sanitized["log"]["entries"]
+    saved = _saved_body(entries[0], section)
+    assert isinstance(saved, dict)
+    allowed = (
+        sqlmap_module._HAR_POSTDATA_KEYS if section == "postData"
+        else sqlmap_module._HAR_CONTENT_KEYS
+    ) | {"encoding", "truncated"}
+    assert set(saved) <= allowed
+    assert sqlmap_module._extra_body_members(saved, section) == {}
+    # Fail closed: the entry's response is withheld; the echo elsewhere masked, not withheld.
+    assert entries[0]["response"]["content"]["text"] == sqlmap_module._MASK
+    assert entries[0]["response"]["content"]["truncated"] is True
+    echo = entries[1]["response"]
+    assert echo["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    assert echo["headers"] == [_header("X-Echo", sqlmap_module._MASK)]
+    assert records[1]["response"]["body"]["truncated"] is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
+@pytest.mark.parametrize("name", list(R5_BODY_CASES))
+def test_run_scan_drops_an_unclosed_body_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    section, body, _ = R5_BODY_CASES[name]
+    masking, registered, result = masking_run(
+        tmp_path, monkeypatch, name, r5_body_har(section, body)
+    )
+    assert registered == [] and result.raw_secrets is None
+    assert R5_TOKEN in masking
+    text = (tmp_path / name / "out" / "traffic.har").read_text()
+    assert R5_TOKEN not in text and R5_TOKEN not in _written(tmp_path, name)
+    saved = _strict_json(text)["log"]["entries"]  # type: ignore[index]
+    assert sqlmap_module._extra_body_members(_saved_body(saved[0], section), section) == {}
+    for extra in ("sid", "sid3"):
+        assert extra not in (_saved_body(saved[0], section) or {})
+    assert saved[1]["response"]["content"]["text"] == f"seen {sqlmap_module._MASK} here"
+    records = _har_records(result.har, CONTEXT, result.techniques)
+    assert len(records) == 2 and R5_TOKEN not in json.dumps(records)
+
+
+def test_body_schema_accepts_what_sqlmap_writes() -> None:
+    # sqlmap 1.10 (lib/utils/har.py) writes these shapes: a UTF-8 body as text, any other as
+    # base64 with `encoding` (on `postData` too, outside HAR 1.2). The sanitizer's own
+    # withheld body (`truncated`) is closed as well.
+    extra = sqlmap_module._extra_body_members
+    assert extra({"mimeType": FORM, "text": "a=1"}, "postData") == {}
+    assert extra({"mimeType": None, "encoding": "base64", "text": _b64(b"\xff")}, "postData") == {}
+    assert extra({"mimeType": "text/html", "size": 2, "text": "ok"}, "content") == {}
+    base64_content = {"mimeType": None, "size": 1, "encoding": "base64", "text": "/w=="}
+    assert extra(base64_content, "content") == {}
+    assert extra({"text": sqlmap_module._MASK, "truncated": True}, "content") == {}
+    assert extra({"params": [], "comment": "", "truncated": False}, "postData") == {}
+    assert extra({"compression": 0, "comment": ""}, "content") == {}
+    # Paired: anything else is an extra member, a flag that is not a boolean included.
+    assert extra({"text": "a", "sid": "x"}, "postData") == {"sid": "x"}
+    assert extra({"text": "a", "size": 1}, "postData") == {"size": 1}
+    assert extra({"text": "a", "params": []}, "content") == {"params": []}
+    unread = {"truncated": 1, "encoding": "gzip"}
+    assert extra(unread, "content") == unread
+    assert extra({"truncated": "true"}, "postData") == {"truncated": "true"}
+    assert extra("sid=x", "content") == {}
+
+
+def test_body_metadata_members_are_typed() -> None:
+    # Mythos Iter6 R1 P2-1: `mimeType` and `comment` are text, `size` and `compression` an
+    # integer (never a boolean), each or null; any other value is an extra member.
+    extra = sqlmap_module._extra_body_members
+    nulls = {"mimeType": None, "comment": None, "size": None, "compression": None}
+    assert extra(nulls, "content") == {}
+    assert extra({"mimeType": None, "comment": None}, "postData") == {}
+    assert extra({"size": -1, "compression": 12, "mimeType": "", "comment": "c"}, "content") == {}
+    # Paired: the same members holding another type.
+    wrong = {"size": True, "compression": 1.5, "mimeType": ["x"], "comment": {"sid": "x"}}
+    assert extra(wrong, "content") == wrong
+    assert extra({"size": "2", "compression": False}, "content") == {
+        "size": "2", "compression": False,
+    }
+    assert extra({"text": "a", "mimeType": 1, "comment": ["c"]}, "postData") == {
+        "mimeType": 1, "comment": ["c"],
+    }
+    # A body's `comment` is no field metadata: harvested from its extra members, while a
+    # dropped field object's `comment` is still the target's own.
+    members = sqlmap_module._members_field({"comment": {"sid": R5_TOKEN}})
+    assert R5_TOKEN in sqlmap_module._dropped_field_secrets(members)
+    field = sqlmap_module._DroppedField(items=[{"comment": {"sid": R5_TOKEN}}], whole=False)
+    assert sqlmap_module._dropped_field_secrets(field) == []

@@ -6,7 +6,9 @@ req1 exactly). Every shape must concatenate to the same user text as the V0 sing
 V3 carries prompt_cache_key, no payload carries a secret, and --dry-run builds all twelve payloads
 without any network call. A 400/422 is recorded for its variant only and later variants still
 run; 401/403/404/429 stop the run. Exit 0 means every variant was measured (Mythos 5.2 audit
-F9). HTTP is mocked with httpx.MockTransport; no test reaches a live provider.
+F9). A live run reports `conclusive`: true only when V_POS reported PREFIX_HIT, false for any
+other V_POS verdict, null when V_POS was not requested; it never changes the exit code. HTTP is
+mocked with httpx.MockTransport; no test reaches a live provider.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import io
 import json
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -419,7 +422,9 @@ def test_live_run_with_mocked_http_reports_table_and_never_prints_the_key(tmp_pa
     assert FAKE_KEY not in text + err.getvalue()
     header = text.splitlines()[1].split()
     assert header == list(probe.COLUMNS)
-    rows = {line.split()[0]: line.split() for line in text.splitlines()[3:]}
+    # The summary line closes the table; every line between the rule and it is a variant row.
+    assert text.splitlines()[-1] == "Conclusive: yes"
+    rows = {line.split()[0]: line.split() for line in text.splitlines()[3:-1]}
     assert rows["V0"][-1] == "SYSTEM_ONLY" and rows["V3"][-1] == "SYSTEM_ONLY"
     assert rows["V1"][-1] == rows["V2"][-1] == rows["V4"][-1] == "PREFIX_HIT"
     assert rows["V_POS"][-1] == "PREFIX_HIT"
@@ -581,6 +586,106 @@ def test_missing_usage_together_with_a_failure_exits_one(tmp_path):
     code, out, _err = _run_live(tmp_path, handler, "--variants", "V0,V1", "--json")
     assert code == 1
     assert [r["verdict"] for r in json.loads(out)["results"]] == ["NO_USAGE", "ERROR"]
+
+
+# --- machine-readable conclusiveness (Mythos 5.2 R3/R5 stewardship, Iteration 6 6B) --------
+
+
+def _is_positive_control(payload) -> bool:
+    return payload["input"][0]["content"].startswith("probe-salt: s-v-pos\n")
+
+
+def _control_handler(control_reply: Callable[[int], httpx.Response]):
+    """V0 and the other variants answer SYSTEM_ONLY; V_POS req<n> answers control_reply(n)."""
+    sent: dict[bool, int] = {True: 0, False: 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        control = _is_positive_control(json.loads(request.content))
+        sent[control] += 1
+        if control:
+            return control_reply(sent[control])
+        return httpx.Response(200, json=_usage_body(10_500, 4096))
+
+    return handler
+
+
+def _cached_req2(cached: int) -> Callable[[int], httpx.Response]:
+    return lambda n: httpx.Response(200, json=_usage_body(10_000 if n == 1 else 10_500,
+                                                          0 if n == 1 else cached))
+
+
+# (V_POS reply, expected V_POS verdict, expected exit code): the exit code stays as before.
+_CONTROL_CASES = {
+    "prefix_hit": (_cached_req2(9984), "PREFIX_HIT", 0),
+    "system_only": (_cached_req2(4096), "SYSTEM_ONLY", 0),
+    "cold": (_cached_req2(0), "COLD", 0),
+    "no_usage": (lambda _n: httpx.Response(200, json={"status": "incomplete", "output": []}),
+                 "NO_USAGE", 3),
+    "http_400": (lambda _n: httpx.Response(400, text="unsupported"), "HTTP_400", 1),
+}
+
+
+@pytest.mark.parametrize("case", list(_CONTROL_CASES))
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_conclusive_follows_the_positive_control_verdict(tmp_path, case, output):
+    reply, verdict, exit_expected = _CONTROL_CASES[case]
+    expected = verdict == "PREFIX_HIT"
+    flags = ["--json"] if output == "json" else []
+    code, out, err = _run_live(
+        tmp_path, _control_handler(reply), "--variants", "V_POS,V0", *flags)
+    assert code == exit_expected, err
+    if output == "json":
+        document = json.loads(out)
+        assert document["conclusive"] is expected
+        assert [r["verdict"] for r in document["results"]] == [verdict, "SYSTEM_ONLY"]
+    else:
+        lines = out.splitlines()
+        assert [line.split()[-1] for line in lines[3:5]] == [verdict, "SYSTEM_ONLY"]
+        assert lines[-1] == f"Conclusive: {'yes' if expected else 'no'}"
+        assert lines.count(lines[-1]) == 1
+
+
+@pytest.mark.parametrize("output", ["table", "json"])
+def test_conclusive_is_null_when_the_positive_control_was_not_requested(tmp_path, output):
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json=_usage_body(10_500, 9984))
+
+    flags = ["--json"] if output == "json" else []
+    code, out, err = _run_live(tmp_path, handler, "--variants", "V0", *flags)
+    assert code == 0, err
+    assert len(sent) == 2 and not any(_is_positive_control(p) for p in sent)
+    if output == "json":
+        document = json.loads(out)
+        # Present and null, never absent: a missing control is not a passed one.
+        assert "conclusive" in document and document["conclusive"] is None
+        assert '"conclusive": null' in out
+        assert [r["verdict"] for r in document["results"]] == ["PREFIX_HIT"]
+    else:
+        assert out.splitlines()[-1] == "Conclusive: n/a"
+
+
+def test_a_skipped_positive_control_is_not_conclusive(tmp_path):
+    # A fatal error before V_POS skips it: it was requested but never measured, so the run is
+    # inconclusive (false), not "not requested" (null).
+    code, out, _err = _run_live(
+        tmp_path, lambda _r: httpx.Response(401, text="invalid key"),
+        "--variants", "V0,V_POS", "--json")
+    document = json.loads(out)
+    assert code == 1
+    assert [r["verdict"] for r in document["results"]] == ["ERROR", "ERROR"]
+    assert document["results"][1]["notes"][0].startswith("skipped:")
+    assert document["conclusive"] is False
+
+
+def test_dry_run_has_no_conclusive_field(tmp_path):
+    out = io.StringIO()
+    code = probe.main(
+        ["--provider-file", str(_provider_file(tmp_path)), "--dry-run", "--json"],
+        client=httpx.Client(transport=httpx.MockTransport(_no_network)), stdout=out)
+    assert code == 0 and "conclusive" not in json.loads(out.getvalue())
 
 
 # --- secret redaction in every output path (Astra Iter4 findings 4 and 5) ------------------

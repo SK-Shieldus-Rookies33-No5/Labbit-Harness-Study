@@ -892,7 +892,7 @@ def test_response_header_quote_survives_unrelated_redaction():
     assert grade(p, citations=[citation]).reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
 
 
-# --- Subject binding, empty packets and the prompt contract (judge-prompt-3) ---------------
+# --- Subject binding, empty packets and the prompt contract (judge-prompt-4) ---------------
 
 
 @pytest.mark.parametrize(
@@ -954,7 +954,8 @@ def test_prompt_states_limits_and_citable_fields():
 
     c = Client(respond())
     a = evaluate_judge_packet(packet(candidate()), c, model_id="t")
-    assert a.prompt_version == judge.PROMPT == "judge-prompt-3"
+    assert a.prompt_version == judge.PROMPT == "judge-prompt-4"
+    assert a.policy_version == judge.POLICY == "judge-policy-3"
     system = c.calls[0][1][0].content
     for text in (
         "rationale 1200",
@@ -967,8 +968,14 @@ def test_prompt_states_limits_and_citable_fields():
         "PASS means",
         "FAIL means",
         "missing_evidence makes the result REVIEW",
+        "never the same handle, field and quote twice",
+        "Always include all 5 keys (verdict, confidence, citations, rationale, "
+        "missing_evidence) as raw JSON with no markdown code fences",
+        'set missing_evidence to "" when complete',
     ):
         assert text in system
+    assert "such as E1, at most once" not in system
+    assert "each handle and field pair at most once" not in system
 
 
 @pytest.mark.parametrize(
@@ -978,6 +985,215 @@ def test_stated_byte_limits_are_the_parser_limits(key, limit):
     parse_judge_response(json.dumps(ANSWER | {key: "a" * limit}))
     with pytest.raises(ValueError):
         parse_judge_response(json.dumps(ANSWER | {key: "a" * (limit + 1)}))
+
+
+# --- One entry cited for several fields (live run 9f3928dc, JUDGE_UNGROUNDED_CITATION) ---
+
+BODY = CITE
+STATUS = {"handle": "E1", "field": "/response/status", "quote": "403"}
+
+
+def _truncated_body_packet():
+    data = record()
+    data["response"]["body"]["truncated"] = True
+    return packet(candidate(stored=encoded(data), projected=encoded(data)))
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+def test_one_entry_may_back_several_distinct_fields(verdict):
+    p = packet(candidate())
+    a = grade(p, verdict=verdict, citations=[STATUS, BODY])
+    assert (a.reason_code, a.verdict, a.assurance_tier) == (
+        "JUDGE_ASSESSED",
+        verdict,
+        "llm_assessed",
+    )
+    assert a.cited_handles == ("E1",)
+    # One reference per citation: each keeps its own field and quote, none repeats.
+    refs = a.decisive_evidence_refs
+    assert [(r["transaction_id"], r["field"], r["quote"]) for r in refs] == [
+        ("a", "/response/status", "403"),
+        ("a", "/response/body/text", "denied"),
+    ]
+    assert len({(r["transaction_id"], r["field"]) for r in refs}) == len(refs) == 2
+    assert refs[0]["status"] == 403 and "status" not in refs[1]
+    assert a.observation_form == "host_status+matching_quote"
+    assert a.derived_scope["paths"] == ("/check",)
+    # The same verdict on either field alone stays admitted, so the pair is not a new gate.
+    for single in (STATUS, BODY):
+        assert grade(p, verdict=verdict, citations=[single]).reason_code == "JUDGE_ASSESSED"
+
+
+def test_handles_are_distinct_in_first_cited_order_across_entries():
+    p = packet(candidate("a"), candidate("b"))
+    citations = [
+        BODY | {"handle": "E2"},
+        BODY,
+        STATUS | {"handle": "E2", "quote": ""},
+        STATUS,
+    ]
+    a = grade(p, verdict="FAIL", citations=citations)
+    assert a.reason_code == "JUDGE_ASSESSED"
+    assert a.cited_handles == ("E2", "E1")
+    assert [(r["transaction_id"], r["field"]) for r in a.decisive_evidence_refs] == [
+        ("b", "/response/body/text"),
+        ("a", "/response/body/text"),
+        ("b", "/response/status"),
+        ("a", "/response/status"),
+    ]
+
+
+def test_distinct_quotes_of_one_body_field_are_assessed():
+    """Two passages of the same /response/body/text are two citations, not a duplicate."""
+    p = packet(candidate())
+    for verdict in ("PASS", "FAIL"):
+        a = grade(p, verdict=verdict, citations=[BODY, BODY | {"quote": "nied"}])
+        assert (a.reason_code, a.verdict, a.assurance_tier) == (
+            "JUDGE_ASSESSED",
+            verdict,
+            "llm_assessed",
+        )
+        assert a.cited_handles == ("E1",)
+        assert [(r["field"], r["quote"]) for r in a.decisive_evidence_refs] == [
+            ("/response/body/text", "denied"),
+            ("/response/body/text", "nied"),
+        ]
+    # The two witnessed status forms (empty quote, exact code) differ in quote, so they are
+    # distinct citations under the (handle, field, quote) key as well.
+    a = grade(p, verdict="FAIL", citations=[STATUS, BODY, STATUS | {"quote": ""}])
+    assert a.reason_code == "JUDGE_ASSESSED"
+    assert len(a.decisive_evidence_refs) == 3
+
+
+@pytest.mark.parametrize(
+    "citations",
+    [
+        [BODY, BODY],
+        [BODY, BODY | {"quote": "nied"}, BODY | {"quote": "nied"}],
+        [STATUS, BODY, STATUS],
+        [STATUS | {"quote": ""}, STATUS | {"quote": ""}],
+    ],
+)
+def test_repeated_handle_field_and_quote_is_ungrounded(citations):
+    """The same (handle, field, quote) twice is rejected even beside distinct citations."""
+    for verdict in ("PASS", "FAIL"):
+        a = grade(packet(candidate()), verdict=verdict, citations=citations)
+        assert (a.reason_code, a.verdict, a.assurance_tier) == (
+            "JUDGE_UNGROUNDED_CITATION",
+            "REVIEW",
+            "unassessed",
+        )
+        assert not a.decisive_evidence_refs and a.proposed_verdict == verdict
+        assert a.cited_handles == ("E1",)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        BODY | {"quote": "approved"},
+        STATUS | {"field": "/response/body/text", "quote": " "},
+        STATUS | {"quote": "200"},
+        {"handle": "E1", "field": "/request/body/text", "quote": "denied"},
+        {"handle": "E1", "field": "/response/headers", "quote": ""},
+        {"handle": "E2", "field": "/response/status", "quote": ""},
+    ],
+)
+def test_every_citation_of_a_shared_handle_is_witnessed(bad):
+    p = packet(candidate())
+    good = STATUS if bad["field"] != "/response/status" else BODY
+    assert grade(p, verdict="FAIL", citations=[good]).reason_code == "JUDGE_ASSESSED"
+    for order in ([good, bad], [bad, good]):
+        a = grade(p, verdict="FAIL", citations=order)
+        assert a.reason_code == "JUDGE_UNGROUNDED_CITATION"
+        assert not a.decisive_evidence_refs and a.observation_form is None
+
+
+def test_a_lost_field_beside_an_intact_field_of_the_same_entry_is_incomplete():
+    p = _truncated_body_packet()
+    assert p.entries[0].truncated_fields == ("response.body",)
+    # The status survives the body truncation, so it alone decides a FAIL.
+    assert grade(p, verdict="FAIL", citations=[STATUS]).reason_code == "JUDGE_ASSESSED"
+    for order in ([STATUS, BODY], [BODY, STATUS]):
+        a = grade(p, verdict="FAIL", citations=order)
+        assert a.reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+        assert not a.decisive_evidence_refs
+
+
+# --- missing_evidence may be omitted on a complete decision (JUDGE_INVALID_FORMAT) ---------
+
+
+def _without(key, **fields):
+    answer = ANSWER | fields
+    del answer[key]
+    return json.dumps(answer)
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+def test_complete_decision_may_omit_missing_evidence(verdict):
+    text = _without("missing_evidence", verdict=verdict)
+    proposal = parse_judge_response(text)
+    assert proposal.missing_evidence == ""
+    assert proposal == parse_judge_response(json.dumps(ANSWER | {"verdict": verdict}))
+    p = packet(candidate())
+    omitted = evaluate_judge_packet(p, Client(respond(text=text)), model_id="m")
+    explicit = evaluate_judge_packet(
+        p, Client(respond(text=json.dumps(ANSWER | {"verdict": verdict}))), model_id="m"
+    )
+    assert (omitted.reason_code, omitted.verdict, omitted.missing_evidence) == (
+        "JUDGE_ASSESSED",
+        verdict,
+        "",
+    )
+    # Omission is exactly the empty string, down to the claim digest.
+    assert omitted == explicit
+
+
+def test_abstention_must_include_the_missing_evidence_key():
+    """REVIEW requires the missing_evidence key; an empty value is still an abstention."""
+    text = _without("missing_evidence", verdict="REVIEW")
+    with pytest.raises(ValueError):
+        parse_judge_response(text)
+    a = evaluate_judge_packet(packet(candidate()), Client(respond(text=text)), model_id="m")
+    assert (a.reason_code, a.verdict, a.proposed_verdict) == (
+        "JUDGE_INVALID_FORMAT",
+        "REVIEW",
+        None,
+    )
+    stated = json.dumps(ANSWER | {"verdict": "REVIEW", "missing_evidence": "a second sample"})
+    assert parse_judge_response(stated).missing_evidence == "a second sample"
+    # Only the key is required: an empty value on REVIEW parses and is graded as abstention,
+    # not as invalid format.
+    empty = json.dumps(ANSWER | {"verdict": "REVIEW", "missing_evidence": ""})
+    assert parse_judge_response(empty).missing_evidence == ""
+    a = evaluate_judge_packet(packet(candidate()), Client(respond(text=empty)), model_id="m")
+    assert (a.reason_code, a.verdict, a.proposed_verdict, a.missing_evidence) == (
+        "JUDGE_ABSTAINED",
+        "REVIEW",
+        None,
+        "",
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _without("missing_evidence", reason_code="ok"),
+        _without("missing_evidence", verdict="pass"),
+        _without("missing_evidence", verdict=None),
+        _without("rationale"),
+        _without("citations"),
+        json.dumps({k: v for k, v in ANSWER.items() if k not in ("missing_evidence", "rationale")}),
+        json.dumps(ANSWER | {"missing_evidence": None}),
+        json.dumps(ANSWER | {"missing_evidence": 0}),
+        json.dumps(ANSWER | {"missing_evidence": []}),
+        "```json\n" + _without("missing_evidence") + "\n```",
+        _without("missing_evidence") + " END",
+        _without("missing_evidence").replace('"PASS"', '"PASS","verdict":"PASS"'),
+    ],
+)
+def test_missing_evidence_default_keeps_the_parser_strict(text):
+    with pytest.raises(ValueError):
+        parse_judge_response(text)
 
 
 def _retarget(path, target):

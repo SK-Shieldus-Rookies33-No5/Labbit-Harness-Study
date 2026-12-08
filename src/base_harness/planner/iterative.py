@@ -6,6 +6,7 @@ import importlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 from urllib.parse import urlsplit
@@ -311,6 +312,20 @@ _MISSING_TERMINAL_OUTCOME = (
     "invalid decision at $: a complete or abort decision requires proposed_outcome: "
     "\"achieved\" or \"incomplete\""
 )
+
+
+# Salvage (`salvage_continue_intents`) re-validates each intent of a rejected batch alone, as
+# `intents[0]` of a singleton decision. While it does, this holds that intent's position in the
+# original batch, so the host-authored intent positions of the semantic checks (`intents[<i>]`
+# in `_lineage_id_errors`, `#<i>` in `validate_decision_payload`) name the same index as the
+# salvage entry's own label. It is read only when rendering text, never to address data.
+# Schema-error paths (`intents.<i>.<key>`) still name the singleton position.
+_SALVAGE_INTENT_POSITION: ContextVar[int] = ContextVar("_SALVAGE_INTENT_POSITION", default=0)
+
+
+def _intent_position(index: int) -> int:
+    """The batch position rendered for intent `index` of the decision being validated."""
+    return index + _SALVAGE_INTENT_POSITION.get()
 
 
 def _schema_error_message(error: Any) -> str:
@@ -2771,13 +2786,15 @@ def _lineage_id_errors(
         )
         if code is RejectionCode.ID_EXCLUDED and code not in hinted:
             hinted.add(code)
-            errors.append(f"intents[{index}]: {code.value}: {_ID_EXCLUDED_HINT}")
+            errors.append(f"intents[{_intent_position(index)}]: {code.value}: {_ID_EXCLUDED_HINT}")
         elif code is not None:
-            errors.append(f"intents[{index}]: {code.value}")
+            errors.append(f"intents[{_intent_position(index)}]: {code.value}")
         dependencies = item.get("depends_on", ())
         for position, dependency in enumerate(dependencies):
             if not isinstance(dependency, str) or not INTENT_ID.match(dependency):
-                errors.append(f"intents[{index}]: depends_on[{position}]:id_malformed")
+                errors.append(
+                    f"intents[{_intent_position(index)}]: depends_on[{position}]:id_malformed"
+                )
     for request, owners in sorted(permission_intents.items()):
         for position, owner in enumerate(owners):
             if not isinstance(owner, str) or not INTENT_ID.match(owner):
@@ -2804,7 +2821,7 @@ def _lineage_id_errors(
             ]
             hinted.update(code for _, code in codes if code in _REF_CODE_HINTS)
             errors.append(
-                f"prior_intent_refs rejected for intents[{index}]: "
+                f"prior_intent_refs rejected for intents[{_intent_position(index)}]: "
                 + ", ".join(f"ref[{position}]:{code.value}" for position, code in codes)
                 + "".join(f". {hint}" for hint in hints)
             )
@@ -2893,7 +2910,7 @@ def validate_decision_payload(
 
     def named(index: int, identifier: Any) -> str:
         # The intent as host-authored text names it: by position in lineage mode.
-        return f"#{index}" if lineage else str(identifier)
+        return f"#{_intent_position(index)}" if lineage else str(identifier)
 
     action = PlannerAction(data["action"])
     if action is PlannerAction.CONTINUE and "proposed_outcome" in data:
@@ -3269,6 +3286,11 @@ def salvage_continue_intents(
     labelled `intents[<i>]` and a lost dependency is reported by position only
     (`depends_on[<n>]:dependency_rejected`); `kept` lists IDs that passed every check. A
     `LineageFault` from `validate` is a whole-round fault and propagates.
+
+    A singleton's semantic rejection text names its intent by the batch index, not `[0]`:
+    while `validate` runs, `_SALVAGE_INTENT_POSITION` holds that index, so an
+    `intents[<i>]` or `#<i>` in a reason indexes the same intent as its label. Schema-error
+    paths (`intents.<i>.<key>`) and permission request numbers are still singleton-local.
     """
     lineage = lineage_mode(context_mode)
     if not isinstance(data, dict) or data.get("action") != PlannerAction.CONTINUE.value:
@@ -3312,12 +3334,17 @@ def salvage_continue_intents(
             "permission_requests": [requests[n] for n in own],
             "permission_intents": {str(n): [identifier] for n in range(len(own))},
         }
+        # The singleton's rejection text names this intent by its batch index (`index`),
+        # matching the `intents[<index>]` label of its salvage entry.
+        token = _SALVAGE_INTENT_POSITION.set(index)
         try:
             validate(json.dumps(alone, ensure_ascii=False, separators=(",", ":")))
         except LineageFault:
             raise
         except ValueError as exc:
             dropped[index] = str(exc)[:_SALVAGE_REASON_CHARS]
+        finally:
+            _SALVAGE_INTENT_POSITION.reset(token)
     known = {identifier for identifier in ids if isinstance(identifier, str)}
     changed = True
     while changed:

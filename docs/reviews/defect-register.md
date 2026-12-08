@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-09 08:08 KST (UTC+09:00)
+수정 일시: 2026-12-09 08:38 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -613,6 +613,27 @@ Claude 독립 구현 검토(task_de6e5c554250)는 b246d79를 승인했다. 별�
 - **검증 환경·명령·관찰:** Linux, 프로젝트 `.venv` Python, `PYTHONPATH=<작업 트리>/src`. `python -m pytest -q -p no:cacheprovider tests/test_judge.py tests/test_judge_post_run.py tests/test_judge_provider_config.py tests/test_architecture.py tests/test_assessment_projection.py` 는 254건 중 248건 통과, 6건 실패했다. 실패 6건은 모두 `tests/test_architecture.py` 이고 수정 전 같은 명령에서도 같은 6건이 실패했다(`tools`·`planner`·`engine`·`traffic` 모듈 의존, `run_db` 공유 계약, `ui_document_analysis.py` 의 `os.environ`). 새 회귀 시험 `test_run_larger_than_one_projection_is_judged_item_by_item`(실제 SQLite, 621행)은 수정 전 소스에서 요약 21건 전부 조회 불가로 실패하고 수정 후 통과한다. 조각 투영에서 실행 전체 비밀 값을 빼면 같은 시험이 실패하는 것도 확인했다.
 - **실제 아카이브 대조:** 위 실행의 `run.sqlite3`(SHA-256 `972170101fdd…`) 사본을 판독기로 열어 `_project`·`_packets` 만 실행했다. 수정 전 패킷 0건·요약 조회 불가 32건, 수정 후 패킷 18건·조회 불가 0건이다. 18건 중 인용 가능한 거래가 있는 패킷은 2건(거래 3건)이고, 나머지는 `target_mismatch` 26, `missing_anchor` 20, `snapshot_mismatch` 5, `partial_item_traffic` 1 사유로 근거가 빠졌다. 수정 전 코드에서 상한만 해제해 만든 패킷과 전체 필드가 일치했다.
 - **미검증 범위:** 실제 judge 제공자는 호출하지 않았다. 패킷 18건의 판정 결과, 256행을 넘는 승인 워크플로 아카이브, 한 항목이 수백 건을 인용하는 경우는 확인하지 않았다. 전체 pytest 스위트는 실행하지 않았다.
+
+### 12월 9일 — Layer 3 Judge 유효 근거 오강등 (`9f3928dc`) 및 Iteration 6 수정
+
+- **증상:** 실행 `9f3928dc`에서 근거가 유효한 Layer 3 판정 9건이 `REVIEW`로 강등됐다. 예: `public_catalog_debug_info_exposure`는 `FAIL`이었으나 응답에 `missing_evidence` 키가 없어 `JUDGE_INVALID_FORMAT`, `stored_keyword_echo_surface`는 `FAIL`이었으나 `E1` 한 항목의 여러 필드를 인용해 `JUDGE_UNGROUNDED_CITATION`이 됐다. 원인이 귀속된 것은 8건(`UNGROUNDED` 3, `INVALID_FORMAT` 5)이고 9번째(여섯째 `INVALID_FORMAT`)는 원인을 밝히지 못했다.
+- **원인(`b105561` 기준):** (1) `judge.py:508`이 인용 핸들의 중복을 금지해(`len(set(handles)) != len(handles)`), 같은 항목의 서로 다른 필드 인용을 근거 없는 인용으로 거부했다. 프롬프트도 "each handle ... at most once"라고 적어 모델이 필드를 접게 만들었을 가능성이 있다. (2) `judge.py:352`가 키 집합의 완전 일치를 요구해, 빠진 것이 없는 `PASS`/`FAIL`이 `missing_evidence`를 생략해도 형식 오류로 처리했다.
+- **수정(Iteration 6 6C, 미커밋, 사용자 승인으로 RFC 비목표 개정):** 인용마다 항목을 대조하고 같은 `(handle, field, quote)` 반복만 거부한다(1차는 `(handle, field)`, Round 2에서 `quote` 포함). `PASS`/`FAIL`의 생략된 `missing_evidence`는 `""`로 읽고 `REVIEW`는 키를 요구한다. `judge-prompt-4` / `judge-policy-3`으로 올렸다. RFC v6가 보호하는 `judge.py`를 고치므로 브랜치 보호 테스트에 이름 붙은 예외 `PROTECTED_ITER6_EXCEPTIONS`를 둔다. 행별 상세는 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 6 절, 문장 변화는 [프롬프트 변경 기록](../../prompts/CHANGELOG.md)에 있다.
+- **독립 검토(Mythos 5.2 Iter6 R1, 기준 `b105561` + 미커밋 Iteration 6 diff, 판정 `REQUEST_CHANGES`, 저장소 밖 보고):** 같은 반복의 6A(`sqlmap.py`)·6B(탐침·salvage) 변경도 함께 검토했다.
+
+  | 지적 | 내용 | 반영 |
+  |---|---|---|
+  | P1-1 | 6C가 브랜치 보호 테스트(`tests/test_intent_lineage_integration.py:762-787`)와 RFC v6(`:95`, `:1409`)가 막은 `judge.py`를 고쳐 지정 스위트가 실패한다 | 반영(Round 2 6C·6D). 검토자의 첫 권고인 별도 브랜치 대신, 사용자 승인에 따라 RFC 비목표를 수정 기록에서 개정하고 이유를 단 `PROTECTED_ITER6_EXCEPTIONS`를 둔다. 다른 보호 경로는 그대로 검사한다 |
+  | P1-2 | `sqlmap.py` `_list_frames`가 키 아래 `[name, value]` 쌍을 읽지 않아 `headers={"jar": [["Authorization", "Custom T"]]}` 등 세 모양에서 맨 토큰 `T`가 `traffic.har`에 남고 `"Authorization"`이 가림 목록에 들어간다 | 반영(Round 2 6A). 키 아래에서 두 해석의 합집합을 읽고 세 모양을 짝 회귀로 고정한다 |
+  | P2-1 | `postData`·`content`가 멤버 이름으로만 닫혀 `compression={"sid": T}` 등이 증명되고 쓰인다 | 반영(Round 2 6A). `mimeType`·`comment`는 문자열·null, `size`·`compression`은 불리언 아닌 정수·null만 허용한다 |
+  | P2-2 | `request`·`response`·`entry`·`log` 수준의 외부 멤버도 열려 있다(Iteration 6 이전부터의 결함) | 미반영. 다음 스프린트에서 선언적 HAR 스키마 하나와 단일 순회기로 증명·수집·삭제가 같은 표를 읽게 하는 방안을 검토한다 |
+  | P2-3 | `(handle, field)` 유일성 때문에 한 응답 본문의 서로 다른 두 구절 인용이 여전히 강등된다 | 반영(Round 2 6C). `(handle, field, quote)`로 바꾸고 프롬프트 문장을 맞춘다 |
+  | P2-4 | "abstention must still say what is missing" 주석이 실제 동작(키만 필수, `""`은 `JUDGE_ABSTAINED`)과 다르다 | 반영(Round 2 6C). 주석과 테스트 이름을 "키 필수"로 고친다 |
+  | P2-5 | 판정 변경의 기록, `9f3928dc` 원장 항목, 프롬프트 버전 기록, 실제 sqlmap 연기 시험 기록이 저장소에 없다 | 반영(Round 2 6D). 이 항목, 수정 기록 Iteration 6 절, 프롬프트 변경 기록 |
+
+- **검증 명령·환경:** 로컬 작업 트리, 프록시 환경 변수를 비우고 `NO_PROXY=127.0.0.1,localhost .venv/bin/pytest -q ...`. 6C 1차: `tests/test_judge.py`, `tests/test_judge_post_run.py`, `tests/test_judge_provider_config.py`, `tests/test_prompts.py` 328개 통과(스크립트 모델), 새·수정 테스트 10개가 `b105561`의 `judge.py`로 바꿔 돌리면 실패. 6A 1차: 실제 `sqlmap 1.10.11.91` 루프백 연기 시험(GET `Authorization`+`Cookie` 49 entries, POST `X-Auth-Token` 48 entries)에서 `pre_attested` 유지, 외부 멤버 0, 누출 0. Mythos R1: 19개 파일 1개 실패(P1-1)·1,670개 통과·3개 건너뜀, `ruff check` 8개 파일 오류 0건, `git diff --check` 통과. 이 항목을 쓴 작업(6D)은 테스트를 실행하지 않았다.
+- **미검증 범위:** `9f3928dc` judge 교환의 오프라인 재생과 실제 judge 제공자 호출이 없어, 실제 9건 중 몇 건이 회복되는지는 모른다. 9번째 강등의 원인, `judge-prompt-4`에 대한 실제 모델의 반응, Round 2 반영 뒤의 테스트·재검토·실제 sqlmap 재시험, 전체 저장소 스위트는 이 기록 시점에 없다. `judge-policy-2`로 만든 기존 사이드카와 같은 증거라도 패킷 다이제스트가 달라진다(버전 문자열을 고정해 읽는 소비자는 찾지 못했다).
+- **후속 제안:** `JUDGE_INVALID_FORMAT`·`JUDGE_UNGROUNDED_CITATION`은 여러 원인을 하나로 묶어, 이번 강등도 수동 재구성이 필요했다. 공개 열거형(호환성 계약)은 그대로 두고 비공개 교환 기록에 진단 하위 코드(`missing_key`, `extra_key`, `json_syntax`, `duplicate_citation` 등)를 남기면 다음 실제 실행의 원인 귀속이 조회로 끝난다. 판정 참조(`decisive_evidence_refs`)에 `handle`을 실어 인용과 1:1로 묶는 것은 계약 변경 절차를 따른다.
 
 ## 6. 테스트 자체의 결함과 재현 조건
 

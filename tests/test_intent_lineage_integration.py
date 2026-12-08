@@ -61,7 +61,7 @@ from base_harness.documents import pin_document
 from base_harness.engine import ExplorationEngine
 from base_harness.engine.lineage import LINEAGE_OPS, EngineLineageOps
 from base_harness.errors import PermissionRequestDenied, PlannerError
-from base_harness.intent_context import LineageFault
+from base_harness.intent_context import LineageFault, SnapshotFault
 from base_harness.model import ScriptedClient
 from base_harness.model.exchanges import read_exchanges
 from base_harness.model.openai_compat import ExchangeHTTPClient, OpenAICompatClient
@@ -773,6 +773,11 @@ PROTECTED_ITER1_EXCEPTIONS = (
     "src/base_harness/tools/builtin/sqli/sqlmap.py",
     "src/base_harness/tools/builtin/common/http.py",
 )
+# Iteration 6 (live run 9f3928dc false-downgrade fix, Iteration 6 RFC amendment, user-approved)
+# intentionally changes judge.py: one entry may back several citations keyed on
+# (handle, field, quote), and a complete PASS/FAIL may omit missing_evidence. Only this file is
+# excepted; every other PROTECTED path stays guarded.
+PROTECTED_ITER6_EXCEPTIONS = ("src/base_harness/judge.py",)
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -783,7 +788,8 @@ def test_not_modified_paths_equal_298520b_in_the_working_tree():
     if _git("cat-file", "-e", BASE_COMMIT).returncode != 0:
         pytest.skip("base commit not available in this checkout")
     diff = _git("diff", "--name-only", BASE_COMMIT, "--", *PROTECTED,
-                *(f":(exclude){path}" for path in PROTECTED_ITER1_EXCEPTIONS))
+                *(f":(exclude){path}"
+                  for path in PROTECTED_ITER1_EXCEPTIONS + PROTECTED_ITER6_EXCEPTIONS))
     assert diff.returncode == 0 and diff.stdout == ""
     # Legacy prompt files: every prompt that existed at the base commit is byte-identical; the
     # lineage prompts are new files (section 9.1).
@@ -1339,13 +1345,46 @@ def test_ae2_2_failed_follower_is_carded_but_not_referenceable_and_old_clean_int
     assert _view(worker.blocks["late"], "k2") == _expected_view(
         "k2", round_index=2, outcomes_available=False)
     (salvage,) = [e.data for e in run.events if e.data.get("kind") == "planner_intents_salvaged"]
-    # Salvage re-validates the dropped intent alone, so its reason indexes the singleton ([0]);
-    # the entry's own position names the original batch index. The fixed host hint follows the
+    # Salvage re-validates the dropped intent alone, yet its reason names the same original
+    # batch index as the entry's own label (Iteration 6 6B). The fixed host hint follows the
     # code (Iteration 1 design 4.2); no model-supplied ID is echoed.
     assert [(d["intent"], d["reason"]) for d in salvage["dropped"]] == [
-        ("intents[1]", "prior_intent_refs rejected for intents[0]: ref[0]:producer_not_clean. "
+        ("intents[1]", "prior_intent_refs rejected for intents[1]: ref[0]:producer_not_clean. "
          "that intent's card has vis not_clean; drop the ref or reference an intent whose vis "
          "is shareable")]
+
+
+def test_salvage_reason_offset_is_scoped_to_each_singleton_validation():
+    # The batch position is lent to the validator only while it checks one singleton: each call
+    # sees its own original index, and none survives salvage, whether it returns or a
+    # whole-round `LineageFault` propagates (a later unsalvaged rejection still says [0]).
+    data = {"action": "continue", "intents": [_intent("a"), _intent("b"), _intent("c")],
+            "permission_requests": [], "permission_intents": {}}
+    seen: dict[str, int] = {}
+
+    def validate(content: str) -> object:
+        (alone,) = json.loads(content)["intents"]
+        seen[alone["id"]] = iterative._intent_position(0)
+        if alone["id"] == "b":
+            raise ValueError(f"intents[{iterative._intent_position(0)}]: rejected")
+        return None
+
+    salvage = iterative.salvage_continue_intents(data, validate, context_mode=LINEAGE)
+    assert salvage is not None
+    assert seen == {"a": 0, "b": 1, "c": 2}
+    assert salvage.dropped == (("intents[1]", "intents[1]: rejected"),)
+    assert salvage.kept == ("a", "c")
+    assert iterative._intent_position(0) == 0
+
+    def faulting(content: str) -> object:
+        if json.loads(content)["intents"][0]["id"] == "c":
+            raise LineageFault(SnapshotFault.EXCLUSION)
+        return None
+
+    with pytest.raises(LineageFault):
+        iterative.salvage_continue_intents(data, faulting, context_mode=LINEAGE)
+    assert iterative._intent_position(0) == 0
+    assert iterative._intent_position(3) == 3
 
 
 # =========================================================================== CH1

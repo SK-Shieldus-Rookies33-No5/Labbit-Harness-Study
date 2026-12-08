@@ -1,11 +1,20 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-09 07:00 KST (UTC+09:00)
+수정 일시: 2026-12-09 08:38 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-09 (Iter6 6C) Layer 3 judge 응답 형식 문장: `judge-prompt-4` / `judge-policy-3`
+
+근거: 실행 `9f3928dc`에서 근거가 유효한 판정 9건이 `REVIEW`로 강등됐다(`missing_evidence` 생략 → `JUDGE_INVALID_FORMAT`, 한 항목의 여러 필드 인용 → `JUDGE_UNGROUNDED_CITATION`). 문장은 `src/base_harness/judge.py` `evaluate_judge_packet`의 지시문 안에 있다(파일 프롬프트 아님). 문장과 함께 판정 규칙도 바뀌어 프롬프트 `judge-prompt-3` → `judge-prompt-4`, 정책 `judge-policy-2` → `judge-policy-3`으로 올렸다. 같은 증거라도 `judge-policy-2` 사이드카와 패킷 다이제스트가 다르다. 이 기록 작성 시점(12월 9일 08:38)에 Round 2(Mythos Iter6 R1 P2-3)가 인용 유일성을 `(handle, field, quote)`로 넓히는 문장 조정을 구현 중이다. 스크립트 모델 테스트로만 확인했고, 실제 judge 제공자 모델의 반응과 `9f3928dc` 교환의 재생은 검증하지 않았다. 수정 기록은 [RFC 수정 기록](../docs/engineering/intent-context-lineage-amendments.md) Iteration 6 절, 결함 기록은 [결함 원장](../docs/reviews/defect-register.md)의 12월 9일 Layer 3 Judge 항목에 있다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `citations` 설명 | "each handle an entry handle such as E1, at most once"를 "한 항목을 여러 인용의 근거로 쓸 수 있으나 같은 인용은 한 번만"으로 바꿨다. 1차 문장은 "one entry may be cited for several fields, but each handle and field pair at most once"이고, Round 2에서 서로 다른 `(handle, field, quote)` 기준으로 맞춘다 | 이전 문장은 핸들 하나를 한 번만 쓰라고 해, 모델이 여러 필드를 한 인용으로 접거나 규칙을 어겨 강등됐다 |
+| 키 목록과 출력 형식 | `missing_evidence (plain text, empty when complete)`를 `missing_evidence (plain text)`로 줄이고 "Always include all 5 keys (verdict, confidence, citations, rationale, missing_evidence) as raw JSON with no markdown code fences; set missing_evidence to "" when complete."를 더했다 | 모델이 키를 생략하거나 코드 울타리로 감싸면 형식 오류가 된다. 파서는 `PASS`/`FAIL`의 생략만 `""`로 받아 주고, `REVIEW`의 키 누락·코드 울타리·추가 키는 계속 거부하므로 문장으로 5개 키를 모두 요구한다 |
 
 ## 2026-12-09 (Iter5 F6) intent-lineage 결정 재시도 문장의 위치 표기 `intents[N]`
 

@@ -42,6 +42,13 @@ Usage:
     uv run python script/probe_prompt_cache.py \
         --provider-file providers/basalt-qwen4.json --variants V0,V1,V2 --json
 
+Every live run also reports whether its verdicts can be trusted: top-level `"conclusive"` in
+`--json` output and a closing `Conclusive: yes|no|n/a` line under the table. It is true when
+V_POS ran and reported PREFIX_HIT, false when V_POS was requested and reported anything else
+(SYSTEM_ONLY, COLD, NO_USAGE, HTTP_4xx, ERROR, including "skipped:"), and null (n/a) when
+--variants left V_POS out. It never changes the exit code. A dry run sends nothing and has no
+such field.
+
 Exit codes: 0 every requested variant measured (or dry-run valid), 1 a request failed or was
 rejected (ERROR, HTTP_400, HTTP_422), 2 bad arguments, provider file or payload validation,
 3 every request answered but at least one variant had no cached_tokens counter (NO_USAGE).
@@ -545,6 +552,18 @@ def exit_code(results: Sequence[VariantResult]) -> int:
     return 0
 
 
+def conclusive(results: Sequence[VariantResult]) -> bool | None:
+    """Whether the positive control proved the cache observable; None when V_POS was not run."""
+    controls = [result for result in results if result.variant == POSITIVE_CONTROL]
+    if not controls:
+        return None
+    return all(result.verdict == "PREFIX_HIT" for result in controls)
+
+
+def conclusive_text(value: bool | None) -> str:
+    return "n/a" if value is None else "yes" if value else "no"
+
+
 def new_salt() -> str:
     return uuid.uuid4().hex[:16]
 
@@ -742,13 +761,20 @@ def main(
 
     # The endpoint is printed only as its origin (Astra Iter4 R2 finding 4); notes carry
     # provider text that can echo the key. Redact the values, then the rendered text.
+    settled = conclusive(results)
     if args.json:
-        document = {**meta, "dry_run": False, "results": [asdict(r) for r in results]}
+        document = {
+            **meta,
+            "dry_run": False,
+            "conclusive": settled,
+            "results": [asdict(r) for r in results],
+        }
         print(redact(json.dumps(redact_tree(document, secrets), indent=2), secrets), file=out)
     else:
         banner = f"model {config.model} at {meta['endpoint_origin']} (salt {run_salt})"
         print(redact(banner, secrets), file=out)
         print(redact(format_table(results), secrets), file=out)
+        print(f"Conclusive: {conclusive_text(settled)}", file=out)
     return exit_code(results)
 
 

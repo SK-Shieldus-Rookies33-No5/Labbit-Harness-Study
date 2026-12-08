@@ -841,6 +841,10 @@ def _attestable_entry(entry: Any) -> bool:
     post = request.get("postData", {})
     if not isinstance(post, dict) or post.get("truncated") is True:
         return False
+    # A closed HAR 1.2 `postData` and `content` (`_extra_body_members`): a member beside the
+    # body (`"sid": ...`) is never harvested as one (Mythos 5.2 R5).
+    if _extra_body_members(post, "postData"):
+        return False
     params = post.get("params", [])
     if not isinstance(params, list) or not all(
         _is_valid_har_field(param, "params") for param in params
@@ -861,6 +865,8 @@ def _attestable_entry(entry: Any) -> bool:
         return False
     content = response.get("content")
     if not isinstance(content, dict) or content.get("truncated") is True:
+        return False
+    if _extra_body_members(content, "content"):
         return False
     return _whole_text(content.get("text", ""), content.get("encoding"))
 
@@ -1978,8 +1984,18 @@ def _malformed_section(section: Any) -> bool:
 # nested document is caught, so a hostile section cannot exhaust the stack.
 _MAX_EMBEDDED_JSON_CHARS = 1 << 20
 _MAX_EMBEDDED_JSON_DECODES = 4
-# A "Name: Value" header line in the text of a malformed section (RFC 9110 token names).
-_HEADER_LINE = re.compile(r"(?m)^([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*:[ \t]*(.*?)[ \t\r]*$")
+# A "Name: Value" header line in the text of a malformed section (RFC 9110 token names). The
+# value is captured to the end of its line and stripped in Python (`_header_line_value`): a lazy
+# value before a trailing `[ \t\r]*$` retried that run at every character of a whitespace run
+# inside the line (quadratic: 5.9 s on a 64 KB run, four times as long per doubling, Mythos
+# 5.2 R5). No two quantifiers here can match the same character, so a match is linear.
+_HEADER_LINE = re.compile(r"(?m)^([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*:(.*)$")
+
+
+def _header_line_value(match: re.Match[str]) -> str:
+    """The value of a `_HEADER_LINE` match, as the lazy pattern read it: the spaces and tabs
+    before it and the spaces, tabs and CR after it removed."""
+    return match.group(2).lstrip(" \t").rstrip(" \t\r")
 
 
 def _embedded_json(text: str) -> Any:
@@ -2054,7 +2070,7 @@ def _malformed_section_secrets(section: Any) -> list[str]:
     text = "\n".join(lines)
     found = _header_text_secrets(text)
     for match in _HEADER_LINE.finditer(text):
-        name, value = match.group(1), match.group(2)
+        name, value = match.group(1), _header_line_value(match)
         # The fixed secret headers and Set-Cookie are split into parts above.
         if name.lower() in _SECRET_HEADERS or name.lower() == "set-cookie":
             continue
@@ -2138,6 +2154,67 @@ def _malformed_post_text(post: Any) -> bool:
     return text is not None and not isinstance(text, str)
 
 
+# The members of a HAR 1.2 request `postData` and response `content` object (Mythos 5.2 R5).
+_HAR_POSTDATA_KEYS = frozenset({"mimeType", "params", "text", "comment"})
+_HAR_CONTENT_KEYS = frozenset({"size", "compression", "mimeType", "text", "encoding", "comment"})
+# The members whose value this module reads, by the values it reads. `encoding` is a HAR 1.2
+# member of `content` only; sqlmap writes `postData.encoding` "base64" for a request body
+# that is not UTF-8 (sqlmap lib/utils/har.py). `truncated` is in neither: it marks a body as
+# incomplete (`_har_records` reads it, `_withhold_body` writes it). Any other value is never
+# read as these members, so it is an extra member too: `"truncated": "<token>"` would
+# otherwise attest and be written as it is.
+_BODY_MEMBER_VALUES: dict[str, tuple[object, ...]] = {
+    "encoding": (None, "", "base64"),
+    "truncated": (True, False),
+}
+# The HAR 1.2 members of a body that are metadata, by the type HAR 1.2 gives them: text or
+# null, a number (an integer: sqlmap writes `len(...)`; a boolean is no size) or null. Any
+# other value under one is never read as that member, so it is an extra member too:
+# `"compression": {"sid": "<token>"}` or `"mimeType": ["<token>"]` would otherwise attest
+# and be written as it is (Mythos Iter6 R1 P2-1).
+_BODY_MEMBER_TYPES: dict[str, str] = {
+    "mimeType": "text", "comment": "text", "size": "integer", "compression": "integer",
+}
+
+
+def _typed_body_member(key: str, value: Any) -> bool:
+    """Whether `value` has the type HAR 1.2 gives the body member `key`
+    (`_BODY_MEMBER_TYPES`); a member without one (`text`, `params`) is checked where it is
+    read (`_malformed_post_text`, `_dropped_items`)."""
+    kind = _BODY_MEMBER_TYPES.get(key)
+    if kind is None or value is None:
+        return True
+    if kind == "text":
+        return isinstance(value, str)
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extra_body_members(body: Any, kind: str) -> dict[str, Any]:
+    """The members of a request `postData` (`kind` "postData") or response `content`
+    (`kind` "content") object that are neither HAR 1.2 members of it (`_HAR_POSTDATA_KEYS`,
+    `_HAR_CONTENT_KEYS`) holding a value of the member's type (`_typed_body_member`) nor
+    `encoding` and `truncated` holding a value this module reads (`_BODY_MEMBER_VALUES`);
+    none for a body that is not an object (read whole instead).
+
+    Such a member (`"sid": ...` beside the text) is never read as the body, so the raw HAR is
+    unattested (`_attestable_entry`), the member is harvested leaf by leaf
+    (`_dropped_leaf_secrets`) and dropped from the artifact, and its entry's response is
+    withheld (`_sanitize_har`), as for an unclosed header, cookie or form parameter."""
+    if not isinstance(body, dict):
+        return {}
+    members = _HAR_POSTDATA_KEYS if kind == "postData" else _HAR_CONTENT_KEYS
+    extra: dict[str, Any] = {}
+    for key, value in body.items():
+        allowed = _BODY_MEMBER_VALUES.get(key)
+        if allowed is not None:
+            # `type(...)`: 1 == True and 0 == False, but a number is not the flag.
+            if not any(type(value) is type(ok) and value == ok for ok in allowed):
+                extra[key] = value
+        elif key not in members or not _typed_body_member(key, value):
+            extra[key] = value
+    return extra
+
+
 @dataclass(slots=True, kw_only=True, frozen=True)
 class _DroppedField:
     # What `_keep_field_items` drops from one HAR field (`_dropped_items`).
@@ -2145,6 +2222,11 @@ class _DroppedField:
     # The field itself was not a list (`cookies: {"sid": ...}`): its one item is a mapping of
     # names to values, never a single {name, value} field object (Astra Iter5 R2 #1).
     whole: bool
+    # Its dicts may hold HAR field metadata (a cookie's `path`, a header's `comment`), the
+    # target's own, never harvested. The extra members of a body (`_members_field`) hold
+    # none: a `comment` there is one of another type than text, a credential's container
+    # (Mythos Iter6 R1 P2-1).
+    metadata: bool = True
 
 
 def _dropped_field(value: Any, kind: str) -> _DroppedField:
@@ -2155,19 +2237,35 @@ def _dropped_field(value: Any, kind: str) -> _DroppedField:
 
 def _section_dropped_items(section: dict[str, Any], *, request: bool) -> dict[str, _DroppedField]:
     """The dropped items (`_dropped_field`) of a well-formed section's headers, cookies and,
-    for a request, `postData.params` and a malformed `postData.text` (key "postText"), or a
-    `postData` that is not an object (kept whole), by field; a field that drops nothing is
-    left out."""
+    for a request, `postData.params`, a malformed `postData.text` (key "postText") and the
+    members of `postData` outside its HAR 1.2 schema (key "postDataMembers", one mapping), or a
+    `postData` that is not an object (kept whole); for a response, the members of `content`
+    outside its schema (key "contentMembers"), or a `content` that is not an object (kept
+    whole). By field; a field that drops nothing is left out."""
     fields = {key: _dropped_field(section.get(key), key) for key in ("headers", "cookies")}
     post = section.get("postData")
     if request and isinstance(post, dict):
         fields["params"] = _dropped_field(post.get("params"), "params")
         if _malformed_post_text(post):
             fields["postText"] = _DroppedField(items=[post["text"]], whole=True)
+        fields["postDataMembers"] = _members_field(_extra_body_members(post, "postData"))
     elif request and _malformed_section(post):
         # A request body that is not an object (`"user=a&password=..."`) is replaced by {}.
         fields["postData"] = _DroppedField(items=[post], whole=True)
+    content = section.get("content")
+    if not request and isinstance(content, dict):
+        fields["contentMembers"] = _members_field(_extra_body_members(content, "content"))
+    elif not request and _malformed_section(content):
+        # A response body that is not an object (`"sid=..."`) is never read as one: replaced
+        # by {} and withheld (`_sanitize_har`).
+        fields["content"] = _DroppedField(items=[content], whole=True)
     return {key: dropped for key, dropped in fields.items() if dropped.items}
+
+
+def _members_field(extra: dict[str, Any]) -> _DroppedField:
+    # The extra members of a body, read as one mapping of names to values (`whole`): a member
+    # named "name" is a value, never a field label, and one named "comment" is no metadata.
+    return _DroppedField(items=[extra] if extra else [], whole=True, metadata=False)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2349,7 +2447,7 @@ def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
         return [*_BEARER_TEXT.findall(text), *_url_secrets(text)]
     header = _HEADER_LINE.fullmatch(text) if depth < 2 else None
     if header:
-        name, value = header.group(1), header.group(2)
+        name, value = header.group(1), _header_line_value(header)
         found.extend(_scoped_header_secrets(text))
         if name.lower() not in _BENIGN_HEADERS:
             found.extend(_line_secrets(value, role="value", depth=depth + 1))
@@ -2365,9 +2463,15 @@ def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
         values, whole = _pair_value_secrets(match.group(2))
         found.extend(values)
         covered = covered and whole
-    # The whole values (commas, spaces, quotes kept), only where they add to the cut ones.
+    # The whole values (commas, spaces, quotes kept), only where they add to the cut ones. A
+    # set, not the list: `v not in found` was quadratic on a leaf of distinct pairs (4.5 s on
+    # 512 KB, Mythos 5.2 R5).
+    seen = set(found)
     for value in _text_pair_values(text):
-        found.extend(v for v in _pair_value_secrets(value)[0] if v not in found)
+        for candidate in _pair_value_secrets(value)[0]:
+            if candidate not in seen:
+                seen.add(candidate)
+                found.append(candidate)
     for single, double in _QUOTED_TEXT.findall(text):
         found.append(single or double)
     minimum = _MIN_LABEL_SECRET if role == "label" else _MIN_AUTH_CREDENTIAL
@@ -2413,15 +2517,18 @@ def _member_role(key: Any, *, mapping: bool) -> str:
 _LeafFrame = tuple[Any, int, str, bool, str | None]
 
 
-def _member_frames(value: dict[str, Any], decodes: int, mapping: bool) -> list[_LeafFrame]:
+def _member_frames(
+    value: dict[str, Any], decodes: int, mapping: bool, *, metadata: bool = True
+) -> list[_LeafFrame]:
     """The members of a dict in a dropped item, in order, each under its own key; a field
     object's `value` is under its `name` when that is a string, so
     `{"name": "Authorization", "value": ["Basic ..."]}` is read as that header. Values under
-    a HAR metadata key (`_HAR_METADATA_KEYS`, case-insensitively) are skipped."""
+    a HAR metadata key (`_HAR_METADATA_KEYS`, case-insensitively) are skipped where the item
+    may hold field metadata (`metadata`, `_DroppedField.metadata`)."""
     name = value.get("name")
     frames: list[_LeafFrame] = []
     for key, member in value.items():
-        if str(key).lower() in _METADATA_KEYS_LOWER:
+        if metadata and str(key).lower() in _METADATA_KEYS_LOWER:
             continue
         under = name if key == "value" and isinstance(name, str) else str(key)
         frames.append((member, decodes, _member_role(key, mapping=mapping), False, under))
@@ -2433,29 +2540,56 @@ def _list_frames(
 ) -> list[_LeafFrame]:
     """The members of a list in a dropped item, in order. A `[name, value]` pair whose name
     is a string reads its value under that name (`[["Authorization", "Basic ..."]]`), and its
-    name as an item; any other list passes its own role and key to its members."""
+    name as an item; any other list passes its own role and key to its members.
+
+    Under a key, a two-item list is read both ways, since nothing tells a pair from two
+    values: its second item under the key and under its first, and its first under the key
+    unless it is a field name (`_FIELD_LABELS`) and the key is not (`_names_a_field`), when it
+    is read as an item instead. So `{"password": ["secret", "x"]}` harvests "secret" and
+    `{"Authorization": ["Custom T", "x"]}` splits "Custom T" as that header (Mythos 5.2 R5),
+    while `{"jar": [["Authorization", "Custom T"]]}` splits "T" as that header and never
+    harvests the name "Authorization" (Mythos Iter6 R1 P1-2)."""
     if len(value) == 2 and isinstance(value[0], str):
-        return [
-            (value[0], decodes, "item", False, None),
-            (value[1], decodes, "value", False, value[0]),
-        ]
+        name, second = value
+        pair = (second, decodes, "value", False, name)
+        if key is None:
+            return [(name, decodes, "item", False, None), pair]
+        if name.strip().lower() in _FIELD_LABELS and not _names_a_field(key):
+            first: _LeafFrame = (name, decodes, "item", False, None)
+        else:
+            first = (name, decodes, role, False, key)
+        if isinstance(second, (dict, list, tuple)):
+            # Walk a nested container once: pushing it twice per level is O(2^depth) (Mythos R2).
+            chosen = pair if first[2] == "item" else (second, decodes, role, False, key)
+            return [first, chosen]
+        return [first, (second, decodes, role, False, key), pair]
     return [(member, decodes, role, False, key) for member in value]
 
 
-def _dropped_leaf_secrets(item: Any, *, whole: bool) -> list[str]:
+def _names_a_field(key: str) -> bool:
+    """A key that is itself a header, cookie or parameter name (`sid`, `password`,
+    `PHPSESSID`, `Authorization`) rather than a container's (`jar`, `0`): a list under it
+    holds its values, so even a field-name word in it is a value (`{"sid": ["password",
+    "x"]}`)."""
+    return _credential_header_name(key) or key.strip().lower() in _FIELD_LABELS
+
+
+def _dropped_leaf_secrets(item: Any, *, whole: bool, metadata: bool = True) -> list[str]:
     """Every credential a dropped item may carry, read from each scalar leaf it holds.
 
     Dicts, lists and tuples are walked (iteratively, so a deep value cannot exhaust the
     stack); a dict's keys are names, never leaves, and its values under a HAR metadata key
-    are skipped (`_member_frames`). A string leaf is read by `_text_leaf_secrets`, under the
-    key it sits under (a mapping member's key, a field object's name, a pair's name), and one
-    serializing a JSON object or array is walked as well (at most _MAX_EMBEDDED_JSON_DECODES
-    nested decodes); a number (never a boolean) is read as its text. The `name` member of a
-    dict inside the item is a field label; in a field that is a mapping instead of a list
-    (`whole`), `name` is a cookie or header named "name", its value a value (Astra Iter5 R2
-    #1). A value under a benign header name (`{"Host": ...}`, `_BENIGN_HEADERS`) yields only
-    the query values of a URL, never the target's host. The top-level item stands where a
-    name may ("item"): a bare "Authorization" is not harvested, a value under a key always."""
+    are skipped (`_member_frames`) unless the item holds no field metadata (`metadata` false:
+    a body's extra members, `_members_field`). A string leaf is read by `_text_leaf_secrets`,
+    under the key it sits under (a mapping member's key, a field object's name, a pair's
+    name), and one serializing a JSON object or array is walked as well (at most
+    _MAX_EMBEDDED_JSON_DECODES nested decodes); a number (never a boolean) is read as its
+    text. The `name` member of a dict inside the item is a field label; in a field that is a
+    mapping instead of a list (`whole`), `name` is a cookie or header named "name", its value
+    a value (Astra Iter5 R2 #1). A value under a benign header name (`{"Host": ...}`,
+    `_BENIGN_HEADERS`) yields only the query values of a URL, never the target's host. The
+    top-level item stands where a name may ("item"): a bare "Authorization" is not
+    harvested, a value under a key always."""
     found: list[str] = []
     # The role is "value", "item", "label" (under a field object's name) or "benign" (under a
     # benign header name).
@@ -2481,7 +2615,7 @@ def _dropped_leaf_secrets(item: Any, *, whole: bool) -> list[str]:
             if len(text) >= (_MIN_LABEL_SECRET if role == "label" else _MIN_AUTH_CREDENTIAL):
                 found.append(text)
         elif isinstance(value, dict):
-            stack.extend(reversed(_member_frames(value, decodes, mapping)))
+            stack.extend(reversed(_member_frames(value, decodes, mapping, metadata=metadata)))
         elif isinstance(value, (list, tuple)):
             stack.extend(reversed(_list_frames(value, decodes, role, key)))
     return found
@@ -2495,7 +2629,7 @@ def _dropped_field_secrets(dropped: _DroppedField) -> list[str]:
     with these."""
     found: list[str] = []
     for item in dropped.items:
-        found.extend(_dropped_leaf_secrets(item, whole=dropped.whole))
+        found.extend(_dropped_leaf_secrets(item, whole=dropped.whole, metadata=dropped.metadata))
     return [value for value in found if len(value) >= _MIN_AUTH_CREDENTIAL]
 
 
@@ -2690,6 +2824,13 @@ def _sanitize_har(har: dict[str, Any], secrets: list[str]) -> dict[str, Any]:
             # malformed section is (its credentials harvested by `_dropped_field_secrets`).
             request["postData"] = {}
         post = request.get("postData")
+        # Members outside the HAR 1.2 `postData` and `content` schema are dropped (Mythos 5.2
+        # R5): read above as dropped items, so harvested (`_dropped_field_secrets`) and the
+        # response withheld; a member beside the body would otherwise be written as it is.
+        for key in _extra_body_members(post, "postData"):
+            del post[key]
+        for key in _extra_body_members(response.get("content"), "content"):
+            del response["content"][key]
         if _malformed_post_text(post):
             # A body that is a list or an object is never read as one: replaced, as a
             # malformed `postData` is (its credentials harvested by `_dropped_field_secrets`).

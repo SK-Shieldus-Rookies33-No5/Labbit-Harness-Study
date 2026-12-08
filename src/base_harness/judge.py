@@ -20,8 +20,11 @@ from .errors import ModelError
 from .redaction import sanitize_output_text
 from .types import FinishReason, Message, ModelResponse, freeze_mapping
 
-POLICY = "judge-policy-2"
-PROMPT = "judge-prompt-3"
+# judge-policy-3: one entry may back several citations when every (handle, field, quote)
+# citation is distinct; a complete PASS/FAIL may omit the missing_evidence key.
+# judge-prompt-4 states both.
+POLICY = "judge-policy-3"
+PROMPT = "judge-prompt-4"
 MAX_HANDLES = 64
 # Byte limits of the model's answer. The prompt states the same numbers.
 RATIONALE_MAX_BYTES = 1200
@@ -336,7 +339,8 @@ class JudgeProposal:
 
     @property
     def cited_handles(self):
-        return tuple(c.handle for c in self.citations)
+        """Distinct entry handles in first-cited order; one entry can back several fields."""
+        return tuple(dict.fromkeys(c.handle for c in self.citations))
 
 
 def parse_judge_response(text: str) -> JudgeProposal:
@@ -349,7 +353,16 @@ def parse_judge_response(text: str) -> JudgeProposal:
     if not isinstance(text, str) or len(text.encode()) > 8192:
         raise ValueError("invalid response size")
     obj = json.loads(text, object_pairs_hook=unique)
-    if type(obj) is not dict or set(obj) != set(JudgeProposal.__dataclass_fields__):
+    if type(obj) is not dict:
+        raise ValueError("invalid fields")
+    keys = set(JudgeProposal.__dataclass_fields__)
+    # A complete PASS/FAIL has nothing missing, so an omitted missing_evidence key means "".
+    # On REVIEW the missing_evidence key is required: omitting it is invalid format. Only the
+    # key's presence is checked; "missing_evidence": "" on REVIEW parses and is graded
+    # JUDGE_ABSTAINED like any other abstention. Every other key is always required.
+    if set(obj) == keys - {"missing_evidence"} and obj.get("verdict") in ("PASS", "FAIL"):
+        obj = obj | {"missing_evidence": ""}
+    if set(obj) != keys:
         raise ValueError("invalid fields")
     if obj["verdict"] not in ("PASS", "FAIL", "REVIEW") or obj["confidence"] not in (
         "high",
@@ -414,8 +427,15 @@ def _decisive_field_lost(entry, citation):
     return any(field == path or field.startswith(path + ".") for path in entry.redacted_fields)
 
 
-def _assessment(packet, model_id, reason, proposal=None, anchors=(), redactor=sanitize_output_text):
+def _assessment(
+    packet, model_id, reason, proposal=None, anchored=(), redactor=sanitize_output_text
+):
+    """`anchored` holds one (entry, citation) pair per citation of an accepted proposal."""
     accepted = reason == "JUDGE_ASSESSED"
+    if accepted and len(anchored) != len(proposal.citations):
+        raise ValueError("accepted proposal without one anchor per citation")
+    anchored = anchored if accepted else ()
+    anchors = tuple(dict.fromkeys(entry for entry, _ in anchored))
     verdict = proposal.verdict if accepted else "REVIEW"
 
     def clean(value):
@@ -442,7 +462,7 @@ def _assessment(packet, model_id, reason, proposal=None, anchors=(), redactor=sa
                 **({"status": entry.status_code} if citation.form() == "host_status" else {}),
             }
         )
-        for entry, citation in zip(anchors, proposal.citations if accepted else (), strict=True)
+        for entry, citation in anchored
     )
     scope = freeze_mapping(
         {
@@ -497,17 +517,21 @@ def _assessment(packet, model_id, reason, proposal=None, anchors=(), redactor=sa
 
 def validate_judge_proposal(packet, proposal, *, model_id="", redactor=sanitize_output_text):
     by_handle = {entry.handle: entry for entry in packet.entries}
-    handles = proposal.cited_handles
-    anchors = tuple(by_handle[h] for h in handles if h in by_handle)
+    citations = proposal.citations
+    # One entry may be cited for several fields and one field for several distinct quotes (two
+    # passages of one body, live run 9f3928dc); the same (handle, field, quote) twice may not.
+    keys = [(c.handle, c.field, c.quote) for c in citations]
+    anchored = tuple((by_handle[c.handle], c) for c in citations if c.handle in by_handle)
+    anchors = tuple(by_handle[h] for h in proposal.cited_handles if h in by_handle)
     if proposal.verdict not in ("PASS", "FAIL", "REVIEW"):
         return _assessment(packet, model_id, "JUDGE_INVALID_FORMAT")
     if proposal.verdict == "REVIEW":
         reason = "JUDGE_ABSTAINED"
     elif (
-        not handles
-        or len(set(handles)) != len(handles)
-        or len(anchors) != len(handles)
-        or any(not _witness(e, c) for e, c in zip(anchors, proposal.citations, strict=True))
+        not citations
+        or len(set(keys)) != len(keys)
+        or len(anchored) != len(citations)
+        or any(not _witness(e, c) for e, c in anchored)
         or proposal.verdict == "PASS"
         and any(c.form() == "container_only" for c in proposal.citations)
         or any(
@@ -546,13 +570,13 @@ def validate_judge_proposal(packet, proposal, *, model_id="", redactor=sanitize_
             for entry in packet.entries
             for field in entry.redacted_fields + entry.truncated_fields
         )
-        or any(_decisive_field_lost(e, c) for e, c in zip(anchors, proposal.citations, strict=True))
+        or any(_decisive_field_lost(e, c) for e, c in anchored)
     ):
         reason = "JUDGE_INCOMPLETE_EVIDENCE"
     else:
         reason = "JUDGE_ASSESSED"
     return _assessment(
-        packet, model_id, reason, proposal, anchors if reason == "JUDGE_ASSESSED" else (), redactor
+        packet, model_id, reason, proposal, anchored if reason == "JUDGE_ASSESSED" else (), redactor
     )
 
 
@@ -592,8 +616,13 @@ def evaluate_judge_packet(
         "means the evidence does not decide either way. "
         "Return only a JSON object with exactly these keys: verdict (PASS/FAIL/REVIEW), "
         "confidence (high/medium/low), citations (list of objects with exactly handle, "
-        "field, quote; each handle an entry handle such as E1, at most once), rationale "
-        "(non-empty plain text), and missing_evidence (plain text, empty when complete). "
+        "field, quote; each handle an entry handle such as E1; one entry may be cited for "
+        "several fields and one field for several distinct quotes, but never the same "
+        "handle, field and quote twice), rationale "
+        "(non-empty plain text), and missing_evidence (plain text). "
+        "Always include all 5 keys (verdict, confidence, citations, rationale, "
+        "missing_evidence) as raw JSON with no markdown code fences; set missing_evidence "
+        'to "" when complete. '
         f"Hard limits in UTF-8 bytes, an answer over any of them is rejected as invalid: "
         f"rationale {RATIONALE_MAX_BYTES}, missing_evidence {MISSING_EVIDENCE_MAX_BYTES}, "
         f"quote {QUOTE_MAX_BYTES}, field {FIELD_MAX_BYTES}. Keep rationale to a few short "
