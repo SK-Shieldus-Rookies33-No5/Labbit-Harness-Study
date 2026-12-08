@@ -233,9 +233,11 @@ def test_findings_fold_older_pass_and_review_rows_at_round_10():
             assert row == original                                     # R8-R9 full
         else:
             folded += 1
+            # Iteration 3: the unique owning summary's IDs are stamped at their fold position.
             assert list(row) == ["check", "verdict", "title", "target", "reason_code",
-                                 "call_ids"]
+                                 "intent_id", "worker_run_id", "call_ids"]
             assert all(key in FOLD_KEYS for key in row)
+            assert (row["intent_id"], row["worker_run_id"]) == (f"s{r}_0", f"w-{r}-0")
             for key in ("check", "verdict", "title", "target", "reason_code"):
                 assert row[key] == original[key]
             assert row["call_ids"] == [ref["call_id"] for ref in original["evidence"]]
@@ -295,6 +297,61 @@ def test_two_identical_occurrences_with_two_reporters_pair_in_execution_order():
     assert older["call_ids"] == [ref["call_id"] for ref in row["evidence"]]
     assert recent == row                                               # R9 occurrence full
     assert payload["findings_folded"] == 1
+
+
+def test_underclaimed_identical_occurrences_are_kept_full_and_unstamped():
+    """Astra Iter3 P1: two identical top-level occurrences, a round-1 summary that lists neither
+    and a round-2 summary that claims one. Either worker may have emitted either occurrence, so
+    a positional pairing would stamp `s2_0` / `w-2-0` on a row the round-1 worker may own:
+    both stay full and unstamped and nothing is counted."""
+    row = finding_row(1, Verdict.REVIEW)
+    legacy = legacy_payload(10, findings=[row, copy.deepcopy(row)],
+                            summaries=[summary_entry(1, []), summary_entry(2, [row])])
+    before = copy.deepcopy(legacy)
+    payload = build(records_through(9), 10, legacy)
+    assert legacy == before
+    assert dumps(payload["findings"]) == dumps([row, row])
+    assert all("intent_id" not in out and "worker_run_id" not in out
+               for out in payload["findings"])
+    assert "findings_folded" not in payload
+    # Paired positive control: equal counts pair in execution order, fold and stamp each.
+    legacy = legacy_payload(10, findings=[row, copy.deepcopy(row)],
+                            summaries=[summary_entry(1, [row]), summary_entry(2, [row])])
+    payload = build(records_through(9), 10, legacy)
+    assert payload["findings_folded"] == 2
+    assert [(out["intent_id"], out["worker_run_id"]) for out in payload["findings"]] == [
+        ("s1_0", "w-1-0"), ("s2_0", "w-2-0")]
+    assert all(list(out) == STAMPED_ORDER for out in payload["findings"])
+
+
+@pytest.mark.parametrize(("aliases", "expected"), [
+    # Conflicting aliases: the row contradicts itself, kept full and unstamped.
+    ({"intent_id": "s1_0", "source_intent_id": "s9_0"}, None),
+    # Matching aliases: folds, only the missing worker is stamped.
+    ({"intent_id": "s1_0", "source_intent_id": "s1_0"},
+     {"intent_id": "s1_0", "source_intent_id": "s1_0", "worker_run_id": "w-1-0"}),
+    # Source-only alias: folds, no second intent key, worker stamped.
+    ({"source_intent_id": "s1_0"}, {"source_intent_id": "s1_0", "worker_run_id": "w-1-0"}),
+])
+def test_conflicting_intent_aliases_are_unresolved(aliases, expected):
+    """Astra Iter3 P2: a row naming `intent_id` and `source_intent_id` with different values,
+    embedded in the round-1 summary, must not fold at round 10 nor gain `w-1-0`."""
+    row = {**finding_row(1, Verdict.PASS), **aliases}
+    legacy = legacy_payload(10, findings=[row], summaries=[summary_entry(1, [row])])
+    before = copy.deepcopy(legacy)
+    payload = build(records_through(9), 10, legacy)
+    assert legacy == before
+    if expected is None:
+        assert dumps(payload["findings"]) == dumps([row])
+        assert "worker_run_id" not in payload["findings"][0]
+        assert "findings_folded" not in payload
+        return
+    folded = payload["findings"][0]
+    assert payload["findings_folded"] == 1
+    assert "rationale" not in folded
+    assert {k: folded[k] for k in ("intent_id", "source_intent_id", "worker_run_id")
+            if k in folded} == expected
+    assert [k for k in folded if k in FOLD_KEYS] == [k for k in FOLD_KEYS if k in folded]
 
 
 @pytest.mark.parametrize("where", ["row", "owner"])
@@ -395,6 +452,175 @@ def test_finalize_payload_does_not_fold_findings_or_decisions():
     payload = build(records_through(9), 10, legacy, decide=False)
     assert payload["findings"] == findings and "findings_folded" not in payload
     assert payload["prior_decisions"] == decisions
+
+
+# =========================================================================== Iter3: owner stamp
+# Mythos Iteration 3 design, S3 3b: a folded row gains its one unambiguous, non-conflicting
+# owner's `intent_id` / `worker_run_id` at their `FOLD_KEYS` position; never an ID whose
+# record is a tombstone or that the exclusion state refuses; full rows are never touched.
+
+STAMPED_ORDER = ["check", "verdict", "title", "target", "reason_code", "intent_id",
+                 "worker_run_id", "call_ids"]
+
+
+def test_folded_row_is_stamped_with_its_unique_owner_and_full_rows_keep_their_bytes():
+    old, recent, fail = (finding_row(1, Verdict.PASS), finding_row(9, Verdict.REVIEW),
+                         finding_row(2, Verdict.FAIL))
+    legacy = legacy_payload(10, findings=[old, recent, fail],
+                            summaries=[summary_entry(1, [old]), summary_entry(2, [fail]),
+                                       summary_entry(9, [recent])])
+    before = copy.deepcopy(legacy)
+    payload = build(records_through(9), 10, legacy)
+    assert legacy == before
+    stamped, full_recent, full_fail = payload["findings"]
+    assert stamped == {
+        "check": "xss", "verdict": "PASS", "title": old["title"], "target": old["target"],
+        "reason_code": "XSS_PASS", "intent_id": "s1_0", "worker_run_id": "w-1-0",
+        "call_ids": ["c1_0_a", "c1_0_b"],
+    }
+    assert list(stamped) == STAMPED_ORDER
+    assert payload["findings_folded"] == 1
+    # Full rows: byte-identical to the legacy rows, owner keys not added.
+    assert dumps(full_recent) == dumps(recent) and dumps(full_fail) == dumps(fail)
+    assert "intent_id" not in full_recent and "worker_run_id" not in full_fail
+
+
+def test_payload_without_folds_keeps_its_findings_bytes():
+    rows = [finding_row(8, Verdict.PASS), finding_row(9, Verdict.REVIEW),
+            finding_row(1, Verdict.FAIL)]
+    legacy = legacy_payload(10, findings=rows,
+                            summaries=[summary_entry(8, [rows[0]]), summary_entry(9, [rows[1]]),
+                                       summary_entry(1, [rows[2]])])
+    payload = build(records_through(9), 10, legacy)
+    assert "findings_folded" not in payload
+    assert dumps(payload["findings"]) == dumps(rows)
+
+
+@pytest.mark.parametrize(("row_keys", "summary_drop", "expected"), [
+    # The row already names the worker: only the intent is stamped.
+    ({"worker_run_id": "w-1-0"}, (), {"intent_id": "s1_0", "worker_run_id": "w-1-0"}),
+    # The row names its intent as source_intent_id: no second intent key, worker stamped.
+    ({"source_intent_id": "s1_0"}, (), {"source_intent_id": "s1_0", "worker_run_id": "w-1-0"}),
+    # The owner names no worker: only its intent is stamped.
+    ({}, ("worker_run_id",), {"intent_id": "s1_0"}),
+])
+def test_stamp_fills_only_the_owner_keys_the_row_lacks(row_keys, summary_drop, expected):
+    row = {**finding_row(1, Verdict.PASS), **row_keys}
+    summary = summary_entry(1, [row])
+    for key in summary_drop:
+        del summary[key]
+    payload = build(records_through(9), 10,
+                    legacy_payload(10, findings=[row], summaries=[summary]))
+    folded = payload["findings"][0]
+    assert payload["findings_folded"] == 1
+    assert {k: folded[k] for k in ("intent_id", "source_intent_id", "worker_run_id")
+            if k in folded} == expected
+    assert [k for k in folded if k in FOLD_KEYS] == [k for k in FOLD_KEYS if k in folded]
+
+
+def test_ambiguous_row_is_neither_folded_nor_stamped():
+    row = finding_row(1, Verdict.REVIEW)
+    legacy = legacy_payload(10, findings=[row],
+                            summaries=[summary_entry(1, [row]), summary_entry(2, [row])])
+    payload = build(records_through(9), 10, legacy)
+    assert dumps(payload["findings"]) == dumps([row])
+    assert "findings_folded" not in payload
+
+
+def test_conflicting_owner_is_neither_folded_nor_stamped():
+    row = {**finding_row(1, Verdict.PASS), "worker_run_id": "w-1-0"}
+    summary = summary_entry(1, [row])
+    summary["worker_run_id"] = "w-2-0"                                  # contradicts the row
+    payload = build(records_through(9), 10,
+                    legacy_payload(10, findings=[row], summaries=[summary]))
+    assert dumps(payload["findings"]) == dumps([row])
+    assert "findings_folded" not in payload
+
+
+def _late_secret_case():
+    """Round-1 attempt `r1_lateq9tok` whose summary names no worker, so the row folds against
+    the round-1 record whatever its projection is."""
+    base = records_through(9)
+    records = (base[0], fx.synthetic_record(1, 1, intent_id="r1_lateq9tok"), *base[1:])
+    row = finding_row(1, Verdict.PASS, 3)
+    summary = summary_entry(1, [row], intent_id="r1_lateq9tok")
+    del summary["worker_run_id"]
+    return records, legacy_payload(10, findings=[row], summaries=[summary])
+
+
+def test_tombstoned_owner_intent_is_never_stamped():
+    records, legacy = _late_secret_case()
+    control = build(records, 10, legacy)                               # paired allow case
+    assert control["findings"][0]["intent_id"] == "r1_lateq9tok"
+    host = fx.FakeLineageHost()
+    host.add_secret("lateq9tok")                       # the record is re-projected as tombstone
+    round_input, *_ = fx.issue(records, for_round=10, host=host)
+    tomb = [r for r in round_input.snapshot.records if r.intent_id == "r1_lateq9tok"]
+    assert [r.redacted for r in tomb] == [True]
+    payload = build(records, 10, legacy, host=host)
+    folded = payload["findings"][0]
+    assert payload["findings_folded"] == 1 and "rationale" not in folded   # still folds
+    assert "intent_id" not in folded and "worker_run_id" not in folded
+    assert "lateq9tok" not in dumps(payload)
+
+
+def test_tombstone_of_the_registered_worker_is_never_stamped():
+    """A worker run ID registered as a context ID tombstones its record (W-8): the owner that
+    names only its intent must not get that intent stamped."""
+    records = records_through(9)
+    row = finding_row(1, Verdict.REVIEW)
+    summary = summary_entry(1, [row])
+    del summary["worker_run_id"]
+    legacy = legacy_payload(10, findings=[row], summaries=[summary])
+    assert build(records, 10, legacy)["findings"][0]["intent_id"] == "s1_0"   # control
+    payload = build(records, 10, legacy, host=fx.FakeLineageHost(context_ids=["w-1-0"]))
+    folded = payload["findings"][0]
+    assert payload["findings_folded"] == 1
+    assert "intent_id" not in folded and "worker_run_id" not in folded
+
+
+@pytest.mark.parametrize("excluded", ["s1_0", "w-1-0", "both"])
+def test_owner_stamp_refuses_an_id_the_exclusion_state_excludes(excluded):
+    """The `excluded_identifier` half of the egress rule, isolated: projection already turns
+    an excluded record into a tombstone (previous tests), so the end-to-end path cannot reach
+    an excluded ID on a live record. The helper is checked directly with a live snapshot and
+    an exclusion state that refuses the ID, with a paired allow case."""
+    from types import SimpleNamespace
+
+    from base_harness.planner.lineage_payload import _owner_stamp
+
+    row = finding_row(1, Verdict.PASS)
+    owner = summary_entry(1, [row])
+    allow = SimpleNamespace(exclusion=fx.FakeLineageHost().exclusion_state(RUN))
+    assert _owner_stamp(row, owner, allow, frozenset()) == {
+        "intent_id": "s1_0", "worker_run_id": "w-1-0"}
+    secrets = ["s1_0", "w-1-0"] if excluded == "both" else [excluded]
+    refuse = SimpleNamespace(exclusion=fx.FakeLineageHost(secrets=secrets).exclusion_state(RUN))
+    assert _owner_stamp(row, owner, refuse, frozenset()) == {}
+    # An excluded ID the row already carries also blocks stamping the other one.
+    worker_row = {**row, "worker_run_id": "w-1-0"}
+    worker_only = SimpleNamespace(
+        exclusion=fx.FakeLineageHost(secrets=["w-1-0"]).exclusion_state(RUN))
+    assert _owner_stamp(worker_row, owner, worker_only, frozenset()) == {}
+    # The tombstone set alone also refuses.
+    assert _owner_stamp(row, owner, allow, frozenset({"s1_0"})) == {}
+
+
+def test_compaction_keeps_the_stamped_owner_keys():
+    findings, summaries, *_ = _round10_case()
+    payload = build(records_through(9), 10,
+                    legacy_payload(10, findings=findings, summaries=summaries,
+                                   decisions=_decisions(9)))
+    stamped = {row["title"]: row for row in payload["findings"]
+               if "call_ids" in row and "intent_id" in row}
+    assert len(stamped) == 14
+    out = compact_planner_payload(payload, target_tokens=6_000, aggressive=True).payload
+    survivors = [row for row in out["findings"] if row.get("title") in stamped]
+    assert survivors
+    for row in survivors:
+        want = stamped[row["title"]]
+        assert (row["intent_id"], row["worker_run_id"]) == (want["intent_id"],
+                                                            want["worker_run_id"])
 
 
 # =========================================================================== row 4: decisions

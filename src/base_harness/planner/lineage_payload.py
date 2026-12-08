@@ -702,11 +702,16 @@ def _finding_owners(
 
     `Finding` rows carry no intent ID, so the owner is the summary whose embedded `findings`
     hold an identical row. The run state appends every occurrence (`engine/run_state.py`), so
-    when the summaries report a serialized row at most as often as it occurs at the top level,
-    the k-th report (in summary order, i.e. execution order) claims the k-th occurrence. When
-    they report it more often, which summary produced which occurrence is unknowable (a supplied
-    summary may mention a row its worker never emitted): every occurrence of that row is
-    ambiguous and must never be folded. A row no summary claims has no owner."""
+    only when the summaries report a serialized row exactly as often as it occurs at the top
+    level does the k-th report (in summary order, i.e. execution order) claim the k-th
+    occurrence. When the counts differ, which summary produced which occurrence is unknowable:
+    a supplied summary may mention a row its worker never emitted (overclaim, Astra Iter2 P1),
+    and a summary may omit a row its worker did emit (underclaim, Astra Iter3 P1), so pairing
+    positionally could stamp another worker's identity on an occurrence. Every occurrence of
+    that row is then ambiguous and must never be folded or stamped. A row no summary claims has
+    no owner."""
+    # Lineage-only twin of `context_compaction._dedupe_summary_findings` (legacy-only, byte-frozen
+    # by I1): that pass stamps first-come by prose-free `_finding_key`; this one is whole-row.
     findings = legacy_payload.get("findings")
     summaries = legacy_payload.get(_SPLICE_AT)
     if not isinstance(findings, list) or not isinstance(summaries, list):
@@ -728,10 +733,10 @@ def _finding_owners(
     ambiguous: set[int] = set()
     for key, reporters in reports.items():
         slots = occurrences[key]
-        if len(reporters) > len(slots):
+        if len(reporters) != len(slots):
             ambiguous.update(slots)
             continue
-        for slot, entry in zip(slots, reporters, strict=False):
+        for slot, entry in zip(slots, reporters, strict=True):
             owners[slot] = entry
     return owners, frozenset(ambiguous)
 
@@ -751,12 +756,14 @@ def _finding_round(
     The row and its owner are one attribution, never mixed: when both name an intent, or both
     name a worker, and the two disagree, the row's source is contradicted and the round is
     unknown (None), so the row stays full instead of borrowing the owner's intent while
-    ignoring the owner's conflicting worker (Astra Iter2 R2 P1)."""
-    row_intent = None
-    for key in ("intent_id", "source_intent_id"):
-        if type(finding.get(key)) is str:
-            row_intent = finding[key]
-            break
+    ignoring the owner's conflicting worker (Astra Iter2 R2 P1). Likewise the row's own intent
+    aliases must agree: a row naming both `intent_id` and `source_intent_id` with different
+    values contradicts itself, so the round is unknown (None) (Astra Iter3 P2)."""
+    aliases = {finding[key] for key in ("intent_id", "source_intent_id")
+               if type(finding.get(key)) is str}
+    if len(aliases) > 1:
+        return None
+    row_intent = next(iter(aliases), None)
     row_worker = finding.get("worker_run_id")
     row_worker = row_worker if type(row_worker) is str else None
     owner_intent = owner_worker = None
@@ -779,23 +786,69 @@ def _finding_round(
     return max((record.round_index for record in matches), default=None)
 
 
-def _fold_finding(finding: Mapping[str, Any]) -> dict[str, Any]:
-    folded = {key: copy.deepcopy(finding[key]) for key in _FINDING_FOLD_KEYS if key in finding}
+def _owner_stamp(
+    finding: Mapping[str, Any], owner: Mapping[str, Any] | None,
+    round_input: LineageRoundInput, tombstoned_intents: frozenset[str],
+) -> dict[str, str]:
+    """Iteration 3 (design S3 3b): the owner IDs a folded row gains, or nothing.
+
+    Called only for a row that folds, i.e. whose attribution `_finding_round` resolved without
+    ambiguity or contradiction. The owning summary's `intent_id` / `worker_run_id` are
+    stamped where the row lacks them (a row that names `source_intent_id` already names its
+    intent and gets no `intent_id`). Egress rule, as `_scrub_prior_decisions`: when any ID
+    that would be stamped, or any ID of the attribution, belongs to a tombstone record or is
+    refused by `exclusion.excluded_identifier`, nothing is stamped (all or nothing). A tombstone
+    keeps its `intent_id` but blanks its `worker_run_id`, so a worker named by the attribution
+    never matches one (`_finding_round` then keeps the row full); the intent check covers the
+    owner that names no worker."""
+    if owner is None:
+        return {}
+    stamp: dict[str, str] = {}
+    for key in ("intent_id", "worker_run_id"):
+        value = owner.get(key)
+        if type(value) is not str or not value or key in finding:
+            continue
+        if key == "intent_id" and "source_intent_id" in finding:
+            continue
+        stamp[key] = value
+    if not stamp:
+        return {}
+    intents = {value for value in (stamp.get("intent_id"), finding.get("intent_id"),
+                                   finding.get("source_intent_id"), owner.get("intent_id"))
+               if type(value) is str and value}
+    workers = {value for value in (stamp.get("worker_run_id"), finding.get("worker_run_id"),
+                                   owner.get("worker_run_id"))
+               if type(value) is str and value}
+    exclusion = round_input.exclusion
+    if (
+        intents & tombstoned_intents
+        or any(exclusion.excluded_identifier(value) for value in sorted(intents | workers))
+    ):
+        return {}
+    return stamp
+
+
+def _fold_finding(
+    finding: Mapping[str, Any], stamp: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """The row reduced to `_FINDING_FOLD_KEYS`, in that order: its own value of each key, else
+    `call_ids` from its evidence, else the owner ID from `stamp` (`_owner_stamp`)."""
+    stamp = stamp or {}
+    call_ids: list[str] = []
     evidence = finding.get("evidence")
     if "call_ids" not in finding and isinstance(evidence, list):
         call_ids = [
             ref["call_id"] for ref in evidence
             if isinstance(ref, Mapping) and type(ref.get("call_id")) is str and ref["call_id"]
         ]
-        if call_ids:
-            # Placed where call_ids sits in the fold key order (after worker_run_id).
-            ordered = {}
-            for key in _FINDING_FOLD_KEYS:
-                if key == "call_ids":
-                    ordered[key] = call_ids
-                elif key in folded:
-                    ordered[key] = folded[key]
-            folded = ordered
+    folded: dict[str, Any] = {}
+    for key in _FINDING_FOLD_KEYS:
+        if key in finding:
+            folded[key] = copy.deepcopy(finding[key])
+        elif key == "call_ids" and call_ids:
+            folded[key] = call_ids
+        elif key in stamp:
+            folded[key] = stamp[key]
     return folded
 
 
@@ -805,17 +858,22 @@ def _fold_findings(
     """Iteration 2 (design section 5 row 3), decide payload only.
 
     Kept full: every FAIL row, every row whose producing record is from the last two rounds
-    (`round >= planning_round - 2`), every row whose attribution is ambiguous (more reporting
-    summaries than occurrences) and every row whose record cannot be found. Older PASS and
+    (`round >= planning_round - 2`), every row whose attribution is ambiguous (reporting
+    summaries and occurrences differ in count), every row whose intent aliases disagree and
+    every row whose record cannot be found. Older PASS and
     REVIEW rows keep only `_FINDING_FOLD_KEYS` plus `call_ids` from their evidence, and
     `findings_folded` (placed right after `findings`) counts them; nothing is emitted when no
-    row folds, so early-round payloads keep their bytes."""
+    row folds, so early-round payloads keep their bytes.
+
+    Iteration 3: a folded row also gains its owning summary's `intent_id` / `worker_run_id`
+    when `_owner_stamp` allows it; full rows are never stamped."""
     findings = payload.get("findings")
     planning_round = round_input.round_index
     if not isinstance(findings, list) or planning_round <= 1 or _FINDINGS_FOLDED_KEY in payload:
         return payload
     owners, ambiguous = _finding_owners(legacy_payload)
     records = round_input.snapshot.records
+    tombstoned_intents = frozenset(record.intent_id for record in records if record.redacted)
     threshold = planning_round - _FINDINGS_FULL_ROUNDS
     folded_count = 0
     out_rows: list[Any] = []
@@ -827,7 +885,8 @@ def _fold_findings(
         if round_index is None or round_index >= threshold:
             out_rows.append(finding)
             continue
-        out_rows.append(_fold_finding(finding))
+        stamp = _owner_stamp(finding, owners.get(index), round_input, tombstoned_intents)
+        out_rows.append(_fold_finding(finding, stamp))
         folded_count += 1
     if not folded_count:
         return payload

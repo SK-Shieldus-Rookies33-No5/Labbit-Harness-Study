@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-06 17:05 KST (UTC+09:00)
+수정 일시: 2026-12-09 03:01 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -321,6 +321,13 @@
 - **수정(`task_0460d2e6c3fa`, 미커밋):** `planner/iterative.py` 의 신호를 넓혔다. 파일 다운로드는 attachment download, path/directory traversal, 첨부(파일) 다운로드, 경로·디렉터리 조작·순회. XSS 는 위 세 `spec` 값과 목표의 XSS·cross-site scripting·교차/크로스 사이트 스크립팅. SQLi 는 "SQL 주입", "SQL 注入", "SQL インジェクション". BOLA 는 요약 없는 결정의 `bola_*` 도구·`bola_idor` 프로필. "Download the report file" 같은 동사구와 NoSQL·SQLite·mysqli·XSSI 는 계속 끈다. "경로 탐색" 은 발견 단계 표현과 겹쳐 넣지 않았다. SQLi 의 구조 신호는 넣지 않았다. private sqlmap 승인은 하네스 정책과 `Harness(private_sqlmap=…)` 에만 있고 `ObjectiveSpec` 에는 실리지 않는다. XSS 게이트는 "탐색과 프로브를 다른 라운드로 나눈다" 는 뜻만 남기고 `input_candidates` 전제를 뺐으며, 파일 다운로드 게이트에 프로필 이름 `file_download_proof` 를 넣었다. 실험 JSON 은 바꾸지 않았다. 문장 변화는 [프롬프트 변경 기록](../../prompts/CHANGELOG.md) 12월 3일 교차 검토 반영 절에 있다.
 - **검증:** `tests/test_planner_conditional_guidance.py` 에 신호 사례(요약 없는 `bola_*` 결정, XSS `spec` 신호 세 가지와 목표 표현 세 가지, SQLi 두 표현, 파일 다운로드 네 표현), 비매칭 사례 세 개, 저장소 실험 JSON 세 개를 그대로 읽어 1라운드와 일반 작업 세 라운드 뒤 4라운드에 지침이 실리는지, "SQL 주입" 목표의 소스 검토 뒤 2라운드, `goal_kind` 실행의 1라운드를 넣었다. 모든 사례에서 `messages[0]` 은 신호 없는 실행과 같다. 수정 전 `iterative.py` 로 돌리면 새 사례 18건이 실패하고(설정 블록이 있는 `bank-file-download.json` 은 수정 전에도 통과), 수정 뒤 모두 통과한다. 같은 파일의 압축 테스트는 실제로 압축이 일어났는지(`compacted`, 글자 수 감소, 생략 항목, 후보 목록 축소)도 확인한다. 전체 스위트 `.venv/bin/python -m pytest -q -p no:cacheprovider` 는 5,488건 수집에 실패 16건으로, 기준선과 같은 노드다.
 - **미검증 범위:** 실제 모델·대상 실행은 하지 않았다(스크립트 모델과 단위 테스트만). 넓힌 정규식이 다른 실험 목표에서 지침을 불필요하게 켜는 비용(입력 토큰)은 재지 않았다. `xss_surface_map` 이 위 입력을 후보로 올리지 못하는 것 자체는 고치지 않았다.
+
+### 12월 9일 — lineage 플래너가 접힌 `findings`·`prior_decisions` 표식의 뜻을 듣지 못했고, Iter2 캐시 개선의 원인이 잘못 기록됨 (Iteration 3 S4)
+
+- **증상과 원인:** Iteration 2(`371e601`)가 결정 페이로드에 `findings_folded`와 `...[folded]`를 넣었지만 `prompts/planner/intent_lineage_guidance.md`에는 설명이 없었다. 또 Iter2 보고는 basalt-qwen4의 캐시 적중 개선(13.7% → 31.9%)을 지침 이동 덕으로 적었으나, 실행 `886215f7`의 라운드 첫 요청 40개 중 적중은 2개였고 적중 대부분은 같은 라운드 후속 요청 12개에서 나왔다. gpt-6.2-sol `a81f70ac`의 14.2%도 시스템 프롬프트(라운드마다 4229 토큰)만 적중한 값이다.
+- **수정:** 지침 `findings` 항목에 한 문장을 더했다. RFC v6 사본([docs/engineering/intent-context-lineage-rfc-v6.md](../engineering/intent-context-lineage-rfc-v6.md))과 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md)을 저장소에 넣고, 측정 기록과 정정을 수정 기록에 남겼다. [프롬프트 변경 기록](../../prompts/CHANGELOG.md)에 누락된 Iter2 항목과 Iter3 문장을 적었다.
+- **검증 명령·환경:** 작업 트리(`371e601` + 미커밋 Iteration 3 병렬 슬라이스 변경), `uv run pytest -q tests/test_intent_lineage_w2b.py tests/test_intent_lineage_integration.py -k "b7 or compaction"`. 결과: 종료 코드 0, 선택된 9개 통과. 처음 쓴 281자 문장에서는 `test_assembled_run_iterative_compaction_reduces_the_model_visible_request`가 실패했다(지침 원본으로 되돌리면 통과). 더한 글자 수 약 213–299자 구간에서만 실패하고 212자 이하·300자 이상은 통과해, 문장을 204자로 줄였다. 이 테스트는 플래너 창 19,200 토큰에 맞춘 길이 민감 테스트이며 여유가 약 8자뿐이다. `git diff --check` 통과, RFC 사본에 절대 홈 경로·비공개 호스트 이름 없음(`grep`).
+- **미검증 범위:** 새 문장에 대한 실제 제공자 모델의 반응, 캐시 경계 탐침(S1 0단계)과 실제 실행 재측정, S2·S3 구현의 검증. 전체 테스트 스위트는 실행하지 않았다(작업 지시).
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

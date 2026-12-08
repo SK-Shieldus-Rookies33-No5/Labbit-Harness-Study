@@ -1466,6 +1466,8 @@ def _dedupe_summary_findings(payload: dict[str, Any]) -> None:
     A top-level finding without an owning summary stays as it is; an embedded finding without
     a top-level copy stays in its summary.
     """
+    # Legacy-only (a lineage payload has no prior_summaries); its lineage twin is
+    # `planner.lineage_payload._finding_owners`, kept separate because legacy bytes are frozen (I1).
     findings = payload.get("findings")
     summaries = payload.get("prior_summaries")
     if not isinstance(findings, list) or not isinstance(summaries, list):

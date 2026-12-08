@@ -963,3 +963,34 @@ def test_keep_latest_push_out_does_not_condense_large_pinned_body():
     assert [m for m in second.messages if m.tool_call_id == "pin-1"] == [original]
     # earlier request bytes repeat: the prefix is unchanged
     assert second.messages[: len(first.messages)] == first.messages
+
+
+def test_legacy_summary_dedupe_leaves_a_lineage_payload_untouched():
+    """Mythos Iteration 3 S3 3a: `_dedupe_summary_findings` is the legacy-only owner pass; a
+    lineage payload (no `prior_summaries` after the splice) keeps its bytes, and its folded
+    rows' owners come from `planner.lineage_payload._finding_owners` instead. Paired control:
+    the same rows under a legacy `prior_summaries` are stamped and de-duplicated."""
+    from base_harness.context_compaction import _dedupe_summary_findings
+
+    row = {"check": "xss", "verdict": "PASS", "title": "t", "target": "https://a.example/x",
+           "reason_code": "XSS_PASS", "evidence": [{"call_id": "c1"}]}
+    lineage = {
+        "objective": "o",
+        "intent_lineage_guidance": "@intent_lineage_guidance",
+        "intent_ledger_schema": 1,
+        "intent_ledger": [{"id": "s1_0", "round": 1, "worker": "w-1-0"}],
+        "intent_ledger_total": 1,
+        "prior_decisions": [{"round_index": 1, "intent_ids": ["s1_0"], "summary": "s"}],
+        "findings": [deepcopy(row), {"check": "xss", "verdict": "PASS", "title": "t",
+                                     "intent_id": "s1_0", "call_ids": ["c1"]}],
+        "findings_folded": 1,
+    }
+    before = json.dumps(lineage, ensure_ascii=False)
+    _dedupe_summary_findings(lineage)
+    assert json.dumps(lineage, ensure_ascii=False) == before
+    legacy = {"prior_summaries": [{"intent_id": "s1_0", "worker_run_id": "w-1-0",
+                                   "findings": [deepcopy(row)]}],
+              "findings": [deepcopy(row)]}
+    _dedupe_summary_findings(legacy)
+    assert legacy["findings"][0]["intent_id"] == "s1_0"
+    assert "findings" not in legacy["prior_summaries"][0]

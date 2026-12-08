@@ -298,6 +298,33 @@ def test_b2_spliced_user_message_equals_the_fixture_byte_for_byte(name):
     assert keys[at + len(hoisted): at + len(hoisted) + 9] == list(LINEAGE_SEGMENT_KEYS)
 
 
+# Mythos Iteration 3 design, S3 3c: the fake payload builder used by every slice A / planner
+# integration test must emit the key order production emits. The six-guidance tail is written
+# in the reverse of the hoist order, so a fake that kept the legacy tail order (or hoisted in the
+# wrong order) fails even where the recorded legacy payload holds one guidance key.
+_ALL_GUIDANCE_TAIL = {key: f"{key} static text" for key in reversed(ITER2_HOISTED)}
+
+
+@pytest.mark.parametrize("guidance", ["recorded", "all_six"])
+@pytest.mark.parametrize("name", sorted(n for n in SPLICED if n.startswith("decide_")))
+def test_fake_payload_builder_key_order_matches_production(name, guidance):
+    fixture = fx.load_fixture(name)
+    legacy = json.loads(fx.load_legacy(fixture["legacy"])["user"])
+    if guidance == "all_six":
+        legacy = {k: v for k, v in legacy.items() if k not in ITER2_HOISTED}
+        legacy.update(_ALL_GUIDANCE_TAIL)
+    fake = fx.FakePayloadBuilder()
+    produced = build(legacy=copy.deepcopy(legacy), **SPLICED[name]())
+    faked = build(legacy=copy.deepcopy(legacy), builder=fake, **SPLICED[name]())
+    assert fake.calls == [("decide", SPLICED[name]()["for_round"])]
+    assert tuple(faked) == tuple(produced)
+    present = [k for k in ITER2_HOISTED if k in legacy]
+    at = list(produced).index("intent_lineage_guidance")
+    assert list(produced)[at - len(present): at] == present
+    if guidance == "all_six":
+        assert present == list(ITER2_HOISTED)
+
+
 @pytest.mark.parametrize("name", sorted(SEGMENT_ONLY))
 def test_b2_segment_only_fixtures_byte_for_byte(name):
     fixture = fx.load_fixture(name)

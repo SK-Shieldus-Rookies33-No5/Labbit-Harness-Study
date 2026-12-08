@@ -394,19 +394,43 @@ def segment(
     }
 
 
-def splice(legacy_user: str, lineage_segment: Mapping[str, Any]) -> str:
-    """Section 6.1: replace prior_summaries at its position; drop executed_intent_ids and
-    prior_summaries_guidance; every other key keeps its value and position."""
-    legacy = json.loads(legacy_user)
+# Iteration 2 amendment of section 6.1, transcribed from the design text (mythos Iteration 1
+# design, section 5 row 2), not from production: these static domain-guidance keys, when present
+# in the legacy payload, leave their tail position and sit in this order right before
+# `intent_lineage_guidance`.
+HOISTED_GUIDANCE = ("bola_guidance", "xss_guidance", "sqli_guidance", "file_download_guidance",
+                    "oracle_guidance", "login_guidance")
+
+
+def splice_payload(
+    legacy: Mapping[str, Any], lineage_segment: Mapping[str, Any], *, hoist: bool = True,
+) -> dict[str, Any]:
+    """Section 6.1 as a JSON value: replace prior_summaries at its position; drop
+    executed_intent_ids and prior_summaries_guidance; every other key keeps its value (copied)
+    and position. With `hoist` (the Iteration 2 amendment, the current wire), the present
+    `HOISTED_GUIDANCE` keys move to just before the segment. Neither prior_decisions scrubbing
+    nor the decide-payload folds of Iteration 2 are modelled here."""
     out: dict[str, Any] = {}
     for key, value in legacy.items():
         if key == "prior_summaries":
-            out.update(lineage_segment)
-        elif key in ("executed_intent_ids", "prior_summaries_guidance"):
+            if hoist:
+                for name in HOISTED_GUIDANCE:
+                    if name in legacy:
+                        out[name] = copy.deepcopy(legacy[name])
+            out.update(copy.deepcopy(dict(lineage_segment)))
+        elif key in ("executed_intent_ids", "prior_summaries_guidance") or (
+                hoist and key in HOISTED_GUIDANCE):
             continue
         else:
-            out[key] = value
-    return dumps(out)
+            out[key] = copy.deepcopy(value)
+    return out
+
+
+def splice(legacy_user: str, lineage_segment: Mapping[str, Any], *, hoist: bool = False) -> str:
+    """`splice_payload` over serialized legacy bytes. The default (`hoist=False`) is the Wave 1
+    key order that the committed `expected_user` fixtures recorded and `compute_fixtures`
+    must keep reproducing; pass `hoist=True` for the Iteration 2 wire order."""
+    return dumps(splice_payload(json.loads(legacy_user), lineage_segment, hoist=hoist))
 
 
 # --------------------------------------------------------------------------- identities (6.2)

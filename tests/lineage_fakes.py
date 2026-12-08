@@ -823,7 +823,6 @@ def write_lineage_fixtures() -> list[Path]:
 # (PayloadBuilder, slice A -> slice B) and `lineage_ops` (LineageOps, engine -> slice D). Slice
 # tests use these; production implementations are wired in Wave 3 (section 9.4).
 
-import copy  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
 
 from base_harness.intent_context import (  # noqa: E402
@@ -837,11 +836,17 @@ from base_harness.intent_context import (  # noqa: E402
     require_round_input,
 )
 
-_REPLACED_LEGACY_KEYS = ("executed_intent_ids", "prior_summaries_guidance")
-
 
 class FakePayloadBuilder:
-    """A PayloadBuilder over the reference serializer (section 6, no compaction)."""
+    """A PayloadBuilder over the reference serializer (section 6, no compaction).
+
+    It emits the current (Iteration 2) top-level key order: `ref.splice_payload` hoists the
+    static `*_guidance` keys before the segment, as production does. Everything else Iteration 2
+    added to `LineagePayloadBuilder` is production-only and deliberately not modelled: the
+    `prior_decisions` intent-ID scrub, the decide-payload `findings` fold (with
+    `findings_folded` and the Iteration 3 owner stamp) and the `prior_decisions` summary fold.
+    A test that needs those bytes must use the production builder.
+    """
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, int]] = []
@@ -860,13 +865,7 @@ class FakePayloadBuilder:
         work = {key: tuple(ids) for key, ids in open_required_work.items()}
         seg = ref.segment(verified, decide=decide, required_work=work, open_work=frozenset(work))
         self.calls.append(("decide" if decide else "finalize", round_index))
-        out: dict[str, Any] = {}
-        for key, value in legacy_payload.items():
-            if key == "prior_summaries":
-                out.update(copy.deepcopy(seg))
-            elif key not in _REPLACED_LEGACY_KEYS:
-                out[key] = copy.deepcopy(value)
-        return out
+        return ref.splice_payload(legacy_payload, seg, hoist=True)
 
     def decide_payload(self, legacy_payload, round_input, handoff, *, expected_run_id,
                        round_index, expected_policy_id, open_required_work):

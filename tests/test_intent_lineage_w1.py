@@ -2223,7 +2223,17 @@ def test_review_f12_named_seams_have_protocols_and_working_fakes():
     out = builder.decide_payload(
         legacy, x, h, expected_run_id=RUN, round_index=6, expected_policy_id=POLICY_1_ID,
         open_required_work={"login_and_list": fx.SPEC.required_work["login_and_list"]})
-    assert ref.dumps(out) == fx.load_fixture("decide_normal")["expected_user"]
+    # Iteration 2 hoist (S3 3c): the recorded Wave 1 bytes with the guidance keys moved, as
+    # test_intent_lineage_w2b._iter2_hoist does; still a byte-exact comparison.
+    recorded = json.loads(fx.load_fixture("decide_normal")["expected_user"])
+    hoisted: dict[str, object] = {}
+    for key, value in recorded.items():
+        if key == "intent_lineage_guidance":
+            hoisted.update({k: recorded[k] for k in ref.HOISTED_GUIDANCE if k in recorded})
+        if key not in ref.HOISTED_GUIDANCE:
+            hoisted[key] = value
+    assert list(recorded) != list(hoisted)                    # the fixture does hoist a key
+    assert ref.dumps(out) == ref.dumps(hoisted)
     assert json.dumps(legacy) == frozen
     e, eh, *_ = fx.issue((), for_round=1)
     empty = builder.finalize_payload(

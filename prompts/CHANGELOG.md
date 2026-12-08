@@ -1,11 +1,25 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-08 22:05 KST (UTC+09:00)
+수정 일시: 2026-12-09 03:01 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-09 (Iter2/Iter3) intent-lineage 접힌 `findings`·`prior_decisions` 읽는 법
+
+근거: Orca 작업 `task_fcaefe42a300`(Iteration 3 slice S4), 설계 `mythos_iter3_design.md` 2절 S4. 수정 기록은 [RFC 수정 기록](../docs/engineering/intent-context-lineage-amendments.md)에 있다. 두 항목 모두 lineage 모드에서만 읽히고 레거시 프롬프트 바이트는 그대로다(I1). 스크립트 모델 테스트로 조립만 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
+
+**Iter2(`371e601`, 문장 변경 없음, 기록 누락분).** 결정 페이로드에서 모델이 보는 키가 바뀌었다. 정적 `*_guidance` 키가 `intent_lineage_guidance` 앞으로 옮겨졌고, 두 라운드보다 오래된 PASS·REVIEW `findings` 행은 식별 키·판정·`call_ids`만 남기며 그 개수가 새 키 `findings_folded`에 들어간다. 최근 3개를 뺀 `prior_decisions`의 300자 초과 `summary`는 `...[folded]`로 끝난다. 실행 기록 근거는 `886215f7`(basalt-qwen4), `a81f70ac`(gpt-6.2-sol), `97808de5`(gpt-6-sol)의 플래너 요청 분석이다. 이 반복에서는 지침 문장을 더하지 않아, 모델은 접힌 행과 표식의 뜻을 듣지 못했다.
+
+**Iter3(이번 변경).**
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/intent_lineage_guidance.md` `findings` 항목(같은 줄 끝) | 영어 문장 하나를 더했다: "Short findings rows are older PASS/REVIEW rows (identity, verdict, call_ids, intent_id/worker_run_id if known) counted in findings_folded; a decision summary ending ...[folded] was cut; see intent_ledger." | Iter2가 만든 두 표식을 설명하는 문장이 없었다. 이 파일은 캐시 접두사에 있으므로 새 줄 없이 한 문장만 더했다. 소유자 ID는 Iteration 3 S3가 붙이는 경우에만 있으므로 "if known"으로 적었다. 문장 길이는 아래 테스트 제약 때문에 204자로 줄였다 |
+
+문장 길이 제약: `tests/test_intent_lineage_integration.py::test_assembled_run_iterative_compaction_reduces_the_model_visible_request`는 플래너 창 19,200 토큰에 맞춰져 있어, 이 줄에 더한 글자 수가 약 213–299자일 때 실패하고 212자 이하나 300자 이상에서는 통과했다(채움 문자로 측정). 문장 내용과 무관한 길이 민감성이므로 테스트의 창 값 조정은 테스트 소유 슬라이스에 맡겼다.
 
 ## 2026-12-08 (Iter1) intent-lineage 참조 자격·`clean` 정의와 결정 재시도 힌트(Iteration 1 slice D)
 
