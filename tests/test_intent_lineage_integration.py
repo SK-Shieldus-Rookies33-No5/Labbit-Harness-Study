@@ -1200,6 +1200,15 @@ def _ledger_identity(payload: dict[str, Any]) -> set[str]:
     rolled = sum(c["count"] for c in payload["intent_ledger"] if c.get("rollup"))
     assert len(cards) + rolled == payload["intent_ledger_total"]
     assert payload["active_intent_contexts_total"] >= len(payload["active_intent_contexts"])
+    # Section 6.2 overlay identity: kept plus the five drop counts equals the total, so a zeroed
+    # (or inflated) drop count fails here.
+    # (detail_trimmed counts kept entries whose detail was cut; it is not a drop count.)
+    omitted_overlay = payload["active_intent_contexts_omitted"]
+    drops = ("o4", "o3", "o1_latest", "o1_older", "o2")
+    assert list(omitted_overlay) == [*drops, "detail_trimmed"]
+    assert all(type(count) is int and count >= 0 for count in omitted_overlay.values())
+    assert (len(payload["active_intent_contexts"]) + sum(omitted_overlay[key] for key in drops)
+            == payload["active_intent_contexts_total"])
     facts = payload["pinned_facts"]
     for name in ("test_matrix", "blockers", "accounts"):
         if name not in facts:   # finalize carries no accounts (section 6.4)
@@ -2019,6 +2028,71 @@ def test_ae1_2_local_hit_is_the_documented_limit_not_ownership(monkeypatch):
         "unknown transaction_id 'call_p1' (no earlier-round traffic is available to this worker)")
 
 
+def test_ae1_2_two_owners_of_one_transaction_id_keep_the_first_resolution(tmp_path):
+    # Tool level, because the assembly makes call IDs run-unique: two producers of one run each
+    # own a capture under the SAME transaction ID. The real http_request stores them in a durable
+    # traffic sink; the real http_extract resolves the ID for bound consumers.
+    from base_harness.tools.builtin.common.http import http_tools
+    from base_harness.traffic.store import TrafficStore
+    from base_harness.types import ToolContext
+
+    def target(request):
+        return httpx.Response(200, json={"path": request.url.path})
+
+    sink = TrafficStore(tmp_path / "traffic.sqlite3")
+    try:
+        store = TransactionStore(durable_sink=sink)
+        tools = {spec.name: spec for spec in http_tools(
+            store, ToolLimits(), transport=httpx.MockTransport(target))}
+        in_scope = lambda url: (True, "")  # noqa: E731
+        for worker, intent_id in (("w-p1", "p1"), ("w-p1b", "p1b")):
+            store.bind_worker(worker, "main", intent_id, in_scope)
+            assert not tools["http_request"].handler(
+                {"url": f"{TARGET}/api/{intent_id}"}, ToolContext(worker, "call_dup")).is_error
+        # Seeded collision: both owners hold a durable capture under call_dup.
+        assert {(entry.worker_run_id, entry.intent_id)
+                for entry in sink.search(run_id="main", transaction_id="call_dup", limit=10)} == {
+            ("w-p1", "p1"), ("w-p1b", "p1b")}
+
+        def extract(consumer: str, call_id: str, selector: str | None = None) -> Any:
+            arguments = {"transaction_id": "call_dup", "part": "body"}
+            if selector is not None:
+                arguments["source_worker_run_id"] = selector
+            return tools["http_extract"].handler(arguments, ToolContext(consumer, call_id))
+
+        header = {owner: REFERENCE_HEADER.format(owner=owner, intent=intent, txn="call_dup")
+                  for owner, intent in (("w-p1", "p1"), ("w-p1b", "p1b"))}
+        store.bind_worker("w-amb", "main", "amb", in_scope)
+        ambiguous = extract("w-amb", "a1")
+        assert ambiguous.is_error
+        assert "ambiguous transaction_id 'call_dup'" in ambiguous.content
+        # Reverse order: the first resolution is owned by p1b and succeeds ...
+        store.bind_worker("w-cba", "main", "cba", in_scope)
+        first = extract("w-cba", "y_b", "w-p1b")
+        assert not first.is_error and header["w-p1b"] in first.content
+        assert "/api/p1b" in first.content and header["w-p1"] not in first.content
+        # ... and re-pointing the same ID to p1 is refused; the cached p1b copy is kept.
+        repoint = extract("w-cba", "y_a", "w-p1")
+        assert repoint.is_error and (
+            "transaction_id 'call_dup' was already referenced from worker" in repoint.content
+            and "it cannot be re-pointed to another worker" in repoint.content)
+        again = extract("w-cba", "y_c")
+        assert not again.is_error and header["w-p1b"] in again.content
+        assert store.get_reference("w-cba", "call_dup")["reference"]["source_worker_run_id"] == (
+            "w-p1b")
+        # Allow control in the forward order: p1 first succeeds, p1b is then refused.
+        store.bind_worker("w-cab", "main", "cab", in_scope)
+        forward = extract("w-cab", "x_a", "w-p1")
+        assert not forward.is_error and header["w-p1"] in forward.content
+        assert "/api/p1\"" in forward.content
+        refused = extract("w-cab", "x_b", "w-p1b")
+        assert refused.is_error and "it cannot be re-pointed to another worker" in refused.content
+        assert store.get_reference("w-cab", "call_dup")["reference"]["source_worker_run_id"] == (
+            "w-p1")
+    finally:
+        sink.close()
+
+
 def test_ae1_4_citing_a_view_pointer_gains_no_consumer_evidence_and_no_tier(ae12):
     run, workers, _resolved, accepted, _calls = ae12
     p1, cite = workers["p1"], workers["cite"]
@@ -2169,6 +2243,164 @@ def _lineage_details(run: AppRun) -> dict[str, str]:
             if w["detail"].startswith("prior_intent_ref:")}
 
 
+# The INT-3 legacy script, self-contained so that it runs unchanged on the 298520b tree (no
+# context_mode, which that tree lacks; legacy is the default here) and on this tree. It records
+# every grant a guard receives, in guard construction order, through a call-through subclass.
+INT3_LEGACY_GRANTS = r'''
+import json, sys
+from pathlib import Path
+import httpx2, openai
+import base_harness
+from base_harness import app as app_module
+from base_harness.app import Harness
+from base_harness.config import HarnessConfig, ModelConfig, PolicyConfig
+from base_harness.model.openai_compat import ExchangeHTTPClient, OpenAICompatClient
+from base_harness.run_db import RunDB
+from base_harness.types import ObjectiveSpec, RunConstraints, ScopeSpec
+
+out = Path(sys.argv[1])
+config = json.loads(Path(sys.argv[2]).read_text())
+origin = config["origin"]
+guards, grants, reviews = [], [], []
+Base = app_module.DefaultPolicyGuard
+
+
+class Guard(Base):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        guards.append(self)
+
+    def grant_http_permission(self, approval, *args, **kwargs):
+        grants.append([guards.index(self), approval.tool, approval.method,
+                       approval.url.split("://", 1)[1].split("/", 1)[1], approval.max_calls,
+                       kwargs.get("intent_id", "")])
+        return super().grant_http_permission(approval, *args, **kwargs)
+
+
+app_module.DefaultPolicyGuard = Guard
+
+
+def http(output):
+    body = json.dumps({"status": "completed", "output": output}).encode()
+    return httpx2.Response(200, headers={"content-type": "application/json"}, content=body)
+
+
+def message(text):
+    return [{"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": text}]}]
+
+
+def payload_of(items):
+    for item in items:
+        if item.get("role") == "user" and isinstance(item.get("content"), str):
+            try:
+                value = json.loads(item["content"])
+            except ValueError:
+                return None
+            return value if isinstance(value, dict) else None
+    return None
+
+
+def planner(request):
+    payload = payload_of(json.loads(request.content)["input"])
+    if payload and "request_index" in payload and "request" in payload:
+        item = payload["request"]
+        query = item["has_query"] or item["has_fragment"]
+        return http(message(json.dumps({
+            "request_index": payload["request_index"],
+            "operation": "remove_query" if query else "reduce_calls",
+            "max_calls": item["max_calls"] if query else max(1, item["max_calls"] - 1),
+        })))
+    round_index = payload.get("round_index") if payload else None
+    if round_index is None:
+        return http(message("synthesis"))
+    return http(message(config["rounds"].get(str(round_index), config["complete"])))
+
+
+def worker(request):
+    items = json.loads(request.content)["input"]
+    user = items[1].get("content") if len(items) > 1 else ""
+    name = user.split("\n", 1)[0].removeprefix("Do ") if isinstance(user, str) else ""
+    script = config["script"].get(name, [])
+    done = sum(item.get("type") == "function_call_output" for item in items)
+    if done < len(script):
+        call = script[done]
+        return http([{"type": "function_call", **call, "arguments": json.dumps(call["arguments"])}])
+    return http(message("worker done"))
+
+
+def model(handler, name):
+    settings = ModelConfig(base_url="https://provider.invalid/v1", api_key=config["key"],
+                           model=name, max_retries=0)
+    client = openai.OpenAI(api_key=config["key"], base_url=settings.base_url, max_retries=0,
+                           http_client=ExchangeHTTPClient(transport=httpx2.MockTransport(handler)))
+    return OpenAICompatClient(settings, client=client, sleep=lambda _: None)
+
+
+def reviewer(approvals, details=None):
+    reviews.append([[a.tool, a.method, a.url.split(origin, 1)[1], a.max_calls]
+                    for a in approvals])
+    return True
+
+
+authority = origin.removeprefix("http://")
+harness = Harness(HarnessConfig(policy=PolicyConfig(allowed_hosts=(authority,)), log_dir=out),
+                  model=model(worker, "worker-m"))
+spec = ObjectiveSpec(
+    "Assess the target",
+    scope=ScopeSpec(allowed_hosts=(authority,), target_urls=(origin + "/",)),
+    constraints=RunConstraints(
+        max_rounds=3, max_no_progress_rounds=10, max_intents_per_round=8,
+        max_total_intents=50, max_total_steps=400, max_total_tool_calls=400,
+    ),
+)
+manager = harness.create_manager(planner_model=model(planner, "planner-m"),
+                                 permission_reviewer=reviewer, use_http_proxy=True)
+try:
+    snapshot = manager.start_run(spec)
+    result = manager.get_result(snapshot.run_id)
+finally:
+    manager.shutdown()
+db = RunDB(out / snapshot.run_id / "run.sqlite3")
+head = db.history(result.run_id)[-1]["revision"]
+document = json.loads(db.report(result.run_id, "json", head))
+activities = [[a["call_id"], a["tool_name"], a["status"]] for a in
+              document["worker_summaries"]["ind1"]["summary"]["tool_activities"]]
+print(json.dumps({"module": base_harness.__file__, "guards": len(guards), "grants": grants,
+                  "reviews": reviews, "activities": activities,
+                  "stop_reason": result.stop_reason.value}))
+'''
+
+
+def _int3_baseline_run(tree: Path, tmp_path: Path, name: str, origin: str,
+                       shared: dict[str, Any], shared_call: dict[str, Any]) -> dict[str, Any]:
+    """The same legacy INT-3 script as `_int3_run` (mode=LEGACY), run on `tree` alone."""
+    rounds = {1: [_intent("prodzz")], 2: _int3_round(origin, refs=False, shared=shared)}
+    script = {"ind1": [
+        {"call_id": "c_shared", **shared_call},
+        {"call_id": "c_own", "name": "http_request", "arguments": {"url": f"{origin}/own"}},
+    ]}
+    config = tmp_path / f"{name}.json"
+    config.write_text(json.dumps({
+        "origin": origin, "key": KEY, "complete": COMPLETE, "script": script,
+        "rounds": {str(r): _continue(body) for r, body in rounds.items()},
+    }))
+    path = tmp_path / f"{name}_int3_legacy.py"
+    path.write_text(INT3_LEGACY_GRANTS)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    env["PYTHONPATH"] = str(tree / "src")
+    out_dir = tmp_path / f"{name}-runs"
+    out_dir.mkdir()
+    completed = subprocess.run(
+        [sys.executable, str(path), str(out_dir), str(config)], cwd=tree, env=env,
+        capture_output=True, text=True, timeout=180, check=False,
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    value = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert Path(value["module"]).resolve().is_relative_to((tree / "src").resolve())
+    return value
+
+
 def test_int3_initial_approval_fence_through_the_assembled_gate_and_proxy_guard(
     tmp_path, monkeypatch, target_server,
 ):
@@ -2248,7 +2480,7 @@ def test_int3_revised_approval_fence_through_the_assembled_recovery_gate(
 
 @pytest.mark.parametrize("path", ["initial", "revised"])
 def test_int3_legacy_control_has_no_grant_index_and_the_same_grants(
-    tmp_path, monkeypatch, target_server, path,
+    tmp_path, monkeypatch, target_server, path, old_tree,
 ):
     origin = f"http://127.0.0.1:{target_server.server_port}"
     spies = _GrantSpies(monkeypatch)
@@ -2281,6 +2513,24 @@ def test_int3_legacy_control_has_no_grant_index_and_the_same_grants(
     assert _activities(run, "ind1") == [
         ("c_shared", shared_call["name"], "ok"), ("c_own", "http_request", "ok")]
     assert (method, "/shared") in target_server.calls
+    # Baseline provenance (RFC v6 INT-3): the same legacy script on the isolated 298520b tree
+    # (git archive, its own subprocess) and, as a control of the script itself, on this tree.
+    # The grants, reviewed batches, tool activities and target traffic are identical to those
+    # of the current legacy run above, so the literals are baseline-derived.
+    current_calls = list(target_server.calls)
+    observed: dict[str, Any] = {}
+    for name, tree in (("old", old_tree), ("new", ROOT)):
+        before = len(target_server.calls)
+        observed[name] = _int3_baseline_run(tree, tmp_path, name, origin, shared, shared_call)
+        observed[name]["calls"] = sorted(target_server.calls[before:])
+    for value in observed.values():
+        assert [tuple(grant) for grant in value["grants"]] == spies.grants == expected
+        assert value["guards"] == len(spies.guards)
+        assert value["reviews"] == [[list(a) for a in approvals] for approvals, _ in _reviews]
+        assert [tuple(a) for a in value["activities"]] == _activities(run, "ind1")
+        assert value["calls"] == sorted(current_calls)
+        assert value["stop_reason"] == run.result.stop_reason.value
+    assert observed["old"]["grants"] == observed["new"]["grants"]
 
 
 # =========================================================================== compaction (final)
@@ -2303,6 +2553,21 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
         return result
 
     monkeypatch.setattr(iterative, "compact_planner_payload", spy)
+    # Nonzero registries through their real sources: an account login bound on the run's own
+    # auth store when the assembly builds its lineage host (accounts), f4's FAIL finding on its
+    # own capture (test matrix) and f3's out-of-scope request blocked by the run guard (blockers).
+    from base_harness import app as app_module
+
+    host_class = app_module._RunLineageHost
+    original_host_init = host_class.__init__
+
+    def host_init(host, auth_store, transaction_store, run_id):
+        original_host_init(host, auth_store, transaction_store, run_id)
+        auth_store.register("ctxacctalice01", origin=origin)
+        auth_store.begin_account_login(run_id, origin, "alice")
+        auth_store.finish_account_login(run_id, origin, "alice", "ctxacctalice01")
+
+    monkeypatch.setattr(host_class, "__init__", host_init)
     rounds: dict[int, Any] = {
         1: [_intent("p1", target=f"{origin}/api/p1")],
         2: [_intent("c2", prior_intent_refs=["p1"])],
@@ -2310,7 +2575,16 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
     for r in range(3, 16):
         rounds[r] = [_intent(f"f{r}", target=f"{origin}/api/f{r}", intent="x" * 200)]
     rounds[16] = [_intent("c16", prior_intent_refs=["p1", "c2"])]
-    script = {"p1": [_get_call(origin, "call_p1", "/api/p1")]}
+    script = {
+        "p1": [_get_call(origin, "call_p1", "/api/p1")],
+        "f4": [_get_call(origin, "call_f4", "/api/f4"), {
+            "call_id": "f_f4", "name": "report_finding", "arguments": {
+                "check": "info_disclosure", "verdict": "FAIL", "reason_code": "EXPOSED",
+                "title": "t", "target": f"{origin}/api/f4", "rationale": "r",
+                "evidence": [{"call_id": "call_f4", "quote": "rows"}]}}],
+        "f3": [{"call_id": "c_out", "name": "http_request",
+                "arguments": {"url": "http://outside.invalid/x"}}],
+    }
     run = _assembled_run(tmp_path, rounds, origin=origin, worker_script=script,
                          planner_window=19_000)
     assert run.result.stop_reason.value == "planner_completed"
@@ -2333,6 +2607,23 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
         for name in ("test_matrix", "blockers", "accounts"):
             assert (reduced["pinned_facts"][f"{name}_total"]
                     == full["pinned_facts"][f"{name}_total"]), name
+            # Every compacted request carries nonzero rows of every registry.
+            assert reduced["pinned_facts"][f"{name}_total"] > 0, name
+            assert reduced["pinned_facts"][name], name
+        assert reduced["active_intent_contexts_omitted"] is not None
+    # The seeded rows, as written by this test's inputs, survive compaction.
+    last = json.loads(compacted[-1][1].serialized)["pinned_facts"]
+    assert last["accounts"] == [{"origin": origin, "account": "alice", "state": "unpublished"}]
+    assert [(row["subject"], row["check"], row["verdict"], row["intent_id"])
+            for row in last["test_matrix"]] == [
+        (f"{origin}/api/f4", "info_disclosure", "FAIL", "f4")]
+    assert [(row["class"], row["intent_ids"]) for row in last["blockers"]] == [
+        ("policy_blocked", ["f3"])]
+    # The overlay identity is exercised with a nonzero drop count in a compacted request.
+    assert any(json.loads(result.serialized)["active_intent_contexts_omitted"]["o1_older"]
+               for _, result in compacted)
+    assert {json.loads(result.serialized)["round_index"] for _, result in compacted} >= {
+        14, 15, 16, 17}
     # Delivered: the round-16 consumer, planned from a compacted request, got both views.
     assert any(json.loads(result.serialized)["round_index"] == 16 for _, result in compacted)
     (c16,) = run.worker_user("c16")
@@ -2531,7 +2822,7 @@ def test_ae3_2f_cross_mode_accepted_evidence_ids_parity_is_positive(
 # subprocesses alike, by one counter so that run IDs, worker IDs and prompt boundaries are equal
 # inputs; wall-clock timestamps are the only values masked before the byte comparison.
 I1_LEGACY_RUN = r'''
-import base64, json, sys, uuid
+import base64, json, sqlite3, sys, uuid
 from pathlib import Path
 _counter = iter(range(1, 1_000_000))
 uuid.uuid4 = lambda: uuid.UUID(int=next(_counter), version=4)
@@ -2567,6 +2858,13 @@ events = db.events(result.run_id, after=0, limit=10000)
 head = db.history(result.run_id)[-1]["revision"]
 report_json = db.report(result.run_id, "json", head)
 report_md = db.report(result.run_id, "markdown", head)
+# The stored TEXT of every public event, as SQLite holds it (no json.loads, no re-dump).
+raw = sqlite3.connect(Path(result.events_path).absolute().as_uri() + "?mode=ro", uri=True)
+try:
+    stored = [list(row) for row in raw.execute(
+        "SELECT seq, intent, event, body FROM public_events ORDER BY seq")]
+finally:
+    raw.close()
 
 
 def calls(model):
@@ -2576,12 +2874,16 @@ def calls(model):
 print(json.dumps({
     "module": base_harness.__file__, "run": result.run_id,
     "worker": calls(worker), "planner": calls(planner), "events": events,
-    "head": head, "json": base64.b64encode(report_json).decode(),
+    "stored": stored, "head": head, "json": base64.b64encode(report_json).decode(),
     "md": base64.b64encode(report_md).decode(),
 }))
 '''
 
 _ISO_TS = re.compile(rb"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00")
+# The one wall-clock field of a stored event body (the event envelope's "ts"); any other text,
+# whitespace, key order or escaping is compared as stored.
+_STORED_TS = re.compile(r'"ts": "\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?\+00:00"')
+_ANY_TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 
 
 def _tree_run(tree: Path, script: Path, out_dir: Path) -> dict[str, Any]:
@@ -2620,6 +2922,19 @@ def test_i1_legacy_execution_is_byte_equal_to_the_baseline_tree(tmp_path, old_tr
                                                        "planner_round_started"]
     assert len(old["events"]) == len(new["events"]) == 22
     assert masked(old["events"]) == masked(new["events"])
+    # The stored public_events.body strings themselves, in seq order, with only "ts" masked.
+
+    def stored(value: dict[str, Any]) -> list[tuple[int, str, str, str]]:
+        rows = []
+        for seq, intent_id, event, body in value["stored"]:
+            normalized, count = _STORED_TS.subn('"ts": "<ts>"', body)
+            assert count == 1 and not _ANY_TS.search(normalized), (seq, event)
+            rows.append((seq, intent_id, event, normalized))
+        return rows
+
+    assert [row[0] for row in new["stored"]] == list(range(1, 23))
+    assert [row[2] for row in new["stored"]] == [e["event"] for e in new["events"]]
+    assert stored(old) == stored(new)
     # Published state and report bytes of the same revision.
     assert old["head"] == new["head"] == 0
     old_json, new_json = (base64.b64decode(v["json"]) for v in (old, new))
