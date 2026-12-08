@@ -382,6 +382,9 @@ def _provider_summary(
         "context_output_reserve_tokens": raw.get("context_output_reserve_tokens"),
         "prompt_cache_key": raw.get("prompt_cache_key"),
         "supports_tool_choice_none": bool(raw.get("supports_tool_choice_none", False)),
+        "api_format": raw.get("api_format", "openai_responses"),
+        "anthropic_version": raw.get("anthropic_version"),
+        "prompt_cache_ttl": raw.get("prompt_cache_ttl"),
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
     }
@@ -641,7 +644,12 @@ def save_provider(
         "context_output_reserve_tokens",
         "prompt_cache_key",
         "supports_tool_choice_none",
+        "api_format",
+        "anthropic_version",
+        "prompt_cache_ttl",
     )
+    # Valid only with api_format "anthropic" (config.py rejects them otherwise).
+    anthropic_only_keys = ("anthropic_version", "prompt_cache_ttl")
     allowed_keys = {
         "schema_version",
         "base_url",
@@ -700,6 +708,12 @@ def save_provider(
         value = payload.get(key)
         if value is not None and value != "":
             doc[key] = value
+    if doc.get("api_format", "openai_responses") != "anthropic":
+        # Switching away from Anthropic drops carried-over Anthropic-only settings; an
+        # explicit value in the payload is kept so the strict validation below rejects it.
+        for key in anthropic_only_keys:
+            if key in omitted_preserved_keys:
+                doc.pop(key, None)
 
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(root))
     tmp_path = Path(tmp_name)

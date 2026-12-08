@@ -139,6 +139,60 @@ export interface HarnessProviderSummary {
   max_output_tokens?: number | null;
   reasoning_effort?: string | null;
   max_retries?: number | null;
+  /** Request format; absent or null means "openai_responses". */
+  api_format?: HarnessProviderApiFormat | null;
+  /** anthropic-version header; set only with api_format "anthropic" (null: 2023-06-01). */
+  anthropic_version?: string | null;
+  /** Prompt cache TTL; set only with api_format "anthropic" (null: 5m). */
+  prompt_cache_ttl?: HarnessPromptCacheTtl | null;
+}
+
+export const PROVIDER_API_FORMATS = ["openai_responses", "anthropic"] as const;
+export type HarnessProviderApiFormat = (typeof PROVIDER_API_FORMATS)[number];
+export const PROMPT_CACHE_TTLS = ["5m", "1h"] as const;
+export type HarnessPromptCacheTtl = (typeof PROMPT_CACHE_TTLS)[number];
+const ANTHROPIC_VERSION_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/;
+
+/** True when the optional API-format fields of a provider summary have valid shapes. */
+export function hasValidProviderApiFields(value: Record<string, unknown>): boolean {
+  const { api_format, anthropic_version, prompt_cache_ttl } = value;
+  return (
+    (api_format == null || (PROVIDER_API_FORMATS as readonly unknown[]).includes(api_format)) &&
+    (anthropic_version == null || typeof anthropic_version === "string") &&
+    (prompt_cache_ttl == null || (PROMPT_CACHE_TTLS as readonly unknown[]).includes(prompt_cache_ttl))
+  );
+}
+
+/**
+ * Save-body fields for the provider API format. Every field is always sent so an edit never
+ * falls back to the server's preserved value: Anthropic-only fields are null (cleared) for
+ * "openai_responses", and an empty input means the server default. Throws on invalid input.
+ */
+export function buildProviderApiFormatFields(input: {
+  apiFormat: string;
+  anthropicVersion: string;
+  promptCacheTtl: string;
+}): { api_format: HarnessProviderApiFormat; anthropic_version: string | null; prompt_cache_ttl: HarnessPromptCacheTtl | null } {
+  const apiFormat = input.apiFormat.trim() || "openai_responses";
+  if (!(PROVIDER_API_FORMATS as readonly string[]).includes(apiFormat)) {
+    throw new Error("API 형식은 openai_responses 또는 anthropic 중 하나여야 합니다.");
+  }
+  if (apiFormat !== "anthropic") {
+    return { api_format: "openai_responses", anthropic_version: null, prompt_cache_ttl: null };
+  }
+  const version = input.anthropicVersion.trim();
+  if (version && !ANTHROPIC_VERSION_RE.test(version)) {
+    throw new Error("anthropic_version은 YYYY-MM-DD 형식으로 입력하세요.");
+  }
+  const ttl = input.promptCacheTtl.trim();
+  if (ttl && !(PROMPT_CACHE_TTLS as readonly string[]).includes(ttl)) {
+    throw new Error("prompt_cache_ttl은 5m 또는 1h 중 하나여야 합니다.");
+  }
+  return {
+    api_format: "anthropic",
+    anthropic_version: version || null,
+    prompt_cache_ttl: (ttl || null) as HarnessPromptCacheTtl | null,
+  };
 }
 
 export interface HarnessJobProviderSummary {
@@ -544,7 +598,8 @@ export function isHarnessProviderSummary(value: unknown): value is HarnessProvid
     item.schema_version === "provider-1" &&
     typeof item.base_url === "string" &&
     typeof item.model === "string" &&
-    typeof item.api_key_env === "string"
+    typeof item.api_key_env === "string" &&
+    hasValidProviderApiFields(item)
   );
 }
 

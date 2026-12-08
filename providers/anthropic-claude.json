@@ -9,5 +9,6 @@
   "max_retries": 5,
   "retry_backoff_base_s": 5.0,
   "retry_backoff_max_s": 60.0,
-  "supports_tool_choice_none": true
+  "supports_tool_choice_none": true,
+  "prompt_cache_ttl": "1h"
 }

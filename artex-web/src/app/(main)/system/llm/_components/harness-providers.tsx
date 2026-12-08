@@ -22,7 +22,11 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { type HarnessProviderSummary, isHarnessProviderSummary } from "@/lib/harness-jobs";
+import {
+  buildProviderApiFormatFields,
+  type HarnessProviderSummary,
+  isHarnessProviderSummary,
+} from "@/lib/harness-jobs";
 
 type ListFailure = "authorization" | "unreachable" | "read-error";
 
@@ -233,6 +237,9 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
   const [baseUrl, setBaseUrl] = React.useState(provider?.base_url ?? "");
   const [keyName, setKeyName] = React.useState(provider?.api_key_env ?? "LLM_API_KEY");
   const [model, setModel] = React.useState(provider?.model ?? "");
+  const [apiFormat, setApiFormat] = React.useState<string>(provider?.api_format ?? "openai_responses");
+  const [anthropicVersion, setAnthropicVersion] = React.useState(provider?.anthropic_version ?? "");
+  const [promptCacheTtl, setPromptCacheTtl] = React.useState<string>(provider?.prompt_cache_ttl ?? "");
   const [models, setModels] = React.useState<string[] | null>(null);
   const [lookupError, setLookupError] = React.useState("");
   const [loadingModels, setLoadingModels] = React.useState(false);
@@ -381,6 +388,19 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
     const maxRetries = num("max_retries");
     if (maxRetries !== null) body.max_retries = maxRetries;
     if (effort) body.reasoning = { effort };
+    try {
+      Object.assign(
+        body,
+        buildProviderApiFormatFields({
+          apiFormat,
+          anthropicVersion,
+          promptCacheTtl,
+        }),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "API 형식 설정을 확인하세요.");
+      return;
+    }
 
     setSaving(true);
     try {
@@ -418,6 +438,10 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
         setBaseUrl(provider?.base_url ?? "");
         setKeyName(provider?.api_key_env ?? "LLM_API_KEY");
         setModel(provider?.model ?? "");
+        // A canceled API-format edit must not survive closing and reopening the editor.
+        setApiFormat(provider?.api_format ?? "openai_responses");
+        setAnthropicVersion(provider?.anthropic_version ?? "");
+        setPromptCacheTtl(provider?.prompt_cache_ttl ?? "");
         setOpen(next);
       }}
     >
@@ -517,6 +541,51 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                     : "모델 ID는 직접 입력할 수도 있습니다.")}
               </FieldDescription>
             </Field>
+            <Field>
+              <FieldLabel htmlFor={`${formId}-api-format`}>API 형식 (`api_format`)</FieldLabel>
+              <NativeSelect
+                id={`${formId}-api-format`}
+                name="api_format"
+                value={apiFormat}
+                onChange={(event) => setApiFormat(event.target.value)}
+              >
+                <NativeSelectOption value="openai_responses">openai_responses</NativeSelectOption>
+                <NativeSelectOption value="anthropic">anthropic (Messages API)</NativeSelectOption>
+              </NativeSelect>
+              <FieldDescription>
+                anthropic은 Anthropic Messages API로 요청합니다. Base URL은 HTTPS여야 합니다.
+              </FieldDescription>
+            </Field>
+            {apiFormat === "anthropic" && (
+              <div className="grid grid-cols-2 gap-3">
+                <Field>
+                  <FieldLabel htmlFor={`${formId}-anthropic-version`}>anthropic_version</FieldLabel>
+                  <Input
+                    id={`${formId}-anthropic-version`}
+                    name="anthropic_version"
+                    pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}"
+                    placeholder="2023-06-01"
+                    value={anthropicVersion}
+                    onChange={(event) => setAnthropicVersion(event.target.value)}
+                  />
+                  <FieldDescription>빈 칸이면 2023-06-01을 사용합니다.</FieldDescription>
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor={`${formId}-cache-ttl`}>prompt_cache_ttl</FieldLabel>
+                  <NativeSelect
+                    id={`${formId}-cache-ttl`}
+                    name="prompt_cache_ttl"
+                    value={promptCacheTtl}
+                    onChange={(event) => setPromptCacheTtl(event.target.value)}
+                  >
+                    <NativeSelectOption value="">기본 (5m)</NativeSelectOption>
+                    <NativeSelectOption value="5m">5m</NativeSelectOption>
+                    <NativeSelectOption value="1h">1h</NativeSelectOption>
+                  </NativeSelect>
+                  <FieldDescription>1h는 도구·시스템 프롬프트 캐시를 1시간 유지합니다.</FieldDescription>
+                </Field>
+              </div>
+            )}
             <Field>
               <FieldLabel htmlFor={`${formId}-env`}>API 키 환경변수 이름 (`api_key_env`)</FieldLabel>
               <Input

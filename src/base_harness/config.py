@@ -159,6 +159,9 @@ class ModelConfig:
     api_format: str = "openai_responses"
     # api_format="anthropic"일 때 보내는 anthropic-version 헤더 값.
     anthropic_version: str = "2023-06-01"
+    # api_format="anthropic" 전용 프롬프트 캐시 TTL. None·"5m"은 기본 5분, "1h"는 tools·system
+    # 브레이크포인트를 1시간으로 유지한다(메시지 브레이크포인트는 5분).
+    prompt_cache_ttl: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -173,6 +176,13 @@ class ModelConfig:
             )
         if not _is_calendar_date(self.anthropic_version):
             raise ConfigError(f"{where}anthropic_version must be an ASCII YYYY-MM-DD date")
+        if self.prompt_cache_ttl is not None:
+            if self.prompt_cache_ttl not in PROMPT_CACHE_TTLS:
+                raise ConfigError(
+                    f"{where}prompt_cache_ttl must be one of {sorted(PROMPT_CACHE_TTLS)}"
+                )
+            if self.api_format != "anthropic":
+                raise ConfigError(f"{where}prompt_cache_ttl requires api_format 'anthropic'")
         if self.api_format == "anthropic" and not _secure_credential_url(self.base_url):
             raise ConfigError(
                 f"{where}base_url must use https for api_format 'anthropic' "
@@ -221,6 +231,7 @@ class ModelConfig:
 
 
 API_FORMATS = frozenset({"openai_responses", "anthropic"})
+PROMPT_CACHE_TTLS = frozenset({"5m", "1h"})
 _ANTHROPIC_VERSION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 
@@ -930,6 +941,7 @@ _PROVIDER_OPTIONAL = frozenset(
         "supports_tool_choice_none",
         "api_format",
         "anthropic_version",
+        "prompt_cache_ttl",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1052,6 +1064,15 @@ def parse_model_config(
         if api_format != "anthropic":
             raise ConfigError(f"{where} anthropic_version requires api_format 'anthropic'")
         anthropic_version = _provider_string(document, where, "anthropic_version")
+    prompt_cache_ttl = None
+    if "prompt_cache_ttl" in document:
+        if api_format != "anthropic":
+            raise ConfigError(f"{where} prompt_cache_ttl requires api_format 'anthropic'")
+        prompt_cache_ttl = document["prompt_cache_ttl"]
+        if not isinstance(prompt_cache_ttl, str) or prompt_cache_ttl not in PROMPT_CACHE_TTLS:
+            raise ConfigError(
+                f"{where} prompt_cache_ttl must be one of {sorted(PROMPT_CACHE_TTLS)}"
+            )
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -1081,6 +1102,7 @@ def parse_model_config(
         supports_tool_choice_none=supports_tool_choice_none,
         api_format=api_format,
         anthropic_version=anthropic_version,
+        prompt_cache_ttl=prompt_cache_ttl,
     )
 
 

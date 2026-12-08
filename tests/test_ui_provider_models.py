@@ -231,3 +231,126 @@ def test_full_approval_file_keeps_original_bytes_and_existing_probe(monkeypatch,
         assert ui_jobs._provider_models(
             {"base_url": base, "api_key_env": "TEST_PROVIDER_KEY"}, approvals,
         ) == {"models": ["existing-model"]}
+
+
+ANTHROPIC_PROVIDER = {
+    "base_url": "https://api.anthropic.com/v1",
+    "model": "claude-sonnet-4-6",
+    "api_key_env": "ANTHROPIC_API_KEY",
+}
+# What the web form sends for fields it always owns (no API-format fields: an older client).
+LEGACY_EDIT = {**ANTHROPIC_PROVIDER, "schema_version": "provider-1", "model": "claude-opus-4-6"}
+
+
+def _create_anthropic(providers_dir, **extra):
+    return ui_jobs.save_provider(
+        providers_dir,
+        "claude",
+        {
+            **ANTHROPIC_PROVIDER,
+            "api_format": "anthropic",
+            "anthropic_version": "2024-01-01",
+            "prompt_cache_ttl": "1h",
+            **extra,
+        },
+        create_only=True,
+    )
+
+
+def test_provider_editor_saves_and_lists_anthropic_api_fields(tmp_path):
+    providers_dir = tmp_path / "providers"
+    created = _create_anthropic(providers_dir)
+    assert (created["api_format"], created["anthropic_version"], created["prompt_cache_ttl"]) == (
+        "anthropic", "2024-01-01", "1h",
+    )
+    on_disk = json.loads((providers_dir / "claude.json").read_text())
+    assert on_disk["api_format"] == "anthropic"
+    assert on_disk["prompt_cache_ttl"] == "1h"
+    (listed,) = ui_jobs.list_providers(providers_dir)
+    assert (listed["api_format"], listed["anthropic_version"], listed["prompt_cache_ttl"]) == (
+        "anthropic", "2024-01-01", "1h",
+    )
+
+
+def test_provider_edit_without_api_fields_keeps_anthropic_format(tmp_path):
+    providers_dir = tmp_path / "providers"
+    _create_anthropic(providers_dir)
+    updated = ui_jobs.save_provider(providers_dir, "claude", LEGACY_EDIT, create_only=False)
+    assert updated["model"] == "claude-opus-4-6"
+    assert (updated["api_format"], updated["anthropic_version"], updated["prompt_cache_ttl"]) == (
+        "anthropic", "2024-01-01", "1h",
+    )
+    from base_harness.config import load_model_config
+
+    cfg = load_model_config(providers_dir / "claude.json", {"ANTHROPIC_API_KEY": "fixture"})
+    assert (cfg.api_format, cfg.prompt_cache_ttl) == ("anthropic", "1h")
+
+
+def test_provider_edit_updates_and_clears_anthropic_fields(tmp_path):
+    providers_dir = tmp_path / "providers"
+    _create_anthropic(providers_dir)
+    updated = ui_jobs.save_provider(
+        providers_dir,
+        "claude",
+        {
+            **LEGACY_EDIT,
+            "api_format": "anthropic",
+            "anthropic_version": None,
+            "prompt_cache_ttl": "5m",
+        },
+        create_only=False,
+    )
+    assert (updated["api_format"], updated["anthropic_version"], updated["prompt_cache_ttl"]) == (
+        "anthropic", None, "5m",
+    )
+    assert "anthropic_version" not in json.loads((providers_dir / "claude.json").read_text())
+
+
+def test_provider_switch_to_openai_drops_carried_anthropic_fields(tmp_path):
+    providers_dir = tmp_path / "providers"
+    _create_anthropic(providers_dir)
+    updated = ui_jobs.save_provider(
+        providers_dir,
+        "claude",
+        {**LEGACY_EDIT, "api_format": "openai_responses"},
+        create_only=False,
+    )
+    assert updated["api_format"] == "openai_responses"
+    on_disk = json.loads((providers_dir / "claude.json").read_text())
+    assert not {"anthropic_version", "prompt_cache_ttl"} & set(on_disk)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"api_format": "anthropic_messages"},
+        {"api_format": "anthropic", "prompt_cache_ttl": "2h"},
+        {"api_format": "anthropic", "anthropic_version": "latest"},
+        # Explicit Anthropic-only values with the OpenAI format are rejected, not dropped.
+        {"api_format": "openai_responses", "prompt_cache_ttl": "1h"},
+        {"api_format": "openai_responses", "anthropic_version": "2024-01-01"},
+    ],
+)
+def test_provider_editor_rejects_invalid_api_fields_without_writing(tmp_path, fields):
+    providers_dir = tmp_path / "providers"
+    _create_anthropic(providers_dir)
+    before = (providers_dir / "claude.json").read_bytes()
+    with pytest.raises(ui_jobs.UiJobApiError) as rejected:
+        ui_jobs.save_provider(providers_dir, "claude", {**LEGACY_EDIT, **fields}, create_only=False)
+    assert rejected.value.status == 400
+    assert (providers_dir / "claude.json").read_bytes() == before
+    assert [p.name for p in providers_dir.iterdir()] == ["claude.json"]
+
+
+def test_openai_provider_summary_reports_default_api_format(tmp_path):
+    providers_dir = tmp_path / "providers"
+    ui_jobs.save_provider(
+        providers_dir,
+        "openai",
+        {"base_url": "https://provider.invalid/v1", "model": "m", "api_key_env": "OPENAI_API_KEY"},
+        create_only=True,
+    )
+    (listed,) = ui_jobs.list_providers(providers_dir)
+    assert (listed["api_format"], listed["anthropic_version"], listed["prompt_cache_ttl"]) == (
+        "openai_responses", None, None,
+    )

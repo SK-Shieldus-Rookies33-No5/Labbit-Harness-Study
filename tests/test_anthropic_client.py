@@ -174,6 +174,7 @@ def test_template_provider_file_loads() -> None:
     assert cfg.model == "claude-sonnet-4-6"
     assert (cfg.context_window_tokens, cfg.context_output_reserve_tokens) == (200000, 16384)
     assert cfg.supports_tool_choice_none is True
+    assert cfg.prompt_cache_ttl == "1h"
 
 
 def test_factory_passes_response_format() -> None:
@@ -1363,3 +1364,319 @@ def test_r4_2c_empty_members_in_one_chunk_hit_the_deadline(monkeypatch) -> None:
     with pytest.raises(httpx.ReadTimeout):
         module._read_bounded(response, read_deadline=50)
     assert next(clock) < 100  # stopped near the deadline, not after all 5,000 members
+
+
+# ------------------------------------------------- audit follow-ups (TTL, replay, traits)
+
+
+@pytest.mark.parametrize("ttl", ["5m", "1h"])
+def test_provider_prompt_cache_ttl_accepted_for_anthropic(ttl) -> None:
+    cfg = parse_model_config(
+        _provider(api_format="anthropic", prompt_cache_ttl=ttl),
+        {"ANTHROPIC_API_KEY": KEY},
+        source="p.json",
+    )
+    assert cfg.prompt_cache_ttl == ttl
+    default = parse_model_config(
+        _provider(api_format="anthropic"), {"ANTHROPIC_API_KEY": KEY}, source="p.json"
+    )
+    assert default.prompt_cache_ttl is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"prompt_cache_ttl": "1h"},  # requires api_format anthropic
+        {"api_format": "openai_responses", "prompt_cache_ttl": "5m"},
+        {"api_format": "anthropic", "prompt_cache_ttl": "2h"},
+        {"api_format": "anthropic", "prompt_cache_ttl": None},
+        {"api_format": "anthropic", "prompt_cache_ttl": 3600},
+    ],
+)
+def test_provider_rejects_invalid_prompt_cache_ttl(fields) -> None:
+    with pytest.raises(ConfigError, match="prompt_cache_ttl"):
+        parse_model_config(_provider(**fields), {"ANTHROPIC_API_KEY": KEY}, source="p.json")
+
+
+def test_model_config_validates_prompt_cache_ttl() -> None:
+    with pytest.raises(ConfigError, match="prompt_cache_ttl"):
+        ModelConfig(prompt_cache_ttl="1h")  # default api_format is openai_responses
+    with pytest.raises(ConfigError, match="prompt_cache_ttl"):
+        config(prompt_cache_ttl="30m")
+    assert config(prompt_cache_ttl="1h").prompt_cache_ttl == "1h"
+
+
+def _ttl_conversation() -> list[Message]:
+    call = ToolCall("toolu_t", "note", {}, "{}")
+    return [
+        Message("system", "sys"),
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "done", tool_call_id="toolu_t", name="note"),
+    ]
+
+
+def test_one_hour_ttl_marks_tools_and_system_and_keeps_messages_at_five_minutes() -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(prompt_cache_ttl="1h")).complete(_ttl_conversation(), [TOOL])
+    (body,) = rec.bodies()
+    one_hour = {"type": "ephemeral", "ttl": "1h"}
+    assert body["tools"][-1]["cache_control"] == one_hour
+    assert body["system"][-1]["cache_control"] == one_hour
+    marks = [
+        block["cache_control"]
+        for message in body["messages"]
+        for block in message["content"]
+        if "cache_control" in block
+    ]
+    assert marks == [{"type": "ephemeral"}, {"type": "ephemeral"}]
+    # Longer TTL first: the API renders tools -> system -> messages, so the 1h marks (tools,
+    # system only) always precede the 5m message marks.
+    text = json.dumps(body)
+    assert text.count('"ttl": "1h"') == 2
+    assert text.count('"cache_control"') == 4
+
+
+@pytest.mark.parametrize("ttl", [None, "5m"])
+def test_default_and_five_minute_ttl_send_plain_ephemeral(ttl) -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(prompt_cache_ttl=ttl)).complete(_ttl_conversation(), [TOOL])
+    (body,) = rec.bodies()
+    assert '"ttl"' not in json.dumps(body)
+    assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert body["system"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_usage_reports_cache_creation_ttl_breakdown() -> None:
+    usage = {
+        "input_tokens": 10,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 300,
+        "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 200},
+        "output_tokens": 7,
+    }
+    result = client_for(Recorder(ok(reply(usage=usage)))).complete([Message("user", "x")], [])
+    assert result.usage["cache_creation_tokens"] == 300
+    assert result.usage["cache_creation_5m_tokens"] == 100
+    assert result.usage["cache_creation_1h_tokens"] == 200
+    # Malformed or absent breakdowns are ignored, never an error.
+    malformed = {"ephemeral_5m_input_tokens": -1, "ephemeral_1h_input_tokens": "2"}
+    bad = {**usage, "cache_creation": malformed}
+    result = client_for(Recorder(ok(reply(usage=bad)))).complete([Message("user", "x")], [])
+    assert not {"cache_creation_5m_tokens", "cache_creation_1h_tokens"} & set(result.usage)
+    result = client_for(Recorder(ok(reply(usage={**usage, "cache_creation": [1]})))).complete(
+        [Message("user", "x")], []
+    )
+    assert "cache_creation_5m_tokens" not in result.usage
+
+
+def _tool_turn_reply(*blocks) -> httpx.Response:
+    tool_use = {"type": "tool_use", "id": "toolu_r", "name": "http_get", "input": {"url": "/"}}
+    return ok(reply([*blocks, tool_use], "tool_use"))
+
+
+def _continue(client: AnthropicClient, first) -> None:
+    history = [Message("user", "go"), first.message]
+    history.append(Message("tool", "body", tool_call_id="toolu_r", name="http_get"))
+    client.complete(history, [TOOL])
+
+
+def test_thinking_cache_miss_disables_thinking_for_the_continuation() -> None:
+    # A history produced by another client instance (restart, pause/resume, eviction).
+    call = ToolCall("toolu_r", "http_get", {"url": "/"}, '{"url": "/"}')
+    history = [
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "body", tool_call_id="toolu_r", name="http_get"),
+    ]
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(reasoning_effort="high")).complete(history, [TOOL])
+    (body,) = rec.bodies()
+    assert body["thinking"] == {"type": "disabled"}
+    assert "output_config" not in body
+    assert not any(
+        block["type"] in {"thinking", "redacted_thinking"}
+        for message in body["messages"]
+        for block in message["content"]
+    )
+    # The next fresh turn (no unknown tool_use in the latest assistant turn) thinks again.
+    later = [*history, Message("assistant", "done"), Message("user", "next")]
+    rec2 = Recorder(ok())
+    client_for(rec2, cfg=config(reasoning_effort="high")).complete(later, [TOOL])
+    assert rec2.bodies()[0]["thinking"] == {"type": "adaptive"}
+
+
+def test_thinking_cache_hit_and_known_no_thinking_keep_adaptive_thinking() -> None:
+    signed = {"type": "thinking", "thinking": "plan", "signature": "sig=="}
+    for blocks, replayed in (([signed], [signed]), ((), [])):
+        rec = Recorder(_tool_turn_reply(*blocks), ok())
+        client = client_for(rec, cfg=config(reasoning_effort="high"))
+        first = client.complete([Message("user", "go")], [TOOL])
+        _continue(client, first)
+        body = rec.bodies()[1]
+        assert body["thinking"] == {"type": "adaptive"}
+        assert body["output_config"] == {"effort": "high"}
+        assistant = body["messages"][1]
+        assert [b for b in assistant["content"] if b["type"] == "thinking"] == replayed
+
+
+def test_thinking_cache_miss_on_always_thinking_model_keeps_configuration() -> None:
+    call = ToolCall("toolu_r", "http_get", {"url": "/"}, '{"url": "/"}')
+    history = [
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "body", tool_call_id="toolu_r", name="http_get"),
+    ]
+    rec = Recorder(ok())
+    cfg = config(model="claude-opus-5-5", reasoning_effort="high")
+    client_for(rec, cfg=cfg).complete(history, [TOOL])
+    body = rec.bodies()[0]
+    assert body["thinking"] == {"type": "adaptive"}  # "disabled" is a 400 on this model
+
+
+@pytest.mark.parametrize(
+    ("model", "version", "thinking", "temperature"),
+    [
+        ("claude-sonnet-4-6", "2023-06-01", {"type": "disabled"}, True),
+        ("claude-haiku-4-5-20251001", "2023-06-01", {"type": "disabled"}, True),
+        ("claude-sonnet-4-6", "2026-10-21", {"type": "disabled"}, False),
+        ("claude-opus-4-7", "2023-06-01", {"type": "disabled"}, False),
+        ("claude-opus-5", "2023-06-01", {"type": "disabled"}, False),
+        ("claude-sonnet-5", "2023-06-01", {"type": "disabled"}, False),
+        ("claude-haiku-5-5", "2023-06-01", {"type": "disabled"}, False),
+        ("claude-opus-5-5", "2023-06-01", None, False),
+        ("claude-sonnet-5-5", "2023-06-01", None, False),
+        ("claude-fable-5-2", "2023-06-01", None, False),
+    ],
+)
+def test_effort_none_respects_model_generation(model, version, thinking, temperature) -> None:
+    rec = Recorder(ok())
+    cfg = config(model=model, anthropic_version=version, reasoning_effort="none", temperature=0.2)
+    client_for(rec, cfg=cfg).complete([Message("user", "x")], [])
+    body = rec.bodies()[0]
+    assert body.get("thinking") == thinking
+    assert ("temperature" in body) is temperature
+    assert "output_config" not in body
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"])
+def test_required_tool_choice_rejected_before_sending_on_models_without_forced_tools(
+    model,
+) -> None:
+    rec = Recorder(ok())
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="none"))
+    with pytest.raises(ModelError, match="required"):
+        client.complete([Message("user", "x")], [TOOL], tool_choice="required")
+    assert rec.requests == []
+    client.complete([Message("user", "x")], [TOOL], tool_choice="auto")
+    assert rec.bodies()[0]["tool_choice"] == {"type": "auto"}
+
+
+def test_mid_history_system_note_never_precedes_tool_results() -> None:
+    call_a = ToolCall("toolu_a", "http_get", {"url": "/a"}, '{"url": "/a"}')
+    call_b = ToolCall("toolu_b", "note", {}, "{}")
+    messages = [
+        Message("user", "go"),
+        Message("assistant", "", (call_a, call_b)),
+        Message("system", "operator note between tool_use and its results"),
+        Message("tool", "body a", tool_call_id="toolu_a", name="http_get"),
+        Message("user", "plain user text"),
+        Message("tool", "body b", tool_call_id="toolu_b", name="note"),
+    ]
+    rec = Recorder(ok())
+    client_for(rec).complete(messages, [TOOL, TOOL2])
+    (body,) = rec.bodies()
+    assert [m["role"] for m in body["messages"]] == ["user", "assistant", "user"]
+    content = body["messages"][2]["content"]
+    assert [b["type"] for b in content] == ["tool_result", "tool_result", "text", "text"]
+    assert [b["tool_use_id"] for b in content[:2]] == ["toolu_a", "toolu_b"]
+    assert content[2]["text"].startswith("[system]\n")
+    assert content[3]["text"] == "plain user text"
+
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"])
+def test_thinking_cache_miss_with_default_thinking_model_disables_thinking(model) -> None:
+    # Empty effort sends no thinking field, but these models think when it is omitted.
+    call = ToolCall("toolu_r", "http_get", {"url": "/"}, '{"url": "/"}')
+    history = [
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "body", tool_call_id="toolu_r", name="http_get"),
+    ]
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(model=model, reasoning_effort="")).complete(history, [TOOL])
+    body = rec.bodies()[0]
+    assert body["thinking"] == {"type": "disabled"}
+    assert not {"output_config", "temperature"} & set(body)
+    # Paired: a fresh conversation keeps the provider default (no thinking field at all).
+    rec2 = Recorder(ok())
+    client_for(rec2, cfg=config(model=model, reasoning_effort="")).complete(
+        [Message("user", "go")], [TOOL]
+    )
+    assert "thinking" not in rec2.bodies()[0]
+
+
+def test_thinking_cache_miss_without_default_thinking_sends_no_thinking_field() -> None:
+    call = ToolCall("toolu_r", "http_get", {"url": "/"}, '{"url": "/"}')
+    history = [
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "body", tool_call_id="toolu_r", name="http_get"),
+    ]
+    for model in ("claude-sonnet-4-6", "claude-opus-4-7"):
+        rec = Recorder(ok())
+        client_for(rec, cfg=config(model=model, reasoning_effort="")).complete(history, [TOOL])
+        assert "thinking" not in rec.bodies()[0]
+
+
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [
+        ("claude-sonnet-4-6", ""),  # no thinking when omitted
+        ("claude-opus-4-7", ""),
+        ("claude-opus-5", "none"),  # thinking explicitly disabled
+        ("claude-sonnet-5", "none"),
+        ("claude-haiku-5-5", "none"),
+    ],
+)
+def test_required_tool_choice_sent_when_thinking_is_not_active(model, effort) -> None:
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(model=model, reasoning_effort=effort)).complete(
+        [Message("user", "x")], [TOOL], tool_choice="required"
+    )
+    body = rec.bodies()[0]
+    assert body["tool_choice"] == {"type": "any"}
+    assert body.get("thinking", {"type": "disabled"}) == {"type": "disabled"}
+
+
+@pytest.mark.parametrize(
+    ("model", "effort"),
+    [
+        ("claude-sonnet-4-6", "high"),  # thinking configured
+        ("claude-opus-5", ""),  # thinks by default when the field is omitted
+        ("claude-fable-5", "none"),  # thinking cannot be disabled
+    ],
+)
+def test_required_tool_choice_rejected_when_thinking_is_active(model, effort) -> None:
+    rec = Recorder(ok())
+    with pytest.raises(ModelError, match="required"):
+        client_for(rec, cfg=config(model=model, reasoning_effort=effort)).complete(
+            [Message("user", "x")], [TOOL], tool_choice="required"
+        )
+    assert rec.requests == []
+
+
+def test_required_tool_choice_allowed_when_replay_fallback_disables_thinking() -> None:
+    call = ToolCall("toolu_r", "http_get", {"url": "/"}, '{"url": "/"}')
+    history = [
+        Message("user", "go"),
+        Message("assistant", "", (call,)),
+        Message("tool", "body", tool_call_id="toolu_r", name="http_get"),
+    ]
+    rec = Recorder(ok())
+    client_for(rec, cfg=config(model="claude-opus-5", reasoning_effort="")).complete(
+        history, [TOOL], tool_choice="required"
+    )
+    body = rec.bodies()[0]
+    assert (body["thinking"], body["tool_choice"]) == ({"type": "disabled"}, {"type": "any"})

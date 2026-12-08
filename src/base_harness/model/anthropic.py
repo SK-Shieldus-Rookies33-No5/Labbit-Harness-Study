@@ -16,6 +16,7 @@ import time
 import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from threading import Lock
 from typing import Any
 from uuid import uuid4
@@ -59,8 +60,59 @@ _EFFORTS = {
     "max": "max",
 }
 _CACHEABLE_TYPES = frozenset({"text", "tool_use", "tool_result"})
+_THINKING_TYPES = frozenset({"thinking", "redacted_thinking"})
 _EPHEMERAL = {"type": "ephemeral"}
+# 1h breakpoints must precede 5m ones; tools and system render before messages.
+_EPHEMERAL_1H = {"type": "ephemeral", "ttl": "1h"}
 _EMPTY_TEXT = "(empty)"
+# The API version from which temperature/top_p/top_k are rejected on every model.
+_NO_SAMPLING_VERSION = "2026-10-21"
+_MODEL_ID = re.compile(r"claude-(opus|sonnet|haiku|fable|mythos)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)")
+
+
+@dataclass(frozen=True, slots=True)
+class ModelTraits:
+    """Request constraints of a Claude model generation, derived from its model ID.
+
+    - `thinking_always_on`: `thinking: {"type": "disabled"}` is a 400 (Fable/Mythos 5.x,
+      Opus 5.5+, Sonnet 5.5+). Thinking can only be shaped with effort, so effort "none"
+      omits the `thinking` field and the request runs with the model's default thinking.
+    - `rejects_sampling`: `temperature` is a 400 (Opus 4.7+, Sonnet 5+, Haiku 5+,
+      Fable/Mythos, and every model from API version 2026-10-21).
+    - `rejects_forced_tool`: `tool_choice` `any`/`tool` is a 400 (Opus 5.5+, Sonnet 5.5+,
+      Fable/Mythos 5.1+); tool_choice "required" fails before sending.
+    - `thinks_by_default`: omitting `thinking` runs adaptive thinking (Opus 5+, Sonnet 5+,
+      Haiku 5+, Fable/Mythos). Opus/Sonnet 4.x and Opus 4.7/4.8 run without thinking.
+
+    Not checked here: Opus 5 and Haiku 5.5 accept `disabled` only at effort high or below
+    (the client never sends effort with `disabled`), and Opus/Sonnet 4.6 reject effort
+    "xhigh" (passed through; the API answers 400). Unrecognized IDs keep the 4.6-era
+    behavior: `disabled` plus temperature for effort "none".
+    """
+
+    thinking_always_on: bool = False
+    rejects_sampling: bool = False
+    rejects_forced_tool: bool = False
+    thinks_by_default: bool = False
+
+
+def model_traits(model: str, anthropic_version: str = "2023-06-01") -> ModelTraits:
+    no_sampling_version = anthropic_version >= _NO_SAMPLING_VERSION
+    match = _MODEL_ID.search(model or "")
+    if match is None:
+        return ModelTraits(rejects_sampling=no_sampling_version)
+    family = match.group(1)
+    version = (int(match.group(2)), int(match.group(3) or 0))
+    if family in {"fable", "mythos"}:
+        return ModelTraits(True, True, version >= (5, 1), True)
+    fifth = version >= (5, 0)
+    if family == "opus":
+        newest = version >= (5, 5)
+        return ModelTraits(newest, no_sampling_version or version >= (4, 7), newest, fifth)
+    if family == "sonnet":
+        newest = version >= (5, 5)
+        return ModelTraits(newest, no_sampling_version or fifth, newest, fifth)
+    return ModelTraits(False, no_sampling_version or fifth, False, fifth)  # haiku
 
 
 def messages_url(base_url: str) -> str:
@@ -91,7 +143,9 @@ class AnthropicAdapter:
         # Both caches are bounded FIFOs so a long run cannot grow them without limit.
         self._used_ids: OrderedDict[str, None] = OrderedDict()
         # Message has no provider fields. Thinking blocks (with signatures) that preceded a
-        # tool call are replayed on the continuation, keyed by the normalized call IDs.
+        # tool call are replayed on the continuation, keyed by the normalized call IDs. Every
+        # tool-calling reply is recorded, an empty list meaning "the model did not think", so
+        # a missing key means the blocks are unknown (another process, resume, eviction).
         self._thinking: OrderedDict[tuple[str, ...], list[dict[str, Any]]] = OrderedDict()
 
     # ------------------------------------------------------------------ request
@@ -106,28 +160,65 @@ class AnthropicAdapter:
         """Build one stateless request.
 
         Prompt-cache breakpoints: the last tool, the last system block, the latest turn and
-        the previous user turn (at most 4, the API limit). `tool_choice="none"` always keeps
-        `tools` with `{"type": "none"}`: the API rejects a tool-free request whose history
-        holds tool_use or tool_result blocks.
+        the previous user turn (at most 4, the API limit). With `prompt_cache_ttl="1h"` the
+        tools and system breakpoints get a 1h TTL and the message breakpoints keep 5m, so
+        the longer TTL always comes first. `tool_choice="none"` always keeps `tools` with
+        `{"type": "none"}`: the API rejects a tool-free request whose history holds tool_use
+        or tool_result blocks.
+
+        Thinking replay: with thinking enabled (configured, or by default on models that
+        think when `thinking` is omitted), the latest assistant tool_use turn must carry its
+        signed thinking blocks. When they are unknown to this client (a new process,
+        pause/resume, cache eviction) the request is sent with thinking disabled and
+        without any thinking blocks instead of failing with a 400. Models whose thinking
+        cannot be disabled (see `ModelTraits`) keep their thinking configuration.
+
+        tool_choice "required" (`{"type": "any"}`) is refused before sending only on models
+        that reject forced tool use, or when thinking is active in the request being sent.
         """
         if tool_choice is not None and tool_choice not in _TOOL_CHOICES:
             raise ModelError(f"Unsupported tool_choice: {tool_choice!r}")
         # The Messages API has no routing key; validate it for parity, then drop it.
         self._check_prompt_cache_key(prompt_cache_key)
+        traits = model_traits(self._config.model, self._config.anthropic_version)
         thinking = self._thinking_config()
-        if tool_choice == "required" and tools and thinking is not None:
-            # Forced tool use ({"type": "any"}) is rejected while thinking is enabled.
-            raise ModelError(
-                "tool_choice 'required' cannot be combined with Anthropic thinking; "
-                "set reasoning effort 'none' or use tool_choice 'auto'"
-            )
-        system, wire_messages = self._messages(messages)
+        system, wire_messages, replay_missing = self._messages(messages)
+        default_thinking = not self._config.reasoning_effort and traits.thinks_by_default
+        replay_disabled = (
+            replay_missing
+            and not traits.thinking_always_on
+            and (thinking is not None or default_thinking)
+        )
+        if replay_disabled:
+            thinking = None
+            _strip_thinking(wire_messages)
+        # Explicit {"type": "disabled"}: the replay fallback (some models think when the
+        # field is omitted), or effort "none" where the model accepts it.
+        send_disabled = replay_disabled or (
+            self._config.reasoning_effort == "none" and not traits.thinking_always_on
+        )
+        thinking_active = thinking is not None or (
+            not send_disabled and traits.thinks_by_default
+        )
+        if tool_choice == "required" and tools:
+            if traits.rejects_forced_tool:
+                raise ModelError(
+                    f"tool_choice 'required' is not supported by {self._config.model!r} "
+                    "(forced tool use is rejected); use tool_choice 'auto'"
+                )
+            if thinking_active:
+                # Forced tool use ({"type": "any"}) is rejected while thinking is enabled.
+                raise ModelError(
+                    "tool_choice 'required' cannot be combined with Anthropic thinking; "
+                    "set reasoning effort 'none' or use tool_choice 'auto'"
+                )
+        prefix_cache = _EPHEMERAL_1H if self._config.prompt_cache_ttl == "1h" else _EPHEMERAL
         payload: dict[str, Any] = {
             "model": self._config.model,
             "max_tokens": self._max_tokens(),
         }
         if system:
-            system[-1]["cache_control"] = dict(_EPHEMERAL)
+            system[-1]["cache_control"] = dict(prefix_cache)
             payload["system"] = system
         _mark_message_breakpoints(wire_messages)
         payload["messages"] = wire_messages
@@ -135,13 +226,14 @@ class AnthropicAdapter:
             # Adaptive thinking; sampling parameters are rejected while thinking is on.
             payload["thinking"] = {"type": "adaptive"}
             payload["output_config"] = {"effort": thinking}
-        elif self._config.reasoning_effort == "none":
-            # Explicitly non-thinking: the only case where temperature is safe to send.
+        elif send_disabled:
             payload["thinking"] = {"type": "disabled"}
+        if self._config.reasoning_effort == "none" and not traits.rejects_sampling:
+            # Explicitly non-thinking: temperature only where the model accepts it.
             payload["temperature"] = self._config.temperature
         if tools:
             wire_tools = [_wire_tool(tool) for tool in tools]
-            wire_tools[-1]["cache_control"] = dict(_EPHEMERAL)
+            wire_tools[-1]["cache_control"] = dict(prefix_cache)
             payload["tools"] = wire_tools
             if tool_choice is not None:
                 payload["tool_choice"] = {
@@ -204,9 +296,12 @@ class AnthropicAdapter:
 
     def _messages(
         self, messages: Sequence[Message]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """System blocks, wire turns, and whether the latest assistant turn holds a
+        tool_use whose thinking blocks this client does not know."""
         system: list[dict[str, Any]] = []
         wire: list[dict[str, Any]] = []
+        replay_missing = False
         leading = True
         for message in messages:
             if message.role == "system":
@@ -231,10 +326,16 @@ class AnthropicAdapter:
                 _append(wire, "user", [block])
             elif message.role == "assistant":
                 blocks: list[dict[str, Any]] = []
+                if not wire or wire[-1]["role"] != "assistant":
+                    replay_missing = False  # a new assistant turn starts
                 if message.tool_calls:
                     key = tuple(call.id for call in message.tool_calls)
                     with self._lock:
-                        blocks.extend(copy.deepcopy(self._thinking.get(key, [])))
+                        known = self._thinking.get(key)
+                    if known is None:
+                        replay_missing = True
+                    else:
+                        blocks.extend(copy.deepcopy(known))
                 if message.content.strip():
                     blocks.append(_text(message.content))
                 blocks.extend(
@@ -251,7 +352,7 @@ class AnthropicAdapter:
                 _append(wire, "user", [_text(message.content)])
             else:
                 raise ModelError(f"Unsupported message role for Anthropic: {message.role!r}")
-        return system, wire
+        return system, wire, replay_missing
 
     # ----------------------------------------------------------------- response
     def normalize(self, data: Any, latency_s: float) -> ModelResponse:
@@ -296,7 +397,8 @@ class AnthropicAdapter:
             reason = FinishReason.REFUSAL
         else:
             reason = FinishReason.OTHER
-        if calls and thinking:
+        if calls:
+            # Recorded even when empty: "no thinking" is known, not missing.
             with self._lock:
                 self._thinking[tuple(call.id for call in calls)] = thinking
                 while len(self._thinking) > _THINKING_CACHE_SIZE:
@@ -744,11 +846,30 @@ def _text(text: str) -> dict[str, Any]:
 
 
 def _append(wire: list[dict[str, Any]], role: str, blocks: list[dict[str, Any]]) -> None:
-    """Merge consecutive same-role turns so the request strictly alternates."""
+    """Merge consecutive same-role turns so the request strictly alternates.
+
+    In a user turn, tool_result blocks always come first (stable order otherwise): the API
+    rejects a turn answering a tool_use whose first block is not a tool_result, which a
+    mid-history "[system]" note merged ahead of the results would otherwise cause.
+    """
     if wire and wire[-1]["role"] == role:
-        wire[-1]["content"].extend(blocks)
+        content = wire[-1]["content"]
+        content.extend(blocks)
+        if role == "user":
+            content[:] = [b for b in content if b.get("type") == "tool_result"] + [
+                b for b in content if b.get("type") != "tool_result"
+            ]
     else:
         wire.append({"role": role, "content": list(blocks)})
+
+
+def _strip_thinking(wire: list[dict[str, Any]]) -> None:
+    """Drop replayed thinking blocks from a request sent with thinking disabled."""
+    for message in wire:
+        if message["role"] == "assistant":
+            message["content"][:] = [
+                b for b in message["content"] if b.get("type") not in _THINKING_TYPES
+            ]
 
 
 def _mark_message_breakpoints(wire: list[dict[str, Any]]) -> None:
@@ -836,6 +957,15 @@ def _usage(usage: Any) -> dict[str, int]:
         counts["cached_tokens"] = read
     if written is not None:
         counts["cache_creation_tokens"] = written
+    creation = usage.get("cache_creation")
+    if isinstance(creation, dict):
+        for source, target in (
+            ("ephemeral_5m_input_tokens", "cache_creation_5m_tokens"),
+            ("ephemeral_1h_input_tokens", "cache_creation_1h_tokens"),
+        ):
+            value = creation.get(source)
+            if type(value) is int and value >= 0:
+                counts[target] = value
     return counts
 
 

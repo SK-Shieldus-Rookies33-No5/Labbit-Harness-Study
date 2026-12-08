@@ -1,5 +1,9 @@
 import {
   beginStart,
+  buildProviderApiFormatFields,
+  hasValidProviderApiFields,
+  isHarnessProviderSummary,
+  parseProviderCatalog,
   buildFileDownloadField,
   buildJobScopeFields,
   buildOutputField,
@@ -678,4 +682,71 @@ test("an older jobs-list refresh that resolves late is recognised as stale", asy
   assert.deepEqual(applied, ["fresh paused"]);
   const only = loads.begin();
   assert.equal(only(), true);
+});
+
+test("provider API format fields: anthropic keeps version and TTL, empty means server default", () => {
+  assert.deepEqual(
+    buildProviderApiFormatFields({ apiFormat: "anthropic", anthropicVersion: " 2024-01-01 ", promptCacheTtl: "1h" }),
+    { api_format: "anthropic", anthropic_version: "2024-01-01", prompt_cache_ttl: "1h" },
+  );
+  assert.deepEqual(
+    buildProviderApiFormatFields({ apiFormat: "anthropic", anthropicVersion: "", promptCacheTtl: "" }),
+    { api_format: "anthropic", anthropic_version: null, prompt_cache_ttl: null },
+  );
+});
+
+test("provider API format fields: openai_responses always clears Anthropic-only fields", () => {
+  for (const apiFormat of ["openai_responses", ""]) {
+    assert.deepEqual(
+      buildProviderApiFormatFields({ apiFormat, anthropicVersion: "2024-01-01", promptCacheTtl: "1h" }),
+      { api_format: "openai_responses", anthropic_version: null, prompt_cache_ttl: null },
+    );
+  }
+});
+
+test("provider API format fields: invalid input is rejected before saving", () => {
+  for (const input of [
+    { apiFormat: "anthropic_messages", anthropicVersion: "", promptCacheTtl: "" },
+    { apiFormat: "anthropic", anthropicVersion: "latest", promptCacheTtl: "" },
+    { apiFormat: "anthropic", anthropicVersion: "", promptCacheTtl: "2h" },
+  ]) {
+    assert.throws(() => buildProviderApiFormatFields(input));
+  }
+});
+
+test("provider summary API fields: valid shapes pass, wrong values fail", () => {
+  assert.equal(hasValidProviderApiFields({}), true);
+  assert.equal(
+    hasValidProviderApiFields({ api_format: "anthropic", anthropic_version: "2023-06-01", prompt_cache_ttl: "1h" }),
+    true,
+  );
+  assert.equal(hasValidProviderApiFields({ api_format: "openai_responses", anthropic_version: null, prompt_cache_ttl: null }), true);
+  assert.equal(hasValidProviderApiFields({ api_format: "chat" }), false);
+  assert.equal(hasValidProviderApiFields({ prompt_cache_ttl: "2h" }), false);
+  assert.equal(hasValidProviderApiFields({ anthropic_version: 20230601 }), false);
+});
+
+test("provider summary guard validates and preserves API-format fields", () => {
+  const base = {
+    provider_id: "claude",
+    schema_version: "provider-1",
+    base_url: "https://api.anthropic.com/v1",
+    model: "claude-sonnet-4-6",
+    api_key_env: "ANTHROPIC_API_KEY",
+    env_configured: true,
+  };
+  const anthropic = { ...base, api_format: "anthropic", anthropic_version: "2024-01-01", prompt_cache_ttl: "1h" };
+  assert.equal(isHarnessProviderSummary(base), true);
+  assert.equal(isHarnessProviderSummary(anthropic), true);
+  for (const bad of [{ api_format: "chat" }, { prompt_cache_ttl: "2h" }, { anthropic_version: 1 }]) {
+    assert.equal(isHarnessProviderSummary({ ...base, ...bad }), false);
+  }
+  const { providers } = parseProviderCatalog(true, {
+    providers: [anthropic, { ...base, provider_id: "x", api_format: "chat" }],
+  });
+  assert.equal(providers.length, 1);
+  assert.deepEqual(
+    [providers[0].api_format, providers[0].anthropic_version, providers[0].prompt_cache_ttl],
+    ["anthropic", "2024-01-01", "1h"],
+  );
 });
