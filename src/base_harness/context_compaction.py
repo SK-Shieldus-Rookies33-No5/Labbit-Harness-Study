@@ -1320,6 +1320,18 @@ def _pinned_references(payload: dict[str, Any]) -> set[str]:
             if isinstance(unit, dict) and isinstance(unit.get("candidate_id"), str)
         }
     summaries = payload.get("prior_summaries")
+    if not isinstance(summaries, list) and _is_lineage_payload(payload):
+        # Lineage payloads carry no prior_summaries: the latest round's intents are pinned from
+        # the overlay instead (section 7.1).
+        overlay = payload.get("active_intent_contexts")
+        latest_round = _lineage_latest_round(payload)
+        for entry in overlay if isinstance(overlay, list) else ():
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("id"), str)
+                and entry.get("round") == latest_round
+            ):
+                references.add(entry["id"])
     if isinstance(summaries, list):
         rounds = [
             entry["round_index"]
@@ -1617,6 +1629,9 @@ def _is_digest(entry: Any) -> bool:
 
 
 def _mark_compacted_state(payload: dict[str, Any]) -> None:
+    if _is_lineage_payload(payload):
+        payload[_COMPACTION_GUIDANCE_KEY] = _LINEAGE_COMPACTION_GUIDANCE
+        return
     if "prior_summaries_guidance" not in payload and isinstance(
         payload.get("prior_summaries"), list
     ):
@@ -1635,6 +1650,8 @@ def _digest_history(payload: dict[str, Any], window: int) -> int:
     summaries = payload.get("prior_summaries")
     entries = summaries if isinstance(summaries, list) else []
     latest = _latest_round(entries)
+    if summaries is None and _is_lineage_payload(payload):
+        latest = _lineage_latest_round(payload)
     digested = 0
     counted = 0
     for index, entry in enumerate(entries):
@@ -1775,6 +1792,396 @@ def _hard_bound(payload: dict[str, Any]) -> int:
     return omitted
 
 
+# --- Intent-lineage ladder (RFC v6 section 7) -----------------------------------------
+# A payload is a lineage payload when it carries the key `intent_ledger`; any other payload runs
+# exactly the steps above. The lineage actions only move rows from kept to folded or omitted:
+# every `*_total` key is written once by the payload builder and never rewritten here, so
+# compacting a compacted payload cannot double count. An action that would break one of the
+# kept + folded + omitted = total identities, or that meets data it cannot read, is undone and
+# leaves the lineage keys exactly as they were (the budget check then fails closed).
+_LINEAGE_LEDGER_KEY = "intent_ledger"
+_LINEAGE_KEYS = (
+    "intent_lineage_guidance",
+    "intent_ledger_schema",
+    "intent_ledger",
+    "intent_ledger_total",
+    "lineage_unresolved",
+    "pinned_facts",
+    "active_intent_contexts",
+    "active_intent_contexts_total",
+    "active_intent_contexts_omitted",
+)
+_LINEAGE_DROP_KEYS = ("o4", "o3", "o1_latest", "o1_older", "o2")
+_LINEAGE_RANK_KEY = {1: "o4", 2: "o3", 3: "o1_latest", 4: "o1_older", 5: "o2"}
+_LINEAGE_VERDICT_RANK = {"FAIL": 0, "REVIEW": 1, "PASS": 2}
+_LINEAGE_OVERLAY_DETAIL = 768
+_LINEAGE_OVERLAY_DETAIL_AGGRESSIVE = 256
+_LINEAGE_WINDOW_RANKS = (5, 4)
+_LINEAGE_MATRIX_TAILS = ((60, 20), (40, 20))
+_LINEAGE_BLOCKER_TAIL = 10
+_LINEAGE_LEDGER_CHUNK = 32
+_LINEAGE_LEDGER_TAIL = 32
+_LINEAGE_HARD_CARDS = 12
+_LINEAGE_HARD_OVERLAY = 6
+_LINEAGE_HARD_OVERLAY_RANK = 3
+_LINEAGE_HARD_DETAIL = 400
+_LINEAGE_END_COUNT_KEYS = 12
+_LINEAGE_OTHER_END = "other"
+_LINEAGE_ROLLUP_TOTALS = ("count", "fail", "review", "not_clean", "skipped", "redacted")
+_LINEAGE_COMPACTION_GUIDANCE = (
+    "Context compaction reduced this long-run state. intent_ledger_total,"
+    " active_intent_contexts_total, open_required_work_total, test_matrix_total and"
+    " blockers_total are exact and never rewritten. An intent_ledger row with rollup true stands"
+    " for count cards of rounds [lo, hi] (end_counts, fail, review, not_clean, skipped and"
+    " redacted are summed over them); active_intent_contexts_omitted counts dropped overlay"
+    " records by rule and trimmed detail; detail_omitted_bytes counts cut detail bytes;"
+    " test_matrix fold rows and test_matrix_omitted_count, and blockers_omitted_count, count"
+    " registry rows removed from view. Findings keep check, verdict, reason_code, a bounded title"
+    " and target, their owner IDs and evidence call_ids. Omitted is not the same as not"
+    " performed: do not guess omitted content and do not reassign work only because its details"
+    " were omitted."
+)
+
+
+class _LineageShapeError(ValueError):
+    """Lineage data that the ladder cannot read; the action is undone."""
+
+
+def _is_lineage_payload(payload: Mapping[str, Any]) -> bool:
+    return _LINEAGE_LEDGER_KEY in payload
+
+
+def _wire_int(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise _LineageShapeError("lineage count is not a non-negative integer")
+    return value
+
+
+def _wire_list(value: Any) -> list[Any]:
+    if not isinstance(value, list):
+        raise _LineageShapeError("lineage list expected")
+    return value
+
+
+def _wire_dict(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _LineageShapeError("lineage object expected")
+    return value
+
+
+def _is_rollup(item: Any) -> bool:
+    return isinstance(item, dict) and item.get("rollup") is True
+
+
+def _lineage_rounds(payload: Mapping[str, Any]) -> list[int]:
+    rounds: list[int] = []
+    for key in (_LINEAGE_LEDGER_KEY, "active_intent_contexts"):
+        items = payload.get(key)
+        for item in items if isinstance(items, list) else ():
+            if _is_rollup(item):
+                span = item.get("rounds")
+                if isinstance(span, list):
+                    rounds.extend(r for r in span if type(r) is int)
+            elif isinstance(item, dict) and type(item.get("round")) is int:
+                rounds.append(item["round"])
+    return rounds
+
+
+def _lineage_planning_round(payload: Mapping[str, Any]) -> int | None:
+    """The round being planned: the decide payload's round_index; finalize has none, so the
+    round after the newest round the segment names."""
+    value = payload.get("round_index")
+    if type(value) is int:
+        return value
+    rounds = _lineage_rounds(payload)
+    return max(rounds) + 1 if rounds else None
+
+
+def _lineage_latest_round(payload: Mapping[str, Any]) -> int | None:
+    """The latest round read from the overlay (section 7.1), else from the ledger."""
+    items = payload.get("active_intent_contexts")
+    rounds = [
+        item["round"]
+        for item in (items if isinstance(items, list) else ())
+        if isinstance(item, dict) and type(item.get("round")) is int
+    ]
+    if rounds:
+        return max(rounds)
+    rounds = _lineage_rounds(payload)
+    return max(rounds) if rounds else None
+
+
+def _lineage_identities(payload: Mapping[str, Any]) -> tuple[Any, ...]:
+    """The identities of section 6.2 plus the totals they must equal; raises on a break."""
+    ledger = _wire_list(payload.get(_LINEAGE_LEDGER_KEY))
+    cards = 0
+    rolled = 0
+    for item in ledger:
+        if _is_rollup(item):
+            count = _wire_int(item.get("count"))
+            ends = _wire_dict(item.get("end_counts"))
+            if len(ends) > _LINEAGE_END_COUNT_KEYS or sum(map(_wire_int, ends.values())) != count:
+                raise _LineageShapeError("rollup end_counts do not sum to count")
+            rolled += count
+        else:
+            _wire_dict(item)
+            cards += 1
+    ledger_total = _wire_int(payload.get("intent_ledger_total"))
+    if cards + rolled != ledger_total:
+        raise _LineageShapeError("intent_ledger does not account for intent_ledger_total")
+    overlay = _wire_list(payload.get("active_intent_contexts"))
+    omitted = _wire_dict(payload.get("active_intent_contexts_omitted"))
+    overlay_total = _wire_int(payload.get("active_intent_contexts_total"))
+    if len(overlay) + sum(_wire_int(omitted.get(k)) for k in _LINEAGE_DROP_KEYS) != overlay_total:
+        raise _LineageShapeError("active_intent_contexts does not account for its total")
+    facts = _wire_dict(payload.get("pinned_facts"))
+    matrix = _wire_list(facts.get("test_matrix"))
+    plain = sum(1 for row in matrix if not (isinstance(row, dict) and row.get("fold") is True))
+    folded = sum(
+        _wire_int(row.get("count"))
+        for row in matrix
+        if isinstance(row, dict) and row.get("fold") is True
+    )
+    matrix_total = _wire_int(facts.get("test_matrix_total"))
+    if plain + folded + _wire_int(facts.get("test_matrix_omitted_count")) != matrix_total:
+        raise _LineageShapeError("test_matrix does not account for test_matrix_total")
+    blockers = _wire_list(facts.get("blockers"))
+    blockers_total = _wire_int(facts.get("blockers_total"))
+    if len(blockers) + _wire_int(facts.get("blockers_omitted_count")) != blockers_total:
+        raise _LineageShapeError("blockers do not account for blockers_total")
+    return ledger_total, overlay_total, matrix_total, blockers_total
+
+
+def _lineage_apply(payload: dict[str, Any], action: Any, *args: Any) -> int:
+    """Run one lineage action in place. It is kept only if every identity still holds with the
+    same totals; otherwise the lineage keys are restored and 0 is returned."""
+    snapshot = {key: deepcopy(payload[key]) for key in _LINEAGE_KEYS if key in payload}
+    try:
+        before = _lineage_identities(payload)
+        moved = int(action(payload, *args))
+        if _lineage_identities(payload) != before:
+            raise _LineageShapeError("a lineage total changed")
+    except (_LineageShapeError, KeyError, TypeError, ValueError, AttributeError, IndexError):
+        for key in _LINEAGE_KEYS:
+            if key in snapshot:
+                payload[key] = snapshot[key]
+            else:
+                payload.pop(key, None)
+        return 0
+    return moved
+
+
+def _lineage_rank(item: Mapping[str, Any], planning_round: int) -> int:
+    held = set(_wire_list(item["active_by"]))
+    if "o4" in held:
+        return 1
+    if "o3" in held:
+        return 2
+    if "o1" in held:
+        return 3 if item["round"] == planning_round - 1 else 4
+    return 5
+
+
+def _cut_overlay_detail(item: dict[str, Any], chars: int) -> bool:
+    """Cut detail_text to `chars` characters; the cut UTF-8 bytes join detail_omitted_bytes."""
+    text = item["detail_text"]
+    if not isinstance(text, str):
+        raise _LineageShapeError("detail_text is not a string")
+    if len(text) <= chars:
+        return False
+    kept = text[:chars]
+    item["detail_omitted_bytes"] = _wire_int(item["detail_omitted_bytes"]) + len(
+        text.encode("utf-8")
+    ) - len(kept.encode("utf-8"))
+    item["detail_text"] = kept
+    return True
+
+
+def _lineage_overlay_trim(payload: dict[str, Any], planning_round: int, chars: int) -> int:
+    """Step 1: detail of overlay records outside the latest round."""
+    omitted = payload["active_intent_contexts_omitted"]
+    trimmed = 0
+    for item in payload["active_intent_contexts"]:
+        if item["round"] != planning_round - 1 and _cut_overlay_detail(item, chars):
+            trimmed += 1
+    omitted["detail_trimmed"] = _wire_int(omitted["detail_trimmed"]) + trimmed
+    return trimmed
+
+
+def _lineage_overlay_window(payload: dict[str, Any], planning_round: int) -> int:
+    """Step 5: drop overlay records of rank 5 (O2 only), then rank 4 (older O1)."""
+    omitted = payload["active_intent_contexts_omitted"]
+    dropped = 0
+    for rank in _LINEAGE_WINDOW_RANKS:
+        kept = []
+        for item in payload["active_intent_contexts"]:
+            if _lineage_rank(item, planning_round) == rank:
+                key = _LINEAGE_RANK_KEY[rank]
+                omitted[key] = _wire_int(omitted[key]) + 1
+                dropped += 1
+            else:
+                kept.append(item)
+        payload["active_intent_contexts"] = kept
+    return dropped
+
+
+def _matrix_rank(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        _LINEAGE_VERDICT_RANK[row["verdict"]],
+        -_wire_int(row["round"]),
+        row["subject"].encode("utf-8"),
+        row["check"].encode("utf-8"),
+        row["profile"].encode("utf-8"),
+    )
+
+
+def _matrix_group_rank(key: tuple[str, str]) -> tuple[int, bytes]:
+    return (_LINEAGE_VERDICT_RANK[key[0]], key[1].encode("utf-8"))
+
+
+def _refold_matrix(
+    rows: Sequence[Mapping[str, Any]], omitted: int, plain_cap: int, fold_cap: int
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Section 6.4 re-folding: plain rows beyond the cap join their (verdict, profile) fold row in
+    reverse rank order; fold rows beyond the fold cap move whole into the omitted count. A fold
+    row is never split and the omitted count only grows."""
+    plain = [dict(row) for row in rows if not row.get("fold")]
+    folds = {(row["verdict"], row["profile"]): dict(row) for row in rows if row.get("fold")}
+    plain.sort(key=_matrix_rank)
+    moved = 0
+    while len(plain) > plain_cap:
+        row = plain.pop()
+        key = (row["verdict"], row["profile"])
+        fold = folds.setdefault(
+            key, {"fold": True, "verdict": key[0], "profile": key[1], "count": 0}
+        )
+        fold["count"] = _wire_int(fold["count"]) + 1
+        moved += 1
+    ordered = sorted(folds, key=_matrix_group_rank)
+    for key in ordered[fold_cap:]:
+        omitted += _wire_int(folds[key]["count"])
+        moved += 1
+    return plain + [folds[key] for key in ordered[:fold_cap]], omitted, moved
+
+
+def _lineage_registry_tail(payload: dict[str, Any]) -> int:
+    """Step 6: test_matrix re-folded to (60, 20) then (40, 20); blockers to 10 by their order."""
+    facts = payload["pinned_facts"]
+    rows = facts["test_matrix"]
+    omitted = _wire_int(facts["test_matrix_omitted_count"])
+    moved = 0
+    for plain_cap, fold_cap in _LINEAGE_MATRIX_TAILS:
+        rows, omitted, step_moved = _refold_matrix(rows, omitted, plain_cap, fold_cap)
+        moved += step_moved
+    facts["test_matrix"] = rows
+    facts["test_matrix_omitted_count"] = omitted
+    blockers = facts["blockers"]
+    dropped = blockers[_LINEAGE_BLOCKER_TAIL:]
+    facts["blockers"] = blockers[:_LINEAGE_BLOCKER_TAIL]
+    facts["blockers_omitted_count"] = _wire_int(facts["blockers_omitted_count"]) + len(dropped)
+    return moved + len(dropped)
+
+
+def _lineage_rollup(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Merge cards and rollup rows, in ledger order, into one rollup row. A previous row's
+    `other` is one reserved overflow bucket: it is carried exactly once and never ranks among the
+    named ends, so sum(end_counts) == count survives any number of folds."""
+    rounds: list[int] = []
+    ends: dict[str, int] = {}
+    totals = dict.fromkeys(_LINEAGE_ROLLUP_TOTALS, 0)
+    for item in items:
+        if _is_rollup(item):
+            span = _wire_list(item["rounds"])
+            if len(span) != 2:
+                raise _LineageShapeError("rollup rounds is not a pair")
+            rounds.extend(_wire_int(r) for r in span)
+            for end, count in _wire_dict(item["end_counts"]).items():
+                ends[end] = ends.get(end, 0) + _wire_int(count)
+            for key in totals:
+                totals[key] += _wire_int(item[key])
+            continue
+        rounds.append(_wire_int(item["round"]))
+        end = item["end"]
+        if not isinstance(end, str):
+            raise _LineageShapeError("card end is not a string")
+        ends[end] = ends.get(end, 0) + 1
+        outcomes = _wire_list(item["outcomes"])
+        totals["count"] += 1
+        totals["fail"] += sum(1 for row in outcomes if row[1] == "FAIL")
+        totals["review"] += sum(1 for row in outcomes if row[1] == "REVIEW")
+        totals["not_clean"] += item["vis"] == "not_clean"
+        totals["skipped"] += item["skip"] != ""
+        totals["redacted"] += end == "redacted"
+    other = ends.pop(_LINEAGE_OTHER_END, 0)
+    ordered = sorted(ends.items(), key=lambda pair: (-pair[1], pair[0]))
+    if len(ordered) + (1 if other else 0) > _LINEAGE_END_COUNT_KEYS:
+        other += sum(count for _, count in ordered[_LINEAGE_END_COUNT_KEYS - 1 :])
+        ordered = ordered[: _LINEAGE_END_COUNT_KEYS - 1]
+    if other:
+        ordered.append((_LINEAGE_OTHER_END, other))
+    return {
+        "rollup": True,
+        "rounds": [min(rounds), max(rounds)],
+        "count": totals["count"],
+        "end_counts": dict(ordered),
+        "fail": totals["fail"],
+        "review": totals["review"],
+        "not_clean": totals["not_clean"],
+        "skipped": totals["skipped"],
+        "redacted": totals["redacted"],
+    }
+
+
+def _lineage_ledger_rollup(payload: dict[str, Any]) -> int:
+    """Step 8: the oldest cards, in aligned chunks of 32, become one rollup row each; the newest
+    32 cards stay as cards."""
+    ledger = payload[_LINEAGE_LEDGER_KEY]
+    rollups = [item for item in ledger if _is_rollup(item)]
+    cards = [item for item in ledger if not _is_rollup(item)]
+    chunks = max(0, (len(cards) - _LINEAGE_LEDGER_TAIL) // _LINEAGE_LEDGER_CHUNK)
+    folded = chunks * _LINEAGE_LEDGER_CHUNK
+    new_rollups = [
+        _lineage_rollup(cards[k * _LINEAGE_LEDGER_CHUNK : (k + 1) * _LINEAGE_LEDGER_CHUNK])
+        for k in range(chunks)
+    ]
+    payload[_LINEAGE_LEDGER_KEY] = rollups + new_rollups + cards[folded:]
+    return folded
+
+
+def _lineage_hard_bound(payload: dict[str, Any], planning_round: int | None) -> int:
+    """Step 9, lineage part: all rollup rows and every card older than the newest 12 merge into
+    one rollup row; the overlay keeps at most 6 records of ranks 1-3 with 400-character detail;
+    the registries are held at their step-6 tails. accounts and lineage_unresolved are kept."""
+    ledger = payload[_LINEAGE_LEDGER_KEY]
+    cards = [item for item in ledger if not _is_rollup(item)]
+    tail = cards[-_LINEAGE_HARD_CARDS:] if len(cards) > _LINEAGE_HARD_CARDS else cards
+    merged = [item for item in ledger if _is_rollup(item)] + cards[: len(cards) - len(tail)]
+    payload[_LINEAGE_LEDGER_KEY] = ([_lineage_rollup(merged)] if merged else []) + tail
+    moved = len(cards) - len(tail)
+    items = payload["active_intent_contexts"]
+    omitted = payload["active_intent_contexts_omitted"]
+    if items:
+        if planning_round is None:
+            raise _LineageShapeError("overlay without a planning round")
+        ranks = [_lineage_rank(item, planning_round) for item in items]
+        order = sorted(range(len(items)), key=lambda i: (ranks[i], -items[i]["round"], -i))
+        keep: list[int] = []
+        for index in order:
+            if ranks[index] > _LINEAGE_HARD_OVERLAY_RANK or len(keep) >= _LINEAGE_HARD_OVERLAY:
+                key = _LINEAGE_RANK_KEY[ranks[index]]
+                omitted[key] = _wire_int(omitted[key]) + 1
+                moved += 1
+            else:
+                keep.append(index)
+        payload["active_intent_contexts"] = [items[i] for i in sorted(keep)]
+    trimmed = 0
+    for item in payload["active_intent_contexts"]:
+        if _cut_overlay_detail(item, _LINEAGE_HARD_DETAIL):
+            trimmed += 1
+    omitted["detail_trimmed"] = _wire_int(omitted["detail_trimmed"]) + trimmed
+    return moved + _lineage_registry_tail(payload)
+
+
 def _compact_payload(
     payload: Mapping[str, Any],
     *,
@@ -1836,12 +2243,27 @@ def _compact_payload(
             candidate, f"history_digest_k{window}", omitted=result.omitted_items + digested
         )
 
+    lineage = _is_lineage_payload(original)
+    planning_round = _lineage_planning_round(original) if lineage else None
+
+    def lineage_step(strategy: str, action: Any, *args: Any) -> None:
+        if needs_compaction():
+            candidate = deepcopy(result.payload)
+            moved = _lineage_apply(candidate, action, *args)
+            consider(candidate, strategy, omitted=result.omitted_items + moved)
+
     # Every step starts from the previous result and runs only while the payload is still
     # over budget, so the ladder is monotonic and a payload that fits keeps its bytes.
     if needs_compaction():
         candidate = deepcopy(result.payload)
         _trim_history(candidate, 256 if aggressive else 768)
-        consider(candidate, "tool_condense")
+        if lineage and planning_round is not None:
+            # Lineage step 1 also trims overlay detail outside the latest round (section 7.1).
+            chars = (
+                _LINEAGE_OVERLAY_DETAIL_AGGRESSIVE if aggressive else _LINEAGE_OVERLAY_DETAIL
+            )
+            _lineage_apply(candidate, _lineage_overlay_trim, planning_round, chars)
+        consider(candidate, "lineage_overlay_trim" if lineage else "tool_condense")
     if aggressive and needs_compaction():
         candidate = deepcopy(result.payload)
         _trim_optional_prose(candidate)
@@ -1855,13 +2277,21 @@ def _compact_payload(
         candidate = deepcopy(result.payload)
         omitted = _project_history(candidate, 6 if aggressive else 12)
         consider(candidate, "turn_rollup", omitted=result.omitted_items + omitted)
+    if lineage:
+        if planning_round is not None:
+            lineage_step("lineage_overlay_window", _lineage_overlay_window, planning_round)
+        lineage_step("lineage_registry_tail", _lineage_registry_tail)
     for window in narrower:  # C5: shrink the recent window step by step
         if needs_compaction():
             digest(window)
+    if lineage:
+        lineage_step("lineage_ledger_rollup", _lineage_ledger_rollup)
     if needs_compaction():  # C6: fixed ceiling, fail-closed when even that does not fit
         candidate = deepcopy(result.payload)
         _digest_history(candidate, 0)  # idempotent; the ceiling applies to digested records
         dropped = _hard_bound(candidate)
+        if lineage:
+            dropped += _lineage_apply(candidate, _lineage_hard_bound, planning_round)
         consider(candidate, "hard_bound", omitted=result.omitted_items + dropped)
     return result
 

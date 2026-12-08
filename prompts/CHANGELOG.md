@@ -1,11 +1,24 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-06 23:16 KST (UTC+09:00)
+수정 일시: 2026-12-08 19:30 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-08 intent-lineage 모드 플래너 프롬프트 추가(RFC v6 6.6절, Wave 2 slice B)
+
+근거: Orca 작업 `task_d833503d2772`(RFC v6 `intent_context_rfc_v6.md` 6.6절). 새 파일만 추가했고 기존 플래너 프롬프트와 `profiles/workers/pentest_oracle.json`은 바이트가 그대로다(I1). 새 파일은 `context_mode="intent_lineage"`인 실행에서만 `lineage_prompt_names()`(`src/base_harness/planner/lineage_payload.py`)를 거쳐 읽히며, 이 모드는 Wave 3 활성화 커밋 전에는 어떤 입력으로도 고를 수 없다. 실행 기록 근거는 없다. 조립과 바이트 계약만 테스트(`tests/test_intent_lineage_w2b.py`)로 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system_lineage.md` | `iterative_system.md`의 사본. 11·14·21행만 바꿨다: `prior_summaries[].required_work_clean` 대신 `intent_ledger[].clean`과 `active_intent_contexts`의 `end`·`error_code`, `executed_intent_ids`·접힌 `prior_summaries` 대신 `intent_ledger`(카드와 rollup 개수), 신뢰하지 않는 데이터 목록에 `intent_ledger`, `active_intent_contexts`, `lineage_unresolved`, `pinned_facts`. 자리표시자는 같다 | lineage 모드는 `prior_summaries`와 `executed_intent_ids`를 페이로드에서 뺀다(6.1절). 없는 키를 가리키는 지시를 남기지 않는다 |
+| `prompts/planner/required_work_terminal_lineage.md` | 완료 규칙은 같고, 확인할 곳을 `lineage_unresolved.open_required_work`와 `active_intent_contexts` 레코드(`active_by`의 `o4`)의 `end`·`error_code`로 바꿨다 | 위와 같다 |
+| `prompts/planner/oracle_guidance_lineage.md` | 셋째 항목의 "auth_context_id"를 "pinned_facts.accounts의 계정 별칭"으로 바꾸고 "Never write an auth context ID."를 더했다 | lineage 모드에서 플래너는 컨텍스트 ID를 받지 않는다. 워커가 `auth_context_handoff`로 별칭에서 세션을 얻는다 |
+| `prompts/planner/intent_lineage_guidance.md` | 새 정적 지침. 원장 카드·`attempt`·`suppressed`·tombstone 읽는 법, `active_by`(o1–o4), `prior_intent_refs` 사용법, 포인터는 선택자이며 워커가 참조 헤더를 확인하고 다시 캡처해야 한다는 점(4.3절), `findings`(미평가 제안)와 `test_matrix`(평가된 결과)의 차이, 계정 상태는 일정 힌트라는 점 | lineage 세그먼트의 `intent_lineage_guidance` 값이다(`_guidance`로 끝나므로 하네스 지시) |
+| `pentest_oracle` 선택 카드 `prerequisites`(코드, 프로필 JSON 아님) | `lineage_profile_card_overrides()`가 lineage 결정 스키마에서만 쓰는 문장을 돌려준다: 세션이 필요하면 `pinned_facts.accounts`의 별칭, 워커는 `auth_context_handoff`로 세션을 얻음, 컨텍스트 ID를 쓰지 말 것 | 카드는 `x-available_profiles`로 시스템 프롬프트에 들어가므로 출처에서 바꿔야 한다. `x-capability-digest`는 그대로다 |
+| 결정 재시도 문장(코드) | `decision_retry_id_sentence("intent_lineage")`: "…that do not appear in prior_decisions or intent_ledger." 레거시 문장은 그대로다 | 위와 같다 |
 
 ## 2026-12-06 `pentest_oracle`에 POST 본문 위치(`json_body`, `form_body`) 문장 추가
 

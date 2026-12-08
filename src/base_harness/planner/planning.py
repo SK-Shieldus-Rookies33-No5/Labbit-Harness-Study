@@ -36,12 +36,21 @@ from base_harness.errors import (
     PlannerRoundBudgetExhausted,
     XssWorkflowPlanError,
 )
+from base_harness.intent_context import (
+    POLICY_1_ID,
+    LineageFault,
+    LineageHandoff,
+    LineageRoundInput,
+    SnapshotFault,
+    verify_round_input,
+)
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     BolaRouteSet,
     EventSink,
     ModelClient,
     OutputGuard,
+    PayloadBuilder,
     ToolCatalog,
     ToolExecutor,
     await_salvaged_decision,
@@ -91,11 +100,13 @@ from .iterative import (
     build_finalize_messages,
     compute_budgets,
     decision_to_json,
+    lineage_mode,
     load_decision_data,
     parse_strict_json,
     run_finalize_call,
     run_planner_conversation,
     salvage_continue_intents,
+    salvage_round_intent_ids,
     validate_decision_payload,
 )
 from .restricted import RestrictedCatalog
@@ -141,6 +152,19 @@ _DISCOVERY_STAGE_TOOLS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "inquiry_list": ("http_request", "auth_context_handoff", "bola_seed_inquiry_list"),
     "inquiry_family": ("http_request", "auth_context_handoff", "bola_pin_inquiry_family"),
 })
+
+
+# Retry hint for reused intent IDs. Lineage mode removes `executed_intent_ids` from the payload,
+# so its variant names the ledger instead (RFC v6 section 6.6).
+_RETRY_NEW_IDS = {
+    False: "Use new intent IDs that do not appear in prior_decisions or executed_intent_ids.",
+    True: "Use new intent IDs that do not appear in prior_decisions or intent_ledger.",
+}
+
+
+def lineage_unavailable(fault: SnapshotFault) -> PlannerError:
+    """The public form of a whole-round lineage fault (RFC v6 section 4.1)."""
+    return PlannerError(f"intent lineage context unavailable: {fault.value}")
 
 
 def _emit_repairs(
@@ -490,8 +514,18 @@ class Planner:
         output_guard: OutputGuard | None = None,
         checklist_status: Mapping[str, Any] | None = None,
         frontier_gate: FrontierCoverageGate | None = None,
+        payload_builder: PayloadBuilder | None = None,
+        lineage_policy_id: str = POLICY_1_ID,
+        lineage_prompt_names: Mapping[str, str] | None = None,
+        lineage_card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self._model = model
+        # Intent-lineage seams (RFC v6 sections 9.2-9.3), used only when the spec's
+        # context_mode is intent_lineage. None resolves slice B's production functions lazily.
+        self._payload_builder = payload_builder
+        self._lineage_policy_id = lineage_policy_id
+        self._lineage_prompt_names = lineage_prompt_names
+        self._lineage_card_overrides = lineage_card_overrides
         # Opt-in experiment setting. None (the default) keeps every prompt and decision as before.
         self._frontier_gate = (
             frontier_gate if frontier_gate is not None and frontier_gate.enabled else None
@@ -839,6 +873,31 @@ class Planner:
             raise PlannerError("capability snapshot changed since planning")
         return self.parse(plan.objective, json.dumps({"tasks": [asdict(t) for t in plan.tasks]}))
 
+    def _lineage_pair(
+        self,
+        spec: ObjectiveSpec,
+        state: ExplorationState,
+        round_index: int,
+        intent_context: LineageRoundInput | None,
+        lineage_handoff: LineageHandoff | None,
+    ) -> tuple[LineageRoundInput | None, LineageHandoff | None]:
+        """Verify the pair at a public entry (RFC v6 section 4.1).
+
+        Legacy mode ignores a supplied pair and returns (None, None). Lineage mode raises
+        `PlannerError("intent lineage context unavailable: <fault>")` on the first fault,
+        before anything is built, with `executed` taken from `state.summaries`.
+        """
+        if not lineage_mode(spec.constraints.context_mode):
+            return None, None
+        fault = verify_round_input(
+            intent_context, lineage_handoff, expected_run_id=state.run_id,
+            round_index=round_index, expected_policy_id=self._lineage_policy_id,
+            executed=[(summary.intent_id, summary.worker_run_id) for summary in state.summaries],
+        )
+        if fault is not None:
+            raise lineage_unavailable(fault)
+        return intent_context, lineage_handoff
+
     def decide(
         self,
         spec: ObjectiveSpec | str,
@@ -850,14 +909,51 @@ class Planner:
         executor: ToolExecutor | None = None,
         event_sink: EventSink | None = None,
         run_id: str = "",
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
     ) -> PlannerDecision:
-        """Plan one iterative round from objective, state, and remaining budgets."""
+        """Plan one iterative round from objective, state, and remaining budgets.
+
+        In intent-lineage mode the pair `intent_context` / `lineage_handoff` is verified once,
+        before any payload is built, and the same two objects are passed by keyword to every
+        message build, parse, salvage and singleton validation of the round. A lineage fault at
+        any point is a whole-round failure: `PlannerError("intent lineage context unavailable:
+        <fault>")`, never retried or salvaged.
+        """
+        try:
+            return self._decide(
+                spec, state, remaining_intents=remaining_intents,
+                remaining_steps=remaining_steps, remaining_tool_calls=remaining_tool_calls,
+                executor=executor, event_sink=event_sink, run_id=run_id,
+                intent_context=intent_context, lineage_handoff=lineage_handoff,
+            )
+        except LineageFault as exc:
+            raise lineage_unavailable(exc.fault) from exc
+
+    def _decide(
+        self,
+        spec: ObjectiveSpec | str,
+        state: ExplorationState | None,
+        *,
+        remaining_intents: int | None,
+        remaining_steps: int | None,
+        remaining_tool_calls: int | None,
+        executor: ToolExecutor | None,
+        event_sink: EventSink | None,
+        run_id: str,
+        intent_context: LineageRoundInput | None,
+        lineage_handoff: LineageHandoff | None,
+    ) -> PlannerDecision:
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
+        round_index = normalized_state.round_index + 1
+        intent_context, lineage_handoff = self._lineage_pair(
+            normalized_spec, normalized_state, round_index, intent_context, lineage_handoff
+        )
+        lineage = intent_context is not None
         if "bola_idor" not in self.snapshot.profiles:
             normalized_state = replace(normalized_state, bola_candidates=())
         if any(n.startswith("text_") for n in normalized_spec.constraints.planner_tools):
             raise PlannerError("planner_tools cannot select private supplied-text tools")
-        round_index = normalized_state.round_index + 1
         budgets = compute_budgets(
             normalized_spec,
             normalized_state,
@@ -888,6 +984,12 @@ class Planner:
             payload_out=original_payload,
             checklist_status=self._checklist_status,
             frontier_summary=frontier_summary,
+            intent_context=intent_context,
+            lineage_handoff=lineage_handoff,
+            payload_builder=self._payload_builder,
+            expected_policy_id=self._lineage_policy_id,
+            prompt_names=self._lineage_prompt_names,
+            card_overrides=self._lineage_card_overrides,
         )
         system_prompt = messages[0].content
 
@@ -1431,7 +1533,8 @@ class Planner:
                         or isinstance(previous_error, XssWorkflowPlanError)
                         else self._salvage_intents(
                             normalized_spec, normalized_state, salvage_source,
-                            round_index=round_index,
+                            round_index=round_index, intent_context=intent_context,
+                            lineage_handoff=lineage_handoff,
                         )
                     )
                     if salvage is None:
@@ -1445,7 +1548,7 @@ class Planner:
                     planner_tool_calls += calls
             repairs: list[str] = []
             try:
-                decision = self.parse_decision(
+                decision = self._parse_decision(
                     normalized_spec,
                     content,
                     normalized_state,
@@ -1456,6 +1559,14 @@ class Planner:
                     planner_steps=planner_steps,
                     planner_tool_calls=planner_tool_calls,
                     repairs_out=repairs,
+                    intent_context=intent_context,
+                    lineage_handoff=lineage_handoff,
+                    # A salvaged decision is checked against the ORIGINAL batch's IDs.
+                    round_intent_ids=(
+                        salvage.round_intent_ids
+                        if salvage_error is not None and salvage is not None
+                        else None
+                    ),
                 )
             except PlannerError as exc:
                 if salvage_error is not None:
@@ -1489,7 +1600,8 @@ class Planner:
                 if not can_retry and not isinstance(exc, XssWorkflowPlanError):
                     salvage = self._salvage_intents(
                         normalized_spec, normalized_state, salvage_source,
-                        round_index=round_index,
+                        round_index=round_index, intent_context=intent_context,
+                        lineage_handoff=lineage_handoff,
                     )
                     if salvage is None:
                         raise
@@ -1508,8 +1620,7 @@ class Planner:
                             "Return exactly one complete JSON object with no markdown, "
                             "second value, or trailing characters after its closing brace. "
                             "Fix every listed error; keep valid fields unchanged. "
-                            "Use new intent IDs that do not appear in prior_decisions or "
-                            "executed_intent_ids.",
+                            + _RETRY_NEW_IDS[lineage],
                         ),
                     )
                 )
@@ -1898,7 +2009,8 @@ class Planner:
             return None
         try:
             data, _ = load_decision_data(
-                content, spec.constraints.max_plan_chars, self._loop_limits, PlannerError
+                content, spec.constraints.max_plan_chars, self._loop_limits, PlannerError,
+                context_mode=spec.constraints.context_mode,
             )
         except PlannerError:
             return _UNPARSEABLE
@@ -1913,10 +2025,18 @@ class Planner:
         data: Any,
         *,
         round_index: int,
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
     ) -> IntentSalvage | None:
-        """Reduce a rejected continue decision to its independently valid intents."""
+        """Reduce a rejected continue decision to its independently valid intents.
+
+        Each singleton is validated with the same `intent_context` / `lineage_handoff` and
+        with `round_intent_ids` = the string IDs of the whole rejected batch, computed once,
+        so a same-round ref in a singleton is `same_round`, not `unknown`.
+        """
         if data is None:
             return None
+        round_intent_ids = salvage_round_intent_ids(data)
 
         def validate(content: str) -> object:
             return validate_decision_payload(
@@ -1933,9 +2053,15 @@ class Planner:
                 planner_tool_calls=0,
                 error_cls=PlannerError,
                 snapshot=self.snapshot,
+                intent_context=intent_context,
+                lineage_handoff=lineage_handoff,
+                round_intent_ids=round_intent_ids,
+                expected_policy_id=self._lineage_policy_id,
             )
 
-        return salvage_continue_intents(data, validate)
+        return salvage_continue_intents(
+            data, validate, context_mode=spec.constraints.context_mode
+        )
 
     def revise_permission(
         self,
@@ -2024,15 +2150,33 @@ class Planner:
         remaining_steps: int | None = None,
         event_sink: EventSink | None = None,
         run_id: str = "",
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
     ) -> PlannerFinalization:
-        """Summarize and assess existing results in one tool-free model call."""
+        """Summarize and assess existing results in one tool-free model call.
+
+        In intent-lineage mode the pair is verified for round `state.round_index + 1` before
+        the payload is built; a fault raises `PlannerError("intent lineage context
+        unavailable: <fault>")`.
+        """
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
-        messages = build_finalize_messages(
-            normalized_spec,
-            normalized_state,
-            remaining_steps=remaining_steps,
-            input_budget=input_token_budget(getattr(self._model, "model_config", None)),
+        intent_context, lineage_handoff = self._lineage_pair(
+            normalized_spec, normalized_state, normalized_state.round_index + 1,
+            intent_context, lineage_handoff,
         )
+        try:
+            messages = build_finalize_messages(
+                normalized_spec,
+                normalized_state,
+                remaining_steps=remaining_steps,
+                input_budget=input_token_budget(getattr(self._model, "model_config", None)),
+                intent_context=intent_context,
+                lineage_handoff=lineage_handoff,
+                payload_builder=self._payload_builder,
+                expected_policy_id=self._lineage_policy_id,
+            )
+        except LineageFault as exc:
+            raise lineage_unavailable(exc.fault) from exc
         # A truncated synthesis is asked for once more, as one more metered planner step, and
         # only while the run has a step left for it.
         record_cost = getattr(event_sink, "_record_planner_cost", None)
@@ -2091,9 +2235,51 @@ class Planner:
         planner_steps: int = 1,
         planner_tool_calls: int = 0,
         repairs_out: list[str] | None = None,
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
+        round_intent_ids: frozenset[str] | None = None,
     ) -> PlannerDecision:
-        """Parse and validate a serialized iterative PlannerDecision."""
+        """Parse and validate a serialized iterative PlannerDecision.
+
+        In intent-lineage mode the pair is verified at entry for `round_index` (default: the
+        state's next round); `round_intent_ids` None means the IDs of this payload.
+        """
         normalized_spec, normalized_state = self._normalize_inputs(spec, state)
+        intent_context, lineage_handoff = self._lineage_pair(
+            normalized_spec, normalized_state,
+            normalized_state.round_index + 1 if round_index is None else round_index,
+            intent_context, lineage_handoff,
+        )
+        try:
+            return self._parse_decision(
+                normalized_spec, content, normalized_state,
+                remaining_intents=remaining_intents, remaining_steps=remaining_steps,
+                remaining_tool_calls=remaining_tool_calls, round_index=round_index,
+                planner_steps=planner_steps, planner_tool_calls=planner_tool_calls,
+                repairs_out=repairs_out, intent_context=intent_context,
+                lineage_handoff=lineage_handoff, round_intent_ids=round_intent_ids,
+            )
+        except LineageFault as exc:
+            raise lineage_unavailable(exc.fault) from exc
+
+    def _parse_decision(
+        self,
+        normalized_spec: ObjectiveSpec,
+        content: str,
+        normalized_state: ExplorationState,
+        *,
+        remaining_intents: int | None,
+        remaining_steps: int | None,
+        remaining_tool_calls: int | None,
+        round_index: int | None,
+        planner_steps: int,
+        planner_tool_calls: int,
+        repairs_out: list[str] | None,
+        intent_context: LineageRoundInput | None,
+        lineage_handoff: LineageHandoff | None,
+        round_intent_ids: frozenset[str] | None,
+    ) -> PlannerDecision:
+        """`parse_decision` after entry verification; `LineageFault` propagates."""
         decision = validate_decision_payload(
             normalized_spec,
             content,
@@ -2109,6 +2295,10 @@ class Planner:
             error_cls=PlannerError,
             snapshot=self.snapshot,
             repairs_out=repairs_out,
+            intent_context=intent_context,
+            lineage_handoff=lineage_handoff,
+            round_intent_ids=round_intent_ids,
+            expected_policy_id=self._lineage_policy_id,
         )
         # goal_kind=xss_execution only: there an unavailable chain is an XSS review stop.
         # In other runs the engine drops just that intent (without_unavailable_xss_chains) and
@@ -2138,8 +2328,14 @@ class Planner:
         remaining_intents: int | None = None,
         remaining_steps: int | None = None,
         remaining_tool_calls: int | None = None,
+        intent_context: LineageRoundInput | None = None,
+        lineage_handoff: LineageHandoff | None = None,
     ) -> PlannerDecision:
-        """Revalidate a constructed PlannerDecision against catalog, IDs, and budgets."""
+        """Revalidate a constructed PlannerDecision against catalog, IDs, and budgets.
+
+        In intent-lineage mode the pair is verified at entry for `decision.round_index` and
+        forwarded to the parse.
+        """
         parsed = self.parse_decision(
             spec,
             decision_to_json(decision),
@@ -2150,6 +2346,8 @@ class Planner:
             round_index=decision.round_index,
             planner_steps=decision.planner_steps,
             planner_tool_calls=decision.planner_tool_calls,
+            intent_context=intent_context,
+            lineage_handoff=lineage_handoff,
         )
         # decision_to_json strips harness-stamped tools; restore them by intent id.
         stamped = {item.id: item.tools for item in decision.intents if item.tools}

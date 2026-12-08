@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -45,11 +46,23 @@ from base_harness.errors import (
     PlannerRefusalError,
     PlannerRoundBudgetExhausted,
 )
+from base_harness.intent_context import (
+    INTENT_ID,
+    MAX_PRIOR_INTENT_REFS,
+    POLICY_1_ID,
+    LineageFault,
+    LineageHandoff,
+    LineageRoundInput,
+    check_prior_intent_refs,
+    classify_own_id,
+    require_round_input,
+)
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     EventSink,
     ModelClient,
     OutputGuard,
+    PayloadBuilder,
     ToolCatalog,
     ToolExecutor,
     complete_phase,
@@ -60,6 +73,8 @@ from base_harness.redaction import fence_untrusted
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
     BROWSER_E2E_PERMISSION_TOOLS,
+    CONTEXT_MODE_INTENT_LINEAGE,
+    CONTEXT_MODE_LEGACY,
     DISCOVERY_ID_PATTERN,
     ORACLE_KINDS_METADATA_KEY,
     PERMISSION_REQUEST_TOOLS,
@@ -199,7 +214,9 @@ def _nonblank_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def repair_decision_data(data: Any, loop_limits: LoopLimits) -> tuple[Any, tuple[str, ...]]:
+def repair_decision_data(
+    data: Any, loop_limits: LoopLimits, *, context_mode: str = CONTEXT_MODE_LEGACY
+) -> tuple[Any, tuple[str, ...]]:
     """Apply lossless, security-neutral repairs to parsed decision intents.
 
     Fills a missing/blank `task` from `intent` (or the first line of `instructions`), a
@@ -208,7 +225,10 @@ def repair_decision_data(data: Any, loop_limits: LoopLimits) -> tuple[Any, tuple
     profiles, candidates, dependencies and outcomes are left for the validator.
     Each object element of `intents` is repaired on its own; other elements are left
     untouched for the schema to reject. Returns the (copied) data and one label per repair.
+    `prior_intent_refs` is never touched. In intent-lineage mode a label is always
+    `intents[<i>]`: the model-supplied ID is never interpolated (RFC v6 section 5.4 b).
     """
+    lineage = context_mode == CONTEXT_MODE_INTENT_LINEAGE
     if not isinstance(data, dict):
         return data, ()
     raw_intents = data.get("intents")
@@ -224,7 +244,8 @@ def repair_decision_data(data: Any, loop_limits: LoopLimits) -> tuple[Any, tuple
         identifier = item.get("id")
         label = (
             f"intents[{index}]({identifier})"
-            if isinstance(identifier, str) and _REPAIR_ID_PATTERN.match(identifier)
+            if not lineage
+            and isinstance(identifier, str) and _REPAIR_ID_PATTERN.match(identifier)
             else f"intents[{index}]"
         )
         if _blank_or_missing(item, "task"):
@@ -253,7 +274,12 @@ def repair_decision_data(data: Any, loop_limits: LoopLimits) -> tuple[Any, tuple
 
 
 def load_decision_data(
-    content: str, max_chars: int, loop_limits: LoopLimits, error_cls: type[ValueError]
+    content: str,
+    max_chars: int,
+    loop_limits: LoopLimits,
+    error_cls: type[ValueError],
+    *,
+    context_mode: str = CONTEXT_MODE_LEGACY,
 ) -> tuple[Any, tuple[str, ...]]:
     """Strict-parse a planner decision after the Stage-1 local repairs.
 
@@ -264,7 +290,7 @@ def load_decision_data(
         raise error_cls("plan exceeds max_plan_chars or is not text")
     body, fenced = strip_outer_code_fence(content)
     data = parse_strict_json(body, max_chars, error_cls)
-    data, repairs = repair_decision_data(data, loop_limits)
+    data, repairs = repair_decision_data(data, loop_limits, context_mode=context_mode)
     return data, (("outer_code_fence",) if fenced else ()) + repairs
 
 
@@ -295,6 +321,60 @@ def _schema_error_message(error: Any) -> str:
         f"{'.'.join(map(str, error.absolute_path)) or '$'}: "
         f"{error.message[:_ERROR_DETAIL_CHARS]}"
     )
+
+
+# Intent-lineage mode (RFC v6 section 5.4 a): a schema error at one of these paths can carry a
+# model-supplied ID in `error.message`; it is reported by path and validator keyword only.
+_LINEAGE_ID_KEYS = ("id", "depends_on", "prior_intent_refs")
+_LINEAGE_SCHEMA_KEYWORDS = {
+    "type": "type",
+    "pattern": "pattern",
+    "maxItems": "max_items",
+    "minItems": "min_items",
+    "uniqueItems": "unique_items",
+    "maxLength": "max_length",
+    "minLength": "min_length",
+}
+
+
+def _lineage_id_path(path: Sequence[Any]) -> str | None:
+    """The rebuilt path of an ID-bearing schema location, or None for any other location.
+
+    Built from integers and the fixed key names only; a non-canonical permission key is
+    written as `*`, never echoed.
+    """
+    parts = list(path)
+    if (
+        len(parts) >= 3 and parts[0] == "intents" and type(parts[1]) is int
+        and parts[2] in _LINEAGE_ID_KEYS
+    ):
+        if parts[2] == "id" and len(parts) == 3:
+            return f"intents.{parts[1]}.id"
+        if parts[2] != "id" and len(parts) == 3:
+            return f"intents.{parts[1]}.{parts[2]}"
+        if parts[2] != "id" and len(parts) == 4 and type(parts[3]) is int:
+            return f"intents.{parts[1]}.{parts[2]}.{parts[3]}"
+        return None
+    if len(parts) in (2, 3) and parts[0] == "permission_intents":
+        key = parts[1]
+        rebuilt = (
+            str(int(key))
+            if isinstance(key, str) and _CANONICAL_INDEX.fullmatch(key)
+            else "*"
+        )
+        if len(parts) == 2:
+            return f"permission_intents.{rebuilt}"
+        if type(parts[2]) is int:
+            return f"permission_intents.{rebuilt}.{parts[2]}"
+    return None
+
+
+def _lineage_schema_error_message(error: Any) -> str:
+    path = _lineage_id_path(error.absolute_path)
+    if path is None:
+        return _schema_error_message(error)
+    keyword = _LINEAGE_SCHEMA_KEYWORDS.get(error.validator, "other")
+    return f"invalid decision at {path}: {keyword}"
 
 
 NO_PERMISSION_TOOLS_TEXT = (
@@ -412,11 +492,128 @@ def _planner_profile_field_with_tools(
     return field_schema
 
 
+# Seam to slice B (`planner/lineage_payload.py`, RFC v6 sections 6.6 and 9.3). It is resolved
+# lazily and only in intent-lineage mode, so legacy mode never imports it; until Wave 3 wires the
+# production defaults, lineage-mode callers pass the seams explicitly.
+_LINEAGE_PAYLOAD_MODULE = "base_harness.planner.lineage_payload"
+
+
+def _lineage_payload_module() -> Any:
+    try:
+        return importlib.import_module(_LINEAGE_PAYLOAD_MODULE)
+    except ModuleNotFoundError as exc:
+        if exc.name != _LINEAGE_PAYLOAD_MODULE:
+            raise
+        raise PlannerError("intent lineage payload builder unavailable") from exc
+
+
+def lineage_card_overrides() -> Mapping[str, Mapping[str, Any]]:
+    """Slice B's `lineage_profile_card_overrides()` (lineage mode only)."""
+    return _lineage_payload_module().lineage_profile_card_overrides()
+
+
+def lineage_prompt_name_map() -> Mapping[str, str]:
+    """Slice B's `lineage_prompt_names(context_mode)`: legacy prompt name -> lineage name."""
+    return _lineage_payload_module().lineage_prompt_names(CONTEXT_MODE_INTENT_LINEAGE)
+
+
+def default_payload_builder() -> PayloadBuilder:
+    """Slice B's production `PayloadBuilder` (`LineagePayloadBuilder`), lineage mode only."""
+    builder: PayloadBuilder = _lineage_payload_module().LineagePayloadBuilder()
+    return builder
+
+
+@dataclass(frozen=True, slots=True)
+class _LineageWiring:
+    """The verified round input and the seams one lineage-mode message build uses."""
+
+    round_input: LineageRoundInput
+    handoff: LineageHandoff
+    builder: PayloadBuilder
+    policy_id: str
+    prompt_names: Mapping[str, str]
+    card_overrides: Mapping[str, Mapping[str, Any]] | None
+
+    def prompt(self, name: str) -> str:
+        return self.prompt_names.get(name, name)
+
+
+def _lineage_wiring(
+    spec: ObjectiveSpec,
+    state: ExplorationState,
+    round_index: int,
+    *,
+    intent_context: LineageRoundInput | None,
+    lineage_handoff: LineageHandoff | None,
+    payload_builder: PayloadBuilder | None,
+    expected_policy_id: str,
+    prompt_names: Mapping[str, str] | None,
+    card_overrides: Mapping[str, Mapping[str, Any]] | None,
+) -> _LineageWiring | None:
+    """None in legacy mode (every lineage argument is ignored). In lineage mode the pair is
+    verified first (`LineageFault` propagates) and the seams are resolved."""
+    if not lineage_mode(spec.constraints.context_mode):
+        return None
+    round_input = require_round_input(
+        intent_context, lineage_handoff, expected_run_id=state.run_id, round_index=round_index,
+        expected_policy_id=expected_policy_id,
+        executed=[(summary.intent_id, summary.worker_run_id) for summary in state.summaries],
+    )
+    assert lineage_handoff is not None
+    return _LineageWiring(
+        round_input=round_input,
+        handoff=lineage_handoff,
+        builder=payload_builder if payload_builder is not None else default_payload_builder(),
+        policy_id=expected_policy_id,
+        prompt_names=prompt_names if prompt_names is not None else lineage_prompt_name_map(),
+        card_overrides=card_overrides,
+    )
+
+
+def open_required_work(spec: ObjectiveSpec, state: ExplorationState) -> dict[str, tuple[str, ...]]:
+    """Every still-open `required_work` entry with its listed intent IDs, in spec order."""
+    if not spec.required_work:
+        return {}
+    status = _required_work_status(spec, state)
+    return {
+        work: tuple(ids) for work, ids in spec.required_work.items()
+        if not status[work]["confirmed"]
+    }
+
+
+def lineage_mode(context_mode: str) -> bool:
+    return context_mode == CONTEXT_MODE_INTENT_LINEAGE
+
+
+def _apply_card_overrides(
+    field_schema: dict[str, Any], overrides: Mapping[str, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """Replace selection-card fields of the named profiles (RFC v6 section 6.6).
+
+    Only fields the card already has may be replaced; `id` and `tools` never.
+    """
+    cards = []
+    for card in field_schema["x-available_profiles"]:
+        override = overrides.get(card["id"])
+        if override:
+            unknown = [
+                key for key in override if key in ("id", "tools") or key not in card
+            ]
+            if unknown:
+                raise PlannerError("lineage card override names a field the card does not have")
+            card = {**card, **override}
+        cards.append(card)
+    return {**field_schema, "x-available_profiles": cards}
+
+
 def decision_schema(
     catalog: ToolCatalog,
     loop_limits: LoopLimits,
     max_intents: int | None,
     snapshot: CapabilitySnapshot | None = None,
+    *,
+    context_mode: str = CONTEXT_MODE_LEGACY,
+    card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Return the JSON Schema for an iterative PlannerDecision.
 
@@ -425,9 +622,31 @@ def decision_schema(
     remaining intent budget shrinks and invalidate its prefix cache. The per-round cap
     is advertised in `remaining_budgets.max_intents_this_round` and enforced by the
     engine's intent fitting (`types.fit_intents_to_budget`).
+
+    `context_mode="intent_lineage"` adds `prior_intent_refs` to the intent item and applies
+    `card_overrides` (slice B's `lineage_profile_card_overrides()` when None) to the matching
+    `x-available_profiles` cards. Legacy mode ignores `card_overrides` and is unchanged.
     """
     del max_intents
     profile_snapshot = snapshot or load_snapshot()
+    lineage = lineage_mode(context_mode)
+    profile_field = _planner_profile_field_with_tools(profile_snapshot, catalog)
+    if lineage:
+        profile_field = _apply_card_overrides(
+            profile_field, lineage_card_overrides() if card_overrides is None else card_overrides
+        )
+    lineage_properties = (
+        {
+            "prior_intent_refs": {
+                "type": "array",
+                "maxItems": MAX_PRIOR_INTENT_REFS,
+                "uniqueItems": True,
+                "items": {"type": "string", "pattern": _ID_PATTERN},
+            }
+        }
+        if lineage
+        else {}
+    )
     # The planner never selects worker tools: each worker gets its profile's tools. Permission
     # tools are scoped to what the run's profiles can actually use.
     permission_tool_names = list(run_permission_tool_names(profile_snapshot, catalog))
@@ -493,9 +712,7 @@ def decision_schema(
                     ],
                     "properties": {
                         "id": {"type": "string", "pattern": _ID_PATTERN},
-                        "profile_id": _planner_profile_field_with_tools(
-                            profile_snapshot, catalog
-                        ),
+                        "profile_id": profile_field,
                         "intent": {**_NONBLANK_TEXT, "description": _INTENT_DESCRIPTION},
                         "task": {**_NONBLANK_TEXT, "description": _TASK_DESCRIPTION},
                         "instructions": {
@@ -534,6 +751,7 @@ def decision_schema(
                             "items": {"type": "string", "pattern": DISCOVERY_ID_PATTERN},
                         },
                         **xss_chain_property,
+                        **lineage_properties,
                     },
                 },
             },
@@ -836,10 +1054,37 @@ def build_decision_messages(
     payload_out: dict[str, Any] | None = None,
     checklist_status: Mapping[str, Any] | None = None,
     frontier_summary: Mapping[str, Any] | None = None,
+    intent_context: LineageRoundInput | None = None,
+    lineage_handoff: LineageHandoff | None = None,
+    payload_builder: PayloadBuilder | None = None,
+    expected_policy_id: str = POLICY_1_ID,
+    prompt_names: Mapping[str, str] | None = None,
+    card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[Message]:
-    """Construct system and user messages for one iterative planning round."""
+    """Construct system and user messages for one iterative planning round.
+
+    In intent-lineage mode (`spec.constraints.context_mode`) the pair `intent_context` /
+    `lineage_handoff` is verified before anything is built, the prompt names and the
+    `pentest_oracle` card come from slice B (or the explicit `prompt_names` /
+    `card_overrides` seams), and `payload_builder` transforms the complete legacy payload
+    before `payload_out` and compaction see it. Legacy mode ignores every lineage argument.
+    """
+    lineage = _lineage_wiring(
+        spec, state, round_index, intent_context=intent_context,
+        lineage_handoff=lineage_handoff, payload_builder=payload_builder,
+        expected_policy_id=expected_policy_id, prompt_names=prompt_names,
+        card_overrides=card_overrides,
+    )
     eff_intents, eff_steps, eff_tools, max_round_intents = budgets
-    schema = decision_schema(catalog, loop_limits, max_round_intents, snapshot)
+    schema = (
+        decision_schema(catalog, loop_limits, max_round_intents, snapshot)
+        if lineage is None
+        else decision_schema(
+            catalog, loop_limits, max_round_intents, snapshot,
+            context_mode=CONTEXT_MODE_INTENT_LINEAGE, card_overrides=lineage.card_overrides,
+        )
+    )
+    prompt = (lambda name: name) if lineage is None else lineage.prompt
     permission_enum = schema["properties"]["permission_requests"]["items"]["properties"]["tool"]
     permission_names = (
         tuple(permission_enum["enum"]) if isinstance(permission_enum, dict) else ()
@@ -867,15 +1112,17 @@ def build_decision_messages(
         else "planner/iterative_instruction_no_tools.md"
     )
     system_prompt = load_prompt(
-        "planner/iterative_system.md",
+        prompt("planner/iterative_system.md"),
         permission_tools=permission_tools_text(permission_names),
         planner_instruction=planner_instruction,
         # Fixed for the whole run: required_work and domain_procedures depend only on spec.
         required_work_terminal=(
-            load_prompt("planner/required_work_terminal.md") + "\n" if spec.required_work else ""
+            load_prompt(prompt("planner/required_work_terminal.md")) + "\n"
+            if spec.required_work else ""
         ),
         required_work_decision=(
-            load_prompt("planner/required_work_decision.md") + "\n" if spec.required_work else ""
+            load_prompt(prompt("planner/required_work_decision.md")) + "\n"
+            if spec.required_work else ""
         ),
         domain_procedures=_domain_procedures_text(run_guidance),
         schema=json.dumps(schema),
@@ -1210,7 +1457,7 @@ def build_decision_messages(
     if oracle_kinds:
         # Only for a run that declared private_tools.pentest_oracle; messages[0] is unchanged.
         user_payload["oracle_guidance"] = load_prompt(
-            "planner/oracle_guidance.md", kinds=", ".join(oracle_kinds)
+            prompt("planner/oracle_guidance.md"), kinds=", ".join(oracle_kinds)
         )
     if _login_guidance_active(state, credential_ids):
         user_payload["login_guidance"] = load_prompt("planner/login_guidance.md")
@@ -1229,6 +1476,15 @@ def build_decision_messages(
         user_payload["e2e_guidance"] = load_prompt("planner/e2e_guidance.md")
     if summaries_omitted:
         user_payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE)
+    if lineage is not None:
+        # The legacy payload is complete; the lineage transform replaces it before the
+        # reactive-preflight copy (`payload_out`) and compaction see it (RFC v6 section 6.1).
+        user_payload = lineage.builder.decide_payload(
+            user_payload, lineage.round_input, lineage.handoff,
+            expected_run_id=state.run_id, round_index=round_index,
+            expected_policy_id=lineage.policy_id,
+            open_required_work=open_required_work(spec, state),
+        )
     if payload_out is not None:
         payload_out.update(user_payload)
     if input_budget is None:
@@ -1409,7 +1665,7 @@ def _planner_discovered_assets(assets: Sequence[str]) -> tuple[list[str], bool]:
 
 
 def _planner_bounded_ids(values: Sequence[str]) -> tuple[list[str], bool]:
-    """Keep the first N transaction/evidence IDs (baselines first), dropping scanner probe floods."""
+    """Keep the first N transaction/evidence IDs (baselines first), dropping probe floods."""
     items = list(values)
     if len(items) <= _PLANNER_ID_LIST_LIMIT:
         return items, False
@@ -1578,8 +1834,23 @@ def build_finalize_messages(
     *,
     remaining_steps: int | None,
     input_budget: int | None = None,
+    intent_context: LineageRoundInput | None = None,
+    lineage_handoff: LineageHandoff | None = None,
+    payload_builder: PayloadBuilder | None = None,
+    expected_policy_id: str = POLICY_1_ID,
 ) -> list[Message]:
-    """Messages for the single tool-free final synthesis call."""
+    """Messages for the single tool-free final synthesis call.
+
+    In intent-lineage mode the pair is verified for round `state.round_index + 1` before
+    anything is built and `payload_builder.finalize_payload` transforms the complete legacy
+    payload before compaction. Legacy mode ignores every lineage argument.
+    """
+    finalize_round = state.round_index + 1
+    lineage = _lineage_wiring(
+        spec, state, finalize_round, intent_context=intent_context,
+        lineage_handoff=lineage_handoff, payload_builder=payload_builder,
+        expected_policy_id=expected_policy_id, prompt_names={}, card_overrides=None,
+    )
     system_prompt = load_prompt("planner/finalize_system.md")
     incomplete_ids = frozenset(_blocking_incomplete(state))
     prior_summaries = []
@@ -1607,6 +1878,13 @@ def build_finalize_messages(
         payload["required_work_status"] = _required_work_status(spec, state)
     if summaries_omitted:
         payload["prior_summaries_guidance"] = load_prompt(_PRIOR_SUMMARIES_GUIDANCE)
+    if lineage is not None:
+        payload = lineage.builder.finalize_payload(
+            payload, lineage.round_input, lineage.handoff,
+            expected_run_id=state.run_id, round_index=finalize_round,
+            expected_policy_id=lineage.policy_id,
+            open_required_work=open_required_work(spec, state),
+        )
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
     else:
@@ -2393,6 +2671,64 @@ def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask
     )
 
 
+def _lineage_id_errors(
+    raw_intents: Sequence[Mapping[str, Any]],
+    permission_intents: Mapping[int, Sequence[Any]],
+    *,
+    round_input: LineageRoundInput,
+    handoff: LineageHandoff | None,
+    expected_run_id: str,
+    round_index: int,
+    expected_policy_id: str,
+    final_ids: frozenset[str],
+    round_intent_ids: frozenset[str] | None,
+) -> list[str]:
+    """Host ID checks of intent-lineage mode (RFC v6 sections 5.1, 5.2 and 5.4 a').
+
+    Every text names positions and fixed codes only. `LineageFault` propagates.
+    """
+    errors: list[str] = []
+    batch = (
+        frozenset(item["id"] for item in raw_intents if isinstance(item.get("id"), str))
+        if round_intent_ids is None
+        else round_intent_ids
+    )
+    for index, item in enumerate(raw_intents):
+        code = classify_own_id(
+            item.get("id"), exclusion=round_input.exclusion, final_ids=final_ids
+        )
+        if code is not None:
+            errors.append(f"intent #{index}: {code.value}")
+        dependencies = item.get("depends_on", ())
+        for position, dependency in enumerate(dependencies):
+            if not isinstance(dependency, str) or not INTENT_ID.match(dependency):
+                errors.append(f"intent #{index}: depends_on[{position}]:id_malformed")
+    for request, owners in sorted(permission_intents.items()):
+        for position, owner in enumerate(owners):
+            if not isinstance(owner, str) or not INTENT_ID.match(owner):
+                errors.append(f"permission_intents.{request}[{position}]: id_malformed")
+    for index, item in enumerate(raw_intents):
+        refs = item.get("prior_intent_refs", ())
+        if not refs:
+            continue
+        identifier = item.get("id")
+        codes = check_prior_intent_refs(
+            context_mode=CONTEXT_MODE_INTENT_LINEAGE, round_input=round_input, handoff=handoff,
+            expected_run_id=expected_run_id, round_index=round_index,
+            expected_policy_id=expected_policy_id,
+            intent_id=identifier if isinstance(identifier, str) else "",
+            refs=refs, round_intent_ids=batch,
+            consumer_profile=str(item.get("profile_id", "general")),
+            consumer_has_private_inputs=bool(item.get("inputs")),
+        )
+        if codes:
+            errors.append(
+                f"prior_intent_refs rejected for intent #{index}: "
+                + ", ".join(f"ref[{position}]:{code.value}" for position, code in codes)
+            )
+    return errors
+
+
 def validate_decision_payload(
     spec: ObjectiveSpec,
     content: str,
@@ -2409,6 +2745,10 @@ def validate_decision_payload(
     error_cls: type[ValueError],
     snapshot: CapabilitySnapshot,
     repairs_out: list[str] | None = None,
+    intent_context: LineageRoundInput | None = None,
+    lineage_handoff: LineageHandoff | None = None,
+    round_intent_ids: frozenset[str] | None = None,
+    expected_policy_id: str = POLICY_1_ID,
 ) -> PlannerDecision:
     """Validate serialized decision JSON against schema, tools, and IDs.
 
@@ -2422,24 +2762,56 @@ def validate_decision_payload(
     Every detected violation is reported in one error (D08): all schema violations when the
     structure is invalid, otherwise every semantic violation (actions, permission mapping,
     dependencies, IDs, BOLA rules, profiles, tools, candidates).
+
+    Intent-lineage mode (`spec.constraints.context_mode`, RFC v6 sections 5.1-5.4): the pair
+    `intent_context` / `lineage_handoff` is verified first and a fault raises `LineageFault`
+    (never an `error_cls`, never a per-ref code). The schema gains `prior_intent_refs`; every
+    own ID, `depends_on` entry and `permission_intents` owner must match `INTENT_ID` (full
+    string); own IDs are classified `id_malformed` / `id_excluded` / `id_final` under the
+    input's exclusion state; refs go through `check_prior_intent_refs` against
+    `round_intent_ids` (None: the IDs of this payload). Error texts name positions and codes
+    and never echo a model-supplied ID. Legacy mode ignores every lineage argument.
     """
+    lineage = lineage_mode(spec.constraints.context_mode)
+    planned_round = state.round_index + 1 if round_index is None else round_index
+    round_input: LineageRoundInput | None = None
+    if lineage:
+        round_input = require_round_input(
+            intent_context, lineage_handoff, expected_run_id=state.run_id,
+            round_index=planned_round, expected_policy_id=expected_policy_id,
+        )
     data, repairs = load_decision_data(
-        content, spec.constraints.max_plan_chars, loop_limits, error_cls
+        content, spec.constraints.max_plan_chars, loop_limits, error_cls,
+        context_mode=spec.constraints.context_mode,
     )
     if repairs_out is not None:
         repairs_out.extend(repairs)
     # Intent COUNT (per-round cap or remaining intents) and aggregate steps/tool-calls are NOT
     # fatal here: the engine fits intents to what remains (types.fit_intents_to_budget). Only
     # schema and per-intent caps stay hard. The prompt advertises max_intents_this_round.
-    schema = decision_schema(catalog, loop_limits, None, snapshot)
+    # Card overrides are annotations only and do not change what validates.
+    schema = (
+        decision_schema(
+            catalog, loop_limits, None, snapshot,
+            context_mode=CONTEXT_MODE_INTENT_LINEAGE, card_overrides={},
+        )
+        if lineage
+        else decision_schema(catalog, loop_limits, None, snapshot)
+    )
+    schema_message = _lineage_schema_error_message if lineage else _schema_error_message
     schema_errors = [
-        _schema_error_message(error)
+        schema_message(error)
         for error in Draft202012Validator(schema).iter_errors(data)
     ]
     if schema_errors:
         raise error_cls(_decision_errors_message(schema_errors))
 
     errors: list[str] = []
+
+    def named(index: int, identifier: Any) -> str:
+        # The intent as host-authored text names it: by position in lineage mode.
+        return f"#{index}" if lineage else str(identifier)
+
     action = PlannerAction(data["action"])
     if action is PlannerAction.CONTINUE and "proposed_outcome" in data:
         errors.append("only a terminal decision proposes an outcome")
@@ -2450,12 +2822,14 @@ def validate_decision_payload(
     input_ids = {candidate.candidate_id for candidate in state.input_candidates}
     bola_ids = {candidate.candidate_id for candidate in state.bola_candidates}
     normalized_intents = []
-    for item in raw_intents:
+    for position, item in enumerate(raw_intents):
         generic_id = item.get("candidate_id", "")
         bola_id = item.get("bola_candidate_id", "")
         if generic_id in bola_ids:
             if generic_id in input_ids:
-                errors.append(f"ambiguous input and BOLA candidate in intent {item['id']}")
+                errors.append(
+                    f"ambiguous input and BOLA candidate in intent {named(position, item['id'])}"
+                )
             elif not bola_id or bola_id == generic_id:
                 item = {**item, "candidate_id": "", "bola_candidate_id": generic_id}
         normalized_intents.append(item)
@@ -2476,12 +2850,28 @@ def validate_decision_payload(
     # Only canonical index keys ("0", "1", ...): an alias such as "00" or "+0" would
     # otherwise overwrite another request's owners after int conversion.
     aliased = [key for key in raw_mapping if not _CANONICAL_INDEX.fullmatch(key)]
+    if aliased and lineage:
+        raise error_cls(_decision_errors_message(
+            [f"permission_intents key #{position} is not a canonical request index"
+             for position, key in enumerate(raw_mapping) if key in aliased]
+        ))
     if aliased:
         raise error_cls(_decision_errors_message(
             [f"permission_intents key is not a canonical request index: {key!r}"
              for key in aliased]
         ))
     permission_intents = {int(index): tuple(ids) for index, ids in raw_mapping.items()}
+    used_ids = {s.intent_id for s in state.summaries} | {
+        i.id for d in state.decisions for i in d.intents
+    }
+    if lineage:
+        assert round_input is not None
+        errors.extend(_lineage_id_errors(
+            raw_intents, permission_intents, round_input=round_input,
+            handoff=lineage_handoff, expected_run_id=state.run_id, round_index=planned_round,
+            expected_policy_id=expected_policy_id, final_ids=frozenset(used_ids),
+            round_intent_ids=round_intent_ids,
+        ))
     if set(permission_intents) != set(range(len(requests))):
         errors.append("every permission request needs an explicit intent mapping")
     ids_by_name = {item["id"]: item for item in raw_intents}
@@ -2504,9 +2894,11 @@ def validate_decision_payload(
                 "tool-using intents whose profile provides that tool"
             )
             break
-    for item in raw_intents:
+    for position, item in enumerate(raw_intents):
         if item.get("xss_chain") and item["profile_id"] != "xss_proof":
-            errors.append(f"xss_chain is only valid on an xss_proof intent: {item['id']}")
+            errors.append(
+                f"xss_chain is only valid on an xss_proof intent: {named(position, item['id'])}"
+            )
     for item in raw_intents:
         dependencies = item.get("depends_on", [])
         if item["id"] in dependencies or any(
@@ -2554,9 +2946,11 @@ def validate_decision_payload(
             depends_on=tuple(item.get("depends_on", ())),
             discovery_ids=tuple(item.get("discovery_ids", ())),
             xss_chain=item.get("xss_chain", ""),
+            prior_intent_refs=tuple(item.get("prior_intent_refs", ())),
         )
         for item in raw_intents
     )
+    position_of = {item.id: position for position, item in enumerate(intents)}
     intents = tuple(_stamp_xss_chain_tools(item, catalog) for item in intents)
     # A stamped chain narrows the worker below its profile: a permission mapped to it must use a
     # tool the worker will actually hold, or the grant is unusable.
@@ -2569,7 +2963,8 @@ def validate_decision_payload(
             if stamped_item is not None and requests[index]["tool"] not in stamped_item.tools:
                 errors.append(
                     f"permission request {index} ({requests[index]['tool']}) is outside the "
-                    f"tools of xss_chain {stamped_item.xss_chain} for intent {identifier}"
+                    f"tools of xss_chain {stamped_item.xss_chain} for intent "
+                    f"{named(position_of[identifier], identifier)}"
                 )
 
     def floored(item: IntentTask) -> bool:
@@ -2630,16 +3025,14 @@ def validate_decision_payload(
     if mutating_bola and len(bola_intents) > 1:
         errors.append("mutating BOLA POST case must run without parallel BOLA intents")
 
-    used_ids = {s.intent_id for s in state.summaries} | {
-        i.id for d in state.decisions for i in d.intents
-    }
     reused = [item.id for item in intents if item.id in used_ids]
-    if reused:
+    if reused and not lineage:
+        # Lineage mode reports reuse per intent as `id_final` (`_lineage_id_errors`).
         errors.append(f"intent IDs already used in prior rounds: {', '.join(reused)}")
 
     input_candidate_ids = {candidate.candidate_id for candidate in state.input_candidates}
     known_discoveries = {item.discovery_id: item for item in discovery_records(state)}
-    for item in intents:
+    for position, item in enumerate(intents):
         expected = {"document_summary": 1, "document_comparison": 2}.get(item.profile_id)
         if item.inputs and expected is None:
             errors.append("only document intents may declare pinned inputs")
@@ -2654,19 +3047,24 @@ def validate_decision_payload(
             errors.append("intent budgets must be integers")
         if item.candidate_id and item.candidate_id not in input_candidate_ids:
             errors.append(
-                f"unknown input candidate in intent {item.id}: {item.candidate_id}"
+                f"unknown input candidate in intent {named(position, item.id)}: "
+                f"{item.candidate_id}"
             )
         for identifier in item.discovery_ids:
             known = known_discoveries.get(identifier)
             if known is None:
-                errors.append(f"unknown discovery in intent {item.id}: {identifier}")
+                errors.append(
+                    f"unknown discovery in intent {named(position, item.id)}: {identifier}"
+                )
             elif known.in_scope is False:
                 errors.append(
-                    f"discovery outside the allowed hosts in intent {item.id}: {identifier}"
+                    "discovery outside the allowed hosts in intent "
+                    f"{named(position, item.id)}: {identifier}"
                 )
         if item.bola_candidate_id and item.bola_candidate_id not in bola_ids:
             errors.append(
-                f"unknown BOLA candidate in intent {item.id}: {item.bola_candidate_id}"
+                f"unknown BOLA candidate in intent {named(position, item.id)}: "
+                f"{item.bola_candidate_id}"
             )
 
     if errors:
@@ -2754,10 +3152,24 @@ class IntentSalvage:
     content: str
     kept: tuple[str, ...]
     dropped: tuple[tuple[str, str], ...]
+    # The string IDs of the ORIGINAL rejected batch; the parse of `content` checks
+    # `prior_intent_refs` against them (RFC v6 section 5.3), not against the kept subset.
+    round_intent_ids: frozenset[str] = frozenset()
+
+
+def salvage_round_intent_ids(data: Any) -> frozenset[str]:
+    """The string IDs of a rejected decision's intents (the `known` set of salvage)."""
+    intents = data.get("intents") if isinstance(data, dict) else None
+    if not isinstance(intents, list):
+        return frozenset()
+    return frozenset(
+        item["id"] for item in intents
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    )
 
 
 def salvage_continue_intents(
-    data: Any, validate: Callable[[str], object]
+    data: Any, validate: Callable[[str], object], *, context_mode: str = CONTEXT_MODE_LEGACY
 ) -> IntentSalvage | None:
     """Keep only the intents of a rejected continue decision that validate on their own.
 
@@ -2769,7 +3181,13 @@ def salvage_continue_intents(
     is never narrowed). Requests whose intents were all
     dropped are removed, never rewritten. Returns None (fail closed) when the decision is not
     a well-formed continue, nothing needs dropping, or nothing survives.
+
+    `prior_intent_refs` stays in each singleton. In intent-lineage mode a dropped intent is
+    labelled `intents[<i>]` and a lost dependency is reported by position only
+    (`depends_on[<n>]:dependency_rejected`); `kept` lists IDs that passed every check. A
+    `LineageFault` from `validate` is a whole-round fault and propagates.
     """
+    lineage = lineage_mode(context_mode)
     if not isinstance(data, dict) or data.get("action") != PlannerAction.CONTINUE.value:
         return None
     intents = data.get("intents")
@@ -2788,7 +3206,8 @@ def salvage_continue_intents(
         return None
     ids = [item.get("id") if isinstance(item, dict) else None for item in intents]
     labels = [
-        identifier if isinstance(identifier, str) and _REPAIR_ID_PATTERN.match(identifier)
+        identifier
+        if not lineage and isinstance(identifier, str) and _REPAIR_ID_PATTERN.match(identifier)
         else f"intents[{index}]"
         for index, identifier in enumerate(ids)
     ]
@@ -2812,6 +3231,8 @@ def salvage_continue_intents(
         }
         try:
             validate(json.dumps(alone, ensure_ascii=False, separators=(",", ":")))
+        except LineageFault:
+            raise
         except ValueError as exc:
             dropped[index] = str(exc)[:_SALVAGE_REASON_CHARS]
     known = {identifier for identifier in ids if isinstance(identifier, str)}
@@ -2831,6 +3252,10 @@ def salvage_continue_intents(
                 reason = "depends on itself"
             elif len(set(dependencies)) != len(dependencies):
                 reason = "depends_on repeats an intent"
+            elif lineage and (lost_at := [
+                n for n, d in enumerate(dependencies) if d in gone or d not in known
+            ]):
+                reason = ", ".join(f"depends_on[{n}]:dependency_rejected" for n in lost_at)
             elif lost := [d for d in dependencies if d in gone or d not in known]:
                 reason = f"depends on dropped or unknown intent: {', '.join(map(str, lost))}"
             elif shared := [
@@ -2858,10 +3283,12 @@ def salvage_continue_intents(
             str(new): owners_of[old] for new, old in enumerate(kept_requests)
         },
     }
+    kept_labels = ids if lineage else labels
     return IntentSalvage(
         content=json.dumps(salvaged, ensure_ascii=False, separators=(",", ":")),
-        kept=tuple(labels[index] for index in range(len(intents)) if index not in dropped),
+        kept=tuple(kept_labels[index] for index in range(len(intents)) if index not in dropped),
         dropped=tuple((labels[index], dropped[index]) for index in sorted(dropped)),
+        round_intent_ids=frozenset(known),
     )
 
 

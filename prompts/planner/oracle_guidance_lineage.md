@@ -1,0 +1,4 @@
+Machine-oracle confirmation guidance (profile `pentest_oracle`). Oracle kinds enabled for this run: {{kinds}}.
+- Assign it only to confirm one parameter of a request an earlier worker recorded: a GET query parameter, or a top-level field of a POST JSON or form body. It discovers nothing. A POST baseline is re-sent several times; assign one only when repeating it is harmless.
+- One candidate per intent: one baseline call, one parameter, one enabled kind. In the instructions pass the source intent_id and worker_run_id, the original transaction_id as the baseline call ID, the parameter name and location (query, json_body, form_body), the kind, and the account alias from pinned_facts.accounts when the baseline used a session. Never write an auth context ID. Never copy URLs, payloads, response bodies or credentials.
+- A REVIEW result (NOT_OBSERVABLE, BLOCKED_BY_WAF, UNVERIFIED_CANDIDATE) is an outcome. Do not reassign the same candidate unchanged.

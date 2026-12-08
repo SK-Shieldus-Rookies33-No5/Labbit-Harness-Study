@@ -4,10 +4,20 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from base_harness.intent_context import (
+    LineageContractError,
+    RejectionCode,
+    RoundMembership,
+    SkipKind,
+    normalize_skip_reason,
+    rejected_id_placeholder,
+)
 from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
@@ -208,6 +218,54 @@ def _assess_xss_candidate(
     )
 
 
+class EntryState(StrEnum):
+    """Journal-only state of one received intent (RFC v6, section 5.6); never emitted."""
+
+    REJECTED_ID = "rejected_id"          # terminal; no attempt, no record
+    RECEIVED = "received"
+    RECORDED = "recorded"                # part of a decision passed to record_decision
+    DISPATCHED = "dispatched"            # the worker call was started
+    EXECUTED = "executed"                # terminal
+    SKIPPED = "skipped"                  # terminal
+
+
+_TERMINAL_STATES = frozenset({EntryState.REJECTED_ID, EntryState.EXECUTED, EntryState.SKIPPED})
+# The skip kind follows from the state the entry had, never from the call site.
+_KIND_FROM_STATE = {
+    EntryState.RECEIVED: SkipKind.NOT_ADMITTED,
+    EntryState.RECORDED: SkipKind.UNSTARTED,
+    EntryState.DISPATCHED: SkipKind.NO_ARTIFACT,
+}
+
+
+@dataclass(slots=True)
+class LineageJournalEntry:
+    round_index: int
+    entry_seq: int                       # position among this round's entries; never reused
+    intent_id: str                       # the placeholder for REJECTED_ID
+    attempt: int                         # 0 for REJECTED_ID; else 1 + earlier entries of the ID
+    task: IntentTask | None              # effective task; the fitted task once dispatched
+    state: EntryState
+    skip_kind: SkipKind = SkipKind.NONE
+    reason_code: str = ""
+    summary_index: int = -1              # index into acc.summaries, or -1
+    id_suppressed: bool = False          # set once, at G2, when a received ID is found excluded
+
+    @property
+    def public_id(self) -> str:
+        if self.id_suppressed:
+            return rejected_id_placeholder(self.round_index, self.entry_seq)
+        return self.intent_id
+
+
+class LineageJournal:
+    """Append-only journal of every intent the engine received, guarded by its own lock."""
+
+    def __init__(self) -> None:
+        self.entries: list[LineageJournalEntry] = []
+        self.lock = Lock()
+
+
 def unconfirmed_required_work(spec, artifacts, incomplete_work):
     """Required work with no independently identifiable clean worker completion."""
     incomplete_ids = {w.intent_id for w in incomplete_work}
@@ -277,6 +335,9 @@ class _RunAccumulator:
         self.abandoned_intents = 0
         self.late_results_discarded = 0
         self.late_events_dropped = 0
+        # Intent-lineage journal (RFC v6, section 5.6); None in legacy mode, where the note_*
+        # methods do only what the call sites did before.
+        self.lineage_journal: LineageJournal | None = None
 
         self._seen_assets: set[tuple[str, str]] = set()
         self.input_candidates: list[XssInputCandidate] = []
@@ -404,6 +465,199 @@ class _RunAccumulator:
             for identifier in item.discovery_ids:
                 if identifier in self._seen_discovery_ids:
                     self._add_edge(f"discovery:{identifier}", intent_node, "followed_by")
+        journal = self.lineage_journal
+        if journal is not None:
+            recorded = {item.id for item in decision.intents}
+            with journal.lock:
+                for entry in journal.entries:
+                    if (
+                        entry.round_index == decision.round_index
+                        and entry.state is EntryState.RECEIVED
+                        and entry.intent_id in recorded
+                    ):
+                        entry.state = EntryState.RECORDED
+
+    # ------------------------------------------------------------------ lineage journal
+
+    def enable_lineage(self) -> None:
+        """Start the journal. Lineage never starts on a resumed or non-empty state (R9)."""
+        if self.decisions or self.summaries or self.skipped_intent_ids:
+            raise LineageContractError("lineage unavailable on resumed state")
+        self.lineage_journal = LineageJournal()
+
+    def _journal_entry(self, round_index: int | None, intent_id: str) -> LineageJournalEntry | None:
+        """Caller holds the journal lock: the latest non-terminal entry of the ID, else the
+        latest entry of the ID (in `round_index` when given)."""
+        journal = self.lineage_journal
+        assert journal is not None
+        matches = [
+            entry for entry in journal.entries
+            if entry.intent_id == intent_id
+            and (round_index is None or entry.round_index == round_index)
+        ]
+        live = [entry for entry in matches if entry.state not in _TERMINAL_STATES]
+        if live:
+            return live[-1]
+        return matches[-1] if matches else None
+
+    def note_received(self, task: IntentTask, round_index: int) -> LineageJournalEntry:
+        journal = self.lineage_journal
+        if journal is None:
+            raise LineageContractError("lineage journal is not enabled")
+        with journal.lock:
+            entry = LineageJournalEntry(
+                round_index=round_index,
+                entry_seq=sum(1 for item in journal.entries if item.round_index == round_index),
+                intent_id=task.id,
+                attempt=1 + sum(
+                    1 for item in journal.entries
+                    if item.intent_id == task.id and item.state is not EntryState.REJECTED_ID
+                ),
+                task=task,
+                state=EntryState.RECEIVED,
+            )
+            journal.entries.append(entry)
+            return entry
+
+    def note_rejected_id(
+        self, index: int, round_index: int, code: RejectionCode,
+    ) -> LineageJournalEntry:
+        journal = self.lineage_journal
+        if journal is None:
+            raise LineageContractError("lineage journal is not enabled")
+        with journal.lock:
+            entry_seq = sum(1 for item in journal.entries if item.round_index == round_index)
+            entry = LineageJournalEntry(
+                round_index=round_index, entry_seq=entry_seq,
+                intent_id=rejected_id_placeholder(round_index, entry_seq), attempt=0,
+                task=None, state=EntryState.REJECTED_ID, reason_code="input_unavailable",
+            )
+            journal.entries.append(entry)
+            return entry
+
+    def note_dispatched(
+        self, intent_id: str, task: IntentTask, round_index: int | None = None,
+    ) -> None:
+        journal = self.lineage_journal
+        if journal is None:
+            return
+        with journal.lock:
+            entry = self._journal_entry(round_index, intent_id)
+            if entry is not None and entry.state is EntryState.RECORDED:
+                entry.state = EntryState.DISPATCHED
+                entry.task = task
+
+    def note_executed(
+        self, intent_id: str, summary_index: int, round_index: int | None = None,
+    ) -> None:
+        journal = self.lineage_journal
+        if journal is None:
+            return
+        with journal.lock:
+            entry = self._journal_entry(round_index, intent_id)
+            if entry is not None and entry.state not in _TERMINAL_STATES:
+                entry.state = EntryState.EXECUTED
+                entry.summary_index = summary_index
+
+    def note_skipped(
+        self, intent_id: str, round_index: int, reason_code: str, *, public_id: str | None = None,
+    ) -> str:
+        """The baseline `skipped_intent_ids` append, then the journal transition to SKIPPED with
+        the kind derived from the state the entry had. Returns the ID that was appended."""
+        journal = self.lineage_journal
+        if journal is None:
+            appended = public_id or intent_id
+            self.skipped_intent_ids.append(appended)
+            return appended
+        with journal.lock:
+            entry = self._journal_entry(round_index, intent_id)
+            appended = public_id or (entry.public_id if entry is not None else intent_id)
+            self.skipped_intent_ids.append(appended)
+            if entry is not None and entry.state not in _TERMINAL_STATES:
+                entry.skip_kind = _KIND_FROM_STATE[entry.state]
+                entry.state = EntryState.SKIPPED
+                entry.reason_code = normalize_skip_reason(reason_code)
+            return appended
+
+    def suppress_id(self, round_index: int, intent_id: str) -> str:
+        """G2 found a received ID excluded: public outputs use the placeholder from now on."""
+        journal = self.lineage_journal
+        if journal is None:
+            raise LineageContractError("lineage journal is not enabled")
+        with journal.lock:
+            entry = self._journal_entry(round_index, intent_id)
+            if entry is None or entry.state is EntryState.REJECTED_ID:
+                raise LineageContractError("no received entry for a suppressed ID")
+            entry.id_suppressed = True
+            return entry.public_id
+
+    def settle(self, through_round: int, cancelled: bool) -> None:
+        """Every non-terminal entry of a round <= through_round becomes SKIPPED (kind from its
+        state, reason cancelled or unsettled). Writes no canonical state (I13)."""
+        journal = self.lineage_journal
+        if journal is None:
+            return
+        with journal.lock:
+            for entry in journal.entries:
+                if entry.round_index <= through_round and entry.state not in _TERMINAL_STATES:
+                    entry.skip_kind = _KIND_FROM_STATE[entry.state]
+                    entry.state = EntryState.SKIPPED
+                    entry.reason_code = "cancelled" if cancelled else "unsettled"
+
+    def lineage_pending(self, round_index: int) -> tuple[str, ...]:
+        """IDs of the round's received entries that are not terminal yet."""
+        journal = self.lineage_journal
+        if journal is None:
+            return ()
+        with journal.lock:
+            return tuple(
+                entry.intent_id for entry in journal.entries
+                if entry.round_index == round_index and entry.state not in _TERMINAL_STATES
+            )
+
+    def lineage_entries(self, through_round: int) -> list[LineageJournalEntry]:
+        """Entries of rounds <= through_round in ledger order (round_index, entry_seq)."""
+        journal = self.lineage_journal
+        if journal is None:
+            return []
+        with journal.lock:
+            return sorted(
+                (entry for entry in journal.entries if entry.round_index <= through_round),
+                key=lambda entry: (entry.round_index, entry.entry_seq),
+            )
+
+    def lineage_membership(self, through_round: int) -> RoundMembership:
+        """Membership of prior rounds derived from the journal (section 4.1), never the store."""
+        executed: list[tuple[str, str, int]] = []
+        skipped: list[tuple[str, int, SkipKind]] = []
+        for entry in self.lineage_entries(through_round):
+            if entry.state is EntryState.EXECUTED:
+                worker = (
+                    self.summaries[entry.summary_index].worker_run_id
+                    if 0 <= entry.summary_index < len(self.summaries) else ""
+                )
+                executed.append((entry.intent_id, worker, entry.attempt))
+            elif entry.state is EntryState.SKIPPED:
+                skipped.append((entry.intent_id, entry.attempt, entry.skip_kind))
+        return RoundMembership(tuple(executed), tuple(skipped))
+
+    def lineage_final_ids(self) -> frozenset[str]:
+        """IDs that cannot be proposed again: part of a recorded decision, with a summary, or
+        journaled past receipt; an ID only ever `not_admitted` stays reusable."""
+        final = {item.id for decision in self.decisions for item in decision.intents}
+        final.update(summary.intent_id for summary in self.summaries)
+        journal = self.lineage_journal
+        if journal is not None:
+            with journal.lock:
+                final.update(
+                    entry.intent_id for entry in journal.entries
+                    if entry.state not in (EntryState.REJECTED_ID, EntryState.RECEIVED)
+                    and not (
+                        entry.state is EntryState.SKIPPED
+                        and entry.skip_kind is SkipKind.NOT_ADMITTED
+                    )
+                )
+        return frozenset(final)
 
     def record_summary(
         self,

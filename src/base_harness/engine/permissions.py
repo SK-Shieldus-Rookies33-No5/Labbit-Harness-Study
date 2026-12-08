@@ -23,6 +23,31 @@ from base_harness.types import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class GrantWithdrawal:
+    """What one grant fence withdrew (RFC v6, section 5.5)."""
+
+    grants: int                 # guard entries withdrawn (run guard and proxy guard); 0 when none
+    max_calls: int              # sum of max_calls over those entries
+    used_calls: int             # calls consumed from them before the fence; not undone
+    withdrawn_calls: int        # max_calls - used_calls
+
+    def __post_init__(self) -> None:
+        for name in ("grants", "max_calls", "used_calls", "withdrawn_calls"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative int")
+        if self.withdrawn_calls != max(0, self.max_calls - self.used_calls):
+            raise ValueError("withdrawn_calls must equal max_calls - used_calls")
+
+
+NO_WITHDRAWAL = GrantWithdrawal(0, 0, 0, 0)
+
+# (requests as presented to the gate, position) -> what was withdrawn. Built by the assembly
+# layer over its run-local grant index; called by the engine on its own thread at G2.
+GrantFence = Callable[[tuple[Mapping[str, Any], ...], int], GrantWithdrawal]
+
+
 class CancellationToken:
     """Thread-safe cooperative cancellation signal shared between caller, engine, and workers."""
 

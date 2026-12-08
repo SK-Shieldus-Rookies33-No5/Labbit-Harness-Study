@@ -18,6 +18,13 @@ from .rules import path_scope, url_scope
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
 
+# The existing missing-grant denial text (`_missing_permission`), reused when every selected
+# candidate was withdrawn between selection and the spend (RFC v6, section 5.5).
+_NOT_GRANTED_REASON = (
+    "HTTP target and method need interactive approval; no approval covers this "
+    "method and URL — do not retry, report the missing approval"
+)
+
 
 class DefaultPolicyGuard:
     """첫 거부 결정을 반환하는 기본 정책 검사기.
@@ -89,6 +96,29 @@ class DefaultPolicyGuard:
             self._http_permissions = (*self._http_permissions, permission)
             if intent_id:
                 self._permission_intents[permission.approval_ref] = intent_id
+
+    def revoke_permission(self, approval_ref: str) -> tuple[int, int]:
+        """Withdraw a grant made during this run (RFC v6, section 5.5): (max_calls, used).
+
+        Guard side, in one acquisition of the lock the read spend increments under: remove every
+        entry with this ref and its intent binding, and read the guard usage. Then, without
+        nesting the locks, the ledger side does the same under its own lock. A spend of the ref
+        either completed before a removal (and is in the value read) or is refused afterwards.
+        Unknown or already revoked ref: (0, 0) and no change. Usage counters are kept.
+        """
+        with self._permission_lock:
+            removed = tuple(
+                item for item in self._http_permissions if item.approval_ref == approval_ref
+            )
+            if not removed:
+                return 0, 0
+            self._http_permissions = tuple(
+                item for item in self._http_permissions if item.approval_ref != approval_ref
+            )
+            self._permission_intents.pop(approval_ref, None)
+            guard_used = self._permission_used.get(approval_ref, 0)
+        _ledger_max, ledger_used = self._ledger.revoke(approval_ref)
+        return sum(item.max_calls for item in removed), guard_used + ledger_used
 
     def refund_read_permission(self, approval_ref: str) -> None:
         """Return a read call proven to have stopped before transport dispatch."""
@@ -221,6 +251,14 @@ class DefaultPolicyGuard:
 
     def _consume_read_permission(self, matching: tuple[Approval, ...]) -> PolicyDecision:
         with self._permission_lock:
+            # Liveness at the spend: a candidate withdrawn after selection is skipped.
+            live = {item.approval_ref for item in self._http_permissions}
+            selected = bool(matching)
+            matching = tuple(item for item in matching if item.approval_ref in live)
+            if selected and not matching:
+                return PolicyDecision.deny(
+                    "permission", _NOT_GRANTED_REASON, "PERMISSION_NOT_GRANTED",
+                )
             if any(item.expires_at for item in matching):
                 now = self._clock()
                 matching = tuple(

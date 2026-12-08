@@ -88,6 +88,8 @@ class ApprovalLedger:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._approvals = approvals
+        # Configured approvals are never revoked; only those added through grant() are.
+        self._configured_count = len(approvals)
         self._used: dict[str, int] = {}
         self._clock = clock
         self._lock = Lock()
@@ -96,6 +98,20 @@ class ApprovalLedger:
         """Add an approval accepted during this run."""
         with self._lock:
             self._approvals = (*self._approvals, approval)
+
+    def revoke(self, approval_ref: str) -> tuple[int, int]:
+        """Remove an approval granted during this run, in one acquisition of the lock that
+        `check` spends under, and read its final usage: (max_calls removed, used)."""
+        with self._lock:
+            configured = self._approvals[:self._configured_count]
+            granted = self._approvals[self._configured_count:]
+            removed = tuple(item for item in granted if item.approval_ref == approval_ref)
+            if not removed:
+                return 0, 0
+            self._approvals = (
+                *configured, *(item for item in granted if item.approval_ref != approval_ref),
+            )
+            return sum(item.max_calls for item in removed), self._used.get(approval_ref, 0)
 
     def has_available(
         self, tool: str, method: str, url: str,
@@ -170,10 +186,16 @@ class ApprovalLedger:
                 "APPROVAL_RECORD_MISSING",
             )
         with self._lock:
+            # Liveness at the spend: a candidate withdrawn after `matches` was built is skipped.
+            live = {item.approval_ref for item in self._approvals}
             now = self._clock()
             reasons: list[str] = []
             exhausted = False
+            any_live = False
             for approval in matches:
+                if approval.approval_ref not in live:
+                    continue
+                any_live = True
                 if approval.expires_at and datetime.fromisoformat(approval.expires_at) <= now:
                     reasons.append(f"{approval.approval_ref} expired")
                 elif self._used.get(approval.approval_ref, 0) >= approval.max_calls:
@@ -186,6 +208,13 @@ class ApprovalLedger:
                         approval_ref=approval.approval_ref,
                         approval_remaining=max(0, approval.max_calls - used),
                     )
+            if not any_live:
+                return PolicyDecision.deny(
+                    RULE,
+                    f"state-changing call {method} {url or spec.name} has no approval record; "
+                    "do not retry — report that approval is required",
+                    "APPROVAL_RECORD_MISSING",
+                )
             return PolicyDecision.deny(
                 RULE,
                 "; ".join(reasons) + "; do not retry",

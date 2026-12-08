@@ -47,6 +47,7 @@ from base_harness.config import (
 from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
+from base_harness.engine.permissions import NO_WITHDRAWAL, GrantFence, GrantWithdrawal
 from base_harness.engine.runtime import _ReviewedPermission
 from base_harness.errors import (
     ModelError,
@@ -56,6 +57,7 @@ from base_harness.errors import (
     TrafficReadWait,
     TrafficStoreBusy,
 )
+from base_harness.intent_context import ExclusionEpoch, ExclusionState
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import AnthropicClient, OpenAICompatClient, build_model_client
 from base_harness.model.exchanges import ExchangeCapture
@@ -229,6 +231,7 @@ from base_harness.traffic.store import TrafficSchemaError
 from base_harness.types import (
     BROWSER_E2E_PERMISSION_TOOLS,
     BROWSER_E2E_URL_PARAMS,
+    CONTEXT_MODE_INTENT_LINEAGE,
     MUTATING_PERMISSION_TOOLS,
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
@@ -2485,6 +2488,12 @@ class Harness:
                     case_reviewer=book.review_case,
                 )
 
+        # Lineage runs only: the run-local grant index behind the engine's grant fence.
+        grant_index = (
+            _GrantIndex()
+            if spec.constraints.context_mode == CONTEXT_MODE_INTENT_LINEAGE else None
+        )
+
         def permission_gate(
             requests: tuple[dict[str, Any], ...],
             guard: DefaultPolicyGuard,
@@ -2879,6 +2888,7 @@ class Harness:
                         )
                         if packet_path is not None:
                             operator_review_packets[family_claim.intent_id] = packet_path
+                grant_commit = grant_index.begin_commit() if grant_index is not None else 0
                 for approval_index, approval in enumerate(proposals):
                     mapped_intents = (
                         permission_intents.get(approval_index, ())
@@ -2890,6 +2900,10 @@ class Harness:
                     else:
                         guard.grant_http_permission(
                             approval, intent_id=bound_intent,
+                        )
+                    if grant_index is not None:
+                        grant_index.record(
+                            grant_commit, requests, approval_index, guard, approval.approval_ref,
                         )
                     if pending_cases and approval.tool == "http_request":
                         for intent_id, case in pending_cases.items():
@@ -2921,6 +2935,11 @@ class Harness:
                                 else approval.max_calls
                             ),
                         ), intent_id=bound_intent)
+                        if grant_index is not None:
+                            grant_index.record(
+                                grant_commit, requests, approval_index, proxy_guard,
+                                approval.approval_ref,
+                            )
 
             if commit_grant is None:
                 return _ReviewedPermission(grant_all)
@@ -3019,6 +3038,8 @@ class Harness:
                 revalidator=revalidator,
                 exporter=exporter,
                 on_open_resources=lambda: close_custom_resources,
+                lineage_host=_RunLineageHost(None, run_store, run_dir.name),
+                grant_fence=grant_index.fence if grant_index is not None else None,
             )
 
         run_store = TransactionStore(extra_secrets=self._literal_secrets)
@@ -3670,6 +3691,8 @@ class Harness:
             ),
             assurance_policy=assurance_policy,
             checklist=self._checklist_binding,
+            lineage_host=_RunLineageHost(run_auth_store, run_store, run_dir.name),
+            grant_fence=grant_index.fence if grant_index is not None else None,
         )
 
 
@@ -3754,6 +3777,100 @@ def planner_checklist_status(catalog: ChecklistCatalog | None) -> dict[str, Any]
     return status
 
 
+class _RunLineageHost:
+    """The `LineageHost` of one run (RFC v6, section 3.4): exclusion inputs read from the run's
+    `AuthContextStore` (every context ID ever registered, released ones included) and its
+    `TransactionStore` (run-secret index epoch and probe). Returns no credential value."""
+
+    def __init__(
+        self, auth_store: AuthContextStore | None, transaction_store: TransactionStore,
+        run_id: str,
+    ) -> None:
+        self._auth_store = auth_store
+        self._transaction_store = transaction_store
+        self._run_id = run_id
+
+    def exclusion_state(self, run_id: str) -> ExclusionState:
+        context_ids = (
+            self._auth_store.ever_registered_context_ids()
+            if self._auth_store is not None else frozenset()
+        )
+        secrets, complete = self._transaction_store.run_secret_epoch(run_id)
+        store = self._transaction_store
+        return ExclusionState(
+            run_id, ExclusionEpoch(len(context_ids), secrets, complete), context_ids,
+            lambda text: store.run_text_contains_secret(run_id, text),
+        )
+
+    def account_lease_states(
+        self, run_id: str, origins: Sequence[str],
+    ) -> tuple[tuple[str, str, str], ...] | None:
+        if self._auth_store is None or run_id != self._run_id:
+            return None
+        return self._auth_store.account_lease_states(run_id, origins)
+
+
+@dataclass
+class _GrantIndexEntry:
+    commit: int
+    guard: DefaultPolicyGuard
+    approval_ref: str
+    dead: bool = False
+
+
+class _GrantIndex:
+    """Run-local grant index (RFC v6, section 5.5): inside `grant_all`, each committed approval
+    as (batch key, position, guard, approval_ref); `fence` withdraws the most recently
+    committed live entries of one request. Only lineage runs build one."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._commits = 0
+        self._entries: dict[tuple[str, int], list[_GrantIndexEntry]] = {}
+
+    @staticmethod
+    def batch_key(requests: Sequence[Mapping[str, Any]]) -> str:
+        canonical = json.dumps(
+            [dict(request) for request in requests], sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def begin_commit(self) -> int:
+        with self._lock:
+            self._commits += 1
+            return self._commits
+
+    def record(
+        self, commit: int, requests: Sequence[Mapping[str, Any]], position: int,
+        guard: DefaultPolicyGuard, approval_ref: str,
+    ) -> None:
+        key = (self.batch_key(requests), position)
+        with self._lock:
+            self._entries.setdefault(key, []).append(
+                _GrantIndexEntry(commit, guard, approval_ref)
+            )
+
+    def fence(self, requests: tuple[Mapping[str, Any], ...], position: int) -> GrantWithdrawal:
+        key = (self.batch_key(requests), position)
+        with self._lock:
+            live = [entry for entry in self._entries.get(key, ()) if not entry.dead]
+            if not live:
+                return NO_WITHDRAWAL
+            latest = max(entry.commit for entry in live)
+            chosen = [entry for entry in live if entry.commit == latest]
+            for entry in chosen:
+                entry.dead = True
+        grants = max_calls = used = 0
+        for entry in chosen:
+            entry_max, entry_used = entry.guard.revoke_permission(entry.approval_ref)
+            if entry_max:
+                grants += 1
+            max_calls += entry_max
+            used += entry_used
+        return GrantWithdrawal(grants, max_calls, used, max(0, max_calls - used))
+
+
 class _ResourceScopedEngine(ExplorationEngine):
     """ExplorationEngine subclass that opens and closes run-local traffic/proxy resources."""
 
@@ -3781,6 +3898,8 @@ class _ResourceScopedEngine(ExplorationEngine):
         contract_runner: ContractRunner | None = None,
         assurance_policy: AssurancePolicy,
         checklist: Mapping[str, Any] | None = None,
+        lineage_host: _RunLineageHost | None = None,
+        grant_fence: GrantFence | None = None,
     ) -> None:
         if not isinstance(assurance_policy, AssurancePolicy):
             # Every engine the application assembles is tier-aware; there is no legacy default.
@@ -3800,6 +3919,8 @@ class _ResourceScopedEngine(ExplorationEngine):
             contract_runner=contract_runner,
             assurance_policy=assurance_policy,
             checklist=checklist,
+            lineage_host=lineage_host,
+            grant_fence=grant_fence,
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools

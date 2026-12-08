@@ -95,10 +95,23 @@ from base_harness.errors import (
     PlannerRoundBudgetExhausted,
     XssWorkflowPlanError,
 )
+from base_harness.intent_context import (
+    POLICY_1,
+    DisclosurePolicy,
+    IntentContextConflict,
+    IntentContextStore,
+    LineageContractError,
+    LineageFault,
+    LineageRejection,
+    SnapshotFault,
+    artifact_clean,
+)
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
     IntentWorker,
+    LineageHost,
+    LineageOps,
     RunExporter,
     RunModelAudit,
     ToolExecutor,
@@ -109,6 +122,7 @@ from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
 from base_harness.types import (
+    CONTEXT_MODE_INTENT_LINEAGE,
     AssurancePolicy,
     EngineEvent,
     EngineEventType,
@@ -144,16 +158,25 @@ from base_harness.verdict_tiers import accepted_evidence_ids
 from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import without_unavailable_xss_chains, xss_workflow_issue
 
+from .lineage import (
+    LINEAGE_OPS,
+    LINEAGE_UNAVAILABLE,
+    RoundAdmission,
+    fault_name,
+    merge_prerequisites,
+)
 from .pause import PauseControl as PauseControl
 from .permissions import CancellationToken as CancellationToken
-from .permissions import PermissionWindow as PermissionWindow
 from .permissions import (
+    GrantFence,
+    GrantWithdrawal,
     _denial_code,
     _permission_digest,
     _revision_comparison,
     _valid_revision,
     _with_approved_http_scope,
 )
+from .permissions import PermissionWindow as PermissionWindow
 from .permissions import _ReviewedPermission as _ReviewedPermission
 from .run_state import _RunAccumulator as _RunAccumulator
 from .run_state import unconfirmed_required_work as unconfirmed_required_work
@@ -348,7 +371,18 @@ class ExplorationEngine:
         assurance_policy: AssurancePolicy | None = None,
         checklist: Mapping[str, Any] | None = None,
         cooldown_sleep: Callable[[float], None] | None = None,
+        lineage_host: LineageHost | None = None,
+        grant_fence: GrantFence | None = None,
+        lineage_ops: LineageOps | None = None,
+        lineage_policy: DisclosurePolicy | None = None,
     ) -> None:
+        # Intent-lineage mode only (RFC v6, sections 5.5 and 5.6): the host's exclusion inputs,
+        # the assembly layer's grant fence and the `lineage_ops` seam. A legacy run reads none.
+        self._lineage_host = lineage_host
+        self._grant_fence = grant_fence
+        self._lineage_ops = lineage_ops if lineage_ops is not None else LINEAGE_OPS
+        # Test seam: the policy the run's store is built with. Handoffs always expect POLICY_1.
+        self._lineage_policy = lineage_policy if lineage_policy is not None else POLICY_1
         # Planner-recovery cooldown sleeper; None uses the module default at call time.
         self._sleep_override = cooldown_sleep
         # Bound checklist PDF (provenance and row index), published with the result as is. The
@@ -507,6 +541,10 @@ class ExplorationEngine:
         # profile. A set without it, or no snapshot at all (None), is an obligation no worker
         # of this run is known to close, so the run is refused instead of started.
         require_dispatchable_coverage(objective_spec, run_profile_ids)
+        lineage_mode = objective_spec.constraints.context_mode == CONTEXT_MODE_INTENT_LINEAGE
+        if lineage_mode and self._lineage_host is None:
+            # Section 3.4: no exclusion inputs, no lineage run; never a pattern-scrub fallback.
+            raise LineageFault(SnapshotFault.EXCLUSION)
         if settlement_store is None:
             # Low-level callers without an output directory receive an immutable result snapshot.
             with TemporaryDirectory() as directory:
@@ -583,6 +621,21 @@ class ExplorationEngine:
 
         acc = _RunAccumulator(effective_run_id, objective_spec, self._assurance_policy)
         state_lock = Lock()
+        lineage_store: IntentContextStore | None = None
+        if lineage_mode:
+            acc.enable_lineage()
+            lineage_store = IntentContextStore(
+                effective_run_id, self._lineage_policy, self._assurance_policy is not None,
+            )
+        lineage_ops = self._lineage_ops
+        lineage_host = self._lineage_host
+        lineage_origins = tuple(objective_spec.scope.target_urls)
+        lineage_round_input: Any = None
+        lineage_handoff: Any = None
+        rejected_only_decisions = 0
+
+        def capture_keys() -> tuple[str, ...]:
+            return tuple(self._model_capture.keys) if self._model_capture is not None else ()
 
         def notify_state() -> None:
             if on_state is not None:
@@ -709,7 +762,10 @@ class ExplorationEngine:
                 replace(decision, intents=(), permission_requests=(), permission_intents={})
             )
             for pending in decision.intents:
-                acc.skipped_intent_ids.append(pending.id)
+                acc.note_skipped(
+                    pending.id, round_index,
+                    reason if pending.id == issue_id else "xss_workflow_replanned",
+                )
                 acc.add_incomplete(
                     pending.id, round_index,
                     reason if pending.id == issue_id else "xss_workflow_replanned",
@@ -785,6 +841,24 @@ class ExplorationEngine:
                         remaining_steps=rem_steps,
                         remaining_tool_calls=rem_tools,
                     )
+                if lineage_store is not None:
+                    # Seal every earlier round, then issue this round's input (section 5.6). A
+                    # fault here ends the run before the planner is called.
+                    try:
+                        lineage_ops.seal_round(
+                            lineage_store, acc, through_round=round_index - 1,
+                            host=lineage_host, known_secrets=capture_keys(),
+                            cancelled=token.is_cancelled(),
+                        )
+                        lineage_round_input, lineage_handoff = lineage_ops.issue_round(
+                            lineage_store, acc, round_index=round_index, host=lineage_host,
+                            origins=lineage_origins,
+                        )
+                    except (LineageContractError, IntentContextConflict) as exc:
+                        final_status = RunLifecycleStatus.FAILED
+                        final_reason = EngineStopReason.PLANNER_ERROR
+                        final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
+                        break
                 current_state = acc.build_state()
                 sink = _PlannerEventAdapter(emit, round_index)
                 round_spec = replace(
@@ -820,6 +894,10 @@ class ExplorationEngine:
                     remaining_steps=max(0, rem_steps - planner_max_steps),
                     remaining_tool_calls=max(0, rem_tools - planner_max_tools),
                     executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
+                    **(
+                        {"intent_context": lineage_round_input, "lineage_handoff": lineage_handoff}
+                        if lineage_store is not None else {}
+                    ),
                 )
 
                 if planner_retry is not None:
@@ -980,23 +1058,71 @@ class ExplorationEngine:
 
             decision = replace(decision, round_index=round_index)
             acc.round_index = round_index
+            admission: RoundAdmission | None = None
+            decision_intent_ids = [item.id for item in decision.intents]
+            if lineage_store is not None:
+                # G0 (section 5.5): every intent is journaled before any branch can leave the
+                # round; from here on the engine works on the working decision only.
+                decision, admission = lineage_ops.receive_decision(
+                    decision, round_index=round_index, round_input=lineage_round_input,
+                    handoff=lineage_handoff, final_ids=acc.lineage_final_ids(), journal=acc,
+                    store=lineage_store, origins=lineage_origins,
+                )
+                decision_intent_ids = [receipt.public_id for receipt in admission.receipts]
             emit(
                 EngineEventType.PLANNER_DECISION,
                 round_index=round_index,
                 action=decision.action,
                 proposed_outcome=decision.proposed_outcome,
                 summary=decision.summary,
-                intent_ids=[item.id for item in decision.intents],
+                intent_ids=decision_intent_ids,
                 stop_reason=decision.stop_reason,
                 planner_steps=decision.planner_steps,
                 planner_tool_calls=decision.planner_tool_calls,
             )
+            if admission is not None:
+                for receipt in admission.receipts:
+                    if receipt.code is None:
+                        continue
+                    acc.note_skipped(receipt.public_id, round_index, "input_unavailable")
+                    acc.add_incomplete(
+                        receipt.public_id, round_index, "input_unavailable",
+                        f"prior_intent_ref:{receipt.code.value}",
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index,
+                        intent_id=receipt.public_id,
+                        reason="input_unavailable",
+                    )
             notify_state()
+
+            def lineage_rejected(
+                rejections: tuple[LineageRejection, ...],
+                fenced: tuple[tuple[int, GrantWithdrawal], ...] = (),
+                *,
+                admission: RoundAdmission | None = admission,
+                round_index: int = round_index,
+            ) -> None:
+                _emit_lineage_rejections(acc, emit, admission, round_index, rejections, fenced)
+
+            def lineage_failed(
+                exc: BaseException,
+                *,
+                admission: RoundAdmission | None = admission,
+                round_index: int = round_index,
+            ) -> None:
+                nonlocal final_status, final_reason, final_error
+                _abort_lineage_round(acc, emit, admission, round_index, self._grant_fence)
+                final_status = RunLifecycleStatus.FAILED
+                final_reason = EngineStopReason.PLANNER_ERROR
+                final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
+                notify_state()
 
             if token.is_cancelled():
                 acc.record_decision(replace(decision, intents=()))
                 for pending in decision.intents:
-                    acc.skipped_intent_ids.append(pending.id)
+                    acc.note_skipped(pending.id, round_index, "cancelled")
                     acc.add_incomplete(pending.id, round_index, "cancelled")
                     emit(
                         EngineEventType.INTENT_SKIPPED,
@@ -1097,7 +1223,7 @@ class ExplorationEngine:
                     permission_intents=request_intents,
                 )
                 for intent in blocked_intents:
-                    acc.skipped_intent_ids.append(intent.id)
+                    acc.note_skipped(intent.id, round_index, "bola_candidate_route_mismatch")
                     acc.add_incomplete(
                         intent.id, round_index, "bola_candidate_route_mismatch",
                         "selected route had two successful verifications using different URLs",
@@ -1128,7 +1254,7 @@ class ExplorationEngine:
                     decision, available_tools
                 )
                 for intent_id, detail in unavailable:
-                    acc.skipped_intent_ids.append(intent_id)
+                    acc.note_skipped(intent_id, round_index, "xss_chain_unavailable")
                     acc.add_incomplete(intent_id, round_index, "xss_chain_unavailable", detail)
                     emit(
                         EngineEventType.INTENT_SKIPPED,
@@ -1174,6 +1300,51 @@ class ExplorationEngine:
                 if defer_xss_decision(decision, xss_issue, round_index):
                     continue
                 break
+
+            if admission is not None:
+                # G1 (section 5.5): before the first permission gate call and before the branch
+                # into permission recovery; every later permission step sees the reindexed
+                # decision only.
+                try:
+                    decision, g1_rejections = lineage_ops.admit_round(
+                        decision, admission, context_mode=constraints.context_mode,
+                        expected_run_id=effective_run_id, round_index=round_index,
+                    )
+                except (LineageContractError, IntentContextConflict) as exc:
+                    lineage_failed(exc)
+                    break
+                lineage_rejected(g1_rejections)
+                if not decision.intents and (
+                    g1_rejections or any(item.code is not None for item in admission.receipts)
+                ):
+                    # Rejected-only decision: the blocked-BOLA pattern, with its own counter.
+                    acc.record_decision(replace(decision, intents=()))
+                    rejected_only_decisions += 1
+                    notify_state()
+                    if rejected_only_decisions >= 2:
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        planner_terminal_outcome = "incomplete"
+                        break
+                    continue
+                rejected_only_decisions = 0
+            elif any(item.prior_intent_refs for item in decision.intents):
+                # Legacy mode never admits refs: the intent is skipped, nothing else changes.
+                disabled = tuple(item for item in decision.intents if item.prior_intent_refs)
+                decision = replace(
+                    decision,
+                    intents=tuple(item for item in decision.intents if not item.prior_intent_refs),
+                )
+                for item in disabled:
+                    acc.note_skipped(item.id, round_index, "input_unavailable")
+                    acc.add_incomplete(
+                        item.id, round_index, "input_unavailable",
+                        "prior_intent_ref:lineage_disabled",
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=item.id, reason="input_unavailable",
+                    )
 
             review_stopped = False
             gate_already_handled = False
@@ -1225,6 +1396,10 @@ class ExplorationEngine:
                     )
                     if permitted:
                         approved_indices.update(indices)
+                        if admission is not None:
+                            admission.note_granted(
+                                subset, tuple(admission.original_index(i) for i in indices),
+                            )
                     else:
                         denied_ids.add(intent_id)
                 if not review_stopped and not token.is_cancelled() and denied_ids:
@@ -1238,7 +1413,7 @@ class ExplorationEngine:
                         changed = len(denied_ids) != prior
                     for item in decision.intents:
                         if item.id in denied_ids:
-                            acc.skipped_intent_ids.append(item.id)
+                            acc.note_skipped(item.id, round_index, "permission_denied")
                             acc.add_incomplete(
                                 item.id, round_index, "permission_denied",
                                 "candidate-specific HTTP approval declined",
@@ -1271,6 +1446,10 @@ class ExplorationEngine:
                     decision.permission_requests, work_deadline, token,
                     decision.permission_intents,
                 )
+                if permitted and not review_stopped and admission is not None:
+                    admission.note_granted(
+                        tuple(decision.permission_requests), admission.current_requests,
+                    )
                 if permitted is not None:
                     if (
                         not permitted
@@ -1289,7 +1468,7 @@ class ExplorationEngine:
                 if token.is_cancelled():
                     acc.record_decision(replace(decision, intents=()))
                     for pending in decision.intents:
-                        acc.skipped_intent_ids.append(pending.id)
+                        acc.note_skipped(pending.id, round_index, "cancelled")
                         acc.add_incomplete(pending.id, round_index, "cancelled")
                         emit(
                             EngineEventType.INTENT_SKIPPED,
@@ -1316,6 +1495,7 @@ class ExplorationEngine:
                         state_lock=state_lock,
                         notify_state=notify_state,
                         permission_window=permission_window,
+                        admission=admission,
                     )
                     break
 
@@ -1324,7 +1504,7 @@ class ExplorationEngine:
                 # record but schedule nothing.
                 acc.record_decision(replace(decision, intents=()))
                 for pending in decision.intents:
-                    acc.skipped_intent_ids.append(pending.id)
+                    acc.note_skipped(pending.id, round_index, "timeout")
                     acc.add_incomplete(pending.id, round_index, "timeout", "no time left to start")
                     emit(
                         EngineEventType.INTENT_SKIPPED,
@@ -1359,6 +1539,26 @@ class ExplorationEngine:
                 remaining_steps=post_rem_steps,
                 remaining_tool_calls=post_rem_tools,
             )
+            g2_emptied = False
+            if admission is not None:
+                # G2 (section 5.5): after the fit, before xss_workflow_issue and `effective`,
+                # under a fresh exclusion state; then the grant fence.
+                admission.note_removed((item.id for item in fit.dropped), "budget")
+                try:
+                    g2_kept, g2_rejections = admission.recheck_batch(fit.kept, lineage_host)
+                    g2_fenced = admission.fence_orphaned_grants(self._grant_fence)
+                except (LineageContractError, IntentContextConflict) as exc:
+                    lineage_failed(exc)
+                    break
+                lineage_rejected(g2_rejections, g2_fenced)
+                if g2_rejections:
+                    gone = admission.lineage_removed()
+                    decision = replace(
+                        decision,
+                        intents=tuple(item for item in decision.intents if item.id not in gone),
+                    )
+                    g2_emptied = bool(fit.kept) and not g2_kept
+                    fit = replace(fit, kept=g2_kept)
             xss_issue = xss_workflow_issue(
                 objective_spec, decision, fitted_intents=fit.kept,
                 state=acc.build_state(), available_tools=available_tools,
@@ -1386,7 +1586,7 @@ class ExplorationEngine:
                     clamps=list(fit.clamped),
                 )
                 for dropped in fit.dropped:
-                    acc.skipped_intent_ids.append(dropped.id)
+                    acc.note_skipped(dropped.id, round_index, "budget")
                     acc.add_incomplete(dropped.id, round_index, "budget", "dropped to fit budget")
                     emit(
                         EngineEventType.INTENT_SKIPPED,
@@ -1394,6 +1594,17 @@ class ExplorationEngine:
                         intent_id=dropped.id,
                         reason="budget",
                     )
+            if g2_emptied:
+                # Main-path G2 rejected every fitted intent: the rejected-only branch, not the
+                # budget stop. `effective` was recorded once above, with no intents.
+                rejected_only_decisions += 1
+                notify_state()
+                if rejected_only_decisions >= 2:
+                    final_status = RunLifecycleStatus.COMPLETED
+                    final_reason = EngineStopReason.PLANNER_COMPLETED
+                    planner_terminal_outcome = "incomplete"
+                    break
+                continue
             if not fit.kept:
                 final_status = RunLifecycleStatus.COMPLETED
                 if post_rem_intents < 1:
@@ -1408,6 +1619,12 @@ class ExplorationEngine:
             planned_intents = len(fit.kept)
             planned_steps = sum(item.max_steps for item in fit.kept)
             planned_tools = sum(item.max_tool_calls for item in fit.kept)
+            if admission is not None:
+                try:
+                    admission.mark_dispatched((item.id for item in fit.kept), admission.gate_epoch)
+                except (LineageContractError, IntentContextConflict) as exc:
+                    lineage_failed(exc)
+                    break
             acc.reserve(planned_intents, planned_steps, planned_tools)
             worker_intents = _with_approved_http_scope(fit.kept, decision)
             ordered = any(item.depends_on or item.inputs for item in worker_intents)
@@ -1429,16 +1646,30 @@ class ExplorationEngine:
             )
             if ordered:
                 round_kwargs["spec"] = objective_spec
+                if admission is not None:
+                    round_kwargs["lineage_blocks"] = admission.blocks
             else:
                 round_kwargs["required_work"] = objective_spec.required_work
                 known_secrets = (
                     self._model_capture.keys if self._model_capture is not None else ()
                 )
-                round_kwargs["prerequisite_outputs"] = {
-                    item.id: _prerequisite_outputs_for(item, acc, known_secrets=known_secrets)
-                    for item in worker_intents
-                    if item.discovery_ids
-                }
+                if admission is None:
+                    round_kwargs["prerequisite_outputs"] = {
+                        item.id: _prerequisite_outputs_for(item, acc, known_secrets=known_secrets)
+                        for item in worker_intents
+                        if item.discovery_ids
+                    }
+                else:
+                    # Every path delivers `admission.checked[id].blocks` after its own blocks.
+                    round_kwargs["prerequisite_outputs"] = {
+                        item.id: merge_prerequisites(
+                            _prerequisite_outputs_for(item, acc, known_secrets=known_secrets)
+                            if item.discovery_ids else (),
+                            admission.blocks(item.id),
+                        )
+                        for item in worker_intents
+                        if item.discovery_ids or admission.blocks(item.id)
+                    }
             # Workers see the cancellation (if any) and skip their intents as cancelled.
             pause_checkpoint(round_index, "before_intent_dispatch")
             round_outcome = execute_round(**round_kwargs)
@@ -1566,6 +1797,40 @@ class ExplorationEngine:
             _record_coverage_open(
                 acc, sqli_ledger, acc.round_index, final_reason.value, SQLI_CHECK
             )
+        lineage_finalize_ready = False
+        if lineage_store is not None:
+            # Section 5.6: once after the loop, whatever ended it. A fault makes lineage
+            # unavailable for finalize; it is recorded under its name and alters no settlement.
+            try:
+                lineage_ops.seal_round(
+                    lineage_store, acc, through_round=acc.round_index, host=lineage_host,
+                    known_secrets=capture_keys(), cancelled=token.is_cancelled(),
+                )
+                lineage_finalize_ready = True
+            except (LineageContractError, IntentContextConflict) as exc:
+                text = LINEAGE_UNAVAILABLE + fault_name(exc)
+                final_error = f"{final_error}; {text}" if final_error else text
+
+        def finalize_lineage() -> dict[str, Any]:
+            """Seal (a no-op after the post-loop seal) and issue the finalize input."""
+            nonlocal final_error
+            if lineage_store is None or not lineage_finalize_ready:
+                return {}
+            try:
+                lineage_ops.seal_round(
+                    lineage_store, acc, through_round=acc.round_index, host=lineage_host,
+                    known_secrets=capture_keys(), cancelled=token.is_cancelled(),
+                )
+                round_input, handoff = lineage_ops.issue_round(
+                    lineage_store, acc, round_index=acc.round_index + 1, host=lineage_host,
+                    origins=lineage_origins,
+                )
+            except (LineageContractError, IntentContextConflict) as exc:
+                text = LINEAGE_UNAVAILABLE + fault_name(exc)
+                final_error = f"{final_error}; {text}" if final_error else text
+                return {}
+            return {"intent_context": round_input, "lineage_handoff": handoff}
+
         if final_status is RunLifecycleStatus.COMPLETED:
             acc.review_required_work(objective_spec)
         if (
@@ -1600,6 +1865,7 @@ class ExplorationEngine:
                 stop_reason=final_reason,
                 deadline=finalize_deadline,
                 token=token,
+                **({"lineage": finalize_lineage} if lineage_store is not None else {}),
             )
             notify_state()
 
@@ -1822,9 +2088,12 @@ class ExplorationEngine:
         state_lock: Lock,
         notify_state: Callable[[], None],
         permission_window: PermissionWindow | None,
+        admission: RoundAdmission | None = None,
     ) -> tuple[RunLifecycleStatus, EngineStopReason, str]:
         """One original round: independent pinned work, one revision, then original dependents."""
         acc.record_decision(decision)
+        # A LineageFault at a recovery G2 ends the run with the fixed text (section 5.5).
+        lineage_error: list[str] = []
         by_id = {item.id: item for item in decision.intents}
         mapping = decision.permission_intents
         valid_mapping = set(mapping) == set(range(len(decision.permission_requests))) and all(
@@ -1859,7 +2128,7 @@ class ExplorationEngine:
             if item.id in skipped or item.id in scheduled:
                 return
             skipped.add(item.id)
-            acc.skipped_intent_ids.append(item.id)
+            acc.note_skipped(item.id, round_index, reason)
             acc.add_incomplete(item.id, round_index, reason)
             emit(
                 EngineEventType.INTENT_SKIPPED,
@@ -1869,17 +2138,38 @@ class ExplorationEngine:
             )
 
         def completed(identifier: str) -> bool:
-            artifact = acc.worker_artifacts.get(identifier)
-            return bool(
-                artifact
-                and artifact.result.stop_reason is StopReason.COMPLETED
-                and artifact.result.final_text.strip()
-                and not artifact.result.error
-                and artifact.summary is not None
-                and artifact.summary.stop_reason is StopReason.COMPLETED
-                and not artifact.summary.error
-                and not artifact.summary.tool_error_count
+            return artifact_clean(acc.worker_artifacts.get(identifier))
+
+        def lineage_gate(
+            items: tuple[IntentTask, ...],
+        ) -> tuple[IntentTask, ...] | None:
+            """Recovery G2 steps 2 and 3; None after a LineageFault (the run then ends)."""
+            assert admission is not None
+            try:
+                kept, rejections = admission.recheck_batch(items, self._lineage_host)
+                fenced = admission.fence_orphaned_grants(self._grant_fence)
+            except (LineageContractError, IntentContextConflict) as exc:
+                lineage_abort(exc)
+                return None
+            _emit_lineage_rejections(
+                acc, emit, admission, round_index, rejections, fenced, skipped,
             )
+            return kept
+
+        def lineage_abort(exc: BaseException) -> None:
+            assert admission is not None
+            _abort_lineage_round(
+                acc, emit, admission, round_index, self._grant_fence, skipped,
+            )
+            lineage_error.append(LINEAGE_UNAVAILABLE + fault_name(exc))
+
+        def drop_removed(items: list[IntentTask] | tuple[IntentTask, ...]) -> list[IntentTask]:
+            if admission is None:
+                return list(items)
+            for item in items:
+                if item.id in admission.removed:
+                    skip(item, "input_unavailable")
+            return [item for item in items if item.id not in admission.removed]
 
         def inputs_ready(item: IntentTask) -> bool:
             expected = {"document_summary": 1, "document_comparison": 2}.get(item.profile_id)
@@ -1900,7 +2190,11 @@ class ExplorationEngine:
                 return False
             return all(len(text) <= 8192 for text in texts) if expected == 2 else True
 
+        def blocks(identifier: str) -> tuple[tuple[str, str], ...]:
+            return admission.blocks(identifier) if admission is not None else ()
+
         def schedule(items: tuple[IntentTask, ...]) -> _RoundOutcome | None:
+            items = tuple(drop_removed(items))
             if not items:
                 return None
             if token.is_cancelled():
@@ -1928,6 +2222,20 @@ class ExplorationEngine:
             )
             for item in fit.dropped:
                 skip(item, "budget")
+            if admission is not None:
+                admission.note_removed((item.id for item in fit.dropped), "budget")
+                admitted = lineage_gate(fit.kept)
+                if admitted is None:
+                    return None
+                fit = replace(fit, kept=admitted)
+                if fit.kept:
+                    try:
+                        admission.mark_dispatched(
+                            (item.id for item in fit.kept), admission.gate_epoch,
+                        )
+                    except (LineageContractError, IntentContextConflict) as exc:
+                        lineage_abort(exc)
+                        return None
             if not fit.kept:
                 return None
             acc.reserve(
@@ -1951,11 +2259,12 @@ class ExplorationEngine:
                 deadline=work_deadline,
                 required_work=spec.required_work,
                 prerequisite_outputs={
-                    item.id: _prerequisite_outputs_for(
-                        item, acc, known_secrets=known_secrets
+                    item.id: merge_prerequisites(
+                        _prerequisite_outputs_for(item, acc, known_secrets=known_secrets),
+                        blocks(item.id),
                     )
                     for item in fit.kept
-                    if item.depends_on or item.discovery_ids
+                    if item.depends_on or item.discovery_ids or blocks(item.id)
                 },
             )
 
@@ -2126,6 +2435,7 @@ class ExplorationEngine:
                         permission_window.record({**source, "status": "discarded"})
                         revision_code = "discarded"
                     revision_result.update(
+                        batch=tuple(batch),
                         code=revision_code,
                         grant=pending_grant if revision_code == "approved" else None,
                         candidate_hash=candidate_hash,
@@ -2140,6 +2450,10 @@ class ExplorationEngine:
             Thread(target=revise, daemon=True, name="permission-revision").start()
 
         independent_outcome = schedule(tuple(independent))
+        if lineage_error:
+            if permission_window is not None:
+                permission_window.close()
+            return RunLifecycleStatus.FAILED, EngineStopReason.PLANNER_ERROR, lineage_error[0]
         if independent_outcome and independent_outcome.worker_failed:
             if permission_window is not None:
                 permission_window.close()
@@ -2162,6 +2476,10 @@ class ExplorationEngine:
                 if grant is not None:
                     if permission_window.commit(token, review_deadline, grant):
                         revision_code = "approved"
+                        if admission is not None:
+                            admission.note_granted(
+                                revision_result["batch"], admission.current_requests,
+                            )
                     else:
                         revision_code = "discarded"
                         with suppress(Exception):
@@ -2213,9 +2531,14 @@ class ExplorationEngine:
             )
 
         approved = revision_code == "approved"
+        # Commit-time step: an epoch change during the review is applied to every outstanding
+        # intent, and to the grant, before any wave is scheduled.
+        if approved and admission is not None and lineage_gate(()) is None:
+            return RunLifecycleStatus.FAILED, EngineStopReason.PLANNER_ERROR, lineage_error[0]
         if approved:
             pending = [item for item in decision.intents if item.id in blocked or item in held]
             while pending:
+                pending = drop_removed(pending)
                 ready = [item for item in pending if all(completed(dep) for dep in item.depends_on)]
                 if not ready:
                     break
@@ -2232,6 +2555,10 @@ class ExplorationEngine:
                     else:
                         skip(item, "input_unavailable")
                 outcome = schedule(tuple(executable))
+                if lineage_error:
+                    return (
+                        RunLifecycleStatus.FAILED, EngineStopReason.PLANNER_ERROR, lineage_error[0],
+                    )
                 if token.is_cancelled():
                     return RunLifecycleStatus.CANCELLED, EngineStopReason.CANCELLED, token.reason
                 if outcome and outcome.worker_failed:
@@ -2288,11 +2615,14 @@ class ExplorationEngine:
         stop_reason: EngineStopReason,
         deadline: Deadline | None = None,
         token: CancellationToken | None = None,
+        lineage: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         """Assess existing results with one metered, tool-free call.
 
         The planner may repeat a synthesis that was cut off at the output limit once, while a
         step remains; it reports that extra call through the sink and it is metered too."""
+        # Lineage mode: seal first (section 5.6), then the finalize input; {} in legacy mode.
+        lineage_kwargs = lineage() if lineage is not None else {}
         constraints = objective_spec.constraints
         rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
         finalize = getattr(self._planner, "finalize", None)
@@ -2316,6 +2646,7 @@ class ExplorationEngine:
                     remaining_steps=rem_steps - 1,
                     event_sink=sink,
                     run_id=run_id,
+                    **lineage_kwargs,
                 )
                 # Older custom finalizers may supply only text.
                 summary = result if isinstance(result, str) else getattr(result, "text", None)
@@ -2375,6 +2706,7 @@ class ExplorationEngine:
         state_lock: Lock,
         notify_state: Callable[[], None],
         deadline: Deadline,
+        lineage_blocks: Callable[[str], tuple[tuple[str, str], ...]] | None = None,
     ) -> _RoundOutcome:
         """Respect same-round prerequisites while reusing the ordinary worker executor."""
         pending = list(intents)
@@ -2383,21 +2715,14 @@ class ExplorationEngine:
         failure_detail = ""
 
         def clean(identifier: str) -> bool:
-            artifact = acc.worker_artifacts.get(identifier)
-            return bool(
-                artifact
-                and artifact.result.stop_reason is StopReason.COMPLETED
-                and artifact.result.final_text.strip()
-                and not artifact.result.error
-                and artifact.summary is not None
-                and artifact.summary.stop_reason is StopReason.COMPLETED
-                and not artifact.summary.error
-                and not artifact.summary.tool_error_count
-            )
+            return artifact_clean(acc.worker_artifacts.get(identifier))
+
+        def blocks(identifier: str) -> tuple[tuple[str, str], ...]:
+            return lineage_blocks(identifier) if lineage_blocks is not None else ()
 
         def skip(item: IntentTask, reason: str) -> None:
             acc.release_reservation(1, item.max_steps, item.max_tool_calls)
-            acc.skipped_intent_ids.append(item.id)
+            acc.note_skipped(item.id, round_index, reason)
             acc.add_incomplete(item.id, round_index, reason)
             emit(
                 EngineEventType.INTENT_SKIPPED,
@@ -2455,9 +2780,10 @@ class ExplorationEngine:
                     except (KeyError, OSError, ValueError):
                         skip(item, "input_unavailable")
                         continue
-                if item.depends_on or item.discovery_ids:
-                    prerequisite_outputs[item.id] = _prerequisite_outputs_for(
-                        item, acc, known_secrets=known_secrets
+                if item.depends_on or item.discovery_ids or blocks(item.id):
+                    prerequisite_outputs[item.id] = merge_prerequisites(
+                        _prerequisite_outputs_for(item, acc, known_secrets=known_secrets),
+                        blocks(item.id),
                     )
                 runnable.append(item)
             if not runnable:
@@ -2518,6 +2844,10 @@ class ExplorationEngine:
                 # Harness-stamped narrowing only (BOLA stages, XSS chains); otherwise empty,
                 # and the worker receives its profile's tools.
                 tools=item.tools,
+                **(
+                    {"prior_intent_refs": list(item.prior_intent_refs)}
+                    if item.prior_intent_refs else {}
+                ),
             )
 
         abort_remaining = Event()
@@ -2555,6 +2885,7 @@ class ExplorationEngine:
                         timed_out_ids.add(item.id)
                 return
 
+            acc.note_dispatched(item.id, item, round_index)
             with state_lock:
                 acc.active_intent_ids.add(item.id)
             notify_state()
@@ -2698,7 +3029,7 @@ class ExplorationEngine:
                     code, reason = "timeout", "time budget exhausted"
                 else:
                     code, reason = "skipped", "skipped after worker failure"
-                acc.skipped_intent_ids.append(item.id)
+                acc.note_skipped(item.id, round_index, code)
                 acc.add_incomplete(item.id, round_index, code, reason)
                 emit(
                     EngineEventType.INTENT_SKIPPED,
@@ -2724,6 +3055,7 @@ class ExplorationEngine:
                 acc.summaries[-1] = summary
             artifact = replace(artifact, summary=summary)
             acc.worker_artifacts[item.id] = artifact
+            acc.note_executed(item.id, len(acc.summaries) - 1, round_index)
             if made_progress:
                 round_progressed = True
             if summary.stop_reason is StopReason.TIMEOUT:
@@ -2801,6 +3133,101 @@ class ExplorationEngine:
             failure_detail=failure_detail,
             timed_out=timed_out,
         )
+
+
+def _lineage_fence_audit(
+    admission: RoundAdmission,
+    rejections: tuple[LineageRejection, ...],
+    fenced: tuple[tuple[int, GrantWithdrawal], ...],
+) -> dict[int, list[list[int]]]:
+    """Per rejection position: the `permission_fenced` rows of the fenced requests whose first
+    rejected owner, in decision order, is that rejection (else the first one emitted)."""
+    audit: dict[int, list[list[int]]] = {}
+    if not fenced or not rejections:
+        return audit
+    lineage = admission.lineage_removed()
+    by_id = {
+        admission.internal_id(rejection): position for position, rejection in enumerate(rejections)
+    }
+    for index, withdrawal in fenced:
+        owners = admission.owners.get(index, ())
+        first = next(
+            (identifier for identifier in admission.order
+             if identifier in owners and identifier in lineage),
+            None,
+        )
+        position = by_id.get(first, 0) if first is not None else 0
+        audit.setdefault(position, []).append([
+            admission.fence_positions[index], withdrawal.withdrawn_calls, withdrawal.used_calls,
+        ])
+    return audit
+
+
+def _emit_lineage_rejections(
+    acc: _RunAccumulator,
+    emit: Callable[..., EngineEvent],
+    admission: RoundAdmission | None,
+    round_index: int,
+    rejections: tuple[LineageRejection, ...],
+    fenced: tuple[tuple[int, GrantWithdrawal], ...] = (),
+    skipped: set[str] | None = None,
+) -> None:
+    """What a rejection produces at either gate (section 5.5): an INTENT_SKIPPED event with the
+    existing reason `input_unavailable`, an IncompleteWork with `prior_intent_ref:<first code>`
+    and a journal transition; the placeholder for an ID found excluded at G2."""
+    if admission is None:
+        return
+    audit = _lineage_fence_audit(admission, rejections, fenced)
+    for position, rejection in enumerate(rejections):
+        internal = admission.internal_id(rejection)
+        if internal in admission.suppressed:
+            acc.suppress_id(round_index, internal)
+        public = acc.note_skipped(internal, round_index, "input_unavailable")
+        if skipped is not None:
+            skipped.add(internal)
+        acc.add_incomplete(
+            public, round_index, "input_unavailable",
+            f"prior_intent_ref:{rejection.codes[0][1].value}",
+        )
+        emit(
+            EngineEventType.INTENT_SKIPPED,
+            round_index=round_index,
+            intent_id=public,
+            reason="input_unavailable",
+            **({"permission_fenced": audit[position]} if position in audit else {}),
+        )
+
+
+def _abort_lineage_round(
+    acc: _RunAccumulator,
+    emit: Callable[..., EngineEvent],
+    admission: RoundAdmission | None,
+    round_index: int,
+    fence: GrantFence | None,
+    skipped: set[str] | None = None,
+) -> None:
+    """A LineageFault at G1 or G2: every intent of the decision not yet dispatched (and not yet
+    skipped) is skipped with `input_unavailable`, and orphaned grants are fenced."""
+    if admission is None:
+        return
+    pending = set(acc.lineage_pending(round_index))
+    for identifier in admission.order:
+        if identifier in admission.dispatched or identifier not in pending:
+            continue
+        if skipped is not None:
+            if identifier in skipped:
+                continue
+            skipped.add(identifier)
+        public = acc.note_skipped(identifier, round_index, "input_unavailable")
+        acc.add_incomplete(public, round_index, "input_unavailable")
+        emit(
+            EngineEventType.INTENT_SKIPPED,
+            round_index=round_index,
+            intent_id=public,
+            reason="input_unavailable",
+        )
+    with suppress(Exception):
+        admission.fence_on_fault(fence)
 
 
 class _RoundOutcome:
