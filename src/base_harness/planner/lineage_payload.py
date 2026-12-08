@@ -160,6 +160,31 @@ LINEAGE_SEGMENT_KEYS: tuple[str, ...] = (
 )
 _SPLICE_AT = "prior_summaries"
 _REMOVED_LEGACY_KEYS = frozenset({"executed_intent_ids", "prior_summaries_guidance"})
+# Iteration 2 (design section 5 row 2): static per-run domain guidance the legacy payload places
+# after every volatile key. The splice moves the present ones, in this order, to just before the
+# lineage segment so they join the byte-stable prefix that ends in the append-only intent_ledger.
+_HOISTED_GUIDANCE_KEYS: tuple[str, ...] = (
+    "bola_guidance",
+    "xss_guidance",
+    "sqli_guidance",
+    "file_download_guidance",
+    "oracle_guidance",
+    "login_guidance",
+)
+# Iteration 2 (design section 5 rows 3-4): decide-payload folding of the long-run history.
+_FINDINGS_FULL_ROUNDS = 2
+_FINDING_FOLD_KEYS: tuple[str, ...] = (
+    "vulnerability_id", "id", "check", "verdict", "title", "target", "reason_code",
+    "assurance_tier", "status", "intent_id", "source_intent_id", "worker_run_id", "call_ids",
+    "evidence_ids",
+)
+_FINDINGS_FOLDED_KEY = "findings_folded"
+_DECISIONS_FULL = 3
+_DECISION_SUMMARY_CHARS = 300
+_DECISION_FOLD_MARK = "...[folded]"
+# A bracketed redaction marker (`[masked]`, `[redacted]`, ...) is at most this long, brackets
+# included, and holds no whitespace; the decision cut never lands inside one.
+_REDACTION_MARKER_MAX_CHARS = 32
 
 _DROP_KEYS: tuple[str, ...] = ("o4", "o3", "o1_latest", "o1_older", "o2")
 _RANK_DROP_KEY: Mapping[int, str] = {1: "o4", 2: "o3", 3: "o1_latest", 4: "o1_older", 5: "o2"}
@@ -618,7 +643,10 @@ def splice_lineage_segment(
 ) -> dict[str, Any]:
     """Section 6.1: `prior_summaries` is replaced at its position by the segment;
     `executed_intent_ids` and `prior_summaries_guidance` are removed; every other key keeps its
-    value (copied) and its position. The legacy payload is not mutated."""
+    value (copied) and its position. The legacy payload is not mutated.
+
+    Iteration 2 amendment: the present `_HOISTED_GUIDANCE_KEYS` move, in that order, from their
+    legacy tail position to immediately before `intent_lineage_guidance`."""
     if _SPLICE_AT not in legacy_payload:
         raise LineageContractError("the legacy payload has no prior_summaries key to replace")
     clash = sorted(set(LINEAGE_SEGMENT_KEYS) & set(legacy_payload))
@@ -629,8 +657,12 @@ def splice_lineage_segment(
     out: dict[str, Any] = {}
     for key, value in legacy_payload.items():
         if key == _SPLICE_AT:
+            # Iteration 2: the static guidance keys join the run-invariant prefix (I9).
+            for hoisted in _HOISTED_GUIDANCE_KEYS:
+                if hoisted in legacy_payload:
+                    out[hoisted] = copy.deepcopy(legacy_payload[hoisted])
             out.update(copy.deepcopy(dict(segment)))
-        elif key not in _REMOVED_LEGACY_KEYS:
+        elif key not in _REMOVED_LEGACY_KEYS and key not in _HOISTED_GUIDANCE_KEYS:
             out[key] = copy.deepcopy(value)
     return out
 
@@ -659,6 +691,189 @@ def _scrub_prior_decisions(
             if type(item) is str and item not in tombstoned
             and not exclusion.excluded_identifier(item)
         ]
+    return payload
+
+
+def _finding_owners(
+    legacy_payload: Mapping[str, Any],
+) -> tuple[dict[int, Mapping[str, Any]], frozenset[int]]:
+    """Top-level `findings` index -> the `prior_summaries` entry that reported it, and the
+    indices whose attribution is ambiguous.
+
+    `Finding` rows carry no intent ID, so the owner is the summary whose embedded `findings`
+    hold an identical row. The run state appends every occurrence (`engine/run_state.py`), so
+    when the summaries report a serialized row at most as often as it occurs at the top level,
+    the k-th report (in summary order, i.e. execution order) claims the k-th occurrence. When
+    they report it more often, which summary produced which occurrence is unknowable (a supplied
+    summary may mention a row its worker never emitted): every occurrence of that row is
+    ambiguous and must never be folded. A row no summary claims has no owner."""
+    findings = legacy_payload.get("findings")
+    summaries = legacy_payload.get(_SPLICE_AT)
+    if not isinstance(findings, list) or not isinstance(summaries, list):
+        return {}, frozenset()
+    occurrences: dict[str, list[int]] = {}
+    for index, finding in enumerate(findings):
+        if isinstance(finding, dict):
+            occurrences.setdefault(_dumps(finding), []).append(index)
+    reports: dict[str, list[Mapping[str, Any]]] = {}
+    for entry in summaries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("findings"), list):
+            continue
+        for embedded in entry["findings"]:
+            if isinstance(embedded, dict):
+                key = _dumps(embedded)
+                if key in occurrences:
+                    reports.setdefault(key, []).append(entry)
+    owners: dict[int, Mapping[str, Any]] = {}
+    ambiguous: set[int] = set()
+    for key, reporters in reports.items():
+        slots = occurrences[key]
+        if len(reporters) > len(slots):
+            ambiguous.update(slots)
+            continue
+        for slot, entry in zip(slots, reporters, strict=False):
+            owners[slot] = entry
+    return owners, frozenset(ambiguous)
+
+
+def _finding_round(
+    finding: Mapping[str, Any], owner: Mapping[str, Any] | None,
+    records: Sequence[IntentContextRecord],
+) -> int | None:
+    """The round of the snapshot record that produced `finding`, or None when unknown.
+
+    The intent comes from the row itself (`intent_id` / `source_intent_id`) or else from its
+    owning summary; the round always comes from `snapshot.records`, preferring the attempt of the
+    worker named by the row (or else by its owner) and otherwise the latest attempt of the
+    intent. A named worker that no record of the intent carries is a contradiction, not a
+    preference: the round is then unknown (None) rather than taken from another attempt.
+
+    The row and its owner are one attribution, never mixed: when both name an intent, or both
+    name a worker, and the two disagree, the row's source is contradicted and the round is
+    unknown (None), so the row stays full instead of borrowing the owner's intent while
+    ignoring the owner's conflicting worker (Astra Iter2 R2 P1)."""
+    row_intent = None
+    for key in ("intent_id", "source_intent_id"):
+        if type(finding.get(key)) is str:
+            row_intent = finding[key]
+            break
+    row_worker = finding.get("worker_run_id")
+    row_worker = row_worker if type(row_worker) is str else None
+    owner_intent = owner_worker = None
+    if owner is not None:
+        if type(owner.get("intent_id")) is str:
+            owner_intent = owner["intent_id"]
+        if type(owner.get("worker_run_id")) is str:
+            owner_worker = owner["worker_run_id"]
+    if row_intent is not None and owner_intent is not None and row_intent != owner_intent:
+        return None
+    if row_worker is not None and owner_worker is not None and row_worker != owner_worker:
+        return None
+    intent_id = row_intent if row_intent is not None else owner_intent
+    if intent_id is None:
+        return None
+    matches = [record for record in records if record.intent_id == intent_id]
+    worker = row_worker if row_worker is not None else owner_worker
+    if worker is not None:
+        matches = [record for record in matches if record.worker_run_id == worker]
+    return max((record.round_index for record in matches), default=None)
+
+
+def _fold_finding(finding: Mapping[str, Any]) -> dict[str, Any]:
+    folded = {key: copy.deepcopy(finding[key]) for key in _FINDING_FOLD_KEYS if key in finding}
+    evidence = finding.get("evidence")
+    if "call_ids" not in finding and isinstance(evidence, list):
+        call_ids = [
+            ref["call_id"] for ref in evidence
+            if isinstance(ref, Mapping) and type(ref.get("call_id")) is str and ref["call_id"]
+        ]
+        if call_ids:
+            # Placed where call_ids sits in the fold key order (after worker_run_id).
+            ordered = {}
+            for key in _FINDING_FOLD_KEYS:
+                if key == "call_ids":
+                    ordered[key] = call_ids
+                elif key in folded:
+                    ordered[key] = folded[key]
+            folded = ordered
+    return folded
+
+
+def _fold_findings(
+    payload: dict[str, Any], legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,
+) -> dict[str, Any]:
+    """Iteration 2 (design section 5 row 3), decide payload only.
+
+    Kept full: every FAIL row, every row whose producing record is from the last two rounds
+    (`round >= planning_round - 2`), every row whose attribution is ambiguous (more reporting
+    summaries than occurrences) and every row whose record cannot be found. Older PASS and
+    REVIEW rows keep only `_FINDING_FOLD_KEYS` plus `call_ids` from their evidence, and
+    `findings_folded` (placed right after `findings`) counts them; nothing is emitted when no
+    row folds, so early-round payloads keep their bytes."""
+    findings = payload.get("findings")
+    planning_round = round_input.round_index
+    if not isinstance(findings, list) or planning_round <= 1 or _FINDINGS_FOLDED_KEY in payload:
+        return payload
+    owners, ambiguous = _finding_owners(legacy_payload)
+    records = round_input.snapshot.records
+    threshold = planning_round - _FINDINGS_FULL_ROUNDS
+    folded_count = 0
+    out_rows: list[Any] = []
+    for index, finding in enumerate(findings):
+        if not isinstance(finding, dict) or finding.get("verdict") == "FAIL" or index in ambiguous:
+            out_rows.append(finding)
+            continue
+        round_index = _finding_round(finding, owners.get(index), records)
+        if round_index is None or round_index >= threshold:
+            out_rows.append(finding)
+            continue
+        out_rows.append(_fold_finding(finding))
+        folded_count += 1
+    if not folded_count:
+        return payload
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        out[key] = out_rows if key == "findings" else value
+        if key == "findings":
+            out[_FINDINGS_FOLDED_KEY] = folded_count
+    return out
+
+
+def _marker_safe_cut(text: str, limit: int) -> int:
+    """`limit`, or the start of a bracketed redaction marker that straddles it.
+
+    A marker straddles the cut when a `[` opens before `limit` with no `]` before `limit`, its
+    `]` comes at or after `limit`, the whole marker is at most `_REDACTION_MARKER_MAX_CHARS`
+    long and holds no whitespace or nested `[`. Cutting there would leave a broken `[ma`
+    fragment in place of a recognizable `[masked]`, so the cut backs up to before the `[`."""
+    start = text.rfind("[", max(0, limit - _REDACTION_MARKER_MAX_CHARS + 1), limit)
+    if start < 0 or "]" in text[start:limit]:
+        return limit
+    end = text.find("]", limit, start + _REDACTION_MARKER_MAX_CHARS)
+    if end < 0:
+        return limit
+    body = text[start + 1:end]
+    if "[" in body or any(char.isspace() for char in body):
+        return limit
+    return start
+
+
+def _fold_prior_decisions(payload: dict[str, Any]) -> dict[str, Any]:
+    """Iteration 2 (design section 5 row 4), decide payload only: the last three decisions keep
+    their full `summary`; an older summary longer than 300 characters keeps its first 300 and
+    the `...[folded]` mark (fewer when the 300th character falls inside a redaction marker,
+    which is then dropped whole rather than split). Every other field, scrubbed `intent_ids`
+    included, is untouched."""
+    decisions = payload.get("prior_decisions")
+    if not isinstance(decisions, list):
+        return payload
+    for decision in decisions[:-_DECISIONS_FULL] if len(decisions) > _DECISIONS_FULL else ():
+        if not isinstance(decision, dict):
+            continue
+        summary = decision.get("summary")
+        if isinstance(summary, str) and len(summary) > _DECISION_SUMMARY_CHARS:
+            cut = _marker_safe_cut(summary, _DECISION_SUMMARY_CHARS)
+            decision["summary"] = summary[:cut] + _DECISION_FOLD_MARK
     return payload
 
 
@@ -694,7 +909,13 @@ class LineagePayloadBuilder:
         )
         segment = _segment(verified, open_required_work, decide=decide,
                            guidance=self.guidance_text)
-        return _scrub_prior_decisions(splice_lineage_segment(legacy_payload, segment), verified)
+        payload = _scrub_prior_decisions(splice_lineage_segment(legacy_payload, segment), verified)
+        if not decide:
+            # The one-shot finalize synthesis gains nothing from a stable prefix and reads the
+            # full findings; only the guidance hoist of the splice applies to it.
+            return payload
+        payload = _fold_prior_decisions(payload)
+        return _fold_findings(payload, legacy_payload, verified)
 
     def decide_payload(
         self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,

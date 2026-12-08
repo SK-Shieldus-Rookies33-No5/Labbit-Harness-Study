@@ -1396,6 +1396,11 @@ _DIGEST_DROP = {
 _DIGEST_ID_LISTS = ("transaction_ids", "evidence_ids", "evidence_call_ids", "observed_js_captures")
 _DIGEST_COUNTED_LISTS = ("bola_read_verifications", "bola_post_verifications")
 _FINDING_OWNER_KEYS = ("intent_id", "worker_run_id", "round_index")
+# Identity, provenance and assurance keys of a lineage folded row (Iteration 2). The legacy
+# `Finding` projection has none of them, so copying them when present leaves legacy rows as-is.
+_FINDING_PROVENANCE_KEYS = (
+    "vulnerability_id", "id", "source_intent_id", "assurance_tier", "evidence_ids",
+)
 _FINDING_KEPT = ("check", "verdict", "reason_code", "title", "target", "collection")
 _FINDING_TEXT_CAPS = {"title": 160, "target": 300}
 _FINDING_DETAIL_ITEMS = 3
@@ -1510,7 +1515,7 @@ def _compact_finding(finding: dict[str, Any], *, recent: bool) -> dict[str, Any]
         compact["collection"] = _truncate_text(collection, _FINDING_COLLECTION_CHARS)
     elif collection is not None and len(_json_text(collection)) > _FINDING_COLLECTION_CHARS:
         compact["collection"] = _truncate_text(_json_text(collection), _FINDING_COLLECTION_CHARS)
-    for key in _FINDING_OWNER_KEYS:
+    for key in (*_FINDING_OWNER_KEYS, *_FINDING_PROVENANCE_KEYS):
         if key in finding:
             compact[key] = finding[key]
     evidence = finding.get("evidence")
@@ -1524,6 +1529,12 @@ def _compact_finding(finding: dict[str, Any], *, recent: bool) -> dict[str, Any]
         compact["evidence"] = refs[:_FINDING_EVIDENCE_LIMIT]
         if len(refs) > _FINDING_EVIDENCE_LIMIT:
             compact["evidence_omitted_count"] = len(refs) - _FINDING_EVIDENCE_LIMIT
+    elif isinstance(finding.get("call_ids"), list):
+        # A lineage folded row (Iteration 2) carries its evidence as call_ids only; legacy rows
+        # never have the key, so their compaction is unchanged.
+        compact["call_ids"] = finding["call_ids"][:_FINDING_EVIDENCE_LIMIT]
+        if len(finding["call_ids"]) > _FINDING_EVIDENCE_LIMIT:
+            compact["evidence_omitted_count"] = len(finding["call_ids"]) - _FINDING_EVIDENCE_LIMIT
     if type(finding.get("evidence_omitted_count")) is int:
         compact["evidence_omitted_count"] = (
             compact.get("evidence_omitted_count", 0) + finding["evidence_omitted_count"]

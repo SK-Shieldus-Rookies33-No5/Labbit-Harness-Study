@@ -241,6 +241,24 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# Iteration 2 amendment of section 6.1 (mythos design section 5 row 2), written out by hand: these
+# legacy keys, when present, move in this order to immediately before the nine-key segment.
+ITER2_HOISTED = ("bola_guidance", "xss_guidance", "sqli_guidance", "file_download_guidance",
+                 "oracle_guidance", "login_guidance")
+
+
+def _iter2_hoist(expected_user: str) -> str:
+    """The recorded Wave 1 `expected_user` (pre-Iteration-2 key order) with the hoist applied."""
+    recorded = json.loads(expected_user)
+    out: dict[str, Any] = {}
+    for key, value in recorded.items():
+        if key == "intent_lineage_guidance":
+            out.update({k: recorded[k] for k in ITER2_HOISTED if k in recorded})
+        if key not in ITER2_HOISTED:
+            out[key] = value
+    return dumps(out)
+
+
 @pytest.mark.parametrize("name", sorted(SPLICED))
 def test_b2_spliced_user_message_equals_the_fixture_byte_for_byte(name):
     fixture = fx.load_fixture(name)
@@ -249,7 +267,8 @@ def test_b2_spliced_user_message_equals_the_fixture_byte_for_byte(name):
     before = copy.deepcopy(legacy)
     payload = build(case.pop("records"), case.pop("for_round"), legacy=legacy, **case)
     assert legacy == before                                       # never mutated
-    assert dumps(payload) == fixture["expected_user"]
+    # Iteration 2: the recorded bytes with the guidance hoist applied (was: == expected_user).
+    assert dumps(payload) == _iter2_hoist(fixture["expected_user"])
     line = dumps(segment_of(payload))
     assert line == fixture["segment"]
     assert _sha(line) == fixture["segment_sha256"]
@@ -261,16 +280,22 @@ def test_b2_spliced_user_message_equals_the_fixture_byte_for_byte(name):
         assert gone not in payload
     kept = [k for k in legacy if k not in ("prior_summaries", "executed_intent_ids",
                                             "prior_summaries_guidance")]
-    assert [k for k in payload if k not in LINEAGE_SEGMENT_KEYS] == kept
+    # Iteration 2: the present ITER2_HOISTED keys leave their legacy position and sit, in that
+    # order, right before the segment; every other kept key keeps its relative order.
+    hoisted = [k for k in ITER2_HOISTED if k in legacy]
+    at = list(legacy).index("prior_summaries")
+    head = [k for k in kept[:at] if k not in hoisted]
+    tail = [k for k in kept[at:] if k not in hoisted]
+    assert [k for k in payload if k not in LINEAGE_SEGMENT_KEYS] == head + hoisted + tail
     for key in kept:
         assert payload[key] == legacy[key], key
     if "findings" in legacy:
         assert payload["findings"] == legacy["findings"]
         assert payload["incomplete_work"] == legacy["incomplete_work"]
-    # The segment sits exactly where prior_summaries was.
+    # The segment sits exactly where prior_summaries was, after the hoisted guidance.
     keys = list(payload)
-    at = list(legacy).index("prior_summaries")
-    assert keys[at: at + 9] == list(LINEAGE_SEGMENT_KEYS)
+    assert keys[at: at + len(hoisted)] == hoisted
+    assert keys[at + len(hoisted): at + len(hoisted) + 9] == list(LINEAGE_SEGMENT_KEYS)
 
 
 @pytest.mark.parametrize("name", sorted(SEGMENT_ONLY))
