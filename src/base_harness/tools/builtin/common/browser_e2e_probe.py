@@ -10,14 +10,20 @@ from typing import Any
 from urllib.parse import urldefrag, urlsplit
 
 from base_harness.config import CredentialReference, PolicyConfig
-from base_harness.policy.guard import DefaultPolicyGuard
+from base_harness.protocols import PolicyGuard
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_e2e_discover import BrowserE2ECatalog
 from .browser_permissions import (
+    contains_secret_form,
+    forward_without_redirect,
     grant_scoped_loopback_access,
+    guard_check,
+    read_request_spec,
     route_companion_status,
+    sanitize_metadata,
+    sanitize_url_metadata,
     valid_companion_status_url,
 )
 from .credential_refs import (
@@ -44,7 +50,7 @@ from .e2e_verdict import (
 
 def browser_e2e_probe_tool(
     policy: PolicyConfig,
-    guard: DefaultPolicyGuard,
+    guard: PolicyGuard,
     store: TransactionStore,
     credentials: Mapping[str, CredentialReference],
     catalog: BrowserE2ECatalog,
@@ -71,8 +77,10 @@ def browser_e2e_probe_tool(
                 raise E2EPreparationError("candidate", "candidate not found for account")
             urls = [args["login_page_url"], args["login_url"], candidate["page_url"]]
             urls.extend(args.get("resource_urls", []))
+            # Allowlist entries are query-free paths; a listed resource may still load
+            # with a query (cache busting), as in browser_e2e_flow. Each GET is guarded.
             if any(
-                _origin(url) != origin or urlsplit(url).query
+                _origin(url) != origin or urlsplit(url).query or urlsplit(url).fragment
                 or policy.url_scope_error("url", url) is not None
                 for url in urls
             ) or not valid_companion_status_url(
@@ -95,10 +103,13 @@ def browser_e2e_probe_tool(
                         urldefrag(candidate["page_url"]).url,
                         *args.get("resource_urls", [])}
         observed: dict[str, Any] = {"phase": "login", "login_posts": 0, "requests": 0,
-                                    "action_posts": 0}
+                                    "action_posts": [], "redirects_blocked": 0}
         field_inputs: list[FieldInput] = []
         ignored: set[str] = set()
-        deadline = time.monotonic() + min(context.timeout_s or 90, 90)
+        # Finish (and close the browser) before the executor's own timeout fires.
+        budget_s = min(context.timeout_s or 90, 90)
+        deadline = time.monotonic() + max(1.0, budget_s - 2)
+        secrets = [resolved.password]
 
         def remaining_ms() -> int:
             remaining = int((deadline - time.monotonic()) * 1000)
@@ -106,54 +117,69 @@ def browser_e2e_probe_tool(
                 raise E2EPreparationError("deadline", "probe timed out")
             return min(remaining, 10000)
 
+        def in_scope(url: str) -> bool:
+            try:
+                return _origin(url) == origin and policy.url_scope_error("url", url) is None
+            except (E2EPreparationError, TypeError, ValueError):
+                return False
+
+        def listed_get(url: str) -> bool:
+            try:
+                bare = urlsplit(url)._replace(query="", fragment="").geturl()
+            except ValueError:
+                return False
+            return in_scope(url) and bare in allowed_gets
+
+        def read_allowed(url: str) -> bool:
+            decision = guard_check(
+                guard, read_request_spec(), {"method": "GET", "url": url}, context.run_id,
+            )
+            if not decision.allowed:
+                observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
+            return decision.allowed
+
+        def redirect_hop_allowed(url: str) -> bool:
+            observed["requests"] += 1
+            return observed["requests"] <= 100 and listed_get(url) and read_allowed(url)
+
         def route_request(route: Any) -> None:
             request = route.request
             observed["requests"] += 1
             method, url = request.method, request.url
+            if observed["requests"] > 100:
+                route.abort()
+                return
             if route_companion_status(
                 route, args.get("companion_status_url", ""), policy, guard,
                 context.run_id,
             ):
                 return
-            try:
-                in_scope = _origin(url) == origin and policy.url_scope_error("url", url) is None
-            except (E2EPreparationError, TypeError, ValueError):
-                in_scope = False
-            if observed["requests"] > 100 or not in_scope:
+            scoped = in_scope(url)
+            if not scoped:
                 route.abort()
-            elif method == "GET" and url in allowed_gets:
-                read_spec = ToolSpec(
-                    name="http_request", description="", parameters={},
-                    handler=lambda _args, _context: ToolOutput(""),
-                    url_params=("url",),
-                )
-                decision = guard.check(read_spec, {"method": "GET", "url": url},
-                                       worker_run_id=context.run_id)
-                if decision.allowed:
-                    route.continue_()
+            elif method == "GET" and listed_get(url):
+                if read_allowed(url):
+                    if forward_without_redirect(route, redirect_hop_allowed) != "delivered":
+                        observed["redirects_blocked"] += 1
                 else:
-                    observed["blocked_get_count"] = observed.get(
-                        "blocked_get_count", 0,
-                    ) + 1
                     route.abort()
             elif method == "POST" and url == args["login_url"]:
                 observed["login_posts"] += 1
                 if observed["phase"] == "login" and observed["login_posts"] == 1:
-                    route.continue_()
+                    if forward_without_redirect(route, lambda _url: False) != "delivered":
+                        observed["redirects_blocked"] += 1
                 else:
                     route.abort()
             elif method == "POST":
-                if observed["phase"] == "probe":
-                    observed["action_posts"] += 1
-                    if observed["action_posts"] == 1 and in_scope:
-                        observed["target_url"] = url
-                        body, decode_ok = read_request_body_bytes(request)
-                        observed["body"] = body
-                        observed["decode_ok"] = decode_ok
-                        observed["content_type"] = request.headers.get("content-type", "")
-                        observed["content_encoding"] = request.headers.get(
-                            "content-encoding", ""
-                        )
+                if observed["phase"] == "probe" and len(observed["action_posts"]) < 10:
+                    # Every action POST is aborted; all are kept so that a heartbeat or a
+                    # preliminary step POST is never mistaken for the action transport.
+                    body, decode_ok = read_request_body_bytes(request)
+                    observed["action_posts"].append({
+                        "url": url, "body": body, "decode_ok": decode_ok,
+                        "content_type": request.headers.get("content-type", ""),
+                        "content_encoding": request.headers.get("content-encoding", ""),
+                    })
                 route.abort()
             else:
                 if method == "GET":
@@ -239,6 +265,7 @@ def browser_e2e_probe_tool(
                         sensitive = "value_env" in field or bool(field.get("sensitive"))
                         if sensitive:
                             store.register_run_secrets(context.run_id, value)
+                            secrets.append(value)
                         dom_name, dom_id = read_locator_dom_attrs(page, field["selector"])
                         field_inputs.append(FieldInput(
                             selector=field["selector"], value=value, sensitive=sensitive,
@@ -256,12 +283,17 @@ def browser_e2e_probe_tool(
                         and request.url != args["login_url"], timeout=remaining_ms(),
                     ):
                         visible_unique(submit_selector).click(timeout=remaining_ms())
-                    page.wait_for_timeout(100)
+                    # Settle window: collect every POST the click produced, not the first.
+                    page.wait_for_timeout(min(800, max(0, remaining_ms() - 1000)))
                 finally:
                     browser.close()
         except E2EPreparationError as exc:
             return ToolOutput(f"Browser E2E probe failed at {exc.stage}", is_error=True)
         except Exception as exc:
+            unlisted_reads = sorted(
+                sanitize_metadata(path, secrets, limit=80)
+                for path in observed.get("blocked_unlisted_get_paths", set())
+            )
             return ToolOutput(
                 f"Browser E2E probe failed at {observed.get('step', 'unknown')}: "
                 f"{type(exc).__name__} "
@@ -270,23 +302,31 @@ def browser_e2e_probe_tool(
                 f"login_posts={observed['login_posts']}, "
                 f"login_status={observed.get('login_response_status', 0)}, "
                 f"login_response_method={observed.get('login_response_method', '')}, "
-                f"unlisted_reads={sorted(observed.get('blocked_unlisted_get_paths', set()))}, "
+                f"unlisted_reads={unlisted_reads}, "
                 f"login_failed={observed.get('login_request_failed', False)})",
                               is_error=True)
 
-        target_url = observed.get("target_url", "")
-        if observed["action_posts"] != 1 or not target_url or urlsplit(target_url).query:
+        posts = observed["action_posts"]
+        distinct_urls = {item["url"] for item in posts}
+        target_url = posts[0]["url"] if len(posts) == 1 else ""
+        if len(posts) != 1 or not target_url or urlsplit(target_url).query:
             return ToolOutput(json.dumps({
                 "candidate_id": args["candidate_id"], "transport_verified": False,
-                "action_post_count": observed["action_posts"],
-                "blocker": "no_unique_same_origin_query_free_post",
+                "target_sent": False,
+                "action_post_count": len(posts),
+                "distinct_post_url_count": len(distinct_urls),
+                "blocker": (
+                    "multiple_action_posts" if len(posts) > 1
+                    else "no_unique_same_origin_query_free_post"
+                ),
             }))
-        body = observed.get("body")
+        captured = posts[0]
+        body = captured["body"]
         verdict = evaluate_e2e_verdict(
             url=target_url, fields=field_inputs, body_bytes=body,
-            decode_ok=observed.get("decode_ok", False),
-            content_type=observed.get("content_type", ""),
-            content_encoding=observed.get("content_encoding", ""),
+            decode_ok=captured["decode_ok"],
+            content_type=captured["content_type"],
+            content_encoding=captured["content_encoding"],
             ignored_values=ignored,
         )
         try:
@@ -314,23 +354,33 @@ def browser_e2e_probe_tool(
                 return [path for item in value[:5]
                         for path in body_field_paths(item, prefix)]
             return [prefix] if prefix else []
+        sensitive_values = [field.value for field in field_inputs if field.sensitive]
         sensitive_plaintext_present = any(
-            field.sensitive and field.value.encode() in body
-            for field in field_inputs
+            field.value.encode() in body for field in field_inputs if field.sensitive
         ) if body else False
-        catalog.record_probe(run_id, args["candidate_id"], target_url)
+        sensitive_encoded_present = contains_secret_form(body, sensitive_values)
+        public_paths = []
+        for path in body_field_paths(parsed_body)[:20]:
+            # Key names come from the page; drop any that carry a typed secret.
+            cleaned = sanitize_metadata(path, [*secrets, *sensitive_values], limit=120)
+            public_paths.append(cleaned)
+        catalog.record_probe(
+            run_id, args["candidate_id"], target_url, secrets=[*secrets, *sensitive_values],
+        )
         return ToolOutput(json.dumps({
             "candidate_id": args["candidate_id"],
-            "observed_target_url": target_url,
+            "observed_target_url": sanitize_url_metadata(target_url, secrets),
             "transport_verified": True,
             "target_sent": False,
             "request_sha256": hashlib.sha256(body).hexdigest() if body else "",
-            "body_withheld": verdict.body_withheld,
+            "body_withheld": verdict.body_withheld or sensitive_encoded_present,
             "ciphertext_field_present": any(
                 "ciphertext" in name or "encrypted" in name for name in body_names
             ),
-            "body_field_paths": body_field_paths(parsed_body)[:20],
+            "body_field_paths": public_paths,
             "sensitive_plaintext_present": sensitive_plaintext_present,
+            "sensitive_encoded_present": sensitive_encoded_present,
+            "redirects_blocked": observed["redirects_blocked"],
             "field_verdicts": [item.to_dict() for item in verdict.fields],
         }))
 

@@ -227,6 +227,8 @@ from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.traffic.search import search_traffic_page
 from base_harness.traffic.store import TrafficSchemaError
 from base_harness.types import (
+    BROWSER_E2E_PERMISSION_TOOLS,
+    BROWSER_E2E_URL_PARAMS,
     MUTATING_PERMISSION_TOOLS,
     REVIEW_PROFILE_ID,
     REVIEW_TOOL_NAMES,
@@ -2504,6 +2506,9 @@ class Harness:
                     "xss_send_planned_post",
                     "xss_browser_probe_post",
                     "browser_login",
+                    "browser_e2e_flow",
+                    "browser_e2e_discover",
+                    "browser_e2e_probe",
                     "xss_browser_cookie_login",
                     "xss_send_png_attachment",
                     "bola_send_normal_post_preview",
@@ -2525,6 +2530,7 @@ class Harness:
                         "xss_browser_probe_post", "xss_send_marker_post",
                         "xss_send_planned_post",
                         "xss_send_png_attachment",
+                        *BROWSER_E2E_PERMISSION_TOOLS,
                     }
                     and request["method"] != "POST"
                 ):
@@ -2535,7 +2541,15 @@ class Harness:
                     and request["max_calls"] != 1
                 ):
                     raise PermissionRequestDenied("xss_post_requires_single_request", index)
-                if tool.url_params != ("url",):
+                # Browser E2E tools also carry page/login URLs. The approval binds `url` (the
+                # exact POST the guard checks); every declared URL parameter must be one the
+                # tool scope-checks itself, so an unknown URL parameter is never left unbound.
+                if tool.url_params != ("url",) and not (
+                    request["tool"] in BROWSER_E2E_PERMISSION_TOOLS
+                    and tool.url_params[:1] == ("url",)
+                    and len(set(tool.url_params)) == len(tool.url_params)
+                    and set(tool.url_params) <= BROWSER_E2E_URL_PARAMS[request["tool"]]
+                ):
                     raise PermissionRequestDenied("unsupported_url_parameters", index)
                 try:
                     parsed = urlsplit(raw_url)
@@ -2562,9 +2576,10 @@ class Harness:
                     or request["max_calls"] != 1
                 ):
                     raise PermissionRequestDenied("method_not_allowed", index)
-                if request["tool"] == "bola_send_normal_post_preview" and (
-                    "*" in parsed.path or "*" in parsed.query
-                ):
+                if (
+                    request["tool"] == "bola_send_normal_post_preview"
+                    or request["tool"] in BROWSER_E2E_PERMISSION_TOOLS
+                ) and ("*" in parsed.path or "*" in parsed.query):
                     raise PermissionRequestDenied("invalid_url", index)
                 if exact_query_post and ("*" in parsed.path or "*" in parsed.query):
                     raise PermissionRequestDenied("invalid_url", index)

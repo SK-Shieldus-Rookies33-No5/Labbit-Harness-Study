@@ -9,7 +9,6 @@ import httpx
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
-from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import OracleAuthorize, PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
@@ -208,7 +207,7 @@ def default_tools(
     file_download_case: TraversalCase | None = None,
     file_download_profile: TraversalProfile | None = None,
     browser_login_policy: PolicyConfig | None = None,
-    browser_e2e_guard: DefaultPolicyGuard | None = None,
+    browser_e2e_guard: PolicyGuard | None = None,
     browser_login_local_signer_status: bool = False,
     xss_network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,

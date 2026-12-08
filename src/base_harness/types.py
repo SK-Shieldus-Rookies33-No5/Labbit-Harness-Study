@@ -45,6 +45,23 @@ PERMISSION_REQUEST_TOOLS: frozenset[str] = frozenset({
     "xss_browser_cookie_login",
     "xss_send_png_attachment",
 })
+# Browser E2E tools: a grant is POST-only and binds the exact `url` (no wildcard, no
+# prefix); their other URL parameters (login/page URLs) are scope-checked by the tool.
+BROWSER_E2E_PERMISSION_TOOLS: frozenset[str] = frozenset({
+    "browser_e2e_flow", "browser_e2e_discover", "browser_e2e_probe",
+})
+# Every URL parameter each browser E2E tool may declare; the tool scope-checks all of them.
+BROWSER_E2E_URL_PARAMS: dict[str, frozenset[str]] = {
+    "browser_e2e_flow": frozenset({
+        "url", "login_url", "login_page_url", "action_page_url", "companion_status_url",
+    }),
+    "browser_e2e_discover": frozenset({
+        "url", "login_url", "login_page_url", "companion_status_url",
+    }),
+    "browser_e2e_probe": frozenset({
+        "url", "login_url", "login_page_url", "companion_status_url",
+    }),
+}
 # Tools whose calls the policy guard matches against interactive HTTP permissions.
 INTERACTIVE_HTTP_GUARD_TOOLS: frozenset[str] = PERMISSION_REQUEST_TOOLS - {
     "browser_login", "xss_browser_cookie_login",

@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from base_harness.config import Approval
-from base_harness.types import PolicyDecision, ToolSpec
+from base_harness.types import BROWSER_E2E_PERMISSION_TOOLS, PolicyDecision, ToolSpec
 
 RULE = "approval"
 
@@ -64,7 +64,7 @@ def interactive_permission_url_matches(
 
     An http_request GET approval covers its scheme, host and path; the query may vary.
     """
-    if tool_name == "bola_send_normal_post_preview":
+    if tool_name == "bola_send_normal_post_preview" or tool_name in BROWSER_E2E_PERMISSION_TOOLS:
         return exact_post_preview_url_matches(approval.url, actual_url)
     if tool_name == "http_send" and urlsplit(actual_url).query:
         return (
@@ -112,6 +112,7 @@ class ApprovalLedger:
                 and (
                     exact_post_preview_url_matches(item.url, url)
                     if is_exact_query_post_approval(item)
+                    or tool in BROWSER_E2E_PERMISSION_TOOLS
                     else approval_url_matches(item.url, url)
                 )
                 and (not item.expires_at or datetime.fromisoformat(item.expires_at) > now)
@@ -152,6 +153,9 @@ class ApprovalLedger:
                 exact_post_preview_url_matches(a.url, raw_url)
                 if (
                     spec.name == "bola_send_normal_post_preview"
+                    # Browser E2E grants bind the exact approved URL: no wildcard, no
+                    # prefix and no query/port normalisation slack.
+                    or spec.name in BROWSER_E2E_PERMISSION_TOOLS
                     or (spec.name == "http_proxy" and a.approval_ref.startswith("BOLA-POST-"))
                     or is_exact_query_post_approval(a)
                 )

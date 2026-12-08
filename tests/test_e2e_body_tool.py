@@ -9,6 +9,7 @@ import json
 import sys
 import threading
 import types
+from urllib.parse import quote
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -19,6 +20,7 @@ from base_harness.tools.builtin.common.e2e_body import (
     _field_value,
     prepare_e2e_body_tool,
 )
+from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
 
 ORIGIN = "https://bank.test"
@@ -151,6 +153,7 @@ def _fake_playwright(
             pass
 
     page = Page()
+    state["page"] = page
 
     class BrowserContext:
         def grant_permissions(self, permissions, *, origin):
@@ -219,11 +222,14 @@ def test_authenticated_prepare_uses_verified_spa_session_without_exposing_token(
             assert (run_id, origin, account_id) == ("run", ORIGIN, "test1")
             return ("ctx-1", "session", "accessToken", "00000000-0000-0000-0000-000000000001")
 
+        def usable_for(self, context_id, *, run_id, origin):
+            return (context_id, run_id, origin) == ("ctx-1", "run", ORIGIN)
+
         def inject(self, context_id, url, headers):
             assert (context_id, url, headers) == ("ctx-1", ORIGIN + "/login", {})
             return {"Authorization": "Bearer verified-token-value"}
 
-    output = prepare_e2e_body_tool(POLICY, auth_store=AuthStore()).handler(
+    output = prepare_e2e_body_tool(POLICY, TransactionStore(), auth_store=AuthStore()).handler(
         {"mode": "prepare", "page_url": ORIGIN + "/login", "account_id": "test1",
          "request_url": POST, "fields": [
              {"selector": "#user", "value": "test1"},
@@ -239,6 +245,193 @@ def test_authenticated_prepare_uses_verified_spa_session_without_exposing_token(
     assert "verified-token-value" in state["init_scripts"][0]
     assert state["dispatch"]("GET", ORIGIN + "/unlisted") == "aborted"
     assert state["dispatch"]("GET", ORIGIN + "/login") == "continued"
+
+
+class _SpaStore:
+    """A published account context; `bound_run` is the planner run it belongs to."""
+
+    def __init__(self, bound_run="run"):
+        self.bound_run = bound_run
+        self.injected = 0
+
+    def acquire_spa_session(self, run_id, origin, account_id):
+        return ("ctx-1", "session", "accessToken", "00000000-0000-0000-0000-000000000001")
+
+    def usable_for(self, context_id, *, run_id, origin):
+        return run_id == self.bound_run and origin == ORIGIN
+
+    def inject(self, context_id, url, headers):
+        self.injected += 1
+        return {"Authorization": "Bearer verified-token-value"}
+
+
+def _spa_prepare_args():
+    return {"mode": "prepare", "page_url": ORIGIN + "/login", "account_id": "test1",
+            "request_url": POST, "fields": [
+                {"selector": "#user", "value": "test1"},
+                {"selector": "#password", "value_env": "HARNESS_E2E_DEMO_PASSWORD"},
+            ], "submit_selector": "#submit"}
+
+
+@pytest.mark.parametrize("encoded", [
+    base64.b64encode(b"verified-token-value").decode(),
+    base64.urlsafe_b64encode(b"verified-token-value").decode().rstrip("="),
+    b"verified-token-value".hex(),
+    "verified%2Dtoken%2Dvalue",
+    "Bearer%20verified-token-value",
+])
+def test_authenticated_prepare_withholds_encoded_bearer_forms(monkeypatch, encoded):
+    # Regression (PR #22 review): only the literal token bytes were checked before.
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    state = _fake_playwright(monkeypatch, custom_post_body=json.dumps({
+        "username": "test1",
+        "encryptedPassword": hashlib.sha256(b"private-value-xyz").hexdigest(),
+        "extra": encoded,
+    }))
+    output = prepare_e2e_body_tool(POLICY, TransactionStore(), auth_store=_SpaStore()).handler(
+        _spa_prepare_args(), CONTEXT,
+    )
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+    assert encoded not in output.content
+    assert state["init_scripts"]  # the session was restored; only the body is withheld
+
+
+def _nested(token: str) -> dict[str, str]:
+    escaped = "".join(f"\\u{ord(ch):04x}" if ch == "-" else ch for ch in token)
+    inner_json = '{"auth":"' + escaped + '"}'
+    return {
+        "base64_json": base64.b64encode(json.dumps({"t": token}).encode()).decode(),
+        "urlsafe_base64_of_percent": base64.urlsafe_b64encode(
+            quote(token, safe="").encode(),
+        ).decode().rstrip("="),
+        "percent_encoded_json_escape": quote(inner_json, safe=""),
+        "json_string_holding_json": json.dumps(inner_json),
+        "base64_of_base64": base64.b64encode(
+            base64.b64encode(token.encode()),
+        ).decode(),
+    }
+
+
+@pytest.mark.parametrize("form", sorted(_nested("verified-token-value")))
+def test_authenticated_prepare_withholds_token_nested_in_encoded_values(monkeypatch, form):
+    # Regression (Astra round 2): a Bearer token inside an encoded structured value
+    # (base64 of JSON, percent-encoded JSON with \u escapes, ...) was not detected.
+    encoded = _nested("verified-token-value")[form]
+    assert "verified-token-value" not in encoded
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    _fake_playwright(monkeypatch, custom_post_body=json.dumps({
+        "username": "test1",
+        "encryptedPassword": hashlib.sha256(b"private-value-xyz").hexdigest(),
+        "extra": encoded,
+    }))
+    output = prepare_e2e_body_tool(POLICY, TransactionStore(), auth_store=_SpaStore()).handler(
+        _spa_prepare_args(), CONTEXT,
+    )
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+
+
+def _layered(token: str, layers: int) -> str:
+    value = token
+    for index in range(layers):
+        value = (
+            base64.b64encode(value.encode()).decode() if index % 2 == 0
+            else quote(json.dumps({"v": value}), safe="")
+        )
+    return value
+
+
+@pytest.mark.parametrize("layers", [5, 7, 9])
+def test_authenticated_prepare_fails_closed_beyond_decode_depth(monkeypatch, layers):
+    # Regression (Astra round 3): at the 4-round decode limit the check returned False
+    # although decoded values were still unexplored. One round can peel several layers,
+    # so 5 layers are still decoded in full; 7 and 9 exceed the limit and must fail closed.
+    encoded = _layered("verified-token-value", layers)
+    assert "verified-token-value" not in encoded
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    _fake_playwright(monkeypatch, custom_post_body=json.dumps({
+        "username": "test1",
+        "encryptedPassword": hashlib.sha256(b"private-value-xyz").hexdigest(),
+        "extra": encoded,
+    }))
+    output = prepare_e2e_body_tool(POLICY, TransactionStore(), auth_store=_SpaStore()).handler(
+        _spa_prepare_args(), CONTEXT,
+    )
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert "body" not in result
+
+
+def test_decode_depth_limit_still_releases_plain_nested_values():
+    # Paired accept case: deep nesting without the token, fully explored, is not flagged.
+    from base_harness.tools.builtin.common.e2e_body import _contains_bearer_form
+
+    body = json.dumps({"extra": _layered("harmless-value", 3)}).encode()
+    assert _contains_bearer_form(body, "verified-token-value") is False
+
+
+def test_page_gate_error_does_not_echo_navigation_query(monkeypatch):
+    # Regression (Astra round 2): the page_gate diagnostic echoed the raw navigated URL.
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    state = _fake_playwright(monkeypatch)
+    state["page"].url = ORIGIN + "/next?session=leaky-session-value#frag-secret"
+    output = prepare_e2e_body_tool(POLICY).handler(
+        {"mode": "prepare", "page_url": ORIGIN + "/login", "request_url": POST,
+         "fields": [{"selector": "#user", "value": "test1"}], "submit_selector": "#submit"},
+        CONTEXT,
+    )
+    assert output.is_error
+    assert "page_gate" in output.content
+    assert ORIGIN + "/next" in output.content
+    assert "leaky-session-value" not in output.content
+    assert "frag-secret" not in output.content
+
+
+def test_authenticated_prepare_keeps_body_without_any_bearer_form(monkeypatch):
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    _fake_playwright(monkeypatch)  # the app's default transformed body
+    output = prepare_e2e_body_tool(POLICY, TransactionStore(), auth_store=_SpaStore()).handler(
+        _spa_prepare_args(), CONTEXT,
+    )
+    assert not output.is_error, output.content
+    assert json.loads(output.content)["body_withheld"] is False
+
+
+def test_authenticated_prepare_refuses_session_of_another_run(monkeypatch):
+    # Regression (PR #22 review): a context bound to another (or a sibling's) run must
+    # not be restored. The worker "run" is bound to planner run "planner-a"; the
+    # context belongs to "planner-b".
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    state = _fake_playwright(monkeypatch)
+    store = TransactionStore()
+    spa = _SpaStore(bound_run="planner-b")
+    with store.worker_binding("run", "planner-a"):
+        output = prepare_e2e_body_tool(POLICY, store, auth_store=spa).handler(
+            _spa_prepare_args(), CONTEXT,
+        )
+    assert output.is_error
+    assert "authentication" in output.content
+    assert spa.injected == 0  # no Bearer value was ever obtained
+    assert state["routes"] == [] and state["init_scripts"] == []
+
+
+def test_authenticated_prepare_requires_run_binding_store(monkeypatch):
+    monkeypatch.setenv("HARNESS_E2E_DEMO_PASSWORD", "private-value-xyz")
+    state = _fake_playwright(monkeypatch)
+    spa = _SpaStore()
+    output = prepare_e2e_body_tool(POLICY, auth_store=spa).handler(
+        _spa_prepare_args(), CONTEXT,
+    )
+    assert output.is_error
+    assert "authentication" in output.content
+    assert spa.injected == 0
+    assert state["routes"] == []
 
 
 def test_authenticated_prepare_rejects_missing_verified_account(monkeypatch):
@@ -838,12 +1031,16 @@ def test_live_local_authenticated_app_prepares_encrypted_post(monkeypatch):
                 assert (run_id, account_origin, account_id) == ("run", origin, "test1")
                 return ("ctx", "session", "accessToken", "00000000-0000-0000-0000-000000000001")
 
+            def usable_for(self, context_id, *, run_id, origin):
+                return (context_id, run_id, origin) == ("ctx", "run", origin)
+
             def inject(self, context_id, url, headers):
                 assert (context_id, url, headers) == ("ctx", origin + "/protected", {})
                 return {"Authorization": "Bearer verified-token-value"}
 
         output = prepare_e2e_body_tool(
-            PolicyConfig(allowed_hosts=("127.0.0.1",)), auth_store=AuthStore()
+            PolicyConfig(allowed_hosts=("127.0.0.1",)), TransactionStore(),
+            auth_store=AuthStore(),
         ).handler(
             {"mode": "prepare", "page_url": origin + "/protected", "account_id": "test1",
              "request_url": origin + "/api/transfer", "fields": [

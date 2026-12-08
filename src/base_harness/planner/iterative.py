@@ -59,6 +59,7 @@ from base_harness.protocols import (
 from base_harness.redaction import fence_untrusted
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
+    BROWSER_E2E_PERMISSION_TOOLS,
     DISCOVERY_ID_PATTERN,
     ORACLE_KINDS_METADATA_KEY,
     PERMISSION_REQUEST_TOOLS,
@@ -2690,6 +2691,7 @@ _READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _POST_ONLY_PERMISSION_TOOLS = frozenset({
     "xss_browser_probe_post", "xss_send_marker_post",
     "xss_send_planned_post", "xss_send_png_attachment",
+    *BROWSER_E2E_PERMISSION_TOOLS,
 })
 
 
@@ -2699,7 +2701,8 @@ def _permission_method_errors(
     """Static tool/method rules of the run's approval gate for one permission request.
 
     Mirrors the method checks of the permission gate in `app.py` exactly (mutating tools
-    take POST/PUT/PATCH/DELETE, read-only tools GET/HEAD/OPTIONS; POST-only XSS senders; the
+    take POST/PUT/PATCH/DELETE, read-only tools GET/HEAD/OPTIONS; POST-only XSS senders and
+    browser E2E tools; the
     exact-one-use BOLA preview and query-bearing `http_send`), so a request the gate would
     deny with `method_not_allowed` is returned to the planner as a correctable validation
     error instead of ending the run. The gate keeps enforcing the same rules.

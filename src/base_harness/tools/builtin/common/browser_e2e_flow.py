@@ -13,14 +13,19 @@ from typing import Any
 from urllib.parse import urldefrag, urlsplit
 
 from base_harness.config import CredentialReference, PolicyConfig
-from base_harness.policy.guard import DefaultPolicyGuard
+from base_harness.protocols import PolicyGuard
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .browser_e2e_discover import BrowserE2ECatalog
 from .browser_permissions import (
+    contains_secret_form,
+    forward_without_redirect,
     grant_scoped_loopback_access,
+    guard_check,
+    read_request_spec,
     route_companion_status,
+    sanitize_url_metadata,
     valid_companion_status_url,
 )
 from .credential_refs import (
@@ -46,20 +51,73 @@ from .e2e_verdict import (
     read_request_body_bytes,
 )
 
-_ENVELOPE_KEYS = frozenset({"keyId", "encryptedKey", "iv", "ciphertext", "tag"})
 _REQUEST_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}\Z")
+_MAX_ENVELOPE_MEMBER = 8192
+_MAX_FLOW_REQUESTS = 80
+
+
+def _decoded_binary(value: Any) -> bytes | None:
+    """Strict standard or URL-safe base64 member of a sealed envelope."""
+    if not isinstance(value, str) or not value or len(value) > _MAX_ENVELOPE_MEMBER:
+        return None
+    for alphabet in (None, b"-_"):
+        try:
+            padded = value + "=" * (-len(value) % 4)
+            return b64decode(padded, altchars=alphabet, validate=True)
+        except (Base64Error, ValueError):
+            continue
+    return None
+
+
+def _sealed_envelope(envelope: dict[str, Any], secret: str) -> bool:
+    """Generic sealed-object shape: no key names are assumed.
+
+    Every member is a bounded string; at least two members are binary (an IV/nonce and a
+    ciphertext), one of them at least 16 bytes, together at least 28 bytes; no member, raw
+    or base64-decoded, carries the typed secret.
+    """
+    if len(envelope) < 2 or len(envelope) > 12:
+        return False
+    if any(not isinstance(key, str) or not isinstance(value, str) or not value
+           or len(value) > _MAX_ENVELOPE_MEMBER for key, value in envelope.items()):
+        return False
+    binaries = [item for item in map(_decoded_binary, envelope.values()) if item is not None]
+    secret_bytes = secret.encode()
+    if any(secret_bytes in item for item in binaries):
+        return False
+    sizes = sorted((len(item) for item in binaries), reverse=True)
+    return len(sizes) >= 2 and sizes[0] >= 16 and sizes[1] >= 8 and sum(sizes) >= 28
 
 
 def _verified_envelope_verdict(
     verdict: E2EVerdictResult, body: bytes, fields: list[FieldInput],
-    aliases: Mapping[str, str],
+    aliases: Mapping[str, str], *, decode_ok: bool = True, content_encoding: str = "",
 ) -> E2EVerdictResult:
-    """Recognize a strict named E2E envelope for short secrets such as PINs."""
+    """Recognize a sealed E2E envelope for short secrets such as PINs.
+
+    It can only turn a sensitive `unknown` into `transformed`; a `plain` or
+    `not_sent` sensitive field, or any trace of a secret (literal or encoded) anywhere in
+    the body, keeps the body withheld.
+    """
     if not verdict.body_withheld:
+        return verdict
+    media_type = (verdict.parsed_content_type or "").lower()
+    if (
+        not decode_ok or body is None
+        or (content_encoding or "").strip().lower() not in {"", "identity"}
+        or not (media_type == "application/json" or media_type.endswith("+json"))
+    ):
+        # evaluate_e2e_verdict rejected the body encoding (or could not read it as JSON):
+        # nothing here may clear its withheld verdict.
+        return verdict
+    if any(
+        field.sensitive and item.verdict in {"plain", "not_sent"}
+        for field, item in zip(fields, verdict.fields, strict=True)
+    ):
         return verdict
     try:
         parsed = json.loads(body)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return verdict
 
     def envelopes(value: Any, name: str) -> list[dict[str, Any]]:
@@ -72,23 +130,9 @@ def _verified_envelope_verdict(
             return [envelope for item in value for envelope in envelopes(item, name)]
         return []
 
-    def plain_outside(value: Any, envelope: dict[str, Any], secret: str) -> bool:
-        if value is envelope:
-            return False
-        if isinstance(value, dict):
-            return any(plain_outside(item, envelope, secret) for item in value.values())
-        if isinstance(value, list):
-            return any(plain_outside(item, envelope, secret) for item in value)
-        return isinstance(value, (str, int)) and secret in str(value)
-
-    def valid_binary(value: Any, minimum: int) -> bool:
-        if not isinstance(value, str):
-            return False
-        try:
-            return len(b64decode(value, validate=True)) >= minimum
-        except (Base64Error, ValueError):
-            return False
-
+    sensitive_values = [field.value for field in fields if field.sensitive and field.value]
+    if contains_secret_form(body, sensitive_values):
+        return verdict
     updated = []
     for field, item in zip(fields, verdict.fields, strict=True):
         if not field.sensitive or item.verdict != "unknown":
@@ -96,18 +140,7 @@ def _verified_envelope_verdict(
             continue
         name = aliases.get(field.selector, "")
         matches = envelopes(parsed, name) if _REQUEST_FIELD.fullmatch(name) else []
-        if len(matches) != 1 or not set(matches[0]) >= _ENVELOPE_KEYS:
-            updated.append(item)
-            continue
-        envelope = matches[0]
-        if (
-            not isinstance(envelope["keyId"], str) or not envelope["keyId"]
-            or not valid_binary(envelope["encryptedKey"], 32)
-            or not valid_binary(envelope["iv"], 12)
-            or not valid_binary(envelope["ciphertext"], 8)
-            or not valid_binary(envelope["tag"], 16)
-            or plain_outside(parsed, envelope, field.value)
-        ):
+        if len(matches) != 1 or not _sealed_envelope(matches[0], field.value):
             updated.append(item)
             continue
         updated.append(FieldVerdict(field.selector, "transformed"))
@@ -122,7 +155,7 @@ def _verified_envelope_verdict(
 
 def browser_e2e_flow_tool(
     policy: PolicyConfig,
-    guard: DefaultPolicyGuard,
+    guard: PolicyGuard,
     store: TransactionStore,
     credentials: Mapping[str, CredentialReference],
     catalog: BrowserE2ECatalog | None = None,
@@ -193,7 +226,7 @@ def browser_e2e_flow_tool(
         if candidate_id and (
             catalog is None or not catalog.matches(
                 run_id, candidate_id, args["credential_id"], args["action_page_url"],
-                args["action_submit_selector"], args["url"],
+                args.get("action_submit_selector", ""), args["url"],
                 args.get("action_activations", []),
             )
         ):
@@ -206,13 +239,21 @@ def browser_e2e_flow_tool(
             urldefrag(args["action_page_url"]).url,
             *args.get("resource_urls", []),
         }
-        observed: dict[str, Any] = {"login_posts": 0, "target_posts": 0, "requests": 0}
+        observed: dict[str, Any] = {
+            "login_posts": 0, "target_posts": 0, "requests": 0, "sent_posts": [],
+            "redirects_blocked": 0,
+        }
         field_inputs: list[FieldInput] = []
         field_aliases: dict[str, str] = {}
+        # Every sensitive value typed in an earlier stage, and the login password, stays
+        # checked in every later POST of this flow.
+        prior_secrets: list[str] = [resolved.password]
         intermediate_counts: dict[str, int] = {}
         stage_verdicts: list[dict[str, Any]] = []
         ignored: set[str] = set()
-        deadline = time.monotonic() + min(context.timeout_s or 90, 90)
+        # Finish (and close the browser) before the executor's own timeout fires.
+        budget_s = min(context.timeout_s or 90, 90)
+        deadline = time.monotonic() + max(1.0, budget_s - 2)
 
         def remaining_ms() -> int:
             remaining = int((deadline - time.monotonic()) * 1000)
@@ -220,35 +261,65 @@ def browser_e2e_flow_tool(
                 raise E2EPreparationError("deadline", "browser flow timed out")
             return min(remaining, 10000)
 
+        def in_scope(url: str) -> bool:
+            try:
+                return _origin(url) == origin and policy.url_scope_error("url", url) is None
+            except (E2EPreparationError, TypeError, ValueError):
+                return False
+
+        def listed_get(url: str) -> bool:
+            try:
+                bare = urlsplit(url)._replace(query="", fragment="").geturl()
+            except ValueError:
+                return False
+            return in_scope(url) and bare in allowed_gets
+
+        def read_allowed(url: str) -> bool:
+            decision = guard_check(
+                guard, read_request_spec(), {"method": "GET", "url": url}, context.run_id,
+            )
+            if not decision.allowed:
+                observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
+            return decision.allowed
+
+        def redirect_hop_allowed(url: str) -> bool:
+            observed["requests"] += 1
+            return (
+                observed["requests"] <= _MAX_FLOW_REQUESTS
+                and listed_get(url) and read_allowed(url)
+            )
+
+        def forward(route: Any, *, allow_hops: bool) -> None:
+            outcome = forward_without_redirect(
+                route, redirect_hop_allowed if allow_hops else (lambda _url: False),
+            )
+            if outcome == "redirect_blocked":
+                observed["redirects_blocked"] += 1
+
+        def leaks_prior_secret(body: bytes) -> bool:
+            current = {field.value for field in field_inputs if field.sensitive}
+            return contains_secret_form(
+                body, [value for value in prior_secrets if value not in current],
+            )
+
         def route_request(route: Any) -> None:
             request = route.request
             observed["requests"] += 1
             method, url = request.method, request.url
+            if observed["requests"] > _MAX_FLOW_REQUESTS:
+                route.abort()
+                return
             if route_companion_status(
                 route, args.get("companion_status_url", ""), policy, guard,
                 context.run_id,
             ):
                 return
-            try:
-                in_scope = _origin(url) == origin and policy.url_scope_error("url", url) is None
-            except (E2EPreparationError, TypeError, ValueError):
-                in_scope = False
-            if observed["requests"] > 80 or not in_scope:
+            if not in_scope(url):
                 route.abort()
-            elif method == "GET" and urlsplit(url)._replace(query="").geturl() in allowed_gets:
-                read_spec = ToolSpec(
-                    name="http_request", description="", parameters={},
-                    handler=lambda _args, _context: ToolOutput(""),
-                    url_params=("url",),
-                )
-                decision = guard.check(
-                    read_spec, {"method": "GET", "url": url},
-                    worker_run_id=context.run_id,
-                )
-                if decision.allowed:
-                    route.continue_()
+            elif method == "GET" and listed_get(url):
+                if read_allowed(url):
+                    forward(route, allow_hops=True)
                 else:
-                    observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
                     route.abort()
             elif method == "POST" and url == args["login_url"]:
                 observed["login_posts"] += 1
@@ -260,15 +331,14 @@ def browser_e2e_flow_tool(
                     handler=lambda _args, _context: ToolOutput(""),
                     mutating=True, url_params=("url",),
                 )
-                decision = guard.check(
-                    login_spec, {"method": "POST", "url": url},
-                    worker_run_id=context.run_id,
+                decision = guard_check(
+                    guard, login_spec, {"method": "POST", "url": url}, context.run_id,
                 )
                 if not decision.allowed:
                     observed["login_denied"] = True
                     route.abort()
                 else:
-                    route.continue_()
+                    forward(route, allow_hops=False)
             elif method == "POST" and url in intermediate_urls:
                 intermediate_counts[url] = intermediate_counts.get(url, 0) + 1
                 if (
@@ -283,9 +353,8 @@ def browser_e2e_flow_tool(
                     handler=lambda _args, _context: ToolOutput(""),
                     mutating=True, url_params=("url",),
                 )
-                decision = guard.check(
-                    intermediate_spec, {"method": "POST", "url": url},
-                    worker_run_id=context.run_id,
+                decision = guard_check(
+                    guard, intermediate_spec, {"method": "POST", "url": url}, context.run_id,
                 )
                 body, decode_ok = read_request_body_bytes(request)
                 if not decision.allowed or body is None or len(body) > 65536 or not decode_ok:
@@ -299,9 +368,10 @@ def browser_e2e_flow_tool(
                     ignored_values=ignored,
                 )
                 verdict = _verified_envelope_verdict(
-                    verdict, body, field_inputs, field_aliases,
+                    verdict, body, field_inputs, field_aliases, decode_ok=decode_ok,
+                    content_encoding=request.headers.get("content-encoding", ""),
                 )
-                if verdict.body_withheld:
+                if verdict.body_withheld or leaks_prior_secret(body):
                     observed["intermediate_denied"] = True
                     route.abort()
                     return
@@ -309,7 +379,8 @@ def browser_e2e_flow_tool(
                     "url": url,
                     "field_verdicts": [item.to_dict() for item in verdict.fields],
                 })
-                route.continue_()
+                observed["sent_posts"].append(url)
+                forward(route, allow_hops=False)
             elif method == "POST" and url == args["url"]:
                 observed["target_posts"] += 1
                 if (observed["target_posts"] != 1 or observed.get("phase") != "action"
@@ -333,16 +404,46 @@ def browser_e2e_flow_tool(
                         ignored_values=ignored,
                     )
                     verdict = _verified_envelope_verdict(
-                        verdict, body, field_inputs, field_aliases,
+                        verdict, body, field_inputs, field_aliases, decode_ok=decode_ok,
+                        content_encoding=observed["content_encoding"],
                     )
                     observed["verdict"] = verdict
-                    if verdict.body_withheld:
+                    if verdict.body_withheld or leaks_prior_secret(body):
                         observed["target_denied"] = True
                         route.abort()
                     else:
-                        route.continue_()
+                        # From here on the write may have happened: every outcome reports it.
+                        observed["target_transmitted"] = True
+                        observed["sent_posts"].append(url)
+                        forward(route, allow_hops=False)
             else:
                 route.abort()
+
+        def sent_outcome(stage: str) -> ToolOutput | None:
+            """A failure after an approved POST left the browser is never a plain failure."""
+            if not observed["sent_posts"]:
+                return None
+            target_sent = bool(observed.get("target_transmitted"))
+            if target_sent and candidate_id and catalog is not None:
+                catalog.mark_attempted(run_id, candidate_id, args["url"], secrets=prior_secrets)
+            target_response = observed.get("target_response")
+            return ToolOutput(json.dumps({
+                "login_observed": True,
+                "target_sent": target_sent,
+                "outcome": "indeterminate",
+                "failed_stage": stage,
+                "target_status": getattr(target_response, "status", 0) if target_sent else 0,
+                "candidate_id": candidate_id,
+                "sent_post_urls": [
+                    sanitize_url_metadata(url, prior_secrets) for url in observed["sent_posts"]
+                ],
+                "intermediate_posts": stage_verdicts,
+                "redirects_blocked": observed["redirects_blocked"],
+                "note": (
+                    "An approved POST was transmitted before the flow failed; its effect is "
+                    "unknown. Do not repeat it without a fresh approval and a state check."
+                ),
+            }), is_error=True)
 
         try:
             with sync_playwright() as playwright:
@@ -460,6 +561,10 @@ def browser_e2e_flow_tool(
                                         raise E2EPreparationError(
                                             "action", "intermediate POST did not succeed",
                                         )
+                                    prior_secrets.extend(
+                                        field.value for field in field_inputs
+                                        if field.sensitive and field.value
+                                    )
                                     field_inputs.clear()
                                     field_aliases.clear()
                             else:
@@ -496,29 +601,51 @@ def browser_e2e_flow_tool(
                             )
                             submit.click(timeout=remaining_ms())
                         response = pending_target.value
+                        observed["target_response"] = response
                     if observed.get("target_denied") or observed["target_posts"] != 1:
                         raise E2EPreparationError("action", "target request was blocked")
                     body = observed["body"]
                     verdict = observed["verdict"]
                     if args.get("success_selector"):
-                        visible_unique(args["success_selector"], "action")
+                        try:
+                            visible_unique(args["success_selector"], "success")
+                        except E2EPreparationError:
+                            raise
+                        except Exception as exc:
+                            raise E2EPreparationError(
+                                "success", "success marker not shown",
+                            ) from exc
+                    try:
+                        response_sha256 = hashlib.sha256(response.body()).hexdigest()
+                    except Exception:
+                        response_sha256 = ""
                     if candidate_id and catalog is not None:
-                        catalog.mark_executed(run_id, candidate_id, args["url"])
+                        catalog.mark_executed(
+                            run_id, candidate_id, args["url"], secrets=prior_secrets,
+                        )
                     return ToolOutput(json.dumps({
                         "login_observed": True,
                         "target_sent": True,
+                        "outcome": "completed",
                         "target_status": response.status,
                         "candidate_id": candidate_id,
                         "request_sha256": hashlib.sha256(body).hexdigest(),
                         "field_verdicts": [item.to_dict() for item in verdict.fields],
                         "intermediate_posts": stage_verdicts,
-                        "response_sha256": hashlib.sha256(response.body()).hexdigest(),
+                        "redirects_blocked": observed["redirects_blocked"],
+                        "response_sha256": response_sha256,
                     }))
                 finally:
                     browser.close()
         except E2EPreparationError as exc:
+            sent = sent_outcome(exc.stage)
+            if sent is not None:
+                return sent
             return ToolOutput(f"Browser E2E flow failed at {exc.stage}", is_error=True)
         except Exception as exc:
+            sent = sent_outcome(type(exc).__name__)
+            if sent is not None:
+                return sent
             if observed.get("target_denied"):
                 return ToolOutput(
                     "Browser E2E flow blocked target request before send", is_error=True,

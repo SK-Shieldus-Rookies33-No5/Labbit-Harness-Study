@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import json
 import re
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from base_harness.auth_contract import AuthContextError, canonical_http_origin
 from base_harness.config import PolicyConfig, read_e2e_secret
@@ -16,7 +18,7 @@ from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
-from .browser_permissions import grant_scoped_loopback_access
+from .browser_permissions import contains_secret_form, grant_scoped_loopback_access
 from .e2e_verdict import (
     FieldInput,
     collect_page_ignored_values,
@@ -106,11 +108,17 @@ def _authenticated_bootstrap(
         )
     if auth_store is None:
         raise E2EPreparationError("authentication", "authentication store unavailable")
+    if not run_id:
+        raise E2EPreparationError("authentication", "run binding unavailable")
     try:
         origin = canonical_http_origin(page_url)
         context_id, storage_key, token_field, user_id = auth_store.acquire_spa_session(
             run_id, origin, account_id
         )
+        # Only a published context bound to this planner run and origin; never a sibling
+        # worker's unpublished login or another run's session.
+        if not auth_store.usable_for(context_id, run_id=run_id, origin=origin):
+            raise AuthContextError("SPA session is not bound to this run")
         headers = auth_store.inject(context_id, page_url, {})
     except (AuthContextError, TypeError, ValueError) as exc:
         raise E2EPreparationError("authentication", "verified SPA session unavailable") from exc
@@ -132,6 +140,74 @@ def _authenticated_bootstrap(
         "})();"
     )
     return script, token
+
+
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/_-]{12,}={0,2}")
+_MAX_DECODE_DEPTH = 4
+_MAX_DECODED_VALUES = 512
+
+
+def _decoded_layers(text: str) -> list[str]:
+    """One decoding step: percent/plus, JSON (string leaves and keys), base64 runs."""
+    layers: list[str] = []
+    unquoted = unquote_plus(text)
+    if unquoted != text:
+        layers.append(unquoted)
+    with contextlib.suppress(TypeError, ValueError, RecursionError):
+        stack = [json.loads(text)]
+        while stack:
+            value = stack.pop()
+            if isinstance(value, str):
+                layers.append(value)
+            elif isinstance(value, dict):
+                layers.extend(str(key) for key in value)
+                stack.extend(value.values())
+            elif isinstance(value, list):
+                stack.extend(value)
+    for run in _BASE64_RUN.findall(text):
+        for altchars in (None, b"-_"):
+            with contextlib.suppress(ValueError, UnicodeDecodeError):
+                padded = run.rstrip("=") + "=" * (-len(run.rstrip("=")) % 4)
+                layers.append(
+                    base64.b64decode(padded, altchars=altchars, validate=True).decode("utf-8")
+                )
+    return layers
+
+
+def _contains_bearer_form(body: bytes, token: str) -> bool:
+    """The Bearer value, raw or encoded, anywhere in the body or inside encoded values.
+
+    Structured values are decoded recursively (percent/plus encoding, JSON strings and
+    escapes, standard and URL-safe base64), so a token nested as, e.g., base64 of a JSON
+    object inside a form field is still found. Bounded in depth and count.
+    """
+    secrets = (token, f"Bearer {token}")
+    if contains_secret_form(body, secrets):
+        return True
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    seen = {text}
+    frontier = [text]
+    for _depth in range(_MAX_DECODE_DEPTH):
+        following: list[str] = []
+        for item in frontier:
+            for layer in _decoded_layers(item):
+                if layer in seen:
+                    continue
+                if contains_secret_form(layer, secrets):
+                    return True
+                seen.add(layer)
+                following.append(layer)
+                if len(seen) > _MAX_DECODED_VALUES:
+                    return True  # too deeply nested to attest: fail closed
+        frontier = following
+    # Depth limit reached: any value that still decodes further is unexplored, so the
+    # token may be inside it. Fail closed.
+    return any(
+        layer not in seen for item in frontier for layer in _decoded_layers(item)
+    )
 
 
 def _observe_app(
@@ -179,7 +255,9 @@ def _observe_app(
     if account_id is not None:
         if not isinstance(account_id, str) or not account_id:
             raise E2EPreparationError("input_validation", "invalid account ID")
-        owner_run_id = transaction_store.cookie_run_id(run_id) if transaction_store else run_id
+        if transaction_store is None or not run_id:
+            raise E2EPreparationError("authentication", "run binding unavailable")
+        owner_run_id = transaction_store.cookie_run_id(run_id)
         bootstrap, auth_token = _authenticated_bootstrap(
             auth_store, account_id, owner_run_id, page_url
         )
@@ -259,7 +337,9 @@ def _observe_app(
             page.wait_for_timeout(300)
             if args["mode"] == "prepare" and page.url != page_url:
                 raise E2EPreparationError(
-                    "page_gate", f"application navigated to {page.url} before input"
+                    "page_gate",
+                    "application navigated to "
+                    f"{sanitize_observation_url(page.url) or 'another page'} before input",
                 )
             try:
                 activations = activation_selectors(args)
@@ -357,7 +437,7 @@ def _observe_app(
                     ".filter(Boolean).slice(0, 20)"
                 )
                 return {
-                    "page_url": page.url,
+                    "page_url": sanitize_observation_url(page.url),
                     "inputs": inputs,
                     "controls": controls,
                     "notices": notices,
@@ -445,7 +525,7 @@ def _observe_app(
             if verdict_error:
                 output_payload["e2e_verdict_error"] = verdict_error
             if not output_payload["body_withheld"] and body_bytes is not None:
-                if auth_token and auth_token.encode() in body_bytes:
+                if auth_token and _contains_bearer_form(body_bytes, auth_token):
                     output_payload["body_withheld"] = True
                     return output_payload
                 try:
