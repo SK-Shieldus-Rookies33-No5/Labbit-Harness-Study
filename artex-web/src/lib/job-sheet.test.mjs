@@ -413,3 +413,47 @@ test("a judge_provider_file route guard blocks the edit before any payload is bu
   assert.match(result.error, /.+/);
   assert.equal("payload" in result, false);
 });
+
+test("context_mode: create defaults to legacy and always sends the selected mode", () => {
+  const state = initialSheetState(undefined);
+  assert.equal(state.contextMode, "legacy");
+  const build = (s) => buildJobSavePayload({
+    job: undefined,
+    state: s,
+    value: (name) => ({ base_url: "https://bank.example/" })[name] ?? "",
+    entries: [],
+    newJobId: () => "generated-id",
+  });
+  const legacy = build(state);
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.payload.budgets.context_mode, "legacy");
+  const lineage = build({ ...state, contextMode: "intent_lineage" });
+  assert.equal(lineage.ok, true);
+  assert.equal(lineage.payload.budgets.context_mode, "intent_lineage");
+  // The other budget fields are unchanged by the mode.
+  assert.equal(lineage.payload.budgets.stop_on_worker_failure, false);
+  assert.equal(lineage.payload.budgets.max_rounds, legacy.payload.budgets.max_rounds);
+});
+
+test("context_mode: an edit round-trips the loaded mode and can switch it back to legacy", () => {
+  // The server omits the default, so a job without the key opens (and saves) as legacy.
+  const plain = submitUntouched(job());
+  assert.equal(initialSheetState(job()).contextMode, "legacy");
+  assert.equal(plain.ok, true);
+  assert.equal(plain.payload.budgets.context_mode, "legacy");
+
+  const summary = job({ budgets: { max_rounds: 3, context_mode: "intent_lineage" } });
+  assert.equal(initialSheetState(summary).contextMode, "intent_lineage");
+  const untouched = submitUntouched(summary);
+  assert.equal(untouched.ok, true);
+  assert.equal(untouched.payload.budgets.context_mode, "intent_lineage");
+  assert.equal(untouched.payload.budgets.max_rounds, 3);
+  // The budget number field never carries the mode as a b_* form value.
+  assert.equal("b_context_mode" in sheetFieldDefaults(summary, null), false);
+
+  const switched = submitUntouched(summary, {
+    state: { ...initialSheetState(summary), contextMode: "legacy" },
+  });
+  assert.equal(switched.ok, true);
+  assert.equal(switched.payload.budgets.context_mode, "legacy");
+});

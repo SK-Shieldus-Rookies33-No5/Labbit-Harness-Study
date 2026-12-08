@@ -242,6 +242,35 @@ export function verificationOptionLabels(
   return labels;
 }
 
+/** `budgets.context_mode` values (RFC v6 section 8); the server refuses any other value. */
+export const CONTEXT_MODES = ["legacy", "intent_lineage"] as const;
+export type ContextMode = (typeof CONTEXT_MODES)[number];
+
+export const CONTEXT_MODE_LABELS: Record<ContextMode, string> = {
+  legacy: "레거시 (legacy)",
+  intent_lineage: "인텐트 리니지 (intent_lineage)",
+};
+
+export function isContextMode(value: unknown): value is ContextMode {
+  return typeof value === "string" && (CONTEXT_MODES as readonly string[]).includes(value);
+}
+
+/**
+ * 작업의 컨텍스트 모드. 서버는 기본값(legacy)을 요약에서 생략하므로 키가 없으면 legacy 다.
+ * 알 수 없는 값은 추측하지 않고 null 로 돌려준다(표시 쪽에서 원문을 보여 준다).
+ */
+export function contextModeOf(job: Pick<HarnessJobSummary, "budgets"> | undefined): ContextMode | null {
+  const value = job?.budgets?.context_mode;
+  if (value === undefined) return "legacy";
+  return isContextMode(value) ? value : null;
+}
+
+/** 작업 상세에 표시할 컨텍스트 모드 문구. */
+export function contextModeLabel(job: Pick<HarnessJobSummary, "budgets">): string {
+  const mode = contextModeOf(job);
+  return mode ? CONTEXT_MODE_LABELS[mode] : `알 수 없음 (${String(job.budgets?.context_mode)})`;
+}
+
 export function hasUndisplayedCoverage(job: { coverage_checks?: HarnessCoverageChecks | null } | undefined): boolean {
   const checks = job?.coverage_checks;
   return Boolean(checks) && Object.keys(checks as object).some((key) => key !== "bola");
@@ -278,7 +307,8 @@ export interface HarnessJobSummary {
     base_url: string;
     allowed_hosts: string[];
   };
-  budgets: Record<string, number | boolean>;
+  /** Numeric limits, `stop_on_worker_failure`, and `context_mode` (omitted by the server when legacy). */
+  budgets: Record<string, number | boolean | string>;
   loop: Record<string, number>;
   timeouts: Record<string, number | null>;
   has_criteria: boolean;

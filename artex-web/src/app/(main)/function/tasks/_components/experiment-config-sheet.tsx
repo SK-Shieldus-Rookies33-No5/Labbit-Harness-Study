@@ -22,8 +22,12 @@ import {
 } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  CONTEXT_MODE_LABELS,
+  CONTEXT_MODES,
+  type ContextMode,
   type HarnessJobSummary,
   type HarnessProviderSummary,
+  isContextMode,
   profileOverrideRows,
   routeIssueLines,
 } from "@/lib/harness-jobs";
@@ -130,7 +134,7 @@ export function ExperimentConfigSheet({
   const {
     scanProfiles, scanProfilesTouched, useAuthHeader, useFileDownload, replaceFileDownload,
     useXssBrowser, confirmRepeatSafeGet, useSqlmap, sqlmapGet, sqlmapPost,
-    stopOnWorkerFailure, autoCriteria, coverageBola,
+    stopOnWorkerFailure, contextMode, autoCriteria, coverageBola,
   } = state;
   const setUseAuthHeader = (v: boolean) => patch({ useAuthHeader: v });
   const setUseFileDownload = (v: boolean) => patch({ useFileDownload: v });
@@ -141,6 +145,7 @@ export function ExperimentConfigSheet({
   const setSqlmapGet = (v: boolean) => patch({ sqlmapGet: v, sqlmapTouched: true });
   const setSqlmapPost = (v: boolean) => patch({ sqlmapPost: v, sqlmapTouched: true });
   const setStopOnWorkerFailure = (v: boolean) => patch({ stopOnWorkerFailure: v });
+  const setContextMode = (v: ContextMode) => patch({ contextMode: v });
   const setAutoCriteria = (v: boolean) => patch({ autoCriteria: v });
   const setCoverageBola = (v: boolean) => patch({ coverageBola: v });
   const hasSqliCoverage = Boolean(job?.coverage_checks?.sqli);
@@ -623,6 +628,28 @@ export function ExperimentConfigSheet({
                 />
                 <span>워커 실패 시 점검 중단</span>
               </label>
+              <Field>
+                <FieldLabel htmlFor={`${formId}-context-mode`} className="text-xs">
+                  컨텍스트 모드
+                </FieldLabel>
+                <NativeSelect
+                  id={`${formId}-context-mode`}
+                  value={contextMode}
+                  onChange={(event) => {
+                    const next = event.currentTarget.value;
+                    if (isContextMode(next)) setContextMode(next);
+                  }}
+                >
+                  {CONTEXT_MODES.map((mode) => (
+                    <NativeSelectOption key={mode} value={mode}>
+                      {CONTEXT_MODE_LABELS[mode]}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+                <FieldDescription>
+                  플래너·워커에 전달할 컨텍스트 구성 방식입니다. 기본값은 레거시이며, 인텐트 리니지는 작업 계보 기반 컨텍스트를 사용합니다.
+                </FieldDescription>
+              </Field>
             </div>
 
             <div className="rounded-md border p-3 grid gap-2">

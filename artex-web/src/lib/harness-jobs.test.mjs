@@ -9,6 +9,10 @@ import {
   buildOutputField,
   buildPrivateToolsField,
   containsMaskedMarker,
+  CONTEXT_MODE_LABELS,
+  CONTEXT_MODES,
+  contextModeLabel,
+  contextModeOf,
   parseInvalidJobs,
   routeIssueLines,
   buildStartBody,
@@ -749,4 +753,20 @@ test("provider summary guard validates and preserves API-format fields", () => {
     [providers[0].api_format, providers[0].anthropic_version, providers[0].prompt_cache_ttl],
     ["anthropic", "2024-01-01", "1h"],
   );
+});
+
+test("context_mode: absent is legacy, known values map to Korean labels, unknown is never guessed", () => {
+  assert.deepEqual([...CONTEXT_MODES], ["legacy", "intent_lineage"]);
+  assert.equal(contextModeOf({ budgets: { max_rounds: 3 } }), "legacy");
+  assert.equal(contextModeOf(undefined), "legacy");
+  assert.equal(contextModeOf({ budgets: { context_mode: "legacy" } }), "legacy");
+  assert.equal(contextModeOf({ budgets: { context_mode: "intent_lineage" } }), "intent_lineage");
+  for (const bad of ["LEGACY", "", 1, true, null]) {
+    assert.equal(contextModeOf({ budgets: { context_mode: bad } }), null);
+  }
+  assert.equal(CONTEXT_MODE_LABELS.legacy, "레거시 (legacy)");
+  assert.equal(CONTEXT_MODE_LABELS.intent_lineage, "인텐트 리니지 (intent_lineage)");
+  assert.equal(contextModeLabel({ budgets: {} }), "레거시 (legacy)");
+  assert.equal(contextModeLabel({ budgets: { context_mode: "intent_lineage" } }), "인텐트 리니지 (intent_lineage)");
+  assert.equal(contextModeLabel({ budgets: { context_mode: "other" } }), "알 수 없음 (other)");
 });

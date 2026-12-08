@@ -108,6 +108,8 @@ from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.types import (
+    CONTEXT_MODE_LEGACY,
+    CONTEXT_MODES,
     PLANNER_GUIDANCE_METADATA_KEY,
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
@@ -1624,6 +1626,7 @@ def _save_job_locked(
     # Create keeps its original semantics (the payload value as is).
     _merge_file_download(doc, payload, stored, create_only=create_only)
     _merge_worker_scope(doc, payload, stored, create_only=create_only)
+    _merge_context_mode(doc, payload, stored, create_only=create_only)
     if "xss_browser" in payload:
         if payload["xss_browser"] is not None:
             doc["xss_browser"] = payload["xss_browser"]
@@ -1825,6 +1828,38 @@ def _merge_file_download(
     if not create_only:
         _reject_masked_strings(value, field="file_download")
     doc["file_download"] = value
+
+
+def _merge_context_mode(
+    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
+) -> None:
+    """`budgets.context_mode` (RFC v6 section 8): a value replaces, an absent key keeps it.
+
+    Only the two enum strings pass (fixed message, the value is never echoed), the same check as
+    `run_plan` and `server/api.py`. `"legacy"` is the default and is written by omitting the
+    key, so a legacy job keeps the file shape it had before the field existed. An update whose
+    `budgets` do not name the key keeps the stored mode: a client that predates the field cannot
+    silently switch a lineage job back to legacy; it sends `"legacy"` to do so.
+    """
+    budgets = doc.get("budgets")
+    if budgets is not None and not isinstance(budgets, Mapping):
+        return  # not an object: the loader refuses it with its own JSON path
+    if budgets is not None and "context_mode" in budgets:
+        value = budgets["context_mode"]
+        if type(value) is not str or value not in CONTEXT_MODES:
+            raise _invalid_job("budgets.context_mode must be one of " + ", ".join(CONTEXT_MODES))
+        if value == CONTEXT_MODE_LEGACY:
+            doc["budgets"] = {k: v for k, v in budgets.items() if k != "context_mode"}
+        return
+    if create_only:
+        return
+    stored_budgets = stored.get("budgets")
+    if not isinstance(stored_budgets, Mapping) or "context_mode" not in stored_budgets:
+        return
+    kept = stored_budgets["context_mode"]
+    if kept != CONTEXT_MODE_LEGACY:
+        # A malformed stored value is carried as is and refused by the loader (fail closed).
+        doc["budgets"] = {**(budgets or {}), "context_mode": kept}
 
 
 def _merge_worker_scope(

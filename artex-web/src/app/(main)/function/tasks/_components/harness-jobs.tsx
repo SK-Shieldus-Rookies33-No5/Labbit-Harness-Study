@@ -31,6 +31,8 @@ import {
   canSubmitNewStart,
   classifyPublication,
   classifyRunOutcome,
+  contextModeLabel,
+  contextModeOf,
   createRequestSequencer,
   createStartRequestId,
   documentIdAt,
@@ -626,6 +628,9 @@ export function HarnessJobsPanel({
                     <span className="font-medium">{selectedJob.name}</span>
                     {selectedJob.has_criteria && <Badge variant="secondary">기준 포함</Badge>}
                     {selectedJob.auto_criteria && <Badge variant="secondary">기준 자동 생성</Badge>}
+                    {contextModeOf(selectedJob) !== "legacy" && (
+                      <Badge variant="outline">{contextModeLabel(selectedJob)}</Badge>
+                    )}
                   </div>
                   <WorkerScopeBadges
                     workerProfiles={selectedJob.worker_profiles}
@@ -647,6 +652,10 @@ export function HarnessJobsPanel({
                         rounds={selectedJob.budgets.max_rounds}, steps={selectedJob.budgets.max_total_steps}, calls=
                         {selectedJob.budgets.max_total_tool_calls}
                       </dd>
+                    </div>
+                    <div>
+                      <dt className="inline font-medium">컨텍스트 모드: </dt>
+                      <dd className="inline font-mono">{contextModeLabel(selectedJob)}</dd>
                     </div>
                     <div>
                       <dt className="font-medium inline">프로바이더: </dt>

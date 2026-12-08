@@ -7,7 +7,9 @@ import {
   buildOutputField,
   buildPrivateToolsField,
   buildWorkerProfileProviderIds,
+  type ContextMode,
   containsMaskedMarker,
+  contextModeOf,
   type HarnessJobSummary,
   type HarnessProviderSummary,
   hasUndisplayedCoverage,
@@ -94,6 +96,8 @@ export interface SheetState {
   sqlmapGet: boolean;
   sqlmapPost: boolean;
   stopOnWorkerFailure: boolean;
+  /** `budgets.context_mode`; always sent so selecting legacy clears a stored opt-in. */
+  contextMode: ContextMode;
   autoCriteria: boolean;
   coverageBola: boolean;
   loadedRevision: string | undefined;
@@ -128,6 +132,7 @@ export function initialSheetState(job: HarnessJobSummary | undefined): SheetStat
     sqlmapGet: sqlmap?.methods ? sqlmap.methods.includes("GET") : true,
     sqlmapPost: sqlmap?.methods ? sqlmap.methods.includes("POST") : false,
     stopOnWorkerFailure: Boolean(job?.budgets?.stop_on_worker_failure),
+    contextMode: contextModeOf(job) ?? "legacy",
     autoCriteria: Boolean(job?.auto_criteria),
     coverageBola: Boolean(job?.coverage_checks?.bola),
     loadedRevision: job?.revision,
@@ -280,7 +285,10 @@ export function buildJobSavePayload(args: {
   const allowedHosts = str("allowed_hosts").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
   if (!allowedHosts.includes(targetHost)) allowedHosts.unshift(targetHost);
 
-  const budgets: Record<string, unknown> = { stop_on_worker_failure: state.stopOnWorkerFailure };
+  const budgets: Record<string, unknown> = {
+    stop_on_worker_failure: state.stopOnWorkerFailure,
+    context_mode: state.contextMode,
+  };
   for (const [key] of BUDGET_FIELDS) {
     const v = intOpt(`b_${key}`);
     if (v !== undefined && !Number.isNaN(v)) budgets[key] = v;
