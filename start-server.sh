@@ -6,6 +6,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 export ARTEX_UI_PORT="${ARTEX_UI_PORT:-3000}"
 export HARNESS_JOBS_PORT="${HARNESS_JOBS_PORT:-8766}"
 export HARNESS_READ_PORT="${HARNESS_READ_PORT:-8765}"
+export HARNESS_READ_OUT_DIR="${HARNESS_READ_OUT_DIR:-runs}"
 
 show_ports_only=0
 if [[ "${1:-}" == "--ports" ]]; then
@@ -152,8 +153,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# This local instance uses the default "local" principal; allow it to start jobs.
-uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners local &
+# This local instance uses the default "local" principal; allow it to start jobs
+# and auto-approve in-scope HTTP requests.
+uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners local --auto-approve-in-scope &
 jobs_pid=$!
 pids+=("$jobs_pid")
 
@@ -165,6 +167,22 @@ until port_open "$HARNESS_JOBS_PORT"; do
   fi
   sleep 0.2
 done
+
+if ! port_open "$HARNESS_READ_PORT"; then
+  mkdir -p "$HARNESS_READ_OUT_DIR"
+  uv run --locked run-read-server --out-dir "$HARNESS_READ_OUT_DIR" --port "$HARNESS_READ_PORT" &
+  read_pid=$!
+  pids+=("$read_pid")
+
+  read_deadline=$((SECONDS + 30))
+  until port_open "$HARNESS_READ_PORT"; do
+    if ! kill -0 "$read_pid" 2>/dev/null || (( SECONDS >= read_deadline )); then
+      echo "보관본 조회 서버가 포트 $HARNESS_READ_PORT에서 시작되지 않았습니다." >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+fi
 
 (
   cd artex-web
