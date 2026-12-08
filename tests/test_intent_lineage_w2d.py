@@ -2092,3 +2092,91 @@ def test_w2r6_rejected_only_then_work_then_rejected_only_does_not_end_the_run():
     result, _events, _ops = _run(planner, worker, host=host, gate=gate, max_rounds=6)
     assert worker.started == ["ok1", "ok2"]
     assert result.stop_reason is EngineStopReason.PLANNER_COMPLETED
+
+
+def _w2r7_run(*, register: bool):
+    host = FakeLineageHost()
+    events: list[Any] = []
+    cut: list[int] = []
+
+    def gate(requests, mapping):
+        cut.append(len(events))
+        if register:
+            host.register("cx_targ")
+        return True
+
+    target = _task("cx_targ1", steps=40)
+    planner = Planner([
+        _go(_task("ind1"), target, _task("drp1"),
+            requests=[_get("/c"), _get("/i")], owners={0: (target.id,), 1: ("ind1",)}),
+        _done(),
+    ])
+    worker = Worker()
+    engine = ExplorationEngine(planner, worker, lineage_host=host, lineage_ops=RecordingOps(),
+                               permission_gate=gate)
+    result = engine.run(
+        ObjectiveSpec("Goal", constraints=_constraints(max_total_steps=20,
+                                                       max_intents_per_round=2)),
+        run_id=RUN, on_event=events.append,
+    )
+    return result, events, cut, worker
+
+
+def test_w2r7_recorded_post_g2_decision_projects_the_suppressed_owner():
+    result, events, cut, worker = _w2r7_run(register=True)
+    assert worker.started == ["ind1"]
+    assert ("lineage:r1:i1", "input_unavailable") in _skips(events)
+    state = json.loads(json.dumps(to_jsonable(result.state)))
+    # The suppressed owner becomes its receipt placeholder; the unaffected owner is kept.
+    assert state["decisions"][0]["permission_intents"] == {
+        "0": ["lineage:r1:i1"], "1": ["ind1"]}
+    assert "cx_targ" not in json.dumps(state["decisions"])
+    assert "cx_targ" not in json.dumps(state)
+    # Alongside the event stream: nothing after the registration carries the ID.
+    assert cut and "cx_targ" not in _host_text(events[cut[0]:])
+
+
+def test_w2r7_control_without_registration_records_the_submitted_owners():
+    result, _events, _cut, worker = _w2r7_run(register=False)
+    assert worker.started == ["ind1", "cx_targ1"]
+    state = json.loads(json.dumps(to_jsonable(result.state)))
+    assert state["decisions"][0]["permission_intents"] == {"0": ["cx_targ1"], "1": ["ind1"]}
+
+
+def test_w2r8_overlapping_withdrawals_of_one_ref_report_the_spend_once(monkeypatch):
+    proxy = _guard()
+    post = {"tool": "http_proxy", "method": "POST", "url": ORIGIN + "/write", "max_calls": 7}
+    proxy.grant_approval(_approval("RUN-0", post), intent_id="own1")
+    arguments = {"method": "POST", "url": ORIGIN + "/write"}
+    assert proxy.check(HTTP_PROXY, arguments, worker_run_id="w-own1").allowed
+    park = Park()
+    original = proxy._ledger.revoke
+    calls: list[str] = []
+
+    def revoke(ref):
+        result = original(ref)
+        calls.append(ref)
+        if len(calls) == 1:
+            # The first withdrawal pauses right after the real ledger removal.
+            park.wait()
+        return result
+
+    monkeypatch.setattr(proxy._ledger, "revoke", revoke)
+    box: dict[str, tuple[int, int]] = {}
+    first = threading.Thread(target=lambda: box.setdefault("first",
+                                                           proxy.revoke_permission("RUN-0")))
+    second = threading.Thread(target=lambda: box.setdefault("second",
+                                                            proxy.revoke_permission("RUN-0")))
+    first.start()
+    assert park.parked.wait(5)
+    second.start()
+    # Unserialized, the second withdrawal completes here and takes the guard entry.
+    second.join(0.5)
+    park.release.set()
+    first.join(5)
+    second.join(5)
+    assert not first.is_alive() and not second.is_alive()
+    assert box == {"first": (7, 1), "second": (0, 0)}
+    assert sum(used for _max, used in box.values()) == 1
+    assert proxy.revoke_permission("RUN-0") == (0, 0)
+    assert not proxy.check(HTTP_PROXY, arguments, worker_run_id="w-own1").allowed

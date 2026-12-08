@@ -47,6 +47,8 @@ class DefaultPolicyGuard:
         self._worker_intent_resolver: Callable[[str], str | None] | None = None
         self._permission_used: dict[str, int] = {}
         self._permission_lock = Lock()
+        # Serializes competing withdrawals; outermost, never taken under either other lock.
+        self._revoke_lock = Lock()
         self._ledger = ApprovalLedger(config.approvals, clock=clock)
         self._rules: tuple[tuple[str, Rule], ...] = (
             ("url_scope", partial(url_scope, config=config)),
@@ -107,24 +109,28 @@ class DefaultPolicyGuard:
         retirement still enforces the bound owner; it never sees an unbound live approval. A
         spend of the ref either completed before a removal (and is in the value read) or is
         refused afterwards. Unknown or already revoked ref: (0, 0) and no change. Usage
-        counters are kept.
+        counters are kept. Overlapping withdrawals are serialized by `_revoke_lock`, so the one
+        that removes the ledger approval also removes the guard entries and reports the spend.
         """
-        with self._permission_lock:
-            if not any(item.approval_ref == approval_ref for item in self._http_permissions):
-                return 0, 0
-        _ledger_max, ledger_used = self._ledger.revoke(approval_ref)
-        with self._permission_lock:
-            removed = tuple(
-                item for item in self._http_permissions if item.approval_ref == approval_ref
-            )
-            if not removed:
-                return 0, 0
-            self._http_permissions = tuple(
-                item for item in self._http_permissions if item.approval_ref != approval_ref
-            )
-            self._permission_intents.pop(approval_ref, None)
-            guard_used = self._permission_used.get(approval_ref, 0)
-        return sum(item.max_calls for item in removed), guard_used + ledger_used
+        with self._revoke_lock:
+            with self._permission_lock:
+                if not any(
+                    item.approval_ref == approval_ref for item in self._http_permissions
+                ):
+                    return 0, 0
+            _ledger_max, ledger_used = self._ledger.revoke(approval_ref)
+            with self._permission_lock:
+                removed = tuple(
+                    item for item in self._http_permissions if item.approval_ref == approval_ref
+                )
+                if not removed:
+                    return 0, 0
+                self._http_permissions = tuple(
+                    item for item in self._http_permissions if item.approval_ref != approval_ref
+                )
+                self._permission_intents.pop(approval_ref, None)
+                guard_used = self._permission_used.get(approval_ref, 0)
+            return sum(item.max_calls for item in removed), guard_used + ledger_used
 
     def refund_read_permission(self, approval_ref: str) -> None:
         """Return a read call proven to have stopped before transport dispatch."""

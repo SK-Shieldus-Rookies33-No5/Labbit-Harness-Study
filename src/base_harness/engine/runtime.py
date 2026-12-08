@@ -1557,9 +1557,16 @@ class ExplorationEngine:
                 lineage_rejected(g2_rejections, g2_fenced)
                 if g2_rejections:
                     gone = admission.lineage_removed()
+                    # The recorded decision projects every suppressed owner to its receipt
+                    # placeholder (unaffected owners as they are): recorded after G2, it is past
+                    # the I15 exception for earlier records.
                     decision = replace(
                         decision,
                         intents=tuple(item for item in decision.intents if item.id not in gone),
+                        permission_intents={
+                            index: tuple(admission.public_id(owner) for owner in owners)
+                            for index, owners in decision.permission_intents.items()
+                        },
                     )
                     g2_emptied = bool(fit.kept) and not g2_kept
                     # The public fit: clamp records only for intents G2 kept, so no removed
