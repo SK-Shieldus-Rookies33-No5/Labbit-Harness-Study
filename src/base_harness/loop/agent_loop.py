@@ -20,6 +20,11 @@ from base_harness.context_compaction import (
 from base_harness.contracts import admit_worker_finding
 from base_harness.deadline import DeadlineExceeded, current_deadline
 from base_harness.errors import ModelContextLimitError, ModelError, ModelExchangeCaptureError
+from base_harness.pause_checkpoint import (
+    RUN_CANCELLED_ERROR,
+    WorkerPauseCheckpoint,
+    current_worker_pause_checkpoint,
+)
 from base_harness.prompts import DEFAULT_SYSTEM_PROMPT
 from base_harness.protocols import (
     EventSink,
@@ -224,8 +229,13 @@ class AgentLoop:
         contract_admission: bool = False,
         assurance_policy: AssurancePolicy | None = None,
         evidence_lookup: Callable[[str], Mapping[str, Any] | None] | None = None,
+        pause_checkpoint: WorkerPauseCheckpoint | None = None,
     ) -> None:
         self._model = model
+        # Called right before each step's model call; parks while the run is paused and returns
+        # True when the run was cancelled while parked. None: use the checkpoint the engine
+        # installed for this worker thread (`worker_pause_scope`), if any.
+        self._pause_checkpoint = pause_checkpoint
         # Tier-aware runs: every tool-returned finding gets a host assessment (default deny).
         # `evidence_lookup` reads this worker's stored transaction for a call ID.
         self._assurance_policy = assurance_policy
@@ -296,7 +306,24 @@ class AgentLoop:
         reason = StopReason.MAX_STEPS
         context_overflow = False
         text_truncated = False
+        pause_checkpoint = (
+            self._pause_checkpoint
+            if self._pause_checkpoint is not None
+            else current_worker_pause_checkpoint()
+        )
         for step in range(1, self._limits.max_steps + 1):
+            # Pause point between steps: the previous step's model and tool calls have finished
+            # and the next model call has not started. Parked time is credited to the deadline
+            # before the time check below, so a pause does not time the worker out.
+            if pause_checkpoint is not None and pause_checkpoint(step):
+                # Cancelled while parked: the same outcome as the cancellable model client
+                # refusing the next call, without making it.
+                state.error = RUN_CANCELLED_ERROR
+                self._sink.emit(
+                    EventType.MODEL_ERROR, step=step, error=state.error, retryable=False
+                )
+                reason = StopReason.MODEL_ERROR
+                break
             if self._time_is_up():
                 state.error = "time budget exhausted before step"
                 reason = StopReason.TIMEOUT

@@ -54,7 +54,6 @@ import {
   parseInvalidJobs,
   parseProviderCatalog,
   postRunControl,
-  RUN_CONTROL_ERRORS,
   type RevisionEntry,
   type RunControlAction,
   readAttachments,
@@ -172,8 +171,15 @@ function RunControlButtons({
   );
 }
 
-/** In-flight state and handler for run controls; errors land in the caller's alert banner. */
-function useRunControl(onSettled: () => Promise<void> | void) {
+/**
+ * In-flight state and handler for run controls; errors (with the server's reason) land in the
+ * caller's alert banner. `onSnapshot` receives the snapshot the control answered with, so the
+ * new status shows at once; `onSettled` then refreshes from the server either way.
+ */
+function useRunControl(
+  onSettled: () => Promise<void> | void,
+  onSnapshot?: (run: HarnessRunSnapshot) => void,
+) {
   const [busy, setBusy] = React.useState<RunControlBusy>({
     pausingRunId: null,
     resumingRunId: null,
@@ -189,7 +195,9 @@ function useRunControl(onSettled: () => Promise<void> | void) {
       setBusy((prev) => ({ ...prev, [RUN_CONTROL_BUSY_KEY[action]]: runId }));
       setControlError(null);
       try {
-        if (!(await postRunControl(runId, action))) setControlError(RUN_CONTROL_ERRORS[action]);
+        const result = await postRunControl(runId, action);
+        if (!result.ok) setControlError(result.message);
+        else if (result.run && onSnapshot) onSnapshot(result.run);
       } finally {
         try {
           await onSettled();
@@ -199,7 +207,7 @@ function useRunControl(onSettled: () => Promise<void> | void) {
         }
       }
     },
-    [onSettled],
+    [onSettled, onSnapshot],
   );
   return { busy, controlError, runControl };
 }
@@ -340,7 +348,10 @@ export function HarnessJobsPanel({
       if (isLatest()) setLoading(false);
     }
   }, [clearAnalysis, requestedJobId]);
-  const { busy: controlBusy, controlError, runControl } = useRunControl(loadCatalogAndRuns);
+  const applyRunSnapshot = React.useCallback((snapshot: HarnessRunSnapshot) => {
+    setRuns((previous) => previous.map((r) => (r.run_id === snapshot.run_id ? { ...r, ...snapshot } : r)));
+  }, []);
+  const { busy: controlBusy, controlError, runControl } = useRunControl(loadCatalogAndRuns, applyRunSnapshot);
 
   React.useEffect(() => {
     const pending = readPendingStart();
@@ -1046,7 +1057,10 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
     [runId, clearProtectedState],
   );
   const reloadRun = React.useCallback(() => loadRun(), [loadRun]);
-  const { busy: controlBusy, controlError, runControl } = useRunControl(reloadRun);
+  const applyRunSnapshot = React.useCallback((snapshot: HarnessRunSnapshot) => {
+    setRun((previous) => (previous && previous.run_id === snapshot.run_id ? { ...previous, ...snapshot } : previous));
+  }, []);
+  const { busy: controlBusy, controlError, runControl } = useRunControl(reloadRun, applyRunSnapshot);
 
   React.useEffect(() => {
     const controller = new AbortController();

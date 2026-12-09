@@ -26,11 +26,13 @@ import {
   onStartHttpResponse,
   onStartTransportError,
   parseAttachmentSummaries,
+  postRunControl,
   profileOverrideRows,
   readAttachments,
   remainingRunSeconds,
   resetForExplicitNewRun,
   RUN_CONTROL_ERRORS,
+  runControlFailureMessage,
   runControls,
   createRequestSequencer,
   verificationOptionLabels,
@@ -769,4 +771,94 @@ test("context_mode: absent is legacy, known values map to Korean labels, unknown
   assert.equal(contextModeLabel({ budgets: {} }), "레거시 (legacy)");
   assert.equal(contextModeLabel({ budgets: { context_mode: "intent_lineage" } }), "인텐트 리니지 (intent_lineage)");
   assert.equal(contextModeLabel({ budgets: { context_mode: "other" } }), "알 수 없음 (other)");
+});
+
+test("run control failures map known codes to Korean and fall back to the server message", () => {
+  const body = (code, message) => ({ error: { code, message } });
+  assert.equal(
+    runControlFailureMessage("pause", 409, body("invalid_run_state", "raw")),
+    `${RUN_CONTROL_ERRORS.pause} (현재 실행 상태에서는 이 요청을 처리할 수 없습니다, HTTP 409 invalid_run_state)`,
+  );
+  assert.equal(
+    runControlFailureMessage("resume", 404, body("run_not_found")),
+    `${RUN_CONTROL_ERRORS.resume} (실행을 찾을 수 없습니다, HTTP 404 run_not_found)`,
+  );
+  // Unknown code: the server's own message (cut to 200 chars) is shown with the code.
+  assert.equal(
+    runControlFailureMessage("cancel", 500, body("boom", "x".repeat(250))),
+    `${RUN_CONTROL_ERRORS.cancel} (${"x".repeat(200)}, HTTP 500 boom)`,
+  );
+  // No structured error: only the status; 401/403 explain authentication; network errors (0).
+  assert.equal(runControlFailureMessage("pause", 502, null), `${RUN_CONTROL_ERRORS.pause} (HTTP 502)`);
+  assert.equal(
+    runControlFailureMessage("pause", 403, { error: "nope" }),
+    `${RUN_CONTROL_ERRORS.pause} (권한이 없거나 인증이 만료되었습니다, HTTP 403)`,
+  );
+  assert.equal(
+    runControlFailureMessage("resume", 0, null),
+    `${RUN_CONTROL_ERRORS.resume} (하네스 작업 서버에 연결할 수 없습니다)`,
+  );
+});
+
+test("run control failure codes never resolve inherited object keys", () => {
+  for (const code of ["constructor", "toString", "__proto__", "hasOwnProperty", "valueOf"]) {
+    const withMessage = runControlFailureMessage("pause", 409, { error: { code, message: "server said" } });
+    assert.equal(withMessage, `${RUN_CONTROL_ERRORS.pause} (server said, HTTP 409 ${code})`);
+    const bare = runControlFailureMessage("pause", 409, { error: { code } });
+    assert.equal(bare, `${RUN_CONTROL_ERRORS.pause} (HTTP 409 ${code})`);
+    assert.ok(!bare.includes("native code") && !bare.includes("function"), bare);
+  }
+});
+
+test("postRunControl returns the server snapshot, structured HTTP errors and network errors", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  const requests = [];
+  const respond = (status, body) => async (url, init) => {
+    requests.push({ url, init });
+    return new Response(body === undefined ? "not json" : JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const snapshot = {
+    run_id: "run-1",
+    job_id: "job-1",
+    status: "pause_requested",
+    is_terminal: false,
+    settlement_missing: false,
+  };
+
+  globalThis.fetch = respond(202, snapshot);
+  assert.deepEqual(await postRunControl("run-1", "pause"), { ok: true, run: snapshot });
+  assert.equal(requests[0].url, "/api/harness/runs/run-1/pause");
+  assert.equal(requests[0].init.method, "POST");
+  assert.equal(requests[0].init.credentials, "omit");
+
+  // 2xx whose body is not a snapshot of this run: still ok, but no snapshot to apply.
+  globalThis.fetch = respond(200, { ...snapshot, run_id: "other-run" });
+  assert.deepEqual(await postRunControl("run-1", "resume"), { ok: true, run: null });
+  globalThis.fetch = respond(200, undefined);
+  assert.deepEqual(await postRunControl("run-1", "resume"), { ok: true, run: null });
+
+  globalThis.fetch = respond(409, { error: { code: "invalid_run_state", message: "raw" } });
+  assert.deepEqual(await postRunControl("run-1", "resume"), {
+    ok: false,
+    message: `${RUN_CONTROL_ERRORS.resume} (현재 실행 상태에서는 이 요청을 처리할 수 없습니다, HTTP 409 invalid_run_state)`,
+  });
+  globalThis.fetch = respond(409, { error: { code: "constructor" } });
+  assert.deepEqual(await postRunControl("run-1", "cancel"), {
+    ok: false,
+    message: `${RUN_CONTROL_ERRORS.cancel} (HTTP 409 constructor)`,
+  });
+
+  globalThis.fetch = async () => {
+    throw new TypeError("fetch failed");
+  };
+  assert.deepEqual(await postRunControl("run-1", "pause"), {
+    ok: false,
+    message: `${RUN_CONTROL_ERRORS.pause} (하네스 작업 서버에 연결할 수 없습니다)`,
+  });
 });

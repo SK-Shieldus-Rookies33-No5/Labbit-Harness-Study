@@ -234,8 +234,10 @@ def test_pause_parks_at_checkpoint_then_resume_completes_without_burning_time(tm
         assert [n for n in names if n in PAUSE_EVENTS] == ["run_paused", "run_resumed"]
         paused_event = next(e for e in events if e.event == "run_paused")
         resumed_event = next(e for e in events if e.event == "run_resumed")
-        assert paused_event.round_index == 2
-        assert paused_event.data["checkpoint"] == "before_planner_round"
+        # The worker was mid-tool when the pause arrived: it parks between its steps, right
+        # before its next model call (round 1), instead of running on to the next planner round.
+        assert paused_event.round_index == 1
+        assert paused_event.data["checkpoint"] == "before_worker_step"
         assert resumed_event.data["cancelled"] is False
         assert resumed_event.data["paused_seconds"] >= 2.5
         assert names.index("run_resumed") < names.index("engine_run_finished")

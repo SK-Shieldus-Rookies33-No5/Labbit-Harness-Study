@@ -13,12 +13,18 @@ Cancellation: a cancelled `CancellationToken` is observed by the planner, finali
 waits too; an unfinished call gets ABANDON_GRACE_SECONDS (real time) and is then abandoned, so a
 cancelled run settles as CANCELLED without waiting for the time budget.
 
-Pause: a `PauseControl` request parks the engine thread at the next safe checkpoint (before a
-planner round, or before a round's intents are dispatched) - never inside a model call, worker or
-publication. Time spent parked is added back to the work deadline, so a pause consumes neither the
-time budget nor a no-progress round. Cancellation wakes a parked run at once. The cumulative parked
-time is capped (PauseControl.max_total_pause_s); at the cap the gate closes and the work deadline
-expires, so the run stops as deadline_exceeded. The loop's end closes the gate before finalization.
+Pause: a `PauseControl` request parks the run at the next safe checkpoint - the engine thread
+before a planner round or before a round's intents are dispatched, and every running worker
+between two of its steps, right before its next model call (`worker_pause_scope`, checkpoint
+`before_worker_step`) - never inside a model call, tool call or publication. Concurrent parkers
+share one park, whose time is added back to the work deadline once (`claim_paused_credit`) and,
+by the same amount, to its linked child deadlines (an open permission-review window), so a pause
+consumes neither the time budget nor a no-progress round, and the round's worker wait does not
+abandon parked workers while the clock is stopped. The run reads `paused` and the pause clock runs
+only while no active worker (`PauseControl.active_worker`) is still mid model or tool call.
+Cancellation wakes a parked run at once. The cumulative parked time is capped
+(PauseControl.max_total_pause_s); at the cap the gate closes and the work deadline expires, so the
+run stops as deadline_exceeded. The loop's end closes the gate before finalization.
 
 Honesty: Python threads and remote requests cannot be killed. On expiry (or cancellation) the
 engine stops *waiting* after a short grace and abandons the thread; whatever it later returns is
@@ -40,7 +46,7 @@ import json
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -106,6 +112,7 @@ from base_harness.intent_context import (
     SnapshotFault,
     artifact_clean,
 )
+from base_harness.pause_checkpoint import WorkerPauseCheckpoint, worker_pause_scope
 from base_harness.protocols import (
     EventSink,
     IntentPlanner,
@@ -728,40 +735,104 @@ class ExplorationEngine:
                 cancel_emitted = True
                 emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
 
-        def pause_checkpoint(round_index: int, checkpoint: str) -> None:
-            """Park at a safe checkpoint while a pause is requested.
+        # Serializes run-deadline updates: the engine thread and parked workers credit it.
+        deadline_credit_lock = Lock()
 
-            Called only where no planner call, worker or publication is in flight. The time
-            spent parked is added back to the run deadline, so a pause neither burns the time
-            budget nor counts as a no-progress round; cancellation wakes the gate at once.
+        def credit_pause(gate: PauseControl) -> tuple[float, bool]:
+            """Add unclaimed paused time to the run deadline once.
+
+            Returns (credited seconds, pause cap reached). Concurrent parkers share one park:
+            only the first to wake claims its time, the others claim 0. The extension reaches
+            every linked child of the work deadline (the permission-review window) as well.
             """
+            with deadline_credit_lock:
+                credit = gate.claim_paused_credit()
+                limit_reached = gate.limit_reached
+                if limit_reached:
+                    # The pause allowance is spent: stop on the run deadline (deadline_exceeded,
+                    # remaining intents skipped as timeout) instead of extending it further.
+                    work_deadline.expire()
+                else:
+                    work_deadline.extend(credit)
+                return credit, limit_reached
+
+        def pause_adjusted_remaining(deadline: Deadline) -> float | None:
+            """Time left on `deadline`, counting paused time not yet credited to it.
+
+            A deadline watcher (the round wait) must not see a parked run as timed out. The
+            paused seconds live in the gate until the waking thread moves them into the deadline
+            (`credit_pause`), so both sides are read under the lock that serializes that move:
+            a watcher never sees them in neither place (after the claim, before the extension).
+            """
+            with deadline_credit_lock:
+                remaining = deadline.remaining()
+                if remaining is None or pause_control is None:
+                    return remaining
+                return remaining + pause_control.unclaimed_paused_seconds
+
+        def park(
+            round_index: int, checkpoint: str, intent_id: str = "", **where: Any
+        ) -> bool:
+            """Park this thread while a pause is requested; True when it actually parked."""
             if pause_control is None:
-                return
+                return False
             # run_paused is emitted only once the gate has actually parked this thread; a
             # resume that wins the race leaves no events and credits no time.
             paused_s = pause_control.wait_while_paused(
                 token.is_cancelled,
                 lambda: emit(
-                    EngineEventType.RUN_PAUSED, round_index=round_index, checkpoint=checkpoint
+                    EngineEventType.RUN_PAUSED,
+                    round_index=round_index,
+                    intent_id=intent_id,
+                    checkpoint=checkpoint,
+                    **where,
                 ),
             )
             if paused_s is None:
-                return
-            limit_reached = pause_control.limit_reached
-            if limit_reached:
-                # The pause allowance is spent: stop on the run deadline (deadline_exceeded,
-                # remaining intents skipped as timeout) instead of extending it further.
-                work_deadline.expire()
-            else:
-                work_deadline.extend(paused_s)
+                return False
+            credited_s, limit_reached = credit_pause(pause_control)
             emit(
                 EngineEventType.RUN_RESUMED,
                 round_index=round_index,
+                intent_id=intent_id,
                 checkpoint=checkpoint,
+                **where,
+                # The shared park's paused time as this thread saw it (every parker reports the
+                # whole park) and this thread's claim: credited_seconds summed over all
+                # run_resumed events equals the deadline extension and snapshot paused_seconds.
                 paused_seconds=round(paused_s, 3),
+                credited_seconds=round(credited_s, 3),
                 cancelled=token.is_cancelled(),
                 pause_limit_reached=limit_reached,
             )
+            return True
+
+        def pause_checkpoint(round_index: int, checkpoint: str) -> None:
+            """Park the engine thread at a safe checkpoint while a pause is requested.
+
+            Called only where no planner call, worker or publication is in flight. The time
+            spent parked is added back to the run deadline, so a pause neither burns the time
+            budget nor counts as a no-progress round; cancellation wakes the gate at once.
+            """
+            park(round_index, checkpoint)
+
+        def worker_pause_checkpoint(
+            round_index: int, item: IntentTask
+        ) -> WorkerPauseCheckpoint | None:
+            """The checkpoint a worker's step loop calls right before each model call.
+
+            The worker parks between two steps (never inside a model or tool call) and stops
+            when the run was cancelled while it was parked; a cancellation that finds it running
+            keeps the existing path (the cancellable model client refuses the next call).
+            """
+            if pause_control is None:
+                return None
+
+            def checkpoint(step: int) -> bool:
+                parked = park(round_index, "before_worker_step", item.id, step=step)
+                return parked and token.is_cancelled()
+
+            return checkpoint
 
         def defer_xss_decision(
             decision: PlannerDecision, issue: tuple[str, str, str], round_index: int
@@ -1521,6 +1592,16 @@ class ExplorationEngine:
                         notify_state=notify_state,
                         permission_window=permission_window,
                         admission=admission,
+                        **(
+                            {
+                                "pause_gate": pause_control,
+                                "pause_adjusted_remaining": pause_adjusted_remaining,
+                                "worker_checkpoint": partial(
+                                    worker_pause_checkpoint, round_index
+                                ),
+                            }
+                            if pause_control is not None else {}
+                        ),
                     )
                     break
 
@@ -1688,6 +1769,11 @@ class ExplorationEngine:
                 notify_state=notify_state,
                 deadline=work_deadline,
             )
+            if pause_control is not None:
+                # Only a pausable run passes these, so engines/test doubles without them work.
+                round_kwargs["pause_gate"] = pause_control
+                round_kwargs["pause_adjusted_remaining"] = pause_adjusted_remaining
+                round_kwargs["worker_checkpoint"] = partial(worker_pause_checkpoint, round_index)
             if ordered:
                 round_kwargs["spec"] = objective_spec
                 if admission is not None:
@@ -2138,6 +2224,9 @@ class ExplorationEngine:
         notify_state: Callable[[], None],
         permission_window: PermissionWindow | None,
         admission: RoundAdmission | None = None,
+        pause_gate: PauseControl | None = None,
+        pause_adjusted_remaining: Callable[[Deadline], float | None] | None = None,
+        worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
     ) -> tuple[RunLifecycleStatus, EngineStopReason, str]:
         """One original round: independent pinned work, one revision, then original dependents."""
         acc.record_decision(decision)
@@ -2315,6 +2404,9 @@ class ExplorationEngine:
                     for item in fit.kept
                     if item.depends_on or item.discovery_ids or blocks(item.id)
                 },
+                pause_gate=pause_gate,
+                pause_adjusted_remaining=pause_adjusted_remaining,
+                worker_checkpoint=worker_checkpoint,
             )
 
         independent = []
@@ -2368,9 +2460,13 @@ class ExplorationEngine:
         )
         revision_done = Event()
         revision_result: dict[str, Any] = {}
+        # Linked: independent workers below may park while the review window is open, and the
+        # paused time they credit to the work deadline must extend this window by the same
+        # amount (a pause must not let an approved re-request run out its review window).
         review_deadline = work_deadline.child(
             min(spec.constraints.planner_round_timeout_s or 300.0, 300.0),
             label="permission_review",
+            linked=True,
         )
 
         if eligible:
@@ -2759,6 +2855,9 @@ class ExplorationEngine:
         notify_state: Callable[[], None],
         deadline: Deadline,
         lineage_blocks: Callable[[str], tuple[tuple[str, str], ...]] | None = None,
+        pause_gate: PauseControl | None = None,
+        pause_adjusted_remaining: Callable[[Deadline], float | None] | None = None,
+        worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
     ) -> _RoundOutcome:
         """Respect same-round prerequisites while reusing the ordinary worker executor."""
         pending = list(intents)
@@ -2854,6 +2953,14 @@ class ExplorationEngine:
                 deadline=deadline,
                 prerequisite_outputs=prerequisite_outputs,
                 required_work=spec.required_work,
+                **(
+                    {
+                        "pause_gate": pause_gate,
+                        "pause_adjusted_remaining": pause_adjusted_remaining,
+                        "worker_checkpoint": worker_checkpoint,
+                    }
+                    if pause_gate is not None or worker_checkpoint is not None else {}
+                ),
             )
             progressed |= phase.progressed
             timed_out |= phase.timed_out
@@ -2883,6 +2990,9 @@ class ExplorationEngine:
         deadline: Deadline | None = None,
         prerequisite_outputs: Mapping[str, tuple[tuple[str, str], ...]] | None = None,
         required_work: Mapping[str, tuple[str, ...]] | None = None,
+        pause_gate: PauseControl | None = None,
+        pause_adjusted_remaining: Callable[[Deadline], float | None] | None = None,
+        worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
     ) -> _RoundOutcome:
         work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
         for item in intents:
@@ -2985,7 +3095,16 @@ class ExplorationEngine:
             if prereqs:
                 extra["prerequisite_outputs"] = prereqs
             try:
-                with deadline_scope(work_deadline):
+                with (
+                    deadline_scope(work_deadline),
+                    # Counted as running until it parks or returns: the run reads `paused` and
+                    # the pause clock runs only once no active worker is mid model/tool call.
+                    pause_gate.active_worker() if pause_gate is not None else nullcontext(),
+                    # The worker's step loop parks here between steps while the run is paused.
+                    worker_pause_scope(
+                        worker_checkpoint(item) if worker_checkpoint is not None else None
+                    ),
+                ):
                     artifact = self._worker.execute_intent(
                         item,
                         run_id=run_id,
@@ -3036,7 +3155,14 @@ class ExplorationEngine:
                 _done, pending = wait(pending, timeout=_POLL_S)
                 if not pending:
                     break
-                remaining = work_deadline.remaining()
+                # Parked workers stopped the clock: their time is credited to the deadline when
+                # they wake, so a pausable run reads the deadline together with the paused time
+                # not yet credited (one consistent read; see pause_adjusted_remaining).
+                remaining = (
+                    pause_adjusted_remaining(work_deadline)
+                    if pause_adjusted_remaining is not None
+                    else work_deadline.remaining()
+                )
                 if remaining is not None and remaining <= -ABANDON_GRACE_SECONDS:
                     abandoned = True
                     break

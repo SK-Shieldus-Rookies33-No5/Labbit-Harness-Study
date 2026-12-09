@@ -155,7 +155,9 @@ trap 'exit 143' TERM
 
 # This local instance uses the default "local" principal; allow it to start jobs
 # and auto-approve in-scope HTTP requests.
-uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners local --auto-approve-in-scope &
+# CLI runs under HARNESS_READ_OUT_DIR are listed read-only for the same local principal.
+uv run --locked run-jobs-server --port "$HARNESS_JOBS_PORT" --allowed-start-owners local --auto-approve-in-scope \
+  --cli-runs-dir "$HARNESS_READ_OUT_DIR" &
 jobs_pid=$!
 pids+=("$jobs_pid")
 

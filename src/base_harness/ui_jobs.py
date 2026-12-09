@@ -143,6 +143,17 @@ from base_harness.ui_pdf import (
 from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+# Read-only discovery of CLI runs (`run-jobs-server --cli-runs-dir`). Only the "local" principal
+# sees them; every scanned directory level is capped so a huge or hostile tree cannot stall a read.
+_CLI_RUN_OWNER = "local"
+_CLI_RUN_SOURCE = "cli"
+_CLI_EXPERIMENTS_DIR = "experiments"
+_CLI_SCAN_ENTRY_LIMIT = 2048
+_CLI_RUN_LIMIT = 1000
+_EFFECTIVE_CONFIG_MAX_BYTES = 256 * 1024
+# CLI run folders are outside input; their permission-review sidecar is read at most this large.
+_PERMISSION_REVIEW_NAME = ".permission-review.jsonl"
+_PERMISSION_REVIEW_MAX_BYTES = 2 * 1024 * 1024
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = 10_485_760
@@ -217,6 +228,70 @@ class UiJobApiError(HarnessError):
         self.status = status
         self.code = code
         self.message = message
+
+
+class _SidecarUnreadable(Exception):
+    """A run-folder sidecar exists but cannot be read safely (see `_read_bounded_sidecar`)."""
+
+
+def _read_bounded_sidecar(run_dir: Path, name: str, max_bytes: int) -> bytes | None:
+    """Bytes of `run_dir/name`, or None when no such entry exists.
+
+    The file is opened without following a final symlink (and non-blocking, so a FIFO cannot
+    stall the request), must be a regular file of at most `max_bytes`, and must still resolve
+    to a direct child of `run_dir`. Anything else (a symlink, a FIFO or directory, an oversized
+    file, a read error, a path that escapes `run_dir`) raises `_SidecarUnreadable`.
+    """
+    path = run_dir / name
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise _SidecarUnreadable(name) from None
+        return None
+    except OSError as exc:
+        raise _SidecarUnreadable(name) from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            raise _SidecarUnreadable(name)
+        if path.resolve(strict=True) != run_dir.resolve(strict=True) / name:
+            raise _SidecarUnreadable(name)
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except (OSError, RuntimeError) as exc:
+        raise _SidecarUnreadable(name) from exc
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if len(raw) > max_bytes:
+        raise _SidecarUnreadable(name)
+    return raw
+
+
+def _read_effective_objective(run_dir: Path) -> str:
+    """Objective from `run_dir/experiment.effective.json`, or "" when it cannot be read safely.
+
+    Read through `_read_bounded_sidecar` (no final symlink, non-blocking, regular file of at
+    most 256 KiB, direct child of `run_dir`). CLI run folders are not written by this server,
+    so nothing in them is trusted beyond those checks.
+    """
+    try:
+        raw = _read_bounded_sidecar(run_dir, EFFECTIVE_CONFIG_NAME, _EFFECTIVE_CONFIG_MAX_BYTES)
+        if raw is None:
+            return ""
+        data = json.loads(raw.decode("utf-8"))
+    except (_SidecarUnreadable, ValueError, RecursionError):
+        return ""
+    objective = data.get("objective") if isinstance(data, dict) else None
+    return objective if isinstance(objective, str) else ""
 
 
 def _now_iso() -> str:
@@ -2275,6 +2350,11 @@ class _StartStore:
             row = conn.execute("SELECT * FROM run_owners WHERE run_id=?", (run_id,)).fetchone()
             return dict(row) if row else None
 
+    def registered_run_ids(self) -> frozenset[str]:
+        """Every run id any owner registered; such ids are never shadowed by CLI discovery."""
+        with self._lock, self._connect() as conn:
+            return frozenset(row[0] for row in conn.execute("SELECT run_id FROM run_owners"))
+
     def audit_rows(self) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM start_audit ORDER BY seq ASC").fetchall()
@@ -2373,8 +2453,12 @@ class UiJobService:
         auto_approve_in_scope: bool = False,
         receipt_public_key: bytes | None = None,
         analysis_provider_file: Path | None = None,
+        cli_runs_dir: Path | None = None,
     ) -> None:
         self._experiments_dir = experiments_dir.resolve()
+        # Opt-in: None keeps CLI runs invisible. The root is re-resolved strictly on every scan, so
+        # a folder created (or replaced) after startup is judged by what is on disk at read time.
+        self._cli_runs_dir = cli_runs_dir.absolute() if cli_runs_dir is not None else None
         self._providers_dir = (
             providers_dir.resolve()
             if providers_dir is not None
@@ -3627,6 +3711,12 @@ class UiJobService:
         safe_run = _validate_id(run_id, _ID_RE, "run_id")
         record = self._store.get_run_owner(safe_run)
         if record is None:
+            # A registered run always wins; CLI runs fill only ids nobody registered, and only for
+            # the local principal. Other owners get the same 404 as for an absent run.
+            if owner == _CLI_RUN_OWNER and self._cli_runs_dir is not None:
+                cli_record = self._find_cli_run(safe_run)
+                if cli_record is not None:
+                    return cli_record
             raise UiJobApiError(HTTPStatus.NOT_FOUND, "run_not_found", "run not found")
         if record["owner"] != owner:
             self._store.record_audit(
@@ -3640,6 +3730,163 @@ class UiJobService:
             raise UiJobApiError(HTTPStatus.FORBIDDEN, "forbidden", "access denied")
         return record
 
+    def _cli_root(self) -> Path | None:
+        """The CLI folder itself must be a real directory; a symlinked root is refused."""
+        if self._cli_runs_dir is None:
+            return None
+        try:
+            if not stat.S_ISDIR(self._cli_runs_dir.lstat().st_mode):
+                return None
+            root = self._cli_runs_dir.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+        return root if root.is_dir() else None
+
+    @staticmethod
+    def _cli_job_id(exp_name: str | None) -> str:
+        if not exp_name:
+            return _CLI_RUN_SOURCE
+        candidate = re.sub(r"[^A-Za-z0-9._-]+", "-", f"cli-{exp_name}")[:64].rstrip(".-_")
+        if ".." in candidate or _ID_RE.fullmatch(candidate) is None:
+            return _CLI_RUN_SOURCE
+        return candidate
+
+    def _cli_run_record(
+        self, root: Path, run_dir: Path, exp_name: str | None
+    ) -> dict[str, Any] | None:
+        """Read-only owner record for one CLI run folder, or None if any hygiene check fails."""
+        run_id = run_dir.name
+        if ".." in run_id or _ID_RE.fullmatch(run_id) is None:
+            return None
+        try:
+            if not stat.S_ISDIR(run_dir.lstat().st_mode):
+                return None
+            resolved = run_dir.resolve(strict=True)
+            if resolved == root or not resolved.is_relative_to(root):
+                return None
+            # Direct children of the UI out dir are UI run slots (possibly a pending start of
+            # another owner); they are never re-labelled as CLI runs.
+            if resolved.parent == self._out_dir:
+                return None
+            run_db = resolved / RUN_DB_NAME
+            db_stat = run_db.lstat()
+            if not stat.S_ISREG(db_stat.st_mode) or run_db.resolve(strict=True) != run_db:
+                return None
+        except (OSError, RuntimeError, ValueError):
+            return None
+        created_at = (
+            datetime.fromtimestamp(db_stat.st_mtime, UTC)
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+        return {
+            "run_id": run_id,
+            "owner": _CLI_RUN_OWNER,
+            "job_id": self._cli_job_id(exp_name),
+            "run_dir": str(resolved),
+            "start_request_id": "",
+            "created_at": created_at,
+            "source": _CLI_RUN_SOURCE,
+        }
+
+    def _discover_cli_runs(self) -> list[dict[str, Any]]:
+        """CLI runs in one canonical order, first match per run id wins.
+
+        Order: `<root>/<run_id>` by name, then `<root>/experiments/<exp>/<run_id>` by experiment
+        and run name. One entry budget is shared by every directory read in the scan, and the
+        scan stops at the run cap. Targeted lookups reuse this scan, so a run can be opened
+        exactly when it is listed and a duplicate id always resolves to the same archive.
+        """
+        root = self._cli_root()
+        if root is None:
+            return []
+        budget = _CLI_SCAN_ENTRY_LIMIT
+
+        def subdirs(parent: Path) -> list[str]:
+            nonlocal budget
+            names: list[str] = []
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        if budget <= 0:
+                            break
+                        budget -= 1
+                        with suppress(OSError):
+                            if entry.is_dir(follow_symlinks=False):
+                                names.append(entry.name)
+            except OSError:
+                return []
+            return sorted(names)
+
+        found: dict[str, dict[str, Any]] = {}
+        valid = 0
+
+        def consider(run_dir: Path, exp_name: str | None) -> bool:
+            """Record one candidate; False once the run cap is reached."""
+            nonlocal valid
+            record = self._cli_run_record(root, run_dir, exp_name)
+            if record is not None:
+                valid += 1
+                found.setdefault(record["run_id"], record)
+            return valid < _CLI_RUN_LIMIT
+
+        top = subdirs(root)
+        for name in top:
+            if not consider(root / name, None):
+                return list(found.values())
+        if _CLI_EXPERIMENTS_DIR in top:
+            experiments = root / _CLI_EXPERIMENTS_DIR
+            for exp_name in subdirs(experiments):
+                if budget <= 0:
+                    break
+                for run_name in subdirs(experiments / exp_name):
+                    if not consider(experiments / exp_name / run_name, exp_name):
+                        return list(found.values())
+        return list(found.values())
+
+    def _find_cli_run(self, run_id: str) -> dict[str, Any] | None:
+        """Targeted lookup through the same bounded scan as the list (see `_discover_cli_runs`)."""
+        return next((rec for rec in self._discover_cli_runs() if rec["run_id"] == run_id), None)
+
+    @staticmethod
+    @contextmanager
+    def _cli_archive_errors(record: dict[str, Any]):
+        """A CLI archive is outside input: its damage is the caller's 422, not our 500.
+
+        UI-registered runs keep their established error mapping unchanged.
+        """
+        if record.get("source") != _CLI_RUN_SOURCE:
+            yield
+            return
+        try:
+            yield
+        except (UiJobApiError, RevisionReadError) as exc:
+            if exc.status < 500:
+                raise
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "run_unreadable", "run archive is unreadable"
+            ) from exc
+        except sqlite3.Error as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "run_unreadable", "run archive is unreadable"
+            ) from exc
+
+    @staticmethod
+    def _refuse_cli_run(record: dict[str, Any]) -> None:
+        # Endpoints backed by process-wide writable stores or UI start rows (XSS fire store,
+        # document analysis) have nothing to say about a CLI run; refuse before touching them.
+        if record.get("source") == _CLI_RUN_SOURCE:
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT, "cli_run_read_only", "not available for CLI runs"
+            )
+
+    @staticmethod
+    def _tag_source(record: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+        # Only CLI snapshots carry a source tag; UI snapshots keep their established shape.
+        if record.get("source") == _CLI_RUN_SOURCE:
+            snapshot["source"] = _CLI_RUN_SOURCE
+        return snapshot
+
     def _manager_for(self, run_id: str) -> RunManager | None:
         with self._lock:
             return self._managers.get(run_id)
@@ -3648,13 +3895,8 @@ class UiJobService:
         stored = owner_record.get("public_objective")
         if isinstance(stored, str) and stored:
             return stored
-        eff_path = Path(owner_record["run_dir"]) / EFFECTIVE_CONFIG_NAME
-        if eff_path.is_file():
-            with suppress(OSError, ValueError):
-                eff_data = json.loads(eff_path.read_text(encoding="utf-8"))
-                if isinstance(eff_data.get("objective"), str):
-                    return eff_data["objective"]
-        return owner_record["job_id"]
+        objective = _read_effective_objective(Path(owner_record["run_dir"]))
+        return objective or owner_record["job_id"]
 
     def _run_read_error(self, owner_record: dict[str, Any], **timing: Any) -> dict[str, Any]:
         public_objective = owner_record.get("public_objective")
@@ -3793,12 +4035,23 @@ class UiJobService:
     def list_runs(self, owner: str) -> dict[str, Any]:
         self._retire_terminal_harnesses()
         records = self._store.list_runs_for_owner(owner)
+        if owner == _CLI_RUN_OWNER and self._cli_runs_dir is not None:
+            registered = self._store.registered_run_ids()
+            cli_records = [
+                rec for rec in self._discover_cli_runs() if rec["run_id"] not in registered
+            ]
+            if cli_records:
+                # Stable sort keeps the store's order among UI runs with equal timestamps.
+                records = sorted(
+                    [*records, *cli_records], key=lambda rec: rec["created_at"], reverse=True
+                )
         runs: list[dict[str, Any]] = []
         for rec in records:
             try:
-                runs.append(self._read_run_snapshot(rec))
+                snapshot = self._read_run_snapshot(rec)
             except (HarnessError, sqlite3.Error, OSError, ValueError):
-                runs.append(self._run_read_error(rec))
+                snapshot = self._run_read_error(rec)
+            runs.append(self._tag_source(rec, snapshot))
         return {"runs": runs, "total": len(runs)}
 
     def get_run(self, owner: str, run_id: str) -> dict[str, Any]:
@@ -3807,7 +4060,7 @@ class UiJobService:
         return self._get_run_snapshot(rec)
 
     def list_xss_probes(self, owner: str, run_id: str) -> dict[str, Any]:
-        self._authorize_run(owner, run_id)
+        self._refuse_cli_run(self._authorize_run(owner, run_id))
         from base_harness.xss_fire import XssFireStore, default_db_path, probe_script_url
 
         probes = XssFireStore(default_db_path()).list_probes(run_id=run_id, limit=100)
@@ -3820,14 +4073,14 @@ class UiJobService:
         return {"run_id": run_id, "probes": probes, "returned": len(probes)}
 
     def list_xss_fires(self, owner: str, run_id: str) -> dict[str, Any]:
-        self._authorize_run(owner, run_id)
+        self._refuse_cli_run(self._authorize_run(owner, run_id))
         from base_harness.xss_fire import XssFireStore, default_db_path
 
         fires = XssFireStore(default_db_path()).list_fires(run_id=run_id, limit=100)
         return {"run_id": run_id, "fires": fires, "returned": len(fires)}
 
     def get_xss_fire(self, owner: str, run_id: str, fire_id: str) -> dict[str, Any]:
-        self._authorize_run(owner, run_id)
+        self._refuse_cli_run(self._authorize_run(owner, run_id))
         from base_harness.xss_fire import XssFireStore, default_db_path
 
         fire = XssFireStore(default_db_path()).get_fire(fire_id)
@@ -3838,7 +4091,7 @@ class UiJobService:
     def get_xss_fire_artifact(
         self, owner: str, run_id: str, fire_id: str, kind: str
     ) -> tuple[bytes, str, str]:
-        self._authorize_run(owner, run_id)
+        self._refuse_cli_run(self._authorize_run(owner, run_id))
         from base_harness.xss_fire import XssFireStore, default_db_path
 
         store = XssFireStore(default_db_path())
@@ -3865,7 +4118,20 @@ class UiJobService:
 
     def asset_observations(self, owner: str, run_id: str) -> dict[str, Any]:
         record = self._authorize_run(owner, run_id)
-        directory = self._out_dir / run_id
+        if record.get("source") == _CLI_RUN_SOURCE:
+            # CLI runs live outside the UI out dir; the record was just rebuilt from disk, but the
+            # containment is re-checked here so this read never trusts a stale path.
+            directory = Path(record["run_dir"])
+            cli_root = self._cli_root()
+            if (
+                cli_root is None
+                or directory.name != run_id
+                or directory == cli_root
+                or not directory.is_relative_to(cli_root)
+            ):
+                raise UiJobApiError(422, "run_unreadable", "run archive is unavailable")
+        else:
+            directory = self._out_dir / run_id
         if record["run_id"] != run_id or record["run_dir"] != str(directory):
             raise UiJobApiError(422, "run_unreadable", "run archive is unavailable")
         manager = self._manager_for(run_id)
@@ -3958,6 +4224,7 @@ class UiJobService:
         self, owner: str, run_id: str, identifier: str, payload: dict[str, Any],
     ) -> dict[str, Any]:
         record = self._authorize_run(owner, run_id)
+        self._refuse_cli_run(record)
         pages = payload.get("pages")
         if (
             payload.keys() != {"pages"} or not isinstance(pages, list)
@@ -3995,7 +4262,8 @@ class UiJobService:
 
     def _get_run_snapshot(self, rec: dict[str, Any]) -> dict[str, Any]:
         try:
-            return self._read_run_snapshot(rec)
+            with self._cli_archive_errors(rec):
+                return self._tag_source(rec, self._read_run_snapshot(rec))
         except RevisionReadError as exc:
             raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
         except (sqlite3.Error, OSError, ValueError) as exc:
@@ -4073,7 +4341,8 @@ class UiJobService:
         db_path = Path(rec["run_dir"]) / RUN_DB_NAME
         if not db_path.is_file():
             return {"run_id": run_id, "events": [], "next_cursor": after_seq, "has_more": False}
-        fetched = RunDB(db_path).events(run_id, after=after_seq, limit=limit + 1)
+        with self._cli_archive_errors(rec):
+            fetched = RunDB(db_path).events(run_id, after=after_seq, limit=limit + 1)
         has_more = len(fetched) > limit
         sliced = fetched[:limit]
         raw_events = [
@@ -4100,13 +4369,43 @@ class UiJobService:
             "has_more": has_more,
         }
 
+    @staticmethod
+    def _cli_permission_review_lines(run_dir: Path) -> list[str]:
+        """Validated lines of a CLI run's permission-review sidecar ([] when it is absent).
+
+        A CLI archive is outside input: an unsafe, oversized, undecodable or corrupt sidecar is
+        the caller's 422 `run_unreadable`, never a 400 or 500 and never a silent partial read.
+        """
+        unreadable = UiJobApiError(
+            HTTPStatus.UNPROCESSABLE_ENTITY, "run_unreadable", "run archive is unreadable"
+        )
+        try:
+            raw = _read_bounded_sidecar(
+                run_dir, _PERMISSION_REVIEW_NAME, _PERMISSION_REVIEW_MAX_BYTES
+            )
+            if raw is None:
+                return []
+            lines = raw.decode("utf-8").splitlines()
+            for line in lines:
+                if line.strip() and not isinstance(json.loads(line), dict):
+                    raise ValueError("permission review line is not an object")
+        except (_SidecarUnreadable, ValueError, RecursionError) as exc:
+            raise unreadable from exc
+        return lines
+
     def get_permissions(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
         run_dir = Path(rec["run_dir"])
-        review_path = run_dir / ".permission-review.jsonl"
+        review_path = run_dir / _PERMISSION_REVIEW_NAME
         records: list[dict[str, Any]] = []
-        if review_path.is_file() and not review_path.is_symlink():
-            for line in review_path.read_text(encoding="utf-8").splitlines():
+        if rec.get("source") == _CLI_RUN_SOURCE:
+            review_lines = self._cli_permission_review_lines(run_dir)
+        elif review_path.is_file() and not review_path.is_symlink():
+            review_lines = review_path.read_text(encoding="utf-8").splitlines()
+        else:
+            review_lines = []
+        if review_lines:
+            for line in review_lines:
                 if not line.strip():
                     continue
                 with suppress(ValueError):
@@ -4169,7 +4468,9 @@ class UiJobService:
             )
         archive = RunDB(db_path)
         try:
-            with archive.revision_snapshot(run_id, consider_legacy=False) as (db, _ruleset, head):
+            with self._cli_archive_errors(rec), archive.revision_snapshot(
+                run_id, consider_legacy=False
+            ) as (db, _ruleset, head):
                 if head is None:
                     return {"run_id": run_id, "published": False, "revisions": []}
                 rows = db.execute(
@@ -4264,7 +4565,9 @@ class UiJobService:
             raise UiJobApiError(HTTPStatus.NOT_FOUND, "revision_not_found", "report not published")
         archive = RunDB(db_path)
         try:
-            with archive.revision_snapshot(run_id, consider_legacy=False) as (db, ruleset, head):
+            with self._cli_archive_errors(rec), archive.revision_snapshot(
+                run_id, consider_legacy=False
+            ) as (db, ruleset, head):
                 if head is None or revision > head:
                     raise RevisionReadError(404, "revision_not_found")
                 if ruleset == APPROVAL_WORKFLOW_VERSION:
@@ -4821,6 +5124,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Absolute path to an operator-managed provider-1 file for PDF page analysis",
     )
     parser.add_argument("--out-dir", type=Path, default=Path("runs/ui"))
+    parser.add_argument(
+        "--cli-runs-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional CLI output folder; its runs (<dir>/<run_id>, "
+            "<dir>/experiments/<exp>/<run_id>) become read-only runs of the local owner"
+        ),
+    )
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--auto-approve-in-scope", action="store_true")
     parser.add_argument(
@@ -4858,6 +5170,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         auto_approve_in_scope=args.auto_approve_in_scope,
         start_authorizer=authorizer,
+        cli_runs_dir=args.cli_runs_dir,
     )
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

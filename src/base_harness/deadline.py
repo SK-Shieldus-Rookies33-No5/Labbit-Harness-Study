@@ -20,9 +20,11 @@ its own scope (the engine does so for planner, worker and finalize threads).
 from __future__ import annotations
 
 import time
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import Lock
 
 from base_harness.errors import ModelError
 
@@ -45,7 +47,15 @@ class DeadlineExceeded(ModelError):
 class Deadline:
     """Absolute point on a monotonic clock (`expires_at=None` means unbounded)."""
 
-    __slots__ = ("_expires_at", "_clock", "label", "request_timeout_s")
+    __slots__ = (
+        "_expires_at",
+        "_clock",
+        "label",
+        "request_timeout_s",
+        "_linked",
+        "_lock",
+        "__weakref__",
+    )
 
     def __init__(
         self,
@@ -59,6 +69,10 @@ class Deadline:
         self._clock = clock
         self.label = label
         self.request_timeout_s = request_timeout_s
+        # Children created with `child(..., linked=True)` that follow this deadline's pause
+        # credit; weak, so a child is dropped once its phase no longer references it.
+        self._linked: weakref.WeakSet[Deadline] = weakref.WeakSet()
+        self._lock = Lock()
 
     @classmethod
     def after(
@@ -95,24 +109,48 @@ class Deadline:
     def extend(self, seconds: float) -> None:
         """Move a bounded deadline later by `seconds` (time the run spent paused).
 
-        Only the owner of the run deadline calls this, at a pause checkpoint where no
-        child deadline derived from it is in use.
+        Only the owner of the run deadline calls this, with paused time it claimed once
+        (`PauseControl.claim_paused_credit`). The same credit is propagated to every live child
+        created with `child(..., linked=True)` (e.g. a permission-review window that is open
+        while workers park), so a pause consumes no time from a phase window either. A child
+        created without `linked` is a detached snapshot: credit it only where it is not in use
+        while the run can park. Thread-safe: concurrent parkers may credit from their threads.
         """
-        if self._expires_at is not None and seconds > 0:
-            self._expires_at += seconds
+        if seconds <= 0:
+            return
+        with self._lock:
+            if self._expires_at is not None:
+                self._expires_at += seconds
+            children = list(self._linked)
+        for child in children:
+            child.extend(seconds)
 
     def expire(self) -> None:
-        """End the deadline now (the run exhausted its pause allowance)."""
-        self._expires_at = self._clock()
+        """End the deadline now (the run exhausted its pause allowance); linked children too."""
+        with self._lock:
+            self._expires_at = self._clock()
+            children = list(self._linked)
+        for child in children:
+            child.expire()
 
-    def child(self, seconds: float | None, *, label: str) -> Deadline:
-        """A deadline no later than this one; `seconds=None` just relabels it."""
+    def child(self, seconds: float | None, *, label: str, linked: bool = False) -> Deadline:
+        """A deadline no later than this one; `seconds=None` just relabels it.
+
+        `linked=True` makes the child follow this deadline's later `extend`/`expire` calls,
+        so it stays "no later than its parent" and is credited the same paused time. Link a
+        child only while no park is in progress (its credit is not yet claimed), so the child
+        is never credited pause time from before it existed.
+        """
         own = None if seconds is None else self._clock() + seconds
-        if own is None or (self._expires_at is not None and self._expires_at <= own):
-            own = self._expires_at
-        return Deadline(
-            own, clock=self._clock, label=label, request_timeout_s=self.request_timeout_s
-        )
+        with self._lock:
+            if own is None or (self._expires_at is not None and self._expires_at <= own):
+                own = self._expires_at
+            child = Deadline(
+                own, clock=self._clock, label=label, request_timeout_s=self.request_timeout_s
+            )
+            if linked:
+                self._linked.add(child)
+        return child
 
 
 _CURRENT: ContextVar[Deadline | None] = ContextVar("base_harness_deadline", default=None)

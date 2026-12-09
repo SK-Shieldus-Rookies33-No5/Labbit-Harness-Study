@@ -545,19 +545,62 @@ export const RUN_CONTROL_ERRORS: Record<RunControlAction, string> = {
   cancel: "중지 요청을 확인하지 못했습니다. 실행 상태를 다시 조회하세요.",
 };
 
-/** POST /api/harness/runs/{runId}/{action}; resolves true only on a 2xx response. */
-export async function postRunControl(runId: string, action: RunControlAction): Promise<boolean> {
+/** Korean reason for the error codes the run control routes return (ui_jobs / server.mjs). */
+// A Map, not an object literal: the code comes from the server, and an own-property lookup on a
+// plain object would also hit inherited keys ("constructor", "toString", "__proto__").
+const RUN_CONTROL_REASONS: ReadonlyMap<string, string> = new Map([
+  ["invalid_run_state", "현재 실행 상태에서는 이 요청을 처리할 수 없습니다"],
+  ["run_not_active", "실행이 이미 끝났거나 이 서버가 관리하는 실행이 아닙니다"],
+  ["not_found", "실행을 찾을 수 없습니다"],
+  ["run_not_found", "실행을 찾을 수 없습니다"],
+  ["upstream_unavailable", "하네스 작업 서버에 연결할 수 없습니다"],
+]);
+
+/**
+ * Outcome of one run control request. `run` is the snapshot the server answered with (null when
+ * the 2xx body was not a valid snapshot of this run), so the caller can show the new status
+ * (예: `pause_requested` → 재개 버튼) before the next refresh.
+ */
+export type RunControlResult =
+  | { ok: true; run: HarnessRunSnapshot | null }
+  | { ok: false; message: string };
+
+/**
+ * The message shown when a run control request fails: the action's generic text, then the
+ * server's reason (error code mapped to Korean, otherwise its message) and the HTTP status.
+ */
+export function runControlFailureMessage(action: RunControlAction, status: number, body: unknown): string {
+  const error =
+    body && typeof body === "object" && (body as { error?: unknown }).error &&
+    typeof (body as { error: unknown }).error === "object"
+      ? ((body as { error: Record<string, unknown> }).error)
+      : null;
+  const code = typeof error?.code === "string" ? error.code : "";
+  const serverMessage = typeof error?.message === "string" ? error.message.slice(0, 200) : "";
+  let reason = RUN_CONTROL_REASONS.get(code) ?? serverMessage;
+  if (!reason && (status === 401 || status === 403)) reason = "권한이 없거나 인증이 만료되었습니다";
+  if (status === 0) reason = "하네스 작업 서버에 연결할 수 없습니다";
+  const detail = [reason, status > 0 ? `HTTP ${status}${code ? ` ${code}` : ""}` : ""].filter(Boolean).join(", ");
+  return detail ? `${RUN_CONTROL_ERRORS[action]} (${detail})` : RUN_CONTROL_ERRORS[action];
+}
+
+/** POST /api/harness/runs/{runId}/{action}; ok only on a 2xx response. */
+export async function postRunControl(runId: string, action: RunControlAction): Promise<RunControlResult> {
+  let response: Response;
   try {
-    const response = await fetch(`/api/harness/runs/${encodeURIComponent(runId)}/${action}`, {
+    response = await fetch(`/api/harness/runs/${encodeURIComponent(runId)}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       credentials: "omit",
       body: "{}",
     });
-    return response.ok;
   } catch {
-    return false;
+    return { ok: false, message: runControlFailureMessage(action, 0, null) };
   }
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) return { ok: false, message: runControlFailureMessage(action, response.status, body) };
+  const run = isHarnessRunSnapshot(body) && body.run_id === runId ? body : null;
+  return { ok: true, run };
 }
 
 export function remainingRunSeconds(job: HarnessJobSummary, run: HarnessRunSnapshot | undefined, now: number): number | null {
