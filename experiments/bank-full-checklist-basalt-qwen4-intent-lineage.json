@@ -17,7 +17,7 @@
     "max_total_tool_calls": 25000,
     "min_intent_steps": 4,
     "min_intent_tool_calls": 6,
-    "max_concurrency": 1,
+    "max_concurrency": 2,
     "max_no_progress_rounds": 10,
     "max_planner_steps_per_round": 6,
     "max_planner_tool_calls_per_round": 4,
