@@ -102,6 +102,7 @@ from .iterative import (
     decision_to_json,
     in_round_retry_deadline_error,
     in_round_retry_delay,
+    is_model_refusal,
     lineage_mode,
     lineage_own_ids_all_excluded,
     load_decision_data,
@@ -987,26 +988,32 @@ class Planner:
             frontier_summary = frontier.summary(gate.top_k, stagnant_rounds=stagnant)
         gate_reprompted = False
         original_payload: dict[str, Any] = {}
-        messages = build_decision_messages(
-            normalized_spec,
-            normalized_state,
-            self._catalog,
-            self._loop_limits,
-            round_index,
-            budgets,
-            snapshot=self.snapshot,
-            bola_discovery_registry=self._bola_discovery_registry,
-            input_budget=input_budget,
-            payload_out=original_payload,
-            checklist_status=self._checklist_status,
-            frontier_summary=frontier_summary,
-            intent_context=intent_context,
-            lineage_handoff=lineage_handoff,
-            payload_builder=self._payload_builder,
-            expected_policy_id=self._lineage_policy_id,
-            prompt_names=self._lineage_prompt_names,
-            card_overrides=self._lineage_card_overrides,
-        )
+
+        def decision_messages(*, minimal_context: bool = False) -> list[Message]:
+            original_payload.clear()
+            return build_decision_messages(
+                normalized_spec,
+                normalized_state,
+                self._catalog,
+                self._loop_limits,
+                round_index,
+                budgets,
+                snapshot=self.snapshot,
+                bola_discovery_registry=self._bola_discovery_registry,
+                input_budget=input_budget,
+                payload_out=original_payload,
+                checklist_status=self._checklist_status,
+                frontier_summary=frontier_summary,
+                intent_context=intent_context,
+                lineage_handoff=lineage_handoff,
+                payload_builder=self._payload_builder,
+                expected_policy_id=self._lineage_policy_id,
+                prompt_names=self._lineage_prompt_names,
+                card_overrides=self._lineage_card_overrides,
+                minimal_context=minimal_context,
+            )
+
+        messages = decision_messages()
         system_prompt = messages[0].content
 
         def reproject_initial_user() -> PayloadCompactionResult:
@@ -1484,6 +1491,8 @@ class Planner:
         salvage: IntentSalvage | None = None
         salvage_attempt = 0
         excluded_streak = 0  # consecutive attempts whose every own ID was id_excluded
+        # Iteration 29: one minimal-context retry per round after a model refusal (lineage only).
+        minimal_context_retried = False
         tally = _CostTally(event_sink)
         # One extra iteration checks a salvage started after the last attempt.
         for attempt in range(1, _MAX_DECISION_ATTEMPTS + 2):
@@ -1525,6 +1534,25 @@ class Planner:
                     if isinstance(exc, PlannerRoundBudgetExhausted):
                         exc.steps += planner_steps
                         exc.tool_calls += planner_tool_calls
+                    refused_steps = tally.steps - tallied[0]
+                    if (
+                        lineage
+                        and not minimal_context_retried
+                        and is_model_refusal(exc)
+                        # The retry is the next ordinary attempt and model step of this round:
+                        # it needs one of each left, and never extends either cap.
+                        and attempt < _MAX_DECISION_ATTEMPTS
+                        and planner_steps + refused_steps
+                        < normalized_spec.constraints.max_planner_steps_per_round
+                    ):
+                        minimal_context_retried = True
+                        if self._retry_with_minimal_context(
+                            messages, decision_messages, context_recovery, event_sink,
+                            attempt=attempt, error=exc,
+                        ):
+                            planner_steps += refused_steps
+                            planner_tool_calls += tally.tool_calls - tallied[1]
+                            continue
                     if previous_error is None:
                         raise
                     if event_sink is not None:
@@ -2044,6 +2072,58 @@ class Planner:
                     decision_outcome(self._model, "valid", "validated", pending=decision)
                 return decision
         raise PlannerError("planner step budget exhausted before a valid decision")
+
+    @staticmethod
+    def _retry_with_minimal_context(
+        messages: list[Message],
+        decision_messages: Callable[..., list[Message]],
+        context_recovery: PlannerContextRecovery,
+        event_sink: EventSink | None,
+        *,
+        attempt: int,
+        error: PlannerError,
+    ) -> bool:
+        """Swap the round's state message for its minimal folded form after a model refusal.
+
+        Only what the model reads changes: the same system prompt, the same host briefs and
+        correction messages, and the same validation, approval and policy checks apply to the
+        answer. Returns False, with `messages` untouched, when the minimal payload cannot be
+        built or is not smaller (the refusal then stands). The attempt is recorded either way.
+        """
+        before = len(messages[1].content) if len(messages) > 1 else 0
+        try:
+            rebuilt = decision_messages(minimal_context=True)
+        except LineageFault:
+            raise
+        except PlannerError as rebuild_error:
+            rebuilt, reason = None, str(rebuild_error)
+        else:
+            reason = ""
+        usable = (
+            rebuilt is not None and len(messages) > 1 and messages[1].role == "user"
+            and len(rebuilt[1].content) < before
+        )
+        if event_sink is not None:
+            event_sink.emit(
+                EventType.GUARD,
+                kind="planner_minimal_context_retry",
+                scope="planner",
+                attempt=attempt,
+                error=str(error),
+                retrying=usable,
+                payload_chars_before=before,
+                **(
+                    {"payload_chars_after": len(rebuilt[1].content)}
+                    if rebuilt is not None else {"rebuild_error": reason}
+                ),
+            )
+        if not usable:
+            return False
+        assert rebuilt is not None
+        messages[1] = rebuilt[1]
+        # The compaction state of the refused payload does not describe the new one.
+        context_recovery.initial_user = None
+        return True
 
     def _continue_candidate(self, spec: ObjectiveSpec, content: str) -> Any:
         """Repaired data of a rejected continue decision.

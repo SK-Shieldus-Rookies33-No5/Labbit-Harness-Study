@@ -2130,6 +2130,15 @@ def _lineage_rollup(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         if not isinstance(end, str):
             raise _LineageShapeError("card end is not a string")
         ends[end] = ends.get(end, 0) + 1
+        if item.get("folded") is True:
+            # A compact row of planner/ledger_folding.py: its outcome rows are already counts.
+            totals["count"] += 1
+            totals["fail"] += _wire_int(item["fail"])
+            totals["review"] += _wire_int(item.get("review", 0))
+            totals["not_clean"] += item.get("vis") == "not_clean"
+            totals["skipped"] += bool(item.get("skip"))
+            totals["redacted"] += end == "redacted"
+            continue
         outcomes = _wire_list(item["outcomes"])
         totals["count"] += 1
         totals["fail"] += sum(1 for row in outcomes if row[1] == "FAIL")
@@ -2155,6 +2164,12 @@ def _lineage_rollup(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "skipped": totals["skipped"],
         "redacted": totals["redacted"],
     }
+
+
+def rollup_ledger_rows(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """One rollup row for `items` (cards, compact folded rows and rollup rows, in ledger order):
+    the row shape of step 8, for the planner's ledger folding (planner/ledger_folding.py)."""
+    return _lineage_rollup(items)
 
 
 def _lineage_ledger_rollup(payload: dict[str, Any]) -> int:

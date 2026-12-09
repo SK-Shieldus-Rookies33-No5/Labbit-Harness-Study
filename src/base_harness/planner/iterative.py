@@ -124,6 +124,7 @@ from .bola_queue import (
     rejected_same_source_ids,
 )
 from .input_queue import build_sqli_input_queue, payload_intent_ids, restrict_intent_ids
+from .ledger_folding import fold_planner_ledger
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -627,6 +628,63 @@ def lineage_mode(context_mode: str) -> bool:
     return context_mode == CONTEXT_MODE_INTENT_LINEAGE
 
 
+def _ledger_pins(spec: ObjectiveSpec, state: ExplorationState) -> frozenset[str]:
+    """Intent IDs whose ledger card keeps its detail whatever its age (Iteration 29): the intents
+    of every open `required_work` entry, and per account the latest intent that logged in (the
+    one whose published session the account rows describe)."""
+    pins = {
+        intent_id for ids in open_required_work(spec, state).values() for intent_id in ids
+    }
+    publishers: dict[str, str] = {}
+    for summary in state.summaries:
+        for result in summary.login_results:
+            if result.ok:
+                publishers[result.account_ref] = summary.intent_id
+    return frozenset(pins | set(publishers.values()))
+
+
+# Provider codes and message fragments of a content-filter or safety refusal that arrives as an
+# API error instead of a response with finish_reason refusal. Fragments are matched in the
+# lowercased ModelError text; none of them is a bare "refus", which a time-budget message uses.
+_REFUSAL_CODES = frozenset({
+    "content_filter", "content_policy_violation", "cyber_policy", "refusal",
+    "responsibleaipolicyviolation", "safety",
+})
+_REFUSAL_FRAGMENTS = (
+    "content_filter", "content filter", "content_policy", "content management policy",
+    "responsibleaipolicyviolation", "cyber_policy", "safety system",
+)
+_CAUSE_CHAIN_LIMIT = 16
+
+
+def is_model_refusal(exc: BaseException) -> bool:
+    """True when a planner round failed because the model or its provider refused the request.
+
+    Walks the `__cause__` chain (bounded, cycle-safe): a `PlannerRefusalError` (a response with
+    finish_reason refusal), or a non-retryable `ModelError` that carries a refusal code or
+    fragment, itself or on the provider error it was raised from. A context-limit error, a
+    deadline stop and every transient (retryable) failure are not refusals."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(seen) < _CAUSE_CHAIN_LIMIT:
+        seen.add(id(current))
+        if isinstance(current, PlannerRefusalError):
+            return True
+        if isinstance(current, (ModelContextLimitError, DeadlineExceeded)):
+            return False
+        if isinstance(current, ModelError):
+            if current.retryable:
+                return False
+            if any(fragment in str(current).lower() for fragment in _REFUSAL_FRAGMENTS):
+                return True
+            for name in ("code", "provider_code"):
+                code = getattr(current.__cause__, name, None)
+                if isinstance(code, str) and code.strip().lower() in _REFUSAL_CODES:
+                    return True
+        current = current.__cause__
+    return False
+
+
 def _apply_card_overrides(
     field_schema: dict[str, Any], overrides: Mapping[str, Mapping[str, Any]]
 ) -> dict[str, Any]:
@@ -1102,6 +1160,7 @@ def build_decision_messages(
     expected_policy_id: str = POLICY_1_ID,
     prompt_names: Mapping[str, str] | None = None,
     card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    minimal_context: bool = False,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round.
 
@@ -1110,6 +1169,10 @@ def build_decision_messages(
     `pentest_oracle` card come from slice B (or the explicit `prompt_names` /
     `card_overrides` seams), and `payload_builder` transforms the complete legacy payload
     before `payload_out` and compaction see it. Legacy mode ignores every lineage argument.
+
+    Lineage mode then folds the older settled `intent_ledger` cards of the planner view
+    (`ledger_folding.fold_planner_ledger`); `minimal_context` folds every card and drops the
+    overlay detail, for the one retry after a model refusal. Neither touches the stored records.
     """
     lineage = _lineage_wiring(
         spec, state, round_index, intent_context=intent_context,
@@ -1536,6 +1599,12 @@ def build_decision_messages(
             user_payload["sqli_input_queue"] = restrict_intent_ids(
                 user_payload["sqli_input_queue"], payload_intent_ids(user_payload),
             )
+        # Iteration 29: the planner view of the ledger, after every ID check above read the
+        # complete one. A run inside the window keeps its bytes.
+        user_payload = dict(fold_planner_ledger(
+            user_payload, planning_round=round_index,
+            pinned_intent_ids=_ledger_pins(spec, state), minimal=minimal_context,
+        ))
     if payload_out is not None:
         payload_out.update(user_payload)
     if input_budget is None:

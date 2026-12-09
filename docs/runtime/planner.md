@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-08 13:14 KST (UTC+09:00)
+수정 일시: 2026-12-10 07:55 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -475,6 +475,49 @@ Time budgets, cancellation grace, abandoned threads, and the wall-clock bound ar
   reason and guidance to switch. Different fallback candidates do not accumulate one shared
   no-progress streak; only a repeated semantically identical ineffective action reaches
   `max_no_progress_rounds` (`EngineStopReason.NO_PROGRESS`).
+
+## Intent-lineage planner view: ledger folding and the minimal-context retry (Iteration 29)
+
+Applies only to `context_mode="intent_lineage"`; legacy payloads are not touched.
+
+- **Who folds what.** After `LineagePayloadBuilder.decide_payload` has built the decide payload,
+  `build_decision_messages` passes it through `planner/ledger_folding.fold_planner_ledger`. The
+  pass reads only that payload plus the IDs the caller pins. It never reads or writes the
+  `IntentContextStore`, the snapshot or the `LineageHandoff`: every record stays stored,
+  archived in `run.sqlite3` and citable through `prior_intent_refs`. Only the text the planner
+  model reads changes. The finalize payload is not folded.
+- **Window.** A card of the last 5 rounds (`round >= round_index - 5`) keeps its bytes. An older
+  card also stays full when it is unresolved (a REVIEW outcome, a blocker, not clean, skipped or
+  with omitted outcomes, and no later settled card of the same subject and profile) or pinned:
+  an intent of an open `required_work` entry, an overlay record, a `pinned_facts` blocker or
+  REVIEW matrix row, `incomplete_work`, `worker_budget_stops`, `failed_candidates`, an
+  unassessed or REVIEW input candidate, a BOLA candidate that is not `attempted` or
+  `out_of_scope`, a SQLi queue unit whose last verdict is not PASS or FAIL or whose path template
+  still shows more than one parameter (the verdict is per template, and the card label is where
+  the planner reads which parameter an intent tested), and per account the latest intent with a
+  successful login.
+- **Compact row.** Every other older card becomes `{id, round, profile, subject, end,
+  folded: true, pass, fail}` (plus `review`, `vis`, `skip`, `attempt` when they are not the
+  default) at the card's position in `intent_ledger`, so `intent_ledger_total` and the
+  compaction identities hold. At most 128 compact rows keep their ID; older ones merge into one
+  `rollup` row of the compaction ladder's shape. `folded_completed` (after
+  `intent_ledger_total`) carries the totals and the sentence that explains the rows to the
+  model. A payload in which nothing folds is byte-identical to the unfolded one.
+- **Minimal-context retry.** When a planner model call of a lineage round is refused
+  (`finish_reason=refusal`, or a non-retryable `ModelError` carrying a provider content-filter
+  code or message; `iterative.is_model_refusal`), `Planner._decide` rebuilds the round's state
+  message once with `minimal_context=True`: every card folded, overlay records moved to their
+  omitted counts, findings reduced to their structured keys and prior decision summaries cut.
+  The retry is the next ordinary attempt and model step of the round, so it needs one of each
+  left (`_MAX_DECISION_ATTEMPTS`, `max_planner_steps_per_round`) and extends neither. The
+  system prompt, host briefs, decision validation, approvals and tool policy are the same. The
+  planner records a `guard` event with `kind=planner_minimal_context_retry`,
+  `scope=planner`, `attempt`, `error`, `retrying`, `payload_chars_before` and
+  `payload_chars_after` (or `rebuild_error`); the kind string is a log value. A second
+  refusal, or a minimal payload that is not smaller, ends the round as before: a
+  `PlannerRefusalError` stays terminal for the engine.
+- **Not verified.** Scripted models only (`tests/test_planner_context_folding.py`). Whether a
+  real provider accepts the minimal payload after refusing the full one has not been measured.
 
 ## Backend extensions added after d3ea043 (2026-11-17)
 
