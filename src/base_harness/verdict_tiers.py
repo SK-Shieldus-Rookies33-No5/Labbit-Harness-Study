@@ -47,6 +47,7 @@ from base_harness.types import (
     FindingAssessment,
     HostVerifierAttestation,
     Verdict,
+    published_token_usage,
 )
 from base_harness.worker_profiles import (
     HOST_VERIFIER_TOOLS,
@@ -1270,6 +1271,7 @@ PUBLIC_RESULT_FIELDS: tuple[str, ...] = (
     "evidence_snapshots", "worker_artifacts", "skipped_intent_ids", "events_path", "reports",
     "exports", "started_at", "ended_at", "error", "settlement", "rounds_started",
     "rounds_decided", "planner_failure", "contract", "assurance_policy", "finding_detail",
+    "token_usage",
 )
 
 
@@ -1383,9 +1385,13 @@ def public_result_view(raw: Any) -> dict[str, Any]:
         payload["vulnerabilities"] = public_vulnerabilities_view(payload["vulnerabilities"])
     if "worker_artifacts" in payload:
         payload["worker_artifacts"] = public_artifacts_view(payload["worker_artifacts"])
+    usage = published_token_usage(payload.pop("token_usage", None))
+    if usage is not None:
+        payload["token_usage"] = usage
     for optional in ("assurance_policy", "finding_detail"):
         if payload.get(optional) is None:
-            payload.pop(optional, None)  # written before verdict tiers / detail available
+            # written before verdict tiers / detail available
+            payload.pop(optional, None)
     return payload
 
 

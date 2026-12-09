@@ -2034,12 +2034,15 @@ def run_finalize_call(
     *,
     length_retries: int = _MAX_FINALIZE_LENGTH_RETRIES,
     on_length_retry: Callable[[FinishReason], None] | None = None,
+    on_response: Callable[[ModelResponse], None] | None = None,
 ) -> str:
     """A tool-free model call; reject tool calls, non-STOP finish, or blank/oversized text.
 
     A response truncated at the output limit is asked for again with a concise nudge, at most
     `length_retries` times; `on_length_retry` is called before each such extra call so the
-    caller can meter it. The caller's `messages` list is not changed."""
+    caller can meter it. `on_response` sees every response received, a discarded truncated one
+    included, so the caller can count its token usage. The caller's `messages` list is not
+    changed."""
     length_retries = max(0, min(length_retries, _MAX_FINALIZE_LENGTH_RETRIES))
     for attempt in range(length_retries + 1):
         try:
@@ -2048,6 +2051,8 @@ def run_finalize_call(
             raise  # a time budget is not a planner failure: the engine classifies it
         except ModelError as exc:
             raise error_cls(f"final synthesis model failed: {exc}") from exc
+        if on_response is not None:
+            on_response(response)
         if response.finish_reason is not FinishReason.LENGTH or attempt == length_retries:
             break
         # Close the truncated call's audit record before the next call opens its own.
@@ -2118,6 +2123,8 @@ def run_planner_conversation(
     """
     # The engine's round sink freezes these private counters when it stops waiting.
     record_cost = getattr(event_sink, "_record_planner_cost", None)
+    # Token usage of every response received, kept or discarded (optional on the sink).
+    record_usage = getattr(event_sink, "_record_planner_usage", None)
     recovery = context_recovery if context_recovery is not None else PlannerContextRecovery()
     reactive_compacted_this_turn = False
     max_steps = spec.constraints.max_planner_steps_per_round
@@ -2223,6 +2230,8 @@ def run_planner_conversation(
             raise
         if record_cost is not None:
             record_cost(steps=1)
+        if record_usage is not None:
+            record_usage(response.usage)
         reactive_compacted_this_turn = False
         return response
 

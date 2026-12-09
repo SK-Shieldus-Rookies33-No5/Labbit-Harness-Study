@@ -185,6 +185,7 @@ from .permissions import (
 )
 from .permissions import PermissionWindow as PermissionWindow
 from .permissions import _ReviewedPermission as _ReviewedPermission
+from .run_state import TokenUsageLedger
 from .run_state import _RunAccumulator as _RunAccumulator
 from .run_state import unconfirmed_required_work as unconfirmed_required_work
 
@@ -316,6 +317,22 @@ def _prerequisite_outputs_for(
     return tuple(outputs)
 
 
+def _accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
+    """Whether `fn` can be called with keyword `name` (an unreadable signature: no)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in params.values()
+    )
+
+
 class _PlannerEventAdapter:
     """Adapts planner EventSink calls into ordered EngineEvent records."""
 
@@ -323,6 +340,7 @@ class _PlannerEventAdapter:
         self,
         emit_fn: Callable[..., EngineEvent],
         round_index: int,
+        token_usage: TokenUsageLedger | None = None,
     ) -> None:
         self._emit = emit_fn
         self._round_index = round_index
@@ -330,6 +348,16 @@ class _PlannerEventAdapter:
         self._usage_lock = Lock()
         self._steps = 0
         self._tool_calls = 0
+        self._token_usage = token_usage
+
+    def _record_planner_usage(self, usage: Any) -> None:
+        """Count the token usage of one planner model response.
+
+        Unlike the step cost this is not frozen by close(): tokens of a response that arrived
+        after the engine stopped waiting for the round were still spent.
+        """
+        if self._token_usage is not None:
+            self._token_usage.add("planner", usage)
 
     def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
         with self._usage_lock:
@@ -945,7 +973,7 @@ class ExplorationEngine:
                         final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
                         break
                 current_state = acc.build_state()
-                sink = _PlannerEventAdapter(emit, round_index)
+                sink = _PlannerEventAdapter(emit, round_index, acc.token_usage)
                 round_spec = replace(
                     objective_spec,
                     constraints=replace(
@@ -1996,7 +2024,7 @@ class ExplorationEngine:
                 objective_spec=objective_spec,
                 run_id=effective_run_id,
                 emit=emit,
-                sink=_PlannerEventAdapter(emit, acc.round_index),
+                sink=_PlannerEventAdapter(emit, acc.round_index, acc.token_usage),
                 stop_reason=final_reason,
                 deadline=finalize_deadline,
                 token=token,
@@ -2091,6 +2119,7 @@ class ExplorationEngine:
             contract=contract_payload,
             assurance_policy=self._assurance_policy,
             checklist=self._checklist,
+            token_usage=acc.token_usage.report(),
         )
         with publication(settlement_store.path):
             file_download_goal = any(
@@ -2488,6 +2517,14 @@ class ExplorationEngine:
                             request_index=request_index,
                             reason_code=code,
                             purpose=" ".join(by_id[i].profile_id for i in mapping[request_index]),
+                            # Older custom planners take no usage callback.
+                            **(
+                                {"record_usage": partial(acc.token_usage.add, "planner")}
+                                if _accepts_keyword(
+                                    self._planner.revise_permission, "record_usage"
+                                )
+                                else {}
+                            ),
                         )
                     if (
                         not permission_window.is_open()
@@ -3113,6 +3150,14 @@ class ExplorationEngine:
                         cancel_check=token.is_cancelled,
                         **extra,
                     )
+                # Counted on return, in this worker's thread and before the late-result check:
+                # a result the round no longer waits for still spent its tokens.
+                result = artifact.result
+                counts = getattr(result, "engine_token_counts", None)
+                # Custom workers can return just their final usage mapping.
+                if counts is None:
+                    counts = getattr(result, "usage", None)
+                acc.token_usage.add("workers", counts)
                 with round_lock:
                     late = closed.is_set()
                     if not late:

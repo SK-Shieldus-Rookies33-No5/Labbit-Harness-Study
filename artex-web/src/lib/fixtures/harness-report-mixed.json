@@ -791,6 +791,28 @@
       }
     ]
   },
+  "token_usage": {
+    "planner": {
+      "prompt_tokens": 12000,
+      "completion_tokens": 800,
+      "total_tokens": 12800,
+      "cached_tokens": 3000
+    },
+    "workers": {
+      "prompt_tokens": 250000,
+      "completion_tokens": 9000,
+      "total_tokens": 259000,
+      "cached_tokens": 100000,
+      "cache_creation_tokens": 2048
+    },
+    "total": {
+      "prompt_tokens": 262000,
+      "completion_tokens": 9800,
+      "total_tokens": 271800,
+      "cached_tokens": 103000,
+      "cache_creation_tokens": 2048
+    }
+  },
   "assurance_policy": {
     "policy_version": "assurance-1",
     "reserved_families": [],

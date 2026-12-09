@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import inspect
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -52,24 +51,12 @@ from .pause import DEFAULT_MAX_TOTAL_PAUSE_S, PauseControl
 from .runtime import (
     CancellationToken,
     ExplorationEngine,
+    _accepts_keyword,
     unconfirmed_required_work,
 )
 
 EngineFactory = Callable[[ObjectiveSpec, Path], ExplorationEngine]
 CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]]
-
-
-def _accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
-    """Whether a (possibly custom) engine's run() accepts `name` as a keyword argument."""
-    try:
-        params = inspect.signature(fn).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind is inspect.Parameter.VAR_KEYWORD
-        or (p.name == name and p.kind is not inspect.Parameter.POSITIONAL_ONLY)
-        for p in params
-    )
 
 
 def _utc_now_iso() -> str:

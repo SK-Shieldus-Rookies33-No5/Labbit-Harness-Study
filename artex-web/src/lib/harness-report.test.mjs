@@ -4,9 +4,11 @@ import {
   classifyVerdict,
   contractView,
   findingViews,
+  formatTokenCount,
   showsTierColumn,
   summaryCell,
   targetSummaryRows,
+  tokenUsageView,
   verdictCounts,
 } from "./harness-report.ts";
 import assert from "node:assert/strict";
@@ -158,4 +160,98 @@ test("assurance tally keeps the published tier counts in tier order", () => {
     ["specialist_verifier", "host_contract", "llm_assessed", "unassessed"],
   );
   assert.deepEqual(assuranceTally({}), []);
+});
+
+test("token usage shows the published planner, worker and total counts of the Markdown row", () => {
+  const usage = tokenUsageView(report);
+  assert.deepEqual(usage, {
+    total: {
+      promptTokens: 262000,
+      completionTokens: 9800,
+      totalTokens: 271800,
+      cachedTokens: 103000,
+      cacheCreationTokens: 2048,
+    },
+    planner: {
+      promptTokens: 12000,
+      completionTokens: 800,
+      totalTokens: 12800,
+      cachedTokens: 3000,
+      cacheCreationTokens: 0,
+    },
+    workers: {
+      promptTokens: 250000,
+      completionTokens: 9000,
+      totalTokens: 259000,
+      cachedTokens: 100000,
+      cacheCreationTokens: 2048,
+    },
+    hasCache: true,
+  });
+  // The same numbers, grouped the same way, as the row the Python reporter wrote.
+  const part = (label, counts) =>
+    `${label} ${formatTokenCount(counts.totalTokens)} (입력 ${formatTokenCount(counts.promptTokens)} · 출력 ${formatTokenCount(counts.completionTokens)})`;
+  const row = [
+    part("합계", usage.total),
+    part("계획기", usage.planner),
+    part("워커", usage.workers),
+    `캐시 읽기 ${formatTokenCount(usage.total.cachedTokens)}`,
+    `캐시 쓰기 ${formatTokenCount(usage.total.cacheCreationTokens)}`,
+  ].join(" · ");
+  assert.ok(markdown.includes(`- **LLM 토큰 사용량 (계획기 + 워커):** ${row}\n`));
+  assert.equal(formatTokenCount(1234567), "1,234,567");
+  assert.equal(formatTokenCount(0), "0");
+});
+
+test("token usage is absent for reports that publish none", () => {
+  const { token_usage: _omitted, ...older } = report;
+  for (const doc of [
+    older,
+    {},
+    null,
+    "report",
+    { token_usage: null },
+    { token_usage: "[masked]" },
+    { token_usage: [] },
+  ]) {
+    assert.equal(tokenUsageView(doc), null);
+  }
+  const zero = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+  assert.equal(tokenUsageView({ token_usage: { planner: zero, workers: zero, total: zero } }), null);
+});
+
+test("token usage keeps published counts as they are and reads anything else as zero", () => {
+  const usage = tokenUsageView({
+    token_usage: {
+      planner: { prompt_tokens: "12", completion_tokens: -4, total_tokens: 1.5, cached_tokens: null },
+      workers: { prompt_tokens: 40, completion_tokens: 2, total_tokens: 42 },
+      // Not recomputed from the parts: the host's published total is what is shown.
+      total: { prompt_tokens: 40, completion_tokens: 2, total_tokens: 50 },
+    },
+  });
+  const none = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, cacheCreationTokens: 0 };
+  assert.deepEqual(usage, {
+    total: { ...none, promptTokens: 40, completionTokens: 2, totalTokens: 50 },
+    planner: none,
+    workers: { ...none, promptTokens: 40, completionTokens: 2, totalTokens: 42 },
+    hasCache: false,
+  });
+  // Not a count a reader can show exactly: NaN, infinities, unsafe integers, booleans, bigint.
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, 1e21, true, 10n, {}, "<b>7</b>"]) {
+    const read = tokenUsageView({
+      token_usage: { planner: { prompt_tokens: bad, total_tokens: 3 }, workers: {}, total: { cached_tokens: bad } },
+    });
+    assert.deepEqual(read, { total: none, planner: { ...none, totalTokens: 3 }, workers: none, hasCache: false });
+  }
+  assert.equal(
+    tokenUsageView({ token_usage: { total: { total_tokens: Number.MAX_SAFE_INTEGER } } }).total.totalTokens,
+    2 ** 53 - 1,
+  );
+  // A missing bucket reads as zeros rather than hiding the others.
+  assert.deepEqual(tokenUsageView({ token_usage: { workers: { total_tokens: 7 } } }), {
+    total: none,
+    planner: none,
+    workers: { ...none, totalTokens: 7 },
+    hasCache: false,
+  });
 });

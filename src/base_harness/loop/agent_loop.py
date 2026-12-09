@@ -58,6 +58,8 @@ from base_harness.types import (
     VerifiedFileDownloadExecution,
     VerifiedSqliExecution,
     VerifiedXssExecution,
+    add_token_counts,
+    token_usage_counts,
 )
 from base_harness.verdict_tiers import (
     assess_finding,
@@ -186,6 +188,7 @@ class _RunState:
     )
     repeats: dict[tuple[str, str], int] = field(default_factory=dict)
     usage: dict[str, int] = field(default_factory=dict)
+    engine_token_counts: dict[str, int] = field(default_factory=dict)
     model: str = ""
     final_text: str = ""
     error: str = ""
@@ -202,6 +205,15 @@ class _RunState:
     timed_out: bool = False  # 시간 예산이 소진되어 남은 도구 호출을 건너뜀
     wrapup_completed: bool = False
     flagged: dict[str, tuple[str, ...]] = field(default_factory=dict)  # call_id → 인젝션 신호
+
+    def record_usage(self, usage: Mapping[str, int]) -> dict[str, int]:
+        """Keep the provider counts for the event and worker report, and sum engine counts."""
+        raw = dict(usage) if isinstance(usage, Mapping) else {}
+        for key, value in raw.items():
+            if type(value) is int and value >= 0:
+                self.usage[key] = self.usage.get(key, 0) + value
+        add_token_counts(self.engine_token_counts, token_usage_counts(raw))
+        return raw
 
 
 class AgentLoop:
@@ -652,13 +664,11 @@ class AgentLoop:
             content=message.content,
             reasoning=response.reasoning,
             tool_calls=[],
-            usage=dict(response.usage),
+            usage=state.record_usage(response.usage),
             latency_s=response.latency_s,
             model=response.model,
             wrapup=True,
         )
-        for key, value in response.usage.items():
-            state.usage[key] = state.usage.get(key, 0) + value
         if response.model:
             state.model = response.model
         if message.content.strip():
@@ -721,14 +731,12 @@ class AgentLoop:
                 {"id": c.id, "name": c.name, "arguments": c.arguments, "parse_error": c.parse_error}
                 for c in message.tool_calls
             ],
-            usage=dict(response.usage),
+            usage=state.record_usage(response.usage),
             latency_s=response.latency_s,
             model=response.model,
         )
         state.messages.append(message)
         state.final_text = message.content
-        for key, value in response.usage.items():
-            state.usage[key] = state.usage.get(key, 0) + value
         if response.model:
             state.model = response.model
 
@@ -1318,6 +1326,7 @@ class AgentLoop:
             ended_at=self._timestamp(),
             model=state.model,
             usage=state.usage,
+            engine_token_counts=state.engine_token_counts,
             error=state.error,
             verified_xss_executions=tuple(state.verified_xss_executions),
             verified_file_download_executions=tuple(state.verified_file_download_executions),

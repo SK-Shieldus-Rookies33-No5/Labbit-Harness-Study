@@ -150,6 +150,11 @@ class _CostTally:
         record = getattr(self._sink, "_record_planner_cost", None)
         if record is not None:
             record(steps=steps, tool_calls=tool_calls)
+
+    def _record_planner_usage(self, usage: Any) -> None:
+        record = getattr(self._sink, "_record_planner_usage", None)
+        if record is not None:
+            record(usage)
 _DISCOVERY_BUDGETS = {
     "list": (8, 8), "detail": (5, 4), "transactions": (8, 8),
     "inquiry_list": (8, 8), "inquiry_family": (8, 8),
@@ -2112,8 +2117,11 @@ class Planner:
         request_index: int,
         reason_code: str,
         purpose: str,
+        record_usage: Callable[[Mapping[str, int]], None] | None = None,
     ) -> dict:
-        """One tool-free, bounded revision of one request; host/tool/method are pinned."""
+        """One tool-free, bounded revision of one request; host/tool/method are pinned.
+
+        `record_usage`, when given, receives the token usage of the model response."""
         original = urlsplit(request["url"])
         if original.scheme not in {"http", "https"} or not original.hostname or original.username:
             raise PlannerError("permission request has no safe origin to revise")
@@ -2154,6 +2162,8 @@ class Planner:
             ),
         ]
         response = complete_phase(self._model, "planner_permission_revision", messages, [])
+        if record_usage is not None:
+            record_usage(response.usage)
         if (
             response.finish_reason is not FinishReason.STOP
             or response.message.role != "assistant"
@@ -2222,6 +2232,7 @@ class Planner:
         # A truncated synthesis is asked for once more, as one more metered planner step, and
         # only while the run has a step left for it.
         record_cost = getattr(event_sink, "_record_planner_cost", None)
+        record_usage = getattr(event_sink, "_record_planner_usage", None)
         extra_steps = 0
 
         def on_length_retry(finish_reason: FinishReason) -> None:
@@ -2242,6 +2253,9 @@ class Planner:
             self._model, messages, normalized_spec.constraints.max_plan_chars, PlannerError,
             length_retries=1 if remaining_steps is None or remaining_steps >= 1 else 0,
             on_length_retry=on_length_retry,
+            on_response=(
+                None if record_usage is None else lambda response: record_usage(response.usage)
+            ),
         )
         try:
             data = parse_strict_json(text, normalized_spec.constraints.max_plan_chars, PlannerError)

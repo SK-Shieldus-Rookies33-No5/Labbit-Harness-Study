@@ -15,6 +15,7 @@ from base_harness.types import (
     Verdict,
     VulnerabilityRecord,
     freeze_mapping,
+    token_usage_report,
 )
 from base_harness.verdict_tiers import (
     ABSENCE_CONTAINER,
@@ -151,6 +152,35 @@ def planner_diagnostic_rows(result: EngineRunResult) -> list[tuple[str, str | in
             )
         )
     return rows
+
+
+def public_token_usage(result: EngineRunResult) -> dict[str, dict[str, int]] | None:
+    """The `token_usage` object a report publishes, or None when the run counted no token."""
+    return token_usage_report(getattr(result, "token_usage", None))
+
+
+def token_usage_rows(result: EngineRunResult) -> list[tuple[str, str]]:
+    """One 실행 정보 row for the LLM token counts; no row when none were observed."""
+    usage = public_token_usage(result)
+    if usage is None:
+        return []
+
+    def part(label: str, bucket: Mapping[str, int]) -> str:
+        return (
+            f"{label} {bucket['total_tokens']:,} "
+            f"(입력 {bucket['prompt_tokens']:,} · 출력 {bucket['completion_tokens']:,})"
+        )
+
+    total = usage["total"]
+    parts = [
+        part("합계", total), part("계획기", usage["planner"]), part("워커", usage["workers"]),
+    ]
+    # Cache counts are parts of the input tokens above, shown only when a provider counted any.
+    if total.get("cached_tokens"):
+        parts.append(f"캐시 읽기 {total['cached_tokens']:,}")
+    if total.get("cache_creation_tokens"):
+        parts.append(f"캐시 쓰기 {total['cache_creation_tokens']:,}")
+    return [("LLM 토큰 사용량 (계획기 + 워커)", " · ".join(parts))]
 
 
 def impact_scope(result: EngineRunResult) -> dict[str, list[dict[str, str]]]:

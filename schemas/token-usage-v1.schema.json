@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "token-usage-v1",
+  "description": "Optional top-level `token_usage` object of an engine report (base-harness-export-1 and base-harness-report-rev-1). Absent when the run counted no LLM token. cached_tokens and cache_creation_tokens are parts of prompt_tokens and appear only when above zero. total is the key-wise sum of planner and workers. Every count is at most 2^53-1 (a sum stops there), so any JSON reader reads it exactly.",
+  "type": "object",
+  "$defs": {
+    "counts": {
+      "type": "object",
+      "properties": {
+        "prompt_tokens": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "completion_tokens": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "total_tokens": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+        "cached_tokens": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "cache_creation_tokens": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      },
+      "required": ["prompt_tokens", "completion_tokens", "total_tokens"],
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "planner": {"$ref": "#/$defs/counts"},
+    "workers": {"$ref": "#/$defs/counts"},
+    "total": {
+      "$ref": "#/$defs/counts",
+      "not": {"const": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+    }
+  },
+  "required": ["planner", "workers", "total"],
+  "additionalProperties": false
+}

@@ -81,6 +81,22 @@ def fake_client(*results: Any) -> tuple[openai.OpenAI, Mock]:
     return cast(openai.OpenAI, SimpleNamespace(responses=SimpleNamespace(create=create))), create
 
 
+def test_responses_usage_states_cache_counts_only_when_above_zero() -> None:
+    """Cache reads/writes are parts of input_tokens. An uncached call keeps its three keys
+    (the default `response()` reports zero for both; see the usage assertion below)."""
+    cached = response(text("one"))
+    cached.usage.input_tokens = 900
+    cached.usage.total_tokens = 903
+    cached.usage.input_tokens_details.cached_tokens = 640
+    cached.usage.input_tokens_details.cache_write_tokens = 128
+    fake, _create = fake_client(cached)
+    result = OpenAICompatClient(ModelConfig(), client=fake).complete([Message("user", "hi")], [])
+    assert result.usage == {
+        "prompt_tokens": 900, "completion_tokens": 3, "total_tokens": 903,
+        "cached_tokens": 640, "cache_creation_tokens": 128,
+    }
+
+
 def json_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 

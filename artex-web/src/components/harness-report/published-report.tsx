@@ -13,11 +13,13 @@ import {
   checklistMatrixView,
   contractView,
   findingViews,
+  formatTokenCount,
   reportOverview,
   showsTierColumn,
   type TargetSummaryRow,
   TIER_LABELS,
   targetSummaryRows,
+  tokenUsageView,
   VERDICT_LABELS,
   type VerdictClass,
   verdictCounts,
@@ -60,6 +62,64 @@ function VerdictTotals({ rows }: { rows: TargetSummaryRow[] }) {
         </li>
       )}
     </ul>
+  );
+}
+
+/** LLM token counts of the run; renders nothing for a report that publishes none. */
+function TokenUsage({ report }: { report: unknown }) {
+  const usage = React.useMemo(() => tokenUsageView(report), [report]);
+  if (!usage) return null;
+  const rows = [
+    { key: "total", label: "합계", counts: usage.total },
+    { key: "planner", label: "계획기", counts: usage.planner },
+    { key: "workers", label: "워커", counts: usage.workers },
+  ];
+  return (
+    <section aria-labelledby="token-usage-heading" className="grid gap-2">
+      <h3 id="token-usage-heading" className="font-medium text-sm">
+        LLM 토큰 사용량
+      </h3>
+      <div className="overflow-x-auto rounded-md border">
+        <Table aria-label="LLM 토큰 사용량">
+          <TableHeader>
+            <TableRow>
+              <TableHead>구분</TableHead>
+              <TableHead className="text-right">입력</TableHead>
+              <TableHead className="text-right">출력</TableHead>
+              <TableHead className="text-right">합계</TableHead>
+              {usage.hasCache && <TableHead className="text-right">캐시 읽기</TableHead>}
+              {usage.hasCache && <TableHead className="text-right">캐시 쓰기</TableHead>}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.map((row) => (
+              <TableRow key={row.key} data-token-usage={row.key}>
+                <TableCell className={row.key === "total" ? "font-medium" : undefined}>{row.label}</TableCell>
+                <TableCell className="text-right tabular-nums">{formatTokenCount(row.counts.promptTokens)}</TableCell>
+                <TableCell className="text-right tabular-nums">
+                  {formatTokenCount(row.counts.completionTokens)}
+                </TableCell>
+                <TableCell className="text-right font-medium tabular-nums">
+                  {formatTokenCount(row.counts.totalTokens)}
+                </TableCell>
+                {usage.hasCache && (
+                  <TableCell className="text-right tabular-nums">{formatTokenCount(row.counts.cachedTokens)}</TableCell>
+                )}
+                {usage.hasCache && (
+                  <TableCell className="text-right tabular-nums">
+                    {formatTokenCount(row.counts.cacheCreationTokens)}
+                  </TableCell>
+                )}
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        모델 제공자가 응답마다 보고한 토큰 수를 호스트가 합산한 값입니다.
+        {usage.hasCache && " 캐시 읽기·쓰기는 입력 토큰에 포함된 수입니다."} 판정에는 쓰이지 않습니다.
+      </p>
+    </section>
   );
 }
 
@@ -157,6 +217,7 @@ function TargetSummary({ report }: { report: unknown }) {
           </div>
         </section>
       )}
+      <TokenUsage report={report} />
       {overview.incompleteWork.length > 0 && (
         <section aria-labelledby="incomplete-heading" className="grid gap-1.5 text-sm">
           <h3 id="incomplete-heading" className="font-medium">

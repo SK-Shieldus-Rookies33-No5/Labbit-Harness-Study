@@ -1633,6 +1633,7 @@ class RunDB:
 
     def _publish_summary(self, result):
         from base_harness.redaction import sanitize_output
+        from base_harness.report.summary import public_token_usage, token_usage_rows
         from base_harness.types import to_jsonable
 
         run = result.run_id
@@ -1685,6 +1686,8 @@ class RunDB:
                 **tiered,
             }
         )
+        if (usage := public_token_usage(result)) is not None:
+            doc["token_usage"] = usage
         if tiered:
             from base_harness.verdict_tiers import bind_public_assurance
 
@@ -1705,6 +1708,7 @@ class RunDB:
                     "limited_by",
                 )
             )
+        diagnostics.extend(f"- **{label}:** {value}\n" for label, value in token_usage_rows(result))
         self.publish(
             run,
             0,

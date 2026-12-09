@@ -25,6 +25,7 @@ from base_harness.types import (
     HEADER_OBS_FOLD,
     EngineRunResult,
     credential_header_line_re,
+    published_token_usage,
     to_jsonable,
 )
 
@@ -882,6 +883,11 @@ def sanitize_output(value: Any, *, redact_paths: bool = True) -> Any:
             clean.update(quote="", quote_omitted=True)
         elif key == "token_budget" and type(item) is int and item >= 0:
             clean[key] = item
+        elif key == "token_usage" and (usage := published_token_usage(item)) is not None:
+            # The published LLM token counts, and only in their exact canonical shape (known
+            # roles and count names, non-negative integers): a count is not a credential. Any
+            # other value under this name is masked below like every "token" key.
+            clean[key] = usage
         elif key == "auth_context_id":
             # Only bounded, reserved audit handles are public. A free-form name can be a credential.
             clean[key] = (

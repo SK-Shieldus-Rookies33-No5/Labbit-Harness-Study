@@ -68,8 +68,10 @@ from .summary import (
     linked_http_evidence,
     owned_snapshot,
     planner_diagnostic_rows,
+    public_token_usage,
     sqli_finding_evidence_notes,
     summarize_findings,
+    token_usage_rows,
 )
 from .target_summary import target_summary_lines
 from .xss_document_link_leads import public_document_link_review_candidates
@@ -597,6 +599,10 @@ def render_report_json(
         # is kept apart from the vulnerability tally and the settlement.
         payload["checklist"] = mask_export_mapping(result.checklist)
         payload["checklist_matrix"] = mask_export_mapping(checklist_matrix(result))
+    if (token_usage := public_token_usage(result)) is not None:
+        # Only a run whose model clients reported token counts, so every other run's export
+        # bytes stay as they were. Diagnostic accounting: it settles and decides nothing.
+        payload["token_usage"] = token_usage
     if document_link_candidates:
         payload["xss_document_link_review_candidates"] = document_link_candidates
     if (tally := assurance_tally(result)) is not None:
@@ -784,6 +790,7 @@ def render_report_markdown(
         f"(계획기={result.state.planner_steps_used})",
         f"- **총 도구 호출 수 (계획기 + 워커):** {result.state.tool_calls_used} "
         f"(계획기={result.state.planner_tool_calls_used})",
+        *(f"- **{label}:** {value}" for label, value in token_usage_rows(result)),
         f"- **기록된 취약점:** {shown(summary.total_vulnerabilities)}",
         f"- **{FAIL_TALLY_LABEL}:** {shown(summary.confirmed_findings)}",
         *(

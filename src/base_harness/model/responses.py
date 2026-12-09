@@ -213,6 +213,15 @@ class ResponsesAdapter:
             )
             if type(value := getattr(usage, source, None)) is int
         }
+        # Cache reads/writes are parts of input_tokens; stated only when the provider counted
+        # some, so the usage of an uncached call keeps its three keys.
+        details = getattr(usage, "input_tokens_details", None)
+        for source, target in (
+            ("cached_tokens", "cached_tokens"),
+            ("cache_write_tokens", "cache_creation_tokens"),
+        ):
+            if type(value := getattr(details, source, None)) is int and value > 0:
+                counts[target] = value
         return ModelResponse(
             message=Message("assistant", "".join(texts), tuple(calls)),
             finish_reason=reason,

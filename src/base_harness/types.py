@@ -599,6 +599,11 @@ class RunResult:
     assessments: tuple[FindingAssessment, ...] = dc_field(
         default=(), metadata={"serialize": False}
     )
+    # Engine accounting normalizes each response before summing. The worker report's
+    # existing usage field retains the provider's own keys and reported totals.
+    engine_token_counts: Mapping[str, int] | None = dc_field(
+        default=None, metadata={"serialize": False}
+    )
 
 
 # --------------------------------------------------------------------------- 이벤트
@@ -638,6 +643,99 @@ def _safe_repr(value: Any) -> str:
         return repr(value)
     except Exception:
         return "<unrepresentable>"
+
+
+# --------------------------------------------------------------------------- 토큰 사용량
+
+# Published token counts, in their published order. `cached_tokens` (cache reads) and
+# `cache_creation_tokens` (cache writes) are parts of `prompt_tokens`, not additions to it.
+TOKEN_USAGE_BASE_KEYS: tuple[str, ...] = ("prompt_tokens", "completion_tokens", "total_tokens")
+TOKEN_USAGE_CACHE_KEYS: tuple[str, ...] = ("cached_tokens", "cache_creation_tokens")
+TOKEN_USAGE_ROLES: tuple[str, ...] = ("planner", "workers")
+# Largest count published: the largest integer every JSON reader (the UI included) reads
+# exactly. A single provider count above it is malformed and skipped; a sum stops at it.
+MAX_TOKEN_COUNT = 2**53 - 1
+# Provider-native names accepted for a count an adapter did not rename.
+_TOKEN_USAGE_ALIASES: Mapping[str, str] = {
+    "cache_read_input_tokens": "cached_tokens",
+    "cache_creation_input_tokens": "cache_creation_tokens",
+}
+
+
+def token_usage_counts(usage: Any) -> dict[str, int]:
+    """Canonical token counts of one usage mapping; anything else in it is ignored.
+
+    Only an `int` from 0 to MAX_TOKEN_COUNT counts (a bool, float, string, None, negative or
+    larger value is skipped), so a partial or malformed provider usage can lower a sum but
+    never break it.
+    When prompt or completion tokens are known, `total_tokens` is at least their sum: a usage
+    without a total (or with a smaller one) would otherwise publish a total below its parts.
+    """
+    if not isinstance(usage, Mapping):
+        return {}
+
+    def count(key: str) -> int | None:
+        value = usage.get(key)
+        return value if type(value) is int and 0 <= value <= MAX_TOKEN_COUNT else None
+
+    counts: dict[str, int] = {}
+    for key in (*TOKEN_USAGE_BASE_KEYS, *TOKEN_USAGE_CACHE_KEYS):
+        if (value := count(key)) is not None:
+            counts[key] = value
+    for alias, key in _TOKEN_USAGE_ALIASES.items():
+        # The canonical name wins, so one count reported under both names is not doubled.
+        if key not in counts and (value := count(alias)) is not None:
+            counts[key] = value
+    if "prompt_tokens" in counts or "completion_tokens" in counts:
+        parts = counts.get("prompt_tokens", 0) + counts.get("completion_tokens", 0)
+        counts["total_tokens"] = min(max(counts.get("total_tokens", 0), parts), MAX_TOKEN_COUNT)
+    return counts
+
+
+def _token_usage_bucket(counts: Mapping[str, int]) -> dict[str, int]:
+    bucket = {key: counts.get(key, 0) for key in TOKEN_USAGE_BASE_KEYS}
+    bucket.update({key: counts[key] for key in TOKEN_USAGE_CACHE_KEYS if counts.get(key, 0) > 0})
+    return bucket
+
+
+def add_token_counts(totals: dict[str, int], counts: Mapping[str, int]) -> None:
+    """Accumulate already normalized counts within the published integer range."""
+    for key, value in counts.items():
+        totals[key] = min(totals.get(key, 0) + value, MAX_TOKEN_COUNT)
+
+
+def token_usage_report(by_role: Any) -> dict[str, dict[str, int]] | None:
+    """Published `token_usage` object from per-role counts, or None when no token was counted.
+
+    `planner` and `workers` always carry the three base counts; a cache count appears only
+    when it is above zero. `total` is their key-wise sum and is recomputed here, so a supplied
+    total cannot disagree with its parts.
+    """
+    if not isinstance(by_role, Mapping):
+        return None
+    roles = {role: token_usage_counts(by_role.get(role)) for role in TOKEN_USAGE_ROLES}
+    total: dict[str, int] = {}
+    for counts in roles.values():
+        add_token_counts(total, counts)
+    if not any(total.values()):
+        return None
+    return {
+        **{role: _token_usage_bucket(counts) for role, counts in roles.items()},
+        "total": _token_usage_bucket(total),
+    }
+
+
+def published_token_usage(value: Any) -> dict[str, dict[str, int]] | None:
+    """Copy an exact published object at a public boundary; discard other shapes."""
+    if not isinstance(value, dict):
+        return None
+    canonical = token_usage_report(value)
+    if canonical is None or canonical != value:
+        return None
+    # JSON booleans and floats can compare equal to integers in Python.
+    if any(type(count) is not int for counts in value.values() for count in counts.values()):
+        return None
+    return canonical
 
 
 def to_jsonable(value: Any) -> Any:
@@ -2157,8 +2255,17 @@ class EngineRunResult:
     # Bound checklist PDF of a run that declares one (provenance and row index only). The
     # coverage matrix is derived from it when a report is rendered; it settles nothing.
     checklist: Mapping[str, Any] | None = None
+    # LLM token counts the engine observed (planner / workers / total); None when the model
+    # clients reported none, so results and reports of such runs keep their bytes.
+    token_usage: Mapping[str, Any] | None = dc_field(default=None, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
+        if self.token_usage is not None:
+            # One shape for every producer: canonical keys, non-negative ints, recomputed total.
+            usage = token_usage_report(self.token_usage)
+            object.__setattr__(
+                self, "token_usage", None if usage is None else freeze_mapping(usage)
+            )
         if self.checklist is not None:
             object.__setattr__(self, "checklist", freeze_mapping(self.checklist))
         if self.finding_detail is not None:

@@ -48,8 +48,11 @@ from base_harness.types import (
     WorkerExecutionArtifact,
     XssCandidateAssessment,
     XssInputCandidate,
+    add_token_counts,
     merge_e2e_observations,
     to_jsonable,
+    token_usage_counts,
+    token_usage_report,
 )
 from base_harness.verdict_tiers import (
     effective_finding,
@@ -283,6 +286,38 @@ def unconfirmed_required_work(spec, artifacts, incomplete_work):
     return [work for work, ids in spec.required_work.items() if completed_ids.isdisjoint(ids)]
 
 
+class TokenUsageLedger:
+    """Thread-safe sum of the LLM token counts one engine run observed, per role.
+
+    Planner rounds and concurrent workers report from their own threads, some of them after
+    the engine stopped waiting for them, so every update and read takes the lock. A usage is
+    counted where its model call returned: tokens of a worker that failed before returning a
+    result, or of a model call still in flight when the run settled, are not known here.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._counts: dict[str, dict[str, int]] = {}
+
+    def add(self, role: str, usage: Any) -> None:
+        """Add one usage mapping; malformed input adds nothing and never raises."""
+        try:
+            counts = token_usage_counts(usage)
+        except Exception:  # an exotic Mapping must not fail the run that carried it
+            return
+        if not counts:
+            return
+        with self._lock:
+            totals = self._counts.setdefault(role, {})
+            add_token_counts(totals, counts)
+
+    def report(self) -> dict[str, dict[str, int]] | None:
+        """The publishable `token_usage` object, or None when no token was counted."""
+        with self._lock:
+            snapshot = {role: dict(counts) for role, counts in self._counts.items()}
+        return token_usage_report(snapshot)
+
+
 class _RunAccumulator:
     """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
 
@@ -308,6 +343,7 @@ class _RunAccumulator:
         self.tool_calls_used = 0
         self.planner_steps_used = 0
         self.planner_tool_calls_used = 0
+        self.token_usage = TokenUsageLedger()
         self.intents_executed = 0
         self.reserved_intents = 0
         self.reserved_steps = 0

@@ -42,7 +42,14 @@ def fixture_result():
             {"id": "r", "title": "Passive review", "reason": "partial", "verdict": "REVIEW"},
         ],
     }
-    return replace(bound(*records), contract=contract)
+    # Planner and worker LLM token counts, as an engine run records them (the UI shows them).
+    token_usage = {
+        "planner": {"prompt_tokens": 12000, "completion_tokens": 800, "total_tokens": 12800,
+                    "cached_tokens": 3000},
+        "workers": {"prompt_tokens": 250000, "completion_tokens": 9000, "total_tokens": 259000,
+                    "cached_tokens": 100000, "cache_creation_tokens": 2048},
+    }
+    return replace(bound(*records), contract=contract, token_usage=token_usage)
 
 
 def test_artex_report_fixture_is_the_current_reporter_output():

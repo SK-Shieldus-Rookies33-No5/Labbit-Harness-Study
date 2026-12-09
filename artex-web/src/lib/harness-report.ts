@@ -470,6 +470,63 @@ export function findingViews(report: unknown): FindingView[] {
   return views.map((item) => item.view);
 }
 
+export interface TokenUsageCounts {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  /** Cache reads; part of promptTokens. 0 when the report states none. */
+  cachedTokens: number;
+  /** Cache writes; part of promptTokens. 0 when the report states none. */
+  cacheCreationTokens: number;
+}
+
+export interface TokenUsageView {
+  total: TokenUsageCounts;
+  planner: TokenUsageCounts;
+  workers: TokenUsageCounts;
+  /** Whether any bucket states a cache count (the cache columns are shown only then). */
+  hasCache: boolean;
+}
+
+function tokenCount(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function tokenUsageCounts(value: unknown): TokenUsageCounts {
+  const counts = obj(value);
+  return {
+    promptTokens: tokenCount(counts?.prompt_tokens),
+    completionTokens: tokenCount(counts?.completion_tokens),
+    totalTokens: tokenCount(counts?.total_tokens),
+    cachedTokens: tokenCount(counts?.cached_tokens),
+    cacheCreationTokens: tokenCount(counts?.cache_creation_tokens),
+  };
+}
+
+/**
+ * The published LLM token counts (`token_usage`), exactly as the host summed them; null for a
+ * report without the object (older runs, runs whose model reported no usage) or one that
+ * states no token at all. Nothing is recomputed: `total` is the published total.
+ */
+export function tokenUsageView(report: unknown): TokenUsageView | null {
+  const usage = obj(obj(report)?.token_usage);
+  if (!usage) return null;
+  const buckets = [usage.total, usage.planner, usage.workers].map(tokenUsageCounts);
+  if (!buckets.some((counts) => Object.values(counts).some((count) => count > 0))) return null;
+  const [total, planner, workers] = buckets;
+  return {
+    total,
+    planner,
+    workers,
+    hasCache: buckets.some((counts) => counts.cachedTokens > 0 || counts.cacheCreationTokens > 0),
+  };
+}
+
+/** Comma-grouped count, as the Markdown report writes it (`271,800`). */
+export function formatTokenCount(count: number): string {
+  return count.toLocaleString("en-US");
+}
+
 export interface ReportOverview {
   status: string;
   stopReason: string;

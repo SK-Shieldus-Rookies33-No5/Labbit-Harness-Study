@@ -73,8 +73,10 @@ from .summary import (
     owned_snapshot,
     owned_snapshot_transaction,
     planner_diagnostic_rows,
+    public_token_usage,
     sqli_finding_evidence_notes,
     summarize_findings,
+    token_usage_rows,
 )
 from .target_summary import target_summary_lines
 
@@ -677,6 +679,11 @@ def _render_revision_json(
     if base_payload.get("checklist", None) is None:
         # Runs without a checklist PDF keep their revision bytes: no "checklist": null line.
         base_payload.pop("checklist", None)
+    # Same object as the initial export; absent (no "token_usage": null line) when the run
+    # counted no token, so those revisions keep their bytes.
+    base_payload.pop("token_usage", None)
+    if (token_usage := public_token_usage(result)) is not None:
+        base_payload["token_usage"] = token_usage
     for vuln_payload in base_payload["vulnerabilities"]:
         if vuln_payload.get("assessment", None) is None:
             vuln_payload.pop("assessment", None)
@@ -864,6 +871,7 @@ def _render_revision_markdown(
             f"| 총 도구 호출 수 (계획기) | {result.state.tool_calls_used} "
             f"({result.state.planner_tool_calls_used}) |"
         ),
+        *(f"| {label} | {value} |" for label, value in token_usage_rows(result)),
         f"| 취약점 | {shown(findings_summary.total_vulnerabilities)} |",
         f"| {FAIL_TALLY_LABEL} | {shown(findings_summary.confirmed_findings)} |",
         *(
