@@ -19,6 +19,7 @@ from .check_families import specialist_check
 from .config import load_model_config, read_experiment_env
 from .errors import HarnessError
 from .judge import (
+    _CHAIN_FAULTS,
     MAX_HANDLES,
     NO_ADMISSIBLE_EVIDENCE,
     JudgeCandidate,
@@ -63,6 +64,18 @@ VERIFIER_REASONS = {
 }
 
 
+def _call_id(value):
+    """A usable evidence reference: a non-empty string. Anything else names no call."""
+    return isinstance(value, str) and bool(value)
+
+
+def _fault(reason):
+    """A chain-fault omission reason, checked against judge.py's closed vocabulary."""
+    if reason not in _CHAIN_FAULTS:
+        raise ValueError(f"unknown chain fault {reason!r}")
+    return reason
+
+
 def _summary_slice(data):
     summary = {
         k: data[k] for k in ("worker_run_id", "intent_id", "intent", "stop_reason") if k in data
@@ -73,13 +86,18 @@ def _summary_slice(data):
         finding = {
             k: f[k] for k in ("verdict", "check", "target", "title", "reason_code") if k in f
         }
-        finding["evidence"] = [{"call_id": r.get("call_id")} for r in f.get("evidence", [])]
-        calls.update(r["call_id"] for r in finding["evidence"])
+        # Every reference is kept, a malformed one (not a non-empty string, or not an object)
+        # included: _packets turns it into a blocking missing_anchor, so the loss stays visible.
+        finding["evidence"] = [
+            {"call_id": r.get("call_id") if isinstance(r, dict) else None}
+            for r in f.get("evidence", [])
+        ]
+        calls.update(r["call_id"] for r in finding["evidence"] if _call_id(r["call_id"]))
         summary["findings"].append(finding)
     summary["tool_activities"] = [
         {"call_id": a["call_id"], "status": a.get("status")}
         for a in data.get("tool_activities", [])
-        if a.get("call_id") in calls
+        if isinstance(a, dict) and _call_id(a.get("call_id")) and a["call_id"] in calls
     ]
     return summary
 
@@ -264,6 +282,21 @@ def _bound(url, bindings):
     return bound is not None and bound in bindings
 
 
+def _snapshot_conflicts(snap, traffic, run_id, worker, call):
+    """Whether one snapshot of a reference disagrees with the captured transaction it names.
+
+    Its field, quote, note and snapshot_id are citation metadata, not captured bytes."""
+    captured = json.loads(traffic[worker, snap["transaction_id"]].data)
+    witness = snap.get("masked_transaction") or {}
+    return (
+        snap.get("run_id") != run_id
+        or snap.get("worker_run_id") != worker
+        or snap["transaction_id"] != call
+        or not isinstance(witness, dict)
+        or any(witness.get(k) != captured.get(k) for k in ("request", "response", "execution"))
+    )
+
+
 def _packets(source, projection, limit):
     if source.contract_run:
         return
@@ -274,14 +307,14 @@ def _packets(source, projection, limit):
             owned.setdefault(row.worker_run_id, []).append(row)
         elif row.kind == "snapshot":
             snap = json.loads(row.data)
-            if isinstance(snap, dict) and isinstance(snap.get("call_id"), str):
+            if isinstance(snap, dict) and _call_id(snap.get("call_id")):
                 anchors.setdefault((row.worker_run_id, snap["call_id"]), []).append(
                     (row, snap.get("transaction_id"))
                 )
     for private, row in projection.summaries:
         summary = json.loads(row.data)
         cited = [
-            {ref["call_id"] for ref in finding["evidence"]}
+            {ref["call_id"] for ref in finding["evidence"] if _call_id(ref["call_id"])}
             for finding in json.loads(private.data)["findings"]
         ]
         worker, intent = row.worker_run_id, summary.get("intent_id")
@@ -339,54 +372,68 @@ def _packets(source, projection, limit):
             for copy in public:
                 if copy.kind == "snapshot":
                     snap = json.loads(copy.data)
+                    if not isinstance(snap, dict) or not _call_id(snap.get("call_id")):
+                        continue
                     key = (
                         copy.worker_run_id,
                         snap.get("intent_id"),
                         snap.get("finding_check"),
                         snap.get("finding_target"),
-                        snap.get("call_id"),
+                        snap["call_id"],
                     )
-                    snapshots.setdefault(key, []).append(snap)
+                    # A snapshot whose subject fields are not plain strings names no reference.
+                    if all(isinstance(part, str | None) for part in key):
+                        snapshots.setdefault(key, []).append(snap)
             # Unknown archive omissions (including historical cutoff) remain global.
             # A known projection loss is relevant only to the same owner and target.
+            # partial_traffic, partial_snapshot and partial_worker_summary are coverage reasons
+            # in judge.py; a kind outside that vocabulary blocks every verdict there.
             reasons = ["partial_" + k for k in source.omitted_kinds]
             reasons += [
-                "partial_item_traffic"
+                _fault("partial_item_traffic")
                 for transaction in same_target
                 if (worker, transaction) not in traffic
             ]
             candidates = []
+            # One call cited several times (different field, quote or note) is one reference:
+            # the first citation admits it, the rest add nothing. Each citation stored its own
+            # snapshot, so one reference may have several; every one must name the same
+            # captured bytes.
+            admitted = set()
             for ref in finding.get("evidence", []):
-                matches = snapshots.get((worker, intent, check, target, ref.get("call_id")), [])
-                if len(matches) != 1 or (worker, matches[0].get("transaction_id")) not in traffic:
-                    reasons.append("missing_anchor")
+                call = ref.get("call_id") if isinstance(ref, dict) else None
+                if not _call_id(call):
+                    reasons.append(_fault("missing_anchor"))
                     continue
-                snap = matches[0]
-                key = worker, snap["transaction_id"]
-                original, public_copy = raw[key], traffic[key]
-                captured = json.loads(public_copy.data)
-                witness = snap.get("masked_transaction") or {}
-                if (
-                    snap.get("run_id") != source.run_id
-                    or snap.get("worker_run_id") != worker
-                    or snap.get("transaction_id") != ref.get("call_id")
-                    or any(
-                        witness.get(k) != captured.get(k)
-                        for k in ("request", "response", "execution")
-                    )
+                if call in admitted:
+                    continue
+                admitted.add(call)
+                matches = snapshots.get((worker, intent, check, target, call), [])
+                if not matches or not all(
+                    isinstance(snap.get("transaction_id"), str)
+                    and (worker, snap["transaction_id"]) in traffic
+                    for snap in matches
                 ):
-                    reasons.append("snapshot_mismatch")
+                    reasons.append(_fault("missing_anchor"))
                     continue
+                if any(
+                    _snapshot_conflicts(snap, traffic, source.run_id, worker, call)
+                    for snap in matches
+                ):
+                    reasons.append(_fault("snapshot_mismatch"))
+                    continue
+                key = worker, call
+                original, public_copy = raw[key], traffic[key]
                 if not _bound(public_copy.traffic.url, bindings):
-                    reasons.append("target_mismatch")
+                    reasons.append(_fault("target_mismatch"))
                     continue
                 activities = [
                     a
                     for a in summary.get("tool_activities", [])
-                    if a.get("call_id") == ref.get("call_id")
+                    if a.get("call_id") == call
                 ]
                 if len(activities) != 1 or activities[0].get("status") != "ok":
-                    reasons.append("unaccepted_activity")
+                    reasons.append(_fault("unaccepted_activity"))
                     continue
                 candidates.append(
                     JudgeCandidate(

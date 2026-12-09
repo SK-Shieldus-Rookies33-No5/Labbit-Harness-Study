@@ -777,6 +777,10 @@ PROTECTED_ITER1_EXCEPTIONS = (
 # intentionally changes judge.py: one entry may back several citations keyed on
 # (handle, field, quote), and a complete PASS/FAIL may omit missing_evidence. Only this file is
 # excepted; every other PROTECTED path stays guarded.
+# Iteration 9 (Slice 9A, user-approved RFC non-goal amendment) changes judge.py again under the
+# same named exception: the omission vocabulary is closed (_BENIGN_OMISSIONS, _COVERAGE_OMISSIONS,
+# _CHAIN_FAULTS), an unknown reason blocks PASS and FAIL, and POLICY becomes judge-policy-4.
+# target_mismatch stays a chain fault and judge-prompt-4 is unchanged.
 PROTECTED_ITER6_EXCEPTIONS = ("src/base_harness/judge.py",)
 
 

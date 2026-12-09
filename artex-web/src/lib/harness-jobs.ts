@@ -508,6 +508,28 @@ export interface HarnessRunSnapshot {
   last_event_seq: number;
   /** Cumulative seconds the run spent parked by a pause; the engine extends its deadline by it. */
   paused_seconds?: number;
+  /**
+   * Where the run comes from. Absent (`undefined`): started and managed by this UI server.
+   * `"cli"`: a CLI run the server only reads. Any other present value is unknown and is treated
+   * as not managed (fail-safe), so it gets the same read-only treatment. See `isManagedRun`.
+   */
+  source?: string;
+}
+
+type RunSource = Pick<HarnessRunSnapshot, "source">;
+
+/** A run started from the CLI. Use only for CLI-specific labels; eligibility is `isManagedRun`. */
+export function isCliRun(run?: RunSource | null): boolean {
+  return run?.source === "cli";
+}
+
+/**
+ * True only for a run this UI server manages (no `source`). Every mutating or run-scoped
+ * interactive feature (lifecycle controls, XSS 발화, PDF analysis) is gated on this, so an
+ * unknown source fails safe to read-only.
+ */
+export function isManagedRun(run?: RunSource | null): boolean {
+  return run != null && run.source === undefined;
 }
 
 /**
@@ -526,17 +548,43 @@ export function createRequestSequencer(): { begin: () => () => boolean } {
 
 export type RunControlAction = "pause" | "resume" | "cancel";
 
-/** Which lifecycle controls (일시정지 / 재개 / 중지) an active run offers right now. */
-export function runControls(run: Pick<HarnessRunSnapshot, "status" | "is_terminal" | "read_error"> | undefined) {
-  const active = Boolean(run && !run.is_terminal && !run.read_error);
+type RunLiveness = Pick<HarnessRunSnapshot, "status" | "is_terminal" | "read_error" | "source">;
+
+/**
+ * Which lifecycle controls (일시정지 / 재개 / 중지) a run offers right now.
+ *
+ * `available` is eligibility (a managed run that is still live), not "some action is enabled":
+ * a `cancel_requested` run is available with every action off. The `can*` flags are all false
+ * for a run this server does not manage. `paused` describes the run's status only (which of
+ * 일시정지 / 재개 applies), so it stays true for a paused CLI run.
+ */
+export function runControls(run: RunLiveness | null | undefined) {
+  const available = run != null && isManagedRun(run) && !run.is_terminal && !run.read_error;
   const status = run?.status;
   const paused = status === "paused" || status === "pause_requested";
   return {
-    canPause: active && (status === "running" || status === "queued"),
-    canResume: active && paused,
-    canStop: active && status !== "cancel_requested",
+    available,
+    canPause: available && (status === "running" || status === "queued"),
+    canResume: available && paused,
+    canStop: available && status !== "cancel_requested",
     paused,
   };
+}
+
+/** A live run this server does not manage (CLI or unknown source): shown, never controlled. */
+export function isReadOnlyLiveRun(run: RunLiveness | null | undefined): boolean {
+  return run != null && !isManagedRun(run) && !run.is_terminal && !run.read_error;
+}
+
+/**
+ * The run whose countdown and controls a job row shows: its first managed, live run. A CLI run
+ * can carry a colliding job id (`cli-<exp>`) and must never be taken for the job's own run.
+ */
+export function activeRunForJob<T extends RunLiveness & Pick<HarnessRunSnapshot, "job_id">>(
+  runs: readonly T[],
+  jobId: string,
+): T | undefined {
+  return runs.find((run) => run.job_id === jobId && runControls(run).available);
 }
 
 export const RUN_CONTROL_ERRORS: Record<RunControlAction, string> = {
@@ -553,6 +601,7 @@ const RUN_CONTROL_REASONS: ReadonlyMap<string, string> = new Map([
   ["run_not_active", "실행이 이미 끝났거나 이 서버가 관리하는 실행이 아닙니다"],
   ["not_found", "실행을 찾을 수 없습니다"],
   ["run_not_found", "실행을 찾을 수 없습니다"],
+  ["cli_run_read_only", "CLI 실행은 읽기 전용입니다"],
   ["upstream_unavailable", "하네스 작업 서버에 연결할 수 없습니다"],
 ]);
 
@@ -806,7 +855,9 @@ export function isHarnessRunSnapshot(value: unknown): value is HarnessRunSnapsho
     typeof run.job_id === "string" &&
     typeof run.status === "string" &&
     typeof run.is_terminal === "boolean" &&
-    typeof run.settlement_missing === "boolean"
+    typeof run.settlement_missing === "boolean" &&
+    // null or a non-string source is malformed; it must not pass as "absent" (managed).
+    (run.source === undefined || typeof run.source === "string")
   );
 }
 

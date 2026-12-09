@@ -23,7 +23,10 @@ from .types import FinishReason, Message, ModelResponse, freeze_mapping
 # judge-policy-3: one entry may back several citations when every (handle, field, quote)
 # citation is distinct; a complete PASS/FAIL may omit the missing_evidence key.
 # judge-prompt-4 states both.
-POLICY = "judge-policy-3"
+# judge-policy-4: the omission vocabulary is closed. A reason outside the benign and coverage
+# sets below (a chain fault or any unknown string) blocks PASS and FAIL alike. The prompt is
+# unchanged.
+POLICY = "judge-policy-4"
 PROMPT = "judge-prompt-4"
 MAX_HANDLES = 64
 # Byte limits of the model's answer. The prompt states the same numbers.
@@ -33,6 +36,37 @@ QUOTE_MAX_BYTES = 1024
 FIELD_MAX_BYTES = 160
 # A packet without any admissible evidence entry is never sent to the model.
 NO_ADMISSIBLE_EVIDENCE = "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+# Omission reasons a packet may carry. The spellings are serialized into packet manifests and
+# are a compatibility contract. build_judge_packet emits the benign reasons, ambiguous_id,
+# delivery, empty_response and invalid_record; judge_cli emits partial_<kind> for the three
+# assessment-source kinds and every chain fault.
+# Not a sample of this subject: no verdict is affected.
+_BENIGN_OMISSIONS = frozenset({"foreign", "discarded", "source_not_tool", "duplicate_capture"})
+# A sample of the subject exists but is not shown. A PASS (a claim over every sample) cannot
+# stand; a FAIL scoped to cited samples can.
+_COVERAGE_OMISSIONS = frozenset(
+    {
+        "delivery",
+        "empty_response",
+        "invalid_record",
+        "ambiguous_id",
+        "partial_traffic",
+        "partial_snapshot",
+        "partial_worker_summary",
+    }
+)
+# The finding's own evidence chain could not be reproduced or bound to its subject. No verdict
+# stands. Any reason outside the two sets above is treated the same way (fail closed).
+_CHAIN_FAULTS = frozenset(
+    {
+        "target_mismatch",
+        "missing_anchor",
+        "snapshot_mismatch",
+        "unaccepted_activity",
+        "partial_item_traffic",
+    }
+)
 
 
 def canonical(value):
@@ -515,6 +549,30 @@ def _assessment(
     )
 
 
+def _chain_broken(packet):
+    """A chain fault, or a reason this policy does not know: blocks every verdict."""
+    return any(
+        r in _CHAIN_FAULTS or r not in _BENIGN_OMISSIONS | _COVERAGE_OMISSIONS
+        for r in packet.omitted_reasons
+    )
+
+
+def _coverage_gap(packet):
+    """A sample of the subject was capped or omitted: blocks PASS only."""
+    return bool(packet.capped_count) or any(
+        r not in _BENIGN_OMISSIONS for r in packet.omitted_reasons
+    )
+
+
+def _response_lost(packet):
+    """Some included response was redacted or truncated: blocks PASS only."""
+    return any(
+        field.startswith("response.")
+        for entry in packet.entries
+        for field in entry.redacted_fields + entry.truncated_fields
+    )
+
+
 def validate_judge_proposal(packet, proposal, *, model_id="", redactor=sanitize_output_text):
     by_handle = {entry.handle: entry for entry in packet.entries}
     citations = proposal.citations
@@ -545,31 +603,8 @@ def validate_judge_proposal(packet, proposal, *, model_id="", redactor=sanitize_
     elif (
         proposal.missing_evidence.strip()
         or specialist_check(packet.check)
-        or any(
-            r
-            in {
-                "missing_anchor",
-                "snapshot_mismatch",
-                "target_mismatch",
-                "unaccepted_activity",
-                "partial_item_traffic",
-            }
-            for r in packet.omitted_reasons
-        )
-        or proposal.verdict == "PASS"
-        and (
-            packet.capped_count
-            or any(
-                r not in {"foreign", "discarded", "source_not_tool", "duplicate_capture"}
-                for r in packet.omitted_reasons
-            )
-        )
-        or proposal.verdict == "PASS"
-        and any(
-            field.startswith("response.")
-            for entry in packet.entries
-            for field in entry.redacted_fields + entry.truncated_fields
-        )
+        or _chain_broken(packet)
+        or (proposal.verdict == "PASS" and (_coverage_gap(packet) or _response_lost(packet)))
         or any(_decisive_field_lost(e, c) for e, c in anchored)
     ):
         reason = "JUDGE_INCOMPLETE_EVIDENCE"

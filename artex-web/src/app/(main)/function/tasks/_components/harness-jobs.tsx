@@ -43,8 +43,12 @@ import {
   type HarnessJobSummary,
   type HarnessProviderSummary,
   type HarnessRunSnapshot,
+  activeRunForJob,
+  isCliRun,
   isHarnessJobSummary,
   isHarnessRunSnapshot,
+  isManagedRun,
+  isReadOnlyLiveRun,
   onLookupResponse,
   onStartHttpResponse,
   onStartTransportError,
@@ -168,6 +172,26 @@ function RunControlButtons({
         {busy.stoppingRunId === runId ? "중지 요청 중…" : "중지"}
       </Button>
     </div>
+  );
+}
+
+/**
+ * The control cell of one run: lifecycle buttons for a managed live run, a muted 읽기 전용 note
+ * for a live run this server does not manage (CLI or unknown source), nothing otherwise.
+ */
+function RunControlSlot(props: React.ComponentProps<typeof RunControlButtons>) {
+  if (runControls(props.run).available) return <RunControlButtons {...props} />;
+  if (isReadOnlyLiveRun(props.run)) return <span className="text-muted-foreground text-xs">읽기 전용</span>;
+  return null;
+}
+
+/** Marks a run started from the CLI; the UI only reads such runs. */
+function RunSourceBadge({ run }: { run: Pick<HarnessRunSnapshot, "source"> | null | undefined }) {
+  if (!isCliRun(run)) return null;
+  return (
+    <Badge variant="outline" title="CLI에서 실행됨 · 읽기 전용">
+      CLI
+    </Badge>
   );
 }
 
@@ -586,7 +610,7 @@ export function HarnessJobsPanel({
               <summary className="cursor-pointer px-3 py-2 text-sm font-medium">기존 점검 설정 목록 ({jobs.length}개)</summary>
               <ul aria-label="실험 설정 목록" className="divide-y border-t">
                 {jobs.map((job) => {
-                  const active = runs.find((run) => run.job_id === job.job_id && !run.is_terminal && !run.read_error);
+                  const active = activeRunForJob(runs, job.job_id);
                   const remaining = remainingRunSeconds(job, active, now);
                   return (
                     <li key={job.job_id} className="flex flex-wrap items-center justify-between gap-2 p-3">
@@ -604,7 +628,7 @@ export function HarnessJobsPanel({
                           {active ? `남은 시간(설정 기준 추정): ${remaining === null ? "확인 불가" :
                             `${Math.floor(remaining / 60)}분 ${String(remaining % 60).padStart(2, "0")}초`}` : "실행 중 아님"}
                         </span>
-                        <RunControlButtons
+                        <RunControlSlot
                           run={active}
                           busy={controlBusy}
                           onAction={(runId, action) => void runControl(runId, action)}
@@ -835,13 +859,13 @@ export function HarnessJobsPanel({
 
       <Card>
         <CardHeader>
-          <CardTitle>UI에서 시작한 실행 목록</CardTitle>
+          <CardTitle>실행 목록</CardTitle>
           <CardDescription>각 실행은 하네스 실행 기록(`run_id`, `run.sqlite3`)을 기준으로 조회됩니다.</CardDescription>
         </CardHeader>
         <CardContent>
           {runs.length === 0 ? (
             <p className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
-              아직 UI에서 시작한 실행 기록이 없습니다.
+              아직 실행 기록이 없습니다.
             </p>
           ) : (
             <Table>
@@ -860,12 +884,15 @@ export function HarnessJobsPanel({
                   return (
                     <TableRow key={run.run_id}>
                       <TableCell>
-                        <Link
-                          className="font-mono text-xs font-medium hover:underline"
-                          href={`/function/tasks/detail?run_id=${encodeURIComponent(run.run_id)}`}
-                        >
-                          {run.run_id}
-                        </Link>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Link
+                            className="font-mono text-xs font-medium hover:underline"
+                            href={`/function/tasks/detail?run_id=${encodeURIComponent(run.run_id)}`}
+                          >
+                            {run.run_id}
+                          </Link>
+                          <RunSourceBadge run={run} />
+                        </div>
                       </TableCell>
                       <TableCell>{run.job_id}</TableCell>
                       <TableCell>
@@ -873,13 +900,11 @@ export function HarnessJobsPanel({
                       </TableCell>
                       <TableCell>{run.read_error ? "조회 오류" : outcome ? outcome.label : "진행 중"}</TableCell>
                       <TableCell>
-                        {!run.is_terminal && !run.read_error ? (
-                          <RunControlButtons
-                            run={run}
-                            busy={controlBusy}
-                            onAction={(runId, action) => void runControl(runId, action)}
-                          />
-                        ) : null}
+                        <RunControlSlot
+                          run={run}
+                          busy={controlBusy}
+                          onAction={(runId, action) => void runControl(runId, action)}
+                        />
                       </TableCell>
                     </TableRow>
                   );
@@ -1139,6 +1164,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
         </Button>
         <h1 className="min-w-0 flex-1 truncate font-semibold text-sm">{run?.job_id ?? "하네스 실행 상세"}</h1>
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{runId}</code>
+        {run?.run_id === runId && <RunSourceBadge run={run} />}
         <Button
           type="button"
           size="sm"
@@ -1185,13 +1211,11 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                   <span>
                     상태: <Badge variant={run.read_error ? "destructive" : "outline"}>{statusLabel(run.status)}</Badge>
                   </span>
-                  {!run.is_terminal && !run.read_error && (
-                    <RunControlButtons
-                      run={run}
-                      busy={controlBusy}
-                      onAction={(id, action) => void runControl(id, action)}
-                    />
-                  )}
+                  <RunControlSlot
+                    run={run}
+                    busy={controlBusy}
+                    onAction={(id, action) => void runControl(id, action)}
+                  />
                   {run.stop_reason && (
                     <span>
                       종료 사유: <code>{run.stop_reason}</code>
@@ -1210,7 +1234,8 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
             <Tabs defaultValue="activity" className="grid gap-4">
               <TabsList aria-label="실행 상세 보기">
                 <TabsTrigger value="activity">실행 및 보고서</TabsTrigger>
-                <TabsTrigger value="xss-fires">XSS 발화</TabsTrigger>
+                {/* Run-scoped XSS and PDF actions exist only for managed runs; CLI and unknown sources are read-only. */}
+                {isManagedRun(run) && <TabsTrigger value="xss-fires">XSS 발화</TabsTrigger>}
               </TabsList>
               <TabsContent value="activity" className="grid gap-4">
 
@@ -1231,7 +1256,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                     </ul>
                   )}
                 </CardContent>
-                {attachments && (
+                {attachments && isManagedRun(run) && (
                   <CardContent className="grid gap-3 text-sm">
                     <PdfAnalysisControls
                       key={runId}
@@ -1348,9 +1373,11 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
               </CardContent>
             </Card>
               </TabsContent>
-              <TabsContent value="xss-fires">
-                <XssFiresTab runId={runId} refreshToken={refreshToken} />
-              </TabsContent>
+              {isManagedRun(run) && (
+                <TabsContent value="xss-fires">
+                  <XssFiresTab runId={runId} refreshToken={refreshToken} />
+                </TabsContent>
+              )}
             </Tabs>
           </>
         )}

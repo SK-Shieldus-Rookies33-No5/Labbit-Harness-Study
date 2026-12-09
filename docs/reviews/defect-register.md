@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-09 08:38 KST (UTC+09:00)
+수정 일시: 2026-12-09 10:37 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -634,6 +634,30 @@ Claude 독립 구현 검토(task_de6e5c554250)는 b246d79를 승인했다. 별�
 - **검증 명령·환경:** 로컬 작업 트리, 프록시 환경 변수를 비우고 `NO_PROXY=127.0.0.1,localhost .venv/bin/pytest -q ...`. 6C 1차: `tests/test_judge.py`, `tests/test_judge_post_run.py`, `tests/test_judge_provider_config.py`, `tests/test_prompts.py` 328개 통과(스크립트 모델), 새·수정 테스트 10개가 `b105561`의 `judge.py`로 바꿔 돌리면 실패. 6A 1차: 실제 `sqlmap 1.10.11.91` 루프백 연기 시험(GET `Authorization`+`Cookie` 49 entries, POST `X-Auth-Token` 48 entries)에서 `pre_attested` 유지, 외부 멤버 0, 누출 0. Mythos R1: 19개 파일 1개 실패(P1-1)·1,670개 통과·3개 건너뜀, `ruff check` 8개 파일 오류 0건, `git diff --check` 통과. 이 항목을 쓴 작업(6D)은 테스트를 실행하지 않았다.
 - **미검증 범위:** `9f3928dc` judge 교환의 오프라인 재생과 실제 judge 제공자 호출이 없어, 실제 9건 중 몇 건이 회복되는지는 모른다. 9번째 강등의 원인, `judge-prompt-4`에 대한 실제 모델의 반응, Round 2 반영 뒤의 테스트·재검토·실제 sqlmap 재시험, 전체 저장소 스위트는 이 기록 시점에 없다. `judge-policy-2`로 만든 기존 사이드카와 같은 증거라도 패킷 다이제스트가 달라진다(버전 문자열을 고정해 읽는 소비자는 찾지 못했다).
 - **후속 제안:** `JUDGE_INVALID_FORMAT`·`JUDGE_UNGROUNDED_CITATION`은 여러 원인을 하나로 묶어, 이번 강등도 수동 재구성이 필요했다. 공개 열거형(호환성 계약)은 그대로 두고 비공개 교환 기록에 진단 하위 코드(`missing_key`, `extra_key`, `json_syntax`, `duplicate_citation` 등)를 남기면 다음 실제 실행의 원인 귀속이 조회로 끝난다. 판정 참조(`decisive_evidence_refs`)에 `handle`을 실어 인용과 1:1로 묶는 것은 계약 변경 절차를 따른다.
+
+### 12월 9일 — Layer 3 Judge `FAIL` 강등 (`2cf46676`) 및 Iteration 9 슬라이스 9A (생략 어휘 폐쇄, 중복·형식 오류 앵커)
+
+- **증상:** 실행 `2cf46676`에서 `FAIL` 4건이 `REVIEW`로 강등됐다. Mythos 5.2 설계 검토(저장소 밖, 판독 전용)가 기록된 judge 응답을 오프라인으로 재생해 현재 코드가 모델 응답 30건의 사유 코드를 모두 재현함을 확인했다. 3건(transfer-channels, `security_headers_cors`, `internal_error_information_disclosure`)은 `target_mismatch`가 `FAIL`도 막는 정책 때문이고, `error_disclosure_r11`은 `judge_cli.py`의 앵커 결함 때문이다.
+- **원인(`e82eed1` 기준):** (1) `judge_cli._packets`가 참조마다 스냅샷이 정확히 하나이길 요구했다(`len(matches) == 1`). 워커가 같은 호출을 `field`·`quote`·`note`만 바꿔 2–4번 인용하면 엔진이 인용마다 스냅샷을 남기므로 모든 참조가 `missing_anchor`가 됐다. 이 실행의 `missing_anchor` 18건 중 8건(발견 3개)이 이 경우이고, `error_disclosure_r11`에서는 대상 안의 `GET /api/catalog/search`가 버려졌다. 나머지 10건(발견 5개)은 스냅샷의 거래가 traffic에 없었고 원인은 조사하지 않았다. (2) `_summary_slice`·`_packets`가 `call_id`를 검사하지 않고 집합에 넣어, 목록·객체 `call_id`는 `TypeError`로 실행을 멈췄다(Astra P2). (3) `validate_judge_proposal`의 생략 사유는 열린 문자열이어서, 알 수 없는 사유는 `PASS`만 막고 유효한 본문 인용의 `FAIL`은 `JUDGE_ASSESSED`로 받아들였다(Astra P2, 기존 결함).
+- **설계 검토와 반영:** Mythos 설계는 `target_mismatch`를 `PASS`만 막도록 옮기고 상태 코드만 인용한 `FAIL` 차단 규칙과 `judge-prompt-5`를 더하자고 했다. Astra 적대적 설계 검증(`REQUEST_DESIGN_CHANGES`, 저장소 밖)은 이를 받아들이지 않았다.
+
+  | 지적 | 내용 | 반영 |
+  |---|---|---|
+  | Astra P1 | 인용 출처 확인은 `FAIL` 주장의 참을 입증하지 않는다. 생략된 대조 응답이 주장을 뒤집을 수 있고, `target_mismatch`는 해석할 수 없는 URL·빈 바인딩에도 붙는다 | 반영. `target_mismatch`는 사슬 결함으로 남아 `PASS`·`FAIL` 모두 막는다. `judge-prompt-4`와 상태 코드 차단 규칙은 바꾸거나 더하지 않았다 |
+  | Astra P2(헤더 컨테이너·가드·프롬프트) | 제안된 가드와 프롬프트가 서로 어긋난다 | 해당 없음. 가드와 프롬프트 변경을 이번 슬라이스에서 뺐다 |
+  | Astra P2(열린 어휘) | 알 수 없는 사유가 `FAIL`을 통과시킨다 | 반영. `judge.py`에 `_BENIGN_OMISSIONS`·`_COVERAGE_OMISSIONS`·`_CHAIN_FAULTS`를 두고, 두 허용 집합 밖의 사유는 모든 판정을 막는다. `partial_*`는 `partial_traffic`·`partial_snapshot`·`partial_worker_summary`만 고정했다. `judge-policy-4` |
+  | Astra P2(형식 오류 ID) | 집합에 넣기 전 `call_id`를 검증하고 손실을 지우지 말 것 | 반영. 비어 있지 않은 문자열이 아닌 `call_id`와 객체가 아닌 참조는 `missing_anchor`로 남는다 |
+  | Mythos 변경 3 + Astra P2 | 같은 호출의 반복 인용은 하나로 들이고, 그 호출의 스냅샷을 모두 검사한다 | 반영. 첫 인용만 들이고, 스냅샷이 하나라도 거래 없음이면 `missing_anchor`, 하나라도 소유자·거래 ID·가린 바이트가 다르면 참조 전체가 `snapshot_mismatch` |
+  | Astra(상한 시험) | `omitted_reasons=["capped"]`로는 실제 상한 경로를 시험하지 못한다 | 반영. 실제 `max_transactions` 초과로 `capped_count == 2`를 만들어 시험한다. `"capped"` 문자열은 이제 알 수 없는 사유로 모든 판정을 막는다 |
+
+- **수정(미커밋, 사용자 승인으로 RFC 비목표 개정):** `src/base_harness/judge.py`, `src/base_harness/judge_cli.py`, `tests/test_judge.py`, `tests/test_intent_lineage_integration.py`(주석만). 행별 내용은 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 9 절에 있다.
+- **검증 명령·환경:** Linux, 프로젝트 `.venv` Python 3.12.14, 작업 트리(`ab4ae4c` + 슬라이스 9A). 프록시 환경 변수를 비우고 `NO_PROXY=127.0.0.1,localhost`.
+  - `.venv/bin/pytest -q -p no:cacheprovider tests/test_judge.py tests/test_intent_lineage_integration.py`: **313개 통과, 1개 실패.** `tests/test_judge.py`만은 266개 모두 통과(새 시험 95개).
+  - 실패한 1개는 `test_i1_legacy_execution_is_byte_equal_to_the_baseline_tree`(보고서 `md` 바이트가 기준 트리와 다름)이다. `judge.py`·`judge_cli.py`를 `e82eed1` 판으로 되돌려도 같은 단언에서 실패하므로 9A 때문이 아니다. 원인은 조사하지 않았다. 작업 트리에 다른 슬라이스의 미커밋 변경이 함께 있어 원인 커밋도 가리지 못했다.
+  - 수정 전 실패 확인: `judge_cli.py`만 `e82eed1` 판으로 바꾸고 새 CLI·앵커 시험을 돌리면 반복 인용 3건, 충돌 스냅샷 3건, 거래 없는 스냅샷 2건, 목록·객체 `call_id` 4건, 유효 항목 옆 목록·객체 참조 8건, `_summary_slice` 7건이 실패했다. `None`·`""`·`3` `call_id`는 수정 전에도 `missing_anchor`였다(Astra 관찰과 같음). 생략 어휘 행렬은 새 상수를 참조하므로 수정 전 `judge.py`에서 따로 돌리지 않았다. 알 수 없는 사유의 `FAIL`이 수정 전 `JUDGE_ASSESSED`였다는 것은 Astra가 확인한 관찰이다.
+  - `.venv/bin/ruff check src/base_harness/judge.py src/base_harness/judge_cli.py tests/test_judge.py` 오류 0건, `git diff --check`(위 파일과 이 문서·수정 기록) 통과.
+- **미검증 범위:** 실제 judge 제공자 호출과 `2cf46676`의 재심사는 하지 않았다. Mythos 5.2 구현 리뷰 오프라인 패킷 재구성에서 `error_disclosure_r11`은 `missing_anchor`가 해소되어 `GET /api/catalog/search`(`call_960e48b7`, 400)가 포함되지만 `target_mismatch` 2건이 남아 있어 `judge-policy-4` 하에서는 결정론적으로 `REVIEW`를 유지한다(정책성 강등 3건 포함 이 실행에서 9A로 회복되는 `FAIL`은 0건). 스냅샷의 `run_id`·`worker_run_id`가 다른 아카이브는 검증된 판독기가 먼저 `AssessmentSourceError`로 거부하므로, `_packets`의 해당 검사는 단위 시험(`test_snapshot_conflict_predicate`)으로만 확인했다. 전체 저장소 스위트는 이 기록 시점에 실행하지 않았다. `judge-policy-4`로 같은 증거의 패킷 다이제스트가 바뀐다.
+- **후속 제안:** (1) `build_judge_packet`이 어휘 밖 사유를 받으면 거부하거나 경고를 남기기(현재는 검증 단계에서 막기만 한다). (2) 강등을 일으킨 조항(예: `omitted:target_mismatch`)을 평가 결과에 남기기(`judge-assessment-3` 스키마 변경). (3) judge 교환 DB를 현재 정책으로 재생하는 오프라인 도구. (4) 거래가 traffic에 없는 스냅샷 10건과 `unaccepted_activity`(패킷 38개 중 15개)의 원인 조사. (5) `target_mismatch`를 "다른 대상으로 확인됨"과 "바인딩 불가"로 나누면 Astra P1이 요구한 호스트 검증 가능한 계약의 첫 단계가 된다(사유 문자열 추가는 계약 변경 절차를 따른다).
 
 ## 6. 테스트 자체의 결함과 재현 조건
 

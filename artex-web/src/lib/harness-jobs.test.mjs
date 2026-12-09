@@ -2,6 +2,11 @@ import {
   beginStart,
   buildProviderApiFormatFields,
   hasValidProviderApiFields,
+  activeRunForJob,
+  isCliRun,
+  isHarnessRunSnapshot,
+  isManagedRun,
+  isReadOnlyLiveRun,
   isHarnessProviderSummary,
   parseProviderCatalog,
   buildFileDownloadField,
@@ -661,6 +666,77 @@ test("run controls offer 일시정지 for active runs, 재개 for paused runs an
   assert.deepEqual(Object.keys(RUN_CONTROL_ERRORS).sort(), ["cancel", "pause", "resume"]);
 });
 
+test("a CLI or unknown-source run offers no lifecycle control in any active status", () => {
+  const flags = (r) => {
+    const { available, canPause, canResume, canStop } = runControls(r);
+    return [available, canPause, canResume, canStop];
+  };
+  const active = ["running", "queued", "paused", "pause_requested", "cancel_requested"];
+  for (const status of active) {
+    const managed = { status, is_terminal: false };
+    // Paired allow case: the same status without a source stays eligible.
+    assert.equal(runControls(managed).available, true, status);
+    assert.equal(isReadOnlyLiveRun(managed), false, status);
+    for (const source of ["cli", "imported", ""]) {
+      const run = { ...managed, source };
+      assert.deepEqual(flags(run), [false, false, false, false], `${source}:${status}`);
+      // `paused` describes the status, not a permission: it matches the managed run's value.
+      assert.equal(runControls(run).paused, runControls(managed).paused, `${source}:${status}`);
+      assert.equal(isReadOnlyLiveRun(run), true, `${source}:${status}`);
+    }
+  }
+  assert.equal(runControls({ status: "paused", is_terminal: false, source: "cli" }).paused, true);
+  assert.equal(runControls({ status: "running", is_terminal: false, source: "cli" }).paused, false);
+  // Eligibility is not "some action is enabled": a managed cancel_requested run is available.
+  assert.deepEqual(flags({ status: "cancel_requested", is_terminal: false }), [true, false, false, false]);
+  assert.deepEqual(flags({ status: "running", is_terminal: false }), [true, true, false, true]);
+  for (const gone of [
+    { status: "completed", is_terminal: true },
+    { status: "running", is_terminal: false, read_error: true },
+    undefined,
+    null,
+  ]) {
+    assert.equal(runControls(gone).available, false);
+    assert.equal(isReadOnlyLiveRun(gone && { ...gone, source: "cli" }), false);
+  }
+
+  assert.equal(isCliRun({ source: "cli" }), true);
+  for (const run of [{}, { source: "imported" }, { source: "CLI" }, undefined, null]) {
+    assert.equal(isCliRun(run), false);
+  }
+  assert.equal(isManagedRun({}), true);
+  assert.equal(isManagedRun({ source: undefined }), true);
+  for (const run of [{ source: "cli" }, { source: "imported" }, { source: "" }, { source: null }, undefined, null]) {
+    assert.equal(isManagedRun(run), false);
+  }
+});
+
+test("run snapshot guard accepts an absent or string source and rejects any other source", () => {
+  const snapshot = { run_id: "run-1", job_id: "job-1", status: "running", is_terminal: false, settlement_missing: false };
+  assert.equal(isHarnessRunSnapshot(snapshot), true);
+  assert.equal(isHarnessRunSnapshot({ ...snapshot, source: "cli" }), true);
+  assert.equal(isHarnessRunSnapshot({ ...snapshot, source: "imported" }), true);
+  for (const source of [null, 123, {}, [], true]) {
+    assert.equal(isHarnessRunSnapshot({ ...snapshot, source }), false, JSON.stringify(source));
+  }
+});
+
+test("a job's active run is its managed live run, never a CLI run with the same job id", () => {
+  const run = (run_id, extra = {}) => ({ run_id, job_id: "cli-exp", status: "running", is_terminal: false, ...extra });
+  const cli = run("cli-run", { source: "cli" });
+  const unknown = run("imported-run", { source: "imported" });
+  const ui = run("ui-run");
+  assert.equal(activeRunForJob([cli, unknown, ui], "cli-exp"), ui);
+  assert.equal(activeRunForJob([cli, unknown], "cli-exp"), undefined);
+  assert.equal(activeRunForJob([cli, ui], "other-job"), undefined);
+  // Finished and unreadable managed runs are skipped for the next live one.
+  const live = run("ui-live", { status: "paused" });
+  assert.equal(
+    activeRunForJob([run("ui-done", { is_terminal: true }), run("ui-broken", { read_error: true }), live], "cli-exp"),
+    live,
+  );
+});
+
 test("the countdown after a resume adds back the time the run spent paused", () => {
   const job = { timeouts: { run_s: 120 } };
   const run = { status: "running", started_at: "2026-01-01T00:00:00Z", is_terminal: false };
@@ -782,6 +858,10 @@ test("run control failures map known codes to Korean and fall back to the server
   assert.equal(
     runControlFailureMessage("resume", 404, body("run_not_found")),
     `${RUN_CONTROL_ERRORS.resume} (실행을 찾을 수 없습니다, HTTP 404 run_not_found)`,
+  );
+  assert.equal(
+    runControlFailureMessage("pause", 409, body("cli_run_read_only", "raw")),
+    `${RUN_CONTROL_ERRORS.pause} (CLI 실행은 읽기 전용입니다, HTTP 409 cli_run_read_only)`,
   );
   // Unknown code: the server's own message (cut to 200 chars) is shown with the code.
   assert.equal(

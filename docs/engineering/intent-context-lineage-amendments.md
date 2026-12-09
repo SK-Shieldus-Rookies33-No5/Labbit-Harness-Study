@@ -1,7 +1,7 @@
 # intent-context-lineage RFC 수정 기록
 
 작성 일시: 2026-12-09 03:01 KST (UTC+09:00)
-수정 일시: 2026-12-09 08:38 KST (UTC+09:00)
+수정 일시: 2026-12-09 10:37 KST (UTC+09:00)
 
 [RFC v6](intent-context-lineage-rfc-v6.md)을 구현한 뒤 반복(Iteration)마다 바뀐 절과 이유를 적는다. RFC 본문은 고치지 않고 여기서 덮어쓴다. 같은 절에 대해 이 문서와 RFC가 다르면 이 문서의 가장 최근 반복이 정본이다. 반복별 설계 메모와 감사 보고는 저장소 밖에 있다. 저장소 안에서는 각 반복의 커밋(메시지와 diff), [결함 원장](../reviews/defect-register.md)의 해당 항목, [프롬프트 변경 기록](../../prompts/CHANGELOG.md)으로 근거를 확인한다.
 
@@ -130,3 +130,19 @@ Iteration 2는 문장 프롬프트를 바꾸지 않았다. 플래너가 `finding
 - Iteration 6 Round 2(6A P1-2·P2-1, 6C P1-1·P2-3·P2-4) 반영 뒤의 테스트, 실제 sqlmap 연기 시험 재실행, Mythos 재검토 결과는 이 기록 시점에 없다.
 - 전체 저장소 테스트 스위트는 실행하지 않았다. 반복마다 관련 파일만 돌았다.
 - 아직 손대지 않은 것: `sqlmap.py` 모듈 분할(다음 스프린트), 예산 한도로 멈춘 생산자 처리(F7), `request`·`response`·`entry`·`log` 수준의 열린 멤버(Iter6 R1 P2-2, 기존 결함), salvage 사유의 스키마 오류 경로·권한 요청 번호 위치, 512 KB 입력에서 수집 값 3.7만 개일 때 9.3 s 걸리는 `_redact_text`(6A 보고).
+
+## Iteration 9 — `ab4ae4c` + 슬라이스 9A/9B (Mythos 5.2 설계 검토 + Astra 적대적 설계 검증 반영)
+
+기준은 `ab4ae4c`(Iteration 8 커밋)이다. 실행 `2cf46676`에서 `FAIL` 4건이 `REVIEW`로 강등된 원인을 Mythos 5.2 설계 검토가 둘로 나눴다. 3건은 정책(`target_mismatch`가 `FAIL`도 막음)이고 1건(`error_disclosure_r11`)은 `judge_cli.py`의 앵커 결함이다. Astra 검증(`REQUEST_DESIGN_CHANGES`)은 `target_mismatch` 완화가 `FAIL`의 함의를 보장하지 못한다고 지적했다(P1). 9A는 정책 완화 없이 어휘를 닫고 앵커 결함만 고친다. 두 설계 문서는 저장소 밖에 있다.
+
+| 변경 | 내용 | 근거 |
+|---|---|---|
+| **RFC 비목표 개정: `src/base_harness/judge.py`(사용자 승인, Iteration 9)** | Iteration 6 개정과 같은 이름 붙은 예외(`PROTECTED_ITER6_EXCEPTIONS`)로 `judge.py`를 다시 고친다. 범위는 생략 사유 어휘와 `validate_judge_proposal`의 생략 판정이다. 모듈 상수 `_BENIGN_OMISSIONS`(`foreign`, `discarded`, `source_not_tool`, `duplicate_capture`: 어떤 판정도 막지 않음), `_COVERAGE_OMISSIONS`(`delivery`, `empty_response`, `invalid_record`, `ambiguous_id`, `partial_traffic`, `partial_snapshot`, `partial_worker_summary`: `PASS`만 막음), `_CHAIN_FAULTS`(`target_mismatch`, `missing_anchor`, `snapshot_mismatch`, `unaccepted_activity`, `partial_item_traffic`: 모든 판정을 막음)를 두고, 괄호 없이 섞인 `or`/`and` 조건을 이름 붙은 술어(`_chain_broken`, `_coverage_gap`, `_response_lost`)로 바꿨다. **두 허용 집합 밖의 사유는 알 수 없는 것을 포함해 `PASS`와 `FAIL`을 모두 `JUDGE_INCOMPLETE_EVIDENCE`로 막는다.** `partial_*`를 통째로 허용하지 않고 세 종류만 고정했다. 상한(`capped_count`)은 계속 `PASS`만 막는다. 직렬화된 사유 철자는 그대로다. 정책 `judge-policy-3` → `judge-policy-4`, 프롬프트는 `judge-prompt-4` 그대로다 | 이전에는 알 수 없는 사유(예: `unknown_future_integrity_fault`)와 유효한 본문 인용이 함께 있으면 `FAIL`이 `JUDGE_ASSESSED`였다(Astra P2, 기존 결함). **`target_mismatch`는 완화하지 않았다(Astra P1).** 인용 출처가 확인돼도 생략된 대조 응답이 주장을 뒤집을 수 있고, `judge_cli`는 해석할 수 없는 URL·빈 바인딩도 `target_mismatch`로 적어 "다른 대상으로 확인됨"을 보장하지 않는다. 따라서 `2cf46676`의 정책성 강등 3건은 이번 반복에서 회복되지 않는다 |
+| `judge_cli.py` 중복 인용·형식 오류 `call_id` (보호 경로 아님) | (1) `_summary_slice`와 `_packets`가 `call_id`를 집합·사전 키로 쓰기 전에 비어 있지 않은 문자열인지 확인한다. `None`, `""`, 숫자, 목록, 객체, 객체가 아닌 참조는 `TypeError` 없이 유지되고 `missing_anchor`가 된다(지우거나 바꾸지 않음). (2) 한 발견이 같은 호출을 여러 번 인용하면(`field`·`quote`·`note`만 다름) 첫 인용만 후보로 들인다. (3) 그 호출의 스냅샷을 **모두** 검사한다. 일치하는 스냅샷이 없거나 하나라도 거래가 투영된 traffic에 없으면 `missing_anchor`, 하나라도 `run_id`·`worker_run_id`·`transaction_id == call_id`·가린 request/response/execution이 캡처 거래와 다르면 참조 전체가 `snapshot_mismatch`다. 첫 유효 스냅샷만 고르지 않는다. `field`·`quote`·`note`·`snapshot_id` 차이는 충돌이 아니다. 내보내는 사슬 결함 사유는 `judge._CHAIN_FAULTS`에 있어야 한다(`_fault`) | `2cf46676`의 `missing_anchor` 18건 중 8건(발견 3개, `error_disclosure_r11` 포함)은 같은 호출을 2–4번 인용해 스냅샷이 여럿 생긴 경우였고, `len(matches) == 1` 요구 때문에 모두 버려졌다. 목록·객체 `call_id`는 `TypeError`로 실행 전체가 멈췄다(Astra P2). 나머지 10건(거래가 traffic에 없음)은 원인을 조사하지 않았다 |
+| 브랜치 보호 테스트 주석 | `tests/test_intent_lineage_integration.py`의 `PROTECTED_ITER6_EXCEPTIONS` 주석에 Iteration 9 승인 범위를 적었다. 예외 목록 자체는 바꾸지 않았다 | 기계적 검사가 통과하는 것만으로 승인을 대신하지 않는다(Astra) |
+
+### 검증 범위(Iteration 9 슬라이스 9A)
+
+- 지정 명령과 결과는 [결함 원장](../reviews/defect-register.md)의 12월 9일 Iteration 9 항목에 있다.
+- 실제 judge 제공자 호출과 `2cf46676` 재심사는 하지 않았다. Mythos 5.2 구현 리뷰 오프라인 패킷 재구성 결과 `error_disclosure_r11` 패킷에는 대상 거래 `GET /api/catalog/search` (`call_960e48b7`, 400)가 `missing_anchor` 없이 포함되지만(전체 `missing_anchor` 16→9건), 여전히 `target_mismatch` 2건이 남아 있어 `judge-policy-4` 하에서는 결정론적으로 `REVIEW`를 유지한다(이 실행에서 9A로 회복되는 `FAIL`은 0건).
+- `judge-policy-4`는 패킷 매니페스트에 들어가므로 같은 증거라도 패킷 다이제스트가 바뀐다. 프롬프트 문장이 바뀌지 않아 [프롬프트 변경 기록](../../prompts/CHANGELOG.md)은 고치지 않았다.

@@ -8,7 +8,7 @@ import pytest
 from test_assessment_source import RUN, _v2_case
 from test_private_model_exchanges import KEY, body, model, response
 
-from base_harness import judge_cli
+from base_harness import judge, judge_cli
 from base_harness.errors import ModelError, ModelExchangeCaptureError
 from base_harness.judge import (
     JudgeCandidate,
@@ -955,7 +955,7 @@ def test_prompt_states_limits_and_citable_fields():
     c = Client(respond())
     a = evaluate_judge_packet(packet(candidate()), c, model_id="t")
     assert a.prompt_version == judge.PROMPT == "judge-prompt-4"
-    assert a.policy_version == judge.POLICY == "judge-policy-3"
+    assert a.policy_version == judge.POLICY == "judge-policy-4"
     system = c.calls[0][1][0].content
     for text in (
         "rationale 1200",
@@ -1328,3 +1328,309 @@ def test_cli_foreign_target_is_mismatch_and_sends_nothing(tmp_path, monkeypatch,
 )
 def test_target_binding_hardening(target, url, bound):
     assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+
+# --- Iteration 9: closed omission vocabulary (judge-policy-4) ----------------------------------
+
+FAIL_ANSWER = {"verdict": "FAIL", "rationale": "Scoped request shows the weakness."}
+UNKNOWN_REASONS = ("unknown_future_integrity_fault", "partial_unknown", "capped", "")
+
+
+def test_omission_vocabulary_is_closed_and_pinned():
+    benign = {"foreign", "discarded", "source_not_tool", "duplicate_capture"}
+    coverage = {
+        "delivery",
+        "empty_response",
+        "invalid_record",
+        "ambiguous_id",
+        "partial_traffic",
+        "partial_snapshot",
+        "partial_worker_summary",
+    }
+    faults = {
+        "target_mismatch",
+        "missing_anchor",
+        "snapshot_mismatch",
+        "unaccepted_activity",
+        "partial_item_traffic",
+    }
+    sets = (judge._BENIGN_OMISSIONS, judge._COVERAGE_OMISSIONS, judge._CHAIN_FAULTS)
+    assert sets == (benign, coverage, faults)
+    assert sum(map(len, sets)) == len(frozenset().union(*sets))
+    # The archive kinds judge_cli turns into partial_<kind> are all coverage reasons.
+    from base_harness.report.assessment_source import _KINDS
+
+    assert {"partial_" + kind for kind in _KINDS} <= judge._COVERAGE_OMISSIONS
+    # judge_cli can only emit chain faults judge.py knows.
+    with pytest.raises(ValueError):
+        judge_cli._fault("unknown_future_integrity_fault")
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+@pytest.mark.parametrize(
+    ("reason", "outcome"),
+    [
+        *((r, {"PASS": "JUDGE_ASSESSED", "FAIL": "JUDGE_ASSESSED"}) for r in sorted(
+            judge._BENIGN_OMISSIONS)),
+        *((r, {"PASS": "JUDGE_INCOMPLETE_EVIDENCE", "FAIL": "JUDGE_ASSESSED"}) for r in sorted(
+            judge._COVERAGE_OMISSIONS)),
+        *((r, {"PASS": "JUDGE_INCOMPLETE_EVIDENCE", "FAIL": "JUDGE_INCOMPLETE_EVIDENCE"})
+          for r in sorted(judge._CHAIN_FAULTS)),
+        *((r, {"PASS": "JUDGE_INCOMPLETE_EVIDENCE", "FAIL": "JUDGE_INCOMPLETE_EVIDENCE"})
+          for r in UNKNOWN_REASONS),
+    ],
+)
+def test_omission_reason_matrix(reason, outcome, verdict):
+    p = packet(candidate(), omitted_reasons=[reason])
+    assert p.omitted_reasons == (reason,) and len(p.entries) == 1
+    fields = FAIL_ANSWER if verdict == "FAIL" else {}
+    a = grade(p, **fields)
+    assert a.reason_code == outcome[verdict]
+    accepted = outcome[verdict] == "JUDGE_ASSESSED"
+    assert a.verdict == (verdict if accepted else "REVIEW")
+    assert a.proposed_verdict == (None if accepted else verdict)
+    assert a.decisive_evidence_refs == () or accepted
+
+
+@pytest.mark.parametrize(
+    ("reasons", "fail_reason"),
+    [
+        (["foreign", "delivery"], "JUDGE_ASSESSED"),
+        (["partial_traffic", "target_mismatch"], "JUDGE_INCOMPLETE_EVIDENCE"),
+        (["duplicate_capture", "unknown_future_integrity_fault"], "JUDGE_INCOMPLETE_EVIDENCE"),
+        (["discarded", "partial_item_traffic", "ambiguous_id"], "JUDGE_INCOMPLETE_EVIDENCE"),
+    ],
+)
+def test_mixed_omission_reasons(reasons, fail_reason):
+    p = packet(candidate(), omitted_reasons=reasons)
+    assert grade(p, **FAIL_ANSWER).reason_code == fail_reason
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [CITE, {"handle": "E1", "field": "/response/status", "quote": ""}],
+)
+def test_real_transaction_cap_blocks_pass_only(citation):
+    # The cap is a counter filled by build_judge_packet, never an omitted_reasons string.
+    p = packet(candidate("a"), candidate("b"), candidate("c"), max_transactions=1)
+    assert p.capped_count == 2 and p.omitted_reasons == () and p.omitted_count == 2
+    assert grade(p, citations=[citation]).reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+    # Slice 9A adds no status-only guard: a capped FAIL stands on its cited samples.
+    accepted = grade(p, citations=[citation], **FAIL_ANSWER)
+    assert (accepted.reason_code, accepted.verdict) == ("JUDGE_ASSESSED", "FAIL")
+
+
+# --- Iteration 9: CLI anchor resolution (repeated and malformed call_id) -----------------------
+
+
+def _anchor_case(tmp_path, monkeypatch, evidence, snapshots=None, answer=ANSWER):
+    """Archive whose single finding cites `evidence`; `snapshots` maps the base snapshot to
+    the list stored in the report. Returns (exit code, document, provider requests)."""
+    root, path, _ = archive(tmp_path)
+
+    def edit(doc):
+        doc["state"]["summaries"][0]["findings"][0]["evidence"] = evidence
+        if snapshots is not None:
+            base = doc["evidence_snapshots"][0]
+            doc["evidence_snapshots"] = snapshots(base)
+
+    edit_report(path, edit)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(
+        judge_cli,
+        "build_model_client",
+        lambda *a, **k: model(
+            lambda r: sent.append(r) or response(body(json.dumps(answer)))
+        ),
+    )
+    code = judge_cli.main(args)
+    doc = json.loads((out / "judge_assessment.json").read_bytes()) if code == 0 else None
+    return code, doc, sent
+
+
+def _cited(n):
+    """One call cited n times with different field, quote and note."""
+    return [
+        {"call_id": "public-tx", "field": field, "quote": quote, "note": f"note {i}"}
+        for i, (field, quote) in enumerate(
+            [("/response/body/text", "denied"), ("/response/status", "403"),
+             ("/response/body/text", "nied"), ("/response/headers", "")][:n]
+        )
+    ]
+
+
+def _copies(n, change=lambda i, snap: None):
+    """n snapshots of the same call that differ only in citation metadata, then `change`."""
+
+    def build(base):
+        snaps = []
+        for i, ref in enumerate(_cited(n)):
+            snap = json.loads(json.dumps(base)) | {
+                "snapshot_id": f"snap-public-tx-{i}",
+                "field": ref["field"],
+                "quote": ref["quote"],
+                "note": ref["note"],
+            }
+            change(i, snap)
+            snaps.append(snap)
+        return snaps
+
+    return build
+
+
+@pytest.mark.parametrize("n", [2, 3, 4])
+def test_cli_repeated_call_is_one_reference(tmp_path, monkeypatch, n):
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, _cited(n), _copies(n))
+    assert code == 0
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["omitted_reasons"] == []
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"]) == ("JUDGE_ASSESSED", "PASS")
+    assert len(sent) == 1
+
+
+def _respond_with(key, value):
+    def change(i, snap):
+        if i == 1:
+            if key == "response":
+                snap["masked_transaction"]["response"] = {"status": 200, "body": {"text": "ok"}}
+            else:
+                snap[key] = value
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("response", None), ("masked_transaction", "not-an-object"), ("masked_transaction", None)],
+)
+def test_cli_one_conflicting_snapshot_rejects_the_whole_reference(
+    tmp_path, monkeypatch, key, value
+):
+    code, doc, sent = _anchor_case(
+        tmp_path, monkeypatch, _cited(2), _copies(2, _respond_with(key, value))
+    )
+    assert code == 0
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["snapshot_mismatch"]
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"]) == ("JUDGE_NO_ADMISSIBLE_EVIDENCE", "REVIEW")
+    assert sent == []
+
+
+def test_cli_snapshot_of_another_transaction_is_mismatch(tmp_path, monkeypatch):
+    # The finding cites call "alias-tx" whose snapshot names the captured "public-tx".
+    def build(base):
+        return [base | {"call_id": "alias-tx"}]
+
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, [{"call_id": "alias-tx"}], build)
+    assert code == 0
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["snapshot_mismatch"]
+    assert sent == []
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_cli_snapshot_without_projected_traffic_is_missing_anchor(tmp_path, monkeypatch, both):
+    # One (or every) snapshot of the reference names a transaction absent from traffic.
+    def change(i, snap):
+        if both or i == 1:
+            snap["transaction_id"] = "absent-tx"
+
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, _cited(2), _copies(2, change))
+    assert code == 0
+    (manifest,) = doc["packet_manifests"]
+    # The verified reader adds the global partial_traffic for the snapshot's absent transaction.
+    assert manifest["entries"] == []
+    assert manifest["omitted_reasons"] == ["missing_anchor", "partial_traffic"]
+    assert sent == []
+
+
+@pytest.mark.parametrize(("key", "value"), [("run_id", "other-run"), ("worker_run_id", "worker-b")])
+def test_cli_snapshot_of_another_owner_is_refused_by_the_reader(tmp_path, monkeypatch, key, value):
+    # The verified reader refuses the archive before _packets runs; nothing is sent or written.
+    code, doc, sent = _anchor_case(
+        tmp_path, monkeypatch, _cited(2), _copies(2, _respond_with(key, value))
+    )
+    assert (code, doc, sent) == (1, None, [])
+
+
+def _public(record_):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(data=encoded(record_))
+
+
+@pytest.mark.parametrize(
+    ("change", "conflict"),
+    [
+        ({}, False),
+        ({"field": "/response/status", "quote": "403", "note": "x", "snapshot_id": "s9"}, False),
+        ({"run_id": "other-run"}, True),
+        ({"worker_run_id": "worker-b"}, True),
+        ({"transaction_id": "other-tx"}, True),
+        ({"masked_transaction": {}}, True),
+        ({"masked_transaction": []}, True),
+    ],
+)
+def test_snapshot_conflict_predicate(change, conflict):
+    captured = record() | {"transaction_id": "tx"}
+    snap = {
+        "run_id": RUN,
+        "worker_run_id": "worker-a",
+        "transaction_id": "tx",
+        "masked_transaction": captured,
+    } | change
+    traffic = {("worker-a", snap["transaction_id"]): _public(captured)}
+    assert judge_cli._snapshot_conflicts(snap, traffic, RUN, "worker-a", "tx") is conflict
+
+
+BAD_CALL_IDS = [None, "", 3, [], {}, ["public-tx"], {"id": "public-tx"}]
+
+
+@pytest.mark.parametrize("bad", BAD_CALL_IDS, ids=repr)
+def test_cli_malformed_call_id_is_a_blocking_missing_anchor(tmp_path, monkeypatch, bad):
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, [{"call_id": bad}])
+    assert code == 0
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["missing_anchor"]
+    assert sent == []
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+@pytest.mark.parametrize("bad", [*BAD_CALL_IDS, "never-captured"], ids=repr)
+def test_cli_bad_reference_beside_a_valid_entry_still_blocks(tmp_path, monkeypatch, bad, verdict):
+    answer = ANSWER | ({"verdict": "FAIL"} if verdict == "FAIL" else {})
+    code, doc, sent = _anchor_case(
+        tmp_path, monkeypatch, [{"call_id": "public-tx"}, {"call_id": bad}], answer=answer
+    )
+    assert code == 0
+    (manifest,) = doc["packet_manifests"]
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    assert manifest["omitted_reasons"] == ["missing_anchor"]
+    # A packet that keeps an entry is still sent; the chain fault downgrades it afterwards.
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"], a["proposed_verdict"]) == (
+        "JUDGE_INCOMPLETE_EVIDENCE",
+        "REVIEW",
+        verdict,
+    )
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("bad", BAD_CALL_IDS, ids=repr)
+def test_summary_slice_keeps_malformed_references(bad):
+    data = {
+        "worker_run_id": "w",
+        "findings": [
+            {"verdict": "REVIEW", "evidence": [{"call_id": bad}, "loose", {"call_id": "a"}]}
+        ],
+        "tool_activities": [{"call_id": bad, "status": "ok"}, {"call_id": "a", "status": "ok"}, 7],
+    }
+    sliced = judge_cli._summary_slice(data)
+    expected = [{"call_id": bad}, {"call_id": None}, {"call_id": "a"}]
+    assert sliced["findings"][0]["evidence"] == expected
+    assert sliced["tool_activities"] == [{"call_id": "a", "status": "ok"}]
