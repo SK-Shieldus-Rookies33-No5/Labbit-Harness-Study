@@ -57,6 +57,11 @@ ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         ("#userPw", True), ("#loginPwd", True), ("#txtPwd", True), ("#otpCode", True),
         ("#cvc", True), ("#ssn", True), ("#cardNumber", True), ("#pass", True),
         ("#passcode", True), ("#privateKey", True), ("#비밀번호", True),
+        # Round-3 gaps (R3): glued lowercase forms and further Korean/identifier
+        # literals.
+        ("#userpw", True), ("#loginpwd", True), ("#USERPW", True), ("#암호", True),
+        ("#패스워드", True), ("#주민번호", True), ("#jwt", True),
+        ("#sessionId", True), ("#securityCode", True),
         ("#passenger", False), ("#cardio", False), ("#compass", False),
     ],
 )
@@ -382,6 +387,16 @@ def test_probe_validates_scope_and_sensitive_inputs_before_browser():
     )
     assert outside.is_error
     assert "outside approved scope" in outside.content
+    # A same-origin page but an out-of-scope request URL is also refused before
+    # any browser starts.
+    request_outside = tool.handler(
+        {"page_url": ORIGIN_PATH + "/login",
+         "request_url": "https://elsewhere.test/api/login",
+         "fields": [{"selector": "#u", "value": "a"}], "submit_selector": "#s"},
+        CONTEXT,
+    )
+    assert request_outside.is_error
+    assert "outside approved scope" in request_outside.content
     sensitive_literal = tool.handler(
         {"page_url": ORIGIN_PATH + "/login", "request_url": POST_PATH,
          "fields": [{"selector": "#password", "value": "literal"}],
@@ -862,6 +877,29 @@ def test_probe_allows_benign_get_after_input(site, monkeypatch):
     assert not [entry for entry in log if entry[0] == "POST"]
 
 
+def test_adapter_aes_key_reaches_registrar_and_stays_out_of_output(monkeypatch):
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_VALUE", "registrar-test")
+    key_raw = b"k" * 32
+    key_b64 = base64.b64encode(key_raw).decode()
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_KEY", key_b64)
+    registered: list[str] = []
+    tool = e2e_encrypt_field_adapter_tool(
+        TransactionStore(), secret_registrar=registered.append
+    )
+    output = tool.handler(
+        {"scheme": "aes-gcm", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "key_env": "HARNESS_E2E_ADAPTER_KEY"},
+        CONTEXT,
+    )
+    assert not output.is_error, output.content
+    # Both the value and the key material are fingerprinted for redaction.
+    assert "registrar-test" in registered
+    assert key_b64 in registered
+    # Neither the plaintext nor the raw key base64 appears in the envelope.
+    assert base64.b64encode(b"registrar-test").decode() not in output.content
+    assert key_b64 not in output.content
+
+
 def test_probe_blocks_secret_get_and_counts_it(site, monkeypatch):
     origin, log = site
     log.clear()
@@ -872,7 +910,8 @@ def test_probe_blocks_secret_get_and_counts_it(site, monkeypatch):
     })
     assert not output.is_error, output.content
     result = json.loads(output.content)
-    assert result["validation_bypass"]["secret_gets_blocked"] >= 1
+    # Boolean, not a count: the page controls how many secret GETs fire.
+    assert result["validation_bypass"]["secret_gets_blocked"] is True
     assert not [entry for entry in log if entry[1] == "/check"]
 
 
@@ -935,9 +974,10 @@ class _ListStore(TransactionStore):
     "mutate",
     [
         # N4: a deeply nested body must not crash the adapter with RecursionError;
-        # it is a uniform rejection, not a stack overflow.
+        # it is a uniform rejection, not a stack overflow. 5000 levels parse fine
+        # (the C scanner is iterative); 100000 levels raise RecursionError.
         lambda rec: rec["response"]["body"].update(
-            {"text": "[" * 5000 + "1" + "]" * 5000}
+            {"text": "[" * 100000 + "1" + "]" * 100000}
         ),
         # A non-dict response body is malformed, not a crash.
         lambda rec: rec["response"].update({"body": "not-a-dict"}),
@@ -947,11 +987,16 @@ class _ListStore(TransactionStore):
         lambda rec: rec["request"].update({"method": "POST"}),
         # A non-200 status is rejected.
         lambda rec: rec["response"].update({"status": 500}),
+        # A key response with a query string is rejected.
+        lambda rec: rec["request"].update({"url": ORIGIN_PATH + "/keys?t=1"}),
         # A key pointer that resolves to a non-string is rejected.
         lambda rec: rec["response"]["body"].update({"text": json.dumps({"publicKey": 123})}),
     ],
 )
-def test_adapter_key_transaction_rejects_malformed_records(rsa_key, mutate):
+def test_adapter_key_transaction_rejects_malformed_records(rsa_key, monkeypatch, mutate):
+    # The value env must be set: otherwise the handler fails at value resolution
+    # before key resolution, and every case below would pass for the wrong reason.
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_VALUE", "adapter-test-value")
     record = _evidence_record(rsa_key)
     mutate(record)
     store = _ListStore(record)
@@ -963,9 +1008,45 @@ def test_adapter_key_transaction_rejects_malformed_records(rsa_key, mutate):
         ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
     )
     assert output.is_error
+    assert output.content == "Encryption spec rejected the input"
+    # Accepted pair: the unmodified, fully valid record encrypts successfully.
+    valid_tool = e2e_encrypt_field_adapter_tool(_ListStore(_evidence_record(rsa_key)))
+    accepted = valid_tool.handler(
+        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "key_call_id": "c1", "key_pointer": "/publicKey",
+         "url": ORIGIN_PATH + "/api/login"},
+        ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
+    )
+    assert not accepted.is_error, accepted.content
+
+
+def test_adapter_key_pointer_rejects_leading_zero_array_tokens(rsa_key, monkeypatch):
+    # RFC 6901 forbids leading zeros in array tokens; "/keys/00" must not resolve
+    # to element 0.
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_VALUE", "adapter-test-value")
+    record = _evidence_record(rsa_key)
+    record["response"]["body"]["text"] = json.dumps({"keys": [_spki_b64(rsa_key.public_key())]})
+    tool = e2e_encrypt_field_adapter_tool(_ListStore(record))
+    output = tool.handler(
+        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "key_call_id": "c1", "key_pointer": "/keys/00",
+         "url": ORIGIN_PATH + "/api/login"},
+        ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
+    )
+    assert output.is_error
+    assert output.content == "Encryption spec rejected the input"
+    # The canonical "/keys/0" token still resolves.
+    accepted = tool.handler(
+        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "key_call_id": "c1", "key_pointer": "/keys/0",
+         "url": ORIGIN_PATH + "/api/login"},
+        ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
+    )
+    assert not accepted.is_error, accepted.content
 
 
 def test_adapter_rejects_both_and_neither_key_source(rsa_key, monkeypatch):
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_VALUE", "adapter-test-value")
     monkeypatch.setenv("HARNESS_E2E_ADAPTER_KEY", _spki_b64(rsa_key.public_key()))
     tool = e2e_encrypt_field_adapter_tool(_ListStore(_evidence_record(rsa_key)))
     both = tool.handler(
@@ -976,12 +1057,14 @@ def test_adapter_rejects_both_and_neither_key_source(rsa_key, monkeypatch):
         ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
     )
     assert both.is_error
+    assert both.content == "Encryption spec rejected the input"
     neither = tool.handler(
         {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
          "url": ORIGIN_PATH + "/api/login"},
         CONTEXT,
     )
     assert neither.is_error
+    assert neither.content == "Encryption spec rejected the input"
 
 
 def test_adapter_aes_key_length_and_env_collision(rsa_key, monkeypatch):

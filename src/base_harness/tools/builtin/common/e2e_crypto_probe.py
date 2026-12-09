@@ -75,11 +75,12 @@ _GCM_NONCE_LEN = 12
 _SENSITIVE_EXACT = {
     "pw", "pwd", "pin", "otp", "cvv", "cvc", "ssn", "secret", "token", "password",
     "passwd", "pass", "passcode", "passphrase", "credential", "credentials",
-    "apikey", "api_key", "card", "cardnumber", "cardnum", "privatekey", "비밀번호",
+    "apikey", "api_key", "card", "cardnumber", "cardnum", "privatekey", "jwt",
+    "비밀번호", "암호", "패스워드", "주민번호",
 }
 _SENSITIVE_SUBSTRINGS = (
     "password", "passwd", "passphrase", "credential", "apikey", "passcode",
-    "cardnum", "privatekey",
+    "cardnum", "privatekey", "sessionid", "securitycode",
 )
 # Word characters for token splitting: ASCII alphanumerics plus Hangul syllables
 # and jamo, so Korean field names like "비밀번호" survive segmentation.
@@ -104,6 +105,9 @@ def _is_sensitive_name(name: str) -> bool:
         if segment in _SENSITIVE_EXACT:
             return True
         if any(marker in segment for marker in _SENSITIVE_SUBSTRINGS):
+            return True
+        # Glued lowercase/uppercase forms such as "userpw" or "loginpwd".
+        if segment.endswith(("pw", "pwd")):
             return True
     # "api_key"/"apiKey" glue into one token; check the glued form too.
     return any(marker in glued for marker in _SENSITIVE_SUBSTRINGS) or "apikey" in glued
@@ -525,14 +529,20 @@ def _observe_crypto_probe(
                 control = page.locator(field["selector"])
                 try:
                     matches = control.count()
-                    visible = control.is_visible()
-                    enabled = control.is_enabled()
                 except Exception as exc:
                     raise E2EPreparationError("field_input", type(exc).__name__) from exc
                 if matches != 1:
                     raise E2EPreparationError(
                         "field_input", f"selector matched {matches} controls"
                     )
+                # Visibility/enabled checks run only after the uniqueness check:
+                # strict-mode locators raise on is_visible() when a selector is
+                # non-unique, which would mask the count message.
+                try:
+                    visible = control.is_visible()
+                    enabled = control.is_enabled()
+                except Exception as exc:
+                    raise E2EPreparationError("field_input", type(exc).__name__) from exc
                 if not visible or not enabled:
                     raise E2EPreparationError(
                         "field_input", "control is not visible and enabled"
@@ -605,7 +615,9 @@ def _observe_crypto_probe(
                 "field_verdicts": [fv.to_dict() for fv in verdict.fields],
                 "validation_bypass": {
                     "constraints_stripped": stripped_total,
-                    "secret_gets_blocked": state["secret_gets_blocked"],
+                    # Boolean, not a count: the page chooses how many secret-bearing
+                    # GETs to fire, so an integer would encode page-controlled data.
+                    "secret_gets_blocked": state["secret_gets_blocked"] > 0,
                     "injected": {
                         selector: {"ok": True, "stripped": item.get("stripped", 0)}
                         for selector, item in injected.items()
@@ -772,7 +784,12 @@ def _resolve_json_pointer(document: Any, pointer: str) -> Any:
                 raise ValueError("key pointer does not resolve")
             current = current[token]
         elif isinstance(current, list):
-            if not token.isdigit() or int(token) >= len(current):
+            # RFC 6901: array tokens are decimal strings without leading zeros.
+            if (
+                not token.isdigit()
+                or (len(token) > 1 and token[0] == "0")
+                or int(token) >= len(current)
+            ):
                 raise ValueError("key pointer does not resolve")
             current = current[int(token)]
         else:
@@ -790,7 +807,11 @@ def _resolve_public_key(
     The key_call_id path never scans the response for "any parseable string": the
     caller must declare the exact JSON pointer where the observed key response
     carries the key, so attacker-planted key material elsewhere in the document
-    (e.g. comment data) cannot be adopted.
+    (e.g. comment data) cannot be adopted by accident. The caller chooses both
+    the call id and the pointer, though: a planner steered to name a planted
+    location could still have it adopted, so prefer public_key_env or a response
+    from an endpoint the operator pins (as e2e_login.py pins /security/e2e-keys)
+    when the target serves user-influenced content.
     """
     call_id = arguments.get("key_call_id")
     key_env = arguments.get("public_key_env")
@@ -963,9 +984,11 @@ def e2e_encrypt_field_adapter_tool(
             "response from this worker) together with key_pointer (the exact JSON "
             "pointer where that response carries the key, e.g. /keys/0/publicKey) "
             "and a `url` argument for the target request, or public_key_env (an "
-            "operator-set HARNESS_E2E_* variable holding an SPKI PEM/base64 key), "
-            "so a substituted attacker key or key material planted elsewhere in a "
-            "response cannot be used. Keys must be standard canonical base64 SPKI "
+            "operator-set HARNESS_E2E_* variable holding an SPKI PEM/base64 key). "
+            "The pointer stops accidental adoption of key material planted "
+            "elsewhere in a response, but it is chosen by the same caller; prefer "
+            "public_key_env or an operator-pinned key endpoint when the target "
+            "serves user-influenced content. Keys must be standard canonical base64 SPKI "
             "DER or SPKI PEM; RSA must be at least 2048 bits. Use it when the page's "
             "front-end filtering blocks the value but its encryption spec is known "
             "from observed JavaScript or a captured key response; pair the result "
