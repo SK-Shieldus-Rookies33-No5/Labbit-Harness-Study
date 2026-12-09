@@ -123,8 +123,8 @@ def _engine_run(tmp_path, terminal_responses):
 
 
 def test_exhausted_retries_without_outcome_fail_the_run_and_never_settle_achieved(tmp_path):
-    result, store, model = _engine_run(tmp_path, [_payload("complete")] * 3)
-    assert len(model.calls) == 4  # one continue round, then the three decision attempts
+    result, store, model = _engine_run(tmp_path, [_payload("complete")] * 4)
+    assert len(model.calls) == 5  # one continue round, then the four decision attempts
     assert result.status is RunLifecycleStatus.FAILED
     assert result.stop_reason is EngineStopReason.PLANNER_ERROR
     assert MISSING in result.error

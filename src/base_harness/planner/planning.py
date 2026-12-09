@@ -100,6 +100,8 @@ from .iterative import (
     build_finalize_messages,
     compute_budgets,
     decision_to_json,
+    in_round_retry_deadline_error,
+    in_round_retry_delay,
     lineage_mode,
     lineage_own_ids_all_excluded,
     load_decision_data,
@@ -108,11 +110,15 @@ from .iterative import (
     run_planner_conversation,
     salvage_continue_intents,
     salvage_round_intent_ids,
+    sleep_in_round_retry,
     validate_decision_payload,
+    wait_before_in_round_retry,
 )
 from .restricted import RestrictedCatalog
 
-_MAX_DECISION_ATTEMPTS = 3
+# One decision and at most three corrective retries per round, each after an in-round backoff
+# (iterative.in_round_retry_delay).
+_MAX_DECISION_ATTEMPTS = 4
 # Intent-lineage circuit breaker (design P0-11): this many consecutive rejected attempts of one
 # round in which the decision named at least one intent and every own ID was id_excluded end
 # the round with a host exclusion fault instead of spending the remaining attempts.
@@ -1596,15 +1602,23 @@ class Planner:
                 can_retry = not breaker_tripped and attempt < _MAX_DECISION_ATTEMPTS and (
                     planner_steps < normalized_spec.constraints.max_planner_steps_per_round
                 )
+                retry_delay = in_round_retry_delay(attempt)
+                deadline_error = (
+                    in_round_retry_deadline_error(retry_delay, "planner decision validation")
+                    if can_retry
+                    else None
+                )
+                will_retry = can_retry and deadline_error is None
                 if event_sink is not None:
                     event_sink.emit(
                         EventType.MODEL_ERROR,
                         phase="planner_decision_validation",
                         attempt=attempt,
                         error=str(exc),
-                        retrying=can_retry,
+                        retrying=will_retry,
                         planner_steps=planner_steps,
                         planner_tool_calls=planner_tool_calls,
+                        **({"retry_delay_s": retry_delay} if will_retry else {}),
                     )
                 if breaker_tripped:
                     raise LineageFault(SnapshotFault.EXCLUSION) from exc
@@ -1627,7 +1641,10 @@ class Planner:
                     continue
                 if not can_retry:
                     raise
+                if deadline_error is not None:
+                    raise DeadlineExceeded(deadline_error) from exc
                 previous_error = exc
+                sleep_in_round_retry(retry_delay)
                 messages.extend(
                     (
                         Message("assistant", content),
@@ -1766,6 +1783,9 @@ class Planner:
                                 "requester own baseline and cross GET; the harness "
                                 "supplies the verifier tool."
                             )
+                        wait_before_in_round_retry(
+                            in_round_retry_delay(attempt), "planner GET case"
+                        )
                         messages.extend((
                             Message("assistant", content),
                             Message("user", (
@@ -1973,6 +1993,9 @@ class Planner:
                         gate_reprompted = True
                         self.frontier_gate_overrides += 1
                         decision_outcome(self._model, "valid", "rejected")
+                        wait_before_in_round_retry(
+                            in_round_retry_delay(attempt), "planner frontier gate"
+                        )
                         messages.extend((
                             Message("assistant", content),
                             Message("user", reprompt_text(verdict, frontier, gate.top_k)),

@@ -539,7 +539,7 @@ def test_a5_host_authored_texts_never_echo_a_rejected_value(case):
     bad = _response(_decision([*intents, _intent("ok_companion")], requests=requests,
                               mapping=mapping))
     log = MemoryEventLog()
-    planner, model = _planner([bad, bad, bad])
+    planner, model = _planner([bad, bad, bad, bad])
     host_texts = []
     if case in OWNER_CASES:
         # No intent is dropped (the mapping itself is wrong), so Stage 2 fails closed.
@@ -552,7 +552,7 @@ def test_a5_host_authored_texts_never_echo_a_rejected_value(case):
         # The independent companion survives through Stage 2 salvage.
         assert [item.id for item in decision.intents] == ["ok_companion"]
     validation_errors = [e["error"] for e in _errors(log)]
-    assert len(validation_errors) == 3
+    assert len(validation_errors) == 4
     assert all(fragment in error for error in validation_errors), validation_errors
     host_texts += validation_errors
     replays = []
@@ -584,13 +584,13 @@ def test_a5_oversized_null_refs_coalesce_to_one_max_items_line():
         _intent("ok_companion"),
     ]))
     log = MemoryEventLog()
-    planner, _ = _planner([bad, bad, bad])
+    planner, _ = _planner([bad, bad, bad, bad])
     decision = planner.decide(
         LSPEC, fx.state_round6(), event_sink=log, intent_context=x, lineage_handoff=h)
     assert [item.id for item in decision.intents] == ["ok_companion"]
     validation_errors = [e["error"] for e in _errors(log)]
     assert validation_errors == [
-        "invalid decision at intents.0.prior_intent_refs: max_items"] * 3
+        "invalid decision at intents.0.prior_intent_refs: max_items"] * 4
     for error in validation_errors:
         assert "decision errors" not in error and "more not shown" not in error
         assert "None" not in error and "null" not in error
@@ -632,11 +632,11 @@ def test_a5_legacy_mode_keeps_the_baseline_texts_byte_for_byte():
         _intent("q_follow", depends_on=["p_dep"]),
         _intent("ok_companion"),
     ]))
-    planner, model = _planner([bad, bad, bad])
+    planner, model = _planner([bad, bad, bad, bad])
     decision = planner.decide(LEGACY_SPEC, fx.state_round6(), event_sink=log)
     assert [item.id for item in decision.intents] == ["ok_companion"]
     assert [e["error"] for e in _errors(log)] == [
-        "unknown input candidate in intent p_dep: cand1"] * 3
+        "unknown input candidate in intent p_dep: cand1"] * 4
     assert _guards(log, "planner_decision_repaired")[0]["repairs"] == [
         "intents[0](p_dep).task<-intent"]
     assert _guards(log, "planner_intents_salvaged")[0]["dropped"] == [

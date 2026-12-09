@@ -288,11 +288,13 @@ def test_successful_retry_returns_the_full_decision_without_salvage():
 def test_exhausted_retries_salvage_the_latest_rejected_continue_candidate():
     older = _decision([_intent("old1"), _intent("old_bad", max_steps=0)])
     latest = _decision([_intent("new1", max_steps=True), _intent("new2"), _intent("new3")])
-    planner, model = _planner([_response(older), _response("not json"), _response(latest)])
+    planner, model = _planner([
+        _response(older), _response("not json"), _response("not json"), _response(latest),
+    ])
     log = MemoryEventLog("run")
     decision = planner.decide(ObjectiveSpec("check"), event_sink=log)
     assert [item.id for item in decision.intents] == ["new2", "new3"]
-    assert len(model.calls) == 3
+    assert len(model.calls) == 4
     (event,) = _guards(log, "planner_intents_salvaged")
     assert [item["intent"] for item in event["dropped"]] == ["new1"]
 
@@ -325,10 +327,10 @@ def test_zero_surviving_intents_or_top_level_corruption_fails_closed(payload):
 
 def test_exhausted_retries_with_nothing_salvageable_raise_the_last_rejection():
     payload = _decision([_intent("a", max_steps=0)])
-    planner, model = _planner([_response(payload)] * 3)
+    planner, model = _planner([_response(payload)] * 4)
     with pytest.raises(PlannerError, match="intents.0.max_steps") as raised:
         planner.decide(ObjectiveSpec("check"))
-    assert "retry failed" not in str(raised.value) and len(model.calls) == 3
+    assert "retry failed" not in str(raised.value) and len(model.calls) == 4
 
 
 def test_round_budget_exhaustion_is_not_salvaged():
@@ -546,14 +548,16 @@ def test_a_validated_response_rejected_by_a_post_check_supersedes_the_candidate(
 
 def test_salvage_event_names_the_last_model_attempt_and_repairs_are_not_duplicated():
     latest = _decision([_intent("n1", task=None, max_steps=0), _intent("n2", task=None)])
-    planner, model = _planner([_response(latest)] * 3)
+    planner, model = _planner([_response(latest)] * 4)
     log = MemoryEventLog("run")
     decision = planner.decide(ObjectiveSpec("check"), event_sink=log)
-    assert [item.id for item in decision.intents] == ["n2"] and len(model.calls) == 3
+    assert [item.id for item in decision.intents] == ["n2"] and len(model.calls) == 4
     (event,) = _guards(log, "planner_intents_salvaged")
-    assert event["attempt"] == 3
+    assert event["attempt"] == 4
     assert [(e["attempt"], e["payload_valid"]) for e in
-            _guards(log, "planner_decision_repaired")] == [(1, False), (2, False), (3, False)]
+            _guards(log, "planner_decision_repaired")] == [
+                (1, False), (2, False), (3, False), (4, False),
+            ]
 
 
 def test_salvaged_cost_counts_the_failed_retry_without_an_event_sink():

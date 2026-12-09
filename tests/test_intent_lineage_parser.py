@@ -447,11 +447,11 @@ def test_p0_11_one_excluded_and_one_good_id_retries_normally_and_salvages():
     x, h = _round6(host)
     bad = text(_decision_text(_intent(EXCLUDED_A), _intent("ok_companion")))
     log = MemoryEventLog()
-    planner, model = _planner([bad, bad, bad])
+    planner, model = _planner([bad, bad, bad, bad])
     decision = planner.decide(LSPEC, fx.state_round6(), event_sink=log, intent_context=x,
                               lineage_handoff=h)
-    assert len(model.calls) == 3
-    assert [e["retrying"] for e in _validation_events(log)] == [True, True, False]
+    assert len(model.calls) == 4
+    assert [e["retrying"] for e in _validation_events(log)] == [True, True, True, False]
     assert [item.id for item in decision.intents] == ["ok_companion"]
 
 
@@ -459,10 +459,10 @@ def test_p0_11_the_streak_must_be_consecutive():
     host = fx.FakeLineageHost(context_ids={CTX})
     x, h = _round6(host)
     excluded = text(_decision_text(_intent(EXCLUDED_A)))
-    planner, model = _planner([excluded, text("not json"), excluded])
+    planner, model = _planner([excluded, text("not json"), excluded, text("not json")])
     with pytest.raises(PlannerError) as caught:
         planner.decide(LSPEC, fx.state_round6(), intent_context=x, lineage_handoff=h)
-    assert len(model.calls) == 3
+    assert len(model.calls) == 4
     assert str(caught.value) != EXCLUSION_FAULT
     assert not isinstance(caught.value.__cause__, LineageFault)
 
@@ -471,10 +471,10 @@ def test_p0_11_legacy_mode_never_trips_the_breaker():
     legacy = ObjectiveSpec(fx.SPEC.objective, scope=fx.SPEC.scope,
                            required_work=fx.SPEC.required_work)
     reused = text(_decision_text(_intent("r3_recon_notices")))
-    planner, model = _planner([reused, reused, reused])
+    planner, model = _planner([reused, reused, reused, reused])
     with pytest.raises(PlannerError) as caught:
         planner.decide(legacy, fx.state_round6())
-    assert len(model.calls) == 3
+    assert len(model.calls) == 4
     assert "intent lineage" not in str(caught.value)
 
 

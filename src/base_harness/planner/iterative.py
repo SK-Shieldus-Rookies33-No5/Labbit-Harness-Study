@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import re
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
@@ -1968,8 +1969,47 @@ def build_finalize_messages(
 # A response cut off at the output-token limit is discarded and asked for again, at most this
 # many times per planner round (each retry is an ordinary, charged planner step) and once for
 # the final synthesis.
-_MAX_LENGTH_RETRIES = 2
+_MAX_LENGTH_RETRIES = 3
 _MAX_FINALIZE_LENGTH_RETRIES = 1
+# Every in-round planner retry (a truncated response asked for again, or a rejected decision
+# sent back for correction) first waits a bounded, growing interval: 2 s, 4 s, 8 s, capped at
+# 10 s. The wait never runs past the round deadline: when no more than the interval is left the
+# round stops with DeadlineExceeded instead. The final synthesis retry does not wait.
+_IN_ROUND_RETRY_BASE_S = 2.0
+_IN_ROUND_RETRY_MAX_S = 10.0
+# Module-level so tests can replace it (as engine/runtime.py's _cooldown_sleep).
+_in_round_retry_sleep: Callable[[float], None] = time.sleep
+
+
+def in_round_retry_delay(retry_index: int) -> float:
+    """Seconds to wait before the `retry_index`-th (1-based) in-round retry of one kind."""
+    exponent = min(max(retry_index, 1) - 1, 16)  # the cap is reached long before 2**16
+    return min(_IN_ROUND_RETRY_BASE_S * (2**exponent), _IN_ROUND_RETRY_MAX_S)
+
+
+def in_round_retry_deadline_error(delay: float, what: str) -> str | None:
+    """Return a deadline-exceeded reason when `delay` does not fit the active deadline."""
+    deadline = current_deadline()
+    remaining = None if deadline is None else deadline.remaining()
+    if deadline is not None and remaining is not None and remaining <= delay:
+        return f"{deadline.label} deadline leaves no time for the {delay:g}s {what} retry backoff"
+    return None
+
+
+def sleep_in_round_retry(delay: float) -> None:
+    """Sleep `delay` seconds using the module-level hook (monkeypatchable in tests)."""
+    _in_round_retry_sleep(delay)
+
+
+def wait_before_in_round_retry(delay: float, what: str) -> None:
+    """Sleep `delay` seconds before an in-round retry, or stop if the deadline is nearer.
+
+    Raises DeadlineExceeded (which the engine classifies as a time budget, not a planner
+    failure) without sleeping when the current deadline has `delay` seconds or less left."""
+    reason = in_round_retry_deadline_error(delay, what)
+    if reason is not None:
+        raise DeadlineExceeded(reason)
+    sleep_in_round_retry(delay)
 _LENGTH_RECOVERY_NUDGE = (
     "The previous response was cut off at the output token limit before it was complete, so "
     "it was discarded. Answer again for this same round. Keep any reasoning brief and return "
@@ -2198,15 +2238,22 @@ def run_planner_conversation(
         recovery.length_retries += 1
         # Close the truncated call's audit record before the next call opens its own.
         decision_outcome(model, "not_checked", "rejected")
+        delay = in_round_retry_delay(recovery.length_retries)
+        deadline_error = in_round_retry_deadline_error(delay, "truncated planner decision")
+        will_retry = deadline_error is None
         if event_sink is not None:
             event_sink.emit(
                 EventType.MODEL_ERROR,
                 phase="planner_decision_truncated",
                 attempt=recovery.length_retries,
                 error=f"planner decision did not finish normally: {response.finish_reason}",
-                retrying=True,
+                retrying=will_retry,
                 step=step,
+                **({"retry_delay_s": delay} if will_retry else {}),
             )
+        if deadline_error is not None:
+            raise DeadlineExceeded(deadline_error)
+        _in_round_retry_sleep(delay)
         messages.append(Message("user", _LENGTH_RECOVERY_NUDGE))
         return True
 

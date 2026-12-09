@@ -2,8 +2,9 @@
 
 Contract owner: `planner/iterative.py` (run_planner_conversation, run_finalize_call) and
 `Planner.finalize`. A truncated planner decision is discarded and asked for again with a concise
-nudge, at most twice per round and only while the round has a planner step left; each retry is an
-ordinary charged step. When the retries run out the round fails as before with
+nudge, at most three times per round and only while the round has a planner step left; each retry
+is an ordinary charged step, taken after the in-round backoff (test_planner_in_round_retry.py).
+When the retries run out the round fails as before with
 "planner decision did not finish normally: length". A truncated final synthesis is asked for once
 more, metered as one more planner step. Observed in the live run
 bank-full-checklist-basalt-qwen4-oracle-2f9eac8e, where one truncated round-6 decision ended the
@@ -80,20 +81,21 @@ def test_truncated_decision_is_retried_with_a_compact_nudge_and_then_accepted(ou
     assert _truncation_events(log) == [("planner_decision_truncated", 1, True)]
 
 
-@pytest.mark.parametrize("supplied", [3, 6])
-def test_truncated_decision_fails_with_the_length_error_after_two_retries(outcomes, supplied):
+@pytest.mark.parametrize("supplied", [4, 6])
+def test_truncated_decision_fails_with_the_length_error_after_three_retries(outcomes, supplied):
     model, log = ScriptedClient([CUT] * supplied), MemoryEventLog("r1")
     with pytest.raises(PlannerError, match=f"^{LENGTH_ERROR}$"):
         Planner(model, ToolRegistry()).decide(_spec(), event_sink=log)
-    assert len(model.calls) == 3  # one call and two retries, never more
-    assert outcomes == [("not_checked", "rejected")] * 3
+    assert len(model.calls) == 4  # one call and three retries, never more
+    assert outcomes == [("not_checked", "rejected")] * 4
     assert _truncation_events(log) == [
         ("planner_decision_truncated", 1, True), ("planner_decision_truncated", 2, True),
+        ("planner_decision_truncated", 3, True),
     ]
-    assert sum(m.content == iterative._LENGTH_RECOVERY_NUDGE for m in model.calls[-1][0]) == 2
+    assert sum(m.content == iterative._LENGTH_RECOVERY_NUDGE for m in model.calls[-1][0]) == 3
 
 
-@pytest.mark.parametrize("steps,calls", [(1, 1), (2, 2), (3, 3), (8, 3)])
+@pytest.mark.parametrize("steps,calls", [(1, 1), (2, 2), (3, 3), (4, 4), (8, 4)])
 def test_length_retries_never_exceed_the_round_step_limit(steps, calls):
     model = ScriptedClient([CUT] * 6)
     with pytest.raises(PlannerError, match=f"^{LENGTH_ERROR}$"):
@@ -107,10 +109,10 @@ def test_length_retries_are_counted_per_round_across_validation_attempts():
     decision = Planner(recovered, ToolRegistry()).decide(_spec())
     assert decision.action is PlannerAction.COMPLETE and decision.planner_steps == 4
 
-    exhausted = ScriptedClient([CUT, invalid, CUT, CUT, COMPLETE])
+    exhausted = ScriptedClient([CUT, invalid, CUT, CUT, CUT, COMPLETE])
     with pytest.raises(PlannerError, match=f"retry failed: {LENGTH_ERROR}$"):
         Planner(exhausted, ToolRegistry()).decide(_spec())
-    assert len(exhausted.calls) == 4  # the third truncation is not retried
+    assert len(exhausted.calls) == 5  # the fourth truncation is not retried
 
 
 def test_truncated_response_with_planner_tools_is_retried_then_decides(outcomes):
@@ -125,13 +127,13 @@ def test_truncated_response_with_planner_tools_is_retried_then_decides(outcomes)
     assert _truncation_events(log) == [("planner_decision_truncated", 1, True)]
 
 
-def test_truncated_response_with_planner_tools_fails_after_two_retries():
+def test_truncated_response_with_planner_tools_fails_after_three_retries():
     model = ScriptedClient([CUT] * 6)
     with pytest.raises(PlannerError, match="^planner decision truncated: length$"):
         Planner(model, _graph_registry()).decide(
             _graph_spec(8, 8), executor=_GraphExecutor({0: _EMPTY_PAGE})
         )
-    assert len(model.calls) == 3
+    assert len(model.calls) == 4
 
 
 # ------------------------------------------------------------------------- final synthesis
@@ -194,6 +196,6 @@ def test_engine_meters_decision_and_synthesis_length_retries_as_planner_steps():
 
 
 def test_engine_run_still_fails_as_planner_error_when_every_retry_is_truncated():
-    result, model = _run([CUT, CUT, CUT, FINAL])
+    result, model = _run([CUT, CUT, CUT, CUT, FINAL])
     assert result.stop_reason is EngineStopReason.PLANNER_ERROR
-    assert len(model.calls) == 3 and result.state.planner_steps_used == 3
+    assert len(model.calls) == 4 and result.state.planner_steps_used == 4
