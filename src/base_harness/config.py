@@ -107,6 +107,11 @@ def ui_xss_local_signer_status_enabled() -> bool:
     return os.environ.get("HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED", "1") == "1"
 
 
+def read_claude_cli_executable() -> str:
+    """Operator override of the Claude Code CLI executable (empty when unset)."""
+    return os.environ.get("HARNESS_CLAUDE_CLI_BIN", "").strip()
+
+
 def claude_code_environment() -> dict[str, str]:
     """Keep executable discovery, native sign-in paths, and OS keyring access."""
     names = (
@@ -222,6 +227,9 @@ class ModelConfig:
     # api_format="anthropic" 전용 프롬프트 캐시 TTL. None·"5m"은 기본 5분, "1h"는 tools·system
     # 브레이크포인트를 1시간으로 유지한다(메시지 브레이크포인트는 5분).
     prompt_cache_ttl: str | None = None
+    # api_format="claude_cli" 전용: 공식 Claude Code CLI 실행 파일(PATH의 명령 이름 또는 절대
+    # 경로). 빈 문자열이면 HARNESS_CLAUDE_CLI_BIN, 그다음 PATH의 "claude"를 쓴다.
+    cli_executable: str = ""
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -243,6 +251,16 @@ class ModelConfig:
                 )
             if self.api_format != "anthropic":
                 raise ConfigError(f"{where}prompt_cache_ttl requires api_format 'anthropic'")
+        if self.cli_executable:
+            if self.api_format != "claude_cli":
+                raise ConfigError(f"{where}executable requires api_format 'claude_cli'")
+            if not valid_cli_executable(self.cli_executable):
+                raise ConfigError(
+                    f"{where}executable must be a command name or an absolute path"
+                )
+        if self.api_format == "claude_cli" and self.api_key:
+            # The adapter never sends a key: the CLI's own `claude auth login` session is used.
+            raise ConfigError(f"{where}api_format 'claude_cli' takes no API key")
         if self.api_format == "anthropic" and not _secure_credential_url(self.base_url):
             raise ConfigError(
                 f"{where}base_url must use https for api_format 'anthropic' "
@@ -279,7 +297,22 @@ class ModelConfig:
             )
 
 
-API_FORMATS = frozenset({"openai_responses", "anthropic"})
+API_FORMATS = frozenset({"openai_responses", "anthropic", "claude_cli"})
+# `--effort` levels of the official Claude Code CLI (api_format "claude_cli").
+CLAUDE_CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def valid_cli_executable(value: object) -> bool:
+    """A bare command name (resolved on PATH) or an absolute path; never a relative path."""
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        return False
+    if "\0" in value or "\n" in value or "\r" in value:
+        return False
+    if os.path.isabs(value):
+        return True
+    return not any(sep in value for sep in ("/", "\\")) and not value.startswith("-")
+
+
 PROMPT_CACHE_TTLS = frozenset({"5m", "1h"})
 _ANTHROPIC_VERSION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
@@ -1020,6 +1053,21 @@ _PROVIDER_OPTIONAL = frozenset(
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# api_format "claude_cli": no endpoint and no key. Sampling, output-limit and prompt-cache
+# fields are absent because the CLI offers no switch for them.
+_CLAUDE_CLI_REQUIRED = frozenset({"schema_version", "api_format", "model"})
+_CLAUDE_CLI_OPTIONAL = frozenset(
+    {
+        "executable",
+        "timeout_s",
+        "context_window_tokens",
+        "context_output_reserve_tokens",
+        "reasoning",
+        "max_retries",
+        "retry_backoff_base_s",
+        "retry_backoff_max_s",
+    }
+)
 
 
 class _StrictJSONError(ValueError):
@@ -1080,6 +1128,8 @@ def parse_model_config(
         raise ConfigError(f"{where} must contain one JSON object")
     if "api_key" in document:
         raise ConfigError(f"{where} field 'api_key' is forbidden; use 'api_key_env' instead")
+    if document.get("api_format") == "claude_cli":
+        return _parse_claude_cli_config(document, where, source)
     unknown = sorted(set(document) - _PROVIDER_REQUIRED - _PROVIDER_OPTIONAL)
     missing = sorted(_PROVIDER_REQUIRED - set(document))
     if missing or unknown:
@@ -1176,6 +1226,71 @@ def parse_model_config(
         api_format=api_format,
         anthropic_version=anthropic_version,
         prompt_cache_ttl=prompt_cache_ttl,
+    )
+
+
+def _parse_claude_cli_config(
+    document: Mapping[str, object], where: str, source: str
+) -> ModelConfig:
+    """provider-1 for the official Claude Code CLI: no endpoint, no key, no environment read.
+
+    Authentication is the CLI's own `claude auth login` session, so `base_url` and
+    `api_key_env` are refused instead of ignored: a file that names a key would suggest the
+    key is used.
+    """
+    unknown = sorted(set(document) - _CLAUDE_CLI_REQUIRED - _CLAUDE_CLI_OPTIONAL)
+    missing = sorted(_CLAUDE_CLI_REQUIRED - set(document))
+    if missing or unknown:
+        raise ConfigError(
+            f"{where}: missing {missing}, unknown {unknown} "
+            "(api_format 'claude_cli' uses the `claude auth login` session; it takes no "
+            "base_url, api_key_env, temperature, max_output_tokens or prompt cache fields)"
+        )
+    if _provider_string(document, where, "schema_version") != "provider-1":
+        raise ConfigError(f"{where} schema_version must be 'provider-1'")
+    model = _provider_string(document, where, "model")
+    if model.startswith("-") or any(char.isspace() for char in model):
+        raise ConfigError(f"{where} model must be a Claude Code model name or alias")
+    executable = ""
+    if "executable" in document:
+        executable = document["executable"]
+        if not valid_cli_executable(executable):
+            raise ConfigError(f"{where} executable must be a command name or an absolute path")
+    reasoning_effort = ""
+    if "reasoning" in document:
+        reasoning = document["reasoning"]
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+        if (
+            not isinstance(reasoning, dict)
+            or set(reasoning) != {"effort"}
+            or not isinstance(effort, str)
+            or (effort != "none" and effort not in CLAUDE_CLI_EFFORTS)
+        ):
+            raise ConfigError(
+                f"{where} reasoning must contain only an effort of 'none' or one of "
+                f"{sorted(CLAUDE_CLI_EFFORTS)}"
+            )
+        reasoning_effort = effort
+    defaults = ModelConfig()
+    return ModelConfig(
+        base_url="",
+        model=model,
+        api_key="",
+        timeout_s=_provider_number(document, where, "timeout_s", defaults.timeout_s),
+        reasoning_effort=reasoning_effort,
+        max_retries=_provider_integer(document, where, "max_retries", defaults.max_retries),
+        retry_backoff_base_s=_provider_number(
+            document, where, "retry_backoff_base_s", defaults.retry_backoff_base_s
+        ),
+        retry_backoff_max_s=_provider_number(
+            document, where, "retry_backoff_max_s", defaults.retry_backoff_max_s
+        ),
+        api_key_env="",
+        provider_file=source,
+        context_window_tokens=document.get("context_window_tokens"),
+        context_output_reserve_tokens=document.get("context_output_reserve_tokens"),
+        api_format="claude_cli",
+        cli_executable=executable,
     )
 
 

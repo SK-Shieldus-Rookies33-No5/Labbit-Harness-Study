@@ -158,6 +158,13 @@ def test_all_project_provider_files_are_secret_free_and_parse() -> None:
         assert not {"api_mode", "max_tokens", "reasoning_effort"} & raw.keys()
         if raw.get("reasoning", {}).get("effort") != "none":
             assert "temperature" not in raw
+        if raw.get("api_format") == "claude_cli":
+            # Keyless: the Claude Code CLI holds its own sign-in, so no variable is named.
+            assert "api_key_env" not in raw, path
+            model = load_model_config(path, {})
+            assert model.api_key == ""
+            assert model.provider_file == str(path)
+            continue
         env_name = raw["api_key_env"]
         assert re.fullmatch(r"[A-Z][A-Z0-9_]*", env_name), path
         model = load_model_config(path, {env_name: "dummy"})

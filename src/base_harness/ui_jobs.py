@@ -463,7 +463,7 @@ def _provider_summary(
     summary: dict[str, Any] = {
         "provider_id": provider_id,
         "schema_version": "provider-1",
-        "base_url": str(raw["base_url"]),
+        "base_url": str(raw.get("base_url", "")),
         "model": str(raw["model"]),
         "api_key_env": api_key_env,
         "env_configured": bool(read_experiment_env(api_key_env)),
@@ -487,6 +487,17 @@ def _provider_summary(
     return public
 
 
+def _catalog_key_env(raw: Mapping[str, Any]) -> str | None:
+    """The key variable a provider-1 document names, or None when it names none.
+
+    A `claude_cli` document has no key (the CLI holds its own sign-in), so it yields "".
+    """
+    if raw.get("api_format") == "claude_cli":
+        return ""
+    api_key_env = raw.get("api_key_env")
+    return api_key_env if isinstance(api_key_env, str) and api_key_env.strip() else None
+
+
 def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
     """Return secret-free summaries of all valid provider-1 files in `providers_dir`."""
     root = providers_dir.resolve()
@@ -503,10 +514,12 @@ def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or raw.get("schema_version") != "provider-1":
                 continue
-            api_key_env = raw.get("api_key_env")
-            if not isinstance(api_key_env, str) or not api_key_env.strip():
+            api_key_env = _catalog_key_env(raw)
+            if api_key_env is None:
                 continue
-            validated = load_model_config(path, {api_key_env: "validation-placeholder"})
+            validated = load_model_config(
+                path, {api_key_env: "validation-placeholder"} if api_key_env else {}
+            )
             if validated.api_key_env != api_key_env:
                 continue
         except (ConfigError, OSError, ValueError):
@@ -526,10 +539,16 @@ def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
         raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("api_key_env"), str):
+        if not isinstance(raw, dict):
             raise ConfigError("invalid provider-1 document")
-        validated = load_model_config(path, {raw["api_key_env"]: "validation-placeholder"})
-        if validated.api_key_env != raw["api_key_env"]:
+        keyless = raw.get("api_format") == "claude_cli"
+        if not keyless and not isinstance(raw.get("api_key_env"), str):
+            raise ConfigError("invalid provider-1 document")
+        api_key_env = "" if keyless else raw["api_key_env"]
+        validated = load_model_config(
+            path, {} if keyless else {api_key_env: "validation-placeholder"}
+        )
+        if validated.api_key_env != api_key_env:
             raise ConfigError("provider environment variable name changed during validation")
     except (ConfigError, OSError, ValueError) as exc:
         raise UiJobApiError(

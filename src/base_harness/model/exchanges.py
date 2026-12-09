@@ -297,10 +297,12 @@ class ExchangeCapture:
     @staticmethod
     def supports(model: ModelClient) -> bool:
         from base_harness.model.anthropic import AnthropicClient
+        from base_harness.model.claude_cli import ClaudeCliClient
         from base_harness.model.openai_compat import OpenAICompatClient
 
         return type(model) is ScriptedClient or (
-            type(model) in (OpenAICompatClient, AnthropicClient) and model.can_capture_exchanges
+            type(model) in (OpenAICompatClient, AnthropicClient, ClaudeCliClient)
+            and model.can_capture_exchanges
         )
 
     @staticmethod

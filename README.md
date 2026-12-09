@@ -174,6 +174,30 @@ DOM·쿠키·화면 증거의 조회와 한계는
 누락·알 수 없는 필드·중복 키·`NaN`/`Infinity`·잘못된 타입·잘못된 URL은 시작 시점에
 거부한다. 비밀값을 직접 넣는 `api_key` 리터럴 필드는 금지된다.
 
+#### 공식 Claude Code CLI provider (`api_format: "claude_cli"`)
+
+`providers/claude-cli-opus-5-5.json`, `providers/claude-cli-mythos-5-2.json`,
+`providers/claude-cli-sonnet.json`은 설치된 공식 `claude` CLI를 비대화형(`claude -p`)으로 호출한다. 인증은 사용자가 `claude auth login`으로 만든 CLI
+세션만 쓴다. 하네스는 Claude 자격 증명 파일을 읽지 않고 API 키·인증 헤더를 보내지 않으며,
+CLI에는 허용 목록 환경만 넘기므로 하네스 환경의 `ANTHROPIC_*` 값은 전달되지 않는다.
+
+| 필드 | 필수 | 기본값/동작 |
+| --- | --- | --- |
+| `schema_version`, `api_format`, `model` | 필수 | `"provider-1"`, `"claude_cli"`, CLI 모델 이름 또는 별칭(`sonnet` 등) |
+| `executable` | 선택 | 명령 이름 또는 절대 경로. 없으면 `HARNESS_CLAUDE_CLI_BIN`, 그다음 PATH의 `claude` |
+| `reasoning` | 선택 | `{"effort": "low"｜"medium"｜"high"｜"xhigh"｜"max"}`는 `--effort`로 전달, `"none"`·생략은 전달 안 함 |
+| `timeout_s`, `max_retries`, `retry_backoff_*`, `context_*_tokens` | 선택 | 다른 형식과 같은 의미 |
+
+`base_url`, `api_key_env`, `temperature`, `max_output_tokens`, 프롬프트 캐시 필드는 CLI에 대응
+옵션이 없으므로 거부한다. 도구는 CLI가 실행하지 않는다. 호출마다 `--tools ""`, 빈 strict MCP
+설정, safe/restricted 모드, 빈 전용 작업 디렉터리를 쓰고, 하네스 도구는 프롬프트에 정의만
+전달해 모델이 요청한 호출을 하네스가 정책 가드·승인을 거쳐 실행한다. 대화는 stdin의 JSON
+Lines로 보내며 도구 호출 응답은 `--json-schema` 구조화 출력으로 받는다. 도구 호출 ID는
+하네스가 발급한다. 시간 초과 시 CLI 프로세스 그룹을 종료한다. Web UI 제공자 목록에는
+표시되지만 편집 폼은 이 형식을 저장하지 못한다(파일로 관리). 검증 범위는 가짜 CLI 단위
+테스트와 Claude Code 2.1.339에서의 수동 호출 4건(텍스트, 도구 호출, 도구 결과 후속,
+`tool_choice=none`)이며 전체 실험 실행은 검증하지 않았다.
+
 **선택 우선순위** (폴백·디렉터리 스캔 없음):
 
 1. 명시 인자: `HarnessConfig.from_env(provider_file=...)` 또는 CLI `--provider-file PATH`

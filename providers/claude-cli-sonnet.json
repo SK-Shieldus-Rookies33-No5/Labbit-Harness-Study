@@ -1,0 +1,10 @@
+{
+  "schema_version": "provider-1",
+  "api_format": "claude_cli",
+  "model": "sonnet",
+  "timeout_s": 900,
+  "reasoning": {
+    "effort": "medium"
+  },
+  "max_retries": 2
+}

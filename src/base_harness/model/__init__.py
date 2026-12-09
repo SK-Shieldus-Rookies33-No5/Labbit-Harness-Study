@@ -8,10 +8,17 @@ from typing import Any
 from base_harness.config import ModelConfig
 
 from .anthropic import AnthropicClient
+from .claude_cli import ClaudeCliClient
 from .openai_compat import OpenAICompatClient
 from .scripted import ScriptedClient
 
-__all__ = ["AnthropicClient", "OpenAICompatClient", "ScriptedClient", "build_model_client"]
+__all__ = [
+    "AnthropicClient",
+    "ClaudeCliClient",
+    "OpenAICompatClient",
+    "ScriptedClient",
+    "build_model_client",
+]
 
 
 def build_model_client(
@@ -19,8 +26,11 @@ def build_model_client(
     *,
     response_format: Mapping[str, Any] | None = None,
     capture_transport: bool = False,
-) -> AnthropicClient | OpenAICompatClient:
+) -> AnthropicClient | ClaudeCliClient | OpenAICompatClient:
     """Create the real client for `config.api_format`."""
+    if config.api_format == "claude_cli":
+        # response_format is a hint callers must not rely on; the CLI bridge has no use for it.
+        return ClaudeCliClient(config, capture_transport=capture_transport)
     kwargs: dict[str, Any] = {"capture_transport": capture_transport}
     if response_format is not None:
         kwargs["response_format"] = response_format

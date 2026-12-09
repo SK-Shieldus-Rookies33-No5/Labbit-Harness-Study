@@ -41,11 +41,17 @@ def _raw(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _key_env(path: Path) -> str:
+    """The key variable the file names; "" for a keyless `claude_cli` file."""
+    return _raw(path).get("api_key_env", "")
+
+
 def _load(path: Path) -> ModelConfig:
-    return load_model_config(path, {_raw(path)["api_key_env"]: PLACEHOLDER_KEY})
+    key_env = _key_env(path)
+    return load_model_config(path, {key_env: PLACEHOLDER_KEY} if key_env else {})
 
 
-KEY_ENVS = sorted({_raw(path)["api_key_env"] for path in PROVIDER_FILES})
+KEY_ENVS = sorted({_key_env(path) for path in PROVIDER_FILES} - {""})
 
 
 @pytest.fixture(autouse=True)
@@ -73,8 +79,9 @@ def test_provider_file_loads_with_a_placeholder_key(path: Path) -> None:
     raw = _raw(path)
     cfg = _load(path)
     assert cfg.provider_file == str(path)
-    assert (cfg.model, cfg.base_url) == (raw["model"], raw["base_url"])
-    assert (cfg.api_key_env, cfg.api_key) == (raw["api_key_env"], PLACEHOLDER_KEY)
+    assert (cfg.model, cfg.base_url) == (raw["model"], raw.get("base_url", ""))
+    key_env = _key_env(path)
+    assert (cfg.api_key_env, cfg.api_key) == (key_env, PLACEHOLDER_KEY if key_env else "")
     assert cfg.api_format == raw.get("api_format", "openai_responses")
     # The file's own reasoning effort is what the run sends; 0 output tokens means "unset".
     assert cfg.reasoning_effort == raw.get("reasoning", {}).get("effort", cfg.reasoning_effort)
@@ -93,8 +100,8 @@ def test_provider_file_is_listed_by_the_ui_catalog(path: Path) -> None:
     listed = _listed()
     assert path.stem in listed
     item = listed[path.stem]
-    assert (item["model"], item["base_url"]) == (raw["model"], raw["base_url"])
-    assert item["api_key_env"] == raw["api_key_env"]
+    assert (item["model"], item["base_url"]) == (raw["model"], raw.get("base_url", ""))
+    assert item["api_key_env"] == _key_env(path)
     assert item["max_output_tokens"] == _load(path).max_output_tokens
     assert PLACEHOLDER_KEY not in json.dumps(item) and "api_key" not in item
 
@@ -128,7 +135,7 @@ def test_ui_catalog_reads_key_presence_from_the_isolated_environment_only(
     catalog_env[configured] = PLACEHOLDER_KEY
     listed = _listed()
     assert {pid for pid, item in listed.items() if item["env_configured"]} == {
-        path.stem for path in PROVIDER_FILES if _raw(path)["api_key_env"] == configured
+        path.stem for path in PROVIDER_FILES if _key_env(path) == configured
     }
     assert PLACEHOLDER_KEY not in json.dumps(listed)
     # A key present only in the process environment is not what the catalog reports.
