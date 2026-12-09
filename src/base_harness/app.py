@@ -43,6 +43,7 @@ from base_harness.config import (
     PentestOracleSettings,
     PolicyConfig,
     ui_xss_local_signer_status_enabled,
+    url_path_is_ambiguous,
 )
 from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
 from base_harness.documents import read_document
@@ -2470,6 +2471,13 @@ class Harness:
             )
             if xss_browser is not None else None
         )
+        # Exact mode binds every http_request of the run to the XSS GET list. Origin mode
+        # leaves http_request to the run guard and scoped policy, so the other workers of a
+        # multi-surface run are not blocked; the XSS tools keep their own check either way.
+        exact_xss_scope = _xss_scope_mode(spec) == "exact"
+        http_request_url_check = xss_http_get_check if exact_xss_scope else None
+        # The separate administrator observer serves cross-origin customer writes only.
+        cross_origin_xss_enabled = xss_browser is not None and exact_xss_scope
 
         run_list_registry: BolaListReceiptRegistry | None = None
         run_read_gate: BolaReadGate | None = None
@@ -3487,8 +3495,10 @@ class Harness:
                 xss_live_browser=xss_browser is not None,
                 xss_browser_policy=xss_browser[0] if xss_browser else None,
                 xss_browser_observer=xss_browser[1] if xss_browser else None,
-                xss_admin_browser_observer=self._xss_browser_observer if xss_browser else None,
-                xss_admin_http_policy=scoped_policy if xss_browser else None,
+                xss_admin_browser_observer=(
+                    self._xss_browser_observer if cross_origin_xss_enabled else None
+                ),
+                xss_admin_http_policy=scoped_policy if cross_origin_xss_enabled else None,
                 xss_repeat_safe_target_check=xss_http_get_check,
                 xss_stored_write_target_check=lambda url, method, worker_run_id: (
                     run_guard.has_available_approval(
@@ -3528,7 +3538,7 @@ class Harness:
             self._config.tools,
             bola_read_gate=run_read_gate,
             extra_secrets=self._literal_secrets,
-            http_request_url_check=xss_http_get_check,
+            http_request_url_check=http_request_url_check,
             quiet_schema_tools=SESSION_TOOL_NAMES if session_reuse else frozenset(),
         )
         oracle = self._private_oracle_tool(
@@ -4100,6 +4110,14 @@ def _scoped_policy(base: PolicyConfig, scope: ScopeSpec) -> PolicyConfig:
     return replace(base, allowed_hosts=allowed_hosts, allowed_paths=allowed_paths)
 
 
+def _xss_scope_mode(spec: ObjectiveSpec) -> str:
+    """The run's XSS scope mode; an absent key is exact and an unknown value is refused."""
+    mode = spec.metadata.get("xss_scope_mode", "exact")
+    if mode not in ("exact", "origin"):
+        raise PlannerError("xss_scope_mode must be 'exact' or 'origin'")
+    return mode
+
+
 def _xss_http_get_scope_check(
     spec: ObjectiveSpec, browser_policy: PolicyConfig,
     *, additional_http_policy: PolicyConfig | None = None,
@@ -4108,7 +4126,17 @@ def _xss_http_get_scope_check(
 
     Interactive GET approvals bind origin and path, but not query names.  This
     execution-time check closes that gap before an HTTP tool can dispatch.
+
+    With xss_scope_mode=origin the check also accepts any fragment-free URL on the single
+    target origin that browser_policy (the scoped policy confined to that origin) allows.
+    Other origins, userinfo, control characters and ambiguous paths (dot, empty, encoded-dot
+    or encoded-separator segments) stay refused, and the reviewed customer-URL exception
+    does not apply: nothing outside the one origin passes this check in origin mode.
     """
+    try:
+        origin_mode = _xss_scope_mode(spec) == "origin"
+    except PlannerError:
+        return lambda _url: False
     try:
         configured = json.loads(spec.metadata.get("xss_repeat_safe_query_paths", "[]"))
         query_rules = tuple(
@@ -4126,6 +4154,9 @@ def _xss_http_get_scope_check(
     target_paths = {urlsplit(url).path or "/" for url in spec.scope.target_urls}
     additional_urls: set[str] = set()
     raw_additional = spec.metadata.get("xss_customer_get_targets", "")
+    if origin_mode and raw_additional:
+        # _run_xss_browser_configuration refuses this combination; deny here as well.
+        return lambda _url: False
     if additional_http_policy is not None and raw_additional:
         try:
             declared = json.loads(raw_additional)
@@ -4161,6 +4192,9 @@ def _xss_http_get_scope_check(
     def allowed(url: str) -> bool:
         try:
             parts = urlsplit(url)
+            if origin_mode:
+                # Validate the complete authority, including the IPv6 bracket and port.
+                canonical_http_origin(f"{parts.scheme}://{parts.netloc}")
             origin = (
                 parts.scheme, parts.hostname,
                 parts.port or (443 if parts.scheme == "https" else 80),
@@ -4176,12 +4210,18 @@ def _xss_http_get_scope_check(
         except ValueError:
             return False
         path = parts.path or "/"
-        if url in additional_urls:
+        if not origin_mode and url in additional_urls:
             return additional_http_policy is not None and (
                 additional_http_policy.url_scope_error("url", url) is None
             )
         if origin != expected_origin:
             return False
+        if origin_mode:
+            return (
+                not url_path_is_ambiguous(path)
+                and browser_policy.url_scope_error("url", url) is None
+                and ("#" not in url or (not parts.query and path in target_paths))
+            )
         if parts.query:
             if parts.fragment or path not in query_paths:
                 return False
@@ -4202,7 +4242,12 @@ def _run_xss_browser_configuration(
     scoped_policy: PolicyConfig,
     observer: BrowserObserver | None,
 ) -> tuple[PolicyConfig, BrowserObserver] | None:
-    """Build a run-local, exact-target browser capability only after operator opt-in."""
+    """Build a run-local, exact-target browser capability only after operator opt-in.
+
+    xss_scope_mode=origin keeps the single exact origin but lets the browser issue GETs to
+    every path the scoped policy allows, so bundles and SPA routes load without listing them.
+    """
+    origin_mode = _xss_scope_mode(spec) == "origin"
     if spec.metadata.get("xss_browser") != "enabled":
         return None
     if spec.metadata.get("xss_repeat_safe_get") != "confirmed":
@@ -4211,6 +4256,9 @@ def _run_xss_browser_configuration(
         raise PlannerError("xss_browser requires a network-confined observer")
     if not spec.scope.target_urls:
         raise PlannerError("xss_browser requires scoped target_urls")
+    if origin_mode and spec.metadata.get("xss_customer_get_targets"):
+        # Customer GET targets are a second origin; origin mode confines the run to one.
+        raise PlannerError("xss_customer_get_targets requires exact xss_scope_mode")
 
     targets: list[str] = []
     target_paths: list[str] = []
@@ -4218,6 +4266,10 @@ def _run_xss_browser_configuration(
     for raw_url in spec.scope.target_urls:
         try:
             parts = urlsplit(raw_url)
+            if origin_mode:
+                canonical_http_origin(raw_url)
+                if url_path_is_ambiguous(parts.path):
+                    raise ValueError
             if (
                 len(raw_url) > 2048
                 or parts.scheme not in {"http", "https"}
@@ -4246,6 +4298,7 @@ def _run_xss_browser_configuration(
         raise PlannerError("xss_browser target URLs must share one exact origin")
     scheme, host, port = next(iter(origins))
     target_origin = f"{scheme}://{_format_host_port(host, port)}"
+    expected_browser_origin = canonical_http_origin(target_origin) if origin_mode else None
     local_signer_status = spec.metadata.get("xss_local_signer_status") == "enabled"
     if local_signer_status and not ui_xss_local_signer_status_enabled():
         raise PlannerError("xss_local_signer_status requires server opt-in")
@@ -4314,6 +4367,10 @@ def _run_xss_browser_configuration(
             versioned_font_paths.append(value)
     if len(static_paths) > 64:
         raise PlannerError("xss_static_paths and versioned fonts exceed 64 paths")
+    if origin_mode and versioned_font_paths:
+        # The font exception is matched against exact allowed_url_paths entries, which the
+        # origin policy does not list. Refuse rather than silently drop the exception.
+        raise PlannerError("xss_versioned_font_paths requires exact xss_scope_mode")
 
     raw_query_rules = spec.metadata.get("xss_repeat_safe_query_paths", "")
     if len(raw_query_rules) > 20_000:
@@ -4369,7 +4426,10 @@ def _run_xss_browser_configuration(
     browser_policy = replace(
         scoped_policy,
         allowed_hosts=(_format_host_port(host, port),),
-        allowed_url_paths=tuple((*target_paths, *static_paths)),
+        allowed_url_paths=(
+            scoped_policy.allowed_url_paths if origin_mode
+            else tuple((*target_paths, *static_paths))
+        ),
         repeat_safe_get_targets=tuple(targets),
     )
 
@@ -4385,6 +4445,17 @@ def _run_xss_browser_configuration(
             versioned_font_paths=tuple(versioned_font_paths),
             record_blocked_requests=True,
         )
+        if expected_browser_origin is not None:
+            try:
+                bound = (
+                    canonical_http_origin(bounded.display_url) == expected_browser_origin
+                    and not url_path_is_ambiguous(urlsplit(bounded.display_url).path)
+                    and browser_policy.url_scope_error("display_url", bounded.display_url) is None
+                )
+            except ValueError:
+                bound = False
+            if not bound:
+                raise ValueError("browser display URL is outside the configured origin")
         if urlsplit(bounded.display_url).query and not _approved_query_request(
             bounded, bounded.display_url
         ):

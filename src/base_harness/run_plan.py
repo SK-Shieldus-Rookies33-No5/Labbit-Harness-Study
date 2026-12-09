@@ -67,6 +67,7 @@ except ImportError:  # pragma: no cover - exercised only off POSIX
 
 from base_harness import worker_profiles
 from base_harness.app import Harness
+from base_harness.auth_contract import canonical_http_origin
 from base_harness.checklist_pdf import ChecklistCatalog, ChecklistPdfError, parse_checklist_pdf
 from base_harness.config import (
     Approval,
@@ -76,6 +77,7 @@ from base_harness.config import (
     PolicyConfig,
     ToolLimits,
     read_experiment_env,
+    url_path_is_ambiguous,
 )
 from base_harness.contracts import ContractCatalog, ContractCatalogError, parse_catalog
 from base_harness.engine.manager import RunManager
@@ -214,6 +216,14 @@ class XssBrowserConfig:
     repeat_safe_query_paths: tuple[XssBrowserQueryPath, ...] = ()
     external_static_origins: tuple[str, ...] = ()
     local_signer_status: bool = False
+    # "exact": only the listed GET URLs (default). "origin": the whole single target origin,
+    # for multi-surface runs whose other workers also use http_request. Opt-in only.
+    scope_mode: str = "exact"
+
+
+XSS_SCOPE_MODE_EXACT = "exact"
+XSS_SCOPE_MODE_ORIGIN = "origin"
+XSS_SCOPE_MODES = (XSS_SCOPE_MODE_EXACT, XSS_SCOPE_MODE_ORIGIN)
 
 
 @dataclass(frozen=True, slots=True)
@@ -465,6 +475,11 @@ class ExperimentConfig:
                     ],
                     "external_static_origins": list(self.xss_browser.external_static_origins),
                     **({"local_signer_status": True} if self.xss_browser.local_signer_status else {}),
+                    # Omitted at the default so existing serializations keep their bytes.
+                    **(
+                        {"scope_mode": self.xss_browser.scope_mode}
+                        if self.xss_browser.scope_mode != XSS_SCOPE_MODE_EXACT else {}
+                    ),
                 }}
                 if self.xss_browser is not None else {}
             ),
@@ -1659,7 +1674,7 @@ def _load_xss_browser(
         required=("enabled", "repeat_safe_get_confirmed", "target_urls"),
         optional=(
             "static_paths", "repeat_safe_query_paths", "external_static_origins",
-            "local_signer_status", "customer_target_urls",
+            "local_signer_status", "customer_target_urls", "scope_mode",
         ),
     )
     if not r.boolean(value["enabled"], f"{path}.enabled"):
@@ -1672,11 +1687,16 @@ def _load_xss_browser(
     local_signer_status = r.boolean(
         value.get("local_signer_status", False), f"{path}.local_signer_status"
     )
+    scope_mode = value.get("scope_mode", XSS_SCOPE_MODE_EXACT)
+    if type(scope_mode) is not str or scope_mode not in XSS_SCOPE_MODES:
+        raise r.fail(f"{path}.scope_mode", f"must be one of {list(XSS_SCOPE_MODES)}")
     urls = value["target_urls"]
     if type(urls) is not list or not 1 <= len(urls) <= 16:
         raise r.fail(f"{path}.target_urls", "must contain 1..16 exact URLs")
     base = urlsplit(target.base_url)
     try:
+        if scope_mode == XSS_SCOPE_MODE_ORIGIN:
+            canonical_http_origin(target.base_url)
         base_origin = (
             base.scheme, base.hostname,
             base.port or (443 if base.scheme == "https" else 80),
@@ -1690,6 +1710,10 @@ def _load_xss_browser(
             raise r.fail(field, "must be an exact absolute URL")
         try:
             parts = urlsplit(url)
+            if scope_mode == XSS_SCOPE_MODE_ORIGIN:
+                canonical_http_origin(url)
+                if url_path_is_ambiguous(parts.path):
+                    raise ValueError
             origin = (
                 parts.scheme, parts.hostname,
                 parts.port or (443 if parts.scheme == "https" else 80),
@@ -1808,11 +1832,17 @@ def _load_xss_browser(
         if base_origin == ("https", urlsplit(origin).hostname, 443):
             raise r.fail(field, "must differ from the target origin")
         external_origins.append(origin)
+    if scope_mode == XSS_SCOPE_MODE_ORIGIN and customer_urls:
+        raise r.fail(
+            f"{path}.customer_target_urls",
+            "is a second origin and cannot be combined with scope_mode 'origin'",
+        )
     return XssBrowserConfig(
         target_urls=tuple(parsed_urls), customer_target_urls=tuple(customer_urls),
         static_paths=tuple(static_paths), repeat_safe_query_paths=tuple(query_paths),
         external_static_origins=tuple(external_origins),
         local_signer_status=local_signer_status,
+        scope_mode=scope_mode,
     )
 
 
@@ -2257,6 +2287,11 @@ def xss_browser_metadata(cfg: ExperimentConfig) -> dict[str, str]:
         ),
         "xss_external_static_origins": json.dumps(list(browser.external_static_origins)),
         **({"xss_local_signer_status": "enabled"} if browser.local_signer_status else {}),
+        # Absent means exact: only an explicit operator opt-in widens to the target origin.
+        **(
+            {"xss_scope_mode": XSS_SCOPE_MODE_ORIGIN}
+            if browser.scope_mode == XSS_SCOPE_MODE_ORIGIN else {}
+        ),
     }
 
 

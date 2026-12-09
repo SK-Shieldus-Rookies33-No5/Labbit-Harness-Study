@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from dotenv import load_dotenv
 
@@ -418,13 +418,39 @@ class PolicyConfig:
                 and allowed.hostname.lower() == url.hostname.lower()
                 and (allowed.port is None or allowed.port == port)
             ):
-                if self.allowed_url_paths and not any(
-                    _url_path_matches(url.path or "/", pattern)
-                    for pattern in self.allowed_url_paths
+                if self.allowed_url_paths and (
+                    # A path allowlist is compared as text; a server may resolve these
+                    # spellings to another path, so they never match a pattern.
+                    url_path_is_ambiguous(url.path or "/")
+                    or not any(
+                        _url_path_matches(url.path or "/", pattern)
+                        for pattern in self.allowed_url_paths
+                    )
                 ):
                     return f"path for {name} is outside allowed_url_paths"
                 return None
         return f"host for {name} is outside allowed_hosts"
+
+
+_AMBIGUOUS_PATH_ESCAPE = re.compile(
+    # Encoded dot, slash, backslash, percent (double encoding), control bytes, or a
+    # percent sign that does not start a two-digit hex escape.
+    r"%(?:2e|2f|5c|25|[01][0-9a-f]|7f|(?![0-9a-f]{2}))", re.IGNORECASE
+)
+
+
+def url_path_is_ambiguous(path: str) -> bool:
+    """True when a server could resolve the path to something other than its literal text.
+
+    Covers empty segments ('//'), backslashes, dot segments (also with ';' parameters, as in
+    '/..;/'), and encoded dots, separators, percent signs or control bytes.
+    """
+    return (
+        "\\" in path
+        or "//" in path
+        or _AMBIGUOUS_PATH_ESCAPE.search(path) is not None
+        or any(segment.split(";", 1)[0] in {".", ".."} for segment in unquote(path).split("/"))
+    )
 
 
 def _url_path_matches(path: str, pattern: str) -> bool:

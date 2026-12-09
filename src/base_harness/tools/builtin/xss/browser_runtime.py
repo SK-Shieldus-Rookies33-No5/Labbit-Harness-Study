@@ -22,7 +22,7 @@ from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from base_harness.auth_contract import canonical_http_origin
-from base_harness.config import PolicyConfig
+from base_harness.config import PolicyConfig, url_path_is_ambiguous
 from base_harness.prompts import load_prompt
 from base_harness.redaction import is_sensitive_name, mask_text, mask_url, sanitize_output_text
 from base_harness.tools.auth import AuthContextError, AuthContextStore
@@ -907,6 +907,8 @@ def _browser_block_reason(
             return "other_origin"
         if request.exact_display_or_queryless_get:
             parts = urlsplit(target)
+            if url_path_is_ambiguous(parts.path):
+                return "path_not_allowed"
             if method != "GET" or (
                 (parts.query or parts.fragment)
                 and not _versioned_font_request_allowed(request, target, method, resource_type)

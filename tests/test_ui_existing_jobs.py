@@ -2719,6 +2719,41 @@ def test_ui_excludes_download_guidance_when_download_scan_is_unselected(tmp_path
         service.close()
 
 
+def test_ui_xss_browser_scope_mode_is_validated_and_kept_only_when_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    browser = {
+        "enabled": True,
+        "repeat_safe_get_confirmed": True,
+        "target_urls": ["http://127.0.0.1:18080/"],
+        "static_paths": [],
+        "repeat_safe_query_paths": [],
+        "external_static_origins": [],
+    }
+    monkeypatch.setenv("HARNESS_UI_XSS_BROWSER_ENABLED", "0")
+    service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
+    try:
+        origin = {**browser, "scope_mode": "origin"}
+        summary = _save(service, "xss-origin-job", _job_body(
+            scan_profiles=["xss_proof"], xss_browser=origin,
+        ))
+        assert summary["xss_browser"] == origin
+        assert service.get_job("xss-origin-job")["xss_browser"] == origin
+        # The default is not echoed back, so jobs saved before this field read the same.
+        exact = _save(service, "xss-exact-job", _job_body(
+            scan_profiles=["xss_proof"], xss_browser={**browser, "scope_mode": "exact"},
+        ))
+        assert exact["xss_browser"] == browser
+        for value in ("Origin", "host", "", None, True):
+            with pytest.raises(ui_jobs.UiJobApiError):
+                _save(service, "xss-bad-mode-job", _job_body(
+                    scan_profiles=["xss_proof"], xss_browser={**browser, "scope_mode": value},
+                ))
+        assert service.get_job("xss-origin-job")["xss_browser"] == origin
+    finally:
+        service.close()
+
+
 def test_ui_xss_browser_requires_server_flag_and_explicit_job_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
