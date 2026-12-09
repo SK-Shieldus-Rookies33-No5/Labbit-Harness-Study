@@ -36,8 +36,6 @@ from base_harness.tools.builtin.common.e2e_crypto_probe import (
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
 
-pytest.importorskip("playwright.sync_api")
-
 ORIGIN_PATH = "https://bank.test"
 POST_PATH = ORIGIN_PATH + "/api/login"
 POLICY = PolicyConfig(allowed_hosts=("bank.test",))
@@ -55,6 +53,11 @@ ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         ("#password", True), ("input[name=pw]", True), ("#otp", True),
         ("#cvv", True), ("#credential", True), ("#passphrase", True),
         ("#api_key", True), ("#user", False), ("#amount", False), ("#coupon", False),
+        # Reviewer-reported gaps (M3): camelCase tokens and extra literals.
+        ("#userPw", True), ("#loginPwd", True), ("#txtPwd", True), ("#otpCode", True),
+        ("#cvc", True), ("#ssn", True), ("#cardNumber", True), ("#pass", True),
+        ("#passcode", True), ("#privateKey", True), ("#비밀번호", True),
+        ("#passenger", False), ("#cardio", False), ("#compass", False),
     ],
 )
 def test_sensitive_name_detection(name: str, expected: bool):
@@ -62,22 +65,29 @@ def test_sensitive_name_detection(name: str, expected: bool):
 
 
 def test_boundary_report_validation_drops_forged_free_text():
-    forged = {
-        "stripped": 50000, "encrypts": 5, "matched": 5,
-        "algorithms": [base64.b64encode(b"s3cret").decode(), "AES-GCM",
-                       "A" * 200, 12345, None],
-    }
-    boundary = _boundary_from_reports([forged])
+    # The page reports {digest, algorithm} per encrypt call. The host compares the
+    # digest against the expected set derived from the field values; free text and
+    # wrong digests never surface, and only allowlisted algorithm names are echoed.
+    secret_digest = hashlib.sha256(b"s3cret").hexdigest()
+    reports = [
+        {"digest": secret_digest, "algorithm": "aes-gcm"},
+        {"digest": "A" * 200, "algorithm": "AES-GCM"},
+        {"digest": secret_digest, "algorithm": base64.b64encode(b"s3cret").decode()},
+        {"digest": secret_digest, "algorithm": "A" * 200},
+        {"digest": 12345, "algorithm": "AES-GCM"},
+    ]
+    boundary = _boundary_from_reports(reports, {secret_digest})
     assert boundary["algorithms"] == ["AES-GCM"]
     assert boundary["calls_observed"] is True
     assert boundary["value_encrypted"] is True
-    assert boundary["constraints_stripped"] == 50000
-    # Malformed shapes fail closed to zeroed observations.
-    assert _boundary_from_reports([{"stripped": "x", "encrypts": 1, "matched": 1}]) == {
-        "constraints_stripped": 0, "calls_observed": False,
-        "value_encrypted": False, "algorithms": [],
+    # A call whose digest is not one of the expected field digests is not a match.
+    other = _boundary_from_reports(reports, {hashlib.sha256(b"other").hexdigest()})
+    assert other["value_encrypted"] is False
+    # Empty / malformed reports fail closed to zeroed observations.
+    assert _boundary_from_reports([], set())["calls_observed"] is False
+    assert _boundary_from_reports([{"digest": "x", "algorithm": "AES-GCM"}], set()) == {
+        "calls_observed": False, "value_encrypted": False, "algorithms": [],
     }
-    assert _boundary_from_reports([])["calls_observed"] is False
 
 
 def test_strict_base64_rejects_urlsafe_padding_and_noncanonical_bits():
@@ -248,11 +258,10 @@ def test_adapter_rejects_caller_supplied_public_key_and_requires_evidence(rsa_ke
     evidence = ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20)
     store = StubStore(record)
     evidence_tool = e2e_encrypt_field_adapter_tool(store)
-    ok = evidence_tool.handler(
-        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
-         "key_call_id": "c1", "url": ORIGIN_PATH + "/api/login"},
-        evidence,
-    )
+    base_args = {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+                 "key_call_id": "c1", "key_pointer": "/publicKey",
+                 "url": ORIGIN_PATH + "/api/login"}
+    ok = evidence_tool.handler(dict(base_args), evidence)
     assert not ok.is_error
     envelope = json.loads(ok.content)
     from cryptography.hazmat.primitives import hashes
@@ -266,27 +275,45 @@ def test_adapter_rejects_caller_supplied_public_key_and_requires_evidence(rsa_ke
     )
     assert plain.decode() == "v"
     assert store.registered == ["v"]
+    # The ciphertext and the envelope must not carry the plaintext or the key.
+    plaintext_b64 = base64.b64encode(b"v").decode()
+    assert plaintext_b64 not in envelope["ciphertext"]
+    assert pubkey_b64 not in json.dumps(envelope)
     # Not evidence: refused.
     no_evidence = evidence_tool.handler(
-        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
-         "key_call_id": "cX", "url": ORIGIN_PATH + "/api/login"},
+        {**base_args, "key_call_id": "cX"},
         ToolContext("run", "call", timeout_s=20),
     )
     assert no_evidence.is_error
     # Different origin than the recorded key response: refused.
     wrong_origin = evidence_tool.handler(
-        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
-         "key_call_id": "c1", "url": "https://evil.test/api/login"},
+        {**base_args, "url": "https://evil.test/api/login"},
         evidence,
     )
     assert wrong_origin.is_error
+    # The key location must be an exact pointer: no scanning for the first key.
+    missing_pointer = evidence_tool.handler(
+        {k: v for k, v in base_args.items() if k != "key_pointer"}, evidence
+    )
+    assert missing_pointer.is_error
+    # A key planted in attacker-influenced data at a different pointer is not
+    # adopted; pointing at it explicitly is required and auditable.
+    store.record["response"]["body"]["text"] = json.dumps({
+        "comments": [{"author": "mallory", "meta": {"sig": pubkey_b64}}],
+    })
+    planted = evidence_tool.handler(
+        {**base_args, "key_pointer": "/comments/0/meta/sig"}, evidence
+    )
+    assert not planted.is_error
+    store.record["response"]["body"]["text"] = json.dumps({"publicKey": pubkey_b64})
+    # A pointer that does not resolve to a key string: refused.
+    wrong_pointer = evidence_tool.handler(
+        {**base_args, "key_pointer": "/comments"}, evidence
+    )
+    assert wrong_pointer.is_error
     # Truncated key response: refused.
     store.record["response"]["body"]["truncated"] = True
-    truncated = evidence_tool.handler(
-        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
-         "key_call_id": "c1", "url": ORIGIN_PATH + "/api/login"},
-        evidence,
-    )
+    truncated = evidence_tool.handler(dict(base_args), evidence)
     assert truncated.is_error
     # Value registration happens before key resolution and is idempotent; the
     # point is that every refused call still produced no ciphertext.
@@ -432,14 +459,112 @@ document.getElementById('f').addEventListener('submit', (ev) => {
   fetch('/api/login', {method: 'POST', body: '{}'});
 });
 </script>""",
-    # A hostile page forging the report channel with secret-derived free text.
+    # A hostile page forging the report channel under the new {digest, algorithm}
+    # protocol: a 64-hex digest that matches nothing, secret-derived free text in
+    # the algorithm slot, an overlong algorithm string, and a non-string digest.
     "/forge": """<!doctype html><form id="f">
 <input id="password"><button id="submit" type="submit">Go</button></form>
 <script>
 document.getElementById('password').addEventListener('input', () => {
   const v = document.getElementById('password').value;
-  window.__harnessCryptoReport({stripped: 50000, encrypts: 5, matched: 5,
-    algorithms: [btoa(v), 'AES-GCM', 'A'.repeat(200), 12345]});
+  window.__harnessCryptoReport({digest: 'a'.repeat(64), algorithm: btoa(v)});
+  window.__harnessCryptoReport({digest: 'a'.repeat(64), algorithm: 'A'.repeat(200)});
+  window.__harnessCryptoReport({digest: 12345, algorithm: 'AES-GCM'});
+  window.__harnessCryptoReport({stripped: 50000, encrypts: 5, matched: 5});
+});
+document.getElementById('f').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  fetch('/api/login', {method: 'POST', body: '{}'});
+});
+</script>""",
+    # Encryption runs, but on a constant that is not the injected value: the
+    # host-side digest comparison must report value_encrypted=false.
+    "/wrongvalue": """<!doctype html><form id="f">
+<input id="password"><button id="submit" type="submit">Go</button></form>
+<script>
+document.getElementById('f').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(7),
+    'AES-GCM', false, ['encrypt']);
+  const ct = await crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12).fill(3)},
+    key, new TextEncoder().encode('not-the-injected-value'));
+  fetch('/api/login', {method: 'POST',
+    body: JSON.stringify({v: btoa(String.fromCharCode(...new Uint8Array(ct)))})});
+});
+</script>""",
+    # The page encrypts JSON.stringify({password: v}): the object form keyed by
+    # the control's name attribute must still match host-side.
+    "/jsonobj": """<!doctype html><form id="f">
+<input id="password" name="password"><button id="submit" type="submit">Go</button></form>
+<script>
+document.getElementById('f').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const v = document.getElementById('password').value;
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(7),
+    'AES-GCM', false, ['encrypt']);
+  const ct = await crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12).fill(3)},
+    key, new TextEncoder().encode(JSON.stringify({password: v})));
+  fetch('/api/login', {method: 'POST',
+    body: JSON.stringify({v: btoa(String.fromCharCode(...new Uint8Array(ct)))})});
+});
+</script>""",
+    # Controls that pass a naive DOM check but must not receive input:
+    # visibility:hidden, opacity:0, zero size, and an inert ancestor.
+    "/hiddenctl": """<!doctype html><form id="f">
+<input id="vis" style="visibility:hidden"><input id="opa" style="opacity:0">
+<input id="zero" style="width:0;height:0;border:0;padding:0;margin:0">
+<div inert><input id="igone"></div>
+<button id="submit" type="submit">Go</button></form>""",
+    # Two controls match the same selector: injection must fail closed.
+    "/dup": """<!doctype html><form id="f">
+<input class="pw"><input class="pw"><button id="submit" type="submit">Go</button></form>""",
+    # The page redefines the value accessor so the injected value cannot stick.
+    "/mismatch": """<!doctype html><form id="f">
+<input id="password"><button id="submit" type="submit">Go</button></form>
+<script>
+const el = document.getElementById('password');
+Object.defineProperty(el, 'value', {
+  get() { return 'BLOCKED'; },
+  set(_v) { /* ignore */ },
+});
+</script>""",
+    # The page posts the plaintext value instead of encrypting: the body must be
+    # withheld and the secret must not reach the server or the output.
+    "/leakbody": """<!doctype html><form id="f">
+<input id="password"><button id="submit" type="submit">Go</button></form>
+<script>
+document.getElementById('f').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  fetch('/api/login', {method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({password: document.getElementById('password').value})});
+});
+</script>""",
+    # An empty request body must be rejected rather than reported as success.
+    "/emptybody": """<!doctype html><form id="f">
+<input id="password"><button id="submit" type="submit">Go</button></form>
+<script>
+document.getElementById('f').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  fetch('/api/login', {method: 'POST', body: ''});
+});
+</script>""",
+    # A second, non-target write: the tool must fail instead of reporting success.
+    "/otherwrite": """<!doctype html><form id="f">
+<input id="password"><button id="submit" type="submit">Go</button></form>
+<script>
+document.getElementById('f').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  fetch('/api/login', {method: 'POST', body: '{}'});
+  fetch('/api/other', {method: 'POST', body: '{}'});
+});
+</script>""",
+    # A benign same-origin GET after input must still reach the server.
+    "/benign": """<!doctype html><form id="f">
+<input id="password"><button id="submit" type="submit">Go</button></form>
+<script>
+document.getElementById('password').addEventListener('input', () => {
+  fetch('/static.json').catch(() => {});
 });
 document.getElementById('f').addEventListener('submit', (ev) => {
   ev.preventDefault();
@@ -451,6 +576,9 @@ document.getElementById('f').addEventListener('submit', (ev) => {
 
 @pytest.fixture(scope="module")
 def site():
+    # Playwright is only needed by the browser tests; adapter and unit tests must
+    # still run when it is not installed.
+    pytest.importorskip("playwright.sync_api")
     log: list[tuple[str, str, str]] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -600,7 +728,293 @@ def test_probe_output_rejects_forged_report_free_text(site, monkeypatch):
     result = json.loads(output.content)
     forged_b64 = base64.b64encode(secret.encode()).decode()
     # The hostile page called the report binding directly with btoa(secret), a
-    # 200-char string, and a non-string: none of it may reach the output.
+    # 200-char string, a non-string digest, and legacy integer keys: none of it
+    # may reach the output, and the forged digest matches no field value.
     assert forged_b64 not in output.content
-    assert result["encryption_boundary"]["algorithms"] == ["AES-GCM"]
+    assert result["encryption_boundary"]["algorithms"] == []
+    assert result["encryption_boundary"]["value_encrypted"] is False
     assert not [entry for entry in log if entry[0] == "POST"]
+
+def test_probe_encryption_of_a_different_value_is_not_a_match(site, monkeypatch):
+    # Encryption runs (calls_observed), but on a constant that is not the injected
+    # value: the host-side digest comparison must not claim value_encrypted.
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "real-injected-secret")
+    output = _call_probe(origin, "/wrongvalue", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["encryption_boundary"]["calls_observed"] is True
+    assert result["encryption_boundary"]["value_encrypted"] is False
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_json_object_encryption_matches_by_dom_name(site, monkeypatch):
+    # The page encrypts JSON.stringify({password: v}); the object form keyed by
+    # the control's name attribute is part of the host's expected digest set.
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "json-object-secret")
+    output = _call_probe(origin, "/jsonobj", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["encryption_boundary"]["calls_observed"] is True
+    assert result["encryption_boundary"]["value_encrypted"] is True
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+@pytest.mark.parametrize("selector", ["#vis", "#opa", "#zero", "#igone"])
+def test_probe_refuses_invisible_inert_and_zero_size_controls(site, selector, monkeypatch):
+    # visibility:hidden, opacity:0, 0x0 size, and an inert ancestor are all
+    # rejected: the value must not be typed into a control the user cannot see.
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "hidden-test")
+    output = _call_probe(origin, "/hiddenctl", {
+        "fields": [{"selector": selector, "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert output.is_error
+    assert "field_input" in output.content
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_refuses_nonunique_selector(site, monkeypatch):
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "dup-test")
+    output = _call_probe(origin, "/dup", {
+        "fields": [{"selector": ".pw", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert output.is_error
+    assert "field_input" in output.content
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_refuses_value_that_cannot_stick(site, monkeypatch):
+    # The page redefines the value accessor; injection verification must fail
+    # closed instead of reporting a successful injection.
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "mismatch-test")
+    output = _call_probe(origin, "/mismatch", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert output.is_error
+    assert "field_input" in output.content
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_withholds_plaintext_body(site, monkeypatch):
+    # The page posts the plaintext instead of encrypting: body_withheld must be
+    # true and the secret must not appear in the output or reach the server.
+    origin, log = site
+    log.clear()
+    secret = "plain-leak-0123456789"
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", secret)
+    output = _call_probe(origin, "/leakbody", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["body_withheld"] is True
+    assert secret not in output.content
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_rejects_empty_request_body(site, monkeypatch):
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "empty-test")
+    output = _call_probe(origin, "/emptybody", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert output.is_error
+    assert "request_capture" in output.content
+
+
+def test_probe_rejects_second_write(site, monkeypatch):
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "other-write-test")
+    output = _call_probe(origin, "/otherwrite", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert output.is_error
+    assert "request_capture" in output.content
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_allows_benign_get_after_input(site, monkeypatch):
+    # Blocking every GET after input would break ordinary app behavior: a
+    # benign same-origin GET without the secret must still reach the server.
+    origin, log = site
+    log.clear()
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "benign-test")
+    output = _call_probe(origin, "/benign", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert not output.is_error, output.content
+    assert ("GET", "/static.json", "") in log
+    assert not [entry for entry in log if entry[0] == "POST"]
+
+
+def test_probe_blocks_secret_get_and_counts_it(site, monkeypatch):
+    origin, log = site
+    log.clear()
+    secret = "counted-leak-0123456789"
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", secret)
+    output = _call_probe(origin, "/leak", {
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    })
+    assert not output.is_error, output.content
+    result = json.loads(output.content)
+    assert result["validation_bypass"]["secret_gets_blocked"] >= 1
+    assert not [entry for entry in log if entry[1] == "/check"]
+
+
+def test_probe_registers_secret_as_run_secret(site, monkeypatch):
+    origin, _log = site
+    monkeypatch.setenv("HARNESS_E2E_PROBE_PW", "registered-secret")
+    registered: list[str] = []
+
+    class SpyStore(TransactionStore):
+        def register_run_secrets(self, run_id: str, *secrets: str) -> None:
+            registered.extend(secrets)
+            super().register_run_secrets(run_id, *secrets)
+
+    port = urlsplit(origin).port
+    tool = e2e_crypto_field_probe_tool(
+        PolicyConfig(allowed_hosts=(f"127.0.0.1:{port}",)), SpyStore()
+    )
+    output = tool.handler({
+        "page_url": origin + "/benign",
+        "request_url": origin + "/api/login",
+        "submit_selector": "#submit",
+        "fields": [{"selector": "#password", "value_env": "HARNESS_E2E_PROBE_PW"}],
+    }, CONTEXT)
+    assert not output.is_error, output.content
+    assert "registered-secret" in registered
+
+
+# --- registration and adapter robustness (no browser) ------------------------------
+
+
+def _evidence_record(rsa_key, **overrides):
+    pubkey_b64 = _spki_b64(rsa_key.public_key())
+    record = {
+        "request": {"method": "GET", "url": ORIGIN_PATH + "/security/keys"},
+        "response": {"status": 200, "body": {"state": "captured", "truncated": False,
+                                             "text": json.dumps({"publicKey": pubkey_b64})}},
+    }
+    for key, value in overrides.items():
+        scope, _, attr = key.partition("__")
+        if attr:
+            record[scope][attr] = value
+        else:
+            record[key] = value
+    return record
+
+
+class _ListStore(TransactionStore):
+    def __init__(self, record: dict[str, Any]):
+        self.record = record
+        self.registered: list[str] = []
+
+    def get(self, run_id: str, call_id: str) -> dict[str, Any] | None:
+        return self.record
+
+    def register_run_secrets(self, run_id: str, *secrets: str) -> None:
+        self.registered.extend(secrets)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        # N4: a deeply nested body must not crash the adapter with RecursionError;
+        # it is a uniform rejection, not a stack overflow.
+        lambda rec: rec["response"]["body"].update(
+            {"text": "[" * 5000 + "1" + "]" * 5000}
+        ),
+        # A non-dict response body is malformed, not a crash.
+        lambda rec: rec["response"].update({"body": "not-a-dict"}),
+        # A non-dict request is malformed.
+        lambda rec: rec.update({"request": "not-a-dict"}),
+        # A key response that is not GET is rejected.
+        lambda rec: rec["request"].update({"method": "POST"}),
+        # A non-200 status is rejected.
+        lambda rec: rec["response"].update({"status": 500}),
+        # A key pointer that resolves to a non-string is rejected.
+        lambda rec: rec["response"]["body"].update({"text": json.dumps({"publicKey": 123})}),
+    ],
+)
+def test_adapter_key_transaction_rejects_malformed_records(rsa_key, mutate):
+    record = _evidence_record(rsa_key)
+    mutate(record)
+    store = _ListStore(record)
+    tool = e2e_encrypt_field_adapter_tool(store)
+    output = tool.handler(
+        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "key_call_id": "c1", "key_pointer": "/publicKey",
+         "url": ORIGIN_PATH + "/api/login"},
+        ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
+    )
+    assert output.is_error
+
+
+def test_adapter_rejects_both_and_neither_key_source(rsa_key, monkeypatch):
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_KEY", _spki_b64(rsa_key.public_key()))
+    tool = e2e_encrypt_field_adapter_tool(_ListStore(_evidence_record(rsa_key)))
+    both = tool.handler(
+        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "key_call_id": "c1", "key_pointer": "/publicKey",
+         "public_key_env": "HARNESS_E2E_ADAPTER_KEY",
+         "url": ORIGIN_PATH + "/api/login"},
+        ToolContext("run", "call", evidence_ids=frozenset({"c1"}), timeout_s=20),
+    )
+    assert both.is_error
+    neither = tool.handler(
+        {"scheme": "rsa-oaep", "value_env": "HARNESS_E2E_ADAPTER_VALUE",
+         "url": ORIGIN_PATH + "/api/login"},
+        CONTEXT,
+    )
+    assert neither.is_error
+
+
+def test_adapter_aes_key_length_and_env_collision(rsa_key, monkeypatch):
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_SHORTKEY", base64.b64encode(b"1" * 20).decode())
+    tool = e2e_encrypt_field_adapter_tool(TransactionStore())
+    short = tool.handler(
+        {"scheme": "aes-gcm", "value": "x", "key_env": "HARNESS_E2E_ADAPTER_SHORTKEY"},
+        CONTEXT,
+    )
+    assert short.is_error
+    # key_env must differ from value_env.
+    monkeypatch.setenv("HARNESS_E2E_ADAPTER_SAME", base64.b64encode(b"2" * 32).decode())
+    collision = tool.handler(
+        {"scheme": "aes-gcm", "value_env": "HARNESS_E2E_ADAPTER_SAME",
+         "key_env": "HARNESS_E2E_ADAPTER_SAME"},
+        CONTEXT,
+    )
+    assert collision.is_error
+
+
+def test_registration_gates_probe_on_browser_policy_and_always_has_adapter():
+    from base_harness.config import ToolLimits
+    from base_harness.tools.builtin import default_tools
+
+    without = {t.name for t in default_tools(TransactionStore(), ToolLimits())}
+    assert "e2e_encrypt_field_adapter" in without
+    assert "e2e_crypto_field_probe" not in without
+
+    with_policy = {
+        t.name
+        for t in default_tools(
+            TransactionStore(), ToolLimits(), browser_login_policy=POLICY
+        )
+    }
+    assert "e2e_crypto_field_probe" in with_policy
+    assert "e2e_encrypt_field_adapter" in with_policy

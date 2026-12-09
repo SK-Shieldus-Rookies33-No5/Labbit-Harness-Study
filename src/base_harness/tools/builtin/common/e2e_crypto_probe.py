@@ -3,19 +3,23 @@
 `e2e_crypto_field_probe` drives a normal browser but neutralizes the DOM constraint
 validation (maxlength/pattern/required, `checkValidity`) and the page's own input
 gates for the observed fields, injects each value through the native property
-setter, and observes the app's SubtleCrypto `encrypt` calls. Observation state
-never lives in a page-writable global that is echoed back: the page reports only
-counters and a match flag through a host-side binding, the host compares against
-SHA-256 digests it computed itself, and the tool output carries no digest, length,
-or page-supplied free text. The target POST is still aborted before transmission,
-exactly like `prepare_e2e_body`.
+setter, and observes the app's SubtleCrypto `encrypt` calls. No secret-derived
+data (values, digests, lengths) is ever written into the page: the hook sends
+each encrypt input's SHA-256 over a host-side binding, the host compares it
+against digests it computed itself, and the output carries only booleans,
+host-aggregated counters, and allowlisted algorithm names. A hostile page can
+still forge the binding booleans (it controls its own JavaScript; the
+captured-body verdicts remain authoritative), but it cannot make
+secret-derived text or page-chosen integers reach the output. The target POST
+is still aborted before transmission, exactly like `prepare_e2e_body`.
 
 `e2e_encrypt_field_adapter` needs no browser: it calls the target's encryption
-spec directly and produces the ciphertext envelope. Its RSA public key is never a
-free argument: it must come from an observed same-origin key transaction
-(`key_call_id`) or an operator-set `HARNESS_E2E_*` variable (`public_key_env`), so
-a prompt-injected caller cannot substitute an attacker key. Nonces are always
-generated randomly; a caller-supplied fixed nonce is not accepted.
+spec directly and produces the ciphertext envelope. Its RSA public key is never
+a free argument and is never scanned out of a response: for `key_call_id` the
+caller must declare the exact JSON pointer (`key_pointer`) where the recorded
+same-origin key response carries the key, or supply an operator-set
+`HARNESS_E2E_*` variable (`public_key_env`). Nonces are always generated
+randomly; a caller-supplied fixed nonce is not accepted.
 
 Plaintext for sensitive-named fields comes exclusively from a `HARNESS_E2E_*`
 environment variable; the value is registered as a run secret and is never
@@ -69,16 +73,32 @@ _ALGORITHM_ALLOWLIST = frozenset({
 _GCM_NONCE_LEN = 12
 # Names treated as sensitive on any token boundary (segment match, case-insensitive).
 _SENSITIVE_EXACT = {
-    "pw", "pwd", "pin", "otp", "cvv", "secret", "token", "password", "passwd",
-    "passphrase", "credential", "credentials", "apikey", "api_key",
+    "pw", "pwd", "pin", "otp", "cvv", "cvc", "ssn", "secret", "token", "password",
+    "passwd", "pass", "passcode", "passphrase", "credential", "credentials",
+    "apikey", "api_key", "card", "cardnumber", "cardnum", "privatekey", "비밀번호",
 }
-_SENSITIVE_SUBSTRINGS = ("password", "passwd", "passphrase", "credential", "apikey")
+_SENSITIVE_SUBSTRINGS = (
+    "password", "passwd", "passphrase", "credential", "apikey", "passcode",
+    "cardnum", "privatekey",
+)
+# Word characters for token splitting: ASCII alphanumerics plus Hangul syllables
+# and jamo, so Korean field names like "비밀번호" survive segmentation.
+_SENSITIVE_WORD_CHARS = (
+    r"A-Za-z0-9\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3"
+)
 
 
 def _is_sensitive_name(name: str) -> bool:
-    """True when a selector/field name looks sensitive on token or glued forms."""
-    glued = re.sub(r"[^A-Za-z0-9]+", "", name).lower()
-    for segment in re.split(r"[^A-Za-z0-9]+", name.lower()):
+    """True when a selector/field name looks sensitive on token or glued forms.
+
+    Names are split on non-word characters and on camelCase boundaries, so
+    "userPw", "loginPwd", and "otpCode" are seen as pw/pwd/otp tokens. A name that
+    is not recognized as sensitive is treated as nonsecret; callers that handle
+    values whose sensitivity is unknown should still use value_env.
+    """
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    glued = re.sub(rf"[^{_SENSITIVE_WORD_CHARS}]+", "", spaced).lower()
+    for segment in re.split(rf"[^{_SENSITIVE_WORD_CHARS}]+", spaced.lower()):
         if not segment:
             continue
         if segment in _SENSITIVE_EXACT:
@@ -91,38 +111,29 @@ def _is_sensitive_name(name: str) -> bool:
 
 # Template for the page-side hook. `__SELECTORS_JSON__` is replaced with the JSON
 # array of the observed field selectors so constraint stripping stays scoped.
-# State lives in a closure, not a page-writable global; the only page->host
-# channel is the `__harnessCryptoReport` binding, whose payload the host
-# re-validates (counters, match flag, algorithm-name allowlist shape).
+# No secret-derived data (values, digests of values, lengths) is ever written into
+# the page. The hook reports each encrypt observation — the SHA-256 of the encrypt
+# input and the algorithm name — through the `__harnessCryptoReport` binding; the
+# host compares digests against its own set and emits only booleans. A page that
+# forges the binding can at most flip those booleans (documented as page-reported);
+# it cannot make secret-derived text or integers reach the output.
 _HOOK_TEMPLATE = """((SELECTORS) => {
   if (window !== window.top) return;
-  const state = { stripped: 0, encrypts: 0, matched: 0, algorithms: [] };
-  const report = () => {
+  const report = (payload) => {
     try {
       if (typeof window.__harnessCryptoReport === 'function') {
-        window.__harnessCryptoReport({
-          stripped: state.stripped,
-          encrypts: state.encrypts,
-          matched: state.matched,
-          algorithms: state.algorithms.slice(0, 8),
-        });
+        window.__harnessCryptoReport(payload);
       }
     } catch (_) {}
   };
-  const CONSTRAINTS = ['maxlength', 'minlength', 'pattern', 'required', 'max', 'min', 'step'];
   const isTarget = (el) => SELECTORS.some((s) => {
     try { return el.matches(s); } catch (_) { return false; }
   });
   const strip = (el) => {
     if (!isTarget(el)) return;
-    let removed = false;
-    for (const name of CONSTRAINTS) {
-      if (el.hasAttribute && el.hasAttribute(name)) {
-        el.removeAttribute(name);
-        removed = true;
-      }
-    }
-    if (removed) state.stripped += 1;
+    // Attribute stripping belongs to the host-driven injection step so its
+    // count is host-aggregated; the hook only neutralizes validity APIs and
+    // keeps doing so whenever the page re-creates or re-arms a control.
     try { el.checkValidity = () => true; } catch (_) {}
     try { el.setCustomValidity = () => {}; } catch (_) {}
   };
@@ -136,7 +147,7 @@ _HOOK_TEMPLATE = """((SELECTORS) => {
         } catch (_) {}
         if (!targeted) return;
         form.noValidate = true;
-        try { form.checkValidity = () => true; } catch (_) {}
+        try { form.checkValidity = () => true; } catch (_) {} 
         try { form.reportValidity = () => true; } catch (_) {}
       });
     } catch (_) {}
@@ -152,38 +163,30 @@ _HOOK_TEMPLATE = """((SELECTORS) => {
   const subtle = window.crypto && window.crypto.subtle;
   // Only `encrypt` is observed; `digest`/`sign` stay pristine so a hashing-only
   // page cannot inflate the match, and the wrapper never recurses through a
-  // wrapped digest.
+  // wrapped digest. The input digest travels to the host over the binding; it is
+  // never stored in a page-writable global and never compared page-side.
   if (subtle && typeof subtle.encrypt === 'function' && typeof subtle.digest === 'function') {
     const originalDigest = subtle.digest.bind(subtle);
     const originalEncrypt = subtle.encrypt.bind(subtle);
     subtle.encrypt = async function (algorithm, key, data) {
-      let matched = false;
-      let name = '';
       try {
-        name = String((algorithm && algorithm.name) || '');
         const bytes = data instanceof ArrayBuffer ? new Uint8Array(data)
           : (ArrayBuffer.isView(data)
               ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null);
-        const expected = window.__harnessCryptoExpect;
-        if (bytes && Array.isArray(expected)) {
+        if (bytes) {
           const hash = await originalDigest('SHA-256', bytes);
           const hex = Array.from(new Uint8Array(hash))
             .map((b) => b.toString(16).padStart(2, '0')).join('');
-          matched = expected.includes(hex);
+          report({
+            digest: hex,
+            algorithm: String((algorithm && algorithm.name) || ''),
+          });
         }
       } catch (_) {}
-      state.encrypts += 1;
-      if (matched) state.matched += 1;
-      if (name && state.algorithms.length < 8 && !state.algorithms.includes(name)) {
-        state.algorithms.push(name);
-      }
-      report();
       return originalEncrypt(algorithm, key, data);
     };
   }
 })(__SELECTORS_JSON__);"""
-
-_EXPECT_SCRIPT = "(list) => { window.__harnessCryptoExpect = list; }"
 
 # Injection runs on a unique, visible, enabled, non-hidden control handle. It
 # strips that control's constraints, sets the value through the native setter,
@@ -201,8 +204,11 @@ _INJECT_SCRIPT = """(el, value) => {
     return { ok: false, reason: 'locked' };
   }
   const visible = typeof el.checkVisibility === 'function'
-    ? el.checkVisibility() : el.getClientRects().length > 0;
+    ? el.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+    : el.getClientRects().length > 0;
   if (!visible) return { ok: false, reason: 'invisible' };
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return { ok: false, reason: 'invisible' };
   let stripped = 0;
   for (const name of ['maxlength', 'minlength', 'pattern', 'required']) {
     if (el.hasAttribute && el.hasAttribute(name)) { el.removeAttribute(name); stripped += 1; }
@@ -235,52 +241,58 @@ def _hook_script(selectors: list[str]) -> str:
     )
 
 
-def _expected_digests(value: str) -> set[str]:
-    """SHA-256 forms the page could encrypt: the raw value and its JSON encoding."""
-    forms = {value, json.dumps(value, ensure_ascii=False)}
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _expected_digests(value: str, *names: str) -> set[str]:
+    """SHA-256 forms the page could encrypt: the raw value, its JSON string encoding,
+    and JSON objects keyed by the control's DOM name/id. Both compact (JSON.stringify)
+    and spaced (json.dumps default) separator variants are included so an object form
+    matches regardless of which serializer the page used."""
+    forms = {value, json.dumps(value, ensure_ascii=False), json.dumps(value)}
+    for name in names:
+        if name:
+            for ensure_ascii in (False, True):
+                for separators in ((",", ":"), (", ", ": ")):
+                    forms.add(json.dumps(
+                        {name: value}, ensure_ascii=ensure_ascii, separators=separators,
+                    ))
     return {hashlib.sha256(form.encode()).hexdigest() for form in forms}
 
 
-def _boundary_from_reports(reports: list[Any]) -> dict[str, Any]:
-    """Validate the last well-shaped page report.
+def _boundary_from_reports(reports: list[Any], expected: set[str]) -> dict[str, Any]:
+    """Summarize page-reported encrypt observations; the match is decided host-side.
 
-    Only bounded counters and an allowlisted algorithm vocabulary cross the page
-    boundary: a malicious page cannot smuggle secret-derived free text into the
-    output through the report channel.
+    The page sends only the SHA-256 of each encrypt input plus an algorithm name;
+    no secret-derived value, digest list, length, or page integer ever crosses into
+    the output. A hostile page can still call the binding directly and forge the
+    booleans (it controls its own JavaScript); the captured-body verdicts remain
+    the authoritative signal.
     """
-    last = None
-    for payload in reversed(reports):
-        if (
-            isinstance(payload, dict)
-            and all(
-                isinstance(payload.get(key), int)
-                for key in ("stripped", "encrypts", "matched")
-            )
-            and 0 <= payload["encrypts"] <= 1_000_000
-            and 0 <= payload["matched"] <= 1_000_000
-            and 0 <= payload["stripped"] <= 100_000
-        ):
-            last = payload
-            break
-    if last is None:
-        return {
-            "constraints_stripped": 0,
-            "calls_observed": False,
-            "value_encrypted": False,
-            "algorithms": [],
-        }
+    calls = 0
+    matched = False
     algorithms: list[str] = []
-    for name in last.get("algorithms") or []:
-        if not isinstance(name, str) or name not in _ALGORITHM_ALLOWLIST:
+    for payload in reports:
+        if not isinstance(payload, dict):
             continue
-        if name not in algorithms:
-            algorithms.append(name)
-        if len(algorithms) >= 8:
-            break
+        digest = payload.get("digest")
+        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+            continue
+        calls += 1
+        if digest in expected:
+            matched = True
+        algorithm = payload.get("algorithm")
+        if isinstance(algorithm, str):
+            canonical = algorithm.upper()
+            if (
+                canonical in _ALGORITHM_ALLOWLIST
+                and canonical not in algorithms
+                and len(algorithms) < 8
+            ):
+                algorithms.append(canonical)
     return {
-        "constraints_stripped": last["stripped"],
-        "calls_observed": last["encrypts"] > 0,
-        "value_encrypted": last["matched"] > 0 and last["encrypts"] > 0,
+        "calls_observed": calls > 0,
+        "value_encrypted": matched,
         "algorithms": algorithms,
     }
 
@@ -422,8 +434,17 @@ def _observe_crypto_probe(
             reports: list[Any] = []
 
             def on_crypto_report(source: Any, payload: Any) -> None:
-                if len(reports) < 64:
-                    reports.append(payload)
+                # Bound the payload shape at the door: only a small dict with a
+                # short digest string and a short algorithm string is retained.
+                if len(reports) >= 64 or not isinstance(payload, dict):
+                    return
+                digest = payload.get("digest")
+                algorithm = payload.get("algorithm")
+                if not isinstance(digest, str) or len(digest) > 64:
+                    return
+                if not isinstance(algorithm, str) or len(algorithm) > 64:
+                    return
+                reports.append({"digest": digest, "algorithm": algorithm})
 
             page.expose_binding("__harnessCryptoReport", on_crypto_report)
             selectors = [field["selector"] for field in fields]
@@ -492,12 +513,11 @@ def _observe_crypto_probe(
                         dom_id=dom_id,
                     )
                 )
-            # The page compares encrypt inputs against these digests and reports
-            # only a match flag; digests never leave the host.
-            digests = sorted(
-                {digest for item in field_inputs for digest in _expected_digests(item.value)}
-            )
-            page.evaluate(_EXPECT_SCRIPT, digests)
+            # Digests stay host-side: the hook reports each encrypt input's
+            # SHA-256 over the binding and the host compares against its own set.
+            expected_digests: set[str] = set()
+            for item in field_inputs:
+                expected_digests |= _expected_digests(item.value, item.dom_name, item.dom_id)
 
             injected: dict[str, dict[str, Any]] = {}
             state["inputs_started"] = True
@@ -505,11 +525,17 @@ def _observe_crypto_probe(
                 control = page.locator(field["selector"])
                 try:
                     matches = control.count()
+                    visible = control.is_visible()
+                    enabled = control.is_enabled()
                 except Exception as exc:
                     raise E2EPreparationError("field_input", type(exc).__name__) from exc
                 if matches != 1:
                     raise E2EPreparationError(
                         "field_input", f"selector matched {matches} controls"
+                    )
+                if not visible or not enabled:
+                    raise E2EPreparationError(
+                        "field_input", "control is not visible and enabled"
                     )
                 try:
                     evaluate_result = control.evaluate(_INJECT_SCRIPT, item.value)
@@ -567,7 +593,10 @@ def _observe_crypto_probe(
                     withhold_body=True,
                 )
 
-            boundary = _boundary_from_reports(reports)
+            boundary = _boundary_from_reports(reports, expected_digests)
+            stripped_total = sum(
+                item.get("stripped", 0) for item in injected.values()
+            )
             output_payload: dict[str, Any] = {
                 "method": captured["method"],
                 "url": verdict.url or sanitize_observation_url(captured["url"]),
@@ -575,7 +604,8 @@ def _observe_crypto_probe(
                 "post_sent": False,
                 "field_verdicts": [fv.to_dict() for fv in verdict.fields],
                 "validation_bypass": {
-                    "constraints_stripped": boundary.get("constraints_stripped", 0),
+                    "constraints_stripped": stripped_total,
+                    "secret_gets_blocked": state["secret_gets_blocked"],
                     "injected": {
                         selector: {"ok": True, "stripped": item.get("stripped", 0)}
                         for selector, item in injected.items()
@@ -649,22 +679,25 @@ def e2e_crypto_field_probe_tool(
             "filter. Unlike prepare_e2e_body's plain .fill(), this tool neutralizes DOM "
             "constraint validation (maxlength/pattern/required, checkValidity) and form "
             "gates for the observed selectors, injects each value through the native "
-            "property setter, and observes the app's SubtleCrypto encrypt calls to report "
-            "whether the injected value reached an encryption call. It fails closed on "
-            "hidden, disabled, readonly, inert, or non-unique controls, and stops "
-            "same-origin GETs that would carry a sensitive value in the query string. "
-            "The target POST is aborted before transmission; all other writes and "
-            "out-of-scope requests are blocked. Use it after prepare_e2e_body inspect has "
-            "observed the form, with exact observed selectors and the observed POST URL. "
-            "Secrets and sensitive-named fields must use a HARNESS_E2E_* environment "
-            "variable named by value_env; literal values are only for nonsecret probe "
-            "inputs. The result reports per-field transport verdicts, the count of "
-            "stripped constraints, and an encryption_boundary summary (calls_observed / "
-            "value_encrypted / algorithm names); value_encrypted=true attests the "
-            "injected value reached a SubtleCrypto encrypt call, not that the encryption "
-            "is sound, and no digest, length, or secret-derived text is ever returned. "
-            "Encryption inside iframes and libraries that do not use SubtleCrypto are "
-            "not observed; report that gap instead of guessing."
+            "property setter, and observes the app's SubtleCrypto encrypt calls. It fails "
+            "closed on hidden, disabled, readonly, inert, zero-size, or non-unique "
+            "controls, and stops same-origin GETs that would carry a sensitive value in "
+            "the query string. The target POST is aborted before transmission; all other "
+            "writes and out-of-scope requests are blocked. Use it after "
+            "prepare_e2e_body inspect has observed the form, with exact observed "
+            "selectors and the observed POST URL. Secrets and sensitive-named fields "
+            "must use a HARNESS_E2E_* environment variable named by value_env; literal "
+            "values are only for nonsecret probe inputs. The result reports per-field "
+            "transport verdicts, host-aggregated counts of constraints stripped during "
+            "injection and secret-bearing GETs blocked, and an encryption_boundary "
+            "summary. value_encrypted is decided host-side by comparing the SHA-256 of "
+            "each reported encrypt input against digests the host computed from the "
+            "injected values; no digest, length, or secret-derived text is ever "
+            "returned. The target page controls its own JavaScript and can forge the "
+            "report channel, so treat value_encrypted as an attestation aid, not proof: "
+            "the captured-body verdicts remain the authoritative signal. Encryption "
+            "inside iframes and libraries that do not use SubtleCrypto are not "
+            "observed; report that gap instead of guessing."
         ),
         parameters={
             "type": "object",
@@ -711,32 +744,40 @@ def _load_public_key_strict(value: Any) -> rsa.RSAPublicKey:
             raise ValueError("only SPKI PEM is accepted")
         key = serialization.load_pem_public_key(text.encode())
     else:
-        key = serialization.load_der_public_key(_decode_strict_b64(text))
+        der = _decode_strict_b64(text)
+        key = serialization.load_der_public_key(der)
+        if (
+            not isinstance(key, rsa.RSAPublicKey)
+            or key.public_bytes(
+                serialization.Encoding.DER,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            ) != der
+        ):
+            # Rejects PKCS#1 DER and any non-canonical SPKI encoding.
+            raise ValueError("unsupported public key")
     if not isinstance(key, rsa.RSAPublicKey) or key.key_size < 2048:
         raise ValueError("unsupported public key")
     return key
 
 
-def _scan_public_key(value: Any, depth: int = 0) -> rsa.RSAPublicKey | None:
-    """First parseable RSA SPKI string in a recorded JSON response (bounded depth)."""
-    if depth > 4:
-        return None
-    if isinstance(value, str):
-        try:
-            return _load_public_key_strict(value)
-        except (ValueError, TypeError, binascii.Error, UnsupportedAlgorithm, InvalidKey):
-            return None
-    if isinstance(value, dict):
-        for item in value.values():
-            found = _scan_public_key(item, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(value, list):
-        for item in value:
-            found = _scan_public_key(item, depth + 1)
-            if found is not None:
-                return found
-    return None
+def _resolve_json_pointer(document: Any, pointer: str) -> Any:
+    """Resolve an RFC 6901-style JSON pointer; fail closed on any miss."""
+    if not pointer.startswith("/"):
+        raise ValueError("key_pointer must be a JSON pointer")
+    current = document
+    for token in pointer.split("/")[1:]:
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, dict):
+            if token not in current:
+                raise ValueError("key pointer does not resolve")
+            current = current[token]
+        elif isinstance(current, list):
+            if not token.isdigit() or int(token) >= len(current):
+                raise ValueError("key pointer does not resolve")
+            current = current[int(token)]
+        else:
+            raise ValueError("key pointer does not resolve")
+    return current
 
 
 def _resolve_public_key(
@@ -744,7 +785,13 @@ def _resolve_public_key(
     context: ToolContext,
     store: TransactionStore | None,
 ) -> rsa.RSAPublicKey:
-    """Public key from an observed same-origin key transaction or operator env only."""
+    """Public key from an explicitly pointed-at recorded key transaction, or operator env.
+
+    The key_call_id path never scans the response for "any parseable string": the
+    caller must declare the exact JSON pointer where the observed key response
+    carries the key, so attacker-planted key material elsewhere in the document
+    (e.g. comment data) cannot be adopted.
+    """
     call_id = arguments.get("key_call_id")
     key_env = arguments.get("public_key_env")
     if (call_id is None) == (key_env is None):
@@ -756,16 +803,23 @@ def _resolve_public_key(
         if not material:
             raise ValueError("public key environment variable is unset")
         return _load_public_key_strict(material)
+    key_pointer = arguments.get("key_pointer")
+    if not isinstance(key_pointer, str) or not key_pointer or len(key_pointer) > 256:
+        raise ValueError("key_pointer is required for key_call_id")
     if call_id not in context.evidence_ids:
         raise ValueError("key transaction was not evidence from this worker")
     if store is None:
         raise ValueError("transaction store unavailable")
     record = store.get(context.run_id, call_id)
-    if record is None:
+    if not isinstance(record, dict):
         raise ValueError("key transaction not found")
-    request = record.get("request") or {}
-    response = record.get("response") or {}
-    body = response.get("body") or {}
+    request = record.get("request")
+    response = record.get("response")
+    if not isinstance(request, dict) or not isinstance(response, dict):
+        raise ValueError("malformed key transaction record")
+    body = response.get("body")
+    if not isinstance(body, dict):
+        raise ValueError("malformed key transaction record")
     key_url = urlsplit(str(request.get("url", "")))
     target = urlsplit(str(arguments.get("url", "")))
     if (
@@ -784,10 +838,10 @@ def _resolve_public_key(
     ):
         raise ValueError("expected a complete same-origin key response")
     document = json.loads(body["text"])
-    key = _scan_public_key(document)
-    if key is None:
-        raise ValueError("no RSA public key in the recorded key response")
-    return key
+    located = _resolve_json_pointer(document, key_pointer)
+    if not isinstance(located, str):
+        raise ValueError("key pointer does not resolve to a string")
+    return _load_public_key_strict(located)
 
 
 def e2e_encrypt_field_adapter_tool(
@@ -798,7 +852,7 @@ def e2e_encrypt_field_adapter_tool(
     """Produce ciphertext by calling the target's encryption spec directly."""
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        scheme = arguments["scheme"]
+        scheme = arguments.get("scheme", "")
         if scheme not in _SCHEMES:
             return ToolOutput("Unsupported encryption scheme", is_error=True)
         field_name = arguments.get("field", "")
@@ -890,7 +944,7 @@ def e2e_encrypt_field_adapter_tool(
                     }
         except (
             ValueError, TypeError, KeyError, binascii.Error, OverflowError,
-            UnsupportedAlgorithm, InvalidKey,
+            UnsupportedAlgorithm, InvalidKey, RecursionError, AttributeError,
         ):
             return ToolOutput("Encryption spec rejected the input", is_error=True)
         return ToolOutput(json.dumps(envelope, ensure_ascii=False))
@@ -904,20 +958,23 @@ def e2e_encrypt_field_adapter_tool(
             "key_env, which must differ from value_env), and rsa-oaep-aes-gcm-envelope "
             "(a random AES key wrapped with the RSA public key). Nonces are always "
             "generated randomly; a caller-supplied nonce is not accepted. The RSA public "
-            "key is never a free argument: supply either key_call_id (a recorded, "
-            "complete, same-origin GET key response from this worker, with a `url` "
-            "argument for the target request) or public_key_env (an operator-set "
-            "HARNESS_E2E_* variable holding an SPKI PEM/base64 key), so a substituted "
-            "attacker key cannot be used. Keys must be standard canonical base64 or "
-            "SPKI PEM; RSA must be at least 2048 bits. Use it when the page's front-end "
-            "filtering blocks the value but its encryption spec is known from observed "
-            "JavaScript or a captured key response; pair the result with an approved "
-            "send that places the envelope in the request. Secrets and sensitive-named "
-            "fields must come from a HARNESS_E2E_* variable named by value_env; literal "
-            "values are only for nonsecret test inputs. The output is the encoded "
-            "envelope only; the plaintext is never returned. This produces a "
-            "spec-conformant ciphertext, not proof that the target accepts it: verify "
-            "with an observed round trip."
+            "key is never a free argument and is never scanned out of a response: "
+            "supply either key_call_id (a recorded, complete, same-origin GET key "
+            "response from this worker) together with key_pointer (the exact JSON "
+            "pointer where that response carries the key, e.g. /keys/0/publicKey) "
+            "and a `url` argument for the target request, or public_key_env (an "
+            "operator-set HARNESS_E2E_* variable holding an SPKI PEM/base64 key), "
+            "so a substituted attacker key or key material planted elsewhere in a "
+            "response cannot be used. Keys must be standard canonical base64 SPKI "
+            "DER or SPKI PEM; RSA must be at least 2048 bits. Use it when the page's "
+            "front-end filtering blocks the value but its encryption spec is known "
+            "from observed JavaScript or a captured key response; pair the result "
+            "with an approved send that places the envelope in the request. Secrets "
+            "and sensitive-named fields must come from a HARNESS_E2E_* variable "
+            "named by value_env; literal values are only for nonsecret test inputs. "
+            "The output is the encoded envelope only; the plaintext is never "
+            "returned. This produces a spec-conformant ciphertext, not proof that "
+            "the target accepts it: verify with an observed round trip."
         ),
         parameters={
             "type": "object",
@@ -928,6 +985,7 @@ def e2e_encrypt_field_adapter_tool(
                 "value": {"type": "string"},
                 "url": {"type": "string"},
                 "key_call_id": {"type": "string", "maxLength": 128},
+                "key_pointer": {"type": "string", "maxLength": 256},
                 "public_key_env": {"type": "string", "pattern": _ENV_NAME.pattern},
                 "key_env": {"type": "string", "pattern": _ENV_NAME.pattern},
                 "aad": {"type": "string", "maxLength": _AAD_MAX},
