@@ -32,6 +32,34 @@ change, and fixed one defect: a Digest credential is read by its own grammar.
   leaf and raw traffic. If this breaks, a `cnonce` or `response` echo stays in the artifacts,
   or text inside a public value ("auth") is masked everywhere.
 
+Slice 12A (Iteration 12) replaced the one-`str.replace`-per-secret loop of the redaction by
+`_SecretRedactor` and kept the CR of a CRLF header line.
+
+* redaction contract. Secrets are ranked longest first (equal lengths in harvest order), each
+  masks its occurrences in what no earlier one masked, and an inserted mask is never matched
+  again. Both paths of the redactor (sequential and indexed) are compared with a reference
+  written from that sentence. If this breaks, part of a credential stays readable beside a
+  mask, or `[masked]` itself is rewritten in an artifact.
+* redaction cost. 37 000 secrets over 512 KB, and as many JSON leaves, are masked in well under
+  a second (3.0 s and minutes before, on the machine that measured 0.16 s after). If this
+  breaks, a scan with many harvested values stalls while it writes its artifacts.
+* redaction memory. The indexed path holds a few objects for each character of the text,
+  however many secrets occur at each position (64 KB of dense overlapping occurrences of
+  20 032 secrets), and no more than a fixed number of them in all: past 65 536 positions an
+  occurrence starts at, the text is left to the sequential path (512 KiB of the same). If
+  this breaks, writing the artifacts of a scan raises MemoryError on input the sequential
+  path masks.
+* CRLF. Masking a credential header line of raw traffic keeps its `\r\n`. If this breaks,
+  `traffic.txt` mixes LF and CRLF lines and is no longer the framing that was on the wire.
+* header line end. A credential header with an empty value ends at its own line end: the next
+  line is neither harvested nor masked. If this breaks, the public header or body after
+  `Cookie:\r\n` is masked in `traffic.txt`, and its text everywhere else in the artifacts.
+* header line cost (round 3). Reading and masking a credential header line takes time linear
+  in the line and memory that does not grow with it beyond the text itself, whatever fills the
+  value (512 KiB of trailing spaces or of CR, a whitespace-only value of 64 KiB). If this
+  breaks, one long header line in sqlmap's traffic raises MemoryError or stalls the scan for
+  seconds while it writes its artifacts, and no artifact is written.
+
 Owner: `src/base_harness/tools/har_sanitize.py`. Expected values come from the contract
 comments in that module and from the cases already pinned in the characterization suite.
 """
@@ -39,9 +67,14 @@ comments in that module and from the cases already pinned in the characterizatio
 from __future__ import annotations
 
 import ast
+import functools
+import itertools
+import json
+import random
 import subprocess
 import sys
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -548,3 +581,656 @@ def test_nested_containers_are_walked_once_at_depth_900(with_dict: bool) -> None
     found = har_sanitize._dropped_leaf_secrets(payload, whole=True)
     assert time.perf_counter() - started < 0.5
     assert TOKEN in found
+
+
+# --- redaction contract: ranked, single pass, mask never matched again (slice 12A) -----------
+
+MASK = har_sanitize._MASK
+
+
+def _reference_redaction(text: str, secrets: list[str]) -> str:
+    """The contract, written out: longest first (equal lengths in harvest order), each secret
+    splits the pieces no earlier secret masked, and every cut is one mask."""
+    pieces = [text]
+    for secret in sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True):
+        pieces = [part for piece in pieces for part in piece.split(secret)]
+    return MASK.join(pieces)
+
+
+def _every_path(text: str, secrets: list[str]) -> dict[str, str]:
+    """The text as each path of the redactor masks it."""
+    redactor = har_sanitize._SecretRedactor(secrets)
+    indexed = redactor._redact_indexed(text, sys.maxsize)
+    assert indexed is not None, "a budget never spent, a text under the caps: no refusal"
+    token = har_sanitize._absent_token(text)
+    return {
+        "public": har_sanitize._redact_text(text, secrets),
+        "indexed": indexed,
+        "sequential": redactor._redact_sequential(text, har_sanitize._absent_char(text) or token),
+        # The stand-in of a text holding every candidate character, on any text.
+        "token": redactor._redact_sequential(text, token),
+    }
+
+
+PATHS = ("public", "indexed", "sequential", "token")
+
+
+REDACTION_CASES = [
+    # A shorter secret inside a longer one: the longer is masked whole, no suffix left.
+    pytest.param("x abcdef y", ["bcd", "abcdef"], f"x {MASK} y", id="substring-inside"),
+    pytest.param("x bcd y abcdef", ["abcdef", "bcd"], f"x {MASK} y {MASK}", id="substring-alone"),
+    pytest.param("secret123 secret", ["secret", "secret123"], f"{MASK} {MASK}", id="prefix"),
+    pytest.param(
+        f"Authorization: Bearer {TOKEN}; raw {TOKEN}", [TOKEN, f"Bearer {TOKEN}"],
+        f"Authorization: {MASK}; raw {MASK}", id="bearer-and-its-token",
+    ),
+    # Overlapping, neither inside the other: the longer wins wherever it starts.
+    pytest.param("abcde", ["abc", "bcde"], f"a{MASK}", id="overlap-longer-on-the-right"),
+    pytest.param("abcde", ["abcd", "cde"], f"{MASK}e", id="overlap-longer-on-the-left"),
+    # A shorter secret is still masked where the longer one at its start was refused.
+    pytest.param("abcXYZW", ["ab", "abcX", "cXYZW"], f"{MASK}{MASK}", id="refused-longer"),
+    # Equal lengths: harvest order decides, not the position in the text.
+    pytest.param("abca", ["bca", "abc"], f"a{MASK}", id="same-length-first-harvested"),
+    pytest.param("abca", ["abc", "bca"], f"{MASK}a", id="same-length-other-order"),
+    # One secret overlapping itself: leftmost, non-overlapping, as str.replace reads it.
+    pytest.param("aaaaa", ["aa"], f"{MASK}{MASK}a", id="self-overlap"),
+    pytest.param("xyzw", ["xy", "zw"], f"{MASK}{MASK}", id="adjacent"),
+    # The inserted mask is never matched again, whole, in part or across its edge.
+    pytest.param("tok masked", ["tok", "masked"], f"{MASK} {MASK}", id="mask-word-is-a-secret"),
+    pytest.param("tok ask", ["tok", "ask", "[", "]"], f"{MASK} {MASK}", id="mask-parts"),
+    pytest.param("xtok", ["tok", "x["], f"x{MASK}", id="across-the-mask-edge"),
+    # Nor is the stand-in of the sequential path, whole, in part, inside or across its edge:
+    # these secrets are characters of the token (`\x00`, digits, `\x01`) and occur in the text.
+    pytest.param(
+        "tok \x00 0 \x01", ["tok", "\x00", "0", "\x01"], f"{MASK} {MASK} {MASK} {MASK}",
+        id="stand-in-parts",
+    ),
+    pytest.param("xtok0", ["tok", "x\x00", "\x010"], f"x{MASK}0", id="across-the-stand-in-edge"),
+    pytest.param("0tok0", ["tok", "0"], f"{MASK}{MASK}{MASK}", id="inside-the-stand-in"),
+    pytest.param(
+        "\x000\x01tok\x000\x01", ["tok", "\x000\x01"], f"{MASK}{MASK}{MASK}",
+        id="stand-in-shaped-secret",
+    ),
+    # The end of the text: a slice cut short is not the shorter secret it happens to equal.
+    pytest.param("zzabcde", ["abcdef", "abcde"], f"zz{MASK}", id="cut-short-at-the-end"),
+    pytest.param("ab", ["abcdef", "a", "b"], f"{MASK}{MASK}", id="shorter-than-the-prefix"),
+    # Nothing to mask: empty and duplicate secrets, an empty text, no occurrence.
+    pytest.param("plain text", ["", "absent", "absent"], "plain text", id="no-occurrence"),
+    pytest.param("", ["abc"], "", id="empty-text"),
+    pytest.param("abc", [], "abc", id="no-secrets"),
+]
+
+
+@pytest.mark.parametrize(("text", "secrets", "expected"), REDACTION_CASES)
+def test_redaction_is_ranked_longest_first_on_every_path(
+    text: str, secrets: list[str], expected: str,
+) -> None:
+    assert _reference_redaction(text, secrets) == expected
+    assert _every_path(text, secrets) == dict.fromkeys(
+        PATHS, expected
+    )
+    assert har_sanitize._redact_json({text: [text, 7, None]}, secrets) == {
+        text: [expected, 7, None]  # a key is never masked
+    }
+
+
+@pytest.mark.parametrize(
+    "alphabet", ["xyz ", "[masked]x", "\x00\x0101x"],
+    ids=["overlapping", "mask-characters", "stand-in-characters"],
+)
+def test_redaction_paths_agree_with_the_reference_on_random_overlapping_input(
+    alphabet: str,
+) -> None:
+    rng = random.Random(12)
+    masked = 0
+    for _ in range(3000):
+        secrets = [
+            "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 7)))
+            for _ in range(rng.randint(0, 8))
+        ]
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
+        expected = _reference_redaction(text, secrets)
+        assert _every_path(text, secrets) == dict.fromkeys(
+            PATHS, expected
+        ), (text, secrets)
+        masked += expected != text
+    assert masked > 1000, "the cases mask something"
+
+
+def test_redaction_stand_in_is_a_character_the_text_does_not_hold() -> None:
+    assert har_sanitize._absent_char("plain") == "\x00"
+    assert har_sanitize._absent_char("a\x00b") == "\x01"
+    assert har_sanitize._absent_char("\x00\x01") == "\ue000"
+    held = "\x00\x01\ue000\ue001"
+    assert har_sanitize._absent_char(held) is None  # three candidates, each one scan of the text
+    # A text holding the stand-in candidates is masked like any other.
+    secrets = ["tok", "\x00tok", "\ue000"]
+    assert har_sanitize._redact_text(f"{held} tok \x00tok", secrets) == (
+        f"\x00\x01{MASK}\ue001 {MASK} {MASK}"
+    )
+
+
+def test_redaction_stand_in_token_is_one_the_text_does_not_hold() -> None:
+    # `\x00`, digits, `\x01`: the fewest digits that leave a token free, the lowest free one.
+    assert har_sanitize._absent_token("") == "\x000\x01"
+    assert har_sanitize._absent_token("plain") == "\x000\x01"
+    assert har_sanitize._absent_token("a\x000\x01b\x002\x01") == "\x001\x01"
+    every_digit = "".join(f"\x00{digit}\x01" for digit in range(10))
+    assert har_sanitize._absent_token(every_digit) == "\x0000\x01"
+    assert har_sanitize._absent_token(every_digit + "\x0000\x01\x0002\x01") == "\x0001\x01"
+    # Whatever the text holds, one is free (the counting argument, on a text built against it).
+    rng = random.Random(12)
+    for _ in range(300):
+        text = "".join(rng.choice("\x00\x0101") for _ in range(rng.randint(0, 400)))
+        token = har_sanitize._absent_token(text)
+        assert token not in text and token[0] == "\x00" and token[-1] == "\x01"
+        assert token[1:-1].isascii() and token[1:-1].isdigit()
+
+
+def test_redactor_shared_by_many_texts_gives_what_one_for_each_gives() -> None:
+    # The index is built part-way through (once the texts seen repay it): before and after
+    # it, the same text is masked the same way.
+    secrets = [f"s{index:05d}-{index * 7919:08x}" for index in range(3000)]
+    texts = [f"echo {secret} and {secrets[-1 - index]}" for index, secret in enumerate(secrets)]
+    redactor = har_sanitize._SecretRedactor(secrets)
+    shared = [redactor.redact(text) for text in texts]
+    assert redactor._rank is not None, "the shared redactor came to build its index"
+    assert shared == [f"echo {MASK} and {MASK}"] * len(texts)
+    assert [har_sanitize._redact_text(text, secrets) for text in texts[:50]] == shared[:50]
+
+
+# --- redaction cost (slice 12A) --------------------------------------------------------------
+
+MANY = 37_000
+
+
+def _many_secrets() -> list[str]:
+    rng = random.Random(6)
+    return [f"{rng.getrandbits(128):032x}"[: rng.randint(8, 32)] for _ in range(MANY)]
+
+
+def test_redaction_of_512_kb_by_37_000_secrets_is_a_single_pass() -> None:
+    # Iter6 6A: one str.replace for each secret took 9.3 s here (3.0 s on the machine that
+    # measures 0.16 s now).
+    secrets = _many_secrets()
+    line = " ".join(secrets)
+    text = (line + "\n") * ((512 << 10) // len(line) + 1)
+    assert len(text) >= 512 << 10
+    started = time.perf_counter()
+    redacted = har_sanitize._redact_text(text, secrets)
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0
+    # Every token masked where it stood (one inside a longer one with it), nothing else.
+    assert set(redacted) <= set(MASK + " \n")
+    assert redacted.count("\n") == text.count("\n")
+    # Text holding none of them, and text of their alphabet (prefixes found, no secret).
+    rng = random.Random(7)
+    for alphabet in ("ghijklmnop \n", "0123456789abcdef "):
+        noise = "".join(rng.choice(alphabet) for _ in range(512 << 10))
+        expected = noise
+        for secret in (s for s in secrets if s in noise[: 4 << 10]):  # none: 8 hex at least
+            expected = expected.replace(secret, MASK)
+        started = time.perf_counter()
+        assert har_sanitize._redact_text(noise, secrets) == expected
+        assert time.perf_counter() - started < 1.0
+
+
+def test_redaction_of_json_leaves_prepares_the_secrets_once() -> None:
+    # Sorting 37 000 secrets and replacing each, for each of 37 000 leaves, took minutes.
+    secrets = _many_secrets()
+    value = {"entries": [{"text": f"value {secret} end", "size": 3} for secret in secrets]}
+    started = time.perf_counter()
+    redacted = har_sanitize._redact_json(value, secrets)
+    assert time.perf_counter() - started < 1.5
+    assert redacted == {"entries": [{"text": f"value {MASK} end", "size": 3}] * MANY}
+
+
+HOSTILE_REDACTION = {
+    # A text of one shared prefix against secrets of 1400 lengths: every position is a
+    # candidate for each length, so the indexed path refuses it and the sequential one runs.
+    "prefix-run": ("a" * (512 << 10), ["aaaa" + "a" * extra for extra in range(1400)]),
+    "prefix-run-no-match": (
+        "aaaab" * (100 << 10), ["aaaa" + "c" * extra for extra in range(1, 1400)],
+    ),
+    # Every character is an occurrence of a short secret.
+    "short-everywhere": (
+        "ab" * (128 << 10), ["a", "b", *(f"c{index:06d}" for index in range(900))],
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", list(HOSTILE_REDACTION))
+def test_redaction_cost_is_bounded_on_hostile_secrets(shape: str) -> None:
+    text, secrets = HOSTILE_REDACTION[shape]
+    expected = text
+    for secret in sorted(secrets, key=len, reverse=True):  # no secret here holds a mask character
+        expected = expected.replace(secret, "\x00")
+    started = time.perf_counter()
+    redacted = har_sanitize._redact_text(text, secrets)
+    assert time.perf_counter() - started < 1.0
+    assert redacted == expected.replace("\x00", MASK)
+    assert redacted != text or shape == "prefix-run-no-match"
+
+
+# --- redaction memory (slice 12A round 2) ----------------------------------------------------
+
+DENSE_CHARS = 64 << 10
+DENSE_SECRETS = 20_032
+
+
+def _dense_prefix_run(chars: int = DENSE_CHARS) -> tuple[str, list[str]]:
+    # One prefix under 32 lengths: 32 occurrences start at every character of the text. The
+    # other 20 000 secrets occur nowhere; they are what makes the indexed path the cheaper one.
+    filler = [f"f{index:05d}-{index * 7919:08x}" for index in range(20_000)]
+    return "a" * chars, [*filler, *("a" * length for length in range(4, 36))]
+
+
+def _dense_two_letters() -> tuple[str, list[str]]:
+    # Every string of two letters up to 13 long, and some of 14: about eleven overlapping
+    # occurrences start at every character, the short lengths (under the prefix) among them.
+    rng = random.Random(12)
+    words = (
+        "".join(letters)
+        for length in range(1, 15)
+        for letters in itertools.product("ab", repeat=length)
+    )
+    secrets = list(itertools.islice(words, DENSE_SECRETS))
+    rng.shuffle(secrets)  # harvest order decides between equal lengths
+    return "".join(rng.choice("ab") for _ in range(DENSE_CHARS)), secrets
+
+
+@pytest.mark.parametrize("dense", [_dense_prefix_run, _dense_two_letters])
+def test_indexed_redaction_of_64_kb_of_dense_matches_holds_memory_linear_in_the_text(
+    dense: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gpt-6.2-astra Iter12 12A R1: every occurrence was listed before the ranked choice (2.1
+    # million entries for the prefix run), a MemoryError under RLIMIT_AS 128 MiB.
+    text, secrets = dense()  # type: ignore[operator]
+    assert len(text) == DENSE_CHARS and len(set(secrets)) == DENSE_SECRETS
+    expected = text
+    for secret in sorted(secrets, key=len, reverse=True):  # no secret here holds a mask character
+        expected = expected.replace(secret, "\x00")
+    expected = expected.replace("\x00", MASK)
+    assert expected.count(MASK) > DENSE_CHARS // 40, "dense: masked from end to end"
+
+    redactor = har_sanitize._SecretRedactor(secrets)
+    redactor._build_index()  # the index is the redactor's, not this text's: built untraced
+    tracemalloc.start()
+    try:
+        indexed = redactor._redact_indexed(text, sys.maxsize)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert indexed == expected
+    # Measured 13 MiB for each (214 bytes a character, CPython 3.12); with the list of every
+    # occurrence it was 222 MiB and 102 MiB. A bound per character, whatever the secrets.
+    assert peak < 384 * len(text), f"{peak / len(text):.0f} bytes for each character"
+
+    # The public call takes that path here (the sequential one is not what was measured).
+    def refuse(*_: object) -> str:
+        raise AssertionError("sequential path taken")
+
+    monkeypatch.setattr(har_sanitize._SecretRedactor, "_redact_sequential", refuse)
+    assert har_sanitize._redact_text(text, secrets) == expected
+
+
+CAPPED_CHARS = 512 << 10
+CAPPED_MASKS = 14_980  # the 35-character secret end to end, and the 23 characters left over
+ADDRESS_SPACE = 128 << 20
+
+
+def _capped_expected(text: str, secrets: list[str]) -> str:
+    assert len(text) == CAPPED_CHARS and len(set(secrets)) == DENSE_SECRETS
+    expected = text
+    for secret in sorted(secrets, key=len, reverse=True):  # no secret here holds a mask character
+        expected = expected.replace(secret, "\x00")
+    expected = expected.replace("\x00", MASK)
+    assert expected == MASK * CAPPED_MASKS
+    return expected
+
+
+def test_public_redaction_of_512_kib_of_dense_matches_holds_memory_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gpt-6.2-astra Iter12 12A R3: the heap held one entry for each character of the text
+    # (110 MiB traced for these 512 KiB), a MemoryError under RLIMIT_AS 128 MiB on input the
+    # sequential path masks.
+    text, secrets = _dense_prefix_run(CAPPED_CHARS)
+    expected = _capped_expected(text, secrets)
+    assert len(text) > har_sanitize._MAX_INDEXED_HEADS, "occurrences at more positions than the cap"
+
+    indexed_results: list[str | None] = []
+    indexed_path = har_sanitize._SecretRedactor._redact_indexed
+
+    def spy(redactor: object, text: str, budget: int | None) -> str | None:
+        indexed_results.append(indexed_path(redactor, text, budget))  # type: ignore[arg-type]
+        return indexed_results[-1]
+
+    monkeypatch.setattr(har_sanitize._SecretRedactor, "_redact_indexed", spy)
+    tracemalloc.start()
+    try:
+        started = time.perf_counter()
+        redacted = har_sanitize._redact_text(text, secrets)
+        elapsed = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert redacted == expected
+    # The indexed path was the cheaper one by its costs, and gave the text up at the cap.
+    assert indexed_results == [None]
+    # Measured 11 MiB (the capped heap; CPython 3.12), and the same for 4 MiB of text but its
+    # coverage map. A bound whatever the text, not for each character of it.
+    assert peak < 20 << 20, f"{peak / (1 << 20):.1f} MiB"
+    assert elapsed < 4.0  # under tracemalloc; 0.5 s measured
+
+    # No budget lifts the cap: the sequential path is always there to take the text.
+    assert indexed_path(har_sanitize._SecretRedactor(secrets), text, sys.maxsize) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS is enforced on Linux")
+def test_public_redaction_of_512_kib_of_dense_matches_runs_in_128_mib_of_address_space() -> None:
+    # The same input as the reviewer ran it: a process that may map 128 MiB in all.
+    text, secrets = _dense_prefix_run(CAPPED_CHARS)
+    expected = _capped_expected(text, secrets)
+    code = (
+        "import json, resource, sys\n"
+        "from base_harness.tools import har_sanitize\n"
+        "text, secrets = json.load(sys.stdin)\n"
+        f"resource.setrlimit(resource.RLIMIT_AS, ({ADDRESS_SPACE}, {ADDRESS_SPACE}))\n"
+        "sys.stdout.write(har_sanitize._redact_text(text, secrets))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], input=json.dumps([text, secrets]),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout == expected
+
+
+# --- redaction memory (slice 12A round 5) ----------------------------------------------------
+
+
+def _short_everywhere(chars: int) -> tuple[str, list[str]]:
+    # Every character is an occurrence of a one-character secret. The 900 secrets that occur
+    # nowhere make the indexed path the cheaper one by its costs.
+    return "ab" * (chars // 2), ["a", "b", *(f"c{index:06d}" for index in range(900))]
+
+
+def _short_everywhere_holding_the_stand_ins() -> tuple[str, list[str]]:
+    # The same, after each stand-in character and the first token of the sequential path,
+    # against secrets that are parts of the token it is left with.
+    text, secrets = _short_everywhere(CAPPED_CHARS)
+    return "\x00\x01\ue000 \x0000000\x01 7 " + text, [*secrets, "\x00", "\x01", "0", "7"]
+
+
+def _dense_prefix_run_holding_every_character() -> tuple[str, list[str]]:
+    # The prefix run, then every character from U+E000 up after `\x00` and `\x01`: 1.1 million
+    # distinct characters (a set of them is 100 MiB), none left over to stand in for the mask.
+    filler = [f"f{index:05d}-{index * 7919:08x}" for index in range(1000)]
+    every = "\x00\x01" + "".join(map(chr, range(0xE000, 0x110000)))
+    return "a" * CAPPED_CHARS + every, [*filler, *("a" * size for size in range(4, 36)), "\x00"]
+
+
+# The shape, with how many masks the contract leaves in it and whether the text holds every
+# stand-in character.
+BOUNDED_REDACTION = {
+    "short-everywhere-256-kib": (lambda: _short_everywhere(256 << 10), 256 << 10, False),
+    "short-everywhere-512-kib": (lambda: _short_everywhere(CAPPED_CHARS), CAPPED_CHARS, False),
+    # `\x00`, `\x01`, the seven characters of the token held and the `7`, before the run.
+    "short-everywhere-token": (_short_everywhere_holding_the_stand_ins, CAPPED_CHARS + 10, True),
+    "prefix-run-every-character": (
+        _dense_prefix_run_holding_every_character, CAPPED_MASKS + 1, True,
+    ),
+}
+
+
+@functools.cache
+def _bounded_case(shape: str) -> tuple[str, list[str], str]:
+    """The text and secrets of a shape, with the text as the contract masks it."""
+    dense, masks, token = BOUNDED_REDACTION[shape]
+    text, secrets = dense()
+    assert (har_sanitize._absent_char(text) is None) == token
+    expected = _reference_redaction(text, secrets)
+    assert expected.count(MASK) == masks
+    return text, secrets, expected
+
+
+@pytest.mark.parametrize("shape", list(BOUNDED_REDACTION))
+def test_public_redaction_of_dense_text_is_given_up_to_a_sequential_path_of_bounded_memory(
+    shape: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gpt-6.2-astra Iter12 12A R4. The matches of the short secrets were sorted and the spans
+    # chosen kept, each without a cap: 48.7 MiB traced for 256 KiB of them. And a text holding
+    # every stand-in character had no sequential path to be given up to, so no cap at all.
+    text, secrets, expected = _bounded_case(shape)
+    indexed_results: list[str | None] = []
+    indexed_path = har_sanitize._SecretRedactor._redact_indexed
+
+    def spy(redactor: object, text: str, budget: int | None) -> str | None:
+        indexed_results.append(indexed_path(redactor, text, budget))  # type: ignore[arg-type]
+        return indexed_results[-1]
+
+    monkeypatch.setattr(har_sanitize._SecretRedactor, "_redact_indexed", spy)
+    tracemalloc.start()
+    try:
+        started = time.perf_counter()
+        redacted = har_sanitize._redact_text(text, secrets)
+        elapsed = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert redacted == expected
+    # The indexed path was the cheaper one by its costs, and gave the text up at a cap.
+    assert indexed_results == [None]
+    # Measured 6.3, 6.5, 18.6 and 13.2 MiB (CPython 3.12): the capped matches, then copies of
+    # the text with its stand-ins (seven characters each for a token). With every match kept,
+    # the first two were 48.7 MiB and twice that.
+    assert peak < 24 << 20, f"{peak / (1 << 20):.1f} MiB"
+    assert elapsed < 6.0, f"{elapsed:.2f} s"  # under tracemalloc; 1.1 s measured at most
+
+
+def _redact_in_128_mib_of_address_space(text: str, secrets: list[str]) -> str:
+    """`_redact_text` in a process that may map 128 MiB in all, as the reviewer ran it. The
+    text goes and comes as ASCII JSON: it may hold what the pipe's encoding does not."""
+    code = (
+        "import json, resource, sys\n"
+        "from base_harness.tools import har_sanitize\n"
+        "text, secrets = json.loads(sys.stdin.read())\n"
+        f"resource.setrlimit(resource.RLIMIT_AS, ({ADDRESS_SPACE}, {ADDRESS_SPACE}))\n"
+        "json.dump(har_sanitize._redact_text(text, secrets), sys.stdout)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], input=json.dumps([text, secrets]),
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS is enforced on Linux")
+@pytest.mark.parametrize("shape", list(BOUNDED_REDACTION))
+def test_public_redaction_of_dense_text_runs_in_128_mib_of_address_space(shape: str) -> None:
+    text, secrets, expected = _bounded_case(shape)
+    assert _redact_in_128_mib_of_address_space(text, secrets) == expected
+
+
+# --- CRLF framing of raw traffic (slice 12A) -------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key"])
+@pytest.mark.parametrize("harvested", [False, True])
+def test_masked_credential_header_line_keeps_its_crlf(name: str, harvested: bool) -> None:
+    value = f"sid={TOKEN}" if name == "Cookie" else f"Bearer {TOKEN}"
+    traffic = (
+        f"GET /x HTTP/1.1\r\nHost: 127.0.0.1:9\r\n{name}: {value}\r\nAccept: */*\r\n\r\n"
+        f"HTTP/1.1 200 OK\r\nSet-Cookie: srv={TOKEN}; Path=/\r\nContent-Length: 2\r\n\r\nok"
+    )
+    secrets = har_sanitize._artifact_secrets(None, traffic) if harvested else []
+    assert (TOKEN in secrets) is harvested
+    # Byte for byte: only the credential values changed, every line still ends in CRLF.
+    assert har_sanitize._redact_traffic(traffic, secrets) == (
+        f"GET /x HTTP/1.1\r\nHost: 127.0.0.1:9\r\n{name}: {MASK}\r\nAccept: */*\r\n\r\n"
+        f"HTTP/1.1 200 OK\r\nSet-Cookie: srv={MASK}; Path=/\r\nContent-Length: 2\r\n\r\nok"
+    )
+
+
+@pytest.mark.parametrize(("traffic", "expected"), [
+    # LF-only traffic stays LF-only.
+    ("Cookie: sid=abc\nHost: x\n", f"Cookie: {MASK}\nHost: x\n"),
+    # Truncated traffic: a line with no end, and one cut after its CR.
+    ("Cookie: sid=abc", f"Cookie: {MASK}"),
+    ("Cookie: sid=abc\r", f"Cookie: {MASK}\r"),
+    # A CR that ends no line is part of the value: what follows it is masked with it.
+    (
+        "Authorization: Bearer a\rhidden-credential\r\nHost: x\r\n",
+        f"Authorization: {MASK}\r\nHost: x\r\n",
+    ),
+    ("Authorization: a\r\r\nHost: x\r\n", f"Authorization: {MASK}\r\nHost: x\r\n"),
+    # Not a credential header: untouched, CR included.
+    ("X-Trace: abc\r\nAccept: */*\r\n", "X-Trace: abc\r\nAccept: */*\r\n"),
+], ids=["lf", "no-line-end", "cut-after-cr", "bare-cr", "cr-cr-lf", "other-header"])
+def test_credential_header_value_runs_to_the_end_of_its_line(traffic: str, expected: str) -> None:
+    assert har_sanitize._redact_traffic(traffic, []) == expected
+
+
+def test_credential_header_line_mask_is_linear_on_a_64_kb_cr_run() -> None:
+    traffic = "Authorization: a" + "\r" * (64 << 10) + "b\r\nHost: x\r\n"
+    started = time.perf_counter()
+    redacted = har_sanitize._redact_traffic(traffic, [])
+    assert time.perf_counter() - started < 0.5
+    assert redacted == f"Authorization: {MASK}\r\nHost: x\r\n"
+
+
+# --- a header line ends at its own line end (slice 12A round 2) ------------------------------
+
+EMPTY_VALUE_NAMES = ["Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key", "Set-Cookie"]
+
+
+@pytest.mark.parametrize("name", EMPTY_VALUE_NAMES)
+@pytest.mark.parametrize("line_end", ["\r\n", "\n"], ids=["crlf", "lf"])
+def test_empty_credential_header_does_not_take_the_next_line(name: str, line_end: str) -> None:
+    # gpt-6.2-astra Iter12 12A R1: `\s*` after the colon ran over the line end, so the next
+    # line was the value: harvested (and masked wherever it stood) and masked in place.
+    after = f"X-Public: keepme=public-{TOKEN}{line_end}{line_end}body keepme=public-{TOKEN}"
+    traffic = f"{name}:{line_end}{after}"
+    assert har_sanitize._header_text_secrets(traffic) == []
+    assert har_sanitize._artifact_secrets(None, traffic) == []
+    redacted = har_sanitize._redact_traffic(traffic, har_sanitize._artifact_secrets(None, traffic))
+    # Set-Cookie has no cookie pair to mask; the fixed credential headers are masked whole,
+    # an empty value too. Either way the line end and everything after it is as it was.
+    head = f"{name}:" if name == "Set-Cookie" else f"{name}:{MASK}"
+    assert redacted == f"{head}{line_end}{after}"
+
+
+@pytest.mark.parametrize("name", EMPTY_VALUE_NAMES)
+@pytest.mark.parametrize("gap", ["", " ", " \t "], ids=["none", "space", "spaces-and-tabs"])
+def test_spaces_and_tabs_around_the_header_colon_are_still_read(name: str, gap: str) -> None:
+    # The paired case: the value on the header's own line is harvested and masked as before.
+    after = "X-Public: keepme\r\n\r\nbody"
+    traffic = f"{name}{gap}:{gap}sid={TOKEN}\r\n{after}"
+    secrets = har_sanitize._artifact_secrets(None, traffic)
+    assert TOKEN in secrets or f"sid={TOKEN}" in secrets
+    assert "keepme" not in "".join(secrets)
+    masked = f"sid={MASK}" if name == "Set-Cookie" else MASK
+    assert har_sanitize._redact_traffic(traffic, []) == f"{name}{gap}:{gap}{masked}\r\n{after}"
+    assert har_sanitize._redact_traffic(traffic, secrets) == (
+        f"{name}{gap}:{gap}{masked}\r\n{after}"
+    )
+
+
+# --- cost of one long credential header line (slice 12A round 3) -----------------------------
+
+LONG_LINE = 512 << 10
+
+
+@pytest.mark.parametrize("name", ["Authorization", "Proxy-Authorization", "Cookie", "X-Api-Key"])
+@pytest.mark.parametrize("fill", [" ", "\t", "\r"], ids=["spaces", "tabs", "cr"])
+def test_masking_a_512_kib_credential_header_line_holds_memory_bounded(
+    name: str, fill: str,
+) -> None:
+    # gpt-6.2-astra Iter12 12A R2: the value was a repeated group, and `re` saves a state for
+    # each repetition: 77 MiB for 512 KiB of trailing spaces on a harvested Cookie line, a
+    # MemoryError under RLIMIT_AS 128 MiB. A CR run cost the same.
+    value = {"Cookie": f"sid={TOKEN}", "X-Api-Key": TOKEN}.get(name, f"Bearer {TOKEN}")
+    after = "Host: 127.0.0.1:9\r\nSet-Cookie: srv=public\r\n\r\nbody"
+    traffic = f"GET /x HTTP/1.1\r\n{name}: {value}{fill * LONG_LINE}\r\n{after}"
+    secrets = har_sanitize._artifact_secrets(None, traffic)
+    assert TOKEN in secrets
+    tracemalloc.start()
+    try:
+        started = time.perf_counter()
+        redacted = har_sanitize._redact_traffic(traffic, secrets)
+        elapsed = time.perf_counter() - started
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    # The whole value is masked, the run with it; the CR that ends the line is kept.
+    assert redacted == (
+        f"GET /x HTTP/1.1\r\n{name}: {MASK}\r\n"
+        f"Host: 127.0.0.1:9\r\nSet-Cookie: srv={MASK}\r\n\r\nbody"
+    )
+    # Measured 2.0 bytes for each character (the copies of the text and the coverage map of
+    # the redactor), CPython 3.12; the repeated group took 150.
+    assert peak < 16 * len(traffic), f"{peak / len(traffic):.1f} bytes for each character"
+    assert elapsed < 2.0  # under tracemalloc; 0.02 s measured
+
+
+@pytest.mark.parametrize("name", EMPTY_VALUE_NAMES)
+@pytest.mark.parametrize("fill", [" ", "\t", " \t"], ids=["spaces", "tabs", "mixed"])
+def test_whitespace_only_credential_header_value_is_read_in_linear_time(
+    name: str, fill: str,
+) -> None:
+    # gpt-6.2-astra Iter12 12A R2: `[ \t]*` after the colon and the Set-Cookie name class both
+    # matched the run, so every split of it was tried: 6.3 s to harvest and 11.6 s to mask
+    # 64 KiB of spaces, four times as long per doubling. Milliseconds when linear.
+    run = fill * (SIZE // len(fill))
+    after = "X-Public: keepme=public\r\n\r\nbody"
+    traffic = f"{name}: {run}\r\n{after}"
+    started = time.perf_counter()
+    found = har_sanitize._header_text_secrets(traffic)
+    redacted = har_sanitize._redact_traffic(traffic, found)
+    assert time.perf_counter() - started < 0.5
+    assert found == []
+    # Set-Cookie has no cookie pair to mask. A fixed credential header is masked whole: its
+    # value starts after the spaces and tabs that follow the colon, so here it is empty.
+    head = f"{name}: {run}" if name == "Set-Cookie" else f"{name}: {run}{MASK}"
+    assert redacted == f"{head}\r\n{after}"
+
+
+@pytest.mark.parametrize(("line", "masked", "secret"), [
+    # The pair after a 64 KiB gap is still the cookie pair of the line.
+    (
+        f"Set-Cookie:{' ' * SIZE}sid={TOKEN}; Path=/",
+        f"Set-Cookie:{' ' * SIZE}sid={MASK}; Path=/",
+        TOKEN,
+    ),
+    # A name of spaces alone is a name, as it was; no name at all is no pair, as it was.
+    (f"Set-Cookie:  ={TOKEN}; Path=/", f"Set-Cookie:  ={MASK}; Path=/", TOKEN),
+    (f"Set-Cookie:={TOKEN}; Path=/", f"Set-Cookie:={TOKEN}; Path=/", None),
+    # No `=` before the first `;`: no cookie pair.
+    (f"Set-Cookie: {' ' * SIZE}; sid={TOKEN}", f"Set-Cookie: {' ' * SIZE}; sid={TOKEN}", None),
+], ids=["wide-gap", "blank-name", "no-name", "no-pair"])
+def test_set_cookie_pair_is_read_the_same_after_any_gap(
+    line: str, masked: str, secret: str | None,
+) -> None:
+    traffic = f"HTTP/1.1 200 OK\r\n{line}\r\nContent-Length: 2\r\n\r\nok"
+    started = time.perf_counter()
+    found = har_sanitize._header_text_secrets(traffic)
+    redacted = har_sanitize._redact_traffic(traffic, [])
+    assert time.perf_counter() - started < 0.5
+    assert found == ([] if secret is None else [secret])
+    assert redacted == f"HTTP/1.1 200 OK\r\n{masked}\r\nContent-Length: 2\r\n\r\nok"
+
+
+def test_mixed_long_and_short_matches_never_exceed_chosen_span_cap() -> None:
+    # gpt-6.2-astra Iter12 12A R5: 65,536 long matches followed by 65,536 short matches used to
+    # append all 131,072 chosen spans before checking len(chosen) > _MAX_INDEXED_HEADS.
+    cap = har_sanitize._MAX_INDEXED_HEADS
+    text = ("abcd" * cap) + ("x" * cap)
+    secrets = ["abcd", "x"]
+    redactor = har_sanitize._SecretRedactor(secrets)
+    redactor._build_index()
+    # Must bail out as soon as chosen would exceed cap (returning None for sequential fallback).
+    assert redactor._redact_indexed(text, 10**18) is None
+    # Public redactor falls back cleanly and masks every occurrence.
+    assert har_sanitize._redact_text(text, secrets) == MASK * (2 * cap)

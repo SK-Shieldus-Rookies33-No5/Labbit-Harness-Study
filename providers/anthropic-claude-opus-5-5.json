@@ -1,0 +1,19 @@
+{
+  "schema_version": "provider-1",
+  "api_format": "anthropic",
+  "base_url": "https://api.anthropic.com/v1",
+  "model": "claude-opus-5-5",
+  "api_key_env": "ANTHROPIC_API_KEY",
+  "timeout_s": 900,
+  "context_window_tokens": 1000000,
+  "context_output_reserve_tokens": 32768,
+  "max_output_tokens": 32000,
+  "reasoning": {
+    "effort": "medium"
+  },
+  "max_retries": 5,
+  "retry_backoff_base_s": 5.0,
+  "retry_backoff_max_s": 60.0,
+  "supports_tool_choice_none": true,
+  "prompt_cache_ttl": "1h"
+}

@@ -11,7 +11,8 @@
 - 산출물 비밀 수집의 단일 진입점(`_artifact_secrets`): 정상 섹션의 자격 헤더·쿠키, 떨어뜨린 항목,
   형식이 깨진 섹션·항목·컨테이너, 원시 트래픽 헤더 줄. Digest 자격은 자체 문법으로 읽는다
   (`_digest_params`).
-- 산출물 정리(`_sanitize_har`)와 치환(`_redact_text`, `_redact_json`, `_redact_traffic`).
+- 산출물 정리(`_sanitize_har`)와 치환(`_redact_text`, `_redact_json`, `_redact_traffic`). 치환은
+  비밀 목록을 한 번 준비해 텍스트를 한 번 훑는다(`_SecretRedactor`).
 
 경계: 이 모듈은 `base_harness.tools.builtin`을 가져오지 않는다(순환 금지, 잎 모듈). 이름은
 `sqlmap.py`에서 옮겨 올 때 그대로 두었고(밑줄 접두사 포함), 모듈 밖에서 쓰는 이름은 `__all__`에
@@ -22,9 +23,12 @@
 from __future__ import annotations
 
 import base64
+import heapq
+import itertools
 import json
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
@@ -364,15 +368,35 @@ def _embedded_json(text: str) -> Any:
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
+# The colon of a credential header line of raw HTTP text with the spaces and tabs around it,
+# and nothing else: `\s` also matches CR and LF, so an empty `Cookie:\r\n` took the line after
+# it for its value, which was then harvested and masked (gpt-6.2-astra Iter12 12A R1). A header
+# line never reaches past its own line end here, as in `_HEADER_LINE`.
+#
+# `_HEADER_COLON` ends in a run of spaces and tabs, so what follows it in a pattern must either
+# never start on a space or tab or never fail: otherwise the two share that run and every split
+# of it is tried (quadratic). A pattern whose next part takes spaces and tabs itself uses
+# `_HEADER_NAME_END`, which stops at the colon, and reads the same lines.
+_HEADER_NAME_END = r"[ \t]*:"
+_HEADER_COLON = rf"{_HEADER_NAME_END}[ \t]*"
+# The value is everything after the colon; `_header_text_secrets` strips it.
+_SECRET_HEADER_VALUE = re.compile(
+    rf"(?im)^(authorization|proxy-authorization|cookie|x-api-key){_HEADER_NAME_END}(.+)$"
+)
+# The start of a Set-Cookie line up to the `=` of its cookie pair. The cookie name class holds
+# the space and the tab, so it takes the ones after the colon too: `[ \t]*` before it retried
+# the name at every character of a whitespace-only value (6.3 s on 64 KB, four times as long
+# per doubling, gpt-6.2-astra Iter12 12A R2).
+_SET_COOKIE_NAME = rf"set-cookie{_HEADER_NAME_END}[^=;\r\n]+"
+_SET_COOKIE_VALUE = re.compile(rf"(?im)^{_SET_COOKIE_NAME}=([^;\r\n]*)")
+
+
 def _header_text_secrets(text: str) -> list[str]:
     """Credential header and Set-Cookie values on the header lines of raw HTTP text."""
     found: list[str] = []
-    for match in re.finditer(
-        r"(?im)^(authorization|proxy-authorization|cookie|x-api-key)\s*:\s*(.+)$",
-        text,
-    ):
+    for match in _SECRET_HEADER_VALUE.finditer(text):
         found.extend(_credential_parts(match.group(1), match.group(2).strip()))
-    for match in re.finditer(r"(?im)^set-cookie\s*:\s*[^=;\r\n]+=([^;\r\n]*)", text):
+    for match in _SET_COOKIE_VALUE.finditer(text):
         if match.group(1):
             found.append(match.group(1))
     return found
@@ -1277,33 +1301,315 @@ def _dict_section(section: dict[str, Any], key: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------
 # Artifact redaction
 #
-# Plain substring replacement of the harvested secrets by `_MASK`, over text, a JSON value's
-# string leaves (never its keys) and raw traffic (whose credential header lines are masked
-# whole as well, whatever was harvested).
+# Substring replacement of the harvested secrets by `_MASK`, over text, a JSON value's string
+# leaves (never its keys) and raw traffic (whose credential header lines are masked whole as
+# well, whatever was harvested).
+#
+# The contract of one replacement (`_SecretRedactor.redact`), which both of its paths implement:
+# the distinct non-empty secrets are ranked longest first (equal lengths in harvest order); each
+# in turn masks its occurrences, left to right and non-overlapping, in the text no earlier
+# secret has masked. So a token inside its own "Bearer <token>" value never splits that value,
+# and an inserted mask is never matched again: a harvested "masked" or "ask" cannot turn
+# `[masked]` into `[[masked]]`, and no secret matches across a mask's edge.
 # ---------------------------------------------------------------------------------------------
+
+# Long secrets are indexed by their first _PREFIX characters; shorter ones by their own length.
+_PREFIX = 4
+# Rough costs of the two paths in one unit (about a quarter of a nanosecond: one character of
+# a `str.replace` scan, measured on CPython 3.12). They only steer the choice between the
+# paths, never the result.
+_COST_REPLACE_CALL = 100  # one `str.replace` call, whatever the text
+_COST_POSITION = 400  # one slice and dict lookup of the index scan
+_COST_CHECK = 400  # one candidate slice and lookup, plus four units per character of it
+_COST_INDEX_SECRET = 4000  # indexing one secret, once for each redactor
+# The most entries the indexed path holds of each thing it collects for one text (the positions
+# a long secret occurs at, the matches of one short length, the spans chosen) before it leaves
+# the text to the sequential path. A heap entry is some 170 bytes, so the heap stays near
+# 11 MiB whatever the text (one entry for each character of 512 KiB was 110 MiB); a short
+# match or a chosen span is some 110 bytes (48.7 MiB for 256 KiB of one-character matches).
+_MAX_INDEXED_HEADS = 1 << 16
+# The stand-in of the sequential path when the text holds every character of `_absent_char`:
+# these two around decimal digits (`_absent_token`).
+_TOKEN_OPEN, _TOKEN_CLOSE = "\x00", "\x01"
+
+
+def _absent_char(text: str) -> str | None:
+    """A character the text does not hold, or None when it holds every candidate: a stand-in
+    for the mask that no secret occurring in the text can match. A control character first,
+    which keeps an ASCII text ASCII while it is scanned. Three candidates, each one scan of
+    the text: looking further took a set of the text's characters, 100 MiB for a text holding
+    every one of them, and `_absent_token` serves whatever text is left."""
+    for candidate in ("\x00", "\x01", "\ue000"):
+        if candidate not in text:
+            return candidate
+    return None
+
+
+def _absent_token(text: str) -> str:
+    """A token the text does not hold, whatever it holds: `_TOKEN_OPEN`, decimal digits,
+    `_TOKEN_CLOSE`. No text holds them all: the tokens of one width do not overlap in it, so
+    it holds fewer than its length over that width, and the width is taken to give more.
+
+    The two ends differ and neither is a digit, so no end of the token is also its start:
+    where it is written into a text that did not hold it, it occurs there and nowhere else.
+    One scan of the text and a byte for each token of that width (ten for each character of
+    the text at most), so a megabyte of text is seven characters of token."""
+    digits = 1
+    while 10 ** digits * (digits + 2) <= len(text):
+        digits += 1
+    held = bytearray(10 ** digits)
+    pattern = rf"{_TOKEN_OPEN}([0-9]{{{digits}}}){_TOKEN_CLOSE}"
+    for match in re.finditer(pattern, text):
+        held[int(match[1])] = 1
+    return f"{_TOKEN_OPEN}{held.index(0):0{digits}d}{_TOKEN_CLOSE}"
+
+
+class _SecretRedactor:
+    """The harvested secrets, prepared once to mask any number of texts (`redact`).
+
+    Two paths, one result (the contract above; tests/test_har_sanitize.py compares both with
+    a reference on random overlapping input):
+
+    * sequential: one `str.replace` for each secret, as before. Its cost is secrets x text
+      (9.3 s for 37 000 secrets over 512 KB, Mythos 5.2 Iter6 6A), so it is taken only when
+      that product is small or the indexed scan would cost more.
+    * indexed: one scan of the text against a prefix index, then the ranked choice among the
+      occurrences, each found by a candidate check of a length indexed under a prefix found.
+      Linear in the text when few secrets share a prefix; text made of a shared prefix against
+      secrets of many lengths (`aaaa`, `aaaaa`, ...) is costed before any check is made and
+      left to the sequential path, so hostile input costs what it did plus one scan of the
+      text. Its memory is a few objects for each character of the text, whatever the secrets:
+      the occurrences are read in rank order, one at a time for each position, and never all
+      held (a list of them was 2.1 million entries for 64 KB of `a` and 32 such lengths, a
+      MemoryError under 128 MiB where the sequential path ran; gpt-6.2-astra Iter12 12A R1).
+      The positions an occurrence starts at are capped as well (`_MAX_INDEXED_HEADS`), and so
+      are the matches of each short length and the spans chosen: past a cap the text is left
+      to the sequential path, whose memory is the text alone (one heap entry for each
+      character of 512 KiB of `a` was the same MemoryError, R3; the short matches of 256 KiB
+      of `ab` were 48.7 MiB, R4). That path is always there to take it: a text holding every
+      stand-in character is given a token it does not hold (`_absent_token`), so no text is
+      masked without the caps (R4).
+
+    The index is built once the texts seen would have repaid it, so a redactor made for one
+    short text (`_redact_text` of a URL) never builds it and one shared by many leaves
+    (`_redact_json`) builds it once."""
+
+    __slots__ = ("_forgone", "_long", "_ordered", "_passes", "_rank", "_short")
+
+    def __init__(self, secrets: list[str]) -> None:
+        # Longest first: a token that is also part of its own "Bearer <token>" header value
+        # must not be masked first, which would leave the longer value unmatched around the mask.
+        self._ordered = sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True)
+        # The lengths under _PREFIX, read off the short end: each is a scan of its own.
+        short: set[int] = set()
+        for secret in reversed(self._ordered):
+            if len(secret) >= _PREFIX:
+                break
+            short.add(len(secret))
+        self._short = tuple(sorted(short))
+        # Scans of the text the indexed path makes: one for each short length, one for the rest.
+        self._passes = len(short) + bool(self._ordered and len(self._ordered[0]) >= _PREFIX)
+        self._rank: dict[str, int] | None = None  # None until the index is built
+        self._long: dict[str, tuple[int, tuple[int, ...]]] = {}
+        self._forgone = 0  # what the index would have saved on the texts seen without it
+
+    def _build_index(self) -> None:
+        self._rank = {secret: rank for rank, secret in enumerate(self._ordered)}
+        lengths: dict[str, dict[int, None]] = {}
+        for secret in self._ordered:
+            if len(secret) >= _PREFIX:
+                lengths.setdefault(secret[:_PREFIX], {})[len(secret)] = None
+        self._long = {
+            prefix: (sum(_COST_CHECK + 4 * size for size in sizes), tuple(sizes))
+            for prefix, sizes in lengths.items()
+        }
+
+    def redact(self, text: str) -> str:
+        """The text with every secret masked (the contract above)."""
+        ordered = self._ordered
+        if not text or not ordered:
+            return text
+        sentinel = _absent_char(text) or _absent_token(text)
+        # What the candidate checks of the indexed path may cost before it is the slower one.
+        budget = (
+            len(ordered) * (_COST_REPLACE_CALL + len(text))
+            - _COST_POSITION * len(text) * self._passes
+        )
+        if budget <= 0:
+            return self._redact_sequential(text, sentinel)
+        if self._rank is None:
+            self._forgone += budget
+            if self._forgone <= _COST_INDEX_SECRET * len(ordered):
+                return self._redact_sequential(text, sentinel)
+        redacted = self._redact_indexed(text, budget)
+        return self._redact_sequential(text, sentinel) if redacted is None else redacted
+
+    def _redact_sequential(self, text: str, sentinel: str) -> str:
+        """One replacement for each secret, by a stand-in the text does not hold: a secret
+        holding it occurs nowhere, and no other can match it or across it.
+
+        That is the whole of it for a stand-in of one character (`_absent_char`). A token
+        (`_absent_token`) is not held by the text either, but a secret can be a part of it,
+        or end where it starts, or start where it ends, and would then match a stand-in
+        already written: `0` inside `\\x000\\x01`, `x\\x00` across its start. Such a secret holds
+        an end of the token or lies within it, and is replaced in each stretch between the
+        stand-ins instead of in the text as a whole (one pass over the stretches for each
+        such secret that the text holds)."""
+        if len(sentinel) == 1:
+            for secret in self._ordered:
+                if sentinel not in secret:
+                    text = text.replace(secret, sentinel)
+            return text.replace(sentinel, _MASK)
+        first, last = sentinel[0], sentinel[-1]
+        for secret in self._ordered:
+            if sentinel in secret:
+                continue
+            if first not in secret and last not in secret and secret not in sentinel:
+                text = text.replace(secret, sentinel)
+            elif secret in text:
+                text = sentinel.join(
+                    [stretch.replace(secret, sentinel) for stretch in text.split(sentinel)]
+                )
+        return text.replace(sentinel, _MASK)
+
+    def _redact_indexed(self, text: str, budget: int) -> str | None:
+        """One scan of the text against the index, or None when the candidate checks would
+        cost more than `budget` or the text has more than `_MAX_INDEXED_HEADS` of the
+        positions an occurrence starts at, of the matches of one short length or of the spans
+        chosen. The caller then takes the sequential path, which no text is without."""
+        if self._rank is None:
+            self._build_index()
+        rank, size = self._rank, len(text)
+        assert rank is not None
+        find = self._long.get
+
+        def hits() -> Iterator[tuple[int, tuple[int, tuple[int, ...]]]]:
+            """Where a known prefix starts, with its index entry. Scanned again for each
+            reading and never listed: a list was 92 bytes for each character of the text."""
+            return (
+                (start, entry)
+                for start in range(size - _PREFIX + 1)
+                if (entry := find(text[start:start + _PREFIX]))
+            )
+
+        if sum(entry[0] for _, entry in hits()) > budget:
+            return None
+
+        def occurrence(
+            start: int, lengths: tuple[int, ...], index: int,
+        ) -> tuple[int, int, int, int, tuple[int, ...]] | None:
+            """(rank, start, end) of the first secret at `start` among `lengths[index:]`, with
+            where to go on from. The lengths run longest first, so these come in rank order."""
+            for following in range(index, len(lengths)):
+                end = start + lengths[following]
+                if end <= size and (place := rank.get(text[start:end])) is not None:
+                    return place, start, end, following + 1, lengths
+            return None
+
+        # The ranked choice: an occurrence stands unless it overlaps one already chosen. Those
+        # are disjoint and none is shorter than it, so one that overlaps it covers an end of it.
+        covered = bytearray(size)
+        chosen: list[tuple[int, int]] = []
+        # The long secrets, in rank order over the whole text: a heap of the best occurrence
+        # not yet read at each position, so at most one entry for each character (all the
+        # occurrences at once are positions x lengths). A position already covered is done
+        # with: whatever else starts there is covered at its start too.
+        found = (
+            head for start, (_, lengths) in hits()
+            if (head := occurrence(start, lengths, 0)) is not None
+        )
+        heads = list(itertools.islice(found, _MAX_INDEXED_HEADS + 1))
+        if len(heads) > _MAX_INDEXED_HEADS:
+            return None
+        heapq.heapify(heads)
+        while heads:
+            _, start, end, index, lengths = heads[0]
+            if not covered[start]:
+                if not covered[end - 1]:
+                    covered[start:end] = b"\x01" * (end - start)
+                    chosen.append((start, end))  # no more of these than heads: under the cap
+                elif (head := occurrence(start, lengths, index)) is not None:
+                    heapq.heapreplace(heads, head)
+                    continue
+            heapq.heappop(heads)
+        del heads
+        # The short ones rank after every long one, and a shorter length after a longer: one
+        # scan for each length, its occurrences (one for each position at most) in rank order.
+        # Each scan is read up to the cap and no further, and dropped before the next one.
+        for length in reversed(self._short):
+            matches = list(itertools.islice(
+                (
+                    (place, start)
+                    for start in range(size - length + 1)
+                    if not covered[start]
+                    and (place := rank.get(text[start:start + length])) is not None
+                ),
+                _MAX_INDEXED_HEADS + 1,
+            ))
+            if len(matches) > _MAX_INDEXED_HEADS:
+                return None
+            matches.sort()
+            for _, start in matches:
+                if not (covered[start] or covered[start + length - 1]):
+                    if len(chosen) >= _MAX_INDEXED_HEADS:
+                        return None
+                    covered[start:start + length] = b"\x01" * length
+                    chosen.append((start, start + length))
+            del matches
+        if not chosen:
+            return text
+        chosen.sort()
+        pieces: list[str] = []
+        position = 0
+        for start, end in chosen:
+            pieces.append(text[position:start])
+            position = end
+        pieces.append(text[position:])
+        return _MASK.join(pieces)
 
 
 def _redact_text(text: str, secrets: list[str]) -> str:
-    # Longest first: a token that is also part of its own "Bearer <token>" header value must
-    # not be masked first, which would leave the longer value unmatched around the mask.
-    for secret in sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True):
-        text = text.replace(secret, _MASK)
-    return text
+    return _SecretRedactor(secrets).redact(text)
 
 
 def _redact_json(value: Any, secrets: list[str]) -> Any:
+    # One redactor for every leaf: sorting and indexing the secrets once for each string leaf
+    # made the cost leaves x secrets.
+    return _redact_json_leaves(value, _SecretRedactor(secrets))
+
+
+def _redact_json_leaves(value: Any, redactor: _SecretRedactor) -> Any:
     if isinstance(value, dict):
-        return {key: _redact_json(item, secrets) for key, item in value.items()}
+        return {key: _redact_json_leaves(item, redactor) for key, item in value.items()}
     if isinstance(value, list):
-        return [_redact_json(item, secrets) for item in value]
+        return [_redact_json_leaves(item, redactor) for item in value]
     if isinstance(value, str):
-        return _redact_text(value, secrets)
+        return redactor.redact(value)
     return value
+
+
+# The value of a credential header line of raw traffic, to the end of its line. A CR that ends
+# the line (before its LF, or as the last character of truncated traffic) is not part of it, so
+# masking the value keeps the CRLF framing of HTTP/1.1 (Mythos 5.2 Iter11 11A: `.*` took the CR
+# with the value and wrote `Header: [masked]\n`). Any other CR is, as before.
+#
+# One lazy repeat of a single character class, which never fails (the lookahead holds at the
+# line end at the latest): linear in time and constant in memory. As a repeated group
+# (`(?:[^\r\n]|\r(?!\n|\Z))*`) it read the same value, but `re` keeps a saved state for every
+# repetition of a group: 77 MiB for a Cookie line with 512 KiB of trailing spaces, a
+# MemoryError under RLIMIT_AS 128 MiB (gpt-6.2-astra Iter12 12A R2).
+_LINE_VALUE = r"[^\n]*?(?=\r?(?:\n|\Z))"
+_SECRET_HEADER_LINES = [
+    re.compile(rf"(?im)^({re.escape(name)}{_HEADER_COLON}){_LINE_VALUE}")
+    for name in sorted(_SECRET_HEADERS)
+]
+# The cookie value of a Set-Cookie line; its name and the rest of the line are written back.
+_SET_COOKIE_LINE = re.compile(rf"(?im)^({_SET_COOKIE_NAME})=([^;\r\n]*)(.*)$")
 
 
 def _redact_traffic(text: str, secrets: list[str]) -> str:
     text = _redact_text(text, secrets)
-    for name in _SECRET_HEADERS:
-        text = re.sub(rf"(?im)^({re.escape(name)}\s*:\s*).*$", rf"\1{_MASK}", text)
-    text = re.sub(r"(?im)^(set-cookie\s*:\s*[^=;\r\n]+)=([^;\r\n]*)(.*)$", rf"\1={_MASK}\3", text)
-    return text
+    for line in _SECRET_HEADER_LINES:
+        text = line.sub(rf"\g<1>{_MASK}", text)
+    # The rest of a Set-Cookie line is written back as it was, its CR included.
+    return _SET_COOKIE_LINE.sub(rf"\g<1>={_MASK}\g<3>", text)

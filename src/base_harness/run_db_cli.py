@@ -216,6 +216,18 @@ def _integer(low, high):
     return parse
 
 
+def _one_line(text):
+    """Text for a single stderr line: every non-printable character as a backslash escape.
+
+    A path is outside input (a directory name may hold a newline, an escape sequence or bytes
+    that are not UTF-8), and a refusal must stay one `run-db:` line. Printable text is unchanged.
+    """
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii")
+        for ch in str(text)
+    )
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "review":
@@ -240,6 +252,14 @@ def main(argv=None):
         command = commands.add_parser(name, help=help_text)
         if name == "model-exchanges":
             command.add_argument("run_dir", type=Path)
+            command.add_argument(
+                "--closed",
+                action="store_true",
+                help=(
+                    "read a finished run's archive without creating SQLite sidecars "
+                    "(read-only copies work; pending -wal/-journal writes are refused)"
+                ),
+            )
             continue
         command.add_argument("database", type=Path, help="standalone public run database")
         if name == "capture-graph-review":
@@ -273,11 +293,34 @@ def main(argv=None):
             parser.exit(1, "run-db: revision_unreadable\n")
         return 0
     if args.command == "model-exchanges":
-        from base_harness.model.exchanges import read_exchanges
+        from base_harness.model.exchanges import (
+            ExchangeArchiveNotClosedError,
+            ExchangeSchemaError,
+            read_exchanges,
+        )
 
+        # Without --closed the command is unchanged: the same exceptions become its single
+        # message and anything else propagates as before. A closed archive is outside input, so
+        # --closed also turns a RuntimeError (symlink loop, JSON nested past the recursion
+        # limit) into that one line.
+        unreadable = (sqlite3.Error, OSError, ValueError, KeyError, TypeError)
+        if args.closed:
+            unreadable += (RuntimeError,)
         try:
-            print(json.dumps({"attempts": read_exchanges(args.run_dir)}, allow_nan=False))
-        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+            attempts = read_exchanges(args.run_dir, closed_archive=args.closed)
+            print(json.dumps({"attempts": attempts}, allow_nan=False))
+        except unreadable as error:
+            if args.closed and isinstance(error, ExchangeArchiveNotClosedError):
+                # The sidecar is named because it may lie next to the file a symlink leads to,
+                # not under the run directory the operator passed.
+                parser.exit(
+                    1,
+                    "run-db: exchange archive is not closed: "
+                    f"{_one_line(error.sidecar)} holds pending writes"
+                    " (omit --closed to read a run in progress)\n",
+                )
+            if args.closed and isinstance(error, ExchangeSchemaError):
+                parser.exit(1, "run-db: unsupported private model exchange schema\n")
             parser.exit(1, "run-db: cannot read private model exchange records\n")
         return 0
     try:
