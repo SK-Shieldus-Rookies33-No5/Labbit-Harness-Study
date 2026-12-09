@@ -151,7 +151,7 @@ _CLI_EXPERIMENTS_DIR = "experiments"
 _CLI_SCAN_ENTRY_LIMIT = 2048
 _CLI_RUN_LIMIT = 1000
 _EFFECTIVE_CONFIG_MAX_BYTES = 256 * 1024
-# CLI run folders are outside input; their permission-review sidecar is read at most this large.
+# The permission-review sidecar of any run (UI-registered or CLI) is read at most this large.
 _PERMISSION_REVIEW_NAME = ".permission-review.jsonl"
 _PERMISSION_REVIEW_MAX_BYTES = 2 * 1024 * 1024
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
@@ -3875,6 +3875,9 @@ class UiJobService:
     def _refuse_cli_run(record: dict[str, Any]) -> None:
         # Endpoints backed by process-wide writable stores or UI start rows (XSS fire store,
         # document analysis) have nothing to say about a CLI run; refuse before touching them.
+        # Lifecycle control (cancel, pause, resume) is refused the same way: no in-process
+        # manager owns a CLI run, and the client maps this code to its read-only explanation.
+        # The refusal comes before any archive read, so it does not depend on the run's state.
         if record.get("source") == _CLI_RUN_SOURCE:
             raise UiJobApiError(
                 HTTPStatus.CONFLICT, "cli_run_read_only", "not available for CLI runs"
@@ -4158,6 +4161,7 @@ class UiJobService:
 
     def cancel_run(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
+        self._refuse_cli_run(rec)
         current = self._get_run_snapshot(rec)
         if current["is_terminal"] or current.get("read_error"):
             raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "run is not active")
@@ -4178,6 +4182,7 @@ class UiJobService:
 
     def _toggle_pause(self, owner: str, run_id: str, *, resume: bool) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
+        self._refuse_cli_run(rec)
         current = self._get_run_snapshot(rec)
         if current["is_terminal"] or current.get("read_error"):
             raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "run is not active")
@@ -4370,11 +4375,17 @@ class UiJobService:
         }
 
     @staticmethod
-    def _cli_permission_review_lines(run_dir: Path) -> list[str]:
-        """Validated lines of a CLI run's permission-review sidecar ([] when it is absent).
+    def _permission_review_lines(run_dir: Path, *, strict: bool) -> list[str]:
+        """Lines of a run's permission-review sidecar ([] when it is absent).
 
-        A CLI archive is outside input: an unsafe, oversized, undecodable or corrupt sidecar is
-        the caller's 422 `run_unreadable`, never a 400 or 500 and never a silent partial read.
+        Every run is read through `_read_bounded_sidecar`: a sidecar that is a symlink, a FIFO or
+        directory, larger than the cap, or outside `run_dir` is the caller's 422
+        `run_unreadable`, never a 400 or 500 and never a silent partial read.
+
+        `strict` is for CLI archives, which are closed outside input: an undecodable file or a
+        line that is not a JSON object is also 422. A UI-registered run's sidecar is appended by
+        the live engine, so a line that cannot be decoded is dropped here and the caller skips
+        lines that are not JSON objects; a half-written tail must not fail the whole listing.
         """
         unreadable = UiJobApiError(
             HTTPStatus.UNPROCESSABLE_ENTITY, "run_unreadable", "run archive is unreadable"
@@ -4383,32 +4394,36 @@ class UiJobService:
             raw = _read_bounded_sidecar(
                 run_dir, _PERMISSION_REVIEW_NAME, _PERMISSION_REVIEW_MAX_BYTES
             )
-            if raw is None:
-                return []
+        except _SidecarUnreadable as exc:
+            raise unreadable from exc
+        if raw is None:
+            return []
+        if not strict:
+            lines = []
+            for chunk in raw.split(b"\n"):
+                with suppress(UnicodeDecodeError):
+                    lines.append(chunk.decode("utf-8"))
+            return lines
+        try:
             lines = raw.decode("utf-8").splitlines()
             for line in lines:
                 if line.strip() and not isinstance(json.loads(line), dict):
                     raise ValueError("permission review line is not an object")
-        except (_SidecarUnreadable, ValueError, RecursionError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise unreadable from exc
         return lines
 
     def get_permissions(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
-        run_dir = Path(rec["run_dir"])
-        review_path = run_dir / _PERMISSION_REVIEW_NAME
         records: list[dict[str, Any]] = []
-        if rec.get("source") == _CLI_RUN_SOURCE:
-            review_lines = self._cli_permission_review_lines(run_dir)
-        elif review_path.is_file() and not review_path.is_symlink():
-            review_lines = review_path.read_text(encoding="utf-8").splitlines()
-        else:
-            review_lines = []
+        review_lines = self._permission_review_lines(
+            Path(rec["run_dir"]), strict=rec.get("source") == _CLI_RUN_SOURCE
+        )
         if review_lines:
             for line in review_lines:
                 if not line.strip():
                     continue
-                with suppress(ValueError):
+                with suppress(ValueError, RecursionError):
                     raw = json.loads(line)
                     if isinstance(raw, dict) and raw.get("run_id") == run_id:
                         status = str(raw.get("status") or "unknown")

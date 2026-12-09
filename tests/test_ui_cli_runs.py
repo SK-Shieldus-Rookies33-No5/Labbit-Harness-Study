@@ -8,7 +8,9 @@ become read-only runs of the `local` principal. What a user would observe if it 
 * another owner (bearer-token principal) seeing or opening the local operator's CLI runs;
 * a symlink planted in the CLI folder exposing an archive from outside it;
 * a CLI folder shadowing a UI-registered run with the same id;
-* stop/pause buttons acting on a run no in-process manager owns.
+* stop/pause buttons acting on a run no in-process manager owns, or refusing it with a code
+  the client cannot tell apart from "this UI run already ended" (`cli_run_read_only`);
+* a planted or oversized permission-review sidecar stalling or exhausting the server.
 
 Expected values come from the archive the real CLI wrote (`run_experiment` into a real
 `run.sqlite3`), read directly with SQLite before any service opens it.
@@ -36,6 +38,7 @@ from tests.test_ui_existing_jobs import (
     _http_json,
     _ScriptedModel,
     _snapshot_archive,
+    _snapshot_event,
     _write_cli_job,
 )
 
@@ -353,12 +356,42 @@ def test_cli_runs_are_not_controllable(cli_run, action) -> None:
             "pause": service.pause_run,
             "resume": service.resume_run,
         }[action]
-        for run_id in ("cli-live-run", cli_run["run_id"]):
+        runs = ("cli-live-run", cli_run["run_id"])
+        assert service.get_run("local", cli_run["run_id"])["is_terminal"] is True
+        before = {run_id: service.get_run("local", run_id) for run_id in runs}
+        for run_id in runs:
+            assert _error(call, "local", run_id) == (409, "cli_run_read_only")
+        # Other owners and unknown ids keep the plain 404, not the CLI refusal.
+        assert _error(call, "alice", "cli-live-run") == (404, "run_not_found")
+        assert _error(call, "local", "no-such-run") == (404, "run_not_found")
+        # Paired UI-registered runs keep their established code: one ended, one still running
+        # in the archive but owned by no manager of this process.
+        ended = _snapshot_archive(cli_run["tmp"] / "ui-out", "ui-ended")
+        _snapshot_event(ended, "completed")
+        live = _snapshot_archive(cli_run["tmp"] / "ui-out", "ui-orphan")
+        for run_id, archive in (("ui-ended", ended), ("ui-orphan", live)):
+            request = f"request-{run_id}"
+            service._store.reserve_start("local", request, "pub-job", run_id)
+            service._store.mark_started(
+                "local", request, "pub-job", run_id, archive.path.parent, "Inspect"
+            )
+        assert service.get_run("local", "ui-ended")["is_terminal"] is True
+        assert service.get_run("local", "ui-orphan")["status"] == "running"
+        for run_id in ("ui-ended", "ui-orphan"):
             assert _error(call, "local", run_id) == (409, "run_not_active")
-        assert service.get_run("local", "cli-live-run")["status"] == "running"
         with UiJobServer(service, port=0) as srv:
-            status, _ = _http_json(f"{srv.url}/runs/cli-live-run/{action}", method="POST", body={})
-            assert status == 409
+            expected = {
+                **dict.fromkeys(runs, (409, "cli_run_read_only")),
+                "no-such-run": (404, "run_not_found"),
+                "ui-ended": (409, "run_not_active"),
+                "ui-orphan": (409, "run_not_active"),
+            }
+            for run_id, want in expected.items():
+                url = f"{srv.url}/runs/{run_id}/{action}"
+                status, body = _http_json(url, method="POST", body={})
+                assert (status, body["error"]["code"]) == want, run_id
+        # The refusal changed nothing: both CLI runs read back exactly as before.
+        assert {run_id: service.get_run("local", run_id) for run_id in runs} == before
     finally:
         service.close()
 
@@ -608,6 +641,9 @@ def test_corrupt_cli_archive_is_a_read_error(tmp_path, content) -> None:
             422,
             "run_unreadable",
         )
+        # Control is refused as read-only before the archive is read at all.
+        for control in (service.cancel_run, service.pause_run, service.resume_run):
+            assert _error(control, "local", "broken-run") == (409, "cli_run_read_only")
         with UiJobServer(service, port=0) as srv:
             for suffix in ("", "/events", "/permissions", "/report/revisions"):
                 status, body = _http_json(f"{srv.url}/runs/broken-run{suffix}")
@@ -722,5 +758,86 @@ def test_unsafe_cli_permission_review_is_run_unreadable(cli_run, kind) -> None:
         assert (status, body["error"]["code"]) == (422, "run_unreadable")
         # The refusal is a read only: the sidecar is left as the CLI wrote it.
         assert review.is_symlink() if kind == "symlink" else review.exists()
+    finally:
+        service.close()
+
+
+# --- Iteration 10, slice 10A: UI-registered runs read the sidecar through the same bounds ---
+
+
+def _ui_registered_run(service: UiJobService, tmp: Path, run_id: str = "ui-run") -> Path:
+    archive = _snapshot_archive(tmp / "ui-out", run_id)
+    request = f"request-{run_id}"
+    service._store.reserve_start("local", request, "pub-job", run_id)
+    service._store.mark_started(
+        "local", request, "pub-job", run_id, archive.path.parent, "Inspect"
+    )
+    return archive.path.parent
+
+
+@pytest.mark.parametrize("kind", ["oversized", "symlink", "fifo", "directory"])
+def test_unsafe_ui_permission_review_is_run_unreadable(tmp_path, kind) -> None:
+    service = _service(tmp_path, cli_runs_dir=None)
+    try:
+        review = _ui_registered_run(service, tmp_path) / ".permission-review.jsonl"
+        valid = _review_line("ui-run", status="approved")
+        if kind == "oversized":
+            line = _review_line("ui-run", status="approved", note="x" * 4000)
+            review.write_text(line * (ui_jobs._PERMISSION_REVIEW_MAX_BYTES // len(line) + 1))
+            assert review.stat().st_size > ui_jobs._PERMISSION_REVIEW_MAX_BYTES
+        elif kind == "symlink":
+            target = tmp_path / "outside-review.jsonl"
+            target.write_text(valid)
+            review.symlink_to(target)
+        elif kind == "fifo":
+            os.mkfifo(review)
+        else:
+            review.mkdir()
+        assert _error(service.get_permissions, "local", "ui-run") == (422, "run_unreadable")
+        with UiJobServer(service, port=0) as srv:
+            status, body = _http_json(f"{srv.url}/runs/ui-run/permissions")
+        assert (status, body["error"]["code"]) == (422, "run_unreadable")
+        assert review.is_symlink() if kind == "symlink" else review.exists()
+        # Paired allow case: the same run lists its records once the sidecar is a plain file.
+        if kind == "directory":
+            review.rmdir()
+        else:
+            review.unlink()
+        review.write_text(valid)
+        (record,) = service.get_permissions("local", "ui-run")["records"]
+        assert (record["status"], record["approved"]) == ("approved", True)
+    finally:
+        service.close()
+
+
+def test_ui_permission_review_at_the_cap_is_read_and_bad_lines_are_skipped(tmp_path) -> None:
+    service = _service(tmp_path, cli_runs_dir=None)
+    try:
+        review = _ui_registered_run(service, tmp_path) / ".permission-review.jsonl"
+        # No sidecar yet: a UI run simply has no review records.
+        assert service.get_permissions("local", "ui-run")["records"] == []
+        # The live engine appends to this file, so lines that are torn, undecodable or not an
+        # object are skipped (unlike a closed CLI archive, where they make the run unreadable).
+        body = (
+            _review_line("ui-run", status="approved", round=1).encode()
+            + b'{"run_id": "ui-run", "status": \n'
+            + b'{"run_id": "ui-run", "status": "\xff\xfe"}\n'
+            + b"[1, 2]\n"
+            + b"\n"
+            + _review_line("other-run", status="denied").encode()
+            + _review_line("ui-run", status="denied", round=2).encode()
+        )
+        tail = b'{"run_id": "ui-run", "status": "sub'
+        padding = ui_jobs._PERMISSION_REVIEW_MAX_BYTES - len(body) - len(tail)
+        review.write_bytes(body + b" " * (padding - 1) + b"\n" + tail)
+        assert review.stat().st_size == ui_jobs._PERMISSION_REVIEW_MAX_BYTES
+        records = service.get_permissions("local", "ui-run")["records"]
+        assert [(r["status"], r["approved"], r["round"]) for r in records] == [
+            ("approved", True, 1),
+            ("denied", False, 2),
+        ]
+        with UiJobServer(service, port=0) as srv:
+            status, payload = _http_json(f"{srv.url}/runs/ui-run/permissions")
+        assert status == 200 and payload["records"] == records
     finally:
         service.close()
