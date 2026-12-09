@@ -51,6 +51,10 @@ from .common.browser_e2e_probe import browser_e2e_probe_tool, browser_e2e_sessio
 from .common.browser_login import browser_login_tool
 from .common.discoveries import record_discovery_tool
 from .common.e2e_body import prepare_e2e_body_tool
+from .common.e2e_crypto_probe import (
+    e2e_crypto_field_probe_tool,
+    e2e_encrypt_field_adapter_tool,
+)
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool
@@ -119,6 +123,8 @@ __all__ = [
     "blind_sqli_tools",
     "browser_login_tool",
     "prepare_e2e_body_tool",
+    "e2e_crypto_field_probe_tool",
+    "e2e_encrypt_field_adapter_tool",
     "api_inventory_tool",
     "run_api_inventory_tool",
     "api_verify_public_access_tool",
@@ -386,6 +392,18 @@ def default_tools(
             if browser_login_policy is not None
             else []
         ),
+        *(  # Browser bypass probe; same scope/secret policy as prepare_e2e_body.
+            [
+                e2e_crypto_field_probe_tool(
+                    browser_login_policy, store, secret_registrar=secret_registrar,
+                ),
+            ]
+            if browser_login_policy is not None
+            else []
+        ),
+        # Spec-direct ciphertext adapter: no browser, no network; store only fingerprints
+        # the plaintext for redaction.
+        e2e_encrypt_field_adapter_tool(store, secret_registrar=secret_registrar),
         discover_endpoints_tool(store),
         cve_applicability_tool(store),
         file_download_discover_urls_tool(store),

@@ -430,8 +430,16 @@ def _probe(tree: Path, *args: str) -> dict[str, Any]:
 def test_l1_e2_l3_flag_off_specs_error_bytes_and_catalog_bytes_equal_the_parent(parent_tree):
     old = _probe(parent_tree)
     new = _probe(ROOT)
-    assert new["names"] == old["names"]
-    assert new["specs"] == old["specs"]          # T-L1
+    # The flag-off default catalog is byte-stable against the parent, except for the
+    # two intentional additive E2E crypto tools; anything else is unexpected drift.
+    added = {"e2e_crypto_field_probe", "e2e_encrypt_field_adapter"}
+    assert set(new["names"]) - set(old["names"]) == added
+    assert set(old["names"]) - set(new["names"]) == set()
+    assert [n for n in new["names"] if n not in added] == [
+        n for n in old["names"]
+    ]
+    assert {k: v for k, v in new["specs"].items() if k not in added} == old["specs"]  # T-L1
+    assert set(new["specs"]) - set(old["specs"]) == added
     assert new["errors"] == old["errors"]        # T-E2: quiet format off by default
     assert new["catalog"] == old["catalog"]      # T-L3
     assert any(MARK in text for text in old["errors"])  # the legacy echo the opt-in removes

@@ -10,6 +10,8 @@
     "http_compare",
     "discover_endpoints",
     "prepare_e2e_body",
+    "e2e_crypto_field_probe",
+    "e2e_encrypt_field_adapter",
     "browser_login",
     "browser_e2e_flow",
     "browser_e2e_discover",
