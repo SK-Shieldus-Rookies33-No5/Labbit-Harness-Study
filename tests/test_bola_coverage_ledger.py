@@ -64,6 +64,7 @@ from base_harness.tools.builtin.bola.case import (
     _bystander_can_read,
     _same_baseline_body,
     _same_exposed_body,
+    _unobservable,
     evaluate_case,
 )
 from base_harness.tools.builtin.bola.target_routes import BANK_ROUTES
@@ -216,6 +217,73 @@ def test_no_marker_when_a_precondition_of_the_chain_fails(records, args, public)
     finding = evaluate_case(records, {**ARGS, **args}, _auth())
     assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, public)
     assert _marker(finding) is None and finding.collection is None
+
+
+NO_STORE = {"name": "Cache-Control", "value": "no-store"}
+SESSION_CHANGE = "점검 중 세션 쿠키 변경으로 인증 문맥 혼선 가능"
+
+
+def _with_set_cookie(*values):
+    return [NO_STORE, *({"name": "Set-Cookie", "value": value} for value in values)]
+
+
+@pytest.mark.parametrize("record_index", [0, 1, 2])
+def test_preference_cookie_on_bearer_only_contexts_keeps_the_chain_observable(record_index):
+    # Run a6049572: a bearer-only API set `transferGrade` and five verifications were blocked.
+    # Bearer contexts never take such a cookie in (`update_cookies`), so nothing changed.
+    records = _chain()
+    records[record_index]["response"]["headers"] = _with_set_cookie(
+        "transferGrade=vip; Path=/; SameSite=Lax"
+    )
+    finding = evaluate_case(records, ARGS, _auth())
+    assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "AUTHORIZATION_UNKNOWN")
+    assert _marker(finding) == "BOLA_CASE_READ_CONFIRMED"
+    # Paired refusal: the same chain on contexts that authenticate with a cookie.
+    cookie_auth = AuthContextStore()
+    for context, principal in (("A", "pa"), ("B", "pb"), ("C", "pc")):
+        cookie_auth.register(
+            context, origin=ORIGIN,
+            headers={"Authorization": "Bearer token-" + context, "Cookie": "bank=" + context},
+            principal_id=principal,
+        )
+    refused = evaluate_case(records, ARGS, cookie_auth)
+    assert (refused.verdict, refused.reason_code) == (Verdict.REVIEW, "NOT_OBSERVABLE")
+    assert _marker(refused) is None
+    assert any(SESSION_CHANGE in item for item in refused.missing_evidence + refused.limitations)
+
+
+@pytest.mark.parametrize("cookies", [
+    ("JSESSIONID=abc; Path=/; HttpOnly",),
+    ("session=abc; Path=/",),
+    ("auth_token=abc",),
+    ("prefs=1; HttpOnly",),
+    ("s=1",),
+    # One session-like cookie among preference cookies still blocks the case.
+    ("transferGrade=vip; Path=/", "sid=abc"),
+])
+def test_session_like_set_cookie_on_bearer_only_contexts_stays_not_observable(cookies):
+    records = _chain(r2=_record("cross", "A1", "B", headers=_with_set_cookie(*cookies)))
+    finding = evaluate_case(records, ARGS, _auth())
+    assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "NOT_OBSERVABLE")
+    assert _marker(finding) is None and finding.collection is None
+
+
+def test_preference_cookie_is_tolerated_only_with_the_store_and_registered_header_contexts():
+    preference = _with_set_cookie("transferGrade=vip; Path=/")
+    tolerated = _chain(r2=_record("cross", "A1", "B", headers=preference))
+    assert _unobservable(tolerated, auth_store=_auth()) == ""
+    # Without the store (the legacy call), an anonymous request or an unregistered context,
+    # nothing shows the cookie stayed out of every credential set.
+    assert _unobservable(tolerated) == SESSION_CHANGE
+    anonymous = _chain(r1=_record("own", "B2", None, headers=preference))
+    assert _unobservable(anonymous, auth_store=_auth()) == SESSION_CHANGE
+    unregistered = _chain(r2=_record("cross", "A1", "Z", headers=preference))
+    assert _unobservable(unregistered, auth_store=_auth()) == SESSION_CHANGE
+    # A context with no credential header (cookie or nothing authenticates it) is refused.
+    headerless = _auth()
+    headerless.register("D", origin=ORIGIN, headers={"Accept": "application/json"})
+    no_header = _chain(r2=_record("cross", "A1", "D", headers=preference))
+    assert _unobservable(no_header, auth_store=headerless) == SESSION_CHANGE
 
 
 def test_digest_mode_needs_two_different_baseline_bodies():

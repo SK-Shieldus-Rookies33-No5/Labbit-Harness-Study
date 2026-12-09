@@ -89,9 +89,12 @@ def url(account: str) -> str:
 class Bank:
     """A target whose object route is either broken or enforced, as configured per test."""
 
-    def __init__(self, cross=200, *, anonymous=401, cache="no-store", same_identity=False):
+    def __init__(
+        self, cross=200, *, anonymous=401, cache="no-store", same_identity=False, set_cookie=(),
+    ):
         self.cross, self.anonymous, self.cache = cross, anonymous, cache
         self.same_identity = same_identity
+        self.set_cookie = tuple(set_cookie)  # sent on every authenticated object response
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         token = request.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -106,6 +109,7 @@ class Bank:
             if self.anonymous == 200:
                 return httpx.Response(200, headers=headers, json=document)
             return httpx.Response(self.anonymous, headers=headers, json={"code": "UNAUTHORIZED"})
+        headers = [*headers.items(), *(("Set-Cookie", value) for value in self.set_cookie)]
         if OWNERS[object_id] == token or self.cross == 200:
             return httpx.Response(200, headers=headers, json=document)
         return httpx.Response(self.cross, headers=headers, json={"code": "DENIED"})
@@ -116,6 +120,7 @@ class Case:
 
     def __init__(
         self, bank: Bank, *, attestation: bool, login=("a", "b"), control=True, requests=True,
+        cookie_auth=False, jar_cookie=None,
     ):
         self.traffic, self.auth = TransactionStore(), AuthContextStore()
         self.traffic.bind_worker(WORKER, "run", "intent")
@@ -128,8 +133,15 @@ class Case:
         for account in ("a", "b", "c"):
             context = "ctx-" + account
             self.auth.register(
-                context, origin=ORIGIN, headers={"Authorization": "Bearer " + account}
+                context, origin=ORIGIN, headers={
+                    "Authorization": "Bearer " + account,
+                    **({"Cookie": "bank=" + account} if cookie_auth else {}),
+                },
             )
+            if jar_cookie is not None:  # a cookie left in the jar, whatever its name
+                self.auth._get(context).cookies.set(
+                    *jar_cookie, domain="bank.example", path="/"
+                )
             if account not in login:
                 continue  # a registered credential the host never bound to a login identity
             self.auth.begin_account_login("run", ORIGIN, account)
@@ -355,6 +367,66 @@ def test_any_missing_invariant_leaves_the_case_review(mutate, reason):
     finding = case.finding()
     assert not_attested(finding) == reason
     assert any(reason in item for item in finding.limitations)
+
+
+PREFERENCE_COOKIE = "transferGrade=vip; Path=/; SameSite=Lax"
+SESSION_CHANGE = "점검 중 세션 쿠키 변경으로 인증 문맥 혼선 가능"
+
+
+@pytest.mark.parametrize("cross,expected", [
+    (200, ("FAIL", "BOLA_CASE_READ_CONFIRMED")),
+    (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    (404, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+])
+def test_preference_cookie_on_a_bearer_only_api_still_attests(cross, expected):
+    """Run a6049572: `Set-Cookie: transferGrade` on a bearer-only route blocked five rounds."""
+    case = Case(Bank(cross, set_cookie=(PREFERENCE_COOKIE,)), attestation=True)
+    assert any(
+        header["name"] == "set-cookie"
+        for header in case.record("cross")["response"]["headers"]
+    )
+    finding = case.finding()
+    assert outcome(finding) == expected
+    assert finding.collection[ATTESTATION]["status"] == "attested"
+    # The cookie never entered a credential set: nothing is sent or fingerprinted for it.
+    for context in ("ctx-a", "ctx-b"):
+        assert case.auth.metadata(context)["cookie_names"] == []
+
+
+@pytest.mark.parametrize("cookie,cookie_auth", [
+    ("JSESSIONID=x; Path=/; HttpOnly", False),
+    ("session=x; Path=/", False),
+    ("auth_token=x; Path=/", False),
+    # Contexts that authenticate with a cookie refuse even a preference cookie.
+    (PREFERENCE_COOKIE, True),
+    # A session cookie folded after a valid Expires date, and a malformed value.
+    ("lang=ko; Expires=Wed, 21 Oct 2026 07:28:00 GMT, session=abc", False),
+    ("transferGrade=v ip; Path=/", False),
+])
+def test_session_cookie_or_cookie_authenticated_contexts_stay_not_observable(
+    cookie, cookie_auth,
+):
+    finding = Case(
+        Bank(200, set_cookie=(cookie,)), attestation=True, cookie_auth=cookie_auth
+    ).finding()
+    assert outcome(finding) == ("REVIEW", "NOT_OBSERVABLE")
+    assert not_attested(finding) == "NOT_OBSERVABLE"
+    assert SESSION_CHANGE in finding.missing_evidence
+
+
+def test_a_neutral_cookie_left_in_the_jar_keeps_a_preference_cookie_not_observable():
+    """Astra 6.2: a context whose jar still holds a cookie sends it with every request, so it
+    is not header-only even though the cookie's name looks harmless."""
+    case = Case(
+        Bank(200, set_cookie=(PREFERENCE_COOKIE,)), attestation=True,
+        jar_cookie=("theme", "dark"),
+    )
+    for context in ("ctx-a", "ctx-b"):
+        assert "theme" in case.auth.metadata(context)["cookie_names"]
+        assert case.auth.cookie_auth_possible(context)
+    finding = case.finding()
+    assert outcome(finding) == ("REVIEW", "NOT_OBSERVABLE")
+    assert SESSION_CHANGE in finding.missing_evidence
 
 
 def test_cacheable_baseline_and_a_bystander_case_stay_review():

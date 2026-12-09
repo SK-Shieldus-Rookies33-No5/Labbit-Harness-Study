@@ -14,7 +14,11 @@ from jsonschema import Draft202012Validator
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.prompts import load_prompt
-from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.auth import (
+    AuthContextError,
+    AuthContextStore,
+    is_session_like_set_cookie,
+)
 from base_harness.tools.transactions import (
     REFERENCE_KEY,
     PointerError,
@@ -563,7 +567,7 @@ def _attested_read(
             or snapshot != auth_store.snapshot_id(expected, url)
         ):
             return "CREDENTIAL_SNAPSHOT_MISMATCH"
-    if _unobservable(records) or any(
+    if _unobservable(records, auth_store=auth_store) or any(
         r["response"]["status"] != 200 for r in (owner, requester_own)
     ):
         return "NOT_OBSERVABLE"
@@ -803,7 +807,7 @@ def _chain_evaluation(
         return ""
     # 1. Every response is observable. A success without `no-store` still is: the requests
     # were sent, and why no verdict follows lies in the target's response.
-    if _unobservable(records, require_no_store=False):
+    if _unobservable(records, require_no_store=False, auth_store=auth_store):
         return ""
     # 2. Both baselines are normal reads, and in digest mode non-empty: an empty baseline
     # proves no readable object, so neither a match nor a denial against it is decided.
@@ -964,7 +968,9 @@ def _public_verdict(
         return review("OBJECT_ID_UNOBSERVED", "JSON 점검에는 object_pointer가 필요함")
     if args["operation"] == "write" and evidence_mode != "json_object":
         return review("STATE_EVIDENCE_MISSING", "변경형 점검은 JSON 상태 증거가 필요함")
-    problem = _unobservable(records, require_no_store=evidence_mode == "json_object")
+    problem = _unobservable(
+        records, require_no_store=evidence_mode == "json_object", auth_store=auth_store
+    )
     if problem:
         return review("NOT_OBSERVABLE", problem)
     if any(r["response"]["status"] != 200 for r in (owner, requester_own)):
@@ -1535,7 +1541,33 @@ def _challenge_reason(record: dict) -> str:
     return marker
 
 
-def _unobservable(records: list[dict], *, require_no_store: bool = True) -> str:
+def _set_cookies_isolated(
+    records: list[dict], set_cookies: list[str], auth_store: AuthContextStore | None
+) -> bool:
+    """True when no Set-Cookie of a response can have entered an auth context of the case.
+
+    Every cookie must be plainly a non-credential cookie (`is_session_like_set_cookie`) and
+    every request of the case must use a registered, header-authenticated context that no
+    cookie may authenticate: `AuthContextStore.update_cookies` keeps such cookies out of
+    those contexts, so the credential set and its snapshot stay what was sent. Without the
+    store, an anonymous request, or any cookie-capable context, the case stays unobservable.
+    """
+    if auth_store is None or any(is_session_like_set_cookie(value) for value in set_cookies):
+        return False
+    for record in records:
+        request = record.get("request")
+        context_id = request.get("auth_context_id") if isinstance(request, dict) else None
+        if not isinstance(context_id, str) or not context_id:
+            return False
+        if auth_store.cookie_auth_possible(context_id):
+            return False
+    return True
+
+
+def _unobservable(
+    records: list[dict], *, require_no_store: bool = True,
+    auth_store: AuthContextStore | None = None,
+) -> str:
     for record in records:
         response = record.get("response")
         execution = record.get("execution")
@@ -1563,7 +1595,10 @@ def _unobservable(records: list[dict], *, require_no_store: bool = True) -> str:
         headers = {item["name"].lower(): item["value"].lower() for item in response["headers"]}
         if "content-range" in headers:
             return "부분 응답"
-        if "set-cookie" in headers:
+        set_cookies = [
+            item["value"] for item in response["headers"] if item["name"].lower() == "set-cookie"
+        ]
+        if set_cookies and not _set_cookies_isolated(records, set_cookies, auth_store):
             return "점검 중 세션 쿠키 변경으로 인증 문맥 혼선 가능"
         if (
             require_no_store

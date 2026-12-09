@@ -12,6 +12,16 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore, canonica
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
+LEASE_EXPIRED_MESSAGE = (
+    "Account context lease expired; call auth_context_handoff with action='revalidate' "
+    "(not browser_login)"
+)
+AWAITING_PUBLICATION_MESSAGE = (
+    "Account context is logged in but awaiting publication by its login worker; retry "
+    "auth_context_handoff with action='acquire' shortly (not browser_login)"
+)
+NO_CONTEXT_MESSAGE = "No verified account context is available"
+
 
 def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore) -> ToolSpec:
     """Publish an identity GET or acquire its short-lived, account-bound context."""
@@ -43,9 +53,10 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             if not account_id:
                 raise ValueError("invalid account or origin")
             if args["action"] == "acquire":
-                try:
-                    context_id = auth.acquire_account(run_id, origin, account_id)
-                except AuthContextError:
+                acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
+                if acquired is not None:
+                    context_id = acquired
+                else:
                     actual_account = auth.describe_handoff_context_id(run_id, origin, account_id)
                     if actual_account:
                         return ToolOutput(
@@ -53,7 +64,15 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                             f"retry auth_context_handoff with account_id={actual_account!r}",
                             is_error=True,
                         )
-                    raise
+                    # Name the next step from the state read with the acquire itself:
+                    # browser_login refuses an account whose context still exists, so "no
+                    # context" here must not read as "not logged in". An exhausted identity
+                    # retry budget cannot revalidate, so it gets the plain refusal.
+                    if state in {"needs_revalidate", "revalidation_pending"}:
+                        return ToolOutput(LEASE_EXPIRED_MESSAGE, is_error=True)
+                    if state in {"unpublished", "login_in_progress"}:
+                        return ToolOutput(AWAITING_PUBLICATION_MESSAGE, is_error=True)
+                    return ToolOutput(NO_CONTEXT_MESSAGE, is_error=True)
             elif args["action"] == "revalidate":
                 try:
                     context_id = auth.revalidation_candidate(run_id, origin, account_id)
@@ -126,7 +145,7 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             if proof_context_id and proof_id:
                 with suppress(AuthContextError):
                     auth.finish_identity_attempt(proof_context_id, proof_id, complete=False)
-            return ToolOutput("No verified account context is available", is_error=True)
+            return ToolOutput(NO_CONTEXT_MESSAGE, is_error=True)
 
     return ToolSpec(
         name="auth_context_handoff",
@@ -140,11 +159,13 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
             "not prove the alias-to-UUID mapping or trusted BOLA ownership. The UUID must "
             "remain stable and distinct accounts cannot share one UUID. "
             "Later workers acquire by account_id and origin. "
-            "After five minutes, use "
-            "revalidate to obtain the old context for another identity GET and publish its "
-            "new transaction; do not log in again while revalidate can still succeed. A 401 on "
-            "the identity GET invalidates the context. When the context is invalidated, or "
-            "acquire reports no verified account context because its lease expired, "
+            "When acquire reports the lease expired (after five minutes), "
+            "use revalidate to obtain the old context for another identity GET and publish its "
+            "new transaction; do not log in again while revalidate can still succeed. When "
+            "acquire reports the context is awaiting publication, another worker just logged "
+            "in: retry acquire shortly instead of logging in. A 401 on "
+            "the identity GET invalidates the context. Only when the context is invalidated, "
+            "or acquire reports no verified account context, "
             "browser_login may log the account in again within the run's bounded refresh "
             "budget. No token, cookie, or password is returned."
         ),

@@ -46,6 +46,103 @@ MAX_ACCOUNT_LOGINS = 200
 # in can publish it; after that nobody can acquire it and another login is the only way on.
 _ACCOUNT_PUBLISH_GRACE_S = 300.0
 _ACCOUNT_REFRESH_INTERVAL_S = 600.0
+# Name fragments of cookies that may carry a session, credential or anti-forgery token. A
+# response cookie whose name contains one of them is never treated as a non-credential cookie.
+_SESSION_COOKIE_FRAGMENTS = (
+    "session", "sess", "sid", "id", "auth", "token", "jwt", "access", "refresh", "csrf",
+    "xsrf", "sso", "login", "user", "remember", "saml", "oauth", "oidc", "bearer", "cred",
+    "secret", "key", "ticket", "principal", "account", "identity", "pass", "sign", "nonce",
+    "connect", "aspxauth",
+)
+_SET_COOKIE_ATTRIBUTES = frozenset(
+    {"expires", "max-age", "domain", "path", "secure", "httponly", "samesite", "priority",
+     "partitioned"}
+)
+_COOKIE_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+# RFC 6265 cookie-value: cookie-octets, optionally in one pair of double quotes. No comma,
+# semicolon, backslash, whitespace or control character.
+_COOKIE_VALUE = re.compile(r'"?[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]*"?')
+# Expires must be one IMF-fixdate (RFC 7231 7.1.1.1); anything after it may be a folded cookie.
+_EXPIRES = re.compile(
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} "
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} "
+    r"\d{2}:\d{2}:\d{2} GMT"
+)
+_COOKIE_ATTRIBUTE_VALUES = {
+    "max-age": re.compile(r"-?\d{1,12}"),
+    "domain": re.compile(r"\.?[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"),
+    "path": re.compile(r"/[\x21-\x2B\x2D-\x3A\x3C-\x7E]{0,1023}"),
+    "samesite": re.compile(r"(?i:strict|lax|none)"),
+    "priority": re.compile(r"(?i:low|medium|high)"),
+}
+_COOKIE_FLAG_ATTRIBUTES = frozenset({"secure", "partitioned"})
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
+# Identity GETs one account context may reserve before a publication resets the count.
+_IDENTITY_ATTEMPT_LIMIT = 3
+
+
+def is_session_like_set_cookie(value: str) -> bool:
+    """True unless one Set-Cookie header value plainly sets a non-credential cookie.
+
+    Fail closed: an unparseable or folded header, an opaque short name (`s`, `sid`), a
+    `__Host-`/`__Secure-` prefix, an `HttpOnly` flag or a session/credential name fragment
+    all count as a possible session cookie. `transferGrade=vip; Path=/; SameSite=Lax` does not.
+    """
+    if not isinstance(value, str) or not value.isascii() or _CONTROL_CHARACTERS.search(value):
+        return True
+    pair, *attributes = value.split(";")
+    name, separator, cookie_value = pair.partition("=")
+    name, cookie_value = name.strip(" \t"), cookie_value.strip(" \t")
+    if (
+        not separator
+        or _COOKIE_NAME.fullmatch(name) is None
+        or _COOKIE_VALUE.fullmatch(cookie_value) is None
+        or cookie_value.count('"') not in {0, 2}
+        or (cookie_value.count('"') == 2 and not (
+            cookie_value.startswith('"') and cookie_value.endswith('"')
+        ))
+    ):
+        return True
+    lowered = name.lower()
+    if (
+        len(lowered) < 4
+        or lowered.startswith(("__host-", "__secure-"))
+        or any(fragment in lowered for fragment in _SESSION_COOKIE_FRAGMENTS)
+        or is_sensitive_name(name)
+    ):
+        return True
+    for attribute in attributes:
+        attribute_name, has_value, attribute_value = attribute.partition("=")
+        attribute_name = attribute_name.strip(" \t").lower()
+        attribute_value = attribute_value.strip(" \t")
+        if attribute_name not in _SET_COOKIE_ATTRIBUTES or attribute_name == "httponly":
+            return True
+        if attribute_name in _COOKIE_FLAG_ATTRIBUTES:
+            if has_value:
+                return True
+            continue
+        pattern = _EXPIRES if attribute_name == "expires" else _COOKIE_ATTRIBUTE_VALUES[
+            attribute_name
+        ]
+        # A full match leaves no room for a comma-folded second cookie after the value.
+        if not has_value or pattern.fullmatch(attribute_value) is None:
+            return True
+        if attribute_name == "domain" and (
+            ".." in attribute_value
+            or not all(
+                label and not label.startswith("-") and not label.endswith("-")
+                for label in attribute_value.lstrip(".").split(".")
+            )
+        ):
+            return True
+        if attribute_name == "expires":
+            try:
+                parsed = datetime.strptime(attribute_value, "%a, %d %b %Y %H:%M:%S GMT")
+            except ValueError:
+                return True
+            if parsed.strftime("%a, %d %b %Y %H:%M:%S GMT") != attribute_value:
+                return True
+    return False
 
 
 def account_login_budget(run_seconds: float | None) -> int:
@@ -113,6 +210,8 @@ class _AuthContext:
     identity_ready: bool = False
     verified_identity_proof_id: str = ""
     xss_cookie_session: bool = False
+    # The operator configured a Cookie header: the context authenticates with cookies.
+    cookie_credentials: bool = False
     xss_credential_id: str = ""
     xss_verification_url: str = ""
     xss_landing_url: str = ""
@@ -364,7 +463,11 @@ class AuthContextStore:
                     and now - current.account_login_at < _ACCOUNT_PUBLISH_GRACE_S
                 )
             ):
-                raise AuthContextError("account context already exists; use auth_context_handoff")
+                raise AuthContextError(
+                    "account context already exists; use auth_context_handoff with "
+                    "action='acquire' (not browser_login); if acquire reports the context is "
+                    "awaiting publication, retry acquire shortly"
+                )
             if self._login_counts.get(key, 0) >= self._max_account_logins:
                 raise AuthContextError("account login refresh limit reached")
             self._logins_in_progress.add(key)
@@ -473,14 +576,75 @@ class AuthContextStore:
                 context.identity_ready = False
 
     def acquire_account(self, run_id: str, origin: str, account_id: str) -> str:
+        context_id, _state = self.acquire_account_or_state(run_id, origin, account_id)
+        if context_id is None:
+            raise AuthContextError("no current verified account context")
+        return context_id
+
+    def acquire_account_or_state(
+        self, run_id: str, origin: str, account_id: str
+    ) -> tuple[str | None, str]:
+        """`(context_id, "lease_fresh")`, or `(None, state)` read under the same lock.
+
+        One locked read decides both, so a login or publication that lands between an
+        acquire and a later state lookup can never turn into a misleading hint."""
         key = (run_id, _origin(origin), account_id)
         with self._lock:
             context_id = self._account_contexts.get(key)
-            context = self._contexts.get(context_id) if context_id else None
-            if (context is None or context.invalidated or not context.observed_principal_id
-                or context.verified_until <= time.monotonic()):
-                raise AuthContextError("no current verified account context")
-            return context_id
+            state = self._account_state_locked(key, time.monotonic())
+            return (context_id if state == "lease_fresh" else None), state
+
+    def account_context_state(self, run_id: str, origin: str, account_id: str) -> str:
+        """Why `acquire_account` would or would not hand out this account's context.
+
+        One of `missing`, `login_in_progress`, `invalidated`, `unpublished` (a login still
+        inside its publish grace), `unpublished_expired`, `lease_fresh`,
+        `revalidation_pending`, `needs_revalidate` or `revalidation_exhausted`. A scheduling
+        hint only; no ID, credential or principal."""
+        try:
+            key = (run_id, _origin(origin), account_id)
+        except (AuthContextError, ValueError):
+            return "missing"
+        with self._lock:
+            return self._account_state_locked(key, time.monotonic())
+
+    def _account_state_locked(self, key: tuple[str, str, str], now: float) -> str:
+        """Caller holds `_lock`. Adds to `_lease_state`: `login_in_progress` (a
+        `begin_account_login` not finished yet), `unpublished_expired` and
+        `revalidation_exhausted` (no identity GET may be reserved any more)."""
+        context_id = self._account_contexts.get(key)
+        context = self._contexts.get(context_id) if context_id else None
+        if context is not None and self._lease_state(context, now) == "lease_fresh":
+            return "lease_fresh"
+        if key in self._logins_in_progress:
+            return "login_in_progress"
+        if context is None:
+            return "missing"
+        if (
+            not context.invalidated and not context.observed_principal_id
+            and now - context.account_login_at >= _ACCOUNT_PUBLISH_GRACE_S
+        ):
+            return "unpublished_expired"
+        state = self._lease_state(context, now)
+        if (
+            state in {"needs_revalidate", "revalidation_pending"}
+            and context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT
+            and not context.identity_ready
+        ):
+            return "revalidation_exhausted"
+        return state
+
+    @staticmethod
+    def _lease_state(context: _AuthContext, now: float) -> str:
+        if context.invalidated:
+            return "invalidated"
+        if not context.observed_principal_id:
+            return "unpublished"
+        if context.verified_until > now:
+            return "lease_fresh"
+        if context.revalidation_pending:
+            return "revalidation_pending"
+        return "needs_revalidate"
 
     def describe_handoff_context_id(
         self, run_id: str, origin: str, maybe_context_id: str
@@ -953,6 +1117,7 @@ class AuthContextStore:
                 spa_token_field=spa_token_field,
                 spa_user_id=spa_user_id,
                 operator_static=operator_static,
+                cookie_credentials=bool(cookies),
             ))
 
     def _insert_context(self, context_id: str, context: _AuthContext) -> None:
@@ -992,17 +1157,7 @@ class AuthContextStore:
                 context = self._contexts.get(context_id)
                 if context is None:
                     continue
-                if context.invalidated:
-                    state = "invalidated"
-                elif not context.observed_principal_id:
-                    state = "unpublished"
-                elif context.verified_until > now:
-                    state = "lease_fresh"
-                elif context.revalidation_pending:
-                    state = "revalidation_pending"
-                else:
-                    state = "needs_revalidate"
-                rows.append((bound_origin, account_id, state))
+                rows.append((bound_origin, account_id, self._lease_state(context, now)))
         return tuple(sorted(rows))
 
     def exists(self, context_id: str) -> bool:
@@ -1206,7 +1361,7 @@ class AuthContextStore:
                         raise AuthContextError("identity attempt is pending")
                     context.identity_proof_id = ""
                     context.identity_ready = False
-                if context.identity_attempts >= 3:
+                if context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT:
                     raise AuthContextError("identity check retry limit reached")
                 context.identity_attempts += 1
                 context.identity_proof_id = identity_proof_id
@@ -1233,11 +1388,46 @@ class AuthContextStore:
                 merged["Cookie"] = request.headers["Cookie"]
         return merged
 
+    def cookie_auth_possible(self, context_id: str) -> bool:
+        """False only for a header-authenticated context no cookie may authenticate.
+
+        Such a context carries a credential header, was configured without cookies, is no
+        cookie session, and holds no session-like cookie. `update_cookies` keeps every
+        non-credential response cookie out of it, so a server's preference cookie (for
+        example `transferGrade`) never changes what the context sends or its snapshot."""
+        with self._lock:
+            context = self._contexts.get(context_id)
+            if context is None:
+                return True
+            return self._cookie_auth_possible(context)
+
+    @staticmethod
+    def _cookie_auth_possible(context: _AuthContext) -> bool:
+        # Any stored cookie is sent with every request and may authenticate it, whatever its
+        # name: `update_cookies` only ever lets session-like cookies into a header context, so
+        # a non-empty jar means the server once set one, even if that cookie is gone now.
+        if context.xss_cookie_session or context.cookie_credentials or len(context.cookies.jar):
+            return True
+        return not any(
+            name.lower() in _SECRET or is_sensitive_name(name) for name in context.headers
+        )
+
     def update_cookies(self, context_id: str, url: str, response: httpx.Response) -> None:
         with self._lock:
             context = self._get(context_id)
             if _origin(url) != context.origin or response.request.url != httpx.URL(url):
                 raise AuthContextError("Response origin or request URL mismatch")
+            if not self._cookie_auth_possible(context):
+                # A header-authenticated context keeps only cookies that may be session or
+                # credential cookies; a non-credential preference cookie stays out of it.
+                kept = [
+                    ("Set-Cookie", value)
+                    for value in response.headers.get_list("set-cookie")
+                    if is_session_like_set_cookie(value)
+                ]
+                response = httpx.Response(
+                    response.status_code, request=response.request, headers=kept
+                )
             context.cookies.extract_cookies(response)
             if self._secret_observer is not None:
                 self._secret_observer(_credential_values(context.headers, context.cookies))
@@ -1297,5 +1487,6 @@ __all__ = (
     "AuthContextError",
     "AuthContextStore",
     "canonical_http_origin",
+    "is_session_like_set_cookie",
     "validate_php_session_value",
 )

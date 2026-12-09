@@ -2,6 +2,7 @@
 
 from uuid import NAMESPACE_DNS, uuid5
 
+import httpx
 import pytest
 from test_browser_login import POLICY, _cred_refs, _install_fake_playwright, _ref_args
 
@@ -13,6 +14,7 @@ from base_harness.tools.auth import (
     AuthContextStore,
     account_login_budget,
     canonical_http_origin,
+    is_session_like_set_cookie,
     validate_php_session_value,
 )
 from base_harness.tools.builtin.common import browser_login
@@ -401,6 +403,7 @@ def test_release_unpublished_worker_logins_preserves_published_context():
 
 def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
     from datetime import UTC, datetime
+
     from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
     from base_harness.tools.transactions import TransactionStore
     from base_harness.types import ToolContext
@@ -468,3 +471,145 @@ def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
     )
     assert not good.is_error
     assert store.acquire_account("run", BANK, "test1") == "w1-ctx"
+
+
+@pytest.mark.parametrize("value,session_like", [
+    ("transferGrade=vip; Path=/; SameSite=Lax", False),
+    ("theme=dark", False),
+    ("locale=ko-KR; Path=/; Max-Age=3600; Secure", False),
+    ("lang=ko; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/", False),
+    # Session/credential names, opaque short names and HttpOnly flags stay session-like.
+    ("JSESSIONID=abc; Path=/; HttpOnly", True),
+    ("session=abc", True),
+    ("auth_token=abc", True),
+    ("connect.sid=abc", True),
+    ("PHPSESSID=abc", True),
+    ("XSRF-TOKEN=abc", True),
+    ("refreshJwt=abc", True),
+    ("s=1", True),
+    ("abc=1", True),
+    ("__Host-pref=1; Path=/; Secure", True),
+    ("prefs=1; HttpOnly", True),
+    # Unparseable, folded or carrying an unknown attribute: fail closed.
+    ("", True),
+    ("noequals", True),
+    ("theme=dark, session=abc", True),
+    ("theme=dark; Path=/, session=abc", True),
+    ("theme=dark; Weird=1", True),
+    # Astra 6.2: Expires is one IMF-fixdate; a cookie folded after it, or any malformed
+    # name, value or attribute, fails closed.
+    ("lang=ko; Expires=Wed, 21 Oct 2026 07:28:00 GMT, session=abc", True),
+    ("lang=ko; Expires=Wed, 21 Oct 2026 07:28:00 GMT, theme=dark", True),
+    ("lang=ko; Expires=tomorrow", True),
+    ("lang=ko; Expires", True),
+    ("lang=ko; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Secure; SameSite=Strict", False),
+    ('theme="dark"', False),
+    ("theme=dark; Path=/; ", True),
+    ("theme=da\x01rk", True),
+    ("theme=dark\r\nSet-Cookie: session=abc", True),
+    ("theme=da rk", True),
+    ('theme="dark', True),
+    ("theme=da\\rk", True),
+    ("=dark", True),
+    (" =dark", True),
+    ("theme=dark;;Path=/", True),
+    ("theme=dark; Secure=1", True),
+    ("theme=dark; Max-Age=soon", True),
+    ("theme=dark; SameSite=Lax, s=1", True),
+    ("theme=dark; Domain=bank.test, s=1", True),
+    ("theme=dark; Path", True),
+])
+def test_set_cookie_classifier_fails_closed(value, session_like):
+    assert is_session_like_set_cookie(value) is session_like
+
+
+@pytest.mark.parametrize("malformed", [
+    "transferGrade=vip; Expires=Sun, 31 Feb 2026 25:99:99 GMT",
+    "transferGrade=vip; Expires=Mon, 01 Jan 2026 00:00:00 GMT",  # wrong weekday (2026-01-01 is Thu)
+    "transferGrade=vip; Domain=a..example.com",
+    "transferGrade=vip; Domain=..example.com",
+    "transferGrade=vip; Path=/; ",
+    "transferGrade=\u00a0vip; Path=/",
+])
+def test_is_session_like_set_cookie_rejects_impossible_dates_empty_labels_trailing_semi_and_nbsp(
+    malformed,
+):
+    assert is_session_like_set_cookie(malformed) is True
+
+
+def _set_cookie_response(url: str, *values: str) -> httpx.Response:
+    return httpx.Response(
+        200, request=httpx.Request("GET", url), headers=[("Set-Cookie", v) for v in values]
+    )
+
+
+def test_header_context_keeps_preference_cookies_out_and_its_snapshot_stable():
+    store = AuthContextStore()
+    store.register("bearer", origin=BANK, headers={"Authorization": "Bearer t"})
+    url = BANK + "/api/transfers/limits"
+    before = store.snapshot_id("bearer", url)
+    assert not store.cookie_auth_possible("bearer")
+    store.update_cookies(
+        "bearer", url, _set_cookie_response(url, "transferGrade=vip; Path=/; SameSite=Lax")
+    )
+    # The preference cookie is neither sent nor fingerprinted: the credential set is unchanged.
+    assert store.metadata("bearer")["cookie_names"] == []
+    assert store.inject("bearer", url, {}) == {"Authorization": "Bearer t"}
+    assert store.snapshot_id("bearer", url) == before
+    assert not store.cookie_auth_possible("bearer")
+    # A session-like cookie is kept as before, and from then on the context may use cookies,
+    # so every later cookie (preference ones included) is kept too.
+    store.update_cookies(
+        "bearer", url, _set_cookie_response(url, "JSESSIONID=x; Path=/; HttpOnly")
+    )
+    assert store.metadata("bearer")["cookie_names"] == ["JSESSIONID"]
+    assert store.cookie_auth_possible("bearer")
+    assert store.snapshot_id("bearer", url) != before
+    store.update_cookies("bearer", url, _set_cookie_response(url, "theme=dark; Path=/"))
+    assert store.metadata("bearer")["cookie_names"] == ["JSESSIONID", "theme"]
+
+
+def test_any_cookie_left_in_the_jar_makes_a_header_context_cookie_capable():
+    """Astra 6.2: a jar that still holds cookies after its session marker is gone is no
+    header-only context; only an empty jar with a credential header is."""
+    store = AuthContextStore()
+    store.register("bearer", origin=BANK, headers={"Authorization": "Bearer t"})
+    url = BANK + "/api/transfers/limits"
+    # While header-only, the context keeps the session cookie and filters the preference one;
+    # with a session cookie in its jar it keeps every later cookie.
+    store.update_cookies("bearer", url, _set_cookie_response(
+        url, "JSESSIONID=x; Path=/; HttpOnly", "theme=dark; Path=/"
+    ))
+    assert store.metadata("bearer")["cookie_names"] == ["JSESSIONID"]
+    store.update_cookies("bearer", url, _set_cookie_response(url, "theme=dark; Path=/"))
+    assert store.metadata("bearer")["cookie_names"] == ["JSESSIONID", "theme"]
+    # The session cookie is deleted; a preference cookie remains and is still sent.
+    store.update_cookies("bearer", url, _set_cookie_response(url, "JSESSIONID=; Max-Age=0; Path=/"))
+    assert store.metadata("bearer")["cookie_names"] == ["theme"]
+    assert "Cookie" in store.inject("bearer", url, {})
+    assert store.cookie_auth_possible("bearer")
+    # A cookie with a neutral name placed in the jar any other way counts the same.
+    store.register("seeded", origin=BANK, headers={"Authorization": "Bearer s"})
+    assert not store.cookie_auth_possible("seeded")
+    store._get("seeded").cookies.set("theme", "dark", domain="bank.test", path="/")
+    assert store.cookie_auth_possible("seeded")
+    # Paired allow: once the jar is empty again the context is header-only.
+    store.update_cookies("bearer", url, _set_cookie_response(url, "theme=; Max-Age=0; Path=/"))
+    assert store.metadata("bearer")["cookie_names"] == []
+    assert not store.cookie_auth_possible("bearer")
+
+
+def test_cookie_authenticated_contexts_keep_every_response_cookie():
+    store = AuthContextStore()
+    url = BANK + "/api/transfers/limits"
+    # Configured cookie credentials, even under a neutral name next to a bearer header.
+    store.register(
+        "configured", origin=BANK, headers={"Authorization": "Bearer t", "Cookie": "bank=c"}
+    )
+    # No credential header at all: whatever authenticates it is not a header.
+    store.register("plain", origin=BANK, headers={"Accept": "application/json"})
+    for context in ("configured", "plain"):
+        assert store.cookie_auth_possible(context)
+        store.update_cookies(context, url, _set_cookie_response(url, "transferGrade=vip; Path=/"))
+        assert "transferGrade" in store.metadata(context)["cookie_names"]
+    assert store.cookie_auth_possible("unknown-context")

@@ -866,7 +866,9 @@ def test_expired_account_refused_by_acquire_logs_in_again_through_browser_login(
     # While the context is verified a second login is refused and acquire is the way in.
     duplicate = login("worker-2", "duplicate")
     assert duplicate.is_error
-    assert duplicate.content == "account context already exists; use auth_context_handoff"
+    assert duplicate.content.startswith(
+        "account context already exists; use auth_context_handoff with action='acquire'"
+    )
     assert json.loads(acquire("active").content)["auth_context_id"] == first_id
     assert logins == ["first"]
 
@@ -881,7 +883,25 @@ def test_expired_account_refused_by_acquire_logs_in_again_through_browser_login(
     now = auth_module.time.monotonic()
     monkeypatch.setattr(auth_module.time, "monotonic", lambda: now + 301)
     stale = acquire("stale")
-    assert stale.is_error and stale.content == "No verified account context is available"
+    # The context still exists and can be revalidated: acquire names that step, not a login.
+    assert stale.is_error and stale.content == (
+        "Account context lease expired; call auth_context_handoff with action='revalidate' "
+        "(not browser_login)"
+    )
+    revalidate = handoff.handler(
+        {"action": "revalidate", "origin": ORIGIN, "account_id": "test2"},
+        ToolContext("worker-2", "revalidate"),
+    )
+    assert json.loads(revalidate.content)["auth_context_id"] == first_id
+    # The identity GET of the expired token answers 401 and invalidates the context; only
+    # then does acquire report no context, and a new login is the way back in.
+    identity = request_tool.handler(
+        {"url": ORIGIN + "/api/users/me", "auth_context_id": first_id},
+        ToolContext("worker-2", "identity-revalidate"),
+    )
+    assert "HTTP/1.1 401 Unauthorized" in identity.content
+    gone = acquire("gone")
+    assert gone.is_error and gone.content == "No verified account context is available"
 
     again = login("worker-2", "second")
     assert not again.is_error, again.content
@@ -890,7 +910,7 @@ def test_expired_account_refused_by_acquire_logs_in_again_through_browser_login(
     publish("worker-2", second_id)
     assert json.loads(acquire("fresh").content)["auth_context_id"] == second_id
     assert logins == ["first", "second"]
-    assert "secret-for" not in again.content + stale.content + duplicate.content
+    assert "secret-for" not in again.content + stale.content + duplicate.content + gone.content
 
 
 def test_handoff_explains_context_id_passed_as_account_id_and_trailing_slash_origin():
@@ -932,3 +952,210 @@ def test_handoff_explains_context_id_passed_as_account_id_and_trailing_slash_ori
     )
     assert unknown.is_error and unknown.content == "No verified account context is available"
 
+
+def test_acquire_names_the_next_step_for_each_account_context_state(monkeypatch) -> None:
+    """Run a6049572: an expired-lease acquire read as "not logged in" sent seven workers to a
+    browser_login that refused them. Each refusal now names the step that can succeed."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    for worker in ("login-worker", "next-worker"):
+        traffic.bind_worker(worker, "run")
+    handoff = auth_context_handoff_tool(auth, traffic)
+    principal = str(uuid5(NAMESPACE_DNS, "owner"))
+    request_tool = http_tools(
+        traffic, ToolLimits(), auth_store=auth,
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"id": principal})),
+    )[0]
+
+    def call(action: str, call_id: str, account: str = "owner", **extra):
+        return handoff.handler(
+            {"action": action, "origin": ORIGIN, "account_id": account, **extra},
+            ToolContext("next-worker", call_id),
+        )
+
+    def publish(worker: str, call_id: str) -> None:
+        assert not request_tool.handler(
+            {"url": ORIGIN + "/api/users/me", "auth_context_id": "owner-ctx"},
+            ToolContext(worker, call_id),
+        ).is_error
+        published = handoff.handler(
+            {"action": "publish", "origin": ORIGIN, "account_id": "owner",
+             "auth_context_id": "owner-ctx", "transaction_id": call_id, "identity_field": "id"},
+            ToolContext(worker, "publish-" + call_id),
+        )
+        assert not published.is_error, published.content
+
+    no_context = "No verified account context is available"
+    awaiting = (
+        "Account context is logged in but awaiting publication by its login worker; retry "
+        "auth_context_handoff with action='acquire' shortly (not browser_login)"
+    )
+    lease_expired = (
+        "Account context lease expired; call auth_context_handoff with action='revalidate' "
+        "(not browser_login)"
+    )
+    # Never logged in: the generic refusal, and a login is allowed.
+    assert call("acquire", "missing").content == no_context
+    assert auth.account_context_state("run", ORIGIN, "owner") == "missing"
+
+    # Logged in, not yet published: acquire says wait, and browser_login is refused alike.
+    auth.begin_account_login("run", ORIGIN, "owner")
+    auth.register("owner-ctx", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+    auth.finish_account_login("run", ORIGIN, "owner", "owner-ctx", worker_run_id="login-worker")
+    assert call("acquire", "unpublished").content == awaiting
+    with pytest.raises(AuthContextError, match="action='acquire'"):
+        auth.begin_account_login("run", ORIGIN, "owner")
+
+    publish("login-worker", "identity-1")
+    assert json.loads(call("acquire", "fresh").content)["auth_context_id"] == "owner-ctx"
+
+    # The lease runs out. The context is not invalidated, so revalidate is the way back.
+    now = auth_module.time.monotonic()
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now + 301)
+    expired = call("acquire", "expired")
+    assert expired.is_error and expired.content == lease_expired
+    assert "secret" not in expired.content
+    assert json.loads(call("revalidate", "revalidate").content)["auth_context_id"] == "owner-ctx"
+    # While the revalidation is pending the same step is named again (revalidate is idempotent).
+    assert call("acquire", "pending").content == lease_expired
+    assert auth.account_context_state("run", ORIGIN, "owner") == "revalidation_pending"
+    publish("next-worker", "identity-2")
+    assert json.loads(call("acquire", "renewed").content)["auth_context_id"] == "owner-ctx"
+
+    # Another account of the same run keeps the generic refusal.
+    assert call("acquire", "other", account="someone-else").content == no_context
+
+    # Invalidated: nothing is left to revalidate, so the generic refusal (a login may follow).
+    auth.invalidate("owner-ctx")
+    assert call("acquire", "invalidated").content == no_context
+    assert auth.account_context_state("run", ORIGIN, "owner") == "invalidated"
+    auth.begin_account_login("run", ORIGIN, "owner")  # no longer refused
+
+
+def test_abandoned_unpublished_login_is_no_wait_hint() -> None:
+    """Past the publish grace nobody can acquire it and a login is allowed: say no context."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    traffic.bind_worker("next-worker", "run")
+    handoff = auth_context_handoff_tool(auth, traffic)
+    auth.begin_account_login("run", ORIGIN, "owner")
+    auth.register("owner-ctx", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+    auth.finish_account_login("run", ORIGIN, "owner", "owner-ctx")
+    auth._get("owner-ctx").account_login_at -= 301
+    assert auth.account_context_state("run", ORIGIN, "owner") == "unpublished_expired"
+    refused = handoff.handler(
+        {"action": "acquire", "origin": ORIGIN, "account_id": "owner"},
+        ToolContext("next-worker", "abandoned"),
+    )
+    assert refused.content == "No verified account context is available"
+    auth.begin_account_login("run", ORIGIN, "owner")
+
+
+def test_acquire_reads_the_context_and_its_state_in_one_locked_step(monkeypatch) -> None:
+    """Astra 6.2: acquire and the hint come from one read under the store lock, so a login or
+    publication landing in between never yields a stale "no context"."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    traffic.bind_worker("next-worker", "run")
+    handoff = auth_context_handoff_tool(auth, traffic)
+    reads: list[bool] = []
+    locked_state = auth._account_state_locked
+
+    def spy(key, now):
+        reads.append(auth._lock._is_owned())
+        return locked_state(key, now)
+
+    monkeypatch.setattr(auth, "_account_state_locked", spy)
+    monkeypatch.setattr(auth, "account_context_state", lambda *a: pytest.fail("second read"))
+    monkeypatch.setattr(auth, "acquire_account", lambda *a: pytest.fail("second read"))
+
+    def acquire(call_id: str):
+        return handoff.handler(
+            {"action": "acquire", "origin": ORIGIN, "account_id": "owner"},
+            ToolContext("next-worker", call_id),
+        )
+
+    assert acquire("missing").content == "No verified account context is available"
+    # A login is reserved but its browser has not returned: no context is bound yet.
+    auth.begin_account_login("run", ORIGIN, "owner")
+    waiting = acquire("in-progress")
+    assert waiting.is_error and "awaiting publication" in waiting.content
+    assert "action='acquire'" in waiting.content
+    auth.register("owner-ctx", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+    auth.finish_account_login("run", ORIGIN, "owner", "owner-ctx")
+    assert "awaiting publication" in acquire("unpublished").content
+    assert reads == [True, True, True]
+
+
+@pytest.mark.parametrize("failed_identity_gets,exhausted", [(2, False), (3, True)])
+def test_lease_expired_hint_needs_identity_attempts_left(
+    monkeypatch, failed_identity_gets, exhausted,
+) -> None:
+    """Astra 6.2: with the identity retry budget spent, revalidate cannot succeed, so acquire
+    says no context (a new login is allowed) instead of recommending revalidate."""
+    auth, traffic = AuthContextStore(), TransactionStore()
+    for worker in ("login-worker", "next-worker"):
+        traffic.bind_worker(worker, "run")
+    handoff = auth_context_handoff_tool(auth, traffic)
+    principal = str(uuid5(NAMESPACE_DNS, "owner"))
+    healthy = {"up": True}
+    request_tool = http_tools(
+        traffic, ToolLimits(), auth_store=auth,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"id": principal})
+            if healthy["up"] else httpx.Response(503, json={"code": "DOWN"})
+        ),
+    )[0]
+    auth.begin_account_login("run", ORIGIN, "owner")
+    auth.register("owner-ctx", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+    auth.finish_account_login("run", ORIGIN, "owner", "owner-ctx", worker_run_id="login-worker")
+    assert not request_tool.handler(
+        {"url": ORIGIN + "/api/users/me", "auth_context_id": "owner-ctx"},
+        ToolContext("login-worker", "identity-1"),
+    ).is_error
+    assert not handoff.handler(
+        {"action": "publish", "origin": ORIGIN, "account_id": "owner",
+         "auth_context_id": "owner-ctx", "transaction_id": "identity-1", "identity_field": "id"},
+        ToolContext("login-worker", "publish"),
+    ).is_error
+    now = auth_module.time.monotonic()
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now + 301)
+
+    def acquire(call_id: str) -> str:
+        return handoff.handler(
+            {"action": "acquire", "origin": ORIGIN, "account_id": "owner"},
+            ToolContext("next-worker", call_id),
+        ).content
+
+    assert not handoff.handler(
+        {"action": "revalidate", "origin": ORIGIN, "account_id": "owner"},
+        ToolContext("next-worker", "revalidate"),
+    ).is_error
+    healthy["up"] = False
+    for attempt in range(failed_identity_gets):
+        request_tool.handler(
+            {"url": ORIGIN + "/api/users/me", "auth_context_id": "owner-ctx"},
+            ToolContext("next-worker", f"identity-fail-{attempt}"),
+        )
+    lease_expired = (
+        "Account context lease expired; call auth_context_handoff with action='revalidate' "
+        "(not browser_login)"
+    )
+    if exhausted:
+        assert auth.account_context_state("run", ORIGIN, "owner") == "revalidation_exhausted"
+        assert acquire("spent") == "No verified account context is available"
+        # The identity retry really is spent, and browser_login is the way that remains.
+        with pytest.raises(AuthContextError, match="retry limit"):
+            auth.inject("owner-ctx", ORIGIN + "/api/users/me", {}, identity_proof_id="x:y")
+        auth.begin_account_login("run", ORIGIN, "owner")
+    else:
+        assert acquire("one-left") == lease_expired
+        healthy["up"] = True
+        assert not request_tool.handler(
+            {"url": ORIGIN + "/api/users/me", "auth_context_id": "owner-ctx"},
+            ToolContext("next-worker", "identity-last"),
+        ).is_error
+        assert not handoff.handler(
+            {"action": "publish", "origin": ORIGIN, "account_id": "owner",
+             "auth_context_id": "owner-ctx", "transaction_id": "identity-last",
+             "identity_field": "id"},
+            ToolContext("next-worker", "publish-last"),
+        ).is_error
+        assert '"owner-ctx"' in acquire("renewed")
