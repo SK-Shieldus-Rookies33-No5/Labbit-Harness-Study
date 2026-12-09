@@ -397,3 +397,69 @@ test("run pause and resume proxy to the harness job server like cancel", async (
   }
   assert.equal(seen.length, forwarded, "rejected control requests never reach the job server");
 });
+
+test("published reports up to MAX_REPORT (32 MiB) pass both proxies; one byte more is refused", async (t) => {
+  // run_db.py MAX_REPORT: the largest published report the job and read servers send.
+  const maxReport = 32 * 1024 * 1024;
+  const sizes = new Map([
+    ["at-limit", maxReport],
+    ["over-limit", maxReport + 1],
+  ]);
+  const upstreams = [];
+  for (let index = 0; index < 2; index++) {
+    const upstream = createHttpServer((req, res) => {
+      const size = sizes.get(req.url.split("/")[2]);
+      if (size === undefined) {
+        res.writeHead(404, { "Content-Type": "application/json", "Content-Length": 2, Connection: "close" });
+        return res.end("{}");
+      }
+      // A dropped client (the proxy aborting an oversized body) must not fail the test process.
+      res.on("error", () => {
+        /* ignore client disconnect when proxy aborts oversized body */
+      });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="report.json"',
+        "Content-Length": size,
+        Connection: "close",
+      });
+      res.end(Buffer.alloc(size, "a"));
+    });
+    upstream.listen(0, loopback);
+    await once(upstream, "listening");
+    t.after(() => new Promise((resolve) => upstream.close(resolve)));
+    upstreams.push(upstream);
+  }
+  const { port, host } = await startServer(t, {
+    HARNESS_JOBS_PORT: String(upstreams[0].address().port),
+    HARNESS_READ_PORT: String(upstreams[1].address().port),
+  });
+  const fetchBytes = (path) =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest(
+        { host: loopback, port, method: "GET", path, headers: { Host: host }, signal: AbortSignal.timeout(60_000) },
+        async (res) => {
+          const chunks = [];
+          for await (const chunk of res) chunks.push(chunk);
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+  for (const [prefix, tooLarge] of [
+    ["/api/harness", { code: "upstream_unavailable", message: "upstream response too large" }],
+    ["/api/harness-read", { code: "upstream_too_large", message: "public result service unavailable" }],
+  ]) {
+    const ok = await fetchBytes(`${prefix}/runs/at-limit/report/revisions/1/published/json`);
+    assert.equal(ok.status, 200, prefix);
+    assert.equal(ok.body.length, maxReport, prefix);
+    assert.ok(ok.body.equals(Buffer.alloc(maxReport, "a")), `${prefix}: body bytes are unchanged`);
+    assert.equal(ok.headers["content-disposition"], 'attachment; filename="report.json"', prefix);
+
+    const over = await fetchBytes(`${prefix}/runs/over-limit/report/revisions/1/published/json`);
+    assert.equal(over.status, 502, prefix);
+    assert.deepEqual(JSON.parse(over.body.toString()).error, tooLarge, prefix);
+  }
+});

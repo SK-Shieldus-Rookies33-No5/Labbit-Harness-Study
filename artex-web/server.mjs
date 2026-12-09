@@ -117,7 +117,9 @@ const HARNESS_DELETE_ROUTES = [new RegExp(`^/providers/${HARNESS_SAFE_ID}$`), HA
 const MAX_HARNESS_BODY_BYTES = 65_536;
 const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
 const MAX_HARNESS_ANALYSIS_BYTES = 1024;
-const MAX_HARNESS_RESP_BYTES = 16 * 1024 * 1024;
+// The largest body the job server sends is a published report: run_db.py MAX_REPORT, which
+// ui_jobs.py uses as _MAX_EXPORT_BYTES. A lower limit here aborts a legitimate report mid-body.
+const MAX_HARNESS_RESP_BYTES = 32 * 1024 * 1024;
 
 async function proxyHarnessApi(req, res, rawPath, query) {
   const endpoint = rawPath.slice("/api/harness".length);
@@ -250,12 +252,14 @@ async function proxyHarnessApi(req, res, rawPath, query) {
         upRes.on("data", (chunk) => {
           size += chunk.length;
           if (size > MAX_HARNESS_RESP_BYTES) {
-            upRes.destroy();
+            // Settle before destroying: destroy() emits "aborted" synchronously, and
+            // failUpstream would otherwise report the oversized body as an interruption.
             if (finish()) {
               if (!res.headersSent) replyJsonError(res, 502, "upstream_unavailable", "upstream response too large");
               else res.destroy();
               resolve();
             }
+            upRes.destroy();
             return;
           }
           chunks.push(chunk);

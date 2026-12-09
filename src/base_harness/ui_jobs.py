@@ -4786,6 +4786,11 @@ class _UiJobHTTPServer(ThreadingHTTPServer):
         self.token_principals = dict(token_principals) if token_principals is not None else None
 
 
+# A write that failed because the client closed its end (a proxy that aborts a response, a
+# closed browser tab). Nothing more can reach that socket, an error reply least of all.
+_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 class _UiJobHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -4809,9 +4814,21 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        self._finish_response(body if self.command != "HEAD" else None)
+
+    def _finish_response(self, body: bytes | None) -> None:
+        """End the headers and write the body; every response of this handler ends here.
+
+        Only these writes are treated as a client disconnect: the same exception raised while
+        a response is being produced still reaches the caller's `except Exception` as a 500.
+        Swallowing it here keeps that handler from writing an error JSON to the dead socket,
+        which raised a second, unhandled BrokenPipeError."""
+        try:
+            self.end_headers()
+            if body is not None:
+                self.wfile.write(body)
+        except _CLIENT_GONE:
+            self.close_connection = True
 
     def send_error(
         self, code: int, message: str | None = None, explain: str | None = None,
@@ -4822,7 +4839,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
             if self._check_host() and self._authenticate() is not None:
                 self._send_error_json(405, "method_not_allowed", "analysis requires POST")
             return
-        super().send_error(code, message, explain)
+        try:
+            super().send_error(code, message, explain)
+        except _CLIENT_GONE:
+            self.close_connection = True
 
     def _send_attachment(
         self, content: bytes, content_type: str, filename: str, *, sandbox: bool = False
@@ -4836,8 +4856,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
         if sandbox:
             self.send_header("Content-Security-Policy", "sandbox")
         self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(content)
+        self._finish_response(content)
 
     def _send_error_json(self, status: int, code: str, message: str) -> None:
         self._send_json(status, {"error": {"code": code, "message": message}})

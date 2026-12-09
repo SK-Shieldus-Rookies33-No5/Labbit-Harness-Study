@@ -1,11 +1,19 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-09 15:55 KST (UTC+09:00)
+수정 일시: 2026-12-10 06:07 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-10 (Iter27) `skills/sqli-prove/SKILL.md` 도구 스키마 정합성 및 예산 지침 정비
+
+근거: `bank-full-checklist-basalt-qwen4-intent-lineage-8bfe146e`에서 워커가 `sqlmap_sqli_scan`을 `max_requests=15`로 1회만 호출하고 `blind_sqli_verify`로 이탈한 문제, 그리고 Iter24에서 노출된 `sqlmap_sqli_scan` 안전 탐지 옵션(`level`, `risk`, `dbms`, `prefix`/`suffix`, `match_string`/`not_string`/`match_code`, `titles`/`text_only`, `skip_heuristics`)과 스킬 문서 간 드리프트(대소문자 `dbms` enum, `406` 차단 상태 코드, 마스킹 URL 재지정 시 `baseline_call_id` 제외 규칙 등)를 실제 코드(`src/base_harness/tools/builtin/sqli/sqlmap.py`) 기준으로 전면 대조·정비했다. 실제 제공자 모델의 추가 반응은 후속 실험에서 검증한다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `skills/sqli-prove/SKILL.md` 1차 경로(`sqlmap_sqli_scan`) 전체 | `baseline_call_id` vs 직접 지정 규칙(URL 마스킹 시 `baseline_call_id` 생략 후 `url`·`method` 직접 지정), 소문자 `dbms` enum(`db2`..`sybase`), `level`/`risk`/`prefix`/`suffix`/`match_string`/`not_string`/`match_code`/`titles`/`text_only`/`skip_heuristics` 길이·상호배타 제약, `406` 차단 코드, 스키마 상한 내 충분한 `max_requests` 배정 및 `blind_sqli_plan`/`blind_sqli_verify` 우회 금지 명시 | 모델이 스키마 오류나 과소 예산으로 `REVIEW`에 머무르지 않고 1차 검증기(`sqlmap_sqli_scan`)를 정확히 호출하게 한다 |
 
 ## 2026-12-09 (Iter17) intent-lineage 브라우저 E2E 세션 재사용(`auth_context_id`)
 

@@ -185,3 +185,47 @@ def test_invalid_requests_fail_before_socket_connect(nonce: str, method: str) ->
         _fetch_status(
             nonce, ORIGIN, method=method, upstream_host="127.0.0.1", upstream_port=1,
         )
+
+
+def test_http_1_0_local_signer_response_is_accepted() -> None:
+    raw = _raw_response().replace(b"HTTP/1.1 200 OK", b"HTTP/1.0 200 OK", 1)
+    status, headers, body = _validate_response(
+        raw, "GET", NONCE, ORIGIN, pna_requested=False,
+    )
+    assert status == 200
+    assert headers["access-control-allow-origin"] == ORIGIN
+    assert json.loads(body)["nonce"] == NONCE
+
+
+def test_fetch_local_signer_status_falls_back_to_loopback_only_on_dns_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from base_harness.tools.builtin.xss import local_signer_status as mod
+
+    seen: list[str] = []
+
+    def fake_fetch(nonce, trusted_origin, *, method="GET", pna_requested=False,
+                   upstream_host, upstream_port):
+        seen.append(f"{upstream_host}:{upstream_port}")
+        if upstream_host == "host.docker.internal":
+            raise socket.gaierror(-2, "Name or service not known")
+        return 200, {"access-control-allow-origin": ORIGIN}, b"{}"
+
+    monkeypatch.setattr(mod, "_fetch_status", fake_fetch)
+    status, _, _ = mod.fetch_local_signer_status(NONCE, ORIGIN)
+    assert status == 200
+    assert seen == ["host.docker.internal:18443", "127.0.0.1:18443"]
+
+    seen.clear()
+
+    def fake_refused(nonce, trusted_origin, *, method="GET", pna_requested=False,
+                     upstream_host, upstream_port):
+        seen.append(f"{upstream_host}:{upstream_port}")
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(mod, "_fetch_status", fake_refused)
+    with pytest.raises(ConnectionRefusedError):
+        mod.fetch_local_signer_status(NONCE, ORIGIN)
+    assert seen == ["host.docker.internal:18443"]

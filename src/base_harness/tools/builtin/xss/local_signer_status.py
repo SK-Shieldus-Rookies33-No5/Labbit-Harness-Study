@@ -94,7 +94,7 @@ def _validate_response(
         raise ValueError("upstream status line invalid") from exc
     fields = _headers(lines[1:])
     if (
-        version != "HTTP/1.1" or fields is None
+        version not in {"HTTP/1.0", "HTTP/1.1"} or fields is None
         or fields.get("access-control-allow-origin") != trusted_origin
         or not fields.get("content-length", "").isdigit()
         or int(fields["content-length"]) != len(body)
@@ -184,8 +184,14 @@ def fetch_local_signer_status(
     nonce: str, trusted_origin: str, *, method: str = "GET",
     pna_requested: bool = False,
 ) -> tuple[int, dict[str, str], bytes]:
-    """Use the fixed Docker host gateway; the caller owns the request budget."""
-    return _fetch_status(
-        nonce, trusted_origin, method=method, pna_requested=pna_requested,
-        upstream_host="host.docker.internal", upstream_port=18443,
-    )
+    """Use the fixed Docker host gateway, falling back to loopback on native-host DNS miss."""
+    try:
+        return _fetch_status(
+            nonce, trusted_origin, method=method, pna_requested=pna_requested,
+            upstream_host="host.docker.internal", upstream_port=18443,
+        )
+    except socket.gaierror:
+        return _fetch_status(
+            nonce, trusted_origin, method=method, pna_requested=pna_requested,
+            upstream_host="127.0.0.1", upstream_port=18443,
+        )

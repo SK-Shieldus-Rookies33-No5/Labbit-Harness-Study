@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import email
+import http.client
 import json
 import os
 import sqlite3
@@ -2834,3 +2836,121 @@ def test_ui_xss_browser_requires_server_flag_and_explicit_job_scope(
         service.wait_run(started["run_id"], timeout_s=5.0)
     finally:
         service.close()
+
+
+# --- Iter27: a client that disconnects mid-response -------------------------------------------
+
+
+class _RecordingWfile:
+    """Socket writer stand-in: records every write and fails from the `fail_at`-th one on."""
+
+    def __init__(self, error: BaseException | None = None, fail_at: int = 1) -> None:
+        self.error = error
+        self.fail_at = fail_at
+        self.writes: list[bytes] = []
+
+    def write(self, data: bytes) -> int:
+        self.writes.append(bytes(data))
+        if self.error is not None and len(self.writes) >= self.fail_at:
+            raise self.error
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+
+def _detached_handler(service: Any, wfile: _RecordingWfile, path: str) -> Any:
+    """A request handler past request parsing, bound to `wfile` instead of a socket."""
+    handler = object.__new__(ui_jobs._UiJobHandler)
+    handler.server = SimpleNamespace(server_port=8765, token_principals=None, service=service)
+    handler.client_address = ("127.0.0.1", 0)
+    handler.command = "GET"
+    handler.path = path
+    handler.request_version = "HTTP/1.1"
+    handler.requestline = f"GET {path} HTTP/1.1"
+    handler.headers = email.message_from_string(
+        "Host: 127.0.0.1:8765\n\n", _class=http.client.HTTPMessage
+    )
+    handler.close_connection = False
+    handler.wfile = wfile
+    return handler
+
+
+_PUBLISHED_PATH = "/runs/run-1/report/revisions/1/published/json"
+_PUBLISHED_BODY = b'{"report": "' + b"x" * 4096 + b'"}'
+
+
+def _published_service(calls: list[tuple]) -> Any:
+    def get_published_report(owner, run, revision, fmt):  # noqa: ANN001
+        calls.append((owner, run, revision, fmt))
+        return _PUBLISHED_BODY, "application/json; charset=utf-8", "run-1-r1.json"
+
+    return SimpleNamespace(get_published_report=get_published_report)
+
+
+@pytest.mark.parametrize("error_type", [BrokenPipeError, ConnectionResetError])
+@pytest.mark.parametrize("fail_at", [1, 2], ids=["headers", "body"])
+def test_attachment_client_disconnect_ends_without_error_json(monkeypatch, error_type, fail_at):
+    # Before the fix the write error reached do_GET's `except Exception`, which wrote a 500
+    # error JSON to the same dead socket and raised a second, unhandled BrokenPipeError.
+    error_replies: list[tuple] = []
+    original = ui_jobs._UiJobHandler._send_error_json
+
+    def spy(self, status, code, message):  # noqa: ANN001
+        error_replies.append((int(status), code))
+        return original(self, status, code, message)
+
+    monkeypatch.setattr(ui_jobs._UiJobHandler, "_send_error_json", spy)
+    calls: list[tuple] = []
+    wfile = _RecordingWfile(error_type("client went away"), fail_at)
+    handler = _detached_handler(_published_service(calls), wfile, _PUBLISHED_PATH)
+
+    handler.do_GET()  # must not raise
+
+    assert calls == [("local", "run-1", 1, "json")]
+    assert error_replies == []
+    # Nothing is written after the failed write, and the connection is not reused.
+    assert len(wfile.writes) == fail_at
+    assert handler.close_connection is True
+
+
+def test_attachment_and_json_reach_a_connected_client():
+    # Allowed pair of the disconnect cases: a handler that swallowed every write would fail here.
+    wfile = _RecordingWfile()
+    handler = _detached_handler(_published_service([]), wfile, _PUBLISHED_PATH)
+    handler.do_GET()
+    head, _, body = b"".join(wfile.writes).partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.0 200 ") or head.startswith(b"HTTP/1.1 200 ")
+    assert f"Content-Length: {len(_PUBLISHED_BODY)}".encode() in head
+    assert b'attachment; filename="run-1-r1.json"' in head
+    assert body == _PUBLISHED_BODY
+
+    wfile = _RecordingWfile()
+    handler = _detached_handler(SimpleNamespace(list_jobs=lambda: {"jobs": []}), wfile, "/jobs")
+    handler.do_GET()
+    assert json.loads(b"".join(wfile.writes).partition(b"\r\n\r\n")[2]) == {"jobs": []}
+
+
+@pytest.mark.parametrize("error_type", [BrokenPipeError, ConnectionResetError])
+def test_json_client_disconnect_ends_without_second_write(error_type):
+    wfile = _RecordingWfile(error_type("client went away"), fail_at=2)
+    handler = _detached_handler(SimpleNamespace(list_jobs=lambda: {"jobs": []}), wfile, "/jobs")
+    handler.do_GET()  # must not raise
+    assert len(wfile.writes) == 2
+    assert handler.close_connection is True
+
+
+def test_connection_error_raised_by_the_service_is_still_an_internal_error():
+    # Only a failed write to the client is a disconnect. The same exception type raised while
+    # producing the response (a backend connection, say) must still be reported as a 500.
+    def get_published_report(owner, run, revision, fmt):  # noqa: ANN001
+        raise ConnectionResetError("backend reset")
+
+    wfile = _RecordingWfile()
+    handler = _detached_handler(
+        SimpleNamespace(get_published_report=get_published_report), wfile, _PUBLISHED_PATH
+    )
+    handler.do_GET()
+    head, _, body = b"".join(wfile.writes).partition(b"\r\n\r\n")
+    assert b" 500 " in head.split(b"\r\n", 1)[0]
+    assert json.loads(body)["error"]["code"] == "internal_error"

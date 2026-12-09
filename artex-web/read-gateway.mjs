@@ -5,7 +5,10 @@ import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 
 const HOST = "127.0.0.1";
-const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+// Buffer published reports up to run_db.py MAX_REPORT (32 MiB) when the read server is
+// configured above its 10 MiB default max_export_bytes. The SSE budget stays 16 MiB.
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_STREAM_BYTES = 16 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 12_000;
 const STREAM_TIMEOUT_MS = 35_000;
 const MAX_STREAMS = 8;
@@ -177,7 +180,7 @@ async function sendEventStream(res, incoming) {
   const bounded = new Transform({
     transform(chunk, _encoding, callback) {
       size += chunk.length;
-      if (size > MAX_RESPONSE_BYTES) callback(new UpstreamError("upstream_too_large"));
+      if (size > MAX_STREAM_BYTES) callback(new UpstreamError("upstream_too_large"));
       else callback(null, chunk);
     },
   });
