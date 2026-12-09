@@ -49,7 +49,7 @@ from base_harness.traffic_schema import (
 
 NAME = "run.sqlite3"
 VERSION = 1
-MAX_REPORT = 32 << 20
+MAX_REPORT = 128 << 20
 MAX_EVENT = 1 << 20
 _SQLITE_WAIT_SECONDS = 5.0
 MAX_BACKUP = 4 << 30

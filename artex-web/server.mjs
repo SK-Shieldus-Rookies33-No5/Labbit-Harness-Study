@@ -119,7 +119,7 @@ const MAX_HARNESS_START_BYTES = 2 * 1024 * 1024;
 const MAX_HARNESS_ANALYSIS_BYTES = 1024;
 // The largest body the job server sends is a published report: run_db.py MAX_REPORT, which
 // ui_jobs.py uses as _MAX_EXPORT_BYTES. A lower limit here aborts a legitimate report mid-body.
-const MAX_HARNESS_RESP_BYTES = 32 * 1024 * 1024;
+const MAX_HARNESS_RESP_BYTES = 128 * 1024 * 1024;
 
 async function proxyHarnessApi(req, res, rawPath, query) {
   const endpoint = rawPath.slice("/api/harness".length);

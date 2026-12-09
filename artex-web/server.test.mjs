@@ -398,9 +398,9 @@ test("run pause and resume proxy to the harness job server like cancel", async (
   assert.equal(seen.length, forwarded, "rejected control requests never reach the job server");
 });
 
-test("published reports up to MAX_REPORT (32 MiB) pass both proxies; one byte more is refused", async (t) => {
+test("published reports up to MAX_REPORT (128 MiB) pass both proxies; one byte more is refused", async (t) => {
   // run_db.py MAX_REPORT: the largest published report the job and read servers send.
-  const maxReport = 32 * 1024 * 1024;
+  const maxReport = 128 * 1024 * 1024;
   const sizes = new Map([
     ["at-limit", maxReport],
     ["over-limit", maxReport + 1],

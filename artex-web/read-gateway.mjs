@@ -5,9 +5,9 @@ import { pipeline } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 
 const HOST = "127.0.0.1";
-// Buffer published reports up to run_db.py MAX_REPORT (32 MiB) when the read server is
+// Buffer published reports up to run_db.py MAX_REPORT (128 MiB) when the read server is
 // configured above its 10 MiB default max_export_bytes. The SSE budget stays 16 MiB.
-const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 128 * 1024 * 1024;
 const MAX_STREAM_BYTES = 16 * 1024 * 1024;
 const UPSTREAM_TIMEOUT_MS = 12_000;
 const STREAM_TIMEOUT_MS = 35_000;
