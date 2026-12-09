@@ -8,7 +8,7 @@ changes the run's settlement, exit code or archive.
 The judge writes into a private staging directory under the system temporary directory. Its
 output is read completely into memory through pinned directory descriptors, checked and
 rendered there. Those bytes are then written into a private commit directory inside the run
-directory, which becomes run_dir/judge in one renameat2(RENAME_NOREPLACE) call made under an
+directory, which becomes run_dir/judge in one no-replace rename call made under an
 exclusive lock on the run directory. run_dir/judge therefore either does not exist or is
 complete, an existing run_dir/judge is never replaced, modified or deleted, and there is no
 fallback when that atomic rename is unavailable.
@@ -24,6 +24,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from argparse import Namespace
 from collections import Counter
@@ -183,16 +184,23 @@ def _write_new(dir_fd: int, name: str, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+# sys.platform -> (libc symbol, no-replace flag): Linux renameat2(RENAME_NOREPLACE=1),
+# Darwin renameatx_np(RENAME_EXCL=4, sys/stdio.h). Both take (fd, path, fd, path, uint).
+# A platform that is not listed has no publication path: it fails closed with ENOSYS.
+_NOREPLACE = {"linux": ("renameat2", 1), "darwin": ("renameatx_np", 4)}
+
+
 def _renameat2_noreplace(dir_fd: int, src: str, dst: str) -> None:
     """Rename src to dst inside one pinned directory, atomically and never over an entry."""
     try:
-        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
-    except (OSError, AttributeError):
-        raise OSError(errno.ENOSYS, "renameat2 is unavailable", dst) from None
-    renameat2.argtypes = (
+        symbol, flag = _NOREPLACE[sys.platform]
+        rename = getattr(ctypes.CDLL(None, use_errno=True), symbol)
+    except (KeyError, OSError, AttributeError):
+        raise OSError(errno.ENOSYS, "no-replace rename is unavailable", dst) from None
+    rename.argtypes = (
         ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
     )
-    if renameat2(dir_fd, os.fsencode(src), dir_fd, os.fsencode(dst), 1) != 0:  # NOREPLACE
+    if rename(dir_fd, os.fsencode(src), dir_fd, os.fsencode(dst), flag) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), dst)
 

@@ -1,6 +1,6 @@
 # macOS·Windows 호환성 조사
 작성 일시: 2026-11-30 17:08 KST (UTC+09:00)
-수정 일시: 2026-11-30 17:29 KST (UTC+09:00)
+수정 일시: 2026-12-09 13:30 KST (UTC+09:00)
 
 최초 조사 기준: `main`의 `0480af8`. 표의 보관본 뷰어 빌드 항목에는 `19c28e2` 이후의 [검토된 빌드 변경](#claude-code-독립-검토-기록)을 반영했다. **macOS는 일부 기능의 과거 실행 근거가 있으나 전체 지원으로 판정할 수 없다. Windows 네이티브에서는 현재 작업 서버를 시작할 수 없다.** 패키지 설치, 명령행 설정 검사, 읽기 서버, 작업 서버, 선택 기능은 서로 다른 판정 대상이다. Windows에서 브라우저로 다른 호스트의 UI를 보는 것과 Windows에서 백엔드를 실행하는 것도 구분한다.
 
@@ -12,6 +12,7 @@
 | 게시된 리비전·트래픽 읽기 | 이 경로의 macOS 시험 근거는 확인하지 못했다. Linux 전용 트래픽 페이지 캐시를 쓸 수 없는 경우 일반 읽기 경로가 있다. | 디렉터리 기반 리비전 읽기를 지원하지 않으면 목록은 `latest_only: true`, 개별 리비전 메타데이터 조회는 `501 revision_unavailable`이다. 게시 첨부에는 SQLite 조회 경로가 있다. Windows 실측은 없다. | [`readonly.py`](../../src/base_harness/server/readonly.py), [축소 모드 시험](../../tests/test_artex_published_report.py), [`page_snapshot.py`](../../src/base_harness/traffic/page_snapshot.py). |
 | 라이브러리에서 새 공개 DB 예약 | Linux 전용이므로 이 경로 사용 불가. 현재 CLI·UI 진입점에서 이 예약으로 이어지는 경로는 확인되지 않았다. | 동일한 예약 방식 사용 불가. 모듈 수준 POSIX 파일 플래그도 선행 장벽이다. | [`ApprovalInitializationStore`](../../src/base_harness/approval_initialization.py)는 이름 없는 파일(`O_TMPFILE`)에 소유 토큰을 xattr로 기록하고 `/proc/self/fd`를 통해 연결한다. macOS용 [`F_GETPATH` 분기](../../src/base_harness/reviewer_vault.py)는 검토자 파일 식별에만 해당한다. |
 | CLI 작업 종료·시간 초과 | POSIX 프로세스 그룹 사용. 현 macOS에서 종료·정리는 미실측이다. | 실행 모듈을 불러오는 데 성공해도 자식 그룹 정리 시 `os.killpg`에 의존하는 경로는 호환되지 않는다. | [`postprocess.py`](../../src/base_harness/postprocess.py). 정상 import나 설정 검사로 작업 전체를 판정하지 않는다. |
+| 실행 후 Layer 3 판정 게시 | 판정 게시자([`judge_post_run.py`](../../src/base_harness/judge_post_run.py))가 실행 폴더 안의 임시 커밋 디렉터리를 `renameatx_np(RENAME_EXCL)`로 `judge/`에 옮긴다. 볼륨이 이를 지원하지 않아 `ENOTSUP`이면 덮어쓰는 rename으로 대체하지 않고 게시하지 않는다(`JUDGE_UNAVAILABLE`). `os.fsync`는 macOS에서 `F_FULLFSYNC`를 요청하지 않으므로 전원 손실 시 저장 장치까지의 내구성은 Linux와 같다고 보지 않는다. macOS 실기 게시는 미실측이다. | 플랫폼 표에 없는 `sys.platform`이므로 `ENOSYS`로 게시하지 않는다. 그 전에 모듈 로드 시 `fcntl` import가 선행 장벽이다. | Linux는 `renameat2(RENAME_NOREPLACE)`를 쓴다. [플랫폼별 호출·미지원 거부 시험](../../tests/test_judge_post_run.py)은 Linux에서 libc를 대체해 호출 인자만 확인하며 macOS 커널 동작의 증거가 아니다. |
 | 첨부 PDF 분석 | 표준 설치에는 지정된 Linux `prlimit`가 없어 분석 불가 | 작업 서버 기동 문제 외에도 같은 실행 파일·자원 제한 방식에 의존한다 | [`ui_pdf.py`](../../src/base_harness/ui_pdf.py)는 `/usr/bin/prlimit`와 `/usr/bin/pdfinfo` 또는 `/usr/bin/pdftotext` 실행 가능 여부를 검사한다. 누락 시 파서 오류는 `503 pdf_parser_unavailable`이다. |
 
 ## 확인한 근거와 한계

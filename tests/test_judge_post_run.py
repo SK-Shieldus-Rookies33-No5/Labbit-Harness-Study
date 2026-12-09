@@ -1093,7 +1093,9 @@ def test_commit_directory_of_a_killed_publisher_does_not_block_or_get_touched(
     assert _identity(stale) == before and _commit_dirs(result) == [stale.name]
 
 
-@pytest.mark.parametrize("code", [errno.ENOSYS, errno.EINVAL])
+# ENOSYS: no such call; EINVAL: Linux filesystem without RENAME_NOREPLACE; ENOTSUP: macOS
+# volume without RENAME_EXCL.
+@pytest.mark.parametrize("code", [errno.ENOSYS, errno.EINVAL, errno.ENOTSUP])
 @pytest.mark.parametrize("outcome", ["accepted", "failed"])
 def test_no_publication_without_the_atomic_rename(tmp_path, target, monkeypatch, code, outcome):
     result, judge_file, sent = _finished(tmp_path, target, monkeypatch)
@@ -1123,6 +1125,34 @@ def test_missing_renameat2_symbol_is_reported_as_unavailable(monkeypatch):
     with pytest.raises(OSError) as caught:
         judge_post_run._renameat2_noreplace(0, "a", "b")
     assert caught.value.errno == errno.ENOSYS
+
+
+@pytest.mark.parametrize(
+    "platform, symbol, flag",
+    [("linux", "renameat2", 1), ("darwin", "renameatx_np", 4), ("freebsd14", None, None),
+     ("win32", None, None)],
+)
+def test_no_replace_rename_uses_the_platform_call(monkeypatch, platform, symbol, flag):
+    calls = []
+
+    def call(name):
+        def rename(*args):
+            calls.append((name, args))
+            return 0
+        return rename
+
+    # Every known symbol is present, so only the platform decides which one is called.
+    libc = SimpleNamespace(renameat2=call("renameat2"), renameatx_np=call("renameatx_np"))
+    monkeypatch.setattr(judge_post_run.ctypes, "CDLL", lambda *a, **k: libc)
+    monkeypatch.setattr(judge_post_run.sys, "platform", platform)
+
+    if symbol is None:
+        with pytest.raises(OSError) as caught:
+            judge_post_run._renameat2_noreplace(7, "a", "b")
+        assert caught.value.errno == errno.ENOSYS and calls == []
+    else:
+        judge_post_run._renameat2_noreplace(7, "a", "b")
+        assert calls == [(symbol, (7, b"a", 7, b"b", flag))]
 
 
 def test_published_directory_is_the_commit_directory_itself(tmp_path, target, monkeypatch):

@@ -1,13 +1,11 @@
+import { registerTestResolution } from "./ts-resolution-hooks.mjs";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import test from "node:test";
 
 // Match the app's bundler resolution for the sheet model's sibling imports.
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    const mapped = { "./harness-jobs": "./harness-jobs.ts", "./scan-profiles": "./scan-profiles.ts" }[specifier];
-    return nextResolve(mapped ?? specifier, context);
-  },
+const hooks = registerTestResolution({
+  "./harness-jobs": "./harness-jobs.ts",
+  "./scan-profiles": "./scan-profiles.ts",
 });
 const {
   buildJobSavePayload,

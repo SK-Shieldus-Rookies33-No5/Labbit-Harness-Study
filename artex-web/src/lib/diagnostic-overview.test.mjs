@@ -1,14 +1,10 @@
+import { registerTestResolution } from "./ts-resolution-hooks.mjs";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import test from "node:test";
 
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    return nextResolve(
-      ["./dashboard-read-model", "./harness-jobs"].includes(specifier) ? `${specifier}.ts` : specifier,
-      context,
-    );
-  },
+const hooks = registerTestResolution({
+  "./dashboard-read-model": "./dashboard-read-model.ts",
+  "./harness-jobs": "./harness-jobs.ts",
 });
 const { overviewJobs, overviewRuns, readOverview } = await import("./diagnostic-overview.ts");
 hooks.deregister();

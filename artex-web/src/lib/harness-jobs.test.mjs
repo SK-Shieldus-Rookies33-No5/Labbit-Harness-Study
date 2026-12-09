@@ -42,6 +42,7 @@ import {
   createRequestSequencer,
   verificationOptionLabels,
 } from "./harness-jobs.ts";
+import { registerTestResolution } from "./ts-resolution-hooks.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -597,12 +598,9 @@ test("a catalog group with no member leaves is known, not deleted", () => {
 });
 
 test("group:<id> worker_profiles survive an untouched sheet save and gate guidance on resolved leaves", async () => {
-  const { registerHooks } = await import("node:module");
-  const hooks = registerHooks({
-    resolve(specifier, context, nextResolve) {
-      const mapped = { "./harness-jobs": "./harness-jobs.ts", "./scan-profiles": "./scan-profiles.ts" }[specifier];
-      return nextResolve(mapped ?? specifier, context);
-    },
+  const hooks = registerTestResolution({
+    "./harness-jobs": "./harness-jobs.ts",
+    "./scan-profiles": "./scan-profiles.ts",
   });
   const { buildJobSavePayload, initialSheetState, sqlmapIsDormant } = await import("./job-sheet.ts");
   const { workerScopeDisplay, xssCredentialsAvailable } = await import("./scan-profiles.ts");
