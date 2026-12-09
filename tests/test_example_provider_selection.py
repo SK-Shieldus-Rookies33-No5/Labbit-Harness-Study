@@ -165,6 +165,11 @@ def test_all_project_provider_files_are_secret_free_and_parse() -> None:
             assert model.api_key == ""
             assert model.provider_file == str(path)
             continue
+        if raw.get("auth_mode") == "openai_oauth":
+            model = load_model_config(path, {})
+            assert model.api_key == ""
+            assert model.provider_file == str(path)
+            continue
         env_name = raw["api_key_env"]
         assert re.fullmatch(r"[A-Z][A-Z0-9_]*", env_name), path
         model = load_model_config(path, {env_name: "dummy"})

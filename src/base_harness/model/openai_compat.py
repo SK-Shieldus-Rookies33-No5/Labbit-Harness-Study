@@ -6,6 +6,7 @@ import copy
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
+from threading import Lock
 from typing import Any
 
 import httpx2
@@ -14,7 +15,13 @@ from httpx2._decoders import SUPPORTED_DECODERS, DeflateDecoder, GZipDecoder, Mu
 
 from base_harness.config import ModelConfig
 from base_harness.deadline import DeadlineExceeded, current_deadline, effective_timeout
-from base_harness.errors import ModelContextLimitError, ModelError, ModelExchangeCaptureError
+from base_harness.errors import (
+    ConfigError,
+    ModelContextLimitError,
+    ModelError,
+    ModelExchangeCaptureError,
+)
+from base_harness.model import openai_oauth
 from base_harness.model.exchanges import LogicalCall, active_call
 from base_harness.model.responses import _CONTEXT_LIMIT_CODES, ResponsesAdapter
 from base_harness.types import Message, ModelResponse
@@ -40,6 +47,15 @@ def _api_error_code(exc: openai.APIError) -> str | None:
                 return code
             generic_code = code
     return generic_code
+
+
+# The ChatGPT plan (or this app's share of it) is used up: waiting out a backoff does not help.
+_PLAN_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
+_PLAN_USAGE_URL = "https://chatgpt.com/settings/usage"
+
+# What the SDK client is constructed with under auth_mode "openai_oauth". Every request
+# replaces it with the current access token, so this is never a usable credential.
+_OAUTH_PLACEHOLDER_KEY = "openai-oauth-token-is-set-per-request"
 
 
 class _CaptureAbort(openai.OpenAIError):
@@ -144,6 +160,10 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
                 call.response("not_received")
                 raise
             _observe_response(response, call)
+            if "text/event-stream" in response.headers.get("content-type", ""):
+                # A streamed body is never `read()` by the SDK; read it here so the exchange
+                # is recorded whole. The SDK then iterates the buffered events.
+                response.read()
             return response
         except ModelExchangeCaptureError:
             raise _CaptureAbort() from None
@@ -160,24 +180,39 @@ class OpenAICompatClient:
         sleep: Callable[[float], None] = time.sleep,
         response_format: Mapping[str, Any] | None = None,
         capture_transport: bool = False,
+        access_token: Callable[[], str] | None = None,
     ) -> None:
         """An injected SDK client remains owned by its caller.
 
         An optional response_format hint is translated to Responses text.format for
         tool-free requests. Callers must still validate returned content.
+
+        With `config.auth_mode == "openai_oauth"` no API key is used: `access_token`
+        (default: the saved ChatGPT sign-in, refreshed when due) is called before every
+        request, and once here so a missing sign-in fails as a ConfigError before any work.
         """
         if response_format is not None and (
             not isinstance(response_format, Mapping) or not response_format
         ):
             raise ValueError("response_format must be a nonempty mapping")
         self._config = config
+        self._oauth = config.auth_mode == "openai_oauth"
+        self._access_token = access_token or openai_oauth.get_access_token
+        self._tokens: set[str] = set()
+        self._current_token = ""
+        self._token_lock = Lock()
+        if self._oauth:
+            try:
+                self._bearer()
+            except ModelError as exc:
+                raise ConfigError(str(exc)) from None
         self._owns_client = client is None
         self._client = (
             client
             if client is not None
             else openai.OpenAI(
                 base_url=config.base_url,
-                api_key=config.api_key,
+                api_key=_OAUTH_PLACEHOLDER_KEY if self._oauth else config.api_key,
                 timeout=config.timeout_s,
                 max_retries=0,
                 **({"http_client": ExchangeHTTPClient()} if capture_transport else {}),
@@ -221,7 +256,35 @@ class OpenAICompatClient:
 
     @property
     def exchange_api_key(self) -> str:
+        if self._oauth:
+            with self._token_lock:
+                return self._current_token
         return self._client.api_key
+
+    def _bearer(self) -> str:
+        """The access token for the next request, registered for redaction before use."""
+        try:
+            token = self._access_token()
+        except openai_oauth.OAuthError as exc:
+            raise ModelError(str(exc), retryable=exc.retryable) from None
+        if not isinstance(token, str) or not token:
+            raise ModelError("OpenAI OAuth access token is unavailable")
+        with self._token_lock:
+            self._current_token = token
+            self._tokens.add(token)
+        if (call := active_call.get()) is not None:
+            call.capture.add_keys((token,))
+        return token
+
+    def _send(self, payload: dict[str, Any]) -> Any:
+        options = self._request_options(payload)
+        if not self._oauth:
+            return self._client.responses.create(**options)
+        # Asked for on every attempt, so a token that expired mid-run is refreshed here.
+        headers = {"Authorization": f"Bearer {self._bearer()}"}
+        return self._responses.completed(
+            self._client.responses.create(**options, extra_headers=headers)
+        )
 
     def complete(
         self,
@@ -242,7 +305,7 @@ class OpenAICompatClient:
         started = time.monotonic()
         for attempt in range(self._config.max_retries + 1):
             try:
-                response = self._client.responses.create(**self._request_options(payload))
+                response = self._send(payload)
                 return self._responses.normalize(response, time.monotonic() - started)
             except _CaptureAbort:
                 raise ModelExchangeCaptureError() from None
@@ -256,12 +319,23 @@ class OpenAICompatClient:
                 openai.RateLimitError,
                 openai.InternalServerError,
             ) as exc:
+                if _api_error_code(exc) == _PLAN_LIMIT_CODE:
+                    raise ModelError(
+                        f"{self._error_text(exc)} (ChatGPT plan usage limit reached; see "
+                        f"{_PLAN_USAGE_URL})",
+                        retryable=False,
+                    ) from exc
                 if attempt == self._config.max_retries:
                     raise ModelError(self._error_text(exc), retryable=True) from exc
                 self._backoff(attempt, exc)
             except openai.APIError as exc:
                 message = self._error_text(exc)
                 status = getattr(exc, "status_code", None)
+                if status == 401 and self._oauth:
+                    message += (
+                        " (if the ChatGPT sign-in was revoked, run "
+                        f"'{openai_oauth.LOGIN_COMMAND}')"
+                    )
                 if status == 408:
                     if attempt == self._config.max_retries:
                         raise ModelError(message, retryable=True) from exc
@@ -286,6 +360,8 @@ class OpenAICompatClient:
         keys = {self._config.api_key}
         if isinstance(key := getattr(self._client, "api_key", None), str) and key:
             keys.add(key)
+        with self._token_lock:
+            keys.update(self._tokens)
         if (call := active_call.get()) is not None:
             keys.update(call.capture.keys)
         for key in sorted(filter(None, keys), key=len, reverse=True):

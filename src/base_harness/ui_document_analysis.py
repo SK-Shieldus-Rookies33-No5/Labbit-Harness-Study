@@ -73,6 +73,9 @@ def load_analysis_provider(path: Path, forbidden: tuple[Path, ...]) -> ModelConf
         url = httpx.URL(config.base_url)
         if not url.host or not url.is_absolute_url:
             raise ValueError("invalid destination")
+        # This client sends config.api_key itself; it does not hold a ChatGPT sign-in.
+        if config.auth_mode != "api_key" or not config.api_key:
+            raise ValueError("invalid credential")
         if not config.api_key.isascii() or any(
             not 33 <= ord(char) <= 126 for char in config.api_key
         ):

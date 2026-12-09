@@ -81,7 +81,11 @@ def test_provider_file_loads_with_a_placeholder_key(path: Path) -> None:
     assert cfg.provider_file == str(path)
     assert (cfg.model, cfg.base_url) == (raw["model"], raw.get("base_url", ""))
     key_env = _key_env(path)
-    assert (cfg.api_key_env, cfg.api_key) == (key_env, PLACEHOLDER_KEY if key_env else "")
+    # A CLI or OAuth file names no key that is read: auth comes from the local CLI or saved sign-in.
+    expected_key = (
+        "" if (not key_env or raw.get("auth_mode") == "openai_oauth") else PLACEHOLDER_KEY
+    )
+    assert (cfg.api_key_env, cfg.api_key) == (key_env, expected_key)
     assert cfg.api_format == raw.get("api_format", "openai_responses")
     # The file's own reasoning effort is what the run sends; 0 output tokens means "unset".
     assert cfg.reasoning_effort == raw.get("reasoning", {}).get("effort", cfg.reasoning_effort)

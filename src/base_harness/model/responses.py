@@ -16,12 +16,29 @@ from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 _CONTEXT_LIMIT_CODES = frozenset({"context_length_exceeded", "prompt_too_long", "input_too_long"})
 # String tool_choice modes accepted by the Responses API. Only "none" is gated by config.
 _TOOL_CHOICES = frozenset({"none", "auto", "required"})
+_RETRYABLE_CODES = frozenset(
+    {
+        "server_error",
+        "rate_limit_exceeded",
+        # ChatGPT plan usage (auth_mode "openai_oauth"): availability could not be checked.
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+    }
+)
+_TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+# The one namespace that carries every function tool on the ChatGPT plan usage route.
+OAUTH_TOOL_NAMESPACE = "base_harness"
 
 
 class ResponsesAdapter:
     def __init__(self, config: ModelConfig, response_format: Mapping[str, Any] | None) -> None:
         self._config = config
         self._response_format = response_format
+        # ChatGPT plan usage accepts a narrower request than an API key does: streamed only,
+        # developer instead of system messages, function tools inside a namespace, and no
+        # temperature (config already refuses max_output_tokens). See OpenAI's "Preview
+        # limitations" for Sign in with ChatGPT.
+        self._oauth = config.auth_mode == "openai_oauth"
         self._lock = Lock()
         self._used_ids: set[str] = set()
         # Message deliberately has no provider-specific fields. Retain encrypted reasoning
@@ -66,13 +83,15 @@ class ResponsesAdapter:
                 with self._lock:
                     items.extend(copy.deepcopy(self._reasoning_items.get(key, [])))
             if message.content or not message.tool_calls:
-                items.append({"role": message.role, "content": message.content})
+                role = "developer" if self._oauth and message.role == "system" else message.role
+                items.append({"role": role, "content": message.content})
             items.extend(
                 {
                     "type": "function_call",
                     "call_id": call.id,
                     "name": call.name,
                     "arguments": call.raw_arguments or json.dumps(call.arguments or {}),
+                    **({"namespace": OAUTH_TOOL_NAMESPACE} if self._oauth else {}),
                 }
                 for call in message.tool_calls
             )
@@ -81,17 +100,28 @@ class ResponsesAdapter:
             "input": items,
             "store": False,
         }
+        if self._oauth:
+            payload["stream"] = True
         if self._config.max_output_tokens is not None:
             payload["max_output_tokens"] = self._config.max_output_tokens
         effort = self._config.reasoning_effort
         if effort:
             payload["reasoning"] = {"effort": effort}
-        if effort == "none":
-            payload["temperature"] = self._config.temperature
-        else:
+        if effort != "none":
             payload["include"] = ["reasoning.encrypted_content"]
+        elif not self._oauth:
+            payload["temperature"] = self._config.temperature
         if tools:
             payload["tools"] = [_wire_tool(tool) for tool in tools]
+            if self._oauth:
+                payload["tools"] = [
+                    {
+                        "type": "namespace",
+                        "name": OAUTH_TOOL_NAMESPACE,
+                        "description": "Tools provided by the base-harness runtime.",
+                        "tools": payload["tools"],
+                    }
+                ]
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
         if (not tools or tool_choice == "none") and self._response_format is not None:
@@ -128,6 +158,26 @@ class ResponsesAdapter:
             raise ModelError("prompt_cache_key must not be a secret")
         return key
 
+    def completed(self, events: Any) -> Any:
+        """Read a streamed request to its terminal event and return that event's response.
+
+        A stream that ends early, or reports an error event, did not produce a response.
+        """
+        try:
+            for event in events:
+                kind = getattr(event, "type", None)
+                if kind in _TERMINAL_EVENTS:
+                    return event.response
+                if kind == "error":
+                    code = getattr(event, "code", None) or "unknown"
+                    raise ModelError(
+                        f"Responses stream failed ({code})", retryable=code in _RETRYABLE_CODES
+                    )
+        finally:
+            if callable(close := getattr(events, "close", None)):
+                close()
+        raise ModelError("Responses stream ended without a terminal event", retryable=True)
+
     def normalize(self, response: Any, latency_s: float) -> ModelResponse:
         status = getattr(response, "status", None)
         error = getattr(response, "error", None)
@@ -140,7 +190,7 @@ class ResponsesAdapter:
                 )
             raise ModelError(
                 f"Responses request failed ({code})",
-                retryable=code in {"server_error", "rate_limit_exceeded"},
+                retryable=code in _RETRYABLE_CODES,
             )
         if status not in {"completed", "incomplete"}:
             raise ModelError(f"Unexpected Responses status: {status!r}")

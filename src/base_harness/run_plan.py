@@ -2867,6 +2867,27 @@ def build_parser() -> argparse.ArgumentParser:
         prog="run-plan", description="experiment-1 JSON 설정 검증/실행"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+    auth = sub.add_parser("auth", help="Manage local OpenAI credentials")
+    auth_commands = auth.add_subparsers(dest="auth_command", required=True)
+    login = auth_commands.add_parser(
+        "openai-login", help="Sign in with ChatGPT and save the OAuth credentials locally"
+    )
+    login.add_argument(
+        "--no-browser", action="store_true", help="Print the sign-in address without opening it"
+    )
+    login.add_argument(
+        "--port", type=int, default=None, metavar="N",
+        help="Loopback callback port (default: 1455, or any free port if it is taken)",
+    )
+    auth_commands.add_parser("openai-status", help="Show local OAuth credential status")
+    logout = auth_commands.add_parser(
+        "openai-logout", help="End the ChatGPT session and clear its local tokens"
+    )
+    logout.add_argument(
+        "--forget-registration", action="store_true",
+        help="Also drop the issued client ID, so the next login registers anew "
+        "(use to switch ChatGPT account or workspace)",
+    )
     status = sub.add_parser("status", help="Read a settled run without starting any work")
     status.add_argument("run_dir", type=Path)
     propose = sub.add_parser("propose-criteria", help="Draft offline structural reporting criteria")
@@ -2969,6 +2990,29 @@ def _warn_unknown_worker_profiles(cfg: ExperimentConfig, **cli: Any) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "auth":
+        from base_harness.model import openai_oauth
+
+        try:
+            if args.auth_command == "openai-login":
+                openai_oauth.login(open_browser=not args.no_browser, port=args.port)
+                print("Signed in with ChatGPT.")
+            elif args.auth_command == "openai-status":
+                print(json.dumps(openai_oauth.credential_status()))
+            elif openai_oauth.logout(forget_registration=args.forget_registration):
+                print("Signed out.")
+            else:
+                print(
+                    "Signed out locally, but OpenAI did not confirm ending the session. "
+                    "Disconnect the app in ChatGPT Settings to be sure."
+                )
+            return 0
+        except openai_oauth.OAuthError as exc:
+            print(str(exc), file=sys.stderr)
+            return CONFIG_ERROR_EXIT
+        except KeyboardInterrupt:
+            print("Cancelled; nothing was saved.", file=sys.stderr)
+            return 130
     if args.command in ("propose-criteria", "adopt-criteria"):
         try:
             return _draft_or_adopt_criteria(

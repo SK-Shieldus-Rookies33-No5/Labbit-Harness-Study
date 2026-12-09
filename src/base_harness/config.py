@@ -230,6 +230,9 @@ class ModelConfig:
     # api_format="claude_cli" 전용: 공식 Claude Code CLI 실행 파일(PATH의 명령 이름 또는 절대
     # 경로). 빈 문자열이면 HARNESS_CLAUDE_CLI_BIN, 그다음 PATH의 "claude"를 쓴다.
     cli_executable: str = ""
+    # 인증 방식. "api_key"(기본)는 api_key를 보내고, "openai_oauth"는 'Sign in with ChatGPT'
+    # 액세스 토큰을 요청마다 읽어 보낸다(api_key·api_key_env는 쓰지 않는다).
+    auth_mode: str = "api_key"
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -242,6 +245,25 @@ class ModelConfig:
             raise ConfigError(
                 f"{where}api_format must be one of {sorted(API_FORMATS)}, got {self.api_format!r}"
             )
+        if self.auth_mode not in AUTH_MODES:
+            raise ConfigError(
+                f"{where}auth_mode must be one of {sorted(AUTH_MODES)}, got {self.auth_mode!r}"
+            )
+        if self.auth_mode == "openai_oauth":
+            # The token is a ChatGPT-plan credential for one resource; it is never sent to
+            # another host, and that route rejects an output-token limit.
+            if self.api_format != "openai_responses":
+                raise ConfigError(
+                    f"{where}auth_mode 'openai_oauth' requires api_format 'openai_responses'"
+                )
+            if self.base_url.rstrip("/") != OPENAI_OAUTH_BASE_URL:
+                raise ConfigError(
+                    f"{where}auth_mode 'openai_oauth' requires base_url {OPENAI_OAUTH_BASE_URL}"
+                )
+            if self.max_output_tokens is not None:
+                raise ConfigError(
+                    f"{where}max_output_tokens is not supported with auth_mode 'openai_oauth'"
+                )
         if not _is_calendar_date(self.anthropic_version):
             raise ConfigError(f"{where}anthropic_version must be an ASCII YYYY-MM-DD date")
         if self.prompt_cache_ttl is not None:
@@ -300,6 +322,8 @@ class ModelConfig:
 API_FORMATS = frozenset({"openai_responses", "anthropic", "claude_cli"})
 # `--effort` levels of the official Claude Code CLI (api_format "claude_cli").
 CLAUDE_CLI_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+AUTH_MODES = frozenset({"api_key", "openai_oauth"})
+OPENAI_OAUTH_BASE_URL = "https://api.openai.com/v1"
 
 
 def valid_cli_executable(value: object) -> bool:
@@ -311,8 +335,6 @@ def valid_cli_executable(value: object) -> bool:
     if os.path.isabs(value):
         return True
     return not any(sep in value for sep in ("/", "\\")) and not value.startswith("-")
-
-
 PROMPT_CACHE_TTLS = frozenset({"5m", "1h"})
 _ANTHROPIC_VERSION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
@@ -1034,6 +1056,8 @@ def _load_profile_models(
 
 
 _PROVIDER_REQUIRED = frozenset({"schema_version", "base_url", "model", "api_key_env"})
+# auth_mode "openai_oauth" reads no key, so its file may leave api_key_env out or empty.
+_PROVIDER_REQUIRED_OAUTH = _PROVIDER_REQUIRED - {"api_key_env"}
 _PROVIDER_OPTIONAL = frozenset(
     {
         "timeout_s",
@@ -1050,6 +1074,7 @@ _PROVIDER_OPTIONAL = frozenset(
         "api_format",
         "anthropic_version",
         "prompt_cache_ttl",
+        "auth_mode",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1130,8 +1155,13 @@ def parse_model_config(
         raise ConfigError(f"{where} field 'api_key' is forbidden; use 'api_key_env' instead")
     if document.get("api_format") == "claude_cli":
         return _parse_claude_cli_config(document, where, source)
+    auth_mode = document.get("auth_mode", "api_key")
+    if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
+        raise ConfigError(f"{where} auth_mode must be one of {sorted(AUTH_MODES)}")
+    oauth = auth_mode == "openai_oauth"
+    required = _PROVIDER_REQUIRED_OAUTH if oauth else _PROVIDER_REQUIRED
     unknown = sorted(set(document) - _PROVIDER_REQUIRED - _PROVIDER_OPTIONAL)
-    missing = sorted(_PROVIDER_REQUIRED - set(document))
+    missing = sorted(required - set(document))
     if missing or unknown:
         raise ConfigError(f"{where}: missing {missing}, unknown {unknown}")
 
@@ -1152,15 +1182,24 @@ def parse_model_config(
             f"{where} base_url must be an http(s) URL without credentials, query, or fragment"
         )
     model = _provider_string(document, where, "model")
-    api_key_env = _provider_string(document, where, "api_key_env")
-    if not _ENV_NAME.fullmatch(api_key_env):
-        raise ConfigError(f"{where} api_key_env must be an environment variable name")
-    api_key = api_key_override if api_key_override is not None else env.get(api_key_env)
-    if api_key is None or not api_key.strip():
-        raise ConfigError(
-            f"{where}: environment variable {api_key_env!r} named by api_key_env "
-            "is missing or empty"
-        )
+    if oauth:
+        # The name is kept for display only; neither it nor a key override is read or sent.
+        api_key_env = document.get("api_key_env", "")
+        if not isinstance(api_key_env, str) or (
+            api_key_env and not _ENV_NAME.fullmatch(api_key_env)
+        ):
+            raise ConfigError(f"{where} api_key_env must be an environment variable name")
+        api_key = ""
+    else:
+        api_key_env = _provider_string(document, where, "api_key_env")
+        if not _ENV_NAME.fullmatch(api_key_env):
+            raise ConfigError(f"{where} api_key_env must be an environment variable name")
+        api_key = api_key_override if api_key_override is not None else env.get(api_key_env)
+        if api_key is None or not api_key.strip():
+            raise ConfigError(
+                f"{where}: environment variable {api_key_env!r} named by api_key_env "
+                "is missing or empty"
+            )
 
     defaults = ModelConfig()
     if "reasoning" in document:
@@ -1226,6 +1265,7 @@ def parse_model_config(
         api_format=api_format,
         anthropic_version=anthropic_version,
         prompt_cache_ttl=prompt_cache_ttl,
+        auth_mode=auth_mode,
     )
 
 
