@@ -184,18 +184,22 @@ def _write_new(dir_fd: int, name: str, data: bytes) -> None:
         os.fsync(stream.fileno())
 
 
+# sys.platform -> (libc symbol, no-replace flag): Linux renameat2(RENAME_NOREPLACE=1),
+# Darwin renameatx_np(RENAME_EXCL=4, sys/stdio.h). Both take (fd, path, fd, path, uint).
+# A platform that is not listed has no publication path: it fails closed with ENOSYS.
+_NOREPLACE = {"linux": ("renameat2", 1), "darwin": ("renameatx_np", 4)}
+
+
 def _renameat2_noreplace(dir_fd: int, src: str, dst: str) -> None:
     """Rename src to dst inside one pinned directory, atomically and never over an entry."""
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        rename = libc.renameatx_np if sys.platform == "darwin" else libc.renameat2
-    except (OSError, AttributeError):
+        symbol, flag = _NOREPLACE[sys.platform]
+        rename = getattr(ctypes.CDLL(None, use_errno=True), symbol)
+    except (KeyError, OSError, AttributeError):
         raise OSError(errno.ENOSYS, "no-replace rename is unavailable", dst) from None
     rename.argtypes = (
         ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
     )
-    # Linux RENAME_NOREPLACE=1; Darwin RENAME_EXCL=4 (sys/stdio.h).
-    flag = 4 if sys.platform == "darwin" else 1
     if rename(dir_fd, os.fsencode(src), dir_fd, os.fsencode(dst), flag) != 0:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), dst)

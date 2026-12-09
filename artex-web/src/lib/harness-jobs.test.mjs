@@ -42,7 +42,7 @@ import {
   createRequestSequencer,
   verificationOptionLabels,
 } from "./harness-jobs.ts";
-import { registerTestResolution } from "./test-module-resolution.mjs";
+import { registerTestResolution } from "./ts-resolution-hooks.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
