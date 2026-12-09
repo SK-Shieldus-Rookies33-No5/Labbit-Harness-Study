@@ -4559,7 +4559,9 @@ class _ForwardingEventSink:
                     :50 - len(self.document_link_input_leads)
                 ]
             )
-        if not result.synthetic and result.name in {"prepare_e2e_body", "browser_login"}:
+        if not result.synthetic and result.name in {
+            "prepare_e2e_body", "e2e_crypto_field_probe", "browser_login"
+        }:
             from base_harness.tools.builtin.common.e2e_verdict import (
                 extract_e2e_observation_from_tool_output,
             )

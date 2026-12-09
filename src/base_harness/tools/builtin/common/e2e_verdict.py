@@ -855,14 +855,14 @@ def extract_e2e_observation_from_tool_output(
 ) -> E2EObservation | None:
     """Extract a validated, sanitized E2EObservation from raw tool output before truncation."""
     if (
-        tool_name not in {"prepare_e2e_body", "browser_login"}
+        tool_name not in {"prepare_e2e_body", "e2e_crypto_field_probe", "browser_login"}
         or not isinstance(content, str)
         or len(content) > 200_000
     ):
         return None
 
     raw_obs: dict[str, Any] | None = None
-    if tool_name == "prepare_e2e_body":
+    if tool_name in {"prepare_e2e_body", "e2e_crypto_field_probe"}:
         if not ok:
             return None
         try:
