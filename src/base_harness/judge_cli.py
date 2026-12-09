@@ -37,6 +37,12 @@ CAVEAT = (
     "deterministic settlement, coverage, contract results, or confirmations."
 )
 
+# Display order of the top verdict table; anything outside the closed verdict set sorts last.
+_VERDICT_ORDER = {"FAIL": 0, "REVIEW": 1, "PASS": 2}
+_CELL_LIMIT = 96
+_CELL_TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}")
+_CELL_MARKUP = re.compile(r"([\\`*_\[\]#|~!])")
+
 
 class JudgeSummaryUnavailable(ValueError):
     """Selected worker summaries are missing or exceed the public projection limit after pruning."""
@@ -419,12 +425,70 @@ def _selected(packets, max_items):
     return selected
 
 
+def _cell(value):
+    """One inert table cell: no line break, fence, heading, pipe, HTML or credential survives."""
+    text = sanitize_output_text("" if value is None else str(value))
+    text = "".join(char if char.isprintable() else " " for char in " ".join(text.split()))
+    text = " ".join(text.split())
+    if len(text) > _CELL_LIMIT:
+        text = text[: _CELL_LIMIT - 1] + "…"
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return _CELL_MARKUP.sub(r"\\\1", text) or "—"
+
+
+def _code_cell(value):
+    """A host-chosen enumeration (verdict, confidence, reason code) as code; else inert text."""
+    if isinstance(value, str) and _CELL_TOKEN.fullmatch(value):
+        return f"`{value}`"
+    return _cell(value)
+
+
+def _verdict_summary(document):
+    summary = document["summary"]
+    verdicts = summary["verdicts"]
+    return (
+        f"- **Judge 판정 요약:** FAIL {int(verdicts['FAIL'])}건 · "
+        f"REVIEW {int(verdicts['REVIEW'])}건 · "
+        f"PASS {int(verdicts['PASS'])}건 (적격 {int(summary['eligible_items'])}건 · "
+        f"상한 제외 {int(summary['capped_items'])}건)"
+    )
+
+
+def _verdict_table(assessments):
+    if not assessments:
+        return "기록된 심사 결과 없음."
+
+    def order(item):
+        return (
+            _VERDICT_ORDER.get(item.get("verdict"), len(_VERDICT_ORDER)),
+            str(item.get("check", "")),
+            str(item.get("item_id", "")),
+        )
+
+    lines = [
+        "| 점검 항목 | 판정 | 신뢰도 | 사유 코드 | 항목 ID | 근거 요약 |",
+        "|---|---|---|---|---|---|",
+    ]
+    lines.extend(
+        f"| {_cell(item.get('check'))} | {_code_cell(item.get('verdict'))} "
+        f"| {_code_cell(item.get('confidence'))} | {_code_cell(item.get('reason_code'))} "
+        f"| {_cell(item.get('item_id'))} | {_cell(item.get('rationale'))} |"
+        for item in sorted(assessments, key=order)
+    )
+    return "\n".join(lines)
+
+
 def _markdown(document):
-    # Every untrusted string stays inside a JSON code block. A JSON string cannot
-    # introduce a new line beginning with a closing fence or a decision header.
+    # Every untrusted string either stays inside a JSON code block, where a JSON string
+    # cannot introduce a new line beginning with a closing fence or a decision header,
+    # or passes through _cell/_code_cell, which keep it on one escaped table-cell line.
     return (
         "# Detached judge assessment\n\n"
         + CAVEAT
+        + "\n\n"
+        + _verdict_summary(document)
+        + "\n\n## 판정 결과 요약\n\n"
+        + _verdict_table(document["assessments"])
         + "\n\n"
         + "\n\n".join(
             f"## {label}\n\n```json\n" + json.dumps(data, ensure_ascii=True, indent=2) + "\n```"

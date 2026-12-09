@@ -77,8 +77,15 @@ def target_summary_lines(result: EngineRunResult) -> list[str]:
             )
 
     lines = ["", "## 점검 대상별 결과 요약", ""]
+    # Imported here: .summary imports this module. An abbreviated publication omits its
+    # finding rows, so an empty table must not read as a known absence of results.
+    from .summary import detail_unavailable
+
+    omitted = detail_unavailable(result)
     if not rows:
-        lines.append("기록된 점검 결과 없음.")
+        lines.append(
+            "Finding 상세가 이 게시본에 없습니다 (미게시)." if omitted else "기록된 점검 결과 없음."
+        )
         return lines
     show_tier = result.assurance_policy is not None or any(
         cells[3] != "not_recorded" for _, cells in rows
@@ -91,6 +98,10 @@ def target_summary_lines(result: EngineRunResult) -> list[str]:
 
     lines.extend((table_line(columns), table_line(("---",) * len(columns))))
     lines.extend(table_line(cells) for _, cells in sorted(rows))
+    if omitted:
+        lines.extend(
+            ["", "Finding 행은 이 게시본에 없습니다 (미게시); 위 표는 계약 점검 항목만 보입니다."]
+        )
     return lines
 
 

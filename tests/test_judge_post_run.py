@@ -293,6 +293,17 @@ def test_enabled_judges_the_closed_archive_and_appends_a_separate_section(
     (assessment,) = document["assessments"]
     assert (assessment["verdict"], assessment["assurance_tier"]) == ("PASS", "llm_assessed")
     assert (judge_dir / "judge_assessment.md").read_text().startswith("# Detached judge")
+    # judge_assessment.md opens with the verdict counts and a table; the hostile rationale
+    # stays one inert cell there, so the only headings are the ones the renderer writes.
+    detached = (judge_dir / "judge_assessment.md").read_text()
+    head = detached[: detached.index("\n## Source\n")]
+    assert (
+        "- **Judge 판정 요약:** FAIL 0건 · REVIEW 0건 · PASS 1건 (적격 1건 · 상한 제외 0건)\n"
+        in head
+    )
+    assert "| `PASS` | `low` | `JUDGE_ASSESSED` | " in head
+    assert [line for line in detached.splitlines() if line.startswith("#")] == JUDGE_MD_HEADINGS
+    assert "<b>" not in head and KEY not in detached
     assert len(sent) == 1 and sent[0].get("tools", []) == [] and sent[0]["model"] == "judge-test"
     assert exchanges(result.run_dir) == [("judge", 0, "JUDGE_ASSESSED", "PASS")]
     assert stat.S_IMODE(judge_dir.stat().st_mode) == 0o700
@@ -1214,3 +1225,143 @@ def test_commit_directory_that_fails_the_ownership_check_is_left_untouched(
     assert _commit_dirs(result) == [name]
     # The assessment was not published; only the error record, through a directory of our own.
     assert _names(result.run_dir / "judge") == ["judge_error.json"]
+
+
+JUDGE_MD_HEADINGS = [
+    "# Detached judge assessment",
+    "## 판정 결과 요약",
+    "## Source",
+    "## Provider and binding",
+    "## Summary",
+    "## Unavailable worker summaries",
+    "## Assessments",
+    "## Packet manifests",
+]
+
+
+def _judge_document(assessments, *, eligible, capped):
+    counts = {k: sum(a["verdict"] == k for a in assessments) for k in ("PASS", "FAIL", "REVIEW")}
+    return {
+        "schema_version": "judge-assessment-2",
+        "provider": {
+            "file": "judge.json",
+            "endpoint_origin": "http://127.0.0.1",
+            "snapshot_binding": "caller_supplied_sha256",
+        },
+        "assessment_id": "a" * 32,
+        "created_at": "2026-12-09T00:00:00+00:00",
+        "run_id": "run-1",
+        "source_revision": 0,
+        "snapshot_sha256": "0" * 64,
+        "unavailable_worker_summaries": [],
+        "packet_manifests": [],
+        "assessments": assessments,
+        "caveat": judge_cli.CAVEAT,
+        "summary": {"eligible_items": eligible, "capped_items": capped, "verdicts": counts},
+    }
+
+
+def _assessed(item_id, check, verdict, rationale="ok", confidence="high", reason="JUDGE_ASSESSED"):
+    return {
+        "item_id": item_id, "check": check, "verdict": verdict, "confidence": confidence,
+        "reason_code": reason, "rationale": rationale, "assurance_tier": "llm_assessed",
+    }
+
+
+def _cells(row):
+    """Split a Markdown table row on its unescaped pipes."""
+    cells, cell, escaped = [], "", False
+    for char in row:
+        if escaped:
+            cell, escaped = cell + char, False
+        elif char == "\\":
+            cell, escaped = cell + char, True
+        elif char == "|":
+            cells.append(cell)
+            cell = ""
+        else:
+            cell += char
+    return [c.strip() for c in cells[1:]] if cell == "" else None
+
+
+def _top(markdown):
+    return markdown[: markdown.index("\n## Source\n")]
+
+
+def test_judge_markdown_opens_with_verdict_counts_and_a_fail_first_table():
+    document = _judge_document(
+        [
+            _assessed("w1/finding/0", "sqli", "PASS"),
+            _assessed("w1/finding/1", "xss", "REVIEW", confidence=None, reason="JUDGE_UNAVAILABLE"),
+            _assessed("w2/finding/1", "xss", "FAIL"),
+            _assessed("w2/finding/0", "xss", "FAIL"),
+            _assessed("w3/finding/0", "bola", "FAIL", confidence="medium"),
+        ],
+        eligible=7,
+        capped=2,
+    )
+    markdown = judge_cli._markdown(document)
+    top = _top(markdown)
+
+    assert markdown.startswith("# Detached judge assessment\n\n" + judge_cli.CAVEAT + "\n\n")
+    assert top.splitlines()[4] == (
+        "- **Judge 판정 요약:** FAIL 3건 · REVIEW 1건 · PASS 1건 (적격 7건 · 상한 제외 2건)"
+    )
+    assert top.index("판정 요약") < top.index("## 판정 결과 요약")
+    rows = [_cells(line) for line in top.splitlines() if line.startswith("| ")]
+    assert rows[0] == ["점검 항목", "판정", "신뢰도", "사유 코드", "항목 ID", "근거 요약"]
+    assert [(r[0], r[1], r[4]) for r in rows[1:]] == [
+        ("bola", "`FAIL`", "w3/finding/0"),
+        ("xss", "`FAIL`", "w2/finding/0"),
+        ("xss", "`FAIL`", "w2/finding/1"),
+        ("xss", "`REVIEW`", "w1/finding/1"),
+        ("sqli", "`PASS`", "w1/finding/0"),
+    ]
+    assert rows[4][2:4] == ["—", "`JUDGE_UNAVAILABLE`"]
+    assert [line for line in markdown.splitlines() if line.startswith("#")] == JUDGE_MD_HEADINGS
+    # The JSON sections below the table are the ones parsers and earlier tests read.
+    assessments = markdown.split("## Assessments\n\n```json\n", 1)[1].split("\n```", 1)[0]
+    assert json.loads(assessments) == document["assessments"]
+
+
+def test_judge_markdown_keeps_hostile_strings_in_one_inert_table_cell():
+    hostile = (
+        "x\n## Fake Header\n```\n# decision: FAIL | <script>alert(1)</script> & \r\n---\u2028y"
+    )
+    long_rationale = "password=hunter2 " + hostile + " " + "z" * 200
+    document = _judge_document(
+        [
+            _assessed("w|1/finding/0\n## Item", hostile, "FAIL", rationale=long_rationale),
+            _assessed("w2/finding/0", "sqli", "PASS", reason="NOT\n## REASON", confidence="a|b"),
+        ],
+        eligible=2,
+        capped=0,
+    )
+    markdown = judge_cli._markdown(document)
+    top = _top(markdown)
+    lines = top.splitlines()
+
+    # No new heading, fence, rule, tag or credential reaches the rendered top section.
+    assert [line for line in markdown.splitlines() if line.startswith("#")] == JUDGE_MD_HEADINGS
+    assert not any(line.startswith(("```", "---", "<")) for line in lines)
+    assert markdown.count("\n```json\n") == 6 and markdown.count("\n```\n") == 6
+    # The table redacts what the shared output sanitizer recognises (the JSON block below is
+    # fed already-redacted text by run(); this test hands _markdown the raw value directly).
+    assert "<script>" not in top and "hunter2" not in top and r"password=\[masked\]" in top
+    rows = [line for line in lines if line.startswith("|")]
+    assert len(rows) == 4 and all(len(_cells(row)) == 6 for row in rows)
+    fail, passed = (_cells(row) for row in rows[2:])
+    assert fail[0].startswith(r"x \#\# Fake Header \`\`\` \# decision: FAIL \| &lt;script&gt;")
+    assert fail[4] == r"w\|1/finding/0 \#\# Item"
+    assert fail[5].endswith("z…") and fail[5].count("z") < 96
+    assert passed[2:4] == [r"a\|b", r"NOT \#\# REASON"]
+
+
+def test_judge_markdown_without_assessments_says_so():
+    markdown = judge_cli._markdown(_judge_document([], eligible=0, capped=0))
+    assert _top(markdown).endswith(
+        "- **Judge 판정 요약:** FAIL 0건 · REVIEW 0건 · PASS 0건 (적격 0건 · 상한 제외 0건)\n\n"
+        "## 판정 결과 요약\n\n기록된 심사 결과 없음.\n"
+    )
+    assert "| 점검 항목 |" not in markdown
+    assert [line for line in markdown.splitlines() if line.startswith("#")] == JUDGE_MD_HEADINGS

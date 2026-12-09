@@ -4,6 +4,25 @@
 - **실행 상태:** `completed`
 - **종료 사유:** `planner_completed`
 - **목표 결과:** `incomplete`
+- **취약점 판정 요약:** FAIL 3건 · REVIEW 2건 · PASS 1건 (총 6건)
+- **계약 점검 판정 요약:** FAIL 1건 · REVIEW 1건 · PASS 1건 (총 3건)
+
+## 점검 대상별 결과 요약
+
+| 점검 대상 | 점검 항목 | 결과 | 검증 등급 | 사유/근거 |
+| --- | --- | --- | --- | --- |
+| example-catalog | Passive fail | 취약 (FAIL) | host_contract | observed |
+| https://example.test/api | bola | 취약 (FAIL) | specialist_verifier | BOLA_CASE_READ_CONFIRMED |
+| https://example.test/api | fail-rule | 취약 (FAIL) | specialist_verifier | Observed behavior |
+| https://example.test/api | sqli | AI_CANDIDATE (AI 추정·미검증) | unassessed | LLM_VERDICT_NOT_ADMITTED |
+| example-catalog | Passive review | 미확인 (REVIEW) | host_contract | partial |
+| https://example.test/api | sqli | 미확인 (REVIEW) | unassessed | Observed behavior |
+| https://example.test/api | xss | FAIL | llm_assessed | Observed behavior |
+| example-catalog | Passive pass | 양호 (PASS) | host_contract | clean |
+| https://example.test/api | pass-rule | 양호 (PASS) | specialist_verifier | Observed behavior |
+
+## 실행 정보
+
 - **계획기 종료 결정:** `complete` · 계획기 판단 `incomplete` (라운드 1)
 - **계획기 종료 사유:** finished
 - **계획기 종료 요약:** done
@@ -23,20 +42,6 @@
 - **검증기 이의 FAIL (재검증 반박·불확정):** 0
 - **LLM 평가 FAIL (검증기 미확인):** 1
 - **검증 등급 무결성:** 등급은 판정과 같은 게시 기록에 담기며 판정과 같은 무결성을 가집니다.
-
-## 점검 대상별 결과 요약
-
-| 점검 대상 | 점검 항목 | 결과 | 검증 등급 | 사유/근거 |
-| --- | --- | --- | --- | --- |
-| example-catalog | Passive fail | 취약 (FAIL) | host_contract | observed |
-| https://example.test/api | bola | 취약 (FAIL) | specialist_verifier | BOLA_CASE_READ_CONFIRMED |
-| https://example.test/api | fail-rule | 취약 (FAIL) | specialist_verifier | Observed behavior |
-| https://example.test/api | sqli | AI_CANDIDATE (AI 추정·미검증) | unassessed | LLM_VERDICT_NOT_ADMITTED |
-| example-catalog | Passive review | 미확인 (REVIEW) | host_contract | partial |
-| https://example.test/api | sqli | 미확인 (REVIEW) | unassessed | Observed behavior |
-| https://example.test/api | xss | FAIL | llm_assessed | Observed behavior |
-| example-catalog | Passive pass | 양호 (PASS) | host_contract | clean |
-| https://example.test/api | pass-rule | 양호 (PASS) | specialist_verifier | Observed behavior |
 
 ## 미완료 작업
 

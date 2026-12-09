@@ -704,6 +704,39 @@ def _planner_terminal_lines(result: EngineRunResult, cell: Callable[[Any], str])
     ]
 
 
+def verdict_tally_lines(result: EngineRunResult) -> list[str]:
+    """Top-of-report FAIL/REVIEW/PASS counts, findings and contract items stated apart.
+
+    Finding counts are `summary.verdicts` over `result.vulnerabilities` (the rows behind
+    `summary.total_vulnerabilities`); contract items keep their own `summary.contract` tally
+    and are never added into them. An abbreviated publication states no finding count. The
+    labels must not start with `판정` or `목표 결과`: `decision_anchor` reads any header row so
+    named as a decision row, which would break approval and correction Markdown checks.
+    """
+    if detail_unavailable(result):
+        lines = ["- **취약점 판정 요약:** 미게시"]
+    else:
+        counts = summarize_findings(result).verdict_counts
+        lines = [
+            f"- **취약점 판정 요약:** FAIL {counts[Verdict.FAIL.value]}건 · "
+            f"REVIEW {counts[Verdict.REVIEW.value]}건 · PASS {counts[Verdict.PASS.value]}건 "
+            f"(총 {len(result.vulnerabilities)}건)"
+        ]
+    if result.contract is not None:
+        if "error" in contract_tally(result.contract):
+            lines.append("- **계약 점검 판정 요약:** 채점 불가")
+        else:
+            # The same items the result table lists (not `summary`, which a reader may lack).
+            items = tuple(result.contract.get("items", ()))
+            verdicts = [item.get("verdict") for item in items]
+            lines.append(
+                f"- **계약 점검 판정 요약:** FAIL {verdicts.count('FAIL')}건 · "
+                f"REVIEW {verdicts.count('REVIEW')}건 · PASS {verdicts.count('PASS')}건 "
+                f"(총 {len(items)}건)"
+            )
+    return lines
+
+
 def render_report_markdown(
     result: EngineRunResult, *, citations: tuple[CitedObservation, ...] = ()
 ) -> str:
@@ -726,6 +759,8 @@ def render_report_markdown(
         # A result restored from an abbreviated publication states no count of what it omits.
         return "미게시" if detail_unavailable(result) else str(count)
 
+    # Compact decision header (read by the publication/approval checks up to the first H2),
+    # the verdict counts, and the full result table come first; run metadata follows.
     lines = [
         "# 반복 탐색 보고서",
         "",
@@ -733,9 +768,14 @@ def render_report_markdown(
         f"- **실행 상태:** `{result.status.value}`",
         f"- **종료 사유:** `{result.stop_reason.value}`",
         f"- **목표 결과:** `{result.objective_outcome.value}`",
-        *_planner_terminal_lines(result, cell),
         *([f"- **판정:** `{result.settlement['id']}` · `{result.settlement['assessment']}` · "
            f"{cell(str(result.settlement['reason']))}"] if result.settlement else []),
+        *verdict_tally_lines(result),
+        *target_summary_lines(result),
+        "",
+        "## 실행 정보",
+        "",
+        *_planner_terminal_lines(result, cell),
         f"- **목표:** {cell(result.objective.objective)}",
         f"- **탐색 라운드:** {result.state.round_index}",
         *(f"- **{label}:** {value}" for label, value in planner_diagnostic_rows(result)),
@@ -765,7 +805,6 @@ def render_report_markdown(
         lines.append(
             "- **건너뛴 작업:** " + ", ".join(cell(i) for i in result.skipped_intent_ids)
         )
-    lines.extend(target_summary_lines(result))
     if result.incomplete_work:
         lines.extend(["", "## 미완료 작업", ""])
         for work in result.incomplete_work:

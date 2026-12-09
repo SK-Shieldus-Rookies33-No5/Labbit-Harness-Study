@@ -1190,7 +1190,12 @@ def test_contract_rules_bind_both_receipts_to_one_digest():
 
 
 def test_legacy_settlement_and_report_bytes_are_unchanged():
-    """Golden bytes were rendered at main@96e9064 by tests/support/contract_legacy_result.py."""
+    """Golden bytes were rendered at main@96e9064 by tests/support/contract_legacy_result.py.
+
+    export.md alone was re-pinned for the user-requested Iter7 report layout (verdict counts and
+    the result table first, run metadata under `## 실행 정보`); no value changed, and the other
+    legacy files keep their main@96e9064 bytes.
+    """
     current = legacy_renderings()
     for name, text in current.items():
         assert text == (FIXTURES / "legacy" / name).read_text(encoding="utf-8"), name

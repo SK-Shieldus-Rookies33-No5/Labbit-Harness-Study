@@ -841,6 +841,7 @@ def test_control_and_format_characters_never_reach_a_report_or_the_planner():
 
 
 def test_runs_without_a_checklist_keep_their_bytes():
+    # legacy/export.md carries the Iter7 report layout re-pin (see test_contracts.py).
     current = legacy_renderings()
     for name, text in current.items():
         assert text == (LEGACY / name).read_text(encoding="utf-8"), name
