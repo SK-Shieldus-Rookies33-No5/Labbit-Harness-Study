@@ -27,7 +27,7 @@ from base_harness.model import (
     OpenAICompatClient,
     build_model_client,
 )
-from base_harness.model.anthropic import DEFAULT_MAX_TOKENS, messages_url
+from base_harness.model.anthropic import DEFAULT_MAX_TOKENS, messages_url, model_traits
 from base_harness.model.exchanges import ExchangeCapture, read_exchanges
 from base_harness.protocols import complete_phase
 from base_harness.types import FinishReason, Message, ToolCall
@@ -1680,3 +1680,411 @@ def test_required_tool_choice_allowed_when_replay_fallback_disables_thinking() -
     )
     body = rec.bodies()[0]
     assert (body["thinking"], body["tool_choice"]) == ({"type": "disabled"}, {"type": "any"})
+
+
+# ------------------------------------------------- preserved thinking (prefix binding)
+# Contract (Messages API, preserved thinking): on Claude Fable/Mythos 5.1+, Opus 5.5,
+# Sonnet 5.5 and Haiku 5.5 a thinking block is valid only behind the system prompt, tool set
+# and earlier messages that produced it, and behind the thinking block before it. Replaying
+# it after an edit is a 400 ("bound to a different conversation"); stripping thinking blocks
+# (text and tool_use stay) is the documented recovery. Blocks may be removed from the front
+# or the end of the history, never from the middle.
+
+ALWAYS_THINKING = ["claude-mythos-5-2", "claude-opus-5-5"]
+
+
+def _signed(n: int) -> dict:
+    return {"type": "thinking", "thinking": "", "signature": f"sig-{n}=="}
+
+
+def _bound_tool_reply(n: int) -> httpx.Response:
+    tool_use = {"type": "tool_use", "id": f"toolu_{n}", "name": "http_get", "input": {"n": n}}
+    return ok(reply([_signed(n), tool_use], "tool_use"))
+
+
+def _bound_result(n: int) -> Message:
+    return Message("tool", f"body {n}", tool_call_id=f"toolu_{n}", name="http_get")
+
+
+def _replayed_thinking(body: dict) -> list[dict]:
+    return [
+        block
+        for message in body["messages"]
+        if message["role"] == "assistant"
+        for block in message["content"]
+        if block["type"] in {"thinking", "redacted_thinking"}
+    ]
+
+
+def _wire_types(body: dict) -> list[list[str]]:
+    return [[block["type"] for block in message["content"]] for message in body["messages"]]
+
+
+def _two_tool_turns(model: str, effort: str = "high", *later: httpx.Response):
+    """A client that produced tool turns 1 and 2, its recorder and the append-only history."""
+    rec = Recorder(_bound_tool_reply(1), _bound_tool_reply(2), *later)
+    client = client_for(rec, cfg=config(model=model, reasoning_effort=effort))
+    history = [Message("system", "sys"), Message("user", "go")]
+    for n in (1, 2):
+        history += [client.complete(history, [TOOL]).message, _bound_result(n)]
+    return rec, client, history
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_always_thinking_models_bind_thinking_and_reject_forced_tools(model) -> None:
+    traits = model_traits(model)
+    assert traits.thinking_always_on and traits.rejects_forced_tool and traits.binds_thinking
+    assert traits.rejects_sampling and traits.thinks_by_default
+
+
+@pytest.mark.parametrize(
+    ("model", "binds"),
+    [
+        ("claude-fable-5-2", True),
+        ("claude-mythos-5-1", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-haiku-5-5", True),
+        ("claude-fable-5", False),
+        ("claude-opus-5", False),
+        ("claude-sonnet-5", False),
+        ("claude-sonnet-4-6", False),
+        ("claude-haiku-4-5-20251001", False),
+        ("some-other-model", False),
+    ],
+)
+def test_thinking_binding_trait_by_model_generation(model, binds) -> None:
+    assert model_traits(model).binds_thinking is binds
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_append_only_history_replays_every_thinking_block_verbatim(model) -> None:
+    rec, client, history = _two_tool_turns(model, "high", ok())
+    client.complete(history, [TOOL])
+    body = rec.bodies()[2]
+    assert _replayed_thinking(body) == [_signed(1), _signed(2)]
+    assert _wire_types(body) == [
+        ["text"],
+        ["thinking", "tool_use"],
+        ["tool_result"],
+        ["thinking", "tool_use"],
+        ["tool_result"],
+    ]
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_keep_tail_compaction_strips_thinking_bound_to_the_replaced_history(model) -> None:
+    rec, client, history = _two_tool_turns(model, "high", _bound_tool_reply(3), ok())
+    # Turn 1 is rolled up into the first user message; turn 2 is kept verbatim.
+    compacted = [
+        history[0],
+        Message("user", "go\n\n[checkpoint] turn 1 rolled up"),
+        *history[4:],
+    ]
+    third = client.complete(compacted, [TOOL])
+    body = rec.bodies()[2]
+    assert _replayed_thinking(body) == []  # sig-2 was produced behind the full history
+    assert _wire_types(body) == [["text"], ["tool_use"], ["tool_result"]]
+    assert body["messages"][1]["content"][0]["id"] == "toolu_2"
+    # "disabled" is a 400 on these models: thinking stays configured, only the blocks go.
+    assert body["thinking"] == {"type": "adaptive"}
+    assert body["output_config"] == {"effort": "high"}
+    # The reply to the compacted request is bound to the compacted history and is replayed
+    # while that history stays append-only; the retained turn's block stays out.
+    client.complete([*compacted, third.message, _bound_result(3)], [TOOL])
+    after = rec.bodies()[3]
+    assert _replayed_thinking(after) == [_signed(3)]
+    assert _wire_types(after)[1:] == [
+        ["tool_use"],
+        ["tool_result"],
+        ["thinking", "tool_use"],
+        ["tool_result"],
+    ]
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_condensed_earlier_tool_result_invalidates_only_later_thinking(model) -> None:
+    rec, client, history = _two_tool_turns(model, "medium", ok())
+    condensed = list(history)
+    condensed[3] = Message("tool", "[compacted]", tool_call_id="toolu_1", name="http_get")
+    client.complete(condensed, [TOOL])
+    body = rec.bodies()[2]
+    # Turn 1 still sits behind the history that produced it; turn 2 follows the edit.
+    assert _replayed_thinking(body) == [_signed(1)]
+    assert _wire_types(body)[1] == ["thinking", "tool_use"]
+    assert _wire_types(body)[3] == ["tool_use"]
+    assert body["thinking"] == {"type": "adaptive"}
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+@pytest.mark.parametrize("edit", ["system", "tools"])
+def test_changed_system_prompt_or_tool_set_invalidates_every_thinking_block(model, edit) -> None:
+    rec, client, history = _two_tool_turns(model, "high", ok(), ok())
+    if edit == "system":
+        client.complete([Message("system", "sys v2"), *history[1:]], [TOOL])
+    else:
+        client.complete(history, [TOOL, TOOL2])
+    assert _replayed_thinking(rec.bodies()[2]) == []
+    # Paired: reordering nothing and changing nothing keeps both blocks.
+    client.complete(history, [TOOL])
+    assert _replayed_thinking(rec.bodies()[3]) == [_signed(1), _signed(2)]
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_tool_set_binding_ignores_tool_order(model) -> None:
+    rec = Recorder(_bound_tool_reply(1), ok())
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="high"))
+    history = [Message("user", "go")]
+    history += [client.complete(history, [TOOL, TOOL2]).message, _bound_result(1)]
+    client.complete(history, [TOOL2, TOOL])
+    assert _replayed_thinking(rec.bodies()[1]) == [_signed(1)]
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_tool_free_reply_between_tool_turns_breaks_the_thinking_chain(model) -> None:
+    # The thinking of a tool-free reply is not kept (Message has no provider fields), so a
+    # later block would follow a hole in the middle of the run: the earlier run is dropped.
+    final = ok(reply([_signed(9), {"type": "text", "text": "done"}]))
+    rec = Recorder(_bound_tool_reply(1), final, ok(), _bound_tool_reply(2), ok())
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="high"))
+    history = [Message("user", "go")]
+    history += [client.complete(history, [TOOL]).message, _bound_result(1)]
+    history += [client.complete(history, [TOOL]).message, Message("user", "next")]
+    client.complete(history, [TOOL])
+    assert _replayed_thinking(rec.bodies()[2]) == [_signed(1)]  # a trailing hole is allowed
+    history += [client.complete(history, [TOOL]).message, _bound_result(2)]
+    client.complete(history, [TOOL])
+    body = rec.bodies()[4]
+    assert _replayed_thinking(body) == [_signed(2)]
+    assert _wire_types(body) == [
+        ["text"],
+        ["tool_use"],
+        ["tool_result"],
+        ["text"],
+        ["text"],
+        ["thinking", "tool_use"],
+        ["tool_result"],
+    ]
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_unknown_turn_in_the_middle_keeps_only_the_latest_thinking_run(model) -> None:
+    rec, client, history = _two_tool_turns(model, "high", _bound_tool_reply(3), ok())
+    history += [client.complete(history, [TOOL]).message, _bound_result(3)]
+    del client._adapter._thinking[("toolu_2",)]  # as after FIFO eviction or a resume
+    client.complete(history, [TOOL])
+    assert _replayed_thinking(rec.bodies()[3]) == [_signed(3)]
+
+
+def test_compaction_on_a_binding_model_that_can_disable_thinking_disables_it() -> None:
+    # Haiku 5.5 binds thinking blocks but accepts "disabled": the stale latest tool turn
+    # takes the same fallback as a cache miss.
+    rec, client, history = _two_tool_turns("claude-haiku-5-5", "high", ok(), ok())
+    compacted = [history[0], Message("user", "go\n\n[checkpoint]"), *history[4:]]
+    client.complete(compacted, [TOOL])
+    body = rec.bodies()[2]
+    assert body["thinking"] == {"type": "disabled"}
+    assert "output_config" not in body
+    assert _replayed_thinking(body) == []
+    # Paired: the unedited history keeps adaptive thinking and both blocks.
+    client.complete(history, [TOOL])
+    assert rec.bodies()[3]["thinking"] == {"type": "adaptive"}
+    assert _replayed_thinking(rec.bodies()[3]) == [_signed(1), _signed(2)]
+
+
+@pytest.mark.parametrize("model", ["claude-sonnet-4-6", "claude-opus-5", "claude-fable-5"])
+def test_models_without_thinking_binding_keep_replaying_after_compaction(model) -> None:
+    # These models do not run the conversation check; with thinking enabled their latest
+    # tool turn must keep its thinking blocks.
+    rec, client, history = _two_tool_turns(model, "high", ok())
+    compacted = [history[0], Message("user", "go\n\n[checkpoint]"), *history[4:]]
+    client.complete(compacted, [TOOL])
+    body = rec.bodies()[2]
+    assert _replayed_thinking(body) == [_signed(2)]
+    assert body["thinking"] == {"type": "adaptive"}
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+@pytest.mark.parametrize("effort", ["", "none", "medium", "high"])
+def test_required_tool_choice_refused_on_always_thinking_models(model, effort) -> None:
+    rec = Recorder(ok(), ok())
+    client = client_for(rec, cfg=config(model=model, reasoning_effort=effort))
+    with pytest.raises(ModelError, match="forced tool use is rejected"):
+        client.complete([Message("user", "x")], [TOOL], tool_choice="required")
+    with pytest.raises(ModelError, match="forced tool use is rejected"):
+        client.estimate_payload_bytes([Message("user", "x")], [TOOL], tool_choice="required")
+    assert rec.requests == []
+    # Paired: "auto" and "none" are sent, and thinking is never sent as disabled.
+    client.complete([Message("user", "x")], [TOOL], tool_choice="auto")
+    client.complete([Message("user", "x")], [TOOL], tool_choice="none")
+    auto, none = rec.bodies()
+    assert (auto["tool_choice"], none["tool_choice"]) == ({"type": "auto"}, {"type": "none"})
+    for body in (auto, none):
+        assert body.get("thinking", {"type": "adaptive"}) == {"type": "adaptive"}
+
+
+@pytest.mark.parametrize("model", ALWAYS_THINKING)
+def test_required_tool_choice_refused_after_compaction_on_always_thinking_models(model) -> None:
+    # The stripped-thinking fallback must not make forced tool use look acceptable.
+    rec, client, history = _two_tool_turns(model, "high")
+    compacted = [history[0], Message("user", "go\n\n[checkpoint]"), *history[4:]]
+    with pytest.raises(ModelError, match="forced tool use is rejected"):
+        client.complete(compacted, [TOOL], tool_choice="required")
+    assert len(rec.requests) == 2
+
+
+# ------------------------------------------------ binding follows the wire, not the input
+# Contract: the binding is a digest of the request as it is sent, so two message lists that
+# send the same wire history have the same binding and keep the same thinking blocks.
+
+
+def _noted_tool_turns(model: str, *later: httpx.Response):
+    """Tool turns 1 and 2 with an operator note next to result 1, in both input orders."""
+    rec = Recorder(_bound_tool_reply(1), _bound_tool_reply(2), *later)
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="high"))
+    head = [Message("system", "sys"), Message("user", "go")]
+    first = client.complete(head, [TOOL]).message
+    note = Message("system", "operator note")
+    result_first = [*head, first, _bound_result(1), note]
+    second = client.complete(result_first, [TOOL]).message
+    tail = [second, _bound_result(2)]
+    note_first = [*head, first, note, _bound_result(1), *tail]
+    return rec, client, [*result_first, *tail], note_first
+
+
+@pytest.mark.parametrize("model", [*ALWAYS_THINKING, "claude-haiku-5-5"])
+def test_swapped_system_note_and_tool_result_keep_binding_and_thinking(model) -> None:
+    rec, client, result_first, note_first = _noted_tool_turns(model, ok(), ok())
+    bindings = [client._adapter.request(h, [TOOL])[1] for h in (result_first, note_first)]
+    assert bindings[0] is not None and bindings[0] == bindings[1]
+    client.complete(result_first, [TOOL])
+    client.complete(note_first, [TOOL])
+    same, swapped = rec.bodies()[2:]
+    assert swapped == same  # one wire request, whichever order the caller used
+    assert _wire_types(swapped)[2] == ["tool_result", "text"]
+    assert _replayed_thinking(swapped) == [_signed(1), _signed(2)]
+    # Haiku 5.5 would fall back to "disabled" if the swap looked like an edit.
+    assert swapped["thinking"] == {"type": "adaptive"}
+    assert swapped["output_config"] == {"effort": "high"}
+
+
+@pytest.mark.parametrize("model", [*ALWAYS_THINKING, "claude-haiku-5-5"])
+def test_edited_system_note_changes_binding_and_drops_later_thinking(model) -> None:
+    # Paired with the swap: a binding that never changed would replay sig-2 here.
+    rec, client, result_first, _ = _noted_tool_turns(model, ok())
+    edited = list(result_first)
+    edited[4] = Message("system", "operator note v2")
+    assert (
+        client._adapter.request(edited, [TOOL])[1]
+        != client._adapter.request(result_first, [TOOL])[1]
+    )
+    client.complete(edited, [TOOL])
+    body = rec.bodies()[2]
+    assert _wire_types(body)[3] == ["tool_use"]
+    assert _signed(2) not in _replayed_thinking(body)
+
+
+def test_binding_reads_blank_and_placeholder_text_as_the_same_wire() -> None:
+    adapter = client_for(Recorder(), cfg=config(model="claude-mythos-5-2"))._adapter
+    blank = adapter.request([Message("user", "  ")], [TOOL])
+    placeholder = adapter.request([Message("user", "(empty)")], [TOOL])
+    assert blank[0]["messages"] == placeholder[0]["messages"]
+    assert blank[1] == placeholder[1]
+    assert adapter.request([Message("user", "other")], [TOOL])[1] != blank[1]
+
+
+# ------------------------------------------------------- thinking keeps its block position
+# Contract: a replayed assistant turn has the block order the model produced. A thinking
+# block whose position cannot be rebuilt from a Message is not replayed at all.
+
+_SAID = {"type": "text", "text": "fetching"}
+_REPLAY_MODELS = ["claude-sonnet-4-6", "claude-haiku-5-5", *ALWAYS_THINKING]
+
+
+def _replayed_turn(model: str, *blocks: dict) -> dict:
+    """The request body that continues a tool-calling reply made of `blocks` + tool_use."""
+    rec = Recorder(_tool_turn_reply(*blocks), ok())
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="high"))
+    _continue(client, client.complete([Message("user", "go")], [TOOL]))
+    return rec.bodies()[1]
+
+
+@pytest.mark.parametrize("model", _REPLAY_MODELS)
+def test_thinking_after_text_is_replayed_in_its_original_position(model) -> None:
+    body = _replayed_turn(model, _SAID, _signed(1))
+    content = body["messages"][1]["content"]
+    assert [block["type"] for block in content] == ["text", "thinking", "tool_use"]
+    assert content[:2] == [_SAID, _signed(1)]
+    assert body["thinking"] == {"type": "adaptive"}
+
+
+@pytest.mark.parametrize("model", _REPLAY_MODELS)
+def test_thinking_between_tool_calls_is_replayed_in_its_original_position(model) -> None:
+    redacted = {"type": "redacted_thinking", "data": "opaque"}
+    calls = [
+        {"type": "tool_use", "id": f"toolu_{n}", "name": "http_get", "input": {"n": n}}
+        for n in (1, 2)
+    ]
+    reply_blocks = [_signed(1), _SAID, redacted, calls[0], _signed(2), calls[1]]
+    rec = Recorder(ok(reply(reply_blocks, "tool_use")), ok())
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="high"))
+    first = client.complete([Message("user", "go")], [TOOL])
+    client.complete(
+        [Message("user", "go"), first.message, _bound_result(1), _bound_result(2)], [TOOL]
+    )
+    assert rec.bodies()[1]["messages"][1]["content"] == reply_blocks
+
+
+@pytest.mark.parametrize("model", _REPLAY_MODELS)
+def test_thinking_between_merged_text_blocks_is_not_replayed(model) -> None:
+    # Two text blocks become one Message text: the thinking between them has no position.
+    body = _replayed_turn(model, _SAID, _signed(1), {"type": "text", "text": " more"})
+    assert _replayed_thinking(body) == []
+    assert _wire_types(body)[1] == ["text", "tool_use"]
+    if model_traits(model).thinking_always_on:
+        assert body["thinking"] == {"type": "adaptive"}  # "disabled" is a 400 here
+    else:
+        assert body["thinking"] == {"type": "disabled"}  # the unknown-thinking fallback
+
+
+@pytest.mark.parametrize("model", _REPLAY_MODELS)
+def test_leading_thinking_is_replayed_whatever_follows_it(model) -> None:
+    # Paired with the case above: only a mid-turn position needs the reply to be rebuildable.
+    body = _replayed_turn(model, _signed(1), _SAID, {"type": "text", "text": " more"})
+    assert _wire_types(body)[1] == ["thinking", "text", "tool_use"]
+    assert body["thinking"] == {"type": "adaptive"}
+
+
+def test_mid_turn_thinking_is_dropped_when_the_turn_no_longer_rebuilds() -> None:
+    # The caller emptied the assistant text, so "after the text block" no longer exists.
+    rec = Recorder(_tool_turn_reply(_SAID, _signed(1)), ok(), ok())
+    client = client_for(rec, cfg=config(reasoning_effort="high"))
+    first = client.complete([Message("user", "go")], [TOOL]).message
+    result = Message("tool", "body", tool_call_id="toolu_r", name="http_get")
+    client.complete(
+        [Message("user", "go"), Message("assistant", "", first.tool_calls), result], [TOOL]
+    )
+    assert _wire_types(rec.bodies()[1])[1] == ["tool_use"]
+    assert rec.bodies()[1]["thinking"] == {"type": "disabled"}
+    client.complete([Message("user", "go"), first, result], [TOOL])
+    assert _wire_types(rec.bodies()[2])[1] == ["text", "thinking", "tool_use"]
+
+
+@pytest.mark.parametrize("model", _REPLAY_MODELS)
+def test_unrebuildable_reply_invalidates_stale_cached_thinking_on_id_reuse(model) -> None:
+    # gpt-6.2-astra Iter13 13B R2: when a second reply reuses the same tool_use id under the same
+    # binding but has unrebuildable mid-turn thinking (between merged text blocks), the earlier
+    # cached signature must be invalidated rather than replayed.
+    rec = Recorder(
+        _tool_turn_reply(_signed(1)),
+        _tool_turn_reply(_SAID, _signed(2), {"type": "text", "text": " more"}),
+        ok(),
+    )
+    client = client_for(rec, cfg=config(model=model, reasoning_effort="high"))
+    client.complete([Message("user", "go")], [TOOL])
+    second = client.complete([Message("user", "go")], [TOOL]).message
+    result = Message("tool", "body", tool_call_id="toolu_r", name="http_get")
+    client.complete([Message("user", "go"), second, result], [TOOL])
+    assert _replayed_thinking(rec.bodies()[2]) == []
+    assert _wire_types(rec.bodies()[2])[1] == ["text", "tool_use"]

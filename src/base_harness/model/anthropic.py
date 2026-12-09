@@ -9,6 +9,7 @@ into a `ModelResponse`, with the same retry, deadline and exchange-capture behav
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import re
@@ -83,6 +84,11 @@ class ModelTraits:
       Fable/Mythos 5.1+); tool_choice "required" fails before sending.
     - `thinks_by_default`: omitting `thinking` runs adaptive thinking (Opus 5+, Sonnet 5+,
       Haiku 5+, Fable/Mythos). Opus/Sonnet 4.x and Opus 4.7/4.8 run without thinking.
+    - `binds_thinking`: a thinking block is valid only behind the system prompt, tool set
+      and earlier messages that produced it; replaying it after an edit is a 400 (Opus 5.5+,
+      Sonnet 5.5+, Haiku 5.5+, Fable/Mythos 5.1+; enforced for every account on
+      Fable/Mythos 5.2). The adapter replays only blocks whose history, as it is sent on
+      the wire, is unchanged.
 
     Not checked here: Opus 5 and Haiku 5.5 accept `disabled` only at effort high or below
     (the client never sends effort with `disabled`), and Opus/Sonnet 4.6 reject effort
@@ -94,6 +100,7 @@ class ModelTraits:
     rejects_sampling: bool = False
     rejects_forced_tool: bool = False
     thinks_by_default: bool = False
+    binds_thinking: bool = False
 
 
 def model_traits(model: str, anthropic_version: str = "2023-06-01") -> ModelTraits:
@@ -104,15 +111,16 @@ def model_traits(model: str, anthropic_version: str = "2023-06-01") -> ModelTrai
     family = match.group(1)
     version = (int(match.group(2)), int(match.group(3) or 0))
     if family in {"fable", "mythos"}:
-        return ModelTraits(True, True, version >= (5, 1), True)
+        return ModelTraits(True, True, version >= (5, 1), True, version >= (5, 1))
     fifth = version >= (5, 0)
+    newest = version >= (5, 5)
     if family == "opus":
-        newest = version >= (5, 5)
-        return ModelTraits(newest, no_sampling_version or version >= (4, 7), newest, fifth)
+        return ModelTraits(
+            newest, no_sampling_version or version >= (4, 7), newest, fifth, newest
+        )
     if family == "sonnet":
-        newest = version >= (5, 5)
-        return ModelTraits(newest, no_sampling_version or fifth, newest, fifth)
-    return ModelTraits(False, no_sampling_version or fifth, False, fifth)  # haiku
+        return ModelTraits(newest, no_sampling_version or fifth, newest, fifth, newest)
+    return ModelTraits(False, no_sampling_version or fifth, False, fifth, newest)  # haiku
 
 
 def messages_url(base_url: str) -> str:
@@ -133,6 +141,52 @@ class _HTTPStatusError(Exception):
         self.body = body
 
 
+@dataclass(frozen=True, slots=True)
+class _Thinking:
+    """Thinking blocks of one tool-calling reply, where they sat, and what they are bound to.
+
+    `binding` is the digest of the request that produced the reply as it was sent (tool
+    set, system blocks and wire turns), or None when it was not recorded.
+
+    `offsets[i]` is how many of the reply's other blocks (text, tool_use) came before
+    `blocks[i]`, and `size` how many such blocks the reply rebuilds to. A block with a
+    nonzero offset is replayed only into a turn that still rebuilds to `size` blocks.
+    """
+
+    blocks: list[dict[str, Any]]
+    binding: str | None = None
+    offsets: tuple[int, ...] = ()
+    size: int = 0
+
+
+class _WireBinding:
+    """Digest of a request as it is sent: tool set, system blocks, then each wire turn.
+
+    Thinking blocks are left out (they are what gets bound), and so is `cache_control`,
+    which is added after the turns are built. Because the input is the normalized wire
+    form, two message lists that send the same request always get the same digest.
+
+    `at` may be called repeatedly while the turns grow: only the last turn may still
+    change between calls, and the system blocks must be final before the first call.
+    """
+
+    def __init__(self, tool_set: bytes) -> None:
+        self._closed = hashlib.sha256(tool_set)
+        self._turns = -1  # turns folded into _closed; -1 until the system blocks are
+
+    def at(self, system: list[dict[str, Any]], wire: list[dict[str, Any]]) -> str:
+        if self._turns < 0:
+            self._closed.update(_canonical(["system", system]))
+            self._turns = 0
+        while self._turns < len(wire) - 1:
+            self._closed.update(_turn_line(wire[self._turns]))
+            self._turns += 1
+        digest = self._closed.copy()
+        if wire:
+            digest.update(_turn_line(wire[-1]))
+        return digest.hexdigest()
+
+
 class AnthropicAdapter:
     """Build Messages API payloads and normalize responses; stateless apart from thinking."""
 
@@ -146,7 +200,7 @@ class AnthropicAdapter:
         # tool call are replayed on the continuation, keyed by the normalized call IDs. Every
         # tool-calling reply is recorded, an empty list meaning "the model did not think", so
         # a missing key means the blocks are unknown (another process, resume, eviction).
-        self._thinking: OrderedDict[tuple[str, ...], list[dict[str, Any]]] = OrderedDict()
+        self._thinking: OrderedDict[tuple[str, ...], _Thinking] = OrderedDict()
 
     # ------------------------------------------------------------------ request
     def payload(
@@ -173,6 +227,32 @@ class AnthropicAdapter:
         without any thinking blocks instead of failing with a 400. Models whose thinking
         cannot be disabled (see `ModelTraits`) keep their thinking configuration.
 
+        On models that bind thinking blocks to their conversation, a block is replayed only
+        while the tool set, the system blocks and every earlier wire turn are what produced
+        it. After client-side compaction or any other rewrite of earlier turns the stale
+        blocks are left out (text and tool_use stay) and count as unknown. Reordering
+        messages in a way that sends the same request changes nothing.
+
+        Replayed thinking blocks go back between the text and tool_use blocks where the
+        model put them. A reply whose block order cannot be rebuilt from a `Message` (see
+        `normalize`) has no recorded thinking, so it counts as unknown too.
+        """
+        return self.request(
+            messages, tools, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
+        )[0]
+
+    def request(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[dict[str, Any]],
+        *,
+        tool_choice: str | None = None,
+        prompt_cache_key: str | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """The payload of `payload` and the binding to pass to `normalize` with its reply.
+
+        The binding is None on models that do not bind thinking blocks.
+
         tool_choice "required" (`{"type": "any"}`) is refused before sending only on models
         that reject forced tool use, or when thinking is active in the request being sent.
         """
@@ -182,7 +262,10 @@ class AnthropicAdapter:
         self._check_prompt_cache_key(prompt_cache_key)
         traits = model_traits(self._config.model, self._config.anthropic_version)
         thinking = self._thinking_config()
-        system, wire_messages, replay_missing = self._messages(messages)
+        wire_tools = [_wire_tool(tool) for tool in tools]
+        system, wire_messages, replay_missing, binding = self._messages(
+            messages, _tool_set_digest(wire_tools) if traits.binds_thinking else None
+        )
         default_thinking = not self._config.reasoning_effort and traits.thinks_by_default
         replay_disabled = (
             replay_missing
@@ -231,8 +314,7 @@ class AnthropicAdapter:
         if self._config.reasoning_effort == "none" and not traits.rejects_sampling:
             # Explicitly non-thinking: temperature only where the model accepts it.
             payload["temperature"] = self._config.temperature
-        if tools:
-            wire_tools = [_wire_tool(tool) for tool in tools]
+        if wire_tools:
             wire_tools[-1]["cache_control"] = dict(prefix_cache)
             payload["tools"] = wire_tools
             if tool_choice is not None:
@@ -245,7 +327,7 @@ class AnthropicAdapter:
             fmt = _output_format(self._response_format)
             if fmt is not None:
                 payload.setdefault("output_config", {})["format"] = fmt
-        return payload
+        return payload, binding
 
     def estimate_payload_bytes(
         self,
@@ -295,14 +377,27 @@ class AnthropicAdapter:
             raise ModelError("prompt_cache_key must not be a secret")
 
     def _messages(
-        self, messages: Sequence[Message]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
-        """System blocks, wire turns, and whether the latest assistant turn holds a
-        tool_use whose thinking blocks this client does not know."""
+        self, messages: Sequence[Message], tool_set: bytes | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool, str | None]:
+        """System blocks, wire turns, whether the latest assistant turn holds a tool_use
+        whose thinking blocks cannot be replayed, and the binding of this request.
+
+        `tool_set` (a tool set digest) turns on conversation binding: a digest over the
+        tool set, the system blocks and the wire turns built so far (`_WireBinding`). Its
+        value before an assistant message is what the thinking of that message is bound
+        to, and its final value binds the reply to this request. A recorded block is
+        replayed only when the two agree. Thinking blocks may be absent from the front
+        or the end of a conversation but not from its middle, so only the latest unbroken
+        run of replayable turns keeps its blocks; a tool-free assistant message, whose
+        thinking is never kept, breaks the run too.
+        """
         system: list[dict[str, Any]] = []
         wire: list[dict[str, Any]] = []
         replay_missing = False
         leading = True
+        binding = _WireBinding(tool_set) if tool_set is not None else None
+        runs: list[list[dict[str, Any]]] = [[]]  # replayed thinking blocks per unbroken run
+
         for message in messages:
             if message.role == "system":
                 if leading:
@@ -326,16 +421,6 @@ class AnthropicAdapter:
                 _append(wire, "user", [block])
             elif message.role == "assistant":
                 blocks: list[dict[str, Any]] = []
-                if not wire or wire[-1]["role"] != "assistant":
-                    replay_missing = False  # a new assistant turn starts
-                if message.tool_calls:
-                    key = tuple(call.id for call in message.tool_calls)
-                    with self._lock:
-                        known = self._thinking.get(key)
-                    if known is None:
-                        replay_missing = True
-                    else:
-                        blocks.extend(copy.deepcopy(known))
                 if message.content.strip():
                     blocks.append(_text(message.content))
                 blocks.extend(
@@ -347,15 +432,60 @@ class AnthropicAdapter:
                     }
                     for call in message.tool_calls
                 )
-                _append(wire, "assistant", blocks or [_text(_EMPTY_TEXT)])
+                blocks = blocks or [_text(_EMPTY_TEXT)]
+                if not wire or wire[-1]["role"] != "assistant":
+                    replay_missing = False  # a new assistant turn starts
+                if message.tool_calls:
+                    key = tuple(call.id for call in message.tool_calls)
+                    with self._lock:
+                        known = self._thinking.get(key)
+                    if known is not None and (
+                        # Bound to another history, or the turn no longer rebuilds to the
+                        # blocks its mid-turn thinking sat between.
+                        (binding is not None and known.binding != binding.at(system, wire))
+                        or (any(known.offsets) and known.size != len(blocks))
+                    ):
+                        known = None
+                    if known is None:
+                        replay_missing = True
+                        runs.append([])
+                    else:
+                        replayed = copy.deepcopy(known.blocks)
+                        runs[-1].extend(replayed)
+                        blocks = _interleave(blocks, replayed, known.offsets)
+                else:
+                    runs.append([])
+                _append(wire, "assistant", blocks)
             elif message.role == "user":
                 _append(wire, "user", [_text(message.content)])
             else:
                 raise ModelError(f"Unsupported message role for Anthropic: {message.role!r}")
-        return system, wire, replay_missing
+        if binding is None:
+            return system, wire, replay_missing, None
+        kept = next((run for run in reversed(runs) if run), [])
+        dropped = {id(block) for run in runs if run is not kept for block in run}
+        if dropped:
+            for turn in wire:
+                if turn["role"] == "assistant":
+                    turn["content"][:] = [b for b in turn["content"] if id(b) not in dropped]
+        return system, wire, replay_missing, binding.at(system, wire)
 
     # ----------------------------------------------------------------- response
-    def normalize(self, data: Any, latency_s: float) -> ModelResponse:
+    def normalize(
+        self, data: Any, latency_s: float, *, binding: str | None = None
+    ) -> ModelResponse:
+        """Normalize one reply; `binding` is what `request` returned for its request.
+
+        Without it, the thinking blocks of a tool-calling reply are never replayed on a
+        model that binds them to their conversation.
+
+        A `Message` keeps one text and the tool calls, so a tool-calling reply is sent back
+        as `[text?, tool_use...]`. Thinking blocks are recorded with their position among
+        those blocks. When a thinking block follows another block in a reply of any other
+        shape (several text blocks, text after a tool_use, blank text), its position cannot
+        be rebuilt: nothing is recorded and the reply's thinking counts as unknown, instead
+        of being replayed in an order the model did not produce.
+        """
         if not isinstance(data, dict):
             raise ModelError("Malformed Anthropic response: expected a JSON object")
         if data.get("type") == "error":
@@ -370,20 +500,26 @@ class AnthropicAdapter:
         calls: list[ToolCall] = []
         reasoning: list[str] = []
         thinking: list[dict[str, Any]] = []
+        offsets: list[int] = []  # per recorded thinking block: other blocks before it
+        kinds: list[str] = []  # the other blocks, in reply order
         for block in content:
             kind = block.get("type") if isinstance(block, dict) else None
             if kind == "text":
                 texts.append(_field(block, "text"))
+                kinds.append(kind)
             elif kind == "tool_use":
                 calls.append(self._tool_call(block))
+                kinds.append(kind)
             elif kind == "thinking":
                 text = _field(block, "thinking")
                 reasoning.append(text)
                 signature = block.get("signature")
                 if isinstance(signature, str) and signature:
                     thinking.append({"type": "thinking", "thinking": text, "signature": signature})
+                    offsets.append(len(kinds))
             elif kind == "redacted_thinking":
                 thinking.append({"type": "redacted_thinking", "data": _field(block, "data")})
+                offsets.append(len(kinds))
             else:
                 raise ModelError(
                     f"Unsupported Anthropic content type: {_bounded(kind, self._redact)}"
@@ -397,12 +533,24 @@ class AnthropicAdapter:
             reason = FinishReason.REFUSAL
         else:
             reason = FinishReason.OTHER
+        # The reply is sent back as it came: at most one, non-blank, leading text block.
+        has_text = kinds[:1] == ["text"]
+        rebuildable = kinds[has_text:] == ["tool_use"] * len(calls) and (
+            not has_text or bool(texts[0].strip())
+        )
         if calls:
-            # Recorded even when empty: "no thinking" is known, not missing.
+            key = tuple(call.id for call in calls)
             with self._lock:
-                self._thinking[tuple(call.id for call in calls)] = thinking
-                while len(self._thinking) > _THINKING_CACHE_SIZE:
-                    self._thinking.popitem(last=False)
+                if rebuildable or not any(offsets):
+                    # Recorded even when empty: "no thinking" is known, not missing. Leading
+                    # thinking blocks stay leading whatever follows them.
+                    self._thinking[key] = _Thinking(
+                        thinking, binding, tuple(offsets), len(kinds)
+                    )
+                    while len(self._thinking) > _THINKING_CACHE_SIZE:
+                        self._thinking.popitem(last=False)
+                else:
+                    self._thinking.pop(key, None)
         model = data.get("model")
         return ModelResponse(
             message=Message("assistant", "".join(texts), tuple(calls)),
@@ -507,7 +655,7 @@ class AnthropicClient:
         tool_choice: str | None = None,
         prompt_cache_key: str | None = None,
     ) -> ModelResponse:
-        payload = self._adapter.payload(
+        payload, binding = self._adapter.request(
             messages, tools, tool_choice=tool_choice, prompt_cache_key=prompt_cache_key
         )
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -516,7 +664,9 @@ class AnthropicClient:
             last = attempt == self._config.max_retries
             try:
                 data = self._send(body)
-                return self._adapter.normalize(data, time.monotonic() - started)
+                return self._adapter.normalize(
+                    data, time.monotonic() - started, binding=binding
+                )
             except httpx.TransportError as exc:
                 message = "Anthropic transport error: " + _bounded(
                     f"{type(exc).__name__}: {exc}", self._redact, quote=False
@@ -861,6 +1011,35 @@ def _append(wire: list[dict[str, Any]], role: str, blocks: list[dict[str, Any]])
             ]
     else:
         wire.append({"role": role, "content": list(blocks)})
+
+
+def _interleave(
+    blocks: list[dict[str, Any]], thinking: list[dict[str, Any]], offsets: Sequence[int]
+) -> list[dict[str, Any]]:
+    """`blocks` with each thinking block put back after `offsets[i]` of them."""
+    if not any(offsets):
+        return thinking + blocks
+    placed: list[dict[str, Any]] = []
+    for index in range(len(blocks) + 1):
+        placed.extend(t for offset, t in zip(offsets, thinking, strict=True) if offset == index)
+        placed.extend(blocks[index : index + 1])
+    return placed
+
+
+def _turn_line(turn: dict[str, Any]) -> bytes:
+    """One wire turn as the binding digest reads it: role and blocks, thinking excepted."""
+    blocks = [b for b in turn["content"] if b.get("type") not in _THINKING_TYPES]
+    return _canonical([turn["role"], blocks])
+
+
+def _canonical(value: Any) -> bytes:
+    """One line of JSON that depends only on the value (ASCII, sorted keys)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def _tool_set_digest(wire_tools: list[dict[str, Any]]) -> bytes:
+    """The tool set as thinking blocks are bound to it: definitions, in any order."""
+    return hashlib.sha256(b"".join(sorted(_canonical(tool) for tool in wire_tools))).digest()
 
 
 def _strip_thinking(wire: list[dict[str, Any]]) -> None:
