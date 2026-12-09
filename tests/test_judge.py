@@ -1252,7 +1252,11 @@ def test_cli_annotated_target_keeps_captured_evidence(tmp_path, monkeypatch, tar
         "https://sample.invalid/elsewhere",
         "http://sample.invalid/check",
         "https://sample.invalid/check/deeper (GET)",
-        "/check",
+        # A bare path that is not the captured one, under the owner's single origin.
+        "/elsewhere",
+        "GET /check/deeper",
+        # A bare path next to another origin binds to that origin only.
+        "https://other.invalid /check",
     ],
 )
 def test_cli_foreign_target_is_mismatch_and_sends_nothing(tmp_path, monkeypatch, target):
@@ -1276,6 +1280,738 @@ def test_cli_foreign_target_is_mismatch_and_sends_nothing(tmp_path, monkeypatch,
     )
     assert doc["summary"]["capped_items"] == 0
 
+
+
+
+# --- Iteration 25: route templates and the owner's single capture origin --------------------
+
+TEMPLATE = "https://bank.example/api/inquiries/{id}/attachments/download"
+CONCRETE = (
+    "https://bank.example/api/inquiries/05768cae-8208-464c-889a-16e8643ce2cb/attachments/download"
+)
+BANK = ("https", "bank.example", 443)
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        (TEMPLATE, CONCRETE, True),
+        ("GET " + TEMPLATE + " (JSON)", CONCRETE + "?inline=1", True),
+        (TEMPLATE, "https://bank.example/api/inquiries/7/attachments/download", True),
+        # A captured URL holding the placeholder itself is not a filled segment.
+        (TEMPLATE, TEMPLATE, False),
+        ("https://bank.example /api/accounts/{id}/transactions/sorted",
+         "https://bank.example/api/accounts/42/transactions/sorted", True),
+        ("https://bank.example/api/accounts/{object}", "https://bank.example/api/accounts/9", True),
+        # Never another origin, scheme or port.
+        (TEMPLATE, CONCRETE.replace("bank.example", "other.example"), False),
+        (TEMPLATE, CONCRETE.replace("https:", "http:"), False),
+        (TEMPLATE, CONCRETE.replace("bank.example", "bank.example:8443"), False),
+        # Exactly as many segments: no prefix, no missing segment, no empty placeholder.
+        (TEMPLATE, CONCRETE + "/extra", False),
+        (TEMPLATE, CONCRETE + "/", False),
+        (TEMPLATE, "https://bank.example/api/inquiries/attachments/download", False),
+        (TEMPLATE, "https://bank.example/api/inquiries//attachments/download", False),
+        (TEMPLATE, "https://bank.example/api/inquiries/../attachments/download", False),
+        (TEMPLATE, "https://bank.example/api/inquiries/1/2/attachments/download", False),
+        # Every literal segment compares exactly.
+        (TEMPLATE, CONCRETE.replace("/download", "/upload"), False),
+        (TEMPLATE, CONCRETE.replace("/inquiries/", "/Inquiries/"), False),
+        # A brace that is not a whole path segment binds nothing.
+        ("https://bank.example/api/inquiries/x{id}/attachments",
+         "https://bank.example/api/inquiries/x1/attachments", False),
+        ("https://{host}/api/a", "https://bank.example/api/a", False),
+        ("https://bank.example/api/{}/a", "https://bank.example/api/1/a", False),
+        ("https://bank.example/api/{" + "n" * 65 + "}", "https://bank.example/api/1", False),
+        # The cut-short hygiene still holds around templates.
+        ("https://bank.example/api/{id}(1)/detail", "https://bank.example/api/1", False),
+        ("https://bank.example/api/{id},/b", "https://bank.example/b", False),
+        ("https://bank.example/api/a (Origin: https://evil.example/{id})",
+         "https://evil.example/1", False),
+    ],
+)
+def test_route_template_binding(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+@pytest.mark.parametrize(
+    ("target", "default", "url", "bound"),
+    [
+        ("GET /api/auth/introspect", BANK, "https://bank.example/api/auth/introspect", True),
+        ("GET /api/auth/introspect", BANK, "https://bank.example/api/other", False),
+        ("GET /api/auth/introspect", BANK, "https://evil.example/api/auth/introspect", False),
+        ("GET /api/auth/introspect", None, "https://bank.example/api/auth/introspect", False),
+        ("GET /api/accounts/{id}/transactions/sorted", BANK,
+         "https://bank.example/api/accounts/3/transactions/sorted", True),
+        # An origin the text writes out always wins over the default one.
+        ("https://evil.example /api/auth/introspect", BANK,
+         "https://bank.example/api/auth/introspect", False),
+        ("https://a.example/x and https://b.example /api/auth/introspect", BANK,
+         "https://bank.example/api/auth/introspect", False),
+        # Any authority the text writes, even inside a header value, disables the default.
+        ("GET /api/auth/introspect (Origin: https://evil.example)", BANK,
+         "https://bank.example/api/auth/introspect", False),
+        ("GET /api/auth/introspect (Origin: https://evil.example)", BANK,
+         "https://evil.example/api/auth/introspect", False),
+    ],
+)
+def test_bare_path_default_origin_binding(target, default, url, bound):
+    bindings = judge_cli._target_bindings(target, default_origin=default)
+    assert judge_cli._bound(url, bindings) is bound
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        # Every written authority, recognized as an origin or not, disables the default.
+        "https://[::1]/x /api/auth/introspect",
+        "https://[::1] /api/auth/introspect",
+        "ftp://evil.example /api/auth/introspect",
+        "//evil.example/x /api/auth/introspect",
+        "[2001:db8::1]:8443 /api/auth/introspect",
+        "evil.example /api/auth/introspect",
+        "bank.example /api/auth/introspect",
+        "localhost:8443 /api/auth/introspect",
+        "GET /api/auth/introspect (Host: evil.example)",
+        "GET /api/auth/introspect via https://evil.example/x,/y",
+        # A header value never supplies a bare-path or template subject.
+        "Cookie: /api/auth/introspect",
+        "Referer: /api/auth/introspect",
+        "Authorization: /api/auth/introspect",
+        "X-Original-URL: /api/auth/introspect",
+        ":path: /api/auth/introspect",
+        "Cookie: session=1; Path=/api/auth/introspect",
+        # A brace outside a whole placeholder makes the token's template malformed.
+        "GET /api/auth/introspect}",
+        "GET {/api/auth/introspect}",
+        "GET /api/{id}}/introspect",
+        "GET /api/{id/introspect",
+        # Iteration 25 R3: only "[METHOD] /path [(note)]" may take the default origin.
+        "10.0.0.5 /api/auth/introspect",
+        "/api/auth/introspect 127.1",
+        "GET 10.0.0.5/api/auth/introspect",
+        "api /api/auth/introspect",
+        "GET /api/auth/introspect, status 401",
+        "GET /api/auth/introspect (via 10.0.0.5)",
+        "GET /api/auth/introspect /api/auth/introspect",
+        # A path inside a query value or after a brace prefix is never a subject.
+        "?next=/api/auth/introspect",
+        "GET ?next=/api/auth/introspect",
+        "{id}/api/auth/introspect",
+        "GET {base}/api/auth/introspect",
+        # A header value hides the rest of its line, whatever closes inside it.
+        "Cookie: a=[b] /api/auth/introspect",
+        "Referer: <x>] /api/auth/introspect",
+        "Accept: (x) /api/auth/introspect",
+        # A path ending in ".", ":" or "!" may or may not hold that character.
+        "GET /api/auth/introspect.",
+        "GET /api/auth/introspect:",
+        "GET /api/auth/introspect!",
+    ],
+)
+def test_default_origin_refused(target):
+    bindings = judge_cli._target_bindings(target, default_origin=BANK)
+    assert not judge_cli._bound("https://bank.example/api/auth/introspect", bindings)
+
+
+@pytest.mark.parametrize(
+    ("target", "path"),
+    [
+        # The controls of test_default_origin_refused: the exact form still binds.
+        ("GET /api/auth/introspect", "/api/auth/introspect"),
+        ("/api/auth/introspect", "/api/auth/introspect"),
+        ("  post  /api/auth/introspect  ", "/api/auth/introspect"),
+        ("GET /api/auth/introspect (JSON)", "/api/auth/introspect"),
+        ("GET /api/auth/introspect (no auth header)", "/api/auth/introspect"),
+        ("GET /api/v1.2/auth/introspect", "/api/v1.2/auth/introspect"),
+        ("DELETE /api/accounts/{id}", "/api/accounts/7"),
+        ("GET /api/auth/introspect?", "/api/auth/introspect"),
+    ],
+)
+def test_default_origin_binds_the_exact_target_form(target, path):
+    bindings = judge_cli._target_bindings(target, default_origin=BANK)
+    assert judge_cli._bound("https://bank.example" + path, bindings)
+    assert not judge_cli._bound("https://evil.example" + path, bindings)
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        # A subject only starts a token: never a query value or a brace-prefixed path.
+        ("https://bank.example ?next=/api/x", "https://bank.example/api/x", False),
+        ("https://bank.example/a?next=/api/x", "https://bank.example/api/x", False),
+        ("https://bank.example/a?next=/api/x", "https://bank.example/a", True),
+        ("https://bank.example next=/api/x", "https://bank.example/api/x", False),
+        ("https://bank.example {id}/api/x", "https://bank.example/api/x", False),
+        ("https://bank.example x{id}/api/x", "https://bank.example/api/x", False),
+        ("x=https://bank.example/api/x", "https://bank.example/api/x", False),
+        ("https://bank.example /api/x", "https://bank.example/api/x", True),
+        # A header value outside a group runs to the end of its line.
+        ("https://bank.example Cookie: a=[b] /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Referer: <x>] /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Cookie: a) https://bank.example/api/x",
+         "https://bank.example/api/x", False),
+        ("https://bank.example Cookie: a\n/api/x", "https://bank.example/api/x", True),
+        # Inside a group it ends with that group, not at a closer in a quoted string.
+        ("https://bank.example (Cookie: a) /api/x", "https://bank.example/api/x", True),
+        ("https://bank.example [Cookie: a] /api/x", "https://bank.example/api/x", True),
+        ("https://bank.example (Cookie: a=(b) c) /api/x", "https://bank.example/api/x", True),
+        ('https://bank.example (Cookie: a=")" /api/x)', "https://bank.example/api/x", False),
+        # A subject ending in ".", ":" or "!" binds neither path it could be.
+        ("https://bank.example/api/x.", "https://bank.example/api/x", False),
+        ("https://bank.example/api/x.", "https://bank.example/api/x.", False),
+        ("https://bank.example/api/x:", "https://bank.example/api/x", False),
+        ("https://bank.example/api/x!", "https://bank.example/api/x", False),
+        ("https://bank.example /api/x.", "https://bank.example/api/x", False),
+        ("(see https://bank.example/api/x).", "https://bank.example/api/x", True),
+        ("https://bank.example/api/x, then /y", "https://bank.example/api/x", True),
+        # A cut-short URL still names its origin, so a bare path beside it binds nothing.
+        ("https://a.example/x,/y https://bank.example /api/x", "https://bank.example/api/x",
+         False),
+        ("https://a.example/x. https://bank.example /api/x", "https://bank.example/api/x", False),
+    ],
+)
+def test_subject_tokens_headers_and_trailing_punctuation(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+@pytest.mark.parametrize(
+    ("target", "default", "url", "bound"),
+    [
+        # A bare root or a bare query names no subject, with or without a default origin.
+        ("GET /", BANK, "https://bank.example/", False),
+        ("/", BANK, "https://bank.example/", False),
+        ("GET /?a=1", BANK, "https://bank.example/?a=1", False),
+        ("/?a=1", BANK, "https://bank.example/", False),
+        ("?a=1", BANK, "https://bank.example/?a=1", False),
+        ("GET /", None, "https://bank.example/", False),
+        # An absolute URL binds the root exactly, its query ignored, and nothing below it.
+        ("https://bank.example", None, "https://bank.example/?a=1", True),
+        ("https://bank.example/", None, "https://bank.example/", True),
+        ("https://bank.example/?a=1", None, "https://bank.example/", True),
+        ("https://bank.example/?a=1", None, "https://bank.example/a", False),
+        ("https://bank.example/?a=1", None, "https://evil.example/", False),
+        ("https://bank.example/?a={id}", None, "https://bank.example/?a=1", True),
+    ],
+)
+def test_root_and_bare_query_binding(target, default, url, bound):
+    bindings = judge_cli._target_bindings(target, default_origin=default)
+    assert judge_cli._bound(url, bindings) is bound
+
+
+@pytest.mark.parametrize(
+    ("segment", "fills"),
+    [
+        ("05768cae-8208-464c-889a-16e8643ce2cb", True),
+        ("a%20b", False),
+        ("%2e", False),
+        ("%2E%2e", False),
+        (".%2e", False),
+        ("%252e%252e", False),
+        ("%2f", False),
+        ("a%2Fb", False),
+        ("%5c", False),
+        ("a%5Cb", False),
+        ("a\\b", False),
+        ("%25252525252e", False),
+        # One decoding only: a "%" left after it is refused, whatever it would decode to.
+        ("%2541", False),
+        ("%252f", False),
+        ("%25", False),
+        # Query, fragment and control characters, and bytes that are not UTF-8.
+        ("%3f", False),
+        ("%23", False),
+        ("%00", False),
+        ("%0a", False),
+        ("%ff", False),
+        ("caf%C3%A9", True),
+        ("%41", True),
+    ],
+)
+def test_placeholder_refuses_dot_and_separator_segments(segment, fills):
+    bindings = judge_cli._target_bindings(TEMPLATE)
+    url = f"https://bank.example/api/inquiries/{segment}/attachments/download"
+    assert judge_cli._bound(url, bindings) is fills
+
+
+def _capture_on(path, url):
+    """Add a second capture of the owner worker, to the given URL."""
+
+    def edit(doc):
+        doc["state"]["summaries"][0].setdefault("transaction_ids", []).append("second-tx")
+
+    edit_report(path, edit)
+    data = record() | {"transaction_id": "second-tx"}
+    data["request"]["url"] = url
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+            "source,created_at,record_json) VALUES(?,?,?,'second-tx','tool','fixed',?)",
+            (RUN, "intent-a", "worker-a", encoded(data).decode()),
+        )
+
+
+@pytest.mark.parametrize("target", ["/check", "GET /check", "GET /check (JSON)"])
+@pytest.mark.parametrize("second", [None, "https://sample.invalid/other"])
+def test_cli_bare_path_binds_the_owners_single_origin(tmp_path, monkeypatch, target, second):
+    root, path, _ = archive(tmp_path)
+    _retarget(path, target)
+    if second:
+        _capture_on(path, second)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(
+        judge_cli,
+        "build_model_client",
+        lambda *a, **k: model(lambda r: sent.append(r) or response(body(json.dumps(ANSWER)))),
+    )
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["omitted_reasons"] == []
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"]) == ("JUDGE_ASSESSED", "PASS")
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    "second", ["https://other.invalid/check", "http://sample.invalid/check", "not a url"]
+)
+def test_cli_bare_path_with_ambiguous_owner_origin_is_mismatch(tmp_path, monkeypatch, second):
+    root, path, _ = archive(tmp_path)
+    _retarget(path, "/check")
+    _capture_on(path, second)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "build_model_client",
+        lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
+    )
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    (a,) = doc["assessments"]
+    assert (a["reason_code"], a["verdict"], a["exchange_call_id"]) == (
+        "JUDGE_NO_ADMISSIBLE_EVIDENCE",
+        "REVIEW",
+        None,
+    )
+
+
+def _judge_once(tmp_path, monkeypatch, target, edit=None, send=True):
+    """Run the CLI on the one-finding archive retargeted to target; return its manifest."""
+    root, path, _ = archive(tmp_path)
+    _retarget(path, target)
+    if edit:
+        edit(path)
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    sent = []
+
+    def answer(request):
+        if not send:
+            pytest.fail("unexpected provider request")
+        sent.append(request)
+        return response(body(json.dumps(ANSWER)))
+
+    monkeypatch.setattr(judge_cli, "build_model_client", lambda *a, **k: model(answer))
+    assert judge_cli.main(args) == 0
+    doc = json.loads((out / "judge_assessment.json").read_bytes())
+    (manifest,) = doc["packet_manifests"]
+    (a,) = doc["assessments"]
+    assert len(sent) == (1 if send else 0)
+    return manifest, a
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://sample.invalid/check/{id}",
+        "GET https://sample.invalid/check/{id} (JSON)",
+        "https://sample.invalid /check/{id}",
+        "GET /check/{id}",
+        "GET /{area}/7",
+        "https://sample.invalid/check/7?{query}",
+        "(GET https://sample.invalid/check/7).",
+        "https://sample.invalid (Cookie: a) /check/7",
+        "GET /check/7 (JSON)",
+    ],
+)
+def test_cli_template_target_is_admitted(tmp_path, monkeypatch, target):
+    manifest, a = _judge_once(
+        tmp_path, monkeypatch, target, edit=_recapture("https://sample.invalid/check/7")
+    )
+    assert manifest["omitted_reasons"] == []
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    assert (a["reason_code"], a["verdict"]) == ("JUDGE_ASSESSED", "PASS")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://other.invalid/{name}",
+        "https://sample.invalid/{name}/{more}",
+        "https://sample.invalid/x/{name}",
+        "https://sample.invalid/{name}}",
+        "GET /{name}}",
+        "https://[::1]/x /check",
+        "sample.invalid:443 /check",
+        "GET /check (Origin: https://sample.invalid)",
+        "Cookie: /check",
+        "Referer: /check",
+        "GET /",
+        "GET /?a=1",
+        "GET /check}",
+        # A bare path written with a query is cut short at it and binds nothing.
+        "GET /check?{query}",
+        # Iteration 25 R3: bare IPv4, query value, brace prefix, header suffix, trailing ".".
+        "10.0.0.5 /check",
+        "GET /check (via 10.0.0.5)",
+        "?next=/check",
+        "https://sample.invalid ?next=/check",
+        "{id}/check",
+        "https://sample.invalid {id}/check",
+        "Cookie: a=[b] /check",
+        "https://sample.invalid Cookie: a=[b] /check",
+        "GET /check.",
+        "https://sample.invalid/check.",
+        "https://sample.invalid/check:",
+    ],
+)
+def test_cli_refused_template_or_default_sends_nothing(tmp_path, monkeypatch, target):
+    manifest, a = _judge_once(tmp_path, monkeypatch, target, send=False)
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert (a["reason_code"], a["verdict"], a["exchange_call_id"]) == (
+        "JUDGE_NO_ADMISSIBLE_EVIDENCE",
+        "REVIEW",
+        None,
+    )
+
+
+def _recapture(url):
+    """Edit: move the cited capture, and its snapshot, to another URL."""
+
+    def edit(path):
+        def report(doc):
+            doc["evidence_snapshots"][0]["masked_transaction"]["request"]["url"] = url
+
+        edit_report(path, report)
+        with closing(sqlite3.connect(path)) as db, db:
+            (text,) = db.execute(
+                "SELECT record_json FROM traffic_entries WHERE transaction_id='public-tx'"
+            ).fetchone()
+            data = json.loads(text)
+            data["request"]["url"] = url
+            db.execute(
+                "UPDATE traffic_entries SET record_json=? WHERE transaction_id='public-tx'",
+                (encoded(data).decode(),),
+            )
+
+    return edit
+
+
+@pytest.mark.parametrize(
+    ("url", "admitted"),
+    [
+        ("https://sample.invalid/check/05768cae-8208-464c-889a-16e8643ce2cb", True),
+        ("https://sample.invalid/check/%2e%2e", False),
+        ("https://sample.invalid/check/%252e%252e", False),
+        ("https://sample.invalid/check/%2541", False),
+        ("https://sample.invalid/check/a%2fb", False),
+        ("https://sample.invalid/check/a%5cb", False),
+        ("https://sample.invalid/check/%ef%bc%8e%ef%bc%8e", False),
+        ("https://sample.invalid/check/%E2%80%AE", False),
+        ("https://sample.invalid/check/{name}", False),
+        # Raw controls are refused before urlsplit could drop them.
+        ("https://sample.invalid/check/\t", False),
+        ("https://sample.invalid/check/a\nb", False),
+    ],
+)
+@pytest.mark.parametrize("target", ["https://sample.invalid/check/{name}", "GET /check/{name}"])
+def test_cli_placeholder_capture_admission(tmp_path, monkeypatch, url, admitted, target):
+    manifest, a = _judge_once(tmp_path, monkeypatch, target, edit=_recapture(url), send=admitted)
+    if admitted:
+        assert manifest["omitted_reasons"] == []
+        assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    else:
+        assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+        assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+def _unlisted_capture(worker):
+    """Edit: store a capture of worker that no summary or snapshot names."""
+
+    def edit(path):
+        data = record() | {"run_id": worker, "transaction_id": "unlisted-tx"}
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+                "source,created_at,record_json) VALUES(?,?,?,'unlisted-tx','tool','fixed',?)",
+                (RUN, "intent-a", worker, encoded(data).decode()),
+            )
+
+    return edit
+
+
+def test_cli_unlisted_owner_capture_disables_the_default_origin(tmp_path, monkeypatch):
+    # The reader loads only named captures; an unnamed row of the owner, even to the same
+    # origin, means its traffic view is incomplete, so a bare path binds nothing.
+    manifest, a = _judge_once(
+        tmp_path, monkeypatch, "/check", edit=_unlisted_capture("worker-a"), send=False
+    )
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+def test_cli_unlisted_capture_of_another_worker_keeps_the_default(tmp_path, monkeypatch):
+    # The paired control: another worker's unnamed row says nothing about this owner.
+    manifest, a = _judge_once(tmp_path, monkeypatch, "/check", edit=_unlisted_capture("worker-z"))
+    assert manifest["omitted_reasons"] == []
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    assert (a["reason_code"], a["verdict"]) == ("JUDGE_ASSESSED", "PASS")
+
+
+def test_reader_reports_unlisted_owners_in_its_verified_read(tmp_path):
+    root, path, _ = archive(tmp_path)
+
+    def read(provenance=True):
+        return judge_cli.read_assessment_source(
+            path, run_id=RUN, revision=0,
+            expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            with_provenance=provenance,
+        )
+
+    assert read().unlisted_traffic_owners == frozenset()
+    # Not a provenance read: unknown, never "none unlisted".
+    assert read(provenance=False).unlisted_traffic_owners is None
+    _unlisted_capture("worker-a")(path)
+    assert read().unlisted_traffic_owners == {"worker-a"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        # traffic_entries is not STRICT: a BLOB ID equals no text reference or owner.
+        (RUN, b"worker-a", "blob-worker"),
+        (RUN, "worker-a", b"blob-tx"),
+        (RUN.encode(), "worker-a", "blob-run"),
+        (RUN, "worker-a", b"\x00tx"),
+    ],
+)
+def test_non_text_traffic_ids_make_unlisted_owners_unknown(tmp_path, monkeypatch, row):
+    root, path, _ = archive(tmp_path)
+    data = encoded(record() | {"transaction_id": "blob"}).decode()
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO traffic_entries (run_id,intent_id,worker_run_id,transaction_id,"
+            "source,created_at,record_json) VALUES(?,'intent-a',?,?,'tool','fixed',?)",
+            (*row, data),
+        )
+    source = judge_cli.read_assessment_source(
+        path, run_id=RUN, revision=0,
+        expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), with_provenance=True,
+    )
+    assert source.unlisted_traffic_owners is None
+    # Packet level: the owner gets no default origin, and nothing is sent.
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        judge_cli,
+        "build_model_client",
+        lambda *a, **k: model(lambda r: pytest.fail("unexpected provider request")),
+    )
+    _retarget(path, "/check")
+    args, out = cli_args(root, tmp_path, monkeypatch)
+    assert judge_cli.main(args) == 0
+    (manifest,) = json.loads((out / "judge_assessment.json").read_bytes())["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://sample.invalid/{a}",
+        "GET /{a}",
+        "https://sample.invalid/{a}/{b}",
+        "GET /{a}/{b} (JSON)",
+    ],
+)
+def test_cli_all_placeholder_template_sends_nothing(tmp_path, monkeypatch, target):
+    manifest, a = _judge_once(
+        tmp_path, monkeypatch, target, edit=_recapture("https://sample.invalid/check/7"),
+        send=False,
+    )
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        # Authority-like or unknown note words, and a line break, keep the default out.
+        "GET /check (port 8443)",
+        "GET /check (host evil)",
+        "GET /check (on staging2)",
+        "GET /check (admin vhost internal)",
+        "GET /check (staging2)",
+        "GET\n/check",
+        "GET /check\n(JSON)",
+        "\n/check",
+        # A network-path reference names an authority of its own.
+        "//sample.invalid/check",
+        "GET //sample.invalid/check",
+        # An unparsable or non-HTTP authority names an unknown origin.
+        "https://evil.invalid:0/x /check",
+        "ftp://sample.invalid/x /check",
+        "https://[::1]/x /check",
+        "GET /check, https://[::1]",
+    ],
+)
+def test_cli_r4_default_refusals_send_nothing(tmp_path, monkeypatch, target):
+    manifest, a = _judge_once(tmp_path, monkeypatch, target, send=False)
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        # Rule 3: an authority that never binds still names an origin, so bare paths bind none.
+        ("https://evil.example:0/x https://bank.example /api/x", "https://bank.example/api/x",
+         False),
+        ("https://user:pw@evil.example/x https://bank.example /api/x",
+         "https://bank.example/api/x", False),
+        ("https://evil.example:99999/x https://bank.example /api/x",
+         "https://bank.example/api/x", False),
+        ("ftp://evil.example/x https://bank.example /api/x", "https://bank.example/api/x", False),
+        ("x=https://evil.example/a https://bank.example /api/x", "https://bank.example/api/x",
+         False),
+        ("https://[evil]/x https://bank.example /api/x", "https://bank.example/api/x", False),
+        ("//evil.example/x https://bank.example /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example/a,https://evil.example/b /api/x", "https://bank.example/api/x",
+         False),
+        ("https://bank.example/a?next=https://evil.example/b /api/x",
+         "https://bank.example/api/x", False),
+        # The explicit URL beside such an authority still binds as written.
+        ("https://evil.example:0/x https://bank.example/api/x", "https://bank.example/api/x",
+         True),
+        ("https://bank.example/a?next=https://evil.example/b", "https://bank.example/a", True),
+        # IPv6 literals are origins: two origins, so the bare path binds none.
+        ("https://[2001:db8::1]/x https://bank.example /api/x", "https://bank.example/api/x",
+         False),
+        ("https://[2001:db8::1] /api/x", "https://[2001:db8::1]/api/x", True),
+        ("https://[2001:DB8::1]:8443/api/x", "https://[2001:db8::1]:8443/api/x", True),
+        ("https://[2001:db8::1]:8443/api/x", "https://[2001:db8::1]/api/x", False),
+        ("https://[::1]/api/x", "https://bank.example/api/x", False),
+        # Quoted header delimiters: a quote before the header on its line voids its group end.
+        ('https://bank.example "(" Cookie: a) /api/x', "https://bank.example/api/x", False),
+        ("https://bank.example '(' Cookie: a) /api/x", "https://bank.example/api/x", False),
+        ('https://bank.example ("x" Cookie: a) /api/x', "https://bank.example/api/x", False),
+        ('https://bank.example (Cookie: a) "x" /api/x', "https://bank.example/api/x", True),
+        ("https://bank.example (Cookie: a) /api/x", "https://bank.example/api/x", True),
+        ('https://bank.example "x"\n(Cookie: a) /api/x', "https://bank.example/api/x", True),
+        # Raw control, format and space characters: refused before urlsplit, never dropped.
+        ("https://bank.example/api/x\x01", "https://bank.example/api/x", False),
+        ("https://bank.example/api/x\u200b", "https://bank.example/api/x", False),
+        ("https://bank.example /api/x\u202e", "https://bank.example/api/x", False),
+        ("https://bank.example/api/ab", "https://bank.example/api/a\tb", False),
+        ("https://bank.example/api/ab", "https://bank.example/api/a\nb", False),
+        ("https://bank.example/api/ab", " https://bank.example/api/ab", False),
+        ("https://bank.example/api/{id}/x", "https://bank.example/api/\t/x", False),
+        ("https://bank.example/api/{id}/x", "https://bank.example/api/\u00a0/x", False),
+        # Rule 5: a template needs a literal segment.
+        ("https://bank.example/{a}/{b}", "https://bank.example/admin/delete", False),
+        ("https://bank.example/{id}", "https://bank.example/7", False),
+        ("https://bank.example /{a}/{b}", "https://bank.example/admin/delete", False),
+        ("https://bank.example/api/{id}", "https://bank.example/api/7", True),
+        ("https://bank.example/{id}/x", "https://bank.example/7/x", True),
+    ],
+)
+def test_r4_authorities_headers_controls_and_templates(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+@pytest.mark.parametrize(
+    ("segment", "fills"),
+    [
+        ("%c2%85", False),
+        ("%E2%80%AE", False),
+        ("%e2%80%8b", False),
+        ("%ef%bc%8e%ef%bc%8e", False),
+        ("%ef%bc%8f", False),
+        ("%e2%80%a5", False),
+        ("%20", False),
+        ("%7Bid%7D", False),
+        ("{id}", False),
+        ("%C3%A9t%C3%A9", True),
+    ],
+)
+def test_r4_placeholder_refuses_controls_bidi_and_folded_dots(segment, fills):
+    assert judge_cli._fills_placeholder(segment) is fills
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "GET /check (port 8443)",
+        "GET /check (host evil)",
+        "GET /check (on staging2)",
+        "GET /check (admin vhost internal)",
+        "GET\n/check",
+        "GET /check\n(JSON)",
+        "//bank.example/check",
+    ],
+)
+def test_r4_default_origin_refusals(target):
+    bindings = judge_cli._target_bindings(target, default_origin=("https", "bank.example", 443))
+    assert not judge_cli._bound("https://bank.example/check", bindings)
+
+
+def test_long_targets_parse_linearly_and_bind():
+    import time
+
+    url = "https://bank.example/api/x"
+    long_url = url + "?token=" + "a" * 4000
+    assert judge_cli._bound(url, judge_cli._target_bindings(long_url))
+    for text, url_hidden in (
+        ("a-b:\n" * 10000, False),
+        ("x-y:\n'" * 10000, False),
+        ("a-b: " + "'" * 50000, True),
+        ("(" * 25000 + "a-b: x" + ")" * 25000, False),
+        ("(a-b: x) " * 5000, False),
+    ):
+        started = time.monotonic()
+        judge_cli._header_spans(text)
+        bindings = judge_cli._target_bindings(text + " " + url)
+        assert judge_cli._bound(url, bindings) is (not url_hidden)
+        assert time.monotonic() - started < 1.0, text[:12]
+
+
+def _reference_lost_capture(path):
+    """Name a capture in the owner's transaction list that the archive never stored."""
+
+    def edit(doc):
+        doc["state"]["summaries"][0].setdefault("transaction_ids", []).append("lost-tx")
+        doc["worker_summaries"]["intent-a"].setdefault("transaction_ids", []).append("lost-tx")
+
+    edit_report(path, edit)
+
+
+def test_cli_incomplete_traffic_disables_the_default_origin(tmp_path, monkeypatch):
+    manifest, a = _judge_once(
+        tmp_path, monkeypatch, "/check", edit=_reference_lost_capture, send=False
+    )
+    assert manifest["entries"] == []
+    assert manifest["omitted_reasons"] == ["partial_traffic", "target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+def test_cli_incomplete_traffic_keeps_an_explicit_target(tmp_path, monkeypatch):
+    # The paired control: the same incomplete archive still admits a target that names its URL.
+    manifest, a = _judge_once(tmp_path, monkeypatch, URL, edit=_reference_lost_capture)
+    assert manifest["omitted_reasons"] == ["partial_traffic"]
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
+    assert a["reason_code"] == "JUDGE_INCOMPLETE_EVIDENCE"
 
 
 @pytest.mark.parametrize(
@@ -1864,3 +2600,200 @@ def test_oversized_packets_do_not_spend_max_items():
     big, full_a, full_b = _oversized_packet(), packet(candidate()), packet(candidate("b"))
     assert judge_cli._selected([big, full_a, full_b], 1) == [big, full_a]
     assert judge_cli._selected([big], 0) == [big]
+
+
+
+# --- Iteration 25 R5: raw finding target, header quotes, user info, folded placeholders ------
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        # The projection's URL cleaning (assessment_projection._clean_url) drops user info and
+        # ";jsessionid=" path parameters, so these public copies read ".../check" exactly.
+        "https://user:pw@sample.invalid/check",
+        "GET https://u@sample.invalid/check (JSON)",
+        "https://sample.invalid/check;jsessionid=abc",
+        "https://sample.invalid/check;JSESSIONID=abc (GET)",
+        # Raw controls, refused in either copy.
+        "GET https://sample.invalid/check\x00",
+        "GET https://sample.invalid/check\x1b",
+        "GET https://sample.invalid/check\x07",
+        "https://sample.invalid/che\x00ck",
+        "GET /check‮",
+        "GET /check\x7f",
+        "GET /check\x85",
+    ],
+)
+def test_cli_raw_finding_target_must_bind_too(tmp_path, monkeypatch, target):
+    # The public projection may clean the target text; the raw target must bind as well.
+    manifest, a = _judge_once(tmp_path, monkeypatch, target, send=False)
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        # A quote inside an earlier header's value on the same line voids the later group end.
+        ('https://bank.example (Origin: "x") (Cookie: a) /api/x', "https://bank.example/api/x",
+         False),
+        ("https://bank.example (Origin: 'x') (Cookie: a) /api/x", "https://bank.example/api/x",
+         False),
+        # A backslash-escaped quote never closes a quoted string.
+        ('https://bank.example (Cookie: "a\\") /api/x")', "https://bank.example/api/x", False),
+        ("https://bank.example (Cookie: 'a\\') /api/x')", "https://bank.example/api/x", False),
+        ('https://bank.example (Cookie: "a\\\\") /api/x', "https://bank.example/api/x", True),
+        # Controls: no quote before the header on its line.
+        ("https://bank.example (Origin: x) (Cookie: a) /api/x", "https://bank.example/api/x",
+         True),
+        ('https://bank.example "q"\n(Origin: x) (Cookie: a) /api/x',
+         "https://bank.example/api/x", True),
+        # Any user info, empty included, is an authority that never binds.
+        ("https://@evil.example/x https://bank.example /api/x", "https://bank.example/api/x",
+         False),
+        ("https://@bank.example/api/x", "https://bank.example/api/x", False),
+        ("https://bank.example/api/x", "https://@bank.example/api/x", False),
+        ("https://:@bank.example /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example/api/x", "https://bank.example/api/x", True),
+    ],
+)
+def test_r5_header_quotes_and_user_info(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+@pytest.mark.parametrize(
+    ("segment", "fills"),
+    [
+        # Characters that are safe as written but fold (NFKC) to a space or a control.
+        ("%C2%A8", False),
+        ("%CB%98", False),
+        ("%E2%80%BE", False),
+        ("%EF%BF%A3", False),
+        # Folded separators and delimiters stay refused.
+        ("%EF%BC%8F", False),
+        ("%EF%BC%BC", False),
+        ("%EF%BC%9F", False),
+        ("%EF%BC%83", False),
+        ("%EF%BC%85", False),
+        ("%C3%A9", True),
+    ],
+)
+def test_r5_folded_placeholder_text_is_checked(segment, fills):
+    assert judge_cli._fills_placeholder(segment) is fills
+
+
+@pytest.mark.parametrize(
+    ("target", "url"),
+    [
+        ('https://sample.invalid (Origin: "x") (Cookie: a) /check', None),
+        ('https://sample.invalid (Cookie: "a\\") /check")', None),
+        ("https://@sample.invalid/check", None),
+        ("https://@evil.invalid/x https://sample.invalid /check", None),
+        ("https://sample.invalid/check/{id}", "https://sample.invalid/check/%C2%A8"),
+        ("GET /check/{id}", "https://sample.invalid/check/%EF%BC%8F"),
+    ],
+)
+def test_cli_r5_refusals_send_nothing(tmp_path, monkeypatch, target, url):
+    edit = _recapture(url) if url else None
+    manifest, a = _judge_once(tmp_path, monkeypatch, target, edit=edit, send=False)
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+def test_non_provenance_read_skips_the_owner_scan(tmp_path, monkeypatch):
+    from base_harness.report import assessment_source
+
+    root, path, _ = archive(tmp_path)
+    calls = []
+    original = assessment_source._unlisted_owners
+    monkeypatch.setattr(
+        assessment_source,
+        "_unlisted_owners",
+        lambda *a: calls.append(a) or original(*a),
+    )
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    plain = judge_cli.read_assessment_source(path, run_id=RUN, revision=0, expected_sha256=digest)
+    assert plain.unlisted_traffic_owners is None and calls == []
+    provenance = judge_cli.read_assessment_source(
+        path, run_id=RUN, revision=0, expected_sha256=digest, with_provenance=True
+    )
+    assert provenance.unlisted_traffic_owners == frozenset() and len(calls) == 1
+
+
+
+# --- Iteration 25 R6: cut-short authority, unterminated header quotes, more header names -----
+
+
+@pytest.mark.parametrize(
+    ("target", "url", "bound"),
+    [
+        # A URL cut short inside its authority names an unknown origin, not its prefix.
+        ("https://bank.example:443;x /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example:844;3 /api/x", "https://bank.example:844/api/x", False),
+        ("https://bank.example;x /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example:443;x https://bank.example /api/x",
+         "https://bank.example/api/x", False),
+        # Controls: a cut inside the path still names the origin; an exact URL binds.
+        ("https://bank.example/a;x /api/x", "https://bank.example/api/x", True),
+        ("https://bank.example:443 /api/x", "https://bank.example/api/x", True),
+        ("https://bank.example:8443 /api/x", "https://bank.example:8443/api/x", True),
+        # An unterminated quote in a header value hides the rest of its line.
+        ('https://bank.example (Cookie: "a) /api/x', "https://bank.example/api/x", False),
+        ("https://bank.example (Cookie: 'a) /api/x", "https://bank.example/api/x", False),
+        ('https://bank.example (Cookie: a="b\\") /api/x', "https://bank.example/api/x", False),
+        ('https://bank.example (Cookie: "a) /api/x\n/api/y', "https://bank.example/api/y",
+         True),
+        ('https://bank.example (Cookie: "a") /api/x', "https://bank.example/api/x", True),
+        # Single-word header names hide their values.
+        ("https://bank.example SourceMap: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example X-SourceMap: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Date: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example ETag: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Pragma: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Expect: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example From: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example TE: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Trailer: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Expires: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Location: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Link: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Refresh: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Forwarded: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Host: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Origin: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Referer: /api/x", "https://bank.example/api/x", False),
+        ("https://bank.example Warning: /api/x", "https://bank.example/api/x", False),
+        # Controls: a non-header word with a colon, and a header word without one.
+        ("Target: https://bank.example /api/x", "https://bank.example/api/x", True),
+        ("https://bank.example from /api/x", "https://bank.example/api/x", True),
+    ],
+)
+def test_r6_authority_cut_quotes_and_header_names(target, url, bound):
+    assert judge_cli._bound(url, judge_cli._target_bindings(target)) is bound
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://sample.invalid:443;x /check",
+        "https://sample.invalid:443;x https://sample.invalid /check",
+        'https://sample.invalid (Cookie: "a) /check',
+        "https://sample.invalid SourceMap: /check",
+        "GET /check (via x) SourceMap: x",
+    ],
+)
+def test_cli_r6_refusals_send_nothing(tmp_path, monkeypatch, target):
+    manifest, a = _judge_once(tmp_path, monkeypatch, target, send=False)
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["target_mismatch"]
+    assert a["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["https://sample.invalid:443 /check", 'https://sample.invalid (Cookie: "a") /check'],
+)
+def test_cli_r6_controls_are_admitted(tmp_path, monkeypatch, target):
+    manifest, a = _judge_once(tmp_path, monkeypatch, target)
+    assert manifest["omitted_reasons"] == []
+    assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]

@@ -7,12 +7,13 @@ import re
 import sqlite3
 import sys
 import time
+import unicodedata
 from collections import Counter
 from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from .check_families import specialist_check
@@ -175,29 +176,90 @@ def _request_url(row):
     return request.get("url") if isinstance(request, dict) else None
 
 
-# An absolute HTTP(S) URL in free text. A worker may write the target as a URL with a
-# method, a note, a query or several URLs and paths ("GET https://h/a?x=1 (JSON)").
-_URL_IN_TEXT = re.compile(r"https?://[^\s,;<>\"'`()\[\]{}|\\^]+", re.I)
-# A bare path in free text, bound only to the single origin the same text names.
-_PATH_IN_TEXT = re.compile(r"(?<![\w/:.\-])/[^\s,;<>\"'`()\[\]{}|\\^?#]*")
-# A header written in the text ("Origin: https://other.example", 'Referer: "https://x"',
-# '"Link": <https://a>; rel="next", <https://b>', X-Forwarded-Host=...): every URL or path inside
-# its value, up to the end of the line, a closing parenthesis or bracket, or a semicolon that does
-# not start a header parameter (`; rel="next"`), is not a subject; a quoted string inside the
-# value (`title="page (2)"`) never ends it. Known single-word URL headers
-# and any hyphenated header-like name count, the name quoted or not, the value quoted, bracketed
-# or bare.
-_HEADER_VALUE = re.compile(
-    r"(?<![\w-])[\"']?(?:origin|referr?er|location|link|refresh|host|forwarded|destination"
-    r"|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\"']?\s*[:=](?:\"[^\"\n]*\"|'[^'\n]*'|[^)\]\n;]|;(?=\s*[\w*-]+\s*=))*",
+# A route-template placeholder ("{id}"). It binds only as a whole path segment; anywhere else
+# (host, part of a segment) it binds nothing.
+_PLACEHOLDER = r"\{[A-Za-z0-9_.-]{1,64}\}"
+_PLACEHOLDER_SEGMENT = re.compile(_PLACEHOLDER)
+
+# --- Finding targets (judge-binding-2) ------------------------------------------------------
+# A worker writes a finding target as free text: a URL with a method, a note, a query or
+# several URLs and paths ("GET https://h/a?x=1 (JSON)", "https://h /a, /b"), or a route
+# template ("https://h/items/{id}/detail"). _target_bindings reads it under these rules:
+#
+# 1. Header values are hidden (_header_spans, one pass). A header name ("Origin:", '"Link"=',
+#    "Cookie:", any hyphenated name) hides the rest of its line ("\n" only ends a line: any
+#    other line break hides more). It hides less, only the rest of its group, when it was
+#    written inside a parenthesis or bracket and no quote character precedes it on its line (a
+#    quote could make that group's opener text). A quoted string inside the value never ends
+#    it. Nothing a header value holds is ever a subject.
+# 2. Every other whitespace-delimited token names at most one subject, and only at its start,
+#    after opening punctuation (_token_subject). A URL or path inside a token ("?next=/a",
+#    "{id}/a") is never a subject. A subject must be followed only by closing punctuation;
+#    anything else ("/a;v=1", "/items(1)", "/a,/b", "/a?x=1") means the text was cut short at
+#    a delimiter, and the token binds nothing. So does a subject ending in ".", ":" or "!" (that
+#    character may be its own or the sentence's), a token with a brace that is not a whole
+#    "{name}" placeholder, and a token holding a control, format or space character.
+# 3. A token naming an authority that is not a bindable HTTP(S) origin (a network-path
+#    reference "//h/a", any other "://" in the token, an unparsable or non-HTTP URL, a port 0,
+#    user info, a bad IPv6 literal) names an unknown origin. A cut-short URL still names its
+#    origin. URLs bind as written (query and fragment ignored); bare paths bind only when the
+#    text names exactly one origin and it is known.
+# 4. When the text names no origin, a caller's default origin stands in only for a target that
+#    is exactly "[METHOD] /path [(note)]" on one line, the note words from _NOTE_WORDS
+#    (_DEFAULT_TARGET); any other text keeps the default out.
+# 5. A route template binds only with at least one literal path segment: "/{a}/{b}" names no
+#    endpoint.
+_URL_SUBJECT = re.compile(
+    rf"https?://(?:\[[0-9A-Za-z:.%]*\])?(?:[^\s,;<>\"'`()\[\]{{}}|\\^]|{_PLACEHOLDER})*",
     re.I,
 )
-# What may follow a URL or path as written: nothing, whitespace, or closing punctuation up to
-# whitespace ("/a, /b", "(GET /a).", '"/a"'). Anything else right after it ("/a;jsessionid=1",
-# "/items(1)", "/a,/b", "/a;?x") means the match was cut short at a delimiter inside it: its
-# shorter path is not what the text names, so it binds nothing.
-_ENDS_AS_WRITTEN = re.compile(r"[)\]}>,.;:!?'\"`]*(?:\s|$)")
+_PATH_SUBJECT = re.compile(rf"/(?:[^\s,;<>\"'`()\[\]{{}}|\\^?#]|{_PLACEHOLDER})*")
+_OPENERS = "([<\"'`"
+_CLOSERS = re.compile(r"[)\]}>,;?'\"`.:!]*")
+_AMBIGUOUS_END = frozenset(".:!")
+_HEADER_NAME = re.compile(
+    r"(?<![\w-])[\"']?(?:origin|referr?er|location|link|refresh|host|forwarded|destination"
+    r"|cookie|authorization|accept|via|allow|vary|range|upgrade|prefer|warning|server"
+    r"|sourcemap|date|etag|pragma|expect|from|te|trailer|expires|age|connection|digest"
+    r"|priority|purpose|dnt|tk"
+    r"|:(?:authority|path|scheme|method)"
+    r"|[a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\"']?\s*[:=]",
+    re.I,
+)
+_GROUPS = {"(": ")", "[": "]"}
+_QUOTES = "\"'"
+_DEFAULT_TARGET = re.compile(
+    r"[ \t]*(?:(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)[ \t]+)?(?P<path>/(?!/)[^\s]*)"
+    r"(?:[ \t]+\((?P<note>[A-Za-z0-9 _-]{0,64})\))?[ \t]*",
+    re.I,
+)
+# Notes that describe the request, never where it went ("port 8443", "host evil", "on
+# staging2" and every other word keep the default origin out).
+_NOTE_WORDS = frozenset(
+    (
+        *("json", "xml", "html", "text", "form", "multipart", "body", "query", "params"),
+        *("payload", "request", "response", "no", "with", "without", "as", "and", "or"),
+        *("auth", "authenticated", "unauthenticated", "anonymous", "token", "header"),
+        *("session", "cookie", "admin", "user", "guest", "other", "another", "own"),
+        *("valid", "invalid", "expired", "missing", "read", "write", "create", "update"),
+        *("delete", "list", "id", "object"),
+    )
+)
+# An origin the text names but that never binds: bare paths beside it bind nothing.
+_UNKNOWN_ORIGIN = ("", "", 0)
+# Characters no target token or captured URL may hold: C0, space, DEL and C1 controls, and
+# Unicode format, separator, surrogate, private-use and unassigned characters. urlsplit drops
+# some of them (tab, CR, LF) silently, so they are refused before it runs.
+_UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"))
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _unsafe_text(text):
+    """Whether the text holds a character of _UNSAFE_CATEGORIES."""
+    return any(
+        char <= " " or "\x7f" <= char <= "\x9f" or unicodedata.category(char) in _UNSAFE_CATEGORIES
+        for char in text
+    )
 
 
 def _url_binding(url):
@@ -205,11 +267,12 @@ def _url_binding(url):
 
     The query and fragment never take part: they vary between captures of one subject.
     Scheme and host compare case-insensitively and a default port equals its absence; the
-    path compares exactly ("" is "/")."""
-    if not isinstance(url, str):
+    path compares exactly ("" is "/"). A URL holding an unsafe character is refused before it
+    is parsed, never normalized."""
+    if not isinstance(url, str) or _unsafe_text(url):
         return None
     try:
-        parts = urlsplit(url.strip())
+        parts = urlsplit(url)
         port = parts.port
     except ValueError:
         return None
@@ -217,71 +280,253 @@ def _url_binding(url):
     if (
         scheme not in _DEFAULT_PORTS
         or not parts.hostname
-        or parts.username
-        or parts.password
+        # Any user info, empty ("https://@h/a") included, may name another host to a reader.
+        or "@" in parts.netloc
         or port == 0
     ):
         return None
     return scheme, parts.hostname.lower(), port or _DEFAULT_PORTS[scheme], parts.path or "/"
 
 
-def _target_bindings(target):
-    """Every origin+path the free-text finding target names.
+def _template_ok(binding):
+    """Whether a binding's braces, if any, are only whole-segment placeholders of its path, and
+    a template has at least one literal segment (rule 5)."""
+    if binding is None or "{" in binding[1] or "}" in binding[1]:
+        return False
+    segments = binding[3].split("/")
+    placeholders = [bool(_PLACEHOLDER_SEGMENT.fullmatch(segment)) for segment in segments]
+    return all(
+        placeholder or not ({"{", "}"} & set(segment))
+        for segment, placeholder in zip(segments, placeholders, strict=True)
+    ) and (
+        not any(placeholders)
+        or any(
+            segment and not placeholder
+            for segment, placeholder in zip(segments, placeholders, strict=True)
+        )
+    )
 
-    Absolute URLs bind as written (query ignored). A bare path ("/api/b") binds only when
-    the text names exactly one origin, and then only to that origin. A URL written as a
-    header value is ignored, quoted or not, so a CORS probe's "Origin: https://other.example"
-    never names another origin as the subject. A URL or path cut short by a delimiter inside
-    it binds nothing, and an explicit port 0 is not a port."""
+
+def _origin_of(url):
+    """(scheme, host, port) of an absolute HTTP(S) URL, or None."""
+    bound = _url_binding(url)
+    return None if bound is None else bound[:3]
+
+
+def _next_index(text, chars, skip=None):
+    """For each position i (and len(text)), the first j >= i with text[j] in chars (and not
+    skip[j]), else len(text); one pass from the right."""
+    following = [len(text)] * (len(text) + 1)
+    for index in range(len(text) - 1, -1, -1):
+        hit = text[index] in chars and not (skip and skip[index])
+        following[index] = index if hit else following[index + 1]
+    return following
+
+
+def _escaped(text):
+    """For each position, whether an odd run of backslashes precedes it; one pass."""
+    flags, run = [], 0
+    for char in text:
+        flags.append(run % 2 == 1)
+        run = run + 1 if char == "\\" else 0
+    return flags
+
+
+def _header_spans(text):
+    """(start, end) of every header name and value in the text (rule 1), in one pass."""
+    matches = list(_HEADER_NAME.finditer(text))
+    if not matches:
+        return []
+    line_end = _next_index(text, "\n")
+    escaped = _escaped(text)
+    # A backslash-escaped quote never closes a quoted string.
+    next_quote = {quote: _next_index(text, quote, escaped) for quote in _QUOTES}
+    # Where the line holding each position starts, and the last quote character before it
+    # (escaped or not): one pass from the left, so a quote inside an earlier header's value
+    # counts too.
+    line_start, last_quote, start, quote_at = [], [], 0, -1
+    for index, char in enumerate(text):
+        line_start.append(start)
+        last_quote.append(quote_at)
+        if char == "\n":
+            start = index + 1
+        elif char in _QUOTES:
+            quote_at = index
+    spans, stack, position = [], [], 0
+    for match in matches:
+        if match.start() < position:
+            continue
+        # The groups still open where the header starts, carried from the previous one.
+        for char in text[position : match.start()]:
+            if char == "\n":
+                stack.clear()
+            elif char in _GROUPS:
+                stack.append(_GROUPS[char])
+            elif stack and char == stack[-1]:
+                stack.pop()
+        quoted = last_quote[match.start()] >= line_start[match.start()]
+        closer = stack[-1] if stack and not quoted else None
+        depth, index, end = 0, match.end(), line_end[match.end()]
+        while index < end:
+            char = text[index]
+            if char in _QUOTES and not escaped[index]:
+                if next_quote[char][index + 1] >= end:
+                    # An unterminated quoted string hides the rest of the line.
+                    index = end
+                    break
+                index = next_quote[char][index + 1] + 1
+                continue
+            if char in _GROUPS:
+                depth += 1
+            elif char in _GROUPS.values():
+                if depth:
+                    depth -= 1
+                elif char == closer:
+                    break
+            index += 1
+        spans.append((match.start(), index))
+        position = index
+    return spans
+
+
+def _token_subject(token):
+    """(kind, subject, exact) of what a token starts with, or None (rules 2 and 3).
+
+    kind is "url", "path" or "authority" (an authority that never binds); exact is False when
+    the token was cut short, ends ambiguously, holds a malformed brace or an unsafe
+    character, and such a subject binds nothing."""
+    body = token.lstrip(_OPENERS)
+    if body.startswith("//") or ("://" in body and not _URL_SUBJECT.match(body)):
+        return "authority", None, False
+    match = _URL_SUBJECT.match(body)
+    kind = "url"
+    if match is None:
+        match, kind = _PATH_SUBJECT.match(body), "path"
+    if match is None:
+        return None
+    subject = match.group()
+    exact = (
+        _CLOSERS.fullmatch(body, match.end()) is not None
+        and subject[-1] not in _AMBIGUOUS_END
+        and not ({"{", "}"} & set(_PLACEHOLDER_SEGMENT.sub("", body)))
+        and not _unsafe_text(token)
+    )
+    if kind == "url" and "://" in body[match.end() :]:
+        exact = False
+    return kind, subject, exact
+
+
+def _default_form(target):
+    """Whether the whole target is "[METHOD] /path [(note)]" with known note words (rule 4)."""
+    match = _DEFAULT_TARGET.fullmatch(target)
+    return match is not None and all(
+        word.lower() in _NOTE_WORDS for word in (match.group("note") or "").split()
+    )
+
+
+def _target_bindings(target, default_origin=None):
+    """Every origin+path the free-text finding target names (rules 1-5 above).
+
+    default_origin, (scheme, host, port), stands in for the origin only when the whole target
+    is "[METHOD] /path [(note)]"; without it such a bare path binds nothing."""
     if not isinstance(target, str):
         return frozenset()
-    bindings, origins = set(), set()
-    headers = [match.span() for match in _HEADER_VALUE.finditer(target)]
-    urls = list(_URL_IN_TEXT.finditer(target))
-    spans = [match.span() for match in urls]
-    paths = [
-        match for match in _PATH_IN_TEXT.finditer(target)
-        if not any(start <= match.start() < end for start, end in spans)
-    ]
-    # A whitespace-delimited token holding a match that was cut short ("/items(1)/detail",
-    # "https://h/a,/b") names one thing the text did not write out; no other match starting in
-    # that token ("/detail", "/b") binds either.
-    tokens = [token.span() for token in re.finditer(r"\S+", target)]
-    tainted = {
-        span
-        for match in urls + paths
-        if not _ENDS_AS_WRITTEN.match(target, match.end())
-        for span in tokens
-        if span[0] <= match.start() < span[1]
-    }
-
-    def excluded(match):
-        return any(start <= match.start() < end for start, end in headers) or any(
-            start <= match.start() < end for start, end in tainted
-        )
-
-    for match in urls:
-        if excluded(match):
+    hidden = _header_spans(target)
+    bindings, origins, paths = set(), set(), []
+    span = 0
+    for token in re.finditer(r"\S+", target):
+        while span < len(hidden) and hidden[span][1] <= token.start():
+            span += 1
+        if span < len(hidden) and hidden[span][0] <= token.start():
             continue
-        bound = _url_binding(match.group().rstrip(".:!"))
-        if bound is not None:
+        named = _token_subject(token.group())
+        if named is None:
+            continue
+        kind, subject, exact = named
+        if token.group().count("://") > 1:
+            # A second authority inside the token ("https://h/a,https://x/b", a URL in a
+            # query value) is never bound, so it names an unknown origin (rule 3).
+            origins.add(_UNKNOWN_ORIGIN)
+        if kind == "authority":
+            origins.add(_UNKNOWN_ORIGIN)
+            continue
+        if kind == "path":
+            if exact and len(subject) > 1:
+                paths.append(subject)
+            continue
+        bound = _url_binding(subject)
+        authority = subject.split("://", 1)[1]
+        if bound is None or (not exact and not {"/", "?", "#"} & set(authority)):
+            # A URL cut short before its path ("https://h:443;x", "https://h:844;3") names
+            # an authority the text never wrote out: an unknown origin, not its prefix.
+            origins.add(_UNKNOWN_ORIGIN)
+            continue
+        # A cut-short URL or a malformed template still names its origin.
+        origins.add(bound[:3])
+        if exact and _template_ok(bound):
             bindings.add(bound)
-            origins.add(bound[:3])
-    if len(origins) == 1:
+    if not origins and default_origin is not None and _default_form(target):
+        origins.add(tuple(default_origin))
+    if len(origins) == 1 and _UNKNOWN_ORIGIN not in origins:
         (origin,) = origins
-        for match in paths:
-            if excluded(match):
-                continue
-            path = match.group().rstrip(".:!")
-            if len(path) > 1:
-                bindings.add((*origin, path))
+        bindings.update((*origin, path) for path in paths if _template_ok((*origin, path)))
     return frozenset(bindings)
 
 
+# What a placeholder never stands for, raw, decoded once, or NFKC-folded ("．．" is
+# ".."): an empty or dot segment, a separator, a query or fragment delimiter, a brace, a "%"
+# left after one decoding (multi-encoded text, whatever it would decode to), or a character of
+# _UNSAFE_CATEGORIES (controls, bidi and other format characters, spaces).
+_UNSAFE_SEGMENTS = frozenset(("", ".", ".."))
+_UNSAFE_IN_SEGMENT = re.compile(r"[/\\?#%{}]")
+
+
+def _fills_placeholder(segment):
+    """Whether one concrete path segment may stand for a placeholder."""
+    try:
+        decoded = unquote(segment, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    folded = unicodedata.normalize("NFKC", decoded)
+    return not (
+        segment in _UNSAFE_SEGMENTS
+        or "\\" in segment
+        or _unsafe_text(segment)
+        or _unsafe_text(decoded)
+        or _unsafe_text(folded)
+        or any(
+            form in _UNSAFE_SEGMENTS or _UNSAFE_IN_SEGMENT.search(form)
+            for form in (decoded, folded)
+        )
+    )
+
+
+def _template_matches(template, segments):
+    """Whether concrete path segments fill a route template's segments one for one."""
+    return len(template) == len(segments) and all(
+        literal == segment
+        if not _PLACEHOLDER_SEGMENT.fullmatch(literal)
+        else _fills_placeholder(segment)
+        for literal, segment in zip(template, segments, strict=True)
+    )
+
+
 def _bound(url, bindings):
-    """Whether a captured URL has the same origin and path as one the target names."""
+    """Whether a captured URL has the same origin and path as one the target names.
+
+    A route-template binding matches only its own origin and only a path of exactly as many
+    segments, every literal segment equal and every placeholder one safe, non-empty segment."""
     bound = _url_binding(url)
-    return bound is not None and bound in bindings
+    if bound is None:
+        return False
+    if bound in bindings and "{" not in bound[3]:
+        return True
+    segments = bound[3].split("/")
+    return any(
+        binding[:3] == bound[:3] and _template_matches(binding[3].split("/"), segments)
+        for binding in bindings
+        if "{" in binding[3]
+    )
 
 
 def _snapshot_conflicts(snap, traffic, run_id, worker, call):
@@ -315,9 +560,10 @@ def _packets(source, projection, limit):
                 )
     for private, row in projection.summaries:
         summary = json.loads(row.data)
+        private_findings = json.loads(private.data)["findings"]
         cited = [
             {ref["call_id"] for ref in finding["evidence"] if _call_id(ref["call_id"])}
-            for finding in json.loads(private.data)["findings"]
+            for finding in private_findings
         ]
         worker, intent = row.worker_run_id, summary.get("intent_id")
         # The engine persists its assigned intent in the execution summary. If
@@ -342,11 +588,42 @@ def _packets(source, projection, limit):
             or summary.get("stop_reason") != "completed"
         ):
             continue
+        # The one origin every capture of this owner shares, if any: a target that is exactly
+        # "[METHOD] /path [(note)]" binds to it. An unparsable URL or a second origin leaves it
+        # unset, and the bare path binds nothing. So does any capture the source did not load:
+        # an archive omission (source.omitted_kinds: a referenced capture not stored, a summary
+        # without its transaction list, a snapshot without an owner, a historical revision) or
+        # a row of this owner no summary or snapshot names (unlisted).
+        # source.unlisted_traffic_owners is read with the evidence in the reader's one verified
+        # transaction; None (unknown: not a provenance read, or a non-text row) gives no owner
+        # a default origin.
+        unlisted = source.unlisted_traffic_owners
+        captured_origins = {
+            _origin_of(_request_url(raw[worker, r.id])) for r in owned.get(worker, [])
+        }
+        default_origin = (
+            next(iter(captured_origins))
+            if not source.omitted_kinds
+            and unlisted is not None
+            and worker not in unlisted
+            and len(captured_origins) == 1
+            and None not in captured_origins
+            else None
+        )
         for ordinal, finding in enumerate(summary.get("findings", [])):
             if finding.get("verdict") != "REVIEW":
                 continue
             check, target = finding.get("check"), finding.get("target")
-            bindings = _target_bindings(target)
+            # Both copies of the target must name a subject: the public projection may clean
+            # or mask the text (a raw control, a secret), so only what both bind binds.
+            raw_target = (
+                private_findings[ordinal].get("target")
+                if ordinal < len(private_findings)
+                else None
+            )
+            bindings = _target_bindings(target, default_origin=default_origin) & (
+                _target_bindings(raw_target, default_origin=default_origin)
+            )
             if (
                 not check
                 or not target
@@ -426,7 +703,12 @@ def _packets(source, projection, limit):
                     continue
                 key = worker, call
                 original, public_copy = raw[key], traffic[key]
-                if not _bound(public_copy.traffic.url, bindings):
+                # Both copies must bind: the public projection re-serializes the URL (urlsplit
+                # drops tab, CR and LF), so only the captured bytes show a raw control.
+                if not (
+                    _bound(public_copy.traffic.url, bindings)
+                    and _bound(_request_url(original), bindings)
+                ):
                     reasons.append(_fault("target_mismatch"))
                     continue
                 activities = [
@@ -464,7 +746,10 @@ def _packets(source, projection, limit):
 
 # Recorded verbatim in every assessment document (additive key of judge-assessment-2).
 SELECTION_POLICY = (
-    "judge-selection-2: a packet with no admissible entry, a host-detected chain fault, a "
+    "judge-selection-3 (finding targets bind under judge-binding-2: route templates with a "
+    "literal segment, and a bare \"[METHOD] /path\" target bound to its owner's one captured "
+    "origin only when the owner's whole traffic is loaded): a packet with no admissible entry, "
+    "a host-detected chain fault, a "
     "specialist check or evidence above the judge input limit is recorded without a request "
     "and never spends max_items; packets that "
     "reach the model are ordered round-robin across owner workers (each worker's n-th such "

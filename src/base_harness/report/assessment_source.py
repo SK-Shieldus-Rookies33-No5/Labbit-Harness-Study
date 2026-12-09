@@ -116,6 +116,13 @@ class AssessmentSource:
     contract_run: bool = False
     # Selected-revision planner assignments, when retained by the publisher.
     intent_assignments: tuple[tuple[str, str, str], ...] = ()
+    # Provenance reads of a v2 archive only: the workers owning a traffic row of this run that
+    # no summary or snapshot names, so `evidence` does not hold it (a capture made after the
+    # summary, a summary rebuilt without its transaction list, a row past the selected
+    # revision). Read in the same verified transaction as `evidence`. None means unknown:
+    # not a provenance read, an approval-workflow or abbreviated archive, no traffic table, or
+    # a row whose run, worker or transaction ID is not text.
+    unlisted_traffic_owners: frozenset[str] | None = None
 
 
 def _require(condition):
@@ -587,7 +594,7 @@ def _settlement_chain(db, run, decision, criteria_text, legacy_bola=()):
             _require(body.get("stop_reason") != "planner_round_budget")
 
 
-def _v2_supply(db, run, document, summaries, historical):
+def _v2_supply(db, run, document, summaries, historical, provenance=False):
     records = []
     refs = set()
     partial = historical
@@ -625,7 +632,7 @@ def _v2_supply(db, run, document, summaries, historical):
     if not db.execute(
         "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='traffic_entries'",
     ).fetchone():
-        return records, ("traffic",)
+        return records, ("traffic",), None
     for identifier, worker in sorted(refs):
         matching = db.execute(
             "SELECT CASE WHEN length(CAST(record_json AS BLOB))<=? THEN CAST(record_json AS BLOB) "
@@ -644,7 +651,31 @@ def _v2_supply(db, run, document, summaries, historical):
             ("transaction_id", identifier), ("worker_run_id", worker),
         )) and data.get("run_id", run) in (run, worker))
         records.append(_evidence("traffic", identifier, worker, data))
-    return records, ("traffic",) if partial else ()
+    # The archive-wide owner scan serves provenance reads (judge_cli) only.
+    unlisted = _unlisted_owners(db, run, refs) if provenance else None
+    return records, ("traffic",) if partial else (), unlisted
+
+
+def _unlisted_owners(db, run, refs):
+    """Workers owning a traffic row of the run that no (transaction, worker) reference names.
+
+    traffic_entries is not a STRICT table: a row whose run, worker or transaction ID is not
+    text (a BLOB, say) would never equal a text reference nor a text owner, so any such row
+    makes the answer unknown (None) rather than letting it pass unnoticed."""
+    owners = set()
+    for run_type, row_run, worker_type, worker, call_type, call in db.execute(
+        "SELECT typeof(run_id),run_id,typeof(worker_run_id),worker_run_id,"
+        "typeof(transaction_id),transaction_id FROM main.traffic_entries"
+    ):
+        if run_type != "text":
+            return None
+        if row_run != run:
+            continue
+        if worker_type != "text" or call_type != "text":
+            return None
+        if (call, worker) not in refs:
+            owners.add(worker)
+    return frozenset(owners)
 
 
 def _contract(db, run, decision, criteria):
@@ -793,9 +824,11 @@ def _v2(db, run, revision, head, current, with_provenance):
     extras = (coverage, download, withheld, contract_unfinished)
     assignments = _intent_assignments(doc) if with_provenance else ()
     if abbreviated:
-        return decision, declared, unfinished, (), _KINDS, extras, assignments
-    evidence, omitted = _v2_supply(db, run, doc, summaries, revision != head)
-    return decision, declared, unfinished, evidence, omitted, extras, assignments
+        return decision, declared, unfinished, (), _KINDS, extras, assignments, None
+    evidence, omitted, unlisted = _v2_supply(
+        db, run, doc, summaries, revision != head, with_provenance
+    )
+    return decision, declared, unfinished, evidence, omitted, extras, assignments, unlisted
 
 
 def _attributed_evidence(db, run, evidence):
@@ -822,6 +855,7 @@ def _read_source(db, run, revision, expected_hash, with_provenance=False):
     rows = db.execute("SELECT run,version,current FROM main.runs LIMIT 2").fetchall()
     _require(len(rows) == 1 and rows[0][0] == run)
     _, version, current = rows[0]
+    unlisted = None
     if version == APPROVAL_WORKFLOW_VERSION:
         decision, declared, unfinished, evidence, omitted, extras, assignments = _approval(
             db, run, revision, with_provenance,
@@ -829,7 +863,7 @@ def _read_source(db, run, revision, expected_hash, with_provenance=False):
     else:
         _require(version == V2_RULESET)
         RunDB._check_tables(db)
-        decision, declared, unfinished, evidence, omitted, extras, assignments = _v2(
+        decision, declared, unfinished, evidence, omitted, extras, assignments, unlisted = _v2(
             db, run, revision, head, current, with_provenance,
         )
     if with_provenance:
@@ -845,6 +879,7 @@ def _read_source(db, run, revision, expected_hash, with_provenance=False):
         tuple(omitted), coverage, download, withheld,
         contract_unfinished=tuple(rest[0]) if rest else (), contract_run="contract" in decision,
         intent_assignments=assignments,
+        unlisted_traffic_owners=unlisted if with_provenance else None,
     )
 
 
