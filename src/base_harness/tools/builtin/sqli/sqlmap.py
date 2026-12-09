@@ -93,7 +93,59 @@ _TECHNIQUES = {"error": "E", "boolean": "B", "union": "U", "auto": "EBU"}
 _PERMITTED_TECHNIQUE_LETTERS = frozenset("EBU")
 if any(set(letters) - _PERMITTED_TECHNIQUE_LETTERS for letters in _TECHNIQUES.values()):
     raise RuntimeError("sqlmap technique table offers a prohibited technique")
-_PARAMETER = re.compile(r"^[^,\s=\x00-\x1f\x7f]+$")
+# Detection-accuracy options a call may tune. None adds a technique letter or reaches past the
+# approved injection point: -p (or --param-filter=URI) still confines the places at every level,
+# since sqlmap adds the User-Agent, Referer and Host places under -p only for their aliases
+# (lib/core/target.py), which a parameter may not name. Risk 3 is left out: its OR-based boolean
+# payloads can rewrite every row an UPDATE or DELETE statement reaches.
+_MAX_LEVEL = 5
+_MAX_RISK = 2
+# DBMS hints passed to --dbms; each is a name sqlmap's DBMS_ALIASES accept (lib/core/settings.py).
+_DBMS_HINTS = (
+    "db2", "firebird", "h2", "informix", "mariadb", "mssql", "mysql", "oracle", "postgresql",
+    "sqlite", "sybase",
+)
+# Free-text options: argument name -> (sqlmap long option, maximum length). Each is passed as one
+# `--option=value` token, so a value starting with '-' is the option's value, never an option.
+_BOUNDARY_OPTIONS = {"prefix": ("--prefix", 16), "suffix": ("--suffix", 16)}
+_MATCH_OPTIONS = {"match_string": ("--string", 128), "not_string": ("--not-string", 128)}
+_TEXT_OPTIONS = {**_BOUNDARY_OPTIONS, **_MATCH_OPTIONS}
+# Switches: argument name -> sqlmap switch, given only when the argument is true.
+_SWITCH_OPTIONS = {
+    "skip_heuristics": "--skip-heuristics",
+    "titles": "--titles",
+    "text_only": "--text-only",
+}
+# prefix and suffix go into every payload verbatim, so they may only close a context or open a
+# comment: quotes, parentheses, brackets, '%', spaces and the comment markers --, #, /* and */.
+# No letter, digit or ';' means no SQL keyword (SLEEP, WAITFOR, PG_SLEEP, BENCHMARK, UNION ...)
+# and no stacked query can ride outside the E/B/U technique allowlist.
+_BOUNDARY_TOKEN = r"(?:--|/\*|\*/|[#'\"()\[\]% ])"
+_BOUNDARY = re.compile(f"{_BOUNDARY_TOKEN}+")
+_BOUNDARY_PATTERN = f"^{_BOUNDARY_TOKEN}+$"
+# Characters a match option may not hold: control characters (the value is one argv token and is
+# echoed in logs); characters sqlmap's own argv pre-processing (lib/parse/cmdline.py) strips
+# from a token's ends or exits on; and '\', since sqlmap decodes escapes such as \n, \r or \t in
+# --string/--not-string (decodeStringEscape), so a value always reaches sqlmap unchanged.
+_MATCH_REFUSED_CHARS = (
+    r"\u0000-\u001f\u007f-\u009f\u00ab\u00bb\u2018-\u201f\u2039\u203a\u275b-\u275e"
+    r"\u276e\u276f\u2e42\u301d-\u301f\uff02\uff0c\\"
+)
+_MATCH_REFUSED = re.compile(f"[{_MATCH_REFUSED_CHARS}]")
+_MATCH_PATTERN = f"^[^{_MATCH_REFUSED_CHARS}]+$"
+# Credential shapes harvested from match options, so an option-only secret is masked in every
+# durable artifact (`_option_secrets`): a JWT, and a value keyed by a sensitive name
+# (`token=...`, `"session": "..."`), and a bearer token. har_sanitize keeps its own bearer
+# reading private (its `__all__` is exactly what this module imports).
+_BEARER_VALUE = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9\-._~+/]+=*)")
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
+_KEYED_VALUE = re.compile(
+    r"""([A-Za-z0-9_.-]+)["']?\s*[:=]\s*(?:"([^"]+)"|'([^']+)'|([^"'\s;&,}]+))"""
+)
+# sqlmap reads -p through urldecode ('%XX' decoded, '+' made a space), then splits it on ',', '|'
+# and ';' (PARAMETER_SPLITTING_REGEX) and strips each piece: a name holding any of them could
+# become another name or several, so none is accepted.
+_PARAMETER = re.compile(r"^[^,|;%+\s=\x00-\x1f\x7f]+$")
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CLEANUP_GRACE_S = 5.0
 _MAX_PATH_SEGMENT_INDEX = 63
@@ -170,6 +222,18 @@ def sqlmap_scan_tool(
             )
         ):
             raise ValueError("auth_context_id does not name an auth context of this run")
+        # A text option is written to request.json and echoed by sqlmap's console: one that
+        # carries a credential this run has seen is refused before it costs an approval. None
+        # (incomplete secret coverage) counts as a match, as the store's contract asks.
+        texts = {
+            name: value for name in _TEXT_OPTIONS
+            if isinstance(value := resolved.get(name), str) and value
+        }
+        if texts:
+            planner_run = store.cookie_run_id(context.run_id)
+            for name, value in texts.items():
+                if store.run_text_contains_secret(planner_run, value) is not False:
+                    raise ValueError(f"{name} must not carry a credential of this run")
         return resolved
 
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
@@ -325,7 +389,7 @@ def sqlmap_scan_tool(
                 "parameter": {
                     "type": "string",
                     "minLength": 1,
-                    "pattern": r"^[^,\s=\u0000-\u001f\u007f]+$",
+                    "pattern": r"^[^,|;%+\s=\u0000-\u001f\u007f]+$",
                 },
                 "path_segment_index": {
                     "type": "integer",
@@ -337,7 +401,73 @@ def sqlmap_scan_tool(
                     ),
                 },
                 "technique": {"type": "string", "enum": sorted(_TECHNIQUES)},
-                "level": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
+                "level": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_LEVEL,
+                    "default": 1,
+                    "description": (
+                        "sqlmap --level. Higher levels add payload boundaries and send several "
+                        "times more requests; the tested injection point stays the named one."
+                    ),
+                },
+                "risk": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": _MAX_RISK,
+                    "default": 1,
+                    "description": "sqlmap --risk; 3 (OR-based payloads) is unavailable.",
+                },
+                "dbms": {
+                    "type": "string",
+                    "enum": list(_DBMS_HINTS),
+                    "description": "Back-end DBMS hint (--dbms) that limits payloads to it.",
+                },
+                "prefix": _text_option_schema(
+                    "prefix",
+                    "Payload prefix (--prefix) that closes the original context: only quotes, "
+                    "parentheses, brackets, '%', spaces and comment markers (-- # /* */).",
+                ),
+                "suffix": _text_option_schema(
+                    "suffix",
+                    "Payload suffix (--suffix): the same characters as prefix, such as '-- '.",
+                ),
+                "match_string": _text_option_schema(
+                    "match_string",
+                    "Text only a TRUE response holds (--string), for boolean matching on "
+                    "responses that change on their own; no backslash.",
+                ),
+                "not_string": _text_option_schema(
+                    "not_string",
+                    "Text only a FALSE response holds (--not-string); not with match_string.",
+                ),
+                "match_code": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 599,
+                    "description": (
+                        "HTTP status of a TRUE response (--code); not with match_string or "
+                        "not_string, which sqlmap would read first."
+                    ),
+                },
+                "skip_heuristics": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Skip sqlmap's heuristic probes (--skip-heuristics), for targets that "
+                        "refuse them before the real tests."
+                    ),
+                },
+                "titles": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Compare responses by page title only (--titles).",
+                },
+                "text_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Compare responses by visible text only (--text-only).",
+                },
                 "sensitive_values": {
                     "type": "array",
                     "items": {"type": "string", "minLength": 1},
@@ -664,7 +794,8 @@ def _run_scan(
                 ),
                 f"--technique={_technique_letters(arguments['technique'])}",
                 f"--level={arguments.get('level', 1)}",
-                "--risk=1",
+                f"--risk={arguments.get('risk', 1)}",
+                *_detection_options(arguments),
                 "--batch",
                 "--threads=1",
                 "--fresh-queries",
@@ -1627,6 +1758,7 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
         )
     if arguments.get("technique") not in _TECHNIQUES:
         raise ValueError(f"technique must be one of {', '.join(sorted(_TECHNIQUES))}")
+    _validate_detection_options(arguments)
     ca_bundle = arguments.get("ca_bundle", "")
     if not isinstance(ca_bundle, str):
         raise ValueError("ca_bundle must be a path string")
@@ -1639,6 +1771,109 @@ def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
             "the named parameter must occur exactly once in the URL query, form body, JSON body, "
             "or request header names"
         )
+
+
+def _text_option_schema(name: str, description: str) -> dict[str, Any]:
+    return {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": _TEXT_OPTIONS[name][1],
+        "pattern": _BOUNDARY_PATTERN if name in _BOUNDARY_OPTIONS else _MATCH_PATTERN,
+        "description": description,
+    }
+
+
+def _validate_detection_options(arguments: dict[str, Any]) -> None:
+    """Check the detection-accuracy options; `_detection_options` passes only these."""
+    for name, maximum in (("level", _MAX_LEVEL), ("risk", _MAX_RISK)):
+        value = arguments.get(name, 1)
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"{name} must be an integer from 1 to {maximum}")
+    dbms = arguments.get("dbms")
+    if dbms is not None and dbms not in _DBMS_HINTS:
+        raise ValueError(f"dbms must be one of {', '.join(_DBMS_HINTS)}")
+    for name, (_, limit) in _TEXT_OPTIONS.items():
+        value = arguments.get(name)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{name} must be a string of 1 to {limit} characters")
+        # Content first: an SQL fragment is named as such, whatever its length.
+        if name in _BOUNDARY_OPTIONS and not _BOUNDARY.fullmatch(value):
+            raise ValueError(
+                f"{name} may hold only quotes, parentheses, brackets, '%', spaces and the "
+                "comment markers --, #, /* and */"
+            )
+        if name in _MATCH_OPTIONS and _MATCH_REFUSED.search(value):
+            raise ValueError(
+                f"{name} must not contain a backslash, control characters or quote/comma "
+                "characters sqlmap rewrites"
+            )
+        if len(value) > limit:
+            raise ValueError(f"{name} must be a string of 1 to {limit} characters")
+    code = arguments.get("match_code")
+    if code is not None and (type(code) is not int or not 100 <= code <= 599):
+        raise ValueError("match_code must be an HTTP status code from 100 to 599")
+    for name in _SWITCH_OPTIONS:
+        if type(arguments.get(name, False)) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+    # sqlmap decides a response by the first comparison it has (lib/request/comparison.py):
+    # --string or --not-string, else --code, else the page ratio that --titles (before
+    # --text-only) shapes. An option a higher one shadows would be recorded but never used.
+    strings = [name for name in _MATCH_OPTIONS if arguments.get(name) is not None]
+    if len(strings) > 1:
+        # sqlmap also refuses the pair outright.
+        raise ValueError("give at most one of match_string or not_string")
+    if strings and code is not None:
+        raise ValueError(
+            "match_code is not used by sqlmap when match_string or not_string is given"
+        )
+    ratio = [name for name in ("titles", "text_only") if arguments.get(name)]
+    if ratio and (strings or code is not None):
+        raise ValueError(
+            "titles and text_only are not used by sqlmap when match_string, not_string or "
+            "match_code is given"
+        )
+    if len(ratio) > 1:
+        raise ValueError("give at most one of titles or text_only")
+
+
+def _option_secrets(arguments: dict[str, Any]) -> list[str]:
+    """Credential-shaped values inside the text options (a bearer token, a credential header
+    line, a JWT, a value keyed by a sensitive name), masked like any request secret."""
+    found: list[str] = []
+    for name in _TEXT_OPTIONS:
+        value = arguments.get(name)
+        if not isinstance(value, str) or not value:
+            continue
+        found.extend(_artifact_secrets(None, value))
+        found.extend(
+            token for token in _BEARER_VALUE.findall(value) if len(token) >= _MIN_AUTH_CREDENTIAL
+        )
+        found.extend(_JWT.findall(value))
+        for key, dq, sq, bare in _KEYED_VALUE.findall(value):
+            item = dq or sq or bare
+            if _SENSITIVE_NAME.search(key) and len(item) >= _MIN_AUTH_CREDENTIAL:
+                found.append(item)
+    return found
+
+
+def _detection_options(arguments: dict[str, Any]) -> list[str]:
+    """sqlmap argv tokens of the detection-accuracy options, after `_validate_detection_options`.
+
+    Every value is bound to its option in one `--option=value` token, so a value that starts
+    with '-' can never be read as another option, and no token comes from the caller's own
+    option names."""
+    options: list[str] = []
+    if arguments.get("dbms") is not None:
+        options.append(f"--dbms={arguments['dbms']}")
+    for name, (option, _) in _TEXT_OPTIONS.items():
+        if arguments.get(name) is not None:
+            options.append(f"{option}={arguments[name]}")
+    if arguments.get("match_code") is not None:
+        options.append(f"--code={arguments['match_code']}")
+    options.extend(option for name, option in _SWITCH_OPTIONS.items() if arguments.get(name))
+    return options
 
 
 def _validate_path_segment(arguments: dict[str, Any], parts: Any, index: Any) -> None:
@@ -1834,6 +2069,7 @@ def _sensitive_values(arguments: dict[str, Any]) -> list[str]:
         for name, value in parse_qsl(body, keep_blank_values=True):
             if _SENSITIVE_NAME.search(name) and value:
                 values.append(value)
+    values.extend(_option_secrets(arguments))
     return list(dict.fromkeys(value for value in values if value))
 
 
@@ -2099,6 +2335,17 @@ def _query(url: str) -> list[tuple[str, str, int]]:
     return result
 
 
+def _option_summary(arguments: dict[str, Any]) -> str:
+    """The detection options a call set, for the finding's scope line. Free-text values are
+    named, not quoted: they stay in the redacted `request.json`."""
+    named = [f"dbms={arguments['dbms']}"] if arguments.get("dbms") is not None else []
+    named += [name for name in _TEXT_OPTIONS if arguments.get(name) is not None]
+    if arguments.get("match_code") is not None:
+        named.append(f"match_code={arguments['match_code']}")
+    named += [name for name in _SWITCH_OPTIONS if arguments.get(name)]
+    return f"options={','.join(named)}; " if named else ""
+
+
 def _finding(
     arguments: dict[str, Any],
     result: _ScanResult,
@@ -2110,7 +2357,8 @@ def _finding(
     secrets = list(dict.fromkeys(_sensitive_values(arguments) + list(secrets or ())))
     scope = (
         f"sqlmap {result.version}; technique={arguments['technique']}; "
-        f"level={arguments.get('level', 1)}; requests={result.request_count}; "
+        f"level={arguments.get('level', 1)}; risk={arguments.get('risk', 1)}; "
+        f"{_option_summary(arguments)}requests={result.request_count}; "
         f"back-end DBMS: {_dbms(result.report, result.console)}"
     )
 
@@ -2158,7 +2406,7 @@ def _finding(
             missing=("A complete scan within an approved request budget is required.",),
             next_checks=(
                 f"Repeat with a larger max_requests (this scan allowed {result.request_count}); "
-                "level 2 and 3 send several times more requests than level 1, so give them "
+                "levels 2 to 5 send several times more requests than level 1, so give them "
                 "200 or more where the cap allows, or scan one technique at a time.",
             ),
         )
