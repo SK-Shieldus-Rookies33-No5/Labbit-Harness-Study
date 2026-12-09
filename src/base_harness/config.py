@@ -98,13 +98,13 @@ def read_xss_fire_public_base_url() -> str:
 
 
 def ui_xss_browser_enabled() -> bool:
-    """Only an exact operator opt-in enables UI-owned XSS browser requests."""
-    return os.environ.get("HARNESS_UI_XSS_BROWSER_ENABLED") == "1"
+    """Enable UI-owned XSS browser requests by default; opt out with =0."""
+    return os.environ.get("HARNESS_UI_XSS_BROWSER_ENABLED", "1") == "1"
 
 
 def ui_xss_local_signer_status_enabled() -> bool:
-    """Separately opt in to the exact read-only local signer health request."""
-    return os.environ.get("HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED") == "1"
+    """Enable read-only local signer health requests by default; opt out with =0."""
+    return os.environ.get("HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED", "1") == "1"
 
 
 def claude_code_environment() -> dict[str, str]:

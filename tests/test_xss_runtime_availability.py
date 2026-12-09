@@ -403,7 +403,7 @@ def test_cli_metadata_passes_the_existing_browser_gates_unchanged(tmp_path, monk
                                         None, None, None)
 
     # The local signer request keeps its separate server opt-in on the CLI path too.
-    monkeypatch.delenv("HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED", raising=False)
+    monkeypatch.setenv("HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED", "0")
     with pytest.raises(PlannerError, match="server opt-in"):
         _run_xss_browser_configuration(spec, policy, observer)
     plain = dict(metadata)

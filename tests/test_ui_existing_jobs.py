@@ -2734,7 +2734,7 @@ def test_ui_xss_browser_requires_server_flag_and_explicit_job_scope(
             "https://fonts.googleapis.com", "https://fonts.gstatic.com",
         ],
     }
-    monkeypatch.delenv("HARNESS_UI_XSS_BROWSER_ENABLED", raising=False)
+    monkeypatch.setenv("HARNESS_UI_XSS_BROWSER_ENABLED", "0")
     service = _split_service(tmp_path, model_factory=lambda _cfg: _ScriptedModel())
     try:
         summary = _save(service, "xss-browser-job", _job_body(
