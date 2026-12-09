@@ -1,4 +1,5 @@
 import { createActivityReader, parseActivityPage, readActivityStream } from "./activity-view.mjs";
+import { buildIntentGraph, computeIntentLayout } from "./intent-graph.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -224,4 +225,60 @@ test("reader cancellation rejects late page responses and cancels an open SSE bo
   open.abort();
   await assert.rejects(reading, { name: "AbortError" });
   assert.equal(canceled, true);
+});
+
+test("archive rows keep only sanitized intent_scheduled prior_intent_refs, so event-only lineage survives both transports", async () => {
+  const secret = "PRIVATE SYNTHETIC TEXT";
+  const many = Array.from({ length: 70 }, (_, i) => `p-${i}`);
+  const root = event(1, { event: "intent_scheduled", intent_id: "root", worker_run_id: "" });
+  const child = event(2, {
+    event: "intent_scheduled",
+    intent_id: "child",
+    worker_run_id: "",
+    data: { prior_intent_refs: ["root", "root", "bad id", "../x", "x".repeat(65), 7, null, secret], secret },
+  });
+  const wide = event(3, {
+    event: "intent_scheduled",
+    intent_id: "wide",
+    worker_run_id: "",
+    data: { prior_intent_refs: many },
+  });
+  const other = event(4, { event: "intent_started", intent_id: "child", data: { prior_intent_refs: ["root"] } });
+  const junk = event(5, {
+    event: "intent_scheduled",
+    intent_id: "junk",
+    worker_run_id: "",
+    data: { prior_intent_refs: "root" },
+  });
+  const expected = [
+    root,
+    { ...child, data: { prior_intent_refs: ["root"] } },
+    { ...wide, data: { prior_intent_refs: many.slice(0, 64) } },
+    (({ data, ...rest }) => rest)(other),
+    (({ data, ...rest }) => rest)(junk),
+  ];
+
+  const parsed = parseActivityPage(page([root, child, wide, other, junk], 5), run, 0).events;
+  assert.deepEqual(parsed, expected);
+  const streamed = [];
+  await readActivityStream(stream([root, child, wide, other, junk].map(row).join("") + end(5)).body, run, 0, (value) =>
+    streamed.push(value),
+  );
+  assert.deepEqual(streamed, expected);
+  assert.equal(JSON.stringify(parsed).includes(secret), false);
+
+  const graph = buildIntentGraph(run, null, parsed);
+  const lineage = graph.edges.filter(({ relation }) => relation === "followed_by");
+  assert.deepEqual(
+    lineage.slice(0, 1).map(({ key, evidence }) => [key, evidence]),
+    [["intent:root>intent:child", ["event"]]],
+  );
+  assert.equal(lineage.length, 1 + 64);
+  // The archive-normalized lineage lays out as alternating depth columns, child right of its parent.
+  const layout = computeIntentLayout(graph.nodes, graph.edges);
+  assert.deepEqual(
+    layout.columns.map(({ label }) => label),
+    ["의도 1차", "의도 2차", "워커 2차"],
+  );
+  assert.ok(layout.positions.get("intent:root").x < layout.positions.get("intent:child").x);
 });

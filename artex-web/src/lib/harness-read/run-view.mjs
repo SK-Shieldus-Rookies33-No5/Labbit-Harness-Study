@@ -9,14 +9,17 @@ const lifecycleLabels = new Map([
   ["completed", "정상 종료"],
   ["cancelled", "취소됨"],
   ["failed", "실패"],
+  // A CLI run whose process ended without settling (the jobs server infers it; no engine emits it).
+  ["interrupted", "중단됨"],
 ]);
 
-const terminal = new Set(["completed", "cancelled", "failed"]);
+const terminal = new Set(["completed", "cancelled", "failed", "interrupted"]);
 const outcomeLabels = new Map([
   ["achieved", "목표 달성"],
   ["incomplete", "목표 미달"],
   ["failed", "실패"],
   ["cancelled", "취소됨"],
+  ["interrupted", "중단됨"],
 ]);
 
 export async function getRunJSON(path, signal) {

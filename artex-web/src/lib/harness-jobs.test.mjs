@@ -236,6 +236,29 @@ test("confirmed non-creation from 403 or lookup 404 unlocks explicit new start",
   assert.equal(canSubmitNewStart(confirmed), true);
 });
 
+test("an interrupted CLI run is terminal, labelled 중단됨 and offers no control", () => {
+  const base = {
+    run_id: "cli-run-1",
+    job_id: "cli-exp",
+    stop_reason: "process_terminated",
+    settlement_missing: false,
+    objective: "obj",
+    started_at: null,
+    ended_at: null,
+    last_event_seq: 1,
+    source: "cli",
+  };
+  const interrupted = { ...base, status: "interrupted", is_terminal: true, objective_outcome: "interrupted" };
+  assert.deepEqual(classifyRunOutcome(interrupted), { code: "interrupted", label: "중단됨" });
+  assert.equal(isHarnessRunSnapshot(interrupted), true);
+  assert.equal(isReadOnlyLiveRun(interrupted), false);
+  assert.deepEqual(runControls(interrupted).available, false);
+  // Paired: a live CLI run is still read-only live and has no outcome yet.
+  const running = { ...base, status: "running", is_terminal: false, stop_reason: null, objective_outcome: null };
+  assert.equal(classifyRunOutcome(running), null);
+  assert.equal(isReadOnlyLiveRun(running), true);
+});
+
 test("completed run without settlement is incomplete and submitted permission is never approved", () => {
   const incomplete = classifyRunOutcome({
     run_id: "local-baseline-1",

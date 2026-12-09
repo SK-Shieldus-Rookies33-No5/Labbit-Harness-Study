@@ -21,6 +21,7 @@ const badgeColors = {
   completed: "bg-secondary text-secondary-foreground",
   cancelled: "bg-muted text-muted-foreground",
   failed: "border border-destructive",
+  interrupted: "border border-amber-600 bg-muted text-muted-foreground",
 };
 
 function RunGroup({

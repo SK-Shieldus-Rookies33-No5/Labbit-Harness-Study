@@ -10,6 +10,7 @@ from urllib.parse import unquote_plus
 
 from base_harness.engine import RunManager
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
+from base_harness.public_lineage import project_public_edges, public_event_data
 from base_harness.run_db import REVISION_DIRECTORY_READ_SUPPORTED, RunDB, RunReportNotPublished
 from base_harness.types import RunLifecycleStatus
 
@@ -233,19 +234,7 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
             )
             if is_objective or is_intent:
                 nodes[node.node_id] = {"node_id": node.node_id, "kind": node.kind}
-        edges = {}
-        for edge in state.edges:
-            if (
-                edge.relation == "scheduled"
-                and edge.source_id == objective
-                and objective in nodes
-                and nodes.get(edge.target_id, {}).get("kind") == "intent"
-            ):
-                edges[edge.target_id] = {
-                    "source_id": objective,
-                    "target_id": edge.target_id,
-                    "relation": "scheduled",
-                }
+        edges = project_public_edges(state.edges, nodes, objective)
         summaries = []
         for summary in state.summaries:
             intent = _public_id(summary.intent_id)
@@ -264,7 +253,7 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
             {
                 "run_id": run_id,
                 "nodes": list(nodes.values()),
-                "edges": list(edges.values()),
+                "edges": edges,
                 "summaries": summaries,
             },
         )
@@ -283,6 +272,7 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
             "round_index": _public_number(event.round_index),
             "intent_id": _public_id(event.intent_id),
             "worker_run_id": _public_id(event.worker_run_id),
+            **public_event_data(name, event.data, _public_id),
         }
 
     def _validate_stream_start(self, run_id, cursor):

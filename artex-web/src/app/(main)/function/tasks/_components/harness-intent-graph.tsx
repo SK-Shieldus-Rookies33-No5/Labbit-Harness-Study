@@ -9,12 +9,14 @@ import * as React from "react";
 
 import { RefreshCwIcon } from "lucide-react";
 
+import { GraphViewControls, useGraphView } from "@/components/harness-graph-view-controls";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   buildIntentGraph,
+  collectLineage,
   computeIntentLayout,
   createInFlightGuard,
   GRAPH_NODE_WIDTH,
@@ -26,7 +28,9 @@ import {
   type IntentGraphNode,
   type IntentGraphState,
   type IntentNodeKind,
+  intentEdgePath,
   isIntentGraphState,
+  lineageSummary,
   mergeIntentEventBatch,
 } from "@/lib/harness-intent-graph";
 
@@ -44,8 +48,24 @@ const KIND_COLORS: Record<IntentNodeKind, string> = {
 
 const RELATION_LABELS: Record<IntentEdgeRelation, string> = {
   scheduled: "예약됨",
+  followed_by: "후속 의도",
   worker: "워커 연결",
 };
+
+const RELATION_LEGEND: Record<IntentEdgeRelation, string> = {
+  scheduled: "예약 (목표 → 루트 인텐트)",
+  followed_by: "후속 의도 (followed_by · 리니지)",
+  worker: "워커 연결",
+};
+
+// followed_by gets its own accent so the lineage chain reads apart from objective and worker edges.
+const RELATION_STYLES: Record<IntentEdgeRelation, { stroke: string; width: number; dash?: string }> = {
+  scheduled: { stroke: "var(--muted-foreground)", width: 1.75 },
+  followed_by: { stroke: "#d97706", width: 2.5 },
+  worker: { stroke: "var(--muted-foreground)", width: 1.75, dash: "5 3" },
+};
+
+const RELATIONS = Object.keys(RELATION_STYLES) as IntentEdgeRelation[];
 
 const EVIDENCE_LABELS: Record<IntentEvidenceKind, string> = {
   state: "상태 간선",
@@ -63,71 +83,143 @@ const STATE_STATUS_MESSAGES: Record<StateLoadStatus, string> = {
   error: "인텐트 그래프 상태 조회에 실패했습니다.",
 };
 
-function GraphNodeCard({ node, x, y }: { node: IntentGraphNode; x: number; y: number }) {
+function GraphNodeCard({
+  node,
+  x,
+  y,
+  selected,
+  dimmed,
+  onSelect,
+}: {
+  node: IntentGraphNode;
+  x: number;
+  y: number;
+  selected: boolean;
+  dimmed: boolean;
+  onSelect: (id: string) => void;
+}) {
   const { lastEvent, summary, eventPair } = node;
   return (
-    <li
-      className="absolute grid gap-1 rounded-xl border bg-card p-3 text-card-foreground shadow-sm"
-      style={{ left: x, top: y, width: GRAPH_NODE_WIDTH }}
-    >
-      <span className="flex items-center gap-1.5 text-xs font-semibold">
-        <span
-          className="inline-block size-2.5 rounded-xs"
-          style={{ backgroundColor: KIND_COLORS[node.kind] }}
-          aria-hidden="true"
-        />
-        {KIND_LABELS[node.kind]}
-      </span>
-      <code className="break-all text-xs font-mono">{node.label}</code>
-      {lastEvent && (
-        <small className="text-xs text-muted-foreground">
-          {INTENT_EVENT_LABELS[lastEvent.kind]} · 이벤트 #{lastEvent.seq}
-        </small>
-      )}
-      {summary && (
-        <small className="grid gap-0.5 text-xs text-muted-foreground">
-          <span>요약{summary.roundIndex !== null ? ` · 라운드 ${summary.roundIndex}` : ""}</span>
-          {summary.stopReason && (
-            <span>
-              종료 사유 <code className="font-mono">{summary.stopReason}</code>
-              {summary.stopReason === "output_truncated" && " · 출력 한도 도달 · 부분 응답"}
-            </span>
-          )}
-        </small>
-      )}
-      {summary === null && <small className="text-xs text-muted-foreground">요약 기록 값이 일치하지 않습니다.</small>}
-      {summary === undefined && eventPair && (
-        <small className="text-xs text-muted-foreground">공개 이벤트에서 확인</small>
-      )}
-      {!node.connected && <small className="text-xs text-muted-foreground">미연결</small>}
+    <li className="absolute" style={{ left: x, top: y, width: GRAPH_NODE_WIDTH }}>
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={() => onSelect(node.id)}
+        className={`grid w-full gap-1 rounded-xl border bg-card p-3 text-left text-card-foreground shadow-sm transition-opacity focus-visible:outline-2 focus-visible:outline-ring ${
+          selected ? "ring-2 ring-amber-500" : ""
+        } ${dimmed ? "opacity-40" : ""}`}
+      >
+        <span className="flex items-center gap-1.5 text-xs font-semibold">
+          <span
+            className="inline-block size-2.5 rounded-xs"
+            style={{ backgroundColor: KIND_COLORS[node.kind] }}
+            aria-hidden="true"
+          />
+          {KIND_LABELS[node.kind]}
+        </span>
+        <code className="break-all text-xs font-mono">{node.label}</code>
+        {lastEvent && (
+          <small className="text-xs text-muted-foreground">
+            {INTENT_EVENT_LABELS[lastEvent.kind]} · 이벤트 #{lastEvent.seq}
+          </small>
+        )}
+        {summary && (
+          <small className="grid gap-0.5 text-xs text-muted-foreground">
+            <span>요약{summary.roundIndex !== null ? ` · 라운드 ${summary.roundIndex}` : ""}</span>
+            {summary.stopReason && (
+              <span>
+                종료 사유 <code className="font-mono">{summary.stopReason}</code>
+                {summary.stopReason === "output_truncated" && " · 출력 한도 도달 · 부분 응답"}
+              </span>
+            )}
+          </small>
+        )}
+        {summary === null && <small className="text-xs text-muted-foreground">요약 기록 값이 일치하지 않습니다.</small>}
+        {summary === undefined && eventPair && (
+          <small className="text-xs text-muted-foreground">공개 이벤트에서 확인</small>
+        )}
+        {!node.connected && <small className="text-xs text-muted-foreground">미연결</small>}
+      </button>
     </li>
   );
 }
 
-function GraphCanvas({ graph }: { graph: IntentGraphData }) {
-  const arrowId = React.useId();
-  const { positions, width, height } = React.useMemo(
-    () => computeIntentLayout(graph.nodes, graph.edges),
-    [graph.nodes, graph.edges],
-  );
+function GraphCanvas({ runId, graph }: { runId: string; graph: IntentGraphData }) {
+  const markerBase = React.useId();
+  const [selected, setSelected] = React.useState<string | null>(null);
+  const layout = React.useMemo(() => computeIntentLayout(graph.nodes, graph.edges), [graph.nodes, graph.edges]);
+  const { positions, width, height, columns } = layout;
+  const cards = React.useMemo(() => Array.from(positions.values()), [positions]);
+  const view = useGraphView({ runId, nodes: graph.nodes, edges: graph.edges, layout });
   const labels = React.useMemo(() => new Map(graph.nodes.map(({ id, label }) => [id, label])), [graph.nodes]);
+  const selectedId = selected !== null && labels.has(selected) ? selected : null;
+  const focus = React.useMemo(
+    () => (selectedId === null ? null : collectLineage(graph.edges, selectedId)),
+    [graph.edges, selectedId],
+  );
+  // Lineage edges paint last so a highlighted chain is never hidden under dimmed edges.
+  const orderedEdges = React.useMemo(
+    () =>
+      focus === null
+        ? graph.edges
+        : [...graph.edges].sort((a, b) => Number(focus.edges.has(a.key)) - Number(focus.edges.has(b.key))),
+    [graph.edges, focus],
+  );
+  const lineageNote = lineageSummary(graph.edges);
+  const toggle = React.useCallback((id: string) => setSelected((current) => (current === id ? null : id)), []);
 
   return (
     <div className="grid gap-3">
-      <ul className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-medium" aria-label="그래프 범례">
-        {(Object.entries(KIND_LABELS) as [IntentNodeKind, string][]).map(([kind, label]) => (
-          <li key={kind} className="flex items-center gap-1.5">
-            <span
-              className="inline-block size-2.5 rounded-xs"
-              style={{ backgroundColor: KIND_COLORS[kind] }}
-              aria-hidden="true"
-            />
-            {label}
-          </li>
-        ))}
-      </ul>
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs font-medium">
+        <ul className="flex flex-wrap gap-x-4 gap-y-1" aria-label="그래프 범례">
+          {(Object.entries(KIND_LABELS) as [IntentNodeKind, string][]).map(([kind, label]) => (
+            <li key={kind} className="flex items-center gap-1.5">
+              <span
+                className="inline-block size-2.5 rounded-xs"
+                style={{ backgroundColor: KIND_COLORS[kind] }}
+                aria-hidden="true"
+              />
+              {label}
+            </li>
+          ))}
+        </ul>
+        <ul className="flex flex-wrap gap-x-4 gap-y-1" aria-label="연결 범례">
+          {RELATIONS.map((relation) => (
+            <li key={relation} className="flex items-center gap-1.5">
+              <svg width="28" height="8" aria-hidden="true">
+                <line
+                  x1="0"
+                  y1="4"
+                  x2="28"
+                  y2="4"
+                  stroke={RELATION_STYLES[relation].stroke}
+                  strokeWidth={RELATION_STYLES[relation].width}
+                  strokeDasharray={RELATION_STYLES[relation].dash}
+                />
+              </svg>
+              {RELATION_LEGEND[relation]}
+            </li>
+          ))}
+        </ul>
+      </div>
+      <p className="text-xs text-muted-foreground" role="status">
+        {lineageNote}
+        {selectedId !== null && (
+          <Button
+            type="button"
+            size="sm"
+            variant="link"
+            className="h-auto px-2 py-0 text-xs"
+            onClick={() => setSelected(null)}
+          >
+            선택 해제
+          </Button>
+        )}
+      </p>
 
+      <GraphViewControls view={view} />
       <section
+        ref={view.viewportRef}
         className="max-h-[30rem] overflow-auto rounded-md border bg-muted/40"
         style={{
           backgroundImage: "radial-gradient(var(--border) 1px, transparent 1px)",
@@ -135,41 +227,92 @@ function GraphCanvas({ graph }: { graph: IntentGraphData }) {
         }}
         aria-label="인텐트 그래프 노드"
       >
-        <div className="relative" style={{ width, height }}>
-          <svg width={width} height={height} className="pointer-events-none absolute inset-0" aria-hidden="true">
-            <defs>
-              <marker id={arrowId} markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
-                <path d="M 0,0 L 9,4.5 L 0,9 Z" className="fill-muted-foreground" />
-              </marker>
-            </defs>
-            {graph.edges.map(({ key, source, target, relation }) => {
-              const from = positions.get(source);
-              const to = positions.get(target);
-              if (!from || !to) return null;
-              const startX = from.x + GRAPH_NODE_WIDTH;
-              const midX = (startX + to.x) / 2;
-              const startY = from.y + 28;
-              const endY = to.y + 28;
-              return (
-                <path
-                  key={key}
-                  d={`M ${startX},${startY} C ${midX},${startY} ${midX},${endY} ${to.x},${endY}`}
-                  fill="none"
-                  className="stroke-muted-foreground"
-                  strokeWidth={2}
-                  strokeDasharray={relation === "worker" ? "5 3" : undefined}
-                  markerEnd={`url(#${arrowId})`}
-                />
-              );
-            })}
-          </svg>
-          <ul className="m-0 list-none p-0">
-            {graph.nodes.map((node) => {
-              const pos = positions.get(node.id);
-              if (!pos) return null;
-              return <GraphNodeCard key={node.id} node={node} x={pos.x} y={pos.y} />;
-            })}
-          </ul>
+        <div style={{ width: width * view.zoom, height: height * view.zoom }}>
+          <div className="relative" style={{ width, height, transform: `scale(${view.zoom})`, transformOrigin: "0 0" }}>
+            <svg
+              width={width}
+              height={height}
+              overflow="visible"
+              className="pointer-events-none absolute inset-0"
+              aria-hidden="true"
+            >
+              <defs>
+                {RELATIONS.map((relation) => (
+                  <marker
+                    key={relation}
+                    id={`${markerBase}-${relation}`}
+                    markerWidth="9"
+                    markerHeight="9"
+                    refX="8"
+                    refY="4.5"
+                    orient="auto"
+                  >
+                    <path d="M 0,0 L 9,4.5 L 0,9 Z" fill={RELATION_STYLES[relation].stroke} />
+                  </marker>
+                ))}
+              </defs>
+              {columns.map((column) =>
+                column.kind === "worker" ? (
+                  <rect
+                    key={`strip-${column.x}`}
+                    x={column.x - 12}
+                    y={8}
+                    width={GRAPH_NODE_WIDTH + 24}
+                    height={height - 16}
+                    rx={10}
+                    fill="var(--muted-foreground)"
+                    fillOpacity={0.06}
+                  />
+                ) : null,
+              )}
+              {orderedEdges.map(({ key, source, target, relation }) => {
+                const from = positions.get(source);
+                const to = positions.get(target);
+                if (!from || !to) return null;
+                const style = RELATION_STYLES[relation];
+                const inFocus = focus?.edges.has(key);
+                return (
+                  <path
+                    key={key}
+                    data-relation={relation}
+                    d={intentEdgePath(from, to, relation, cards)}
+                    fill="none"
+                    stroke={style.stroke}
+                    strokeWidth={inFocus ? style.width + 1 : style.width}
+                    strokeDasharray={style.dash}
+                    strokeOpacity={focus === null || inFocus ? 1 : 0.15}
+                    markerEnd={`url(#${markerBase}-${relation})`}
+                  />
+                );
+              })}
+            </svg>
+            {columns.map((column) => (
+              <span
+                key={`head-${column.x}`}
+                className="pointer-events-none absolute truncate border-b pb-1 font-semibold text-[0.6875rem] text-muted-foreground"
+                style={{ left: column.x, top: 28, width: GRAPH_NODE_WIDTH }}
+              >
+                {column.label}
+              </span>
+            ))}
+            <ul className="m-0 list-none p-0">
+              {graph.nodes.map((node) => {
+                const pos = positions.get(node.id);
+                if (!pos) return null;
+                return (
+                  <GraphNodeCard
+                    key={node.id}
+                    node={node}
+                    x={pos.x}
+                    y={pos.y}
+                    selected={node.id === selectedId}
+                    dimmed={focus !== null && !focus.nodes.has(node.id)}
+                    onSelect={toggle}
+                  />
+                );
+              })}
+            </ul>
+          </div>
         </div>
       </section>
 
@@ -178,9 +321,14 @@ function GraphCanvas({ graph }: { graph: IntentGraphData }) {
           <h3 className="mb-2 font-semibold">기록된 연결</h3>
           <ul className="grid gap-1.5">
             {graph.edges.map(({ key, source, target, relation, evidence }) => (
-              <li key={key} className="flex flex-wrap items-center gap-1.5">
+              <li key={key} data-relation={relation} className="flex flex-wrap items-center gap-1.5">
                 <code className="font-mono">{labels.get(source)}</code>
-                <span className="text-muted-foreground">→ {RELATION_LABELS[relation]} →</span>
+                <span
+                  style={relation === "followed_by" ? { color: RELATION_STYLES.followed_by.stroke } : undefined}
+                  className={relation === "followed_by" ? "font-semibold" : "text-muted-foreground"}
+                >
+                  → {RELATION_LABELS[relation]} →
+                </span>
                 <code className="font-mono">{labels.get(target)}</code>
                 <span className="text-muted-foreground">
                   ({evidence.map((item) => EVIDENCE_LABELS[item]).join(" · ")})
@@ -430,7 +578,7 @@ export function HarnessIntentGraphCard({
             </p>
           )
         ) : (
-          <GraphCanvas graph={graph} />
+          <GraphCanvas runId={runId} graph={graph} />
         )}
       </CardContent>
     </Card>

@@ -124,6 +124,23 @@ test("provider counts describe the public configuration list", () => {
   );
 });
 
+test("an interrupted run counts as terminal only with the terminal flag", () => {
+  const result = summarizeDashboardSource("runs", {
+    runs: [
+      { ...run, run_id: "r-interrupted", status: "interrupted", is_terminal: true },
+      { ...run, run_id: "r-interrupted-live", status: "interrupted", is_terminal: false },
+    ],
+    total: 2,
+  });
+  assert.equal(result.summary.terminal, 1);
+  assert.equal(result.summary.active, 0);
+  assert.equal(result.summary.unclassified, 1);
+  assert.deepEqual(result.summary.runs, [
+    { id: "r-interrupted", status: "interrupted" },
+    { id: "r-interrupted-live", status: "unclassified" },
+  ]);
+});
+
 test("runs classify the six supported statuses only when terminal flags agree", () => {
   assert.deepEqual(
     summarizeDashboardSource("runs", {

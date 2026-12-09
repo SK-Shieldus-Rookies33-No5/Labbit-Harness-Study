@@ -10,7 +10,7 @@ export const dashboardSources = {
 export type DashboardSource = keyof typeof dashboardSources;
 type UnavailableReason = "authentication" | "connection" | "response";
 type ActiveRun = "queued" | "running" | "pause_requested" | "paused" | "cancel_requested";
-type TerminalRun = "completed" | "cancelled" | "failed";
+type TerminalRun = "completed" | "cancelled" | "failed" | "interrupted";
 type RunStatus = ActiveRun | TerminalRun | "unclassified" | "read_error";
 
 type Summary =
@@ -114,7 +114,9 @@ function isActive(status: string): status is ActiveRun {
 }
 
 function isTerminal(status: string): status is TerminalRun {
-  return status === "completed" || status === "cancelled" || status === "failed";
+  return (
+    status === "completed" || status === "cancelled" || status === "failed" || status === "interrupted"
+  );
 }
 
 export function classifyRunStatus(row: { status: string; is_terminal: boolean }) {

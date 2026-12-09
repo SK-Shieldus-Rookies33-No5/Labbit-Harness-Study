@@ -36,6 +36,8 @@ export function statusLabel(status: string): string {
       return "정상 종료";
     case "cancelled":
       return "취소됨";
+    case "interrupted":
+      return "중단됨";
     case "failed":
       return "실패";
     case "read_error":

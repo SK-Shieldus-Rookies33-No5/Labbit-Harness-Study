@@ -1006,6 +1006,9 @@ export function classifyRunOutcome(run: HarnessRunSnapshot): { code: string; lab
       return { code: "failed", label: "실패" };
     case "cancelled":
       return { code: "cancelled", label: "취소됨" };
+    case "interrupted":
+      // A CLI run whose process ended before it settled: no verdict exists, so none is implied.
+      return { code: "interrupted", label: "중단됨" };
     default:
       return { code: "incomplete", label: "목표 미달" };
   }

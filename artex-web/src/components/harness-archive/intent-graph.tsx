@@ -10,14 +10,18 @@
 
 import * as React from "react";
 
+import { GraphViewControls, useGraphView } from "@/components/harness-graph-view-controls";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
   buildIntentGraph,
+  collectLineage,
   computeIntentLayout,
   GRAPH_NODE_WIDTH,
   INTENT_EVENT_LABELS,
+  intentEdgePath,
   isGraphState,
+  lineageSummary,
 } from "@/lib/harness-read/intent-graph.mjs";
 import { isRunId, readApiPath } from "@/lib/harness-read/run-routes.mjs";
 import { getRunJSON } from "@/lib/harness-read/run-view.mjs";
@@ -44,7 +48,22 @@ const kindColors: Record<Kind, string> = {
   intent: "bg-blue-500",
   worker: "bg-violet-500",
 };
-const relationLabels: Record<string, string> = { scheduled: "예약됨", worker: "워커 연결" };
+type Relation = "scheduled" | "followed_by" | "worker";
+const relationLabels: Record<string, string> = { scheduled: "예약됨", followed_by: "후속 의도", worker: "워커 연결" };
+const relationLegend: Record<Relation, string> = {
+  scheduled: "예약 (목표 → 루트 인텐트)",
+  followed_by: "후속 의도 (followed_by · 리니지)",
+  worker: "워커 연결",
+};
+// followed_by gets its own accent so the lineage chain reads apart from objective and worker edges.
+const relationStyles: Record<Relation, { stroke: string; width: number; dash?: string }> = {
+  scheduled: { stroke: "var(--muted-foreground)", width: 1.75 },
+  followed_by: { stroke: "#d97706", width: 2.5 },
+  worker: { stroke: "var(--muted-foreground)", width: 1.75, dash: "5 3" },
+};
+const relations = Object.keys(relationStyles) as Relation[];
+const styleOf = (relation: string) => relationStyles[relation as Relation] ?? relationStyles.scheduled;
+type Lineage = { nodes: Set<string>; edges: Set<string> };
 const evidenceLabels: Record<string, string> = {
   state: "게시 상태 간선",
   summary: "게시 워커 요약",
@@ -76,103 +95,226 @@ function KindMarker({ kind }: { kind: Kind }) {
   );
 }
 
-function ExploreNode({ node, position }: { node: GraphNode; position: { x: number; y: number } }) {
+function ExploreNode({
+  node,
+  position,
+  selected,
+  dimmed,
+  onSelect,
+}: {
+  node: GraphNode;
+  position: { x: number; y: number };
+  selected: boolean;
+  dimmed: boolean;
+  onSelect: (id: string) => void;
+}) {
   const { lastEvent, summary, eventPair } = node;
   return (
     <li
-      className="absolute grid gap-1 rounded-xl border bg-card p-2.5 text-card-foreground text-xs shadow-sm"
+      className="absolute"
       data-kind={node.kind}
       style={{ left: position.x, top: position.y, width: GRAPH_NODE_WIDTH }}
     >
-      <KindMarker kind={node.kind} />
-      <code className="[overflow-wrap:anywhere]">{node.label}</code>
-      {lastEvent && (
-        <small className="text-muted-foreground">
-          {eventLabels[lastEvent.kind]} · 이벤트 #{lastEvent.seq}
-        </small>
-      )}
-      {summary && (
-        <small className="grid text-muted-foreground">
-          <span>게시 요약{summary.roundIndex !== null && ` · 라운드 ${summary.roundIndex}`}</span>
-          {summary.stopReason && (
-            <span>
-              종료 사유 <code>{summary.stopReason}</code>
-              {summary.stopReason === "output_truncated" && " · 출력 한도 도달 · 부분 응답"}
-            </span>
-          )}
-        </small>
-      )}
-      {summary === null && <small className="text-muted-foreground">게시 요약의 기록 값이 일치하지 않습니다.</small>}
-      {summary === undefined && eventPair && <small className="text-muted-foreground">공개 이벤트에서 확인</small>}
-      {!node.connected && <small className="text-muted-foreground">미연결</small>}
+      <button
+        type="button"
+        aria-pressed={selected}
+        onClick={() => onSelect(node.id)}
+        className={cn(
+          "grid w-full gap-1 rounded-xl border bg-card p-2.5 text-left text-card-foreground text-xs shadow-sm transition-opacity focus-visible:outline-2 focus-visible:outline-ring",
+          selected && "ring-2 ring-amber-500",
+          dimmed && "opacity-40",
+        )}
+      >
+        <KindMarker kind={node.kind} />
+        <code className="[overflow-wrap:anywhere]">{node.label}</code>
+        {lastEvent && (
+          <small className="text-muted-foreground">
+            {eventLabels[lastEvent.kind]} · 이벤트 #{lastEvent.seq}
+          </small>
+        )}
+        {summary && (
+          <small className="grid text-muted-foreground">
+            <span>게시 요약{summary.roundIndex !== null && ` · 라운드 ${summary.roundIndex}`}</span>
+            {summary.stopReason && (
+              <span>
+                종료 사유 <code>{summary.stopReason}</code>
+                {summary.stopReason === "output_truncated" && " · 출력 한도 도달 · 부분 응답"}
+              </span>
+            )}
+          </small>
+        )}
+        {summary === null && <small className="text-muted-foreground">게시 요약의 기록 값이 일치하지 않습니다.</small>}
+        {summary === undefined && eventPair && <small className="text-muted-foreground">공개 이벤트에서 확인</small>}
+        {!node.connected && <small className="text-muted-foreground">미연결</small>}
+      </button>
     </li>
   );
 }
 
-function ExplorationGraph({ nodes, edges }: { nodes: GraphNode[]; edges: GraphEdge[] }) {
-  const arrow = React.useId();
+function ExplorationGraph({ runId, nodes, edges }: { runId: string; nodes: GraphNode[]; edges: GraphEdge[] }) {
+  const marker = React.useId();
   const relationHeading = React.useId();
-  const { positions, width, height } = React.useMemo(
+  const [selected, setSelected] = React.useState<string | null>(null);
+  const layout = React.useMemo(
     () =>
       computeIntentLayout(nodes, edges) as {
         positions: Map<string, { x: number; y: number }>;
         width: number;
         height: number;
+        columns: { x: number; kind: "objective" | "intent" | "worker"; depth: number; label: string }[];
       },
     [nodes, edges],
   );
+  const { positions, width, height, columns } = layout;
+  const cards = React.useMemo(() => Array.from(positions.values()), [positions]);
+  const view = useGraphView({ runId, nodes, edges, layout });
   const labels = new Map(nodes.map(({ id, label }) => [id, label]));
+  const selectedId = selected !== null && labels.has(selected) ? selected : null;
+  const focus = React.useMemo(
+    () => (selectedId === null ? null : (collectLineage(edges, selectedId) as Lineage)),
+    [edges, selectedId],
+  );
+  // Lineage edges paint last so a highlighted chain is never hidden under dimmed edges.
+  const orderedEdges =
+    focus === null ? edges : [...edges].sort((a, b) => Number(focus.edges.has(a.key)) - Number(focus.edges.has(b.key)));
+  const lineageNote = lineageSummary(edges);
+  const toggle = React.useCallback((id: string) => setSelected((current) => (current === id ? null : id)), []);
 
   return (
     <>
-      <ul className="mt-4 mb-2 flex flex-wrap gap-x-4 gap-y-2" aria-label="그래프 범례">
-        {(Object.keys(kindLabels) as Kind[]).map((kind) => (
-          <li key={kind}>
-            <KindMarker kind={kind} />
-          </li>
-        ))}
-      </ul>
+      <div className="mt-4 mb-2 flex flex-wrap items-center gap-x-6 gap-y-2">
+        <ul className="flex flex-wrap gap-x-4 gap-y-2" aria-label="그래프 범례">
+          {(Object.keys(kindLabels) as Kind[]).map((kind) => (
+            <li key={kind}>
+              <KindMarker kind={kind} />
+            </li>
+          ))}
+        </ul>
+        <ul className="flex flex-wrap gap-x-4 gap-y-2 text-[0.8125rem]" aria-label="연결 범례">
+          {relations.map((relation) => (
+            <li key={relation} className="flex items-center gap-1.5">
+              <svg width="28" height="8" aria-hidden="true">
+                <line
+                  x1="0"
+                  y1="4"
+                  x2="28"
+                  y2="4"
+                  stroke={relationStyles[relation].stroke}
+                  strokeWidth={relationStyles[relation].width}
+                  strokeDasharray={relationStyles[relation].dash}
+                />
+              </svg>
+              {relationLegend[relation]}
+            </li>
+          ))}
+        </ul>
+      </div>
+      <p className="mb-2 text-muted-foreground text-xs">
+        {lineageNote}
+        {selectedId !== null && (
+          <Button
+            type="button"
+            size="sm"
+            variant="link"
+            className="h-auto px-2 py-0 text-xs"
+            onClick={() => setSelected(null)}
+          >
+            선택 해제
+          </Button>
+        )}
+      </p>
+      <GraphViewControls view={view} />
       <section
-        className="max-h-[34rem] overflow-auto rounded-md border bg-[radial-gradient(var(--border)_1px,transparent_1px)] bg-muted bg-size-[16px_16px] focus-visible:outline-2 focus-visible:outline-ring"
+        ref={view.viewportRef}
+        className="mt-2 max-h-[34rem] overflow-auto rounded-md border bg-[radial-gradient(var(--border)_1px,transparent_1px)] bg-muted bg-size-[16px_16px] focus-visible:outline-2 focus-visible:outline-ring"
         aria-label="인텐트 그래프 노드"
         // biome-ignore lint/a11y/noNoninteractiveTabindex: a scrollable region must be keyboard reachable.
         tabIndex={0}
       >
-        <div className="relative" style={{ width, height }}>
-          <svg width={width} height={height} className="absolute inset-0" aria-hidden="true">
-            <defs>
-              <marker id={arrow} markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">
-                <path d="M 0,0 L 9,4.5 L 0,9 Z" fill="var(--muted-foreground)" />
-              </marker>
-            </defs>
-            {edges.map(({ key, source, target, relation }) => {
-              const from = positions.get(source);
-              const to = positions.get(target);
-              if (!from || !to) return null;
-              const startX = from.x + GRAPH_NODE_WIDTH;
-              const midX = (startX + to.x) / 2;
-              const startY = from.y + 28;
-              const endY = to.y + 28;
-              return (
-                <path
-                  key={key}
-                  data-relation={relation}
-                  fill="none"
-                  stroke="var(--muted-foreground)"
-                  strokeWidth={2}
-                  strokeDasharray={relation === "worker" ? "5 3" : undefined}
-                  d={`M ${startX},${startY} C ${midX},${startY} ${midX},${endY} ${to.x},${endY}`}
-                  markerEnd={`url(#${arrow})`}
-                />
-              );
-            })}
-          </svg>
-          <ul>
-            {nodes.map((node) => {
-              const position = positions.get(node.id);
-              return position ? <ExploreNode key={node.id} node={node} position={position} /> : null;
-            })}
-          </ul>
+        <div style={{ width: width * view.zoom, height: height * view.zoom }}>
+          <div className="relative" style={{ width, height, transform: `scale(${view.zoom})`, transformOrigin: "0 0" }}>
+            <svg
+              width={width}
+              height={height}
+              overflow="visible"
+              className="pointer-events-none absolute inset-0"
+              aria-hidden="true"
+            >
+              <defs>
+                {relations.map((relation) => (
+                  <marker
+                    key={relation}
+                    id={`${marker}-${relation}`}
+                    markerWidth="9"
+                    markerHeight="9"
+                    refX="8"
+                    refY="4.5"
+                    orient="auto"
+                  >
+                    <path d="M 0,0 L 9,4.5 L 0,9 Z" fill={relationStyles[relation].stroke} />
+                  </marker>
+                ))}
+              </defs>
+              {columns.map((column) =>
+                column.kind === "worker" ? (
+                  <rect
+                    key={`strip-${column.x}`}
+                    x={column.x - 12}
+                    y={8}
+                    width={GRAPH_NODE_WIDTH + 24}
+                    height={height - 16}
+                    rx={10}
+                    fill="var(--muted-foreground)"
+                    fillOpacity={0.06}
+                  />
+                ) : null,
+              )}
+              {orderedEdges.map(({ key, source, target, relation }) => {
+                const from = positions.get(source);
+                const to = positions.get(target);
+                if (!from || !to) return null;
+                const style = styleOf(relation);
+                const inFocus = focus?.edges.has(key);
+                return (
+                  <path
+                    key={key}
+                    data-relation={relation}
+                    fill="none"
+                    stroke={style.stroke}
+                    strokeWidth={inFocus ? style.width + 1 : style.width}
+                    strokeDasharray={style.dash}
+                    strokeOpacity={focus === null || inFocus ? 1 : 0.15}
+                    d={intentEdgePath(from, to, relation, cards)}
+                    markerEnd={`url(#${marker}-${relationStyles[relation as Relation] ? relation : "scheduled"})`}
+                  />
+                );
+              })}
+            </svg>
+            {columns.map((column) => (
+              <span
+                key={`head-${column.x}`}
+                className="pointer-events-none absolute truncate border-b pb-1 font-semibold text-[0.6875rem] text-muted-foreground"
+                style={{ left: column.x, top: 28, width: GRAPH_NODE_WIDTH }}
+              >
+                {column.label}
+              </span>
+            ))}
+            <ul>
+              {nodes.map((node) => {
+                const position = positions.get(node.id);
+                return position ? (
+                  <ExploreNode
+                    key={node.id}
+                    node={node}
+                    position={position}
+                    selected={node.id === selectedId}
+                    dimmed={focus !== null && !focus.nodes.has(node.id)}
+                    onSelect={toggle}
+                  />
+                ) : null;
+              })}
+            </ul>
+          </div>
         </div>
       </section>
       {edges.length > 0 && (
@@ -189,7 +331,12 @@ function ExplorationGraph({ nodes, edges }: { nodes: GraphNode[]; edges: GraphEd
             {edges.map(({ key, source, target, relation, evidence }) => (
               <li key={key} data-relation={relation} className="[overflow-wrap:anywhere]">
                 <code>{labels.get(source)}</code>{" "}
-                <span className="text-muted-foreground">→ {relationLabels[relation]} →</span>{" "}
+                <span
+                  className={relation === "followed_by" ? "font-semibold" : "text-muted-foreground"}
+                  style={relation === "followed_by" ? { color: relationStyles.followed_by.stroke } : undefined}
+                >
+                  → {relationLabels[relation]} →
+                </span>{" "}
                 <code>{labels.get(target)}</code>{" "}
                 <small className="text-muted-foreground">
                   근거 {evidence.map((item) => evidenceLabels[item]).join(" · ")}
@@ -284,7 +431,7 @@ function GraphTab({ runId, activity }: { runId: string; activity?: RunActivity }
             </Button>
           )}
         </div>
-        {nodes.length > 0 && <ExplorationGraph nodes={nodes} edges={edges} />}
+        {nodes.length > 0 && <ExplorationGraph runId={runId} nodes={nodes} edges={edges} />}
       </CardContent>
     </Card>
   );

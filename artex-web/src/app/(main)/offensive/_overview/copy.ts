@@ -28,6 +28,7 @@ export const overviewCopy = {
       completed: "실행 종료",
       cancelled: "취소됨",
       failed: "실행 실패",
+      interrupted: "중단됨",
     },
   },
 };

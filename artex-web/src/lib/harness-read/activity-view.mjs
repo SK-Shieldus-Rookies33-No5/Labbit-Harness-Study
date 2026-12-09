@@ -9,6 +9,8 @@ const isCursor = (value) => Number.isSafeInteger(value) && value >= 0;
 const matches = (pattern, value) => typeof value === "string" && pattern.exec(value)?.[0] === value;
 const isEventName = (value) => matches(/^[a-z][a-z0-9_]{0,63}$/, value);
 const isPublicId = (value) => matches(/^[A-Za-z0-9_-]{0,64}$/, value);
+const isRecordId = (value) => matches(/^[A-Za-z0-9_-]{1,64}$/, value);
+const MAX_PRIOR_INTENT_REFS = 64;
 const isTimestamp = (value) =>
   value === "" ||
   (matches(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/, value) &&
@@ -37,7 +39,26 @@ function publicEvent(row, runId) {
     throw new ActivityError(INVALID);
   }
   const { seq, ts, event, round_index, intent_id, worker_run_id } = row;
-  return { seq, ts, run_id: runId, event, round_index, intent_id, worker_run_id };
+  const publicRow = { seq, ts, run_id: runId, event, round_index, intent_id, worker_run_id };
+  const refs = event === "intent_scheduled" ? priorIntentRefs(row.data) : [];
+  return refs.length ? { ...publicRow, data: { prior_intent_refs: refs } } : publicRow;
+}
+
+/*
+ * The only `data` field let through: the lineage parents of an `intent_scheduled` row, as
+ * distinct record IDs, at most 64. Anything else in `data` (and `data` on any other event)
+ * is dropped. Malformed entries are skipped rather than failing the page, so an older or
+ * noisier server still yields the public row.
+ */
+function priorIntentRefs(data) {
+  const raw = data !== null && typeof data === "object" ? data.prior_intent_refs : undefined;
+  if (!Array.isArray(raw)) return [];
+  const refs = [];
+  for (const item of raw) {
+    if (refs.length >= MAX_PRIOR_INTENT_REFS) break;
+    if (isRecordId(item) && !refs.includes(item)) refs.push(item);
+  }
+  return refs;
 }
 
 export function parseActivityPage(body, runId, afterSeq) {

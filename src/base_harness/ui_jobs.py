@@ -63,6 +63,7 @@ from base_harness.planner.iterative import (
 )
 from base_harness.prompts import LEGACY_FULL, PromptError, normalize_prompt_layers
 from base_harness.protocols import ModelClient
+from base_harness.public_lineage import project_public_edges, public_event_data
 from base_harness.read_runs import _read_traffic
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import read_verified_approval_revision
@@ -150,6 +151,32 @@ _CLI_RUN_SOURCE = "cli"
 _CLI_EXPERIMENTS_DIR = "experiments"
 _CLI_SCAN_ENTRY_LIMIT = 2048
 _CLI_RUN_LIMIT = 1000
+# A CLI run whose writer process is gone without settling the archive (SIGKILL, crash, Ctrl-C
+# before `ended_at`) is shown as interrupted instead of running forever. These strings are a
+# UI read-model classification only: the engine's RunLifecycleStatus is not extended, because
+# no engine ever reaches this state, it is inferred by the reader.
+_CLI_RUN_LOCK_NAME = ".run.lock"  # held by `run-plan` (see run_plan.RUN_LOCK_NAME)
+_CLI_INTERRUPTED_STATUS = "interrupted"
+_CLI_INTERRUPTED_STOP_REASON = "process_terminated"
+# Runs started before the lock existed have no liveness signal; an archive untouched for this
+# long is treated as abandoned. Conservative on purpose: a live run writes far more often.
+_CLI_STALE_SECONDS = 1800
+_CLI_ARCHIVE_FILES = ("", "-wal", "-shm")
+# Statuses an engine reports while its run is still open. A CLI archive stuck in one of these
+# with a dead writer is the case the interruption check exists for.
+_ACTIVE_LIFECYCLE = frozenset({
+    RunLifecycleStatus.QUEUED.value,
+    RunLifecycleStatus.RUNNING.value,
+    RunLifecycleStatus.PAUSE_REQUESTED.value,
+    RunLifecycleStatus.PAUSED.value,
+    RunLifecycleStatus.CANCEL_REQUESTED.value,
+})
+_TERMINAL_SNAPSHOT_STATUSES = frozenset({
+    RunLifecycleStatus.COMPLETED.value,
+    RunLifecycleStatus.CANCELLED.value,
+    RunLifecycleStatus.FAILED.value,
+    _CLI_INTERRUPTED_STATUS,
+})
 _EFFECTIVE_CONFIG_MAX_BYTES = 256 * 1024
 # The permission-review sidecar of any run (UI-registered or CLI) is read at most this large.
 _PERMISSION_REVIEW_NAME = ".permission-review.jsonl"
@@ -340,19 +367,7 @@ def _project_public_state(state: ExplorationState, run_id: str) -> dict[str, Any
         )
         if is_objective or is_intent:
             nodes[node.node_id] = {"node_id": node.node_id, "kind": node.kind}
-    edges: dict[str, dict[str, str]] = {}
-    for edge in state.edges:
-        if (
-            edge.relation == "scheduled"
-            and edge.source_id == objective
-            and objective in nodes
-            and nodes.get(edge.target_id, {}).get("kind") == "intent"
-        ):
-            edges[edge.target_id] = {
-                "source_id": objective,
-                "target_id": edge.target_id,
-                "relation": "scheduled",
-            }
+    edges = project_public_edges(state.edges, nodes, objective)
     summaries: list[dict[str, Any]] = []
     for summary in state.summaries:
         intent = _public_id(summary.intent_id)
@@ -374,7 +389,7 @@ def _project_public_state(state: ExplorationState, run_id: str) -> dict[str, Any
     return {
         "run_id": run_id,
         "nodes": list(nodes.values()),
-        "edges": list(edges.values()),
+        "edges": edges,
         "summaries": summaries,
     }
 
@@ -3940,12 +3955,24 @@ class UiJobService:
             }
         )
 
-    def _read_run_snapshot(self, owner_record: dict[str, Any]) -> dict[str, Any]:
+    def _read_run_snapshot(
+        self, owner_record: dict[str, Any], *, _writer_gone: bool = False
+    ) -> dict[str, Any]:
+        """One public snapshot of a run.
+
+        A CLI archive that still reads as active is checked against its writer's liveness
+        only after the read snapshot is closed. When the writer is gone, the archive is read
+        again: a writer settles the archive before it releases its lock, so a run that
+        finished between the first read and the probe shows its real verdict, and only an
+        archive that is still unsettled on the second read is reported as interrupted.
+        `_writer_gone` marks that second read.
+        """
         run_id = owner_record["run_id"]
         job_id = owner_record["job_id"]
         manager = self._manager_for(run_id)
         archive = RunDB(Path(owner_record["run_dir"]) / RUN_DB_NAME)
         timing: dict[str, Any] = {}
+        unsettled_cli = False
         try:
             with archive.revision_snapshot(
                 run_id, _defer_unpublished_approval=manager is not None
@@ -3980,6 +4007,16 @@ class UiJobService:
                     if verdict is None:
                         return self._run_read_error(owner_record, **timing)
                     status, stop_reason, outcome, settlement_missing = verdict
+                    unsettled_cli = (
+                        manager is None
+                        and owner_record.get("source") == _CLI_RUN_SOURCE
+                        and not ended_at
+                        and status in _ACTIVE_LIFECYCLE
+                    )
+                    if unsettled_cli and _writer_gone:
+                        status = _CLI_INTERRUPTED_STATUS
+                        stop_reason = _CLI_INTERRUPTED_STOP_REASON
+                        outcome = _CLI_INTERRUPTED_STATUS
         except RevisionReadError as exc:
             if exc.code == "run_not_found":
                 if manager is None:
@@ -3999,12 +4036,20 @@ class UiJobService:
                 return self._run_read_error(owner_record, **timing)
             raise
 
+        # Probed outside the read snapshot, then re-read: see the docstring.
+        if (
+            unsettled_cli
+            and not _writer_gone
+            and not self._cli_run_alive(Path(owner_record["run_dir"]))
+        ):
+            return self._read_run_snapshot(owner_record, _writer_gone=True)
+
         return sanitize_output(
             {
                 "run_id": run_id,
                 "job_id": job_id,
                 "status": status,
-                "is_terminal": status in ("completed", "cancelled", "failed"),
+                "is_terminal": status in _TERMINAL_SNAPSHOT_STATUSES,
                 "stop_reason": stop_reason,
                 "objective_outcome": outcome,
                 "settlement_missing": settlement_missing,
@@ -4012,6 +4057,58 @@ class UiJobService:
                 **timing,
             }
         )
+
+    @staticmethod
+    def _cli_run_alive(run_dir: Path) -> bool:
+        """Whether a CLI run's writer may still be running; False only on positive evidence.
+
+        With `.run.lock` present, the answer is the kernel's: the writer holds an exclusive
+        flock for as long as it lives. Without it (runs older than the lock), an archive that
+        nobody has written for `_CLI_STALE_SECONDS` is taken as abandoned. A lock path that is
+        not a plain file, or any error while probing, keeps the run "alive": the reader never
+        declares a run dead on evidence it could not check.
+        """
+        lock_path = run_dir / _CLI_RUN_LOCK_NAME
+        try:
+            lock_stat = lock_path.lstat()
+        except FileNotFoundError:
+            return UiJobService._cli_archive_recently_written(run_dir)
+        except OSError:
+            return True
+        if not stat.S_ISREG(lock_stat.st_mode):
+            return True
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        try:
+            fd = os.open(lock_path, flags)
+        except OSError:
+            return True
+        try:
+            if not os.path.samestat(lock_stat, os.fstat(fd)):
+                return True
+            try:
+                # Shared, so concurrent UI probes never mistake each other for the writer.
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:  # BlockingIOError: the writer holds it; anything else: unknown
+                return True
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _cli_archive_recently_written(run_dir: Path) -> bool:
+        latest: float | None = None
+        for suffix in _CLI_ARCHIVE_FILES:
+            try:
+                mtime = (run_dir / f"{RUN_DB_NAME}{suffix}").lstat().st_mtime
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            latest = mtime if latest is None else max(latest, mtime)
+        if latest is None:
+            return True
+        return time.time() - latest < _CLI_STALE_SECONDS
 
     @staticmethod
     def _read_unpublished_run_verdict(
@@ -4351,6 +4448,7 @@ class UiJobService:
                     "round_index": ev.round_index,
                     "intent_id": _public_id(ev.intent_id),
                     "worker_run_id": _public_id(ev.worker_run_id),
+                    **public_event_data(ev.event, ev.data, _public_id),
                 }
                 for ev in page.events
             ]
@@ -4380,6 +4478,7 @@ class UiJobService:
                 "round_index": ev.get("round_index", 0),
                 "intent_id": _public_id(ev.get("intent_id")),
                 "worker_run_id": _public_id(ev.get("worker_run_id")),
+                **public_event_data(ev.get("event"), ev.get("data"), _public_id),
             }
             for ev in sliced
         ]
