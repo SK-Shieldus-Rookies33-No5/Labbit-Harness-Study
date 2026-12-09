@@ -782,6 +782,17 @@ PROTECTED_ITER1_EXCEPTIONS = (
 # _CHAIN_FAULTS), an unknown reason blocks PASS and FAIL, and POLICY becomes judge-policy-4.
 # target_mismatch stays a chain fault and judge-prompt-4 is unchanged.
 PROTECTED_ITER6_EXCEPTIONS = ("src/base_harness/judge.py",)
+# Iteration 17 (user request "재사용 할 수 있게 해줘", 2026-12-09, RFC v6 amendment): the PR #22
+# browser E2E tools may run as an already verified account context. Lineage-only registration;
+# with browser_e2e_sessions=None every ToolSpec equals the parent commit (T-L1..T-L4). Exactly
+# these four files; browser_permissions.py, e2e_body.py, browser_login.py and auth_handoff.py
+# are not modified.
+PROTECTED_ITER17_EXCEPTIONS = (
+    "src/base_harness/tools/builtin/__init__.py",
+    "src/base_harness/tools/builtin/common/browser_e2e_discover.py",
+    "src/base_harness/tools/builtin/common/browser_e2e_probe.py",
+    "src/base_harness/tools/builtin/common/browser_e2e_flow.py",
+)
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -793,7 +804,8 @@ def test_not_modified_paths_equal_298520b_in_the_working_tree():
         pytest.skip("base commit not available in this checkout")
     diff = _git("diff", "--name-only", BASE_COMMIT, "--", *PROTECTED,
                 *(f":(exclude){path}"
-                  for path in PROTECTED_ITER1_EXCEPTIONS + PROTECTED_ITER6_EXCEPTIONS))
+                  for path in PROTECTED_ITER1_EXCEPTIONS + PROTECTED_ITER6_EXCEPTIONS
+                  + PROTECTED_ITER17_EXCEPTIONS))
     assert diff.returncode == 0 and diff.stdout == ""
     # Legacy prompt files: every prompt that existed at the base commit is byte-identical; the
     # lineage prompts are new files (section 9.1).
@@ -2649,9 +2661,11 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
                 "arguments": {"url": "http://outside.invalid/x"}}],
     }
     run = _assembled_run(tmp_path, rounds, origin=origin, worker_script=script,
-                         planner_window=19_200)
+                         planner_window=19_400)
     # 19,000 until Iteration 1 slice D added about 120 tokens of vis/clean guidance (system
-    # prompt and per-round lineage guidance); 19,200 keeps rounds 14-17 compacting.
+    # prompt and per-round lineage guidance); 19,200 until Iteration 17 added about 100 tokens
+    # of browser E2E session-reuse guidance to the lineage system prompt (prompts/CHANGELOG.md
+    # 2026-12-09 Iter17); 19,400 keeps rounds 14-17 compacting.
     assert run.result.stop_reason.value == "planner_completed"
     # Each decide request on the wire is exactly the serialized projection of that round.
     sent = [request["input"][1]["content"] for request in run.planner_requests

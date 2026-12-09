@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-09 10:37 KST (UTC+09:00)
+수정 일시: 2026-12-09 18:36 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -509,6 +509,27 @@
 |---|---|---|
 | 11월 17일 | 워커 모델이 HTTP 도구 출력의 합성 쿠키 값을 보고서 문장에 옮겼다. 다중 라운드 실행 자체는 성공했지만 출력 보호까지 성공한 것은 아니었다. | 모델에 전달되는 출력과 보고서 경계에서 보호하도록 수정했다. 합성 값의 노출은 실제 관찰했고, 수정은 오프라인에서 확인했다. 실제 사용자 쿠키 유출이나 수정 후 실환경 검증을 의미하지 않는다. [노출 진단 및 검증](backend-implementation-review.md#follow-up-diagnosis-live-evidence-and-offline-leak-fix) |
 | 11월 23일 | 공개 출력을 정제하는 과정에서 로컬 스캔 JSON의 `run.log_path`까지 빠졌다. 운영자가 자기 실행의 로그를 찾아야 하는 용도와 외부 독자에게 내부 경로를 숨기는 용도가 충돌했다. | 로컬 보고서에는 경로를 복구하고 공개 JSON에서는 제거되는지 따로 검증했다. 이 수정만으로 브라우저 관찰 연결까지 복구되지는 않았다. [1단계 후속 회귀](../evidence-management/verification/evidence-stage1-review-fix-results.md) |
+
+### 12월 9일 — 브라우저 E2E 도구가 호출마다 다시 로그인함, Iteration 17 세션 재사용(미커밋)
+
+`browser_e2e_discover`·`browser_e2e_probe`·`browser_e2e_flow`는 호출마다 로그인 폼을 다시 제출한다. 그래서 같은 계정이 이미 `browser_login`과 `auth_context_handoff`로 검증된 lineage 실행에서도 로그인 POST 승인이 매번 필요하고 서버에는 세션이 새로 생긴다. 실행 기록으로 재현하지는 않았다. 기준 `91c5f50` 위의 미커밋 작업 트리가 Mythos 5.2 Design v5와 Astra 6.2 필수 수정 4건을 구현한다(Orca `task_25db27479594`). 행별 설계 변경과 설계 대비 차이는 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 17 절에 있다.
+
+- **정보 흐름:** `auth_context_handoff`가 `AuthContextStore`에 검증된 문맥을 게시한다. 세션 도구는 그 스냅샷을 잠금 안에서 읽고, Chromium 페이지에는 가짜 토큰만 둔다. 호스트(`SessionGate`)가 요청마다 실제 bearer와 쿠키를 넣고 응답의 되비침을 검사한다. 도구 출력과 카탈로그 행은 반환·저장 전에 `Seal`이 가리고 검증한다. 대상 서버는 실제 자격 증명을, 루프백 동반 프로세스(`companion_status_url`)는 자격 증명 없는 요청을 받는다.
+- **검증(Python 3.12, `intent-context-lineage/.venv`, Playwright 1.65.2 chromium-1255, 로컬 루프백 서버):** `PYTHONPATH=src python -m pytest -q tests/test_browser_e2e*.py tests/test_e2e_body_tool.py tests/test_intent_lineage_w2a.py`와 `tests/test_browser_session.py tests/test_lineage_capabilities.py tests/test_browser_permissions.py tests/test_worker_profiles.py tests/test_intent_lineage_w2b.py`가 모두 통과했다. 실제 Chromium 시험은 서버 요청 기록을 기대값으로 쓴다. 인증 API 요청은 모두 실제 bearer를 실었고, 외부 출처 B에 도달한 요청과 로그인 POST는 0건이었다. 무효화 신호 뒤 자격 증명을 실은 요청도 0건이었다. 동반 엔드포인트는 `Authorization`·`Cookie` 없이 요청을 받았다. 이 래퍼를 빼면 같은 시험이 가짜 토큰 `Authorization` 헤더를 잡아 실패한다(변이 확인). 가드레일 1은 `seal.apply`를 바깥 try 밖으로 옮기는 변이로, T-B5는 생존 검사 앞에서 소비하는 변이로 실패를 확인했다. 변경·추가 `.py` 14개의 `ruff check`와 `git diff --check`도 통과했다.
+- **기존 실패(이번 변경과 무관):** `tests/test_intent_lineage_integration.py`의 `test_not_modified_paths_equal_298520b_in_the_working_tree`와 `test_i1_legacy_execution_is_byte_equal_to_the_baseline_tree`는 `91c5f50`을 분리한 작업 트리에서도 같은 차이(`redaction.py`, `run_db_cli.py`, `prompts/README.md`)로 실패한다. 같은 파일의 조립 압축 시험은 lineage 프롬프트 문장 때문에 창을 19,400 토큰으로 올렸다([프롬프트 변경 기록](../../prompts/CHANGELOG.md)).
+- **독립 구현 검토(Astra 6.2 1차, 판정 `REQUEST_CHANGES`, 저장소 밖 보고):** High 6건(렌더러로 나간 미선별 응답 꼬리, 동반 요청의 쿠키 저장소 공유, 생존 검사와 전송 사이의 브라우저 I/O, `authorize` 밖의 동반 승인 소비, 탭 문서의 실적 승계, 봉인 뒤 덧붙인 원시 대상 URL)과 Medium 2건(민감 폼 값의 송신 검사 누락, 세션 손실·보류 응답의 완료 기록)을 모두 반영했다(R2, Orca `task_f6e6fe26332f`). 행별 반영은 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 17 절에 있다.
+- **R2 검증(같은 환경):** `PYTHONPATH=src python -m pytest -q tests/test_browser_session.py tests/test_browser_e2e_session.py tests/test_browser_e2e_session_live.py tests/test_lineage_capabilities.py tests/test_browser_e2e_discover.py tests/test_browser_e2e_flow.py tests/test_e2e_body_tool.py tests/test_intent_lineage_w2a.py`에서 243개가 통과했다. 변경 `.py` 8개의 `ruff check`와 `git diff --check`도 통과했다. 수정 전 소스는 미추적 파일이라 남아 있지 않다. 그래서 지적마다 수정을 되돌리는 변이를 넣어 해당 회귀 시험 8묶음이 모두 실패하는 것을 확인했다.
+- **독립 구현 검토 2차(Astra 6.2, 저장소 밖 보고):** High 3건(재진입 라우트가 지우는 공유 전송 플래그, 입력값 제외에 같이 빠지는 세션 자격 증명, 봉인 예외 시 정리되지 않는 카탈로그 상태)과 Medium 2건(전송 뒤 시간 초과의 `session`·`not_delivered` 오분류, 짧은 민감 입력값의 길이 하한 누락)을 모두 반영했다(R3, Orca `task_b65c1d79d82b`). 행별 반영과 새 열거형 문자열(`unsealed`, `response_lost`, `timeout`, `target_response`)은 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 17 R3 절에 있다.
+- **R3 검증(같은 환경):** 위 R2 명령의 8개 파일에서 252개가 통과했다. 변경 `.py` 8개의 `ruff check`와 `git diff --check`도 통과했다. `src`를 임시 폴더에 복사해 지적별 수정을 되돌린 소스로 새 회귀 시험을 돌려 단위 5개와 실제 Chromium 4개가 모두 실패하는 것을 확인했다.
+- **R3 변경분 검증(Astra 6.2, `REQUEST_CHANGES`, 저장소 밖 보고):** High 4건(짧은 세션 쿠키의 봉인 누락, 퍼센트 인코딩 유니코드에서 출력 가림기와 다른 선별, 키까지 바꾸는 가림, 전송 전 기록)과 Medium 2건(렌더러 전달 전 `finished`, 삽입 봉인 예외의 탐색 중단)을 모두 반영했다(R4, Orca `task_44f0491cb313`). 행별 반영은 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 17 R4 절에 있다.
+- **R4 검증(같은 환경):** 위 8개 파일에서 261개가 통과했다. 변경 `.py` 5개의 `ruff check`와 `git diff --check`도 통과했다. 수정을 되돌린 `src` 사본에서 새 시험 9개 중 7개가 실패했다(나머지 2개는 새 API 계약 시험과 시간 초과 대조 사례).
+- **R4에서 관찰한 결함(R5에서 수정):** 라우트 핸들러 안에서 페이지가 닫히면 Chromium이 대상 POST를 라우트 없이 다시 보낼 수 있었다. 사본은 sentinel만 싣고 자격 증명은 없지만 승인되지 않은 두 번째 쓰기 시도였다.
+- **R4 검토(Astra 6.2, `REQUEST_CHANGES`, 저장소 밖 보고):** 6건 중 1·2·4·6을 확인하고 3건(페이지 닫힘·정리 때의 POST 1건 불변식, 실제 닫힘·충돌의 응답 집계, 봉인 출처와 짧은 민감 값의 키 검사)을 되돌려 보냈다. 모두 반영했다(R5, Orca `task_a2b558e5261e`). 행별 반영은 [반복별 수정 기록](../engineering/intent-context-lineage-amendments.md) Iteration 17 R5 절에 있다.
+- **R5 검증(같은 환경, 작업 트리 `.venv`의 `uv run`):** `uv run pytest tests/test_browser_session.py tests/test_browser_e2e_discover.py tests/test_browser_e2e_flow.py tests/test_browser_e2e_session_live.py`에서 140개가 통과했다. 여기에는 서버 관찰 POST가 정확히 1건인지 네 경우 × 5회 확인하는 실제 Chromium 시험 20개가 들어 있다. `tests/test_browser_e2e_session.py tests/test_lineage_capabilities.py tests/test_intent_lineage_w2a.py tests/test_e2e_body_tool.py`에서도 145개가 통과했다. 변경 `.py` 6개의 `uv run ruff check`와 `git diff --check`도 통과했다. 수정을 되돌린 `src` 사본에서는 새 시험이 단위 5개 모두, 실제 Chromium 20개 중 15개 실패했다. 나머지 5개는 페이지를 닫지 않는 대조 사례다.
+- **남은 위험:** 사이트가 스스로 `window.close()`를 부르는 경우, 로그인 모드 핸들러가 남긴 라우트.
+- **R5 검토 반영(R6, Orca `task_7123d44d6a3c`):** 중단에 실패한 라우트가 있으면 `close_page`가 페이지를 닫지 않고 `RouteUnresolved`를 던진다. 묶인 출처 필드(`session_ref` 등)가 빠진 행은 거절한다. `uv run pytest tests/test_browser_session.py tests/test_browser_e2e_discover.py tests/test_browser_e2e_flow.py`에서 107개가 통과했다. 실제 Chromium·세션·lineage 묶음(`test_browser_e2e_session_live.py`, `test_browser_e2e_session.py`, `test_lineage_capabilities.py`, `test_intent_lineage_w2a.py`, `test_e2e_body_tool.py`)에서도 180개가 통과했다. `uv run ruff check`와 `git diff --check`도 통과했고, 수정을 되돌린 사본에서는 새 시험 2개가 실패했다.
+- **R6 검토 반영(R7, Orca `task_e0a618f2f8fb`):** 처리 중 라우트는 해결이 확인된 뒤에만 등록에서 지운다. 그래서 `fulfill`과 `abort`가 모두 실패한 라우트가 있으면, 핸들러가 돌아간 뒤에도 `close_page`가 페이지를 닫지 않는다. `uv run pytest tests/test_browser_session.py tests/test_browser_e2e_discover.py tests/test_browser_e2e_flow.py`에서 107개가 통과했다. 실제 Chromium·세션·lineage 묶음에서도 180개가 통과했다. `uv run ruff check`와 `git diff --check`도 통과했고, 수정을 되돌린 사본에서는 확장한 `test_r6_1`이 실패했다.
+- **미검증:** 실제 제공자 모델, 실제 대상 앱, 전체 저장소 테스트, R2~R7 반영의 독립 재검토.
 
 ## 5. 감사 저장소와 내보내기: 읽지 못한 자료를 ‘없음’으로 보고하지 않는다
 

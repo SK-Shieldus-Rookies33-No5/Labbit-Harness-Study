@@ -1,11 +1,20 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-09 13:58 KST (UTC+09:00)
+수정 일시: 2026-12-09 15:55 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-09 (Iter17) intent-lineage 브라우저 E2E 세션 재사용(`auth_context_id`)
+
+근거: Orca 작업 `task_25db27479594`(Mythos 5.2 Design v5와 Astra 6.2 필수 수정 4건), 코디네이터 추가 요청 `msg_7e2adcd11ed6`(`companion_status_url`). 설계가 겨냥한 실패는 E2E 도구가 호출마다 로그인 POST를 다시 보내 승인·잠금·추가 세션을 만드는 것이다. 실행 기록으로 재현하지는 않았다. lineage 모드 프롬프트에만 문장을 더했고 레거시 `iterative_system.md`의 바이트는 그대로다(I1). 실제 제공자 모델의 반응은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/iterative_system_lineage.md` 브라우저 E2E 항목 끝 | 영어 세 문장을 더했다. (1) `browser_e2e_session_discover`가 목록에 있으면 `bola_idor`·`general` 워커가 `auth_context_handoff`로 게시된 문맥을 재사용할 수 있고, 세션 도구나 `browser_e2e_flow`에 모든 로그인 필드 대신 `auth_context_id`를 넘긴다. (2) GET과 flow 대상 POST 승인은 그대로 필요하고 루프백 상태 엔드포인트는 `companion_status_url`로 넘긴다. (3) 고정 오류 "No reusable verified session is available"은 같은 핸들 재시도가 아니라 다시 로그인하고 핸드오프하라는 뜻이다. 처음 쓴 695자 문장은 시스템 프롬프트를 키워 `tests/test_intent_lineage_integration.py`의 조립 압축 시험(창 19,200 토큰)이 16라운드에서 `planner_error`로 끝났다. 428자로 줄이고 시험 창을 19,400으로 올렸다(이전 반복의 증액 주석과 같은 방식) | 플래너가 세션 도구를 다른 프로필에 배정하지 않고, 고정 오류를 재시도 루프로 읽지 않게 한다 |
+| 도구 설명(코드, `browser_e2e_discover.py`·`browser_e2e_probe.py`·`browser_e2e_flow.py`) | 세션 형제 도구 두 개의 설명과 `browser_e2e_flow`의 세션 모드 설명, `auth_context_id`·`companion_status_url` 파라미터 설명을 더했다. 플래그가 꺼진 실행의 도구 스펙은 `91c5f50`과 같다(`tests/test_browser_e2e_session.py`) | 모델이 읽는 도구 스키마 문장이다 |
 
 ## 2026-12-09 (Iter16 P1) intent-lineage SQLi 입력 큐와 `sqli_guidance_lineage.md`
 

@@ -7,15 +7,18 @@ import json
 import re
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urldefrag, urlsplit
 
 from base_harness.config import CredentialReference, PolicyConfig
 from base_harness.protocols import PolicyGuard
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
+
+if TYPE_CHECKING:
+    from base_harness.tools.browser_session import BrowserSessions, DocToken, SessionGate
 
 from .browser_permissions import (
     forward_without_redirect,
@@ -213,6 +216,7 @@ def _public_page(page: dict[str, Any], secrets: tuple[str, ...]) -> dict[str, An
 def _public_candidate(item: dict[str, Any]) -> dict[str, Any]:
     """Catalog entry for tool output: URLs lose query values, userinfo, secrets and fragments."""
     public = dict(item)
+    public.pop("_owner", None)
     public_urls = public.pop("_public_urls", None) or {}
     for key in ("page_url", "declared_action_url", "observed_target_url"):
         if key in public:
@@ -223,21 +227,54 @@ def _public_candidate(item: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
+Owner = tuple[str, ...]
+
+
+def credential_owner(credential_id: str) -> Owner:
+    """Catalog owner of a login-mode candidate."""
+    return ("credential", credential_id)
+
+
+def _as_owner(owner: str | Owner) -> Owner:
+    return credential_owner(owner) if isinstance(owner, str) else tuple(owner)
+
+
+class RowSeal(Protocol):
+    def mask(self, value: Any) -> Any: ...
+
+    def seal_row(self, row: Mapping[str, Any]) -> dict[str, Any] | None: ...
+
+
 class BrowserE2ECatalog:
-    """Run-local form inventory; a DOM action is never treated as a verified transport."""
+    """Run-local form inventory; a DOM action is never treated as a verified transport.
+
+    Rows are keyed by owner before candidate ID: `("credential", credential_id)` in login
+    mode, `("session", origin, account_id, principal_id)` in session mode, so a candidate of
+    one account or mode is "not found" for any other.
+    """
 
     def __init__(self) -> None:
-        self._entries: dict[str, dict[str, dict[str, Any]]] = {}
+        self._entries: dict[str, dict[Owner, dict[str, dict[str, Any]]]] = {}
         self._lock = Lock()
 
     def add_page(
         self,
         run_id: str,
-        credential_id: str,
+        owner: str | Owner,
         page: dict[str, Any],
         *,
         secrets: Sequence[str] = (),
-    ) -> None:
+        session: Mapping[str, Any] | None = None,
+        seal: RowSeal | None = None,
+    ) -> int:
+        """Insert the page's candidates; returns how many were refused by `seal`.
+
+        A session row (`session` given) carries host-stamped provenance fields and is
+        masked and verified by `seal` before insertion; a row that fails (or whose seal
+        raises) is not stored, and the page's other rows are still inserted.
+        """
+        key = _as_owner(owner)
+        credential_id = key[1] if key[0] == "credential" and len(key) == 2 else ""
         url = page["page_url"]
         public_page_url = sanitize_url_metadata(url, secrets)
         candidates = []
@@ -270,34 +307,70 @@ class BrowserE2ECatalog:
                         "declared_action_url": "",
                     },
                 } for submit_selector in surface["unbound_submit_selectors"])
+        refused = 0
+        if session is not None and (
+            key[0] != "session" or len(key) < 3 or session.get("account_id") != key[2]
+            or not isinstance(session.get("session_ref"), str) or not session["session_ref"]
+        ):
+            # Provenance must name the owner's account and the session: a mismatched or
+            # incomplete row is never stored.
+            return len(candidates)
         with self._lock:
-            entries = self._entries.setdefault(run_id, {})
+            entries = self._entries.setdefault(run_id, {}).setdefault(key, {})
             for item in candidates:
-                identity = (
-                    f"{credential_id}\0{url}\0{item['form_selector']}\0"
-                    f"{item['kind']}\0{item['activation_selectors']}\0"
-                    f"{item['submit_selectors'][0]}"
-                )
+                if session is None:
+                    identity = (
+                        f"{credential_id}\0{url}\0{item['form_selector']}\0"
+                        f"{item['kind']}\0{item['activation_selectors']}\0"
+                        f"{item['submit_selectors'][0]}"
+                    )
+                    head = {"candidate_id": "", "credential_id": credential_id}
+                else:
+                    identity = (
+                        f"session-1\0{json.dumps(list(key))}\0{url}\0{item['form_selector']}\0"
+                        f"{item['kind']}\0{item['activation_selectors']}\0"
+                        f"{item['submit_selectors'][0]}"
+                    )
+                    head = {"candidate_id": "", **session}
                 candidate_id = hashlib.sha256(identity.encode()).hexdigest()[:20]
-                entries.setdefault(candidate_id, {
-                    "candidate_id": candidate_id, "credential_id": credential_id,
-                    "page_url": url, "status": "pending", **item,
-                })
+                if candidate_id in entries:
+                    continue
+                head["candidate_id"] = candidate_id
+                row = {**head, "page_url": url, "status": "pending", **item}
+                if seal is not None:
+                    # Sealing is the last step: every field, derived ones included, is in
+                    # the row that is masked and verified; nothing is added afterwards.
+                    # A seal that raises refuses only this row; discovery goes on.
+                    try:
+                        row["url_masked"] = seal.mask(url) != url
+                        sealed = seal.seal_row(row)
+                    except Exception:
+                        sealed = None
+                    if sealed is None:
+                        refused += 1
+                        continue
+                    row = sealed
+                row["_owner"] = key
+                entries[candidate_id] = row
+        return refused
+
+    def _row(self, run_id: str, owner: str | Owner, candidate_id: str) -> dict[str, Any] | None:
+        return self._entries.get(run_id, {}).get(_as_owner(owner), {}).get(candidate_id)
 
     def matches(
-        self, run_id: str, candidate_id: str, credential_id: str,
+        self, run_id: str, candidate_id: str, owner: str | Owner,
         page_url: str, submit_selector: str, target_url: str,
         activation_selectors: list[str],
     ) -> bool:
         with self._lock:
-            item = self._entries.get(run_id, {}).get(candidate_id)
-            if not item or item["credential_id"] != credential_id:
+            item = self._row(run_id, owner, candidate_id)
+            if not item:
                 return False
             if item["page_url"] != page_url or submit_selector not in item["submit_selectors"]:
                 return False
             if item["activation_selectors"] != activation_selectors:
                 return False
-            if item["status"] == "attempted_indeterminate":
+            if item["status"] in {"attempted_indeterminate", "unsealed"}:
                 return False  # a sent write with an unknown effect is never replayed by ID
             observed_target = item.get("observed_target_url")
             return not observed_target or observed_target == target_url
@@ -317,6 +390,70 @@ class BrowserE2ECatalog:
         item["observed_target_url"] = target_url
         item["transport_verified"] = True
 
+    def _observe(
+        self, item: dict[str, Any], target_url: str, secrets: Sequence[str], *,
+        status: str | None, seal: RowSeal | None,
+    ) -> None:
+        """Write one observation to a row (caller holds the lock).
+
+        A login-mode row is updated in place as before. A session row is rebuilt as a draft,
+        and the whole draft is masked and verified by `seal` as the final step before it
+        replaces the stored row, so a raw target URL is never stored in a sealed catalog.
+        A draft that cannot be sealed (or no seal) keeps the status change, which still
+        blocks replay, and records the target only as `[REDACTED]`, which matches no URL.
+        A seal that raises fails closed: the row becomes `unsealed` (never `attempted_*`,
+        `executed` or `pending`), is never replayed by ID, and no draft field is kept.
+        """
+        owner = item.get("_owner", ())
+        if not (owner and owner[0] == "session"):
+            if status is not None:
+                item["status"] = status
+            self._set_observed_target(item, target_url, secrets)
+            return
+        draft = {key: value for key, value in item.items() if key != "_owner"}
+        draft["_public_urls"] = dict(draft.get("_public_urls") or {})
+        if status is not None:
+            draft["status"] = status
+        self._set_observed_target(draft, target_url, secrets)
+        try:
+            sealed = seal.seal_row(draft) if seal is not None else None
+        except Exception:
+            item["status"] = "unsealed"
+            item["observed_target_url"] = "[REDACTED]"
+            item.setdefault("_public_urls", {})["observed_target_url"] = "[REDACTED]"
+            item["transport_verified"] = False
+            item["observation_refused"] = True
+            return
+        if sealed is None:
+            if status is not None:
+                item["status"] = status
+            item["observed_target_url"] = "[REDACTED]"
+            item.setdefault("_public_urls", {})["observed_target_url"] = "[REDACTED]"
+            item["transport_verified"] = False
+            item["observation_refused"] = True
+            return
+        sealed["_owner"] = owner
+        item.clear()
+        item.update(sealed)
+
+    def _owned(self, run_id: str, candidate_id: str, owner: str | Owner | None) -> dict[str, Any]:
+        if owner is not None:
+            item = self._row(run_id, owner, candidate_id)
+            if item is None:
+                raise KeyError(candidate_id)
+            return item
+        found = self._find(run_id, candidate_id)
+        if found is None:
+            raise KeyError(candidate_id)
+        return found
+
+    def _find(self, run_id: str, candidate_id: str) -> dict[str, Any] | None:
+        by_owner = self._entries.get(run_id, {})
+        for key in sorted(by_owner):
+            if candidate_id in by_owner[key]:
+                return by_owner[key][candidate_id]
+        return None
+
     def mark_attempted(
         self,
         run_id: str,
@@ -324,12 +461,14 @@ class BrowserE2ECatalog:
         target_url: str,
         *,
         secrets: Sequence[str] = (),
+        owner: str | Owner | None = None,
+        seal: RowSeal | None = None,
     ) -> None:
         """The target POST left the browser but the flow did not complete."""
         with self._lock:
-            item = self._entries[run_id][candidate_id]
-            item["status"] = "attempted_indeterminate"
-            self._set_observed_target(item, target_url, secrets)
+            item = self._owned(run_id, candidate_id, owner)
+            self._observe(item, target_url, secrets, status="attempted_indeterminate",
+                          seal=seal)
 
     def mark_executed(
         self,
@@ -338,19 +477,27 @@ class BrowserE2ECatalog:
         target_url: str,
         *,
         secrets: Sequence[str] = (),
+        owner: str | Owner | None = None,
+        seal: RowSeal | None = None,
     ) -> None:
         with self._lock:
-            item = self._entries[run_id][candidate_id]
-            item["status"] = "executed"
-            self._set_observed_target(item, target_url, secrets)
+            item = self._owned(run_id, candidate_id, owner)
+            self._observe(item, target_url, secrets, status="executed", seal=seal)
 
-    def get(self, run_id: str, candidate_id: str) -> dict[str, Any] | None:
+    def get(
+        self, run_id: str, candidate_id: str, owner: str | Owner | None = None,
+    ) -> dict[str, Any] | None:
+        """One row by owner. `owner=None` is introspection only: tools always pass one."""
         with self._lock:
-            item = self._entries.get(run_id, {}).get(candidate_id)
+            item = (
+                self._row(run_id, owner, candidate_id) if owner is not None
+                else self._find(run_id, candidate_id)
+            )
             if not item:
                 return None
             copy = dict(item)
             copy.pop("_public_urls", None)
+            copy.pop("_owner", None)
             return copy
 
     def record_probe(
@@ -360,15 +507,22 @@ class BrowserE2ECatalog:
         target_url: str,
         *,
         secrets: Sequence[str] = (),
+        owner: str | Owner | None = None,
+        seal: RowSeal | None = None,
     ) -> None:
         with self._lock:
-            item = self._entries[run_id][candidate_id]
-            self._set_observed_target(item, target_url, secrets)
+            item = self._owned(run_id, candidate_id, owner)
+            self._observe(item, target_url, secrets, status=None, seal=seal)
 
     def list(self, run_id: str, *, pending_only: bool, offset: int, limit: int) -> dict[str, Any]:
         with self._lock:
-            values = sorted(self._entries.get(run_id, {}).values(),
-                            key=lambda item: item["candidate_id"])
+            values = sorted(
+                (
+                    item for rows in self._entries.get(run_id, {}).values()
+                    for item in rows.values()
+                ),
+                key=lambda item: (item["candidate_id"], item["_owner"]),
+            )
             pending = [item for item in values if item["status"] == "pending"]
             selected = pending if pending_only else values
             return {
@@ -408,67 +562,99 @@ def browser_e2e_catalog_tool(store: TransactionStore, catalog: BrowserE2ECatalog
     )
 
 
-def browser_e2e_discover_tool(
+def _discover_runner(
     policy: PolicyConfig,
     guard: PolicyGuard,
     store: TransactionStore,
     credentials: Mapping[str, CredentialReference],
     catalog: BrowserE2ECatalog,
-) -> ToolSpec:
-    """Crawl authenticated same-origin GET pages without sending action POSTs."""
+) -> tuple[Callable[..., ToolOutput | dict[str, Any]], tuple[str, ...]]:
+    """One crawl body for both modes. With `gate=None` it executes the login-mode statements
+    in their original order; with a gate it skips the login and spends every handler-side
+    grant through `gate.authorize`."""
     credential_map, credential_ids = snapshot_login_credentials(credentials)
-    visited_by_run: dict[tuple[str, str], set[str]] = {}
-    pending_by_run: dict[tuple[str, str], set[str]] = {}
+    visited_by_run: dict[tuple[Any, ...], set[str]] = {}
+    pending_by_run: dict[tuple[Any, ...], set[str]] = {}
     lock = Lock()
 
-    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+    def run(
+        args: dict[str, Any], context: ToolContext, *, gate: SessionGate | None = None,
+    ) -> ToolOutput | dict[str, Any]:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
             return ToolOutput("Browser E2E discovery requires Playwright", is_error=True)
-        try:
-            origin = _origin(args["login_page_url"])
-            parts = urlsplit(args["login_page_url"])
-            if parts.scheme != "https" and parts.hostname not in {
-                "127.0.0.1", "localhost", "::1",
-            }:
-                raise E2EPreparationError("scope", "HTTPS or loopback required")
-            if args["url"] != args["login_url"]:
-                raise E2EPreparationError("scope", "approval URL must be login URL")
-            urls = [args["login_page_url"], args["login_url"], *args["seed_urls"]]
-            if any(
-                _origin(url) != origin or policy.url_scope_error("url", url) is not None
-                or urlsplit(url).query
-                or (urlsplit(url).fragment and not urlsplit(url).fragment.startswith("/"))
-                for url in urls
-            ) or urlsplit(args["login_url"]).fragment or not valid_companion_status_url(
-                args.get("companion_status_url", ""), policy,
-            ):
-                raise E2EPreparationError("scope", "URL outside exact origin/scope")
-            resolved = resolve_login_credentials(
-                {"credential_id": args["credential_id"]}, credential_map,
-                login_url=args["login_url"], page_url=args["login_page_url"],
-            )
-        except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
-            return ToolOutput(f"Browser E2E discovery rejected: {type(exc).__name__}",
-                              is_error=True)
+        if gate is not None:
+            try:
+                origin = gate.binding.origin
+                urls = [args["url"], *args.get("seed_urls", [])]
+                if any(
+                    _origin(url) != origin or policy.url_scope_error("url", url) is not None
+                    or urlsplit(url).query
+                    or (urlsplit(url).fragment and not urlsplit(url).fragment.startswith("/"))
+                    for url in urls
+                ) or not valid_companion_status_url(
+                    args.get("companion_status_url", ""), policy,
+                ):
+                    raise E2EPreparationError("scope", "URL outside exact origin/scope")
+            except (E2EPreparationError, TypeError, ValueError) as exc:
+                return ToolOutput(f"Browser E2E discovery rejected: {type(exc).__name__}",
+                                  is_error=True)
+        else:
+            try:
+                origin = _origin(args["login_page_url"])
+                parts = urlsplit(args["login_page_url"])
+                if parts.scheme != "https" and parts.hostname not in {
+                    "127.0.0.1", "localhost", "::1",
+                }:
+                    raise E2EPreparationError("scope", "HTTPS or loopback required")
+                if args["url"] != args["login_url"]:
+                    raise E2EPreparationError("scope", "approval URL must be login URL")
+                urls = [args["login_page_url"], args["login_url"], *args["seed_urls"]]
+                if any(
+                    _origin(url) != origin or policy.url_scope_error("url", url) is not None
+                    or urlsplit(url).query
+                    or (urlsplit(url).fragment and not urlsplit(url).fragment.startswith("/"))
+                    for url in urls
+                ) or urlsplit(args["login_url"]).fragment or not valid_companion_status_url(
+                    args.get("companion_status_url", ""), policy,
+                ):
+                    raise E2EPreparationError("scope", "URL outside exact origin/scope")
+                resolved = resolve_login_credentials(
+                    {"credential_id": args["credential_id"]}, credential_map,
+                    login_url=args["login_url"], page_url=args["login_page_url"],
+                )
+            except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
+                return ToolOutput(f"Browser E2E discovery rejected: {type(exc).__name__}",
+                                  is_error=True)
 
         run_id = store.cookie_run_id(context.run_id)
-        attempt_key = (run_id, args["credential_id"])
+        attempt_key: tuple[Any, ...] = (
+            (run_id, args["credential_id"]) if gate is None else (run_id, gate.binding.owner)
+        )
         with lock:
             visited = set(visited_by_run.get(attempt_key, set()))
             pending = set(pending_by_run.get(attempt_key, set()))
-        store.register_run_secrets(context.run_id, resolved.password)
-        queue = deque(sorted(pending | set(args["seed_urls"])))
+        if gate is None:
+            store.register_run_secrets(context.run_id, resolved.password)
+        seeds = args["seed_urls"] if gate is None else [args["url"], *args.get("seed_urls", [])]
+        queue = deque(sorted(pending | set(seeds)))
         queued = set(queue)
         observed: dict[str, Any] = {
-            "phase": "login", "login_posts": 0, "requests": 0, "redirects_blocked": 0,
-            "skipped_side_effect_links": 0,
+            "phase": "login" if gate is None else "crawl", "login_posts": 0, "requests": 0,
+            "redirects_blocked": 0, "skipped_side_effect_links": 0,
         }
         pages: list[dict[str, Any]] = []
         blocked_pages: set[str] = set()
         max_pages = min(int(args.get("max_pages", 20)), 30)
-        secrets = (resolved.password,)
+        secrets = (resolved.password,) if gate is None else gate.seal.values()
+        # The one spend path: in session mode liveness and spend share one store section.
+        spend: Callable[[str, Callable[[], bool]], bool] = (
+            gate.authorize if gate is not None else (lambda _url, check: check())
+        )
+        forward: Callable[[Any, Callable[[str], bool]], str] = (
+            gate.forward if gate is not None else forward_without_redirect
+        )
         # Finish (and close the browser) before the executor's own timeout fires.
         budget_s = min(context.timeout_s or 90, 90)
         deadline = time.monotonic() + max(1.0, budget_s - 2)
@@ -493,18 +679,18 @@ def browser_e2e_discover_tool(
                 return False
 
         def read_allowed(url: str) -> bool:
-            decision = guard_check(
+            allowed = spend(url, lambda: guard_check(
                 guard, read_request_spec(), {"method": "GET", "url": url}, context.run_id,
-            )
-            if not decision.allowed:
+            ).allowed)
+            if not allowed and (gate is None or not gate.lost_reason):
                 observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
                 observed["page_blocked_gets"] = observed.get("page_blocked_gets", 0) + 1
-            return decision.allowed
+            return allowed
 
         def redirect_hop_allowed(url: str) -> bool:
             observed["requests"] += 1
             if (
-                observed["phase"] == "crawl"
+                gate is None and observed["phase"] == "crawl"
                 and urldefrag(url).url == urldefrag(args["login_page_url"]).url
             ):
                 observed["login_bounce"] = True  # the server sent us back to login
@@ -515,27 +701,39 @@ def browser_e2e_discover_tool(
                 and not side_effect_url(url) and read_allowed(url)
             )
 
+        def _companion(route: Any) -> bool:
+            def handle(candidate: Any) -> bool:
+                return route_companion_status(
+                    candidate, args.get("companion_status_url", ""), policy, guard,
+                    context.run_id,
+                )
+            if gate is not None:
+                # Session mode: the grant is spent through `gate.authorize`, the request is
+                # sent host-side with no cookie jar.
+                return gate.companion(
+                    route, args.get("companion_status_url", ""), policy, guard, context.run_id,
+                )
+            return handle(route)
+
         def route_request(route: Any) -> None:
             request = route.request
             observed["requests"] += 1
             if observed["requests"] > 500:
                 route.abort()
                 return
-            if route_companion_status(
-                route, args.get("companion_status_url", ""), policy, guard,
-                context.run_id,
-            ):
+            if _companion(route):
                 return
             if not safe_url(request.url, allow_query=True, allow_hash=False):
                 route.abort()
             elif request.method == "GET":
                 if read_allowed(request.url):
-                    if forward_without_redirect(route, redirect_hop_allowed) != "delivered":
+                    if forward(route, redirect_hop_allowed) == "redirect_blocked":
                         observed["redirects_blocked"] += 1
                 else:
                     route.abort()
             elif (
-                request.method == "POST" and request.url == args["login_url"]
+                gate is None
+                and request.method == "POST" and request.url == args["login_url"]
                 and observed["phase"] == "login" and observed["login_posts"] == 0
             ):
                 observed["login_posts"] += 1
@@ -550,7 +748,9 @@ def browser_e2e_discover_tool(
                 try:
                     browser_context = browser.new_context(service_workers="block")
                     grant_scoped_loopback_access(browser_context, policy, origin)
-                    browser_context.route("**/*", route_request)
+                    browser_context.route(
+                        "**/*", route_request if gate is None else gate.guard_route(route_request),
+                    )
                     if not hasattr(browser_context, "route_web_socket"):
                         raise E2EPreparationError("browser", "WebSocket routing required")
                     browser_context.route_web_socket("**/*", lambda socket: socket.close())
@@ -563,60 +763,65 @@ def browser_e2e_discover_tool(
                             raise E2EPreparationError("selector", "selector is not unique")
                         return control
 
-                    page.goto(args["login_page_url"], wait_until="domcontentloaded",
-                              timeout=remaining_ms())
-                    for selector in args.get("login_activations", []):
-                        visible_unique(selector).click(timeout=remaining_ms())
-                    user = visible_unique(args["user_selector"])
-                    password = visible_unique(args["password_selector"])
-                    submit = visible_unique(args["login_submit_selector"])
-                    if not is_password_input_handle(password):
-                        raise E2EPreparationError("login", "password field is not type=password")
-                    user.fill(resolved.user_id, timeout=remaining_ms())
-                    password.fill(resolved.password, timeout=remaining_ms())
-                    with page.expect_response(
-                        lambda response: response.url == args["login_url"]
-                        and response.request.method == "POST", timeout=remaining_ms(),
-                    ) as pending_login:
-                        submit.click(timeout=remaining_ms())
-                    if observed["login_posts"] != 1 or not (
-                        200 <= pending_login.value.status < 300
-                    ):
-                        raise E2EPreparationError("login", "login did not succeed")
-                    observed["login_status"] = pending_login.value.status
-                    login_body = pending_login.value.request.post_data or ""
-                    try:
-                        login_json = json.loads(login_body)
-                    except (TypeError, ValueError):
-                        login_json = {}
-                    def field_names(value: Any) -> set[str]:
-                        if isinstance(value, dict):
-                            return {str(key).lower() for key in value} | set().union(*(
-                                field_names(item) for item in value.values()
-                            ))
-                        if isinstance(value, list):
-                            return set().union(*(field_names(item) for item in value))
-                        return set()
-                    names = field_names(login_json)
-                    observed["login_secret_plaintext_present"] = (
-                        resolved.password in login_body
-                    )
-                    observed["login_ciphertext_field_present"] = any(
-                        "ciphertext" in name or "encrypted" in name for name in names
-                    )
-                    if args.get("login_success_selector"):
-                        visible_unique(args["login_success_selector"])
-                    else:
-                        page.wait_for_load_state("networkidle", timeout=remaining_ms())
-                    fragment = urlsplit(page.url).fragment
-                    observed["post_login_route_group"] = (
-                        fragment.split("/", 2)[1] if fragment.startswith("/")
-                        and len(fragment.split("/", 2)) > 1 else ""
-                    )
-                    observed["phase"] = "crawl"
-                    if safe_url(page.url) and page.url != args["login_page_url"]:
-                        queue.append(page.url)
-                        queued.add(page.url)
+                    if gate is not None:
+                        gate.install(browser_context, page)
+                    if gate is None:
+                        page.goto(args["login_page_url"], wait_until="domcontentloaded",
+                                  timeout=remaining_ms())
+                        for selector in args.get("login_activations", []):
+                            visible_unique(selector).click(timeout=remaining_ms())
+                        user = visible_unique(args["user_selector"])
+                        password = visible_unique(args["password_selector"])
+                        submit = visible_unique(args["login_submit_selector"])
+                        if not is_password_input_handle(password):
+                            raise E2EPreparationError(
+                                "login", "password field is not type=password",
+                            )
+                        user.fill(resolved.user_id, timeout=remaining_ms())
+                        password.fill(resolved.password, timeout=remaining_ms())
+                        with page.expect_response(
+                            lambda response: response.url == args["login_url"]
+                            and response.request.method == "POST", timeout=remaining_ms(),
+                        ) as pending_login:
+                            submit.click(timeout=remaining_ms())
+                        if observed["login_posts"] != 1 or not (
+                            200 <= pending_login.value.status < 300
+                        ):
+                            raise E2EPreparationError("login", "login did not succeed")
+                        observed["login_status"] = pending_login.value.status
+                        login_body = pending_login.value.request.post_data or ""
+                        try:
+                            login_json = json.loads(login_body)
+                        except (TypeError, ValueError):
+                            login_json = {}
+                        def field_names(value: Any) -> set[str]:
+                            if isinstance(value, dict):
+                                return {str(key).lower() for key in value} | set().union(*(
+                                    field_names(item) for item in value.values()
+                                ))
+                            if isinstance(value, list):
+                                return set().union(*(field_names(item) for item in value))
+                            return set()
+                        names = field_names(login_json)
+                        observed["login_secret_plaintext_present"] = (
+                            resolved.password in login_body
+                        )
+                        observed["login_ciphertext_field_present"] = any(
+                            "ciphertext" in name or "encrypted" in name for name in names
+                        )
+                        if args.get("login_success_selector"):
+                            visible_unique(args["login_success_selector"])
+                        else:
+                            page.wait_for_load_state("networkidle", timeout=remaining_ms())
+                        fragment = urlsplit(page.url).fragment
+                        observed["post_login_route_group"] = (
+                            fragment.split("/", 2)[1] if fragment.startswith("/")
+                            and len(fragment.split("/", 2)) > 1 else ""
+                        )
+                        observed["phase"] = "crawl"
+                        if safe_url(page.url) and page.url != args["login_page_url"]:
+                            queue.append(page.url)
+                            queued.add(page.url)
                     while queue and len(pages) < max_pages:
                         if deadline - time.monotonic() < 8:
                             break
@@ -629,6 +834,12 @@ def browser_e2e_discover_tool(
                             continue
                         observed["page_blocked_gets"] = 0
                         observed["login_bounce"] = False
+                        if gate is not None:
+                            if gate.lost_reason:
+                                observed["session_lost"] = True
+                                blocked_pages.add(url)
+                                break
+                            gate.begin_page(page, url)
                         try:
                             response = page.goto(url, wait_until="domcontentloaded",
                                                  timeout=remaining_ms())
@@ -646,9 +857,12 @@ def browser_e2e_discover_tool(
                                           "blocked": "navigation_or_permission"})
                             blocked_pages.add(url)
                             continue
-                        if observed["login_bounce"] or (
-                            urldefrag(page.url).url == urldefrag(args["login_page_url"]).url
-                            and urldefrag(url).url != urldefrag(page.url).url
+                        if (gate is not None and bool(gate.lost_reason)) or gate is None and (
+                            observed["login_bounce"] or (
+                                urldefrag(page.url).url
+                                == urldefrag(args["login_page_url"]).url
+                                and urldefrag(url).url != urldefrag(page.url).url
+                            )
                         ):
                             # The session ended; later pages would all bounce to login.
                             observed["session_lost"] = True
@@ -662,6 +876,9 @@ def browser_e2e_discover_tool(
                             visited.add(url)
                             continue
                         try:
+                            # The document token is taken before the inventory and its credit
+                            # read with it after: forms and credited requests share a document.
+                            doc = gate.document(page) if gate is not None else None
                             data = _clean_inventory(page.evaluate(_INSPECT), secrets)
                             forms = []
                             for form in data["forms"]:
@@ -680,6 +897,14 @@ def browser_e2e_discover_tool(
                             }
                             signatures = {json.dumps((forms, data["unbound_fields"],
                                                       data["unbound_submit_selectors"]))}
+                            main_credit, replaced = 0, False
+                            if gate is not None:
+                                main_credit = gate.credited(doc)
+                                current_doc = gate.document(page)
+                                replaced = doc is not None and (
+                                    current_doc is None
+                                    or current_doc.generation != doc.generation
+                                )
                             links = list(data["links"])
                             navigation_routes: list[str] = []
                             for selector in data["navigation_selectors"][:12]:
@@ -738,6 +963,12 @@ def browser_e2e_discover_tool(
                                 if deadline - time.monotonic() < 8:
                                     break
                                 try:
+                                    # Each tab surface needs its own credit: the document
+                                    # before the click must be the one inventoried after it,
+                                    # and that document must hold an authenticated request.
+                                    tab_before = (
+                                        gate.document(page) if gate is not None else None
+                                    )
                                     visible_unique(selector).click(timeout=remaining_ms())
                                     page.wait_for_timeout(50)
                                     if page.url != url:
@@ -757,7 +988,16 @@ def browser_e2e_discover_tool(
                                         tab_forms, tab_data["unbound_fields"],
                                         tab_data["unbound_submit_selectors"],
                                     ))
-                                    if signature not in signatures:
+                                    tab_fresh = gate is None or _tab_document_credited(
+                                        gate, tab_before, gate.document(page),
+                                    )
+                                    if signature not in signatures and not tab_fresh:
+                                        signatures.add(signature)
+                                        page_data["unverified_tab_surface_count"] = (
+                                            page_data.get("unverified_tab_surface_count", 0)
+                                            + 1
+                                        )
+                                    elif signature not in signatures:
                                         signatures.add(signature)
                                         page_data["tab_surfaces"].append({
                                             "activation_selectors": [selector],
@@ -796,6 +1036,11 @@ def browser_e2e_discover_tool(
                             data.get("skipped_link_count", 0) or 0
                         )
                         page_data["blocked_get_count"] = load_blocked_gets
+                        if gate is not None:
+                            _stamp_session_page(
+                                page_data, gate, url, doc=doc, main_credit=main_credit,
+                                replaced=replaced,
+                            )
                         pages.append(page_data)
                         if load_blocked_gets:
                             # Rendered without some reads: revisit once they are approved.
@@ -810,6 +1055,10 @@ def browser_e2e_discover_tool(
                                 queue.append(link)
                                 queued.add(link)
                 finally:
+                    if gate is not None:
+                        # Resolve every route still in flight before teardown; the page is
+                        # never closed over a paused request (Chromium would release it).
+                        gate.abort_inflight(strict=False)
                     browser.close()
         except E2EPreparationError as exc:
             return ToolOutput(f"Browser E2E discovery failed at {exc.stage}", is_error=True)
@@ -818,6 +1067,12 @@ def browser_e2e_discover_tool(
                               is_error=True)
 
         remaining = sorted({url for url in queue if url not in visited} | blocked_pages)
+        if gate is not None:
+            return _session_discover_result(
+                gate, catalog, run_id, pages, visited, remaining, observed,
+                commit=lambda: _remember(lock, visited_by_run, pending_by_run, attempt_key,
+                                         visited, remaining),
+            )
         for page_data in pages:
             catalog.add_page(run_id, args["credential_id"], page_data, secrets=secrets)
         with lock:
@@ -851,6 +1106,134 @@ def browser_e2e_discover_tool(
             "truncated": bool(remaining) or any(page.get("element_cap_reached") for page in pages),
             "note": "Form action is a DOM lead, not a verified POST transport.",
         }))
+
+    return run, credential_ids
+
+
+def _remember(
+    lock: Lock, visited_by_run: dict[tuple[Any, ...], set[str]],
+    pending_by_run: dict[tuple[Any, ...], set[str]], key: tuple[Any, ...],
+    visited: set[str], remaining: list[str],
+) -> None:
+    with lock:
+        visited_by_run.setdefault(key, set()).update(visited)
+        pending_by_run[key] = set(remaining)
+
+
+def _stamp_session_page(
+    page_data: dict[str, Any], gate: SessionGate, url: str, *,
+    doc: DocToken | None, main_credit: int, replaced: bool,
+) -> None:
+    """Host-stamped provenance of one session page (design v5 §4.1)."""
+    if doc is None:
+        reason = "left_url"
+    elif main_credit < 1:
+        reason = "document_replaced" if replaced else "no_authenticated_request"
+    elif gate.lost_reason or not gate.check(url)[0]:
+        reason = "session_lost"
+    else:
+        reason = ""
+    page_data["authenticated"] = not reason
+    page_data["authenticated_request_count"] = main_credit if not reason else 0
+    if reason:
+        page_data["unauthenticated_reason"] = reason
+    # Tab surfaces were credited one by one at inventory time (`_tab_document_credited`);
+    # an unauthenticated page is not cataloged at all.
+
+
+def _tab_document_credited(
+    gate: SessionGate, before: DocToken | None, after: DocToken | None,
+) -> bool:
+    """A tab surface is authenticated only when the click did not replace the document
+    (same navigation generation before and after) and that very document holds credit.
+    Credit is never inherited from an earlier document or an earlier tab's document."""
+    return (
+        before is not None and after is not None
+        and before.generation == after.generation and before.page_url == after.page_url
+        and gate.credited(after) >= 1
+    )
+
+
+def _session_discover_result(
+    gate: SessionGate,
+    catalog: BrowserE2ECatalog,
+    run_id: str,
+    pages: list[dict[str, Any]],
+    visited: set[str],
+    remaining: list[str],
+    observed: dict[str, Any],
+    *,
+    commit: Callable[[], None],
+) -> dict[str, Any]:
+    """Catalog only authenticated pages of a presented session; the mapping is sealed by
+    `run_sealed` on its way out."""
+    secrets = gate.seal.values()
+    binding = gate.binding
+    unusable = "" if gate.presented else "session_not_presented"
+    refused = 0
+    if not unusable:
+        for page_data in pages:
+            if not page_data.get("authenticated"):
+                continue
+            refused += catalog.add_page(
+                run_id, binding.owner, page_data, secrets=secrets,
+                session={
+                    "auth_mode": "session", "account_id": binding.account_id,
+                    "session_ref": binding.session_ref,
+                    "authenticated_request_count": page_data["authenticated_request_count"],
+                    "discovered_by": SESSION_DISCOVER_TOOL,
+                },
+                seal=gate.seal,
+            )
+    commit()
+    public_pages = []
+    for page_data in pages:
+        public = _public_page(page_data, secrets)
+        public.setdefault("authenticated", False)
+        if not public["authenticated"]:
+            public.setdefault("unauthenticated_reason", "no_authenticated_request")
+        public_pages.append(public)
+    return {
+        "auth_mode": "session",
+        "account_id": binding.account_id,
+        "session_ref": binding.session_ref,
+        "pages": public_pages,
+        "visited_page_count": len(visited),
+        "pending_page_urls": [sanitize_url_metadata(url, secrets) for url in remaining[:50]],
+        "pending_count": len(remaining),
+        "candidate_count": catalog.list(
+            run_id, pending_only=False, offset=0, limit=1,
+        )["total_count"],
+        "blocked_get_count": observed.get("blocked_get_count", 0),
+        "redirects_blocked": observed["redirects_blocked"],
+        "skipped_side_effect_link_count": observed["skipped_side_effect_links"],
+        "session_lost": bool(gate.lost_reason),
+        "lost_reason": gate.lost_reason,
+        "session_unusable": unusable,
+        "catalog_refused_count": refused,
+        **gate.counters(),
+        "truncated": bool(remaining) or any(page.get("element_cap_reached") for page in pages),
+        "note": (
+            "Session discovery: a page is cataloged only when its own document made an "
+            "authenticated request that succeeded. Form action is a DOM lead, not a verified "
+            "POST transport; discovery output is never verdict evidence."
+        ),
+    }
+
+
+def browser_e2e_discover_tool(
+    policy: PolicyConfig,
+    guard: PolicyGuard,
+    store: TransactionStore,
+    credentials: Mapping[str, CredentialReference],
+    catalog: BrowserE2ECatalog,
+) -> ToolSpec:
+    """Crawl authenticated same-origin GET pages without sending action POSTs."""
+    run, credential_ids = _discover_runner(policy, guard, store, credentials, catalog)
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        out = run(args, context, gate=None)
+        return out if isinstance(out, ToolOutput) else ToolOutput(json.dumps(out))
 
     return ToolSpec(
         name="browser_e2e_discover",
@@ -888,4 +1271,71 @@ def browser_e2e_discover_tool(
         mutating=True,
         url_params=("url", "login_url", "login_page_url", "companion_status_url"),
         timeout_s=90,
+    )
+
+
+SESSION_DISCOVER_TOOL = "browser_e2e_session_discover"
+COMPANION_STATUS_URL_DESCRIPTION = (
+    "Optional loopback status endpoint (for example http://127.0.0.1:18443/status) that "
+    "the target page polls with a single ?nonce= query to unlock normal use. It must be "
+    "loopback, in policy scope, and free of query, fragment and userinfo; each GET or CORS "
+    "preflight to it needs an http_request GET approval. The host never sends the session "
+    "bearer or cookies to it."
+)
+AUTH_CONTEXT_ID_DESCRIPTION = (
+    "Non-secret opaque handle returned by browser_login / auth_context_handoff. It selects "
+    "a host-held verified account context and is re-bound to this run, origin and worker "
+    "profile on every use. It is not a token: never pass a token, cookie or password here. "
+    "Secrets are supplied only through value_env."
+)
+
+
+def browser_e2e_session_discover_tool(
+    policy: PolicyConfig,
+    guard: PolicyGuard,
+    store: TransactionStore,
+    catalog: BrowserE2ECatalog,
+    sessions: BrowserSessions,
+) -> ToolSpec:
+    """Session-mode sibling of browser_e2e_discover: no login, no POST, mutating=False."""
+    run, _credential_ids = _discover_runner(policy, guard, store, {}, catalog)
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        return sessions.run_sealed(
+            SESSION_DISCOVER_TOOL, context, args,
+            lambda gate: run(args, context, gate=gate),
+        )
+
+    return ToolSpec(
+        name=SESSION_DISCOVER_TOOL,
+        description=(
+            "Crawl bounded same-origin GET pages as an account that browser_login and "
+            "auth_context_handoff already verified, with no login and no POST. The host "
+            "injects the session per request; the page never holds the real credential. "
+            "Each page and redirect hop needs an http_request GET approval. A page is "
+            "cataloged only when its own document made an authenticated request that "
+            "succeeded; that shows the server accepted the session, not that the page "
+            "differs from an anonymous one. Output is a lead source, never verdict evidence. "
+            "auth_context_id: " + AUTH_CONTEXT_ID_DESCRIPTION
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "auth_context_id": {"type": "string"},
+                "url": {"type": "string"},
+                "seed_urls": {"type": "array", "items": {"type": "string"},
+                              "minItems": 0, "maxItems": 9},
+                "max_pages": {"type": "integer", "minimum": 1, "maximum": 30},
+                "companion_status_url": {
+                    "type": "string", "description": COMPANION_STATUS_URL_DESCRIPTION,
+                },
+            },
+            "required": ["auth_context_id", "url"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+        mutating=False,
+        url_params=("url", "companion_status_url"),
+        timeout_s=90,
+        resolve_arguments=sessions.preflight_for(SESSION_DISCOVER_TOOL),
     )

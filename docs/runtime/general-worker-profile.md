@@ -1,5 +1,5 @@
 # 범용 워커 프로필
-수정 일시: 2026-12-08 10:55 KST (UTC+09:00)
+수정 일시: 2026-12-09 15:58 KST (UTC+09:00)
 
 [`WorkerProfile.general()`](../../src/base_harness/app.py)은 반복 엔진이 검증한 `IntentTask` 하나를 내장 워커의 실행 설정으로 변환한다. 여기서 ‘범용’은 작업 종류에 관계없이 같은 설정 규칙을 쓴다는 뜻이다. 모든 도구를 기본 제공한다는 뜻은 아니다.
 
@@ -49,6 +49,10 @@ getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/a
 예를 들어 두 릴리스 노트의 변경표가 필요하면 플래너는 `profile_id: "document_comparison"`, `tools: []`로 위임한다. 여기서 `[]`는 **공용 도구를 요청하지 않는다**는 뜻이다. 비교 도구를 쓰려면 `max_tool_calls`를 1 이상 배정한다. 0이면 워커는 본문만으로 비교한다. 이전 문서가 없다면 도구가 파일을 찾는 것이 아니라 워커가 입력 부족을 보고한다.
 
 하네스는 실행 시작 시 프로필과 도구 정의 JSON을 함께 읽어 스냅샷을 고정한다. 플래너는 카드로 역할을 고르고, 하네스는 선택된 작업에만 전용 호출 스키마를 연결한다. 플래너나 일반 워커가 `text_` 이름을 공용 도구로 요청할 수는 없다. 운영자는 실행 시작 이벤트의 해시로 어떤 설정을 사용했는지 대조할 수 있다. 설정이 달라진 뒤에는 이전 해시가 붙은 계획을 다시 생성한다.
+
+### lineage 실행의 브라우저 E2E 세션 도구
+
+intent-lineage 실행에서만 하네스가 `browser_e2e_session_discover`·`browser_e2e_session_probe`를 등록하고 `browser_e2e_flow`에 `auth_context_id` 인자를 더한다. 프로필 JSON은 고치지 않는다. 하네스가 실행 시작 시 고정한 스냅샷에 오버레이를 덧붙여 `browser_e2e_discover`·`browser_e2e_probe`를 이미 허용한 **`bola_idor`·`general`에만** 형제 도구를 준다(`lineage_capabilities.SESSION_ELIGIBLE_PROFILES`). 오버레이가 붙으면 스냅샷 다이제스트가 바뀐다. 무제한(`allowed_tools` 없음) 프로필이 있거나 프록시·사용자 도구·스캔 선택·플래너 도구가 있으면 기능 전체가 꺼진다. 워커 실행마다 호스트가 `worker_run_id → profile_id`를 묶고, 세션 모드 호출은 이 바인딩이 적격 프로필일 때만 진행한다. 다른 프로필이 같은 스키마를 흉내 내도 "Session reuse is not available to this worker profile"을 받는다.
 
 ## 전용 텍스트 도구 추가와 출력 한도
 

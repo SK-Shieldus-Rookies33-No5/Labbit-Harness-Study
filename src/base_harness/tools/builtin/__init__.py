@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -44,9 +44,10 @@ from .common.browser_e2e_discover import (
     BrowserE2ECatalog,
     browser_e2e_catalog_tool,
     browser_e2e_discover_tool,
+    browser_e2e_session_discover_tool,
 )
 from .common.browser_e2e_flow import browser_e2e_flow_tool
-from .common.browser_e2e_probe import browser_e2e_probe_tool
+from .common.browser_e2e_probe import browser_e2e_probe_tool, browser_e2e_session_probe_tool
 from .common.browser_login import browser_login_tool
 from .common.discoveries import record_discovery_tool
 from .common.e2e_body import prepare_e2e_body_tool
@@ -110,6 +111,9 @@ from .xss.stored_generic import (
 from .xss.surface_map import xss_surface_map_tool
 from .xss.verdict import XssObservationStore, xss_verify_stored_tool
 from .xss.xss_context import xss_reflection_context_tool
+
+if TYPE_CHECKING:
+    from base_harness.tools.browser_session import BrowserSessions
 
 __all__ = [
     "blind_sqli_tools",
@@ -235,6 +239,7 @@ def default_tools(
     param_discover_authorize_for: Callable[[ToolSpec], OracleAuthorize] | None = None,
     param_discover_url_check: Callable[[str], bool] | None = None,
     param_discover_secrets: Callable[[], Sequence[str]] | None = None,
+    browser_e2e_sessions: "BrowserSessions | None" = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     if sqli_binding is not None and sqli_binding.store is not store:
@@ -280,6 +285,14 @@ def default_tools(
             ),
         ]
     browser_e2e_catalog = BrowserE2ECatalog()
+    # Iteration 17 (lineage only): reuse of a verified account context. None (every legacy
+    # and non-reuse run) registers exactly the tools and specs of the parent commit.
+    sessions = (
+        browser_e2e_sessions
+        if browser_e2e_sessions is not None and auth_store is not None
+        and browser_login_policy is not None and browser_e2e_guard is not None
+        else None
+    )
     return [
         *([normal_flow_tool] if normal_flow_tool is not None else []),
         *([preview_sender_tool] if preview_sender_tool is not None else []),
@@ -322,9 +335,19 @@ def default_tools(
             and login_credentials else []
         ),
         *(
+            [browser_e2e_session_discover_tool(
+                browser_login_policy, browser_e2e_guard, store, browser_e2e_catalog, sessions,
+            ), browser_e2e_session_probe_tool(
+                browser_login_policy, browser_e2e_guard, store, browser_e2e_catalog, sessions,
+            )]
+            if sessions is not None and browser_login_policy is not None
+            and browser_e2e_guard is not None else []
+        ),
+        *(
             [browser_e2e_flow_tool(
                 browser_login_policy, browser_e2e_guard, store, login_credentials,
                 browser_e2e_catalog,
+                **({"sessions": sessions} if sessions is not None else {}),
             )]
             if browser_login_policy is not None and browser_e2e_guard is not None
             and login_credentials else []

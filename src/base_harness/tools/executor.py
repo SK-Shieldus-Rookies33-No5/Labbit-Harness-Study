@@ -23,7 +23,60 @@ from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, To
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from jsonschema import ValidationError
+
     from base_harness.bola_read_gate import BolaReadGate
+    from base_harness.types import ToolSpec
+
+# Schema keywords a quiet error may name; anything else prints as "invalid".
+_QUIET_KEYWORDS = frozenset({
+    "type", "enum", "const", "pattern", "format", "minLength", "maxLength", "minimum",
+    "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems",
+    "uniqueItems", "minProperties", "maxProperties", "required", "additionalProperties",
+    "oneOf", "anyOf", "allOf", "not", "items", "prefixItems", "contains", "dependentRequired",
+    "propertyNames", "unevaluatedProperties", "if", "then", "else",
+})
+
+
+def _declared_property_names(schema: object) -> frozenset[str]:
+    """Every property name declared anywhere in a tool's parameter schema."""
+    names: set[str] = set()
+    stack = [schema]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            properties = node.get("properties")
+            if isinstance(properties, dict):
+                names.update(key for key in properties if isinstance(key, str))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return frozenset(names)
+
+
+def _quiet_schema_message(error: ValidationError, declared: frozenset[str]) -> str:
+    """`<path>: <keyword>` built from schema-side data only.
+
+    Never reads `error.message` or `error.context`, and prints no instance value and no
+    model-chosen key: a path component that is not a declared property name prints `?`.
+    """
+    path = ".".join(
+        str(part) if isinstance(part, int) or part in declared else "?"
+        for part in error.absolute_path
+    ) or "$"
+    keyword = error.validator if error.validator in _QUIET_KEYWORDS else "invalid"
+    if keyword == "additionalProperties":
+        return f"{path}: unexpected property"
+    if keyword == "required":
+        required = error.validator_value if isinstance(error.validator_value, list) else []
+        present = error.instance if isinstance(error.instance, dict) else {}
+        # Only declared names are printed; the instance is used for membership alone.
+        missing = [
+            name for name in required
+            if isinstance(name, str) and name in declared and name not in present
+        ]
+        return f"{path}: required" + (f" {','.join(missing)}" if missing else "")
+    return f"{path}: {keyword}"
 
 
 class DefaultToolExecutor:
@@ -35,6 +88,7 @@ class DefaultToolExecutor:
         bola_read_gate: BolaReadGate | None = None,
         extra_secrets: Callable[[], Sequence[str]] | None = None,
         http_request_url_check: Callable[[str], bool] | None = None,
+        quiet_schema_tools: frozenset[str] = frozenset(),
     ) -> None:
         self.catalog = catalog
         self.guard = guard
@@ -42,6 +96,9 @@ class DefaultToolExecutor:
         self.bola_read_gate = bola_read_gate
         self._extra_secrets = extra_secrets
         self._http_request_url_check = http_request_url_check
+        # Opt-in per tool name: schema errors that never quote an instance value or key.
+        # Empty (the default) keeps every message byte as before.
+        self._quiet_schema_tools = frozenset(quiet_schema_tools)
 
     def with_catalog(self, catalog: ToolCatalog) -> DefaultToolExecutor:
         return DefaultToolExecutor(
@@ -49,7 +106,17 @@ class DefaultToolExecutor:
             bola_read_gate=self.bola_read_gate,
             extra_secrets=self._extra_secrets,
             http_request_url_check=self._http_request_url_check,
+            quiet_schema_tools=self._quiet_schema_tools,
         )
+
+    def _schema_messages(self, spec: ToolSpec, errors: list[ValidationError]) -> list[str]:
+        if spec.name in self._quiet_schema_tools:
+            declared = _declared_property_names(spec.parameters)
+            return [_quiet_schema_message(error, declared) for error in errors]
+        return [
+            f"{'.'.join(map(str, error.absolute_path)) or '$'}: {error.message[:400]}"
+            for error in errors
+        ]
 
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         started = monotonic()
@@ -102,10 +169,7 @@ class DefaultToolExecutor:
             )
         errors = list(islice(Draft202012Validator(spec.parameters).iter_errors(call.arguments), 5))
         if errors:
-            messages = [
-                f"{'.'.join(map(str, error.absolute_path)) or '$'}: {error.message[:400]}"
-                for error in errors
-            ]
+            messages = self._schema_messages(spec, errors)
             return result(ToolStatus.INVALID_ARGS, "invalid arguments: " + "; ".join(messages))
         if call.name == "http_request" and self._http_request_url_check is not None:
             url = call.arguments.get("url", "")
@@ -135,10 +199,7 @@ class DefaultToolExecutor:
             # header patterns, bounds) before the guard sees it.
             errors = list(islice(Draft202012Validator(spec.parameters).iter_errors(arguments), 5))
             if errors:
-                messages = [
-                    f"{'.'.join(map(str, error.absolute_path)) or '$'}: {error.message[:400]}"
-                    for error in errors
-                ]
+                messages = self._schema_messages(spec, errors)
                 return result(
                     ToolStatus.INVALID_ARGS, "invalid resolved arguments: " + "; ".join(messages)
                 )

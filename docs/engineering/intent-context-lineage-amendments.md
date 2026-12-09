@@ -1,7 +1,7 @@
 # intent-context-lineage RFC 수정 기록
 
 작성 일시: 2026-12-09 03:01 KST (UTC+09:00)
-수정 일시: 2026-12-09 10:37 KST (UTC+09:00)
+수정 일시: 2026-12-09 18:36 KST (UTC+09:00)
 
 [RFC v6](intent-context-lineage-rfc-v6.md)을 구현한 뒤 반복(Iteration)마다 바뀐 절과 이유를 적는다. RFC 본문은 고치지 않고 여기서 덮어쓴다. 같은 절에 대해 이 문서와 RFC가 다르면 이 문서의 가장 최근 반복이 정본이다. 반복별 설계 메모와 감사 보고는 저장소 밖에 있다. 저장소 안에서는 각 반복의 커밋(메시지와 diff), [결함 원장](../reviews/defect-register.md)의 해당 항목, [프롬프트 변경 기록](../../prompts/CHANGELOG.md)으로 근거를 확인한다.
 
@@ -146,3 +146,108 @@ Iteration 2는 문장 프롬프트를 바꾸지 않았다. 플래너가 `finding
 - 지정 명령과 결과는 [결함 원장](../reviews/defect-register.md)의 12월 9일 Iteration 9 항목에 있다.
 - 실제 judge 제공자 호출과 `2cf46676` 재심사는 하지 않았다. Mythos 5.2 구현 리뷰 오프라인 패킷 재구성 결과 `error_disclosure_r11` 패킷에는 대상 거래 `GET /api/catalog/search` (`call_960e48b7`, 400)가 `missing_anchor` 없이 포함되지만(전체 `missing_anchor` 16→9건), 여전히 `target_mismatch` 2건이 남아 있어 `judge-policy-4` 하에서는 결정론적으로 `REVIEW`를 유지한다(이 실행에서 9A로 회복되는 `FAIL`은 0건).
 - `judge-policy-4`는 패킷 매니페스트에 들어가므로 같은 증거라도 패킷 다이제스트가 바뀐다. 프롬프트 문장이 바뀌지 않아 [프롬프트 변경 기록](../../prompts/CHANGELOG.md)은 고치지 않았다.
+
+## Iteration 17 — `91c5f50` + 미커밋 작업 트리(Mythos 5.2 Design v5, Astra 6.2 필수 수정 4건)
+
+기준은 `91c5f50`(Iteration 16 커밋)이다. Orca 작업 `task_25db27479594`의 구현이며 커밋하지 않았다. 설계 문서는 저장소 밖에 있다. **독립 구현 검토는 아직 없다.** 설계 승인만 받은 상태이므로 검토 완료로 표시하지 않는다.
+
+| 변경 | 내용 | 근거 |
+|---|---|---|
+| **RFC 비목표 개정: E2E 세 도구와 `builtin/__init__.py`(이름 붙은 예외)** | `tests/test_intent_lineage_integration.py`에 `PROTECTED_ITER17_EXCEPTIONS`(`browser_e2e_discover.py`, `browser_e2e_probe.py`, `browser_e2e_flow.py`, `tools/builtin/__init__.py`)를 더했다. 레거시 경로는 `gate is None` 분기로 그대로 두고, 플래그가 꺼진 실행의 도구 스펙·스키마 오류 바이트·카탈로그 바이트를 `91c5f50`의 `git archive` 사본과 대조한다(`tests/test_browser_e2e_session.py` T-L1·T-E2·T-L3) | 세션 재사용은 이 세 도구 안에서만 끼워 넣을 수 있다 |
+| 실행 게이트(`lineage_capabilities.py`) | lineage 모드이고 실효 프록시·사용자 도구·스캔 선택·플래너 도구가 없으며 `allowed_tools`가 없는(무제한) 프로필이 하나도 없을 때만 켠다. 적격 프로필은 닫힌 집합 `{bola_idor, general}`이고 스냅샷 오버레이는 덧붙이기만 하며 새 다이제스트를 만든다. 구성 뒤 `assert_session_boundary`가 형제 도구를 받는 프로필을 다시 검사한다 | 세션 도구가 적격 밖 워커에게 보이지 않게 한다(T-G1~G3) |
+| 세션 게이트(`tools/browser_session.py`) | `AuthContextStore.session_section`의 잠금 안에서 생존 검사와 승인 소비를 함께 한다. 페이지에는 가짜 토큰(sentinel)만 두고 호스트가 요청마다 실제 bearer·쿠키를 넣는다. `forward_without_redirect`는 수정하지 않고 감싼 route로 호출한다. 응답이 bearer를 되비추면 빈 502로 바꾼다. 출력은 `Seal.apply`가 바깥 try 안에서 가리고 검증하며(가드레일 1·2), 카탈로그 행은 삽입 전에 가리고 검증한다(가드레일 3) | 실제 자격 증명이 페이지·출력·카탈로그로 나가지 않게 한다 |
+| 조용한 스키마 오류(`executor.py`) | `quiet_schema_tools`에 든 도구만 선언된 이름·키워드만 내보낸다. 기본값은 빈 집합이다 | 가드레일 4(T-T8) |
+| `companion_status_url`(코디네이터 추가 요청 `msg_7e2adcd11ed6`) | 세션 모드 세 도구가 선택 인자로 받고 `url_params`에 넣어 가드가 범위를 검사한다. 요청은 수정하지 않은 `route_companion_status`가 처리하되 `SessionGate.companion`이 감싼 route로 `Authorization`·`Cookie`를 지우고 sentinel·비밀 형태가 든 URL·헤더는 보내지 않으며 응답의 `Set-Cookie`를 지운다 | 루프백 동반 프로세스가 앱 사용을 여는 SPA를 세션 재사용에서도 지원한다 |
+
+### 설계와 다른 점
+
+- `BrowserSessions`는 `default_tools` 안이 아니라 `app.py`에서 만들어 넘긴다(워커 바인딩이 같은 객체를 써야 한다).
+- 동시 요청 잠금은 bearer를 바꿔 넣는 요청에만 건다. 병렬 인증 XHR은 대기하지 않고 중단되어 `concurrent_aborted_count`로 남는다(Playwright 1.65.2가 `route.fetch` 중 핸들러를 다시 부른다, T-R9).
+- 페이지의 인증 판정은 주 인벤토리 직후에 읽는다. 탭 표면은 표면마다 그 문서의 실적을 따로 확인한다(R2 #5).
+- `browser_e2e_flow`의 세션 모드는 `login_credentials`가 있는 실행에서만 등록된다(레거시 스펙이 그 조건에서만 존재).
+- `catalog.get(owner=None)`은 모든 소유자를 찾는다. 조회 전용이다.
+
+### Astra 6.2 독립 구현 검토 1차(`REQUEST_CHANGES`) 반영 — R2
+
+검토 대상은 `91c5f50` 위의 미커밋 작업 트리다(검토 보고는 저장소 밖). 지적 8건(High 6, Medium 2)을 모두 반영했다. **반영 결과의 재검토는 아직 없다.**
+
+| 지적 | 내용 | 반영 |
+|---|---|---|
+| 1 (High) | 선별 창을 넘는 응답 꼬리가 선별 없이 렌더러로 나갔다 | `_AuthRoute.fulfill`이 본문 전체를 선별한 뒤에만 넘긴다. `_MAX_SCREEN_BODY`(8 MiB)를 넘는 본문은 빈 502로 보류한다 |
+| 2 (High) | 동반 요청이 브라우저 컨텍스트의 쿠키 저장소를 함께 썼다 | `_CompanionRoute.fetch`가 `host_companion_fetch`(요청마다 새 `httpx.Client`, 리다이렉트 없음, `trust_env=False`, 본문 64 KiB 상한)로 호스트에서 보낸다. `route_companion_status`·`forward_without_redirect`는 수정하지 않았다 |
+| 3 (High) | 마지막 생존 검사와 자격 증명 전송 사이에 브라우저 I/O가 있었다 | `_AuthRoute.fetch`는 쿠키 저장소 비우기를 생존 검사 앞으로 옮겼다. 검사와 `route.fetch` 사이에는 지역 헤더 조립만 남는다 |
+| 4 (High) | 동반 승인이 `SessionGate.authorize` 밖에서 소비됐다 | `_CompanionGuard`가 핸들러에 넘기는 가드를 감싸 모든 소비를 `authorize(..., companion=True)`(생존 검사와 소비를 한 저장소 구간에서)로 보낸다. `browser_permissions.py`는 수정하지 않았다 |
+| 5 (High) | 나중 탭 문서가 앞 문서의 인증 실적을 물려받았다 | 탭 표면마다 `_tab_document_credited`로 클릭 전후 같은 탐색 세대·같은 URL이고 그 문서 자체에 실적이 있어야 카탈로그에 넣는다. 아니면 `unverified_tab_surface_count`만 센다 |
+| 6 (High) | 카탈로그 봉인 뒤 원시 대상 URL을 덧붙였다 | `_observe`가 관찰을 반영한 행 초안 전체를 `seal_row`(가림+검증)로 봉인한 뒤 교체한다. 봉인에 실패하면 상태만 바꾸고 대상은 `[REDACTED]`로 남긴다 |
+| 7 (Medium) | 민감 폼 값(`value_env`·`sensitive`)이 세션 송신 검사에서 빠졌다 | probe·flow가 값을 입력하기 전에 `gate.add_sensitive`로 봉인과 송신 검사에 넣는다. URL·헤더·동반 요청에서는 항상 거부하고, 본문은 그 값을 제출하는 요청에서만 허용한다 |
+| 8 (Medium) | 세션 손실·보류된 대상 응답이 완료 증거로 기록됐다 | flow가 대상 전달 결과를 읽어 `session_lost`·`withheld`·`not_delivered`이면 `failed_stage: "session"`과 `target_response_state`를 담은 `indeterminate`로 끝낸다 |
+
+- **회귀 시험:** `tests/test_browser_session.py`의 `test_r2_1`~`test_r2_7`, `tests/test_browser_e2e_session_live.py`의 `test_r2_5`·`test_r2_7`·`test_r2_8`(실제 Chromium, 서버 요청 기록이 기대값).
+- **변이 확인:** 수정 전 소스는 미추적 파일이라 남아 있지 않다. 대신 지적마다 수정을 되돌리는 변이를 넣고 해당 시험만 돌렸다. 8건 모두 실패했고, 원래 파일로 되돌린 뒤 다시 통과했다.
+
+### Astra 6.2 독립 구현 검토 2차 반영 — R3
+
+검토 대상은 R2를 반영한 미커밋 작업 트리다(검토 보고는 저장소 밖, Orca `task_b65c1d79d82b`). 지적 5건(High 3, Medium 2)을 모두 반영했다. **반영 결과의 재검토는 아직 없다.**
+
+| 지적 | 내용 | 반영 |
+|---|---|---|
+| R3-1 (High) | 전송 여부를 게이트 공유 속성 `last_forward_sent`에 두어, 대상 POST가 `route.fetch`에서 기다리는 동안 재진입한 다른 라우트가 그 값을 지울 수 있었다 | 속성을 없앴다. `SessionGate.forward_dispatch`가 호출마다 `(outcome, sent)`를 돌려주고, `sent`는 그 호출의 `_AuthRoute.sent`에서 온다. `forward`는 문자열 결과만 돌려주는 기존 계약을 유지한다. flow는 `forward_dispatch`의 `sent`로 대상 전송을 판정한다 |
+| R3-2 (High) | 응답 선별(`sensitive=False`)과 본문 허용(`allow`)의 입력값 제외가 같은 문자열의 세션 자격 증명까지 선별 목록에서 뺐다 | `Seal`이 자격 증명(`add`)과 민감 입력값(`add_sensitive`)을 따로 보관한다. `_carries_secret`은 `seal.credential_values()`를 항상 선별하고, 제외는 입력값에만 적용한다 |
+| R3-3 (High) | 카탈로그 봉인이 예외를 던지면 행 상태가 정리되지 않았다 | `_observe`가 `seal_row` 예외를 잡아 행을 `unsealed`로 바꾼다. 대상은 `[REDACTED]`, `transport_verified: false`, `observation_refused: true`이고 `matches`는 ID 재실행을 거부한다. 봉인 거부(`None`)는 R2대로 상태 변경을 유지한다 |
+| R3-4 (Medium) | 대상 POST를 보낸 뒤 응답을 시간 초과로 잃으면 `failed_stage: "session"`·`not_delivered`로 분류될 수 있었다 | 전송 뒤 `route.fetch`·응답 읽기가 실패하면 게이트가 `response_lost`(sent=True)를 돌려준다. flow는 세션 손실이 없고 대상 결과가 없거나 `response_lost`일 때 시간 초과(`TimeoutError`·`deadline`)면 `failed_stage: "timeout"`, 그 밖에는 `"target_response"`로 쓰고 `target_response_state: "response_lost"`를 남긴다 |
+| R3-5 (Medium) | 4자 미만 민감 입력값은 송신 검사에서, 8자 미만은 봉인(출력·카탈로그 행)에서 빠졌다 | `add_sensitive`의 길이 하한(`_MIN_EGRESS_LENGTH`)을 없앴다. 명시적 민감 값은 길이와 관계없이 송신 검사와 봉인에 들어간다. 자격 증명의 8자 하한은 그대로다 |
+
+- **새 열거형 문자열(호환성 계약):** 카탈로그 상태 `unsealed`, 게이트 결과·flow `target_response_state`의 `response_lost`, flow `failed_stage`의 `timeout`·`target_response`.
+- **회귀 시험:** `tests/test_browser_session.py`의 `test_r3_1`~`test_r3_5`, `tests/test_browser_e2e_session_live.py`의 `test_r3_1`·`test_r3_2`·`test_r3_4`·`test_r3_5`(실제 Chromium, 서버 요청 기록이 기대값).
+- **변이 확인:** 작업 트리의 `src`를 임시 폴더에 복사해 지적별 수정을 되돌리고(공유 전송 플래그 복원, 입력값 제외·길이 하한 복원, 봉인 예외 재전파, `response_lost` 분류 제거) 같은 시험을 돌렸다. 단위 5개와 실제 Chromium 4개가 모두 실패했고, 수정한 소스에서는 통과했다.
+- **알려진 대가:** 짧은 민감 값은 우연히 같은 문자열이 든 URL·헤더를 거부하고, 출력의 문자열 잎(예: 해시 16진 문자열)을 가릴 수 있다. 보호를 줄이는 쪽이 아니라 과하게 거부·가리는 쪽으로 실패한다. 4자 미만 민감 값은 기존 E2E 판정(`_SHORT_VALUE_THRESHOLD`)이 대상 본문을 보류하므로 flow가 완료되지 않는다.
+
+### Astra 6.2 R3 변경분 검증(`REQUEST_CHANGES`) 반영 — R4
+
+검토 대상은 R3을 반영한 미커밋 작업 트리다(검토 보고는 저장소 밖, Orca `task_44f0491cb313`). 지적 6건(High 4, Medium 2)을 모두 반영했다. **반영 결과의 재검토는 아직 없다.**
+
+| 지적 | 내용 | 반영 |
+|---|---|---|
+| R4-1 (High) | 8자 미만 세션 쿠키 값이 봉인에서 조용히 빠졌다 | 하한을 없애는 대신 거부한다. `short_credential`이 비어 있지 않은 8자 미만 쿠키 값을 찾으면 preflight와 `_open`이 `SESSION_UNAVAILABLE`로 거부하고, 열린 뒤 그런 값이 나타나면 `credential_changed`로 세션을 잃는다. 짧은 값을 가리면 일반 텍스트까지 맞으므로 열지 않는 쪽을 택했다 |
+| R4-2 (High) | 송신·응답 선별(`contains_secret_form`)이 기존 출력 가림기(`expand_literal_secrets`)와 달리 대문자 본문 옆 소문자 16진 퍼센트 인코딩(`%c3%a9`) 등을 몰랐다 | `value_forms`가 두 함수의 형태를 합치고 `carries_value_form`이 이를 쓴다. 송신 선별, 응답 선별, 가림, 검증이 같은 형태 집합을 본다 |
+| R4-3 (High) | 가림이 사상의 키까지 바꿔 민감 값 `did`가 `candidate_id` 키를 바꾸고 다음 목록 조회가 `KeyError`로 끝났다 | 키는 다시 쓰지 않는다. 키에 값이 남으면 `verify_tree`가 거부한다(출력은 보류, 행은 거절). 키 검사에는 자격 증명과 8자 이상 민감 값만 쓴다. `seal_row`는 키 집합이나 구조 필드(`candidate_id`·`status`·`kind` 등) 값이 바뀌면 행을 거절한다 |
+| R4-4 (High) | flow가 대상 POST 전송을 `forward` 호출 전에 기록해 전송 전 예외도 전송으로 보고했다 | `forward_dispatch(..., on_dispatch=)`가 그 호출 자신의 요청을 `route.fetch`에 넘기기 직전(모든 선별과 생존 검사 뒤)에만 콜백을 부른다. 로그인 모드는 `_DispatchProbe`가 같은 시점에 기록한다. 중간 POST도 같은 방식이다 |
+| R4-5 (Medium) | `_AuthRoute.fulfill`이 렌더러 전달 전에 `finished`를 세워, 전달이 실패하면 `response_lost`가 아니라 예외가 됐고 flow는 예외 클래스 이름을 단계로 썼다 | `finished`는 `route.fulfill`이 성공한 뒤에만 선다. flow는 `response_lost`이면 시간 초과는 `timeout`, 그 밖은 `target_response`로 정규화한다 |
+| R4-6 (Medium) | 삽입 봉인 예외가 탐색 전체를 끝냈다 | `add_page`가 그 행만 거절하고 나머지 행을 넣는다 |
+
+- **회귀 시험:** `tests/test_browser_session.py`의 `test_r4_1`~`test_r4_6`, `tests/test_browser_e2e_session_live.py`의 `test_r4_4`·`test_r4_5`(두 경우, 실제 Chromium). 기존 `test_m1`(키도 가린다)과 `test_g1`(구조 출력은 `verify`)은 새 계약에 맞게 고쳤다.
+- **변이 확인:** `src` 사본에서 지적별 수정을 되돌리고 새 시험 9개를 돌렸다. 7개가 실패했다. 단위 `test_r4_4`는 새 `on_dispatch` 계약 시험이라 flow 되돌림과 무관하고(flow 쪽은 실제 Chromium `test_r4_4`가 실패), 실제 Chromium `test_r4_5[False]`는 시간 초과 대조 사례다.
+- **새로 관찰한 것(미수정):** 라우트 핸들러 안에서 페이지가 닫히면 Chromium이 같은 POST를 라우트 없이 직접 보낼 수 있다(`test_r4_5[True]` 6회 중 2회). 그 사본은 sentinel만 싣고 실제 bearer·쿠키는 없지만, 승인 1회에 서버 쓰기 시도가 2건이 될 수 있다.
+
+### Astra 6.2 R4 검토(`REQUEST_CHANGES`) 반영 — R5
+
+검토 대상은 R4를 반영한 미커밋 작업 트리다(검토 보고는 저장소 밖, Orca `task_a2b558e5261e`). 남은 지적 3건(High 1, Medium 2)을 모두 반영했다. **반영 결과의 재검토는 아직 없다.**
+
+| 지적 | 내용 | 반영 |
+|---|---|---|
+| R5-1 (High) | 대상 POST가 가로채기에 멈춘 채 페이지가 닫히면 Chromium이 그 요청을 라우트 없이 다시 보냈다(R4에서 관찰, 6회 중 2회) | 원인은 Chromium이 닫히는 페이지의 멈춘 요청을 풀어 주는 동작이다(`_inner_continue` 대체 경로가 아님을 계측으로 확인). 게이트는 처리 중인 라우트를 `_open_routes`로 추적한다. `abort_inflight`는 그 라우트를 모두 중단하고, `close_page`는 중단한 뒤에만 페이지를 닫는다. 전송 전 예외는 라우트를 중단한 뒤 다시 던지고, 세션 모드 라우트 핸들러는 `guard_route`로 감싸 예외 시 라우트를 중단한다. flow·discover·probe의 정리 단계는 `browser.close()` 전에 `abort_inflight`만 부르고 페이지를 따로 닫지 않는다 |
+| R5-2 (Medium) | Playwright 1.65.2의 `route.fulfill`은 페이지가 닫히거나 충돌한 뒤에도 정상 반환해 전달로 기록됐다 | 게이트가 페이지 `close`·`crash` 이벤트와 `page.is_closed()`를 본다(`renderer_gone`). `fulfill`이 돌아온 뒤 페이지가 살아 있을 때만 `finished`를 세우고, 아니면 `response_lost`로 끝나 flow가 `failed_stage: "target_response"`를 쓴다 |
+| R5-3 (Medium) | `seal_row`가 바뀐 `account_id` 출처를 받아들였고, `verify_tree`의 키 검사가 짧은 민감 값을 건너뛰었다 | `_open`이 `seal.bind_provenance(auth_mode, account_id, session_ref)`를 묶고, 그와 다른 값을 가진 행은 `seal_row`가 거절한다. `account_id`는 구조 필드에도 넣었다. `add_page`는 출처의 `account_id`가 소유자 계정과 다르면 페이지의 행을 모두 거절한다. 키 검사는 모든 값을 본다. 8자 미만 값은 영숫자 연속 안이 아닌 구분된 토큰으로 나타날 때 거부한다(`pin_4821`·`did`는 거부, `candidate_id`는 통과) |
+
+- **회귀 시험:** `tests/test_browser_session.py`의 `test_r5_1` 2개, `test_r5_2`(close·crash), `test_r5_3` 2개, `tests/test_browser_e2e_session_live.py`의 `test_r4_5_r5_1_2`(실제 Chromium, 네 경우 × 5회). 서버가 관찰한 POST는 전체가 정확히 1건이어야 한다(2건은 허용하지 않음). 기존 `test_t6`는 소유자와 다른 계정의 출처를 쓰고 있어 소유자 계정으로 고쳤다.
+- **변이 확인:** `src` 사본에서 R5 수정을 되돌리고 돌렸다. 단위 5개 모두와 실제 Chromium 20개 중 15개가 실패했다. 통과한 5개는 페이지를 닫지 않는 `fulfill_error` 대조 사례다.
+- **검증 중 발견한 회귀:** 처음 구현은 정리 단계에서 `page.close()`를 불렀다. 그러자 전송 전 예외로 멈춘 채 남은 라우트가 풀려 `test_r4_4`가 POST 1건을 관찰했다. 그래서 위의 라우트 중단 규칙을 넣고, 정리 단계에서 페이지를 닫는 호출은 뺐다.
+- **남은 위험:** 사이트가 스스로 `window.close()`를 부르는 경우와, 게이트 밖(로그인 모드) 핸들러가 남긴 라우트는 이번 수정이 다루지 않는다. 렌더러 충돌은 시험한 범위(CDP `Page.crash`)에서 다시 보내지 않았다.
+
+### Astra 6.2 R5 검토 반영 — R6
+
+R5 검토(저장소 밖 보고, Orca `task_7123d44d6a3c`)는 140개 통과와 실제 Chromium POST 1건 시험 20/20을 확인하고 2건을 남겼다. 모두 반영했다. **반영 결과의 재검토는 아직 없다.**
+
+| 지적 | 내용 | 반영 |
+|---|---|---|
+| R6-1 (High) | `abort_inflight`가 `route.abort()` 실패를 삼키고 `close_page`가 멈춘 라우트 위로 페이지를 닫았다 | `_open_routes`가 라우트와 `_AuthRoute`를 함께 보관하고, `resolved`(fulfil 또는 abort를 브라우저가 받음)인 라우트는 건너뛴다. 중단에 실패한 라우트가 하나라도 있으면 나머지를 모두 시도한 뒤 `RouteUnresolved`를 던지고, `close_page`는 페이지를 닫지 않는다. 정리 단계는 `abort_inflight(strict=False)` 뒤 `browser.close()`를 부른다(브라우저 종료는 멈춘 요청을 풀지 않는다. 푸는 것은 페이지 닫기다) |
+| R6-2 (Medium) | 묶인 출처 필드가 행에 없으면 받아들여 `session_ref` 없는 행이 저장될 수 있었다 | 출처가 묶이면 `seal_row`는 묶인 필드(`auth_mode`·`account_id`·`session_ref`)가 모두 같은 값으로 있어야 받는다. `add_page`는 출처에 비어 있지 않은 `session_ref`와 소유자 계정의 `account_id`가 없으면 페이지의 행을 모두 거절한다 |
+
+- **회귀 시험:** `tests/test_browser_session.py`의 `test_r6_1`·`test_r6_2`. `test_r3_5`의 직접 `seal_row` 호출은 게이트의 출처를 싣도록 고쳤다.
+- **변이 확인:** `src` 사본에서 두 수정을 되돌리면 두 시험이 모두 실패한다.
+- **R7(R6 검토 반영, Orca `task_e0a618f2f8fb`):** `_forward`의 `finally`가 해결되지 않은 라우트까지 등록에서 지워, 핸들러가 돌아간 뒤의 `close_page`가 멈춘 라우트 위로 페이지를 닫을 수 있었다. 이제 브라우저가 해결을 확인한 라우트(`fulfill` 반환 또는 `_AuthRoute.try_abort` 성공)만 지운다. `fulfill`과 `abort`가 모두 실패한 라우트는 등록에 남아 `close_page`가 `RouteUnresolved`를 던진다. `test_r6_1`에 이 경우와 짝(`abort` 성공 시 등록 해제 후 페이지 닫힘)을 더했다. 수정을 되돌린 사본에서는 이 시험이 실패한다.
+
+### 검증하지 않은 것
+
+- 실제 제공자 모델과 실제 대상 앱. 검증은 스크립트 모델과 로컬 루프백 서버, 실제 Chromium(Playwright 1.65.2, chromium-1255)까지다.
+- R2~R7 반영의 독립 재검토. 명령과 결과는 [결함 원장](../reviews/defect-register.md)의 12월 9일 Iteration 17 항목에 있다.

@@ -10,7 +10,8 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -139,6 +140,41 @@ class _ReviewedInventory:
 
 def _origin(url: str) -> str:
     return canonical_http_origin(url)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCookie:
+    """One store cookie. Identity is `(name, domain, path)`; a name alone is never a key."""
+
+    name: str
+    domain: str
+    domain_specified: bool
+    path: str
+    secure: bool
+    value: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSnapshot:
+    """One consistent read of a reusable browser-login context (browser session reuse).
+
+    `active` is False for anything that is not a live, published, run-bound account context;
+    every other field is then empty.
+    """
+
+    active: bool
+    origin: str = ""
+    account_id: str = ""
+    principal_id: str = ""
+    storage_key: str = ""
+    token_field: str = ""
+    spa_user_id: str = ""
+    bearer: str = field(default="", repr=False)
+    cookies: tuple[SessionCookie, ...] = field(default=(), repr=False)
+
+
+_INACTIVE_SESSION = SessionSnapshot(active=False)
+_MAX_SESSION_CONTEXT_ID = 128
 
 
 class AuthContextStore:
@@ -486,6 +522,69 @@ class AuthContextStore:
                 context_id, context.spa_storage_key,
                 context.spa_token_field, context.spa_user_id,
             )
+
+    @contextmanager
+    def session_section(
+        self, context_id: object, *, run_id: str,
+    ) -> Iterator[SessionSnapshot]:
+        """Yield a session snapshot while holding the store lock.
+
+        Nothing can revoke, re-login or change cookies until the block exits, so a check and
+        a spend made inside one section are atomic with respect to the store. The block must
+        not do network or browser I/O. Read-only: no flag, counter or cookie is changed.
+        """
+        with self._lock:
+            yield self._session_snapshot_locked(context_id, run_id)
+
+    def session_snapshot(self, context_id: object, *, run_id: str) -> SessionSnapshot:
+        """One consistent view for browser session reuse. Never raises, never mutates."""
+        with self.session_section(context_id, run_id=run_id) as snapshot:
+            return snapshot
+
+    def _session_snapshot_locked(self, context_id: object, run_id: str) -> SessionSnapshot:
+        try:
+            if (
+                not isinstance(context_id, str) or not context_id
+                or len(context_id) > _MAX_SESSION_CONTEXT_ID
+                or not isinstance(run_id, str) or not run_id
+            ):
+                return _INACTIVE_SESSION
+            context = self._contexts.get(context_id)
+            if (
+                context is None or context.invalidated or context.run_id != run_id
+                or context.operator_static or context.xss_cookie_session
+                or not context.account_id
+                or self._account_contexts.get((run_id, context.origin, context.account_id))
+                != context_id
+                or not context.observed_principal_id
+                or context.verified_until <= time.monotonic()
+                or not context.spa_storage_key or not context.spa_token_field
+                or not context.spa_user_id
+                or context.spa_user_id != context.observed_principal_id
+                or len(context.headers) != 1
+            ):
+                return _INACTIVE_SESSION
+            ((name, bearer),) = context.headers.items()
+            if name.lower() != "authorization" or not isinstance(bearer, str):
+                return _INACTIVE_SESSION
+            cookies = tuple(
+                SessionCookie(
+                    name=cookie.name, domain=cookie.domain or "",
+                    domain_specified=bool(cookie.domain_specified),
+                    path=cookie.path or "/", secure=bool(cookie.secure),
+                    value=cookie.value or "",
+                )
+                for cookie in context.cookies.jar
+                if not cookie.is_expired()
+            )
+            return SessionSnapshot(
+                active=True, origin=context.origin, account_id=context.account_id,
+                principal_id=context.observed_principal_id,
+                storage_key=context.spa_storage_key, token_field=context.spa_token_field,
+                spa_user_id=context.spa_user_id, bearer=bearer, cookies=cookies,
+            )
+        except Exception:
+            return _INACTIVE_SESSION
 
     def verified_accounts(self, run_id: str, origin: str) -> tuple[str, ...]:
         """Return account aliases with fresh, separately published contexts.

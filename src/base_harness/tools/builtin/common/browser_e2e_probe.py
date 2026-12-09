@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urldefrag, urlsplit
 
 from base_harness.config import CredentialReference, PolicyConfig
@@ -14,7 +14,15 @@ from base_harness.protocols import PolicyGuard
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
-from .browser_e2e_discover import BrowserE2ECatalog
+if TYPE_CHECKING:
+    from base_harness.tools.browser_session import BrowserSessions, SessionGate
+
+from .browser_e2e_discover import (
+    AUTH_CONTEXT_ID_DESCRIPTION,
+    COMPANION_STATUS_URL_DESCRIPTION,
+    BrowserE2ECatalog,
+    credential_owner,
+)
 from .browser_permissions import (
     contains_secret_form,
     forward_without_redirect,
@@ -48,68 +56,109 @@ from .e2e_verdict import (
 )
 
 
-def browser_e2e_probe_tool(
+def _probe_runner(
     policy: PolicyConfig,
     guard: PolicyGuard,
     store: TransactionStore,
     credentials: Mapping[str, CredentialReference],
     catalog: BrowserE2ECatalog,
-) -> ToolSpec:
+) -> tuple[Callable[..., ToolOutput], tuple[str, ...]]:
+    """One probe body for both modes; `gate=None` runs the login-mode statements unchanged."""
     credential_map, credential_ids = snapshot_login_credentials(credentials)
 
-    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+    def run(
+        args: dict[str, Any], context: ToolContext, *, gate: SessionGate | None = None,
+    ) -> ToolOutput:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
             return ToolOutput("Browser E2E probe requires Playwright", is_error=True)
-        try:
-            origin = _origin(args["login_page_url"])
-            parts = urlsplit(args["login_page_url"])
-            if parts.scheme != "https" and parts.hostname not in {
-                "127.0.0.1", "localhost", "::1",
-            }:
-                raise E2EPreparationError("scope", "HTTPS or loopback required")
-            if args["url"] != args["login_url"]:
-                raise E2EPreparationError("scope", "approval URL must be login URL")
-            run_id = store.cookie_run_id(context.run_id)
-            candidate = catalog.get(run_id, args["candidate_id"])
-            if not candidate or candidate["credential_id"] != args["credential_id"]:
-                raise E2EPreparationError("candidate", "candidate not found for account")
-            urls = [args["login_page_url"], args["login_url"], candidate["page_url"]]
-            urls.extend(args.get("resource_urls", []))
-            # Allowlist entries are query-free paths; a listed resource may still load
-            # with a query (cache busting), as in browser_e2e_flow. Each GET is guarded.
-            if any(
-                _origin(url) != origin or urlsplit(url).query or urlsplit(url).fragment
-                or policy.url_scope_error("url", url) is not None
-                for url in urls
-            ) or not valid_companion_status_url(
-                args.get("companion_status_url", ""), policy,
-            ):
-                raise E2EPreparationError("scope", "URL outside exact origin/scope")
-            resolved = resolve_login_credentials(
-                {"credential_id": args["credential_id"]}, credential_map,
-                login_url=args["login_url"], page_url=args["login_page_url"],
-            )
-            candidate_fields = {item["selector"] for item in candidate["fields"]}
-            if any(field["selector"] not in candidate_fields for field in args["fields"]):
-                raise E2EPreparationError("candidate", "field not in discovered candidate")
-        except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
-            return ToolOutput(f"Browser E2E probe rejected: {type(exc).__name__}",
-                              is_error=True)
+        if gate is not None:
+            try:
+                origin = gate.binding.origin
+                run_id = gate.binding.run_id
+                owner = gate.binding.owner
+                candidate = catalog.get(run_id, args["candidate_id"], owner)
+                if not candidate:
+                    raise E2EPreparationError("candidate", "candidate not found for account")
+                if args["url"] != candidate["page_url"]:
+                    raise E2EPreparationError("candidate", "url must equal the candidate page")
+                urls = [candidate["page_url"], *args.get("resource_urls", [])]
+                if any(
+                    _origin(url) != origin or urlsplit(url).query or urlsplit(url).fragment
+                    or policy.url_scope_error("url", url) is not None
+                    for url in urls
+                ) or not valid_companion_status_url(
+                    args.get("companion_status_url", ""), policy,
+                ):
+                    raise E2EPreparationError("scope", "URL outside exact origin/scope")
+                candidate_fields = {item["selector"] for item in candidate["fields"]}
+                if any(field["selector"] not in candidate_fields for field in args["fields"]):
+                    raise E2EPreparationError("candidate", "field not in discovered candidate")
+            except (E2EPreparationError, TypeError, ValueError) as exc:
+                return ToolOutput(f"Browser E2E probe rejected: {type(exc).__name__}",
+                                  is_error=True)
+        else:
+            try:
+                origin = _origin(args["login_page_url"])
+                parts = urlsplit(args["login_page_url"])
+                if parts.scheme != "https" and parts.hostname not in {
+                    "127.0.0.1", "localhost", "::1",
+                }:
+                    raise E2EPreparationError("scope", "HTTPS or loopback required")
+                if args["url"] != args["login_url"]:
+                    raise E2EPreparationError("scope", "approval URL must be login URL")
+                run_id = store.cookie_run_id(context.run_id)
+                owner = credential_owner(args["credential_id"])
+                candidate = catalog.get(run_id, args["candidate_id"], owner)
+                if not candidate or candidate["credential_id"] != args["credential_id"]:
+                    raise E2EPreparationError("candidate", "candidate not found for account")
+                urls = [args["login_page_url"], args["login_url"], candidate["page_url"]]
+                urls.extend(args.get("resource_urls", []))
+                # Allowlist entries are query-free paths; a listed resource may still load
+                # with a query (cache busting), as in browser_e2e_flow. Each GET is guarded.
+                if any(
+                    _origin(url) != origin or urlsplit(url).query or urlsplit(url).fragment
+                    or policy.url_scope_error("url", url) is not None
+                    for url in urls
+                ) or not valid_companion_status_url(
+                    args.get("companion_status_url", ""), policy,
+                ):
+                    raise E2EPreparationError("scope", "URL outside exact origin/scope")
+                resolved = resolve_login_credentials(
+                    {"credential_id": args["credential_id"]}, credential_map,
+                    login_url=args["login_url"], page_url=args["login_page_url"],
+                )
+                candidate_fields = {item["selector"] for item in candidate["fields"]}
+                if any(field["selector"] not in candidate_fields for field in args["fields"]):
+                    raise E2EPreparationError("candidate", "field not in discovered candidate")
+            except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
+                return ToolOutput(f"Browser E2E probe rejected: {type(exc).__name__}",
+                                  is_error=True)
 
-        store.register_run_secrets(context.run_id, resolved.password)
-        allowed_gets = {urldefrag(args["login_page_url"]).url,
-                        urldefrag(candidate["page_url"]).url,
-                        *args.get("resource_urls", [])}
-        observed: dict[str, Any] = {"phase": "login", "login_posts": 0, "requests": 0,
-                                    "action_posts": [], "redirects_blocked": 0}
+        if gate is None:
+            store.register_run_secrets(context.run_id, resolved.password)
+            allowed_gets = {urldefrag(args["login_page_url"]).url,
+                            urldefrag(candidate["page_url"]).url,
+                            *args.get("resource_urls", [])}
+        else:
+            allowed_gets = {urldefrag(candidate["page_url"]).url, *args.get("resource_urls", [])}
+        observed: dict[str, Any] = {
+            "phase": "login" if gate is None else "action_preparing", "login_posts": 0,
+            "requests": 0, "action_posts": [], "redirects_blocked": 0,
+        }
         field_inputs: list[FieldInput] = []
         ignored: set[str] = set()
         # Finish (and close the browser) before the executor's own timeout fires.
         budget_s = min(context.timeout_s or 90, 90)
         deadline = time.monotonic() + max(1.0, budget_s - 2)
-        secrets = [resolved.password]
+        secrets = [resolved.password] if gate is None else list(gate.seal.values())
+        spend: Callable[[str, Callable[[], bool]], bool] = (
+            gate.authorize if gate is not None else (lambda _url, check: check())
+        )
+        forward: Callable[[Any, Callable[[str], bool]], str] = (
+            gate.forward if gate is not None else forward_without_redirect
+        )
 
         def remaining_ms() -> int:
             remaining = int((deadline - time.monotonic()) * 1000)
@@ -131,16 +180,30 @@ def browser_e2e_probe_tool(
             return in_scope(url) and bare in allowed_gets
 
         def read_allowed(url: str) -> bool:
-            decision = guard_check(
+            allowed = spend(url, lambda: guard_check(
                 guard, read_request_spec(), {"method": "GET", "url": url}, context.run_id,
-            )
-            if not decision.allowed:
+            ).allowed)
+            if not allowed and (gate is None or not gate.lost_reason):
                 observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
-            return decision.allowed
+            return allowed
 
         def redirect_hop_allowed(url: str) -> bool:
             observed["requests"] += 1
             return observed["requests"] <= 100 and listed_get(url) and read_allowed(url)
+
+        def _companion(route: Any) -> bool:
+            def handle(candidate: Any) -> bool:
+                return route_companion_status(
+                    candidate, args.get("companion_status_url", ""), policy, guard,
+                    context.run_id,
+                )
+            if gate is not None:
+                # Session mode: the grant is spent through `gate.authorize`, the request is
+                # sent host-side with no cookie jar.
+                return gate.companion(
+                    route, args.get("companion_status_url", ""), policy, guard, context.run_id,
+                )
+            return handle(route)
 
         def route_request(route: Any) -> None:
             request = route.request
@@ -149,21 +212,18 @@ def browser_e2e_probe_tool(
             if observed["requests"] > 100:
                 route.abort()
                 return
-            if route_companion_status(
-                route, args.get("companion_status_url", ""), policy, guard,
-                context.run_id,
-            ):
+            if _companion(route):
                 return
             scoped = in_scope(url)
             if not scoped:
                 route.abort()
             elif method == "GET" and listed_get(url):
                 if read_allowed(url):
-                    if forward_without_redirect(route, redirect_hop_allowed) != "delivered":
+                    if forward(route, redirect_hop_allowed) == "redirect_blocked":
                         observed["redirects_blocked"] += 1
                 else:
                     route.abort()
-            elif method == "POST" and url == args["login_url"]:
+            elif gate is None and method == "POST" and url == args["login_url"]:
                 observed["login_posts"] += 1
                 if observed["phase"] == "login" and observed["login_posts"] == 1:
                     if forward_without_redirect(route, lambda _url: False) != "delivered":
@@ -195,24 +255,29 @@ def browser_e2e_probe_tool(
                 try:
                     browser_context = browser.new_context(service_workers="block")
                     grant_scoped_loopback_access(browser_context, policy, origin)
-                    browser_context.route("**/*", route_request)
+                    browser_context.route(
+                        "**/*", route_request if gate is None else gate.guard_route(route_request),
+                    )
                     if not hasattr(browser_context, "route_web_socket"):
                         raise E2EPreparationError("browser", "WebSocket routing required")
                     browser_context.route_web_socket("**/*", lambda socket: socket.close())
                     page = browser_context.new_page()
-                    page.on(
-                        "response",
-                        lambda response: observed.update({
-                            "login_response_status": response.status,
-                            "login_response_method": response.request.method,
-                        }) if response.url == args["login_url"] else None,
-                    )
-                    page.on(
-                        "requestfailed",
-                        lambda request: observed.__setitem__(
-                            "login_request_failed", True,
-                        ) if request.url == args["login_url"] else None,
-                    )
+                    if gate is not None:
+                        gate.install(browser_context, page)
+                    else:
+                        page.on(
+                            "response",
+                            lambda response: observed.update({
+                                "login_response_status": response.status,
+                                "login_response_method": response.request.method,
+                            }) if response.url == args["login_url"] else None,
+                        )
+                        page.on(
+                            "requestfailed",
+                            lambda request: observed.__setitem__(
+                                "login_request_failed", True,
+                            ) if request.url == args["login_url"] else None,
+                        )
 
                     def visible_unique(selector: str) -> Any:
                         control = page.locator(selector)
@@ -221,33 +286,36 @@ def browser_e2e_probe_tool(
                             raise E2EPreparationError("selector", "selector is not unique")
                         return control
 
-                    observed["step"] = "login_page"
-                    page.goto(args["login_page_url"], wait_until="domcontentloaded",
-                              timeout=remaining_ms())
-                    for selector in args.get("login_activations", []):
-                        visible_unique(selector).click(timeout=remaining_ms())
-                    user = visible_unique(args["user_selector"])
-                    password = visible_unique(args["password_selector"])
-                    submit = visible_unique(args["login_submit_selector"])
-                    if not is_password_input_handle(password):
-                        raise E2EPreparationError("login", "password field is not type=password")
-                    user.fill(resolved.user_id, timeout=remaining_ms())
-                    password.fill(resolved.password, timeout=remaining_ms())
-                    observed["step"] = "login_submit"
-                    with page.expect_response(
-                        lambda response: response.url == args["login_url"]
-                        and response.request.method == "POST", timeout=remaining_ms(),
-                    ) as pending_login:
-                        submit.click(timeout=remaining_ms())
-                    if observed["login_posts"] != 1 or not (
-                        200 <= pending_login.value.status < 300
-                    ):
-                        raise E2EPreparationError("login", "login did not succeed")
-                    observed["step"] = "login_success_marker"
-                    if args.get("login_success_selector"):
-                        visible_unique(args["login_success_selector"])
-                    else:
-                        page.wait_for_load_state("networkidle", timeout=remaining_ms())
+                    if gate is None:
+                        observed["step"] = "login_page"
+                        page.goto(args["login_page_url"], wait_until="domcontentloaded",
+                                  timeout=remaining_ms())
+                        for selector in args.get("login_activations", []):
+                            visible_unique(selector).click(timeout=remaining_ms())
+                        user = visible_unique(args["user_selector"])
+                        password = visible_unique(args["password_selector"])
+                        submit = visible_unique(args["login_submit_selector"])
+                        if not is_password_input_handle(password):
+                            raise E2EPreparationError(
+                                "login", "password field is not type=password",
+                            )
+                        user.fill(resolved.user_id, timeout=remaining_ms())
+                        password.fill(resolved.password, timeout=remaining_ms())
+                        observed["step"] = "login_submit"
+                        with page.expect_response(
+                            lambda response: response.url == args["login_url"]
+                            and response.request.method == "POST", timeout=remaining_ms(),
+                        ) as pending_login:
+                            submit.click(timeout=remaining_ms())
+                        if observed["login_posts"] != 1 or not (
+                            200 <= pending_login.value.status < 300
+                        ):
+                            raise E2EPreparationError("login", "login did not succeed")
+                        observed["step"] = "login_success_marker"
+                        if args.get("login_success_selector"):
+                            visible_unique(args["login_success_selector"])
+                        else:
+                            page.wait_for_load_state("networkidle", timeout=remaining_ms())
                     observed["phase"] = "action_preparing"
                     observed["step"] = "action_page"
                     page.goto(candidate["page_url"], wait_until="domcontentloaded",
@@ -266,6 +334,10 @@ def browser_e2e_probe_tool(
                         if sensitive:
                             store.register_run_secrets(context.run_id, value)
                             secrets.append(value)
+                            if gate is not None:
+                                # Before the renderer holds it: no later URL, header or
+                                # companion request may carry it, and no output either.
+                                gate.add_sensitive(value)
                         dom_name, dom_id = read_locator_dom_attrs(page, field["selector"])
                         field_inputs.append(FieldInput(
                             selector=field["selector"], value=value, sensitive=sensitive,
@@ -280,12 +352,16 @@ def browser_e2e_probe_tool(
                     submit_selector = candidate["submit_selectors"][0]
                     with page.expect_request(
                         lambda request: request.method == "POST"
-                        and request.url != args["login_url"], timeout=remaining_ms(),
+                        and request.url != args.get("login_url"), timeout=remaining_ms(),
                     ):
                         visible_unique(submit_selector).click(timeout=remaining_ms())
                     # Settle window: collect every POST the click produced, not the first.
                     page.wait_for_timeout(min(800, max(0, remaining_ms() - 1000)))
                 finally:
+                    if gate is not None:
+                        # Resolve every route still in flight before teardown; the page is
+                        # never closed over a paused request (Chromium would release it).
+                        gate.abort_inflight(strict=False)
                     browser.close()
         except E2EPreparationError as exc:
             return ToolOutput(f"Browser E2E probe failed at {exc.stage}", is_error=True)
@@ -306,6 +382,12 @@ def browser_e2e_probe_tool(
                 f"login_failed={observed.get('login_request_failed', False)})",
                               is_error=True)
 
+        if gate is not None and gate.lost_reason:
+            return ToolOutput(json.dumps({
+                "candidate_id": args["candidate_id"], "transport_verified": False,
+                "target_sent": False, "blocker": "session_lost",
+                "lost_reason": gate.lost_reason, **gate.counters(),
+            }), is_error=True)
         posts = observed["action_posts"]
         distinct_urls = {item["url"] for item in posts}
         target_url = posts[0]["url"] if len(posts) == 1 else ""
@@ -366,8 +448,9 @@ def browser_e2e_probe_tool(
             public_paths.append(cleaned)
         catalog.record_probe(
             run_id, args["candidate_id"], target_url, secrets=[*secrets, *sensitive_values],
+            owner=owner, seal=gate.seal if gate is not None else None,
         )
-        return ToolOutput(json.dumps({
+        result = {
             "candidate_id": args["candidate_id"],
             "observed_target_url": sanitize_url_metadata(target_url, secrets),
             "transport_verified": True,
@@ -382,7 +465,29 @@ def browser_e2e_probe_tool(
             "sensitive_encoded_present": sensitive_encoded_present,
             "redirects_blocked": observed["redirects_blocked"],
             "field_verdicts": [item.to_dict() for item in verdict.fields],
-        }))
+        }
+        if gate is not None:
+            result.update({
+                "auth_mode": "session", "account_id": gate.binding.account_id,
+                "session_ref": gate.binding.session_ref, "session_lost": False,
+                **gate.counters(),
+            })
+        return ToolOutput(json.dumps(result))
+
+    return run, credential_ids
+
+
+def browser_e2e_probe_tool(
+    policy: PolicyConfig,
+    guard: PolicyGuard,
+    store: TransactionStore,
+    credentials: Mapping[str, CredentialReference],
+    catalog: BrowserE2ECatalog,
+) -> ToolSpec:
+    run, credential_ids = _probe_runner(policy, guard, store, credentials, catalog)
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        return run(args, context, gate=None)
 
     return ToolSpec(
         name="browser_e2e_probe",
@@ -428,4 +533,65 @@ def browser_e2e_probe_tool(
         mutating=True,
         url_params=("url", "login_url", "login_page_url", "companion_status_url"),
         timeout_s=90,
+    )
+
+
+SESSION_PROBE_TOOL = "browser_e2e_session_probe"
+
+
+def browser_e2e_session_probe_tool(
+    policy: PolicyConfig,
+    guard: PolicyGuard,
+    store: TransactionStore,
+    catalog: BrowserE2ECatalog,
+    sessions: BrowserSessions,
+) -> ToolSpec:
+    """Session-mode sibling of browser_e2e_probe: no login; the action POST is aborted."""
+    run, _credential_ids = _probe_runner(policy, guard, store, {}, catalog)
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        return sessions.run_sealed(
+            SESSION_PROBE_TOOL, context, args, lambda gate: run(args, context, gate=gate),
+        )
+
+    return ToolSpec(
+        name=SESSION_PROBE_TOOL,
+        description=(
+            "Reopen a candidate found by browser_e2e_session_discover as the same verified "
+            "account, fill the given fields and intercept the app-generated action POST "
+            "before transport (it is never sent). No login and no POST approval; each GET "
+            "needs an http_request approval. url must equal the candidate's page URL. "
+            "Candidates are usable only in a session of the account that found them. "
+            "auth_context_id: " + AUTH_CONTEXT_ID_DESCRIPTION
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "auth_context_id": {"type": "string"},
+                "url": {"type": "string"},
+                "candidate_id": {"type": "string"},
+                "resource_urls": {"type": "array", "items": {"type": "string"},
+                                  "maxItems": 30},
+                "fields": {"type": "array", "items": {
+                    "type": "object", "properties": {
+                        "selector": {"type": "string"}, "value": {"type": "string"},
+                        "request_field": {"type": "string", "maxLength": 80},
+                        "value_env": {"type": "string", "pattern": "HARNESS_E2E_[A-Z0-9_]{1,52}"},
+                        "sensitive": {"type": "boolean"},
+                    }, "required": ["selector"],
+                    "oneOf": [{"required": ["value"]}, {"required": ["value_env"]}],
+                    "additionalProperties": False,
+                }, "minItems": 0, "maxItems": 20},
+                "companion_status_url": {
+                    "type": "string", "description": COMPANION_STATUS_URL_DESCRIPTION,
+                },
+            },
+            "required": ["auth_context_id", "url", "candidate_id", "fields"],
+            "additionalProperties": False,
+        },
+        handler=handler,
+        mutating=False,
+        url_params=("url", "companion_status_url"),
+        timeout_s=90,
+        resolve_arguments=sessions.preflight_for(SESSION_PROBE_TOOL),
     )

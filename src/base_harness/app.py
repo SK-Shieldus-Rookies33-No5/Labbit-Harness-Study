@@ -14,7 +14,7 @@ import re
 import sqlite3
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing, contextmanager, suppress
+from contextlib import closing, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -58,6 +58,13 @@ from base_harness.errors import (
     TrafficStoreBusy,
 )
 from base_harness.intent_context import ExclusionEpoch, ExclusionState
+from base_harness.lineage_capabilities import (
+    SESSION_TOOL_NAMES,
+    assert_session_boundary,
+    lineage_overlay,
+    session_eligible_profiles,
+    session_reuse_enabled,
+)
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import AnthropicClient, OpenAICompatClient, build_model_client
 from base_harness.model.exchanges import ExchangeCapture
@@ -148,6 +155,7 @@ from base_harness.tools.auth import (
     canonical_http_origin,
     validate_php_session_value,
 )
+from base_harness.tools.browser_session import BrowserSessions
 from base_harness.tools.builtin import (
     XssObservationStore,
     default_tools,
@@ -2433,6 +2441,18 @@ class Harness:
             raise ValueError(
                 "use_http_proxy / proxy_config requires default tools (tools must be None)"
             )
+        # Iteration 17: browser E2E session reuse, lineage only (gated on the per-run proxy).
+        session_reuse = session_reuse_enabled(
+            context_mode=spec.constraints.context_mode,
+            effective_proxy=bool(effective_proxy or effective_proxy_cfg is not None),
+            custom_tools=self._custom_tools is not None,
+            scan_selected="scan_profiles" in spec.metadata,
+            planner_tools=spec.constraints.planner_tools,
+            auth_store_present=self._custom_tools is None,
+            snapshot=snapshot,
+        )
+        if session_reuse:
+            snapshot = lineage_overlay(snapshot)
         if spec.metadata.get("goal_kind") == "xss_execution" and self._custom_tools is not None:
             raise ValueError("xss_execution goal requires the built-in verifier tools")
         if self._custom_tools is not None and _declares_sqli_coverage(spec):
@@ -3422,11 +3442,18 @@ class Harness:
             and not self._use_http_proxy
             and any(item.tool == XSS_STORED_FLOW_TOOL for item in scoped_policy.approvals)
         )
+        browser_sessions = (
+            BrowserSessions(
+                run_auth_store, run_store, scoped_policy,
+                eligible_profiles=session_eligible_profiles(snapshot),
+            ) if session_reuse else None
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
                 run_store,
                 self._config.tools,
+                browser_e2e_sessions=browser_sessions,
                 sqli_binding=run_sqli_binding,
                 verifier_requirements=run_gates,
                 auth_store=run_auth_store,
@@ -3490,6 +3517,7 @@ class Harness:
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
+        assert_session_boundary(snapshot, run_registry.names())
         worker_sqli_binding = (
             run_sqli_binding
             if _sqli_trust_anchor(run_registry, run_sqli_binding) is not None else None
@@ -3501,6 +3529,7 @@ class Harness:
             bola_read_gate=run_read_gate,
             extra_secrets=self._literal_secrets,
             http_request_url_check=xss_http_get_check,
+            quiet_schema_tools=SESSION_TOOL_NAMES if session_reuse else frozenset(),
         )
         oracle = self._private_oracle_tool(
             run_store, run_guard, run_dir, auth_store=run_auth_store, proxy=proxy_url_source,
@@ -3581,6 +3610,7 @@ class Harness:
             assurance_policy=assurance_policy,
             sqli_binding=worker_sqli_binding,
             auth_store=run_auth_store,
+            browser_sessions=browser_sessions,
         )
         contract_traffic: dict[str, TrafficStore] = {}
 
@@ -4776,6 +4806,7 @@ class _LoopIntentWorker:
         worker_profile_models: Mapping[str, ModelClient] | None = None,
         sqli_binding: SqliVerifierBinding | None = None,
         auth_store: AuthContextStore | None = None,
+        browser_sessions: BrowserSessions | None = None,
     ) -> None:
         if sqli_binding is not None and sqli_binding.store is not store:
             raise ValueError("sqli_binding was built for a different transaction store")
@@ -4796,6 +4827,8 @@ class _LoopIntentWorker:
         self._executor = executor
         self._store = store
         self._auth_store = auth_store
+        # Session-reuse runs only: the host-side worker_run_id -> profile_id binding.
+        self._browser_sessions = browser_sessions
         self._config = config
         self._prompt_override = _normalize_override(system_prompt)
         self._run_notes: list[str] = []
@@ -4985,6 +5018,10 @@ class _LoopIntentWorker:
                     run_id,
                     intent.id,
                     _scope_check(self._scope) if self._scope is not None else None,
+                ),
+                (
+                    self._browser_sessions.bind_worker(worker_run_id, intent.profile_id)
+                    if self._browser_sessions is not None else nullcontext()
                 ),
                 JsonlEventLog(log_path, worker_run_id) as raw_sink,
             ):

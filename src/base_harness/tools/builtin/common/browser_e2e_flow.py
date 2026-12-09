@@ -8,8 +8,10 @@ import re
 import time
 from base64 import b64decode
 from binascii import Error as Base64Error
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urldefrag, urlsplit
 
 from base_harness.config import CredentialReference, PolicyConfig
@@ -17,7 +19,15 @@ from base_harness.protocols import PolicyGuard
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
-from .browser_e2e_discover import BrowserE2ECatalog
+if TYPE_CHECKING:
+    from base_harness.tools.browser_session import BrowserSessions, SessionGate
+
+from .browser_e2e_discover import (
+    AUTH_CONTEXT_ID_DESCRIPTION,
+    COMPANION_STATUS_URL_DESCRIPTION,
+    BrowserE2ECatalog,
+    credential_owner,
+)
 from .browser_permissions import (
     contains_secret_form,
     forward_without_redirect,
@@ -54,6 +64,9 @@ from .e2e_verdict import (
 _REQUEST_FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}\Z")
 _MAX_ENVELOPE_MEMBER = 8192
 _MAX_FLOW_REQUESTS = 80
+# Failure stages that mean the flow ran out of time (Playwright's `TimeoutError` reaches
+# `sent_outcome` as its class name; the flow's own budget raises the "deadline" stage).
+_TIMEOUT_STAGES = frozenset({"TimeoutError", "deadline"})
 
 
 def _decoded_binary(value: Any) -> bytes | None:
@@ -153,89 +166,135 @@ def _verified_envelope_verdict(
     )
 
 
-def browser_e2e_flow_tool(
+def _flow_runner(
     policy: PolicyConfig,
     guard: PolicyGuard,
     store: TransactionStore,
     credentials: Mapping[str, CredentialReference],
-    catalog: BrowserE2ECatalog | None = None,
-) -> ToolSpec:
-    """Use the site's own login/session code without parsing its token storage."""
+    catalog: BrowserE2ECatalog | None,
+) -> tuple[Callable[..., ToolOutput], tuple[str, ...]]:
+    """One flow body for both modes; `gate=None` runs the login-mode statements unchanged."""
     credential_map, credential_ids = snapshot_login_credentials(credentials)
 
-    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+    def run(
+        args: dict[str, Any], context: ToolContext, *, gate: SessionGate | None = None,
+    ) -> ToolOutput:
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
             return ToolOutput("Browser E2E flow requires Playwright", is_error=True)
 
-        try:
-            origin = _origin(args["login_page_url"])
-            parts = urlsplit(args["login_page_url"])
-            if parts.scheme != "https" and parts.hostname not in {
-                "127.0.0.1", "localhost", "::1",
-            }:
-                raise E2EPreparationError("scope", "HTTPS or loopback required")
-            urls = [args["login_url"], args["url"]]
-            intermediate_urls = args.get("intermediate_post_urls", [])
-            urls.extend(intermediate_urls)
-            urls.extend(args.get("resource_urls", []))
-            if any(
-                _origin(url) != origin or urlsplit(url).fragment
-                or policy.url_scope_error("url", url) is not None
-                for url in urls
-            ) or policy.url_scope_error("url", args["login_page_url"]) is not None:
-                raise E2EPreparationError("scope", "flow URL outside exact origin/scope")
-            action_page = args["action_page_url"]
-            if (
-                _origin(action_page) != origin
-                or policy.url_scope_error("url", action_page) is not None
-                or not valid_companion_status_url(
-                    args.get("companion_status_url", ""), policy,
+        if gate is not None:
+            try:
+                origin = gate.binding.origin
+                intermediate_urls = args.get("intermediate_post_urls", [])
+                urls = [args["url"], *intermediate_urls, *args.get("resource_urls", [])]
+                if any(
+                    _origin(url) != origin or urlsplit(url).fragment
+                    or policy.url_scope_error("url", url) is not None
+                    for url in urls
+                ):
+                    raise E2EPreparationError("scope", "flow URL outside exact origin/scope")
+                action_page = args["action_page_url"]
+                if (
+                    _origin(action_page) != origin
+                    or policy.url_scope_error("url", action_page) is not None
+                    or not valid_companion_status_url(
+                        args.get("companion_status_url", ""), policy,
+                    )
+                ):
+                    raise E2EPreparationError("scope", "action or companion URL outside scope")
+                if any(urlsplit(url).query for url in intermediate_urls) or len(
+                    set(intermediate_urls)
+                ) != len(intermediate_urls) or args["url"] in intermediate_urls:
+                    raise E2EPreparationError("scope", "intermediate POST URLs must be unique")
+                steps = args.get("action_steps", [])
+                expected_posts = [step.get("expect_post_url") for step in steps
+                                  if step.get("expect_post_url")]
+                if steps and (
+                    expected_posts != [*intermediate_urls, args["url"]]
+                    or any(step.get("kind") == "keypad" and "value_env" not in step
+                           for step in steps)
+                ):
+                    raise E2EPreparationError("scope", "journey POST sequence does not match")
+                if not steps and not args.get("action_submit_selector"):
+                    raise E2EPreparationError("input_validation", "action submit missing")
+            except (E2EPreparationError, TypeError, ValueError) as exc:
+                return ToolOutput(f"Browser E2E flow rejected: {type(exc).__name__}",
+                                  is_error=True)
+        else:
+            try:
+                origin = _origin(args["login_page_url"])
+                parts = urlsplit(args["login_page_url"])
+                if parts.scheme != "https" and parts.hostname not in {
+                    "127.0.0.1", "localhost", "::1",
+                }:
+                    raise E2EPreparationError("scope", "HTTPS or loopback required")
+                urls = [args["login_url"], args["url"]]
+                intermediate_urls = args.get("intermediate_post_urls", [])
+                urls.extend(intermediate_urls)
+                urls.extend(args.get("resource_urls", []))
+                if any(
+                    _origin(url) != origin or urlsplit(url).fragment
+                    or policy.url_scope_error("url", url) is not None
+                    for url in urls
+                ) or policy.url_scope_error("url", args["login_page_url"]) is not None:
+                    raise E2EPreparationError("scope", "flow URL outside exact origin/scope")
+                action_page = args["action_page_url"]
+                if (
+                    _origin(action_page) != origin
+                    or policy.url_scope_error("url", action_page) is not None
+                    or not valid_companion_status_url(
+                        args.get("companion_status_url", ""), policy,
+                    )
+                ):
+                    raise E2EPreparationError("scope", "action or companion URL outside scope")
+                if args["url"] == args["login_url"]:
+                    raise E2EPreparationError("scope", "target must differ from login POST")
+                if args["login_url"] in intermediate_urls or any(
+                    urlsplit(url).query for url in intermediate_urls
+                ) or len(
+                    set(intermediate_urls)
+                ) != len(intermediate_urls) or args["url"] in intermediate_urls:
+                    raise E2EPreparationError("scope", "intermediate POST URLs must be unique")
+                steps = args.get("action_steps", [])
+                expected_posts = [step.get("expect_post_url") for step in steps
+                                  if step.get("expect_post_url")]
+                if steps and (
+                    expected_posts != [*intermediate_urls, args["url"]]
+                    or any(step.get("kind") == "keypad" and "value_env" not in step
+                           for step in steps)
+                ):
+                    raise E2EPreparationError("scope", "journey POST sequence does not match")
+                if not steps and not args.get("action_submit_selector"):
+                    raise E2EPreparationError("input_validation", "action submit missing")
+                resolved = resolve_login_credentials(
+                    {"credential_id": args["credential_id"]}, credential_map,
+                    login_url=args["login_url"], page_url=args["login_page_url"],
                 )
-            ):
-                raise E2EPreparationError("scope", "action or companion URL outside scope")
-            if args["url"] == args["login_url"]:
-                raise E2EPreparationError("scope", "target must differ from login POST")
-            if args["login_url"] in intermediate_urls or any(
-                urlsplit(url).query for url in intermediate_urls
-            ) or len(
-                set(intermediate_urls)
-            ) != len(intermediate_urls) or args["url"] in intermediate_urls:
-                raise E2EPreparationError("scope", "intermediate POST URLs must be unique")
-            steps = args.get("action_steps", [])
-            expected_posts = [step.get("expect_post_url") for step in steps
-                              if step.get("expect_post_url")]
-            if steps and (
-                expected_posts != [*intermediate_urls, args["url"]]
-                or any(step.get("kind") == "keypad" and "value_env" not in step
-                       for step in steps)
-            ):
-                raise E2EPreparationError("scope", "journey POST sequence does not match")
-            if not steps and not args.get("action_submit_selector"):
-                raise E2EPreparationError("input_validation", "action submit missing")
-            resolved = resolve_login_credentials(
-                {"credential_id": args["credential_id"]}, credential_map,
-                login_url=args["login_url"], page_url=args["login_page_url"],
-            )
-        except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
-            return ToolOutput(f"Browser E2E flow rejected: {type(exc).__name__}", is_error=True)
+            except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
+                return ToolOutput(f"Browser E2E flow rejected: {type(exc).__name__}",
+                                  is_error=True)
 
         run_id = store.cookie_run_id(context.run_id)
+        owner: tuple[str, ...] = (
+            credential_owner(args["credential_id"]) if gate is None else gate.binding.owner
+        )
         candidate_id = args.get("candidate_id", "")
         if candidate_id and (
             catalog is None or not catalog.matches(
-                run_id, candidate_id, args["credential_id"], args["action_page_url"],
+                run_id, candidate_id, owner, args["action_page_url"],
                 args.get("action_submit_selector", ""), args["url"],
                 args.get("action_activations", []),
             )
         ):
             return ToolOutput("Browser E2E candidate does not match discovered action",
                               is_error=True)
-        store.register_run_secrets(context.run_id, resolved.password)
+        if gate is None:
+            store.register_run_secrets(context.run_id, resolved.password)
 
         allowed_gets = {
-            urldefrag(args["login_page_url"]).url,
+            *([urldefrag(args["login_page_url"]).url] if gate is None else []),
             urldefrag(args["action_page_url"]).url,
             *args.get("resource_urls", []),
         }
@@ -247,7 +306,12 @@ def browser_e2e_flow_tool(
         field_aliases: dict[str, str] = {}
         # Every sensitive value typed in an earlier stage, and the login password, stays
         # checked in every later POST of this flow.
-        prior_secrets: list[str] = [resolved.password]
+        prior_secrets: list[str] = (
+            [resolved.password] if gate is None else list(gate.seal.values())
+        )
+        spend: Callable[[str, Callable[[], bool]], bool] = (
+            gate.authorize if gate is not None else (lambda _url, check: check())
+        )
         intermediate_counts: dict[str, int] = {}
         stage_verdicts: list[dict[str, Any]] = []
         ignored: set[str] = set()
@@ -275,12 +339,12 @@ def browser_e2e_flow_tool(
             return in_scope(url) and bare in allowed_gets
 
         def read_allowed(url: str) -> bool:
-            decision = guard_check(
+            allowed = spend(url, lambda: guard_check(
                 guard, read_request_spec(), {"method": "GET", "url": url}, context.run_id,
-            )
-            if not decision.allowed:
+            ).allowed)
+            if not allowed and (gate is None or not gate.lost_reason):
                 observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
-            return decision.allowed
+            return allowed
 
         def redirect_hop_allowed(url: str) -> bool:
             observed["requests"] += 1
@@ -289,18 +353,54 @@ def browser_e2e_flow_tool(
                 and listed_get(url) and read_allowed(url)
             )
 
-        def forward(route: Any, *, allow_hops: bool) -> None:
-            outcome = forward_without_redirect(
-                route, redirect_hop_allowed if allow_hops else (lambda _url: False),
-            )
+        def forward(
+            route: Any, *, allow_hops: bool, target: bool = False,
+            on_dispatch: Callable[[], None] | None = None,
+        ) -> bool:
+            """Forward once; False when the request was stopped before it was sent.
+
+            `on_dispatch` records the send at the moment this call's own request is handed
+            to the network, never earlier: an exception raised before that claims no send.
+            """
+            hop = redirect_hop_allowed if allow_hops else (lambda _url: False)
+            if gate is None:
+                probe = _DispatchProbe(route, on_dispatch)
+                outcome = forward_without_redirect(probe, hop)
+                sent = probe.sent
+            else:
+                # Only this stage's typed sensitive values may ride in this request's body.
+                # `sent` is this call's own dispatch flag: a reentrant route handled while
+                # this one waits in `route.fetch` cannot overwrite it.
+                outcome, sent = gate.forward_dispatch(
+                    route, hop, post_body_ok=True, body_values=[
+                        field.value for field in field_inputs if field.sensitive and field.value
+                    ], on_dispatch=on_dispatch,
+                )
+                if target:
+                    observed["target_forward_outcome"] = outcome
             if outcome == "redirect_blocked":
                 observed["redirects_blocked"] += 1
+            return sent
 
         def leaks_prior_secret(body: bytes) -> bool:
             current = {field.value for field in field_inputs if field.sensitive}
             return contains_secret_form(
                 body, [value for value in prior_secrets if value not in current],
             )
+
+        def _companion(route: Any) -> bool:
+            def handle(candidate: Any) -> bool:
+                return route_companion_status(
+                    candidate, args.get("companion_status_url", ""), policy, guard,
+                    context.run_id,
+                )
+            if gate is not None:
+                # Session mode: the grant is spent through `gate.authorize`, the request is
+                # sent host-side with no cookie jar.
+                return gate.companion(
+                    route, args.get("companion_status_url", ""), policy, guard, context.run_id,
+                )
+            return handle(route)
 
         def route_request(route: Any) -> None:
             request = route.request
@@ -309,10 +409,7 @@ def browser_e2e_flow_tool(
             if observed["requests"] > _MAX_FLOW_REQUESTS:
                 route.abort()
                 return
-            if route_companion_status(
-                route, args.get("companion_status_url", ""), policy, guard,
-                context.run_id,
-            ):
+            if _companion(route):
                 return
             if not in_scope(url):
                 route.abort()
@@ -321,7 +418,7 @@ def browser_e2e_flow_tool(
                     forward(route, allow_hops=True)
                 else:
                     route.abort()
-            elif method == "POST" and url == args["login_url"]:
+            elif gate is None and method == "POST" and url == args["login_url"]:
                 observed["login_posts"] += 1
                 if observed["login_posts"] != 1 or observed.get("phase") != "login":
                     route.abort()
@@ -353,11 +450,14 @@ def browser_e2e_flow_tool(
                     handler=lambda _args, _context: ToolOutput(""),
                     mutating=True, url_params=("url",),
                 )
-                decision = guard_check(
+                intermediate_allowed = spend(url, lambda: guard_check(
                     guard, intermediate_spec, {"method": "POST", "url": url}, context.run_id,
-                )
+                ).allowed)
                 body, decode_ok = read_request_body_bytes(request)
-                if not decision.allowed or body is None or len(body) > 65536 or not decode_ok:
+                if (
+                    not intermediate_allowed or body is None or len(body) > 65536
+                    or not decode_ok
+                ):
                     observed["intermediate_denied"] = True
                     route.abort()
                     return
@@ -379,8 +479,9 @@ def browser_e2e_flow_tool(
                     "url": url,
                     "field_verdicts": [item.to_dict() for item in verdict.fields],
                 })
-                observed["sent_posts"].append(url)
-                forward(route, allow_hops=False)
+                if not forward(route, allow_hops=False,
+                               on_dispatch=lambda: observed["sent_posts"].append(url)):
+                    observed["intermediate_denied"] = True
             elif method == "POST" and url == args["url"]:
                 observed["target_posts"] += 1
                 if (observed["target_posts"] != 1 or observed.get("phase") != "action"
@@ -412,10 +513,16 @@ def browser_e2e_flow_tool(
                         observed["target_denied"] = True
                         route.abort()
                     else:
-                        # From here on the write may have happened: every outcome reports it.
-                        observed["target_transmitted"] = True
-                        observed["sent_posts"].append(url)
-                        forward(route, allow_hops=False)
+                        def dispatched() -> None:
+                            # From here on the write may have happened: every outcome
+                            # reports it, including an exception raised after this point.
+                            observed["target_transmitted"] = True
+                            observed["sent_posts"].append(url)
+
+                        if not forward(route, allow_hops=False, target=True,
+                                       on_dispatch=dispatched):
+                            # Stopped before transmission: nothing was sent.
+                            observed["target_denied"] = True
             else:
                 route.abort()
 
@@ -425,13 +532,29 @@ def browser_e2e_flow_tool(
                 return None
             target_sent = bool(observed.get("target_transmitted"))
             if target_sent and candidate_id and catalog is not None:
-                catalog.mark_attempted(run_id, candidate_id, args["url"], secrets=prior_secrets)
+                catalog.mark_attempted(
+                    run_id, candidate_id, args["url"], secrets=prior_secrets, owner=owner,
+                    seal=gate.seal if gate is not None else None,
+                )
             target_response = observed.get("target_response")
+            failed_stage = stage
+            if (
+                gate is not None and target_sent and not gate.lost_reason
+                and not observed.get("target_response_state")
+                and observed.get("target_forward_outcome", "") in {"", "response_lost"}
+                and (stage in _TIMEOUT_STAGES
+                     or observed.get("target_forward_outcome") == "response_lost")
+            ):
+                # Dispatched, then its response was lost: not a session failure. A timeout is
+                # "timeout"; any other loss (renderer closed, fetch error) is normalised to
+                # "target_response", never an exception class name.
+                observed["target_response_state"] = "response_lost"
+                failed_stage = "timeout" if stage in _TIMEOUT_STAGES else "target_response"
             return ToolOutput(json.dumps({
-                "login_observed": True,
+                "login_observed": gate is None,
                 "target_sent": target_sent,
                 "outcome": "indeterminate",
-                "failed_stage": stage,
+                "failed_stage": failed_stage,
                 "target_status": getattr(target_response, "status", 0) if target_sent else 0,
                 "candidate_id": candidate_id,
                 "sent_post_urls": [
@@ -439,10 +562,13 @@ def browser_e2e_flow_tool(
                 ],
                 "intermediate_posts": stage_verdicts,
                 "redirects_blocked": observed["redirects_blocked"],
+                **({"target_response_state": observed.get("target_response_state", "")}
+                   if gate is not None else {}),
                 "note": (
                     "An approved POST was transmitted before the flow failed; its effect is "
                     "unknown. Do not repeat it without a fresh approval and a state check."
                 ),
+                **(_session_fields(gate) if gate is not None else {}),
             }), is_error=True)
 
         try:
@@ -451,7 +577,9 @@ def browser_e2e_flow_tool(
                 try:
                     browser_context = browser.new_context(service_workers="block")
                     grant_scoped_loopback_access(browser_context, policy, origin)
-                    browser_context.route("**/*", route_request)
+                    browser_context.route(
+                        "**/*", route_request if gate is None else gate.guard_route(route_request),
+                    )
                     if not hasattr(browser_context, "route_web_socket"):
                         raise E2EPreparationError("browser", "WebSocket routing required")
                     browser_context.route_web_socket("**/*", lambda socket: socket.close())
@@ -463,32 +591,37 @@ def browser_e2e_flow_tool(
                             raise E2EPreparationError(stage, "selector is not unique")
                         return control
 
-                    observed["phase"] = "login"
-                    page.goto(args["login_page_url"], wait_until="domcontentloaded",
-                              timeout=remaining_ms())
-                    for selector in args.get("login_activations", []):
-                        control = visible_unique(selector, "login")
-                        control.click(timeout=remaining_ms())
-                    user = visible_unique(args["user_selector"], "login")
-                    password = visible_unique(args["password_selector"], "login")
-                    submit = visible_unique(args["login_submit_selector"], "login")
-                    if not is_password_input_handle(password):
-                        raise E2EPreparationError("login", "password field is not type=password")
-                    user.fill(resolved.user_id, timeout=remaining_ms())
-                    password.fill(resolved.password, timeout=remaining_ms())
-                    with page.expect_response(
-                        lambda response: response.url == args["login_url"]
-                        and response.request.method == "POST", timeout=remaining_ms(),
-                    ) as pending_login:
-                        submit.click(timeout=remaining_ms())
-                    if observed.get("login_denied") or observed["login_posts"] != 1 or not (
-                        200 <= pending_login.value.status < 300
-                    ):
-                        raise E2EPreparationError("login", "approved login did not succeed")
-                    if args.get("login_success_selector"):
-                        visible_unique(args["login_success_selector"], "login")
-                    else:
-                        page.wait_for_load_state("networkidle", timeout=remaining_ms())
+                    if gate is not None:
+                        gate.install(browser_context, page)
+                    if gate is None:
+                        observed["phase"] = "login"
+                        page.goto(args["login_page_url"], wait_until="domcontentloaded",
+                                  timeout=remaining_ms())
+                        for selector in args.get("login_activations", []):
+                            control = visible_unique(selector, "login")
+                            control.click(timeout=remaining_ms())
+                        user = visible_unique(args["user_selector"], "login")
+                        password = visible_unique(args["password_selector"], "login")
+                        submit = visible_unique(args["login_submit_selector"], "login")
+                        if not is_password_input_handle(password):
+                            raise E2EPreparationError(
+                                "login", "password field is not type=password",
+                            )
+                        user.fill(resolved.user_id, timeout=remaining_ms())
+                        password.fill(resolved.password, timeout=remaining_ms())
+                        with page.expect_response(
+                            lambda response: response.url == args["login_url"]
+                            and response.request.method == "POST", timeout=remaining_ms(),
+                        ) as pending_login:
+                            submit.click(timeout=remaining_ms())
+                        if observed.get("login_denied") or observed["login_posts"] != 1 or not (
+                            200 <= pending_login.value.status < 300
+                        ):
+                            raise E2EPreparationError("login", "approved login did not succeed")
+                        if args.get("login_success_selector"):
+                            visible_unique(args["login_success_selector"], "login")
+                        else:
+                            page.wait_for_load_state("networkidle", timeout=remaining_ms())
                     page.goto(args["action_page_url"], wait_until="domcontentloaded",
                               timeout=remaining_ms())
                     if _origin(page.url) != origin or page.url != args["action_page_url"]:
@@ -513,6 +646,8 @@ def browser_e2e_flow_tool(
                                 )
                                 if sensitive:
                                     store.register_run_secrets(context.run_id, value)
+                                    if gate is not None:
+                                        gate.add_sensitive(value)
                                 dom_name, dom_id = read_locator_dom_attrs(page, selector)
                                 field_inputs.append(FieldInput(
                                     selector=selector, value=value, sensitive=sensitive,
@@ -578,6 +713,8 @@ def browser_e2e_flow_tool(
                             sensitive = "value_env" in field or bool(field.get("sensitive"))
                             if sensitive:
                                 store.register_run_secrets(context.run_id, value)
+                                if gate is not None:
+                                    gate.add_sensitive(value)
                             dom_name, dom_id = read_locator_dom_attrs(page, field["selector"])
                             field_inputs.append(FieldInput(
                                 selector=field["selector"], value=value,
@@ -606,6 +743,22 @@ def browser_e2e_flow_tool(
                         raise E2EPreparationError("action", "target request was blocked")
                     body = observed["body"]
                     verdict = observed["verdict"]
+                    if gate is not None:
+                        # The target left with the session credential, but its response was
+                        # withheld or the session was lost: never completed evidence.
+                        target_outcome = observed.get("target_forward_outcome", "")
+                        if gate.lost_reason or target_outcome == "session_lost":
+                            observed["target_response_state"] = "session_lost"
+                        elif target_outcome == "withheld":
+                            observed["target_response_state"] = "withheld"
+                        elif target_outcome == "response_lost":
+                            # Dispatched; the response was lost after the send.
+                            observed["target_response_state"] = "response_lost"
+                            raise E2EPreparationError("target_response", "response lost")
+                        elif target_outcome not in {"delivered", "redirect_blocked"}:
+                            observed["target_response_state"] = "not_delivered"
+                        if observed.get("target_response_state"):
+                            raise E2EPreparationError("session", "target response not usable")
                     if args.get("success_selector"):
                         try:
                             visible_unique(args["success_selector"], "success")
@@ -622,9 +775,10 @@ def browser_e2e_flow_tool(
                     if candidate_id and catalog is not None:
                         catalog.mark_executed(
                             run_id, candidate_id, args["url"], secrets=prior_secrets,
+                            owner=owner, seal=gate.seal if gate is not None else None,
                         )
                     return ToolOutput(json.dumps({
-                        "login_observed": True,
+                        "login_observed": gate is None,
                         "target_sent": True,
                         "outcome": "completed",
                         "target_status": response.status,
@@ -634,8 +788,13 @@ def browser_e2e_flow_tool(
                         "intermediate_posts": stage_verdicts,
                         "redirects_blocked": observed["redirects_blocked"],
                         "response_sha256": response_sha256,
+                        **(_session_fields(gate) if gate is not None else {}),
                     }))
                 finally:
+                    if gate is not None:
+                        # Resolve every route still in flight before teardown; the page is
+                        # never closed over a paused request (Chromium would release it).
+                        gate.abort_inflight(strict=False)
                     browser.close()
         except E2EPreparationError as exc:
             sent = sent_outcome(exc.stage)
@@ -654,7 +813,104 @@ def browser_e2e_flow_tool(
                 f"Browser E2E flow failed: {type(exc).__name__}", is_error=True
             )
 
-    return ToolSpec(
+    return run, credential_ids
+
+
+class _DispatchProbe:
+    """Login-mode route wrapper: records the request's own handoff to `route.fetch`."""
+
+    def __init__(self, route: Any, on_dispatch: Callable[[], None] | None) -> None:
+        self._route = route
+        self._on_dispatch = on_dispatch
+        self.sent = False
+
+    @property
+    def request(self) -> Any:
+        return self._route.request
+
+    def fetch(self, **options: Any) -> Any:
+        if not self.sent:
+            if self._on_dispatch is not None:
+                self._on_dispatch()
+            self.sent = True
+        return self._route.fetch(**options)
+
+    def fulfill(self, **options: Any) -> None:
+        self._route.fulfill(**options)
+
+    def abort(self, *args: Any, **kwargs: Any) -> None:
+        self._route.abort(*args, **kwargs)
+
+
+def _session_fields(gate: SessionGate) -> dict[str, Any]:
+    return {
+        "auth_mode": "session", "account_id": gate.binding.account_id,
+        "session_ref": gate.binding.session_ref, "session_lost": bool(gate.lost_reason),
+        "lost_reason": gate.lost_reason, **gate.counters(),
+    }
+
+
+FLOW_SESSION_REQUIRED = ["method", "url", "action_page_url"]
+
+
+def _session_flow_spec(
+    spec: ToolSpec, run: Callable[..., ToolOutput], sessions: BrowserSessions,
+) -> ToolSpec:
+    """Lineage session-reuse registration: optional `auth_context_id` on the same tool.
+
+    Mode consistency (no login field with `auth_context_id`, today's full list without it)
+    and the worker-profile binding are enforced by `preflight` with fixed messages before
+    the guard; the schema carries no `if`/`then`/`not`.
+    """
+    parameters = deepcopy(spec.parameters)
+    parameters["properties"]["auth_context_id"] = {"type": "string"}
+    parameters["properties"]["companion_status_url"] = {
+        "type": "string", "description": COMPANION_STATUS_URL_DESCRIPTION,
+    }
+    parameters["required"] = list(FLOW_SESSION_REQUIRED)
+    legacy_handler = spec.handler
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput | str:
+        if "auth_context_id" not in args:
+            return legacy_handler(args, context)
+        return sessions.run_sealed(
+            spec.name, context, args, lambda gate: run(args, context, gate=gate),
+        )
+
+    return replace(
+        spec,
+        description=spec.description + (
+            " Session mode: pass auth_context_id of an account that browser_login and "
+            "auth_context_handoff already verified, in place of credential_id and every "
+            "login field; no login POST is sent or approved, only this target POST. "
+            "auth_context_id: " + AUTH_CONTEXT_ID_DESCRIPTION
+        ),
+        parameters=parameters,
+        handler=handler,
+        resolve_arguments=sessions.preflight_for(spec.name),
+    )
+
+
+def browser_e2e_flow_tool(
+    policy: PolicyConfig,
+    guard: PolicyGuard,
+    store: TransactionStore,
+    credentials: Mapping[str, CredentialReference],
+    catalog: BrowserE2ECatalog | None = None,
+    *,
+    sessions: BrowserSessions | None = None,
+) -> ToolSpec:
+    """Use the site's own login/session code without parsing its token storage.
+
+    With `sessions=None` (every legacy and non-reuse run) the spec is today's, including
+    `resolve_arguments is None`.
+    """
+    run, credential_ids = _flow_runner(policy, guard, store, credentials, catalog)
+
+    def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        return run(args, context, gate=None)
+
+    spec = ToolSpec(
         name="browser_e2e_flow",
         description=(
             "Run an approved login and ordered browser action steps through the "
@@ -732,3 +988,6 @@ def browser_e2e_flow_tool(
                     "companion_status_url"),
         timeout_s=90,
     )
+    if sessions is None:
+        return spec
+    return _session_flow_spec(spec, run, sessions)
