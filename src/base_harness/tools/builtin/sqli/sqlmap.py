@@ -39,52 +39,50 @@ from base_harness.tools.builtin.common.refusal import (
     names_a_waf,
     rejected_like_control,
 )
+from base_harness.tools.har_sanitize import _FIELD_LABELS as _FIELD_LABELS
+from base_harness.tools.har_sanitize import _HAR_CONTENT_KEYS as _HAR_CONTENT_KEYS
+from base_harness.tools.har_sanitize import _HAR_POSTDATA_KEYS as _HAR_POSTDATA_KEYS
+from base_harness.tools.har_sanitize import _HEADER_LINE as _HEADER_LINE
 
-# The HAR 1.2 validation, body codec, leaf harvester and artifact sanitizer live in
-# `har_sanitize` (a leaf module: it never imports this one). A name imported `as` itself is
-# not used here: it stays importable under this module's name because
+# The HAR 1.2 validation, body codec, secret harvest (`_artifact_secrets`), artifact sanitizer
+# and redaction live in `har_sanitize` (a leaf module: it never imports this one). A name
+# imported `as` itself is not used here: it stays importable under this module's name because
 # tests/test_sqlmap_characterization.py reads it from here. tests/test_har_sanitize.py pins
 # that every name is the same object in both modules.
 from base_harness.tools.har_sanitize import (
-    _BEARER_TEXT,
-    _HEADER_LINE,
     _HEADER_NAME,
     _MASK,
-    _MAX_EMBEDDED_JSON_DECODES,
     _MIN_AUTH_CREDENTIAL,
     _SECRET_HEADERS,
     _SENSITIVE_NAME,
+    _artifact_secrets,
     _b64_bytes,
     _credential_header_name,
     _credential_parts,
     _dict_items,
     _dict_section,
     _drop_non_finite,
-    _dropped_leaf_secrets,
-    _DroppedField,
-    _embedded_json,
     _extra_body_members,
-    _field_items,
     _har_entry_list,
-    _header_line_value,
-    _header_text_secrets,
     _is_valid_har_field,
     _lenient_utf8_base64,
-    _malformed_section,
-    _number_text,
+    _redact_json,
+    _redact_text,
+    _redact_traffic,
     _request_body_text,
     _response_body_text,
     _sanitize_har,
-    _section_dropped_items,
     _sensitive_form_param,
     _utf8_base64,
     _whole_text,
 )
-from base_harness.tools.har_sanitize import _FIELD_LABELS as _FIELD_LABELS
-from base_harness.tools.har_sanitize import _HAR_CONTENT_KEYS as _HAR_CONTENT_KEYS
-from base_harness.tools.har_sanitize import _HAR_POSTDATA_KEYS as _HAR_POSTDATA_KEYS
 from base_harness.tools.har_sanitize import _MAX_EMBEDDED_JSON_CHARS as _MAX_EMBEDDED_JSON_CHARS
 from base_harness.tools.har_sanitize import _TEXT_PAIR as _TEXT_PAIR
+from base_harness.tools.har_sanitize import _dropped_field_secrets as _dropped_field_secrets
+from base_harness.tools.har_sanitize import _dropped_leaf_secrets as _dropped_leaf_secrets
+from base_harness.tools.har_sanitize import _DroppedField as _DroppedField
+from base_harness.tools.har_sanitize import _header_line_value as _header_line_value
+from base_harness.tools.har_sanitize import _malformed_section_secrets as _malformed_section_secrets
 from base_harness.tools.har_sanitize import _members_field as _members_field
 from base_harness.tools.transactions import REFERENCE_KEY, SCHEMA_VERSION, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
@@ -1848,177 +1846,6 @@ def _collect_json_secrets(value: Any, found: list[str]) -> None:
     elif isinstance(value, list):
         for item in value:
             _collect_json_secrets(item, found)
-
-
-def _section_text(section: Any) -> tuple[list[str], list[str]]:
-    """The text lines a malformed HAR section holds, in order, and the values under its
-    sensitive JSON keys. Each string leaf is split into lines, each {"name", "value"} item is
-    read as the header line "name: value", and a string leaf serializing a JSON object or
-    array is walked the same way (Astra Iter4 R3 #1)."""
-    lines: list[str] = []
-    keyed: list[str] = []
-    stack: list[tuple[Any, int]] = [(section, 0)]
-    while stack:
-        value, decodes = stack.pop()
-        if isinstance(value, str):
-            lines.extend(value.splitlines())
-            if decodes < _MAX_EMBEDDED_JSON_DECODES:
-                parsed = _embedded_json(value)
-                if parsed is not None:
-                    stack.append((parsed, decodes + 1))
-        elif isinstance(value, dict):
-            name = value.get("name")
-            if isinstance(name, str) and "value" in value:
-                # One header line per string or number the value holds, never the value's
-                # Python repr (`Cookie: ['sid=...']` masked "['sid=...']", Mythos 5.2 R3-3). A
-                # non-string name is no header name: its leaves are read as text below.
-                lines.extend(f"{name}: {leaf}" for leaf in _scalar_leaves(value["value"]))
-            for name, item in value.items():
-                # `True` is an int too: a flag is not a credential (Mythos 5.2 F3).
-                if isinstance(item, bool):
-                    continue
-                if _SENSITIVE_NAME.search(str(name)) and isinstance(item, (str, int, float)):
-                    keyed.append(str(item))
-            stack.extend((item, decodes) for item in reversed(list(value.values())))
-        elif isinstance(value, list):
-            stack.extend((item, decodes) for item in reversed(value))
-    return lines, keyed
-
-
-def _malformed_section_secrets(section: Any) -> list[str]:
-    """Credentials recognizable in a malformed HAR section. Its fields cannot be read as a
-    request or response, so its text is read as header lines (any credential header name,
-    as `_credential_header_name`), bearer tokens and sensitive JSON keys, including JSON
-    serialized into a string; the section itself is replaced (`_sanitize_har`), but a copy
-    echoed in another entry or field is masked with these."""
-    lines, keyed = _section_text(section)
-    text = "\n".join(lines)
-    found = _header_text_secrets(text)
-    for match in _HEADER_LINE.finditer(text):
-        name, value = match.group(1), _header_line_value(match)
-        # The fixed secret headers and Set-Cookie are split into parts above.
-        if name.lower() in _SECRET_HEADERS or name.lower() == "set-cookie":
-            continue
-        if _credential_header_name(name) and len(value) >= _MIN_AUTH_CREDENTIAL:
-            found.append(value)
-    found.extend(
-        token for token in _BEARER_TEXT.findall(text) if len(token) >= _MIN_AUTH_CREDENTIAL
-    )
-    # As the header-line and bearer values: a short keyed value (`5`, `"a"`) would corrupt
-    # unrelated artifact text (Mythos 5.2 F3).
-    found.extend(value for value in keyed if len(value) >= _MIN_AUTH_CREDENTIAL)
-    return found
-
-
-def _dropped_field_secrets(dropped: _DroppedField) -> list[str]:
-    """Credentials recognizable in the items a well-formed section's field drops (Mythos 5.2
-    F2, R3-2): every leaf of every item (`_dropped_leaf_secrets`), whatever the field. Values
-    shorter than _MIN_AUTH_CREDENTIAL are left out: the item itself is dropped from the
-    artifact and its response withheld (`_sanitize_har`), so only an echo elsewhere is masked
-    with these."""
-    found: list[str] = []
-    for item in dropped.items:
-        found.extend(_dropped_leaf_secrets(item, whole=dropped.whole, metadata=dropped.metadata))
-    return [value for value in found if len(value) >= _MIN_AUTH_CREDENTIAL]
-
-
-def _scalar_leaves(value: Any) -> list[str]:
-    """The strings and numbers (as text) a JSON value holds, in order; booleans and null are
-    not credentials (Mythos 5.2 F3). Object keys are not leaves. Iterative, so a deeply nested
-    value cannot exhaust the stack."""
-    leaves: list[str] = []
-    stack: list[Any] = [value]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, str):
-            leaves.append(item)
-        elif isinstance(item, (int, float)) and not isinstance(item, bool):
-            leaves.append(_number_text(item))
-        elif isinstance(item, dict):
-            stack.extend(reversed(list(item.values())))
-        elif isinstance(item, list):
-            stack.extend(reversed(item))
-    return leaves
-
-
-def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
-    found = _malformed_container_secrets(har)
-    for entry in _har_entry_list(har):
-        if not isinstance(entry, dict):
-            # Dropped from the artifact (`_sanitize_har`); what it quotes may be echoed in
-            # another entry (Astra Iter5 R1 #2).
-            found.extend(_malformed_section_secrets(entry))
-            continue
-        for section in (entry.get("request"), entry.get("response")):
-            # A HAR entry may hold a null or malformed request or response (no answer read).
-            # A malformed one is read as text (Astra Iter4 R2 #1): its fields are unreadable,
-            # but a credential it quotes may be echoed elsewhere in the HAR.
-            if _malformed_section(section):
-                found.extend(_malformed_section_secrets(section))
-            if not isinstance(section, dict):
-                continue
-            # A non-dict header or cookie is not read as a field: `_attestable_entry` leaves
-            # such a HAR unattested, and `_sanitize_har` drops the item and withholds the
-            # response. What it carries is harvested as text below, for an echo elsewhere.
-            for header in _field_items(section.get("headers", []), "headers"):
-                name = str(header.get("name", "")).lower()
-                value = str(header.get("value", ""))
-                if name in _SECRET_HEADERS and value:
-                    found.extend(_credential_parts(name, value))
-                elif name == "set-cookie" and value:
-                    cookie = value.split(";", 1)[0].partition("=")[2]
-                    if cookie:
-                        found.append(cookie)
-            found.extend(
-                str(cookie.get("value"))
-                for cookie in _field_items(section.get("cookies", []), "cookies")
-                if cookie.get("value")
-            )
-            dropped = _section_dropped_items(section, request=section is entry.get("request"))
-            for field in dropped.values():
-                found.extend(_dropped_field_secrets(field))
-    found.extend(_header_text_secrets(traffic))
-    return list(dict.fromkeys(value for value in found if value))
-
-
-def _malformed_container_secrets(har: Any) -> list[str]:
-    """Credentials recognizable in a `log` that is not an object or `entries` that is not a
-    list (`{"log": [{"Authorization": "Bearer ..."}]}`). No entry is read from either, and
-    `_sanitize_har` replaces it by an empty one, so these mask an echo elsewhere in the scan's
-    artifacts (Astra Iter5 R1 #2)."""
-    log = har.get("log") if isinstance(har, dict) else None
-    if _malformed_section(log):
-        return _malformed_section_secrets(log)
-    entries = log.get("entries") if isinstance(log, dict) else None
-    if entries is not None and not isinstance(entries, list):
-        return _malformed_section_secrets(entries)
-    return []
-
-
-def _redact_text(text: str, secrets: list[str]) -> str:
-    # Longest first: a token that is also part of its own "Bearer <token>" header value must
-    # not be masked first, which would leave the longer value unmatched around the mask.
-    for secret in sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True):
-        text = text.replace(secret, _MASK)
-    return text
-
-
-def _redact_json(value: Any, secrets: list[str]) -> Any:
-    if isinstance(value, dict):
-        return {key: _redact_json(item, secrets) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_redact_json(item, secrets) for item in value]
-    if isinstance(value, str):
-        return _redact_text(value, secrets)
-    return value
-
-
-def _redact_traffic(text: str, secrets: list[str]) -> str:
-    text = _redact_text(text, secrets)
-    for name in _SECRET_HEADERS:
-        text = re.sub(rf"(?im)^({re.escape(name)}\s*:\s*).*$", rf"\1{_MASK}", text)
-    text = re.sub(r"(?im)^(set-cookie\s*:\s*[^=;\r\n]+)=([^;\r\n]*)(.*)$", rf"\1={_MASK}\3", text)
-    return text
 
 
 def _canonicalize_har(har: dict[str, Any], parts: Any) -> dict[str, Any]:

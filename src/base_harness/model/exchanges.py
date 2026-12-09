@@ -83,6 +83,69 @@ def _connect(path: Path, mode: str) -> sqlite3.Connection:
     return sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=2)
 
 
+class ExchangeSchemaError(sqlite3.DatabaseError):
+    """The file is a SQLite database, but not an exchange archive of a known version."""
+
+
+class ExchangeArchiveNotClosedError(OSError):
+    """A -wal or -journal with pending writes lies next to the archive; sidecar names it."""
+
+    def __init__(self, sidecar: Path) -> None:
+        super().__init__(f"exchange archive is not closed ({sidecar} holds pending writes)")
+        self.sidecar = sidecar
+
+
+def _guard_reader(db: sqlite3.Connection) -> None:
+    db.execute("PRAGMA query_only=ON")
+    db.execute("PRAGMA trusted_schema=OFF")
+    if db.execute("PRAGMA user_version").fetchone() != (1,):
+        raise ExchangeSchemaError("unknown exchange schema")
+
+
+def open_closed_exchange_db(path: Path) -> sqlite3.Connection:
+    """Open a closed exchange archive for reading without writing anything next to it.
+
+    For archives of finished runs, wherever they lie: a copy, a read-only directory, a path
+    behind a symlink. The private-mode checks of the run's own reader are not applied here.
+    A run that is still being written is read with read_exchanges(run_dir) instead.
+
+    mode=ro alone is not enough. The archive is a WAL database, and a read-only connection to
+    one creates -shm and -wal files next to it and fails where it cannot. immutable=1 creates
+    nothing, but it also ignores a write-ahead log, so an archive with a non-empty -wal or
+    -journal is refused instead of read stale. SQLite keeps those files next to the database
+    file itself, so symlinks are resolved first: the check covers the resolved file and the
+    path as given, and the resolved file is the one opened.
+
+    The check is one stat per sidecar, not a lock: the archive must stay unchanged while the
+    connection is in use, and a writer that starts afterwards goes undetected.
+
+    Raises OSError when the path does not lead to a regular file (RuntimeError for a symlink
+    loop), ExchangeArchiveNotClosedError for pending writes, ExchangeSchemaError for another
+    schema version and sqlite3.Error for anything else SQLite cannot read.
+    """
+    target = path.resolve(strict=True)
+    if not target.is_file():
+        raise OSError(f"exchange archive is not a regular file: {path}")
+    for database in dict.fromkeys((target, path.absolute())):
+        for suffix in ("-wal", "-journal"):
+            sidecar = database.with_name(database.name + suffix)
+            try:
+                pending = sidecar.stat().st_size > 0
+            except FileNotFoundError:
+                pending = False
+            except OSError:
+                pending = True  # Unreadable is not known to be empty.
+            if pending:
+                raise ExchangeArchiveNotClosedError(sidecar)
+    db = sqlite3.connect(target.as_uri() + "?mode=ro&immutable=1", uri=True)
+    try:
+        _guard_reader(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
 def _json_object(body: bytes) -> dict:
     try:
         value = json.loads(body)
@@ -151,7 +214,7 @@ class ExchangeCapture:
                         db.execute(_SCHEMA)
                         db.execute("PRAGMA user_version=1")
                     elif db.execute("PRAGMA user_version").fetchone() != (1,):
-                        raise sqlite3.DatabaseError("unknown exchange schema")
+                        raise ExchangeSchemaError("unknown exchange schema")
                     db.execute(
                         "SELECT decision_validation, disposition, response_encoding_observation "
                         "FROM attempts LIMIT 0"
@@ -616,13 +679,18 @@ class _AuditedModel:
             self._capture.await_salvaged(decision, source)
 
 
-def read_exchanges(run_dir: Path) -> list[dict]:
-    """Read one committed SQLite snapshot. Represent all body bytes losslessly."""
-    with closing(_connect(run_dir / "private" / _DB_NAME, "ro")) as db:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA trusted_schema=OFF")
-        if db.execute("PRAGMA user_version").fetchone() != (1,):
-            raise sqlite3.DatabaseError("unknown exchange schema")
+def read_exchanges(run_dir: Path, *, closed_archive: bool = False) -> list[dict]:
+    """Read one committed SQLite snapshot. Represent all body bytes losslessly.
+
+    By default the run may still be writing: the private directory and file modes are checked
+    and SQLite may create its sidecars. closed_archive=True reads through
+    open_closed_exchange_db instead: nothing is created, a read-only copy works, pending
+    writes are refused, and the private-mode checks do not apply.
+    """
+    path = run_dir / "private" / _DB_NAME
+    with closing(open_closed_exchange_db(path) if closed_archive else _connect(path, "ro")) as db:
+        if not closed_archive:
+            _guard_reader(db)
         db.row_factory = sqlite3.Row
         records = []
         for row in db.execute("SELECT * FROM attempts ORDER BY seq"):

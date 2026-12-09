@@ -29,14 +29,12 @@ keys this tool does not have, so only verdict and reason_code decide a diff. A c
 that differs under an equal verdict and reason is listed as claim drift and never fails the run.
 Skipped and unreplayable items keep their recorded verdict in the "replayed" totals.
 
-The exchange archive is opened with mode=ro and immutable=1. mode=ro alone is not enough: the
-archive is a WAL database, and a read-only connection to one creates -shm and -wal files next
-to it and fails in a read-only directory. immutable=1 ignores a write-ahead log, so an archive
-with a non-empty -wal or -journal (a run that is still open) is refused instead of read stale.
-SQLite keeps those files next to the database file itself, so symlinks are resolved first: the
-check covers the resolved file and the path as given, and the resolved file is the one opened.
-The check is one stat per sidecar, not a lock. The archive must be closed and must stay
-unchanged while this tool runs; a writer that starts afterwards is outside what it can detect.
+The exchange archive is opened by base_harness.model.exchanges.open_closed_exchange_db, which
+creates no -shm or -wal file and so also works in a read-only directory. An archive with a
+non-empty -wal or -journal (a run that is still open) is refused instead of read stale, whether
+that file lies next to the path as given or next to the file a symlink leads to. The check is
+one stat per sidecar, not a lock. The archive must be closed and must stay unchanged while this
+tool runs; a writer that starts afterwards is outside what it can detect.
 
 Usage:
 
@@ -64,6 +62,11 @@ from pathlib import Path
 from typing import Any, TextIO, get_type_hints
 
 from base_harness import judge
+from base_harness.model.exchanges import (
+    ExchangeArchiveNotClosedError,
+    ExchangeSchemaError,
+    open_closed_exchange_db,
+)
 from base_harness.types import FinishReason, Message, ModelResponse, ToolCall
 
 REPORT_SCHEMA = "judge-policy-replay-1"
@@ -243,38 +246,12 @@ def read_graded_exchanges(path: Path, call_ids: Sequence[str]) -> dict[str, list
     """Per call ID, the attempts that carry a judge disposition, read without any write.
 
     Each row is (decision_validation, disposition, normalized_response). The archive must be
-    closed and stable; see the module docstring for what the sidecar check does and does not
-    cover.
+    closed and stable; see open_closed_exchange_db for what its sidecar check does and does
+    not cover.
     """
-    try:
-        # SQLite follows symlinks and keeps -wal and -journal next to the real file, so that
-        # is where pending writes must be looked for, and that is the file to open.
-        target = path.resolve(strict=True)
-    except (OSError, RuntimeError):
-        raise ReplayInputError(f"exchange archive not found: {path}") from None
-    if not target.is_file():
-        raise ReplayInputError(f"exchange archive not found: {path}")
-    for database in dict.fromkeys((target, path.absolute())):
-        for suffix in ("-wal", "-journal"):
-            sidecar = database.with_name(database.name + suffix)
-            try:
-                pending = sidecar.stat().st_size > 0
-            except FileNotFoundError:
-                pending = False
-            except OSError:
-                pending = True
-            if pending:
-                raise ReplayInputError(
-                    f"exchange archive is not closed ({sidecar} holds pending writes): {path}"
-                )
     graded: dict[str, list[tuple]] = {}
     try:
-        uri = target.as_uri() + "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as db:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA trusted_schema=OFF")
-            if db.execute("PRAGMA user_version").fetchone() != (1,):
-                raise ReplayInputError(f"unknown exchange archive schema: {path}")
+        with closing(open_closed_exchange_db(path)) as db:
             for call_id in call_ids:
                 graded[call_id] = db.execute(
                     "SELECT decision_validation, disposition, normalized_response FROM attempts "
@@ -282,10 +259,16 @@ def read_graded_exchanges(path: Path, call_ids: Sequence[str]) -> dict[str, list
                     "ORDER BY seq",
                     (call_id,),
                 ).fetchall()
+    except ExchangeArchiveNotClosedError as exc:
+        raise ReplayInputError(f"{exc}: {path}") from None
+    except ExchangeSchemaError:
+        raise ReplayInputError(f"unknown exchange archive schema: {path}") from None
     except sqlite3.Error as exc:
         raise ReplayInputError(
             f"cannot read exchange archive {path} ({type(exc).__name__})"
         ) from None
+    except (OSError, RuntimeError):
+        raise ReplayInputError(f"exchange archive not found: {path}") from None
     return graded
 
 

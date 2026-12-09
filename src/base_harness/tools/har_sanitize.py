@@ -8,7 +8,10 @@
   (`sqlmap._attestable_entry`)과 산출물 정리(`_sanitize_har`)가 같은 목록을 읽는다.
 - HAR 본문 코덱(`_b64_bytes`와 그 위의 정책 다섯 개).
 - 떨어뜨린 항목의 스칼라 잎 수집기(`_dropped_leaf_secrets`). 정리 전에 읽어야 한다.
-- 산출물 정리(`_sanitize_har`).
+- 산출물 비밀 수집의 단일 진입점(`_artifact_secrets`): 정상 섹션의 자격 헤더·쿠키, 떨어뜨린 항목,
+  형식이 깨진 섹션·항목·컨테이너, 원시 트래픽 헤더 줄. Digest 자격은 자체 문법으로 읽는다
+  (`_digest_params`).
+- 산출물 정리(`_sanitize_har`)와 치환(`_redact_text`, `_redact_json`, `_redact_traffic`).
 
 경계: 이 모듈은 `base_harness.tools.builtin`을 가져오지 않는다(순환 금지, 잎 모듈). 이름은
 `sqlmap.py`에서 옮겨 올 때 그대로 두었고(밑줄 접두사 포함), 모듈 밖에서 쓰는 이름은 `__all__`에
@@ -29,45 +32,43 @@ from urllib.parse import parse_qsl, unquote_plus, urlsplit
 from base_harness.redaction import is_sensitive_name
 
 __all__ = [
-    "_BEARER_TEXT",
-    "_DroppedField",
-    "_FIELD_LABELS",
-    "_HAR_CONTENT_KEYS",
-    "_HAR_POSTDATA_KEYS",
-    "_HEADER_LINE",
     "_HEADER_NAME",
     "_MASK",
-    "_MAX_EMBEDDED_JSON_CHARS",
-    "_MAX_EMBEDDED_JSON_DECODES",
     "_MIN_AUTH_CREDENTIAL",
     "_SECRET_HEADERS",
     "_SENSITIVE_NAME",
-    "_TEXT_PAIR",
+    "_artifact_secrets",
     "_b64_bytes",
     "_credential_header_name",
     "_credential_parts",
     "_dict_items",
     "_dict_section",
     "_drop_non_finite",
-    "_dropped_leaf_secrets",
-    "_embedded_json",
     "_extra_body_members",
-    "_field_items",
     "_har_entry_list",
-    "_header_line_value",
-    "_header_text_secrets",
     "_is_valid_har_field",
     "_lenient_utf8_base64",
-    "_malformed_section",
-    "_members_field",
-    "_number_text",
+    "_redact_json",
+    "_redact_text",
+    "_redact_traffic",
     "_request_body_text",
     "_response_body_text",
     "_sanitize_har",
-    "_section_dropped_items",
     "_sensitive_form_param",
     "_utf8_base64",
     "_whole_text",
+    "_DroppedField",
+    "_FIELD_LABELS",
+    "_HAR_CONTENT_KEYS",
+    "_HAR_POSTDATA_KEYS",
+    "_HEADER_LINE",
+    "_MAX_EMBEDDED_JSON_CHARS",
+    "_TEXT_PAIR",
+    "_dropped_field_secrets",
+    "_dropped_leaf_secrets",
+    "_header_line_value",
+    "_malformed_section_secrets",
+    "_members_field",
 ]
 
 
@@ -211,25 +212,105 @@ def _credential_header_name(name: str) -> bool:
 # A cookie value shorter than this is not scrubbed on its own: masking every occurrence of a
 # short cookie value ("1", "en", "true") would corrupt unrelated artifact text.
 _MIN_CREDENTIAL_PART = 8
+# The scheme of an authentication credential: the text before its first space or tab. RFC 9110
+# separates the two by spaces only; a tab is tolerated, as on a dropped leaf
+# (`_AUTH_SCHEME_LINE`), so every reading splits a malformed header at the same place.
+_AUTH_SCHEME = re.compile(r"[^ \t]*")
+
+
+def _auth_scheme(value: str) -> tuple[str, str]:
+    """The scheme and the credential of an Authorization-style header value
+    (`Bearer <tok>` -> `("Bearer", "<tok>")`), split at the first run of spaces and tabs
+    (Astra Iter11 11A P2: a Digest scheme followed by a tab was one word to a split on " "
+    only, and its response was never harvested). The credential is "" when the value is one
+    word."""
+    text = value.strip()
+    scheme = _AUTH_SCHEME.match(text).group()  # always matches: it may be empty
+    return scheme, text[len(scheme):].strip()
+
+
 # The credential after an Authorization scheme is a secret by construction; only a value too
 # short to be told from ordinary text (under 4 characters) is left to the whole-header mask.
 _MIN_AUTH_CREDENTIAL = 4
 
 
+# The auth-params of a Digest credential (RFC 7616 section 3.4) whose value is a secret apart
+# from the header: `response` is the password proof (replayable while its nonce lives, and
+# crackable offline), `cnonce` and `opaque` are bound to the client's session. The others
+# are the target's own or public (`realm`, `uri`, `nonce`, `algorithm`, `qop`, `nc`) or an
+# identity (`username`): harvesting `qop=auth` would mask "auth" in every artifact.
+_DIGEST_SECRET_PARAMS = frozenset({"response", "cnonce", "opaque"})
+# Every auth-param name of a Digest credential: one of them marks a line as a Digest
+# credential, not a sentence that starts with the word (`_line_secrets`).
+_DIGEST_PARAMS = _DIGEST_SECRET_PARAMS | frozenset({
+    "username", "username*", "realm", "nonce", "uri", "algorithm", "qop", "nc", "userhash",
+})
+# One `name=value` auth-param: a quoted value to its closing quote (to the end of the line when
+# it never closes: a truncated `response="...` is still read), an unquoted one to a space, comma
+# or quote. A quoted value is an RFC 7230 quoted-string: a backslash and the character after it
+# are a quoted-pair, so an escaped quote never closes the value (Astra Iter11 11A P1:
+# `cnonce="ab\"cdefgh"` was cut to three characters and lost, and
+# `username="alice\", response=auth"` harvested "auth"). It is consumed whole, so a `response=`
+# inside `uri="/x?response=..."` is never read as a parameter.
+# Linear: the lookbehind starts a name only at the start of a run of name characters (as
+# `_TEXT_PAIR`), no two adjacent quantifiers match the same character (in the quoted value a
+# run of ordinary characters and a quoted-pair start on different characters, so each character
+# is consumed one way only), nothing after the `=` can fail (no backtracking into the value),
+# and a quote that never closes is scanned once (nothing after it can open another).
+_DIGEST_PARAM = re.compile(
+    r"(?<![A-Za-z0-9_*.\-])([A-Za-z0-9_*.\-]+)[ \t]*=[ \t]*"
+    r"(?:\"([^\"\\\r\n]*(?:\\[^\r\n][^\"\\\r\n]*)*)\"?|([^\s,\"]*))"
+)
+# A quoted-pair of a quoted-string: the backslash is dropped, the character after it kept.
+_QUOTED_PAIR = re.compile(r"\\(.)", re.S)
+
+
+def _digest_params(credential: str) -> list[tuple[str, str]]:
+    """The auth-params of a Digest credential (the text after the scheme), in order: each
+    name lowercased, its value without the quotes.
+
+    A quoted value holding a quoted-pair is listed twice under its name, as written (with its
+    backslashes) and decoded (without them): an artifact may echo either (a log quoting the
+    header, a server echoing the value it parsed), and a secret is masked in both."""
+    params: list[tuple[str, str]] = []
+    for match in _DIGEST_PARAM.finditer(credential):
+        name, quoted = match.group(1).lower(), match.group(2)
+        if quoted is None:
+            params.append((name, match.group(3)))
+            continue
+        params.append((name, quoted))
+        if "\\" in quoted:
+            params.append((name, _QUOTED_PAIR.sub(r"\1", quoted)))
+    return params
+
+
+
+def _digest_secrets(params: list[tuple[str, str]]) -> list[str]:
+    """The secret values (`_DIGEST_SECRET_PARAMS`) among the auth-params of a Digest
+    credential, at least _MIN_AUTH_CREDENTIAL characters each."""
+    return [
+        value
+        for name, value in params
+        if name in _DIGEST_SECRET_PARAMS and len(value) >= _MIN_AUTH_CREDENTIAL
+    ]
+
+
 def _credential_parts(name: str, value: str) -> list[str]:
     """A secret header value, plus the parts that can appear without it in an artifact: the
     credential after an auth scheme (`Bearer <tok>` -> `<tok>`, at least
-    _MIN_AUTH_CREDENTIAL characters) and each cookie value (`a=x; b=y` -> `x`, `y`, at
-    least _MIN_CREDENTIAL_PART characters)."""
+    _MIN_AUTH_CREDENTIAL characters), the secret auth-params of a Digest credential
+    (`_digest_secrets`: its `response`, `cnonce` and `opaque`) and each cookie value
+    (`a=x; b=y` -> `x`, `y`, at least _MIN_CREDENTIAL_PART characters)."""
     if not value:
         return []
     lowered = name.lower()
     parts: list[str] = []
     if lowered in {"authorization", "proxy-authorization"}:
-        _, separator, credential = value.strip().partition(" ")
-        credential = credential.strip()
-        if separator and len(credential) >= _MIN_AUTH_CREDENTIAL:
+        scheme, credential = _auth_scheme(value)
+        if len(credential) >= _MIN_AUTH_CREDENTIAL:
             parts.append(credential)
+        if scheme.lower() == "digest":
+            parts.extend(_digest_secrets(_digest_params(credential)))
     elif lowered == "cookie":
         for pair in value.split(";"):
             _, separator, cookie = pair.strip().partition("=")
@@ -636,6 +717,38 @@ def _only_pairs(text: str) -> bool:
     return True
 
 
+def _digest_scheme(text: str) -> bool:
+    """A line whose first word is the Digest authentication scheme (`_auth_scheme`, the
+    split `_credential_parts` uses) and which holds a credential after it."""
+    scheme, credential = _auth_scheme(text)
+    return scheme.lower() == "digest" and bool(credential)
+
+
+def _pair_and_quoted_secrets(text: str, found: list[str]) -> bool:
+    """Append to `found` the value of each `name=value` pair of a line, cut (`_TEXT_PAIR`) and
+    whole (`_text_pair_values`), and its quoted substrings; whether the cut values cover their
+    pairs (`_pair_value_secrets`)."""
+    covered = True
+    for match in _TEXT_PAIR.finditer(text):
+        if match.group(1).lower() in _COOKIE_ATTRIBUTES:
+            continue
+        values, whole = _pair_value_secrets(match.group(2))
+        found.extend(values)
+        covered = covered and whole
+    # The whole values (commas, spaces, quotes kept), only where they add to the cut ones. A
+    # set, not the list: `v not in found` was quadratic on a leaf of distinct pairs (4.5 s on
+    # 512 KB, Mythos 5.2 R5).
+    seen = set(found)
+    for value in _text_pair_values(text):
+        for candidate in _pair_value_secrets(value)[0]:
+            if candidate not in seen:
+                seen.add(candidate)
+                found.append(candidate)
+    for single, double in _QUOTED_TEXT.findall(text):
+        found.append(single or double)
+    return covered
+
+
 def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
     """The credentials of one line of a dropped item's string leaf.
 
@@ -645,6 +758,13 @@ def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
     (`_AUTH_SCHEME_LINE`), the value of each `name=value` pair in it, cut at a space, comma or
     quote and whole (`_text_pair_values`; Set-Cookie attributes excepted), its quoted
     substrings, and itself unless it is nothing but pairs that were all harvested.
+
+    A Digest credential (`Digest username="...", ..., response="..."`, at least one auth-param
+    of `_DIGEST_PARAMS`) is read by its own grammar instead of the pair and quoted readings: its
+    secret auth-params (`_digest_secrets`) and itself. Those readings cut at the wrong places
+    (`_QUOTED_TEXT` pairs the closing quote of a value under four characters with the next
+    opening one and harvested `", response="`, never the response) and take `qop=auth` for a
+    credential (Mythos 5.2 Iter10 10C).
 
     `role` is where the line stands: "value" (under a key, or after `:` or `=`), "item" (a
     bare list item, the first of a `[name, value]` pair) or "label" (a field object's name).
@@ -668,24 +788,12 @@ def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
     scheme = _AUTH_SCHEME_LINE.fullmatch(text)
     if scheme and scheme.group(1).strip() not in found:  # `Bearer` is read above
         found.append(scheme.group(1).strip())
-    covered = True
-    for match in _TEXT_PAIR.finditer(text):
-        if match.group(1).lower() in _COOKIE_ATTRIBUTES:
-            continue
-        values, whole = _pair_value_secrets(match.group(2))
-        found.extend(values)
-        covered = covered and whole
-    # The whole values (commas, spaces, quotes kept), only where they add to the cut ones. A
-    # set, not the list: `v not in found` was quadratic on a leaf of distinct pairs (4.5 s on
-    # 512 KB, Mythos 5.2 R5).
-    seen = set(found)
-    for value in _text_pair_values(text):
-        for candidate in _pair_value_secrets(value)[0]:
-            if candidate not in seen:
-                seen.add(candidate)
-                found.append(candidate)
-    for single, double in _QUOTED_TEXT.findall(text):
-        found.append(single or double)
+    digest = _digest_params(scheme.group(1)) if scheme and _digest_scheme(text) else []
+    if any(name in _DIGEST_PARAMS for name, _ in digest):
+        found.extend(_digest_secrets(digest))
+        covered = False  # never "nothing but pairs": the credential is harvested whole below
+    else:
+        covered = _pair_and_quoted_secrets(text, found)
     minimum = _MIN_LABEL_SECRET if role == "label" else _MIN_AUTH_CREDENTIAL
     if (
         not (covered and _only_pairs(text))
@@ -831,6 +939,163 @@ def _dropped_leaf_secrets(item: Any, *, whole: bool, metadata: bool = True) -> l
         elif isinstance(value, (list, tuple)):
             stack.extend(reversed(_list_frames(value, decodes, role, key)))
     return found
+
+
+# ---------------------------------------------------------------------------------------------
+# Artifact secret harvest
+#
+# `_artifact_secrets` is the one entry point: every credential a raw HAR and the raw traffic
+# text carry in a place this module can name (credential headers, Set-Cookie and cookie values
+# of well-formed sections, the leaves of what a section drops, the text of a malformed section,
+# entry or container). The caller adds what only it can read: the scan's own arguments, form
+# parameters and the record import (`sqlmap._masking_secrets`). Read before `_sanitize_har`,
+# which drops what these read.
+# ---------------------------------------------------------------------------------------------
+
+
+def _section_text(section: Any) -> tuple[list[str], list[str]]:
+    """The text lines a malformed HAR section holds, in order, and the values under its
+    sensitive JSON keys. Each string leaf is split into lines, each {"name", "value"} item is
+    read as the header line "name: value", and a string leaf serializing a JSON object or
+    array is walked the same way (Astra Iter4 R3 #1)."""
+    lines: list[str] = []
+    keyed: list[str] = []
+    stack: list[tuple[Any, int]] = [(section, 0)]
+    while stack:
+        value, decodes = stack.pop()
+        if isinstance(value, str):
+            lines.extend(value.splitlines())
+            if decodes < _MAX_EMBEDDED_JSON_DECODES:
+                parsed = _embedded_json(value)
+                if parsed is not None:
+                    stack.append((parsed, decodes + 1))
+        elif isinstance(value, dict):
+            name = value.get("name")
+            if isinstance(name, str) and "value" in value:
+                # One header line per string or number the value holds, never the value's
+                # Python repr (`Cookie: ['sid=...']` masked "['sid=...']", Mythos 5.2 R3-3). A
+                # non-string name is no header name: its leaves are read as text below.
+                lines.extend(f"{name}: {leaf}" for leaf in _scalar_leaves(value["value"]))
+            for name, item in value.items():
+                # `True` is an int too: a flag is not a credential (Mythos 5.2 F3).
+                if isinstance(item, bool):
+                    continue
+                if _SENSITIVE_NAME.search(str(name)) and isinstance(item, (str, int, float)):
+                    keyed.append(str(item))
+            stack.extend((item, decodes) for item in reversed(list(value.values())))
+        elif isinstance(value, list):
+            stack.extend((item, decodes) for item in reversed(value))
+    return lines, keyed
+
+
+def _malformed_section_secrets(section: Any) -> list[str]:
+    """Credentials recognizable in a malformed HAR section. Its fields cannot be read as a
+    request or response, so its text is read as header lines (any credential header name,
+    as `_credential_header_name`), bearer tokens and sensitive JSON keys, including JSON
+    serialized into a string; the section itself is replaced (`_sanitize_har`), but a copy
+    echoed in another entry or field is masked with these."""
+    lines, keyed = _section_text(section)
+    text = "\n".join(lines)
+    found = _header_text_secrets(text)
+    for match in _HEADER_LINE.finditer(text):
+        name, value = match.group(1), _header_line_value(match)
+        # The fixed secret headers and Set-Cookie are split into parts above.
+        if name.lower() in _SECRET_HEADERS or name.lower() == "set-cookie":
+            continue
+        if _credential_header_name(name) and len(value) >= _MIN_AUTH_CREDENTIAL:
+            found.append(value)
+    found.extend(
+        token for token in _BEARER_TEXT.findall(text) if len(token) >= _MIN_AUTH_CREDENTIAL
+    )
+    # As the header-line and bearer values: a short keyed value (`5`, `"a"`) would corrupt
+    # unrelated artifact text (Mythos 5.2 F3).
+    found.extend(value for value in keyed if len(value) >= _MIN_AUTH_CREDENTIAL)
+    return found
+
+
+def _dropped_field_secrets(dropped: _DroppedField) -> list[str]:
+    """Credentials recognizable in the items a well-formed section's field drops (Mythos 5.2
+    F2, R3-2): every leaf of every item (`_dropped_leaf_secrets`), whatever the field. Values
+    shorter than _MIN_AUTH_CREDENTIAL are left out: the item itself is dropped from the
+    artifact and its response withheld (`_sanitize_har`), so only an echo elsewhere is masked
+    with these."""
+    found: list[str] = []
+    for item in dropped.items:
+        found.extend(_dropped_leaf_secrets(item, whole=dropped.whole, metadata=dropped.metadata))
+    return [value for value in found if len(value) >= _MIN_AUTH_CREDENTIAL]
+
+
+def _scalar_leaves(value: Any) -> list[str]:
+    """The strings and numbers (as text) a JSON value holds, in order; booleans and null are
+    not credentials (Mythos 5.2 F3). Object keys are not leaves. Iterative, so a deeply nested
+    value cannot exhaust the stack."""
+    leaves: list[str] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            leaves.append(item)
+        elif isinstance(item, (int, float)) and not isinstance(item, bool):
+            leaves.append(_number_text(item))
+        elif isinstance(item, dict):
+            stack.extend(reversed(list(item.values())))
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+    return leaves
+
+
+def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
+    found = _malformed_container_secrets(har)
+    for entry in _har_entry_list(har):
+        if not isinstance(entry, dict):
+            # Dropped from the artifact (`_sanitize_har`); what it quotes may be echoed in
+            # another entry (Astra Iter5 R1 #2).
+            found.extend(_malformed_section_secrets(entry))
+            continue
+        for section in (entry.get("request"), entry.get("response")):
+            # A HAR entry may hold a null or malformed request or response (no answer read).
+            # A malformed one is read as text (Astra Iter4 R2 #1): its fields are unreadable,
+            # but a credential it quotes may be echoed elsewhere in the HAR.
+            if _malformed_section(section):
+                found.extend(_malformed_section_secrets(section))
+            if not isinstance(section, dict):
+                continue
+            # A non-dict header or cookie is not read as a field: `_attestable_entry` leaves
+            # such a HAR unattested, and `_sanitize_har` drops the item and withholds the
+            # response. What it carries is harvested as text below, for an echo elsewhere.
+            for header in _field_items(section.get("headers", []), "headers"):
+                name = str(header.get("name", "")).lower()
+                value = str(header.get("value", ""))
+                if name in _SECRET_HEADERS and value:
+                    found.extend(_credential_parts(name, value))
+                elif name == "set-cookie" and value:
+                    cookie = value.split(";", 1)[0].partition("=")[2]
+                    if cookie:
+                        found.append(cookie)
+            found.extend(
+                str(cookie.get("value"))
+                for cookie in _field_items(section.get("cookies", []), "cookies")
+                if cookie.get("value")
+            )
+            dropped = _section_dropped_items(section, request=section is entry.get("request"))
+            for field in dropped.values():
+                found.extend(_dropped_field_secrets(field))
+    found.extend(_header_text_secrets(traffic))
+    return list(dict.fromkeys(value for value in found if value))
+
+
+def _malformed_container_secrets(har: Any) -> list[str]:
+    """Credentials recognizable in a `log` that is not an object or `entries` that is not a
+    list (`{"log": [{"Authorization": "Bearer ..."}]}`). No entry is read from either, and
+    `_sanitize_har` replaces it by an empty one, so these mask an echo elsewhere in the scan's
+    artifacts (Astra Iter5 R1 #2)."""
+    log = har.get("log") if isinstance(har, dict) else None
+    if _malformed_section(log):
+        return _malformed_section_secrets(log)
+    entries = log.get("entries") if isinstance(log, dict) else None
+    if entries is not None and not isinstance(entries, list):
+        return _malformed_section_secrets(entries)
+    return []
 
 
 def _dict_items(value: Any) -> list[dict[str, Any]]:
@@ -1007,3 +1272,38 @@ def _withhold_body(body: dict[str, Any]) -> None:
 def _dict_section(section: dict[str, Any], key: str) -> dict[str, Any]:
     value = section.get(key)
     return value if isinstance(value, dict) else {}
+
+
+# ---------------------------------------------------------------------------------------------
+# Artifact redaction
+#
+# Plain substring replacement of the harvested secrets by `_MASK`, over text, a JSON value's
+# string leaves (never its keys) and raw traffic (whose credential header lines are masked
+# whole as well, whatever was harvested).
+# ---------------------------------------------------------------------------------------------
+
+
+def _redact_text(text: str, secrets: list[str]) -> str:
+    # Longest first: a token that is also part of its own "Bearer <token>" header value must
+    # not be masked first, which would leave the longer value unmatched around the mask.
+    for secret in sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True):
+        text = text.replace(secret, _MASK)
+    return text
+
+
+def _redact_json(value: Any, secrets: list[str]) -> Any:
+    if isinstance(value, dict):
+        return {key: _redact_json(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_json(item, secrets) for item in value]
+    if isinstance(value, str):
+        return _redact_text(value, secrets)
+    return value
+
+
+def _redact_traffic(text: str, secrets: list[str]) -> str:
+    text = _redact_text(text, secrets)
+    for name in _SECRET_HEADERS:
+        text = re.sub(rf"(?im)^({re.escape(name)}\s*:\s*).*$", rf"\1{_MASK}", text)
+    text = re.sub(r"(?im)^(set-cookie\s*:\s*[^=;\r\n]+)=([^;\r\n]*)(.*)$", rf"\1={_MASK}\3", text)
+    return text
