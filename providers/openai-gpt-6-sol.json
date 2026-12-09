@@ -1,0 +1,15 @@
+{
+  "schema_version": "provider-1",
+  "base_url": "https://api.openai.com/v1",
+  "model": "gpt-6-sol",
+  "api_key_env": "OPENAI_API_KEY",
+  "timeout_s": 600,
+  "context_window_tokens": 400000,
+  "context_output_reserve_tokens": 32768,
+  "reasoning": {
+    "effort": "medium"
+  },
+  "max_retries": 4,
+  "retry_backoff_base_s": 5.0,
+  "retry_backoff_max_s": 60.0
+}
