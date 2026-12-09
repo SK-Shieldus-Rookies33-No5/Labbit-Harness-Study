@@ -1284,11 +1284,35 @@ def _public_finding_row(raw: Any) -> dict[str, Any]:
     return row
 
 
+# Keys of a JavaScript capture kept internal: the body digest only deduplicates inventory gaps.
+PRIVATE_JS_CAPTURE_FIELDS: frozenset[str] = frozenset({"body_sha256"})
+
+
+def _public_js_captures(row: dict[str, Any]) -> None:
+    """Replace `row["observed_js_captures"]` by copies without private capture keys.
+
+    Fail closed on shape: a value that is not a list (a single object, a tuple, a string, ...)
+    is dropped, and so is any list item that is not a plain dict, so no container shape can carry
+    a private key into a public view."""
+    if "observed_js_captures" not in row:
+        return
+    captures = row["observed_js_captures"]
+    if not isinstance(captures, list):
+        del row["observed_js_captures"]
+        return
+    row["observed_js_captures"] = [
+        {key: value for key, value in item.items() if key not in PRIVATE_JS_CAPTURE_FIELDS}
+        for item in captures
+        if isinstance(item, dict)
+    ]
+
+
 def public_summary_view(raw: Any) -> dict[str, Any]:
     """Public keys of one plain (JSON-shaped) worker summary."""
     row = _pick(raw, PUBLIC_SUMMARY_FIELDS)
     if isinstance(row.get("findings"), (list, tuple)):
         row["findings"] = [_public_finding_row(item) for item in row["findings"]]
+    _public_js_captures(row)
     return row
 
 
@@ -1297,7 +1321,9 @@ def without_private_summary_fields(raw: Any) -> dict[str, Any]:
 
     For documents of runs written before tiers: their shape is kept, but a derived proof
     record is never published."""
-    return {key: value for key, value in raw.items() if key in PUBLIC_SUMMARY_FIELDS}
+    row = {key: value for key, value in raw.items() if key in PUBLIC_SUMMARY_FIELDS}
+    _public_js_captures(row)
+    return row
 
 
 def public_state_view(raw: Any) -> dict[str, Any]:

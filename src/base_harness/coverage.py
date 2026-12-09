@@ -427,14 +427,23 @@ def _html_gaps(
 
 
 def _inventory_gaps(state: ExplorationState) -> list[BolaGap]:
-    """The existing inventory blockers, computed whenever coverage is declared."""
-    from base_harness.bola_coverage import effective_inventory_partial_counts
+    """The existing inventory blockers, computed whenever coverage is declared.
+
+    A JavaScript capture is closed by its own worker's completed inventory or by any worker's
+    completed inventory of the same canonical URL and body SHA-256 (same rule as
+    `bola_coverage.inventory_gaps`)."""
+    from base_harness.bola_coverage import (
+        effective_inventory_partial_counts,
+        inventoried_js_bodies,
+        js_capture_inventoried,
+    )
 
     gaps: list[BolaGap] = []
+    inventoried = inventoried_js_bodies(state)
     for summary in state.summaries:
         completed = set(summary.completed_js_inventories)
         for capture in summary.observed_js_captures:
-            if capture.transaction_id in completed:
+            if js_capture_inventoried(capture, completed, inventoried):
                 continue
             gaps.append(BolaGap(
                 _inventory_gap_id(["js", summary.worker_run_id, capture.transaction_id]),

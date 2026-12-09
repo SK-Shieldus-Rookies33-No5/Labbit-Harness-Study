@@ -1813,6 +1813,9 @@ def _project_summary(summary, incomplete_ids=frozenset()) -> tuple[dict[str, Any
     for record in data["bola_read_verifications"]:
         for key in _LEDGER_VERIFICATION_FIELDS:
             record.pop(key, None)
+    # The body digest only deduplicates inventory gaps; the planner reads those gaps, not it.
+    for record in data["observed_js_captures"]:
+        record.pop("body_sha256", None)
     # Cleanliness and blocking calls are judged on the full activity list.
     data["required_work_clean"] = _summary_clean(summary, incomplete_ids)
     data["non_ok_call_ids"] = [

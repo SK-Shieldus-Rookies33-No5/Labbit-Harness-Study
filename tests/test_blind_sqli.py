@@ -404,3 +404,78 @@ def test_program_created_finding_preserves_original_transaction_provenance():
     assert [evidence.call_id for evidence in finding.evidence] == ids
     assert all("Boolean-only" in evidence.note for evidence in finding.evidence)
     assert json.loads(output.content)["verdict"] == "FAIL"
+
+
+
+# --- Sample-count diagnostics. Contract owner: evaluate(); the verdict for any count other than
+# 12 stays REVIEW with the same reason code. Observable failure otherwise: a worker cannot tell
+# from the finding whether it sent too few or too many requests, or which group is short.
+
+
+def test_wrong_sample_count_reports_received_and_required_order_and_stays_review():
+    case = case_for()
+    rows = records_for(case)
+    for count, fragment in (
+        (0, "groups short: baseline 0/3, predicate-true 0/3, predicate-false 0/3, "
+            "restoration 0/3"),
+        (11, "Missing 1 sample(s); groups short: restoration 2/3."),
+        (7, "groups short: predicate-false 1/3, restoration 0/3."),
+        (13, "1 sample(s) beyond the plan."),
+    ):
+        sample = rows[:count] if count <= 12 else [*rows, {**rows[0], "transaction_id": "x"}]
+        finding = evaluate(case, sample)
+        assert finding.verdict == Verdict.REVIEW
+        assert finding.reason_code == "BOOLEAN_BLIND_SQLI_INSUFFICIENT_OR_CONFLICTING_EVIDENCE"
+        assert f"received {count}." in finding.rationale
+        assert "baseline x3 (samples 1-3), predicate-true x3 (4-6), predicate-false x3 (7-9), " \
+            "restoration x3 (10-12)" in finding.rationale
+        assert fragment in finding.rationale
+    # Paired: the same rows at exactly 12 are evaluated, not rejected for their count.
+    assert evaluate(case, rows).verdict == Verdict.FAIL
+
+
+def test_non_list_samples_name_the_received_type():
+    finding = evaluate(case_for(), {"transaction_id": "tx-0"})
+    assert finding.verdict == Verdict.REVIEW
+    assert "received a dict instead of an ordered list" in finding.rationale
+
+
+def test_incomparable_sample_names_its_group_and_status():
+    case = case_for()
+    rows = records_for(case)
+    rows[4]["response"]["status"] = 403
+    finding = evaluate(case, rows)
+    assert finding.verdict == Verdict.REVIEW
+    assert finding.rationale.startswith("Sample 5 (predicate-true 2/3) is not comparable: HTTP 403")
+
+
+def test_verifier_id_mismatch_reports_supplied_and_attempted_counts():
+    case = case_for()
+    rows = records_for(case)
+    extra = copy.deepcopy(rows[0])
+    extra["transaction_id"] = "normal-capture"
+    store = TransactionStore()
+    for row in [extra, *rows]:
+        store.add("run", row)
+    plan, verify = (tool.handler for tool in blind_sqli_tools(store))
+    plan(case, ToolContext("run", "plan"))
+    ids = [row["transaction_id"] for row in rows]
+    output = verify({"transaction_ids": ids}, ToolContext("run", "verify", frozenset(ids)))
+    assert output.is_error and not output.findings
+    assert "Supplied 12 ID(s); this run has 13 HTTP attempt(s)" in output.content
+    # Supplying all 13 is accepted as evidence and settles REVIEW with the over-count diagnostic.
+    all_ids = ["normal-capture", *ids]
+    output = verify(
+        {"transaction_ids": all_ids}, ToolContext("run", "verify", frozenset(all_ids))
+    )
+    (finding,) = output.findings
+    assert finding.verdict == Verdict.REVIEW
+    assert "received 13." in finding.rationale
+    assert "1 sample(s) beyond the plan" in finding.rationale
+
+
+def test_verifier_schema_states_the_twelve_sample_order():
+    verify = blind_sqli_tools(TransactionStore())[1]
+    text = verify.parameters["properties"]["transaction_ids"]["description"]
+    assert "exactly 12" in text and "restoration x3 (10-12)" in text
+    assert "exactly 12" in verify.description

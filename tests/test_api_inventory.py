@@ -14,6 +14,7 @@ import pytest
 from base_harness.app import (
     _bola_post_verifications,
     _bola_read_verifications,
+    _captured_js_body_sha256,
     _completed_js_inventories,
     _extract_bola_api_candidates,
     _ForwardingEventSink,
@@ -1947,3 +1948,217 @@ def test_inventory_reports_when_next_fetches_limit_omits_scripts(
     assert data["truncated"] is expected_truncated
     assert data["analysis_status"] == "partial"
     assert ("next_fetches limited to 50 JavaScript URLs" in data["issues"]) is expected_truncated
+
+
+
+# --- Identical JavaScript bundles: one complete inventory closes every byte-identical capture.
+# Contract owner: bola_coverage.inventory_gaps / coverage._inventory_gaps. Observable failure
+# otherwise: one inventoried bundle fetched by N workers settles as N-1 bola_inventory_unfinished
+# items, so a run whose discovery is complete reports coverage_unfinished.
+
+_BUNDLE = "https://bank.example/assets/index-0000.js"
+_BUNDLE_SHA = sha256(b'const r="/api/accounts/{id}"').hexdigest()
+_OTHER_SHA = sha256(b'const r="/api/cards/{id}"').hexdigest()
+_SIBLING_WORKERS = (
+    "js-bundle-inv", "xss-js-discover", "acct-tx-route", "route-closure-inv",
+    "catalog-route-closure",
+)
+
+
+def _js_worker(intent_id, transaction_id, *, url=_BUNDLE, digest=_BUNDLE_SHA, done=False,
+               round_index=1):
+    return IntentExecutionSummary(
+        intent_id, intent_id + "-run", round_index, "BOLA", url, StopReason.COMPLETED, "", 1, 1,
+        observed_js_captures=(BolaJsCapture(transaction_id, url, digest),),
+        completed_js_inventories=(transaction_id,) if done else (),
+    )
+
+
+def _sibling_state(*, inventoried_index=None, digest=_BUNDLE_SHA):
+    return ExplorationState("run", summaries=tuple(
+        _js_worker(intent_id, f"tx-{index}", digest=digest, done=index == inventoried_index,
+                   round_index=index + 1)
+        for index, intent_id in enumerate(_SIBLING_WORKERS)
+    ))
+
+
+def test_one_inventory_of_identical_bundle_closes_every_sibling_capture():
+    # Before any inventory every capture is a lead (the gate is not "always closed").
+    assert [gap[0] for gap in inventory_gaps(_sibling_state(), declared=True)] == list(
+        _SIBLING_WORKERS
+    )
+    # The fifth worker inventoried it; the four earlier captures of the same bytes close too.
+    for index in range(len(_SIBLING_WORKERS)):
+        assert inventory_gaps(_sibling_state(inventoried_index=index), declared=True) == ()
+
+
+def test_sibling_closure_needs_the_same_url_and_the_same_body_digest():
+    done = _js_worker("inventory", "tx-a", done=True)
+    cases = {
+        "other body at the same url": _js_worker("other", "tx-b", digest=_OTHER_SHA),
+        "same body at another origin": _js_worker(
+            "origin", "tx-c", url="https://other.example/assets/index-0000.js"
+        ),
+        "same body at another path": _js_worker(
+            "path", "tx-d", url="https://bank.example/assets/index-1111.js"
+        ),
+        "capture recorded without a digest": _js_worker("legacy", "tx-e", digest=""),
+        "malformed digest": _js_worker("malformed", "tx-f", digest=_BUNDLE_SHA.upper()),
+    }
+    for label, summary in cases.items():
+        gaps = inventory_gaps(ExplorationState("run", summaries=(done, summary)), declared=True)
+        assert [gap[0] for gap in gaps] == [summary.intent_id], label
+
+
+def test_sibling_closure_ignores_a_digest_whose_own_inventory_did_not_complete():
+    # Two captures of the same bytes, neither inventoried: matching digests alone close nothing.
+    first = _js_worker("first", "tx-a")
+    second = _js_worker("second", "tx-b", round_index=2)
+    assert len(inventory_gaps(ExplorationState("run", summaries=(first, second)),
+                              declared=True)) == 2
+    # An inventoried capture without a digest closes only itself.
+    legacy_done = _js_worker("legacy", "tx-c", digest="", done=True)
+    assert [gap[0] for gap in inventory_gaps(
+        ExplorationState("run", summaries=(legacy_done, second)), declared=True
+    )] == ["second"]
+
+
+def test_runtime_records_no_inventory_omission_for_an_inventoried_identical_bundle():
+    spec = ObjectiveSpec("BOLA bundle dedupe", metadata={"planner_guidance": "bola"})
+    profiles = frozenset({"general", "bola_idor"})
+
+    def omissions(state):
+        acc = _RunAccumulator("run", spec)
+        acc.summaries.extend(state.summaries)
+        _record_bola_omissions(acc, spec, 9, "completed", profiles)
+        return sorted(
+            item.intent_id for item in acc.incomplete_work
+            if item.reason == "bola_inventory_unfinished"
+        )
+
+    assert omissions(_sibling_state(inventoried_index=0)) == []
+    # Paired: a different body at the same URL still records its own omission.
+    state = _sibling_state(inventoried_index=0)
+    changed = replace(state, summaries=(
+        *state.summaries, _js_worker("rebuilt", "tx-new", digest=_OTHER_SHA, round_index=9),
+    ))
+    assert omissions(changed) == ["rebuilt-run:tx-new"]
+
+
+_JS_TEXT = 'const route="/api/accounts/{id}"'
+_JS_TEXT_SHA = sha256(_JS_TEXT.encode("utf-8")).hexdigest()
+
+
+def _js_record(**body):
+    tx = record("js", _BUNDLE, _JS_TEXT, "application/javascript")
+    tx["response"]["body"].update(body)
+    return tx
+
+
+def _without_text(**body):
+    tx = _js_record(**body)
+    del tx["response"]["body"]["text"]
+    return tx
+
+
+# Each record is a capture whose bytes the harness cannot vouch for: the digest must be "".
+_UNTRUSTED_BODIES = {
+    "missing text": _without_text,
+    "empty text": lambda: _js_record(text=""),
+    "non-string text": lambda: _js_record(text=None),
+    "truncated": lambda: _js_record(truncated=True),
+    "truncation unknown": lambda: _js_record(truncated=None),
+    "not captured": lambda: _js_record(state="omitted"),
+    "stored digest disagrees": lambda: _js_record(sha256="a" * 64),
+    "stored digest malformed": lambda: _js_record(sha256="not-a-digest"),
+    "stored digest of other casing": lambda: _js_record(sha256=_JS_TEXT_SHA.upper()),
+    "stored digest only": lambda: _without_text(sha256=_JS_TEXT_SHA),
+    "unencodable text": lambda: _js_record(text="\ud800"),
+}
+
+
+def test_javascript_body_digest_is_computed_from_the_captured_text_only():
+    # Paired allow: captured, untruncated text, with or without an agreeing stored digest.
+    assert _captured_js_body_sha256(_js_record()) == _JS_TEXT_SHA
+    assert _captured_js_body_sha256(_js_record(sha256=_JS_TEXT_SHA)) == _JS_TEXT_SHA
+    for label, make in _UNTRUSTED_BODIES.items():
+        assert _captured_js_body_sha256(make()) == "", label
+
+
+def test_untrusted_javascript_body_never_closes_a_sibling_capture():
+    done = _js_worker("inventory", "tx-a", digest=_JS_TEXT_SHA, done=True)
+    for label, make in _UNTRUSTED_BODIES.items():
+        sibling = _js_worker("sibling", "tx-b", digest=_captured_js_body_sha256(make()))
+        gaps = inventory_gaps(ExplorationState("run", summaries=(done, sibling)), declared=True)
+        assert [gap[0] for gap in gaps] == ["sibling"], label
+        # Nor does an inventoried capture with an untrusted body close a trusted sibling.
+        trusted = _js_worker("trusted", "tx-c", digest=_JS_TEXT_SHA)
+        untrusted_done = _js_worker(
+            "untrusted", "tx-d", digest=_captured_js_body_sha256(make()), done=True
+        )
+        gaps = inventory_gaps(
+            ExplorationState("run", summaries=(untrusted_done, trusted)), declared=True
+        )
+        assert [gap[0] for gap in gaps] == ["trusted"], label
+
+
+def test_public_summary_serializers_omit_the_javascript_body_digest():
+    from base_harness.types import to_jsonable as _to_jsonable
+    from base_harness.verdict_tiers import (
+        public_state_view,
+        public_summary_view,
+        without_private_summary_fields,
+    )
+
+    summary = _js_worker("inventory", "tx-a", digest=_JS_TEXT_SHA, done=True)
+    raw = _to_jsonable(summary)
+    assert raw["observed_js_captures"][0]["body_sha256"] == _JS_TEXT_SHA   # internal copy
+    snapshot = json.dumps(raw, sort_keys=True)
+    views = {
+        "public_summary_view": public_summary_view(raw),
+        "without_private_summary_fields": without_private_summary_fields(raw),
+        "public_state_view": public_state_view(_to_jsonable(
+            ExplorationState("run", summaries=(summary,))
+        ))["summaries"][0],
+    }
+    for name, view in views.items():
+        assert "body_sha256" not in json.dumps(view), name
+        assert _JS_TEXT_SHA not in json.dumps(view), name
+        # Paired: the capture itself is still published.
+        assert view["observed_js_captures"] == [{"transaction_id": "tx-a", "url": _BUNDLE}], name
+    assert json.dumps(raw, sort_keys=True) == snapshot   # the input is not mutated
+    # Coverage still reads the digest from the in-memory summary.
+    assert inventory_gaps(ExplorationState("run", summaries=(
+        summary, _js_worker("sibling", "tx-b", digest=_JS_TEXT_SHA),
+    )), declared=True) == ()
+
+
+
+def test_public_summary_serializers_fail_closed_on_malformed_javascript_captures():
+    from collections import UserDict
+
+    from base_harness.verdict_tiers import public_summary_view, without_private_summary_fields
+
+    capture = {"transaction_id": "tx-a", "url": _BUNDLE, "body_sha256": _JS_TEXT_SHA}
+    malformed = {
+        "single object": capture,
+        "tuple container": (capture,),
+        "string": json.dumps(capture),
+        "nested pairs in a list": [[["body_sha256", _JS_TEXT_SHA]], capture],
+        "string item in a list": [json.dumps(capture), capture],
+        "UserDict item in a list": [UserDict(capture), capture],
+    }
+    for label, value in malformed.items():
+        raw = {"intent_id": "inventory", "observed_js_captures": value}
+        for serializer in (public_summary_view, without_private_summary_fields):
+            view = serializer(raw)
+            text = json.dumps(view)
+            assert "body_sha256" not in text and _JS_TEXT_SHA not in text, (label, serializer)
+            assert view["intent_id"] == "inventory"
+            # Paired: well-formed list items survive, stripped; malformed containers are dropped.
+            if isinstance(value, list):
+                assert view["observed_js_captures"] == [
+                    {"transaction_id": "tx-a", "url": _BUNDLE}
+                ], (label, serializer)
+            else:
+                assert "observed_js_captures" not in view, (label, serializer)

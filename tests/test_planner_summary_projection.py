@@ -204,6 +204,9 @@ def _legacy_planner_summary(summary, incomplete_ids=frozenset()):
     for record in data.get("bola_read_verifications") or ():
         for key in _LEDGER_VERIFICATION_FIELDS:
             record.pop(key, None)
+    # BolaJsCapture.body_sha256 postdates this copy; the planner wire still omits it.
+    for record in data.get("observed_js_captures") or ():
+        record.pop("body_sha256", None)
     if "findings" in data:
         data["findings"] = _planner_findings(summary.findings)
     data["tool_activities"] = [
@@ -643,3 +646,13 @@ def test_projection_skips_discovered_asset_with_invalid_port(bad):
     data, omitted = _project_summary(summary)
     assert data["discovered_assets"] == ["https://bank.example/api/a"]
     assert omitted is True
+
+
+
+def test_planner_projection_withholds_the_javascript_body_digest():
+    summary = _full_summary(observed_js_captures=(
+        BolaJsCapture("t9", "https://shop.example.test/app.js", "b" * 64),
+    ))
+    assert _planner_summary(summary)["observed_js_captures"] == [
+        {"transaction_id": "t9", "url": "https://shop.example.test/app.js"},
+    ]

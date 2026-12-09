@@ -1486,10 +1486,16 @@ def merge_e2e_observations(
 
 @dataclass(frozen=True, slots=True)
 class BolaJsCapture:
-    """Saved JavaScript source identified within one worker's transaction store."""
+    """Saved JavaScript source identified within one worker's transaction store.
+
+    `body_sha256` is the SHA-256 of the captured (masked, untruncated) response body. An empty
+    value is a capture recorded before the field existed: it is never deduplicated against
+    another worker's inventory and stays bound to its own worker and transaction.
+    """
 
     transaction_id: str
     url: str
+    body_sha256: str = ""
 
 
 DISCOVERY_KINDS = ("host", "url", "path", "parameter", "file", "other")

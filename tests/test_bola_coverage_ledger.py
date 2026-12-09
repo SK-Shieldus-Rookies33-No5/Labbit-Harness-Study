@@ -1638,3 +1638,28 @@ def test_a_verifier_capture_does_not_absorb_an_ordinary_capture_of_the_same_docu
     assert omitted == 0
     summary = worker("case", round_index=2, observed_html_documents=documents)
     assert [g.url for g in _gaps(MAPPED, summary) if g.url] == [ORIGIN + "/invoices/101"]
+
+
+
+def test_inventory_of_one_capture_closes_byte_identical_captures_of_other_workers():
+    # The settled ledger (coverage_unfinished) and the planner read these gaps: one bundle
+    # fetched by several workers and inventoried once must leave no inventory_js gap.
+    body = hashlib.sha256(b"bundle bytes").hexdigest()
+
+    def fetch(intent_id, round_index, digest=body, url=ORIGIN + "/assets/app.js", done=False):
+        return worker(
+            intent_id, round_index=round_index, bola_inventory_examined_ok_count=1,
+            login_results=LOGGED_IN,
+            observed_js_captures=(BolaJsCapture("bundle", url, digest),),
+            completed_js_inventories=("bundle",) if done else (),
+        )
+
+    siblings = [fetch(f"fetch{index}", index) for index in range(1, 5)]
+    assert [g.reason for g in _gaps(*siblings, fetch("inv", 5))] == ["inventory_js"] * 5
+    assert _gaps(*siblings, fetch("inv", 5, done=True)) == ()
+    # Paired: other bytes at the URL, or the bytes at another URL, still need an inventory.
+    changed = fetch("changed", 6, digest=hashlib.sha256(b"rebuilt").hexdigest())
+    moved = fetch("moved", 7, url=ORIGIN + "/assets/other.js")
+    assert sorted(g.url for g in _gaps(*siblings, fetch("inv", 5, done=True), changed, moved)) == [
+        ORIGIN + "/assets/app.js", ORIGIN + "/assets/other.js",
+    ]

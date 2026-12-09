@@ -5645,6 +5645,31 @@ def _captured_js_url(record: dict[str, Any]) -> str | None:
     return url if mask_text(url) == url else None
 
 
+def _captured_js_body_sha256(record: dict[str, Any]) -> str:
+    """SHA-256 of the captured JavaScript body text the inventory reads, or "" (fail closed).
+
+    The digest is always computed from the stored body text; a stored `sha256` is never
+    trusted on its own. "" when the body is not `captured`, is not explicitly untruncated,
+    has no non-empty text, cannot be UTF-8 encoded, or carries a stored digest that disagrees
+    with the computed one. An empty digest never deduplicates: the capture stays bound to its
+    own worker's inventory."""
+    body = (record.get("response") or {}).get("body") or {}
+    if not isinstance(body, dict) or body.get("state") != "captured":
+        return ""
+    if body.get("truncated") is not False:
+        return ""
+    text = body.get("text")
+    if not isinstance(text, str) or not text:
+        return ""
+    try:
+        computed = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return ""
+    if "sha256" in body and body["sha256"] != computed:
+        return ""
+    return computed
+
+
 _HTML_DOCUMENT_LIMIT = 50
 _URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
@@ -6254,7 +6279,7 @@ def _summarize_worker(
         eligible_discovery_get_ids,
     )
     observed_js_captures = tuple(
-        BolaJsCapture(transaction_id, url)
+        BolaJsCapture(transaction_id, url, _captured_js_body_sha256(tx))
         for transaction_id, tx in sorted(masked_transactions.items())
         if (url := _captured_js_url(tx))
     )

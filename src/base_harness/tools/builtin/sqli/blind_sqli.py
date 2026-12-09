@@ -30,6 +30,13 @@ PROFILE = (
 )
 
 _TRANSPORTS = ("get_query", "form_urlencoded", "json_body")
+# The fixed sample order of requests_for: each group is three consecutive samples.
+_SAMPLE_GROUPS = ("baseline", "predicate-true", "predicate-false", "restoration")
+_REQUIRED_SAMPLES = 3 * len(_SAMPLE_GROUPS)
+_ORDER_TEXT = (
+    "baseline x3 (samples 1-3), predicate-true x3 (4-6), predicate-false x3 (7-9), "
+    "restoration x3 (10-12)"
+)
 _ORACLES = ("content", "status_redirect")
 _KINDS = ("string", "number")
 _AUTH_OR_CONTEXT_STATUSES = {401, 403, 407, 408, 429}
@@ -271,6 +278,48 @@ def _content_signature(text: str, case: Mapping[str, Any]) -> tuple[str, str]:
     return "json", json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _sample_label(index: int) -> str:
+    """Human label of a zero-based sample index, e.g. 'Sample 5 (predicate-true 2/3)'."""
+    group = _SAMPLE_GROUPS[index // 3] if 0 <= index < _REQUIRED_SAMPLES else "beyond the plan"
+    position = f" {index % 3 + 1}/3" if 0 <= index < _REQUIRED_SAMPLES else ""
+    return f"Sample {index + 1} ({group}{position})"
+
+
+def sample_count_rationale(records: Any) -> str:
+    """Why a sample set of the wrong size cannot be evaluated: received vs required and order.
+
+    Diagnostic text only; the caller still returns REVIEW for any size other than 12."""
+    if not isinstance(records, list):
+        return (
+            f"Exactly {_REQUIRED_SAMPLES} ordered samples are required: {_ORDER_TEXT}; "
+            f"received a {type(records).__name__} instead of an ordered list."
+        )
+    received = len(records)
+    text = (
+        f"Exactly {_REQUIRED_SAMPLES} ordered samples are required: {_ORDER_TEXT}; "
+        f"received {received}."
+    )
+    if received < _REQUIRED_SAMPLES:
+        short = [
+            f"{group} {max(0, min(3, received - 3 * index))}/3"
+            for index, group in enumerate(_SAMPLE_GROUPS)
+            if received - 3 * index < 3
+        ]
+        text += (
+            f" Missing {_REQUIRED_SAMPLES - received} sample(s); groups short: "
+            f"{', '.join(short)}. Every planned request must be sent in order before "
+            "verification."
+        )
+    elif received > _REQUIRED_SAMPLES:
+        text += (
+            f" {received - _REQUIRED_SAMPLES} sample(s) beyond the plan. blind_sqli_verify "
+            "counts every HTTP attempt of this worker run, so any request other than the 12 "
+            "planned ones (an extra normal capture, a retry, or a repeated sample) makes the "
+            "set unverifiable."
+        )
+    return text
+
+
 def evaluate(case: dict, records: list[dict]) -> Finding:
     """Evaluate ordered records without using response timing or a model-supplied verdict."""
 
@@ -280,12 +329,11 @@ def evaluate(case: dict, records: list[dict]) -> Finding:
     except (KeyError, TypeError, ValueError) as exc:
         return _review(case, records, f"The planned Boolean-only case is invalid: {exc}.")
 
-    if not isinstance(records, list) or len(records) != 12:
+    if not isinstance(records, list) or len(records) != _REQUIRED_SAMPLES:
         return _review(
             fixed,
             records if isinstance(records, list) else [],
-            "Exactly 12 ordered samples are required: three each for baseline, true, false, "
-            "and restoration.",
+            sample_count_rationale(records),
         )
 
     transaction_ids = [
@@ -353,7 +401,9 @@ def evaluate(case: dict, records: list[dict]) -> Finding:
             if "set-cookie" in header_map:
                 raise ValueError("response cookie/session context changed")
             if status in _AUTH_OR_CONTEXT_STATUSES:
-                raise ValueError("authentication, throttling, or request context changed")
+                raise ValueError(
+                    f"HTTP {status}: authentication, throttling, or request context changed"
+                )
             if status < 200 or status >= 500:
                 raise ValueError("unsupported informational or server-error response")
 
@@ -374,7 +424,7 @@ def evaluate(case: dict, records: list[dict]) -> Finding:
             else:
                 signatures.append(("status_redirect", status, locations))
         except (KeyError, TypeError, ValueError) as exc:
-            return _review(fixed, records, f"Sample {index + 1} is not comparable: {exc}.")
+            return _review(fixed, records, f"{_sample_label(index)} is not comparable: {exc}.")
 
     signature_groups = [signatures[index : index + 3] for index in range(0, 12, 3)]
     if any(len(set(group)) != 1 for group in signature_groups):
@@ -514,7 +564,9 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         if transaction_ids != attempted_ids:
             return ToolOutput(
                 "Use every HTTP attempt ID from this run in exact collection "
-                "order; cross-run, duplicate, reordered, or cherry-picked evidence is rejected.",
+                "order; cross-run, duplicate, reordered, or cherry-picked evidence is rejected. "
+                f"Supplied {len(transaction_ids)} ID(s); this run has {len(attempted_ids)} "
+                f"HTTP attempt(s); the plan needs exactly {_REQUIRED_SAMPLES}: {_ORDER_TEXT}.",
                 is_error=True,
             )
         if any(
@@ -565,6 +617,10 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         "properties": {
             "transaction_ids": {
                 "type": "array",
+                "description": (
+                    "Every HTTP attempt ID of this run in collection order. A verifiable set "
+                    f"is exactly {_REQUIRED_SAMPLES} IDs in plan order: {_ORDER_TEXT}."
+                ),
                 "items": {"type": "string", "minLength": 1},
                 "minItems": 1,
                 "uniqueItems": True,
@@ -592,7 +648,9 @@ def blind_sqli_tools(store: TransactionStore) -> list[ToolSpec]:
         ),
         ToolSpec(
             "blind_sqli_verify",
-            "Deterministically verify all same-run HTTP evidence and record one finding.",
+            "Deterministically verify all same-run HTTP evidence and record one finding. "
+            "Pass every HTTP attempt ID of this run in order: exactly 12, as planned "
+            "(baseline x3, predicate-true x3, predicate-false x3, restoration x3).",
             verify_schema,
             verify,
         ),

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from base_harness.types import (
     BolaApiCandidate,
+    BolaJsCapture,
     ExplorationState,
     IntentExecutionSummary,
     ToolStatus,
@@ -434,21 +435,62 @@ def bola_assessment_active(state: ExplorationState) -> bool:
     )
 
 
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def inventoried_js_bodies(state: ExplorationState) -> frozenset[tuple[str, str]]:
+    """Canonical (url, body_sha256) of every JavaScript capture a worker completely inventoried.
+
+    The URL is the capture's query-less scheme://host/path, so the origin is part of the key.
+    A capture without a well-formed digest contributes nothing."""
+    bodies: set[tuple[str, str]] = set()
+    for summary in state.summaries:
+        completed = set(summary.completed_js_inventories)
+        for capture in summary.observed_js_captures:
+            if (
+                capture.transaction_id in completed
+                and _SHA256_HEX.fullmatch(capture.body_sha256) is not None
+            ):
+                bodies.add((capture.url, capture.body_sha256))
+    return frozenset(bodies)
+
+
+def js_capture_inventoried(
+    capture: BolaJsCapture, completed: set[str] | frozenset[str],
+    inventoried: frozenset[tuple[str, str]],
+) -> bool:
+    """A capture is inventoried in its own worker, or its exact bytes at the same URL were.
+
+    Identical bytes yield identical route leads, so a sibling capture of an already inventoried
+    bundle is no further discovery lead. A different body at the same URL, or a capture whose
+    digest is unknown, still needs its own worker's inventory."""
+    if capture.transaction_id in completed:
+        return True
+    return (
+        _SHA256_HEX.fullmatch(capture.body_sha256) is not None
+        and (capture.url, capture.body_sha256) in inventoried
+    )
+
+
 def inventory_gaps(
     state: ExplorationState, *, declared: bool = False,
 ) -> tuple[tuple[str, str, str, str], ...]:
-    """A successful JavaScript fetch is a discovery lead until inventoried in that worker.
+    """A successful JavaScript fetch is a discovery lead until inventoried.
+
+    It is inventoried by a completed inventory in that worker, or by any worker's completed
+    inventory of the same canonical URL and body SHA-256 (`js_capture_inventoried`).
 
     `declared` is true for a run that requests BOLA work through a structured signal (the
     planner_guidance declaration, a scan selection or a coverage ledger); otherwise the gaps
     count only once earlier work of the run engaged BOLA."""
     if not declared and not bola_assessment_active(state):
         return ()
+    inventoried = inventoried_js_bodies(state)
     gaps: list[tuple[str, str, str, str]] = []
     for summary in state.summaries:
         completed = set(summary.completed_js_inventories)
         for capture in summary.observed_js_captures:
-            if capture.transaction_id not in completed:
+            if not js_capture_inventoried(capture, completed, inventoried):
                 gaps.append((
                     summary.intent_id, summary.worker_run_id,
                     capture.transaction_id, capture.url,
