@@ -43,7 +43,30 @@ VOLATILE_JSON_KEYS = {
     "nonce",
     "csrf",
     "token",
+    # camelCase spellings and per-request pagination cursors (d0731766: a collection envelope
+    # whose `nextCursor` differed on every request of an otherwise identical body).
+    "requestid",
+    "traceid",
+    "updatedat",
+    "createdat",
+    "cursor",
+    "nextcursor",
+    "next_cursor",
+    "prevcursor",
+    "prev_cursor",
+    "pagetoken",
+    "page_token",
+    "nextpagetoken",
+    "next_page_token",
 }
+# body_digest compares whole response bodies, so only per-response envelope keys on the root
+# object are dropped: cursors, request/trace IDs, nonces and response timestamps. Nested object
+# fields (`createdAt`, `updatedAt`, a domain `token`) are object data and always compared.
+DIGEST_VOLATILE_ROOT_KEYS = frozenset({
+    "nextcursor", "next_cursor", "prevcursor", "prev_cursor", "cursor",
+    "pagetoken", "page_token", "nextpagetoken", "next_page_token",
+    "request_id", "requestid", "trace_id", "traceid", "nonce", "csrf", "timestamp", "time",
+})
 CHALLENGE_MARKERS = (
     "captcha",
     "rate limit",
@@ -544,9 +567,7 @@ def _attested_read(
         r["response"]["status"] != 200 for r in (owner, requester_own)
     ):
         return "NOT_OBSERVABLE"
-    if evidence_mode == "body_digest" and any(
-        not r["response"]["body"]["text"].strip() for r in (owner, requester_own)
-    ):
+    if evidence_mode == "body_digest" and _empty_baseline(owner, requester_own):
         # An empty baseline proves no readable object; a digest match or a denial
         # against it can decide neither FAIL nor PASS.
         return "NOT_OBSERVABLE"
@@ -555,7 +576,9 @@ def _attested_read(
     if evidence_mode == "json_object":
         owner_object = resolve_pointer(_json_body(owner), pointer)
         requester_object = resolve_pointer(_json_body(requester_own), pointer)
-        if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
+        if not all(
+            type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)
+        ):
             return "OBJECT_ID_UNOBSERVED"
         if str(owner_object) == str(requester_object):
             return "CONFLICTING_CONTEXT"
@@ -567,12 +590,26 @@ def _attested_read(
     else:
         owner_object = _request_value(owner, args)
         requester_object = _request_value(requester_own, args)
-        if not all(type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)):
+        if not all(
+            type(v) in (str, int) and str(v).strip() for v in (owner_object, requester_object)
+        ):
             return "OBJECT_ID_UNOBSERVED"
-        if str(owner_object) == str(requester_object) or _same_body(owner, requester_own):
+        if str(owner_object) == str(requester_object):
             return "CONFLICTING_CONTEXT"
-        if not all(_digest_payload_observed(r, args) for r in (owner, requester_own)):
+        try:
+            payload_observed = all(
+                _digest_payload_observed(r, args) for r in (owner, requester_own)
+            )
+        except RecursionError:
+            # A baseline nested deeper than the parser accepts cannot show a distinct object,
+            # as `_same_baseline_body` also concludes for it.
+            return "CONFLICTING_CONTEXT"
+        if not payload_observed:
             return "OBJECT_PAYLOAD_UNOBSERVED"
+        # Checked after the payload: an envelope with no object data is named as such even
+        # when both baselines also collapse to one body once volatile keys are dropped.
+        if _same_baseline_body(owner, requester_own):
+            return "CONFLICTING_CONTEXT"
     if (
         str(_request_value(cross, args)) != str(owner_object)
         or cross["request"]["url"] != owner["request"]["url"]
@@ -598,15 +635,16 @@ def _attested_read(
         basis = OWNERSHIP_INVENTORY
 
     status = cross["response"]["status"]
-    exposed = (
+    # A denial is judged on its own body below; only a success is compared as an exposure.
+    exposed = None if status in ATTESTED_DENIED else (
         _body_object(cross, pointer)
         if evidence_mode == "json_object"
-        else _same_body(owner, cross)
+        else _same_exposed_body(owner, cross)
     )
     if status in ATTESTED_DENIED:
-        if (evidence_mode == "json_object" and exposed == owner_object) or (
-            evidence_mode == "body_digest" and exposed is True
-        ):
+        if (
+            evidence_mode == "json_object" and _body_object(cross, pointer) == owner_object
+        ) or (evidence_mode == "body_digest" and _denied_body_conflicts(owner, cross)):
             return "CONFLICTING"
         verdict, code = Verdict.PASS, "BOLA_CASE_DENIED_IN_SCOPE"
         reason = (
@@ -767,8 +805,11 @@ def _chain_evaluation(
     # were sent, and why no verdict follows lies in the target's response.
     if _unobservable(records, require_no_store=False):
         return ""
-    # 2. Both baselines are normal reads.
+    # 2. Both baselines are normal reads, and in digest mode non-empty: an empty baseline
+    # proves no readable object, so neither a match nor a denial against it is decided.
     if any(r["response"]["status"] != 200 for r in (owner, requester_own)):
+        return ""
+    if evidence_mode == "body_digest" and _empty_baseline(owner, requester_own):
         return ""
     # 3. Two distinct objects.
     try:
@@ -786,7 +827,7 @@ def _chain_evaluation(
         return ""
     # 4. Digest mode reads the object IDs from the request URLs. Two guessed IDs answered by
     # one shared body (an SPA shell, a common error page) are not two observed objects.
-    if evidence_mode == "body_digest" and _same_body(owner, requester_own):
+    if evidence_mode == "body_digest" and _same_baseline_body(owner, requester_own):
         return ""
     # 5. The cross request targets the owner's object.
     try:
@@ -803,14 +844,14 @@ def _chain_evaluation(
         if (
             evidence_mode == "json_object"
             and _body_object(cross, args["object_pointer"]) == owner_object
-        ):
+        ) or (evidence_mode == "body_digest" and _denied_body_conflicts(owner, cross)):
             return "CONFLICTING"
         return "BOLA_CASE_DENIED_IN_SCOPE"
     if 200 <= cross_status < 300:
         exposed = (
             _body_object(cross, args["object_pointer"])
             if evidence_mode == "json_object"
-            else _same_body(owner, cross)
+            else _same_exposed_body(owner, cross)
         )
         if exposed == owner_object or exposed is True:
             if evidence_mode == "json_object" and not _owner_view_corroborated(owner, cross):
@@ -928,6 +969,10 @@ def _public_verdict(
         return review("NOT_OBSERVABLE", problem)
     if any(r["response"]["status"] != 200 for r in (owner, requester_own)):
         return review("NOT_OBSERVABLE", "기준 응답이 정상 조회를 입증하지 못함")
+    if evidence_mode == "body_digest" and _empty_baseline(owner, requester_own):
+        return review(
+            "NOT_OBSERVABLE", "기준 응답 본문이 비어 있어 객체 노출 여부를 확인할 수 없음"
+        )
     challenge = next(
         (reason for record in records if (reason := _challenge_reason(record))),
         "",
@@ -983,6 +1028,11 @@ def _public_verdict(
                 and _body_object(cross, args["object_pointer"]) == owner_object
             ):
                 return review("CONFLICTING", "차단 응답 본문에 소유자 객체가 포함됨")
+            if evidence_mode == "body_digest" and _denied_body_conflicts(owner, cross):
+                return review(
+                    "CONFLICTING",
+                    "차단 응답 본문이 소유자 본문과 같거나 비교할 수 없어 차단을 확정하지 못함",
+                )
             return result(
                 Verdict.PASS,
                 "BOLA_CASE_DENIED_IN_SCOPE",
@@ -992,7 +1042,7 @@ def _public_verdict(
             exposed = (
                 _body_object(cross, args["object_pointer"])
                 if evidence_mode == "json_object"
-                else _same_body(owner, cross)
+                else _same_exposed_body(owner, cross)
             )
             if exposed == owner_object or exposed is True:
                 if evidence_mode == "json_object" and not _owner_view_corroborated(owner, cross):
@@ -1180,46 +1230,259 @@ _DIGEST_TRIVIAL_VALUES = frozenset({
 
 
 def _json_has_payload(value: Any, echoes: set[str]) -> bool:
+    # An explicit stack: a deeply nested body must not raise RecursionError here.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(
+                child for key, child in item.items()
+                if str(key).strip().lower() not in _DIGEST_ENVELOPE_KEYS
+                and str(key).strip().lower() not in VOLATILE_JSON_KEYS
+            )
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif item is not None and not isinstance(item, bool):
+            text = str(item).strip()
+            if text and text not in echoes and text.lower() not in _DIGEST_TRIVIAL_VALUES:
+                return True
+    return False
+
+
+def _same_raw_body(left: dict, right: dict) -> bool:
+    """Byte-identical, non-empty response bodies (stored sha256 and size, or the text's)."""
+    left_body = left["response"]["body"]
+    right_body = right["response"]["body"]
+    left_digest = (
+        left_body.get("sha256") or hashlib.sha256(left_body.get("text", "").encode()).hexdigest()
+    )
+    right_digest = (
+        right_body.get("sha256") or hashlib.sha256(right_body.get("text", "").encode()).hexdigest()
+    )
+    return bool(left_body.get("bytes", len(left_body.get("text", "")))) and (
+        left_digest == right_digest and left_body.get("bytes") == right_body.get("bytes")
+    )
+
+
+class _JsonNumber(str):
+    """A JSON number kept as its exact source text (`1.0`, `1.00` and `1` stay distinct)."""
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _strict_json(text: Any) -> Any:
+    """Parse JSON without losing anything two different bodies could differ in.
+
+    Duplicate keys and NaN/Infinity raise ValueError; numbers keep their source text.
+    """
+    if not isinstance(text, str):
+        raise ValueError("response body is not text")
+    return json.loads(
+        text,
+        object_pairs_hook=_unique_pairs,
+        parse_float=_JsonNumber,
+        parse_int=_JsonNumber,
+        parse_constant=_reject_constant,
+    )
+
+
+def _digest_root(value: Any) -> Any:
+    """The body without per-response envelope keys on its root object; nothing nested changes."""
     if isinstance(value, dict):
-        return any(
-            _json_has_payload(item, echoes)
-            for key, item in value.items()
-            if str(key).strip().lower() not in _DIGEST_ENVELOPE_KEYS
-        )
-    if isinstance(value, list):
-        return any(_json_has_payload(item, echoes) for item in value)
-    if value is None or isinstance(value, bool):
+        return {
+            key: child for key, child in value.items()
+            if key.lower() not in DIGEST_VOLATILE_ROOT_KEYS
+        }
+    return value
+
+
+class _Piece(str):
+    """Literal output text on the `_typed_text` stack, as opposed to a JSON value."""
+
+
+def _typed_text(value: Any) -> str:
+    """Canonical text of a JSON value tagged by type, so 1, 1.0, "1" and true never collide.
+
+    Built with an explicit stack rather than recursion, so nesting depth cannot raise
+    RecursionError once the parser has accepted the body. Object keys are sorted; every string
+    is JSON-escaped, so tags and separators cannot be forged by content.
+    """
+    out: list[str] = []
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, _Piece):
+            out.append(item)
+        elif isinstance(item, dict):
+            parts: list[Any] = [_Piece("o{")]
+            for index, (key, child) in enumerate(sorted(item.items())):
+                prefix = "," if index else ""
+                parts += [_Piece(prefix + json.dumps(key, ensure_ascii=False) + ":"), child]
+            parts.append(_Piece("}"))
+            stack.extend(reversed(parts))
+        elif isinstance(item, list):
+            parts = [_Piece("a[")]
+            for index, child in enumerate(item):
+                parts += [*((_Piece(","),) if index else ()), child]
+            parts.append(_Piece("]"))
+            stack.extend(reversed(parts))
+        elif item is None:
+            out.append("n")
+        elif isinstance(item, bool):
+            out.append("b:true" if item else "b:false")
+        elif isinstance(item, _JsonNumber):
+            out.append("d:" + json.dumps(str(item)))
+        else:
+            out.append("s:" + json.dumps(item, ensure_ascii=False))
+    return "".join(out)
+
+
+def _digest_json(record: dict) -> tuple[Any, str] | None:
+    """The body_digest view of a JSON body and its canonical text, or None.
+
+    None when the body is not JSON, or is JSON a lossless comparison cannot hold (duplicate
+    keys, NaN/Infinity): the caller then compares raw digest and size only. RecursionError
+    from a body nested deeper than the parser accepts propagates, so each caller can fail
+    closed instead of treating the body as an opaque file.
+    """
+    try:
+        value = _digest_root(_strict_json(record["response"]["body"]["text"]))
+    except (ValueError, TypeError, KeyError):
+        return None
+    return value, _typed_text(value)
+
+
+def _lenient_json_root(record: dict) -> tuple[bool, Any]:
+    """Whether the body parses as JSON at all (`json.loads`), and its root-stripped value.
+
+    RecursionError propagates: a body too deep to parse is not shown to be a non-JSON file.
+    """
+    try:
+        return True, _digest_root(_json_body(record))
+    except ValueError:
+        return False, None
+
+
+def _canonical_json(record: dict) -> tuple[Any, str] | None:
+    """json_object view: the body without volatile keys at any depth, or None if not JSON."""
+    try:
+        value = _normalized_json(_json_body(record))
+    except ValueError:
+        return None
+    return value, json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _has_nonempty_normalized_payload(value: Any) -> bool:
+    """Whether a normalized JSON value still holds a non-empty scalar (not just `{}`/`[]`).
+
+    Walks an explicit stack, so a deeply nested body cannot raise RecursionError here.
+    """
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif item is not None and str(item).strip():
+            return True
+    return False
+
+
+def _same_baseline_body(owner: dict, requester_own: dict) -> bool:
+    """Whether two body_digest baselines show one body, so not two distinct objects.
+
+    Fails toward "same": bodies that differ only in root envelope keys (cursors, request IDs,
+    response timestamps) are the same body even when nothing is left after normalization, so
+    per-request noise cannot fake two distinct baselines. Non-JSON bodies compare by digest and
+    size. A baseline nested deeper than the parser accepts (RecursionError) is indeterminate
+    and counts as the same body: it cannot show a second, distinct object.
+    """
+    if _same_raw_body(owner, requester_own):
+        return True
+    try:
+        left, right = _digest_json(owner), _digest_json(requester_own)
+    except RecursionError:
+        return True
+    return left is not None and right is not None and left[1] == right[1]
+
+
+def _same_exposed_body(owner: dict, other: dict) -> bool:
+    """Whether a body_digest cross or bystander response returned the owner's body.
+
+    Fails toward "not exposed": two JSON bodies match after dropping root envelope keys only
+    when object data remains (`{"items": [...]}`), never when both reduce to `{}`/`[]`, and
+    a byte-identical JSON shell (`{"items": []}`) is no exposure either. Non-JSON bodies
+    (files, HTML, text) and JSON a lossless parse rejects compare by digest and size only.
+    A body nested deeper than the parser accepts (RecursionError) is never exposed: it is
+    neither shown to hold object data nor shown to be an opaque file. Only for the cross
+    response is "not exposed" the cautious answer; `_bystander_can_read` reads the same
+    comparison with the opposite polarity.
+    """
+    try:
+        return _same_exposed_parsed(owner, other)
+    except RecursionError:
         return False
-    text = str(value).strip()
-    return bool(text) and text not in echoes and text.lower() not in _DIGEST_TRIVIAL_VALUES
 
 
-def _same_body(owner: dict, cross: dict) -> bool:
-    owner_body = owner["response"]["body"]
-    cross_body = cross["response"]["body"]
-    owner_digest = (
-        owner_body.get("sha256") or hashlib.sha256(owner_body.get("text", "").encode()).hexdigest()
-    )
-    cross_digest = (
-        cross_body.get("sha256") or hashlib.sha256(cross_body.get("text", "").encode()).hexdigest()
-    )
-    return bool(owner_body.get("bytes", len(owner_body.get("text", "")))) and (
-        owner_digest == cross_digest and owner_body.get("bytes") == cross_body.get("bytes")
+def _denied_body_conflicts(owner: dict, cross: dict) -> bool:
+    """Whether a denied body_digest cross response cannot stand as a denial.
+
+    A denial must show a body other than the owner's, so this asks the baseline question,
+    whose doubt falls on "same": byte-identical bodies (even an empty JSON shell such as
+    `{"items": []}`), bodies equal once root envelope keys are dropped, and bodies nested
+    deeper than the parser accepts all conflict and never attest a PASS. The exposure
+    comparison is unfit here: it requires surviving object data and answers "not exposed"
+    when in doubt, which is cautious only for a success.
+    """
+    if _empty_body(owner) and _empty_body(cross):
+        # Defense in depth: callers reject an empty owner baseline before asking this.
+        return True
+    return _same_baseline_body(owner, cross)
+
+
+def _empty_body(record: dict) -> bool:
+    """A captured body that is empty or whitespace only."""
+    return not record["response"]["body"]["text"].strip()
+
+
+def _empty_baseline(owner: dict, requester_own: dict) -> bool:
+    """Whether either body_digest baseline is empty, which proves no readable object."""
+    return _empty_body(owner) or _empty_body(requester_own)
+
+
+def _same_exposed_parsed(owner: dict, other: dict) -> bool:
+    """`_same_exposed_body` without a verdict for depth: RecursionError propagates."""
+    if _same_raw_body(owner, other):
+        strict = _digest_json(owner)
+        if strict is not None:
+            return _has_nonempty_normalized_payload(strict[0])
+        parsed, value = _lenient_json_root(owner)
+        return _has_nonempty_normalized_payload(value) if parsed else True
+    left, right = _digest_json(owner), _digest_json(other)
+    return (
+        left is not None and right is not None and left[1] == right[1]
+        and _has_nonempty_normalized_payload(left[0])
     )
 
 
 def _owner_view_corroborated(owner: dict, cross: dict) -> bool:
     """교차 응답이 단순 ID 반사가 아니라 소유자의 실제 객체 보기와 같은지 확인한다."""
-    try:
-        left = _normalized_json(_json_body(owner))
-        right = _normalized_json(_json_body(cross))
-    except ValueError:
+    left, right = _canonical_json(owner), _canonical_json(cross)
+    if left is None or right is None or not _has_nonempty_normalized_payload(left[0]):
         return False
-    left_text = json.dumps(left, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    right_text = json.dumps(right, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    if not left_text or not right_text:
-        return False
-    return left_text == right_text
+    return left[1] == right[1]
 
 
 def _normalized_json(value: Any) -> Any:
@@ -1245,7 +1508,12 @@ def _bystander_can_read(
     if not 200 <= response.get("status", 0) < 300:
         return False
     if evidence_mode == "body_digest":
-        return _same_body(owner, bystander)
+        try:
+            return _same_exposed_parsed(owner, bystander)
+        except RecursionError:
+            # Indeterminate: the bystander may have read the owner's object, so a FAIL is
+            # withheld as a possibly public or shared resource.
+            return True
     return _body_object(
         bystander, args["object_pointer"]
     ) == owner_object and _owner_view_corroborated(owner, bystander)

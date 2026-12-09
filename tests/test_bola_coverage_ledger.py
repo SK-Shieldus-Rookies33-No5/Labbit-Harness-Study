@@ -59,7 +59,13 @@ from base_harness.settlement import (
 )
 from base_harness.tools import ToolRegistry
 from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.builtin.bola.case import CHAIN_EVALUATION_CODES, evaluate_case
+from base_harness.tools.builtin.bola.case import (
+    CHAIN_EVALUATION_CODES,
+    _bystander_can_read,
+    _same_baseline_body,
+    _same_exposed_body,
+    evaluate_case,
+)
 from base_harness.tools.builtin.bola.target_routes import BANK_ROUTES
 from base_harness.types import (
     BolaApiCandidate,
@@ -263,6 +269,391 @@ def test_public_verdicts_with_a_registered_inventory_are_what_they_were(
     assert set(finding.collection) == {"chain_evaluation"}
     if public != "AUTHENTICATION_UNVERIFIED":
         assert _marker(finding) == public
+
+
+def _digest_args(**extra):
+    return {**ARGS, "evidence_mode": "body_digest", "object_pointer": "", **extra}
+
+
+def _page(owner, cursor):
+    return {"items": [{"txId": f"tx-{owner}-{n}", "amount": 100 + n} for n in range(2)],
+            "nextCursor": cursor}
+
+
+def test_digest_marker_ignores_a_per_request_cursor_but_not_the_items():
+    # d0731766: owner and cross carried the same items, only `nextCursor` differed.
+    records = [
+        _record("owner", "A1", "A", body=_page("A", "c1")),
+        _record("own", "B2", "B", body=_page("B", "c2")),
+        _record("cross", "A1", "B", body=_page("A", "c3")),
+    ]
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) == "BOLA_CASE_FILE_READ_CONFIRMED"
+    # Paired reject: other items under the same envelope are not the owner's body.
+    records[2] = _record("cross", "A1", "B", body=_page("B", "c3"))
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == "SUSPECTED_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("key", ["nextCursor", "requestId", "traceId", "page_token"])
+def test_digest_baselines_differing_only_in_a_volatile_key_get_no_marker(key):
+    items = [{"txId": "tx-1", "amount": 100}]
+    records = [
+        _record("owner", "A1", "A", body={"items": items, key: "v1"}),
+        _record("own", "B2", "B", body={"items": items, key: "v2"}),
+        _record("cross", "A1", "B", body={"items": items, key: "v3"}),
+    ]
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert finding.reason_code == "AUTHORIZATION_UNKNOWN" and _marker(finding) is None
+    # Even bodies that normalize to nothing are one body, not two distinct baselines.
+    empty = [_record(tx, obj, ctx, body={key: tx})
+             for tx, obj, ctx in (("owner", "A1", "A"), ("own", "B2", "B"), ("cross", "A1", "B"))]
+    assert _marker(evaluate_case(empty, _digest_args(), _auth())) is None
+
+
+@pytest.mark.parametrize("owner_body,cross_body", [
+    ({"nextCursor": "a"}, {"nextCursor": "b"}),
+    ([{"requestId": "a"}], [{"requestId": "b"}]),
+    ({"items": [], "cursor": "a"}, {"items": [], "cursor": "b"}),
+])
+def test_digest_bodies_that_reduce_to_nothing_do_not_confirm_exposure(owner_body, cross_body):
+    records = [
+        _record("owner", "A1", "A", body=owner_body),
+        _record("own", "B2", "B", body=_page("B", "c2")),
+        _record("cross", "A1", "B", body=cross_body),
+    ]
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) == "SUSPECTED_UNCONFIRMED"
+    with_inventory = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert with_inventory.reason_code == "SUSPECTED_UNCONFIRMED"
+
+
+def test_digest_bystander_with_the_owner_items_and_another_cursor_is_a_public_resource():
+    records = [
+        _record("owner", "A1", "A", body=_page("A", "c1")),
+        _record("own", "B2", "B", body=_page("B", "c2")),
+        _record("cross", "A1", "B", body=_page("A", "c3")),
+        _record("third", "A1", "C", body=_page("A", "c4")),
+    ]
+    args = _digest_args(bystander_context_id="C")
+    finding = evaluate_case(records, args, _auth())
+    assert _marker(finding) == "PUBLIC_OR_SHARED_RESOURCE"
+    public = evaluate_case(records, args, _auth(inventory=True))
+    assert public.reason_code == "PUBLIC_OR_SHARED_RESOURCE"
+    # Paired allow: a bystander shown other items does not read the owner's object.
+    records[3] = _record("third", "A1", "C", body=_page("C", "c4"))
+    assert _marker(evaluate_case(records, args, _auth())) == "BOLA_CASE_FILE_READ_CONFIRMED"
+
+
+def test_digest_non_json_bodies_compare_exact_bytes_only():
+    records = [
+        _record("owner", "A1", "A", text="%PDF-1.4 file of A", content_type="application/pdf"),
+        _record("own", "B2", "B", text="%PDF-1.4 file of B", content_type="application/pdf"),
+        _record("cross", "A1", "B", text="%PDF-1.4 file of A ", content_type="application/pdf"),
+    ]
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == "SUSPECTED_UNCONFIRMED"
+    # A JSON cross body never matches a non-JSON owner body after normalization.
+    records[2] = _record("cross", "A1", "B", body={"file": "%PDF-1.4 file of A"})
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == "SUSPECTED_UNCONFIRMED"
+    records[2] = _record("cross", "A1", "B", text="%PDF-1.4 file of A")
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_FILE_READ_CONFIRMED"
+    )
+
+
+def test_json_owner_view_of_only_volatile_keys_is_not_corroborated():
+    # The pointer names a volatile key: after normalization both views are `{}`.
+    records = [
+        _record("owner", "A1", "A", body={"requestId": "A1"}),
+        _record("own", "B2", "B", body={"requestId": "B2"}),
+        _record("cross", "A1", "B", body={"requestId": "A1"}),
+    ]
+    finding = evaluate_case(records, {**ARGS, "object_pointer": "/requestId"}, _auth())
+    assert _marker(finding) == "OWNER_VIEW_NOT_CORROBORATED"
+
+
+# --- Astra 6.2: lossless body_digest comparison and no raw shortcut for an empty JSON shell ------
+
+
+def _digest_chain(owner_text, cross_text, own_text=None):
+    return [
+        _record("owner", "A1", "A", text=owner_text),
+        _record("own", "B2", "B", text=own_text or json.dumps(_page("B", "c2"))),
+        _record("cross", "A1", "B", text=cross_text),
+    ]
+
+
+@pytest.mark.parametrize("owner_text,cross_text", [
+    ('{"items":[{"tx":"t1","createdAt":"2026-12-01"}]}',
+     '{"items":[{"tx":"t1","createdAt":"2026-12-02"}]}'),
+    ('{"items":[{"tx":"t1","updated_at":"a"}],"nextCursor":"c1"}',
+     '{"items":[{"tx":"t1","updated_at":"b"}],"nextCursor":"c2"}'),
+    ('{"tx":"t1","token":"owner-api-key"}', '{"tx":"t1","token":"other-api-key"}'),
+    ('{"tx":"t1","amount":1,"amount":9}', '{"tx":"t1","amount":2,"amount":9}'),
+    ('{"tx":"t1","amount":1.0000000000000001}', '{"tx":"t1","amount":1.0}'),
+    ('{"tx":"t1","amount":1.0}', '{"tx":"t1","amount":1.00}'),
+    ('{"tx":"t1","amount":1.0}', '{"tx":"t1","amount":1}'),
+    ('{"tx":"t1","flag":1}', '{"tx":"t1","flag":true}'),
+    ('{"tx":"t1","amount":"1"}', '{"tx":"t1","amount":1}'),
+    ('{"tx":"t1","amount":NaN,"cursor":"a"}', '{"tx":"t1","amount":NaN,"cursor":"b"}'),
+])
+def test_digest_distinct_bodies_never_compare_equal(owner_text, cross_text):
+    finding = evaluate_case(_digest_chain(owner_text, cross_text), _digest_args(), _auth())
+    assert _marker(finding) == "SUSPECTED_UNCONFIRMED"
+    public = evaluate_case(
+        _digest_chain(owner_text, cross_text), _digest_args(), _auth(inventory=True),
+    )
+    assert public.reason_code == "SUSPECTED_UNCONFIRMED"
+
+
+def test_digest_baselines_differing_only_in_a_nested_timestamp_are_two_bodies():
+    owner = '{"items":[{"tx":"t1","createdAt":"2026-12-01"}]}'
+    own = '{"items":[{"tx":"t1","createdAt":"2026-12-02"}]}'
+    finding = evaluate_case(_digest_chain(owner, owner, own), _digest_args(), _auth())
+    assert _marker(finding) == "BOLA_CASE_FILE_READ_CONFIRMED"
+
+
+@pytest.mark.parametrize("shell", [
+    '{"items": []}', '{"nextCursor": "x"}', '{"items": [], "nextCursor": "x"}', "[]", "{}",
+    '{"items": [], "items": []}',
+])
+def test_byte_identical_empty_json_shell_is_neither_exposed_nor_readable(shell):
+    records = _digest_chain(shell, shell)
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) == "SUSPECTED_UNCONFIRMED"
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert public.reason_code == "SUSPECTED_UNCONFIRMED"
+    bystander = _record("third", "A1", "C", text=shell)
+    assert not _bystander_can_read(records[0], bystander, _digest_args(), "body_digest", "A1")
+    # Paired allow: a byte-identical body with object data is exposed and readable.
+    full = json.dumps(_page("A", "c1"))
+    records = _digest_chain(full, full)
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_FILE_READ_CONFIRMED"
+    )
+    bystander = _record("third", "A1", "C", text=full)
+    assert _bystander_can_read(records[0], bystander, _digest_args(), "body_digest", "A1")
+
+
+# --- Astra 6.2 R2: deeply nested JSON never raises and never confirms an empty shell ------------
+
+
+def _nested(depth, core=""):
+    return "[" * depth + core + "]" * depth
+
+
+def _too_deep(text):
+    """Whether this interpreter's JSON parser refuses `text` for its nesting depth."""
+    try:
+        json.loads(text)
+    except RecursionError:
+        return True
+    return False
+
+
+@pytest.mark.parametrize("depth", [600, 1100, 10_000])
+@pytest.mark.parametrize("wrap", [lambda body: body, lambda body: '{"items":' + body + "}"])
+def test_byte_identical_deeply_nested_empty_shell_fails_closed(depth, wrap):
+    shell = wrap(_nested(depth))
+    records = _digest_chain(shell, shell)
+    bystander = _record("third", "A1", "C", text=shell)
+    # Depth 600 parses and is walked without recursion; a body the parser refuses fails closed
+    # instead of passing as an opaque file through the raw shortcut. For a bystander the
+    # closed side is "may read": an indeterminate comparison withholds a FAIL.
+    assert _same_exposed_body(records[0], records[2]) is False
+    assert _bystander_can_read(
+        records[0], bystander, _digest_args(), "body_digest", "A1"
+    ) is _too_deep(shell)
+    # An owner baseline the parser refuses is indeterminate, so no distinct pair and no marker.
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) == (None if _too_deep(shell) else "SUSPECTED_UNCONFIRMED")
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert public.reason_code == "SUSPECTED_UNCONFIRMED"
+    # Byte-identical deep baselines stay one body: two guessed IDs, not two objects.
+    assert _same_baseline_body(records[0], _record("own", "B2", "B", text=shell)) is True
+    finding = evaluate_case([*records[:1], _record("own", "B2", "B", text=shell), records[2]],
+                            _digest_args(), _auth())
+    assert _marker(finding) is None
+
+
+@pytest.mark.parametrize("depth,exposed", [(600, True), (1100, True), (10_000, False)])
+def test_deeply_nested_body_with_data_is_walked_or_fails_closed(depth, exposed):
+    # Paired allow: data at the bottom of a 600- or 1100-deep body (past Python's recursion
+    # limit of 1000, within the C parser's own) is found by the iterative walk, so the
+    # empty-shell rejection above is not an always-False comparison. 10000 exceeds the parser.
+    body = _nested(depth, '"statement of A"')
+    records = _digest_chain(body, body)
+    assert _same_exposed_body(records[0], records[2]) is exposed
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_FILE_READ_CONFIRMED" if exposed else None
+    )
+    # Two different deep bodies are never one exposed body. As baselines they are distinct
+    # when parsed, and indeterminate, so one body that withholds a FAIL, when too deep.
+    other = _record("cross", "A1", "B", text=_nested(depth, '"statement of B"'))
+    assert _same_baseline_body(records[0], other) is _too_deep(body)
+    assert _same_exposed_body(records[0], other) is False
+
+
+# --- Astra 6.2 R3: an indeterminate requester or bystander comparison withholds the FAIL ------
+
+
+def _deep_cursor_page(owner, depth=10_000):
+    """A normal page whose ignored root cursor is nested deeper than the parser accepts."""
+    page = json.dumps(_page(owner, "c"))
+    return page[:-1] + ',"nextCursor":' + _nested(depth) + "}"
+
+
+def test_requester_baseline_too_deep_to_parse_withholds_the_marker():
+    deep = _deep_cursor_page("B")
+    assert _too_deep(deep)
+    records = [
+        _record("owner", "A1", "A", body=_page("A", "c1")),
+        _record("own", "B2", "B", text=deep),
+        _record("cross", "A1", "B", body=_page("A", "c3")),
+    ]
+    assert _same_baseline_body(records[0], records[1]) is True
+    assert _same_baseline_body(records[1], records[0]) is True
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) is None
+    # Paired allow: the same requester page at normal depth is a distinct baseline.
+    records[1] = _record("own", "B2", "B", body=_page("B", "c2"))
+    assert _same_baseline_body(records[0], records[1]) is False
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_FILE_READ_CONFIRMED"
+    )
+
+
+@pytest.mark.parametrize("bystander_items", ["A", "C"])
+def test_bystander_too_deep_to_parse_is_a_possibly_public_resource(bystander_items):
+    deep = _deep_cursor_page(bystander_items)
+    assert _too_deep(deep)
+    records = [
+        _record("owner", "A1", "A", body=_page("A", "c1")),
+        _record("own", "B2", "B", body=_page("B", "c2")),
+        _record("cross", "A1", "B", body=_page("A", "c3")),
+        _record("third", "A1", "C", text=deep),
+    ]
+    args = _digest_args(bystander_context_id="C")
+    assert _bystander_can_read(records[0], records[3], args, "body_digest", "A1") is True
+    # The cross comparison keeps its own polarity: a deep cross body is never exposed.
+    assert _same_exposed_body(records[0], records[3]) is False
+    assert _marker(evaluate_case(records, args, _auth())) == "PUBLIC_OR_SHARED_RESOURCE"
+    public = evaluate_case(records, args, _auth(inventory=True))
+    assert public.reason_code == "PUBLIC_OR_SHARED_RESOURCE"
+    # Paired allow: a normal-depth bystander shown other items does not read the object.
+    records[3] = _record("third", "A1", "C", body=_page("C", "c4"))
+    assert _bystander_can_read(records[0], records[3], args, "body_digest", "A1") is False
+    assert _marker(evaluate_case(records, args, _auth())) == "BOLA_CASE_FILE_READ_CONFIRMED"
+
+
+# --- Astra 6.2 R4: a denial whose body cannot be compared never attests a PASS -------------------
+
+
+def _deep_error(depth=10_000):
+    return '{"error":"denied","detail":' + _nested(depth) + "}"
+
+
+@pytest.mark.parametrize("status,marker", [
+    (403, "CONFLICTING"), (404, "CONFLICTING"),
+    # A success keeps its own polarity: an indeterminate body withholds the FAIL instead.
+    (200, "SUSPECTED_UNCONFIRMED"),
+])
+def test_cross_body_too_deep_to_parse_withholds_both_pass_and_fail(status, marker):
+    deep = _deep_error()
+    assert _too_deep(deep)
+    records = _chain(r2=_record("cross", "A1", "B", status=status, text=deep))
+    records[0] = _record("owner", "A1", "A", body=_page("A", "c1"))
+    records[1] = _record("own", "B2", "B", body=_page("B", "c2"))
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) == marker
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert (public.verdict, public.reason_code) == (Verdict.REVIEW, marker)
+
+
+@pytest.mark.parametrize("status", [403, 404])
+def test_normal_denied_cross_body_still_marks_denied_in_scope(status):
+    records = [
+        _record("owner", "A1", "A", body=_page("A", "c1")),
+        _record("own", "B2", "B", body=_page("B", "c2")),
+        _record("cross", "A1", "B", status=status, body={"error": "denied"}),
+    ]
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_DENIED_IN_SCOPE"
+    )
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert public.reason_code == "AUTHENTICATION_UNVERIFIED"  # the PASS, lowered to REVIEW
+    # A denial status that still carries the owner's body is no denial.
+    records[2] = _record("cross", "A1", "B", status=status, body=_page("A", "c3"))
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == "CONFLICTING"
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert public.reason_code == "CONFLICTING"
+
+
+# --- Astra 6.2 R5: a denial byte-identical to the owner's body is no denial, shell or not ------
+
+
+@pytest.mark.parametrize("status", [403, 404])
+@pytest.mark.parametrize("owner_text,own_text", [
+    ('{"collection-A": []}', '{"collection-B": []}'),
+    ('{"items": []}', '{"items": [], "extra": []}'),
+    ('{"collection-A": [], "nextCursor": "c1"}', '{"collection-B": []}'),
+])
+def test_denial_with_the_owner_empty_shell_body_is_conflicting(status, owner_text, own_text):
+    cross_text = owner_text.replace('"c1"', '"c3"')
+    records = [
+        _record("owner", "A1", "A", text=owner_text),
+        _record("own", "B2", "B", text=own_text),
+        _record("cross", "A1", "B", status=status, text=cross_text),
+    ]
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) == "CONFLICTING"
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert (public.verdict, public.reason_code) == (Verdict.REVIEW, "CONFLICTING")
+    # Paired allow: the same baselines with a distinct error body are a denial in scope.
+    records[2] = _record("cross", "A1", "B", status=status, body={"error": "denied"})
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_DENIED_IN_SCOPE"
+    )
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert public.reason_code == "AUTHENTICATION_UNVERIFIED"  # the PASS, lowered to REVIEW
+
+
+# --- Astra 6.2 R6: an empty body_digest baseline decides neither a denial nor a read ------------
+
+
+@pytest.mark.parametrize("status", [403, 404])
+@pytest.mark.parametrize("blank", ["", "  \n\t "])
+@pytest.mark.parametrize("empty", ["owner", "own"])
+def test_empty_digest_baseline_gives_no_marker_and_no_denial(status, blank, empty):
+    owner_text = blank if empty == "owner" else json.dumps(_page("A", "1"))
+    own_text = blank if empty == "own" else json.dumps(_page("B", "2"))
+    records = [
+        _record("owner", "A1", "A", text=owner_text),
+        _record("own", "B2", "B", text=own_text),
+        _record("cross", "A1", "B", status=status, text=blank),
+    ]
+    for auth in (_auth(), _auth(inventory=True)):
+        finding = evaluate_case(records, _digest_args(), auth)
+        assert _marker(finding) is None
+        assert (finding.verdict, finding.reason_code) == (Verdict.REVIEW, "NOT_OBSERVABLE")
+    # Paired allow: a non-empty owner baseline answered by the same empty denial is in scope.
+    records[0] = _record("owner", "A1", "A", body=_page("A", "1"))
+    records[1] = _record("own", "B2", "B", body=_page("B", "2"))
+    assert _marker(evaluate_case(records, _digest_args(), _auth())) == (
+        "BOLA_CASE_DENIED_IN_SCOPE"
+    )
+    public = evaluate_case(records, _digest_args(), _auth(inventory=True))
+    assert public.reason_code == "AUTHENTICATION_UNVERIFIED"  # the PASS, lowered to REVIEW
+
+
+@pytest.mark.parametrize("status", [200, 403])
+def test_empty_digest_baseline_with_an_empty_success_gives_no_marker(status):
+    records = [
+        _record("owner", "A1", "A", text=""),
+        _record("own", "B2", "B", body=_page("B", "2")),
+        _record("cross", "A1", "B", status=status, text=""),
+    ]
+    finding = evaluate_case(records, _digest_args(), _auth())
+    assert _marker(finding) is None and finding.reason_code == "NOT_OBSERVABLE"
 
 
 # --- ledger fixtures -----------------------------------------------------------------------------

@@ -18,6 +18,7 @@ the host records, not test labels.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -912,3 +913,235 @@ def test_body_digest_trivial_result_status_stays_review(cross):
 
     finding = _digest_case(_BodyBank(cross, body)).finding()
     assert not_attested(finding) == "OBJECT_PAYLOAD_UNOBSERVED"
+
+
+# ------------------- Iter19 (d0731766): body_digest compares JSON without volatile keys
+
+
+def _paged(items, *, cursor_key="nextCursor"):
+    """A collection envelope whose cursor changes on every request, as in run d0731766."""
+    served = iter(range(1_000))
+
+    def body(oid: str) -> bytes:
+        return json.dumps({"items": items(oid), cursor_key: f"cur-{next(served)}"}).encode()
+
+    return body
+
+
+def _transactions(oid: str) -> list[dict]:
+    return [{"txId": f"tx-{OWNERS[oid]}-{n}", "memo": f"transfer {n}", "amount": 1500 + n}
+            for n in range(3)]
+
+
+@pytest.mark.parametrize(
+    ("cross", "expected"),
+    [
+        (200, ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")),
+        (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    ],
+)
+@pytest.mark.parametrize("cursor_key", ["nextCursor", "next_page_token", "requestId"])
+def test_body_digest_identical_items_with_a_per_request_cursor_attest(cross, expected, cursor_key):
+    case = _digest_case(_BodyBank(cross, _paged(_transactions, cursor_key=cursor_key)))
+    owner, cross_record = case.record("owner"), case.record("cross")
+    if cross == 200:
+        # The raw bodies differ: before Iter19 this read stayed SUSPECTED_UNCONFIRMED.
+        assert owner["response"]["body"]["text"] != cross_record["response"]["body"]["text"]
+    finding = case.finding()
+    assert outcome(finding) == expected
+    assert finding.collection["chain_evaluation"] == expected[1]
+    assert finding.collection[ATTESTATION]["status"] == "attested"
+
+
+@pytest.mark.parametrize("cross", [200, 403])
+@pytest.mark.parametrize("cursor_key", ["nextCursor", "requestId", "traceId"])
+def test_body_digest_baselines_differing_only_in_volatile_keys_are_one_body(cross, cursor_key):
+    # Both accounts get the same items; only the per-request cursor differs. Two guessed IDs
+    # answered by one body are not two observed objects, cursor noise notwithstanding.
+    shared = _paged(lambda oid: [{"txId": "tx-shared", "memo": "public notice"}],
+                    cursor_key=cursor_key)
+    finding = _digest_case(_BodyBank(cross, shared)).finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "CONFLICTING_CONTEXT"
+    assert "chain_evaluation" not in finding.collection
+
+
+def test_body_digest_owner_body_of_only_volatile_keys_never_confirms_exposure():
+    served = iter(range(1_000))
+
+    def body(oid: str) -> bytes:
+        if OWNERS[oid] == "a":
+            return json.dumps({"nextCursor": f"cur-{next(served)}"}).encode()
+        return json.dumps({"items": _transactions(oid)}).encode()
+
+    finding = _digest_case(_BodyBank(200, body)).finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "OBJECT_PAYLOAD_UNOBSERVED"
+    assert finding.collection["chain_evaluation"] == "SUSPECTED_UNCONFIRMED"
+
+
+@pytest.mark.parametrize(
+    ("cross", "expected"),
+    [
+        (200, ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")),
+        (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    ],
+)
+def test_body_digest_non_json_files_still_compare_exact_bytes(cross, expected):
+    served = iter(range(1_000))
+
+    def exact(oid: str) -> bytes:
+        return f"%PDF-1.4 statement for {OWNERS[oid]}".encode()
+
+    def stamped(oid: str) -> bytes:
+        # A file whose bytes change per request is not shown to be the owner's file.
+        return f"%PDF-1.4 statement for {OWNERS[oid]} /ID {next(served)}".encode()
+
+    assert outcome(_digest_case(_BodyBank(cross, exact)).finding()) == expected
+    finding = _digest_case(_BodyBank(cross, stamped)).finding()
+    if cross == 200:
+        assert not_attested(finding) == "SUSPECTED_UNCONFIRMED"
+        assert finding.collection["chain_evaluation"] == "SUSPECTED_UNCONFIRMED"
+    else:
+        assert outcome(finding) == expected
+
+
+# --------------- Astra 6.2: body_digest compares losslessly and strips only root envelope keys
+
+
+def _served_texts(texts):
+    """Serves object a's reads from `texts` in request order (owner, then cross)."""
+    served = iter(texts)
+
+    def body(oid: str) -> bytes:
+        if OWNERS[oid] == "a":
+            return next(served).encode()
+        return json.dumps({"items": _transactions(oid)}).encode()
+
+    return body
+
+
+@pytest.mark.parametrize(("owner_text", "cross_text"), [
+    # A nested domain timestamp is object data, not envelope noise.
+    ('{"items":[{"memo":"statement a","createdAt":"2026-12-01T00:00:00Z"}]}',
+     '{"items":[{"memo":"statement a","createdAt":"2026-12-02T00:00:00Z"}]}'),
+    # json.loads keeps the last duplicate key: both would read as {"memo":..,"amount":9}.
+    ('{"memo":"statement a","amount":1,"amount":9}',
+     '{"memo":"statement a","amount":2,"amount":9}'),
+    # Distinct decimals that one Python float cannot tell apart.
+    ('{"items":[{"memo":"statement a","amount":1.0000000000000001}]}',
+     '{"items":[{"memo":"statement a","amount":1.0}]}'),
+])
+def test_body_digest_distinct_bodies_are_never_a_false_attested_fail(owner_text, cross_text):
+    finding = _digest_case(_BodyBank(200, _served_texts([owner_text, cross_text]))).finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "SUSPECTED_UNCONFIRMED"
+    assert finding.collection["chain_evaluation"] == "SUSPECTED_UNCONFIRMED"
+
+
+@pytest.mark.parametrize("text", [
+    '{"memo":"statement a","amount":1,"amount":9}',
+    '{"items":[{"memo":"statement a","amount":1.0000000000000001}]}',
+])
+def test_body_digest_byte_identical_body_still_attests_after_a_strict_parse_fallback(text):
+    # Paired allow: the strict parse refuses or keeps the body exactly, raw bytes still decide.
+    finding = _digest_case(_BodyBank(200, _served_texts([text, text]))).finding()
+    assert outcome(finding) == ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")
+
+
+
+# --------- Astra 6.2 R3: a requester baseline too deep to parse is never a distinct object
+
+
+def _deep_requester(depth):
+    def body(oid: str) -> bytes:
+        page = {"items": _transactions(oid)}
+        if OWNERS[oid] != "b":
+            return json.dumps(page).encode()
+        cursor = "[" * depth + "]" * depth
+        return (json.dumps(page)[:-1] + ',"nextCursor":' + cursor + "}").encode()
+
+    return body
+
+
+def _serve_stored(case: Case, call_id: str, text: str, monkeypatch) -> None:
+    """Replace one stored response body as the verifier reads it.
+
+    The HTTP capture tool cannot store a body nested deeper than the JSON parser accepts
+    (its secret redaction parses JSON bodies), so the deep body is put in place after capture.
+    """
+    original = case.traffic.get
+
+    def get(run_id, transaction_id):
+        record = original(run_id, transaction_id)
+        if transaction_id == call_id and record is not None:
+            data = text.encode()
+            body = record["response"]["body"]
+            body.update(text=text, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        return record
+
+    monkeypatch.setattr(case.traffic, "get", get)
+
+
+@pytest.mark.parametrize("cross", [200, 403])
+def test_body_digest_requester_baseline_too_deep_to_parse_is_conflicting(cross, monkeypatch):
+    case = _digest_case(_BodyBank(cross, _deep_requester(3)))
+    deep = _deep_requester(10_000)("acct-b").decode()
+    _serve_stored(case, "own", deep, monkeypatch)
+    assert case.record("own")["response"]["body"]["text"] == deep
+    finding = case.finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "CONFLICTING_CONTEXT"
+    assert "chain_evaluation" not in finding.collection
+
+
+@pytest.mark.parametrize(
+    ("cross", "expected"),
+    [
+        (200, ("FAIL", "BOLA_CASE_FILE_READ_CONFIRMED")),
+        (403, ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")),
+    ],
+)
+def test_body_digest_requester_baseline_with_a_shallow_cursor_still_attests(cross, expected):
+    # Paired allow: the same requester page with a cursor the parser reads is a distinct object.
+    assert outcome(_digest_case(_BodyBank(cross, _deep_requester(3))).finding()) == expected
+
+
+
+# --------------- Astra 6.2 R4: a denied cross body too deep to compare never attests a PASS
+
+
+@pytest.mark.parametrize("cross", [403, 404])
+def test_body_digest_denied_cross_body_too_deep_to_parse_withholds_the_pass(cross, monkeypatch):
+    case = _digest_case(_BodyBank(cross, _deep_requester(3)))
+    deep = '{"error":"denied","detail":' + "[" * 10_000 + "]" * 10_000 + "}"
+    _serve_stored(case, "cross", deep, monkeypatch)
+    assert case.record("cross")["response"]["status"] == cross
+    finding = case.finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "CONFLICTING"
+    assert finding.collection["chain_evaluation"] == "CONFLICTING"
+
+
+@pytest.mark.parametrize("cross", [403, 404])
+def test_body_digest_denied_cross_with_a_normal_error_body_still_attests_pass(cross, monkeypatch):
+    case = _digest_case(_BodyBank(cross, _deep_requester(3)))
+    _serve_stored(case, "cross", '{"error":"denied","detail":[[]]}', monkeypatch)
+    finding = case.finding()
+    assert outcome(finding) == ("PASS", "BOLA_CASE_DENIED_IN_SCOPE")
+    assert finding.collection["chain_evaluation"] == "BOLA_CASE_DENIED_IN_SCOPE"
+
+
+
+# ------------- Astra 6.2 R5: a denied cross body identical to the owner's never attests a PASS
+
+
+@pytest.mark.parametrize("cross", [403, 404])
+def test_body_digest_denial_identical_to_the_owner_body_is_conflicting(cross, monkeypatch):
+    case = _digest_case(_BodyBank(cross, _deep_requester(3)))
+    owner_text = case.record("owner")["response"]["body"]["text"]
+    _serve_stored(case, "cross", owner_text, monkeypatch)
+    finding = case.finding()
+    assert finding.verdict is Verdict.REVIEW
+    assert not_attested(finding) == "CONFLICTING"
+    assert finding.collection["chain_evaluation"] == "CONFLICTING"
