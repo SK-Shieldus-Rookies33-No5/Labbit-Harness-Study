@@ -40,11 +40,12 @@ from .run_db import NAME, RunDB, archive_revision_head
 JUDGE_DIR = "judge"
 HEADING = "## Layer 3 · LLM 근거 기반 사후 판정 (참고용)"
 UNAVAILABLE = "JUDGE_UNAVAILABLE"
-# The same limits as the run-judge command line defaults.
+# The same limits as the run-judge command line defaults. timeout_s bounds the whole pass and
+# must be at least item_timeout_s (judge_cli refuses anything else); calls are sequential.
 LIMITS = {
     "max_items": 50,
     "max_transactions_per_item": 8,
-    "timeout_s": 300.0,
+    "timeout_s": 900.0,
     "item_timeout_s": 60.0,
 }
 _NOTICE = (
@@ -320,7 +321,13 @@ def _section(document: dict) -> str:
         _source_line(document["run_id"], document["source_revision"], document["snapshot_sha256"]),
         "- 산출물: `judge/judge_assessment.json`, `judge/judge_assessment.md`\n",
         f"- 대상 항목 {int(summary['eligible_items'])}건, 판정 {len(assessments)}건, "
-        f"상한 초과로 생략 {int(summary['capped_items'])}건\n",
+        f"상한 초과로 생략 {int(summary['capped_items'])}건"
+        + (
+            f", 시간 예산 초과로 미판정(`JUDGE_BUDGET_EXCEEDED`) {budget}건"
+            if (budget := judge_cli._budget_exceeded(summary))
+            else ""
+        )
+        + "\n",
         "- Judge 판정: "
         + ", ".join(f"{key} {int(verdicts[key])}" for key in ("PASS", "FAIL", "REVIEW"))
         + "\n",

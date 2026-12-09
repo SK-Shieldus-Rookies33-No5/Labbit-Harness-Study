@@ -89,6 +89,7 @@ LINEAGE_PROMPTS = {
     "planner/iterative_system.md": "planner/iterative_system_lineage.md",
     "planner/required_work_terminal.md": "planner/required_work_terminal_lineage.md",
     "planner/oracle_guidance.md": "planner/oracle_guidance_lineage.md",
+    "planner/sqli_guidance.md": "planner/sqli_guidance_lineage.md",
 }
 # Baseline (298520b) retry text of planning.py, after "rejected: {exc}".
 LEGACY_RETRY_TAIL = (

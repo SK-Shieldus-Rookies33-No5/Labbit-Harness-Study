@@ -1,11 +1,22 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-09 08:38 KST (UTC+09:00)
+수정 일시: 2026-12-09 13:58 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-09 (Iter16 P1) intent-lineage SQLi 입력 큐와 `sqli_guidance_lineage.md`
+
+근거: Orca 작업 `task_d4814170aafd`(Iteration 16 slice P1, 설계 `iteration16-p1-revised.md`와 Astra 6.2 필수 수정 4건). 설계가 겨냥한 실패는 SQLi 도구가 한 번도 건드리지 않은 텍스트 파라미터가 있는 경로 템플릿이 플래너 선택에서 밀리는 것이다(설계 1절). 실행 기록으로 재현하지는 않았다. lineage 모드에서만 읽히고 레거시 `prompts/planner/sqli_guidance.md`와 단일 계획 `plan_system.md`의 바이트는 그대로다(I1). 스크립트 모델 테스트(`tests/test_planner_sqli_input_queue.py`)로 조립·게이트·크기만 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/sqli_guidance_lineage.md`(새 파일) | 레거시 `sqli_guidance.md`의 사본에 세 줄을 앞에 더했다: `sqli_input_queue`의 첫 단위부터 고르고 `tested`가 "none"인 템플릿을 모두 다룬 뒤 "template"으로 돌아간다, "template" 단위는 `tested_intent_ids`를 `intent_ledger`에서 찾아 PASS/FAIL 파라미터를 다시 배정하지 않고 REVIEW는 전제조건이 바뀐 경우 한 번만 더 시도한다, 큐가 없으면 선언된 커버리지(`sqli_coverage_status`)를 따른다 | 플래너가 워커 문장의 두드러짐 대신 호스트가 관찰·정렬한 입력에서 다음 입력을 고르게 한다. tested가 템플릿 단위라는 한계를 문장과 페이로드 양쪽에 적는다 |
+| 같은 파일, 검증 배정 항목 | SQLi proof 프로필에 의도당 입력 하나를 배정하고, 정상 요청을 기록한 의도를 `prior_intent_refs`로 넘기며, 그 워커는 실행이 스캐너를 구성했으면 `sqlmap_sqli_scan` 1회, 아니면 `sqli_plan`/`blind_sqli_plan` 계약을 쓴다고 적었다 | 설계 열린 점검 O1: `sqlmap_sqli_scan`은 프로필 카드에 나타날 수 없으므로(`worker_profiles.SQLMAP_SCAN_TOOL` 주석) 플래너가 추론하게 하지 않고 워커 측 선택으로 둔다 |
+| 같은 파일, 데이터 노출 항목 | "from prior_summaries"로 ID를 넘기라는 문장을 `prior_intent_refs`로 원천 의도를 넘기고 호출 ID를 지시문에 복사하지 않는 문장으로 바꿨다 | lineage 모드는 `prior_summaries`를 페이로드에서 뺀다(`intent_lineage_guidance.md`의 어휘) |
+| 결정 페이로드(코드, `planner/iterative.py`) | lineage 모드이고 이 라운드 지침에 `sqli`가 있으며 선언된 SQLi 커버리지가 없을 때만 `sqli_input_queue` 키(최대 20단위, 직렬화 4,096 UTF-8 바이트)를 더한다 | 문장이 가리키는 키가 항상 존재하도록 단위가 없어도 키를 보낸다 |
 
 ## 2026-12-09 (Iter6 6C) Layer 3 judge 응답 형식 문장: `judge-prompt-4` / `judge-policy-3`
 

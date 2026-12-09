@@ -27,7 +27,16 @@ ANSWER = {
     "citations": [CITE],
     "rationale": "Scoped request received a denial.",
     "missing_evidence": "",
+    "claim_kind": "control_held",
 }
+# judge-policy-5: the claim_kind that lets each verdict stand (REVIEW takes any valid kind).
+KIND = {"PASS": "control_held", "FAIL": "weakness", "REVIEW": "observation_only"}
+
+
+def claimed(**fields):
+    """ANSWER with `fields`; claim_kind follows the verdict unless a test sets it."""
+    kind = KIND.get(fields.get("verdict", ANSWER["verdict"]), ANSWER["claim_kind"])
+    return ANSWER | {"claim_kind": kind} | fields
 
 
 def encoded(value):
@@ -65,7 +74,7 @@ def packet(*rows, **kwargs):
 
 
 def grade(p, **fields):
-    proposal = parse_judge_response(json.dumps(ANSWER | fields))
+    proposal = parse_judge_response(json.dumps(claimed(**fields)))
     return validate_judge_proposal(p, proposal)
 
 
@@ -954,8 +963,8 @@ def test_prompt_states_limits_and_citable_fields():
 
     c = Client(respond())
     a = evaluate_judge_packet(packet(candidate()), c, model_id="t")
-    assert a.prompt_version == judge.PROMPT == "judge-prompt-4"
-    assert a.policy_version == judge.POLICY == "judge-policy-4"
+    assert a.prompt_version == judge.PROMPT == "judge-prompt-5"
+    assert a.policy_version == judge.POLICY == "judge-policy-5"
     system = c.calls[0][1][0].content
     for text in (
         "rationale 1200",
@@ -969,9 +978,18 @@ def test_prompt_states_limits_and_citable_fields():
         "FAIL means",
         "missing_evidence makes the result REVIEW",
         "never the same handle, field and quote twice",
-        "Always include all 5 keys (verdict, confidence, citations, rationale, "
+        "Always include all 6 keys (verdict, claim_kind, confidence, citations, rationale, "
         "missing_evidence) as raw JSON with no markdown code fences",
         'set missing_evidence to "" when complete',
+        # judge-prompt-5 verdict semantics.
+        "claim_kind (weakness/control_held/observation_only)",
+        "FAIL means the cited response bytes themselves demonstrate a security weakness of "
+        "the stated check",
+        "Merely agreeing with the worker's description is not a weakness",
+        "A default error page, a redirect, or a public resource served normally is "
+        "observation_only unless the check states the security control that should have "
+        "applied",
+        'If the check names no security control, answer REVIEW with claim_kind "observation_only"',
     ):
         assert text in system
     assert "such as E1, at most once" not in system
@@ -1123,7 +1141,7 @@ def test_a_lost_field_beside_an_intact_field_of_the_same_entry_is_incomplete():
 
 
 def _without(key, **fields):
-    answer = ANSWER | fields
+    answer = claimed(**fields)
     del answer[key]
     return json.dumps(answer)
 
@@ -1133,11 +1151,11 @@ def test_complete_decision_may_omit_missing_evidence(verdict):
     text = _without("missing_evidence", verdict=verdict)
     proposal = parse_judge_response(text)
     assert proposal.missing_evidence == ""
-    assert proposal == parse_judge_response(json.dumps(ANSWER | {"verdict": verdict}))
+    assert proposal == parse_judge_response(json.dumps(claimed(verdict=verdict)))
     p = packet(candidate())
     omitted = evaluate_judge_packet(p, Client(respond(text=text)), model_id="m")
     explicit = evaluate_judge_packet(
-        p, Client(respond(text=json.dumps(ANSWER | {"verdict": verdict}))), model_id="m"
+        p, Client(respond(text=json.dumps(claimed(verdict=verdict)))), model_id="m"
     )
     assert (omitted.reason_code, omitted.verdict, omitted.missing_evidence) == (
         "JUDGE_ASSESSED",
@@ -1159,11 +1177,11 @@ def test_abstention_must_include_the_missing_evidence_key():
         "REVIEW",
         None,
     )
-    stated = json.dumps(ANSWER | {"verdict": "REVIEW", "missing_evidence": "a second sample"})
+    stated = json.dumps(claimed(verdict="REVIEW", missing_evidence="a second sample"))
     assert parse_judge_response(stated).missing_evidence == "a second sample"
     # Only the key is required: an empty value on REVIEW parses and is graded as abstention,
     # not as invalid format.
-    empty = json.dumps(ANSWER | {"verdict": "REVIEW", "missing_evidence": ""})
+    empty = json.dumps(claimed(verdict="REVIEW", missing_evidence=""))
     assert parse_judge_response(empty).missing_evidence == ""
     a = evaluate_judge_packet(packet(candidate()), Client(respond(text=empty)), model_id="m")
     assert (a.reason_code, a.verdict, a.proposed_verdict, a.missing_evidence) == (
@@ -1333,7 +1351,11 @@ def test_target_binding_hardening(target, url, bound):
 
 # --- Iteration 9: closed omission vocabulary (judge-policy-4) ----------------------------------
 
-FAIL_ANSWER = {"verdict": "FAIL", "rationale": "Scoped request shows the weakness."}
+FAIL_ANSWER = {
+    "verdict": "FAIL",
+    "rationale": "Scoped request shows the weakness.",
+    "claim_kind": "weakness",
+}
 UNKNOWN_REASONS = ("unknown_future_integrity_fault", "partial_unknown", "capped", "")
 
 
@@ -1603,7 +1625,7 @@ def test_cli_malformed_call_id_is_a_blocking_missing_anchor(tmp_path, monkeypatc
 @pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
 @pytest.mark.parametrize("bad", [*BAD_CALL_IDS, "never-captured"], ids=repr)
 def test_cli_bad_reference_beside_a_valid_entry_still_blocks(tmp_path, monkeypatch, bad, verdict):
-    answer = ANSWER | ({"verdict": "FAIL"} if verdict == "FAIL" else {})
+    answer = claimed(verdict=verdict)
     code, doc, sent = _anchor_case(
         tmp_path, monkeypatch, [{"call_id": "public-tx"}, {"call_id": bad}], answer=answer
     )
@@ -1611,14 +1633,15 @@ def test_cli_bad_reference_beside_a_valid_entry_still_blocks(tmp_path, monkeypat
     (manifest,) = doc["packet_manifests"]
     assert [e["transaction_id"] for e in manifest["entries"]] == ["public-tx"]
     assert manifest["omitted_reasons"] == ["missing_anchor"]
-    # A packet that keeps an entry is still sent; the chain fault downgrades it afterwards.
+    # judge-policy-5: a chain fault decides REVIEW before any request, entries or not.
     (a,) = doc["assessments"]
-    assert (a["reason_code"], a["verdict"], a["proposed_verdict"]) == (
+    assert (a["reason_code"], a["verdict"], a["proposed_verdict"], a["exchange_call_id"]) == (
         "JUDGE_INCOMPLETE_EVIDENCE",
         "REVIEW",
-        verdict,
+        None,
+        None,
     )
-    assert len(sent) == 1
+    assert sent == []
 
 
 @pytest.mark.parametrize("bad", BAD_CALL_IDS, ids=repr)
@@ -1634,3 +1657,210 @@ def test_summary_slice_keeps_malformed_references(bad):
     expected = [{"call_id": bad}, {"call_id": None}, {"call_id": "a"}]
     assert sliced["findings"][0]["evidence"] == expected
     assert sliced["tool_activities"] == [{"call_id": "a", "status": "ok"}]
+
+
+# --- Iteration 16 (J1): undecidable short-circuit and claim_kind (judge-policy-5) -------------
+
+CHAIN_FAULT = "target_mismatch"
+
+
+def _answer_client(**fields):
+    return Client(respond(text=json.dumps(claimed(**fields))))
+
+
+def test_packet_reaches_model_predicate():
+    assert judge.packet_reaches_model(packet(candidate()))
+    assert not judge.packet_reaches_model(packet(candidate(), omitted_reasons=[CHAIN_FAULT]))
+    # Unknown reasons fail closed exactly like _chain_broken; coverage gaps still reach it.
+    assert not judge.packet_reaches_model(packet(candidate(), omitted_reasons=["partial_unknown"]))
+    assert judge.packet_reaches_model(packet(candidate(), omitted_reasons=["partial_traffic"]))
+    data = encoded(record() | {"execution": {"error": "transport"}})
+    assert not judge.packet_reaches_model(packet(candidate(stored=data, projected=data)))
+    specialist = build_judge_packet(
+        run_id=RUN,
+        source_revision=0,
+        owner_worker_run_id="worker-a",
+        owner_intent_id="intent-a",
+        item_id="finding-0",
+        check="sqli",
+        subject_summary="Expected denial",
+        transactions=[candidate()],
+    )
+    assert specialist.entries and not judge.packet_reaches_model(specialist)
+
+
+@pytest.mark.parametrize("deadline", [None, 0])
+def test_chain_fault_packet_is_graded_without_a_request(deadline):
+    faulted = packet(candidate(), omitted_reasons=[CHAIN_FAULT])
+    assert faulted.entries
+    c = _answer_client(verdict="FAIL")
+    a = evaluate_judge_packet(faulted, c, model_id="t", deadline=deadline)
+    assert not c.calls
+    assert (a.verdict, a.reason_code, a.assurance_tier, a.proposed_verdict) == (
+        "REVIEW",
+        "JUDGE_INCOMPLETE_EVIDENCE",
+        "unassessed",
+        None,
+    )
+    assert a.rationale == "" and a.decisive_evidence_refs == ()
+    # Paired: the same packet without the fault reaches the model and a grounded FAIL stands.
+    clean = packet(candidate())
+    c = _answer_client(verdict="FAIL")
+    a = evaluate_judge_packet(clean, c, model_id="t")
+    assert len(c.calls) == 1
+    assert (a.verdict, a.reason_code, a.assurance_tier) == (
+        "FAIL",
+        "JUDGE_ASSESSED",
+        "llm_assessed",
+    )
+
+
+@pytest.mark.parametrize(
+    ("verdict", "kind", "outcome"),
+    [
+        ("FAIL", "weakness", ("FAIL", "JUDGE_ASSESSED")),
+        ("FAIL", "observation_only", ("REVIEW", "JUDGE_ABSTAINED")),
+        ("FAIL", "control_held", ("REVIEW", "JUDGE_ABSTAINED")),
+        ("PASS", "control_held", ("PASS", "JUDGE_ASSESSED")),
+        ("PASS", "weakness", ("REVIEW", "JUDGE_ABSTAINED")),
+        ("PASS", "observation_only", ("REVIEW", "JUDGE_ABSTAINED")),
+        ("REVIEW", "observation_only", ("REVIEW", "JUDGE_ABSTAINED")),
+        # Downgrade only: a REVIEW answer is never promoted, whatever claim it states.
+        ("REVIEW", "weakness", ("REVIEW", "JUDGE_ABSTAINED")),
+        ("REVIEW", "control_held", ("REVIEW", "JUDGE_ABSTAINED")),
+    ],
+)
+def test_claim_kind_must_match_the_verdict(verdict, kind, outcome):
+    # The same grounded citation in every case: only claim_kind differs.
+    a = grade(packet(candidate()), verdict=verdict, claim_kind=kind)
+    assert (a.verdict, a.reason_code) == outcome
+    accepted = outcome[1] == "JUDGE_ASSESSED"
+    assert a.assurance_tier == ("llm_assessed" if accepted else "unassessed")
+    assert a.proposed_verdict == (None if accepted or verdict == "REVIEW" else verdict)
+    assert bool(a.decisive_evidence_refs) is accepted
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+@pytest.mark.parametrize("kind", ["WEAKNESS", "", "weakness ", "observation", "unknown"])
+def test_unknown_claim_kind_is_invalid_format(verdict, kind):
+    a = grade(packet(candidate()), verdict=verdict, claim_kind=kind)
+    assert (a.verdict, a.reason_code, a.proposed_verdict) == (
+        "REVIEW",
+        "JUDGE_INVALID_FORMAT",
+        None,
+    )
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL", "REVIEW"])
+def test_missing_claim_kind_is_invalid_format(verdict):
+    text = _without("claim_kind", verdict=verdict)
+    with pytest.raises(ValueError):
+        parse_judge_response(text)
+    a = evaluate_judge_packet(packet(candidate()), Client(respond(text=text)), model_id="m")
+    assert (a.verdict, a.reason_code) == ("REVIEW", "JUDGE_INVALID_FORMAT")
+    # A proposal built without the key (as judge-policy-4 parsed it) is refused by the host too.
+    legacy = parse_judge_response(text, policy="judge-policy-4")
+    assert legacy.claim_kind is None
+    a = validate_judge_proposal(packet(candidate()), legacy)
+    assert (a.verdict, a.reason_code) == ("REVIEW", "JUDGE_INVALID_FORMAT")
+
+
+@pytest.mark.parametrize("value", [None, 1, ["weakness"], {"kind": "weakness"}, "w" * 161])
+def test_claim_kind_type_is_a_parse_error(value):
+    with pytest.raises(ValueError):
+        parse_judge_response(json.dumps(claimed(verdict="FAIL", claim_kind=value)))
+
+
+def _policy_4_packet(*rows, **kwargs):
+    return packet(*rows, policy="judge-policy-4", **kwargs)
+
+
+def test_policy_4_packets_keep_policy_4_rules():
+    old = _policy_4_packet(candidate())
+    assert (old.policy_version, old.prompt_version) == ("judge-policy-4", "judge-prompt-4")
+    assert old.packet_digest != packet(candidate()).packet_digest
+    legacy_answer = {k: v for k, v in claimed(verdict="FAIL").items() if k != "claim_kind"}
+    c = Client(respond(text=json.dumps(legacy_answer)))
+    a = evaluate_judge_packet(old, c, model_id="m")
+    assert (a.verdict, a.reason_code) == ("FAIL", "JUDGE_ASSESSED")
+    assert (a.policy_version, a.prompt_version) == ("judge-policy-4", "judge-prompt-4")
+    system = c.calls[0][1][0].content
+    assert "Always include all 5 keys" in system and "claim_kind" not in system
+    # Under judge-policy-4 claim_kind was an unknown key.
+    c = _answer_client(verdict="FAIL")
+    assert evaluate_judge_packet(old, c, model_id="m").reason_code == "JUDGE_INVALID_FORMAT"
+    # judge-policy-4 still asked the model about a chain-fault packet; replay keeps that.
+    faulted = _policy_4_packet(candidate(), omitted_reasons=[CHAIN_FAULT])
+    c = Client(respond(text=json.dumps(legacy_answer)))
+    a = evaluate_judge_packet(faulted, c, model_id="m")
+    assert len(c.calls) == 1
+    assert (a.verdict, a.reason_code, a.proposed_verdict) == (
+        "REVIEW",
+        "JUDGE_INCOMPLETE_EVIDENCE",
+        "FAIL",
+    )
+
+
+def test_unsupported_policy_is_refused_not_graded():
+    with pytest.raises(ValueError):
+        packet(candidate(), policy="judge-policy-3")
+    p = packet(candidate())
+    for change in (
+        {"policy_version": "judge-policy-9"},
+        {"prompt_version": "judge-prompt-4"},  # a policy-5 packet with the policy-4 prompt
+    ):
+        odd = replace(p, **change)
+        c = _answer_client()
+        with pytest.raises(ValueError):
+            evaluate_judge_packet(odd, c, model_id="m")
+        assert not c.calls
+    with pytest.raises(ValueError):
+        parse_judge_response(json.dumps(ANSWER), policy="judge-policy-3")
+
+
+# --- Iteration 16 R2: the input-size admission is part of packet_reaches_model ---------------
+
+
+def _oversized_packet():
+    """A real packet whose serialized evidence exceeds MAX_INPUT_BYTES (no fault, no cap)."""
+    rows = []
+    for n in range(judge.MAX_HANDLES):
+        data = record() | {"transaction_id": f"t{n}"}
+        data["response"]["body"]["text"] = "denied " + "x" * 1000
+        rows.append(candidate(f"t{n}", stored=encoded(data), projected=encoded(data)))
+    return packet(*rows, max_transactions=judge.MAX_HANDLES)
+
+
+def test_oversized_packet_is_graded_too_large_without_a_request():
+    big = _oversized_packet()
+    assert len(big.entries) == judge.MAX_HANDLES
+    assert not big.omitted_reasons and not big.capped_count
+    assert not judge.packet_reaches_model(big)
+    c = Client(respond())
+    # The outcome is deterministic: an expired deadline does not turn it into a budget code.
+    for deadline in (None, 0):
+        a = evaluate_judge_packet(big, c, model_id="t", deadline=deadline)
+        assert (a.reason_code, a.verdict, a.assurance_tier) == (
+            "JUDGE_INPUT_TOO_LARGE",
+            "REVIEW",
+            "unassessed",
+        )
+    assert not c.calls
+    # Paired: a packet under the limit reaches the model and is graded on the answer.
+    small = packet(candidate())
+    assert judge.packet_reaches_model(small)
+    c = Client(respond())
+    assert evaluate_judge_packet(small, c, model_id="t").reason_code == "JUDGE_ASSESSED"
+    assert len(c.calls) == 1
+    # A chain fault still decides before the size: every verdict is blocked either way.
+    faulted = packet(*(candidate(f"t{n}") for n in range(2)), omitted_reasons=[CHAIN_FAULT])
+    big_faulted = replace(big, omitted_reasons=(CHAIN_FAULT,))
+    for p in (faulted, big_faulted):
+        assert evaluate_judge_packet(p, c, model_id="t").reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+    assert len(c.calls) == 1
+
+
+def test_oversized_packets_do_not_spend_max_items():
+    big, full_a, full_b = _oversized_packet(), packet(candidate()), packet(candidate("b"))
+    assert judge_cli._selected([big, full_a, full_b], 1) == [big, full_a]
+    assert judge_cli._selected([big], 0) == [big]

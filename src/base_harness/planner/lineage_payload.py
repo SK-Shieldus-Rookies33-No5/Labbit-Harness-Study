@@ -70,11 +70,13 @@ _LEGACY_PROMPTS: tuple[str, ...] = (
     "planner/iterative_system.md",
     "planner/required_work_terminal.md",
     "planner/oracle_guidance.md",
+    "planner/sqli_guidance.md",
 )
 _LINEAGE_PROMPTS: Mapping[str, str] = {
     "planner/iterative_system.md": "planner/iterative_system_lineage.md",
     "planner/required_work_terminal.md": "planner/required_work_terminal_lineage.md",
     "planner/oracle_guidance.md": "planner/oracle_guidance_lineage.md",
+    "planner/sqli_guidance.md": "planner/sqli_guidance_lineage.md",
 }
 
 _ORACLE_PREREQUISITES_LINEAGE = (
@@ -106,9 +108,10 @@ def lineage_prompt_names(context_mode: str) -> dict[str, str]:
     """Legacy prompt name -> the name to load in `context_mode`.
 
     Legacy mode maps every name to itself, so a call site that always looks its prompt up here
-    loads the byte-identical legacy file. Lineage mode maps the three prompts that name removed
-    keys or ask for an auth context ID to their lineage variants (section 6.6). The guidance of
-    the lineage segment itself is `INTENT_LINEAGE_GUIDANCE_PROMPT`.
+    loads the byte-identical legacy file. Lineage mode maps the prompts that name removed keys,
+    ask for an auth context ID, or (Iteration 16 P1) read `sqli_input_queue` to their lineage
+    variants (section 6.6). The guidance of the lineage segment itself is
+    `INTENT_LINEAGE_GUIDANCE_PROMPT`.
     """
     if _check_mode(context_mode) == CONTEXT_MODE_LEGACY:
         return {name: name for name in _LEGACY_PROMPTS}

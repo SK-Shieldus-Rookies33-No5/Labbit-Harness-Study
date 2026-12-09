@@ -5,21 +5,33 @@ A judge run leaves two files: judge_assessment.json (packet manifests and the gr
 assessments) and private/model_exchanges.sqlite3 (what the model actually answered). This tool
 rebuilds each packet from its manifest, feeds the recorded answer back through
 base_harness.judge.evaluate_judge_packet and compares verdict and reason_code with what was
-recorded. It answers "what would today's policy do with yesterday's answers" before a live scan
+recorded. It answers "what would today's code do with yesterday's answers" before a live scan
 is spent on finding out. No model is called and nothing is written.
+
+Version-aware: each packet is graded under the judge policy its own manifest records
+(policy_version and prompt_version, both bound by packet_digest), never re-scored under a newer
+answer contract. A judge-policy-4 answer is therefore parsed without claim_kind, exactly as it
+was graded live, while a judge-policy-5 answer must carry one. A diff on a judge-policy-4 record
+means the policy-4 rules themselves changed. A manifest that names a policy this checkout cannot
+grade (base_harness.judge.POLICY_PROMPTS) is unreplayable as packet_policy_unsupported.
 
 Every assessment lands in exactly one group:
 
 - replayed      the recorded answer was graded again: an exact match or a diff
 - skipped       nothing to replay, legitimately: the model was never asked (no exchange_call_id,
-                e.g. JUDGE_NO_ADMISSIBLE_EVIDENCE) or the recorded outcome came from the host's
+                e.g. JUDGE_NO_ADMISSIBLE_EVIDENCE; the manifest must still be gradable by this
+                checkout) or the recorded outcome came from the host's
                 clock or transport and left no usable answer (JUDGE_UNAVAILABLE,
                 JUDGE_BUDGET_EXCEEDED, a refusal raised by the provider)
 - unreplayable  the two files do not fit together (missing or ungraded exchange row, a
                 disposition that is not the recorded one, a manifest that no longer hashes to
                 its packet_digest or carries a value of another type than its dataclass
-                declares, an assessment whose packet_digest is not that of the manifest it
-                names, an unreadable recorded answer); never counted as a match
+                declares or names a judge policy this checkout does not implement, an
+                assessment whose packet_digest is not that of the manifest it
+                names, an unreadable recorded answer, an exchange linked to a packet
+                that its own policy grades without a request: an empty or oversized packet,
+                and under judge-policy-5 also a chain fault or a specialist check); never
+                counted as a match
 
 total = replayed + skipped + unreplayable, and replayed = exact matches + diffs.
 "model reached" counts assessments that carry an exchange_call_id.
@@ -206,6 +218,30 @@ class _RecordedAnswer:
         return self._response
 
 
+class _RequestProbe:
+    """A JudgeClient that only notes that the host sent a request; it answers none."""
+
+    def __init__(self) -> None:
+        self.asked = False
+
+    def complete_phase(self, phase, messages, tools) -> ModelResponse:
+        self.asked = True
+        raise OSError("replay probe: no provider")  # graded JUDGE_UNAVAILABLE and discarded
+
+
+def _host_requests_model(packet) -> bool:
+    """Whether evaluate_judge_packet sends this packet to the model under its own policy.
+
+    The host pipeline itself is asked, with a client that never answers, so this tool keeps no
+    copy of which packets are graded without a request: an empty or oversized packet under
+    every policy, and under judge-policy-5 also a chain fault or a specialist check (which
+    judge-policy-4 still sent). Like packet_reaches_model, the size test sees no worker_notes.
+    """
+    probe = _RequestProbe()
+    judge.evaluate_judge_packet(packet, probe, model_id="", timeout_s=3600.0)
+    return probe.asked
+
+
 def load_assessment(path: Path) -> dict:
     try:
         document = json.loads(path.read_bytes())
@@ -281,12 +317,46 @@ def _row(assessment: Mapping[str, Any], **extra) -> dict:
     } | extra
 
 
+def _packet_of(assessment, manifests):
+    """Return the packet an assessment names, or the reason it cannot be graded."""
+    matching = manifests.get(assessment["packet_id"], [])
+    if len(matching) != 1:
+        return None, "packet_manifest_missing" if not matching else "packet_ambiguous"
+    try:
+        packet = rebuild_packet(matching[0])
+    except (ValueError, TypeError):
+        return None, "packet_manifest_invalid"
+    # The packet's own policy decides the grading rules (see the module docstring).
+    try:
+        judge.claim_kind_required(packet)
+    except ValueError:
+        return None, "packet_policy_unsupported"
+    # packet_id already pins the digest; an assessment that states another one was not
+    # written for this manifest, whatever grading it would get.
+    if assessment["packet_digest"] != packet.packet_digest:
+        return None, "packet_digest_mismatch"
+    if (packet.item_id, packet.check) != (assessment["item_id"], assessment["check"]):
+        return None, "packet_subject_mismatch"
+    return packet, None
+
+
 def _replay_one(assessment, manifests, graded):
     """Return ("skipped" | "unreplayable", why) or ("replayed", JudgeAssessment)."""
     call_id = assessment["exchange_call_id"]
     recorded = assessment["reason_code"], assessment["verdict"]
+    # The packet is resolved first, with or without a linked exchange: a record that names a
+    # manifest this checkout cannot grade (an unknown policy above all) never passes as clean.
+    packet, problem = _packet_of(assessment, manifests)
+    if problem:
+        return "unreplayable", problem
     if call_id is None:
         return "skipped", "model_not_called"
+    # A packet its own policy grades without a request (empty or oversized under any policy;
+    # also a chain fault or specialist check under judge-policy-5) cannot have a linked
+    # exchange. Replaying would ignore the archived answer and so report an exact match that
+    # was never checked.
+    if not _host_requests_model(packet):
+        return "unreplayable", "exchange_unexpected"
     rows = graded[call_id]
     if len(rows) != 1:
         return "unreplayable", "exchange_missing" if not rows else "exchange_ambiguous"
@@ -297,19 +367,6 @@ def _replay_one(assessment, manifests, graded):
         return "skipped", "host_outcome_without_admitted_answer"
     if blob is None:
         return "unreplayable", "recorded_answer_missing"
-    matching = manifests.get(assessment["packet_id"], [])
-    if len(matching) != 1:
-        return "unreplayable", "packet_manifest_missing" if not matching else "packet_ambiguous"
-    try:
-        packet = rebuild_packet(matching[0])
-    except (ValueError, TypeError):
-        return "unreplayable", "packet_manifest_invalid"
-    # packet_id already pins the digest; an assessment that states another one was not
-    # written for this manifest, whatever grading it would get.
-    if assessment["packet_digest"] != packet.packet_digest:
-        return "unreplayable", "packet_digest_mismatch"
-    if (packet.item_id, packet.check) != (assessment["item_id"], assessment["check"]):
-        return "unreplayable", "packet_subject_mismatch"
     try:
         if not isinstance(blob, bytes | str):  # an INTEGER or REAL cell is not an answer
             raise TypeError("recorded answer is not text")

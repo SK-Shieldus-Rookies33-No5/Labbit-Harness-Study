@@ -18,8 +18,10 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 
+import lineage_fakes as fx
 import pytest
 from test_bola_coverage_ledger import DECLARED as BOLA_COVERAGE_SPEC
+from test_intent_lineage_w2a import LINEAGE_PROMPTS, LSPEC, ORACLE_OVERRIDE, _pair
 from test_planner_conditional_guidance import (
     _XSS_CANDIDATE,
     DOMAIN_KEYS,
@@ -208,6 +210,27 @@ def test_xss_assessment_without_a_displayed_candidate():
     general = _payload(ObjectiveSpec(NEUTRAL), state, GENERAL_ONLY)
     assert "xss_guidance" not in general
     assert general["candidate_assessments"] == []
+
+
+@pytest.mark.parametrize(("snapshot", "expected"), [
+    (FULL, {"sqli_guidance", "sqli_input_queue"}),
+    (GENERAL_ONLY, set()),
+    (restrict_snapshot(FULL, ("general", "sqli_exposure")), set()),
+], ids=["full", "general_only", "exposure_without_proof"])
+def test_lineage_sqli_input_queue_inherits_the_capability_ceiling(snapshot, expected):
+    """Iteration 16 P1: the lineage-only sqli_input_queue rides inside the sqli guidance branch,
+    so a run that cannot dispatch sqli_proof never gets it, even with earlier SQLi work."""
+    state = fx.state_round6()
+    x, h = _pair()
+    payload = json.loads(build_decision_messages(
+        LSPEC, state, fx.fixture_registry(), LoopLimits(), 6,
+        compute_budgets(LSPEC, state, None, None, None), snapshot=snapshot,
+        intent_context=x, lineage_handoff=h, payload_builder=fx.FakePayloadBuilder(),
+        prompt_names=LINEAGE_PROMPTS, card_overrides=ORACLE_OVERRIDE,
+    )[1].content)
+    assert {"sqli_guidance", "sqli_input_queue"} & set(payload) == expected
+    # Legacy mode never carries the queue (I1), whatever the snapshot.
+    assert "sqli_input_queue" not in _payload(fx.SPEC, state, snapshot)
 
 
 def test_sqli_exposure_without_sqli_proof_does_not_make_sqli_dispatchable():

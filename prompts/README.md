@@ -58,6 +58,7 @@
 | `planner/login_guidance.md` | `planner/iterative.py` `build_decision_messages` (로그인·E2E 도구 호출/관찰 신호 시 `login_guidance` 키로 전달, `credential_id` 사용 지침 포함) | 없음 |
 | `planner/e2e_guidance.md` | `planner/iterative.py` `build_decision_messages` (`transformed` E2E 관찰 시 `e2e_guidance` 키로 전달) | 없음 |
 | `planner/sqli_guidance.md` | 반복 플래너: `sqli_proof`를 배정할 수 있는 실행에서 `metadata.planner_guidance`에 `sqli` 선언 또는 이전 SQLi 프로필·도구 작업 시 `sqli_guidance` 키로 전달. 단일 계획 `Planner.plan`: 시스템 프롬프트에 전문 | 없음 |
+| `planner/sqli_guidance_lineage.md` | 위 `sqli_guidance` 키의 intent-lineage 모드 변형(`planner/lineage_payload.py` `lineage_prompt_names`). 같은 조건에서 선언된 SQLi 커버리지가 없으면 `sqli_input_queue` 키(`planner/input_queue.py`)와 함께 전달 | 없음 |
 | `planner/iterative_instruction_with_tools.md` / `_no_tools.md` | 위 `planner_instruction` 값 | 없음 |
 | `planner/iterative_planner_tools.md` | 위 (planner_tools 지정 시 덧붙임) | `planner_tool_schemas` |
 | `planner/capture_graph.md` | `planner/iterative.py` `build_decision_messages` (`planner_tool_names`에 `capture_graph`가 있을 때만 덧붙임) | 없음 |

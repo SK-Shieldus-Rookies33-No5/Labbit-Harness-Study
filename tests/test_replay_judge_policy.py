@@ -97,7 +97,12 @@ def answer(verdict, **fields):
     )
 
 
-def packet(item_id, *, samples=1, omitted_reasons=()):
+# The historical fixtures were recorded under judge-policy-4 (answers without claim_kind) and
+# must keep replaying unchanged; judge-policy-5 fixtures pass policy=judge.POLICY.
+HISTORICAL_POLICY = "judge-policy-4"
+
+
+def packet(item_id, *, samples=1, omitted_reasons=(), policy=HISTORICAL_POLICY, padding=""):
     rows = []
     for n in range(samples):
         stored = json.dumps(
@@ -106,7 +111,7 @@ def packet(item_id, *, samples=1, omitted_reasons=()):
                 "transaction_id": f"tx-{n}",
                 "request": {"method": "GET", "url": "https://sample.invalid/check"},
                 "execution": {"error": None},
-                "response": {"status": 403, "body": {"text": f"denied {n}"}},
+                "response": {"status": 403, "body": {"text": f"denied {n}{padding}"}},
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -122,6 +127,7 @@ def packet(item_id, *, samples=1, omitted_reasons=()):
         subject_summary="Expected denial",
         transactions=rows,
         omitted_reasons=omitted_reasons,
+        policy=policy,
     )
 
 
@@ -894,3 +900,219 @@ def test_text_report_survives_strings_that_are_not_utf8_text(tmp_path, capsys):
 
     out = capsys.readouterr().out
     assert "run-\\ud800" in out and "all 1 replayed outcomes match the record" in out
+
+
+# --- Iteration 16 (J1): version-aware replay (judge-policy-4 beside judge-policy-5) -----------
+
+
+def test_each_packet_replays_under_its_own_policy(tmp_path, capsys):
+    current = judge.POLICY
+    assert current == "judge-policy-5"
+    archive = (
+        Archive(tmp_path)
+        # Historical: no claim_kind in the answer, graded under judge-policy-4.
+        .add(packet("old-fail"), "FAIL", "JUDGE_ASSESSED", answer("FAIL"))
+        # judge-policy-5 records.
+        .add(
+            packet("new-fail", policy=current),
+            "FAIL",
+            "JUDGE_ASSESSED",
+            answer("FAIL", claim_kind="weakness"),
+        )
+        .add(
+            packet("new-observation", policy=current),
+            "REVIEW",
+            "JUDGE_ABSTAINED",
+            answer("FAIL", claim_kind="observation_only"),
+        )
+        .add(
+            packet("new-pass", policy=current),
+            "PASS",
+            "JUDGE_ASSESSED",
+            answer("PASS", claim_kind="control_held"),
+        )
+        .add(
+            packet("new-missing", policy=current), "REVIEW", "JUDGE_INVALID_FORMAT", answer("FAIL")
+        )
+        .write()
+    )
+
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+
+    assert code == 0 and report["diffs"] == [] and report["unreplayable"] == []
+    assert (report["counts"]["replayed"], report["counts"]["exact_matches"]) == (5, 5)
+    assert report["policy"]["current"] == current
+
+
+def test_policy_5_claim_rule_is_reported_as_a_diff(tmp_path, capsys):
+    # A policy-5 record that admitted FAIL for an observation-only claim is a diff on replay.
+    archive = (
+        Archive(tmp_path)
+        .add(
+            packet("observation", policy=judge.POLICY),
+            "FAIL",
+            "JUDGE_ASSESSED",
+            answer("FAIL", claim_kind="observation_only"),
+        )
+        .write()
+    )
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert code == 1
+    assert [(d["replayed_verdict"], d["replayed_reason"]) for d in report["diffs"]] == [
+        ("REVIEW", "JUDGE_ABSTAINED")
+    ]
+
+
+def test_manifest_of_an_unsupported_policy_is_unreplayable(tmp_path, capsys):
+    archive = Archive(tmp_path).add(packet("old"), "FAIL", "JUDGE_ASSESSED", answer("FAIL"))
+    manifest = archive.manifests[0]
+    manifest["policy_version"] = "judge-policy-3"
+    resign(manifest)
+    archive.assessments[0] |= {
+        "packet_id": manifest["packet_id"],
+        "packet_digest": manifest["packet_digest"],
+    }
+    archive.write()
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert code == 1
+    assert [u["problem"] for u in report["unreplayable"]] == ["packet_policy_unsupported"]
+
+
+# --- Iteration 16 R2: no-request packets are checked, not passed through -------------------
+
+
+def test_policy_5_chain_fault_with_a_linked_exchange_is_never_a_match(tmp_path, capsys):
+    # judge-policy-5 grades a chain-fault packet without a request. A record that links an
+    # exchange to one anyway is not explained by the policy; replaying it would ignore the
+    # archived answer and report an exact match nobody checked.
+    faulted = packet("faulted", omitted_reasons=("target_mismatch",), policy=judge.POLICY)
+    assert not judge.packet_reaches_model(faulted)
+    archive = (
+        Archive(tmp_path)
+        .add(
+            faulted,
+            "REVIEW",
+            "JUDGE_INCOMPLETE_EVIDENCE",
+            answer("PASS", claim_kind="control_held"),
+        )
+        .write()
+    )
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert code == 1 and report["clean"] is False
+    assert [u["problem"] for u in report["unreplayable"]] == ["exchange_unexpected"]
+    assert (report["counts"]["exact_matches"], report["counts"]["model_reached"]) == (0, 1)
+
+
+def test_policy_5_chain_fault_without_an_exchange_is_skipped_and_policy_4_is_replayed(
+    tmp_path, capsys
+):
+    # Paired with the case above: the same packet as the live run records it (no request) is
+    # clean, and a judge-policy-4 chain-fault packet, which did reach the model, still replays.
+    archive = (
+        Archive(tmp_path)
+        .add(
+            packet("faulted", omitted_reasons=("target_mismatch",), policy=judge.POLICY),
+            "REVIEW",
+            "JUDGE_INCOMPLETE_EVIDENCE",
+            asked=False,
+        )
+        .add(
+            packet("old-faulted", omitted_reasons=("target_mismatch",)),
+            "REVIEW",
+            "JUDGE_INCOMPLETE_EVIDENCE",
+            answer("PASS"),
+        )
+        .write()
+    )
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert (code, report["clean"]) == (0, True)
+    assert [s["skip_reason"] for s in report["skipped_items"]] == ["model_not_called"]
+    assert (report["counts"]["exact_matches"], report["counts"]["unreplayable"]) == (1, 0)
+
+
+def test_unsupported_policy_without_an_exchange_is_unreplayable(tmp_path, capsys):
+    archive = Archive(tmp_path).add(
+        packet("old", omitted_reasons=("target_mismatch",)),
+        "REVIEW",
+        "JUDGE_INCOMPLETE_EVIDENCE",
+        asked=False,
+    )
+    manifest = archive.manifests[0]
+    manifest["policy_version"] = "judge-policy-3"
+    resign(manifest)
+    archive.assessments[0] |= {
+        "packet_id": manifest["packet_id"],
+        "packet_digest": manifest["packet_digest"],
+    }
+    archive.write()
+    assert not archive.exchanges.exists()
+
+    code, report = run_json(capsys, archive.run_dir)
+    assert (code, report["clean"]) == (0, False)
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert code == 1
+    assert [u["problem"] for u in report["unreplayable"]] == ["packet_policy_unsupported"]
+    assert (report["counts"]["skipped"], report["counts"]["model_reached"]) == (0, 0)
+
+
+# --- Iteration 16 R3: a linked exchange is unexpected for empty and oversized packets under ---
+# --- judge-policy-4 as well; only its chain-fault and specialist packets reached the model ---
+
+
+def test_policy_4_empty_packet_with_a_linked_exchange_is_never_a_match(tmp_path, capsys):
+    # evaluate_judge_packet grades an entry-less packet as JUDGE_NO_ADMISSIBLE_EVIDENCE without
+    # a request under every policy. A linked PASS answer was never read on replay, so the record
+    # must not count as an exact REVIEW match.
+    empty = packet("empty", samples=0)
+    assert empty.policy_version == "judge-policy-4" and not empty.entries
+    archive = (
+        Archive(tmp_path)
+        .add(empty, "REVIEW", "JUDGE_NO_ADMISSIBLE_EVIDENCE", answer("PASS"))
+        .write()
+    )
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert code == 1 and report["clean"] is False
+    assert [u["problem"] for u in report["unreplayable"]] == ["exchange_unexpected"]
+    assert (report["counts"]["exact_matches"], report["counts"]["model_reached"]) == (0, 1)
+    assert report["diffs"] == [] and report["skipped_items"] == []
+
+
+def test_policy_4_oversized_packet_with_a_linked_exchange_is_never_a_match(tmp_path, capsys):
+    oversized = packet("oversized", padding="x" * (judge.MAX_INPUT_BYTES + 1))
+    assert oversized.policy_version == "judge-policy-4" and oversized.entries
+    assert not judge.packet_reaches_model(oversized)
+    archive = (
+        Archive(tmp_path).add(oversized, "REVIEW", "JUDGE_INPUT_TOO_LARGE", answer("FAIL")).write()
+    )
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert code == 1 and report["clean"] is False
+    assert [u["problem"] for u in report["unreplayable"]] == ["exchange_unexpected"]
+    assert (report["counts"]["exact_matches"], report["counts"]["model_reached"]) == (0, 1)
+
+
+def test_policy_4_no_request_packets_without_an_exchange_are_skipped_beside_a_replayed_fault(
+    tmp_path, capsys
+):
+    # Paired with the two cases above, so an implementation that rejects every judge-policy-4
+    # packet the current policy would not send fails here: the same empty and oversized packets
+    # recorded as the live run left them (no request) are clean skips, and a judge-policy-4
+    # chain-fault packet with its linked answer, which that policy did send, replays exactly.
+    faulted = packet("old-faulted", omitted_reasons=("target_mismatch",))
+    assert faulted.entries and not judge.packet_reaches_model(faulted)
+    archive = (
+        Archive(tmp_path)
+        .add(packet("empty", samples=0), "REVIEW", "JUDGE_NO_ADMISSIBLE_EVIDENCE", asked=False)
+        .add(
+            packet("oversized", padding="x" * (judge.MAX_INPUT_BYTES + 1)),
+            "REVIEW",
+            "JUDGE_INPUT_TOO_LARGE",
+            asked=False,
+        )
+        .add(faulted, "REVIEW", "JUDGE_INCOMPLETE_EVIDENCE", answer("PASS"))
+        .write()
+    )
+    code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
+    assert (code, report["clean"]) == (0, True)
+    assert [s["skip_reason"] for s in report["skipped_items"]] == ["model_not_called"] * 2
+    assert report["unreplayable"] == [] and report["diffs"] == []
+    assert (report["counts"]["exact_matches"], report["counts"]["model_reached"]) == (1, 1)

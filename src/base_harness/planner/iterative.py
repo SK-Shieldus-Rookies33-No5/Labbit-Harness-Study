@@ -122,6 +122,7 @@ from .bola_queue import (
     functional_route,
     rejected_same_source_ids,
 )
+from .input_queue import build_sqli_input_queue, payload_intent_ids, restrict_intent_ids
 from .restricted import RestrictedCatalog, RestrictedExecutor
 
 _ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -1488,7 +1489,11 @@ def build_decision_messages(
     if "xss" in guidance:
         user_payload["xss_guidance"] = load_prompt("planner/xss_guidance.md")
     if "sqli" in guidance:
-        user_payload["sqli_guidance"] = load_prompt("planner/sqli_guidance.md")
+        user_payload["sqli_guidance"] = load_prompt(prompt("planner/sqli_guidance.md"))
+        if lineage is not None and sqli_ledger is None:
+            # Iteration 16 P1, lineage mode only (I1): advisory, host-ranked SQLi inputs. A run
+            # that declares coverage_sqli reads sqli_coverage_status instead.
+            user_payload["sqli_input_queue"] = build_sqli_input_queue(state, spec.scope)
     if "file_download" in guidance:
         user_payload["file_download_guidance"] = load_prompt(
             "planner/file_download_guidance.md"
@@ -1525,6 +1530,11 @@ def build_decision_messages(
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
         )
+        if "sqli_input_queue" in user_payload:
+            # Only intent IDs the transformed payload still shows may be cited (P-1d).
+            user_payload["sqli_input_queue"] = restrict_intent_ids(
+                user_payload["sqli_input_queue"], payload_intent_ids(user_payload),
+            )
     if payload_out is not None:
         payload_out.update(user_payload)
     if input_budget is None:

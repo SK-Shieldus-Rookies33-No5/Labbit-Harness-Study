@@ -20,12 +20,14 @@ from .config import load_model_config, read_experiment_env
 from .errors import HarnessError
 from .judge import (
     _CHAIN_FAULTS,
+    INPUT_TOO_LARGE,
     MAX_HANDLES,
     NO_ADMISSIBLE_EVIDENCE,
     JudgeCandidate,
     build_judge_packet,
     canonical,
     evaluate_judge_packet,
+    packet_reaches_model,
 )
 from .model import build_model_client
 from .model.exchanges import ExchangeCapture
@@ -460,16 +462,81 @@ def _packets(source, projection, limit):
             )
 
 
+# Recorded verbatim in every assessment document (additive key of judge-assessment-2).
+SELECTION_POLICY = (
+    "judge-selection-2: a packet with no admissible entry, a host-detected chain fault, a "
+    "specialist check or evidence above the judge input limit is recorded without a request "
+    "and never spends max_items; packets that "
+    "reach the model are ordered round-robin across owner workers (each worker's n-th such "
+    "finding in source order forms round n, ordered by item_id within a round), and the first "
+    "max_items of that order are judged, in that order, under one wall-clock deadline"
+)
+
+
+def _round_robin(packets):
+    """Indices of the model-reaching packets in judging order.
+
+    Round n holds the n-th model-reaching packet of every owner worker, in source order;
+    within a round, item_id decides and the source index breaks any remaining tie. One
+    worker's many findings, or a late round's, therefore never take every slot ahead of
+    the others' first findings."""
+    seen, keyed = Counter(), []
+    for index, packet in enumerate(packets):
+        if not packet_reaches_model(packet):
+            continue
+        keyed.append((seen[packet.owner_worker_run_id], packet.item_id, index))
+        seen[packet.owner_worker_run_id] += 1
+    return [index for *_, index in sorted(keyed)]
+
+
 def _selected(packets, max_items):
-    """Packets that get an assessment: every empty packet, and the first max_items others."""
-    selected, judged = [], 0
+    """Packets that get an assessment, in source order.
+
+    Every packet that cannot reach the model (no admissible entry, chain fault, specialist
+    check, oversized evidence) is kept and spends nothing; of the others, the first max_items
+    in round-robin order are kept."""
+    packets = list(packets)
+    judged = set(_round_robin(packets)[: max(max_items, 0)])
+    return [
+        packet
+        for index, packet in enumerate(packets)
+        if index in judged or not packet_reaches_model(packet)
+    ]
+
+
+def _capped(packets, selected):
+    """Identity of every packet _selected left out, in source order."""
+    kept = Counter(id(packet) for packet in selected)
+    capped = []
     for packet in packets:
-        if packet.entries:
-            if judged >= max_items:
-                continue
-            judged += 1
-        selected.append(packet)
-    return selected
+        if kept[id(packet)]:
+            kept[id(packet)] -= 1
+            continue
+        capped.append(
+            {
+                "item_id": packet.item_id,
+                "check": packet.check,
+                "packet_digest": packet.packet_digest,
+            }
+        )
+    return capped
+
+
+def _limits_error(args):
+    """Why a set of judge limits cannot be run, or None when they are coherent."""
+    if (
+        args.max_items <= 0
+        or not 1 <= args.max_transactions_per_item <= MAX_HANDLES
+        or not math.isfinite(args.timeout_s)
+        or not math.isfinite(args.item_timeout_s)
+        or args.item_timeout_s <= 0
+        or args.timeout_s <= 0
+    ):
+        return "invalid judge limit"
+    # The pass deadline must leave room for at least one whole item.
+    if args.timeout_s < args.item_timeout_s:
+        return "invalid judge limit: timeout_s is below item_timeout_s"
+    return None
 
 
 def _cell(value):
@@ -493,12 +560,21 @@ def _code_cell(value):
 def _verdict_summary(document):
     summary = document["summary"]
     verdicts = summary["verdicts"]
+    budget = _budget_exceeded(summary)
     return (
         f"- **Judge 판정 요약:** FAIL {int(verdicts['FAIL'])}건 · "
         f"REVIEW {int(verdicts['REVIEW'])}건 · "
         f"PASS {int(verdicts['PASS'])}건 (적격 {int(summary['eligible_items'])}건 · "
-        f"상한 제외 {int(summary['capped_items'])}건)"
+        f"상한 제외 {int(summary['capped_items'])}건"
+        + (f" · 시간 예산 초과 {budget}건" if budget else "")
+        + ")"
     )
+
+
+def _budget_exceeded(summary):
+    """Assessments the wall-clock deadline left unjudged (0 for a document without counts)."""
+    codes = summary.get("reason_codes")
+    return int(codes.get("JUDGE_BUDGET_EXCEEDED", 0)) if isinstance(codes, dict) else 0
 
 
 def _verdict_table(assessments):
@@ -559,6 +635,9 @@ def _markdown(document):
 
 
 def run(args):
+    # judge_post_run calls this without main's argument parsing; the same limits apply.
+    if (error := _limits_error(args)) is not None:
+        raise ValueError(error)
     root = args.run_dir.absolute()
     path = root / "run.sqlite3"
     expected = args.expected_snapshot_sha256
@@ -582,12 +661,16 @@ def run(args):
     capture = ExchangeCapture(out)
     capture.add_keys(secrets)
     capture.prepare()
-    assessments = []
+    selected = _selected(packets, args.max_items)
+    # Packets graded without a request go first (their outcome does not depend on time);
+    # the model-reaching ones follow in round-robin order, so the deadline cuts that order.
+    reaching = _round_robin(selected)
+    order = [i for i, p in enumerate(selected) if not packet_reaches_model(p)] + reaching
+    graded = {}
     with closing(build_model_client(config, capture_transport=True)) as client:
         end = time.monotonic() + args.timeout_s
-        # max_items bounds the packets that can reach the model. A packet without any
-        # admissible entry is recorded without a request and does not spend that budget.
-        for packet in _selected(packets, args.max_items):
+        for index in order:
+            packet = selected[index]
             call_id = uuid4().hex
             model = capture.bind(client, capture, logical_call_id=call_id)
             capture.check()
@@ -607,11 +690,19 @@ def run(args):
                 in {
                     "JUDGE_BUDGET_EXCEEDED",
                     "JUDGE_UNAVAILABLE",
-                    "JUDGE_INPUT_TOO_LARGE",
+                    INPUT_TOO_LARGE,
                     NO_ADMISSIBLE_EVIDENCE,
-                },
+                }
+                # judge-policy-5 grades an undecidable packet without a request. Allowed only
+                # when the host itself computed that, never from the reason code alone.
+                or (
+                    assessment.reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+                    and not packet_reaches_model(packet)
+                ),
             )
-            assessments.append(asdict(replace(assessment, exchange_call_id=linked)))
+            graded[index] = asdict(replace(assessment, exchange_call_id=linked))
+    # Recorded in source order, index for index with packet_manifests.
+    assessments = [graded[index] for index in range(len(selected))]
     endpoint = urlsplit(config.base_url)
     host = endpoint.hostname
     if ":" in host:
@@ -636,13 +727,18 @@ def run(args):
             for row in source.evidence
             if row.kind == "worker_summary" and row.id not in projected_summary_ids
         ],
-        "packet_manifests": [asdict(p) for p in _selected(packets, args.max_items)],
+        "selection_policy": SELECTION_POLICY,
+        "packet_manifests": [asdict(p) for p in selected],
         "assessments": assessments,
+        "capped_item_ids": _capped(packets, selected),
         "caveat": CAVEAT,
         "summary": {
             "eligible_items": len(packets),
             "capped_items": len(packets) - len(assessments),
             "verdicts": {k: counts[k] for k in ("PASS", "FAIL", "REVIEW")},
+            "reason_codes": dict(sorted(Counter(a["reason_code"] for a in assessments).items())),
+            # Logical calls linked to the exchange capture: one per packet that reached it.
+            "model_calls": sum(a["exchange_call_id"] is not None for a in assessments),
         },
     }
     outputs = [
@@ -671,18 +767,11 @@ def main(argv=None):
     parser.add_argument("--out-dir", type=Path, help="new detached output directory")
     parser.add_argument("--max-items", type=int, default=50)
     parser.add_argument("--max-transactions-per-item", type=int, default=8)
-    parser.add_argument("--timeout-s", type=float, default=300)
+    parser.add_argument("--timeout-s", type=float, default=900)
     parser.add_argument("--item-timeout-s", type=float, default=60)
     args = parser.parse_args(argv)
-    if (
-        args.max_items <= 0
-        or not 1 <= args.max_transactions_per_item <= MAX_HANDLES
-        or not math.isfinite(args.timeout_s)
-        or not math.isfinite(args.item_timeout_s)
-        or args.item_timeout_s <= 0
-        or args.timeout_s <= 0
-    ):
-        parser.error("invalid judge limit")
+    if (error := _limits_error(args)) is not None:
+        parser.error(error)
     try:
         print(run(args))
     except JudgeSummaryUnavailable:

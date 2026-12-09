@@ -299,10 +299,14 @@ def normalize(url: str, scope: ScopeSpec) -> tuple[str, tuple[str, ...]] | None:
     query = urlsplit(url).query
     names = tuple(sorted({
         name for pair in query.split("&")
-        if _NAME.fullmatch(name := unquote(pair.partition("=")[0]))
-        and not is_sensitive_name(name)
+        if safe_parameter_name(name := unquote(pair.partition("=")[0]))
     }))[:8]
     return template, names
+
+
+def safe_parameter_name(name: str) -> bool:
+    """An identifier-shaped name of at most 64 characters that is not a sensitive name."""
+    return bool(_NAME.fullmatch(name)) and not is_sensitive_name(name)
 
 
 def _kind(template: str, hint: str) -> str:
@@ -388,7 +392,7 @@ class _Builder:
         return Frontier(tuple(result))
 
 
-def _summary_context(summary: Any) -> str:
+def summary_context(summary: Any) -> str:
     """Workers that logged in or received a handed-off context are 'authenticated'."""
     if any(result.ok for result in summary.login_results) or any(
         activity.tool_name in {"browser_login", "auth_context_handoff",
@@ -413,7 +417,7 @@ def build_frontier(
         s for s in state.summaries if through_round is None or s.round_index <= through_round
     ]
     for summary in summaries:
-        contexts[summary.intent_id] = _summary_context(summary)
+        contexts[summary.intent_id] = summary_context(summary)
         rounds[summary.intent_id] = summary.round_index
     candidates: dict[str, Any] = {}
     for summary in summaries:

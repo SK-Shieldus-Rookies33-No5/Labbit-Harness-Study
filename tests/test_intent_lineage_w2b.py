@@ -920,8 +920,10 @@ def test_b6_seeded_values_never_reach_a_lineage_key(slot, source):
 
 LINEAGE_FILES = ("iterative_system_lineage.md", "required_work_terminal_lineage.md",
                  "oracle_guidance_lineage.md", "intent_lineage_guidance.md")
+# Iteration 16 slice P1 (prompts/CHANGELOG.md 2026-12-09 entry, not the Wave 2 one).
+ITER16_LINEAGE_FILES = ("sqli_guidance_lineage.md",)
 LEGACY_PROMPTS = ("planner/iterative_system.md", "planner/required_work_terminal.md",
-                  "planner/oracle_guidance.md")
+                  "planner/oracle_guidance.md", "planner/sqli_guidance.md")
 
 
 def test_b7_prompt_names_per_mode():
@@ -930,6 +932,7 @@ def test_b7_prompt_names_per_mode():
         "planner/iterative_system.md": "planner/iterative_system_lineage.md",
         "planner/required_work_terminal.md": "planner/required_work_terminal_lineage.md",
         "planner/oracle_guidance.md": "planner/oracle_guidance_lineage.md",
+        "planner/sqli_guidance.md": "planner/sqli_guidance_lineage.md",
     }
     for bad in ("x", None, 1, "LEGACY"):
         with pytest.raises(ValueError, match="context_mode must be one of"):
@@ -950,7 +953,7 @@ def test_b7_lineage_files_name_no_removed_key_and_keep_the_placeholders():
     import re
 
     planner = prompts_root() / "planner"
-    for name in LINEAGE_FILES:
+    for name in (*LINEAGE_FILES, *ITER16_LINEAGE_FILES):
         text = (planner / name).read_text("utf-8")
         assert text.strip() and not text.endswith("\n\n"), name
         assert "prior_summaries" not in text and "executed_intent_ids" not in text, name
@@ -1054,7 +1057,7 @@ def test_b7_legacy_prompts_and_profile_are_byte_identical_to_the_base_commit():
         ["git", "ls-tree", "-r", "--name-only", fx.BASE_COMMIT, "prompts/planner"],
         cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
     paths += [p for p in tracked if p not in paths]
-    assert not any(Path(p).name in LINEAGE_FILES for p in tracked)
+    assert not any(Path(p).name in (*LINEAGE_FILES, *ITER16_LINEAGE_FILES) for p in tracked)
     for path in paths:
         base = subprocess.run(["git", "show", f"{fx.BASE_COMMIT}:{path}"], cwd=ROOT,
                               capture_output=True, check=True).stdout
