@@ -70,8 +70,11 @@
   "xss_browser": {
     "enabled": true,
     "repeat_safe_get_confirmed": true,
-    "local_signer_status": true,
     "scope_mode": "origin",
+    "external_static_origins": [
+      "https://fonts.googleapis.com",
+      "https://fonts.gstatic.com"
+    ],
     "target_urls": [
       "https://bank.ctype.cloud/"
     ]
