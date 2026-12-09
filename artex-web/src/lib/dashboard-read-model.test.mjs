@@ -1,13 +1,9 @@
+import { registerTestResolution } from "./test-module-resolution.mjs";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import test from "node:test";
 
 // Match the app's bundler resolution for the read model's dependency.
-const hooks = registerHooks({
-  resolve(specifier, context, nextResolve) {
-    return nextResolve(specifier === "./harness-jobs" ? "./harness-jobs.ts" : specifier, context);
-  },
-});
+const hooks = registerTestResolution({ "./harness-jobs": "./harness-jobs.ts" });
 const { classifyRunStatus, readDashboardSource, summarizeDashboardSource } = await import("./dashboard-read-model.ts");
 hooks.deregister();
 
