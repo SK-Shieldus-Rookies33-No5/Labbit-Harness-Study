@@ -15,8 +15,13 @@ description: Black-box-first verification of one SQL injection input. The host-r
 2. **주입 지점 하나**: `parameter` 또는 `path_segment_index` 중 하나만 준다.
    - `parameter`: GET 쿼리, POST 폼 필드, POST JSON 키, 요청 헤더 이름 가운데 요청에 정확히 한 번 나오는 이름. 인증·게이트웨이 헤더(`Authorization`, `Cookie`, `Proxy-Authorization`, `X-Api-Key`, `Host` 등), 쿠키 이름, sqlmap 별칭 `ua`·`useragent`·`ref`·`referrer`는 지정할 수 없다. 헤더 이름을 지정하려면 요청에 쿼리나 본문 필드가 하나 이상 있어야 한다(없으면 sqlmap이 요청을 읽지 못해 `REVIEW`로 끝난다). 요청의 URL·본문·헤더에 `*`가 있으면 호출이 거부된다(`Accept`의 `*/*`는 허용). `%2A`로 적거나 그 헤더를 뺀다.
    - `path_segment_index`: URL 경로의 비어 있지 않은 세그먼트를 0부터 센 번호(`/api/users/5`의 `5`는 `2`). 호스트가 그 세그먼트에만 주입 표시를 두고 나머지 경로와 쿼리는 고정하며, 본문 필드는 검사하지 않는다.
-3. **기법**: 기본은 `technique: "auto"`(오류·Boolean·UNION을 한 번에). 한 기법만 확인하거나 요청 상한이 작으면 `error`, `boolean`, `union` 중 하나를 고른다. 시간 기반·스택 쿼리 탐침은 제공되지 않으며 요청하지 않는다.
-4. **상한**: `max_requests`는 도구 스키마가 허용하는 상한 안에서 정한다.
+3. **기법 및 탐지 옵션**: 기본은 `technique: "auto"`(오류·Boolean·UNION을 한 번에). 한 기법만 확인하거나 요청 상한이 작으면 `error`, `boolean`, `union` 중 하나를 고른다. 시간 기반·스택 쿼리 탐침은 제공되지 않으며 요청하지 않는다. 기본 탐침이 부족하거나 응답 특성이 뚜렷하면 스키마가 허용하는 탐지 옵션을 적극 활용한다.
+   - `level`(1~5, 기본 1) / `risk`(1~2, 기본 1): 기본값으로 판정이 나지 않으면 `level: 2~3`(필요 시 `risk: 2`, 안전한 읽기 엔드포인트 위주)으로 확장한다.
+   - `dbms`: 오류 메시지나 기술 스택으로 DBMS가 특정되면(`PostgreSQL`, `MySQL`, `SQLite` 등) 지정해 불필요한 탐침을 줄인다.
+   - `prefix` / `suffix`: 쿼리 문맥(예: 괄호·따옴표 닫기)이 관찰되면 지정한다.
+   - `match_string` / `not_string` / `match_code` / `titles` / `text_only`: Boolean 참/거짓 응답 차이가 특정 문자열·상태 코드로 갈리거나 동적 잡음이 클 때 지정한다.
+   - `skip_heuristics: true`: 휴리스틱 문자에 4xx/403이나 비정상 오류를 반환해 조기 종료되는 엔드포인트에 사용한다.
+4. **상한**: `max_requests`는 도구 스키마가 허용하는 상한 안에서 충분히 배정한다(예: 상한이 200이면 100~200). 15~20처럼 지나치게 작은 상한은 Boolean/UNION 판정 전에 중단되어 `REVIEW`로 남기 쉬우므로 피하고, `sqlmap_sqli_scan`이 도구 목록에 있을 때는 임의로 `blind_sqli_plan`/`blind_sqli_verify`로 우회하지 않는다.
 5. **판정 보고**: 도구가 기록한 판정과 사유 코드를 그대로 보고한다. 전송 실패, 범위 차단, 요청 상한·제한 시간 초과, 기준 응답이나 탐침 응답의 401/403/407/429/5xx, 요청한 주입 지점이 아닌 곳의 확인은 `REVIEW`로 남는다. 같은 요청을 되풀이하지 말고 사유와 부족한 조건을 적는다.
 
 ## 대체 경로: `sqli_plan` / `blind_sqli_plan` (`sqlmap_sqli_scan`이 없을 때만)
