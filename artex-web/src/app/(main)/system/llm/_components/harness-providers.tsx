@@ -32,8 +32,8 @@ type ListFailure = "authorization" | "unreachable" | "read-error";
 
 type ProviderList =
   | { status: "loading" | ListFailure }
-  | { status: "ready"; providers: HarnessProviderSummary[] }
-  | { status: "partial"; providers: HarnessProviderSummary[]; issues: string[] };
+  | { status: "ready"; providers: ProviderRow[] }
+  | { status: "partial"; providers: ProviderRow[]; issues: string[] };
 
 const listErrors: Record<ListFailure, string> = {
   authorization: "하네스 제공자 목록을 조회하려면 인증 및 접근 권한을 확인하세요.",
@@ -41,16 +41,43 @@ const listErrors: Record<ListFailure, string> = {
   "read-error": "하네스 제공자 목록을 불러올 수 없습니다.",
 };
 
-function isProviderRow(value: unknown): value is HarnessProviderSummary {
+/**
+ * Summary fields this editor reads beyond the shared `HarnessProviderSummary`. All optional:
+ * a server that predates them omits the keys, and the editor then leaves the stored values alone.
+ */
+type ProviderRow = HarnessProviderSummary & {
+  context_window_tokens?: number | null;
+  context_output_reserve_tokens?: number | null;
+  retry_backoff_base_s?: number | null;
+  retry_backoff_max_s?: number | null;
+};
+
+/** `reasoning.effort` levels the harness clients accept ("minimal" maps to "low" on Anthropic). */
+const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function isProviderRow(value: unknown): value is ProviderRow {
   if (!isHarnessProviderSummary(value) || typeof value.env_configured !== "boolean") {
     return false;
   }
   if (value.runtime_key_configured != null && typeof value.runtime_key_configured !== "boolean") return false;
   const { timeout_s, temperature, max_output_tokens, max_retries, reasoning_effort } = value;
+  const {
+    context_window_tokens,
+    context_output_reserve_tokens,
+    retry_backoff_base_s,
+    retry_backoff_max_s,
+  } = value as unknown as Record<string, unknown>;
   return (
-    [timeout_s, temperature, max_output_tokens, max_retries].every(
-      (field) => field == null || Number.isFinite(field),
-    ) &&
+    [
+      timeout_s,
+      temperature,
+      max_output_tokens,
+      max_retries,
+      context_window_tokens,
+      context_output_reserve_tokens,
+      retry_backoff_base_s,
+      retry_backoff_max_s,
+    ].every((field) => field == null || Number.isFinite(field)) &&
     (reasoning_effort == null || typeof reasoning_effort === "string")
   );
 }
@@ -230,7 +257,7 @@ async function readModels(baseUrl: string, keyName: string, signal: AbortSignal)
   }
 }
 
-function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummary; onSaved: () => void }) {
+function ProviderSheet({ provider, onSaved }: { provider?: ProviderRow; onSaved: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -365,7 +392,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
       const raw = String(fd.get(key) ?? "").trim();
       return raw === "" ? null : Number(raw);
     };
-    const effort = String(fd.get("reasoning_effort") ?? "").trim();
+    const rawEffort = String(fd.get("reasoning_effort") ?? "");
     const body: Record<string, unknown> = {
       schema_version: "provider-1",
       base_url: String(fd.get("base_url") ?? "").trim(),
@@ -387,7 +414,33 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
     }
     const maxRetries = num("max_retries");
     if (maxRetries !== null) body.max_retries = maxRetries;
-    if (effort) body.reasoning = { effort };
+    // Context budget: a field the user did not change is omitted, so the server keeps the stored
+    // value verbatim (the summary's number may already be rounded above the JS safe-integer
+    // range). A changed number is saved; a changed blank is sent as null (clear), which can only
+    // happen when the summary showed a stored value.
+    for (const key of ["context_window_tokens", "context_output_reserve_tokens"] as const) {
+      if (String(fd.get(key) ?? "") === String(provider?.[key] ?? "")) continue;
+      const raw = String(fd.get(key) ?? "").trim();
+      if (raw === "") {
+        if (provider?.[key] != null) body[key] = null;
+        continue;
+      }
+      // Exact check on the digits typed: Number() would round 9007199254740993 to ...992 and
+      // save a value the operator never entered.
+      if (!/^\d+$/.test(raw) || BigInt(raw) < BigInt(1) || BigInt(raw) > BigInt(Number.MAX_SAFE_INTEGER)) {
+        setError(`${key}은(는) 1 이상 ${Number.MAX_SAFE_INTEGER} 이하의 정수(숫자만)로 입력하세요.`);
+        return;
+      }
+      body[key] = Number(raw);
+    }
+    // Reasoning: the summary carries only a sanitized effort string, never the stored object, so
+    // an untouched select sends nothing and the server keeps the stored value verbatim. A changed
+    // select sends the new effort, or null to clear a stored one.
+    if (rawEffort !== (provider?.reasoning_effort ?? "")) {
+      const effort = rawEffort.trim();
+      if (effort) body.reasoning = { effort };
+      else if (isEdit) body.reasoning = null;
+    }
     try {
       Object.assign(
         body,
@@ -657,12 +710,57 @@ function ProviderSheet({ provider, onSaved }: { provider?: HarnessProviderSummar
                 defaultValue={provider?.reasoning_effort ?? ""}
               >
                 <NativeSelectOption value="">지정 안 함</NativeSelectOption>
-                <NativeSelectOption value="none">none</NativeSelectOption>
-                <NativeSelectOption value="low">low</NativeSelectOption>
-                <NativeSelectOption value="medium">medium</NativeSelectOption>
-                <NativeSelectOption value="high">high</NativeSelectOption>
+                {REASONING_EFFORTS.map((level) => (
+                  <NativeSelectOption key={level} value={level}>
+                    {level}
+                  </NativeSelectOption>
+                ))}
+                {/* A stored level outside the list stays selectable so saving does not drop it. */}
+                {provider?.reasoning_effort &&
+                  !(REASONING_EFFORTS as readonly string[]).includes(provider.reasoning_effort) && (
+                    <NativeSelectOption value={provider.reasoning_effort}>
+                      {provider.reasoning_effort} (현재 값)
+                    </NativeSelectOption>
+                  )}
               </NativeSelect>
+              <FieldDescription>
+                xhigh·max는 Anthropic Opus 5.5 / Mythos 5.2 등 지원 모델에서만 동작합니다. 미지원 모델은 요청을 거부합니다.
+              </FieldDescription>
             </Field>
+            <div className="grid grid-cols-2 gap-3">
+              <Field>
+                <FieldLabel htmlFor={`${formId}-context-window`}>context_window_tokens</FieldLabel>
+                <Input
+                  id={`${formId}-context-window`}
+                  name="context_window_tokens"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="예: 1000000"
+                  defaultValue={provider?.context_window_tokens ?? ""}
+                />
+                <FieldDescription>모델의 컨텍스트 창 크기(토큰). 빈 칸이면 지정하지 않습니다.</FieldDescription>
+              </Field>
+              <Field>
+                <FieldLabel htmlFor={`${formId}-context-reserve`}>context_output_reserve_tokens</FieldLabel>
+                <Input
+                  id={`${formId}-context-reserve`}
+                  name="context_output_reserve_tokens"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="예: 32768"
+                  defaultValue={provider?.context_output_reserve_tokens ?? ""}
+                />
+                <FieldDescription>출력용으로 남겨 둘 토큰. context_window_tokens보다 작아야 합니다.</FieldDescription>
+              </Field>
+            </div>
+            {provider?.retry_backoff_base_s != null || provider?.retry_backoff_max_s != null ? (
+              <FieldDescription>
+                재시도 백오프(retry_backoff_base_s / retry_backoff_max_s): {provider.retry_backoff_base_s ?? "기본"}s /{" "}
+                {provider.retry_backoff_max_s ?? "기본"}s — 편집 시 그대로 유지됩니다.
+              </FieldDescription>
+            ) : null}
           </FieldGroup>
         </form>
         <div className={approvalAction ? "hidden" : "grid gap-2 px-4"}>

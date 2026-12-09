@@ -17,7 +17,16 @@ from pathlib import PureWindowsPath
 from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote_plus, urlsplit, urlunsplit
 
-from base_harness.types import EngineRunResult, to_jsonable
+from base_harness.types import (
+    AUTH_SCHEME_TOKEN_RE,
+    HEADER_FOLDED_LINES,
+    HEADER_LINE_START,
+    HEADER_NAME_END,
+    HEADER_OBS_FOLD,
+    EngineRunResult,
+    credential_header_line_re,
+    to_jsonable,
+)
 
 MASK = "[masked]"
 # The inside of a double-quoted JSON string: runs of ordinary characters and backslash escapes.
@@ -197,73 +206,31 @@ _SENSITIVE_WORD_PAIRS = frozenset(
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _SPLIT_RE = re.compile(r"[^a-z0-9]+")
 # Header and auth lines of raw HTTP text inside free text (Iter13 13A audit; the same three
-# hazards gpt-6.2-astra found in har_sanitize in Iter12 12A).
-#
-# Lines. A line ends at CRLF, at LF, or at a CR with no LF after it: `_EOL`. The text may be
-# raw HTTP or a rendered Markdown report, and Markdown ends a line at a bare CR too
-# (`str.splitlines` in `sanitize_output_markdown` does the same), so the three are one rule for
-# where a header starts (`_LINE_START`: the start of the text or the character after a line
-# end), where its name and its value end, and what a blank is (`_BLANKS`: `\s` without CR and
-# LF). `\s*:\s*` read through the line end and took the line after an empty `Cookie:\r\n` for
-# its value, `Bearer\s+` did the same after a bare scheme, and a value that ended only at LF
-# masked `## Public heading` after `Cookie: private\r` (gpt-6.2-astra, Iter13 13A R3).
-#
-# Folds. The one line end that does belong to a value is an obs-fold (RFC 9112 5.2: a line end
-# followed by a space or tab continues the value): `_OBS_FOLD` is the line end, that space or
-# tab, and the rest of the blanks. A credential header is masked as the whole field:
-#   - before the value, `_OBS_FOLDS`: the first line may hold no value, and a continuation line
-#     may itself hold indentation alone and be followed by another one
-#     (`X-Api-Key:\r\n \r\n secret`, R1);
-#   - after the first line of the value, `_FOLDED_LINES`: every continuation line that holds
-#     text, with the indentation-only lines before it (`Cookie: session=first;\r\n theme=second`
-#     published the second line, R3);
+# hazards gpt-6.2-astra found in har_sanitize in Iter12 12A). The rules for lines, folds, auth
+# schemes, time and memory are written with the fragments in `base_harness.types`, which owns
+# them so that `redact_event_data` and this module read a header line the same way (Iter14
+# 14B). What is added here is Set-Cookie, which keeps its cookie name and attributes:
 #   - inside the cookie name of a Set-Cookie pair, `_COOKIE_NAME`: the `=` may come on a
 #     continuation line (`Set-Cookie: theme\r\n =value` was no pair at all and was published
-#     whole, R4).
-# All stop at a blank line and at an unindented line, and none is read as the value.
-# Indentation-only lines with no text after them are not part of the match and stay as they
-# are.
+#     whole, R4). Like the other folds it stops at a blank line and at an unindented line.
 #
-# Auth schemes. `_BEARER_RE` finds `Bearer <token>` anywhere, also in prose, so it reads one
-# line only: the token follows the scheme after blanks on the same line. Across a fold it
-# masked `Includes` in a Markdown list item that ended in `Basic` (R3). The folded
-# `Authorization: Bearer\r\n <token>` is a header field and `_HEADER_LINE_RE` masks it whole.
+# Time. `\s*` followed by the cookie-name class, which holds the space and the tab, tried every
+# split of a whitespace-only Set-Cookie value: 4.2 s on 64 KiB, four times as long per
+# doubling. The name end takes no blanks after the colon, so the class reads them once.
 #
-# Time. No two neighbouring quantifiers below can give characters to each other: every run is
-# possessive and what follows it starts on another character. A fold starts on a line end that
-# no blank run and no value run can hold; the fold repeats and the continuation repeat are
-# possessive, so a run of lines is read once and never given back. A match starts only at a
-# line start that is followed by a header name, so a failed match is not tried again from
-# inside its own lines. `\s*` followed by the cookie-name class, which holds the space and the
-# tab, tried every split of a whitespace-only Set-Cookie value: 4.2 s on 64 KiB, four times as
-# long per doubling.
-#
-# Memory. Every repeat is of a single character class (constant memory), but for the fold and
-# continuation repeats, which are possessive repeats of a group and keep no state per
-# repetition (see `_JSON_STRING_BODY`).
-_EOL = r"(?:\r\n?|\n)"
-_LINE_START = r"(?<![^\r\n])"
-_BLANKS = r"[^\S\r\n]"
-_HEADER_NAME_END = rf"{_BLANKS}*:"
-_OBS_FOLD = rf"{_EOL}[ \t]{_BLANKS}*+"
-_OBS_FOLDS = rf"(?:{_OBS_FOLD})*+"
-_FOLDED_LINES = rf"(?:(?:{_OBS_FOLD})++[^\r\n]++)*+"
+# Memory. The fold repeats are possessive repeats of a group and keep no state per repetition
+# (see `_JSON_STRING_BODY`).
 # The name of a Set-Cookie pair, up to its `=`: text with no `=` and no `;`, on the first line
 # and on any continuation line. The class holds the blanks, so the blanks after the colon and
 # an indentation-only continuation line are name too; each run is possessive and ends at a
 # line end, a `;` or the `=`, which the next run cannot start on.
-_COOKIE_NAME = rf"[^=;\r\n]*+(?:{_OBS_FOLD}[^=;\r\n]*+)*+"
-# The value of a credential header field: the rest of its first line, at least one character,
-# and its continuation lines. The line end after it is not part of it, so masking the value
-# keeps the framing (`.+` took the CR with the value and wrote `Cookie: [masked]\n`). The
-# blanks before it are already taken, so a value of blanks alone is empty.
-_FIELD_VALUE = rf"[^\r\n]++{_FOLDED_LINES}"
-_BEARER_RE = re.compile(rf"(?i)\b(Bearer|Basic){_BLANKS}++[A-Za-z0-9\-._~+/]+=*")
-_HEADER_LINE_RE = re.compile(
-    rf"(?i){_LINE_START}"
-    r"((?:authorization|proxy-authorization|cookie|x-api-key|x-auth-token|"
-    r"x-access-token|x-refresh-token|x-csrf-token|x-xsrf-token|x-session-id)"
-    rf"{_HEADER_NAME_END}{_BLANKS}*+{_OBS_FOLDS}){_FIELD_VALUE}"
+_COOKIE_NAME = rf"[^=;\r\n]*+(?:{HEADER_OBS_FOLD}[^=;\r\n]*+)*+"
+_BEARER_RE = AUTH_SCHEME_TOKEN_RE
+_HEADER_LINE_RE = credential_header_line_re(
+    (
+        "authorization", "proxy-authorization", "cookie", "x-api-key", "x-auth-token",
+        "x-access-token", "x-refresh-token", "x-csrf-token", "x-xsrf-token", "x-session-id",
+    )
 )
 # Group 1 ends at the `=` of the cookie pair, group 2 is the cookie value, group 3 the rest of
 # the line (attributes), written back as it was. A name of blanks alone is a name and no name
@@ -273,9 +240,9 @@ _HEADER_LINE_RE = re.compile(
 # line end and indentation before the first of them, kept so that the mask stays on a
 # continuation line of this field (see `_mask_set_cookie`).
 _SET_COOKIE_LINE_RE = re.compile(
-    rf"(?i){_LINE_START}"
-    rf"(set-cookie{_HEADER_NAME_END}(?!=){_COOKIE_NAME}=)"
-    rf"([^;\r\n]*)([^\r\n]*)(?:((?:{_OBS_FOLD})++)[^\r\n]++{_FOLDED_LINES})?+"
+    rf"(?i){HEADER_LINE_START}"
+    rf"(set-cookie{HEADER_NAME_END}(?!=){_COOKIE_NAME}=)"
+    rf"([^;\r\n]*)([^\r\n]*)(?:((?:{HEADER_OBS_FOLD})++)[^\r\n]++{HEADER_FOLDED_LINES})?+"
 )
 # The line ends of `str.splitlines`, which the Markdown pass has always split at.
 _SPLITLINES_EOL = r"\n\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029"

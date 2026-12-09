@@ -735,17 +735,91 @@ _SECRET_KEY_NAMES = frozenset(
 _SECRET_HEADER_NAMES = frozenset(
     {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
 )
-_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*")
-_HEADER_LINE_RE = re.compile(
-    r"(?im)^((?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:\s*)(.+)$"
-)
+# Credential header and auth-scheme lines of raw HTTP text inside free text. This is the one
+# reading of such lines for UI event payloads (`redact_event_data` below) and for published text
+# (`base_harness.redaction` builds its patterns from these); two copies drifted once, and the
+# copy here kept the faults Iter13 13A removed from the other (Iter14 14B).
+#
+# Lines. A line ends at CRLF, at LF, or at a CR with no LF after it: `_HEADER_EOL`. The text may
+# be raw HTTP or a rendered Markdown report, and Markdown ends a line at a bare CR too
+# (`str.splitlines` does the same), so the three are one rule for where a header starts
+# (`HEADER_LINE_START`: the start of the text or the character after a line end), where its name
+# and its value end, and what a blank is (`_HEADER_BLANKS`: `\s` without CR and LF). `\s*:\s*`
+# read through the line end and took the line after an empty `Cookie:\r\n` for its value,
+# `Bearer\s+` did the same after a bare scheme, and a value that ended only at LF masked
+# `## Public heading` after `Cookie: private\r` (gpt-6.2-astra, Iter13 13A R3).
+#
+# Folds. The one line end that does belong to a value is an obs-fold (RFC 9112 5.2: a line end
+# followed by a space or tab continues the value): `HEADER_OBS_FOLD` is the line end, that space
+# or tab, and the rest of the blanks. A credential header is masked as the whole field:
+#   - before the value, `_HEADER_OBS_FOLDS`: the first line may hold no value, and a
+#     continuation line may itself hold indentation alone and be followed by another one
+#     (`X-Api-Key:\r\n \r\n secret`, R1);
+#   - after the first line of the value, `HEADER_FOLDED_LINES`: every continuation line that
+#     holds text, with the indentation-only lines before it
+#     (`Cookie: session=first;\r\n theme=second` published the second line, R3).
+# Both stop at a blank line and at an unindented line, and neither is read as the value.
+# Indentation-only lines with no text after them are not part of the match and stay as they
+# are.
+#
+# Auth schemes. `AUTH_SCHEME_TOKEN_RE` finds `Bearer <token>` anywhere, also in prose, so it
+# reads one line only: the token follows the scheme after blanks on the same line. Across a fold
+# it masked `Includes` in a Markdown list item that ended in `Basic` (R3). The folded
+# `Authorization: Bearer\r\n <token>` is a header field and the header pattern masks it whole.
+#
+# Time. No two neighbouring quantifiers below can give characters to each other: every run is
+# possessive and what follows it starts on another character. A fold starts on a line end that
+# no blank run and no value run can hold; the fold repeats and the continuation repeat are
+# possessive, so a run of lines is read once and never given back. A match starts only at a
+# line start that is followed by a header name, so a failed match is not tried again from
+# inside its own lines.
+#
+# Memory. Every repeat is of a single character class (constant memory), but for the fold and
+# continuation repeats, which are possessive repeats of a group and keep no state per
+# repetition.
+_HEADER_EOL = r"(?:\r\n?|\n)"
+HEADER_LINE_START = r"(?<![^\r\n])"
+_HEADER_BLANKS = r"[^\S\r\n]"
+HEADER_NAME_END = rf"{_HEADER_BLANKS}*:"
+HEADER_OBS_FOLD = rf"{_HEADER_EOL}[ \t]{_HEADER_BLANKS}*+"
+_HEADER_OBS_FOLDS = rf"(?:{HEADER_OBS_FOLD})*+"
+HEADER_FOLDED_LINES = rf"(?:(?:{HEADER_OBS_FOLD})++[^\r\n]++)*+"
+# The value of a credential header field: the rest of its first line, at least one character,
+# and its continuation lines. The line end after it is not part of it, so masking the value
+# keeps the framing (`.+` took the CR with the value and wrote `Cookie: [masked]\n`). The
+# blanks before it are already taken, so a value of blanks alone is empty.
+_HEADER_FIELD_VALUE = rf"[^\r\n]++{HEADER_FOLDED_LINES}"
+AUTH_SCHEME_TOKEN_RE = re.compile(rf"(?i)\b(Bearer|Basic){_HEADER_BLANKS}++[A-Za-z0-9\-._~+/]+=*")
+_HEADER_NAME_TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+
+
+def credential_header_line_re(names: Sequence[str]) -> re.Pattern[str]:
+    """Compile the pattern of a whole credential header field for the given lowercase names.
+
+    Group 1 is the name, the colon, and the blanks and folds before the value; the rest of the
+    match is the value with its continuation lines. Matching ignores case. The names go into
+    the pattern as written, so anything but a lowercase header token is refused.
+    """
+    if isinstance(names, str) or not names:
+        raise ValueError("names must be a nonempty sequence of header names")
+    for name in names:
+        if not isinstance(name, str) or _HEADER_NAME_TOKEN_RE.match(name) is None:
+            raise ValueError(f"not a lowercase header name: {name!r}")
+    return re.compile(
+        rf"(?i){HEADER_LINE_START}"
+        rf"((?:{'|'.join(names)})"
+        rf"{HEADER_NAME_END}{_HEADER_BLANKS}*+{_HEADER_OBS_FOLDS}){_HEADER_FIELD_VALUE}"
+    )
+
+
+_EVENT_HEADER_LINE_RE = credential_header_line_re(sorted(_SECRET_HEADER_NAMES))
 
 
 def redact_event_data(value: Any, *, max_str_chars: int = 400) -> Any:
     """Mask credential fields/headers and bound string lengths for UI event payloads."""
     if isinstance(value, str):
-        masked = _BEARER_RE.sub(r"\1 [masked]", value)
-        masked = _HEADER_LINE_RE.sub(r"\1[masked]", masked)
+        masked = AUTH_SCHEME_TOKEN_RE.sub(r"\1 [masked]", value)
+        masked = _EVENT_HEADER_LINE_RE.sub(r"\1[masked]", masked)
         if len(masked) > max_str_chars:
             return masked[:max_str_chars] + f"... [truncated {len(masked) - max_str_chars} chars]"
         return masked

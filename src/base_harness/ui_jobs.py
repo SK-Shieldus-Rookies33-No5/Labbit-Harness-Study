@@ -464,6 +464,8 @@ def _provider_summary(
         "prompt_cache_ttl": raw.get("prompt_cache_ttl"),
         "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
         "max_retries": raw.get("max_retries"),
+        "retry_backoff_base_s": raw.get("retry_backoff_base_s"),
+        "retry_backoff_max_s": raw.get("retry_backoff_max_s"),
     }
     public = sanitize_output(summary)
     public["api_key_env"] = api_key_env
@@ -716,9 +718,18 @@ def save_provider(
             "invalid_provider_config",
             "field 'api_key' is forbidden; use 'api_key_env' instead",
         )
+    # Optional provider-1 fields an edit keeps when the payload omits them. Every optional
+    # field of config._PROVIDER_OPTIONAL the editor form does not always send belongs here;
+    # a field missing from this list is silently deleted by any Web UI edit.
     preserved_keys = (
         "context_window_tokens",
         "context_output_reserve_tokens",
+        "retry_backoff_base_s",
+        "retry_backoff_max_s",
+        # The form sends "reasoning" only when the operator changes the effort: the summary
+        # carries a sanitized `reasoning_effort`, never the stored object, so a form that
+        # echoed it back would overwrite the raw value. Explicit null (or "") clears it.
+        "reasoning",
         "prompt_cache_key",
         "supports_tool_choice_none",
         "api_format",
@@ -736,7 +747,6 @@ def save_provider(
         "temperature",
         "max_output_tokens",
         *preserved_keys,
-        "reasoning",
         "max_retries",
     }
     unknown = sorted(set(payload) - allowed_keys)
@@ -756,7 +766,7 @@ def save_provider(
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_provider_config", "schema_version must be 'provider-1'"
         )
-    for opt in ("timeout_s", "temperature", "reasoning", "max_retries"):
+    for opt in ("timeout_s", "temperature", "max_retries"):
         if opt in payload and payload[opt] is not None:
             doc[opt] = payload[opt]
     max_output_tokens = payload.get("max_output_tokens")
@@ -767,7 +777,7 @@ def save_provider(
     ):
         doc["max_output_tokens"] = max_output_tokens
 
-    # Older clients omit these keys. Explicit null or an empty string clears a field.
+    # Clients omit keys they did not change. Explicit null or an empty string clears a field.
     omitted_preserved_keys = [key for key in preserved_keys if key not in payload]
     if not create_only and omitted_preserved_keys:
         try:
@@ -805,12 +815,19 @@ def save_provider(
             raise ConfigError("provider environment variable name changed during validation")
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, target)
-    except ConfigError as exc:
+    except (ConfigError, OverflowError, ValueError) as exc:
+        # ConfigError carries the validator's own message. OverflowError (an integer no float
+        # can hold, e.g. 10**400 in a numeric field) and ValueError (a document that cannot be
+        # serialized: a lone surrogate, an integer past the int-to-str digit limit) are bad
+        # input too, not server faults; they get a fixed message instead of interpreter text.
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_provider_config", sanitize_output_text(str(exc))
-        ) from exc
+        message = (
+            sanitize_output_text(str(exc))
+            if isinstance(exc, ConfigError)
+            else "provider contains a value that is out of range or cannot be stored"
+        )
+        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_provider_config", message) from exc
     except BaseException:
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
