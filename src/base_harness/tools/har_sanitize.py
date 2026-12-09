@@ -13,6 +13,9 @@
   (`_digest_params`).
 - 산출물 정리(`_sanitize_har`)와 치환(`_redact_text`, `_redact_json`, `_redact_traffic`). 치환은
   비밀 목록을 한 번 준비해 텍스트를 한 번 훑는다(`_SecretRedactor`).
+- 원시 트래픽의 자격 헤더 줄은 `base_harness.types`의 줄 규칙(줄 끝 CRLF·LF·CR, obs-fold)으로
+  읽는다. 수집(`_header_text_secrets`)과 치환(`_redact_traffic`)이 같은 패턴 두 개
+  (`_CREDENTIAL_FIELD`, `_SET_COOKIE_FIELD`)를 쓴다.
 
 경계: 이 모듈은 `base_harness.tools.builtin`을 가져오지 않는다(순환 금지, 잎 모듈). 이름은
 `sqlmap.py`에서 옮겨 올 때 그대로 두었고(밑줄 접두사 포함), 모듈 밖에서 쓰는 이름은 `__all__`에
@@ -24,16 +27,24 @@ from __future__ import annotations
 
 import base64
 import heapq
+import io
 import itertools
 import json
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from base_harness.redaction import is_sensitive_name
+from base_harness.types import (
+    HEADER_FOLDED_LINES,
+    HEADER_LINE_START,
+    HEADER_NAME_END,
+    HEADER_OBS_FOLD,
+    credential_header_line_re,
+)
 
 __all__ = [
     "_HEADER_NAME",
@@ -269,34 +280,42 @@ _DIGEST_PARAM = re.compile(
 _QUOTED_PAIR = re.compile(r"\\(.)", re.S)
 
 
-def _digest_params(credential: str) -> list[tuple[str, str]]:
+def _iter_digest_params(credential: str) -> Iterator[tuple[str, str]]:
     """The auth-params of a Digest credential (the text after the scheme), in order: each
     name lowercased, its value without the quotes.
 
     A quoted value holding a quoted-pair is listed twice under its name, as written (with its
     backslashes) and decoded (without them): an artifact may echo either (a log quoting the
-    header, a server echoing the value it parsed), and a secret is masked in both."""
-    params: list[tuple[str, str]] = []
+    header, a server echoing the value it parsed), and a secret is masked in both.
+
+    One at a time: the harvest keeps the few secret ones (`_digest_secrets`). A list of every
+    param held a tuple and two strings for each one, and 4 MiB of `x=1,` (on one line or
+    folded) was a MemoryError under RLIMIT_AS 128 MiB (gpt-6.2-astra Iter15 15C R2)."""
     for match in _DIGEST_PARAM.finditer(credential):
         name, quoted = match.group(1).lower(), match.group(2)
         if quoted is None:
-            params.append((name, match.group(3)))
+            yield name, match.group(3)
             continue
-        params.append((name, quoted))
+        yield name, quoted
         if "\\" in quoted:
-            params.append((name, _QUOTED_PAIR.sub(r"\1", quoted)))
-    return params
+            yield name, _QUOTED_PAIR.sub(r"\1", quoted)
 
 
+def _digest_params(credential: str) -> list[tuple[str, str]]:
+    """`_iter_digest_params` as a list, for a credential of bounded size (tests, diagnostics);
+    the harvest reads the iterator."""
+    return list(_iter_digest_params(credential))
 
-def _digest_secrets(params: list[tuple[str, str]]) -> list[str]:
+
+def _digest_secrets(params: Iterable[tuple[str, str]]) -> list[str]:
     """The secret values (`_DIGEST_SECRET_PARAMS`) among the auth-params of a Digest
-    credential, at least _MIN_AUTH_CREDENTIAL characters each."""
-    return [
-        value
-        for name, value in params
-        if name in _DIGEST_SECRET_PARAMS and len(value) >= _MIN_AUTH_CREDENTIAL
-    ]
+    credential, at least _MIN_AUTH_CREDENTIAL characters each, in order and each once (a
+    repeated `cnonce=...` is one secret, not one string for each repetition)."""
+    found: dict[str, None] = {}
+    for name, value in params:
+        if name in _DIGEST_SECRET_PARAMS and len(value) >= _MIN_AUTH_CREDENTIAL:
+            found.setdefault(value)
+    return list(found)
 
 
 def _credential_parts(name: str, value: str) -> list[str]:
@@ -314,7 +333,7 @@ def _credential_parts(name: str, value: str) -> list[str]:
         if len(credential) >= _MIN_AUTH_CREDENTIAL:
             parts.append(credential)
         if scheme.lower() == "digest":
-            parts.extend(_digest_secrets(_digest_params(credential)))
+            parts.extend(_digest_secrets(_iter_digest_params(credential)))
     elif lowered == "cookie":
         for pair in value.split(";"):
             _, separator, cookie = pair.strip().partition("=")
@@ -325,8 +344,13 @@ def _credential_parts(name: str, value: str) -> list[str]:
 
 
 # A bearer credential anywhere in the text of a malformed HAR section, not only on a header
-# line (a request list item "token: Bearer <tok>", a raw response quoting one).
-_BEARER_TEXT = re.compile(r"(?i)\bbearer\s+([A-Za-z0-9\-._~+/]+=*)")
+# line (a request list item "token: Bearer <tok>", a raw response quoting one). The token is on
+# the scheme's own line, after blanks that are not a line end (`AUTH_SCHEME_TOKEN_RE` of
+# `base_harness.types` reads the same): `\s+` ran over the line end, so a line ending in
+# "bearer" harvested the first word of the next line, which was then masked wherever it stood
+# (Iter15 15C). A folded `Authorization: Bearer\r\n <tok>` is a header field and is read as one
+# (`_CREDENTIAL_FIELD`). The blank run is possessive and the token cannot start on a blank.
+_BEARER_TEXT = re.compile(r"(?i)\bbearer[^\S\r\n]++([A-Za-z0-9\-._~+/]+=*)")
 
 
 def _malformed_section(section: Any) -> bool:
@@ -368,37 +392,150 @@ def _embedded_json(text: str) -> Any:
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
-# The colon of a credential header line of raw HTTP text with the spaces and tabs around it,
-# and nothing else: `\s` also matches CR and LF, so an empty `Cookie:\r\n` took the line after
-# it for its value, which was then harvested and masked (gpt-6.2-astra Iter12 12A R1). A header
-# line never reaches past its own line end here, as in `_HEADER_LINE`.
+# Credential header fields of raw HTTP text: one reading for the harvest
+# (`_header_text_secrets`) and for the mask (`_redact_traffic`), built from the fragments of
+# `base_harness.types`, which owns the rules for lines, folds, time and memory (see the comment
+# there). What they mean here:
+#   - a line ends at CRLF, at LF, or at a CR with no LF after it, and the line end is never part
+#     of a value. The patterns this replaced were `(?im)^name:(.+)$`: `^` starts a line after
+#     LF only, so in CR-framed traffic no credential header past the first line was harvested
+#     or masked, and `.` takes a CR, so `Cookie: a\rX-Public: b` was one value (Iter15 15C);
+#   - a header with no value ends at its own line end: the line after `Cookie:\r\n` is neither
+#     harvested nor masked (gpt-6.2-astra Iter12 12A R1), and nothing is written where there
+#     was no value;
+#   - an obs-fold (a line end followed by a space or tab) continues the field: the
+#     continuation lines are harvested with the value (`_field_readings`) and masked with it, up to
+#     a blank or unindented line. Before, the second line of a folded Cookie was left in
+#     `traffic.txt`.
 #
-# `_HEADER_COLON` ends in a run of spaces and tabs, so what follows it in a pattern must either
-# never start on a space or tab or never fail: otherwise the two share that run and every split
-# of it is tried (quadratic). A pattern whose next part takes spaces and tabs itself uses
-# `_HEADER_NAME_END`, which stops at the colon, and reads the same lines.
-_HEADER_NAME_END = r"[ \t]*:"
-_HEADER_COLON = rf"{_HEADER_NAME_END}[ \t]*"
-# The value is everything after the colon; `_header_text_secrets` strips it.
-_SECRET_HEADER_VALUE = re.compile(
-    rf"(?im)^(authorization|proxy-authorization|cookie|x-api-key){_HEADER_NAME_END}(.+)$"
+# Group 1 of `_CREDENTIAL_FIELD` is the name, the colon and the blanks and folds before the
+# value; the rest of the match is the value with its continuation lines.
+_CREDENTIAL_FIELD = credential_header_line_re(sorted(_SECRET_HEADERS))
+# A run of obs-folds inside a field value: one separator of the unfolded value (RFC 9112 5.2).
+_OBS_FOLDS = re.compile(rf"(?:{HEADER_OBS_FOLD})++")
+# A run of line ends, each with the indentation after it (none, or blanks: an obs-fold), as
+# `_mask_lines` writes it back. Inside a header field every one is an obs-fold run
+# (`_OBS_FOLDS`); a literal secret may hold unindented ones as well (a multiline password
+# echoed in a body, gpt-6.2-astra Iter15 15C R4 #1). Blanks before a line end are text.
+_LINE_RUNS = re.compile(r"(?:(?:\r\n|\r|\n)[ \t]*+)++")
+# The Set-Cookie field keeps its cookie name and attributes; only the cookie value is a
+# credential. The same pattern as `base_harness.redaction._SET_COOKIE_LINE_RE` (a private name
+# of that module, so it is written again here; tests/test_har_sanitize_framing.py compares the
+# two). Group 1 ends at the `=` of the cookie pair, which may come on a continuation line
+# (`_COOKIE_NAME`); group 2 is the cookie value; group 3 the rest of its line (attributes);
+# group 4 the line end and indentation before the first continuation line after the pair,
+# when there is one (the continuation lines may continue the value and are masked as one). A
+# name of blanks alone is a name, and no name at all (`Set-Cookie:=v`) is no pair.
+#
+# Linear: the cookie-name class holds the blanks, so it reads the ones after the colon once
+# (`[ \t]*` before it tried every split of a whitespace-only value: 6.3 s on 64 KiB,
+# gpt-6.2-astra Iter12 12A R2); every run is possessive and ends on a character the next
+# cannot start on.
+_COOKIE_NAME = rf"[^=;\r\n]*+(?:{HEADER_OBS_FOLD}[^=;\r\n]*+)*+"
+_SET_COOKIE_FIELD = re.compile(
+    rf"(?i){HEADER_LINE_START}"
+    rf"(set-cookie{HEADER_NAME_END}(?!=){_COOKIE_NAME}=)"
+    rf"([^;\r\n]*)([^\r\n]*)(?:((?:{HEADER_OBS_FOLD})++)[^\r\n]++{HEADER_FOLDED_LINES})?+"
 )
-# The start of a Set-Cookie line up to the `=` of its cookie pair. The cookie name class holds
-# the space and the tab, so it takes the ones after the colon too: `[ \t]*` before it retried
-# the name at every character of a whitespace-only value (6.3 s on 64 KB, four times as long
-# per doubling, gpt-6.2-astra Iter12 12A R2).
-_SET_COOKIE_NAME = rf"set-cookie{_HEADER_NAME_END}[^=;\r\n]+"
-_SET_COOKIE_VALUE = re.compile(rf"(?im)^{_SET_COOKIE_NAME}=([^;\r\n]*)")
+
+
+def _field_readings(value: str) -> list[str]:
+    """The readings of a credential field value: the value itself, or for a folded one its
+    first line and the whole with each run of obs-folds replaced by one space (RFC 9112 5.2,
+    as a HAR header of the same request holds it). Both are read: the first line is what was
+    harvested before folds were, and whether a continuation line continues the last
+    credential of the first (`sid=<tok>\r\n more`) or starts another is not known.
+
+    Written piece by piece: `re.sub` holds a string for every piece until the end, which for
+    4 MiB of continuation lines is more than the text many times over."""
+    first = _OBS_FOLDS.search(value)
+    if first is None:
+        return [value]
+    unfolded = io.StringIO()
+    position = 0
+    for fold in _OBS_FOLDS.finditer(value):
+        unfolded.write(value[position:fold.start()])
+        unfolded.write(" ")
+        position = fold.end()
+    unfolded.write(value[position:])
+    return [value[:first.start()], unfolded.getvalue()]
+
+
+def _set_cookie_secrets(match: re.Match[str]) -> list[str]:
+    """The cookie value of a `_SET_COOKIE_FIELD` match: as written on the line of the pair
+    (group 2), and, when the value does not end on that line (nothing after it there, and
+    continuation lines follow), up to the first `;` of the field unfolded (`_field_readings`),
+    stripped of blanks and quotes, from _MIN_CREDENTIAL_PART characters (as a Cookie value).
+
+    Before, only group 2 was read: `Set-Cookie: sid=\r\n <tok>` (the value on a continuation
+    line, also after a name folded before its `=`) harvested nothing, and the token echoed in
+    a response body stayed in the artifacts (gpt-6.2-astra Iter15 15C R2). A value that starts
+    after the colon on a continuation line (`Set-Cookie:\r\n sid=<tok>`) is group 2 already:
+    the cookie-name run reads folds before the `=`.
+
+    Only the value is unfolded, never the attributes and continuation lines after its `;`.
+
+    Blanks are not a value: `Set-Cookie: sid=   \r\n <tok>` harvested `"   "`, which then
+    masked every run of three spaces in every artifact (gpt-6.2-astra Iter15 15C R3 #3). The
+    value of its line is read stripped of blanks as well, from _MIN_CREDENTIAL_PART characters,
+    so `sid=  <tok>` masks the bare token echoed in a body."""
+    found = _cookie_value_readings(match[2], [match[2]])
+    if match[3] or match[4] is None:
+        return found
+    text = match.string
+    end = text.find(";", match.start(4), match.end())
+    value = _field_readings(text[match.start(2):match.end() if end < 0 else end])[-1]
+    value = value.strip(" \t").strip('"')
+    if len(value) >= _MIN_CREDENTIAL_PART and value not in found:
+        found.append(value)
+    return found
+
+
+def _cookie_value_readings(raw: str, readings: list[str]) -> list[str]:
+    """A cookie value `raw` as written, unless it is blanks only, and each of its `readings`
+    (`raw` itself, or the `_field_readings` of a folded one) stripped of blanks and quotes,
+    from _MIN_CREDENTIAL_PART characters when it is not `raw`. Never a value of blanks and
+    line ends alone (`_artifact_secrets` drops those as well)."""
+    found = [raw] if raw and not raw.isspace() else []
+    for reading in readings:
+        value = reading.strip(" \t\r\n").strip('"')
+        if value and value not in found and (
+            value == raw or len(value) >= _MIN_CREDENTIAL_PART
+        ):
+            found.append(value)
+    return found
+
+
+def _folded_field_secrets(name: str, value: str) -> list[str]:
+    """The credential parts (`_credential_parts`) of each reading of a credential field value
+    (`_field_readings`), stripped of blanks, but the first line of a folded Authorization or
+    Proxy-Authorization value when it is the scheme of the unfolded value alone.
+
+    `Authorization: Bearer\r\n <tok>` is the one value `Bearer <tok>` (RFC 9112 5.2): its first
+    line is the public scheme name, never the credential, and was harvested as a secret that
+    masked `Bearer` (`Basic`, `Digest`, ...) in every unrelated text of the scan's artifacts
+    (gpt-6.2-astra Iter15 15C R4 #3). An unfolded one-word value is still a secret: it may be a
+    bare token, and nothing tells it from a scheme."""
+    readings = _field_readings(value)
+    if len(readings) > 1 and name.lower() in {"authorization", "proxy-authorization"}:
+        scheme, credential = _auth_scheme(readings[-1])
+        if credential and readings[0].strip() == scheme:
+            readings = readings[1:]
+    found: list[str] = []
+    for reading in readings:
+        found.extend(_credential_parts(name, reading.strip()))
+    return found
 
 
 def _header_text_secrets(text: str) -> list[str]:
-    """Credential header and Set-Cookie values on the header lines of raw HTTP text."""
+    """Credential header and Set-Cookie values of the header fields of raw HTTP text."""
     found: list[str] = []
-    for match in _SECRET_HEADER_VALUE.finditer(text):
-        found.extend(_credential_parts(match.group(1), match.group(2).strip()))
-    for match in _SET_COOKIE_VALUE.finditer(text):
-        if match.group(1):
-            found.append(match.group(1))
+    for match in _CREDENTIAL_FIELD.finditer(text):
+        head = match.group(1)
+        name = head[:head.index(":")].strip()
+        found.extend(_folded_field_secrets(name, text[match.end(1):match.end()]))
+    for match in _SET_COOKIE_FIELD.finditer(text):
+        found.extend(_set_cookie_secrets(match))
     return found
 
 
@@ -812,9 +949,11 @@ def _line_secrets(line: str, *, role: str, depth: int = 0) -> list[str]:
     scheme = _AUTH_SCHEME_LINE.fullmatch(text)
     if scheme and scheme.group(1).strip() not in found:  # `Bearer` is read above
         found.append(scheme.group(1).strip())
-    digest = _digest_params(scheme.group(1)) if scheme and _digest_scheme(text) else []
-    if any(name in _DIGEST_PARAMS for name, _ in digest):
-        found.extend(_digest_secrets(digest))
+    digest = scheme is not None and _digest_scheme(text) and any(
+        name in _DIGEST_PARAMS for name, _ in _iter_digest_params(scheme.group(1))
+    )
+    if digest:
+        found.extend(_digest_secrets(_iter_digest_params(scheme.group(1))))
         covered = False  # never "nothing but pairs": the credential is harvested whole below
     else:
         covered = _pair_and_quoted_secrets(text, found)
@@ -1087,25 +1226,30 @@ def _artifact_secrets(har: dict[str, Any] | None, traffic: str) -> list[str]:
             # A non-dict header or cookie is not read as a field: `_attestable_entry` leaves
             # such a HAR unattested, and `_sanitize_har` drops the item and withholds the
             # response. What it carries is harvested as text below, for an echo elsewhere.
+            # A HAR value may hold the obs-folds of the wire (`sid=\r\n <tok>`): it is read
+            # as raw traffic is (`_field_readings`), so the bare value echoed in a response is
+            # masked too (gpt-6.2-astra Iter15 15C R3 #1).
             for header in _field_items(section.get("headers", []), "headers"):
                 name = str(header.get("name", "")).lower()
                 value = str(header.get("value", ""))
                 if name in _SECRET_HEADERS and value:
                     found.extend(_credential_parts(name, value))
+                    if _OBS_FOLDS.search(value) is not None:
+                        found.extend(_folded_field_secrets(name, value))
                 elif name == "set-cookie" and value:
                     cookie = value.split(";", 1)[0].partition("=")[2]
-                    if cookie:
-                        found.append(cookie)
-            found.extend(
-                str(cookie.get("value"))
-                for cookie in _field_items(section.get("cookies", []), "cookies")
-                if cookie.get("value")
-            )
+                    found.extend(_cookie_value_readings(cookie, _field_readings(cookie)))
+            for cookie in _field_items(section.get("cookies", []), "cookies"):
+                if cookie.get("value"):
+                    value = str(cookie.get("value"))
+                    found.extend(_cookie_value_readings(value, _field_readings(value)))
             dropped = _section_dropped_items(section, request=section is entry.get("request"))
             for field in dropped.values():
                 found.extend(_dropped_field_secrets(field))
     found.extend(_header_text_secrets(traffic))
-    return list(dict.fromkeys(value for value in found if value))
+    # Blanks and line ends alone are never a credential: one would mask every such run in every
+    # artifact (gpt-6.2-astra Iter15 15C R3 #3).
+    return list(dict.fromkeys(value for value in found if value and not value.isspace()))
 
 
 def _malformed_container_secrets(har: Any) -> list[str]:
@@ -1333,35 +1477,52 @@ _MAX_INDEXED_HEADS = 1 << 16
 _TOKEN_OPEN, _TOKEN_CLOSE = "\x00", "\x01"
 
 
-def _absent_char(text: str) -> str | None:
+def _absent_char(text: str, taken: str = "") -> str | None:
     """A character the text does not hold, or None when it holds every candidate: a stand-in
     for the mask that no secret occurring in the text can match. A control character first,
     which keeps an ASCII text ASCII while it is scanned. Three candidates, each one scan of
     the text: looking further took a set of the text's characters, 100 MiB for a text holding
-    every one of them, and `_absent_token` serves whatever text is left."""
+    every one of them, and `_absent_token` serves whatever text is left. Never `taken`, a
+    marker already chosen for the text."""
     for candidate in ("\x00", "\x01", "\ue000"):
-        if candidate not in text:
+        if candidate != taken and candidate not in text:
             return candidate
     return None
 
 
-def _absent_token(text: str) -> str:
+def _absent_token(text: str, taken: str = "") -> str:
     """A token the text does not hold, whatever it holds: `_TOKEN_OPEN`, decimal digits,
     `_TOKEN_CLOSE`. No text holds them all: the tokens of one width do not overlap in it, so
     it holds fewer than its length over that width, and the width is taken to give more.
 
     The two ends differ and neither is a digit, so no end of the token is also its start:
-    where it is written into a text that did not hold it, it occurs there and nowhere else.
-    One scan of the text and a byte for each token of that width (ten for each character of
-    the text at most), so a megabyte of text is seven characters of token."""
+    where it is written into a text that did not hold it, it occurs there and nowhere else,
+    and two different tokens are never a part of one another. One scan of the text and a byte
+    for each token of that width (ten for each character of the text at most), so a megabyte
+    of text is seven characters of token. Never `taken`, a token already chosen for the text.
+    `taken` can fill the last free token of the width the text gives (nine one-digit tokens
+    held and the tenth taken), and the width is then widened until one is free: once is
+    always enough, and no text and `taken` leave none (gpt-6.2-astra Iter15 15C R5 #2)."""
     digits = 1
     while 10 ** digits * (digits + 2) <= len(text):
         digits += 1
-    held = bytearray(10 ** digits)
-    pattern = rf"{_TOKEN_OPEN}([0-9]{{{digits}}}){_TOKEN_CLOSE}"
-    for match in re.finditer(pattern, text):
-        held[int(match[1])] = 1
-    return f"{_TOKEN_OPEN}{held.index(0):0{digits}d}{_TOKEN_CLOSE}"
+    while True:
+        held = bytearray(10 ** digits)
+        pattern = rf"{_TOKEN_OPEN}([0-9]{{{digits}}}){_TOKEN_CLOSE}"
+        for match in re.finditer(pattern, text):
+            held[int(match[1])] = 1
+        if (match := re.fullmatch(pattern, taken)) is not None:
+            held[int(match[1])] = 1
+        if (free := held.find(0)) >= 0:
+            return f"{_TOKEN_OPEN}{free:0{digits}d}{_TOKEN_CLOSE}"
+        digits += 1
+
+
+def _replace_between(text: str, marker: str, secret: str, stand_in: str) -> str:
+    """`text` with `secret` replaced in each stretch between two `marker`s (none: the whole)."""
+    if not marker:
+        return text.replace(secret, stand_in)
+    return marker.join([stretch.replace(secret, stand_in) for stretch in text.split(marker)])
 
 
 class _SecretRedactor:
@@ -1392,14 +1553,33 @@ class _SecretRedactor:
 
     The index is built once the texts seen would have repaid it, so a redactor made for one
     short text (`_redact_text` of a URL) never builds it and one shared by many leaves
-    (`_redact_json`) builds it once."""
+    (`_redact_json`) builds it once.
 
-    __slots__ = ("_forgone", "_long", "_ordered", "_passes", "_rank", "_short")
+    With `keep_folds` (raw traffic, `_redact_traffic`) an occurrence that spans obs-folds is
+    masked line by line as a header field is (`_mask_lines`): each fold run, its line end and
+    indentation, is written back. A HAR value holding the folds of the wire (`sid=<tok>;\r\n
+    b=<tok2>`) masked the whole field as one before, and `traffic.txt` lost its lines
+    (gpt-6.2-astra Iter15 15C R3 #2)."""
 
-    def __init__(self, secrets: list[str]) -> None:
+    __slots__ = (
+        "_forgone", "_keep_folds", "_long", "_multiline", "_ordered", "_passes", "_rank", "_short",
+    )
+
+    def __init__(self, secrets: list[str], *, keep_folds: bool = False) -> None:
+        self._keep_folds = keep_folds
         # Longest first: a token that is also part of its own "Bearer <token>" header value
         # must not be masked first, which would leave the longer value unmatched around the mask.
-        self._ordered = sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True)
+        # Blanks and line ends alone are never a secret (`_artifact_secrets` drops them too, but
+        # a caller adds its own: `sqlmap._masking_secrets` reads form parameters). One would mask
+        # every such run of every text, and on the sequential path the line ends and indentation
+        # a multiline stand-in writes back (`_stand_in`), which the indexed path keeps
+        # (gpt-6.2-astra Iter15 15C R4 #2).
+        self._ordered = sorted(
+            dict.fromkeys(s for s in secrets if s and not s.isspace()), key=len, reverse=True,
+        )
+        # A secret masked line by line on the sequential path (`_stand_in`), which then needs
+        # a second marker the text does not hold.
+        self._multiline = keep_folds and any("\r" in s or "\n" in s for s in self._ordered)
         # The lengths under _PREFIX, read off the short end: each is a scan of its own.
         short: set[int] = set()
         for secret in reversed(self._ordered):
@@ -1454,23 +1634,58 @@ class _SecretRedactor:
         already written: `0` inside `\\x000\\x01`, `x\\x00` across its start. Such a secret holds
         an end of the token or lies within it, and is replaced in each stretch between the
         stand-ins instead of in the text as a whole (one pass over the stretches for each
-        such secret that the text holds)."""
-        if len(sentinel) == 1:
-            for secret in self._ordered:
-                if sentinel not in secret:
-                    text = text.replace(secret, sentinel)
-            return text.replace(sentinel, _MASK)
-        first, last = sentinel[0], sentinel[-1]
+        such secret that the text holds).
+
+        A secret masked line by line (`_stand_in`) writes its line ends back between the
+        stand-ins, and at an end of it beside the text around: a later secret could match
+        such a line end with that text (`x\\n` then `\\ny` in `x\\ny`), where the indexed
+        path chooses the first occurrence alone. Its ends are marked by an eraser, a second
+        marker the text does not hold, removed once every secret is replaced; a secret holding
+        it is skipped as one holding the stand-in, and one that could match a part of it is
+        replaced between the markers (gpt-6.2-astra Iter15 15C R4 #2)."""
+        eraser = ""
+        if self._multiline:
+            sentinel, eraser = self._markers(text, sentinel)
+        markers = (sentinel, eraser) if eraser else (sentinel,)
         for secret in self._ordered:
-            if sentinel in secret:
+            if any(marker in secret for marker in markers):
                 continue
-            if first not in secret and last not in secret and secret not in sentinel:
-                text = text.replace(secret, sentinel)
+            stand_in = self._stand_in(secret, sentinel, eraser)
+            if all(
+                marker[0] not in secret and marker[-1] not in secret and secret not in marker
+                for marker in markers
+            ):
+                text = text.replace(secret, stand_in)
             elif secret in text:
-                text = sentinel.join(
-                    [stretch.replace(secret, sentinel) for stretch in text.split(sentinel)]
-                )
-        return text.replace(sentinel, _MASK)
+                text = sentinel.join([
+                    _replace_between(stretch, eraser, secret, stand_in)
+                    for stretch in text.split(sentinel)
+                ])
+        text = text.replace(sentinel, _MASK)
+        return text.replace(eraser, "") if eraser else text
+
+    @staticmethod
+    def _markers(text: str, sentinel: str) -> tuple[str, str]:
+        """The stand-in and the eraser of a text, two markers it does not hold, neither a part
+        of the other: `sentinel` and a character when there is one (`_absent_char`), else two
+        tokens (`_absent_token`). A stand-in of one character kept beside a token eraser could
+        be one of the token's ends (`\x00` inside `\x000\x01`), and replacing it by the mask
+        then left the rest of each eraser in the text (`\x01\ue000a\nb` with `a\nb`,
+        gpt-6.2-astra Iter15 15C R5 #1); two different tokens never hold one another."""
+        if (eraser := _absent_char(text, taken=sentinel)) is not None:
+            return sentinel, eraser
+        if len(sentinel) == 1:
+            sentinel = _absent_token(text)
+        return sentinel, _absent_token(text, taken=sentinel)
+
+    def _stand_in(self, secret: str, sentinel: str, eraser: str = "") -> str:
+        """What an occurrence of `secret` is replaced by on the sequential path: the stand-in,
+        or with `keep_folds` the secret masked line by line (`_mask_lines`) with the stand-in
+        for each mask, between two erasers. What is left between two markers is a run of line
+        ends and indentation, blanks and line ends alone, which no secret is (`__init__`)."""
+        if not self._keep_folds or ("\r" not in secret and "\n" not in secret):
+            return sentinel
+        return f"{eraser}{_mask_lines(secret, 0, len(secret), sentinel)}{eraser}"
 
     def _redact_indexed(self, text: str, budget: int) -> str | None:
         """One scan of the text against the index, or None when the candidate checks would
@@ -1559,13 +1774,14 @@ class _SecretRedactor:
         if not chosen:
             return text
         chosen.sort()
-        pieces: list[str] = []
+        masked = io.StringIO()
         position = 0
         for start, end in chosen:
-            pieces.append(text[position:start])
+            masked.write(text[position:start])
+            masked.write(_mask_lines(text, start, end) if self._keep_folds else _MASK)
             position = end
-        pieces.append(text[position:])
-        return _MASK.join(pieces)
+        masked.write(text[position:])
+        return masked.getvalue()
 
 
 def _redact_text(text: str, secrets: list[str]) -> str:
@@ -1588,28 +1804,56 @@ def _redact_json_leaves(value: Any, redactor: _SecretRedactor) -> Any:
     return value
 
 
-# The value of a credential header line of raw traffic, to the end of its line. A CR that ends
-# the line (before its LF, or as the last character of truncated traffic) is not part of it, so
-# masking the value keeps the CRLF framing of HTTP/1.1 (Mythos 5.2 Iter11 11A: `.*` took the CR
-# with the value and wrote `Header: [masked]\n`). Any other CR is, as before.
-#
-# One lazy repeat of a single character class, which never fails (the lookahead holds at the
-# line end at the latest): linear in time and constant in memory. As a repeated group
-# (`(?:[^\r\n]|\r(?!\n|\Z))*`) it read the same value, but `re` keeps a saved state for every
-# repetition of a group: 77 MiB for a Cookie line with 512 KiB of trailing spaces, a
-# MemoryError under RLIMIT_AS 128 MiB (gpt-6.2-astra Iter12 12A R2).
-_LINE_VALUE = r"[^\n]*?(?=\r?(?:\n|\Z))"
-_SECRET_HEADER_LINES = [
-    re.compile(rf"(?im)^({re.escape(name)}{_HEADER_COLON}){_LINE_VALUE}")
-    for name in sorted(_SECRET_HEADERS)
-]
-# The cookie value of a Set-Cookie line; its name and the rest of the line are written back.
-_SET_COOKIE_LINE = re.compile(rf"(?im)^({_SET_COOKIE_NAME})=([^;\r\n]*)(.*)$")
+def _mask_lines(text: str, start: int, end: int, mask: str = _MASK) -> str:
+    """`text[start:end]`, a field value of text and obs-fold runs (`_OBS_FOLDS`) or a literal
+    secret of several lines, with the text of each physical line masked and every run of line
+    ends (`_LINE_RUNS`: each line end, CRLF, LF or CR, and the indentation after it, none for
+    an unindented line) written back as it was.
+
+    Only obs-fold runs were written back before: a multiline literal secret (a multipart
+    password echoed with its line ends) lost each unindented line end into one mask
+    (gpt-6.2-astra Iter15 15C R4 #1).
+
+    A folded field was one mask before: `Cookie: a\r\n b\r\n c` became `Cookie: [masked]`,
+    and `traffic.txt` lost the lines the wire had (gpt-6.2-astra Iter15 15C R2). Written piece
+    by piece, as `_field_readings`: the output is the masks and the folds, never a list of
+    them."""
+    masked = io.StringIO()
+    position = start
+    for fold in _LINE_RUNS.finditer(text, start, end):
+        if fold.start() > position:
+            masked.write(mask)
+        masked.write(fold.group())
+        position = fold.end()
+    if position < end:
+        masked.write(mask)
+    return masked.getvalue()
+
+
+def _mask_credential_field(match: re.Match[str]) -> str:
+    """A `_CREDENTIAL_FIELD` match with its value masked line by line (`_mask_lines`)."""
+    return f"{match[1]}{_mask_lines(match.string, match.end(1), match.end())}"
+
+
+def _mask_set_cookie(match: re.Match[str]) -> str:
+    """The Set-Cookie field with its cookie value masked: the name, the attributes and every
+    line end are written back as they were, and the text of each continuation line after the
+    pair is masked on its own line (`_mask_lines`)."""
+    folded = _mask_lines(match.string, match.start(4), match.end()) if match[4] else ""
+    return f"{match[1]}{_MASK}{match[3]}{folded}"
 
 
 def _redact_traffic(text: str, secrets: list[str]) -> str:
-    text = _redact_text(text, secrets)
-    for line in _SECRET_HEADER_LINES:
-        text = line.sub(rf"\g<1>{_MASK}", text)
-    # The rest of a Set-Cookie line is written back as it was, its CR included.
-    return _SET_COOKIE_LINE.sub(rf"\g<1>={_MASK}\g<3>", text)
+    """Raw traffic with the harvested secrets masked (one that spans obs-folds, a folded HAR
+    value, line by line: `_SecretRedactor` with `keep_folds`), then every credential header field
+    (`_CREDENTIAL_FIELD`: the text of the value on each of its lines) and the cookie value of
+    every Set-Cookie field (`_SET_COOKIE_FIELD`) masked. Every line end of the text, CRLF, LF
+    or CR, is written back as it was, those of the obs-folds inside a field included, so the
+    masked text has the lines the traffic had; a field with no value is left as it is.
+
+    `base_harness.redaction.mask_text` (published text) reads the same fields and still masks
+    a folded one as one mask on its first line; the two agree up to that
+    (tests/test_har_sanitize_framing.py)."""
+    text = _SecretRedactor(secrets, keep_folds=True).redact(text)
+    text = _CREDENTIAL_FIELD.sub(_mask_credential_field, text)
+    return _SET_COOKIE_FIELD.sub(_mask_set_cookie, text)

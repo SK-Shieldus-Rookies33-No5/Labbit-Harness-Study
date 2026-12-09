@@ -22,11 +22,13 @@ import {
   SheetTrigger,
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { buildProviderApiFormatFields, isHarnessProviderSummary } from "@/lib/harness-jobs";
 import {
-  buildProviderApiFormatFields,
+  buildProviderSavePayload,
   type HarnessProviderSummary,
-  isHarnessProviderSummary,
-} from "@/lib/harness-jobs";
+  REASONING_EFFORTS,
+  readProviderFormValues,
+} from "@/lib/provider-form";
 
 type ListFailure = "authorization" | "unreachable" | "read-error";
 
@@ -41,19 +43,8 @@ const listErrors: Record<ListFailure, string> = {
   "read-error": "하네스 제공자 목록을 불러올 수 없습니다.",
 };
 
-/**
- * Summary fields this editor reads beyond the shared `HarnessProviderSummary`. All optional:
- * a server that predates them omits the keys, and the editor then leaves the stored values alone.
- */
-type ProviderRow = HarnessProviderSummary & {
-  context_window_tokens?: number | null;
-  context_output_reserve_tokens?: number | null;
-  retry_backoff_base_s?: number | null;
-  retry_backoff_max_s?: number | null;
-};
-
-/** `reasoning.effort` levels the harness clients accept ("minimal" maps to "low" on Anthropic). */
-const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+/** A list row: the full summary shape of `@/lib/provider-form`, checked by `isProviderRow`. */
+type ProviderRow = HarnessProviderSummary;
 
 function isProviderRow(value: unknown): value is ProviderRow {
   if (!isHarnessProviderSummary(value) || typeof value.env_configured !== "boolean") {
@@ -386,72 +377,13 @@ function ProviderSheet({ provider, onSaved }: { provider?: ProviderRow; onSaved:
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(null);
-    const fd = new FormData(event.currentTarget);
-    const providerId = String(fd.get("provider_id") ?? "").trim();
-    const num = (key: string) => {
-      const raw = String(fd.get(key) ?? "").trim();
-      return raw === "" ? null : Number(raw);
-    };
-    const rawEffort = String(fd.get("reasoning_effort") ?? "");
-    const body: Record<string, unknown> = {
-      schema_version: "provider-1",
-      base_url: String(fd.get("base_url") ?? "").trim(),
-      model: String(fd.get("model") ?? "").trim(),
-      api_key_env: String(fd.get("api_key_env") ?? "").trim(),
-    };
-    if (!isEdit) body.provider_id = providerId;
-    const timeoutS = num("timeout_s");
-    if (timeoutS !== null) body.timeout_s = timeoutS;
-    const temperature = num("temperature");
-    if (temperature !== null) body.temperature = temperature;
-    const maxOutputTokens = num("max_output_tokens");
-    if (maxOutputTokens !== null) {
-      if (!Number.isInteger(maxOutputTokens) || maxOutputTokens < 0) {
-        setError("출력 한도는 0 이상의 정수로 입력하세요.");
-        return;
-      }
-      if (maxOutputTokens > 0) body.max_output_tokens = maxOutputTokens;
-    }
-    const maxRetries = num("max_retries");
-    if (maxRetries !== null) body.max_retries = maxRetries;
-    // Context budget: a field the user did not change is omitted, so the server keeps the stored
-    // value verbatim (the summary's number may already be rounded above the JS safe-integer
-    // range). A changed number is saved; a changed blank is sent as null (clear), which can only
-    // happen when the summary showed a stored value.
-    for (const key of ["context_window_tokens", "context_output_reserve_tokens"] as const) {
-      if (String(fd.get(key) ?? "") === String(provider?.[key] ?? "")) continue;
-      const raw = String(fd.get(key) ?? "").trim();
-      if (raw === "") {
-        if (provider?.[key] != null) body[key] = null;
-        continue;
-      }
-      // Exact check on the digits typed: Number() would round 9007199254740993 to ...992 and
-      // save a value the operator never entered.
-      if (!/^\d+$/.test(raw) || BigInt(raw) < BigInt(1) || BigInt(raw) > BigInt(Number.MAX_SAFE_INTEGER)) {
-        setError(`${key}은(는) 1 이상 ${Number.MAX_SAFE_INTEGER} 이하의 정수(숫자만)로 입력하세요.`);
-        return;
-      }
-      body[key] = Number(raw);
-    }
-    // Reasoning: the summary carries only a sanitized effort string, never the stored object, so
-    // an untouched select sends nothing and the server keeps the stored value verbatim. A changed
-    // select sends the new effort, or null to clear a stored one.
-    if (rawEffort !== (provider?.reasoning_effort ?? "")) {
-      const effort = rawEffort.trim();
-      if (effort) body.reasoning = { effort };
-      else if (isEdit) body.reasoning = null;
-    }
-    try {
-      Object.assign(
-        body,
-        buildProviderApiFormatFields({
-          apiFormat,
-          anthropicVersion,
-          promptCacheTtl,
-        }),
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "API 형식 설정을 확인하세요.");
+    const result = buildProviderSavePayload({
+      provider,
+      values: readProviderFormValues(new FormData(event.currentTarget)),
+      apiFormatFields: () => buildProviderApiFormatFields({ apiFormat, anthropicVersion, promptCacheTtl }),
+    });
+    if (!result.ok) {
+      setError(result.error);
       return;
     }
 
@@ -464,7 +396,7 @@ function ProviderSheet({ provider, onSaved }: { provider?: ProviderRow; onSaved:
         method: isEdit ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "omit",
-        body: JSON.stringify(body),
+        body: JSON.stringify(result.payload),
       });
       const json = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
       if (!res.ok) {

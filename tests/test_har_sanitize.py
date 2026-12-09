@@ -51,6 +51,9 @@ Slice 12A (Iteration 12) replaced the one-`str.replace`-per-secret loop of the r
   path masks.
 * CRLF. Masking a credential header line of raw traffic keeps its `\r\n`. If this breaks,
   `traffic.txt` mixes LF and CRLF lines and is no longer the framing that was on the wire.
+  (Iteration 15, slice 15C: a CR with no LF after it is a line end too and a header with no
+  value is given no mask, as in `base_harness.types`; the cases below that pinned the other
+  reading were changed, and tests/test_har_sanitize_framing.py holds the contract.)
 * header line end. A credential header with an empty value ends at its own line end: the next
   line is neither harvested nor masked. If this breaks, the public header or body after
   `Cookie:\r\n` is masked in `traffic.txt`, and its text everywhere else in the artifacts.
@@ -590,9 +593,11 @@ MASK = har_sanitize._MASK
 
 def _reference_redaction(text: str, secrets: list[str]) -> str:
     """The contract, written out: longest first (equal lengths in harvest order), each secret
-    splits the pieces no earlier secret masked, and every cut is one mask."""
+    splits the pieces no earlier secret masked, and every cut is one mask. Blanks and line ends
+    alone are never a secret (15C R4 #2: `_SecretRedactor` drops them, as the harvest does)."""
     pieces = [text]
-    for secret in sorted(dict.fromkeys(s for s in secrets if s), key=len, reverse=True):
+    kept = (s for s in secrets if s and not s.isspace())
+    for secret in sorted(dict.fromkeys(kept), key=len, reverse=True):
         pieces = [part for piece in pieces for part in piece.split(secret)]
     return MASK.join(pieces)
 
@@ -1080,12 +1085,13 @@ def test_masked_credential_header_line_keeps_its_crlf(name: str, harvested: bool
     # Truncated traffic: a line with no end, and one cut after its CR.
     ("Cookie: sid=abc", f"Cookie: {MASK}"),
     ("Cookie: sid=abc\r", f"Cookie: {MASK}\r"),
-    # A CR that ends no line is part of the value: what follows it is masked with it.
+    # A CR with no LF after it ends the line, as it does for `base_harness.types` (Iter15 15C;
+    # until then it was part of the value and what followed it was masked with it).
     (
-        "Authorization: Bearer a\rhidden-credential\r\nHost: x\r\n",
-        f"Authorization: {MASK}\r\nHost: x\r\n",
+        "Authorization: Bearer a\rnext-line\r\nHost: x\r\n",
+        f"Authorization: {MASK}\rnext-line\r\nHost: x\r\n",
     ),
-    ("Authorization: a\r\r\nHost: x\r\n", f"Authorization: {MASK}\r\nHost: x\r\n"),
+    ("Authorization: a\r\r\nHost: x\r\n", f"Authorization: {MASK}\r\r\nHost: x\r\n"),
     # Not a credential header: untouched, CR included.
     ("X-Trace: abc\r\nAccept: */*\r\n", "X-Trace: abc\r\nAccept: */*\r\n"),
 ], ids=["lf", "no-line-end", "cut-after-cr", "bare-cr", "cr-cr-lf", "other-header"])
@@ -1098,7 +1104,8 @@ def test_credential_header_line_mask_is_linear_on_a_64_kb_cr_run() -> None:
     started = time.perf_counter()
     redacted = har_sanitize._redact_traffic(traffic, [])
     assert time.perf_counter() - started < 0.5
-    assert redacted == f"Authorization: {MASK}\r\nHost: x\r\n"
+    # Each CR is a line end (Iter15 15C): the value is masked and the run is written back.
+    assert redacted == f"Authorization: {MASK}" + "\r" * (64 << 10) + "b\r\nHost: x\r\n"
 
 
 # --- a header line ends at its own line end (slice 12A round 2) ------------------------------
@@ -1116,10 +1123,9 @@ def test_empty_credential_header_does_not_take_the_next_line(name: str, line_end
     assert har_sanitize._header_text_secrets(traffic) == []
     assert har_sanitize._artifact_secrets(None, traffic) == []
     redacted = har_sanitize._redact_traffic(traffic, har_sanitize._artifact_secrets(None, traffic))
-    # Set-Cookie has no cookie pair to mask; the fixed credential headers are masked whole,
-    # an empty value too. Either way the line end and everything after it is as it was.
-    head = f"{name}:" if name == "Set-Cookie" else f"{name}:{MASK}"
-    assert redacted == f"{head}{line_end}{after}"
+    # No value, nothing to mask (Iter15 15C; until then a fixed credential header was given a
+    # mask for its empty value): the text is as it was.
+    assert redacted == traffic
 
 
 @pytest.mark.parametrize("name", EMPTY_VALUE_NAMES)
@@ -1164,9 +1170,11 @@ def test_masking_a_512_kib_credential_header_line_holds_memory_bounded(
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    # The whole value is masked, the run with it; the CR that ends the line is kept.
+    # The whole value is masked, a run of spaces or tabs with it; the CR that ends the line is
+    # kept. A run of CR is a run of line ends (Iter15 15C) and is written back as it was.
+    kept = fill * LONG_LINE if fill == "\r" else ""
     assert redacted == (
-        f"GET /x HTTP/1.1\r\n{name}: {MASK}\r\n"
+        f"GET /x HTTP/1.1\r\n{name}: {MASK}{kept}\r\n"
         f"Host: 127.0.0.1:9\r\nSet-Cookie: srv={MASK}\r\n\r\nbody"
     )
     # Measured 2.0 bytes for each character (the copies of the text and the coverage map of
@@ -1191,10 +1199,8 @@ def test_whitespace_only_credential_header_value_is_read_in_linear_time(
     redacted = har_sanitize._redact_traffic(traffic, found)
     assert time.perf_counter() - started < 0.5
     assert found == []
-    # Set-Cookie has no cookie pair to mask. A fixed credential header is masked whole: its
-    # value starts after the spaces and tabs that follow the colon, so here it is empty.
-    head = f"{name}: {run}" if name == "Set-Cookie" else f"{name}: {run}{MASK}"
-    assert redacted == f"{head}\r\n{after}"
+    # A value of spaces and tabs alone is no value: nothing is masked (Iter15 15C).
+    assert redacted == traffic
 
 
 @pytest.mark.parametrize(("line", "masked", "secret"), [

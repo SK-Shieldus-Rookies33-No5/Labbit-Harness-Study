@@ -132,6 +132,66 @@ def claude_code_environment() -> dict[str, str]:
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
+# ModelConfig 숫자 필드 허용 범위의 유일한 정의. 직접 생성(`ModelConfig(...)`)과 provider-1
+# JSON 파서가 같은 표를 읽으므로 두 경로의 판정이 갈라지지 않는다.
+MODEL_TIMEOUT_MAX_S = 86_400.0  # 모델 HTTP 요청 1회: 최대 하루
+MODEL_TEMPERATURE_MAX = 2.0
+MODEL_MAX_RETRIES_MAX = 20
+MODEL_RETRY_BACKOFF_MAX_S = 3_600.0  # 재시도 1회 대기: 최대 한 시간
+# JSON 소비자(브라우저 UI, 제공자 API)가 정확히 표현하는 최대 정수(2**53 - 1).
+MODEL_TOKEN_COUNT_MAX = 9_007_199_254_740_991
+
+# key -> (minimum, minimum_inclusive, maximum)
+_MODEL_NUMBER_BOUNDS: Mapping[str, tuple[float, bool, float]] = MappingProxyType(
+    {
+        "timeout_s": (0.0, False, MODEL_TIMEOUT_MAX_S),
+        "temperature": (0.0, True, MODEL_TEMPERATURE_MAX),
+        "retry_backoff_base_s": (0.0, False, MODEL_RETRY_BACKOFF_MAX_S),
+        "retry_backoff_max_s": (0.0, False, MODEL_RETRY_BACKOFF_MAX_S),
+    }
+)
+# key -> (minimum, maximum). max_output_tokens의 0은 "상한 없음"이며 None으로 정규화된다.
+_MODEL_INTEGER_BOUNDS: Mapping[str, tuple[int, int]] = MappingProxyType(
+    {
+        "max_output_tokens": (0, MODEL_TOKEN_COUNT_MAX),
+        "max_retries": (0, MODEL_MAX_RETRIES_MAX),
+        "context_window_tokens": (1, MODEL_TOKEN_COUNT_MAX),
+        "context_output_reserve_tokens": (1, MODEL_TOKEN_COUNT_MAX),
+    }
+)
+_MODEL_OPTIONAL_INTEGERS = frozenset(
+    {"max_output_tokens", "context_window_tokens", "context_output_reserve_tokens"}
+)
+
+
+def _bounded_number(prefix: str, key: str, value: object) -> float:
+    """Validate one ModelConfig float field; never converts before the range check."""
+    minimum, inclusive, maximum = _MODEL_NUMBER_BOUNDS[key]
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        raise ConfigError(f"{prefix}{key} must be a finite number")
+    if value < minimum or (value == minimum and not inclusive):
+        operator = ">=" if inclusive else ">"
+        raise ConfigError(f"{prefix}{key} must be {operator} {minimum:g}")
+    # int와 float의 비교는 정확하므로 10**400 같은 값도 float() 변환(OverflowError) 전에 걸린다.
+    if value > maximum:
+        raise ConfigError(f"{prefix}{key} must be <= {maximum:g}")
+    return float(value)
+
+
+def _bounded_integer(prefix: str, key: str, value: object) -> int:
+    minimum, maximum = _MODEL_INTEGER_BOUNDS[key]
+    if type(value) is not int or value < minimum:
+        expected = "a positive integer" if minimum == 1 else f"an integer >= {minimum}"
+        raise ConfigError(f"{prefix}{key} must be {expected}")
+    if value > maximum:
+        raise ConfigError(f"{prefix}{key} must be <= {maximum}")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     """OpenAI 호환 엔드포인트 설정. LM Studio / vLLM / OpenAI 를 값만 바꿔 쓴다."""
@@ -188,18 +248,13 @@ class ModelConfig:
                 f"{where}base_url must use https for api_format 'anthropic' "
                 "(plain http is allowed only for loopback hosts)"
             )
-        for key, value in (
-            ("retry_backoff_base_s", self.retry_backoff_base_s),
-            ("retry_backoff_max_s", self.retry_backoff_max_s),
-        ):
-            if (
-                type(value) is bool
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or float(value) <= 0.0
-            ):
-                raise ConfigError(f"{where}{key} must be a positive finite number")
-        if float(self.retry_backoff_max_s) < float(self.retry_backoff_base_s):
+        for key in _MODEL_NUMBER_BOUNDS:
+            _bounded_number(where, key, getattr(self, key))
+        for key in _MODEL_INTEGER_BOUNDS:
+            value = getattr(self, key)
+            if value is not None or key not in _MODEL_OPTIONAL_INTEGERS:
+                _bounded_integer(where, key, value)
+        if self.retry_backoff_max_s < self.retry_backoff_base_s:
             raise ConfigError(
                 f"{where}retry_backoff_max_s must be greater than or equal to retry_backoff_base_s"
             )
@@ -210,12 +265,6 @@ class ModelConfig:
 
         window = self.context_window_tokens
         reserve = self.context_output_reserve_tokens
-        for key, value in (
-            ("context_window_tokens", window),
-            ("context_output_reserve_tokens", reserve),
-        ):
-            if value is not None and (type(value) is not int or value <= 0):
-                raise ConfigError(f"{where}{key} must be a positive integer")
         if window is None:
             if reserve is not None:
                 raise ConfigError(
@@ -997,7 +1046,9 @@ def parse_model_config(
             object_pairs_hook=_unique_object,
             parse_constant=_invalid_json_constant,
         )
-    except (json.JSONDecodeError, _StrictJSONError) as exc:
+    except (ValueError, RecursionError) as exc:
+        # JSONDecodeError·_StrictJSONError 외에 4300자리를 넘는 정수 리터럴(ValueError)과
+        # 과도한 중첩(RecursionError)도 같은 설정 오류로 닫는다.
         raise ConfigError(f"{where} is not valid strict JSON: {exc}") from exc
     if not isinstance(document, dict):
         raise ConfigError(f"{where} must contain one JSON object")
@@ -1077,22 +1128,18 @@ def parse_model_config(
         base_url=base_url,
         model=model,
         api_key=api_key,
-        timeout_s=_provider_number(document, where, "timeout_s", defaults.timeout_s, minimum=0.0),
-        temperature=_provider_number(
-            document, where, "temperature", defaults.temperature, minimum=0.0, inclusive=True
-        ),
+        timeout_s=_provider_number(document, where, "timeout_s", defaults.timeout_s),
+        temperature=_provider_number(document, where, "temperature", defaults.temperature),
         max_output_tokens=_provider_integer(
-            document, where, "max_output_tokens", defaults.max_output_tokens, minimum=0
+            document, where, "max_output_tokens", defaults.max_output_tokens
         ),
         reasoning_effort=reasoning_effort,
-        max_retries=_provider_integer(
-            document, where, "max_retries", defaults.max_retries, minimum=0
-        ),
+        max_retries=_provider_integer(document, where, "max_retries", defaults.max_retries),
         retry_backoff_base_s=_provider_number(
-            document, where, "retry_backoff_base_s", defaults.retry_backoff_base_s, minimum=0.0
+            document, where, "retry_backoff_base_s", defaults.retry_backoff_base_s
         ),
         retry_backoff_max_s=_provider_number(
-            document, where, "retry_backoff_max_s", defaults.retry_backoff_max_s, minimum=0.0
+            document, where, "retry_backoff_max_s", defaults.retry_backoff_max_s
         ),
         api_key_env=api_key_env,
         provider_file=source,
@@ -1113,35 +1160,18 @@ def _provider_string(document: Mapping[str, object], where: str, key: str) -> st
     return value
 
 
-def _provider_number(
-    document: Mapping[str, object],
-    where: str,
-    key: str,
-    default: float,
-    *,
-    minimum: float,
-    inclusive: bool = False,
-) -> float:
+def _provider_number(document: Mapping[str, object], where: str, key: str, default: float) -> float:
     if key not in document:
         return default
-    value = document[key]
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ConfigError(f"{where} {key} must be a finite number")
-    if value < minimum or (value == minimum and not inclusive):
-        operator = ">=" if inclusive else ">"
-        raise ConfigError(f"{where} {key} must be {operator} {minimum:g}")
-    return float(value)
+    return _bounded_number(f"{where} ", key, document[key])
 
 
 def _provider_integer[T](
-    document: Mapping[str, object], where: str, key: str, default: T, *, minimum: int
+    document: Mapping[str, object], where: str, key: str, default: T
 ) -> int | T:
     if key not in document:
         return default
-    value = document[key]
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ConfigError(f"{where} {key} must be an integer >= {minimum}")
-    return value
+    return _bounded_integer(f"{where} ", key, document[key])
 
 
 def _int(env: Mapping[str, str], key: str, default: int, *, minimum: int = 1) -> int:
@@ -1167,6 +1197,8 @@ def _float(
         value = float(raw)
     except ValueError as exc:
         raise ConfigError(f"{key} must be a number, got {raw!r}") from exc
+    if not math.isfinite(value):
+        raise ConfigError(f"{key} must be a finite number, got {raw!r}")
     if minimum is None:
         if value <= 0:
             raise ConfigError(f"{key} must be > 0, got {value}")
