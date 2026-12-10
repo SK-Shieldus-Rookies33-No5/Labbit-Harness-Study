@@ -926,3 +926,33 @@ def test_captured_oauth_exchange_is_recorded_whole_without_the_token(
     assert b"response.completed" in bytes(response_body)
     # A token refreshed after binding is still masked where the model input repeated it.
     assert b"access-token-three" not in bytes(request_body)
+
+
+def test_captured_oauth_stream_without_content_type_header_is_recorded(tmp_path):
+    """Gateways may omit Content-Type on chunked SSE responses; capture still reads the stream."""
+
+    def handler(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=completed()["content"])
+
+    client = OpenAICompatClient(
+        load_model_config(OAUTH_PRESET, {}),
+        capture_transport=True,
+        access_token=lambda: "access-token-no-ct",
+    )
+    try:
+        client._client._client._transport = httpx2.MockTransport(handler)
+        run_dir = tmp_path / "run_no_ct"
+        capture = ExchangeCapture(run_dir)
+        audited = ExchangeCapture.bind(client, capture)
+        result = audited.complete([Message("user", "ping")], [])
+        assert result.message.content == "hello"
+        assert result.usage["cached_tokens"] == 640
+    finally:
+        client.close()
+    (database,) = (run_dir / "private").glob("*.sqlite3")
+    with sqlite3.connect(database) as db:
+        state, status, response_body, normalized = db.execute(
+            "SELECT response_state, http_status, response_body, normalized_response FROM attempts"
+        ).fetchone()
+    assert (state, status) == ("received", 200) and normalized is not None
+    assert b"response.completed" in bytes(response_body)

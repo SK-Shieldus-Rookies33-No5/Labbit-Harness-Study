@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -141,6 +142,15 @@ def _observe_response(response: httpx2.Response, call: LogicalCall) -> None:
     response.read = record_read
 
 
+def _requests_stream(body: bytes) -> bool:
+    """Return True when the JSON request body explicitly sets stream=True."""
+    try:
+        parsed = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    return isinstance(parsed, dict) and parsed.get("stream") is True
+
+
 class ExchangeHTTPClient(openai.DefaultHttpxClient):
     """Observe every send, including SDK retries and redirects on mounted transports."""
 
@@ -149,8 +159,10 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
         if call is None:
             return super()._send_single_request(request)
         try:
+            body = b""
             try:
-                call.request(request.read())
+                body = request.read()
+                call.request(body)
             except (ValueError, TypeError, RecursionError, httpx2.HTTPError):
                 call.capture.fail()
             call.capture.check()
@@ -160,9 +172,13 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
                 call.response("not_received")
                 raise
             _observe_response(response, call)
-            if "text/event-stream" in response.headers.get("content-type", ""):
+            if (
+                "text/event-stream" in response.headers.get("content-type", "").lower()
+                or _requests_stream(body)
+            ):
                 # A streamed body is never `read()` by the SDK; read it here so the exchange
-                # is recorded whole. The SDK then iterates the buffered events.
+                # is recorded whole (even when a gateway omits Content-Type on SSE streams).
+                # The SDK then iterates the buffered events.
                 response.read()
             return response
         except ModelExchangeCaptureError:
