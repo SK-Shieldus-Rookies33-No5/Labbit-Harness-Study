@@ -398,6 +398,48 @@ test("run pause and resume proxy to the harness job server like cancel", async (
   assert.equal(seen.length, forwarded, "rejected control requests never reach the job server");
 });
 
+test("node trace and judge summary are read-only GET routes with a strict query", async (t) => {
+  const seen = [];
+  const upstream = createHttpServer((req, res) => {
+    seen.push({ method: req.method, url: req.url });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ schema: "node-trace-1" }));
+  });
+  upstream.listen(0, loopback);
+  await once(upstream, "listening");
+  t.after(() => new Promise((resolve) => upstream.close(resolve)));
+  const { port, host } = await startServer(t, { HARNESS_JOBS_PORT: String(upstream.address().port) });
+
+  for (const path of [
+    "/runs/run-1/node-trace?intent_id=root_headers",
+    "/runs/run-1/node-trace?intent_id=root_headers&worker_run_id=0123abcd",
+    "/runs/run-1/node-trace?scope=planner",
+    "/runs/run-1/judge-summary",
+  ]) {
+    const response = await proxyRequest(port, host, { method: "GET", path: `/api/harness${path}` });
+    assert.equal(response.status, 200, path);
+    assert.deepEqual(seen.at(-1), { method: "GET", url: path }, "forwarded unchanged");
+  }
+  const forwarded = seen.length;
+  for (const [name, request, status] of [
+    ["repeated key", { method: "GET", path: "/api/harness/runs/run-1/node-trace?intent_id=a&intent_id=b" }, 400],
+    ["unknown key", { method: "GET", path: "/api/harness/runs/run-1/node-trace?intent_id=a&raw=1" }, 400],
+    ["encoded traversal", { method: "GET", path: "/api/harness/runs/run-1/node-trace?intent_id=..%2Fprivate" }, 400],
+    ["bad scope", { method: "GET", path: "/api/harness/runs/run-1/node-trace?scope=all" }, 400],
+    ["judge query", { method: "GET", path: "/api/harness/runs/run-1/judge-summary?x=1" }, 400],
+    ["unsafe run id", { method: "GET", path: "/api/harness/runs/run..1/node-trace?scope=planner" }, 403],
+    [
+      "POST is not a trace route",
+      { path: "/api/harness/runs/run-1/node-trace", headers: { "Content-Type": "application/json" }, body: "{}" },
+      404,
+    ],
+  ]) {
+    const response = await proxyRequest(port, host, request);
+    assert.equal(response.status, status, name);
+  }
+  assert.equal(seen.length, forwarded, "rejected trace requests never reach the job server");
+});
+
 test("published reports up to MAX_REPORT (128 MiB) pass both proxies; one byte more is refused", async (t) => {
   // run_db.py MAX_REPORT: the largest published report the job and read servers send.
   const maxReport = 128 * 1024 * 1024;

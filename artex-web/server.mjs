@@ -72,6 +72,28 @@ const XSS_FIRES_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/xss/fires$`);
 const XSS_FIRE_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/xss/fires/${XSS_FIRE_ID}$`);
 const XSS_ARTIFACT_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/xss/fires/${XSS_FIRE_ID}/artifact/(?:dom|cookies|screenshot)$`);
 const XSS_READ_ROUTES = [XSS_PROBES_ROUTE, XSS_FIRES_ROUTE, XSS_FIRE_ROUTE, XSS_ARTIFACT_ROUTE];
+// Read-only node trace (reasoning + tool calls) and post-run Layer 3 judge counts (ui_node_trace.py).
+const NODE_TRACE_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/node-trace$`);
+const JUDGE_SUMMARY_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/judge-summary$`);
+const NODE_TRACE_PARAMS = {
+  intent_id: /^[A-Za-z0-9_-]{1,64}$/,
+  worker_run_id: /^[A-Za-z0-9_-]{1,64}$/,
+  scope: /^(?:worker|planner)$/,
+};
+
+/** Each known parameter at most once, with a public-id or scope value; nothing else. */
+function isValidNodeTraceQuery(query) {
+  if (!query) return false;
+  const seen = new Set();
+  for (const part of query.split("&")) {
+    const eq = part.indexOf("=");
+    const key = eq < 0 ? part : part.slice(0, eq);
+    const value = eq < 0 ? "" : part.slice(eq + 1);
+    if (!Object.hasOwn(NODE_TRACE_PARAMS, key) || seen.has(key) || !NODE_TRACE_PARAMS[key].test(value)) return false;
+    seen.add(key);
+  }
+  return true;
+}
 const XSS_CREDENTIAL_ID = "[a-z][a-z0-9_-]{0,31}";
 const XSS_CREDENTIAL_LIST_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/xss-credentials$`);
 const XSS_CREDENTIAL_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/xss-credentials/${XSS_CREDENTIAL_ID}$`);
@@ -92,6 +114,8 @@ const HARNESS_GET_ROUTES = [
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/events$`),
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/permissions$`),
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions$`),
+  NODE_TRACE_ROUTE,
+  JUDGE_SUMMARY_ROUTE,
   new RegExp(`^/runs/${HARNESS_SAFE_ID}/report/revisions/(?:0|[1-9][0-9]{0,3})/published/(?:json|markdown)$`),
 ];
 const HARNESS_START_ROUTE = new RegExp(`^/jobs/${HARNESS_SAFE_ID}/start$`);
@@ -178,7 +202,8 @@ async function proxyHarnessApi(req, res, rawPath, query) {
         /^(?:after_seq=(?:0|[1-9][0-9]*)|limit=(?:[1-9][0-9]{0,2}))(?:&(?:after_seq=(?:0|[1-9][0-9]*)|limit=(?:[1-9][0-9]{0,2})))?$/.test(
           query,
         );
-      if (!isEvents || !validEventsQuery) {
+      const validTraceQuery = NODE_TRACE_ROUTE.test(endpoint) && isValidNodeTraceQuery(query);
+      if (!(isEvents && validEventsQuery) && !validTraceQuery) {
         return replyJsonError(res, 400, "invalid_query_param", "query parameter is not allowed");
       }
     }

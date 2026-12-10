@@ -135,6 +135,7 @@ from base_harness.ui_attachments import (
     is_pdf_fingerprint,
 )
 from base_harness.ui_document_analysis import DocumentAnalysis, load_analysis_provider
+from base_harness.ui_node_trace import TraceReadError, read_judge_summary, read_node_trace
 from base_harness.ui_pdf import (
     MAX_ANALYSIS_REQUEST_BYTES,
     PdfAnalysisError,
@@ -185,6 +186,7 @@ _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
 _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = MAX_REPORT
 _MAX_PERMISSION_EVENTS = 5_000
+_MAX_TRACE_EVENTS = 20_000
 _MAX_PROVIDER_APPROVAL_BYTES = 65_536
 _MAX_RUN_API_KEY_BYTES = 4_096
 _PRIVATE_PROVIDER_NETWORKS = tuple(
@@ -233,6 +235,8 @@ _RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
 _RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
 _RUN_PERMS_RE = re.compile(r"^/runs/([^/]+)/permissions$")
 _RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
+_RUN_NODE_TRACE_RE = re.compile(r"^/runs/([^/]+)/node-trace$")
+_RUN_JUDGE_SUMMARY_RE = re.compile(r"^/runs/([^/]+)/judge-summary$")
 _RUN_PUBLISHED_RE = re.compile(
     r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown)$"
 )
@@ -4511,6 +4515,74 @@ class UiJobService:
             "has_more": has_more,
         }
 
+    def _trace_public_events(self, rec: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
+        """The run's public events for a node trace, live or archived, at most a fixed count."""
+        manager = self._manager_for(run_id)
+        if manager is not None:
+            events: list[dict[str, Any]] = []
+            cursor = 0
+            while len(events) < _MAX_TRACE_EVENTS:
+                page = manager.get_events(run_id, after_seq=cursor, limit=500)
+                events.extend(
+                    {
+                        "seq": ev.seq,
+                        "ts": ev.ts,
+                        "event": ev.event,
+                        "round_index": ev.round_index,
+                        "intent_id": ev.intent_id,
+                        "worker_run_id": ev.worker_run_id,
+                        "data": ev.data,
+                    }
+                    for ev in page.events
+                )
+                if not page.has_more or page.next_cursor <= cursor:
+                    break
+                cursor = page.next_cursor
+            return events[:_MAX_TRACE_EVENTS]
+        db_path = Path(rec["run_dir"]) / RUN_DB_NAME
+        if not db_path.is_file():
+            raise UiJobApiError(
+                HTTPStatus.CONFLICT, "run_not_finished", "run events are not yet published"
+            )
+        with self._cli_archive_errors(rec):
+            return RunDB(db_path).events(run_id, limit=_MAX_TRACE_EVENTS)
+
+    def get_node_trace(
+        self,
+        owner: str,
+        run_id: str,
+        *,
+        intent_id: str | None = None,
+        worker_run_id: str | None = None,
+        scope: str = "worker",
+    ) -> dict[str, Any]:
+        """Reasoning and tool calls of one Intent Graph node (see `ui_node_trace`). Read-only."""
+        rec = self._authorize_run(owner, run_id)
+        events = self._trace_public_events(rec, run_id)
+        try:
+            return read_node_trace(
+                Path(rec["run_dir"]),
+                run_id,
+                events,
+                intent_id=intent_id,
+                worker_run_id=worker_run_id,
+                scope=scope,
+            )
+        except TraceReadError as exc:
+            status = (
+                HTTPStatus.NOT_FOUND if exc.code == "node_not_found" else HTTPStatus.BAD_REQUEST
+            )
+            raise UiJobApiError(status, exc.code, str(exc)) from exc
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise UiJobApiError(
+                HTTPStatus.UNPROCESSABLE_ENTITY, "run_unreadable", "run archive is unreadable"
+            ) from exc
+
+    def get_judge_summary(self, owner: str, run_id: str) -> dict[str, Any]:
+        """Counts of the post-run Layer 3 judge beside the archive; `status: absent` without one."""
+        rec = self._authorize_run(owner, run_id)
+        return read_judge_summary(Path(rec["run_dir"]), run_id)
+
     @staticmethod
     def _permission_review_lines(run_dir: Path, *, strict: bool) -> list[str]:
         """Lines of a run's permission-review sidecar ([] when it is absent).
@@ -5034,6 +5106,30 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 )
             if m := _RUN_PERMS_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.get_permissions(owner, m.group(1)))
+            if m := _RUN_NODE_TRACE_RE.fullmatch(path):
+                qs = parse_qs(query, keep_blank_values=True)
+                if set(qs) - {"intent_id", "worker_run_id", "scope"} or any(
+                    len(values) != 1 for values in qs.values()
+                ):
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
+                    )
+                return self._send_json(
+                    HTTPStatus.OK,
+                    svc.get_node_trace(
+                        owner,
+                        m.group(1),
+                        intent_id=qs["intent_id"][0] if "intent_id" in qs else None,
+                        worker_run_id=qs["worker_run_id"][0] if "worker_run_id" in qs else None,
+                        scope=qs["scope"][0] if "scope" in qs else "worker",
+                    ),
+                )
+            if m := _RUN_JUDGE_SUMMARY_RE.fullmatch(path):
+                if query:
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
+                    )
+                return self._send_json(HTTPStatus.OK, svc.get_judge_summary(owner, m.group(1)))
             if m := _RUN_REVISIONS_RE.fullmatch(path):
                 return self._send_json(HTTPStatus.OK, svc.list_report_revisions(owner, m.group(1)))
             if m := _RUN_PUBLISHED_RE.fullmatch(path):
