@@ -97,7 +97,9 @@ def worker_verdict_admitted(tool_name: str) -> bool:
     `report_finding` and the `api_verify_*` tools take their expectations from worker
     arguments, so in contract mode their PASS/FAIL is not a host result. Every other tool keeps
     its existing path (specialist verifiers have their own attestation)."""
-    return not (tool_name == "report_finding" or tool_name.startswith("api_verify_"))
+    return not (
+        tool_name in {"report_finding", "report_review"} or tool_name.startswith("api_verify_")
+    )
 
 
 def admit_worker_finding(tool_name: str, finding):

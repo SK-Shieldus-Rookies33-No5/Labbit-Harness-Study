@@ -205,3 +205,30 @@ def test_default_registration_uses_only_local_captures_under_existing_policy():
     assert executor.execute(review, ToolContext("worker", "review", frozenset({"normal"}))).ok
     assert not executor.execute(review, ToolContext("other", "review", frozenset({"normal"}))).ok
     assert len(requests) == 1
+
+
+# --- Actionable baseline errors (run 7bf1258c: sqli workers passed an earlier worker's
+# transaction ID and got one sentence that did not say so).
+
+
+def test_baseline_from_another_worker_is_named_and_reviews_nothing():
+    store = TransactionStore()
+    store.add("earlier", _record("normal"))
+    result = sqli_review_captures_tool(store).handler(
+        {"baseline_transaction_id": "normal"},
+        ToolContext("worker", "review", frozenset({"normal"})),
+    )
+    assert result.is_error and result.findings == ()
+    assert result.content.startswith("Use a complete baseline HTTP capture from this worker")
+    assert "[not_this_worker]" in result.content
+    # Paired allow case: the same record sent by this worker is reviewed.
+    assert not _review(_record("normal")).is_error
+
+
+def test_unusable_own_baseline_names_its_state():
+    result = _review(_record("normal"), exclude_ids=("normal",))
+    assert result.is_error and "[unavailable_as_evidence]" in result.content
+    partial = _record("normal")
+    partial["response"]["status"] = 206
+    result = _review(partial)
+    assert result.is_error and "[incomplete]" in result.content

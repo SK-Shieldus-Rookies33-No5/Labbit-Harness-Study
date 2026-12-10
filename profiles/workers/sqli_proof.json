@@ -5,6 +5,7 @@
   "prompt_layers": ["base", "web_common", "sqli_live"],
   "allowed_tools": [
     "read_file",
+    "report_review",
     "sqli_review_captures",
     "sqli_plan",
     "sqli_verify",

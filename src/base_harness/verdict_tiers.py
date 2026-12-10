@@ -681,7 +681,7 @@ def _absence_collection(finding: Finding) -> frozenset[str] | None:
 def producer_kind_for(tool_name: str) -> str:
     if tool_name in VERIFIER_TOOLS:
         return "verifier"
-    if tool_name == "report_finding":
+    if tool_name in {"report_finding", "report_review"}:
         return "model"
     return "model_directed_rule"
 

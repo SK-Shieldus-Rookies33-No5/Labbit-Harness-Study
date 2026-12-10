@@ -57,7 +57,7 @@ from .common.e2e_crypto_probe import (
 )
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
-from .common.findings import report_finding_tool
+from .common.findings import report_finding_tool, report_review_tool
 from .common.http import ProxySource, http_tools
 from .common.param_discover import param_discover_tool
 from .common.param_discover_post import param_discover_post_tool
@@ -154,6 +154,7 @@ __all__ = [
     "read_file_tool",
     "record_discovery_tool",
     "report_finding_tool",
+    "report_review_tool",
     "sqlmap_scan_tool",
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
@@ -609,6 +610,7 @@ def default_tools(
             require_xss_verifier=gates.xss,
             require_file_download_verifier=gates.file_download,
         ),
+        report_review_tool(store),
         *(sqli_binding.specs if sqli_binding is not None else sqli_tools(store)),
         *blind_sqli_tools(store),
         sqli_review_captures_tool(store),

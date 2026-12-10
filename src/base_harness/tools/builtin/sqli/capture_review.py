@@ -207,14 +207,37 @@ def _comparison(record: Record, baseline: Record, state: str) -> dict[str, Any]:
     return result
 
 
+# Why a transaction of this worker cannot be the baseline, keyed by _response_state.
+_BASELINE_STATE_REMEDY = {
+    "failed": "the request failed or timed out and has no response; send it again.",
+    "unavailable_as_evidence": "the call did not end successfully, so it is not evidence; "
+    "send the baseline again.",
+    "redirect_or_cache_response": "the response is a redirect; request the final URL "
+    "directly.",
+    "incomplete": "the response is partial (206) or its body was not captured as text; "
+    "request the whole resource.",
+}
+
+
 def sqli_review_captures_tool(store: TransactionStore) -> ToolSpec:
     """Use the worker-local transaction store without opening any connection."""
 
     def review(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
         baseline = store.get(context.run_id, arguments["baseline_transaction_id"])
-        if baseline is None or _response_state(baseline, context.evidence_ids) != "captured":
+        if baseline is None:
             return ToolOutput(
-                "Use a complete baseline HTTP capture from this worker.", is_error=True
+                "Use a complete baseline HTTP capture from this worker [not_this_worker]: "
+                "baseline_transaction_id is not a request this worker sent. An earlier "
+                "worker's capture is a read-only reference and cannot be a baseline; send the "
+                "baseline request in this worker and pass its transaction ID.",
+                is_error=True,
+            )
+        state = _response_state(baseline, context.evidence_ids)
+        if state != "captured":
+            return ToolOutput(
+                f"Use a complete baseline HTTP capture from this worker [{state}]: "
+                f"{_BASELINE_STATE_REMEDY[state]}",
+                is_error=True,
             )
         endpoint = _endpoint(baseline)
         if endpoint is None or not 200 <= baseline["response"]["status"] < 300:

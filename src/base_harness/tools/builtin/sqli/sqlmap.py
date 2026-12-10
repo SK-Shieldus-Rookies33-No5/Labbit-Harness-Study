@@ -333,6 +333,13 @@ def sqlmap_scan_tool(
             "techniques": result.techniques,
             "artifacts": str(directory),
         }
+        if finding.verdict is Verdict.REVIEW:
+            # A REVIEW without its remedy made workers repeat the same scan: tell the model
+            # what the verifier recorded as missing, and the budget it may ask for.
+            summary["max_requests_allowed"] = request_limit
+            summary["max_requests_cap"] = max_request_cap
+            summary["missing_evidence"] = list(finding.missing_evidence)
+            summary["next_checks"] = list(finding.next_checks)
         return ToolOutput(
             json.dumps(summary, ensure_ascii=False),
             findings=(finding,),

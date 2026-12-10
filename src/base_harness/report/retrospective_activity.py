@@ -19,7 +19,7 @@ _STOPS = "state.summaries.stop_reason"
 _CONTEXT = re.compile(r"cr1-[0-9a-f]{32}")
 _MASKS = ("[masked]", "[redacted]", "[path]")
 _VERIFIERS = frozenset({
-    "report_finding", "sqli_verify", "blind_sqli_verify", "benchmark_verify",
+    "report_finding", "report_review", "sqli_verify", "blind_sqli_verify", "benchmark_verify",
     "sqlmap_sqli_scan", "xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
     "xss_verify_stored_generic", "file_download_verify", "bola_verify_case",
     "xss_verify_admin_stored",

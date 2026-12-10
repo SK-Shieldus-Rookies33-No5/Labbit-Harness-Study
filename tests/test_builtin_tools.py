@@ -488,3 +488,55 @@ def test_bola_review_rejects_quote_missing_from_stored_response() -> None:
     output = report.handler(args, CONTEXT)
     assert output.is_error and "quote not found" in output.content
     assert not output.findings
+
+
+# --- report_review: the REVIEW-only recorder of verifier-only profiles (run 7bf1258c:
+# sqli_faqs_category_r31/r32/r33 ended with no finding because sqli_proof had no recorder).
+
+
+def _review_args(**extra):
+    return {
+        "check": "sql_injection", "title": "t", "target": "https://example.test/api/faqs",
+        "rationale": "scan not run", "reason_code": "SCAN_NOT_RUN",
+        "missing_evidence": ["a baseline with results"], **extra,
+    }
+
+
+def test_report_review_records_review_and_can_record_nothing_else() -> None:
+    from base_harness.tools.builtin.common.findings import report_review_tool
+
+    tool = report_review_tool(TransactionStore())
+    assert "verdict" not in tool.parameters["properties"]
+    assert "confirmed_impact" not in tool.parameters["properties"]
+    assert {"reason_code", "missing_evidence"} <= set(tool.parameters["required"])
+    for smuggled in ({}, {"verdict": "FAIL"}, {"verdict": "PASS", "confirmed_impact": "x"}):
+        output = tool.handler(_review_args(**smuggled), CONTEXT)
+        assert not output.is_error
+        (finding,) = output.findings
+        assert finding.verdict is Verdict.REVIEW
+        assert finding.reason_code == "SCAN_NOT_RUN"
+        assert not finding.confirmed_impact
+
+
+def test_report_review_keeps_the_evidence_checks_of_report_finding() -> None:
+    from base_harness.tools.builtin.common.findings import report_review_tool
+
+    tool = report_review_tool(TransactionStore())
+    output = tool.handler(
+        _review_args(evidence=[{"call_id": "http1", "quote": "not stored"}]), CONTEXT
+    )
+    assert output.is_error and output.findings == ()
+
+
+def test_sqli_proof_profile_can_record_review_but_not_a_model_verdict() -> None:
+    from base_harness.contracts import worker_verdict_admitted
+    from base_harness.verdict_tiers import producer_kind_for
+    from base_harness.worker_profiles import load_snapshot
+
+    allowed = load_snapshot().profiles["sqli_proof"].allowed_tools
+    assert "report_review" in allowed and "report_finding" not in allowed
+    assert producer_kind_for("report_review") == "model"
+    assert not worker_verdict_admitted("report_review")
+    registry = ToolRegistry()
+    registry.register_all(default_tools(TransactionStore(), ToolLimits()))
+    assert "report_review" in registry.names()

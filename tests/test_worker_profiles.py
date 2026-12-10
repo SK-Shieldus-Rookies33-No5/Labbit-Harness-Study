@@ -494,7 +494,8 @@ def test_worker_resolves_tools_from_profile_intersected_with_catalog(with_login)
         name for name in snapshot.profiles["sqli_proof"].allowed_tools if name in registry.names()
     ]
     assert sorted(sqli) == sorted(expected)
-    assert len(sqli) == (11 if with_login else 10)
+    assert len(sqli) == (12 if with_login else 11)  # report_review joined in Iter32
+    assert "report_review" in sqli and "report_finding" not in sqli
 
     snapshot, general = _worker_names(registry, "general")
     general_json = json.loads(

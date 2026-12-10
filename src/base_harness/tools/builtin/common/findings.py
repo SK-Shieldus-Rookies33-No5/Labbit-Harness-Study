@@ -227,6 +227,48 @@ def report_finding_tool(
     )
 
 
+REPORT_REVIEW_TOOL = "report_review"
+
+
+def report_review_tool(store: TransactionStore | None = None) -> ToolSpec:
+    """REVIEW-only form of report_finding for a profile whose PASS/FAIL belongs to a verifier.
+
+    A verifier-only profile (sqli_proof) had no way to record "could not be assessed" when
+    its verifier or scan never ran, so the intent ended with no finding and the planner
+    scheduled it again. This tool records exactly one verdict, REVIEW, through the same
+    handler and evidence checks as report_finding; it cannot record PASS or FAIL whatever the
+    check is named, so no name-based gate is involved.
+    """
+    base = report_finding_tool(store)
+    properties = {
+        name: schema for name, schema in base.parameters["properties"].items()
+        if name not in {"verdict", "confirmed_impact"}
+    }
+    required = [name for name in base.parameters.get("required", ()) if name in properties]
+    for name in ("reason_code", "missing_evidence"):
+        if name in properties and name not in required:
+            required.append(name)
+
+    def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+        allowed = {name: value for name, value in arguments.items() if name in properties}
+        return base.handler({**allowed, "verdict": "REVIEW"}, context)
+
+    return ToolSpec(
+        name=REPORT_REVIEW_TOOL,
+        description=(
+            "Record REVIEW (not assessed) for one check when the verifier or scan of this "
+            "profile did not run or could not decide: a missing approval, a baseline that "
+            "could not be captured, an exhausted budget, a tool error. Give a reason_code and "
+            "list in missing_evidence what a later worker needs. It cannot record PASS or "
+            "FAIL, and it is not needed after a verifier or scan already recorded a finding "
+            "for the same check and target. Evidence is optional and follows the "
+            "report_finding rules."
+        ),
+        parameters={**base.parameters, "properties": properties, "required": required},
+        handler=handler,
+    )
+
+
 def _bind_read_calls(
     evidence: tuple[EvidenceRef, ...], run_id: str, store: TransactionStore | None
 ) -> tuple[tuple[EvidenceRef, ...], dict[str, str]]:

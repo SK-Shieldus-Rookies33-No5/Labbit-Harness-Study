@@ -328,6 +328,11 @@ def test_request_budget_terminates_scanner_and_records_review(tmp_path):
     finding = output.findings[0]
     assert finding.verdict is Verdict.REVIEW
     assert finding.reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    # The model sees the remedy the finding records, and the budget it may still ask for.
+    summary = json.loads(output.content)
+    assert summary["next_checks"] == list(finding.next_checks) != []
+    assert summary["missing_evidence"] == list(finding.missing_evidence)
+    assert (summary["max_requests_allowed"], summary["max_requests_cap"]) == (2, 2)
     assert json.loads((tmp_path / "artifacts/run/budget/manifest.json").read_text())[
         "budget_exceeded"
     ]

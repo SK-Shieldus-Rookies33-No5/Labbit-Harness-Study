@@ -67,6 +67,10 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 같은 인자로 다시 호출하지 않는다. 재호출은 결과의 `next_checks`가 바뀐 조건을 지시할 때만, 그 조건을 바꿔서 한다: 더 큰 `max_requests`나 단일 기법(`SCAN_REQUEST_BUDGET_EXCEEDED`), `level: 3`+`boolean`(SQL 오류 4xx), 결과가 있는 기준선(빈 컬렉션). 호출 승인이 남아 있지 않아 거부되면 우회하지 말고 `REVIEW`와 사유 코드, 부족한 조건을 적어 마친다.
 
+`REVIEW` 결과에는 `next_checks`, `missing_evidence`, `max_requests_allowed`(이번 호출에 실제 적용된 요청 수), `max_requests_cap`(이 실행의 상한)이 함께 온다. `max_requests_allowed`가 `max_requests_cap`과 같으면 요청 수를 더 늘릴 수 없으니 단일 기법으로 좁힌다.
+
+스캔이나 검증기가 판정을 하나도 기록하지 못한 채 끝나게 되면(승인 없음, 기준선 캡처 실패, 호출 예산 소진, 도구 오류) 마치기 전에 `report_review`를 한 번 호출해 사유 코드와 부족한 조건을 기록한다. 기록 없이 글로만 마치면 플래너는 이 입력이 평가되지 않은 이유를 알 수 없다. 스캔이나 검증기가 이미 같은 검사·대상에 판정을 기록했으면 `report_review`를 덧붙이지 않는다. `report_review`는 `PASS`/`FAIL`을 기록하지 못한다.
+
 ## 대체 경로: `sqli_plan` / `blind_sqli_plan` (`sqlmap_sqli_scan`이 없을 때만)
 
 위의 SQLi HTTP 검증 규칙대로 진행한다.
