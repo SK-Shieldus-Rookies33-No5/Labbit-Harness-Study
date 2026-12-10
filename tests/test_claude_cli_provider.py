@@ -11,7 +11,12 @@ real `claude` binary or touches the network. The fake records what it was given 
 cwd, environment) next to itself, because the client's allowlisted environment leaves no
 other channel. `RECORDED_RESULT` is the result object Claude Code 2.1.339 printed for one
 `--json-schema` request on 2026-12-10, trimmed of session identifiers; the usage expectations
-are computed from its numbers, not from the adapter.
+are computed from its numbers, not from the adapter. `RESUMED_USAGE` and `RECORDED_STORE` come
+from the same CLI's second (`--resume`) turn of a two-turn session on that day.
+
+The fake keeps a session the way the real CLI was observed to: `--session-id` creates
+`$CLAUDE_CONFIG_DIR/projects/<cwd with non-alphanumerics as "-">/<id>.jsonl`, `--resume` of an
+id with no such file prints "No conversation found" and exits 1.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -30,6 +36,7 @@ from base_harness import ui_jobs
 from base_harness.config import ModelConfig, load_model_config, parse_model_config
 from base_harness.errors import ConfigError, ModelContextLimitError, ModelError
 from base_harness.model import ClaudeCliClient, OpenAICompatClient, build_model_client
+from base_harness.model import claude_cli as claude_cli_module
 from base_harness.model.claude_cli import MAX_SYSTEM_ARG_BYTES
 from base_harness.model.exchanges import ExchangeCapture, read_exchanges
 from base_harness.protocols import ModelClient
@@ -66,8 +73,24 @@ RECORDED_RESULT = {
     "modelUsage": {"claude-haiku-5-5": {"inputTokens": 2, "outputTokens": 378}},
 }
 
+# Usage of the resumed turn: the first turn's 1116 prompt tokens are read from the cache.
+RESUMED_USAGE = {
+    "input_tokens": 4,
+    "cache_creation_input_tokens": 114,
+    "cache_read_input_tokens": 1116,
+    "output_tokens": 82,
+    "cache_creation": {"ephemeral_1h_input_tokens": 114, "ephemeral_5m_input_tokens": 0},
+}
+# (working directory, session id) -> the transcript the CLI wrote, relative to its config dir.
+RECORDED_STORE = (
+    "/tmp/claude-1000/s/430911109506/scratchpad/probe_cwd",
+    "751d608f-a38b-4b15-9b07-9ea8329c3be1",
+    "projects/-tmp-claude-1000-s-430911109506-scratchpad-probe-cwd/"
+    "751d608f-a38b-4b15-9b07-9ea8329c3be1.jsonl",
+)
+
 FAKE_CLI = r'''
-import json, os, subprocess, sys, time
+import json, os, re, subprocess, sys, time
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -90,6 +113,18 @@ if step.get("hang") or step.get("orphan"):
     record["child_pid"] = child.pid
 with log.open("a") as stream:
     stream.write(json.dumps(record) + "\n")
+session = [a.split("=", 1) for a in sys.argv[1:] if a.startswith(("--session-id=", "--resume="))]
+if session:
+    (flag, session_id), = session
+    project = re.sub("[^A-Za-z0-9]", "-", os.getcwd())
+    folder = Path(os.environ["CLAUDE_CONFIG_DIR"], "projects", project)
+    transcript = folder / (session_id + ".jsonl")
+    if flag == "--resume" and not transcript.exists():
+        sys.stdout.write("No conversation found with session ID: " + session_id + "\n")
+        sys.exit(1)
+    folder.mkdir(parents=True, exist_ok=True)
+    with transcript.open("a") as stream:
+        stream.write(json.dumps(record["stdin"]) + "\n")
 if step.get("hang"):
     time.sleep(120)
 if step.get("orphan"):
@@ -138,6 +173,7 @@ class FakeCli:
 
     def __init__(self, root: Path) -> None:
         self.root = root
+        self.config = root.parent / "claude-config"
         self.path = root / "claude"
         self.path.write_text(f"#!{sys.executable}\n{FAKE_CLI}", encoding="utf-8")
         self.path.chmod(0o755)
@@ -151,6 +187,11 @@ class FakeCli:
         if not log.exists():
             return []
         return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+    @property
+    def transcripts(self) -> list[str]:
+        """Session ids that still have a transcript in the CLI's configuration directory."""
+        return sorted(path.stem for path in self.config.glob("projects/*/*"))
 
     def client(self, **overrides) -> ClaudeCliClient:
         settings = {
@@ -177,13 +218,24 @@ def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeCli:
     monkeypatch.delenv("HARNESS_CLAUDE_CLI_BIN", raising=False)
     root = tmp_path / "fake-cli"
     root.mkdir()
-    return FakeCli(root)
+    fake = FakeCli(root)
+    # The only place a session may be written; the operator's real ~/.claude is never touched.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake.config))
+    return fake
 
 
 def option(argv: list[str], name: str) -> str:
     """The value of `--name=value` in argv (exactly one occurrence)."""
     (value,) = [arg.split("=", 1)[1] for arg in argv if arg.startswith(name + "=")]
     return value
+
+
+def session_arg(argv: list[str]) -> tuple[str, str]:
+    """`(flag, session id)` of the one session argument an invocation carries."""
+    ((flag, value),) = [
+        arg.split("=", 1) for arg in argv if arg.startswith(("--session-id=", "--resume="))
+    ]
+    return flag, value
 
 
 def conversation(stdin: str) -> list[dict]:
@@ -209,7 +261,9 @@ def test_planner_text_call_returns_the_result_text_without_a_tool_schema(cli: Fa
     argv = seen["argv"]
     assert argv[0] == "-p"
     assert argv[argv.index("--output-format") + 1] == "json"
-    assert "--no-session-persistence" in argv
+    assert "--no-session-persistence" not in argv
+    flag, session_id = session_arg(argv)
+    assert flag == "--session-id" and str(uuid.UUID(session_id)) == session_id
     assert option(argv, "--model") == "claude-opus-5-5"
     assert option(argv, "--system-prompt").startswith("You plan the assessment.\n\n")
     assert not [arg for arg in argv if arg.startswith("--json-schema")]
@@ -736,6 +790,261 @@ def test_a_client_built_without_capture_latches_the_capture_as_failed(
     assert not ExchangeCapture.supports(cli.client())
     ExchangeCapture.bind(cli.client(), capture)
     assert capture.failed
+
+
+# --------------------------------------------------------------------------- session reuse
+#
+# Contract: a call that appends to the previous turn (its messages plus the reply this client
+# returned) resumes that turn's CLI session and sends only the new messages; every other call
+# sends the full prompt in a new session. An operator sees a break as either a cache hit rate
+# near zero (never resumed) or a model answering from another conversation's history (resumed
+# wrongly), and leftover transcripts under the CLI's configuration directory.
+
+
+def _worker_turns(client: ClaudeCliClient) -> tuple[list[Message], list]:
+    """One tool turn on `client`; returns the history extended by the reply and its result."""
+    history = [Message("system", "You are a worker."), Message("user", "Weather in Paris?")]
+    first = client.complete(history, [WEATHER_TOOL])
+    (call,) = first.message.tool_calls
+    result = Message("tool", "sunny, 21C", tool_call_id=call.id, name="get_weather")
+    return [*history, first.message, result], [WEATHER_TOOL]
+
+
+def test_an_appended_turn_resumes_the_session_and_sends_only_the_new_messages(
+    cli: FakeCli,
+) -> None:
+    answered = {
+        **RECORDED_RESULT,
+        "structured_output": {"text": "It is sunny.", "tool_calls": []},
+        "usage": RESUMED_USAGE,
+    }
+    cli.script({"result": RECORDED_RESULT}, {"result": answered})
+    client = cli.client()
+    history, tools = _worker_turns(client)
+    call = history[2].tool_calls[0]
+    second = client.complete(history, tools)
+    third = client.complete([*history, second.message, Message("user", "And Seoul?")], tools)
+    assert second.message == third.message == Message("assistant", "It is sunny.")
+
+    fresh, resumed, again = cli.invocations
+    flag, session_id = session_arg(fresh["argv"])
+    assert flag == "--session-id"
+    assert session_arg(resumed["argv"]) == session_arg(again["argv"]) == ("--resume", session_id)
+    for seen in (resumed, again):  # the system prompt and reply schema are still pinned
+        assert option(seen["argv"], "--system-prompt") == option(fresh["argv"], "--system-prompt")
+        assert option(seen["argv"], "--json-schema") == option(fresh["argv"], "--json-schema")
+        assert seen["cwd"] == fresh["cwd"] and seen["cwd_entries"] == []
+    reply_rules = fresh["stdin"].split("\n\n# Reply\n", 1)[1]
+    # Only the delta: no tools, no earlier message. The ids line maps the harness-minted call
+    # ids onto the calls the session made, which it knows only by position.
+    assert resumed["stdin"] == (
+        "# Conversation\n"
+        + json.dumps({"role": "assistant", "tool_call_ids": [call.id]}, separators=(",", ":"))
+        + "\n"
+        + json.dumps(
+            {
+                "role": "tool",
+                "tool_call_id": call.id,
+                "name": "get_weather",
+                "content": "sunny, 21C",
+            },
+            separators=(",", ":"),
+        )
+        + "\n\n# Reply\n"
+        + reply_rules
+    )
+    assert again["stdin"] == (
+        '# Conversation\n{"role":"user","content":"And Seoul?"}\n\n# Reply\n' + reply_rules
+    )
+    assert second.usage == {
+        "prompt_tokens": 4 + 1116 + 114,
+        "completion_tokens": 82,
+        "total_tokens": 4 + 1116 + 114 + 82,
+        "cached_tokens": 1116,
+        "cache_creation_tokens": 114,
+        "cache_creation_5m_tokens": 0,
+        "cache_creation_1h_tokens": 114,
+    }
+    assert cli.transcripts == [session_id]
+    client.close()
+
+
+def _compacted(history: list[Message]) -> list[Message]:
+    return [history[0], history[1], Message("user", "[summary of earlier turns]"), history[3]]
+
+
+def _reply_rewritten(history: list[Message]) -> list[Message]:
+    reply = Message("assistant", "edited", tool_calls=history[2].tool_calls)
+    return [history[0], history[1], reply, history[3]]
+
+
+@pytest.mark.parametrize(
+    ("rewrite", "tools", "tool_choice"),
+    [
+        (_compacted, [WEATHER_TOOL], None),
+        (_reply_rewritten, [WEATHER_TOOL], None),
+        (lambda history: history[:2], [WEATHER_TOOL], None),  # the same request again
+        (lambda history: [Message("system", "Changed."), *history[1:]], [WEATHER_TOOL], None),
+        (list, [WEATHER_TOOL], "none"),
+        (list, [WEATHER_TOOL], "required"),
+        (list, [WEATHER_TOOL, NOTE_TOOL], None),
+    ],
+    ids=["compacted", "reply-rewritten", "not-extended", "system", "none", "required", "tools"],
+)
+def test_a_call_that_does_not_extend_the_last_turn_starts_a_new_session(
+    cli: FakeCli, rewrite, tools: list, tool_choice: str | None
+) -> None:
+    cli.script({"result": RECORDED_RESULT})
+    client = cli.client()
+    history, _tools = _worker_turns(client)
+    messages = rewrite(history)
+    client.complete(messages, tools, tool_choice=tool_choice)
+
+    first, second = cli.invocations
+    flag, session_id = session_arg(second["argv"])
+    assert flag == "--session-id" and session_id != session_arg(first["argv"])[1]
+    # The full prompt, exactly as a client with no history sends it.
+    cli.client().complete(messages, tools, tool_choice=tool_choice)
+    assert second["stdin"] == cli.invocations[2]["stdin"]
+    assert second["stdin"].startswith("# Tools\n")
+    assert len(conversation(second["stdin"])) == len(messages) - 1
+    # The replaced session is gone from disk, not just from memory.
+    assert session_id in cli.transcripts
+    assert session_arg(first["argv"])[1] not in cli.transcripts
+    client.close()
+
+
+def test_a_session_that_cannot_be_resumed_falls_back_to_the_full_prompt(cli: FakeCli) -> None:
+    cli.script(
+        {"result": RECORDED_RESULT},
+        {"result": RECORDED_RESULT},  # never printed: the resume finds no transcript
+        {"result": RECORDED_RESULT},
+        {"result": text_result("not the JSON the bridge asked for")},
+        {"result": RECORDED_RESULT},
+    )
+    client = cli.client(max_retries=1)
+    history, tools = _worker_turns(client)
+    (lost,) = cli.config.glob("projects/*/*.jsonl")
+    lost.unlink()
+    second = client.complete(history, tools)  # not a retry: the backoff budget is untouched
+    assert second.finish_reason is FinishReason.TOOL_CALLS
+    _first, failed, fresh = cli.invocations
+    assert session_arg(failed["argv"]) == ("--resume", lost.stem)
+    flag, replacement = session_arg(fresh["argv"])
+    assert flag == "--session-id" and replacement != lost.stem
+    assert len(conversation(fresh["stdin"])) == 3 and "# Tools\n" in fresh["stdin"]
+
+    # A resumed turn that answers malformed has still appended to its session, so the retry
+    # must not send the same messages into it a second time.
+    (call,) = second.message.tool_calls
+    history += [second.message, Message("tool", "rain", tool_call_id=call.id, name="get_weather")]
+    client.complete(history, tools)
+    malformed, retried = cli.invocations[3:]
+    assert session_arg(malformed["argv"]) == ("--resume", replacement)
+    flag, final = session_arg(retried["argv"])
+    assert flag == "--session-id" and final not in (lost.stem, replacement)
+    assert len(conversation(retried["stdin"])) == 5
+    assert cli.transcripts == [final]
+    client.close()
+
+
+def test_concurrent_conversations_on_one_client_resume_only_their_own_session(
+    cli: FakeCli,
+) -> None:
+    cli.script({"result": RECORDED_RESULT})
+    client = cli.client()
+    system = Message("system", "You are a worker.")
+    turns = {}
+    for city in ("Paris", "Seoul"):  # two workers share the client and interleave
+        history = [system, Message("user", f"Weather in {city}?")]
+        turns[city] = [*history, client.complete(history, [WEATHER_TOOL]).message]
+    for city in ("Paris", "Seoul"):
+        (call,) = turns[city][-1].tool_calls
+        result = Message("tool", f"{city}: sunny", tool_call_id=call.id, name="get_weather")
+        client.complete([*turns[city], result], [WEATHER_TOOL])
+    paris, seoul, paris_again, seoul_again = cli.invocations
+    assert session_arg(paris_again["argv"]) == ("--resume", session_arg(paris["argv"])[1])
+    assert session_arg(seoul_again["argv"]) == ("--resume", session_arg(seoul["argv"])[1])
+    assert session_arg(paris["argv"])[1] != session_arg(seoul["argv"])[1]
+    assert "Paris: sunny" in paris_again["stdin"] and "Seoul" not in paris_again["stdin"]
+    assert "Seoul: sunny" in seoul_again["stdin"] and "Paris" not in seoul_again["stdin"]
+    client.close()
+
+
+def test_transcripts_are_deleted_on_failure_eviction_and_close(
+    cli: FakeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claude_cli_module, "MAX_SESSIONS", 2)
+    cli.script(
+        {"result": text_result("one")},
+        {"result": text_result("two")},
+        {"stdout": "", "stderr": "fatal: something broke\n", "exit": 3},
+        {"result": text_result("three")},
+    )
+    client = cli.client()
+    client.complete([Message("user", "first conversation")], [])
+    client.complete([Message("user", "second conversation")], [])
+    one, two = (session_arg(seen["argv"])[1] for seen in cli.invocations)
+    assert cli.transcripts == sorted([one, two])
+    with pytest.raises(ModelError, match="something broke"):
+        client.complete([Message("user", "third conversation")], [])
+    assert cli.transcripts == sorted([one, two])  # the failed attempt left nothing behind
+    client.complete([Message("user", "fourth conversation")], [])
+    four = session_arg(cli.invocations[3]["argv"])[1]
+    assert cli.transcripts == sorted([two, four])  # over the cap: the oldest session goes
+    # Another client's folder under the same configuration directory is not this one's to clean.
+    foreign = cli.config / "projects" / "-home-operator-repo" / "kept.jsonl"
+    foreign.parent.mkdir()
+    foreign.write_text("{}\n", encoding="utf-8")
+    workdir = Path(cli.invocations[0]["cwd"])
+    client.close()
+    assert [path.name for path in (cli.config / "projects").iterdir()] == ["-home-operator-repo"]
+    assert foreign.read_text(encoding="utf-8") == "{}\n"
+    assert not workdir.exists()
+
+
+def test_a_timed_out_call_leaves_no_transcript(cli: FakeCli) -> None:
+    cli.script({"hang": True, "result": text_result("never")})
+    client = cli.client(timeout_s=1.0)
+    with pytest.raises(ModelError, match="timed out"):
+        client.complete([Message("user", "hi")], [])
+    assert cli.transcripts == []
+    client.close()
+
+
+def test_the_transcript_path_matches_the_one_the_real_cli_wrote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cwd, session_id, recorded = RECORDED_STORE
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("HOME", "/home/operator")
+    store = claude_cli_module._session_store(cwd, session_id)
+    assert store + ".jsonl" == "/home/operator/.claude/" + recorded
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/srv/claude")
+    assert claude_cli_module._session_store(cwd, session_id) + ".jsonl" == "/srv/claude/" + recorded
+
+
+def test_exchange_capture_records_a_resumed_turn_as_it_was_sent(
+    cli: FakeCli, tmp_path: Path
+) -> None:
+    cli.script({"result": RECORDED_RESULT})
+    run_dir = tmp_path / "run"
+    capture = ExchangeCapture(run_dir)
+    raw = cli.client(capture_transport=True)
+    client = ExchangeCapture.bind(raw, capture)
+    history, tools = _worker_turns(client)
+    response = client.complete(history, tools)
+    assert not capture.failed
+    rows = read_exchanges(run_dir)
+    assert [row["response_state"] for row in rows] == ["received", "received"]
+    for row, seen in zip(rows, cli.invocations, strict=True):
+        request = json.loads(base64.b64decode(row["request_body"]))
+        assert (request["argv"], request["stdin"]) == (seen["argv"], seen["stdin"])
+        assert json.loads(base64.b64decode(row["response_body"])) == RECORDED_RESULT
+    assert session_arg(cli.invocations[1]["argv"])[0] == "--resume"
+    normalized = json.loads(base64.b64decode(rows[1]["normalized_response"]))
+    assert normalized["message"]["tool_calls"][0]["id"] == response.message.tool_calls[0].id
+    raw.close()
 
 
 # --------------------------------------------------------------------------- config and wiring
