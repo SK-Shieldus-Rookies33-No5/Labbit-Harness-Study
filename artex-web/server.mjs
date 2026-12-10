@@ -63,7 +63,7 @@ function replyJsonError(res, status, code, message, headers) {
   res.end(body);
 }
 
-const HARNESS_SAFE_ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+const HARNESS_SAFE_ID = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
 const XSS_FIRE_ID = "[a-f0-9]{32}";
 const WORKER_PROFILE_ID = "[A-Za-z0-9_-]{1,64}";
 const ASSET_OBSERVATIONS_ROUTE = new RegExp(`^/runs/${HARNESS_SAFE_ID}/asset-observations$`);

@@ -695,7 +695,7 @@ export type StartFlowState =
   | { phase: "confirmed_not_created"; jobId: string; startRequestId: string; reason: string }
   | { phase: "started"; jobId: string; startRequestId: string; runId: string; replayed: boolean };
 
-const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const START_REQ_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$/;
 
 export function isSafeId(value: unknown): value is string {

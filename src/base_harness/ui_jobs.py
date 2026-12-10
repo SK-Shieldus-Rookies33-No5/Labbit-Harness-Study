@@ -143,7 +143,7 @@ from base_harness.ui_pdf import (
 )
 from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # Read-only discovery of CLI runs (`run-jobs-server --cli-runs-dir`). Only the "local" principal
 # sees them; every scanned directory level is capped so a huge or hostile tree cannot stall a read.
 _CLI_RUN_OWNER = "local"
