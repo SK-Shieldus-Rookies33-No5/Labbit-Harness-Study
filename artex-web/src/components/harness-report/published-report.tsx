@@ -2,18 +2,22 @@
 
 import * as React from "react";
 
-import { CheckIcon, CopyIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, ScaleIcon, SparklesIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
+  aiAssessmentTally,
   assuranceTally,
   checklistMatrixView,
   contractView,
   findingViews,
   formatTokenCount,
+  type Layer3JudgeView,
+  layer3JudgeFromMarkdown,
+  layer3JudgeFromSummary,
   reportOverview,
   showsTierColumn,
   type TargetSummaryRow,
@@ -39,7 +43,7 @@ function Empty({ children }: { children: React.ReactNode }) {
   );
 }
 
-function VerdictTotals({ rows }: { rows: TargetSummaryRow[] }) {
+function VerdictTotals({ rows, aiTotal }: { rows: TargetSummaryRow[]; aiTotal: number }) {
   const counts = verdictCounts(rows);
   return (
     <ul className="grid grid-cols-2 gap-2 sm:grid-cols-5" aria-label="판정별 개수">
@@ -52,6 +56,9 @@ function VerdictTotals({ rows }: { rows: TargetSummaryRow[] }) {
           />
           <p className="mt-1 font-semibold text-2xl tabular-nums">{counts[cls]}</p>
           <p className="text-muted-foreground text-xs">{VERDICT_LABELS[cls]}</p>
+          {cls === "AI_CANDIDATE" && aiTotal > counts.AI_CANDIDATE && (
+            <p className="text-amber-700 text-xs dark:text-amber-300">AI 판정 전체 {aiTotal}건 (아래 참조)</p>
+          )}
         </li>
       ))}
       {counts.OTHER > 0 && (
@@ -62,6 +69,161 @@ function VerdictTotals({ rows }: { rows: TargetSummaryRow[] }) {
         </li>
       )}
     </ul>
+  );
+}
+
+const AI_VERDICT_STYLES = {
+  FAIL: "text-red-700 dark:text-red-300",
+  REVIEW: "text-slate-700 dark:text-slate-200",
+  PASS: "text-emerald-700 dark:text-emerald-300",
+} as const;
+
+/**
+ * Model-made verdicts in one bar: llm_assessed records, AI candidates and oracle
+ * UNVERIFIED_CANDIDATE reviews. Shown beside the host-verified cards, never added to them.
+ */
+function AiAssessmentSummary({ report }: { report: unknown }) {
+  const tally = React.useMemo(() => aiAssessmentTally(report), [report]);
+  return (
+    <section
+      aria-labelledby="ai-assessment-heading"
+      className="grid gap-1.5 rounded-md border border-amber-500/40 border-dashed bg-amber-500/5 p-2.5"
+      data-ai-assessed={tally.total}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 id="ai-assessment-heading" className="flex items-center gap-1.5 font-medium text-sm">
+          <SparklesIcon className="size-4 text-amber-600" aria-hidden="true" />
+          AI 판정 · AI 추정 (호스트 미검증)
+          <span className="font-semibold text-xl tabular-nums">{tally.total}</span>
+        </h3>
+        <ul className="flex flex-wrap gap-x-3 gap-y-1 text-xs" aria-label="AI 판정의 게시 판정별 개수">
+          {(["FAIL", "REVIEW", "PASS"] as const).map((verdict) => (
+            <li key={verdict} className={AI_VERDICT_STYLES[verdict]}>
+              <span className="font-mono">{verdict}</span>{" "}
+              <span className="font-semibold tabular-nums">{tally[verdict]}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        LLM 평가(llm_assessed) {tally.llmAssessed}건 · AI_CANDIDATE(미승인 LLM 판정) {tally.notAdmitted}건 ·
+        UNVERIFIED_CANDIDATE {tally.unverifiedCandidates}건. 한 건이 여러 조건에 해당해도 한 번만 셉니다. 위 취약·양호
+        카드는 호스트 검증 등급(specialist_verifier·host_contract) 판정만 셉니다.
+      </p>
+    </section>
+  );
+}
+
+type JudgeState = { view: Layer3JudgeView | null; loading: boolean };
+
+/** The post-run judge of runId from the job server, else the section of a report.md Markdown. */
+function useLayer3Judge(runId: string | undefined, markdown: string): JudgeState {
+  const fromMarkdown = React.useMemo(() => layer3JudgeFromMarkdown(markdown), [markdown]);
+  const [state, setState] = React.useState<JudgeState>({ view: null, loading: Boolean(runId) });
+  React.useEffect(() => {
+    if (!runId) {
+      setState({ view: null, loading: false });
+      return;
+    }
+    const controller = new AbortController();
+    setState({ view: null, loading: true });
+    void fetch(`/api/harness/runs/${encodeURIComponent(runId)}/judge-summary`, {
+      credentials: "omit",
+      signal: controller.signal,
+    })
+      .then(async (res) => (res.ok ? ((await res.json()) as unknown) : null))
+      .catch(() => null)
+      .then((body) => {
+        if (!controller.signal.aborted) setState({ view: layer3JudgeFromSummary(body, runId), loading: false });
+      });
+    return () => controller.abort();
+  }, [runId]);
+  return { view: state.view ?? fromMarkdown, loading: state.loading && fromMarkdown === null };
+}
+
+function Layer3JudgeSummary({ runId, markdown }: { runId?: string; markdown: string }) {
+  const { view, loading } = useLayer3Judge(runId, markdown);
+  if (loading || view === null) return null;
+  return (
+    <section
+      aria-labelledby="layer3-judge-heading"
+      className="grid gap-2 rounded-md border border-violet-500/40 bg-violet-500/5 p-2.5"
+      data-layer3-judge={view.status}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 id="layer3-judge-heading" className="flex items-center gap-1.5 font-medium text-sm">
+          <ScaleIcon className="size-4 text-violet-600" aria-hidden="true" />
+          Layer 3 사후 AI 판정
+          <Badge variant="outline" className="font-normal">
+            참고용 · 정산과 별개
+          </Badge>
+        </h3>
+        {view.status === "available" && (
+          <span className="text-muted-foreground text-xs tabular-nums">
+            대상 {view.eligible} · 판정 {view.judged} · 상한 제외 {view.capped}
+            {view.budgetExceeded > 0 && ` · 시간 초과 미판정 ${view.budgetExceeded}`}
+          </span>
+        )}
+      </div>
+      {view.status === "available" ? (
+        <>
+          <ul className="grid grid-cols-3 gap-2" aria-label="Layer 3 판정별 개수">
+            {(["FAIL", "REVIEW", "PASS"] as const).map((verdict) => (
+              <li
+                key={verdict}
+                className="rounded-md border bg-background/60 px-2.5 py-1.5"
+                data-judge-verdict={verdict}
+              >
+                <span className={`font-mono text-xs ${AI_VERDICT_STYLES[verdict]}`}>{verdict}</span>
+                <p className="font-semibold text-xl tabular-nums">{view.verdicts[verdict]}</p>
+              </li>
+            ))}
+          </ul>
+          {Object.keys(view.tiers).length > 0 && (
+            <p className="text-muted-foreground text-xs">
+              보증 등급:{" "}
+              {Object.entries(view.tiers)
+                .map(([tier, count]) => `${TIER_LABELS[tier] ?? tier} ${count}`)
+                .join(" · ")}
+            </p>
+          )}
+          {view.items.length > 0 && (
+            <details className="text-xs">
+              <summary className="cursor-pointer text-muted-foreground">
+                항목별 Judge 판정 {view.items.length}건 보기
+              </summary>
+              <ul className="mt-1.5 grid max-h-64 gap-1 overflow-y-auto pr-1">
+                {view.items.map((item, index) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: item ids may repeat across checks.
+                  <li key={index} className="grid gap-0.5 rounded border bg-background/60 px-2 py-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className={`font-mono font-semibold ${AI_VERDICT_STYLES[item.verdict]}`}>
+                        {item.verdict}
+                      </span>
+                      <code>{item.itemId}</code>
+                      <span>{item.check}</span>
+                      {item.tier && <TierBadge tier={item.tier} />}
+                      {item.reasonCode && <span className="font-mono text-muted-foreground">{item.reasonCode}</span>}
+                    </span>
+                    {item.rationale && <span className="break-words text-muted-foreground">{item.rationale}</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </>
+      ) : (
+        <p className="text-muted-foreground text-xs">
+          {view.status === "unavailable"
+            ? `Judge가 실행되지 않았습니다 (${view.error || "JUDGE_UNAVAILABLE"}). 결정론적 결과는 그대로 유효합니다.`
+            : "Judge 산출물을 이 실행의 것으로 확인하지 못해 표시하지 않습니다."}
+        </p>
+      )}
+      <p className="text-muted-foreground text-xs">
+        실행 게시 후 별도로 돌린 LLM Judge의 의견입니다(judge/judge_assessment.json). 정산·종료 코드·위 판정 개수에
+        반영되지 않습니다.
+      </p>
+    </section>
   );
 }
 
@@ -123,14 +285,17 @@ function TokenUsage({ report }: { report: unknown }) {
   );
 }
 
-function TargetSummary({ report }: { report: unknown }) {
+function TargetSummary({ report, markdown, runId }: { report: unknown; markdown: string; runId?: string }) {
   const rows = React.useMemo(() => targetSummaryRows(report), [report]);
   const tiers = assuranceTally(report);
   const showTier = showsTierColumn(report, rows);
   const overview = reportOverview(report);
+  const aiTotal = React.useMemo(() => aiAssessmentTally(report).total, [report]);
   return (
     <div className="grid gap-4">
-      <VerdictTotals rows={rows} />
+      <VerdictTotals rows={rows} aiTotal={aiTotal} />
+      <AiAssessmentSummary report={report} />
+      <Layer3JudgeSummary runId={runId} markdown={markdown} />
       <section aria-labelledby="target-summary-heading" className="grid gap-2">
         <h3 id="target-summary-heading" className="font-medium text-sm">
           점검 대상별 결과 요약
@@ -495,7 +660,16 @@ function MarkdownView({ markdown }: { markdown: string }) {
  * One published report revision: the structured JSON and its Markdown, read from the same
  * revision. The report's own verdicts are shown as published; nothing here re-decides them.
  */
-export function PublishedReportView({ report, markdown }: { report: unknown; markdown: string }) {
+export function PublishedReportView({
+  report,
+  markdown,
+  runId,
+}: {
+  report: unknown;
+  markdown: string;
+  /** When given, the post-run Layer 3 judge counts are read from the job server for this run. */
+  runId?: string;
+}) {
   return (
     <Tabs defaultValue="summary" className="grid gap-3">
       <TabsList aria-label="게시 보고서 보기" className="flex-wrap">
@@ -506,7 +680,7 @@ export function PublishedReportView({ report, markdown }: { report: unknown; mar
         <TabsTrigger value="markdown">Markdown 보고서</TabsTrigger>
       </TabsList>
       <TabsContent value="summary">
-        <TargetSummary report={report} />
+        <TargetSummary report={report} markdown={markdown} runId={runId} />
       </TabsContent>
       <TabsContent value="checklist">
         <ChecklistMatrix report={report} />

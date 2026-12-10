@@ -483,7 +483,7 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                       <Badge variant="outline">{publication.outcomeLabel}</Badge>
                       <code className="text-xs">{String(publication.settlement.id)}</code>
                     </div>
-                    <PublishedReportView report={publication.report} markdown={publication.markdown} />
+                    <PublishedReportView report={publication.report} markdown={publication.markdown} runId={runId} />
                   </div>
                 )}
               </CardContent>

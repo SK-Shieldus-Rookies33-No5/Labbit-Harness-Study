@@ -1,10 +1,13 @@
 import {
+  aiAssessmentTally,
   assuranceTally,
   checklistMatrixView,
   classifyVerdict,
   contractView,
   findingViews,
   formatTokenCount,
+  layer3JudgeFromMarkdown,
+  layer3JudgeFromSummary,
   showsTierColumn,
   summaryCell,
   targetSummaryRows,
@@ -254,4 +257,142 @@ test("token usage keeps published counts as they are and reads anything else as 
     workers: { ...none, totalTokens: 7 },
     hasCache: false,
   });
+});
+
+test("AI assessments are tallied apart from the host-verified cards, once per record", () => {
+  // Fixture: "llm-fail" (FAIL, llm_assessed → OTHER) and "candidate" (REVIEW, LLM_VERDICT_NOT_ADMITTED).
+  assert.deepEqual(aiAssessmentTally(report), {
+    total: 2,
+    FAIL: 1,
+    PASS: 0,
+    REVIEW: 1,
+    llmAssessed: 1,
+    notAdmitted: 1,
+    unverifiedCandidates: 0,
+  });
+  // The deterministic cards are unchanged: a model FAIL never becomes a verified FAIL.
+  assert.deepEqual(verdictCounts(targetSummaryRows(report)), {
+    FAIL: 3,
+    AI_CANDIDATE: 1,
+    REVIEW: 2,
+    PASS: 2,
+    OTHER: 1,
+  });
+
+  const oracle = structuredClone(report);
+  const blocked = oracle.vulnerabilities.find((item) => item.vulnerability_id === "blocked");
+  blocked.finding.reason_code = "UNVERIFIED_CANDIDATE:ORACLE_NO_SIGNAL";
+  const llmPass = structuredClone(oracle.vulnerabilities.find((item) => item.vulnerability_id === "llm-fail"));
+  llmPass.vulnerability_id = "llm-pass";
+  llmPass.finding.verdict = "PASS";
+  oracle.vulnerabilities.push(llmPass);
+  assert.deepEqual(aiAssessmentTally(oracle), {
+    total: 4,
+    FAIL: 1,
+    PASS: 1,
+    REVIEW: 2,
+    llmAssessed: 2,
+    notAdmitted: 1,
+    unverifiedCandidates: 1,
+  });
+  // A code that only starts with the same letters is not an oracle candidate.
+  blocked.finding.reason_code = "UNVERIFIED_CANDIDATES";
+  assert.equal(aiAssessmentTally(oracle).unverifiedCandidates, 0);
+  assert.equal(aiAssessmentTally({}).total, 0);
+});
+
+// Rendered by base_harness.judge_post_run._section / _failure_section (run-plan appends it to report.md).
+const LAYER3_SECTION = `---
+
+## Layer 3 · LLM 근거 기반 사후 판정 (참고용)
+
+> 이 절은 \`run.sqlite3\` 게시가 끝난 뒤 별도로 실행한 Layer 3 LLM Judge의 사후 의견이며, 위 결정론적 보고서의 일부가 아니다.
+> Judge 결과의 보증 등급은 \`llm_assessed\` 또는 \`unassessed\`이고, 결정론적 정산(settlement)·종료 코드·\`confirmed_findings\`를 변경하지 않는다.
+
+- 원본: run run, revision \`0\`, snapshot_sha256 \`abababababababababababababababababababababababababababababababab\`
+- 산출물: \`judge/judge_assessment.json\`, \`judge/judge_assessment.md\`
+- 대상 항목 5건, 판정 3건, 상한 초과로 생략 2건, 시간 예산 초과로 미판정(\`JUDGE_BUDGET_EXCEEDED\`) 1건
+- Judge 판정: PASS 1, FAIL 1, REVIEW 1
+- 보증 등급: \`llm_assessed\` 2, \`unassessed\` 1
+
+| # | item | check | verdict | assurance_tier | reason_code | rationale |
+|---|---|---|---|---|---|---|
+| 1 | f1 | sql\\_injection | \`FAIL\` | \`llm_assessed\` | \`JUDGE_FAIL\` | x &lt;b&gt; |
+| 2 | f2 | xss | \`REVIEW\` | \`unassessed\` | \`JUDGE_BUDGET_EXCEEDED\` |  |
+| 3 | f3 | hdr | \`PASS\` | \`llm_assessed\` | \`JUDGE_PASS\` |  |
+`;
+
+const LAYER3_FAILURE = `---
+
+## Layer 3 · LLM 근거 기반 사후 판정 (참고용)
+
+- 원본: run run, revision \`0\`, snapshot_sha256 \`abababababababababababababababababababababababababababababababab\`
+- Judge 미실행: \`JUDGE_UNAVAILABLE\` (TimeoutError). Layer 3 판정은 없으며 위 결정론적 결과는 그대로 유효하다.
+`;
+
+test("the Layer 3 judge section of report.md is read back into summary counts", () => {
+  const view = layer3JudgeFromMarkdown(markdown + LAYER3_SECTION);
+  assert.equal(view.status, "available");
+  assert.equal(view.source, "markdown");
+  assert.deepEqual([view.eligible, view.judged, view.capped, view.budgetExceeded], [5, 3, 2, 1]);
+  assert.deepEqual(view.verdicts, { FAIL: 1, PASS: 1, REVIEW: 1 });
+  assert.deepEqual(view.tiers, { llm_assessed: 2, unassessed: 1 });
+  assert.deepEqual(
+    view.items.map((item) => [item.itemId, item.check, item.verdict, item.tier, item.reasonCode, item.rationale]),
+    [
+      ["f1", "sql_injection", "FAIL", "llm_assessed", "JUDGE_FAIL", "x <b>"],
+      ["f2", "xss", "REVIEW", "unassessed", "JUDGE_BUDGET_EXCEEDED", ""],
+      ["f3", "hdr", "PASS", "llm_assessed", "JUDGE_PASS", ""],
+    ],
+  );
+  const failed = layer3JudgeFromMarkdown(LAYER3_FAILURE);
+  assert.equal(failed.status, "unavailable");
+  assert.equal(failed.error, "TimeoutError");
+  // The published Markdown revision itself never carries the section.
+  assert.equal(layer3JudgeFromMarkdown(markdown), null);
+  assert.equal(layer3JudgeFromMarkdown(`${LAYER3_FAILURE.split("\n- ")[0]}\n`).status, "unreadable");
+});
+
+test("the judge-summary endpoint maps to the same view and ignores other runs", () => {
+  const body = {
+    schema: "judge-summary-1",
+    run_id: "run",
+    status: "available",
+    eligible_items: 5,
+    capped_items: 2,
+    judged_items: 3,
+    budget_exceeded: 1,
+    verdicts: { FAIL: 1, PASS: 1, REVIEW: 1 },
+    tiers: { llm_assessed: 2, unassessed: 1 },
+    items: [
+      {
+        item_id: "f1",
+        check: "sqli",
+        verdict: "FAIL",
+        assurance_tier: "llm_assessed",
+        reason_code: "J",
+        rationale: "r",
+      },
+      { item_id: "f2", check: "xss", verdict: "BOGUS", assurance_tier: "unassessed", reason_code: "", rationale: "" },
+    ],
+  };
+  const view = layer3JudgeFromSummary(body, "run");
+  assert.equal(view.source, "judge_summary");
+  assert.deepEqual([view.eligible, view.judged, view.capped, view.budgetExceeded], [5, 3, 2, 1]);
+  assert.deepEqual(view.verdicts, { FAIL: 1, PASS: 1, REVIEW: 1 });
+  assert.deepEqual(
+    view.items.map((item) => item.verdict),
+    ["FAIL", "REVIEW"],
+  );
+  assert.equal(layer3JudgeFromSummary(body, "another-run"), null);
+  assert.equal(layer3JudgeFromSummary({ ...body, status: "absent" }, "run"), null);
+  assert.equal(layer3JudgeFromSummary({ ...body, schema: "other" }, "run"), null);
+  assert.equal(layer3JudgeFromSummary({ ...body, status: "mismatch" }, "run").status, "unreadable");
+  const failed = layer3JudgeFromSummary({
+    schema: "judge-summary-1",
+    run_id: "run",
+    status: "unavailable",
+    error: "OSError",
+  });
+  assert.deepEqual([failed.status, failed.error], ["unavailable", "OSError"]);
 });

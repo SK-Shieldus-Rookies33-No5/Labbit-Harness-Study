@@ -133,7 +133,7 @@ function SelectedReport({ runId, path, revision }: { runId: string; path: string
           </>
         )}
       </dl>
-      <PublishedReportView report={result.report} markdown={result.markdown} />
+      <PublishedReportView report={result.report} markdown={result.markdown} runId={runId} />
     </div>
   );
 }

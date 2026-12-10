@@ -566,3 +566,187 @@ export function reportOverview(report: unknown): ReportOverview {
     potentialImpact: impactText(impact?.potential),
   };
 }
+
+/** Prefix of an oracle REVIEW that a model proposed and the host could not confirm. */
+export const UNVERIFIED_CANDIDATE_PREFIX = "UNVERIFIED_CANDIDATE";
+
+export function isUnverifiedCandidate(record: unknown): boolean {
+  const code = str(obj(obj(record)?.finding)?.reason_code);
+  return code === UNVERIFIED_CANDIDATE_PREFIX || code.startsWith(`${UNVERIFIED_CANDIDATE_PREFIX}:`);
+}
+
+/**
+ * Published records whose verdict a model produced and no host verifier confirmed: the
+ * `llm_assessed` tier, AI candidates (`LLM_VERDICT_NOT_ADMITTED`) and oracle
+ * `UNVERIFIED_CANDIDATE:*` REVIEWs. Display-only grouping across the summary classes: the
+ * deterministic FAIL/PASS cards keep counting only host-verified rows, and each record is
+ * counted here once, under the verdict it was published with.
+ */
+export interface AiAssessmentTally {
+  total: number;
+  FAIL: number;
+  PASS: number;
+  REVIEW: number;
+  llmAssessed: number;
+  notAdmitted: number;
+  unverifiedCandidates: number;
+}
+
+export function aiAssessmentTally(report: unknown): AiAssessmentTally {
+  const tally: AiAssessmentTally = {
+    total: 0,
+    FAIL: 0,
+    PASS: 0,
+    REVIEW: 0,
+    llmAssessed: 0,
+    notAdmitted: 0,
+    unverifiedCandidates: 0,
+  };
+  for (const record of list(obj(report)?.vulnerabilities)) {
+    const finding = obj(obj(record)?.finding);
+    if (!finding) continue;
+    const llm = assuranceTier(record) === "llm_assessed";
+    const candidate = isAiCandidate(record);
+    const unverified = isUnverifiedCandidate(record);
+    if (!llm && !candidate && !unverified) continue;
+    tally.total += 1;
+    if (llm) tally.llmAssessed += 1;
+    if (candidate) tally.notAdmitted += 1;
+    if (unverified) tally.unverifiedCandidates += 1;
+    const verdict = str(finding.verdict);
+    if (verdict === "FAIL" || verdict === "PASS" || verdict === "REVIEW") tally[verdict] += 1;
+  }
+  return tally;
+}
+
+export const LAYER3_HEADING = "## Layer 3 · LLM 근거 기반 사후 판정";
+
+export interface Layer3JudgeItem {
+  itemId: string;
+  check: string;
+  verdict: "FAIL" | "PASS" | "REVIEW";
+  tier: string;
+  reasonCode: string;
+  rationale: string;
+}
+
+/**
+ * The detached post-run Layer 3 judge: an LLM opinion published beside the closed archive
+ * (`judge/judge_assessment.json`), never part of the settlement. `unreadable` covers a judge
+ * document bound to another run or one that could not be parsed.
+ */
+export interface Layer3JudgeView {
+  status: "available" | "unavailable" | "unreadable";
+  source: "judge_summary" | "markdown";
+  eligible: number;
+  judged: number;
+  capped: number;
+  budgetExceeded: number;
+  verdicts: { FAIL: number; PASS: number; REVIEW: number };
+  tiers: Record<string, number>;
+  error: string;
+  items: Layer3JudgeItem[];
+}
+
+function emptyJudge(status: Layer3JudgeView["status"], source: Layer3JudgeView["source"]): Layer3JudgeView {
+  return {
+    status,
+    source,
+    eligible: 0,
+    judged: 0,
+    capped: 0,
+    budgetExceeded: 0,
+    verdicts: { FAIL: 0, PASS: 0, REVIEW: 0 },
+    tiers: {},
+    error: "",
+    items: [],
+  };
+}
+
+/** `GET /runs/<id>/judge-summary` (ui_node_trace.read_judge_summary); null when there is no judge. */
+export function layer3JudgeFromSummary(value: unknown, runId?: string): Layer3JudgeView | null {
+  const doc = obj(value);
+  if (doc?.schema !== "judge-summary-1") return null;
+  if (runId !== undefined && doc.run_id !== runId) return null;
+  if (doc.status === "absent") return null;
+  if (doc.status === "unavailable") return { ...emptyJudge("unavailable", "judge_summary"), error: str(doc.error) };
+  if (doc.status !== "available") return emptyJudge("unreadable", "judge_summary");
+  const verdicts = obj(doc.verdicts);
+  const tiers: Record<string, number> = {};
+  for (const [tier, count] of Object.entries(obj(doc.tiers) ?? {})) tiers[tier] = tokenCount(count);
+  return {
+    ...emptyJudge("available", "judge_summary"),
+    eligible: tokenCount(doc.eligible_items),
+    judged: tokenCount(doc.judged_items),
+    capped: tokenCount(doc.capped_items),
+    budgetExceeded: tokenCount(doc.budget_exceeded),
+    verdicts: {
+      FAIL: tokenCount(verdicts?.FAIL),
+      PASS: tokenCount(verdicts?.PASS),
+      REVIEW: tokenCount(verdicts?.REVIEW),
+    },
+    tiers,
+    items: list(doc.items).flatMap((value) => {
+      const item = obj(value);
+      if (!item) return [];
+      const verdict = item.verdict === "FAIL" || item.verdict === "PASS" ? item.verdict : "REVIEW";
+      return [
+        {
+          itemId: str(item.item_id),
+          check: str(item.check),
+          verdict,
+          tier: str(item.assurance_tier),
+          reasonCode: str(item.reason_code),
+          rationale: str(item.rationale),
+        },
+      ];
+    }),
+  };
+}
+
+function unescapeCell(text: string): string {
+  return text.replace(/\\(.)/gu, "$1").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
+}
+
+/**
+ * The same counts read back from the `## Layer 3` section run-plan appends to `report.md`
+ * (judge_post_run._section). Used when only that Markdown is at hand; null without the section.
+ */
+export function layer3JudgeFromMarkdown(markdown: string): Layer3JudgeView | null {
+  const start = markdown.indexOf(LAYER3_HEADING);
+  if (start < 0) return null;
+  const section = markdown.slice(start);
+  const failed = /- Judge 미실행: `?JUDGE_UNAVAILABLE`? \(([^)]*)\)/u.exec(section);
+  if (failed) return { ...emptyJudge("unavailable", "markdown"), error: failed[1] };
+  const scope =
+    /- 대상 항목 (\d+)건, 판정 (\d+)건, 상한 초과로 생략 (\d+)건(?:, 시간 예산 초과로 미판정\(`JUDGE_BUDGET_EXCEEDED`\) (\d+)건)?/u.exec(
+      section,
+    );
+  const verdicts = /- Judge 판정: PASS (\d+), FAIL (\d+), REVIEW (\d+)/u.exec(section);
+  if (!scope || !verdicts) return emptyJudge("unreadable", "markdown");
+  const tiers: Record<string, number> = {};
+  const tierLine = /- 보증 등급: ([^\n]*)/u.exec(section)?.[1] ?? "";
+  for (const match of tierLine.matchAll(/`?([A-Za-z0-9_]+)`? (\d+)/gu)) tiers[match[1]] = Number(match[2]);
+  // Table rows: | # | item | check | `verdict` | `tier` | `reason_code` | rationale |
+  const items: Layer3JudgeItem[] = [];
+  const rowPattern = /^\| \d+ \| (.*) \| (.*) \| `(FAIL|PASS|REVIEW)` \| `?([^|`]*)`? \| `?([^|`]*)`? \| (.*?) ?\|$/u;
+  for (const line of section.split("\n")) {
+    const row = rowPattern.exec(line);
+    if (row) {
+      const verdict = row[3] as Layer3JudgeItem["verdict"];
+      // judge_post_run._text escapes Markdown punctuation and HTML; undo both for display.
+      const [itemId, check, rationale] = [row[1], row[2], row[6]].map(unescapeCell);
+      items.push({ itemId, check, verdict, tier: row[4], reasonCode: row[5], rationale });
+    }
+  }
+  return {
+    ...emptyJudge("available", "markdown"),
+    items,
+    eligible: Number(scope[1]),
+    judged: Number(scope[2]),
+    capped: Number(scope[3]),
+    budgetExceeded: Number(scope[4] ?? 0),
+    verdicts: { PASS: Number(verdicts[1]), FAIL: Number(verdicts[2]), REVIEW: Number(verdicts[3]) },
+    tiers,
+  };
+}
