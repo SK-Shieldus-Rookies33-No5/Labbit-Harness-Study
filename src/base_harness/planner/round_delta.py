@@ -97,6 +97,27 @@ def apply_state_delta(old: Mapping[str, Any], changes: Sequence[Mapping[str, Any
     return state
 
 
+def removed_fields(old: Any, new: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Key paths of the object fields `old` has and `new` lacks, at any depth.
+
+    Lists are compared item by item at the same position, so a field of a list item that
+    moved may be reported although it still exists; the caller treats a report as a reason
+    to send the whole state, where a false report costs nothing but size.
+    """
+    found: list[tuple[str, ...]] = []
+    if isinstance(old, dict):
+        fields = new if isinstance(new, dict) else {}
+        for key, value in old.items():
+            if key not in fields:
+                found.append((*path, key))
+            found.extend(removed_fields(value, fields.get(key), (*path, key)))
+    elif isinstance(old, list):
+        items = new if isinstance(new, list) else []
+        for index, value in enumerate(old):
+            found.extend(removed_fields(value, items[index] if index < len(items) else None, path))
+    return found
+
+
 def _resolve(state: Any, path: Sequence[Any]) -> Any:
     for segment in path:
         if isinstance(segment, str) and isinstance(state, dict) and segment in state:

@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-10 19:50 KST (UTC+09:00)
+수정 일시: 2026-12-10 20:12 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -542,17 +542,27 @@ as before, with no `prompt_cache_key`.
   model returned, and one user message `{"planner_state_update": {round_index,
   previous_round_index, how_to_read, changes}}`. `changes` comes from
   `planner/round_delta.state_delta(previous payload, this payload)`; `how_to_read` is
-  `prompts/planner/round_update.md`. Every request of that planner carries
-  `prompt_cache_key="planner-<random>"`, which is what lets the CLI client find the session
-  from another thread.
+  `prompts/planner/round_update.md`. Every request of a run carries
+  that run's own `prompt_cache_key="planner-<random>"`, which is what lets the CLI client find
+  the session from another thread. The key is created per run, never per planner: two runs
+  that share a `Planner` (and a client) keep separate conversations and never resume or
+  delete each other's sessions. A planner keeps the conversations of its 8 most recently
+  planned runs (`MAX_RUNS`).
 - **What the model has read equals what the host validates.** A change list is sent only after
   `apply_state_delta` rebuilt the new payload from the old one exactly. Records with an
   identity field (`id`, `*_id`, or another unique short field such as `round_index`) are
   addressed by it; lists without one change by appended items or by `splice` positions.
   Decision parsing, validation, salvage and the ID checks still read the whole payload of the
   round, never the update.
-- **When the round is a snapshot again.** No accepted previous round; a different run or system
-  prompt; 8 rounds already extended the same snapshot (`MAX_DELTA_ROUNDS`); a change list
+- **When the round is a snapshot again.** No accepted previous round of this run; a different
+  system prompt; a round that is not the one right after the accepted round; the engine's
+  record of the previous decision (`state.decisions[-1]`: action, summary, intent IDs) differs
+  from the decision the planner returned, or there is none (the engine records the effective
+  decision, so a budget fit or a lineage admission that dropped intents, a discarded decision
+  and a round asked again all end here); the client no longer keeps the run's session
+  (`protocols.model_holds_session`: the CLI compacted it, a call on it failed, or newer
+  sessions replaced it); the new state lacks a field whose name contains `guidance` that the
+  previous state had; 8 rounds already extended the same snapshot (`MAX_DELTA_ROUNDS`); a change list
   longer than half the state; a continued conversation over 60% of the input budget
   (`SESSION_BUDGET_SHARE`); the previous round's snapshot was compacted to fit; any request of
   the previous round was a compacted projection; the previous round used the minimal-context
@@ -566,10 +576,22 @@ as before, with no `prompt_cache_key`.
   `reproject_initial_user` therefore only ever see the two-message form. A rebase after a
   context-limit error does not spend one of the round's reactive compactions. The
   minimal-context retry rebases first, so it replaces this round's state message.
-- **What the CLI client does with it.** Nothing in `claude_cli.py` changed except the declared
-  capability. A matching call resumes; a call that does not extend the kept session (the
-  truncation nudge, a rebase, a lost transcript) sends the conversation as the planner holds
-  it in a new session and deletes the stale one. The exchange log records each request as it
+- **Guidance that is taken back.** The update text (`round_update.md`) says that a field
+  applies only while it is part of the state. The host does not rely on that for
+  instructions: when a `*guidance*` field of the previous state is absent from the new one
+  (at any depth), the round is a snapshot, so the revoked text is in nothing the model is
+  sent. A guidance field whose text changed is sent as a `set` with the new text.
+- **What the CLI client does with it.** A matching call resumes; a call that does not extend
+  the kept session (the truncation nudge, a lost transcript) sends the conversation as the
+  planner holds it in a new session and deletes the stale one. A kept session always holds
+  exactly what was sent and answered: when the CLI's event stream of a call contains a
+  `compact_boundary` event, the reply is used but the session is dropped and its transcript
+  deleted (`holds_session` is then False, and the next round is a snapshot). Whenever a run
+  starts again from a snapshot, at round start or by a rebase inside a round, the planner
+  calls `release_sessions(prompt_cache_key)`, which deletes the transcripts of the
+  conversation it replaces; `_take_session` alone cannot, because the new first message
+  differs. A call of an abandoned round that is still running keeps its own session until
+  the run's next snapshot or the client's 32-session limit. The exchange log records each request as it
   was sent, so a resumed round's `request_body` holds only the update.
 - **Expected effect.** Replaying the 45 recorded round states of the run above through
   `state_delta` (every change list rebuilt the next state): later updates are 6-12% of the
@@ -580,7 +602,19 @@ as before, with no `prompt_cache_key`.
   (`tests/test_planner_round_session.py`, `tests/test_planner_round_delta.py`). The cache hit
   rate a real provider reports, and how well a real model plans from update turns, have not
   been measured. A round with `planner_tools` is not continued: its tool list and reply mode
-  change within the round, and each change starts a new CLI session.
+  change within the round, and each change starts a new CLI session. Whether the CLI prints
+  `compact_boundary` in `-p --output-format stream-json` output exactly as the test stream
+  does was taken from the event's documented shape, not from a real compaction.
+- **Independent review.** Astra 6.2 (`high`) reviewed `5d84591..fc6d01e` (implementation) and
+  blocked on four findings; all four are addressed in the following commit, which has not
+  been reviewed again.
+
+  | Finding | Change |
+  |---|---|
+  | A CLI `compact_boundary` left the planner extending a compacted session | The client drops such a session; the planner asks `holds_session` before it continues |
+  | One `prompt_cache_key` per planner let two runs share a client scope | Conversation and key are per run |
+  | `round_update.md` said earlier guidance still applies after its field was removed | Text corrected; a removed guidance field forces a snapshot |
+  | The conversation advanced on a decision the engine might not record as made; a routine rebase left the old transcript | Continued only when the engine's record matches; superseded sessions are released |
 
 ## Backend extensions added after d3ea043 (2026-11-17)
 

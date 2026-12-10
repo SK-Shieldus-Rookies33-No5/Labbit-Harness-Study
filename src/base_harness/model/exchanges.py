@@ -24,8 +24,10 @@ from base_harness.protocols import (
     ModelClient,
     accepted_model_kwargs,
     complete_model,
+    model_holds_session,
     model_resumes_sessions,
     model_supports_tool_choice_none,
+    release_model_sessions,
 )
 from base_harness.types import Message, ModelResponse, to_jsonable
 
@@ -602,6 +604,12 @@ class _AuditedModel:
     @property
     def resumes_sessions(self) -> bool:
         return model_resumes_sessions(self._model)
+
+    def holds_session(self, prompt_cache_key: str) -> bool:
+        return model_holds_session(self._model, prompt_cache_key)
+
+    def release_sessions(self, prompt_cache_key: str) -> None:
+        release_model_sessions(self._model, prompt_cache_key)
 
     def estimate_payload_bytes(
         self,

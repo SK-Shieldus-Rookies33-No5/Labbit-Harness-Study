@@ -1,6 +1,6 @@
-This message continues the same planning conversation for the next round. Your earlier decisions in this conversation were already handled by the harness, and their results are part of this update. The system instructions and every guidance field of the earlier state still apply.
+This message continues the same planning conversation for the next round. Your earlier decisions in this conversation were already handled by the harness, and their results are part of this update. The system instructions still apply.
 
-`changes` lists, in order, everything that changed in the planner state since the state you last had (`previous_round_index`). Apply the changes to that state to get the state of round `round_index`. Every field that no change names is unchanged.
+`changes` lists, in order, everything that changed in the planner state since the state you last had (`previous_round_index`). Apply the changes to that state to get the state of round `round_index`. Every field that no change names is unchanged. A field applies only while it is part of the state, and that includes every guidance field: one that a change removes no longer applies, and one that a change sets applies only in its new form.
 - `set`: the value at `path` is now `value`.
 - `remove`: the field or list item at `path` is no longer part of the state.
 - `append`: `items` were added, in order, at the end of the list at `path`.

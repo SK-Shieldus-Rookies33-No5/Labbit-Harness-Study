@@ -50,6 +50,7 @@ from base_harness.planner.ledger_folding import FOLDED_SUMMARY_KEY
 from base_harness.planner.round_delta import apply_state_delta, same_json
 from base_harness.planner.round_session import (
     MAX_DELTA_ROUNDS,
+    MAX_RUNS,
     SESSION_BUDGET_SHARE,
     PlannerRoundSession,
 )
@@ -162,9 +163,10 @@ class ResumingModel(PlainModel):
     resumes_sessions = True
 
 
-def run_rounds(planner: Planner, rounds: int, spec: ObjectiveSpec | None = None, **kwargs):
-    """Decide `rounds` consecutive rounds, feeding each decision into the next state."""
-    state = ExplorationState(run_id="run-1")
+def run_rounds(planner: Planner, rounds: int, spec: ObjectiveSpec | None = None, *,
+               run_id: str = "run-1", **kwargs):
+    """Decide `rounds` consecutive rounds, recording each decision as the engine would."""
+    state = ExplorationState(run_id=run_id)
     decisions = []
     for _ in range(rounds):
         decision = planner.decide(spec or _spec(), state, **kwargs)
@@ -232,12 +234,61 @@ def test_each_round_extends_the_previous_one_with_only_what_changed(snapshots):
     assert update["how_to_read"] == load_prompt("planner/round_update.md")
     whole = len(json.dumps(snapshots[2], ensure_ascii=False))
     assert len(third.messages[-1].content) < whole / 2
-    # One planner, one scope for the client's sessions; another planner never shares it.
+    # One run, one scope for the client's sessions; another planner never shares it.
     (key,) = {call.key for call in model.calls}
     assert validate_prompt_cache_key(key) == key
     other = ResumingModel([go(1)])
     run_rounds(Planner(other, ToolRegistry()), 1)
     assert other.calls[0].key != key
+
+
+def test_two_runs_on_one_planner_keep_separate_conversations_and_scopes(snapshots):
+    model = ResumingModel([go(1), go(1), go(2), go(2), go(3), go(3)])
+    planner = Planner(model, ToolRegistry())
+    states = {run: ExplorationState(run_id=run) for run in ("run-a", "run-b")}
+    specs = {run: ObjectiveSpec(f"{OBJECTIVE} Objective of {run}.") for run in states}
+    for _ in range(3):  # the two runs take turns, as two engines sharing the planner would
+        for run, state in states.items():
+            decision = planner.decide(specs[run], state)
+            states[run] = replace(
+                state, round_index=state.round_index + 1,
+                decisions=(*state.decisions, decision),
+            )
+    calls = {"run-a": model.calls[0::2], "run-b": model.calls[1::2]}
+    keys = {run: {call.key for call in seen} for run, seen in calls.items()}
+    assert all(len(key) == 1 for key in keys.values())
+    assert keys["run-a"] != keys["run-b"]  # never one client scope for two runs
+    for run, (first, second, third) in calls.items():
+        # Neither run's rounds reset or enter the other's conversation.
+        other = "run-b" if run == "run-a" else "run-a"
+        assert len(first.messages) == 2 and f"Objective of {run}." in first.messages[1].content
+        assert second.messages[:-1] == [*first.messages, go(1).message]
+        assert third.messages[:-1] == [*second.messages, go(2).message]
+        assert all(f"Objective of {other}." not in m.content for m in third.messages[1:])
+    for call, state in zip(model.calls, snapshots, strict=True):
+        assert same_json(read_state(call.messages), state)
+
+
+@pytest.mark.parametrize("recorded", ["fewer intents", "another summary", "nothing"])
+def test_a_decision_the_engine_did_not_record_as_made_is_not_extended(snapshots, recorded):
+    model = ResumingModel([go(1), go(2), go(3)])
+    planner = Planner(model, ToolRegistry())
+    (first,) = run_rounds(planner, 1)
+    # What the engine kept of round 1: a budget fit dropped its intent, the decision was
+    # replaced, or (round asked again without a record) nothing at all.
+    kept = {
+        "fewer intents": (replace(first, intents=()),),
+        "another summary": (replace(first, summary="changed by the host"),),
+        "nothing": (),
+    }[recorded]
+    state = ExplorationState(run_id="run-1", round_index=1, decisions=kept)
+    second = planner.decide(_spec(), state)
+    assert len(model.calls[1].messages) == 2  # the whole state, not round 1's own decision text
+    assert json.loads(model.calls[1].messages[1].content) == snapshots[1]
+    assert go(1).message not in model.calls[1].messages
+    # Recorded as made, the following round extends that whole state.
+    planner.decide(_spec(), replace(state, round_index=2, decisions=(*kept, second)))
+    assert model.calls[2].messages[:-1] == [*model.calls[1].messages, go(2).message]
 
 
 def test_a_rejected_decision_and_its_correction_stay_in_the_conversation(snapshots):
@@ -387,18 +438,36 @@ def _payload(round_index: int, **extra: Any) -> dict[str, Any]:
 
 
 def _start(session: PlannerRoundSession, round_index: int, *, payload=None, system=SYSTEM,
-           run_id="run-1", fits=lambda _messages, _share: True, compacted=False):
+           run_id="run-1", fits=lambda _messages, _share: True, compacted=False,
+           recorded=None):
     payload = payload if payload is not None else _payload(round_index)
     content = "{}" if compacted else json.dumps(payload, ensure_ascii=False)
-    turn = session.open()
-    turn.start([system, Message("user", content)], payload, run_id=run_id,
-               round_index=round_index, resumable=True, fits=fits)
+    turn = session.open(run_id)
+    turn.start([system, Message("user", content)], payload, round_index=round_index,
+               resumable=True, fits=fits, recorded=recorded)
     return turn
 
 
-def _finish(turn, text: str = "decision", *, sent_as_written: bool = True) -> None:
-    turn.accept(text, sent_as_written=sent_as_written)
+def _finish(turn, text: str = "decision", *, sent_as_written: bool = True,
+            decision=None) -> None:
+    turn.accept(text, sent_as_written=sent_as_written, decision=decision)
     turn.close()
+
+
+class SessionClient:
+    """What a session-resuming client tells the planner, and what it was asked to release."""
+
+    resumes_sessions = True
+
+    def __init__(self) -> None:
+        self.held = True
+        self.released: list[str] = []
+
+    def holds_session(self, key: str) -> bool:
+        return self.held
+
+    def release_sessions(self, key: str) -> None:
+        self.released.append(key)
 
 
 def _session(**kwargs: Any) -> PlannerRoundSession:
@@ -422,18 +491,99 @@ def test_the_number_of_rounds_on_one_whole_state_is_bounded():
         {"system": Message("system", "another prompt")},
         {"run_id": "run-2"},
         {"round_index": 1},
+        {"round_index": 3},
+        {"recorded": "what the engine kept instead"},
         {"fits": lambda _messages, _share: False},
         {"compacted": True},
         {"payload": {"round_index": 2, "objective": "x" * 400, "ledger": "replaced"}},
     ],
-    ids=["system prompt", "run", "round not later", "budget", "compacted state", "large change"],
+    ids=["system prompt", "run", "round not later", "round skipped", "decision not recorded",
+         "budget", "compacted state", "large change"],
 )
 def test_a_round_that_cannot_extend_the_previous_one_sends_its_whole_state(change):
     session = _session()
-    _finish(_start(session, 1))
-    turn = _start(session, **{"round_index": 2, **change})
+    _finish(_start(session, 1), decision="the decision as returned")
+    turn = _start(session, **{"round_index": 2, "recorded": "the decision as returned",
+                              **change})
     assert not turn.continued and len(turn.messages) == 2
-    assert turn.prompt_cache_key == session.cache_key  # still this planner's sessions
+    run_id = change.get("run_id", "run-1")
+    assert turn.prompt_cache_key == session.cache_key(run_id)  # the run's own scope
+    assert (run_id == "run-1") == (turn.prompt_cache_key == session.cache_key("run-1"))
+
+
+def test_the_engine_record_of_the_previous_decision_lets_the_round_continue():
+    session = _session()
+    _finish(_start(session, 1), decision=("continue", "round 1", ("i1",)))
+    assert _start(session, 2, recorded=("continue", "round 1", ("i1",))).continued
+
+
+GUIDED = {"xss_guidance": "Probe every reflected parameter.", "nested": {"login_guidance": "x"}}
+
+
+@pytest.mark.parametrize(
+    ("after", "continued"),
+    [
+        ({"nested": {"login_guidance": "x"}}, False),
+        ({"xss_guidance": "Probe every reflected parameter.", "nested": {}}, False),
+        ({"xss_guidance": "Probe every reflected parameter."}, False),
+        ({**GUIDED, "xss_guidance": "Probe stored parameters only."}, True),
+        (GUIDED, True),
+    ],
+    ids=["removed", "nested removed", "parent removed", "replaced", "kept"],
+)
+def test_a_removed_guidance_field_is_never_carried_by_the_conversation(after, continued):
+    session = _session()
+    _finish(_start(session, 1, payload=_payload(1, **GUIDED)))
+    turn = _start(session, 2, payload=_payload(2, **after))
+    assert turn.continued is continued
+    if not continued:
+        # The whole state of this round: the revoked text is in nothing the model is sent.
+        (system, state) = turn.messages
+        assert system == SYSTEM and json.loads(state.content) == _payload(2, **after)
+    else:
+        assert same_json(read_state(turn.messages), _payload(2, **after))
+        update = json.loads(turn.messages[-1].content)[UPDATE]
+        named = [change for change in update["changes"] if "xss_guidance" in change["path"]]
+        assert named == ([] if after == GUIDED else [
+            {"op": "set", "path": ["xss_guidance"], "value": "Probe stored parameters only."}])
+
+
+def test_the_update_prompt_says_a_removed_field_no_longer_applies():
+    text = load_prompt("planner/round_update.md")
+    assert "one that a change removes no longer applies" in text
+    assert "includes every guidance field" in text
+    assert "guidance field of the earlier state still appl" not in text
+
+
+def test_a_session_the_client_no_longer_keeps_is_not_extended_and_rebases_release():
+    client = SessionClient()
+    session = PlannerRoundSession(client)
+    first = _start(session, 1)
+    key = session.cache_key("run-1")
+    assert client.released == [key]  # a whole state supersedes whatever the run had
+    _finish(first)
+    second = _start(session, 2)
+    assert second.continued and client.released == [key]
+    assert second.rebase() and client.released == [key, key]  # rebase inside the round
+    _finish(second)
+    client.held = False  # compacted by the CLI, lost, or replaced by newer sessions
+    third = _start(session, 3)
+    assert not third.continued and client.released == [key, key, key]
+    _finish(third)
+    client.held = True
+    assert _start(session, 4).continued
+
+
+def test_the_oldest_run_is_dropped_and_its_sessions_released():
+    client = SessionClient()
+    session = PlannerRoundSession(client)
+    _finish(_start(session, 1, run_id="run-0"))
+    first_key = session.cache_key("run-0")
+    for number in range(1, MAX_RUNS + 1):
+        _finish(_start(session, 1, run_id=f"run-{number}"))
+    assert session.cache_key("run-0") is None and client.released.count(first_key) == 2
+    again = _start(session, 2, run_id="run-0")
+    assert not again.continued and again.prompt_cache_key not in (None, first_key)
 
 
 def test_the_budget_check_sees_the_continued_messages_and_the_session_share():
@@ -495,8 +645,8 @@ def test_a_round_abandoned_at_its_deadline_cannot_be_extended_or_accepted_later(
 def test_a_model_without_resume_gets_an_inert_turn():
     session = PlannerRoundSession(ScriptedClient([]))
     snapshot = [SYSTEM, Message("user", json.dumps(_payload(1)))]
-    turn = session.open()
-    assert turn.start(snapshot, _payload(1), run_id="r", round_index=1, resumable=True,
+    turn = session.open("r")
+    assert turn.start(snapshot, _payload(1), round_index=1, resumable=True,
                       fits=lambda _m, _s: True) is snapshot
     _finish(turn)
     assert turn.prompt_cache_key is None and not _start(session, 2).continued
@@ -731,4 +881,98 @@ def test_cli_context_limit_and_a_lost_session_both_recover_without_stale_state(c
         snapshots[3],
     )
     assert cli.transcripts == [session_c]
+    client.close()
+
+
+def compacted_reply(response: ModelResponse) -> dict[str, Any]:
+    """The CLI's event stream of a call during which it compacted the session."""
+    events = [
+        {"type": "system", "subtype": "init"},
+        {"type": "system", "subtype": "compact_boundary",
+         "compact_metadata": {"trigger": "auto", "pre_tokens": 181234}},
+        text_result(response.message.content),
+    ]
+    return {"stdout": "\n".join(json.dumps(event) for event in events)}
+
+
+def test_a_session_the_cli_compacted_is_dropped_and_the_next_round_sends_the_whole_state(
+    cli, snapshots
+):
+    cli.script(reply(go(1)), compacted_reply(go(2)), reply(go(3)), reply(go(4)))
+    client = cli.client()
+    decisions = run_rounds(Planner(client, ToolRegistry()), 4)
+    first, compacted, whole, following = cli.invocations
+
+    assert decisions[1].summary == "round 2"  # the reply of the compacted call is still used
+    session_a = session_arg(first["argv"])[1]
+    assert session_arg(compacted["argv"]) == ("--resume", session_a)
+    # The CLI's transcript no longer holds rounds 1-2 as sent: round 3 is not an update on it.
+    flag, session_b = session_arg(whole["argv"])
+    assert flag == "--session-id" and session_b != session_a
+    (line,) = cli_state(whole)
+    assert json.loads(line["content"]) == snapshots[2]
+    assert UPDATE not in whole["stdin"]
+    assert cli.transcripts == [session_b]
+    # Without a compaction the next round is an update on the new session again.
+    assert session_arg(following["argv"]) == ("--resume", session_b)
+    (line,) = cli_state(following)
+    assert same_json(
+        apply_state_delta(snapshots[2], json.loads(line["content"])[UPDATE]["changes"]),
+        snapshots[3],
+    )
+    client.close()
+
+
+def test_a_routine_rebase_deletes_the_transcripts_of_the_conversation_it_replaces(
+    cli, tmp_path, snapshots
+):
+    cli.script(*(reply(go(n)) for n in range(1, 6)))
+    raw = cli.client(capture_transport=True)
+    planner = Planner(ExchangeCapture.bind(raw, ExchangeCapture(tmp_path / "run")), ToolRegistry())
+    planner._round_session.max_delta_rounds = 1  # the 8-round limit, reached after one update
+    kept = []
+    state = ExplorationState(run_id="run-1")
+    for _ in range(5):
+        decision = planner.decide(_spec(), state)
+        state = replace(state, round_index=state.round_index + 1,
+                        decisions=(*state.decisions, decision))
+        kept.append(cli.transcripts)
+
+    sessions = [session_arg(seen["argv"]) for seen in cli.invocations]
+    (a, b, c) = (sessions[0][1], sessions[2][1], sessions[4][1])
+    assert sessions == [("--session-id", a), ("--resume", a), ("--session-id", b),
+                        ("--resume", b), ("--session-id", c)]
+    assert len({a, b, c}) == 3
+    for index in (2, 4):  # each rebase is the whole state of its round
+        (line,) = cli_state(cli.invocations[index])
+        assert json.loads(line["content"]) == snapshots[index]
+    # Never more than the one transcript the run can still resume.
+    assert kept == [[a], [a], [b], [b], [c]]
+    raw.close()
+    assert cli.transcripts == []
+
+
+def test_two_runs_on_one_planner_and_client_never_share_or_delete_a_cli_session(cli, snapshots):
+    cli.script(*(reply(go(n)) for n in (1, 1, 2, 2, 3, 3)))
+    client = cli.client()
+    planner = Planner(client, ToolRegistry())
+    # The same objective: both runs' first messages are byte-identical, which is what made
+    # one run's whole state delete the other's session when they shared a scope.
+    states = {run: ExplorationState(run_id=run) for run in ("run-a", "run-b")}
+    for _ in range(3):
+        for run, state in states.items():
+            decision = planner.decide(_spec(), state)
+            states[run] = replace(state, round_index=state.round_index + 1,
+                                  decisions=(*state.decisions, decision))
+    sessions = [session_arg(seen["argv"]) for seen in cli.invocations]
+    (flag_a, a), (flag_b, b) = sessions[:2]
+    assert (flag_a, flag_b) == ("--session-id", "--session-id") and a != b
+    assert sessions[2:] == [("--resume", a), ("--resume", b)] * 2
+    for seen in cli.invocations[2:]:
+        (line,) = cli_state(seen)  # each later round is the update alone
+        assert UPDATE in line["content"]
+    assert cli.transcripts == sorted([a, b])
+    keys = {run: planner._round_session.cache_key(run) for run in states}
+    assert keys["run-a"] != keys["run-b"]
+    assert all(validate_prompt_cache_key(key) == key for key in keys.values())
     client.close()

@@ -1008,6 +1008,72 @@ def test_close_keeps_workdir_alive_until_active_run_exits(cli: FakeCli) -> None:
     assert not Path(cwd).exists()  # removed as soon as the active run exits
 
 
+def _event_stream(*events: dict) -> dict:
+    return {"stdout": "\n".join(json.dumps(event) for event in events)}
+
+
+COMPACT_BOUNDARY = {
+    "type": "system", "subtype": "compact_boundary",
+    "compact_metadata": {"trigger": "auto", "pre_tokens": 181234},
+}
+
+
+@pytest.mark.parametrize("compacted", [True, False], ids=["compact_boundary", "no boundary"])
+def test_a_session_the_cli_compacted_is_never_resumed(cli: FakeCli, compacted: bool) -> None:
+    events = [{"type": "system", "subtype": "init"}, text_result("first reply")]
+    if compacted:
+        events.insert(1, COMPACT_BOUNDARY)
+    cli.script(_event_stream(*events), {"result": text_result("second reply")})
+    client = cli.client()
+    history = [Message("system", "You plan."), Message("user", "state of round 1")]
+    reply = client.complete(history, [], prompt_cache_key="planner-run-1")
+    assert reply.message.content == "first reply"  # the reply itself is used either way
+    assert client.holds_session("planner-run-1") is not compacted
+    assert len(cli.transcripts) == (0 if compacted else 1)
+
+    extended = [*history, reply.message, Message("user", "update for round 2")]
+    client.complete(extended, [], prompt_cache_key="planner-run-1")
+    first, second = cli.invocations
+    flag, session_id = session_arg(second["argv"])
+    if compacted:
+        # A new session that is sent the whole conversation, not a turn on the summary.
+        assert flag == "--session-id" and session_id != session_arg(first["argv"])[1]
+        assert [line["content"] for line in conversation(second["stdin"])] == [
+            "state of round 1", "first reply", "update for round 2"]
+    else:
+        assert (flag, session_id) == ("--resume", session_arg(first["argv"])[1])
+        assert [line["content"] for line in conversation(second["stdin"])] == [
+            "update for round 2"]
+    assert client.holds_session("planner-run-1") and cli.transcripts == [session_id]
+    client.close()
+
+
+def test_release_sessions_deletes_only_the_sessions_of_its_prompt_cache_key(cli: FakeCli) -> None:
+    cli.script({"result": text_result("ok")})
+    client = cli.client()
+    history = [Message("system", "You plan."), Message("user", "same first message")]
+    for key in ("planner-run-a", "planner-run-b"):
+        client.complete(history, [], prompt_cache_key=key)
+    client.complete(history, [])  # a caller without a key: scoped to this thread
+    by_key = [session_arg(seen["argv"])[1] for seen in cli.invocations]
+    assert cli.transcripts == sorted(by_key)
+
+    client.release_sessions("planner-run-a")
+    assert cli.transcripts == sorted(by_key[1:])
+    assert not client.holds_session("planner-run-a") and client.holds_session("planner-run-b")
+    client.release_sessions("planner-run-a")  # nothing left: no error, nothing else deleted
+    assert cli.transcripts == sorted(by_key[1:])
+    # The released conversation continues in a new session with everything sent again.
+    client.complete(
+        [*history, Message("assistant", "ok"), Message("user", "next")], [],
+        prompt_cache_key="planner-run-a",
+    )
+    flag, _session = session_arg(cli.invocations[-1]["argv"])
+    assert flag == "--session-id" and len(conversation(cli.invocations[-1]["stdin"])) == 3
+    client.close()
+
+
+
 def test_transcripts_are_deleted_on_failure_eviction_and_close(
     cli: FakeCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:

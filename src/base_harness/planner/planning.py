@@ -181,6 +181,20 @@ _RETRY_NEW_IDS = {
 }
 
 
+def _recorded_decision(decision: PlannerDecision) -> tuple[str, str, tuple[str, ...]]:
+    """What a decision returned to the engine and the engine's record of it must share.
+
+    The engine records the effective decision: it may drop or change intents (budget fit,
+    lineage admission, no time left) or not record the round at all. The cross-round
+    conversation keeps the model's own decision text, so it is extended only when this is
+    equal for both (`round_session.RoundTurn.start`).
+    """
+    return (
+        str(getattr(decision.action, "value", decision.action)), decision.summary,
+        tuple(item.id for item in decision.intents),
+    )
+
+
 def lineage_unavailable(fault: SnapshotFault) -> PlannerError:
     """The public form of a whole-round lineage fault (RFC v6 section 4.1)."""
     return PlannerError(f"intent lineage context unavailable: {fault.value}")
@@ -942,7 +956,7 @@ class Planner:
         any point is a whole-round failure: `PlannerError("intent lineage context unavailable:
         <fault>")`, never retried or salvaged.
         """
-        turn = self._round_session.open()
+        turn = self._round_session.open(getattr(state, "run_id", None) or run_id or "plan")
         try:
             return self._decide(
                 spec, state, remaining_intents=remaining_intents,
@@ -1028,9 +1042,12 @@ class Planner:
         # For a model that resumes sessions this may be the previous round's conversation plus
         # one state update instead of the two messages built above (see round_session).
         messages = turn.start(
-            messages, original_payload, run_id=normalized_state.run_id,
-            round_index=round_index,
+            messages, original_payload, round_index=round_index,
             resumable=not normalized_spec.constraints.planner_tools,
+            recorded=(
+                _recorded_decision(normalized_state.decisions[-1])
+                if normalized_state.decisions else None
+            ),
             fits=lambda candidate, share: input_budget is None or (
                 estimate_client_input_tokens(self._model, candidate, []) <= input_budget * share
             ),
@@ -2097,7 +2114,10 @@ class Planner:
                     decision_outcome(self._model, "valid", "accepted")
                 else:
                     decision_outcome(self._model, "valid", "validated", pending=decision)
-                turn.accept(content, sent_as_written=not context_recovery.projected)
+                turn.accept(
+                    content, sent_as_written=not context_recovery.projected,
+                    decision=_recorded_decision(decision),
+                )
                 return decision
         raise PlannerError("planner step budget exhausted before a valid decision")
 

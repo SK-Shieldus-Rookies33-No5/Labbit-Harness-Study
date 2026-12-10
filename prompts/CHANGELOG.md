@@ -1,7 +1,7 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-10 19:50 KST (UTC+09:00)
+수정 일시: 2026-12-10 20:12 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
@@ -13,6 +13,7 @@
 
 | 위치 | 변경 | 이유 |
 |---|---|---|
+| `prompts/planner/round_update.md` 첫 두 문단 (같은 날 수정, Orca 작업 `task_1b6c37018304`) | "이전 상태의 모든 guidance 필드가 계속 적용된다"는 문장을 지우고 "시스템 지시는 계속 적용된다"만 남겼다. 둘째 문단에 "필드는 상태에 들어 있는 동안에만 적용되며 guidance 필드도 같다. 변경이 제거한 필드는 더 적용되지 않고, 변경이 설정한 필드는 새 값으로만 적용된다"를 추가했다 | 독립 검토(Astra 6.2, `5d84591..fc6d01e`) 지적: 상태 변경이 guidance 키를 제거해도 이전 guidance가 이어진다고 읽혔다. 호스트도 guidance 필드가 사라지는 라운드는 상태 전체를 새로 보낸다(`round_session.REVOCABLE`) |
 | `prompts/planner/round_update.md` (신규) | 세션을 이어 가는 모델(`claude_cli`)의 2라운드 이후 사용자 메시지 `planner_state_update.how_to_read`에 싣는 설명. 이전 결정은 이미 처리됐고 그 결과가 갱신에 들어 있다는 것, `changes`의 네 연산(`set`, `remove`, `append`, `splice`)과 `path` 읽는 법, 언급되지 않은 필드는 그대로라는 것, 같은 규칙과 출력 형식으로 JSON 결정 하나를 내라는 것 | 상태 전체 대신 바뀐 부분만 보내므로 모델이 그 목록을 직전 상태에 적용해 읽어야 한다 |
 | 플래너 사용자 메시지(코드, `planner/round_session.py`) | 세션 재개를 선언한 모델이고 `planner_tools`가 없는 라운드에서만, 직전 라운드 대화 뒤에 `{"planner_state_update": {"round_index", "previous_round_index", "how_to_read", "changes"}}` 한 건을 붙인다. 1라운드와 재설정 뒤 라운드, 그리고 다른 모든 제공자는 기존 두 메시지 그대로다 | CLI 세션은 이전 호출을 그대로 이어 붙인 요청만 재개한다 |
 

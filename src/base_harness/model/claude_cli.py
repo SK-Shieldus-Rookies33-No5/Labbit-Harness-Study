@@ -60,6 +60,8 @@ MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 # Resumable sessions kept per client, least recently used first out. One conversation needs
 # one, so this bounds the concurrent conversations that keep their prompt cache.
 MAX_SESSIONS = 32
+# Set on a parsed result whose call the CLI compacted; never part of the CLI's own output.
+_COMPACTED = "_harness_compacted"
 _ERROR_TEXT_CHARS = 600
 _TOOL_CHOICES = frozenset({"none", "auto", "required"})
 _RETRYABLE_API_STATUSES = frozenset({408, 409, 429})
@@ -255,7 +257,11 @@ class ClaudeCliClient:
 
     @property
     def resumes_sessions(self) -> bool:
-        """A call that extends the previous turn resumes its CLI session (module docstring)."""
+        """A call that extends the previous turn resumes its CLI session (module docstring).
+
+        A kept session always holds exactly the messages it was sent and the replies it
+        gave: one the CLI compacted is dropped (`holds_session` then answers False).
+        """
         return True
 
     @property
@@ -333,6 +339,11 @@ class ClaudeCliClient:
                     self._backoff(attempt)
                     attempt += 1
                     continue
+                if result.get(_COMPACTED) is True:
+                    # The CLI replaced earlier turns by its own summary: the transcript no
+                    # longer holds the conversation, so nothing may resume it.
+                    self._discard_session(session)
+                    return response
                 self._keep_session(
                     _Session(
                         session_id, session.project, request.key,
@@ -370,6 +381,29 @@ class ClaudeCliClient:
         for session in stale:
             self._discard_session(session)
         return None
+
+    def holds_session(self, prompt_cache_key: str) -> bool:
+        """Whether a session of the caller that uses `prompt_cache_key` is kept for resuming.
+
+        False after the session was dropped: the CLI compacted it, a call on it failed, or
+        `MAX_SESSIONS` newer sessions replaced it. The next call would send everything.
+        """
+        scope = f"cache:{prompt_cache_key}"
+        with self._lock:
+            return any(session.key[0] == scope for session in self._sessions)
+
+    def release_sessions(self, prompt_cache_key: str) -> None:
+        """Delete every kept session of the caller that uses `prompt_cache_key`.
+
+        For a caller that starts its conversation again from a different first message, which
+        `_take_session` cannot recognise as the same conversation.
+        """
+        scope = f"cache:{prompt_cache_key}"
+        with self._lock:
+            released = [session for session in self._sessions if session.key[0] == scope]
+            self._sessions = [s for s in self._sessions if s not in released]
+        for session in released:
+            self._discard_session(session)
 
     def _keep_session(self, session: _Session) -> None:
         with self._lock:
@@ -743,8 +777,10 @@ def _result(stdout: bytes, stderr: bytes, returncode: int | None) -> dict[str, A
         parsed: Any = json.loads(decoded)
     except (ValueError, RecursionError):
         parsed = None
+    compacted = False
     if isinstance(parsed, list):  # verbose builds print every event; the result is last
         thinking = _extract_thinking(parsed)
+        compacted = _was_compacted(parsed)
         parsed = next(
             (e for e in reversed(parsed) if isinstance(e, dict) and e.get("type") == "result"),
             None,
@@ -764,6 +800,7 @@ def _result(stdout: bytes, stderr: bytes, returncode: int | None) -> dict[str, A
                 break
         if events:
             thinking = _extract_thinking(events)
+            compacted = _was_compacted(events)
             last_result = next(
                 (e for e in reversed(events) if isinstance(e, dict) and e.get("type") == "result"),
                 None,
@@ -801,7 +838,19 @@ def _result(stdout: bytes, stderr: bytes, returncode: int | None) -> dict[str, A
         raise ModelError(f"{label}: {detail}")
     if thinking:
         result = {**result, "_harness_thinking": thinking}
+    if compacted:
+        result = {**result, _COMPACTED: True}
     return result
+
+
+def _was_compacted(events: Sequence[Any]) -> bool:
+    """Whether the CLI compacted the session during this call (a `compact_boundary` event)."""
+    return any(
+        isinstance(event, dict)
+        and event.get("type") == "system"
+        and event.get("subtype") == "compact_boundary"
+        for event in events
+    )
 
 
 def _bridge_reply(result: Mapping[str, Any], text: str) -> tuple[str, tuple[ToolCall, ...]]:

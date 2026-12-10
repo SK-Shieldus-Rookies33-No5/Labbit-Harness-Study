@@ -132,6 +132,23 @@ def model_resumes_sessions(model: Any) -> bool:
     return getattr(model, "resumes_sessions", None) is True
 
 
+def model_holds_session(model: Any, prompt_cache_key: str) -> bool:
+    """Whether a session-resuming `model` still keeps a session for `prompt_cache_key`.
+
+    False means the next call sends its whole conversation (the session was compacted by the
+    provider tool, lost or replaced). A client that cannot tell is taken to hold it.
+    """
+    holds = getattr(model, "holds_session", None)
+    return holds(prompt_cache_key) is not False if callable(holds) else True
+
+
+def release_model_sessions(model: Any, prompt_cache_key: str) -> None:
+    """Have `model` delete the sessions it keeps for `prompt_cache_key`, if it keeps any."""
+    release = getattr(model, "release_sessions", None)
+    if callable(release):
+        release(prompt_cache_key)
+
+
 def complete_model(
     model: ModelClient,
     messages: Sequence[Message],
