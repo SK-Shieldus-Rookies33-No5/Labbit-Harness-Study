@@ -2160,6 +2160,13 @@ class PlannerContextRecovery:
     [after, next_after) cursor ranges each paged tool returned, and `decision_required`
     records that the round was moved to tool-free decision steps. `length_retries` counts
     the responses of this round that were cut off at the output limit and asked for again.
+
+    A round that continues the previous round's conversation (`round_session`) sets
+    `rebase`: it swaps the earlier rounds for this round's whole state, in place, and is
+    taken once, before any compaction, so that compaction only ever sees the two-message
+    form it was written for. `prompt_cache_key` is sent with every request of such a
+    planner, and `projected` records that some request of the round was a compacted
+    projection instead of `messages` as written.
     """
 
     compactions: int = 0
@@ -2169,6 +2176,18 @@ class PlannerContextRecovery:
     read_ranges: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     decision_required: bool = False
     length_retries: int = 0
+    prompt_cache_key: str | None = None
+    rebase: Callable[[], bool] | None = None
+    projected: bool = False
+
+    def rebase_session(self) -> bool:
+        """Swap a continued conversation for the round's whole state; True if it changed."""
+        rebase, self.rebase = self.rebase, None
+        if rebase is None or not rebase():
+            return False
+        # Neither describes the rebuilt messages.
+        self.plan, self.initial_user = CompactionPlan(), None
+        return True
 
 
 def run_planner_conversation(
@@ -2245,6 +2264,8 @@ def run_planner_conversation(
         nonlocal reactive_compacted_this_turn
         budget = input_token_budget(getattr(model, "model_config", None))
         result = project(schemas, budget, "proactive")
+        if (result.compacted or not result.fits_budget) and recovery.rebase_session():
+            result = project(schemas, budget, "proactive")
         if result.plan_changed:
             recovery.plan = result.plan
         if not result.fits_budget and compact_for_retry(schemas, budget):
@@ -2258,6 +2279,8 @@ def run_planner_conversation(
                 recovery.plan = result.plan
         if not result.fits_budget:
             raise error_cls(_PLANNER_INPUT_TOO_LARGE)
+        if result.compacted:
+            recovery.projected = True
         try:
             response = complete_phase(
                 model,
@@ -2265,6 +2288,7 @@ def run_planner_conversation(
                 list(result.messages) if result.compacted else messages,
                 schemas,
                 tool_choice=tool_choice,
+                prompt_cache_key=recovery.prompt_cache_key,
             )
         except DeadlineExceeded:
             # This can be a preflight refusal, before the adapter sends any request.
@@ -2284,13 +2308,19 @@ def run_planner_conversation(
                 not exc.pre_send
                 and (deadline is None or not deadline.expired())
                 and step < max_steps
-                and not reactive_compacted_this_turn
-                and recovery.compactions < max_reactive_compactions
-                and compact_for_retry(schemas, budget)
             ):
-                reactive_compacted_this_turn = True
-                recovery.compactions += 1
-                return None
+                if recovery.rebase_session():
+                    # The whole-state form is asked next; its own reactive compactions
+                    # are still unspent.
+                    return None
+                if (
+                    not reactive_compacted_this_turn
+                    and recovery.compactions < max_reactive_compactions
+                    and compact_for_retry(schemas, budget)
+                ):
+                    reactive_compacted_this_turn = True
+                    recovery.compactions += 1
+                    return None
             raise error_cls(f"planning model failed: {exc}") from exc
         except Exception as exc:
             if record_cost is not None:
