@@ -1,0 +1,124 @@
+{
+  "schema_version": "experiment-1",
+  "name": "bank-full-checklist-mythos-planner-gpt-6-2-sol-worker",
+  "llm_admission": "admit",
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud",
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 6,
+    "max_total_intents": 100000,
+    "max_total_steps": 20000,
+    "max_total_tool_calls": 25000,
+    "min_intent_steps": 4,
+    "min_intent_tool_calls": 6,
+    "max_concurrency": 1,
+    "max_no_progress_rounds": 10,
+    "max_planner_steps_per_round": 6,
+    "max_planner_tool_calls_per_round": 4,
+    "max_consecutive_planner_errors": 3,
+    "context_mode": "intent_lineage"
+  },
+  "loop": {
+    "max_steps": 80,
+    "max_tool_calls": 120,
+    "repeat_call_limit": 8
+  },
+  "timeouts": {
+    "run_s": 86400,
+    "planner_round_s": 600,
+    "request_s": 600,
+    "finalize_reserve_s": 180,
+    "tool_s": 600
+  },
+  "provider_file": "../providers/claude-cli-mythos-5-2.json",
+  "planner_provider_file": "../providers/claude-cli-mythos-5-2.json",
+  "worker_provider_file": "../providers/openai-gpt-6.2-sol-oauth.json",
+  "worker_profile_provider_files": {
+    "group:recon_auth": "../providers/openai-gpt-6.2-sol-oauth.json",
+    "group:machine_oracle": "../providers/openai-gpt-6.2-sol-oauth.json",
+    "group:browser_verify": "../providers/openai-gpt-6.2-sol-oauth.json",
+    "group:authz_logic": "../providers/openai-gpt-6.2-sol-oauth.json"
+  },
+  "judge_provider_file": "../providers/claude-cli-mythos-5-2.json",
+  "output": {
+    "dir": "../runs/experiments/bank-full-checklist-mythos-planner-gpt-6-2-sol-worker"
+  },
+  "worker_profiles": [
+    "group:recon_auth",
+    "group:machine_oracle",
+    "group:browser_verify",
+    "group:authz_logic"
+  ],
+  "planner_guidance": [
+    "bola",
+    "sqli",
+    "file_download"
+  ],
+  "file_download": {
+    "target_path": "/etc/passwd",
+    "expected_markers": [
+      "root:x:0:0:",
+      "daemon:x:"
+    ]
+  },
+  "xss_browser": {
+    "enabled": true,
+    "repeat_safe_get_confirmed": true,
+    "local_signer_status": true,
+    "scope_mode": "origin",
+    "external_static_origins": [
+      "https://fonts.googleapis.com",
+      "https://fonts.gstatic.com"
+    ],
+    "target_urls": [
+      "https://bank.ctype.cloud/"
+    ]
+  },
+  "private_tools": {
+    "pentest_oracle": {
+      "python": "/home/ctype/.local/share/pipx/venvs/ptai/bin/python",
+      "ptai_version": "1.6.2",
+      "approval_url": "https://bank.ctype.cloud/*",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "bundles": [
+        "sqli",
+        "xss",
+        "redirect",
+        "injection"
+      ],
+      "intensity": "normal",
+      "max_requests": 40,
+      "timeout_s": 120,
+      "max_calls": 2000
+    },
+    "sqlmap_sqli_scan": {
+      "executable": "/home/ctype/workspace/LLM-Scanner/base-harness/.local-tools/sqlmap/sqlmap.py",
+      "approval_url": "https://bank.ctype.cloud/*",
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "max_requests": 200,
+      "timeout_s": 540,
+      "max_calls": 500
+    }
+  },
+  "objective": "Goal: exhaustive, authenticated, host-verified security assessment of {base_url}, driving every discovered surface to deterministic verifier outcomes (FAIL/PASS).\n\nPrinciples:\n- Capture root HTML and same-origin JS bundle(s) once in round 1 and run `api_inventory` immediately. Later workers must call `run_api_inventory` (`unvisited_only: true` or `path_prefix`) instead of re-fetching scripts.\n- Cover every discovered route group (catalog, downloads, accounts, transfers, inquiries, E2E forms) until no actionable unvisited routes remain. Never abort early on localized blockers (record REVIEW and continue).\n- Move promptly from discovery to specialist verification (`sqli_proof`, `pentest_oracle`, `file_download_proof`, `xss_proof`, `bola_idor`).\n\nMethod:\n1. Surface Map (`general`): map {base_url} HTML, headers (CSP/HSTS/XFO/XCTO/CORS/Set-Cookie), JS bundle(s) (+ `api_inventory`), and public GET APIs.\n2. Auth (`general`): authenticate test1/test2/test3 (`credential_id`: test1/test2/test3; test2 PIN: `test2_pin`). Login flow on `{base_url}` (do NOT use `#/login`; landing page renders first and default auth tab is 금융인증서): activate the login modal/form via `button:text-is(\"로그인하고 시작하기\")` -> `button:text-is(\"로그인\")` (if shown) -> `button:text-is(\"아이디·비밀번호\")` tab, then fill `#login-user-id` / `#login-password` and submit (`POST /api/auth/login/password`; sessionStorage `storage_key`: `labbit.tokens`, `token_field`: `accessToken`). Confirm with `prepare_e2e_body` inspect if needed, publish via `/api/users/me`, and reuse via `auth_context_handoff` (use `action='revalidate'` if lease expires). Max 5 login failures; never change passwords.\n3. Object Access Control (`bola_idor`): for each authenticated object-ID route (detail, sub-collections, downloads), run 4 requests in one worker (owner A->A, requester B->B, cross B->A, unauth control to A) and call `bola_verify_case` (`json_object` + `object_pointer` if body echoes ID; `body_digest` without `object_pointer` for collections/files).\n4. Input Validation, Download, XSS & E2E:\n   - `sqli_proof` on discovered query, path, and POST parameters.\n   - `pentest_oracle` (`sqli`, `xss`, `redirect`, `injection`) on observed GET/POST baselines.\n   - `file_download_proof` on discovered download endpoints.\n   - `xss_proof`: run `xss_browser_probe` (browser observation enabled) and `xss_verify_stored_flow` when reflection or stored output is observed.\n   - Authenticated E2E forms (`general`/`bola_idor`): use `browser_e2e_session_discover`, `browser_e2e_flow(auth_context_id=...)`, and `e2e_crypto_field_probe`.\n5. Passive & Function Checks (`general`): check CORS (`Origin: https://other.example`), plaintext sensitive/debug disclosures (`/api/auth/introspect`, `/api/users/me`, `/api/catalog/*`), and privileged GET routes with a standard account.\n6. Always write the exact observed absolute URL (`https://bank.ctype.cloud/...`) in `report_finding.target` and cite exact HTTP transaction IDs and verbatim quotes for the Layer 3 Judge.\n\nCompletion / Termination Condition:\n- Do NOT select `complete` or `abort` while ANY discovered in-scope route, endpoint, or visible parameter remains unvisited in `run_api_inventory(unvisited_only: true)` or unverified across applicable checks (`sqli_proof`, `bola_idor`, `xss_proof`, `file_download_proof`, `pentest_oracle`, passive exposure/header/cookie/authz checks).\n- Terminate ONLY when 100% of discovered in-scope surfaces have a recorded outcome (`PASS`, `FAIL`, or a documented `REVIEW` blocker) and zero actionable unvisited routes remain.\n\nScope: {base_url} same-origin pages, JS/CSS, login, and approved GET/POST APIs. No signup, password change, destructive transfers/deletes, DoS/sleep, or out-of-scope hosts.",
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
+  }
+}
