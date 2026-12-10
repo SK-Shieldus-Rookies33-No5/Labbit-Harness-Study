@@ -2442,22 +2442,27 @@ def _job_login_credentials(
     operator_credentials: Mapping[str, CredentialReference],
     job_credentials: Mapping[str, CredentialReference],
     allowed_hosts: tuple[str, ...],
+    *,
+    allow_originless: bool = False,
 ) -> dict[str, CredentialReference]:
     """Return the run's `login_credentials`: operator env references plus job-scoped ones.
 
     Operator references come from `HARNESS_CREDENTIAL_<ID>` + `_USER` (and optional
-    `_ORIGIN`) via `HarnessConfig.from_env`. One bound to an origin outside the job scope
-    is dropped with the same scope check the UI-entered references use; an unbound one
-    (`origin is None`) stays available as it does for CLI runs, where `browser_login`
-    still checks every login URL against policy. Job-scoped references win on the same
-    `credential_id`.
+    `_ORIGIN`) via `HarnessConfig.from_env`. A UI job's hosts are chosen by the caller,
+    so by default an operator reference is offered only when its `_ORIGIN` is set and
+    passes the same scope check the UI-entered references use (fail closed). An unbound
+    reference (`origin is None`) is offered only when the operator opted in with
+    `allow_originless`. Job-scoped references win on the same `credential_id`.
     """
     policy = PolicyConfig(allowed_hosts=allowed_hosts)
     in_scope = {
         credential_id: ref
         for credential_id, ref in operator_credentials.items()
-        if ref.origin is None
-        or policy.url_scope_error("origin", str(ref.origin) + "/") is None
+        if (ref.origin is None and allow_originless)
+        or (
+            ref.origin is not None
+            and policy.url_scope_error("origin", str(ref.origin) + "/") is None
+        )
     }
     return {**in_scope, **job_credentials}
 
@@ -2532,6 +2537,7 @@ class UiJobService:
         start_authorizer: Callable[[str, str, ExperimentConfig], tuple[bool, str]] | None = None,
         permission_reviewer: Callable[..., Any] | None = None,
         auto_approve_in_scope: bool = False,
+        allow_originless_env_credentials: bool = False,
         receipt_public_key: bytes | None = None,
         analysis_provider_file: Path | None = None,
         cli_runs_dir: Path | None = None,
@@ -2581,6 +2587,8 @@ class UiJobService:
         self._start_authorizer = start_authorizer
         self._permission_reviewer = permission_reviewer
         self._auto_approve_in_scope = auto_approve_in_scope
+        # Operator opt-in: offer env login references without `_ORIGIN` to any job's hosts.
+        self._allow_originless_env_credentials = allow_originless_env_credentials
         self._receipt_public_key = receipt_public_key
         self._lock = threading.RLock()
         self._attachment_writers = threading.Condition(self._lock)
@@ -3496,10 +3504,11 @@ class UiJobService:
                     allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
                 ),
                 xss_login_credentials=xss_credentials,
-                # Keep the operator's env login references (browser_login's credential_id);
-                # replacing them with the job's bearer references dropped them all.
+                # Keep the operator's in-scope env login references (browser_login's
+                # credential_id); replacing them with the job's bearer references dropped them.
                 login_credentials=_job_login_credentials(
-                    base_config.login_credentials, bearer_credentials, hosts
+                    base_config.login_credentials, bearer_credentials, hosts,
+                    allow_originless=self._allow_originless_env_credentials,
                 ),
                 log_dir=self._out_dir,
                 file_download_profile=(
@@ -5431,6 +5440,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--auto-approve-in-scope", action="store_true")
     parser.add_argument(
+        "--allow-env-login-credentials",
+        action="store_true",
+        help=(
+            "Also offer HARNESS_CREDENTIAL_<ID> login references without _ORIGIN to every "
+            "job's hosts (also HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS=1). Off by default: "
+            "only references whose _ORIGIN is inside the job scope are offered."
+        ),
+    )
+    parser.add_argument(
         "--token-principals-file",
         type=Path,
         help="Optional JSON mapping bearer tokens to owner names",
@@ -5464,6 +5482,10 @@ def main(argv: list[str] | None = None) -> int:
         analysis_provider_file=args.analysis_provider_file,
         out_dir=args.out_dir,
         auto_approve_in_scope=args.auto_approve_in_scope,
+        allow_originless_env_credentials=(
+            args.allow_env_login_credentials
+            or os.environ.get("HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS") == "1"
+        ),
         start_authorizer=authorizer,
         cli_runs_dir=args.cli_runs_dir,
     )

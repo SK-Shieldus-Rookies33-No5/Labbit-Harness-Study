@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -11,10 +13,11 @@ import pytest
 
 from base_harness import ui_jobs
 from base_harness.config import CredentialReference, HarnessConfig
+from base_harness.model.scripted import ScriptedClient
 from base_harness.run_db import RunDB
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.browser_login import browser_login_tool
-from base_harness.types import ModelResponse
+from base_harness.types import FinishReason, Message, ModelResponse, RunLifecycleStatus
 from base_harness.ui_jobs import UiJobApiError, UiJobServer, UiJobService
 
 _OPENER = build_opener(ProxyHandler({}))
@@ -365,79 +368,191 @@ def _operator_env(provider: Path) -> dict[str, str]:
     return env
 
 
-@pytest.mark.parametrize("scan_profiles", [["xss_proof"], ["sqli_proof"]])
-def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
-    tmp_path: Path, monkeypatch, caplog, scan_profiles: list[str],
-) -> None:
-    """A UI-started run offers the operator's env login references to browser_login.
+_JOB_SECRET = "job-bearer-password-canary"
 
-    Before the fix the job's bearer map (empty unless entered in the UI) replaced them, so
-    browser_login had no credential_id and authenticated login could not run.
-    """
+
+def _run_env_login_job(
+    tmp_path: Path, monkeypatch, *, with_bearer: bool, allow_originless: bool,
+) -> dict:
+    """Start one UI job on the production config path and run it to a terminal state."""
     env = _operator_env(tmp_path / "providers" / "fixture.json")
-    xss = scan_profiles == ["xss_proof"]
-    job_secret = "job-bearer-password-canary"
-    job_file = _write_job(tmp_path / "experiments", scan_profiles=scan_profiles)
+    # No scan_profiles: every profile (XSS included) is enabled, and the planner may
+    # complete without a category scan, so the run ends in a clean terminal state.
+    job_file = _write_job(tmp_path / "experiments")
     monkeypatch.setattr(
         ui_jobs, "harness_config_for_selections",
         lambda _selections, **_kwargs: HarnessConfig.from_env(env=env),
     )
     real_harness = ui_jobs.Harness
-    monkeypatch.setattr(
-        ui_jobs, "Harness",
-        lambda config, *, model, **kwargs: real_harness(config, model=_FinishModel(), **kwargs),
+    models: list[ScriptedClient] = []
+
+    def scripted_harness(config, *, model, **kwargs):  # noqa: ANN001
+        assert model is None  # the production path: no model_factory
+        models.append(_scripted_complete(_ENV_SECRETS["TEST2"]))
+        return real_harness(config, model=models[-1], **kwargs)
+
+    monkeypatch.setattr(ui_jobs, "Harness", scripted_harness)
+    service = UiJobService(
+        experiments_dir=job_file.parent, out_dir=tmp_path / "runs",
+        allow_originless_env_credentials=allow_originless,
     )
-    service = UiJobService(experiments_dir=job_file.parent, out_dir=tmp_path / "runs")
+    out: dict = {"models": models, "raw": []}
     try:
         with UiJobServer(service, port=0, token_principals={"alice-token": "alice"}) as server:
             listing_url = f"{server.url}/jobs/xss-credential-contract/xss-credentials"
             status, listing, raw = _request(listing_url)
             assert status == 200 and listing == {"credentials": []}
-            # A job-scoped bearer reference with an env credential's ID overrides it.
-            status, created, put_raw = _request(listing_url + "/customer", "PUT", {
-                "kind": "customer_bearer", "origin": _ORIGIN,
-                "user_id": "job-customer", "password": job_secret,
-            })
-            assert status == (200 if xss else 409)
+            out["raw"].append(raw)
+            created = None
+            if with_bearer:
+                # A job-scoped bearer reference with an env credential's ID overrides it.
+                status, created, raw = _request(listing_url + "/customer", "PUT", {
+                    "kind": "customer_bearer", "origin": _ORIGIN,
+                    "user_id": "job-customer", "password": _JOB_SECRET,
+                })
+                assert status == 200
+                out["raw"].append(raw)
             status, listing, raw = _request(listing_url)
             assert status == 200
-            assert listing == {"credentials": [created] if xss else []}
-            status, started, start_raw = _request(
+            # The listing shows only UI-entered references, never the operator's env ones.
+            assert listing == {"credentials": [created] if with_bearer else []}
+            out["raw"].append(raw)
+            status, started, raw = _request(
                 f"{server.url}/jobs/xss-credential-contract/start", "POST",
-                {"start_request_id": f"req-env-login-{scan_profiles[0][:4]}-01"},
+                {"start_request_id": (
+                    f"req-env-login-{int(with_bearer)}{int(allow_originless)}-001"
+                )},
             )
             assert status == 201
-            harness = service._harnesses[started["run_id"]]
-            for body in (raw, put_raw, start_raw):
-                assert not any(secret.encode() in body for secret in _ENV_SECRETS.values())
-            service.wait_run(started["run_id"], timeout_s=5.0)
+            out["raw"].append(raw)
+            run_id = out["run_id"] = started["run_id"]
+            out["harness"] = service._harnesses[run_id]
+            out["snapshot"] = service.wait_run(run_id, timeout_s=10.0)
+            status, _, raw = _request(f"{server.url}/runs/{run_id}/state")
+            assert status == 200
+            out["raw"].append(raw)
+            status, _, out["events_raw"] = _request(f"{server.url}/runs/{run_id}/events")
+            assert status == 200
     finally:
         service.close()
-    login = harness._config.login_credentials
-    # Unbound and in-scope references survive; the out-of-scope one is dropped.
-    assert sorted(login) == ["customer", "test1", "test2"]
-    assert (login["test1"].user_id, login["test1"].origin) == ("test1", None)
-    assert (login["customer"].user_id, login["customer"].password) == (
-        ("job-customer", job_secret) if xss else ("customer", _ENV_SECRETS["CUSTOMER"])
+    out["db"] = tmp_path / "runs" / run_id / "run.sqlite3"
+    return out
+
+
+def _planner_decision_rows(db: Path) -> list[str]:
+    with closing(sqlite3.connect(db)) as conn:
+        return [
+            body for (body,) in conn.execute(
+                "SELECT body FROM public_events WHERE body LIKE '%\"planner_decision\"%'"
+            )
+        ]
+
+
+def _scripted_complete(leaked: str) -> ScriptedClient:
+    """A capture-supported planner that completes at once and echoes an offered password.
+
+    The echo goes through the run's real redaction (the Harness registers every offered
+    login password as a literal secret), so the report check below exercises redaction
+    rather than the absence of output.
+    """
+    complete = json.dumps({
+        "action": "complete", "proposed_outcome": "achieved",
+        "summary": f"operator password was {leaked}", "intents": [],
+    })
+    return ScriptedClient([
+        ModelResponse(Message("assistant", text), FinishReason.STOP)
+        for text in (complete, f"synthesis: operator password was {leaked}")
+    ])
+
+
+@pytest.mark.parametrize(
+    ("with_bearer", "allow_originless", "expected"),
+    [
+        (True, False, ["customer", "test2"]),
+        (False, False, ["test2"]),
+        (False, True, ["customer", "test1", "test2"]),
+    ],
+)
+def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
+    tmp_path: Path, monkeypatch, caplog,
+    with_bearer: bool, allow_originless: bool, expected: list[str],
+) -> None:
+    """A UI-started run offers the operator's in-scope env login references to browser_login.
+
+    Before the fix the job's bearer map (empty unless entered in the UI) replaced them, so
+    browser_login had no credential_id and authenticated login could not run. A reference
+    without `_ORIGIN` is offered only when the operator opted in, since a UI caller picks
+    the job's hosts.
+    """
+    out = _run_env_login_job(
+        tmp_path, monkeypatch, with_bearer=with_bearer, allow_originless=allow_originless,
     )
-    assert login["test1"].password == _ENV_SECRETS["TEST1"]
+    harness, snapshot, run_id = out["harness"], out["snapshot"], out["run_id"]
+    # The run reached a clean terminal state through the capture-supported model.
+    assert snapshot is not None
+    assert snapshot.status is RunLifecycleStatus.COMPLETED, snapshot
+    assert snapshot.stop_reason == "planner_completed"
+    assert snapshot.error == ""
+    assert len(out["models"]) == 1 and len(out["models"][0].calls) == 1
+    secrets = (*_ENV_SECRETS.values(), _JOB_SECRET)
+    for body in out["raw"]:
+        assert not any(secret.encode() in body for secret in secrets)
+    # The planner echoed an offered password; the published report carries it only redacted.
+    report = RunDB(out["db"]).report(run_id, "json").decode()
+    assert "operator password was" in report
+    assert _ENV_SECRETS["TEST2"] not in report
+
+    login = harness._config.login_credentials
+    # In-scope references survive; out-of-scope ones never do; unbound ones only on opt-in.
+    assert sorted(login) == expected
+    assert login["test2"].password == _ENV_SECRETS["TEST2"]
     assert login["test2"].origin == _ORIGIN
+    if "customer" in login:
+        assert (login["customer"].user_id, login["customer"].password) == (
+            ("job-customer", _JOB_SECRET) if with_bearer
+            else ("customer", _ENV_SECRETS["CUSTOMER"])
+        )
+    if allow_originless:
+        assert (login["test1"].origin, login["test1"].password) == (None, _ENV_SECRETS["TEST1"])
     assert dict(harness._config.xss_login_credentials) == {}
     tool = browser_login_tool(
         AuthContextStore(), harness._config.policy, login_credentials=login
     )
-    assert tool.parameters["properties"]["credential_id"]["enum"] == [
-        "customer", "test1", "test2",
-    ]
+    assert tool.parameters["properties"]["credential_id"]["enum"] == expected
     # Every offered password is registered for redaction by the Harness.
     assert {ref.password for ref in login.values()} <= set(harness._literal_secret_raw)
     assert not any(secret in repr(harness._config) for secret in _ENV_SECRETS.values())
-    secrets = (*_ENV_SECRETS.values(), job_secret)
     assert not any(secret in caplog.text for secret in secrets)
+    # Known gap (see the xfail test below): only the planner_decision public event holds
+    # the planner's raw summary. Everything else on disk must be clean.
+    leaked_rows = [
+        row for row in _planner_decision_rows(out["db"]) if _ENV_SECRETS["TEST2"] in row
+    ]
     for path in tmp_path.rglob("*"):
-        if path.is_file():
-            content = path.read_bytes()
-            assert not any(secret.encode() in content for secret in secrets), path
+        if not path.is_file():
+            continue
+        content = path.read_bytes()
+        if path == out["db"]:
+            for row in leaked_rows:
+                content = content.replace(row.encode(), b"")
+        hits = [secret for secret in secrets if secret.encode() in content]
+        assert hits == [], (path, hits)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "engine/runtime.py stores the planner_decision summary in run.sqlite3 public_events "
+        "without the run's literal-secret redaction (the /runs/<id>/events API is redacted)"
+    ),
+)
+def test_planner_decision_event_redacts_offered_login_password(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    out = _run_env_login_job(tmp_path, monkeypatch, with_bearer=False, allow_originless=False)
+    assert out["snapshot"].status is RunLifecycleStatus.COMPLETED
+    assert _ENV_SECRETS["TEST2"].encode() not in out["events_raw"]
+    assert not any(_ENV_SECRETS["TEST2"] in row for row in _planner_decision_rows(out["db"]))
 
 
 def test_job_login_credentials_scope_and_job_precedence() -> None:
@@ -452,12 +567,43 @@ def test_job_login_credentials_scope_and_job_precedence() -> None:
         "customer": ref("customer", None, "operator-customer-pw"),
     }
     job = {"customer": ref("customer", _ORIGIN, "job-customer-pw")}
-    merged = ui_jobs._job_login_credentials(operator, job, ("bank.example:8443",))
-    assert sorted(merged) == ["customer", "in_scope", "unbound"]
+    hosts = ("bank.example:8443",)
+    # Fail closed by default: only an operator reference bound to an in-scope origin.
+    merged = ui_jobs._job_login_credentials(operator, job, hosts)
+    assert sorted(merged) == ["customer", "in_scope"]
     assert merged["customer"] is job["customer"]
-    assert merged["unbound"] is operator["unbound"]
-    # The job map alone, and operator references alone, pass through unchanged.
-    assert ui_jobs._job_login_credentials({}, job, ("bank.example:8443",)) == job
-    assert ui_jobs._job_login_credentials(
-        {"unbound": operator["unbound"]}, {}, ("bank.example:8443",)
-    ) == {"unbound": operator["unbound"]}
+    assert merged["in_scope"] is operator["in_scope"]
+    # The operator opt-in adds unbound references, never out-of-scope ones.
+    opted = ui_jobs._job_login_credentials(operator, job, hosts, allow_originless=True)
+    assert sorted(opted) == ["customer", "in_scope", "unbound"]
+    assert opted["customer"] is job["customer"]
+    assert opted["unbound"] is operator["unbound"]
+    # The job map alone passes through unchanged; an unbound reference alone needs the opt-in.
+    assert ui_jobs._job_login_credentials({}, job, hosts) == job
+    unbound = {"unbound": operator["unbound"]}
+    assert ui_jobs._job_login_credentials(unbound, {}, hosts) == {}
+    assert ui_jobs._job_login_credentials(unbound, {}, hosts, allow_originless=True) == unbound
+
+
+def test_ui_jobs_cli_keeps_originless_env_credentials_opt_in(monkeypatch) -> None:
+    seen: list[bool] = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_service(**kwargs):  # noqa: ANN003
+        seen.append(kwargs["allow_originless_env_credentials"])
+        raise _Stop
+
+    monkeypatch.setattr(ui_jobs, "UiJobService", fake_service)
+    monkeypatch.delenv("HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS", raising=False)
+    for argv, env_value in (
+        ([], None), ([], "0"), (["--allow-env-login-credentials"], None), ([], "1"),
+    ):
+        if env_value is None:
+            monkeypatch.delenv("HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS", raising=False)
+        else:
+            monkeypatch.setenv("HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS", env_value)
+        with pytest.raises(_Stop):
+            ui_jobs.main(argv)
+    assert seen == [False, False, True, True]
