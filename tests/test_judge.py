@@ -172,6 +172,26 @@ def test_incomplete_capture_cannot_substitute_for_zero_bytes(change):
     assert p.entries == () and p.omitted_reasons == ("empty_response",)
 
 
+@pytest.mark.parametrize(("name", "value"), [
+    ("Content-Length", "11"), ("content-length", "abc"), ("Content-Type", "image/png"),
+    ("Content-Type", "Application/Octet-Stream; x=1"), ("Content-Type", "font/woff2"),
+])
+def test_withheld_body_is_not_a_zero_byte_capture(name, value):
+    # The proxy stores opaque media as empty text with 0 bytes (test_proxy_secret_inventory):
+    # headers that declare a body mean the body was withheld, so nothing witnesses "empty".
+    data = encoded(empty_http_response(200, [{"name": name, "value": value}]))
+    p = packet(candidate(stored=data, projected=data))
+    assert p.entries == () and p.omitted_reasons == ("empty_response",)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("Content-Length", "0"), ("Content-Type", "application/json"), ("Content-Type", "text/html"),
+])
+def test_headers_consistent_with_no_body_keep_the_zero_byte_witness(name, value):
+    data = encoded(empty_http_response(403, [{"name": name, "value": value}]))
+    assert judge.packet_reaches_model(packet(candidate(stored=data, projected=data)))
+
+
 def test_projection_cannot_supply_zero_bytes_for_a_missing_capture():
     public = empty_http_response(403, [])
     raw = empty_http_response(403, [])
@@ -2422,7 +2442,7 @@ def test_snapshot_conflict_predicate(change, conflict):
         "masked_transaction": captured,
     } | change
     traffic = {("worker-a", snap["transaction_id"]): _public(captured)}
-    assert judge_cli._snapshot_conflicts(snap, traffic, RUN, "worker-a", "tx") is conflict
+    assert judge_cli._snapshot_conflicts(snap, traffic, traffic, RUN, "worker-a", "tx") is conflict
 
 
 BAD_CALL_IDS = [None, "", 3, [], {}, ["public-tx"], {"id": "public-tx"}]

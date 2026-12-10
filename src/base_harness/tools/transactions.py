@@ -146,6 +146,8 @@ class TransactionStore:
         # 워커별 읽기 전용 참조(이전 워커의 마스킹 사본). 캡처가 아니므로 `_runs`와 분리한다.
         self._references: dict[str, dict[str, Record]] = {}
         self._persisted_references: set[tuple[str, str]] = set()
+        # 워커별 읽기 도구 호출 ID → 그 호출이 읽은 트랜잭션 ID. 호스트가 기록한다.
+        self._read_calls: dict[str, dict[str, str]] = {}
         self.cookie_sessions = CookieSessionStore()
         self._lock = Lock()
 
@@ -845,12 +847,28 @@ class TransactionStore:
                 self._run_capture_workers.pop(run_id, None)
                 self._run_secret_indices.pop(run_id, None)
             self._references.pop(run_id, None)
+            self._read_calls.pop(run_id, None)
             self._persisted_references = {
                 key for key in self._persisted_references if key[0] != run_id
             }
         self.cookie_sessions.discard(run_id)
 
     # ------------------------------------------------------------------ 교차 워커 참조
+
+    def note_read_call(self, worker_run_id: str, call_id: str, transaction_id: str) -> None:
+        """Record that a read-only tool call (http_extract) read one stored transaction.
+
+        A finding that cites the read call instead of the transaction it read can then be
+        bound to that transaction by the host. The call sent no request and captured nothing.
+        """
+        if call_id and transaction_id and call_id != transaction_id:
+            with self._lock:
+                self._read_calls.setdefault(worker_run_id, {})[call_id] = transaction_id
+
+    def read_call_transaction(self, worker_run_id: str, call_id: str) -> str | None:
+        """The transaction a recorded read call of this worker read, if any."""
+        with self._lock:
+            return self._read_calls.get(worker_run_id, {}).get(call_id)
 
     def get_reference(self, worker_run_id: str, transaction_id: str) -> Record | None:
         """이 워커가 이미 읽은 참조 레코드(마스킹 사본). 영구 저장소를 조회하지 않는다."""

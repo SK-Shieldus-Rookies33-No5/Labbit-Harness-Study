@@ -43,6 +43,9 @@ POLICY_PROMPTS = {
     POLICY: PROMPT,
 }
 _LEGACY_POLICY = "judge-policy-4"
+# Policies that admit a status or header witness from a complete zero-byte capture. A later
+# policy that keeps the rule is added here, so the rule cannot lapse with a version bump.
+_ZERO_BYTE_POLICIES = frozenset({"judge-policy-6"})
 CLAIM_KINDS = frozenset({"weakness", "control_held", "observation_only"})
 # The claim_kind a verdict needs under judge-policy-5.
 _VERDICT_CLAIM = {"FAIL": "weakness", "PASS": "control_held"}
@@ -197,6 +200,41 @@ def _headers(section):
     return tuple(pairs)
 
 
+# Media the traffic writers keep no text for. Their stored body is empty text with 0 bytes,
+# which is a withheld body, not an empty one.
+_OPAQUE_MEDIA = ("image/", "audio/", "video/", "font/")
+_OPAQUE_TYPES = frozenset({
+    "application/octet-stream", "application/pdf", "application/zip", "application/gzip",
+    "application/wasm", "application/x-tar",
+})
+
+
+def _declares_body(response):
+    """Whether the response headers say a body was sent that the record holds no text for.
+
+    A nonzero or unreadable Content-Length, or an opaque media Content-Type, contradicts
+    "this response had no body": the capture then cannot witness an empty response."""
+    headers = response.get("headers")
+    if headers is None:
+        return False
+    if not isinstance(headers, list):
+        return True
+    for header in headers:
+        if not isinstance(header, dict):
+            return True
+        name, value = header.get("name"), header.get("value")
+        if not isinstance(name, str) or not isinstance(value, str):
+            return True
+        name, value = name.strip().lower(), value.strip().lower()
+        if name == "content-length" and value != "0":
+            return True
+        if name == "content-type":
+            media = value.split(";", 1)[0].strip()
+            if media.startswith(_OPAQUE_MEDIA) or media in _OPAQUE_TYPES:
+                return True
+    return False
+
+
 def _captured_zero_bytes(response):
     """Only an explicit, complete capture can witness a response with no body text."""
     body = response.get("body")
@@ -209,6 +247,7 @@ def _captured_zero_bytes(response):
         and body["bytes"] == 0
         and body.get("truncated") is False
         and not response.get("truncated")
+        and not _declares_body(response)
     )
 
 
@@ -281,7 +320,7 @@ def _entry(row, handle, policy):
         raise ValueError("invalid_record")
     body = (response.get("body") or {}).get("text", "")
     if (not isinstance(body, str) or not body.strip()) and not (
-        policy == "judge-policy-6"
+        policy in _ZERO_BYTE_POLICIES
         and _captured_zero_bytes(raw["response"])
         and _captured_zero_bytes(response)
     ):
@@ -704,7 +743,7 @@ def validate_judge_proposal(packet, proposal, *, model_id="", redactor=sanitize_
         and any(c.form() == "container_only" for c in proposal.citations)
         or any(
             not a.response_body.strip()
-            and (a.response_body != "" or packet.policy_version != "judge-policy-6")
+            and (a.response_body != "" or packet.policy_version not in _ZERO_BYTE_POLICIES)
             for a in anchors
         )
         or any(

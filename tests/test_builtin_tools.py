@@ -271,6 +271,56 @@ def quoted(quote: str, field: str | None = None) -> dict[str, Any]:
     return {**finding_args(), "evidence": [item]}
 
 
+def _extract_call(store: TransactionStore, call_id: str, transaction_id: str) -> ToolOutput:
+    registry = ToolRegistry()
+    registry.register_all(default_tools(store, ToolLimits()))
+    context = ToolContext("run", call_id, frozenset({"http1"}), timeout_s=1.5)
+    output = registry.get("http_extract").handler(
+        {"transaction_id": transaction_id, "part": "search", "pattern": "syntax"}, context
+    )
+    assert isinstance(output, ToolOutput)
+    return output
+
+
+def test_citation_of_an_extract_call_binds_to_the_transaction_it_read() -> None:
+    # Run 7bf1258c (cookie_attributes_transferGrade): the worker cited its http_extract call,
+    # the snapshot carried no transaction ID, and the Judge dropped it as missing_anchor.
+    store = stored()
+    assert not _extract_call(store, "extract1", "http1").is_error
+    context = ToolContext("run", "call", frozenset({"http1", "extract1"}), timeout_s=1.5)
+    cited = [{"call_id": "extract1", "quote": "syntax error", "note": "read via extract"}]
+    output = report_finding_tool(store).handler({**finding_args(), "evidence": cited}, context)
+    assert not output.is_error
+    (ref,) = output.findings[0].evidence
+    assert (ref.call_id, ref.quote, ref.note) == ("http1", "syntax error", "read via extract")
+    assert "extract1 -> http1" in output.content
+    assert "No worker-owned HTTP transaction" not in output.content
+    # The quote is checked against the transaction the call read, not taken on trust.
+    wrong = [{"call_id": "extract1", "quote": "not in the response"}]
+    rejected = report_finding_tool(store).handler({**finding_args(), "evidence": wrong}, context)
+    assert rejected.is_error and not rejected.findings and "http1" in rejected.content
+
+
+def test_failed_or_unrecorded_read_calls_are_not_rebound() -> None:
+    store = stored()
+    # A failed extract recorded nothing, and no model text can add a pair.
+    assert _extract_call(store, "extract1", "missing-tx").is_error
+    assert store.read_call_transaction("run", "extract1") is None
+    context = ToolContext("run", "call", frozenset({"http1", "extract1"}), timeout_s=1.5)
+    args = {**finding_args("REVIEW"), "evidence": [{"call_id": "extract1"}]}
+    output = report_finding_tool(store).handler(args, context)
+    assert not output.is_error and output.findings[0].evidence[0].call_id == "extract1"
+    assert "No worker-owned HTTP transaction for extract1" in output.content
+    # Another worker's read call is not this worker's.
+    assert not _extract_call(store, "extract2", "http1").is_error
+    assert store.read_call_transaction("other-run", "extract2") is None
+    # A captured transaction cited directly keeps its own ID.
+    direct = report_finding_tool(store).handler(
+        {**finding_args("REVIEW"), "evidence": [{"call_id": "http1"}]}, context
+    )
+    assert direct.findings[0].evidence[0].call_id == "http1" and "->" not in direct.content
+
+
 def test_exact_quote_is_accepted_with_default_field() -> None:
     output = report_finding_tool(stored()).handler(quoted('near "FROM": syntax error'), CONTEXT)
     assert not output.is_error

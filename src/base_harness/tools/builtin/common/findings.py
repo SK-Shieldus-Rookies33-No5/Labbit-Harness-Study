@@ -5,6 +5,7 @@
 """
 
 import json
+from dataclasses import replace
 from typing import Any
 
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
@@ -85,6 +86,7 @@ def report_finding_tool(
             )
             for item in arguments.get("evidence", [])
         )
+        evidence, read_calls = _bind_read_calls(evidence, context.run_id, store)
         verdict = Verdict(arguments["verdict"])
         if arguments.get("confirmed_impact") and (verdict is not Verdict.FAIL or not evidence):
             return ToolOutput(
@@ -127,6 +129,21 @@ def report_finding_tool(
         elif unbound_calls:
             calls = ", ".join(dict.fromkeys(unbound_calls))
             content += f". No worker-owned HTTP transaction for {calls}."
+            if any(
+                store.get_reference(context.run_id, call) is not None for call in unbound_calls
+            ):
+                content += (
+                    " A read-only reference to an earlier worker's capture is kept for the "
+                    "report, but the offline Judge admits only transactions this worker "
+                    "captured: send the approved request in this worker and cite that "
+                    "transaction ID to bind the finding."
+                )
+        if read_calls:
+            pairs = ", ".join(f"{call} -> {tx}" for call, tx in read_calls.items())
+            content += (
+                f" Evidence that cited a read-only http_extract call was recorded under the "
+                f"captured transaction that call read ({pairs})."
+            )
         if not evidence or unbound_calls:
             content += (
                 " An HTTP citation uses the original captured transaction ID in evidence[].call_id."
@@ -208,6 +225,39 @@ def report_finding_tool(
         },
         handler=handler,
     )
+
+
+def _bind_read_calls(
+    evidence: tuple[EvidenceRef, ...], run_id: str, store: TransactionStore | None
+) -> tuple[tuple[EvidenceRef, ...], dict[str, str]]:
+    """Point a citation of a read-only http_extract call at the transaction that call read.
+
+    The host recorded the pair when the call ran (TransactionStore.note_read_call); no model
+    text is trusted. Such a call captured nothing, so a finding that cites it gets a snapshot
+    without a transaction and never reaches the offline Judge. Rebinding applies only when
+    the cited call has no stored transaction of its own and the transaction it read is this
+    worker's capture or a reference this worker already read; field and quote are then
+    checked against that transaction like any other citation.
+    """
+    if store is None:
+        return evidence, {}
+    bound: list[EvidenceRef] = []
+    resolved: dict[str, str] = {}
+    for item in evidence:
+        target = None
+        if (
+            store.get(run_id, item.call_id) is None
+            and store.get_reference(run_id, item.call_id) is None
+        ):
+            target = store.read_call_transaction(run_id, item.call_id)
+        if target is not None and (
+            store.get(run_id, target) is not None
+            or store.get_reference(run_id, target) is not None
+        ):
+            resolved[item.call_id] = target
+            item = replace(item, call_id=target)
+        bound.append(item)
+    return tuple(bound), resolved
 
 
 def _problem(

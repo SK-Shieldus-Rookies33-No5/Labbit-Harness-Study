@@ -529,18 +529,73 @@ def _bound(url, bindings):
     )
 
 
-def _snapshot_conflicts(snap, traffic, run_id, worker, call):
+def _writer_sized(body):
+    """Whether a stored body's bytes is the size of its stored text, not a captured size.
+
+    The durable traffic writer (redaction.redact_traffic_record with a body bound) stores the
+    UTF-8 length of the text it kept: redaction changes that length, and a withheld binary
+    body is stored as empty text with 0. Only a complete, uncut body qualifies."""
+    return (
+        isinstance(body, dict)
+        and body.get("state") == "captured"
+        and body.get("truncated") is False
+        and isinstance(body.get("text"), str)
+        and type(body.get("bytes")) is int
+        and body["bytes"] == len(body["text"].encode("utf-8"))
+    )
+
+
+def _section_conflicts(witness, captured, stored):
+    """Whether one section (request or response) of a snapshot disagrees with its capture.
+
+    Everything must be equal. The one tolerated difference is body.bytes when the stored
+    capture's own value is writer-sized (see _writer_sized): the snapshot, redacted without
+    a bound (mask_record), keeps the captured size while the traffic row keeps the stored
+    text's size, so the two honest copies of one capture differ in that number alone.
+    The snapshot's value must still be a non-negative integer of an uncut body;
+    status, headers, body state, truncation flags and body text are compared as before."""
+    if witness == captured:
+        return False
+    if not all(isinstance(part, dict) for part in (witness, captured, stored)):
+        return True
+    seen, held = witness.get("body"), captured.get("body")
+    if not (
+        isinstance(seen, dict)
+        and isinstance(held, dict)
+        and _writer_sized(stored.get("body"))
+        and type(seen.get("bytes")) is int
+        and seen["bytes"] >= 0
+        and seen.get("truncated") is False
+        and held.get("truncated") is False
+    ):
+        return True
+    return {**witness, "body": {**seen, "bytes": held.get("bytes")}} != captured
+
+
+def _snapshot_conflicts(snap, traffic, raw, run_id, worker, call):
     """Whether one snapshot of a reference disagrees with the captured transaction it names.
 
     Its field, quote, note and snapshot_id are citation metadata, not captured bytes."""
-    captured = json.loads(traffic[worker, snap["transaction_id"]].data)
+    key = worker, snap["transaction_id"]
+    captured = json.loads(traffic[key].data)
     witness = snap.get("masked_transaction") or {}
-    return (
+    if (
         snap.get("run_id") != run_id
         or snap.get("worker_run_id") != worker
         or snap["transaction_id"] != call
         or not isinstance(witness, dict)
-        or any(witness.get(k) != captured.get(k) for k in ("request", "response", "execution"))
+        or not isinstance(captured, dict)
+        or witness.get("execution") != captured.get("execution")
+    ):
+        return True
+    try:
+        stored = json.loads(raw[key].data) if key in raw else {}
+    except (TypeError, ValueError):
+        stored = {}
+    stored = stored if isinstance(stored, dict) else {}
+    return any(
+        _section_conflicts(witness.get(k), captured.get(k), stored.get(k))
+        for k in ("request", "response")
     )
 
 
@@ -698,7 +753,7 @@ def _packets(source, projection, limit):
                     reasons.append(_fault("missing_anchor"))
                     continue
                 if any(
-                    _snapshot_conflicts(snap, traffic, source.run_id, worker, call)
+                    _snapshot_conflicts(snap, traffic, raw, source.run_id, worker, call)
                     for snap in matches
                 ):
                     reasons.append(_fault("snapshot_mismatch"))
@@ -748,8 +803,10 @@ def _packets(source, projection, limit):
 
 # Recorded verbatim in every assessment document (additive key of judge-assessment-2).
 SELECTION_POLICY = (
-    "judge-selection-4. Complete zero-byte HTTP captures admit status and header evidence. "
-    "An uncited finding has a missing anchor. Finding targets bind under judge-binding-2 ("
+    "judge-selection-5. Complete zero-byte HTTP captures admit status and header evidence. "
+    "An uncited finding has a missing anchor. A snapshot and its capture may differ in "
+    "body.bytes alone when the stored capture's value is the size of its stored text. "
+    "Finding targets bind under judge-binding-2 ("
     "route templates with a "
     "literal segment, and a bare \"[METHOD] /path\" target bound to its owner's one captured "
     "origin only when the owner's whole traffic is loaded): a packet with no admissible entry, "

@@ -1032,6 +1032,9 @@ def _extract_tool(store: TransactionStore) -> ToolSpec:
         )
         if record is None:
             return ToolOutput(error, is_error=True)
+        # The host remembers which transaction this call read, so a finding that cites this
+        # call can be bound to the capture itself (report_finding).
+        store.note_read_call(context.run_id, context.call_id, arguments["transaction_id"])
         label = _reference_label(record)
         secrets = _display_secrets(record)
         try:
