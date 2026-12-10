@@ -988,11 +988,14 @@ def run(args):
             graded[index] = asdict(replace(assessment, exchange_call_id=linked))
     # Recorded in source order, index for index with packet_manifests.
     assessments = [graded[index] for index in range(len(selected))]
-    endpoint = urlsplit(config.base_url)
-    host = endpoint.hostname
-    if ":" in host:
-        host = f"[{host}]"
-    origin = f"{endpoint.scheme}://{host}" + (f":{endpoint.port}" if endpoint.port else "")
+    if config.base_url:
+        endpoint = urlsplit(config.base_url)
+        host = endpoint.hostname
+        if host and ":" in host:
+            host = f"[{host}]"
+        origin = f"{endpoint.scheme}://{host}" + (f":{endpoint.port}" if endpoint.port else "")
+    else:
+        origin = f"{config.api_format}://local"
     counts = Counter(a["verdict"] for a in assessments)
     projected_summary_ids = {copy.id for _, copy in projection.summaries}
     document = {
