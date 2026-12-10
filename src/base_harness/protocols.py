@@ -121,6 +121,17 @@ def model_supports_tool_choice_none(model: Any) -> bool:
     return bool(getattr(config, "supports_tool_choice_none", False))
 
 
+def model_resumes_sessions(model: Any) -> bool:
+    """Whether `model` declares that it resumes an append-only session.
+
+    Such a client keeps a provider session per `prompt_cache_key`: a call whose messages
+    extend the previous call's messages plus its reply sends only the new messages, and the
+    provider reads the rest from its prompt cache. A wrapper forwards the wrapped client's
+    answer.
+    """
+    return getattr(model, "resumes_sessions", None) is True
+
+
 def complete_model(
     model: ModelClient,
     messages: Sequence[Message],

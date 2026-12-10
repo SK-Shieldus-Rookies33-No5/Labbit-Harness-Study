@@ -23,6 +23,7 @@ from base_harness.config import LoopLimits
 from base_harness.context_compaction import (
     PayloadCompactionResult,
     compact_planner_payload,
+    estimate_client_input_tokens,
     estimate_message_content_tokens,
     estimate_tokens,
     input_token_budget,
@@ -116,6 +117,7 @@ from .iterative import (
     wait_before_in_round_retry,
 )
 from .restricted import RestrictedCatalog
+from .round_session import PlannerRoundSession, RoundTurn
 
 # One decision and at most three corrective retries per round, each after an in-round backoff
 # (iterative.in_round_retry_delay).
@@ -535,8 +537,11 @@ class Planner:
         lineage_policy_id: str = POLICY_1_ID,
         lineage_prompt_names: Mapping[str, str] | None = None,
         lineage_card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        cross_round_session: bool = True,
     ) -> None:
         self._model = model
+        # Cross-round conversation for a model that resumes sessions; inert for every other.
+        self._round_session = PlannerRoundSession(model, enabled=cross_round_session)
         # Intent-lineage seams (RFC v6 sections 9.2-9.3), used only when the spec's
         # context_mode is intent_lineage. None resolves slice B's production functions lazily.
         self._payload_builder = payload_builder
@@ -937,15 +942,19 @@ class Planner:
         any point is a whole-round failure: `PlannerError("intent lineage context unavailable:
         <fault>")`, never retried or salvaged.
         """
+        turn = self._round_session.open()
         try:
             return self._decide(
                 spec, state, remaining_intents=remaining_intents,
                 remaining_steps=remaining_steps, remaining_tool_calls=remaining_tool_calls,
                 executor=executor, event_sink=event_sink, run_id=run_id,
-                intent_context=intent_context, lineage_handoff=lineage_handoff,
+                intent_context=intent_context, lineage_handoff=lineage_handoff, turn=turn,
             )
         except LineageFault as exc:
             raise lineage_unavailable(exc.fault) from exc
+        finally:
+            # A round that did not end on an accepted model decision is not extended.
+            turn.close()
 
     def _decide(
         self,
@@ -960,6 +969,7 @@ class Planner:
         run_id: str,
         intent_context: LineageRoundInput | None,
         lineage_handoff: LineageHandoff | None,
+        turn: RoundTurn,
     ) -> PlannerDecision:
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
         round_index = normalized_state.round_index + 1
@@ -1015,6 +1025,16 @@ class Planner:
 
         messages = decision_messages()
         system_prompt = messages[0].content
+        # For a model that resumes sessions this may be the previous round's conversation plus
+        # one state update instead of the two messages built above (see round_session).
+        messages = turn.start(
+            messages, original_payload, run_id=normalized_state.run_id,
+            round_index=round_index,
+            resumable=not normalized_spec.constraints.planner_tools,
+            fits=lambda candidate, share: input_budget is None or (
+                estimate_client_input_tokens(self._model, candidate, []) <= input_budget * share
+            ),
+        )
 
         def reproject_initial_user() -> PayloadCompactionResult:
             tool_names = normalized_spec.constraints.planner_tools
@@ -1028,7 +1048,10 @@ class Planner:
                 mode="reactive",
             )
 
-        context_recovery = PlannerContextRecovery()
+        context_recovery = PlannerContextRecovery(
+            prompt_cache_key=turn.prompt_cache_key,
+            rebase=turn.rebase if turn.continued else None,
+        )
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
@@ -1546,6 +1569,10 @@ class Planner:
                         < normalized_spec.constraints.max_planner_steps_per_round
                     ):
                         minimal_context_retried = True
+                        # The retry replaces the round's state message, so the round first
+                        # takes its whole-state form; a minimal state is never extended.
+                        context_recovery.rebase_session()
+                        turn.discard()
                         if self._retry_with_minimal_context(
                             messages, decision_messages, context_recovery, event_sink,
                             attempt=attempt, error=exc,
@@ -2070,6 +2097,7 @@ class Planner:
                     decision_outcome(self._model, "valid", "accepted")
                 else:
                     decision_outcome(self._model, "valid", "validated", pending=decision)
+                turn.accept(content, sent_as_written=not context_recovery.projected)
                 return decision
         raise PlannerError("planner step budget exhausted before a valid decision")
 

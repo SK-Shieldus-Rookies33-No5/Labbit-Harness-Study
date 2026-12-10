@@ -24,6 +24,7 @@ from base_harness.protocols import (
     ModelClient,
     accepted_model_kwargs,
     complete_model,
+    model_resumes_sessions,
     model_supports_tool_choice_none,
 )
 from base_harness.types import Message, ModelResponse, to_jsonable
@@ -597,6 +598,10 @@ class _AuditedModel:
     @property
     def supports_tool_choice_none(self) -> bool:
         return model_supports_tool_choice_none(self._model)
+
+    @property
+    def resumes_sessions(self) -> bool:
+        return model_resumes_sessions(self._model)
 
     def estimate_payload_bytes(
         self,

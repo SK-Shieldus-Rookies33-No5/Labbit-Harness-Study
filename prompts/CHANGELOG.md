@@ -1,11 +1,20 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-10 11:45 KST (UTC+09:00)
+수정 일시: 2026-12-10 19:50 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-10 (Iter35) 플래너 라운드 간 상태 갱신 메시지 `planner/round_update.md`
+
+근거: Orca 작업 `task_9f9ac2580ae9`. 실행 `bank-full-checklist-mythos-qwen4-opus-hybrid-19751271`의 비공개 교환 기록(읽기 전용)에서 플래너 결정 요청 49건 중 45건이 라운드마다 새 CLI 세션(`--session-id`)으로 상태 전체(44 KB~555 KB)를 다시 보냈고, 같은 라운드의 교정 요청 4건만 `--resume`이었다. 플래너의 캐시 적중률은 8.9%였다. 기존 `prompts/planner/*.md` 바이트는 그대로다. 스크립트 모델과 합성 CLI로만 확인했고, 실제 제공자 모델이 갱신 메시지로 계획을 얼마나 잘 세우는지와 실제 캐시 적중률은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/round_update.md` (신규) | 세션을 이어 가는 모델(`claude_cli`)의 2라운드 이후 사용자 메시지 `planner_state_update.how_to_read`에 싣는 설명. 이전 결정은 이미 처리됐고 그 결과가 갱신에 들어 있다는 것, `changes`의 네 연산(`set`, `remove`, `append`, `splice`)과 `path` 읽는 법, 언급되지 않은 필드는 그대로라는 것, 같은 규칙과 출력 형식으로 JSON 결정 하나를 내라는 것 | 상태 전체 대신 바뀐 부분만 보내므로 모델이 그 목록을 직전 상태에 적용해 읽어야 한다 |
+| 플래너 사용자 메시지(코드, `planner/round_session.py`) | 세션 재개를 선언한 모델이고 `planner_tools`가 없는 라운드에서만, 직전 라운드 대화 뒤에 `{"planner_state_update": {"round_index", "previous_round_index", "how_to_read", "changes"}}` 한 건을 붙인다. 1라운드와 재설정 뒤 라운드, 그리고 다른 모든 제공자는 기존 두 메시지 그대로다 | CLI 세션은 이전 호출을 그대로 이어 붙인 요청만 재개한다 |
 
 ## 2026-12-10 (Iter32) 전문 워커 도구 인터페이스: 거부 사유 코드, `api_spa_get` 체인, `report_review`
 

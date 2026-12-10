@@ -254,6 +254,11 @@ class ClaudeCliClient:
         return True
 
     @property
+    def resumes_sessions(self) -> bool:
+        """A call that extends the previous turn resumes its CLI session (module docstring)."""
+        return True
+
+    @property
     def can_capture_exchanges(self) -> bool:
         return self._capture_transport
 
