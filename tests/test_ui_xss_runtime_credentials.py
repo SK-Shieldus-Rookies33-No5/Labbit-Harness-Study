@@ -9,8 +9,8 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
-from base_harness.types import ModelResponse
 from base_harness.run_db import RunDB
+from base_harness.types import ModelResponse
 from base_harness.ui_jobs import UiJobApiError, UiJobServer, UiJobService
 
 _OPENER = build_opener(ProxyHandler({}))
@@ -198,8 +198,10 @@ def test_ui_xss_credential_rejects_job_without_xss(tmp_path: Path) -> None:
 
 
 def test_ui_xss_credential_accepts_existing_short_password_without_disclosure(
-    tmp_path: Path, caplog,
+    tmp_path: Path, caplog, monkeypatch,
 ) -> None:
+    monkeypatch.setenv("HARNESS_CREDENTIAL_OPERATOR", "private-env-password-canary")
+    monkeypatch.setenv("HARNESS_CREDENTIAL_OPERATOR_USER", "private-env-user-canary")
     job_file = _write_job(tmp_path / "experiments", scan_profiles=["xss_proof"])
     service = UiJobService(experiments_dir=job_file.parent, out_dir=tmp_path / "runs")
     short_secret = "p4ss"
@@ -207,9 +209,10 @@ def test_ui_xss_credential_accepts_existing_short_password_without_disclosure(
         with UiJobServer(
             service, port=0, token_principals={"alice-token": "alice"},
         ) as server:
-            endpoint = (
-                f"{server.url}/jobs/xss-credential-contract/xss-credentials/admin"
-            )
+            listing_url = f"{server.url}/jobs/xss-credential-contract/xss-credentials"
+            endpoint = f"{listing_url}/admin"
+            status, listing, _ = _request(listing_url)
+            assert status == 200 and listing == {"credentials": []}
             for invalid in ("", " ", "x" * 4097):
                 status, error, raw = _request(endpoint, "PUT", {
                     "origin": _ORIGIN, "user_id": _USER, "password": invalid,
@@ -228,6 +231,8 @@ def test_ui_xss_credential_accepts_existing_short_password_without_disclosure(
             assert created == {
                 "credential_id": "admin", "origin": _ORIGIN, "configured": True,
             }
+            status, listing, _ = _request(listing_url)
+            assert status == 200 and listing == {"credentials": [created]}
             assert short_secret.encode() not in raw
             assert _USER.encode() not in raw
             stored = service._xss_credentials[
