@@ -9,6 +9,9 @@ export HARNESS_READ_PORT="${HARNESS_READ_PORT:-8765}"
 export HARNESS_READ_OUT_DIR="${HARNESS_READ_OUT_DIR:-runs}"
 export HARNESS_UI_XSS_BROWSER_ENABLED="${HARNESS_UI_XSS_BROWSER_ENABLED:-1}"
 export HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED="${HARNESS_UI_XSS_LOCAL_SIGNER_STATUS_ENABLED:-1}"
+export LABBIT_XSS_FIRE_PORT="${LABBIT_XSS_FIRE_PORT:-8787}"
+export LABBIT_XSS_FIRE_DB="${LABBIT_XSS_FIRE_DB:-$PWD/runs/xss-fires.sqlite3}"
+export LABBIT_XSS_FIRE_PUBLIC_BASE_URL="${LABBIT_XSS_FIRE_PUBLIC_BASE_URL:-http://127.0.0.1:$LABBIT_XSS_FIRE_PORT}"
 
 show_ports_only=0
 if [[ "${1:-}" == "--ports" ]]; then
@@ -35,6 +38,7 @@ validate_port() {
 validate_port "ARTEX_UI_PORT" "$ARTEX_UI_PORT"
 validate_port "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT"
 validate_port "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
+validate_port "LABBIT_XSS_FIRE_PORT" "$LABBIT_XSS_FIRE_PORT"
 
 # 세 포트는 모두 서로 달라야 한다. 보관본 조회 서버는 별도로 띄우지만 UI가 그 포트로 프록시한다.
 require_distinct_ports() {
@@ -48,6 +52,9 @@ require_distinct_ports() {
 require_distinct_ports "ARTEX_UI_PORT" "$ARTEX_UI_PORT" "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT"
 require_distinct_ports "ARTEX_UI_PORT" "$ARTEX_UI_PORT" "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
 require_distinct_ports "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT" "HARNESS_READ_PORT" "$HARNESS_READ_PORT"
+require_distinct_ports "ARTEX_UI_PORT" "$ARTEX_UI_PORT" "LABBIT_XSS_FIRE_PORT" "$LABBIT_XSS_FIRE_PORT"
+require_distinct_ports "HARNESS_JOBS_PORT" "$HARNESS_JOBS_PORT" "LABBIT_XSS_FIRE_PORT" "$LABBIT_XSS_FIRE_PORT"
+require_distinct_ports "HARNESS_READ_PORT" "$HARNESS_READ_PORT" "LABBIT_XSS_FIRE_PORT" "$LABBIT_XSS_FIRE_PORT"
 
 port_open() {
   (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
@@ -70,6 +77,7 @@ print_ports() {
   echo "[로컬 서버 (시작)]"
   echo "  - UI 서버 (Labbit Loop / Artex): 포트 $ARTEX_UI_PORT | http://127.0.0.1:$ARTEX_UI_PORT (ARTEX_UI_PORT)"
   echo "  - 작업 서버 (작업·제공자 목록): 포트 $HARNESS_JOBS_PORT | http://127.0.0.1:$HARNESS_JOBS_PORT (HARNESS_JOBS_PORT)"
+  echo "  - XSS 발화 수집기: 포트 $LABBIT_XSS_FIRE_PORT | $LABBIT_XSS_FIRE_PUBLIC_BASE_URL (LABBIT_XSS_FIRE_PORT)"
   print_viewer_status
   # 이 목록은 파일에서 읽은 주소 목록일 뿐이다. 작업 카탈로그(모델·키 환경변수 검증), 연결, 자격 증명은 확인하지 않는다.
   echo "[제공자 파일의 모델 서버 주소 (providers/*.json 발견 목록 · 작업 카탈로그 검증 아님)]"
@@ -182,6 +190,26 @@ if ! port_open "$HARNESS_READ_PORT"; then
   until port_open "$HARNESS_READ_PORT"; do
     if ! kill -0 "$read_pid" 2>/dev/null || (( SECONDS >= read_deadline )); then
       echo "보관본 조회 서버가 포트 $HARNESS_READ_PORT에서 시작되지 않았습니다." >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+fi
+
+if ! port_open "$LABBIT_XSS_FIRE_PORT"; then
+  mkdir -p "$(dirname "$LABBIT_XSS_FIRE_DB")"
+  uv run --locked python -m base_harness.xss_fire.collector \
+    --host 127.0.0.1 \
+    --port "$LABBIT_XSS_FIRE_PORT" \
+    --db "$LABBIT_XSS_FIRE_DB" \
+    --public-base-url "$LABBIT_XSS_FIRE_PUBLIC_BASE_URL" &
+  xss_fire_pid=$!
+  pids+=("$xss_fire_pid")
+
+  xss_fire_deadline=$((SECONDS + 30))
+  until port_open "$LABBIT_XSS_FIRE_PORT"; do
+    if ! kill -0 "$xss_fire_pid" 2>/dev/null || (( SECONDS >= xss_fire_deadline )); then
+      echo "XSS 발화 수집기가 포트 $LABBIT_XSS_FIRE_PORT에서 시작되지 않았습니다." >&2
       exit 1
     fi
     sleep 0.2
