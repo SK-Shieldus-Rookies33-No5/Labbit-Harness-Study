@@ -5,6 +5,7 @@ import json
 import shutil
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -12,7 +13,15 @@ import pytest
 
 from base_harness.config import ToolLimits
 from base_harness.tools.auth import AuthContextStore
-from base_harness.tools.builtin.bola.list_receipts import BolaListReceiptRegistry
+from base_harness.tools.builtin.bola.discovery_seed import (
+    STAGE_ONE_UNAVAILABLE,
+    bola_discovery_seed_tools,
+)
+from base_harness.tools.builtin.bola.list_receipts import (
+    PIN_REJECTIONS,
+    BolaListReceiptRegistry,
+    bola_pin_account_list_tool,
+)
 from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
 from base_harness.tools.builtin.common.http import http_tools
 from base_harness.tools.transactions import TransactionStore
@@ -318,3 +327,103 @@ def test_detached_closed_sqlite_audits_receipt_and_claim_without_replay(tmp_path
     restarted = BolaListReceiptRegistry(TransactionStore(), Auth(), db_path=detached)
     assert restarted.receipt(owner) is None
     assert restarted.claim_for("case-worker") is None
+
+
+# --- Tool feedback (run 7bf1258c: 9 pin calls and 4 seed calls each answered with one
+# unexplained sentence, and the planner scheduled the same collection 11 times). Contract:
+# the tool names which fixed check failed and what to do; the checks do not change.
+
+
+def _pin_call(registry, worker, candidate, alias="a"):
+    args = {
+        "candidate_id": candidate,
+        "account_id": alias,
+        "auth_context_id": "ctx-" + alias,
+        "identity_transaction_id": "me",
+        "list_transaction_id": "list",
+    }
+    with patch("base_harness.tools.builtin.bola.list_receipts._attested", return_value=True):
+        return bola_pin_account_list_tool(registry).handler(args, ToolContext(worker, "pin"))
+
+
+def test_pin_tool_names_an_unselected_candidate_and_issues_nothing() -> None:
+    # The Opus workers passed their intent ID: no candidate was selected for the intent.
+    traffic = TransactionStore()
+    registry = BolaListReceiptRegistry(traffic, Auth())
+    worker = setup_account(traffic, registry, "a", [{"id": "A1"}])
+    registry.clear_selected_candidate(worker)
+    for guessed in ("candidate", "collect-a"):
+        output = _pin_call(registry, worker, guessed)
+        assert output.is_error and "[candidate_not_selected]" in output.content
+        assert "Selected BOLA candidate" in output.content and "Do not retry" in output.content
+    assert registry.list_receipts("run", "candidate") == ()
+    # The paired allow case: the host-selected candidate pins.
+    registry.bind_selected_candidate(worker, "candidate")
+    assert not _pin_call(registry, worker, "candidate").is_error
+    assert len(registry.list_receipts("run", "candidate")) == 1
+
+
+def test_pin_tool_names_a_list_with_several_accounts() -> None:
+    # test1 and test2 of that run listed 4 and 3 accounts; the receipt names one object.
+    traffic = TransactionStore()
+    registry = BolaListReceiptRegistry(traffic, Auth())
+    worker = setup_account(traffic, registry, "a", {"accounts": [{"id": "A1"}, {"id": "A2"}]})
+    output = _pin_call(registry, worker, "candidate")
+    assert output.is_error and "[list_not_singleton]" in output.content
+    assert "bola_verify_case" in output.content
+    assert "A1" not in output.content and "A2" not in output.content
+    assert registry.list_receipts("run", "candidate") == ()
+
+
+def test_pin_tool_names_a_foreign_transaction_and_stale_capture() -> None:
+    traffic = TransactionStore()
+    registry = BolaListReceiptRegistry(traffic, Auth())
+    worker = setup_account(traffic, registry, "a", [{"id": "A1"}])
+    args = {
+        "candidate_id": "candidate", "account_id": "a", "auth_context_id": "ctx-a",
+        "identity_transaction_id": "me", "list_transaction_id": "earlier-worker-list",
+    }
+    foreign = bola_pin_account_list_tool(registry).handler(args, ToolContext(worker, "pin"))
+    assert foreign.is_error and "[foreign_transaction]" in foreign.content
+    # Without the attestation patch the sender check fails closed and says how to recover.
+    args["list_transaction_id"] = "list"
+    stale = bola_pin_account_list_tool(registry).handler(args, ToolContext(worker, "pin"))
+    assert stale.is_error and "[attestation_expired]" in stale.content
+    assert registry.list_receipts("run", "candidate") == ()
+
+
+def test_pin_tool_never_echoes_an_unlisted_rejection() -> None:
+    traffic = TransactionStore()
+    registry = BolaListReceiptRegistry(traffic, Auth())
+    worker = setup_account(traffic, registry, "a", [{"id": "A1"}])
+    traffic.get(worker, "list")["response"]["body"]["text"] = '{"accounts": [SECRET-BODY'
+    output = _pin_call(registry, worker, "candidate")
+    assert output.is_error and output.content == "Account list evidence unavailable"
+
+
+def test_every_pin_rejection_has_a_distinct_code_and_a_remedy() -> None:
+    codes = [code for code, _ in PIN_REJECTIONS.values()]
+    assert len(set(codes)) == len(codes)
+    assert all(code.replace("_", "").isalnum() and remedy.endswith(".")
+               for code, remedy in PIN_REJECTIONS.values())
+    source = Path(BolaListReceiptRegistry.pin.__code__.co_filename).read_text(encoding="utf-8")
+    # Every static rejection of pin() is explained, so none falls back to the bare sentence.
+    spans = (("def _captured(", "def _sender_attested("), ("    def pin(", "    def receipt("))
+    body = "".join(source[source.index(a):source.index(b)] for a, b in spans)
+    raised = {part.split('"')[1] for part in body.split("raise ValueError(")[1:]}
+    assert raised == set(PIN_REJECTIONS)
+
+
+def test_seed_list_tool_explains_a_stage_that_was_never_opened() -> None:
+    # bola_seed_r10: the planner's task named the tool but no discovery stage was pending.
+    calls = []
+
+    def no_review(args, context):
+        calls.append(args)
+        return None
+
+    list_tool = bola_discovery_seed_tools(object(), no_review, no_review)[0]
+    output = list_tool.handler({"account_id": "a"}, ToolContext("worker-a", "seed"))
+    assert output.is_error and output.content == STAGE_ONE_UNAVAILABLE
+    assert "[stage_not_open]" in output.content and "Do not retry" in output.content
+    assert len(calls) == 1

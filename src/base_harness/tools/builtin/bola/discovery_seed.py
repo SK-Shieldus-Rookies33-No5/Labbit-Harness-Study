@@ -683,6 +683,19 @@ class AccountDiscoverySeedRegistry:
         return frozenset(tx_id for tx_id in ids if self.eligible(worker_run_id, tx_id))
 
 
+# The application's review provider answers "no" without a reason (it reads the planner's
+# pending discovery stage and the operator's approvals). The text names every condition it
+# checks so a worker stops guessing IDs; it echoes no argument and changes no check.
+STAGE_ONE_UNAVAILABLE = (
+    "REVIEW: exact stage-one approval unavailable [stage_not_open]: this tool works only in "
+    "the intent the planner opened as the list stage of an approved discovery case, for that "
+    "stage's accounts, with the JavaScript source worker and transaction IDs assigned to "
+    "that stage, and with one operator-approved GET each for the identity and list URLs "
+    "bound to this intent. A task that only mentions this tool opens no stage. Do not retry "
+    "with other IDs; report REVIEW naming this reason."
+)
+
+
 def bola_discovery_seed_tools(
     registry: AccountDiscoverySeedRegistry,
     list_review_provider: ListReviewProvider,
@@ -693,7 +706,7 @@ def bola_discovery_seed_tools(
     def list_handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         review = list_review_provider(args, context)
         if review is None or review.worker_run_id != context.run_id:
-            return ToolOutput("REVIEW: exact stage-one approval unavailable", is_error=True)
+            return ToolOutput(STAGE_ONE_UNAVAILABLE, is_error=True)
         try:
             receipt = registry.pin_list(review)
         except (AttributeError, KeyError, TypeError, ValueError):

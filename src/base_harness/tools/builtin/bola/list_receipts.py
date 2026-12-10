@@ -317,9 +317,10 @@ class BolaListReceiptRegistry:
         if not isinstance(accounts, list) or not 1 <= len(accounts) <= _MAX_ACCOUNTS:
             raise ValueError("account list missing or over cap")
         ids = [item.get("id") if isinstance(item, dict) else None for item in accounts]
+        if len(ids) != 1:
+            raise ValueError("account list is not a singleton")
         if (
-            len(ids) != 1
-            or not isinstance(ids[0], str)
+            not isinstance(ids[0], str)
             or not _SAFE_ID.fullmatch(ids[0])
             or self.traffic.candidate_contains_run_secret(worker_run_id, ids[0]) is not False
         ):
@@ -552,6 +553,108 @@ class BolaListReceiptRegistry:
             )
 
 
+# What the worker can do about each fixed rejection of BolaListReceiptRegistry.pin. Keys are
+# the registry's own static messages; a rejection outside this table (a JSON error, a missing
+# key) stays unexplained, so no response text or identifier is ever echoed. The checks
+# themselves are unchanged: the text only says which one failed.
+_NO_RETRY = "Do not retry in this worker; report REVIEW naming this reason."
+PIN_REJECTIONS: dict[str, tuple[str, str]] = {
+    "unbound list source": (
+        "unbound_source",
+        "candidate_id, account_id and auth_context_id must be non-empty and the worker bound "
+        "to a run.",
+    ),
+    "candidate is not selected for this worker": (
+        "candidate_not_selected",
+        "candidate_id must be the host-selected BOLA candidate of this intent, shown in the "
+        "worker instructions as 'Selected BOLA candidate'. An intent ID, a route or a guessed "
+        "value is never a candidate ID, and an intent scheduled without bola_candidate_id "
+        "cannot pin a receipt. " + _NO_RETRY,
+    ),
+    "identity and list transactions must differ": (
+        "same_transaction",
+        "Pass the GET /api/users/me transaction as identity_transaction_id and the GET "
+        "/api/accounts transaction as list_transaction_id.",
+    ),
+    "source transactions must be in this worker": (
+        "foreign_transaction",
+        "Both IDs must be http_request transactions this worker sent in this run; an earlier "
+        "worker's transaction cannot be pinned. Send both GETs here, then pin.",
+    ),
+    "missing source URL": ("missing_url", "A source transaction recorded no request URL."),
+    "list must use exact queryless /api/accounts": (
+        "list_url",
+        "list_transaction_id must be a GET of exactly <origin>/api/accounts with no query.",
+    ),
+    "identity must use exact queryless /api/users/me": (
+        "identity_url",
+        "identity_transaction_id must be a GET of exactly <origin>/api/users/me with no "
+        "query, at the same origin as the list.",
+    ),
+    "account context mismatch": (
+        "context_mismatch",
+        "auth_context_id is not the context currently acquired for account_id. Acquire it "
+        "with auth_context_handoff (revalidate and publish if the lease expired), send both "
+        "GETs with that context, then pin.",
+    ),
+    "incomplete, cached or mismatched capture": (
+        "capture_unusable",
+        "Each source must be a complete, uncached HTTP 200 GET sent with this "
+        "auth_context_id, without a redirect, error or timeout, and at most 32768 bytes.",
+    ),
+    "source transactions lack wire attestation": (
+        "attestation_expired",
+        "Both GETs must have been sent by this worker within the last 5 minutes under the "
+        "context's current session. Send /api/users/me and /api/accounts again and pin "
+        "immediately, before other work.",
+    ),
+    "observed UUID mismatch": (
+        "identity_mismatch",
+        "The id in the /api/users/me response is not the identity published for this "
+        "context. Publish the context from this worker's own identity GET first.",
+    ),
+    "account list missing or over cap": (
+        "list_shape",
+        "The response must be a JSON array of accounts, or an object with an accounts array, "
+        "holding 1 to 20 items.",
+    ),
+    "account list is not a singleton": (
+        "list_not_singleton",
+        "This receipt names one object, so it needs a list with exactly one account; this "
+        "account lists several. Pin an account that owns one object, or assess the route "
+        "with same-worker owner, own and cross captures and bola_verify_case. " + _NO_RETRY,
+    ),
+    "account object ID missing, ambiguous or unsafe": (
+        "object_id_unusable",
+        "The single account has no plain string id (letters, digits, '-' or '_', at most 64 "
+        "characters), or the id matches a secret of this run. " + _NO_RETRY,
+    ),
+    "auth snapshot mismatch": (
+        "session_changed",
+        "The session changed between the two GETs or since. Send both again under one "
+        "unchanged context, then pin.",
+    ),
+    "run receipt cap reached": (
+        "receipt_cap",
+        "This run already holds its maximum of 8 list receipts. " + _NO_RETRY,
+    ),
+    "duplicate account receipt": (
+        "duplicate_receipt",
+        "A receipt for this candidate and account already exists; use that receipt ID.",
+    ),
+}
+PIN_UNAVAILABLE = "Account list evidence unavailable"
+
+
+def pin_rejection_text(exc: Exception) -> str:
+    """Model-visible text for one pin rejection: a stable code and the remedy, or neither."""
+    known = PIN_REJECTIONS.get(str(exc)) if type(exc) is ValueError else None
+    if known is None:
+        return PIN_UNAVAILABLE
+    code, remedy = known
+    return f"{PIN_UNAVAILABLE} [{code}]: {remedy}"
+
+
 def bola_pin_account_list_tool(registry: BolaListReceiptRegistry) -> ToolSpec:
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
         try:
@@ -564,14 +667,17 @@ def bola_pin_account_list_tool(registry: BolaListReceiptRegistry) -> ToolSpec:
                 args["list_transaction_id"],
             )
             return ToolOutput(json.dumps({"receipt_id": receipt_id}))
-        except (KeyError, TypeError, ValueError):
-            return ToolOutput("Account list evidence unavailable", is_error=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            return ToolOutput(pin_rejection_text(exc), is_error=True)
 
     return ToolSpec(
         name="bola_pin_account_list",
         description=(
             "Pin one complete, attested GET /api/accounts response and same-worker "
             "GET /api/users/me identity under an acquired account context. "
+            "Needs the intent's host-selected BOLA candidate ID, a list with exactly one "
+            "account, and both GETs sent by this worker in the last 5 minutes. "
+            "A rejection names its reason code. "
             "Returns only an opaque run-local receipt; it proves no ownership."
         ),
         parameters={
