@@ -14,7 +14,7 @@ const STREAM_TIMEOUT_MS = 35_000;
 const MAX_STREAMS = 8;
 const STATUSES = new Set(["queued", "running", "cancel_requested", "completed", "cancelled", "failed"]);
 const RUN_PATH =
-  /^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:\/(state|events(?:\/stream)?|traffic|report\/revisions(?:\/(?:0|[1-9][0-9]{0,3})(?:\/published\/(?:json|markdown))?)?))?$/;
+  /^\/runs\/([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?:\/(state|events(?:\/stream)?|traffic|report\/revisions(?:\/(?:0|[1-9][0-9]{0,3})(?:\/published\/(?:json|markdown))?)?))?$/;
 const ACTIVITY_QUERIES = new Map([
   ["events", new Set(["after_seq", "limit"])],
   ["events/stream", new Set(["after_seq"])],

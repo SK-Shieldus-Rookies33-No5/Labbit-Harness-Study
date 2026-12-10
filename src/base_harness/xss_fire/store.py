@@ -29,7 +29,7 @@ from base_harness.xss_workflow import XssFireError
 
 _FIRE_RE = re.compile(r"[0-9a-f]{32}\Z")
 _EVENT_RE = re.compile(r"[A-Za-z0-9_-]{16,80}\Z")
-_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ARTIFACT_TYPES = {
     "dom": "text/html; charset=utf-8",

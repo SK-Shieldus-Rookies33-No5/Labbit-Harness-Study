@@ -235,7 +235,7 @@ def _declares_body(response):
     return False
 
 
-def _captured_zero_bytes(response):
+def _captured_zero_bytes(response, *, method: str = ""):
     """Only an explicit, complete capture can witness a response with no body text."""
     body = response.get("body")
     return (
@@ -247,7 +247,7 @@ def _captured_zero_bytes(response):
         and body["bytes"] == 0
         and body.get("truncated") is False
         and not response.get("truncated")
-        and not _declares_body(response)
+        and (method.upper() == "HEAD" or not _declares_body(response))
     )
 
 
@@ -321,8 +321,8 @@ def _entry(row, handle, policy):
     body = (response.get("body") or {}).get("text", "")
     if (not isinstance(body, str) or not body.strip()) and not (
         policy in _ZERO_BYTE_POLICIES
-        and _captured_zero_bytes(raw["response"])
-        and _captured_zero_bytes(response)
+        and _captured_zero_bytes(raw["response"], method=method)
+        and _captured_zero_bytes(response, method=method)
     ):
         raise ValueError("empty_response")
     return JudgeEvidenceEntry(

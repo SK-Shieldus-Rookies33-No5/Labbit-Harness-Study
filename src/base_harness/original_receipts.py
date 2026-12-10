@@ -12,7 +12,7 @@ PREFIX = "orig1_"
 
 
 def receipt_message(run_id: str, token: bytes) -> bytes:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) or ".." in run_id:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or ".." in run_id:
         raise ValueError("invalid original evidence run")
     return b"base-harness/original/v1\x00" + run_id.encode("ascii") + b"\x00" + token
 

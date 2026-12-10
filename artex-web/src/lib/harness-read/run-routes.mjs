@@ -10,7 +10,7 @@ export function readApiPath(path) {
 
 export function isRunId(value) {
   return (
-    typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.exec(value)?.[0] === value && !value.includes("..")
+    typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.exec(value)?.[0] === value && !value.includes("..")
   );
 }
 

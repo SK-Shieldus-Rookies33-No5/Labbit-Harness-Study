@@ -237,7 +237,7 @@ def export_report_revision(
         raise RevisionReadError(400, "unsupported_revision_export_format")
     if type(revision) is not int or not 0 <= revision <= 9999:
         raise RevisionReadError(400, "invalid_revision")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) or ".." in run_id:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or ".." in run_id:
         raise RevisionReadError(403, "unsafe_revision_path")
     try:
         with open_directory(run_dir) as parent:

@@ -662,7 +662,7 @@ class RunManager:
         """Resolve only the archive root; an unloaded run is never registered or resumed."""
         if self._revision_view is None:
             raise NotImplementedError("stored report revisions are not configured")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) or ".." in run_id:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or ".." in run_id:
             raise ValueError("invalid run identifier")
         with self._table_lock:
             entry = self._runs.get(run_id)
@@ -678,7 +678,7 @@ class RunManager:
         """Export a registered archive without fetching or reconstructing a live result."""
         if self._revision_export is None:
             raise NotImplementedError("stored revision exports are not configured")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", run_id) or ".." in run_id:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id) or ".." in run_id:
             raise ValueError("invalid run identifier")
         with self._table_lock:
             entry = self._runs.get(run_id)

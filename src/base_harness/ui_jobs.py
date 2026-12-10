@@ -223,7 +223,9 @@ _IMMUTABLE_PROFILE_IDS = frozenset({
 _JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
 _START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
 _RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
-_ASSET_OBSERVATIONS_RE = re.compile(r"^/runs/([A-Za-z0-9][A-Za-z0-9._-]{0,63})/asset-observations$")
+_ASSET_OBSERVATIONS_RE = re.compile(
+    r"^/runs/([A-Za-z0-9][A-Za-z0-9._-]{0,127})/asset-observations$"
+)
 _RUN_CANCEL_RE = re.compile(r"^/runs/([^/]+)/cancel$")
 _RUN_PAUSE_RE = re.compile(r"^/runs/([^/]+)/(pause|resume)$")
 _ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
@@ -234,7 +236,7 @@ _RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
 _RUN_PUBLISHED_RE = re.compile(
     r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown)$"
 )
-_XSS_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+_XSS_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 _XSS_FIRE_ID = r"[a-f0-9]{32}"
 _XSS_PROBES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/probes$")
 _XSS_FIRES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires$")
