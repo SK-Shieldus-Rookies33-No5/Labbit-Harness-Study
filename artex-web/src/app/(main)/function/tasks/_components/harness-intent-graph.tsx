@@ -10,6 +10,7 @@ import * as React from "react";
 import { RefreshCwIcon } from "lucide-react";
 
 import { GraphViewControls, useGraphView } from "@/components/harness-graph-view-controls";
+import { NODE_TRACE_HINT, NodeTraceDialog } from "@/components/harness-node-trace-dialog";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -33,6 +34,7 @@ import {
   lineageSummary,
   mergeIntentEventBatch,
 } from "@/lib/harness-intent-graph";
+import { type NodeTraceTarget, nodeTraceTarget } from "@/lib/harness-node-trace";
 
 const KIND_LABELS: Record<IntentNodeKind, string> = {
   objective: "목표",
@@ -90,6 +92,7 @@ function GraphNodeCard({
   selected,
   dimmed,
   onSelect,
+  onOpenTrace,
 }: {
   node: IntentGraphNode;
   x: number;
@@ -97,6 +100,7 @@ function GraphNodeCard({
   selected: boolean;
   dimmed: boolean;
   onSelect: (id: string) => void;
+  onOpenTrace: (node: IntentGraphNode) => void;
 }) {
   const { lastEvent, summary, eventPair } = node;
   return (
@@ -104,7 +108,9 @@ function GraphNodeCard({
       <button
         type="button"
         aria-pressed={selected}
+        title={NODE_TRACE_HINT}
         onClick={() => onSelect(node.id)}
+        onDoubleClick={() => onOpenTrace(node)}
         className={`grid w-full gap-1 rounded-xl border bg-card p-3 text-left text-card-foreground shadow-sm transition-opacity focus-visible:outline-2 focus-visible:outline-ring ${
           selected ? "ring-2 ring-amber-500" : ""
         } ${dimmed ? "opacity-40" : ""}`}
@@ -167,6 +173,16 @@ function GraphCanvas({ runId, graph }: { runId: string; graph: IntentGraphData }
   );
   const lineageNote = lineageSummary(graph.edges);
   const toggle = React.useCallback((id: string) => setSelected((current) => (current === id ? null : id)), []);
+  const [traceTarget, setTraceTarget] = React.useState<NodeTraceTarget | null>(null);
+  // The two clicks of a double-click toggle the selection off and on; the trace keeps it selected.
+  const openTrace = React.useCallback(
+    (node: IntentGraphNode) => {
+      setSelected(node.id);
+      setTraceTarget(nodeTraceTarget(node, graph.edges));
+    },
+    [graph.edges],
+  );
+  const selectedNode = selectedId === null ? null : (graph.nodes.find((node) => node.id === selectedId) ?? null);
 
   return (
     <div className="grid gap-3">
@@ -203,7 +219,18 @@ function GraphCanvas({ runId, graph }: { runId: string; graph: IntentGraphData }
         </ul>
       </div>
       <p className="text-xs text-muted-foreground" role="status">
-        {lineageNote}
+        {lineageNote} <span className="whitespace-nowrap">· 노드 {NODE_TRACE_HINT}</span>
+        {selectedNode !== null && nodeTraceTarget(selectedNode, graph.edges) !== null && (
+          <Button
+            type="button"
+            size="sm"
+            variant="link"
+            className="h-auto px-2 py-0 text-xs"
+            onClick={() => openTrace(selectedNode)}
+          >
+            선택 노드의 생각·툴콜 보기
+          </Button>
+        )}
         {selectedId !== null && (
           <Button
             type="button"
@@ -308,6 +335,7 @@ function GraphCanvas({ runId, graph }: { runId: string; graph: IntentGraphData }
                     selected={node.id === selectedId}
                     dimmed={focus !== null && !focus.nodes.has(node.id)}
                     onSelect={toggle}
+                    onOpenTrace={openTrace}
                   />
                 );
               })}
@@ -315,6 +343,14 @@ function GraphCanvas({ runId, graph }: { runId: string; graph: IntentGraphData }
           </div>
         </div>
       </section>
+
+      <NodeTraceDialog
+        runId={runId}
+        target={traceTarget}
+        onOpenChange={(open) => {
+          if (!open) setTraceTarget(null);
+        }}
+      />
 
       {graph.edges.length > 0 && (
         <div className="max-h-60 overflow-auto rounded-md border bg-muted/20 p-3 text-xs">

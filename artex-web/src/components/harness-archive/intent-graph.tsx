@@ -11,8 +11,10 @@
 import * as React from "react";
 
 import { GraphViewControls, useGraphView } from "@/components/harness-graph-view-controls";
+import { NODE_TRACE_HINT, NodeTraceDialog } from "@/components/harness-node-trace-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { type NodeTraceTarget, nodeTraceTarget } from "@/lib/harness-node-trace";
 import {
   buildIntentGraph,
   collectLineage,
@@ -101,12 +103,14 @@ function ExploreNode({
   selected,
   dimmed,
   onSelect,
+  onOpenTrace,
 }: {
   node: GraphNode;
   position: { x: number; y: number };
   selected: boolean;
   dimmed: boolean;
   onSelect: (id: string) => void;
+  onOpenTrace: (node: GraphNode) => void;
 }) {
   const { lastEvent, summary, eventPair } = node;
   return (
@@ -118,7 +122,9 @@ function ExploreNode({
       <button
         type="button"
         aria-pressed={selected}
+        title={NODE_TRACE_HINT}
         onClick={() => onSelect(node.id)}
+        onDoubleClick={() => onOpenTrace(node)}
         className={cn(
           "grid w-full gap-1 rounded-xl border bg-card p-2.5 text-left text-card-foreground text-xs shadow-sm transition-opacity focus-visible:outline-2 focus-visible:outline-ring",
           selected && "ring-2 ring-amber-500",
@@ -179,9 +185,25 @@ function ExplorationGraph({ runId, nodes, edges }: { runId: string; nodes: Graph
     focus === null ? edges : [...edges].sort((a, b) => Number(focus.edges.has(a.key)) - Number(focus.edges.has(b.key)));
   const lineageNote = lineageSummary(edges);
   const toggle = React.useCallback((id: string) => setSelected((current) => (current === id ? null : id)), []);
+  const [traceTarget, setTraceTarget] = React.useState<NodeTraceTarget | null>(null);
+  // The two clicks of a double-click toggle the selection off and on; the trace keeps it selected.
+  const openTrace = React.useCallback(
+    (node: GraphNode) => {
+      setSelected(node.id);
+      setTraceTarget(nodeTraceTarget(node, edges));
+    },
+    [edges],
+  );
 
   return (
     <>
+      <NodeTraceDialog
+        runId={runId}
+        target={traceTarget}
+        onOpenChange={(open) => {
+          if (!open) setTraceTarget(null);
+        }}
+      />
       <div className="mt-4 mb-2 flex flex-wrap items-center gap-x-6 gap-y-2">
         <ul className="flex flex-wrap gap-x-4 gap-y-2" aria-label="그래프 범례">
           {(Object.keys(kindLabels) as Kind[]).map((kind) => (
@@ -210,7 +232,21 @@ function ExplorationGraph({ runId, nodes, edges }: { runId: string; nodes: Graph
         </ul>
       </div>
       <p className="mb-2 text-muted-foreground text-xs">
-        {lineageNote}
+        {lineageNote} <span className="whitespace-nowrap">· 노드 {NODE_TRACE_HINT} (작업 서버에 등록된 실행만)</span>
+        {selectedId !== null && (
+          <Button
+            type="button"
+            size="sm"
+            variant="link"
+            className="h-auto px-2 py-0 text-xs"
+            onClick={() => {
+              const node = nodes.find((item) => item.id === selectedId);
+              if (node) openTrace(node);
+            }}
+          >
+            선택 노드의 생각·툴콜 보기
+          </Button>
+        )}
         {selectedId !== null && (
           <Button
             type="button"
@@ -310,6 +346,7 @@ function ExplorationGraph({ runId, nodes, edges }: { runId: string; nodes: Graph
                     selected={node.id === selectedId}
                     dimmed={focus !== null && !focus.nodes.has(node.id)}
                     onSelect={toggle}
+                    onOpenTrace={openTrace}
                   />
                 ) : null;
               })}
