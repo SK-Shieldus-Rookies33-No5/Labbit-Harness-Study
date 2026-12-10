@@ -13,6 +13,7 @@ from base_harness.tools.urls import resolve_http_url
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .api_inventory import (
+    SECRET_COVERAGE_WITHHELD_HINT,
     _CONTENT_TYPES,
     _JS_TYPES,
     _MAX_BODY_CHARS,
@@ -132,6 +133,7 @@ def _secret_coverage_issues(store: TransactionStore, context: ToolContext) -> li
             "endpoint and script candidates withheld because run-wide secret coverage "
             "is incomplete"
         )
+        issues.append(SECRET_COVERAGE_WITHHELD_HINT)
     return issues
 
 
@@ -181,6 +183,7 @@ def run_api_inventory_tool(store: TransactionStore) -> ToolSpec:
                 "origin": origin if releasable(context, origin) else None,
                 "origin_withheld": not releasable(context, origin),
                 "analysis_status": "partial",
+                "withheld_reason": "secret_coverage_incomplete",
                 "summary": {
                     "scanned_transactions": 0,
                     "total_endpoints": 0,

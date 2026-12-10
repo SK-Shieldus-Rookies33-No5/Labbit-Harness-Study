@@ -1716,6 +1716,7 @@ def test_inventory_withholds_when_durable_capture_was_not_secret_indexed(tmp_pat
         assert data["endpoints"] == []
         assert data["analysis_status"] == "partial"
         assert "run-wide secret coverage is incomplete" in " ".join(data["issues"])
+        assert any("[secret_coverage_incomplete]" in issue for issue in data["issues"])
     finally:
         sink.close()
 

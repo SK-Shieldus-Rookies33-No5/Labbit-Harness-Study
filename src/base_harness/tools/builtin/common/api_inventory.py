@@ -16,6 +16,15 @@ from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .endpoints import _candidates, _origin
 
+# Appended next to the withheld issue so a worker stops re-calling and does not read the empty
+# result as "no endpoints" (run 7bf1258c: every inventory call from round 3 on was withheld
+# and workers kept calling). The guard itself is unchanged.
+SECRET_COVERAGE_WITHHELD_HINT = (
+    "[secret_coverage_incomplete] the withheld state is run-wide and does not clear by calling "
+    "this tool again; an empty endpoint list here does not mean the target has no endpoints. "
+    "Do not repeat the call: read the HTML/JavaScript responses this worker fetched with "
+    "http_extract, and report the inventory as unavailable for this reason."
+)
 _JS_TYPES = {"application/javascript", "text/javascript", "application/x-javascript"}
 _CONTENT_TYPES = _JS_TYPES | {"text/html", "application/json", "application/vnd.oai.openapi+json"}
 _JS_LITERAL = re.compile(
@@ -222,6 +231,7 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
             issues.append(
                 "endpoint candidates withheld because run-wide secret coverage is incomplete"
             )
+            issues.append(SECRET_COVERAGE_WITHHELD_HINT)
         if capture_incomplete or secret_coverage_unknown:
             records = []
             secret_records = []

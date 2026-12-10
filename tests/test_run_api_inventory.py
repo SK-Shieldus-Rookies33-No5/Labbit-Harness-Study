@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from base_harness.tools.builtin import ToolLimits, default_tools
+from base_harness.tools.builtin.common.api_inventory import SECRET_COVERAGE_WITHHELD_HINT
 from base_harness.tools.builtin.common.run_api_inventory import run_api_inventory_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic.store import TrafficStore
@@ -157,6 +158,10 @@ def test_withholds_all_candidates_when_durable_capture_was_not_secret_indexed(tm
         assert data["unfetched_scripts"] == []
         assert data["analysis_status"] == "partial"
         assert "run-wide secret coverage is incomplete" in " ".join(data["issues"])
+        # The worker is told why, that repeating changes nothing, and what to read instead.
+        assert data["withheld_reason"] == "secret_coverage_incomplete"
+        assert SECRET_COVERAGE_WITHHELD_HINT in data["issues"]
+        assert "Do not repeat the call" in SECRET_COVERAGE_WITHHELD_HINT
         # Paired allowed case: once the index covers every durable capture, candidates flow.
         store2 = TransactionStore(durable_sink=TrafficStore(tmp_path / "ok.sqlite3"))
         store2.bind_worker("worker-2", "run-1", "intent-sqli")

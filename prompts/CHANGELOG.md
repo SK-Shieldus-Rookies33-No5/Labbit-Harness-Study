@@ -1,11 +1,26 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-10 07:42 KST (UTC+09:00)
+수정 일시: 2026-12-10 11:45 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-10 (Iter32) 전문 워커 도구 인터페이스: 거부 사유 코드, `api_spa_get` 체인, `report_review`
+
+근거: Orca 작업 `task_2ba8214c4cc6`. 닫힌 실행 `bank-full-checklist-claude-cli-opus-5-5-intent-lineage-7bf1258c`의 워커 기록(읽기 전용)에서 확인한 네 가지 마찰이다. (1) BOLA 수집 intent 11개가 `bola_pin_account_list` 9회·시드 도구 4회 모두 사유 없는 한 문장으로 거부됐다(후보 미선정, 계정 목록 4건·3건, 열린 탐색 단계 없음). (2) `xss_notices_r9/r10/r11`은 JSON API→SPA 체인을 지시받았지만 선언할 수 있는 체인에 SPA 도구가 없어 `XSS_SPA_TOOLS_UNAVAILABLE`로 끝났다. (3) `sqli_faqs_category_r31/r32/r33`은 판정을 기록할 도구가 없어 finding 0건으로 끝났고, `SCAN_REQUEST_BUDGET_EXCEEDED` 결과에 다음 조치가 보이지 않았다. (4) `run_api_inventory`/`api_inventory`는 3라운드부터 실행 끝까지 사유 없이 전부 보류됐다. 레거시 `prompts/planner/*.md` 바이트는 그대로다. 스크립트·단위 테스트로만 확인했고 실제 제공자 모델의 반응은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/intent_lineage_guidance.md` 끝 | 두 문단 추가: 도구 집합은 하네스 소유이고 JSON API→SPA 화면은 `xss_chain: api_spa_get`으로 선언한다(`dom_get`에는 SPA 도구가 없다, `xss_chain_unavailable`이면 REVIEW로 두고 다시 배정하지 않는다). `bola_pin_account_list`는 `bola_candidate_id`가 있는 intent와 계정 1건짜리 목록에서만 동작하며 `candidate_not_selected`·`list_not_singleton`·`stage_not_open`은 재배정으로 바뀌지 않는다 | 플래너가 같은 수집·증명 intent를 조건을 바꾸지 않고 반복 배정했다 |
+| 플래너 결정 스키마 `xss_chain` enum(코드, `planner/iterative.py`) | `api_spa_get` 추가. 하네스가 `http_request`, `xss_spa_inspect`, `xss_api_spa_plan`, `xss_api_spa_verify`(등록돼 있으면 `xss_js_discover_inputs`)를 붙인다 | `xss_guidance.md`가 intent에 나열하라고 한 도구를 플래너가 고를 방법이 없었다 |
+| `bola_pin_account_list` 오류 문장과 설명(코드) | 고정 거부마다 `Account list evidence unavailable [코드]: 조치` 형식. 표에 없는 거부는 기존 한 문장 그대로다. 응답 본문·식별자는 싣지 않는다 | 워커가 어느 조건이 깨졌는지 알 수 없어 ID를 바꿔 가며 재시도했다 |
+| `bola_seed_account_list` 오류 문장(코드) | `[stage_not_open]`과 단계가 열리는 조건, 재시도 금지 | 과제 문장에 도구 이름이 있다는 이유로 호출했다 |
+| `sqlmap_sqli_scan` REVIEW 결과(코드) | `next_checks`, `missing_evidence`, `max_requests_allowed`, `max_requests_cap` 추가 | 스킬이 `next_checks`를 따르라고 하는데 모델에는 보이지 않았다 |
+| `sqli_review_captures` 오류 문장(코드) | `[not_this_worker]` 또는 캡처 상태 코드와 조치 | 다른 워커의 거래 ID를 기준선으로 넘긴 경우를 구별하지 못했다 |
+| `report_review` 도구(신규, `sqli_proof` 프로필)와 `skills/sqli-prove/SKILL.md` 5절 | REVIEW만 기록하는 도구와 그 사용 조건 두 문단 추가 | 검증기 전용 프로필에 "평가하지 못함"을 기록할 수단이 없었다 |
+| `api_inventory`·`run_api_inventory` 보류 문장(코드) | 보류 사유 코드(`secret_coverage_incomplete`), 실행 끝까지 유지된다는 것, 재호출 금지와 대안(`http_extract`로 이 워커가 받은 응답 읽기) | 워커들이 같은 도구를 반복 호출하고 빈 결과를 "엔드포인트 없음"으로 읽었다 |
 
 ## 2026-12-10 (Iter29) intent-lineage 플래너 원장 접기와 거부 후 최소 문맥 재시도
 
