@@ -125,7 +125,18 @@ CHAIN_TOOLS: dict[str, frozenset[str]] = {
     "stored_post": _POST_STORED_REQUIRED,
     "stored_nickname_post": _NICKNAME_STORED_REQUIRED,
     "stored_get": _POST_STORED_REQUIRED - {"http_send"},
+    # JSON API input displayed by a separate SPA hash screen (xss-prove skill). None of these
+    # is a _VERIFICATION_TOOLS member, so the reflected/DOM plan checks do not apply; the
+    # chain's own verifier (xss_api_spa_verify) links the API GET, the JSON and the screen.
+    "api_spa_get": frozenset({
+        "http_request", "xss_spa_inspect", "xss_api_spa_plan", "xss_api_spa_verify",
+    }),
     "delayed_fire": frozenset(),
+}
+# Tools a chain uses when the run registered them but can run without. Stamped next to the
+# chain's own set; never part of the availability check.
+CHAIN_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
+    "api_spa_get": frozenset({"xss_js_discover_inputs"}),
 }
 # delayed_fire stamps no tools (the worker keeps the whole xss_proof profile), but it can only
 # run when the managed fire collector registered these tools for the run.

@@ -57,7 +57,7 @@ CHECKLIST_SPEC = ObjectiveSpec("Checklist audit", scope=ScopeSpec(target_urls=(T
 SUPPORT = {"xss_probe_feedback", "http_extract", "report_finding", "http_request"}
 BROWSER_TOOLS = {
     "xss_browser_probe", "xss_browser_probe_post", "xss_browser_observe_stored_generic",
-    "xss_browser_observe",
+    "xss_browser_observe", "xss_spa_inspect", "xss_api_spa_plan", "xss_api_spa_verify",
 }
 
 

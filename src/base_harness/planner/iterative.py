@@ -116,7 +116,7 @@ from base_harness.worker_profiles import (
     planner_profile_field,
     tool_free,
 )
-from base_harness.xss_workflow import CHAIN_TOOLS
+from base_harness.xss_workflow import CHAIN_OPTIONAL_TOOLS, CHAIN_TOOLS
 
 from .bola_queue import (
     distinct_bola_candidates,
@@ -503,6 +503,7 @@ XSS_CHAINS = (
     "stored_post",
     "stored_nickname_post",
     "stored_get",
+    "api_spa_get",
     "delayed_fire",
 )
 _XSS_CHAIN_DESCRIPTION = (
@@ -2844,8 +2845,10 @@ def _stamp_xss_chain_tools(item: IntentTask, catalog: ToolCatalog) -> IntentTask
     if not chain_tools:
         return item
     names = set(catalog.names())
+    optional = CHAIN_OPTIONAL_TOOLS.get(item.xss_chain, frozenset())
     return replace(
-        item, tools=tuple(sorted((chain_tools | _XSS_CHAIN_SUPPORT_TOOLS) & names))
+        item,
+        tools=tuple(sorted((chain_tools | optional | _XSS_CHAIN_SUPPORT_TOOLS) & names)),
     )
 
 

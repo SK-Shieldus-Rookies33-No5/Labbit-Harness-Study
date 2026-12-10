@@ -110,6 +110,7 @@ CASES = {
         {"steps": 6, "calls": 5, "target": _NICK_WRITE},
     ),
     "stored_get": (None, [], {"steps": 7, "calls": 6}),
+    "api_spa_get": (None, [_get_perm()], {"steps": 7, "calls": 6}),
     "delayed_fire": (None, [], {"steps": 8, "calls": 8}),
 }
 
@@ -197,6 +198,45 @@ def test_declared_chain_stamps_sorted_chain_and_support_tools(chain: str) -> Non
     assert intent.tools == tuple(expected)
     assert "xss_capability_plan" not in intent.tools
     assert intent.xss_chain == chain
+
+
+def test_api_spa_chain_supplies_the_spa_tools_dom_get_lacks() -> None:
+    # Run 7bf1258c: xss_notices_r9/r10/r11 were asked for the JSON API to SPA chain, but the
+    # only chain the planner could declare (dom_get) stamped no SPA tool, and all three ended
+    # REVIEW XSS_SPA_TOOLS_UNAVAILABLE.
+    spa = {"xss_spa_inspect", "xss_api_spa_plan", "xss_api_spa_verify"}
+    planner, state = _planner(), ExplorationState(run_id="r")
+    (dom,) = planner.parse_decision(ObjectiveSpec("Goal"), _payload("dom_get"), state).intents
+    (api,) = planner.parse_decision(ObjectiveSpec("Goal"), _payload("api_spa_get"), state).intents
+    assert not spa & set(dom.tools)
+    assert spa <= set(api.tools) and "http_request" in api.tools
+    # The reflected/DOM browser probe is not part of this chain.
+    assert not {"xss_browser_probe", "xss_verify_dom", "xss_probe_plan"} & set(api.tools)
+
+
+def test_api_spa_chain_takes_the_optional_js_discovery_tool_when_registered() -> None:
+    registry = ToolRegistry()
+    for name in [*ALL_XSS_TOOLS, "xss_js_discover_inputs"]:
+        registry.register(ToolSpec(name, name, {"type": "object"}, lambda *_: "ok"))
+    state = ExplorationState(run_id="r")
+    (api,) = Planner(None, registry).parse_decision(
+        ObjectiveSpec("Goal"), _payload("api_spa_get"), state
+    ).intents
+    (dom,) = Planner(None, registry).parse_decision(
+        ObjectiveSpec("Goal"), _payload("dom_get"), state
+    ).intents
+    assert "xss_js_discover_inputs" in api.tools
+    assert "xss_js_discover_inputs" not in dom.tools
+
+
+def test_api_spa_chain_without_a_browser_is_unavailable_not_dispatched() -> None:
+    intent = replace(_intent("api_spa_get"), tools=("http_request", "report_finding"))
+    issue = xss_workflow_issue(
+        SPEC, _decision(intent, [_get_perm()]), state=ExplorationState(run_id="r"),
+        available_tools={"http_request", "report_finding"},
+    )
+    assert issue is not None and issue[1] == "xss_chain_unavailable"
+    assert "xss_spa_inspect" in issue[2]
 
 
 def test_delayed_fire_and_undeclared_intents_are_not_stamped() -> None:
