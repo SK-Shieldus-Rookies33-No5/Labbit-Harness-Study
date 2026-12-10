@@ -18,11 +18,9 @@ tool result from forging a message boundary.
 
 Prompt cache: every successful turn leaves a CLI session (`--session-id`). A later call whose
 system prompt, tools and reply mode are identical and whose messages extend that turn's
-messages plus its reply resumes the session (`--resume`) and sends only the new messages, so
-the provider reads the earlier turns from its cache. Anything else (compaction, a rewritten
-message, a failed resume) starts a new session from the full prompt. A session is matched by
-its whole content, so one client can serve concurrent conversations without mixing them. The
-transcripts the CLI keeps for this are deleted when a session is dropped and on `close()`.
+messages plus its reply can resume the session (`--resume`) and send only the new messages.
+Matching compares serialized messages. Calls on one client share the pool across callers.
+The client attempts to delete the CLI transcripts on eviction and on `close()`.
 """
 
 from __future__ import annotations
@@ -35,12 +33,13 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Lock
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from base_harness.config import (
     CLAUDE_CLI_EFFORTS,
@@ -159,21 +158,27 @@ class _Session:
     """A CLI session that ended on `history[-1]`, the reply this client returned."""
 
     session_id: str
-    store: str  # the CLI's transcript is `store + ".jsonl"`
+    project: Path
     key: tuple[str, str, str]
-    history: tuple[Message, ...]
+    history: tuple[str, ...]
+    tool_call_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if str(UUID(self.session_id)) != self.session_id:
+            raise ValueError("Expected a canonical session UUID")
 
     def delete(self) -> None:
-        with suppress(OSError):
-            os.unlink(self.store + ".jsonl")
-        shutil.rmtree(self.store, ignore_errors=True)
+        with suppress(OSError), _directory_fd(self.project) as directory:
+            with suppress(OSError):
+                os.unlink(self.session_id + ".jsonl", dir_fd=directory)
+            shutil.rmtree(self.session_id, dir_fd=directory, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
 class _Request:
     system_arg: str
     head: str  # the "# System" and "# Tools" sections: sent once per session
-    conversation: tuple[Message, ...]
+    conversation: tuple[str, ...]
     reply: str
     schema: dict[str, Any] | None
 
@@ -184,14 +189,14 @@ class _Request:
 
     def prompt(self, resumed: _Session | None = None) -> str:
         """The whole input, or only what `resumed` has not seen."""
-        lines = [_message_line(m) for m in self.conversation]
+        lines = self.conversation
         head = self.head
         if resumed is not None:
             head = ""
             lines = lines[len(resumed.history) :]
-            ids = [call.id for call in resumed.history[-1].tool_calls]
+            ids = resumed.tool_call_ids
             if ids:  # the session knows its calls only by position; the harness minted ids
-                lines.insert(0, _line({"role": "assistant", "tool_call_ids": ids}))
+                lines = (_line({"role": "assistant", "tool_call_ids": ids}), *lines)
         return f"{head}# Conversation\n" + "\n".join(lines) + f"\n\n# Reply\n{self.reply}\n"
 
 
@@ -210,6 +215,8 @@ class ClaudeCliClient:
         self._config = config
         self._sleep = sleep
         self._capture_transport = capture_transport
+        self._env = claude_code_environment()
+        self._env.setdefault("HOME", str(Path.home()))
         self._lock = Lock()
         self._workdir: str | None = None
         self._sessions: list[_Session] = []
@@ -228,8 +235,7 @@ class ClaudeCliClient:
         for session in sessions:
             session.delete()
         if workdir is not None:
-            with suppress(OSError):  # the CLI's folder for this working directory, once empty
-                os.rmdir(os.path.dirname(_session_store(workdir, "")))
+            _remove_empty_project(_session_project(workdir, self._env))
             shutil.rmtree(workdir, ignore_errors=True)
 
     @property
@@ -275,29 +281,38 @@ class ClaudeCliClient:
         attempt = 0
         while True:
             cwd = self._empty_workdir()
+            project = _session_project(cwd, self._env)
+            try:
+                with _directory_fd(project):
+                    pass
+            except FileNotFoundError:
+                pass  # The CLI creates missing directories on its first write.
+            except OSError as exc:
+                raise ModelError("Cannot safely open the CLI transcript directory") from exc
             resumed = self._take_session(request)
             # A failed attempt may have written to its session, so no session is used twice.
             session_id = resumed.session_id if resumed is not None else str(uuid4())
-            session = _Session(session_id, _session_store(cwd, session_id), request.key, ())
-            prompt = request.prompt(resumed)
-            argv = self._argv(request, ("--resume=" if resumed else "--session-id=") + session_id)
-            record = json.dumps(
-                {
-                    "transport": "claude_cli",
-                    "model": self._config.model,
-                    "argv": argv[1:],
-                    "tools": list(tools),
-                    "stdin": prompt,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
+            session = resumed or _Session(session_id, project, request.key, ())
             try:
+                prompt = request.prompt(resumed)
+                flag = "--resume=" if resumed else "--session-id="
+                argv = self._argv(request, flag + session_id)
+                record = json.dumps(
+                    {
+                        "transport": "claude_cli",
+                        "model": self._config.model,
+                        "argv": argv[1:],
+                        "tools": list(tools),
+                        "stdin": prompt,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
                 result = self._invoke(argv, cwd, prompt.encode("utf-8"), record)
                 response = self._normalize(
                     result, request.schema is not None, time.monotonic() - started
                 )
             except BaseException as exc:
-                session.delete()
+                self._discard_session(session)
                 if resumed is not None and type(exc) is ModelError and not exc.retryable:
                     continue  # the session could not be resumed: same attempt, full prompt
                 if not isinstance(exc, (_MalformedReply, _RetryableCliError)):
@@ -309,8 +324,9 @@ class ClaudeCliClient:
                 continue
             self._keep_session(
                 _Session(
-                    session_id, session.store, request.key,
-                    (*request.conversation, response.message),
+                    session_id, session.project, request.key,
+                    (*request.conversation, _message_line(response.message)),
+                    tuple(call.id for call in response.message.tool_calls),
                 )
             )
             return response
@@ -337,7 +353,7 @@ class ClaudeCliClient:
         if found:
             return found[0]
         for session in stale:
-            session.delete()
+            self._discard_session(session)
         return None
 
     def _keep_session(self, session: _Session) -> None:
@@ -347,7 +363,14 @@ class ClaudeCliClient:
             dropped = [session] if self._closed else self._sessions[:-MAX_SESSIONS]
             del self._sessions[:-MAX_SESSIONS]
         for old in dropped:
-            old.delete()
+            self._discard_session(old)
+
+    def _discard_session(self, session: _Session) -> None:
+        session.delete()
+        with self._lock:
+            closed = self._closed
+        if closed:  # close() may have found this transcript still in use.
+            _remove_empty_project(session.project)
 
     # ------------------------------------------------------------------ request
     def _request(
@@ -383,7 +406,9 @@ class ClaudeCliClient:
             if calling
             else None
         )
-        return _Request(system_arg, head, tuple(messages[leading:]), reply, schema)
+        # Snapshot before invoking the CLI. A frozen Message can contain a mutable arguments dict.
+        conversation = tuple(_message_line(message) for message in messages[leading:])
+        return _Request(system_arg, head, conversation, reply, schema)
 
     def _argv(self, request: _Request, session_arg: str) -> list[str]:
         # "--flag=value" keeps a value that starts with "-" from being read as an option.
@@ -431,7 +456,7 @@ class ClaudeCliClient:
             process = subprocess.Popen(
                 argv,
                 cwd=cwd,
-                env=claude_code_environment(),
+                env=self._env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -553,17 +578,37 @@ def _kill(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=5)
 
 
-def _session_store(cwd: str, session_id: str) -> str:
-    """Where the CLI keeps a session started in `cwd`, without the ".jsonl" suffix.
+def _session_project(cwd: str, env: Mapping[str, str]) -> Path:
+    """Directory in which the CLI keeps the sessions started in `cwd`.
 
     Claude Code stores a session under its configuration directory, in a "projects" folder
     named after the working directory with every character outside [A-Za-z0-9] replaced by
     "-". The working directory is this client's own, so the folder holds nothing else.
     """
-    root = claude_code_environment().get("CLAUDE_CONFIG_DIR") or os.path.join(
-        os.path.expanduser("~"), ".claude"
-    )
-    return os.path.join(root, "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), session_id)
+    root = env.get("CLAUDE_CONFIG_DIR") or Path(env["HOME"]) / ".claude"
+    return Path(cwd) / root / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+@contextmanager
+def _directory_fd(path: Path) -> Iterator[int]:
+    """Open each component relative to its parent so a symlink cannot redirect cleanup."""
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise OSError("Symlink-safe directory operations are unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _remove_empty_project(project: Path) -> None:
+    with suppress(OSError), _directory_fd(project.parent) as projects:
+        os.rmdir(project.name, dir_fd=projects)
 
 
 def _line(value: Mapping[str, Any]) -> str:

@@ -27,7 +27,9 @@ import os
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -1012,16 +1014,131 @@ def test_a_timed_out_call_leaves_no_transcript(cli: FakeCli) -> None:
     client.close()
 
 
-def test_the_transcript_path_matches_the_one_the_real_cli_wrote(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("redirect", ["config", "projects", "project"])
+def test_close_preserves_files_behind_a_replaced_directory(
+    cli: FakeCli, tmp_path: Path, redirect: str
 ) -> None:
+    cli.script({"result": text_result("ok")})
+    client = cli.client()
+    client.complete([Message("user", "hello")], [])
+    (original,) = cli.config.glob("projects/*/*.jsonl")
+    replaced = {
+        "config": cli.config,
+        "projects": original.parent.parent,
+        "project": original.parent,
+    }[redirect]
+    relative = original.relative_to(replaced)
+    replaced.rename(tmp_path / "original")
+    other = tmp_path / "unrelated"
+    sentinel = other / relative
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"unrelated transcript")
+    replaced.symlink_to(other, target_is_directory=True)
+    client.close()
+    client.close()
+    assert sentinel.read_bytes() == b"unrelated transcript"
+
+
+def test_close_uses_the_original_configuration_directory(
+    cli: FakeCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli.script({"result": text_result("ok")})
+    client = cli.client()
+    client.complete([Message("user", "hello")], [])
+    (original,) = cli.config.glob("projects/*/*.jsonl")
+    other_config = tmp_path / "unrelated"
+    unrelated = other_config / original.parent.relative_to(cli.config)
+    unrelated.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other_config))
+    client.close()
+    assert unrelated.is_dir()
+    assert not original.parent.exists()
+
+
+def test_cli_refuses_to_write_transcripts_through_a_link(cli: FakeCli, tmp_path: Path) -> None:
+    cli.script({"result": text_result("ok")})
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    cli.config.symlink_to(other, target_is_directory=True)
+    client = cli.client()
+    try:
+        with pytest.raises(ModelError, match="transcript directory"):
+            client.complete([Message("user", "private")], [])
+        assert cli.invocations == []
+        assert list(other.iterdir()) == []
+    finally:
+        client.close()
+
+
+def test_setup_failure_releases_the_checked_out_transcript(cli: FakeCli) -> None:
+    cli.script({"result": text_result("answer")})
+    client = cli.client()
+    start = Message("user", "hello")
+    response = client.complete([start], [])
+    cli.path.unlink()
+    with pytest.raises(ModelError, match="was not found"):
+        client.complete([start, response.message, Message("user", "again")], [])
+    client.close()
+    assert cli.transcripts == []
+
+
+def test_changed_tool_arguments_cannot_reuse_private_history(cli: FakeCli) -> None:
+    cli.script({"result": RECORDED_RESULT})
+    client = cli.client()
+    try:
+        history, tools = _worker_turns(client)
+        args = history[-2].tool_calls[0].arguments
+        assert args is not None
+        args["city"] = "a different city"
+        client.complete(history, tools)
+        original, changed = cli.invocations
+        assert session_arg(changed["argv"])[0] == "--session-id"
+        assert session_arg(original["argv"])[1] != session_arg(changed["argv"])[1]
+        assert "a different city" in changed["stdin"]
+    finally:
+        client.close()
+
+
+def test_close_cleans_the_last_in_flight_transcript(
+    cli: FakeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli.script({"result": text_result("done")})
+    client = cli.client()
+    ready, release = Event(), Event()
+    normalize = client._normalize
+
+    def pause(*args):
+        ready.set()
+        assert release.wait(10)
+        return normalize(*args)
+
+    monkeypatch.setattr(client, "_normalize", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.complete, [Message("user", "private")], [])
+        try:
+            assert ready.wait(10)
+            (transcript,) = cli.config.glob("projects/*/*.jsonl")
+            client.close()
+        finally:
+            release.set()
+        assert future.result(timeout=10).message.content == "done"
+    assert not transcript.parent.exists()
+
+
+def test_the_transcript_path_matches_the_one_the_real_cli_wrote() -> None:
     cwd, session_id, recorded = RECORDED_STORE
-    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    monkeypatch.setenv("HOME", "/home/operator")
-    store = claude_cli_module._session_store(cwd, session_id)
-    assert store + ".jsonl" == "/home/operator/.claude/" + recorded
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/srv/claude")
-    assert claude_cli_module._session_store(cwd, session_id) + ".jsonl" == "/srv/claude/" + recorded
+    project = claude_cli_module._session_project(cwd, {"HOME": "/home/operator"})
+    assert project / (session_id + ".jsonl") == Path("/home/operator/.claude") / recorded
+    project = claude_cli_module._session_project(cwd, {"CLAUDE_CONFIG_DIR": "/srv/claude"})
+    assert project / (session_id + ".jsonl") == Path("/srv/claude") / recorded
+
+
+@pytest.mark.parametrize("session_id", ["", "../foreign", RECORDED_STORE[1].upper()])
+def test_only_canonical_session_uuids_can_address_transcripts(
+    tmp_path: Path, session_id: str
+) -> None:
+    with pytest.raises(ValueError):
+        claude_cli_module._Session(session_id, tmp_path, ("", "", ""), ())
 
 
 def test_exchange_capture_records_a_resumed_turn_as_it_was_sent(
@@ -1045,6 +1162,29 @@ def test_exchange_capture_records_a_resumed_turn_as_it_was_sent(
     normalized = json.loads(base64.b64decode(rows[1]["normalized_response"]))
     assert normalized["message"]["tool_calls"][0]["id"] == response.message.tool_calls[0].id
     raw.close()
+
+
+def test_capture_redacts_a_registered_secret_from_both_turns(cli: FakeCli, tmp_path: Path) -> None:
+    secret = "private-credential-6c38"
+    cli.script({"result": text_result(secret)})
+    capture = ExchangeCapture(tmp_path / "run")
+    capture.add_keys([secret])
+    raw = cli.client(capture_transport=True)
+    client = ExchangeCapture.bind(raw, capture)
+    try:
+        history = [Message("system", secret), Message("user", "first turn only")]
+        reply = client.complete(history, [])
+        client.complete([*history, reply.message, Message("user", secret)], [])
+        first, second = read_exchanges(tmp_path / "run")
+        for row in (first, second):
+            for field in ("request_body", "response_body", "normalized_response"):
+                decoded = base64.b64decode(row[field])
+                assert secret.encode() not in decoded
+                assert b"[redacted]" in decoded
+        assert b"first turn only" in base64.b64decode(first["request_body"])
+        assert b"first turn only" not in base64.b64decode(second["request_body"])
+    finally:
+        raw.close()
 
 
 # --------------------------------------------------------------------------- config and wiring
