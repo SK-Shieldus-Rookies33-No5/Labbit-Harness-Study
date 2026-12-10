@@ -233,6 +233,8 @@ class ModelConfig:
     # 인증 방식. "api_key"(기본)는 api_key를 보내고, "openai_oauth"는 'Sign in with ChatGPT'
     # 액세스 토큰을 요청마다 읽어 보낸다(api_key·api_key_env는 쓰지 않는다).
     auth_mode: str = "api_key"
+    # OpenAI Responses API 전용 access_programs.cyber 티어(예: "daybreak_blue"). None이면 생략.
+    access_programs_cyber: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -1075,6 +1077,7 @@ _PROVIDER_OPTIONAL = frozenset(
         "anthropic_version",
         "prompt_cache_ttl",
         "auth_mode",
+        "access_programs",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1239,6 +1242,23 @@ def parse_model_config(
             raise ConfigError(
                 f"{where} prompt_cache_ttl must be one of {sorted(PROMPT_CACHE_TTLS)}"
             )
+    access_programs_cyber: str | None = None
+    if "access_programs" in document:
+        if api_format != "openai_responses":
+            raise ConfigError(
+                f"{where} access_programs requires api_format 'openai_responses'"
+            )
+        access_programs = document["access_programs"]
+        if not isinstance(access_programs, dict) or set(access_programs) != {"cyber"}:
+            raise ConfigError(
+                f"{where} access_programs must contain only a nonempty cyber string"
+            )
+        cyber = access_programs["cyber"]
+        if not isinstance(cyber, str) or not cyber.strip():
+            raise ConfigError(
+                f"{where} access_programs must contain only a nonempty cyber string"
+            )
+        access_programs_cyber = cyber.strip()
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -1266,6 +1286,7 @@ def parse_model_config(
         anthropic_version=anthropic_version,
         prompt_cache_ttl=prompt_cache_ttl,
         auth_mode=auth_mode,
+        access_programs_cyber=access_programs_cyber,
     )
 
 

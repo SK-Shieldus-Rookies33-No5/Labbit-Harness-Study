@@ -391,10 +391,16 @@ class OpenAICompatClient:
         DeadlineExceeded (a ModelError) when no time remains. Without a deadline scope, or when
         the provider timeout is already the smallest, the SDK client's own timeout applies.
         """
+        options = payload
+        if "access_programs" in payload:
+            options = {k: v for k, v in payload.items() if k != "access_programs"}
+            extra_body = dict(options.get("extra_body") or {})
+            extra_body["access_programs"] = payload["access_programs"]
+            options["extra_body"] = extra_body
         timeout = effective_timeout(self._config.timeout_s)
         if timeout is None or timeout >= self._config.timeout_s:
-            return payload
-        return {**payload, "timeout": timeout}
+            return options
+        return {**options, "timeout": timeout}
 
     def _backoff(self, attempt: int, exc: Exception | None = None) -> None:
         base = float(self._config.retry_backoff_base_s)

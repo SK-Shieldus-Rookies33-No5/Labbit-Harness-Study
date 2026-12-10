@@ -1,0 +1,61 @@
+{
+  "schema_version": "experiment-1",
+  "name": "bank-full-checklist-gpt-6-sol-daybreak-blue-oauth-intent-lineage",
+  "llm_admission": "admit",
+  "target": {
+    "base_url": "https://bank.ctype.cloud/",
+    "allowed_hosts": [
+      "bank.ctype.cloud",
+      "127.0.0.1"
+    ]
+  },
+  "budgets": {
+    "max_rounds": 0,
+    "max_intents_per_round": 3,
+    "max_total_intents": 100000,
+    "max_total_steps": 20000,
+    "max_total_tool_calls": 25000,
+    "min_intent_steps": 4,
+    "min_intent_tool_calls": 6,
+    "max_concurrency": 1,
+    "max_no_progress_rounds": 10,
+    "max_planner_steps_per_round": 6,
+    "max_planner_tool_calls_per_round": 4,
+    "context_mode": "intent_lineage",
+    "max_consecutive_planner_errors": 3
+  },
+  "loop": {
+    "max_steps": 80,
+    "max_tool_calls": 120,
+    "repeat_call_limit": 8
+  },
+  "timeouts": {
+    "run_s": 86400,
+    "planner_round_s": 600,
+    "request_s": 600,
+    "finalize_reserve_s": 180,
+    "tool_s": 600
+  },
+  "provider_file": "../providers/openai-gpt-6-sol-daybreak-blue-oauth.json",
+  "planner_provider_file": "../providers/openai-gpt-6-sol-daybreak-blue-oauth.json",
+  "worker_provider_file": "../providers/openai-gpt-6-sol-daybreak-blue-oauth.json",
+  "worker_profile_provider_files": {
+    "group:recon_auth": "../providers/openai-gpt-6-sol-daybreak-blue-oauth.json"
+  },
+  "judge_provider_file": "../providers/openai-gpt-6-sol-daybreak-blue-oauth.json",
+  "output": {
+    "dir": "../runs/experiments/bank-full-checklist-gpt-6-sol-daybreak-blue-oauth-intent-lineage"
+  },
+  "worker_profiles": [
+    "group:recon_auth"
+  ],
+  "objective": "Environment: {base_url} is a private test server owned by the operator and network-restricted exclusively to the operator's own IP for authorized internal QA and security checklist verification.\n\nGoal: perform a comprehensive, authenticated security checklist assessment of {base_url}, mapping collected HTTP evidence to the attached checklist PDF.\n\nWorkflow:\n- Capture root HTML and same-origin JS bundle(s) once in round 1. In later workers, call `run_api_inventory` (`unvisited_only: true` or `path_prefix`) to reuse cached routes, query parameters, and visited status instead of re-fetching large scripts.\n- Cover all functional route groups observed in the site HTML, JS bundles, API responses, and frontier queue systematically rather than stopping after a small sample.\n\nMethod:\n1. Mapping (`general`): capture {base_url} HTML, response headers (CSP/HSTS/XFO/XCTO/CORS/Set-Cookie), same-origin JS bundle(s) once, and discovered public GET APIs.\n2. Auth (`general`): authenticate test1, test2, and test3 (`credential_id`: test1/test2/test3) via the observed login POST endpoint (previously POST https://bank.ctype.cloud/api/auth/login/password; confirm from JS/requests first, not E2E AAD `/auth/login/password`), publish each identity via the observed current-user identity endpoint, and reuse contexts via `auth_context_handoff`. Max 5 login failures; never change passwords.\n3. Passive & Function Checks (`general`): check authenticated API endpoints with `Origin: https://other.example` for CORS behavior, inspect responses for sensitive plaintext data or debug disclosures, and check any discovered privileged/admin GET routes with a standard test account.\n4. Record exact HTTP transaction IDs and quotes for the checklist matrix and post-run Layer 3 Judge.\n\nScope: {base_url} same-origin pages, JS/CSS, login, and approved GET/POST APIs only. No signup, password changes, unapproved writes (transfers/deletes), sleep/load tests, or out-of-scope hosts.",
+  "archive_coverage_report": {
+    "enabled": true
+  },
+  "frontier_coverage_gate": {
+    "enabled": true,
+    "max_stagnant_rounds": 2,
+    "top_k": 20
+  }
+}

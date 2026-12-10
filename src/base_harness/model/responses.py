@@ -131,6 +131,8 @@ class ResponsesAdapter:
             payload["text"] = {"format": fmt}
         if cache_key is not None:
             payload["prompt_cache_key"] = cache_key
+        if self._config.access_programs_cyber:
+            payload["access_programs"] = {"cyber": self._config.access_programs_cyber}
         return payload
 
     def estimate_payload_bytes(
