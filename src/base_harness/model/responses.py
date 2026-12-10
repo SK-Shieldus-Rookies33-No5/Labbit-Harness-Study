@@ -7,6 +7,7 @@ import json
 from collections.abc import Mapping, Sequence
 from threading import Lock
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from base_harness.config import ModelConfig, validate_prompt_cache_key
@@ -106,7 +107,11 @@ class ResponsesAdapter:
             payload["max_output_tokens"] = self._config.max_output_tokens
         effort = self._config.reasoning_effort
         if effort:
-            payload["reasoning"] = {"effort": effort}
+            reasoning_cfg: dict[str, Any] = {"effort": effort}
+            host = (urlsplit(self._config.base_url).hostname or "").lower()
+            if effort != "none" and (self._oauth or host == "api.openai.com"):
+                reasoning_cfg["summary"] = "auto"
+            payload["reasoning"] = reasoning_cfg
         if effort != "none":
             payload["include"] = ["reasoning.encrypted_content"]
         elif not self._oauth:

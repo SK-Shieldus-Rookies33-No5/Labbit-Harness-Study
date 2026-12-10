@@ -262,7 +262,8 @@ def test_planner_text_call_returns_the_result_text_without_a_tool_schema(cli: Fa
     (seen,) = cli.invocations
     argv = seen["argv"]
     assert argv[0] == "-p"
-    assert argv[argv.index("--output-format") + 1] == "json"
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in argv
     assert "--no-session-persistence" not in argv
     flag, session_id = session_arg(argv)
     assert flag == "--session-id" and str(uuid.UUID(session_id)) == session_id

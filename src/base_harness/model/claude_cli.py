@@ -90,7 +90,8 @@ _ISOLATION_ARGS: tuple[str, ...] = (
     "--input-format",
     "text",
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
     "--tools",
     "",
     "--safe-mode",
@@ -571,10 +572,12 @@ class ClaudeCliClient:
             finish = FinishReason.REFUSAL
         else:
             finish = FinishReason.STOP
+        thinking = result.get("_harness_thinking")
         return ModelResponse(
             message=Message("assistant", text, tool_calls=calls),
             finish_reason=finish,
             model=_served_model(result) or self._config.model,
+            reasoning=thinking if isinstance(thinking, str) else "",
             latency_s=latency_s,
             # The CLI prints the Messages API usage object; one normalizer serves both clients,
             # so prompt/cache accounting cannot drift between `anthropic` and `claude_cli`.
@@ -708,20 +711,60 @@ def _bounded(text: str) -> str:
     return text if len(text) <= _ERROR_TEXT_CHARS else text[:_ERROR_TEXT_CHARS] + "..."
 
 
+def _extract_thinking(events: Sequence[Any]) -> str:
+    """Concatenate thinking blocks emitted by stream-json assistant events, if any."""
+    parts: list[str] = []
+    for event in events:
+        if not isinstance(event, dict) or event.get("type") != "assistant":
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "thinking":
+                text = block.get("thinking")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+    return "\n\n".join(parts)
+
+
 def _result(stdout: bytes, stderr: bytes, returncode: int | None) -> dict[str, Any]:
     """The CLI's `result` object, or the ModelError its failure maps to."""
     result: dict[str, Any] | None = None
+    thinking = ""
+    decoded = stdout.decode("utf-8", errors="strict") if stdout else ""
     try:
-        parsed = json.loads(stdout.decode("utf-8"))
+        parsed: Any = json.loads(decoded)
     except (ValueError, RecursionError):
         parsed = None
     if isinstance(parsed, list):  # verbose builds print every event; the result is last
+        thinking = _extract_thinking(parsed)
         parsed = next(
             (e for e in reversed(parsed) if isinstance(e, dict) and e.get("type") == "result"),
             None,
         )
     if isinstance(parsed, dict) and parsed.get("type") == "result":
         result = parsed
+    elif parsed is None and decoded.strip():
+        events: list[Any] = []
+        for raw_line in decoded.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except (ValueError, RecursionError):
+                events = []
+                break
+        if events:
+            thinking = _extract_thinking(events)
+            last_result = next(
+                (e for e in reversed(events) if isinstance(e, dict) and e.get("type") == "result"),
+                None,
+            )
+            if isinstance(last_result, dict):
+                result = last_result
     if result is None:
         detail = _bounded(
             (stderr or stdout).decode("utf-8", errors="replace")
@@ -751,6 +794,8 @@ def _result(stdout: bytes, stderr: bytes, returncode: int | None) -> dict[str, A
             # The model never produced an object matching the reply schema.
             raise _MalformedReply(f"{label}: {detail}")
         raise ModelError(f"{label}: {detail}")
+    if thinking:
+        result = {**result, "_harness_thinking": thinking}
     return result
 
 
