@@ -391,8 +391,13 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
             <HarnessIntentGraphCard key={runId} runId={runId} isLive={isLive} refreshToken={refreshToken} />
 
             <Card>
-              <CardHeader>
+              <CardHeader className="flex flex-wrap items-center justify-between gap-2">
                 <CardTitle>권한 및 재신청 기록</CardTitle>
+                {(permissions.length > 0 || permissionEvents.length > 0) && (
+                  <Badge variant="secondary">
+                    권한 {permissions.length} · 이벤트 {permissionEvents.length}
+                  </Badge>
+                )}
               </CardHeader>
               <CardContent className="grid gap-3">
                 {permissionsError ? (
@@ -403,7 +408,10 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                 ) : permissions.length === 0 ? (
                   <p className="text-sm text-muted-foreground">기록된 권한 거부 또는 재신청 이력이 없습니다.</p>
                 ) : (
-                  <ul className="grid gap-2 text-sm">
+                  <ul
+                    className="grid max-h-80 gap-2 overflow-y-auto overscroll-contain pr-1 text-sm"
+                    aria-label="권한 기록"
+                  >
                     {permissions.map((perm, idx) => {
                       const fmt = formatPermissionStatus(perm);
                       return (
@@ -431,7 +439,10 @@ export function HarnessRunDetail({ runId }: { runId: string }) {
                       <h3 className="font-medium text-xs text-muted-foreground">독립 작업 및 권한 이벤트</h3>
                       {permissionsTruncated && <Badge variant="outline">일부만 조회됨</Badge>}
                     </div>
-                    <ul className="grid gap-1 text-xs">
+                    <ul
+                      className="grid max-h-60 gap-1 overflow-y-auto overscroll-contain rounded border bg-muted/20 p-2 text-xs"
+                      aria-label="독립 작업 및 권한 이벤트"
+                    >
                       {permissionEvents.map((ev) => (
                         <li key={ev.seq} className="flex flex-wrap items-center gap-2 font-mono">
                           <span>#{ev.seq}</span>

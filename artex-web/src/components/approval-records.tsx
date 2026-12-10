@@ -882,19 +882,23 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         </Alert>
       ) : null}
       {pending.length ? (
-        <section className="overflow-hidden rounded-xl border">
-          <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
+        <section className="flex max-h-[min(70vh,48rem)] flex-col overflow-hidden rounded-xl border">
+          <div className="flex shrink-0 items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
             <ShieldAlertIcon className="size-4" />
             {t("pendingSection", { count: pending.length })}{" "}
             <span className="text-muted-foreground text-xs">{t("pendingHint")}</span>
           </div>
-          <ApprovalTable
-            rows={pending}
-            busy={deciding}
-            decide={decide}
-            revision={revision}
-            label={t("pendingTableLabel")}
-          />
+          {/* Many pending requests scroll inside the section; its header and each row's decision
+              buttons stay reachable without scrolling the page past the whole list. */}
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain" data-testid="pending-approvals-scroll">
+            <ApprovalTable
+              rows={pending}
+              busy={deciding}
+              decide={decide}
+              revision={revision}
+              label={t("pendingTableLabel")}
+            />
+          </div>
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">
@@ -920,13 +924,18 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
           </Empty>
         ) : null}
         {rows.length ? (
-          <ApprovalTable
-            rows={rows}
-            busy={deciding}
-            decide={decide}
-            revision={revision}
-            label={t("historyTableLabel")}
-          />
+          <div
+            className="max-h-[min(70vh,48rem)] overflow-y-auto overscroll-contain"
+            data-testid="approval-history-scroll"
+          >
+            <ApprovalTable
+              rows={rows}
+              busy={deciding}
+              decide={decide}
+              revision={revision}
+              label={t("historyTableLabel")}
+            />
+          </div>
         ) : null}
         {!loading && !error ? (
           <TablePagination
