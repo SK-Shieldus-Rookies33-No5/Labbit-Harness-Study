@@ -124,6 +124,77 @@ def test_invalid_records_never_become_anchors(change):
     assert grade(p).reason_code == "JUDGE_UNGROUNDED_CITATION"
 
 
+def empty_http_response(status, headers):
+    return record() | {"response": {
+        "status": status, "headers": headers,
+        "body": {"state": "captured", "text": "", "bytes": 0, "truncated": False},
+    }}
+
+
+@pytest.mark.parametrize(("status", "name", "value"), [
+    (301, "Location", "/moved"), (302, "Location", "/signin"),
+    (200, "Set-Cookie", "flag=on; Secure"), (200, "Access-Control-Allow-Origin", "null"),
+    (200, "Strict-Transport-Security", "max-age=60"),
+    (200, "Content-Security-Policy", "default-src 'self'"),
+    (200, "X-Frame-Options", "DENY"), (200, "X-Content-Type-Options", "nosniff"),
+    (401, None, None), (403, None, None),
+])
+def test_captured_zero_bytes_can_witness_status_and_exact_headers(status, name, value):
+    raw = empty_http_response(status, [{"name": name, "value": value}] if name else [])
+    data = encoded(raw)
+    p = packet(candidate(stored=data, projected=data))
+    assert judge.packet_reaches_model(p)
+    citations = [CITE | {"field": "/response/status", "quote": str(status)}]
+    if name:
+        citations.append(CITE | {"field": "/response/headers/0/value", "quote": value})
+    assert grade(p, citations=citations).reason_code == "JUDGE_ASSESSED"
+    for field in ("/response/body/text", "/response/status", "/response/headers/0/value"):
+        invented = CITE | {"field": field, "quote": "invented"}
+        assert grade(p, citations=[invented]).verdict == "REVIEW"
+
+
+@pytest.mark.parametrize("policy", ["judge-policy-4", "judge-policy-5"])
+def test_historical_packets_still_omit_zero_byte_captures(policy):
+    data = encoded(empty_http_response(403, []))
+    p = packet(candidate(stored=data, projected=data), policy=policy)
+    assert p.entries == () and p.omitted_reasons == ("empty_response",)
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "unavailable"}, {"truncated": True}, {"bytes": 1}, {"bytes": False},
+    {"text": None},
+])
+def test_incomplete_capture_cannot_substitute_for_zero_bytes(change):
+    raw = empty_http_response(403, [])
+    raw["response"]["body"].update(change)
+    data = encoded(raw)
+    p = packet(candidate(stored=data, projected=data))
+    assert p.entries == () and p.omitted_reasons == ("empty_response",)
+
+
+def test_projection_cannot_supply_zero_bytes_for_a_missing_capture():
+    public = empty_http_response(403, [])
+    raw = empty_http_response(403, [])
+    del raw["response"]["body"]
+    p = packet(candidate(stored=encoded(raw), projected=encoded(public)))
+    assert p.entries == () and p.omitted_reasons == ("empty_response",)
+
+
+def test_empty_body_does_not_make_redacted_headers_or_chain_faults_citable():
+    raw = empty_http_response(302, [{"name": "Set-Cookie", "value": "session=private"}])
+    public = empty_http_response(302, [{"name": "Set-Cookie", "value": "[masked]"}])
+    row = candidate(stored=encoded(raw), projected=encoded(public))
+    status = [CITE | {"field": "/response/status", "quote": "302"}]
+    masked = [CITE | {"field": "/response/headers/0/value", "quote": "[masked]"}]
+    assert grade(packet(row), citations=masked, verdict="FAIL").verdict == "REVIEW"
+    assert grade(packet(row), citations=status).verdict == "REVIEW"
+    assert grade(packet(row), citations=status, verdict="FAIL").verdict == "FAIL"
+    for fault in ("missing_anchor", "snapshot_mismatch", "target_mismatch"):
+        p = packet(row, omitted_reasons=[fault])
+        assert not judge.packet_reaches_model(p)
+        assert grade(p, citations=status, verdict="FAIL").reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -964,7 +1035,7 @@ def test_prompt_states_limits_and_citable_fields():
     c = Client(respond())
     a = evaluate_judge_packet(packet(candidate()), c, model_id="t")
     assert a.prompt_version == judge.PROMPT == "judge-prompt-5"
-    assert a.policy_version == judge.POLICY == "judge-policy-5"
+    assert a.policy_version == judge.POLICY == "judge-policy-6"
     system = c.calls[0][1][0].content
     for text in (
         "rationale 1200",
@@ -2217,6 +2288,14 @@ def _cited(n):
              ("/response/body/text", "nied"), ("/response/headers", "")][:n]
         )
     ]
+
+
+def test_cli_uncited_finding_explains_missing_anchor(tmp_path, monkeypatch):
+    code, doc, sent = _anchor_case(tmp_path, monkeypatch, [], lambda _: [])
+    assert code == 0 and sent == []
+    (manifest,) = doc["packet_manifests"]
+    assert manifest["entries"] == [] and manifest["omitted_reasons"] == ["missing_anchor"]
+    assert doc["assessments"][0]["reason_code"] == "JUDGE_NO_ADMISSIBLE_EVIDENCE"
 
 
 def _copies(n, change=lambda i, snap: None):

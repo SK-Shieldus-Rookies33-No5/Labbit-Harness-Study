@@ -679,6 +679,8 @@ def _packets(source, projection, limit):
             # snapshot, so one reference may have several; every one must name the same
             # captured bytes.
             admitted = set()
+            if not finding.get("evidence"):
+                reasons.append(_fault("missing_anchor"))
             for ref in finding.get("evidence", []):
                 call = ref.get("call_id") if isinstance(ref, dict) else None
                 if not _call_id(call):
@@ -746,7 +748,9 @@ def _packets(source, projection, limit):
 
 # Recorded verbatim in every assessment document (additive key of judge-assessment-2).
 SELECTION_POLICY = (
-    "judge-selection-3 (finding targets bind under judge-binding-2: route templates with a "
+    "judge-selection-4. Complete zero-byte HTTP captures admit status and header evidence. "
+    "An uncited finding has a missing anchor. Finding targets bind under judge-binding-2 ("
+    "route templates with a "
     "literal segment, and a bare \"[METHOD] /path\" target bound to its owner's one captured "
     "origin only when the owner's whole traffic is loaded): a packet with no admissible entry, "
     "a host-detected chain fault, a "

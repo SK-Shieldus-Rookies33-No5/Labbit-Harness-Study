@@ -907,12 +907,17 @@ def test_text_report_survives_strings_that_are_not_utf8_text(tmp_path, capsys):
 
 def test_each_packet_replays_under_its_own_policy(tmp_path, capsys):
     current = judge.POLICY
-    assert current == "judge-policy-5"
+    assert current == "judge-policy-6"
     archive = (
         Archive(tmp_path)
         # Historical: no claim_kind in the answer, graded under judge-policy-4.
         .add(packet("old-fail"), "FAIL", "JUDGE_ASSESSED", answer("FAIL"))
-        # judge-policy-5 records.
+        .add(
+            packet("previous-fail", policy="judge-policy-5"),
+            "FAIL",
+            "JUDGE_ASSESSED",
+            answer("FAIL", claim_kind="weakness"),
+        )
         .add(
             packet("new-fail", policy=current),
             "FAIL",
@@ -940,7 +945,7 @@ def test_each_packet_replays_under_its_own_policy(tmp_path, capsys):
     code, report = run_json(capsys, archive.run_dir, "--fail-on-diff")
 
     assert code == 0 and report["diffs"] == [] and report["unreplayable"] == []
-    assert (report["counts"]["replayed"], report["counts"]["exact_matches"]) == (5, 5)
+    assert (report["counts"]["replayed"], report["counts"]["exact_matches"]) == (6, 6)
     assert report["policy"]["current"] == current
 
 

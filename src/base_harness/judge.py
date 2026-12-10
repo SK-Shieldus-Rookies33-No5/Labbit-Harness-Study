@@ -31,12 +31,17 @@ from .types import FinishReason, Message, ModelResponse, freeze_mapping
 # is REVIEW (downgrade only). A packet that cannot reach the model (packet_reaches_model) is
 # graded without a request: JUDGE_NO_ADMISSIBLE_EVIDENCE without entries, JUDGE_INCOMPLETE_EVIDENCE
 # for a chain fault or a specialist check, JUDGE_INPUT_TOO_LARGE above MAX_INPUT_BYTES.
-POLICY = "judge-policy-5"
+# judge-policy-6 also admits a status or header witness from a complete zero-byte capture.
+POLICY = "judge-policy-6"
 PROMPT = "judge-prompt-5"
 # Policies this module can grade, each with the prompt it was published with. A packet records
 # both strings in its manifest (hashed into packet_digest), and every grading step follows the
 # packet's own version, so an archived judge-policy-4 packet replays under judge-policy-4 rules.
-POLICY_PROMPTS = {"judge-policy-4": "judge-prompt-4", POLICY: PROMPT}
+POLICY_PROMPTS = {
+    "judge-policy-4": "judge-prompt-4",
+    "judge-policy-5": "judge-prompt-5",
+    POLICY: PROMPT,
+}
 _LEGACY_POLICY = "judge-policy-4"
 CLAIM_KINDS = frozenset({"weakness", "control_held", "observation_only"})
 # The claim_kind a verdict needs under judge-policy-5.
@@ -192,7 +197,22 @@ def _headers(section):
     return tuple(pairs)
 
 
-def _entry(row, handle):
+def _captured_zero_bytes(response):
+    """Only an explicit, complete capture can witness a response with no body text."""
+    body = response.get("body")
+    return (
+        isinstance(body, dict)
+        and type(response.get("status")) is int
+        and body.get("state") == "captured"
+        and body.get("text") == ""
+        and type(body.get("bytes")) is int
+        and body["bytes"] == 0
+        and body.get("truncated") is False
+        and not response.get("truncated")
+    )
+
+
+def _entry(row, handle, policy):
     raw, public = json.loads(row.stored), json.loads(row.projected)
     for data in (raw, public):
         if (
@@ -260,7 +280,11 @@ def _entry(row, handle):
     if not isinstance(request_body, str):
         raise ValueError("invalid_record")
     body = (response.get("body") or {}).get("text", "")
-    if not isinstance(body, str) or not body.strip():
+    if (not isinstance(body, str) or not body.strip()) and not (
+        policy == "judge-policy-6"
+        and _captured_zero_bytes(raw["response"])
+        and _captured_zero_bytes(response)
+    ):
         raise ValueError("empty_response")
     return JudgeEvidenceEntry(
         handle,
@@ -329,7 +353,7 @@ def build_judge_packet(
             reasons.append("ambiguous_id")
         else:
             try:
-                entry = _entry(row, f"E{len(entries) + 1}")
+                entry = _entry(row, f"E{len(entries) + 1}", policy)
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 reason = str(exc)
                 reasons.append(
@@ -680,7 +704,11 @@ def validate_judge_proposal(packet, proposal, *, model_id="", redactor=sanitize_
         and any(c.form() == "container_only" for c in proposal.citations)
         or any(
             not a.response_body.strip()
-            or (a.run_id, a.worker_run_id, a.intent_id)
+            and (a.response_body != "" or packet.policy_version != "judge-policy-6")
+            for a in anchors
+        )
+        or any(
+            (a.run_id, a.worker_run_id, a.intent_id)
             != (packet.run_id, packet.owner_worker_run_id, packet.owner_intent_id)
             for a in anchors
         )
