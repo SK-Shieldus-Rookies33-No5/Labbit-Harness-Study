@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from threading import Lock
+from threading import Lock, get_ident
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -159,7 +159,7 @@ class _Session:
 
     session_id: str
     project: Path
-    key: tuple[str, str, str]
+    key: tuple[str, str, str, str]
     history: tuple[str, ...]
     tool_call_ids: tuple[str, ...] = ()
 
@@ -176,6 +176,7 @@ class _Session:
 
 @dataclass(frozen=True, slots=True)
 class _Request:
+    scope: str  # isolates sessions per prompt_cache_key (or thread when unset)
     system_arg: str
     head: str  # the "# System" and "# Tools" sections: sent once per session
     conversation: tuple[str, ...]
@@ -183,9 +184,9 @@ class _Request:
     schema: dict[str, Any] | None
 
     @property
-    def key(self) -> tuple[str, str, str]:
-        """What a session must share to be resumed; `reply` carries the tool_choice."""
-        return self.system_arg, self.head, self.reply
+    def key(self) -> tuple[str, str, str, str]:
+        """What a session must share to be resumed; `scope` isolates callers."""
+        return self.scope, self.system_arg, self.head, self.reply
 
     def prompt(self, resumed: _Session | None = None) -> str:
         """The whole input, or only what `resumed` has not seen."""
@@ -220,18 +221,22 @@ class ClaudeCliClient:
         self._lock = Lock()
         self._workdir: str | None = None
         self._sessions: list[_Session] = []
+        self._active_runs = 0
         self._closed = False
 
     # ------------------------------------------------------------------ contract
     def close(self) -> None:
         """Remove the private working directory and the sessions kept for resuming.
 
-        In-flight calls keep their own process; the session of one that ends later is deleted
-        as soon as it ends.
+        In-flight calls keep their own process and working directory until they exit;
+        the last active call removes the working directory and any remaining session.
         """
         with self._lock:
-            workdir, self._workdir, self._closed = self._workdir, None, True
+            self._closed = True
             sessions, self._sessions = self._sessions, []
+            workdir = self._workdir if self._active_runs == 0 else None
+            if workdir is not None:
+                self._workdir = None
         for session in sessions:
             session.delete()
         if workdir is not None:
@@ -264,7 +269,7 @@ class ClaudeCliClient:
         tool_choice: str | None = None,
         prompt_cache_key: str | None = None,
     ) -> int:
-        request = self._request(messages, tools, tool_choice)
+        request = self._request(messages, tools, tool_choice, prompt_cache_key)
         return len(request.system_arg.encode("utf-8")) + len(request.prompt().encode("utf-8"))
 
     def complete(
@@ -275,61 +280,61 @@ class ClaudeCliClient:
         tool_choice: str | None = None,
         prompt_cache_key: str | None = None,
     ) -> ModelResponse:
-        """One assistant turn. `prompt_cache_key` has no CLI equivalent and is ignored."""
-        request = self._request(messages, tools, tool_choice)
+        """One assistant turn. `prompt_cache_key` scopes session reuse to one caller."""
+        request = self._request(messages, tools, tool_choice, prompt_cache_key)
         started = time.monotonic()
         attempt = 0
         while True:
-            cwd = self._empty_workdir()
-            project = _session_project(cwd, self._env)
-            try:
-                with _directory_fd(project):
-                    pass
-            except FileNotFoundError:
-                pass  # The CLI creates missing directories on its first write.
-            except OSError as exc:
-                raise ModelError("Cannot safely open the CLI transcript directory") from exc
-            resumed = self._take_session(request)
-            # A failed attempt may have written to its session, so no session is used twice.
-            session_id = resumed.session_id if resumed is not None else str(uuid4())
-            session = resumed or _Session(session_id, project, request.key, ())
-            try:
-                prompt = request.prompt(resumed)
-                flag = "--resume=" if resumed else "--session-id="
-                argv = self._argv(request, flag + session_id)
-                record = json.dumps(
-                    {
-                        "transport": "claude_cli",
-                        "model": self._config.model,
-                        "argv": argv[1:],
-                        "tools": list(tools),
-                        "stdin": prompt,
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                result = self._invoke(argv, cwd, prompt.encode("utf-8"), record)
-                response = self._normalize(
-                    result, request.schema is not None, time.monotonic() - started
+            with self._acquire_workdir() as cwd:
+                project = _session_project(cwd, self._env)
+                try:
+                    with _directory_fd(project):
+                        pass
+                except FileNotFoundError:
+                    pass  # The CLI creates missing directories on its first write.
+                except OSError as exc:
+                    raise ModelError("Cannot safely open the CLI transcript directory") from exc
+                resumed = self._take_session(request)
+                # A failed attempt may have written to its session, so no session is used twice.
+                session_id = resumed.session_id if resumed is not None else str(uuid4())
+                session = resumed or _Session(session_id, project, request.key, ())
+                try:
+                    prompt = request.prompt(resumed)
+                    flag = "--resume=" if resumed else "--session-id="
+                    argv = self._argv(request, flag + session_id)
+                    record = json.dumps(
+                        {
+                            "transport": "claude_cli",
+                            "model": self._config.model,
+                            "argv": argv[1:],
+                            "tools": list(tools),
+                            "stdin": prompt,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    result = self._invoke(argv, cwd, prompt.encode("utf-8"), record)
+                    response = self._normalize(
+                        result, request.schema is not None, time.monotonic() - started
+                    )
+                except BaseException as exc:
+                    self._discard_session(session)
+                    if resumed is not None and type(exc) is ModelError and not exc.retryable:
+                        continue  # the session could not be resumed: same attempt, full prompt
+                    if not isinstance(exc, (_MalformedReply, _RetryableCliError)):
+                        raise
+                    if attempt >= self._config.max_retries:
+                        raise ModelError(str(exc), retryable=True) from None
+                    self._backoff(attempt)
+                    attempt += 1
+                    continue
+                self._keep_session(
+                    _Session(
+                        session_id, session.project, request.key,
+                        (*request.conversation, _message_line(response.message)),
+                        tuple(call.id for call in response.message.tool_calls),
+                    )
                 )
-            except BaseException as exc:
-                self._discard_session(session)
-                if resumed is not None and type(exc) is ModelError and not exc.retryable:
-                    continue  # the session could not be resumed: same attempt, full prompt
-                if not isinstance(exc, (_MalformedReply, _RetryableCliError)):
-                    raise
-                if attempt >= self._config.max_retries:
-                    raise ModelError(str(exc), retryable=True) from None
-                self._backoff(attempt)
-                attempt += 1
-                continue
-            self._keep_session(
-                _Session(
-                    session_id, session.project, request.key,
-                    (*request.conversation, _message_line(response.message)),
-                    tuple(call.id for call in response.message.tool_calls),
-                )
-            )
-            return response
+                return response
 
     # ------------------------------------------------------------------ sessions
     def _take_session(self, request: _Request) -> _Session | None:
@@ -348,7 +353,11 @@ class ClaudeCliClient:
                 and len(conversation) > len(s.history)
                 and conversation[: len(s.history)] == s.history
             ][:1]
-            stale = found or [s for s in self._sessions if s.history[:1] == conversation[:1]]
+            stale = found or [
+                s
+                for s in self._sessions
+                if s.key[0] == request.scope and s.history[:1] == conversation[:1]
+            ]
             self._sessions = [s for s in self._sessions if s not in stale]
         if found:
             return found[0]
@@ -378,6 +387,7 @@ class ClaudeCliClient:
         messages: Sequence[Message],
         tools: Sequence[dict[str, Any]],
         tool_choice: str | None,
+        prompt_cache_key: str | None = None,
     ) -> _Request:
         if tool_choice is not None and tool_choice not in _TOOL_CHOICES:
             raise ModelError(f"Unsupported tool_choice: {tool_choice!r}")
@@ -408,7 +418,12 @@ class ClaudeCliClient:
         )
         # Snapshot before invoking the CLI. A frozen Message can contain a mutable arguments dict.
         conversation = tuple(_message_line(message) for message in messages[leading:])
-        return _Request(system_arg, head, conversation, reply, schema)
+        scope = (
+            f"cache:{prompt_cache_key}"
+            if prompt_cache_key is not None
+            else f"thread:{get_ident()}"
+        )
+        return _Request(scope, system_arg, head, conversation, reply, schema)
 
     def _argv(self, request: _Request, session_arg: str) -> list[str]:
         # "--flag=value" keeps a value that starts with "-" from being read as an option.
@@ -498,8 +513,9 @@ class ClaudeCliClient:
         timeout = effective_timeout(self._config.timeout_s)
         return self._config.timeout_s if timeout is None else min(timeout, self._config.timeout_s)
 
-    def _empty_workdir(self) -> str:
-        """A private (0700) directory with nothing in it; the CLI never sees the repository."""
+    @contextmanager
+    def _acquire_workdir(self) -> Iterator[str]:
+        """Pin the private empty (0700) working directory for one attempt so close() cannot race."""
         with self._lock:
             if self._closed:
                 raise ModelError("Claude Code CLI client is closed")
@@ -509,10 +525,23 @@ class ClaudeCliClient:
                     tempfile.mkdtemp(prefix="base-harness-claude-cli-")
                 )
             workdir = self._workdir
-        with os.scandir(workdir) as entries:
-            if next(entries, None) is not None:
-                raise ModelError("Claude Code CLI working directory is not empty; refusing to run")
-        return workdir
+            self._active_runs += 1
+        try:
+            with os.scandir(workdir) as entries:
+                if next(entries, None) is not None:
+                    raise ModelError(
+                        "Claude Code CLI working directory is not empty; refusing to run"
+                    )
+            yield workdir
+        finally:
+            cleanup: str | None = None
+            with self._lock:
+                self._active_runs -= 1
+                if self._closed and self._active_runs == 0 and self._workdir is not None:
+                    cleanup, self._workdir = self._workdir, None
+            if cleanup is not None:
+                _remove_empty_project(_session_project(cleanup, self._env))
+                shutil.rmtree(cleanup, ignore_errors=True)
 
     def _backoff(self, attempt: int) -> None:
         base = float(self._config.retry_backoff_base_s)

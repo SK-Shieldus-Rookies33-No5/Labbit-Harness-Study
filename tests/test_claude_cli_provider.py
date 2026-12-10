@@ -973,6 +973,40 @@ def test_concurrent_conversations_on_one_client_resume_only_their_own_session(
     client.close()
 
 
+def test_identical_histories_with_distinct_prompt_cache_keys_never_share_a_session(
+    cli: FakeCli,
+) -> None:
+    cli.script({"result": RECORDED_RESULT})
+    client = cli.client()
+    system = Message("system", "You are a worker.")
+    initial = [system, Message("user", "Inspect root.")]
+    first = client.complete(initial, [WEATHER_TOOL], prompt_cache_key="worker-a")
+    second = client.complete(initial, [WEATHER_TOOL], prompt_cache_key="worker-b")
+    (call_a,) = first.message.tool_calls
+    (call_b,) = second.message.tool_calls
+    msg_a = Message("tool", "a-data", tool_call_id=call_a.id, name="get_weather")
+    msg_b = Message("tool", "b-data", tool_call_id=call_b.id, name="get_weather")
+    client.complete([*initial, first.message, msg_a], [WEATHER_TOOL], prompt_cache_key="worker-a")
+    client.complete([*initial, second.message, msg_b], [WEATHER_TOOL], prompt_cache_key="worker-b")
+    a1, b1, a2, b2 = cli.invocations
+    assert session_arg(a1["argv"])[0] == "--session-id"
+    assert session_arg(b1["argv"])[0] == "--session-id"
+    assert session_arg(a1["argv"])[1] != session_arg(b1["argv"])[1]
+    assert session_arg(a2["argv"]) == ("--resume", session_arg(a1["argv"])[1])
+    assert session_arg(b2["argv"]) == ("--resume", session_arg(b1["argv"])[1])
+    client.close()
+
+
+def test_close_keeps_workdir_alive_until_active_run_exits(cli: FakeCli) -> None:
+    cli.script({"result": text_result("ok")})
+    client = cli.client()
+    with client._acquire_workdir() as cwd:
+        assert Path(cwd).is_dir()
+        client.close()
+        assert Path(cwd).is_dir()  # still pinned for the in-flight call
+    assert not Path(cwd).exists()  # removed as soon as the active run exits
+
+
 def test_transcripts_are_deleted_on_failure_eviction_and_close(
     cli: FakeCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
