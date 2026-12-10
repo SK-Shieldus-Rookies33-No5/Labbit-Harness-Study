@@ -7,15 +7,6 @@
 import json
 from typing import Any
 
-from base_harness.check_families import (
-    is_bola_check as _is_bola_check,
-)
-from base_harness.check_families import (
-    is_file_download_check as _is_file_download_check,
-)
-from base_harness.check_families import (
-    is_xss_check as _is_xss_check,
-)
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 from base_harness.verdict_tiers import is_bola_check as _is_bola_check
@@ -96,15 +87,19 @@ def report_finding_tool(
         )
         verdict = Verdict(arguments["verdict"])
         if arguments.get("confirmed_impact") and (verdict is not Verdict.FAIL or not evidence):
-            return ToolOutput("Confirmed impact requires a FAIL finding with evidence", is_error=True)
+            return ToolOutput(
+                "Confirmed impact requires a FAIL finding with evidence", is_error=True
+            )
         problem = _problem(verdict, evidence, context, store)
         if problem:
             return ToolOutput(problem, is_error=True)
+        unbound_calls = []
         if store is not None:
             for item in evidence:
-                if store.get(context.run_id, item.call_id) is None and (
-                    store.get_reference(context.run_id, item.call_id) is not None
-                ):
+                if store.get(context.run_id, item.call_id) is not None:
+                    continue
+                unbound_calls.append(item.call_id)
+                if store.get_reference(context.run_id, item.call_id) is not None:
                     # 참조 증거는 이 워커 소속 source='reference' 항목으로 남겨 Reporter가 검증한다.
                     failure = store.persist_reference(context.run_id, item.call_id)
                     if failure:
@@ -124,10 +119,20 @@ def report_finding_tool(
             limitations=tuple(arguments.get("limitations", [])),
             next_checks=tuple(arguments.get("next_checks", [])),
         )
-        return ToolOutput(
-            content=f"finding recorded: {finding.check} [{finding.verdict}] {finding.title}",
-            findings=(finding,),
-        )
+        content = f"finding recorded: {finding.check} [{finding.verdict}] {finding.title}"
+        if not evidence:
+            content += ". The offline Judge has no anchor because no HTTP evidence was cited."
+        elif store is None:
+            content += ". HTTP evidence binding could not be checked without a transaction store."
+        elif unbound_calls:
+            calls = ", ".join(dict.fromkeys(unbound_calls))
+            content += f". No worker-owned HTTP transaction for {calls}."
+        if not evidence or unbound_calls:
+            content += (
+                " An HTTP citation uses the original captured transaction ID in evidence[].call_id."
+                " The host assigns snapshot IDs when archiving the finding."
+            )
+        return ToolOutput(content=content, findings=(finding,))
 
     return ToolSpec(
         name="report_finding",
@@ -160,15 +165,27 @@ def report_finding_tool(
                 "title": {"type": "string"},
                 "target": {"type": "string"},
                 "rationale": {"type": "string"},
-                "confirmed_impact": {"type": "string", "description": "Only the impact directly demonstrated by the cited application-path evidence. Omit if unknown."},
-                "potential_impact": {"type": "string", "description": "Possible further harm, including the basis and what remains unverified. Do not include raw sample values."},
+                "confirmed_impact": {
+                    "type": "string",
+                    "description": "Only the impact directly demonstrated by the cited "
+                    "application-path evidence. Omit if unknown.",
+                },
+                "potential_impact": {
+                    "type": "string",
+                    "description": "Possible further harm, including the basis and what remains "
+                    "unverified. Do not include raw sample values.",
+                },
                 "evidence": {
                     "type": "array",
                     "default": [],
                     "items": {
                         "type": "object",
                         "properties": {
-                            "call_id": {"type": "string"},
+                            "call_id": {
+                                "type": "string",
+                                "description": "For HTTP evidence, cite the original transaction "
+                                "ID. Snapshot IDs are assigned by the host after reporting.",
+                            },
                             "note": {"type": "string"},
                             "field": {
                                 "type": "string",
@@ -208,8 +225,8 @@ def _problem(
         )
         if item.call_id not in context.evidence_ids and not referenced:
             return f"unknown evidence call_id: {item.call_id}; use a successful call from this run"
-        if item.quote:
-            problem = _quote_problem(item, context.run_id, store)
+        if item.field or item.quote:
+            problem = _field_problem(item, context.run_id, store)
             if problem:
                 return problem
     if verdict in {Verdict.FAIL, Verdict.PASS} and not evidence:
@@ -217,11 +234,13 @@ def _problem(
     return ""
 
 
-def _quote_problem(item: EvidenceRef, run_id: str, store: TransactionStore | None) -> str:
+def _field_problem(item: EvidenceRef, run_id: str, store: TransactionStore | None) -> str:
     record = store.get(run_id, item.call_id) if store is not None else None
     if record is None and store is not None:
         record = store.get_reference(run_id, item.call_id)
     if record is None:
+        if not item.quote:
+            return ""  # Activity-only references retain their original reporting contract.
         return (
             f"call {item.call_id} has no stored HTTP transaction, so its quote cannot be "
             "verified; quote only from http_request/http_send calls or drop the quote"
@@ -230,6 +249,8 @@ def _quote_problem(item: EvidenceRef, run_id: str, store: TransactionStore | Non
         value = resolve_pointer(record, item.field)
     except PointerError as exc:
         return f"evidence field for call {item.call_id}: {exc}"
+    if not item.quote:
+        return ""
     if isinstance(value, str):
         found = item.quote in value or _in_json_strings(item.quote, value)
     else:

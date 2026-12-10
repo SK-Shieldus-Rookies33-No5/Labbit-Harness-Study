@@ -217,6 +217,17 @@ def test_report_review_without_evidence() -> None:
     assert isinstance(output, ToolOutput)
     assert not output.is_error
     assert output.findings[0].evidence == ()
+    assert "no HTTP evidence was cited" in output.content
+
+
+def test_report_distinguishes_tool_activity_from_captured_http() -> None:
+    args = {**finding_args("REVIEW"), "evidence": [{"call_id": "http1"}]}
+    unbound = report_finding_tool(TransactionStore()).handler(args, CONTEXT)
+    assert not unbound.is_error and unbound.findings[0].evidence[0].call_id == "http1"
+    assert "No worker-owned HTTP transaction for http1" in unbound.content
+    bound = report_finding_tool(stored()).handler(args, CONTEXT)
+    assert not bound.is_error and bound.findings == unbound.findings
+    assert "No worker-owned HTTP transaction" not in bound.content
 
 
 @pytest.mark.parametrize("verdict", ["FAIL", "PASS"])
@@ -270,6 +281,14 @@ def test_exact_quote_is_accepted_with_default_field() -> None:
 def test_non_string_field_is_quoted_as_json() -> None:
     output = report_finding_tool(stored()).handler(quoted("500", "/response/status"), CONTEXT)
     assert not output.is_error
+
+
+def test_unquoted_http_citation_must_resolve_its_explicit_field() -> None:
+    tool = report_finding_tool(stored())
+    absent = tool.handler(quoted("", "/response/headers/0/value"), CONTEXT)
+    assert absent.is_error and not absent.findings and "/response/headers/0/value" in absent.content
+    present = tool.handler(quoted("", "/response/status"), CONTEXT)
+    assert not present.is_error and present.findings[0].evidence[0].field == "/response/status"
 
 
 @pytest.mark.parametrize(
