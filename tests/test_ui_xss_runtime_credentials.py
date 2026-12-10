@@ -431,7 +431,9 @@ def _run_env_login_job(
             status, _, raw = _request(f"{server.url}/runs/{run_id}/state")
             assert status == 200
             out["raw"].append(raw)
-            status, _, out["events_raw"] = _request(f"{server.url}/runs/{run_id}/events")
+            status, out["events"], out["events_raw"] = _request(
+                f"{server.url}/runs/{run_id}/events"
+            )
             assert status == 200
     finally:
         service.close()
@@ -501,6 +503,12 @@ def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
     report = RunDB(out["db"]).report(run_id, "json").decode()
     assert "operator password was" in report
     assert _ENV_SECRETS["TEST2"] not in report
+    # The /runs/<id>/events API serves the planner_decision event without the echoed password.
+    events = out["events"]
+    assert events["has_more"] is False
+    decisions = [event for event in events["events"] if event["event"] == "planner_decision"]
+    assert len(decisions) == 1
+    assert not any(secret.encode() in out["events_raw"] for secret in secrets)
 
     login = harness._config.login_credentials
     # In-scope references survive; out-of-scope ones never do; unbound ones only on opt-in.
@@ -543,7 +551,8 @@ def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
     strict=True,
     reason=(
         "engine/runtime.py stores the planner_decision summary in run.sqlite3 public_events "
-        "without the run's literal-secret redaction (the /runs/<id>/events API is redacted)"
+        "without the run's literal-secret redaction (the /runs/<id>/events API check lives "
+        "in the passing test above)"
     ),
 )
 def test_planner_decision_event_redacts_offered_login_password(
@@ -551,7 +560,7 @@ def test_planner_decision_event_redacts_offered_login_password(
 ) -> None:
     out = _run_env_login_job(tmp_path, monkeypatch, with_bearer=False, allow_originless=False)
     assert out["snapshot"].status is RunLifecycleStatus.COMPLETED
-    assert _ENV_SECRETS["TEST2"].encode() not in out["events_raw"]
+    assert _planner_decision_rows(out["db"])  # the row exists; only its content is the gap
     assert not any(_ENV_SECRETS["TEST2"] in row for row in _planner_decision_rows(out["db"]))
 
 
