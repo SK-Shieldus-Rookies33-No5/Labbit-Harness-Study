@@ -9,7 +9,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
+from base_harness import ui_jobs
+from base_harness.config import CredentialReference, HarnessConfig
 from base_harness.run_db import RunDB
+from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.common.browser_login import browser_login_tool
 from base_harness.types import ModelResponse
 from base_harness.ui_jobs import UiJobApiError, UiJobServer, UiJobService
 
@@ -335,3 +339,125 @@ def test_ui_xss_customer_get_scope_metadata_is_exact(tmp_path: Path, monkeypatch
         assert "xss_customer_get_origin" not in metadata
     finally:
         service.close()
+
+
+_ENV_SECRETS = {
+    "TEST1": "env-password-canary-test1",
+    "TEST2": "env-password-canary-test2",
+    "TEST3": "env-password-canary-test3",
+    "CUSTOMER": "env-password-canary-customer",
+}
+
+
+def _operator_env(provider: Path) -> dict[str, str]:
+    """The operator's `.env` as `HarnessConfig.from_env` reads it (no real `.env` is read)."""
+    provider.parent.mkdir(parents=True, exist_ok=True)
+    provider.write_text(json.dumps({
+        "schema_version": "provider-1", "base_url": "https://api.example.com/v1",
+        "model": "m", "api_key_env": "FIXTURE_PROVIDER_KEY",
+    }), encoding="utf-8")
+    env = {"LLM_PROVIDER_FILE": str(provider), "FIXTURE_PROVIDER_KEY": "fixture-only"}
+    for raw_id, password in _ENV_SECRETS.items():
+        env[f"HARNESS_CREDENTIAL_{raw_id}"] = password
+        env[f"HARNESS_CREDENTIAL_{raw_id}_USER"] = raw_id.lower()
+    env["HARNESS_CREDENTIAL_TEST2_ORIGIN"] = _ORIGIN  # in job scope
+    env["HARNESS_CREDENTIAL_TEST3_ORIGIN"] = "https://elsewhere.example"  # out of job scope
+    return env
+
+
+@pytest.mark.parametrize("scan_profiles", [["xss_proof"], ["sqli_proof"]])
+def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
+    tmp_path: Path, monkeypatch, caplog, scan_profiles: list[str],
+) -> None:
+    """A UI-started run offers the operator's env login references to browser_login.
+
+    Before the fix the job's bearer map (empty unless entered in the UI) replaced them, so
+    browser_login had no credential_id and authenticated login could not run.
+    """
+    env = _operator_env(tmp_path / "providers" / "fixture.json")
+    xss = scan_profiles == ["xss_proof"]
+    job_secret = "job-bearer-password-canary"
+    job_file = _write_job(tmp_path / "experiments", scan_profiles=scan_profiles)
+    monkeypatch.setattr(
+        ui_jobs, "harness_config_for_selections",
+        lambda _selections, **_kwargs: HarnessConfig.from_env(env=env),
+    )
+    real_harness = ui_jobs.Harness
+    monkeypatch.setattr(
+        ui_jobs, "Harness",
+        lambda config, *, model, **kwargs: real_harness(config, model=_FinishModel(), **kwargs),
+    )
+    service = UiJobService(experiments_dir=job_file.parent, out_dir=tmp_path / "runs")
+    try:
+        with UiJobServer(service, port=0, token_principals={"alice-token": "alice"}) as server:
+            listing_url = f"{server.url}/jobs/xss-credential-contract/xss-credentials"
+            status, listing, raw = _request(listing_url)
+            assert status == 200 and listing == {"credentials": []}
+            # A job-scoped bearer reference with an env credential's ID overrides it.
+            status, created, put_raw = _request(listing_url + "/customer", "PUT", {
+                "kind": "customer_bearer", "origin": _ORIGIN,
+                "user_id": "job-customer", "password": job_secret,
+            })
+            assert status == (200 if xss else 409)
+            status, listing, raw = _request(listing_url)
+            assert status == 200
+            assert listing == {"credentials": [created] if xss else []}
+            status, started, start_raw = _request(
+                f"{server.url}/jobs/xss-credential-contract/start", "POST",
+                {"start_request_id": f"req-env-login-{scan_profiles[0][:4]}-01"},
+            )
+            assert status == 201
+            harness = service._harnesses[started["run_id"]]
+            for body in (raw, put_raw, start_raw):
+                assert not any(secret.encode() in body for secret in _ENV_SECRETS.values())
+            service.wait_run(started["run_id"], timeout_s=5.0)
+    finally:
+        service.close()
+    login = harness._config.login_credentials
+    # Unbound and in-scope references survive; the out-of-scope one is dropped.
+    assert sorted(login) == ["customer", "test1", "test2"]
+    assert (login["test1"].user_id, login["test1"].origin) == ("test1", None)
+    assert (login["customer"].user_id, login["customer"].password) == (
+        ("job-customer", job_secret) if xss else ("customer", _ENV_SECRETS["CUSTOMER"])
+    )
+    assert login["test1"].password == _ENV_SECRETS["TEST1"]
+    assert login["test2"].origin == _ORIGIN
+    assert dict(harness._config.xss_login_credentials) == {}
+    tool = browser_login_tool(
+        AuthContextStore(), harness._config.policy, login_credentials=login
+    )
+    assert tool.parameters["properties"]["credential_id"]["enum"] == [
+        "customer", "test1", "test2",
+    ]
+    # Every offered password is registered for redaction by the Harness.
+    assert {ref.password for ref in login.values()} <= set(harness._literal_secret_raw)
+    assert not any(secret in repr(harness._config) for secret in _ENV_SECRETS.values())
+    secrets = (*_ENV_SECRETS.values(), job_secret)
+    assert not any(secret in caplog.text for secret in secrets)
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            content = path.read_bytes()
+            assert not any(secret.encode() in content for secret in secrets), path
+
+
+def test_job_login_credentials_scope_and_job_precedence() -> None:
+    def ref(credential_id: str, origin: str | None, password: str) -> CredentialReference:
+        return CredentialReference(credential_id, credential_id, password, origin)
+
+    operator = {
+        "unbound": ref("unbound", None, "operator-unbound-pw"),
+        "in_scope": ref("in_scope", _ORIGIN, "operator-in-scope-pw"),
+        "other_port": ref("other_port", "https://bank.example:8444", "operator-port-pw"),
+        "other_host": ref("other_host", "https://elsewhere.example", "operator-host-pw"),
+        "customer": ref("customer", None, "operator-customer-pw"),
+    }
+    job = {"customer": ref("customer", _ORIGIN, "job-customer-pw")}
+    merged = ui_jobs._job_login_credentials(operator, job, ("bank.example:8443",))
+    assert sorted(merged) == ["customer", "in_scope", "unbound"]
+    assert merged["customer"] is job["customer"]
+    assert merged["unbound"] is operator["unbound"]
+    # The job map alone, and operator references alone, pass through unchanged.
+    assert ui_jobs._job_login_credentials({}, job, ("bank.example:8443",)) == job
+    assert ui_jobs._job_login_credentials(
+        {"unbound": operator["unbound"]}, {}, ("bank.example:8443",)
+    ) == {"unbound": operator["unbound"]}

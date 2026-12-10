@@ -2438,6 +2438,30 @@ def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
     return selected_objective(objective, cfg.scan_profiles)
 
 
+def _job_login_credentials(
+    operator_credentials: Mapping[str, CredentialReference],
+    job_credentials: Mapping[str, CredentialReference],
+    allowed_hosts: tuple[str, ...],
+) -> dict[str, CredentialReference]:
+    """Return the run's `login_credentials`: operator env references plus job-scoped ones.
+
+    Operator references come from `HARNESS_CREDENTIAL_<ID>` + `_USER` (and optional
+    `_ORIGIN`) via `HarnessConfig.from_env`. One bound to an origin outside the job scope
+    is dropped with the same scope check the UI-entered references use; an unbound one
+    (`origin is None`) stays available as it does for CLI runs, where `browser_login`
+    still checks every login URL against policy. Job-scoped references win on the same
+    `credential_id`.
+    """
+    policy = PolicyConfig(allowed_hosts=allowed_hosts)
+    in_scope = {
+        credential_id: ref
+        for credential_id, ref in operator_credentials.items()
+        if ref.origin is None
+        or policy.url_scope_error("origin", str(ref.origin) + "/") is None
+    }
+    return {**in_scope, **job_credentials}
+
+
 def _prepare_worker_auth(cfg: ExperimentConfig) -> tuple[str, str, str] | None:
     if cfg.auth_header is None:
         return None
@@ -3472,7 +3496,11 @@ class UiJobService:
                     allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
                 ),
                 xss_login_credentials=xss_credentials,
-                login_credentials=bearer_credentials,
+                # Keep the operator's env login references (browser_login's credential_id);
+                # replacing them with the job's bearer references dropped them all.
+                login_credentials=_job_login_credentials(
+                    base_config.login_credentials, bearer_credentials, hosts
+                ),
                 log_dir=self._out_dir,
                 file_download_profile=(
                     cfg.file_download if cfg.scan_enabled("file_download_proof") else None
