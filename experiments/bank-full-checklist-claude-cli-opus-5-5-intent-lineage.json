@@ -120,5 +120,6 @@
     "enabled": true,
     "max_stagnant_rounds": 2,
     "top_k": 20
-  }
+  },
+  "checklist_pdf": "../docs/Labbit점검기준표.pdf"
 }
