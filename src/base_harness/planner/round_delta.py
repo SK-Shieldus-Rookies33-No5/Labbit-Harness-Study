@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from difflib import SequenceMatcher
 from typing import Any
@@ -97,24 +98,27 @@ def apply_state_delta(old: Mapping[str, Any], changes: Sequence[Mapping[str, Any
     return state
 
 
-def removed_fields(old: Any, new: Any, path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
-    """Key paths of the object fields `old` has and `new` lacks, at any depth.
+def marked_values(value: Any, marker: str) -> Counter[str]:
+    """How often each value of a field whose name contains `marker` occurs in `value`.
 
-    Lists are compared item by item at the same position, so a field of a list item that
-    moved may be reported although it still exists; the caller treats a report as a reason
-    to send the whole state, where a false report costs nothing but size.
+    A field is found at any depth, through objects and lists. Its value counts as one entry,
+    or, when it is a list, as one entry per item, so adding an item removes nothing. Entries
+    are compared by content and field name, never by position: an item that another item
+    replaced in the same list slot is missing from the result for the new payload.
+    `old - new` of two results is what the new payload no longer carries.
     """
-    found: list[tuple[str, ...]] = []
-    if isinstance(old, dict):
-        fields = new if isinstance(new, dict) else {}
-        for key, value in old.items():
-            if key not in fields:
-                found.append((*path, key))
-            found.extend(removed_fields(value, fields.get(key), (*path, key)))
-    elif isinstance(old, list):
-        items = new if isinstance(new, list) else []
-        for index, value in enumerate(old):
-            found.extend(removed_fields(value, items[index] if index < len(items) else None, path))
+    found: Counter[str] = Counter()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if marker in key:
+                units = item if isinstance(item, list) else [item]
+                found.update(
+                    json.dumps([key, unit], ensure_ascii=False, sort_keys=True) for unit in units
+                )
+            found.update(marked_values(item, marker))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(marked_values(item, marker))
     return found
 
 

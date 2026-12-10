@@ -1048,6 +1048,40 @@ def test_a_session_the_cli_compacted_is_never_resumed(cli: FakeCli, compacted: b
     client.close()
 
 
+@pytest.mark.parametrize("resumed", [False, True], ids=["new session", "resumed session"])
+def test_a_call_running_while_its_scope_is_released_does_not_keep_its_session(
+    cli: FakeCli, resumed: bool
+) -> None:
+    cli.script({"result": text_result("ok")})
+    client = cli.client()
+    history = [Message("system", "You plan."), Message("user", "state")]
+    if resumed:
+        client.complete(history, [], prompt_cache_key="planner-run-a")
+        history = [*history, Message("assistant", "ok"), Message("user", "update")]
+    client.complete(history[:2], [], prompt_cache_key="planner-run-b")
+    other = session_arg(cli.invocations[-1]["argv"])[1]
+    invoke = client._invoke
+
+    def released_meanwhile(*args, **kwargs):
+        result = invoke(*args, **kwargs)  # the CLI has written the transcript by now
+        client.release_sessions("planner-run-a")  # the planner rebased on another thread
+        return result
+
+    client._invoke = released_meanwhile
+    reply = client.complete(history, [], prompt_cache_key="planner-run-a")
+    client._invoke = invoke
+    assert reply.message.content == "ok"  # the reply is still returned
+    assert session_arg(cli.invocations[-1]["argv"])[0] == (
+        "--resume" if resumed else "--session-id")
+    # Nothing of the released scope is kept or left on disk; the other scope is untouched.
+    assert not client.holds_session("planner-run-a") and cli.transcripts == [other]
+    # A later call of the scope is kept again: the release applied to the running call only.
+    client.complete(history, [], prompt_cache_key="planner-run-a")
+    assert session_arg(cli.invocations[-1]["argv"])[0] == "--session-id"
+    assert client.holds_session("planner-run-a") and len(cli.transcripts) == 2
+    client.close()
+
+
 def test_release_sessions_deletes_only_the_sessions_of_its_prompt_cache_key(cli: FakeCli) -> None:
     cli.script({"result": text_result("ok")})
     client = cli.client()

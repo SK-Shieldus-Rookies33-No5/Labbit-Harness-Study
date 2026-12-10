@@ -177,6 +177,14 @@ class _Session:
             shutil.rmtree(self.session_id, dir_fd=directory, ignore_errors=True)
 
 
+@dataclass(slots=True, eq=False)
+class _InFlight:
+    """One running `complete` call; `released` is set when its scope is released meanwhile."""
+
+    scope: str
+    released: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class _Request:
     scope: str  # isolates sessions per prompt_cache_key (or thread when unset)
@@ -224,6 +232,7 @@ class ClaudeCliClient:
         self._lock = Lock()
         self._workdir: str | None = None
         self._sessions: list[_Session] = []
+        self._in_flight: list[_InFlight] = []
         self._active_runs = 0
         self._closed = False
 
@@ -294,6 +303,20 @@ class ClaudeCliClient:
     ) -> ModelResponse:
         """One assistant turn. `prompt_cache_key` scopes session reuse to one caller."""
         request = self._request(messages, tools, tool_choice, prompt_cache_key)
+        # Lets `release_sessions` reach this call: a session it took out of `_sessions`, or
+        # creates, is not kept when its scope was released while the call was running.
+        call = _InFlight(request.scope)
+        with self._lock:
+            self._in_flight.append(call)
+        try:
+            return self._complete(request, tools, call)
+        finally:
+            with self._lock:
+                self._in_flight.remove(call)
+
+    def _complete(
+        self, request: _Request, tools: Sequence[dict[str, Any]], call: _InFlight
+    ) -> ModelResponse:
         started = time.monotonic()
         attempt = 0
         while True:
@@ -348,8 +371,9 @@ class ClaudeCliClient:
                     _Session(
                         session_id, session.project, request.key,
                         (*request.conversation, _message_line(response.message)),
-                        tuple(call.id for call in response.message.tool_calls),
-                    )
+                        tuple(item.id for item in response.message.tool_calls),
+                    ),
+                    call,
                 )
                 return response
 
@@ -396,20 +420,25 @@ class ClaudeCliClient:
         """Delete every kept session of the caller that uses `prompt_cache_key`.
 
         For a caller that starts its conversation again from a different first message, which
-        `_take_session` cannot recognise as the same conversation.
+        `_take_session` cannot recognise as the same conversation. A call of that caller that
+        is running now deletes its session when it returns instead of keeping it.
         """
         scope = f"cache:{prompt_cache_key}"
         with self._lock:
             released = [session for session in self._sessions if session.key[0] == scope]
             self._sessions = [s for s in self._sessions if s not in released]
+            for call in self._in_flight:
+                if call.scope == scope:
+                    call.released = True
         for session in released:
             self._discard_session(session)
 
-    def _keep_session(self, session: _Session) -> None:
+    def _keep_session(self, session: _Session, call: _InFlight) -> None:
         with self._lock:
-            if not self._closed:
+            keep = not (self._closed or call.released)
+            if keep:
                 self._sessions.append(session)
-            dropped = [session] if self._closed else self._sessions[:-MAX_SESSIONS]
+            dropped = self._sessions[:-MAX_SESSIONS] if keep else [session]
             del self._sessions[:-MAX_SESSIONS]
         for old in dropped:
             self._discard_session(old)

@@ -21,8 +21,9 @@ makes the next round a snapshot again:
   discarded, the round was asked again, or intents were dropped or changed;
 * the client no longer keeps the session, for example because the CLI compacted it
   (`protocols.model_holds_session`);
-* the update would remove a guidance field (`REVOCABLE`): a revoked instruction is never left
-  to the model to subtract from what it read earlier;
+* the new state no longer carries some guidance value of the previous one (`REVOCABLE`:
+  removed, or replaced by another, also in the same list slot): a revoked instruction is
+  never left to the model to subtract from what it read earlier;
 * too many or too large updates, a conversation near the input budget.
 
 Each run has its own conversation and its own `prompt_cache_key`, so two runs that share a
@@ -45,7 +46,7 @@ from base_harness.planner.round_delta import (
     Change,
     DeltaError,
     apply_state_delta,
-    removed_fields,
+    marked_values,
     same_json,
     state_delta,
 )
@@ -68,7 +69,8 @@ MAX_DELTA_SHARE = 0.5
 # is room for the round's correction turns and for the error of the byte-based estimate.
 SESSION_BUDGET_SHARE = 0.6
 # A state field whose name contains this is an instruction to the model. When the next state
-# no longer has one, the round is a snapshot: the instruction is then simply absent.
+# lacks any of its values (a list counts per item), the round is a snapshot: the instruction
+# is then simply absent. Added guidance is sent as an update.
 REVOCABLE = "guidance"
 # Runs one planner keeps a conversation for. An older run starts again from a snapshot.
 MAX_RUNS = 8
@@ -107,9 +109,13 @@ class PlannerRoundSession:
         self._lock = Lock()
         self._runs: dict[str, _Run] = {}  # least recently planned first
 
-    def open(self, run_id: str) -> RoundTurn:
-        """Start a round of `run_id`. A round that never closed (abandoned) resets the run."""
-        if not self.enabled:
+    def open(self, run_id: str | None) -> RoundTurn:
+        """Start a round of `run_id`. A round that never closed (abandoned) resets the run.
+
+        Without a run ID the caller cannot be told from any other, so the round is inert:
+        the whole state, no conversation, no `prompt_cache_key`.
+        """
+        if not self.enabled or not run_id:
             return RoundTurn(self, None)
         with self._lock:
             run = self._runs.pop(run_id, None) or _Run()
@@ -147,7 +153,7 @@ class RoundTurn:
 
     def __init__(self, session: PlannerRoundSession, run: _Run | None) -> None:
         self._session = session
-        self._run = run  # None: the model does not resume sessions
+        self._run = run  # None: the model does not resume sessions, or the run has no ID
         self.messages: list[Message] = []
         self.prompt_cache_key: str | None = None
         self._snapshot: tuple[Message, ...] | None = None  # set while the round is continued
@@ -182,7 +188,12 @@ class RoundTurn:
         """
         self.messages = snapshot
         run = self._run
-        if run is None or not resumable or len(snapshot) != 2:
+        if run is None:
+            return snapshot
+        if not resumable or len(snapshot) != 2:
+            # The run leaves the conversation (it now uses planner tools): what it kept is
+            # superseded, and `close` resets the base because nothing is accepted.
+            self._session._release(run)
             return snapshot
         self.prompt_cache_key = run.cache_key
         continued = self._continued(run, snapshot, payload, round_index, fits, recorded)
@@ -279,11 +290,12 @@ def _json(value: object) -> str:
 def _state_changes(base: _Base, state: str) -> list[Change] | None:
     """The changes from `base.state` to `state`, or None when they must not be sent.
 
-    That is when they do not rebuild `state` exactly, or when `state` lost a guidance field.
+    That is when they do not rebuild `state` exactly, or when `state` no longer carries a
+    guidance value of the base state (removed, or replaced by another, in any position).
     """
     old, new = json.loads(base.state), json.loads(state)
-    if any(REVOCABLE in key for path in removed_fields(old, new) for key in path[-1:]):
-        return None
+    if marked_values(old, REVOCABLE) - marked_values(new, REVOCABLE):
+        return None  # some guidance was removed or replaced: the model gets the state whole
     changes = state_delta(old, new)
     try:
         rebuilt = apply_state_delta(old, changes)

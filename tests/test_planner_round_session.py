@@ -517,23 +517,35 @@ def test_the_engine_record_of_the_previous_decision_lets_the_round_continue():
     assert _start(session, 2, recorded=("continue", "round 1", ("i1",))).continued
 
 
-GUIDED = {"xss_guidance": "Probe every reflected parameter.", "nested": {"login_guidance": "x"}}
+GUIDED = {
+    "xss_guidance": "Probe every reflected parameter.",
+    "nested": {"login_guidance": "x"},
+    # Guidance held as list items, and as a field of a record in a list.
+    "route_guidance": ["item A", "item C"],
+    "records": [{"id": "r1", "guidance": "A"}],
+}
 
 
 @pytest.mark.parametrize(
     ("after", "continued"),
     [
-        ({"nested": {"login_guidance": "x"}}, False),
-        ({"xss_guidance": "Probe every reflected parameter.", "nested": {}}, False),
-        ({"xss_guidance": "Probe every reflected parameter."}, False),
-        ({**GUIDED, "xss_guidance": "Probe stored parameters only."}, True),
+        ({**GUIDED, "xss_guidance": None}, False),
+        ({**GUIDED, "nested": {}}, False),
+        ({key: value for key, value in GUIDED.items() if key != "nested"}, False),
+        ({**GUIDED, "xss_guidance": "Probe stored parameters only."}, False),
+        ({**GUIDED, "route_guidance": ["item B", "item C"]}, False),
+        ({**GUIDED, "records": [{"id": "r1", "guidance": "B"}]}, False),
+        ({**GUIDED, "route_guidance": ["item A", "item C", "item D"],
+          "sqli_guidance": "Added this round."}, True),
         (GUIDED, True),
     ],
-    ids=["removed", "nested removed", "parent removed", "replaced", "kept"],
+    ids=["removed", "nested removed", "parent removed", "replaced", "item replaced in its slot",
+         "record field replaced in its slot", "only added", "kept"],
 )
 def test_a_removed_guidance_field_is_never_carried_by_the_conversation(after, continued):
     session = _session()
     _finish(_start(session, 1, payload=_payload(1, **GUIDED)))
+    after = {key: value for key, value in after.items() if value is not None}
     turn = _start(session, 2, payload=_payload(2, **after))
     assert turn.continued is continued
     if not continued:
@@ -543,9 +555,10 @@ def test_a_removed_guidance_field_is_never_carried_by_the_conversation(after, co
     else:
         assert same_json(read_state(turn.messages), _payload(2, **after))
         update = json.loads(turn.messages[-1].content)[UPDATE]
-        named = [change for change in update["changes"] if "xss_guidance" in change["path"]]
+        named = [change for change in update["changes"] if "guidance" in str(change["path"])]
         assert named == ([] if after == GUIDED else [
-            {"op": "set", "path": ["xss_guidance"], "value": "Probe stored parameters only."}])
+            {"op": "append", "path": ["route_guidance"], "items": ["item D"]},
+            {"op": "set", "path": ["sqli_guidance"], "value": "Added this round."}])
 
 
 def test_the_update_prompt_says_a_removed_field_no_longer_applies():
@@ -572,6 +585,54 @@ def test_a_session_the_client_no_longer_keeps_is_not_extended_and_rebases_releas
     _finish(third)
     client.held = True
     assert _start(session, 4).continued
+
+
+def test_a_run_that_switches_to_planner_tools_releases_its_conversation():
+    client = SessionClient()
+    session = PlannerRoundSession(client)
+    _finish(_start(session, 1))
+    key = session.cache_key("run-1")
+    released = len(client.released)
+    turn = session.open("run-1")
+    snapshot = [SYSTEM, Message("user", json.dumps(_payload(2)))]
+    # resumable=False is how Planner.decide starts a round that has planner tools.
+    assert turn.start(snapshot, _payload(2), round_index=2, resumable=False,
+                      fits=lambda _m, _s: True) is snapshot
+    assert turn.prompt_cache_key is None and not turn.continued
+    assert client.released[released:] == [key]  # the kept transcript is deleted
+    _finish(turn)
+    assert not _start(session, 3).continued  # and the tool round is not extended
+
+
+def test_an_older_round_with_the_same_decision_does_not_stand_in_for_the_previous_one(
+    snapshots,
+):
+    model = ResumingModel([DONE, DONE, DONE])  # no intents: nothing but the round differs
+    planner = Planner(model, ToolRegistry())
+    (first, second) = run_rounds(planner, 2)
+    assert len(model.calls[1].messages) == 4  # round 2 extends round 1
+    # The engine never recorded round 2: the last record is round 1's, identical in action,
+    # summary and intent IDs to what the planner returned for round 2.
+    assert (first.action, first.summary, first.intents) == (
+        second.action, second.summary, second.intents)
+    state = ExplorationState(run_id="run-1", round_index=2, decisions=(first,))
+    planner.decide(_spec(), state)
+    assert len(model.calls[2].messages) == 2
+    assert json.loads(model.calls[2].messages[1].content) == snapshots[2]
+
+
+@pytest.mark.parametrize("state", [None, ExplorationState(run_id="")], ids=["no state", "no id"])
+def test_calls_without_a_run_id_never_share_a_conversation_or_scope(snapshots, state):
+    model = ResumingModel([go(1), go(1), go(1)])
+    planner = Planner(model, ToolRegistry())
+    for _ in range(3):  # three unrelated callers, none of which names a run
+        planner.decide(_spec(), state)
+    assert [(len(call.messages), call.kwargs) for call in model.calls] == [(2, {})] * 3
+    assert planner._round_session.cache_key("plan") is None
+    # A named run on the same planner still gets its conversation.
+    named = ResumingModel([go(1), go(2)])
+    run_rounds(Planner(named, ToolRegistry()), 2)
+    assert len(named.calls[1].messages) == 4 and named.calls[1].key
 
 
 def test_the_oldest_run_is_dropped_and_its_sessions_released():
