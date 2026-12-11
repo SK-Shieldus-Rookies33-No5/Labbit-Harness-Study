@@ -100,6 +100,7 @@ from base_harness.types import (
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
+    RunConstraints,
     StopReason,
     ToolCall,
     ToolContext,
@@ -926,6 +927,52 @@ def compute_budgets(
     )
     max_round_intents = min(constraints.max_intents_per_round, eff_intents)
     return eff_intents, eff_steps, eff_tools, max_round_intents
+
+
+# Specialist verification profiles (BUG-07, Iter39). Their worker spends its first calls on
+# prior_intent_refs and baselines before a verifier can run, so decision validation raises a
+# tool-using intent on one of them to at least these per-intent budgets (`intent_budget_floor`).
+SPECIALIST_VERIFICATION_PROFILES: frozenset[str] = frozenset({
+    "sqli_proof", "bola_idor", "xss_proof", "file_download_proof", "pentest_oracle",
+})
+SPECIALIST_MIN_INTENT_STEPS = 12
+SPECIALIST_MIN_INTENT_TOOL_CALLS = 16
+
+
+def intent_budget_floor(
+    profile_id: str,
+    constraints: RunConstraints,
+    loop_limits: LoopLimits,
+    *,
+    remaining_steps: int,
+    remaining_tool_calls: int,
+    harness_sized: bool = False,
+) -> tuple[int, int]:
+    """(steps, tool calls) floor of one tool-using intent on `profile_id`.
+
+    Every profile gets the run floor (`min_intent_steps` / `min_intent_tool_calls`) capped at
+    the loop's per-intent maxima. A specialist verification profile
+    (`SPECIALIST_VERIFICATION_PROFILES`, BUG-07) is raised to at least
+    `SPECIALIST_MIN_INTENT_STEPS` / `SPECIALIST_MIN_INTENT_TOOL_CALLS`, each capped at the loop's
+    per-intent maximum and the run's remaining budget, so a tight run or an end-of-run tail
+    intent is never floored past what remains. A run floor of 0 turns that dimension's floor
+    off for every profile. A `harness_sized` intent (bound to a BOLA candidate: the harness
+    sizes and checks that stage worker itself, e.g. the 8/8 read case, and packs up to three
+    per round) keeps the run floor only. The aggregate fit (`types.fit_intents_to_budget`)
+    still applies after this floor; values only rise here and never pass the schema maxima."""
+    steps = min(loop_limits.max_steps, constraints.min_intent_steps)
+    calls = min(loop_limits.max_tool_calls, constraints.min_intent_tool_calls)
+    if profile_id in SPECIALIST_VERIFICATION_PROFILES and not harness_sized:
+        if constraints.min_intent_steps > 0:
+            steps = max(steps, min(
+                SPECIALIST_MIN_INTENT_STEPS, loop_limits.max_steps, max(0, remaining_steps),
+            ))
+        if constraints.min_intent_tool_calls > 0:
+            calls = max(calls, min(
+                SPECIALIST_MIN_INTENT_TOOL_CALLS, loop_limits.max_tool_calls,
+                max(0, remaining_tool_calls),
+            ))
+    return steps, calls
 
 
 _LOGIN_GUIDANCE_TOOLS = frozenset({"prepare_e2e_body", "browser_login", "auth_context_handoff"})
@@ -3298,22 +3345,25 @@ def validate_decision_payload(
             and profile.allowed_tools != ()
         )
 
-    intents = tuple(
-        replace(
-            item,
-            max_steps=min(
-                loop_limits.max_steps,
-                max(item.max_steps, spec.constraints.min_intent_steps),
-            ),
-            max_tool_calls=min(
-                loop_limits.max_tool_calls,
-                max(item.max_tool_calls, spec.constraints.min_intent_tool_calls),
-            ),
-        )
-        if floored(item)
-        else item
-        for item in intents
+    # Per-intent floor (run floor; specialist verification profiles higher, BUG-07). The
+    # specialist part is capped by what the run has left, so this needs the effective budgets.
+    _, floor_steps_left, floor_tools_left, _ = compute_budgets(
+        spec, state, remaining_intents, remaining_steps, remaining_tool_calls,
     )
+
+    def raised(item: IntentTask) -> IntentTask:
+        min_steps, min_calls = intent_budget_floor(
+            item.profile_id, spec.constraints, loop_limits,
+            remaining_steps=floor_steps_left, remaining_tool_calls=floor_tools_left,
+            harness_sized=bool(item.bola_candidate_id),
+        )
+        return replace(
+            item,
+            max_steps=min(loop_limits.max_steps, max(item.max_steps, min_steps)),
+            max_tool_calls=min(loop_limits.max_tool_calls, max(item.max_tool_calls, min_calls)),
+        )
+
+    intents = tuple(raised(item) if floored(item) else item for item in intents)
     if len({item.id for item in intents}) != len(intents):
         errors.append("duplicate intent IDs in decision")
     ledger = (
