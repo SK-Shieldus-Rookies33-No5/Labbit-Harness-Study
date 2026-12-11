@@ -2661,13 +2661,14 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
                 "arguments": {"url": "http://outside.invalid/x"}}],
     }
     run = _assembled_run(tmp_path, rounds, origin=origin, worker_script=script,
-                         planner_window=19_500)
+                         planner_window=19_600)
     # 19,000 until Iteration 1 slice D added about 120 tokens of vis/clean guidance (system
     # prompt and per-round lineage guidance); 19,200 until Iteration 17 added about 100 tokens
     # of browser E2E session-reuse guidance to the lineage system prompt (prompts/CHANGELOG.md
     # 2026-12-09 Iter17); 19,400 until the ENH-01 review fix added about 45 tokens of
-    # retry_unlinked guidance (prompts/CHANGELOG.md 2026-12-11); 19,500 keeps rounds 14-17
-    # compacting.
+    # retry_unlinked guidance (prompts/CHANGELOG.md 2026-12-11); 19,500 until ENH-02 added
+    # about 85 tokens of final_review_sweep guidance (prompts/CHANGELOG.md 2026-12-11 Iter38);
+    # 19,600 keeps rounds 14-17 compacting.
     assert run.result.stop_reason.value == "planner_completed"
     # Each decide request on the wire is exactly the serialized projection of that round.
     sent = [request["input"][1]["content"] for request in run.planner_requests

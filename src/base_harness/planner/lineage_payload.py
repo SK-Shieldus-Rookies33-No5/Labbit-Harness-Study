@@ -47,7 +47,7 @@ from base_harness.intent_context import (
     Visibility,
     require_round_input,
 )
-from base_harness.retry_requests import RetryLedger, retry_projection
+from base_harness.retry_requests import RetryLedger, retry_projection, sweep_marker
 from base_harness.types import CONTEXT_MODE_INTENT_LINEAGE, CONTEXT_MODE_LEGACY
 
 __all__ = [
@@ -432,9 +432,29 @@ def _retry_requests(
     }
 
 
+def _final_review_sweep(final_review_sweep: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The `final_review_sweep` key of `lineage_unresolved` (ENH-02), or {} outside a sweep
+    round. The object is rebuilt from its two integers (`retry_requests.sweep_marker`), so
+    nothing but the fixed keys, one boolean and two bounded integers reaches the planner."""
+    if final_review_sweep is None:
+        return {}
+    if (
+        not isinstance(final_review_sweep, Mapping)
+        or set(final_review_sweep) != {"active", "round", "rounds_left"}
+        or final_review_sweep["active"] is not True
+    ):
+        raise LineageContractError("final_review_sweep must be a sweep marker")
+    try:
+        marker = sweep_marker(final_review_sweep["round"], final_review_sweep["rounds_left"])
+    except ValueError as exc:
+        raise LineageContractError(str(exc)) from exc
+    return {"final_review_sweep": marker}
+
+
 def _lineage_unresolved(
     round_input: LineageRoundInput, open_required_work: Mapping[str, Sequence[str]],
     retry_requests: RetryLedger | None = None,
+    final_review_sweep: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     exclusion = round_input.exclusion
     pairs: list[list[Any]] = []
@@ -457,6 +477,7 @@ def _lineage_unresolved(
         "open_required_work_total": total,
         "open_required_work_omitted": omitted,
         **_retry_requests(round_input, retry_requests),
+        **_final_review_sweep(final_review_sweep),
     }
 
 
@@ -627,6 +648,7 @@ def _open_work(open_required_work: Mapping[str, Sequence[str]]) -> dict[str, tup
 def _segment(
     round_input: LineageRoundInput, open_required_work: Mapping[str, Sequence[str]], *,
     decide: bool, guidance: str, retry_requests: RetryLedger | None = None,
+    final_review_sweep: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     work = _open_work(open_required_work)
     records = round_input.snapshot.records
@@ -645,7 +667,9 @@ def _segment(
         "intent_ledger_schema": SCHEMA_VERSION,
         "intent_ledger": [_card(record, assessed) for record in records],
         "intent_ledger_total": len(records),
-        "lineage_unresolved": _lineage_unresolved(round_input, work, retry_requests),
+        "lineage_unresolved": _lineage_unresolved(
+            round_input, work, retry_requests, final_review_sweep,
+        ),
         "pinned_facts": _pinned_facts(round_input, decide=decide),
         "active_intent_contexts": overlay,
         "active_intent_contexts_total": overlay_total,
@@ -659,11 +683,12 @@ def _segment(
 def decide_segment(
     round_input: LineageRoundInput, open_required_work: Mapping[str, Sequence[str]], *,
     guidance: str, retry_requests: RetryLedger | None = None,
+    final_review_sweep: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The nine-key decide segment of an already verified round input."""
     return _segment(
         round_input, open_required_work, decide=True, guidance=guidance,
-        retry_requests=retry_requests,
+        retry_requests=retry_requests, final_review_sweep=final_review_sweep,
     )
 
 
@@ -1022,13 +1047,15 @@ class LineagePayloadBuilder:
         handoff: LineageHandoff, *, decide: bool, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
+        final_review_sweep: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         verified = require_round_input(
             round_input, handoff, expected_run_id=expected_run_id, round_index=round_index,
             expected_policy_id=expected_policy_id,
         )
         segment = _segment(verified, open_required_work, decide=decide,
-                           guidance=self.guidance_text, retry_requests=retry_requests)
+                           guidance=self.guidance_text, retry_requests=retry_requests,
+                           final_review_sweep=final_review_sweep)
         payload = _scrub_prior_decisions(splice_lineage_segment(legacy_payload, segment), verified)
         if not decide:
             # The one-shot finalize synthesis gains nothing from a stable prefix and reads the
@@ -1042,11 +1069,13 @@ class LineagePayloadBuilder:
         handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
+        final_review_sweep: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         return self._build(
             legacy_payload, round_input, handoff, decide=True, expected_run_id=expected_run_id,
             round_index=round_index, expected_policy_id=expected_policy_id,
             open_required_work=open_required_work, retry_requests=retry_requests,
+            final_review_sweep=final_review_sweep,
         )
 
     def finalize_payload(

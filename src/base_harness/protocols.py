@@ -344,7 +344,12 @@ class BolaRouteSet(Protocol):
 
 @runtime_checkable
 class IntentPlanner(Protocol):
-    """탐색 상태와 남은 예산을 바탕으로 다음 라운드 Intent 또는 종료 결정을 내린다."""
+    """탐색 상태와 남은 예산을 바탕으로 다음 라운드 Intent 또는 종료 결정을 내린다.
+
+    `final_review_sweep` (ENH-02) is the engine's `retry_requests.sweep_marker` of a final
+    REVIEW sweep round. The engine passes it only in such a round and only to a `decide` that
+    takes the keyword, so a planner written before it keeps working without the marker.
+    """
 
     def decide(
         self,
@@ -359,6 +364,7 @@ class IntentPlanner(Protocol):
         run_id: str = "",
         intent_context: LineageRoundInput | None = None,
         lineage_handoff: LineageHandoff | None = None,
+        final_review_sweep: Mapping[str, Any] | None = None,
     ) -> PlannerDecision: ...
 
 
@@ -417,6 +423,10 @@ class PayloadBuilder(Protocol):
     `retry_requests` (ENH-01) is the run's `retry_requests.RetryLedger`. The planner passes
     it only once a worker has asked for a retry; the builder then adds the `retry_requests*`
     keys to `lineage_unresolved`. A builder called without it returns the earlier shape.
+
+    `final_review_sweep` (ENH-02) is the engine's `retry_requests.sweep_marker` of a sweep
+    round. It is passed to `decide_payload` only in such a round; the builder then adds
+    `lineage_unresolved.final_review_sweep`.
     """
 
     def decide_payload(
@@ -424,6 +434,7 @@ class PayloadBuilder(Protocol):
         handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
         retry_requests: RetryLedger | None = None,
+        final_review_sweep: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]: ...
 
     def finalize_payload(

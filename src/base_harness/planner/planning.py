@@ -624,6 +624,12 @@ class Planner:
         ))
 
     @property
+    def loop_limits(self) -> LoopLimits:
+        """The per-intent schema maxima of this planner's decisions (the engine caps a budget
+        retry's hint floor at them, `retry_requests.budget_floor`)."""
+        return self._loop_limits
+
+    @property
     def catalog(self) -> ToolCatalog:
         """The run's worker tool registry (engine resolves an intent's effective tools)."""
         return self._catalog
@@ -951,6 +957,7 @@ class Planner:
         run_id: str = "",
         intent_context: LineageRoundInput | None = None,
         lineage_handoff: LineageHandoff | None = None,
+        final_review_sweep: Mapping[str, Any] | None = None,
     ) -> PlannerDecision:
         """Plan one iterative round from objective, state, and remaining budgets.
 
@@ -959,6 +966,11 @@ class Planner:
         message build, parse, salvage and singleton validation of the round. A lineage fault at
         any point is a whole-round failure: `PlannerError("intent lineage context unavailable:
         <fault>")`, never retried or salvaged.
+
+        `final_review_sweep` is set by the engine in a round of the pre-Judge final REVIEW
+        sweep (ENH-02); the lineage payload then shows it as
+        `lineage_unresolved.final_review_sweep`. The engine, not this planner, refuses an
+        intent without `retry_of` in such a round.
         """
         turn = self._round_session.open(getattr(state, "run_id", None) or run_id)
         try:
@@ -967,6 +979,7 @@ class Planner:
                 remaining_steps=remaining_steps, remaining_tool_calls=remaining_tool_calls,
                 executor=executor, event_sink=event_sink, run_id=run_id,
                 intent_context=intent_context, lineage_handoff=lineage_handoff, turn=turn,
+                final_review_sweep=final_review_sweep,
             )
         except LineageFault as exc:
             raise lineage_unavailable(exc.fault) from exc
@@ -988,6 +1001,7 @@ class Planner:
         intent_context: LineageRoundInput | None,
         lineage_handoff: LineageHandoff | None,
         turn: RoundTurn,
+        final_review_sweep: Mapping[str, Any] | None = None,
     ) -> PlannerDecision:
         normalized_spec, normalized_state = self._normalize_inputs(spec, state, run_id=run_id)
         round_index = normalized_state.round_index + 1
@@ -1039,6 +1053,7 @@ class Planner:
                 prompt_names=self._lineage_prompt_names,
                 card_overrides=self._lineage_card_overrides,
                 minimal_context=minimal_context,
+                final_review_sweep=final_review_sweep,
             )
 
         messages = decision_messages()

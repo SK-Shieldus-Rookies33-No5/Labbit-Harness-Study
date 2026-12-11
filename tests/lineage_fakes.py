@@ -845,7 +845,8 @@ class FakePayloadBuilder:
     added to `LineagePayloadBuilder` is production-only and deliberately not modelled: the
     `prior_decisions` intent-ID scrub, the decide-payload `findings` fold (with
     `findings_folded` and the Iteration 3 owner stamp), the `prior_decisions` summary fold and
-    the ENH-01 `retry_requests` projection (the argument is accepted and ignored).
+    the ENH-01 `retry_requests` projection and the ENH-02 `final_review_sweep` marker (both
+    arguments are accepted and ignored).
     A test that needs those bytes must use the production builder.
     """
 
@@ -870,7 +871,7 @@ class FakePayloadBuilder:
 
     def decide_payload(self, legacy_payload, round_input, handoff, *, expected_run_id,
                        round_index, expected_policy_id, open_required_work,
-                       retry_requests=None):
+                       retry_requests=None, final_review_sweep=None):
         return self._build(
             legacy_payload, round_input, handoff, decide=True, expected_run_id=expected_run_id,
             round_index=round_index, expected_policy_id=expected_policy_id,

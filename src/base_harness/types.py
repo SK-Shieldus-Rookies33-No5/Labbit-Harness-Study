@@ -989,6 +989,8 @@ CONTEXT_MODE_INTENT_LINEAGE = "intent_lineage"
 CONTEXT_MODES: tuple[str, ...] = (CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE)
 # Upper bound of RunConstraints.max_retries_per_reason / max_retries_per_target.
 MAX_RETRY_CAP = 10
+# Upper bound of RunConstraints.max_final_review_sweep_rounds.
+MAX_FINAL_REVIEW_SWEEP_ROUNDS = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -1057,6 +1059,12 @@ class RunConstraints:
     # reasons. 0 refuses every retry. Omitted from serialized constraints at their defaults.
     max_retries_per_reason: int = dc_field(default=1, metadata={"omit_default": True})
     max_retries_per_target: int = dc_field(default=3, metadata={"omit_default": True})
+    # Rounds of the pre-Judge final REVIEW sweep (ENH-02, engine/runtime.py): when the planner
+    # declares the run complete while a worker retry request is still open and resolvable, the
+    # engine runs up to this many retry-only rounds first, once per run. Used in
+    # context_mode="intent_lineage" only (the legacy schema has no retry_of); 0 turns the sweep
+    # off. Omitted from serialized constraints at its default.
+    max_final_review_sweep_rounds: int = dc_field(default=1, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         if type(self.context_mode) is not str or self.context_mode not in CONTEXT_MODES:
@@ -1118,6 +1126,14 @@ class RunConstraints:
             value = getattr(self, key)
             if type(value) is not int or not 0 <= value <= MAX_RETRY_CAP:
                 raise ValueError(f"{key} must be an integer in 0..{MAX_RETRY_CAP}")
+        if (
+            type(self.max_final_review_sweep_rounds) is not int
+            or not 0 <= self.max_final_review_sweep_rounds <= MAX_FINAL_REVIEW_SWEEP_ROUNDS
+        ):
+            raise ValueError(
+                "max_final_review_sweep_rounds must be an integer in"
+                f" 0..{MAX_FINAL_REVIEW_SWEEP_ROUNDS}"
+            )
         raw_tools = self.planner_tools
         if not isinstance(raw_tools, (tuple, list)) or any(
             not isinstance(name, str) or not name.strip() for name in raw_tools
@@ -2146,6 +2162,9 @@ class EngineEventType(StrEnum):
     LATE_RESULT_DISCARDED = "late_result_discarded"
     PLANNER_ROUND_TIMEOUT = "planner_round_timeout"
     PLANNER_ROUND_RETRY = "planner_round_retry"
+    # ENH-02: the planner's COMPLETE was held back for retry-only rounds, and why they ended.
+    FINAL_REVIEW_SWEEP_STARTED = "final_review_sweep_started"
+    FINAL_REVIEW_SWEEP_FINISHED = "final_review_sweep_finished"
 
 
 @dataclass(frozen=True, slots=True)

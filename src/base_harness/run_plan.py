@@ -135,6 +135,7 @@ from base_harness.traffic.proxy import ProxyConfig, ProxyConfigError
 from base_harness.types import (
     CONTEXT_MODES,
     LLM_ADMISSION_MODES,
+    MAX_FINAL_REVIEW_SWEEP_ROUNDS,
     MAX_RETRY_CAP,
     ORACLE_KINDS_METADATA_KEY,
     PLANNER_GUIDANCE_FAMILIES,
@@ -696,6 +697,7 @@ _BUDGET_RANGES: dict[str, tuple[int, int | None]] = {
     "max_consecutive_planner_errors": (0, 10),
     "max_retries_per_reason": (0, MAX_RETRY_CAP),
     "max_retries_per_target": (0, MAX_RETRY_CAP),
+    "max_final_review_sweep_rounds": (0, MAX_FINAL_REVIEW_SWEEP_ROUNDS),
 }
 _TIME_FIELDS: dict[str, str] = {  # timeouts JSON 키 -> RunConstraints 필드 (모두 초)
     "run_s": "max_run_seconds",

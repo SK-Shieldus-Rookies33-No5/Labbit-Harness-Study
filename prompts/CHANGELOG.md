@@ -1,11 +1,21 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-11 12:56 KST (UTC+09:00)
+수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-11 (Iter38, ENH-02) Judge 직전 최종 `REVIEW` 스윕 안내
+
+근거: Orca 작업 `task_274b3a21cbf4`, `docs/engineering/known-issues.md`의 ENH-02, ENH-01 검토 기록의 미결 항목 (b). 겨냥한 실패는 초반 라운드의 재시도 요청이 나중에 조건이 충족됐는데도 재검증 없이 Judge로 넘어가는 것이다. 이 작업에서 실행 기록으로 재현하지는 않았다. 레거시 `prompts/planner/*.md` 바이트는 그대로다. 스크립트 모델과 스크립트 워커(`tests/test_final_review_sweep.py`)로만 확인했고, 실제 제공자 모델이 스윕 표시를 읽고 `retry_of`만 내는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/intent_lineage_guidance.md` `lineage_unresolved` 항목 | `final_review_sweep`가 있으면 `complete`가 보류되어 마지막 재시도 라운드가 열린 것이며, 이 라운드의 모든 intent는 목록 행을 가리키는 `retry_of`를 가져야 하고 그 밖의 intent는 `retry_sweep_only`로 건너뛰며, 재시도할 행이 없으면 현재 기준의 outcome으로 다시 `complete`를 선언하라는 문장 추가 | 엔진이 스윕 라운드에서 재시도만 실행하므로 플래너가 새 작업을 내면 라운드를 잃는다 |
+| 같은 항목 | `budget_exhausted` 재시도가 `retry_hint.min_tool_calls`·`min_steps`를 "주어지면 최소한 그만큼(intent당 상한까지)" 채워야 한다고 수정 ("or" → "and", 상한 명시) | 호스트가 이제 이 하한을 강제한다 (`retry_requests.budget_floor`) |
+| 플래너 결정 거부 문장(코드) | `retry_unchanged` 조치 문장에 "요청이 적은 `retry_hint` `min_tool_calls`·`min_steps` 이상(intent당 상한까지)" 추가. 새 코드 `retry_sweep_only`의 조치 문장 추가(엔진의 건너뜀 기록에만 쓰이고 플래너 결정 검증은 이 규칙을 적용하지 않는다) | 16→17 같은 재시도가 요청당 한 번뿐인 사유별 재시도를 소모하지 않게 한다 |
 
 ## 2026-12-11 (Iter37, ENH-01 재검토 반영) 반복 판정을 작업 지시 전체로 좁힘
 

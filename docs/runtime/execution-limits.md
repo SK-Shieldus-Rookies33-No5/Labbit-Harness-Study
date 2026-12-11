@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-12-11 11:00 KST (UTC+09:00)
+수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -54,6 +54,7 @@
 | `finalize_reserve_s` | 120 | 최종 합성용으로 `max_run_seconds`에서 떼어 두는 시간 |
 | `max_retries_per_reason` | 1 | 워커가 `retry_requested`로 요청한 재시도를 같은 `(target, check)`·같은 `retry_reason`에 대해 허용하는 횟수 (`0..10`, `0`이면 재시도 없음). 기본값은 직렬화한 제약에서 생략한다. [재시도 큐](planner.md#worker-retry-requests-and-the-bounded-retry-queue-enh-01-iteration-37) |
 | `max_retries_per_target` | 3 | 같은 `(target, check)`에 대해 사유를 통틀어 허용하는 재시도 횟수 (`0..10`). 기본값은 직렬화한 제약에서 생략한다 |
+| `max_final_review_sweep_rounds` | 1 | 플래너가 `complete`를 선언했을 때 아직 열려 있고 지금은 조건을 바꿀 수 있는 워커 재시도 요청이 있으면, 엔진이 Judge로 넘기기 전에 실행당 한 번 여는 재시도 전용 라운드 수 (`0..2`, `0`이면 끔). `context_mode="intent_lineage"`에서만 쓰이며 레거시 모드에서는 값과 무관하게 동작하지 않는다. 스윕 라운드는 `max_rounds`와 모든 실행 예산에 포함되고, 스윕 라운드와 마무리 `complete` 라운드가 `max_rounds` 안에 들어가지 않으면 열지 않는다. 기본값은 직렬화한 제약에서 생략한다. [최종 REVIEW 스윕](planner.md#pre-judge-final-review-sweep-enh-02-iteration-38) |
 | `max_consecutive_planner_errors` | 0 | 같은 라운드에서 연속으로 복구할 플래너 오류 수 (`0..10`, `0`이면 즉시 실패). 아래 "플래너 라운드 복구" 참고. 기본값 `0`은 직렬화한 제약에서 생략한다 |
 
 기본값 변경 기록: `max_run_seconds` 1800초는 이전에 시간 제한이 없던 라이브러리 호출자에게 새 동작이다. 30분을 넘는 실행은 `deadline_exceeded`로 끝난다. 무제한이 필요하면 `None`(실험 JSON은 `run_s: null`)을 쓴다. 플래너 라운드 상한 `max_planner_steps_per_round`·`max_planner_tool_calls_per_round`의 기본값은 예전 2/2에서 8/8로 바뀌었다. 2/2는 플래너 도구 사용을 사실상 막았다.
@@ -178,7 +179,7 @@
 
 **플래너 라운드 복구** (`engine/runtime.py`): `max_consecutive_planner_errors`가 양수일 때만 동작한다. 엔진은 플래너 스레드가 정상 반환한 오류(`outcome == "error"`) 중 `__cause__` 사슬 전체(순환이면 거부)에 재시도 가능한 `ModelError`가 있고 `XssWorkflowPlanError`·`PlannerRefusalError`·`PlannerRoundBudgetExhausted`·`ModelContextLimitError`·`DeadlineExceeded`가 하나도 없는 경우만 같은 `round_index`로 다시 시도한다. 버려진 스레드, 라운드·실행 마감, 취소, 모델 교환 기록 실패, 스키마 검증 오류는 이전처럼 바로 끝난다. 실패한 시도의 단계는 실행 예산에 남고 미완료 작업·라운드 수·`planner_round_started`는 늘지 않는다. 대기 시간은 `min(15 × 2^(n-1), 60)`초이며 폴링 간격마다 취소를 확인한다. 남은 작업 시간이 대기 시간 + 1초보다 짧으면 기다리지 않고 `failed`/`planner_error`로 끝난다. 대기 뒤 라운드 예산·마감 검사를 다시 통과해야 `planner_round_retry`(`round_index`, `attempt`, `cooldown_s`, 300자로 자른 `error`)를 기록하고 다시 호출한다. 결정이 접수되면 연속 횟수를 0으로 되돌린다. 한도만큼 복구한 뒤 다시 실패하면 `failed`/`planner_error`이며 `error`에 연속 복구 횟수를 적는다.
 
-**이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `planner_round_retry`(위 플래너 라운드 복구), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `run_paused`(`checkpoint`: `before_planner_round`·`before_intent_dispatch`(엔진 스레드, `round_index`) 또는 `before_worker_step`(워커 스레드, `round_index`·`intent_id`·`step` = 다음에 시작할 단계 번호)), `run_resumed`(`run_paused`와 같은 위치 필드, `paused_seconds` = 이 스레드가 속했던 공유 정지 구간 전체 시간(동시에 멈춘 스레드마다 같은 값), `credited_seconds` = 이 스레드가 마감에 실제로 더한 시간(모든 `run_resumed`의 합 = 마감 연장 = 스냅샷 `paused_seconds`), `cancelled`, `pause_limit_reached`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
+**이벤트**: `permission_decision`(원 요청 해시·안전한 거부 코드, 수정 배치 해시·별도 승인 여부), `planner_round_timeout`(`reason`은 `run_deadline` 또는 `round_timeout`, `abandoned` 여부 포함), `planner_round_retry`(위 플래너 라운드 복구), `late_result_discarded`(실행이 열려 있을 때 버려진 늦은 결과), `final_review_sweep_started`(`rounds`, 후보 요청의 출처 `intent_ids`)·`final_review_sweep_finished`(`outcome`: `rounds_exhausted`·`planner_completed`·`refused_only`·`run_stopped`, `rounds_used`), `intent_skipped`(`reason`: `timeout`, `budget`, `cancelled`, `permission_denied`, `input_unavailable`), `run_paused`(`checkpoint`: `before_planner_round`·`before_intent_dispatch`(엔진 스레드, `round_index`) 또는 `before_worker_step`(워커 스레드, `round_index`·`intent_id`·`step` = 다음에 시작할 단계 번호)), `run_resumed`(`run_paused`와 같은 위치 필드, `paused_seconds` = 이 스레드가 속했던 공유 정지 구간 전체 시간(동시에 멈춘 스레드마다 같은 값), `credited_seconds` = 이 스레드가 마감에 실제로 더한 시간(모든 `run_resumed`의 합 = 마감 연장 = 스냅샷 `paused_seconds`), `cancelled`, `pause_limit_reached`), `cancel_requested`, `engine_run_finished`. 원문 요청·수정 초안·검토 기록은 공개 DB 밖에 둔다.
 
 **CLI 종료 코드** (`run-plan run|check`): 위 표의 0/1/2/130, 설정 오류 64(메시지만 출력, 트레이스백 없음). argparse 사용법 오류는 2이며, 미완료 2와 같은 값이다.
 

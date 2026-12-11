@@ -126,11 +126,18 @@ from base_harness.protocols import (
 )
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
 from base_harness.retry_requests import (
+    SWEEP_END_COMPLETED,
+    SWEEP_END_REFUSED,
+    SWEEP_END_ROUNDS,
+    SWEEP_END_STOPPED,
     RetryLedger,
     assessed_verdicts,
     build_retry_ledger,
+    build_sweep_facts,
     retry_projection,
     retry_skip_detail,
+    sweep_candidates,
+    sweep_marker,
     unchanged_retries,
     without_rejected_retries,
 )
@@ -858,6 +865,39 @@ class ExplorationEngine:
         xss_replans = 0
         unavailable_xss_decisions = 0
         refused_retry_decisions = 0
+        # ENH-02, the pre-Judge final REVIEW sweep. `sweep_latched` is the one-shot latch: the
+        # first COMPLETE that finds a resolvable retry request sets it. `sweep_rounds_left`
+        # counts the retry-only rounds still owed; `sweep_open` is True from the start event
+        # until the finish event.
+        sweep_latched = False
+        sweep_rounds_total = 0
+        sweep_rounds_left = 0
+        sweep_open = False
+        # The planner's per-intent schema maxima cap a budget retry's hint floor; a planner
+        # that exposes none gets no floor (retry_requests.budget_floor).
+        planner_limits = getattr(self._planner, "loop_limits", None)
+        intent_caps: dict[str, int | None] = {
+            key: value if type(value) is int else None
+            for key, value in (
+                ("max_intent_steps", getattr(planner_limits, "max_steps", None)),
+                ("max_intent_tool_calls", getattr(planner_limits, "max_tool_calls", None)),
+            )
+        }
+        # A planner written before the keyword existed is not passed it; it still gets the
+        # sweep rounds and the engine's retries-only rule.
+        planner_takes_sweep = _accepts_keyword(self._planner.decide, "final_review_sweep")
+
+        def end_sweep(outcome: str, round_index: int) -> None:
+            nonlocal sweep_open, sweep_rounds_left
+            if not sweep_open:
+                return
+            sweep_open = False
+            emit(
+                EngineEventType.FINAL_REVIEW_SWEEP_FINISHED, round_index=round_index,
+                outcome=outcome, rounds_used=sweep_rounds_total - sweep_rounds_left,
+            )
+            sweep_rounds_left = 0
+
         # The run catalog the planner validated against; the engine rechecks declared XSS
         # chains (including delayed_fire, which stamps no tools) against the same names.
         planner_catalog = getattr(self._planner, "catalog", None)
@@ -1039,6 +1079,15 @@ class ExplorationEngine:
             # max_consecutive_planner_errors); every other path leaves this loop to stop the run.
             planner_retry: dict[str, Any] | None = None
             round_decided = False
+            # A sweep round is spent when it starts, whatever the planner then decides.
+            sweep_round: dict[str, Any] | None = None
+            if sweep_rounds_left > 0:
+                sweep_rounds_left -= 1
+                sweep_round = sweep_marker(
+                    sweep_rounds_total - sweep_rounds_left, sweep_rounds_left,
+                )
+            else:
+                end_sweep(SWEEP_END_ROUNDS, round_index)
             while True:
                 if capture_failed():
                     break
@@ -1139,6 +1188,10 @@ class ExplorationEngine:
                     **(
                         {"intent_context": lineage_round_input, "lineage_handoff": lineage_handoff}
                         if lineage_store is not None else {}
+                    ),
+                    **(
+                        {"final_review_sweep": sweep_round}
+                        if sweep_round is not None and planner_takes_sweep else {}
                     ),
                 )
 
@@ -1428,7 +1481,55 @@ class ExplorationEngine:
                     ))
                     notify_state()
                     continue
+                # ENH-02: one retry-only phase before the run goes to the Judge. The sweep
+                # rounds and the round of the closing COMPLETE must fit in max_rounds, and the
+                # budget must cover two planner rounds and one worker, so a run that could
+                # complete here does not end on a limit instead.
+                sweep_rounds = (
+                    constraints.max_final_review_sweep_rounds
+                    if lineage_mode and admission is not None and not sweep_latched else 0
+                )
+                if constraints.max_rounds:
+                    sweep_rounds = min(sweep_rounds, constraints.max_rounds - round_index - 1)
+                sweep_steps = work_step_limit - acc.steps_used - 2
+                sweep_tools = constraints.max_total_tool_calls - acc.tool_calls_used
+                if (
+                    sweep_rounds > 0 and admission is not None
+                    and constraints.max_total_intents - acc.intents_executed > 0
+                    and sweep_steps > 0 and sweep_tools > 0
+                    and not work_deadline.insufficient()
+                ):
+                    open_retries = build_retry_ledger(
+                        acc.decisions, acc.summaries,
+                        max_per_reason=constraints.max_retries_per_reason,
+                        max_per_target=constraints.max_retries_per_target,
+                        assessed=assessed_verdicts(admission.round_input),
+                        incomplete=acc.incomplete_work, **intent_caps,
+                    )
+                    candidates = sweep_candidates(
+                        open_retries, retry_projection(open_retries, admission.round_input),
+                        build_sweep_facts(
+                            open_retries, admission.round_input, acc.summaries,
+                            remaining_steps=sweep_steps, remaining_tool_calls=sweep_tools,
+                            profiles=run_profile_ids,
+                        ),
+                    ) if open_retries.entries else ()
+                    if candidates:
+                        sweep_latched = sweep_open = True
+                        sweep_rounds_total = sweep_rounds_left = sweep_rounds
+                        # Not terminal: the outcome of the run is the COMPLETE after the sweep.
+                        acc.record_decision(replace(
+                            decision, action=PlannerAction.CONTINUE, proposed_outcome=None,
+                        ))
+                        emit(
+                            EngineEventType.FINAL_REVIEW_SWEEP_STARTED,
+                            round_index=round_index, rounds=sweep_rounds,
+                            intent_ids=[item.request.source_intent_id for item in candidates],
+                        )
+                        notify_state()
+                        continue
                 acc.record_decision(decision)
+                end_sweep(SWEEP_END_COMPLETED, round_index)
                 final_status = RunLifecycleStatus.COMPLETED
                 final_reason = EngineStopReason.PLANNER_COMPLETED
                 planner_terminal_outcome = decision.proposed_outcome
@@ -1607,10 +1708,11 @@ class ExplorationEngine:
                     max_per_reason=constraints.max_retries_per_reason,
                     max_per_target=constraints.max_retries_per_target,
                     assessed=assessed_verdicts(round_input), incomplete=acc.incomplete_work,
+                    **intent_caps,
                 )
             refused_retries: tuple[tuple[str, Any], ...] = ()
             if round_retries is not None and (
-                round_retries.entries
+                round_retries.entries or sweep_round is not None
                 or any(item.retry_of is not None for item in decision.intents)
             ):
                 retry_filter = without_rejected_retries(
@@ -1620,6 +1722,9 @@ class ExplorationEngine:
                         if admission is not None else None
                     ),
                     refuse_repeats=lineage_mode,
+                    # ENH-02: a sweep round runs retries only; any other intent is skipped
+                    # here, before the permission gate, like a refused retry.
+                    retries_only=sweep_round is not None,
                 )
                 decision, refused_retries = retry_filter.decision, retry_filter.refused
                 if refused_retries and admission is not None:
@@ -1646,9 +1751,11 @@ class ExplorationEngine:
                 if refused_retries and not decision.intents:
                     # Only refused retries were proposed. Like an unavailable XSS chain, one
                     # such round is planner feedback; a second in a row ends the run as an
-                    # incomplete planner completion instead of a planner error.
+                    # incomplete planner completion instead of a planner error. In the final
+                    # REVIEW sweep it also ends the phase: the planner has no retry to offer.
                     refused_retry_decisions += 1
                     acc.record_decision(decision)
+                    end_sweep(SWEEP_END_REFUSED, round_index)
                     notify_state()
                     if refused_retry_decisions >= 2:
                         final_status = RunLifecycleStatus.COMPLETED
@@ -1938,6 +2045,7 @@ class ExplorationEngine:
                         )
                     refused_retry_decisions = refused_retry_streak + 1
                     acc.record_decision(replace(decision, intents=()))
+                    end_sweep(SWEEP_END_REFUSED, round_index)
                     notify_state()
                     if refused_retry_decisions >= 2:
                         final_status = RunLifecycleStatus.COMPLETED
@@ -2206,6 +2314,14 @@ class ExplorationEngine:
 
             notify_state()
 
+        # A sweep the loop left open: its last round ran (max_rounds reached) or the run
+        # stopped inside it.
+        end_sweep(
+            SWEEP_END_ROUNDS
+            if sweep_rounds_left == 0 and final_reason is EngineStopReason.MAX_ROUNDS
+            else SWEEP_END_STOPPED,
+            acc.round_index,
+        )
         if pause_control is not None:
             # Finalization and settlement have begun: later pause requests are refused.
             pause_control.wake()

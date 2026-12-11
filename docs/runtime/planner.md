@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 13:04 KST (UTC+09:00)
+수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -702,7 +702,10 @@ below calls it and none re-implements a rule.
   only; the intent ID is still new) means the same target and check again under a changed
   condition. `check_retries` refuses it unless it names an active request, a cap remains, the
   target is unchanged and the condition the reason names changed: a larger `max_tool_calls` or
-  `max_steps` for `budget_exhausted` (compared after the `min_intent_*` floor), another
+  `max_steps` for `budget_exhausted` (compared after the `min_intent_*` floor) that also
+  reaches the request's hint floor (`budget_floor`: each `retry_hint.min_tool_calls` /
+  `min_steps` the worker listed, capped at the planner's per-intent maximum `LoopLimits`, so
+  it is always reachable; a caller that knows no per-intent maximum enforces no floor), another
   `profile_id` for `wrong_profile`, a new `depends_on`, `prior_intent_refs` (a reference to
   the source alone does not count), `discovery_ids`, input or candidate for `auth_expired`
   and `precondition_missing`; removing a link the source had is not a change. Targets are
@@ -718,19 +721,86 @@ below calls it and none re-implements a rule.
   original index of each request position) is remapped with the filter's `kept_requests` and
   the refused intents are recorded as removed, so grants and the grant fence keep their
   original indexes. After `fit_intents_to_budget` the engine checks each retry again with
-  `unchanged_retries`: a retry whose budget the fit clamped back to its source's is skipped
+  `unchanged_retries`: a retry whose budget the fit clamped back to its source's, or below
+  the hint floor, is skipped
   the same way, every grant the permission gate gave only to such retries is withdrawn
   through the grant fence (`RoundAdmission.fence_grants_of`; the skip event carries
   `permission_fenced`), and intents the fit dropped are still skipped for `budget`. A
   same-round intent that `depends_on` a refused retry is skipped `input_unavailable` by the
   ordered executor. An admitted retry carries `retry_of` in its `intent_scheduled` event.
 - **Not done.** The published report still lists the source intent's interim `REVIEW` next to
-  the retry's outcome; settlement is unchanged. `retry_hint.min_tool_calls` / `min_steps` are
-  advice, not enforced minimums. A reworded repeat is not refused before dispatch; it runs
+  the retry's outcome; settlement is unchanged. `retry_hint.recommended_profile` and
+  `precondition` are advice; the two minimums are enforced for `budget_exhausted` only (see
+  above). A reworded repeat is not refused before dispatch; it runs
   once and is charged by its findings' key afterwards. Grants are withdrawn only in lineage
   mode, where the admission tracks them. Verified with scripted models and a scripted worker
   only (`tests/test_retry_requests.py`, including the regressions of both reviews); no
   provider run has exercised the fields.
+
+## Pre-Judge final REVIEW sweep (ENH-02, Iteration 38)
+
+The sweep answers one case ENH-01 left open: a worker asked for a retry early, the condition
+it named was met later (budget freed, a login ran, a seed was produced), and the planner
+declared the run complete without going back. It adds no second queue: a sweep retry is an
+ordinary `retry_of` intent checked and charged by the ENH-01 rules above.
+
+- **Who decides there is something to sweep.** `retry_requests.sweep_candidates(ledger,
+  projection, facts)`, a pure function: the requests that are `active`, disclosed by the
+  round's projection (the planner can name them) and `resolvable`. A terminal `REVIEW` never
+  enters the ledger and a retried, resolved or cap-exhausted request is excluded by its
+  state. `resolvable(entry, facts)` checks one host fact per reason, from the `SweepFacts` the
+  engine builds with `build_sweep_facts`:
+
+  | `retry_reason` | Resolvable when |
+  | --- | --- |
+  | `budget_exhausted` | the run can still give one intent strictly more steps or tool calls than the source had (remaining run budget, capped at the per-intent maximum) and at least the hint floor |
+  | `wrong_profile` | the run's capability snapshot holds a profile other than the source's |
+  | `auth_expired` | an intent that finished after the source recorded a successful login and is a shareable record, so the retry can name it in `prior_intent_refs` |
+  | `precondition_missing` | a shareable record of a later round than the request exists that the source did not already name |
+
+  A request that is not resolvable is left as its worker reported it.
+- **When the engine starts it.** In the `COMPLETE` branch of `engine/runtime.py`, after the
+  BOLA/coverage replan check, once per run (a latch), only when all of these hold:
+  `context_mode="intent_lineage"` (the legacy schema has no `retry_of`),
+  `max_final_review_sweep_rounds > 0`, at least one candidate, and room to finish: the sweep
+  rounds plus the round of the closing `COMPLETE` fit in `max_rounds` (the sweep is shortened
+  to fit), an intent slot and a tool call are left, the step budget covers two planner rounds
+  and one worker, and the work deadline has time. Without room the `COMPLETE` is terminal as
+  before, so a run that could complete does not end on a limit because of the sweep. The
+  engine records the triggering decision as `CONTINUE` without a `proposed_outcome` and emits
+  `final_review_sweep_started` (`rounds`, `intent_ids` = the candidates' source intents).
+- **What a sweep round is.** An ordinary planner round with two differences. The planner
+  payload carries `lineage_unresolved.final_review_sweep = {"active": true, "round": <1-based>,
+  "rounds_left": <sweep rounds after this one>}` beside the unchanged `retry_requests` rows
+  (built by `retry_requests.sweep_marker`; the payload builder accepts nothing else). And the
+  engine accepts only intents with `retry_of`: any other intent is skipped before the
+  permission gate with reason `input_unavailable` and
+  `incomplete_work.detail = retry_of:retry_sweep_only`, through the same filter as a refused
+  retry, so a permission request owned only by skipped intents is never shown to the operator
+  and the lineage admission records the removal. The planner's own decision validation does
+  not apply the retries-only rule; the engine does, for every planner.
+- **How it ends.** `final_review_sweep_finished` carries `outcome` and `rounds_used`:
+  `rounds_exhausted` (every allowed round started), `planner_completed` (a `COMPLETE` during
+  the sweep, which is terminal), `refused_only` (a sweep round proposed nothing the host
+  accepts; the remaining sweep rounds are dropped and the round counts toward the shared
+  two-in-a-row refused-retry stop) or `run_stopped` (a limit, cancel or error ended the run
+  first). After `rounds_exhausted` or `refused_only` planning is ordinary again; the latch
+  stays set, so the next `COMPLETE` is terminal even when a request is still open.
+- **Outcome.** The `planner_outcome` handed to the settlement is the `proposed_outcome` of
+  the terminal `COMPLETE`, never the one that started the sweep. Settlement itself is
+  unchanged.
+- **Caps and cost.** Sweep retries spend `max_retries_per_reason` / `max_retries_per_target`
+  like any retry, and sweep rounds count toward `max_rounds` and every run budget. A run that
+  starts a sweep and then runs out of budget or time ends on that limit, not as
+  `planner_completed`.
+- **Not done.** An early `REVIEW` whose worker did not set `retry_requested` is not swept: it
+  is not in the ledger. `resolvable` is a filter on host facts, not proof that the retry will
+  succeed; `precondition_missing` in particular is satisfied by any later shareable intent,
+  because `retry_hint.precondition` is a worker-chosen label the host cannot match. A planner
+  whose `decide` does not take the `final_review_sweep` keyword still gets the sweep rounds
+  and the engine rule, without the marker. Verified with scripted models and a scripted
+  worker only (`tests/test_final_review_sweep.py`); no provider run has shown a planner model
+  using the marker.
 
 ## Backend extensions added after d3ea043 (2026-11-17)
 

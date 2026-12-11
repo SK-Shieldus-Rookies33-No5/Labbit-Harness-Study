@@ -18,6 +18,11 @@ Who uses it:
   and hands the ledger to the lineage payload builder.
 - `planner/lineage_payload.py` projects the active requests (`retry_request_rows`).
 - `engine/runtime.py` enforces the same rules on every planner (`without_rejected_retries`).
+
+The pre-Judge final REVIEW sweep (ENH-02) is the last section: which open requests are still
+worth one more round when the planner declares the run complete (`sweep_candidates`,
+`resolvable`). The engine owns the phase itself; a sweep retry is an ordinary `retry_of` intent,
+so the caps above count it with no second ledger.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from base_harness.intent_context import INTENT_ID, LineageRoundInput, Visibility
 from base_harness.types import (
+    MAX_FINAL_REVIEW_SWEEP_ROUNDS,
     Finding,
     IncompleteWork,
     IntentExecutionSummary,
@@ -74,6 +80,8 @@ class RetryRejection(StrEnum):
     # No retry_of, the same work order as an attempt on a key whose requests were retried
     # without a new request or ran out of retries: the REVIEW is final (re-review edge 3).
     WORK_CLOSED = "retry_work_closed"
+    # No retry_of during the final REVIEW sweep (ENH-02): the phase accepts retries only.
+    SWEEP_RETRIES_ONLY = "retry_sweep_only"
 
 
 RETRY_REASONS: tuple[str, ...] = tuple(item.value for item in RetryReason)
@@ -112,7 +120,9 @@ RETRY_REJECTION_HINTS: Mapping[RetryRejection, str] = MappingProxyType({
     ),
     RetryRejection.UNCHANGED: (
         "change what retry_reason names: budget_exhausted needs a larger max_tool_calls or"
-        " max_steps than the source had, wrong_profile a different profile_id, auth_expired"
+        " max_steps than the source had and at least the retry_hint min_tool_calls / min_steps"
+        " the request lists (up to the per-intent maximum), wrong_profile a different"
+        " profile_id, auth_expired"
         " and precondition_missing a new depends_on, prior_intent_refs, discovery_ids or"
         " candidate (removing one is not a change), all as the worker will receive them"
         " after the round's budget fit"
@@ -125,6 +135,11 @@ RETRY_REJECTION_HINTS: Mapping[RetryRejection, str] = MappingProxyType({
     RetryRejection.WORK_CLOSED: (
         "this intent repeats the work order of an attempt whose retry request was already"
         " retried or ran out of retries; keep its REVIEW as final"
+    ),
+    RetryRejection.SWEEP_RETRIES_ONLY: (
+        "lineage_unresolved.final_review_sweep is active: every intent of this round sets"
+        " retry_of to a listed source_intent_id; declare complete when no listed request is"
+        " worth a retry"
     ),
 })
 
@@ -303,6 +318,10 @@ class RetryLedger:
     )
     # Keys whose latest event is a decided (assessed) outcome after their latest request.
     settled_keys: frozenset[tuple[str, str]] = frozenset()
+    # The planner's per-intent schema maxima (`LoopLimits`), when the caller knows them. They
+    # cap the `retry_hint` floor of a budget retry (`budget_floor`); None enforces no floor.
+    max_intent_steps: int | None = None
+    max_intent_tool_calls: int | None = None
 
     def active(self) -> tuple[RetryEntry, ...]:
         return tuple(item for item in self.entries if item.state is RetryState.ACTIVE)
@@ -395,6 +414,7 @@ def build_retry_ledger(
     decisions: Iterable[PlannerDecision], summaries: Iterable[IntentExecutionSummary], *,
     max_per_reason: int, max_per_target: int, assessed: AssessedVerdicts | None = None,
     incomplete: Iterable[IncompleteWork] = (),
+    max_intent_steps: int | None = None, max_intent_tool_calls: int | None = None,
 ) -> RetryLedger:
     """The run's retry requests and what became of each.
 
@@ -545,6 +565,7 @@ def build_retry_ledger(
         settled_keys=frozenset(
             key for key, seq in last_decided.items() if seq >= last_request.get(key, -1)
         ),
+        max_intent_steps=max_intent_steps, max_intent_tool_calls=max_intent_tool_calls,
     )
 
 
@@ -667,12 +688,41 @@ def _added_links(task: IntentTask, source: IntentTask) -> bool:
     )
 
 
-def precondition_changed(reason: str, source: IntentTask, retry: IntentTask) -> bool:
+def budget_floor(request: RetryRequest, ledger: RetryLedger) -> tuple[int, int]:
+    """(steps, tool calls) a retry of `request` must at least be given: for budget_exhausted,
+    each `retry_hint` minimum the worker listed, capped at the per-intent schema maximum so the
+    floor is always reachable. (0, 0) for any other reason, for a dimension the hint does not
+    list, and for a dimension whose maximum the ledger does not know.
+
+    Without it a retry of 16 -> 17 tool calls answers a request that said 40 were needed and
+    spends the key's single per-reason retry on an attempt the worker already called too small
+    (ENH-01 review, gap b)."""
+    return _hint_floor(request, ledger.max_intent_steps, ledger.max_intent_tool_calls)
+
+
+def _hint_floor(
+    request: RetryRequest, max_steps: int | None, max_tool_calls: int | None,
+) -> tuple[int, int]:
+    if request.reason != RetryReason.BUDGET_EXHAUSTED:
+        return (0, 0)
+
+    def floor(key: str, cap: int | None) -> int:
+        hinted = request.hint.get(key)
+        return min(hinted, cap) if type(hinted) is int and cap is not None else 0
+
+    return floor("min_steps", max_steps), floor("min_tool_calls", max_tool_calls)
+
+
+def precondition_changed(
+    reason: str, source: IntentTask, retry: IntentTask, floor: tuple[int, int] = (0, 0),
+) -> bool:
     """True when `retry` changes what `reason` says stopped `source`. Budgets are compared as
-    given: the engine compares again after the round's budget fit (`unchanged_retries`)."""
+    given: the engine compares again after the round's budget fit (`unchanged_retries`).
+    `floor` is the `budget_floor` of the request, which a budget retry must also reach."""
     if reason == RetryReason.BUDGET_EXHAUSTED:
         return (
-            retry.max_tool_calls > source.max_tool_calls or retry.max_steps > source.max_steps
+            (retry.max_tool_calls > source.max_tool_calls or retry.max_steps > source.max_steps)
+            and retry.max_steps >= floor[0] and retry.max_tool_calls >= floor[1]
         )
     if reason == RetryReason.WRONG_PROFILE:
         return retry.profile_id != source.profile_id
@@ -682,6 +732,7 @@ def precondition_changed(reason: str, source: IntentTask, retry: IntentTask) -> 
 def check_retries(
     intents: Sequence[IntentTask], ledger: RetryLedger, *,
     projection: RetryProjection | None = None, refuse_repeats: bool = True,
+    retries_only: bool = False,
 ) -> tuple[tuple[int, RetryRejection], ...]:
     """(position, code) for every intent of one batch that is refused, in order.
 
@@ -693,6 +744,8 @@ def check_retries(
     counted as it would run: an accepted retry spends the budget of its key, so two intents of
     one round cannot together exceed a cap. `refuse_repeats=False` (legacy mode, whose planner
     can neither see requests nor write `retry_of`) leaves intents without `retry_of` alone.
+    `retries_only=True` (a round of the final REVIEW sweep, ENH-02) refuses every intent without
+    `retry_of` as `retry_sweep_only`; retries are checked as in any other round.
     """
     out: list[tuple[int, RetryRejection]] = []
     answered: set[str] = set()
@@ -702,9 +755,12 @@ def check_retries(
         source = task.retry_of
         code: RetryRejection | None = None
         if source is None:
-            code = ledger.repeat_rejection(
-                task, projection.withheld if projection is not None else frozenset(),
-            ) if refuse_repeats else None
+            if retries_only:
+                code = RetryRejection.SWEEP_RETRIES_ONLY
+            elif refuse_repeats:
+                code = ledger.repeat_rejection(
+                    task, projection.withheld if projection is not None else frozenset(),
+                )
             if code is not None:
                 out.append((position, code))
             continue
@@ -734,7 +790,9 @@ def check_retries(
                 code = RetryRejection.CAP_EXHAUSTED
             elif _normal_target(task.target) != _normal_target(source_task.target):
                 code = RetryRejection.TARGET_CHANGED
-            elif not precondition_changed(request.reason, source_task, task):
+            elif not precondition_changed(
+                request.reason, source_task, task, budget_floor(request, ledger),
+            ):
                 code = RetryRejection.UNCHANGED
             else:
                 answered.add(source)
@@ -750,8 +808,8 @@ def unchanged_retries(
 ) -> tuple[tuple[str, RetryRejection], ...]:
     """(intent ID, UNCHANGED) for every admitted retry that, as fitted to the round's budget,
     no longer changes what its request names (BLOCK 3): the engine's budget fit may clamp a
-    larger budget back to the source's. Retries without an entry or source are left alone:
-    `check_retries` already refused them before the fit."""
+    larger budget back to the source's, or below the request's `budget_floor`. Retries without
+    an entry or source are left alone: `check_retries` already refused them before the fit."""
     out: list[tuple[str, RetryRejection]] = []
     for task in intents:
         if task.retry_of is None:
@@ -760,7 +818,9 @@ def unchanged_retries(
         source = ledger.tasks.get(task.retry_of)
         if entry is None or source is None:
             continue
-        if not precondition_changed(entry.request.reason, source, task):
+        if not precondition_changed(
+            entry.request.reason, source, task, budget_floor(entry.request, ledger),
+        ):
             out.append((task.id, RetryRejection.UNCHANGED))
     return tuple(out)
 
@@ -788,6 +848,7 @@ class RetryFilter:
 def without_rejected_retries(
     decision: PlannerDecision, ledger: RetryLedger, *,
     projection: RetryProjection | None = None, refuse_repeats: bool = True,
+    retries_only: bool = False,
 ) -> RetryFilter:
     """Drop the intents `check_retries` refuses; keep every other intent.
 
@@ -797,6 +858,7 @@ def without_rejected_retries(
     """
     refused = check_retries(
         decision.intents, ledger, projection=projection, refuse_repeats=refuse_repeats,
+        retries_only=retries_only,
     )
     if not refused:
         return RetryFilter(decision, (), tuple(range(len(decision.permission_requests))))
@@ -824,3 +886,149 @@ def without_rejected_retries(
         permission_intents=mapping,
     )
     return RetryFilter(filtered, dropped, tuple(kept))
+
+
+# --------------------------------------------------------------------------- final REVIEW sweep
+
+
+# Why the sweep phase ended (the `reason` of `final_review_sweep_finished`). Logged contract.
+SWEEP_END_ROUNDS = "rounds_exhausted"        # every allowed sweep round was used
+SWEEP_END_COMPLETED = "planner_completed"    # the planner declared complete during the sweep
+SWEEP_END_REFUSED = "refused_only"           # a sweep round proposed nothing the host accepts
+SWEEP_END_STOPPED = "run_stopped"            # the run ended for another reason first
+
+
+@dataclass(frozen=True, slots=True)
+class SweepFacts:
+    """What the host knows, when the planner declares the run complete, about whether an open
+    request could now be answered (ENH-02). Built by `build_sweep_facts`; host values only.
+
+    `remaining_steps` / `remaining_tool_calls` are what one retry could still be given from
+    the run's budget, `max_intent_*` the per-intent schema maxima (None: unknown). `profiles`
+    is the run's capability snapshot (None: unknown). `finished` orders the executed intents,
+    `logins` names those with a successful login, `shareable` maps every intent a retry may
+    name in `prior_intent_refs` (a visible, shareable record of the round) to its round."""
+
+    sources: Mapping[str, IntentTask]
+    remaining_steps: int
+    remaining_tool_calls: int
+    max_intent_steps: int | None = None
+    max_intent_tool_calls: int | None = None
+    profiles: frozenset[str] | None = None
+    finished: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+    logins: frozenset[str] = frozenset()
+    shareable: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
+
+
+def build_sweep_facts(
+    ledger: RetryLedger, round_input: LineageRoundInput,
+    summaries: Iterable[IntentExecutionSummary], *,
+    remaining_steps: int, remaining_tool_calls: int, profiles: Set[str] | None,
+) -> SweepFacts:
+    """The sweep facts of one round: the source tasks and schema maxima of `ledger`, the
+    finish order and logins of `summaries`, and the shareable records `round_input` shows."""
+    exclusion = round_input.exclusion
+    finished: dict[str, int] = {}
+    logins: set[str] = set()
+    for seq, summary in enumerate(summaries):
+        finished[summary.intent_id] = seq
+        if any(result.ok for result in summary.login_results):
+            logins.add(summary.intent_id)
+    return SweepFacts(
+        sources=ledger.tasks,
+        remaining_steps=remaining_steps, remaining_tool_calls=remaining_tool_calls,
+        max_intent_steps=ledger.max_intent_steps,
+        max_intent_tool_calls=ledger.max_intent_tool_calls,
+        profiles=None if profiles is None else frozenset(profiles),
+        finished=MappingProxyType(finished), logins=frozenset(logins),
+        shareable=MappingProxyType({
+            record.intent_id: record.round_index for record in round_input.snapshot.records
+            if not record.redacted and record.visibility is Visibility.SHAREABLE
+            and not exclusion.excluded_identifier(record.intent_id)
+        }),
+    )
+
+
+def _capped(value: int, cap: int | None) -> int:
+    return value if cap is None else min(value, cap)
+
+
+def _new_ref(source: IntentTask, intent_id: str) -> bool:
+    """True when naming `intent_id` in `prior_intent_refs` gives a retry of `source` an input
+    the source did not have (the rule of `_added_links`)."""
+    return (
+        intent_id != source.id and intent_id not in source.prior_intent_refs
+        and intent_id not in source.depends_on
+    )
+
+
+def resolvable(entry: RetryEntry, facts: SweepFacts) -> bool:
+    """Whether a retry of `entry` could now change what its reason names, so that
+    `check_retries` would admit it. Each reason has one host-checkable condition:
+
+    - budget_exhausted: the run can still give one intent strictly more steps or tool calls
+      than the source had, and at least the request's `budget_floor`;
+    - wrong_profile: the run's snapshot holds another profile;
+    - auth_expired: an intent that finished after the source logged in successfully and is
+      shareable, so the retry can name it in `prior_intent_refs`;
+    - precondition_missing: a shareable intent of a later round than the request exists that
+      the source did not already name.
+
+    A False answer only keeps the request out of the sweep: its REVIEW stays as reported."""
+    request = entry.request
+    source = facts.sources.get(request.source_intent_id)
+    if source is None:
+        return False
+    if request.reason == RetryReason.BUDGET_EXHAUSTED:
+        steps = _capped(facts.remaining_steps, facts.max_intent_steps)
+        tools = _capped(facts.remaining_tool_calls, facts.max_intent_tool_calls)
+        floor_steps, floor_tools = _hint_floor(
+            request, facts.max_intent_steps, facts.max_intent_tool_calls,
+        )
+        return (
+            steps >= max(1, floor_steps) and tools >= floor_tools
+            and (source.max_tool_calls == 0 or tools >= 1)
+            and (steps > source.max_steps or tools > source.max_tool_calls)
+        )
+    if request.reason == RetryReason.WRONG_PROFILE:
+        return bool(facts.profiles) and bool(facts.profiles - {source.profile_id})
+    if request.reason == RetryReason.AUTH_EXPIRED:
+        after = facts.finished.get(source.id)
+        return after is not None and any(
+            intent_id in facts.shareable and _new_ref(source, intent_id)
+            and facts.finished.get(intent_id, -1) > after
+            for intent_id in facts.logins
+        )
+    if request.reason == RetryReason.PRECONDITION_MISSING:
+        return any(
+            round_index > request.round_index and _new_ref(source, intent_id)
+            for intent_id, round_index in facts.shareable.items()
+        )
+    return False
+
+
+def sweep_candidates(
+    ledger: RetryLedger, projection: RetryProjection, facts: SweepFacts,
+) -> tuple[RetryEntry, ...]:
+    """The requests a final REVIEW sweep is worth starting for: active, disclosed by the round's
+    `projection` (the planner can name them) and `resolvable`.
+
+    A terminal REVIEW never enters the ledger, and a retried, resolved or cap-exhausted request
+    is excluded by its state, so nothing here filters terminal blockers by name."""
+    return tuple(
+        item for item in ledger.active()
+        if not projection.hidden(item.request.source_intent_id) and resolvable(item, facts)
+    )
+
+
+def sweep_marker(round_number: int, rounds_left: int) -> dict[str, Any]:
+    """The `lineage_unresolved.final_review_sweep` object of one sweep round: fixed keys, one
+    boolean and two integers. `round` is 1-based, `rounds_left` counts the sweep rounds after
+    this one."""
+    if (
+        type(round_number) is not int or type(rounds_left) is not int
+        or not 1 <= round_number <= MAX_FINAL_REVIEW_SWEEP_ROUNDS
+        or not 0 <= rounds_left < MAX_FINAL_REVIEW_SWEEP_ROUNDS
+    ):
+        raise ValueError("final_review_sweep round and rounds_left are out of range")
+    return {"active": True, "round": round_number, "rounds_left": rounds_left}

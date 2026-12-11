@@ -639,14 +639,19 @@ def lineage_mode(context_mode: str) -> bool:
 
 def retry_ledger(
     spec: ObjectiveSpec, state: ExplorationState, round_input: LineageRoundInput | None = None,
+    loop_limits: LoopLimits | None = None,
 ) -> RetryLedger:
     """The run's worker retry requests under the spec's caps (ENH-01), settled by the round's
-    assessed outcomes when the run has an assurance policy (the engine builds the same)."""
+    assessed outcomes when the run has an assurance policy (the engine builds the same).
+    `loop_limits` gives the per-intent maxima that cap a budget retry's hint floor; a caller
+    that only projects the requests leaves it out."""
     return build_retry_ledger(
         state.decisions, state.summaries,
         max_per_reason=spec.constraints.max_retries_per_reason,
         max_per_target=spec.constraints.max_retries_per_target,
         assessed=assessed_verdicts(round_input), incomplete=state.incomplete_work,
+        max_intent_steps=loop_limits.max_steps if loop_limits is not None else None,
+        max_intent_tool_calls=loop_limits.max_tool_calls if loop_limits is not None else None,
     )
 
 
@@ -1194,6 +1199,7 @@ def build_decision_messages(
     prompt_names: Mapping[str, str] | None = None,
     card_overrides: Mapping[str, Mapping[str, Any]] | None = None,
     minimal_context: bool = False,
+    final_review_sweep: Mapping[str, Any] | None = None,
 ) -> list[Message]:
     """Construct system and user messages for one iterative planning round.
 
@@ -1206,6 +1212,9 @@ def build_decision_messages(
     Lineage mode then folds the older settled `intent_ledger` cards of the planner view
     (`ledger_folding.fold_planner_ledger`); `minimal_context` folds every card and drops the
     overlay detail, for the one retry after a model refusal. Neither touches the stored records.
+
+    `final_review_sweep` is the engine's sweep marker of a final REVIEW sweep round (ENH-02);
+    it is handed to the payload builder in lineage mode and ignored otherwise.
     """
     lineage = _lineage_wiring(
         spec, state, round_index, intent_context=intent_context,
@@ -1627,6 +1636,8 @@ def build_decision_messages(
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
             **_retry_payload_argument(spec, state, lineage.round_input),
+            **({"final_review_sweep": final_review_sweep}
+               if final_review_sweep is not None else {}),
         )
         if "sqli_input_queue" in user_payload:
             # Only intent IDs the transformed payload still shows may be cited (P-1d).
@@ -3306,14 +3317,15 @@ def validate_decision_payload(
     if len({item.id for item in intents}) != len(intents):
         errors.append("duplicate intent IDs in decision")
     ledger = (
-        retry_ledger(spec, state, round_input)
+        retry_ledger(spec, state, round_input, loop_limits)
         if round_input is not None or any(item.retry_of is not None for item in intents)
         else None
     )
     if ledger is not None and (ledger.entries or any(item.retry_of for item in intents)):
         # ENH-01: a retry names an open request the round discloses, stays within the caps and
-        # changes what the request's reason names. Checked on the floored budgets the worker
-        # would receive; the engine checks again after its budget fit. In lineage mode an
+        # changes what the request's reason names (a budget retry also reaches the request's
+        # hint floor, `budget_floor`). Checked on the floored budgets the worker would
+        # receive; the engine checks again after its budget fit. In lineage mode an
         # intent without retry_of may not repeat the work identity of an open or spent request
         # (BLOCK 1). The schema admits retry_of in lineage mode only; texts name positions and
         # codes.
