@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 12:56 KST (UTC+09:00)
+수정 일시: 2026-12-11 13:04 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -663,15 +663,18 @@ below calls it and none re-implements a rule.
   parameter, another check) is never refused:
   - Before dispatch, only a repeat of a whole work order is refused. `work_identity(task)` is
     the normalized target, the `profile_id`, the intent, task and instruction text (whitespace
-    and case folded) and the host selectors (`inputs`, candidate IDs, `xss_chain`); IDs,
-    budgets and links are not part of it. In lineage mode an intent without `retry_of` with
+    folded, case kept: `userId` and `userid` differ) and the host selectors (`inputs`,
+    candidate IDs, `xss_chain`); IDs, budgets and links are not part of it. An identity is
+    fenced only by the disclosed requests its own attempts made, never by another request on
+    the same key. In lineage mode an intent without `retry_of` with
     the identity of an attempt on a key that has an open, disclosed request is refused
     `retry_unlinked` (link it). One on a key whose disclosed requests were retried without a
     new request, or ran out of retries, is refused `retry_work_closed` (the REVIEW is final).
     A key whose latest event is a decided outcome refuses nothing. A request the round
     withholds fences nothing, so the planner is never refused for a request it cannot see.
   - After dispatch, an intent without `retry_of` scheduled after a request, whose findings
-    report on the request's key without deciding it, is charged to both caps as a repeat;
+    report on the request's key without deciding it, is charged to both caps as a repeat (once
+    per undecided key it reports on);
     the request stays open. One that decides the key settles the request and is not charged.
   Legacy mode, whose planner neither sees requests nor writes `retry_of`, keeps its intents.
 - **Caps.** `budgets.max_retries_per_reason` (default 1) and `budgets.max_retries_per_target`

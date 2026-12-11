@@ -1758,8 +1758,12 @@ class ExplorationEngine:
                 retry_fenced: dict[str, list[list[int]]] = {}
                 if admission is not None:
                     admission.note_removed(gone_retries, "retry_of")
+                    # What the fit dropped is removed first, so a grant a refused retry shares
+                    # only with a budget-dropped intent is withdrawn too (re-review edge 5).
+                    admission.note_removed((item.id for item in fit.dropped), "budget")
                     # Re-review edge case 5: the permission gate already granted these
-                    # intents' requests; withdraw every grant only they owned.
+                    # intents' requests; withdraw every grant only they and dropped intents
+                    # owned.
                     try:
                         withdrawn = admission.fence_grants_of(self._grant_fence, gone_retries)
                     except LineageContractError as exc:

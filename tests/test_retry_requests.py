@@ -1387,3 +1387,101 @@ def test_a_same_round_dependent_of_a_refused_retry_is_skipped(monkeypatch):
     assert worker.started == ["a1", "e2"]
     skips = [(e.intent_id, e.data["reason"]) for e in run.events_of(SKIPPED)]
     assert ("a2", "input_unavailable") in skips and ("d2", "input_unavailable") in skips
+
+
+# =========================================================================== review of 661325e
+# Astra 6.2 verification of 661325e: three residual defects. Each test failed on 661325e and
+# passes with its fix; each refusal is paired with an allow case.
+
+
+def test_f1_case_is_part_of_the_work_order_and_a_two_key_summary_charges_both():
+    # Case-sensitive parameter names are different work: no case folding in the identity.
+    source = _task("a1", instructions="Test the userId parameter")
+    ledger = _asks("budget_exhausted", source)
+    other_case = _task("n2", instructions="Test the userid parameter")
+    assert check_retries([other_case], ledger) == ()
+    same = _task("n2", instructions="Test  the userId\nparameter")      # whitespace only
+    assert check_retries([same], ledger) == ((0, RetryRejection.UNLINKED),)
+    # A summary that reports undecided findings on two requested keys is charged to both.
+    a1, b1 = _task("a1"), _task("b1", instructions="check xss")
+    repeat = _task("u2", instructions="reworded repeat of both")
+    charged = _ledger(
+        [_decision(1, a1, b1), _decision(2, repeat)],
+        [A_ASKS_BUDGET, _summary("b1", 1, _finding(reason="budget_exhausted", check="xss")),
+         _summary("u2", 2, _finding(), _finding(check="xss"))],
+    )
+    assert [(e.request.source_intent_id, e.state, e.reason_left, e.target_left)
+            for e in charged.entries] == [
+        ("a1", RetryState.CAP_EXHAUSTED, 0, 2), ("b1", RetryState.CAP_EXHAUSTED, 0, 2)]
+    # The paired allow case: a one-key summary charges only its own key.
+    single = _ledger(
+        [_decision(1, a1, b1), _decision(2, repeat)],
+        [A_ASKS_BUDGET, _summary("b1", 1, _finding(reason="budget_exhausted", check="xss")),
+         _summary("u2", 2, _finding(check="xss"))],
+    )
+    assert [e.state for e in single.entries] == [RetryState.ACTIVE, RetryState.CAP_EXHAUSTED]
+
+
+def test_f2_a_visible_request_on_the_key_does_not_fence_a_withheld_identity():
+    # Two attempts with different work orders asked on the same (target, check) key.
+    hidden_work, shown_work = _task("w1", instructions="hidden order"), _task("v1")
+    ledger = _ledger(
+        [_decision(1, hidden_work, shown_work)],
+        [_summary("w1", 1, _finding(reason="budget_exhausted")),
+         _summary("v1", 1, _finding(reason="budget_exhausted"))],
+        per_reason=2,
+    )
+    assert [e.state for e in ledger.entries] == [RetryState.ACTIVE, RetryState.ACTIVE]
+    projection = rr.RetryProjection(
+        rows=(), total=2, withheld=frozenset({"w1"}), visible=frozenset({"w1", "v1"}))
+    # w1 is withheld: its work order is fenced by nothing, though v1 shares the key.
+    repeat_hidden = _task("n2", instructions="hidden order")
+    assert check_retries([repeat_hidden], ledger, projection=projection) == ()
+    # The paired refusal: v1's own work order is fenced by v1.
+    assert check_retries([_task("n3")], ledger, projection=projection) == (
+        (0, RetryRejection.UNLINKED),)
+
+
+def test_edge5_a_grant_shared_with_a_budget_dropped_intent_is_withdrawn(monkeypatch):
+    from base_harness.engine import runtime as runtime_module
+    from base_harness.engine.permissions import GrantWithdrawal
+
+    fenced: list[tuple[tuple[Any, ...], int]] = []
+
+    def fence(requests, position):
+        fenced.append((tuple(requests), position))
+        return GrantWithdrawal(grants=1, max_calls=2, used_calls=0, withdrawn_calls=2)
+
+    original_init = runtime_module.ExplorationEngine.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("grant_fence", fence)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_module.ExplorationEngine, "__init__", init)
+    get_x = {"tool": "http_request", "method": "GET", "url": f"{TARGET}/api/x", "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x")],
+        # One request owned by a2 (clamped back to a1's budget after the gate, so refused) and
+        # b2 (dropped by the fit: one intent slot is left).
+        2: {"intents": [_intent("a2", target=TARGET + "/api/x", retry_of="a1",
+                                max_tool_calls=4),
+                        _intent("b2", target=TARGET + "/api/x")],
+            "permission_requests": [get_x], "permission_intents": {"0": ["a2", "b2"]}},
+    }
+
+    def run(**budget: Any):
+        fenced.clear()
+        worker = ScriptWorker({"a1": Outcome(findings=(ASK,))})
+        return _engine_run(rounds, worker, gate=lambda requests, mapping=None: True,
+                           **budget, **NO_FLOOR)
+
+    refused = run(max_total_intents=2, max_total_tool_calls=2)
+    assert refused.worker.started == ["a1"]
+    skips = {(e.intent_id, e.data["reason"]) for e in refused.events_of(SKIPPED)}
+    assert {("a2", "input_unavailable"), ("b2", "budget")} <= skips
+    assert fenced == [((get_x,), 0)]
+    # The paired allow case: with budget left both run and nothing is withdrawn.
+    allowed = run(max_total_intents=8, max_total_tool_calls=8)
+    assert allowed.worker.started[:1] == ["a1"] and "a2" in allowed.worker.started
+    assert fenced == []

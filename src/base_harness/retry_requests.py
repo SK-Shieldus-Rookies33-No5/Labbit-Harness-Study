@@ -237,13 +237,15 @@ def _normal_target(target: object) -> str:
 
 
 def _normal_text(text: object) -> str:
-    return " ".join(text.split()).casefold() if isinstance(text, str) else ""
+    """Whitespace folded only: case is kept, since a parameter or field name in the work text
+    is case-sensitive (`userId` and `userid` are different work)."""
+    return " ".join(text.split()) if isinstance(text, str) else ""
 
 
 def work_identity(task: IntentTask) -> WorkIdentity:
     """The host-owned identity of the work order an intent hands its worker: the normalized
-    target, the profile, the work text (intent, task, instructions, whitespace and case
-    folded) and the host selectors (inputs, XSS / BOLA candidate, XSS chain).
+    target, the profile, the work text (intent, task, instructions, whitespace folded,
+    case kept) and the host selectors (inputs, XSS / BOLA candidate, XSS chain).
 
     It is deliberately the whole order, not (target, profile): an intent carries no check
     field and names a parameter only in its text, so anything coarser would refuse
@@ -293,9 +295,10 @@ class RetryLedger:
     executed: frozenset[str]
     max_per_reason: int
     max_per_target: int
-    # Work identity of every attempt on a key (a requesting source, a retry, a charged repeat)
-    # -> the keys it counted against.
-    work_keys: Mapping[WorkIdentity, frozenset[tuple[str, str]]] = field(
+    # Work identity of every attempt (a requesting source, a retry, a charged repeat) -> the
+    # source intent IDs of the requests it attempted. Kept per request, not per key, so a
+    # request fences only its own attempts' identities (Astra re-review F2).
+    work_sources: Mapping[WorkIdentity, frozenset[str]] = field(
         default_factory=lambda: MappingProxyType({}),
     )
     # Keys whose latest event is a decided (assessed) outcome after their latest request.
@@ -318,10 +321,14 @@ class RetryLedger:
         a new request or ran out of retries (Astra 6.2 re-review, edge case 3).
 
         Only requests the round discloses count (Mythos F2): a request in `withheld` fences
-        nothing, so the planner is never refused for a request it cannot see or name."""
+        nothing, so the planner is never refused for a request it cannot see or name, and a
+        visible request on the same key does not fence a withheld request's identity: only the
+        identities that attempted a disclosed request are fenced."""
+        sources = self.work_sources.get(work_identity(task), frozenset()) - set(withheld)
         keys = {
-            key for key in self.work_keys.get(work_identity(task), frozenset())
-            if key not in self.settled_keys
+            entry.request.key for source in sources
+            if (entry := self.entry(source)) is not None
+            and entry.request.key not in self.settled_keys
         }
         if not keys:
             return None
@@ -418,9 +425,10 @@ def build_retry_ledger(
     retried_by: dict[str, str] = {}
     resolved: set[str] = set()
     chain_key: dict[str, tuple[str, str]] = {}
+    repeat_key: dict[tuple[str, str], tuple[str, str]] = {}   # this summary's charged keys
     per_reason: dict[tuple[tuple[str, str], str], int] = {}
     per_target: dict[tuple[str, str], int] = {}
-    work_keys: dict[WorkIdentity, set[tuple[str, str]]] = {}
+    work_sources: dict[WorkIdentity, set[str]] = {}
     last_request: dict[tuple[str, str], int] = {}
     last_decided: dict[tuple[str, str], int] = {}
     executed: list[str] = []
@@ -429,7 +437,7 @@ def build_retry_ledger(
         slot = (request.key, request.reason)
         per_reason[slot] = per_reason.get(slot, 0) + 1
         per_target[request.key] = per_target.get(request.key, 0) + 1
-        work_keys.setdefault(work_identity(task), set()).add(request.key)
+        work_sources.setdefault(work_identity(task), set()).add(request.source_intent_id)
 
     def matches(request: RetryRequest, key: tuple[str, str]) -> bool:
         return key in (request.key, _key(request.target, request.check))
@@ -438,6 +446,7 @@ def build_retry_ledger(
         intent_id = summary.intent_id
         executed.append(intent_id)
         task = tasks.get(intent_id)
+        repeat_key.clear()
         keys = [
             _key(finding.target or summary.target, finding.check) for finding in summary.findings
         ]
@@ -454,16 +463,23 @@ def build_retry_ledger(
                 chain_key[intent_id] = answered.key
                 charge(answered, task)
         elif task is not None:
+            # Every undecided key the summary reports on is charged once, to the latest
+            # earlier request of that key (re-review F1: a two-key summary charges both).
             scheduled = round_of.get(intent_id, 0)
-            repeated = next((
-                request for request in reversed(requests.values())
-                if request.round_index < scheduled and request.source_intent_id != intent_id
-                and any(matches(request, key) for key in keys if key not in decided_keys)
-                and not any(matches(request, key) for key in decided_keys)
-            ), None)
-            if repeated is not None:
-                chain_key[intent_id] = repeated.key
-                charge(repeated, task)
+            charged: set[tuple[str, str]] = set()
+            for key in dict.fromkeys(keys):
+                if key in decided_keys:
+                    continue
+                repeated = next((
+                    request for request in reversed(requests.values())
+                    if request.round_index < scheduled and request.source_intent_id != intent_id
+                    and matches(request, key)
+                    and not any(matches(request, other) for other in decided_keys)
+                ), None)
+                if repeated is not None and repeated.key not in charged:
+                    charged.add(repeated.key)
+                    repeat_key[key] = repeated.key
+                    charge(repeated, task)
         own: RetryRequest | None = None
         for index, finding in enumerate(summary.findings):
             own_key = keys[index]
@@ -475,13 +491,13 @@ def build_retry_ledger(
             own = RetryRequest(
                 source_intent_id=intent_id, round_index=summary.round_index, reason=parsed[0],
                 hint=parsed[1], check=finding.check, target=finding.target or summary.target,
-                key=chain_key.get(intent_id, own_key),
+                key=chain_key.get(intent_id, repeat_key.get(own_key, own_key)),
             )
         if own is not None and INTENT_ID.match(intent_id):
             requests[intent_id] = own
             last_request[own.key] = seq
             if task is not None:
-                work_keys.setdefault(work_identity(task), set()).add(own.key)
+                work_sources.setdefault(work_identity(task), set()).add(intent_id)
         if decided_keys:
             # After the summary's own request is known, so a later result in the same summary
             # settles it as well as every earlier open request of the key.
@@ -516,8 +532,8 @@ def build_retry_ledger(
     return RetryLedger(
         entries=tuple(entries), tasks=MappingProxyType(tasks), executed=frozenset(executed),
         max_per_reason=max_per_reason, max_per_target=max_per_target,
-        work_keys=MappingProxyType({
-            identity: frozenset(keys) for identity, keys in work_keys.items()
+        work_sources=MappingProxyType({
+            identity: frozenset(ids) for identity, ids in work_sources.items()
         }),
         settled_keys=frozenset(
             key for key, seq in last_decided.items() if seq >= last_request.get(key, -1)
