@@ -224,6 +224,12 @@ _SWEEP_FALLBACK_REASONS = frozenset({
     EngineStopReason.MAX_TOTAL_INTENTS, EngineStopReason.MAX_TOTAL_STEPS,
     EngineStopReason.MAX_TOTAL_TOOL_CALLS, EngineStopReason.MAX_ROUNDS,
 })
+# The same, for a sweep round that went through permission recovery: recovery ends the run
+# after its waves, whether they ran, were denied or did not finish (a deadline or failure
+# still ends the run on its own cause).
+_SWEEP_RECOVERY_FALLBACK_REASONS = frozenset({
+    EngineStopReason.PERMISSION_RECOVERY_COMPLETED, EngineStopReason.PERMISSION_DENIED,
+})
 _PLANNER_RETRY_BASE_S = 15.0  # first recovery cooldown; doubles per consecutive failure
 _PLANNER_RETRY_MAX_S = 60.0
 _PLANNER_RETRY_ERROR_CHARS = 300
@@ -1950,6 +1956,7 @@ class ExplorationEngine:
                         permission_window=permission_window,
                         admission=admission,
                         retry_ledger=round_retries,
+                        closing_reserve=1 if sweep_round is not None else 0,
                         **(
                             {
                                 "pause_gate": pause_control,
@@ -2013,13 +2020,19 @@ class ExplorationEngine:
             )
             if clamped_retries:
                 # BLOCK 1 (ENH-02 review): a kept intent that depends on a refused retry could
-                # never start; it is refused with it, and its grant fenced below.
+                # never start; it is refused with it, and its grant fenced below. A dependent
+                # the fit already dropped stays a budget drop, but its grants are fenced with
+                # the refused retries' (a28a603 re-review).
+                refused_ids = {intent_id for intent_id, _ in clamped_retries}
+                kept_ids = {item.id for item in fit.kept}
+                closure = dependents_of((*fit.kept, *fit.dropped), refused_ids)
                 clamped_retries = (*clamped_retries, *(
                     (intent_id, RetryRejection.DEPENDENCY_REFUSED)
-                    for intent_id in dependents_of(
-                        fit.kept, (intent_id for intent_id, _ in clamped_retries),
-                    )
+                    for intent_id in closure if intent_id in kept_ids
                 ))
+                dropped_dependents = {
+                    intent_id for intent_id in closure if intent_id not in kept_ids
+                }
                 # BLOCK 3: the fit may clamp a retry's larger budget back to its source's. A
                 # retry that, as the worker would receive it, changes nothing is refused like
                 # one the planner proposed unchanged; its slot spends nothing.
@@ -2034,7 +2047,9 @@ class ExplorationEngine:
                     # intents' requests; withdraw every grant only they and dropped intents
                     # owned.
                     try:
-                        withdrawn = admission.fence_grants_of(self._grant_fence, gone_retries)
+                        withdrawn = admission.fence_grants_of(
+                            self._grant_fence, gone_retries | dropped_dependents,
+                        )
                     except LineageContractError as exc:
                         lineage_failed(exc)
                         break
@@ -2383,14 +2398,17 @@ class ExplorationEngine:
         )
         if (
             sweep_held_outcome is not None and planner_terminal_outcome is None
-            and not permission_round_handled
             and final_status is RunLifecycleStatus.COMPLETED
-            and final_reason in _SWEEP_FALLBACK_REASONS
+            and final_reason in (
+                _SWEEP_FALLBACK_REASONS | _SWEEP_RECOVERY_FALLBACK_REASONS
+                if permission_round_handled else _SWEEP_FALLBACK_REASONS
+            )
         ):
-            # BLOCK 3 (ENH-02 review): the sweep spent a limit the closing round needed, so
-            # the planner could not declare complete again. Without the sweep the run would
-            # have ended on the COMPLETE that started it; that decision stays the run's
-            # outcome instead of being lost to the limit.
+            # BLOCK 3 (ENH-02 review): the sweep spent a limit the closing round needed, or a
+            # sweep round went through permission recovery (which ends the run), so the
+            # planner could not declare complete again. Without the sweep the run would have
+            # ended on the COMPLETE that started it; that decision stays the run's outcome
+            # instead of being lost. final_error keeps the recovery's own diagnostic.
             final_reason = EngineStopReason.PLANNER_COMPLETED
             planner_terminal_outcome = sweep_held_outcome
         if pause_control is not None:
@@ -2728,6 +2746,7 @@ class ExplorationEngine:
         permission_window: PermissionWindow | None,
         admission: RoundAdmission | None = None,
         retry_ledger: RetryLedger | None = None,
+        closing_reserve: int = 0,
         pause_gate: PauseControl | None = None,
         pause_adjusted_remaining: Callable[[Deadline], float | None] | None = None,
         worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
@@ -2737,7 +2756,9 @@ class ExplorationEngine:
         `retry_ledger` is the round's ENH-01 ledger: every wave applies the same post-fit
         retry check as the ordinary approval path (`unchanged_retries`), so a retry the fit
         left below its request's hint floor is refused, its dependents with it, and their
-        grants fenced (ENH-02 review BLOCK 4)."""
+        grants fenced (ENH-02 review BLOCK 4). `closing_reserve` is the final REVIEW sweep's
+        reserve for the closing round (1 in a sweep round): every wave's fit leaves that many
+        intents, steps and tool calls unspent, as the ordinary path does."""
         acc.record_decision(decision)
         # A LineageFault at a recovery G2 ends the run with the fixed text (section 5.5).
         lineage_error: list[str] = []
@@ -2891,24 +2912,37 @@ class ExplorationEngine:
                     skip(item, "timeout")
                 return None
             remaining_intents = min(
-                spec.constraints.max_total_intents - acc.intents_executed - acc.reserved_intents,
+                spec.constraints.max_total_intents - acc.intents_executed - acc.reserved_intents
+                - closing_reserve,
                 spec.constraints.max_intents_per_round - len(scheduled),
             )
             fit = fit_intents_to_budget(
                 items,
                 remaining_intents=max(0, remaining_intents),
-                remaining_steps=max(0, work_step_limit - acc.steps_used - acc.reserved_steps),
+                remaining_steps=max(
+                    0, work_step_limit - acc.steps_used - acc.reserved_steps - closing_reserve,
+                ),
                 remaining_tool_calls=max(
                     0,
                     spec.constraints.max_total_tool_calls
                     - acc.tool_calls_used
-                    - acc.reserved_tool_calls,
+                    - acc.reserved_tool_calls
+                    - closing_reserve,
                 ),
             )
             for item in fit.dropped:
                 skip(item, "budget")
-            if admission is not None:
+            if admission is not None and fit.dropped:
                 admission.note_removed((item.id for item in fit.dropped), "budget")
+                # A grant kept for a later wave whose last outstanding owners the fit dropped
+                # is withdrawn now (a28a603 re-review BLOCK 4): no owner can use it any more.
+                try:
+                    admission.fence_grants_of(
+                        self._grant_fence, (item.id for item in fit.dropped),
+                    )
+                except LineageContractError as exc:
+                    lineage_abort(exc)
+                    return None
             checked = refuse_unchanged_retries(fit.kept)
             if checked is None:
                 return None

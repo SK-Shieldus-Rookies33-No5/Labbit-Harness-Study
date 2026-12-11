@@ -1019,3 +1019,89 @@ def test_block4_pair_recovery_runs_the_retry_when_the_fit_keeps_its_floor(tmp_pa
     assert run.worker.started == ["a1", "a2"]
     assert _details(run, "a2") == []
     assert fence == []
+
+
+# =========================================================================== a28a603 re-review
+
+
+def _deny_then_approve(tmp_path) -> dict[str, Any]:
+    """The original gate denies request 0 (invalid_url); the revised batch is approved."""
+    def gate(requests, mapping=None):
+        raise PermissionRequestDenied("invalid_url", 0)
+
+    return dict(
+        gate=gate, recovery_gate=lambda requests, commit, details: commit(lambda: None),
+        window=PermissionWindow(tmp_path / "permission-window.jsonl"),
+    )
+
+
+def test_rereview_block1_a_budget_dropped_dependent_of_a_refused_retry_is_fenced(fence):
+    # The fit clamps a2 to 3 tool calls against a hint of 4 (refused) and drops d2, which
+    # depends on a2, for budget. d2's request was granted at the gate: before the fix only
+    # grants of kept dependents were fenced, so d2's stayed live.
+    get_d = {"tool": "http_request", "method": "GET", "url": TARGET + "/d", "max_calls": 1}
+    rounds = {
+        1: [_intent("a1", target=X)],
+        2: {"intents": [_retry("a2", "a1"),
+                        _intent("d2", target=TARGET + "/d", max_tool_calls=1,
+                                depends_on=["a2"])],
+            "permission_requests": [get_d], "permission_intents": {"0": ["d2"]}},
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
+    run = _engine_run(
+        rounds, worker, gate=lambda requests, mapping=None: True, max_rounds=3,
+        max_total_tool_calls=3, **NO_FLOOR)
+    assert worker.started == ["a1"]
+    assert _details(run, "a2", "d2") == [
+        ("a2", "input_unavailable", "retry_of:retry_unchanged"),
+        ("d2", "budget", "dropped to fit budget"),
+    ]
+    assert fence == [(TARGET + "/d", 0)]
+
+
+def test_rereview_block4_a_shared_grant_whose_last_owner_a_recovery_wave_drops_is_fenced(
+        tmp_path, fence):
+    # Request 0 is shared by s2 and q2. In the first recovery wave p2 takes the run's last
+    # three tool calls and s2 is dropped for budget; q2 waits for p2 and is dropped in the
+    # second wave. Its owners are then all removed by budget: before the fix nothing
+    # withdrew the grant.
+    request = {"tool": "http_request", "method": "GET", "url": f"{X}?q=1", "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=X)],
+        2: {"intents": [_intent("p2", target=TARGET + "/p", max_tool_calls=3),
+                        _intent("s2", target=X),
+                        _intent("q2", target=X + "/q", max_tool_calls=1, depends_on=["p2"])],
+            "permission_requests": [request], "permission_intents": {"0": ["s2", "q2"]}},
+    }
+    worker = ScriptWorker({"p2": Outcome(transactions=("t1", "t2", "t3"))})
+    run = _engine_run(rounds, worker, max_rounds=3, max_total_tool_calls=3,
+                      **_deny_then_approve(tmp_path), **NO_FLOOR)
+    assert worker.started == ["a1", "p2"]
+    assert [(work.intent_id, work.reason) for work in run.result.state.incomplete_work
+            if work.intent_id in ("s2", "q2")] == [("s2", "budget"), ("q2", "budget")]
+    assert fence == [(X, 0)]
+
+
+def test_rereview_block3_a_sweep_round_through_recovery_keeps_the_reserve_and_the_complete(
+        tmp_path, settled):
+    # The sweep round's retry a3 owns a denied request; recovery approves the revision and,
+    # like every recovery, ends the run. Two intents are left: the reserve keeps one, so b3
+    # is dropped for budget, and the COMPLETE that started the sweep is the run's outcome
+    # (before the fix both retries ran and the settlement got no planner outcome).
+    request = {"tool": "http_request", "method": "GET", "url": f"{X}?q=1", "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=X), _intent("b1", target=Y)],
+        2: _complete("achieved"),
+        3: {"intents": [_retry("a3", "a1"), _retry("b3", "b1", target=Y)],
+            "permission_requests": [request], "permission_intents": {"0": ["a3"]}},
+        4: _complete("incomplete"),
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(X),)), "b1": Outcome(findings=(_ask(Y),)),
+                           "a3": Outcome(findings=(_decided(X),))})
+    run = _engine_run(rounds, worker, max_rounds=8, max_total_intents=4,
+                      **_deny_then_approve(tmp_path), **NO_FLOOR)
+    assert [name for name, _, _ in _sweep_events(run)] == [STARTED, FINISHED]
+    assert worker.started == ["a1", "b1", "a3"]
+    assert _details(run, "b3") == [("b3", "budget", "")]
+    assert 4 not in run.model.payloads
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["achieved"])

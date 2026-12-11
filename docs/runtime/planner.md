@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 14:30 KST (UTC+09:00)
+수정 일시: 2026-12-11 14:40 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -731,9 +731,11 @@ below calls it and none re-implements a rule.
   dependent, could never start: it is skipped with it, `input_unavailable` and
   `incomplete_work.detail = retry_of:retry_dependency_refused` (`retry_requests.dependents_of`).
   Before the gate its permission requests are removed with the refused intent's; after the fit
-  its grants are fenced the same way. A round that goes through permission recovery
+  its grants are fenced the same way, also when the fit itself dropped the dependent for
+  budget. A round that goes through permission recovery
   (`_handle_permission_denial`) applies the same post-fit check to every wave it schedules,
-  so recovery cannot dispatch a retry the ordinary approval path would refuse. An admitted
+  so recovery cannot dispatch a retry the ordinary approval path would refuse, and withdraws a
+  grant kept for a later wave once the wave's fit drops its last outstanding owners. An admitted
   retry carries `retry_of` in its `intent_scheduled` event.
 - **Not done.** The published report still lists the source intent's interim `REVIEW` next to
   the retry's outcome; settlement is unchanged. `retry_hint.recommended_profile` and
@@ -811,8 +813,11 @@ ordinary `retry_of` intent checked and charged by the ENH-01 rules above.
   `max_rounds` before the planner declares complete again, and no ordinary round continued
   the run after the sweep, the `COMPLETE` that started the sweep stands: the run ends
   `planner_completed` with that `proposed_outcome` (without the sweep it would have ended
-  there). A deadline, cancel, error or permission-recovery round still ends the run on its own
-  cause.
+  there). A sweep round that goes through permission recovery keeps the same reserve in every
+  recovery wave, and since recovery ends the run, a recovery that completes, is denied or
+  leaves work unfinished also ends `planner_completed` with that outcome (the recovery's
+  diagnostic stays in the run's error text). A deadline, cancel or error still ends the run on
+  its own cause.
 - **Not done.** An early `REVIEW` whose worker did not set `retry_requested` is not swept: it
   is not in the ledger. `resolvable` is a filter on host facts, not proof that the retry will
   succeed; `precondition_missing` in particular is satisfied by any later shareable intent,
