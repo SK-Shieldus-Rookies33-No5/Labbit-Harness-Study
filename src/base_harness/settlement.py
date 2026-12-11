@@ -1206,32 +1206,8 @@ def _xss_proofs(run, workers, snapshots):
                 }
                 method = None
             elif proof.verifier_tool_name == _XSS_API_SPA_NAME:
-                # The three cited calls in their roles and in execution order before the
-                # verifier; both GETs on the origin of the displayed SPA route.
-                target_origin = (urlsplit(finding.target).scheme, urlsplit(finding.target).netloc)
-                if (
-                    finding.check != "xss"
-                    or len(refs) != len(_XSS_API_SPA_ROLES)
-                    or not all(
-                        (activity := activities.get(call_id)) is not None
-                        and activity.tool_name in allowed
-                        for call_id, allowed in zip(refs, _XSS_API_SPA_ROLES, strict=True)
-                    )
-                    or not all(
-                        positions[left] < positions[right]
-                        for left, right in zip(
-                            (*refs, proof.verifier_call_id)[:-1],
-                            (*refs, proof.verifier_call_id)[1:],
-                            strict=True,
-                        )
-                    )
-                    or not all(
-                        isinstance(record := artifact.masked_transactions.get(call_id), Mapping)
-                        and isinstance(request := record.get("request"), Mapping)
-                        and isinstance(url := request.get("url"), str)
-                        and (urlsplit(url).scheme, urlsplit(url).netloc) == target_origin
-                        for call_id in refs[1:]
-                    )
+                if not _api_spa_proof_holds(
+                    run, artifact, proof, finding, refs, activities, positions, snapshots
                 ):
                     continue
                 http_ids = {refs[1]: _XSS_API_SPA_ROLES[1], refs[2]: _XSS_API_SPA_ROLES[2]}
@@ -1303,6 +1279,80 @@ def _xss_proofs(run, workers, snapshots):
             rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
         rows.update(_xss_stored_flow_proofs(run, artifact, ok_activities, snapshots))
     return rows
+
+
+def _api_spa_proof_holds(run, artifact, proof, finding, refs, activities, positions, snapshots):
+    """The xss_api_spa_verify part of an XSS execution proof (BUG-24b), beyond the shared gate.
+
+    - The claim is the one the loop attested: the loop's candidate for this ordinal names this
+      worker, ordinal, verifier tool and call, and the canonical claim digest
+      (verdict_tiers.claim_digest: check, target, verdict, reason code, ordered evidence) of
+      this finding. A finding changed after the loop (another SPA route, say) is no proof,
+      as engine finalization makes it ASSESSMENT_BINDING_MISMATCH.
+    - The three cited calls hold their roles, in execution order before the verifier.
+    - Both GETs are same-worker captures on the origin of the claimed SPA route, and each has a
+      built snapshot of this run, worker, intent, check and target that links that exact
+      transaction (a real stored GET response of that worker). A snapshot with a cleared or
+      foreign link is no proof.
+    - A URL that cannot be parsed has no origin, so it fails closed instead of raising."""
+    from base_harness.types import FindingAssessment
+    from base_harness.verdict_tiers import _origin, claim_digest, owned_http_anchor
+
+    index = proof.finding_index
+    worker = artifact.worker_run_id
+    candidates = artifact.result.assessments
+    candidate = candidates[index] if index < len(candidates) else None
+    target_origin = _origin(finding.target)
+    if (
+        finding.check != "xss"
+        or target_origin is None
+        or not isinstance(candidate, FindingAssessment)
+        or candidate.worker_run_id != worker
+        or candidate.finding_index != index
+        or candidate.producer_tool != _XSS_API_SPA_NAME
+        or candidate.producer_call_id != proof.verifier_call_id
+        or candidate.claim_digest != claim_digest(finding)
+        or len(refs) != len(_XSS_API_SPA_ROLES)
+        or not all(
+            (activity := activities.get(call_id)) is not None
+            and activity.tool_name in allowed
+            for call_id, allowed in zip(refs, _XSS_API_SPA_ROLES, strict=True)
+        )
+        or not all(
+            positions[left] < positions[right]
+            for left, right in zip(
+                (*refs, proof.verifier_call_id)[:-1],
+                (*refs, proof.verifier_call_id)[1:],
+                strict=True,
+            )
+        )
+    ):
+        return False
+
+    def same_origin_get(record) -> bool:
+        return (
+            isinstance(record, Mapping)
+            and isinstance(request := record.get("request"), Mapping)
+            and request.get("method") == "GET"
+            and _origin(request.get("url")) == target_origin
+        )
+
+    return all(
+        same_origin_get(artifact.masked_transactions.get(call_id))
+        and any(
+            snap.run_id == run
+            and snap.worker_run_id == worker
+            and snap.intent_id == artifact.intent_id
+            and snap.call_id == call_id
+            and snap.transaction_id == call_id
+            and snap.finding_check == finding.check
+            and snap.finding_target == finding.target
+            and owned_http_anchor(snap.masked_transaction, call_id=call_id, worker_run_id=worker)
+            and same_origin_get(snap.masked_transaction)
+            for snap in snapshots
+        )
+        for call_id in refs[1:]
+    )
 
 
 def _xss_stored_flow_proofs(run, artifact, ok_activities, snapshots):

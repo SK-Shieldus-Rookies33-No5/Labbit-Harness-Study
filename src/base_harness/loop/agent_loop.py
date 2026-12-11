@@ -188,6 +188,9 @@ class _RunState:
     evidence_ids: set[str] = field(default_factory=set)
     successful_tool_names: dict[str, str] = field(default_factory=dict)
     evidence_tool_names: dict[str, str] = field(default_factory=dict)
+    # SPA route each successful xss_spa_inspect call observed (its display_url argument), by
+    # call ID: the route an xss_api_spa_verify FAIL citing that surface must show and claim.
+    spa_surface_urls: dict[str, str] = field(default_factory=dict)
     verified_xss_executions: list[VerifiedXssExecution] = field(default_factory=list)
     verified_sqli_executions: list[VerifiedSqliExecution] = field(default_factory=list)
     attested_sqli_reviews: list[AttestedSqliReview] = field(default_factory=list)
@@ -869,6 +872,10 @@ class AgentLoop:
                 state.evidence_tool_names[call.id] = call.name
             if not result.truncated and result.call_id == call.id and result.name == call.name:
                 state.successful_tool_names[call.id] = call.name
+                if call.name == "xss_spa_inspect" and isinstance(
+                    route := call.arguments.get("display_url"), str
+                ):
+                    state.spa_surface_urls[call.id] = route
         if result.status is ToolStatus.BLOCKED:
             self._sink.emit(
                 EventType.POLICY_BLOCK,
@@ -1339,7 +1346,10 @@ class AgentLoop:
         xss_spa_inspect surface, then the baseline and probe JSON GETs, executed in that
         order. A finding that cites the verifier's own call, another call, or the same calls in
         another order is not attested. The output shown to the model must be this finding plus
-        the known API/SPA fields, with this call as the observation."""
+        the known API/SPA fields, with this call as the observation. Its display_url must be
+        the route the cited surface call observed, and the finding must claim that route (or
+        the host's own scan target, which bind_xss_scan_finding substitutes); a contradictory
+        route is not attested."""
         args = call.arguments
         ids = [args.get(key) for key in _XSS_VERIFIER_EVIDENCE_KEYS[call.name]]
         refs = [ref.call_id for ref in finding.evidence]
@@ -1362,12 +1372,21 @@ class AgentLoop:
             expected = json.loads(json.dumps(asdict(finding)))
         except (TypeError, ValueError):
             return False
+        if not isinstance(shown, dict):
+            return False
+        route = shown.get("display_url")
         return (
-            isinstance(shown, dict)
-            and shown.get("observation_call_id") == call.id
+            shown.get("observation_call_id") == call.id
             and set(expected) <= set(shown)
             and set(shown) - set(expected) <= _XSS_API_SPA_OUTPUT_KEYS
             and {key: shown[key] for key in expected} == expected
+            and isinstance(route, str)
+            and bool(route)
+            and route == state.spa_surface_urls.get(ids[0])
+            and (
+                finding.target == route
+                or (bool(state.scan_target) and finding.target == state.scan_target)
+            )
         )
 
     def _inspect_output(self, state: _RunState, call: ToolCall, result: ToolResult) -> None:

@@ -1206,15 +1206,18 @@ def _spa_output(finding, *, observation="v1", **extra):
 
 
 def _spa_run(*, evidence=SPA_IDS, verdict=Verdict.FAIL, order=("s1", "h1", "h2"),
-             tools=None, args=SPA_ARGS, output=None, policy=ALL_RESERVED, trusted=True):
+             tools=None, args=SPA_ARGS, output=None, policy=ALL_RESERVED, trusted=True,
+             surface_url=SPA_TARGET):
     tools = tools or {"s1": "xss_spa_inspect", "h1": "http_request", "h2": "http_request"}
+    # The SPA route the surface call observed (its display_url argument).
+    call_args = {"s1": {"display_url": surface_url}}
     finding = _finding(
         verdict, check="xss", target=SPA_TARGET,
         reason_code="XSS_BROWSER_EXECUTION" if verdict is Verdict.FAIL else "XSS_NOT_EXECUTED",
         evidence=tuple(EvidenceRef(call_id) for call_id in evidence),
     )
     return _run_loop(
-        [tuple(ToolCall(call_id, tools[call_id], {}) for call_id in order),
+        [tuple(ToolCall(call_id, tools[call_id], call_args.get(call_id, {})) for call_id in order),
          (ToolCall("v1", "xss_api_spa_verify", dict(args)),)],
         {"v1": (output or _spa_output)(finding)},
         policy=policy, trusted_xss_verifiers=trusted,
@@ -1272,8 +1275,8 @@ def test_model_finding_cannot_cite_the_api_spa_verifier_call() -> None:
     spa = _finding(check="xss", target=SPA_TARGET, reason_code="XSS_BROWSER_EXECUTION",
                    evidence=tuple(EvidenceRef(call_id) for call_id in SPA_IDS))
     result, _ = _run_loop(
-        [(ToolCall("s1", "xss_spa_inspect", {}), ToolCall("h1", "http_request", {}),
-          ToolCall("h2", "http_request", {})),
+        [(ToolCall("s1", "xss_spa_inspect", {"display_url": SPA_TARGET}),
+          ToolCall("h1", "http_request", {}), ToolCall("h2", "http_request", {})),
          (ToolCall("v1", "xss_api_spa_verify", dict(SPA_ARGS)),),
          (ToolCall("f1", "report_finding", {}),)],
         {"v1": _spa_output(spa), "f1": _finding_result(cited)},
@@ -1511,6 +1514,135 @@ def test_settlement_rejects_an_api_spa_proof_it_cannot_reconstruct(tamper) -> No
     # Paired: the untampered artifact is a proof with the same snapshots.
     assert verified_xss_rows(SPA_RUN, {"i1": artifact}, acc.snapshots) == [(WORKER, "v1")]
     assert verified_xss_rows(SPA_RUN, {"i1": tamper(artifact)}, acc.snapshots) == []
+
+
+# --------------------------------------------------------------------------- BUG-24b review
+# Astra 6.2 review of 7cdd4a9: four ways the API/SPA proof could still diverge from the claim
+# engine finalization publishes. Each case is paired with the accepted artifact or run.
+
+SPA_OTHER_ROUTE = SPA_ORIGIN + "/#/support/other"
+
+
+def _spa_settle_in(path: Path, artifact, snapshots) -> dict:
+    path.mkdir()
+    return _spa_settle(path, artifact, snapshots)
+
+
+def _spa_snapshots(artifact):
+    acc = _RunAccumulator(SPA_RUN, ObjectiveSpec("objective"), ALL_RESERVED)
+    rows = acc.record_findings_and_snapshots(SPA_INTENT, artifact, revalidator=None)
+    return rows, acc.snapshots
+
+
+def test_settlement_binds_the_attested_api_spa_claim(tmp_path: Path) -> None:
+    # Only the SPA route of the finding changes after the loop attested it. Finalization sees
+    # another claim than the bound candidate; settlement must not prove it either.
+    _result, artifact = _spa_chain()
+    (finding,) = artifact.result.findings
+    moved_finding = replace(finding, target=SPA_OTHER_ROUTE)
+    moved = replace(
+        artifact,
+        result=replace(artifact.result, findings=(moved_finding,)),
+        summary=replace(artifact.summary, findings=(moved_finding,)),
+    )
+    (row,), snapshots = _spa_snapshots(moved)
+    assert (row.finding.verdict, row.assessment.reason_code) == (
+        Verdict.REVIEW, ASSESSMENT_BINDING_MISMATCH)
+    assert {snap.finding_target for snap in snapshots} == {SPA_OTHER_ROUTE}
+    assert verified_xss_rows(SPA_RUN, {"i1": moved}, snapshots) == []
+    assert _spa_settle_in(tmp_path / "moved", moved, snapshots)["objective_outcome"] == (
+        "incomplete")
+    # A candidate rebound to the moved claim by anyone but the loop names another producer
+    # call, so it is no binding either.
+    (candidate,) = artifact.result.assessments
+    forged = replace(moved, result=replace(moved.result, assessments=(
+        replace(candidate, claim_digest=claim_digest(moved_finding), producer_call_id="s1"),)))
+    assert verified_xss_rows(SPA_RUN, {"i1": forged}, snapshots) == []
+    # Paired: the attested claim itself is finalized and settled.
+    (row,), snapshots = _spa_snapshots(artifact)
+    assert row.assessment.reason_code == VERIFIER_ATTESTED
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, snapshots) == [(WORKER, "v1")]
+    assert _spa_settle_in(tmp_path / "attested", artifact, snapshots)["objective_outcome"] == (
+        "achieved")
+
+
+def _unlinked(snapshots, call_id, **changes):
+    return [replace(snap, **changes) if snap.call_id == call_id else snap for snap in snapshots]
+
+
+@pytest.mark.parametrize("call_id, changes", [
+    ("h1", {"transaction_id": "", "masked_transaction": {}}),  # cleared baseline link
+    ("h2", {"transaction_id": "", "masked_transaction": {}}),  # cleared probe link
+    ("h2", {"masked_transaction": {}}),  # a link with no stored transaction
+    ("h2", {"transaction_id": "h1"}),  # linked to another call's transaction
+], ids=["baseline-cleared", "probe-cleared", "probe-empty-record", "probe-mislinked"])
+def test_settlement_requires_linked_api_spa_http_snapshots(tmp_path: Path, call_id, changes):
+    _result, artifact = _spa_chain()
+    _rows, snapshots = _spa_snapshots(artifact)
+    # Paired: the built snapshots link both GETs to their captured transactions.
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, snapshots) == [(WORKER, "v1")]
+    unlinked = _unlinked(snapshots, call_id, **changes)
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, unlinked) == []
+    assert _spa_settle_in(tmp_path / "unlinked", artifact, unlinked)["objective_outcome"] == (
+        "incomplete")
+
+
+def _malformed_target(artifact, snapshots):
+    # The claim and every snapshot name a target urlsplit cannot parse; the loop's candidate
+    # is rebound to it so that only the URL check can reject it.
+    (finding,) = artifact.result.findings
+    bad = replace(finding, target="https://[bank.example/#/support/notices")
+    (candidate,) = artifact.result.assessments
+    result = replace(artifact.result, findings=(bad,),
+                     assessments=(replace(candidate, claim_digest=claim_digest(bad)),))
+    return (replace(artifact, result=result),
+            [replace(snap, finding_target=bad.target) for snap in snapshots])
+
+
+def _malformed_record_url(artifact, snapshots):
+    records = json.loads(json.dumps(artifact.masked_transactions))
+    records["h1"]["request"]["url"] = "https://[bank.example/api/notices?keyword=" + SPA_MARKER
+    return replace(artifact, masked_transactions=records), snapshots
+
+
+def _malformed_port(artifact, snapshots):
+    records = json.loads(json.dumps(artifact.masked_transactions))
+    records["h2"]["request"]["url"] = "https://bank.example:99999/api/notices?keyword=x"
+    return replace(artifact, masked_transactions=records), snapshots
+
+
+@pytest.mark.parametrize("malform", [_malformed_target, _malformed_record_url, _malformed_port],
+                         ids=["finding-target", "baseline-url", "probe-port"])
+def test_settlement_rejects_malformed_api_spa_urls_without_raising(tmp_path: Path, malform):
+    _result, artifact = _spa_chain()
+    _rows, snapshots = _spa_snapshots(artifact)
+    # Paired: the well-formed artifact is a proof.
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, snapshots) == [(WORKER, "v1")]
+    bad, bad_snapshots = malform(artifact, snapshots)
+    assert verified_xss_rows(SPA_RUN, {"i1": bad}, bad_snapshots) == []
+    assert _spa_settle_in(tmp_path / "bad", bad, bad_snapshots)["objective_outcome"] == (
+        "incomplete")
+
+
+@pytest.mark.parametrize("change", [
+    # The verifier output shows another SPA route than the finding it returned.
+    {"output": lambda f: _spa_output(f, display_url=SPA_OTHER_ROUTE)},
+    {"output": lambda f: _spa_output(f, display_url=None)},
+    # The finding and its output agree, but the surface call observed another route.
+    {"surface_url": SPA_OTHER_ROUTE},
+], ids=["output-route", "output-route-missing", "surface-route"])
+def test_loop_rejects_an_api_spa_attestation_with_a_contradictory_display_url(change) -> None:
+    # Paired: the same run with one consistent route is attested.
+    accepted, _ = _spa_run()
+    assert accepted.verified_xss_executions == (
+        VerifiedXssExecution("v1", "xss_api_spa_verify", 0, SPA_IDS),
+    )
+    result, sink = _spa_run(**change)
+    assert result.verified_xss_executions == ()
+    (assessment,) = result.assessments
+    assert (assessment.producer_kind, assessment.reason_code) == (
+        "verifier", VERIFIER_OUTCOME_UNATTESTED)
+    assert [f.verdict for f in sink.findings] == [Verdict.REVIEW]
 
 
 SQLI_IDS = [f"s{i}" for i in range(9)]
