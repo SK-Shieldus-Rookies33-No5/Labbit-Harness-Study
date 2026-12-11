@@ -540,7 +540,8 @@ def test_provider_failure_leaves_the_run_result_and_marks_the_item_unassessed(
 
     result = run(tmp_path, target, judge_provider_file=provider(tmp_path, monkeypatch))
 
-    assert len(sent) == 1
+    # ENH-07: an answer the strict parser rejects gets exactly one format-repair retry.
+    assert len(sent) == (2 if reason == "JUDGE_INVALID_FORMAT" else 1)
     assert (result.objective_outcome, result.exit_code, result.status) == (
         baseline.objective_outcome, baseline.exit_code, baseline.status,
     )
@@ -552,6 +553,156 @@ def test_provider_failure_leaves_the_run_result_and_marks_the_item_unassessed(
     assert (assessment["verdict"], assessment["reason_code"]) == ("REVIEW", reason)
     assert exchanges(result.run_dir)[0][:2] == ("judge", 0)
     assert no_secret(result.run_dir)
+
+
+PROSE = f"Verdict: PASS because the response said denied. ECHO-{KEY}-MARKER"
+
+
+def _replies(*answers):
+    """Answer the n-th judge request with answers[n] (the last one repeats)."""
+    count = []
+
+    def reply(request):
+        count.append(request)
+        return response(body(answers[min(len(count), len(answers)) - 1]))
+
+    return reply
+
+
+def _reminder(request_body):
+    text = json.dumps(request_body["input"][-1])
+    assert "[host format check]" in text
+    return text
+
+
+def test_invalid_format_gets_one_repair_retry_and_is_assessed(tmp_path, target, monkeypatch):
+    sent = transport(monkeypatch, _replies(PROSE, json.dumps(ANSWER)))
+
+    result = run(tmp_path, target, judge_provider_file=provider(tmp_path, monkeypatch))
+
+    assert len(sent) == 2
+    # The retry resends the item's own messages plus one fixed reminder; the rejected answer
+    # (which here even carries a secret) is never echoed back.
+    assert sent[1]["input"][:-1] == sent[0]["input"]
+    reminder = _reminder(sent[1])
+    assert "not one raw JSON object" in reminder and "claim_kind" in reminder
+    assert "ECHO-" not in json.dumps(sent[1]) and KEY not in json.dumps(sent)
+    document = json.loads(Path(result.reports["judge_json"]).read_bytes())
+    (assessment,) = document["assessments"]
+    assert (assessment["verdict"], assessment["reason_code"], assessment["assurance_tier"]) == (
+        "PASS", "JUDGE_ASSESSED", "llm_assessed",
+    )
+    assert assessment["exchange_call_id"] is not None
+    assert document["summary"]["model_calls"] == 1
+    # Both logical calls are audited: the rejected answer and the graded retry.
+    assert exchanges(result.run_dir) == [
+        ("judge", 0, "JUDGE_INVALID_FORMAT", "REVIEW"),
+        ("judge", 0, "JUDGE_ASSESSED", "PASS"),
+    ]
+    section = (result.run_dir / "report.md").read_bytes()[len(published(result)):].decode()
+    assert "| `PASS` | `llm_assessed` | `JUDGE_ASSESSED` |" in section
+    assert no_secret(result.run_dir)
+
+
+def test_invalid_format_twice_falls_back_to_review_without_a_third_request(
+    tmp_path, target, monkeypatch
+):
+    oversized = json.dumps(ANSWER | {"rationale": "x" * 9000})  # over the 8192-byte answer cap
+    sent = transport(monkeypatch, _replies(oversized, PROSE, json.dumps(ANSWER)))
+
+    result = run(tmp_path, target, judge_provider_file=provider(tmp_path, monkeypatch))
+
+    assert len(sent) == 2  # a valid third answer would have been available: never asked
+    assert "exceeds 8192 UTF-8 bytes" in _reminder(sent[1])
+    (assessment,) = json.loads(Path(result.reports["judge_json"]).read_bytes())["assessments"]
+    assert (assessment["verdict"], assessment["reason_code"], assessment["assurance_tier"]) == (
+        "REVIEW", "JUDGE_INVALID_FORMAT", "unassessed",
+    )
+    assert exchanges(result.run_dir) == [("judge", 0, "JUDGE_INVALID_FORMAT", "REVIEW")] * 2
+    assert no_secret(result.run_dir)
+
+
+class _Answers:
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def complete_phase(self, phase, messages, tools):
+        self.calls.append(messages)
+        return self.responses.pop(0)
+
+
+def _judge_packet():
+    from tests.test_judge import candidate, packet
+
+    return packet(candidate())
+
+
+def _bound(*responses):
+    first, retry, bound = _Answers(*responses[:1]), _Answers(*responses[1:]), []
+
+    def bind_retry(call_id):
+        bound.append(call_id)
+        return retry
+
+    return first, retry, bound, bind_retry
+
+
+def _answer(text, finish=FinishReason.STOP, calls=()):
+    return ModelResponse(Message("assistant", text, tool_calls=calls), finish)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        _answer(json.dumps(ANSWER)),  # valid: graded as it is
+        _answer("", FinishReason.REFUSAL),  # a refusal is not a format failure
+        _answer("", FinishReason.TOOL_CALLS, (ToolCall("t", "x", {}),)),
+        _answer("x", FinishReason.OTHER),
+    ],
+)
+def test_format_retry_only_follows_a_schema_failure(first):
+    _first, retry, bound, bind_retry = _bound(first, _answer(json.dumps(ANSWER)))
+    model = judge_cli._FormatRetryModel(_first, bind_retry, _judge_packet())
+
+    assert model.complete_phase("judge", [Message("user", "u")], []) is first
+    assert bound == [] and retry.calls == [] and model.retry_call_id is None
+
+
+@pytest.mark.parametrize(
+    ("first", "problem"),
+    [
+        (_answer("{}"), "exactly the required keys"),
+        (_answer(json.dumps(ANSWER | {"claim_kind": "proven"})), "claim_kind is not"),
+        (_answer('{"verdict"', FinishReason.LENGTH), "cut off at the output limit"),
+    ],
+)
+def test_format_retry_is_bounded_to_one_attempt(first, problem):
+    second = _answer("still not json")
+    _first, retry, bound, bind_retry = _bound(first, second)
+    model = judge_cli._FormatRetryModel(_first, bind_retry, _judge_packet())
+
+    assert model.complete_phase("judge", [Message("user", "u")], []) is second
+    assert bound == [model.retry_call_id] and len(retry.calls) == 1
+    # The reminder states the problem; the second (still invalid) answer is returned for
+    # grading as it is, with no further request.
+    assert problem in retry.calls[0][-1].content
+
+
+def test_format_retry_never_starts_after_the_item_window_closed():
+    from base_harness.deadline import Deadline, deadline_scope
+
+    invalid = _answer("{}")
+    _first, retry, bound, bind_retry = _bound(invalid, _answer(json.dumps(ANSWER)))
+    closed = judge_cli._FormatRetryModel(_first, bind_retry, _judge_packet())
+    closed.close()
+    assert closed.complete_phase("judge", [], []) is invalid and bound == []
+
+    _first, retry, bound, bind_retry = _bound(invalid, _answer(json.dumps(ANSWER)))
+    expired = judge_cli._FormatRetryModel(_first, bind_retry, _judge_packet())
+    with deadline_scope(Deadline(0.0, label="judge")):
+        assert expired.complete_phase("judge", [], []) is invalid
+    assert bound == [] and retry.calls == []
 
 
 def _missing_key(tmp_path, monkeypatch):

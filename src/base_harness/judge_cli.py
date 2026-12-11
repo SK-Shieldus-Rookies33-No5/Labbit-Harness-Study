@@ -13,28 +13,35 @@ from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from .check_families import specialist_check
 from .config import load_model_config, read_experiment_env
+from .deadline import current_deadline
 from .errors import HarnessError
 from .judge import (
     _CHAIN_FAULTS,
+    _LEGACY_POLICY,
+    CLAIM_KINDS,
     INPUT_TOO_LARGE,
     MAX_HANDLES,
     NO_ADMISSIBLE_EVIDENCE,
     JudgeCandidate,
     build_judge_packet,
     canonical,
+    claim_kind_required,
     evaluate_judge_packet,
     packet_reaches_model,
+    parse_judge_response,
 )
 from .model import build_model_client
 from .model.exchanges import ExchangeCapture
 from .redaction import mask_text, sanitize_output_text
 from .report.assessment_projection import harvest_selected_secrets, project_selected_evidence
 from .report.assessment_source import AssessmentSourceError, read_assessment_source
+from .types import FinishReason, Message
 
 CAVEAT = (
     "Judge findings are llm_assessed for cited samples only. They do not modify "
@@ -46,6 +53,97 @@ _VERDICT_ORDER = {"FAIL": 0, "REVIEW": 1, "PASS": 2}
 _CELL_LIMIT = 96
 _CELL_TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}")
 _CELL_MARKUP = re.compile(r"([\\`*_\[\]#|~!])")
+
+
+# ENH-07: what a strict-parse failure tells the model on its one repair attempt. Fixed texts only:
+# neither the rejected answer nor any evidence is ever echoed back.
+_FORMAT_PROBLEMS = {
+    "invalid response size": "the answer exceeds 8192 UTF-8 bytes",
+    "duplicate key": "a key appears twice",
+    "invalid fields": "the object does not have exactly the required keys",
+    "invalid enum": "verdict or confidence is outside its allowed values",
+    "invalid text": "rationale or missing_evidence is not a string within its byte limit",
+    "invalid claim_kind": "claim_kind is not a short string",
+    "invalid citations": "rationale is empty or citations is not a list within its limit",
+    "invalid citation": (
+        "a citation does not have exactly handle, field and quote as strings, or a handle "
+        "is not like E1"
+    ),
+}
+
+
+def _format_problem(response, packet):
+    """Why a judge answer would be graded JUDGE_INVALID_FORMAT by its schema, or None.
+
+    Mirrors evaluate_judge_packet: a tool call, a refusal or another finish reason is not a
+    format failure this retry can fix; a cut-off answer (length) or a STOP answer that the
+    strict parser (or the judge-policy-5 claim_kind vocabulary) rejects is."""
+    message = response.message
+    if message.tool_calls or message.role != "assistant":
+        return None
+    if response.finish_reason == FinishReason.LENGTH:
+        return "the answer was cut off at the output limit; keep it much shorter"
+    if response.finish_reason != FinishReason.STOP:
+        return None
+    try:
+        proposal = parse_judge_response(message.content, policy=packet.policy_version)
+    except json.JSONDecodeError:
+        return "the answer is not one raw JSON object (no prose, no markdown code fences)"
+    except (ValueError, RecursionError) as exc:
+        return _FORMAT_PROBLEMS.get(str(exc), "the answer does not match the required schema")
+    if claim_kind_required(packet) and proposal.claim_kind not in CLAIM_KINDS:
+        return "claim_kind is not weakness, control_held or observation_only"
+    return None
+
+
+def _format_reminder(packet, problem):
+    keys = (
+        "verdict, confidence, citations, rationale, missing_evidence"
+        if packet.policy_version == _LEGACY_POLICY
+        else "verdict, claim_kind, confidence, citations, rationale, missing_evidence"
+    )
+    return (
+        f"[host format check] Your previous answer was rejected before grading: {problem}. "
+        f"Answer again with only one raw JSON object with exactly these keys: {keys}. Follow "
+        "the system instructions and byte limits; keep rationale to a few short sentences. "
+        "This is the only retry."
+    )
+
+
+class _FormatRetryModel:
+    """One judge item's model: at most one bounded format-repair retry (ENH-07).
+
+    The retry runs in the same detached call as the first answer, so evaluate_judge_packet's
+    item timeout and run deadline bound both. It resends the item's own messages plus a fixed
+    reminder, through a second capture-bound client with its own logical call ID (an audited
+    client is reserved for one logical call). After close() no retry starts, so a late first
+    answer never sends a request outside the item's window."""
+
+    def __init__(self, first, bind_retry, packet):
+        self._first = first
+        self._bind_retry = bind_retry
+        self._packet = packet
+        self._lock = Lock()
+        self._closed = False
+        self.retry_call_id = None
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+
+    def complete_phase(self, phase, messages, tools):
+        response = self._first.complete_phase(phase=phase, messages=messages, tools=tools)
+        problem = _format_problem(response, self._packet)
+        deadline = current_deadline()
+        if problem is None or (deadline is not None and deadline.expired()):
+            return response
+        with self._lock:
+            if self._closed or self.retry_call_id is not None:
+                return response
+            self.retry_call_id = uuid4().hex
+            retry = self._bind_retry(self.retry_call_id)
+        reminder = Message("user", _format_reminder(self._packet, problem))
+        return retry.complete_phase(phase=phase, messages=[*messages, reminder], tools=tools)
 
 
 class JudgeSummaryUnavailable(ValueError):
@@ -1022,34 +1120,54 @@ def run(args):
         for index in order:
             packet = selected[index]
             call_id = uuid4().hex
-            model = capture.bind(client, capture, logical_call_id=call_id)
-            capture.check()
-            assessment = evaluate_judge_packet(
+            model = _FormatRetryModel(
+                capture.bind(client, capture, logical_call_id=call_id),
+                lambda retry_id: capture.bind(client, capture, logical_call_id=retry_id),
                 packet,
-                model,
-                model_id=config.model,
-                deadline=end,
-                timeout_s=args.item_timeout_s,
-                redactor=lambda s: sanitize_output_text(mask_text(s, secrets)),
             )
-            linked = capture.finish_judge(
-                call_id,
-                assessment.reason_code,
-                assessment.verdict,
-                allow_no_attempt=assessment.reason_code
-                in {
-                    "JUDGE_BUDGET_EXCEEDED",
-                    "JUDGE_UNAVAILABLE",
-                    INPUT_TOO_LARGE,
-                    NO_ADMISSIBLE_EVIDENCE,
-                }
+            capture.check()
+            try:
+                assessment = evaluate_judge_packet(
+                    packet,
+                    model,
+                    model_id=config.model,
+                    deadline=end,
+                    timeout_s=args.item_timeout_s,
+                    redactor=lambda s: sanitize_output_text(mask_text(s, secrets)),
+                )
+            finally:
+                model.close()
+            no_attempt = assessment.reason_code in {
+                "JUDGE_BUDGET_EXCEEDED",
+                "JUDGE_UNAVAILABLE",
+                INPUT_TOO_LARGE,
+                NO_ADMISSIBLE_EVIDENCE,
+            } or (
                 # judge-policy-5 grades an undecidable packet without a request. Allowed only
                 # when the host itself computed that, never from the reason code alone.
-                or (
-                    assessment.reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
-                    and not packet_reaches_model(packet)
-                ),
+                assessment.reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+                and not packet_reaches_model(packet)
             )
+            linked = None
+            if model.retry_call_id is not None:
+                # The retry's exchange carries the item's outcome; a retry that never reached
+                # the capture (the item's window closed first) leaves the outcome on the first.
+                linked = capture.finish_judge(
+                    model.retry_call_id,
+                    assessment.reason_code,
+                    assessment.verdict,
+                    allow_no_attempt=no_attempt,
+                )
+            if linked is None:
+                linked = capture.finish_judge(
+                    call_id,
+                    assessment.reason_code,
+                    assessment.verdict,
+                    allow_no_attempt=no_attempt,
+                )
+            else:
+                # The first answer's own disposition: rejected by the strict parser.
+                capture.finish_judge(call_id, "JUDGE_INVALID_FORMAT", "REVIEW")
             graded[index] = asdict(replace(assessment, exchange_call_id=linked))
     # Recorded in source order, index for index with packet_manifests.
     assessments = [graded[index] for index in range(len(selected))]
