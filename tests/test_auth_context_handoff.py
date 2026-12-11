@@ -16,7 +16,10 @@ from base_harness.tools import auth as auth_module
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.bola.case import bola_case_tools
 from base_harness.tools.builtin.common import browser_login
-from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
+from base_harness.tools.builtin.common.auth_handoff import (
+    CONTEXT_ID_AS_ACCOUNT_MESSAGE,
+    auth_context_handoff_tool,
+)
 from base_harness.tools.builtin.common.http import http_tools
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import TransactionStore
@@ -551,7 +554,7 @@ def test_planned_login_worker_publishes_and_next_worker_acquires(monkeypatch) ->
                         "id": "login",
                         "task": "Authenticate owner",
                         "instructions": "owner",
-                        "tools": ["browser_login", "http_request"],
+                        "tools": ["browser_login", "http_request", "auth_context_handoff"],
                         "max_steps": 4,
                         "max_tool_calls": 4,
                         "profile_id": "bola_idor",
@@ -560,7 +563,7 @@ def test_planned_login_worker_publishes_and_next_worker_acquires(monkeypatch) ->
                         "id": "case",
                         "task": "Use owner context",
                         "instructions": "owner",
-                        "tools": ["http_request"],
+                        "tools": ["http_request", "auth_context_handoff"],
                         "max_steps": 4,
                         "max_tool_calls": 4,
                         "profile_id": "bola_idor",
@@ -951,8 +954,9 @@ def test_handoff_explains_context_id_passed_as_account_id_and_trailing_slash_ori
             ToolContext("worker-2", f"wrong-{action}"),
         )
         assert wrong.is_error
-        assert "auth_context_id instead of a login account_id" in wrong.content
-        assert "account_id='test1'" in wrong.content
+        # BUG-15: fixed text only; the bound account's label is never echoed.
+        assert wrong.content == CONTEXT_ID_AS_ACCOUNT_MESSAGE
+        assert "test1" not in wrong.content.replace(ctx_id, "")
         assert "secret-tok" not in wrong.content
 
     # Worker passes trailing slash in origin

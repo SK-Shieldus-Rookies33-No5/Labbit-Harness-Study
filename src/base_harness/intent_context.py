@@ -1185,8 +1185,11 @@ def dependency_unmet_reason(artifact: WorkerExecutionArtifact | None) -> str:
     text and no worker error still hands its output to dependents after recovering from a
     tool error (a "lease expired, use revalidate" refusal, one blocked probe). A producer
     that is missing, stopped for any other reason (failed, aborted, timed out, hit a limit),
-    reported an error, wrote nothing, or whose recorded tool calls all failed with no
-    finding does not. `artifact_clean` stays the quality and recovery-completion signal.
+    reported an error or wrote nothing does not. Nor does one whose tool activity was all
+    unsuccessful (`only_tool_errors`): with activity recorded, at least one call must be
+    `ok` (an error, block, timeout, skip or rejected call is not), and with none recorded a
+    tool error count means missing evidence, not success. A finding does not stand in for a
+    successful call. `artifact_clean` stays the quality and recovery-completion signal.
     The reason is a fixed code: no intent ID, model text or tool output."""
     if artifact is None:
         return "no_artifact"
@@ -1201,9 +1204,10 @@ def dependency_unmet_reason(artifact: WorkerExecutionArtifact | None) -> str:
         return "worker_error"
     if not artifact.result.final_text.strip():
         return "no_output"
-    if summary.tool_error_count and not summary.findings and not any(
-        activity.status is ToolStatus.OK for activity in summary.tool_activities
-    ):
+    if summary.tool_activities:
+        if not any(activity.status is ToolStatus.OK for activity in summary.tool_activities):
+            return "only_tool_errors"
+    elif summary.tool_error_count:
         return "only_tool_errors"
     return ""
 

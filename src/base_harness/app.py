@@ -973,11 +973,9 @@ def _task_tooling(
         if derive_from_profile
         else profile.tools_for(names)
     )
-    if (profile.id in {"bola_idor", "xss_proof", "file_download_proof"}
-        and "auth_context_handoff" in public.names()
-        and "auth_context_handoff" in (profile.allowed_tools or ())
-        and "auth_context_handoff" not in assigned):
-        assigned = (*assigned, "auth_context_handoff")
+    # auth_context_handoff is granted like any other tool: by the profile (an empty, derived
+    # tool list) or by the task's own list. A task or stage list that omits it excluded it,
+    # and nothing here adds it back (BUG-15).
     if profile.id == "xss_proof":
         reference_login = _xss_reference_login_tool(public.get("browser_login"))
         if reference_login is None:

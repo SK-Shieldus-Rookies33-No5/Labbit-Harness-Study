@@ -322,7 +322,12 @@ def test_pending_revalidation_keeps_the_identity_attempt_cap_and_invalidation(cl
         proof = f"worker:attempt-{attempt}"
         store.inject("first", BANK + "/api/users/me", {}, identity_proof_id=proof)
         store.finish_identity_attempt("first", proof, complete=False)
-    assert store.revalidation_candidate("run", BANK, "test2") == "first"
+    # BUG-15: a spent retry budget fails closed at revalidation too, not only at inject.
+    assert store.revalidation_candidate_or_state("run", BANK, "test2") == (
+        None, "revalidation_exhausted",
+    )
+    with pytest.raises(AuthContextError, match="does not need revalidation"):
+        store.revalidation_candidate("run", BANK, "test2")
     with pytest.raises(AuthContextError, match="identity check retry limit reached"):
         store.inject("first", BANK + "/api/users/me", {}, identity_proof_id="worker:attempt-3")
     store.invalidate("first")
@@ -402,11 +407,15 @@ def test_release_unpublished_worker_logins_preserves_published_context():
 
 
 @pytest.mark.parametrize("reference", [False, True])
-def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof(reference):
+def test_auth_handoff_publish_mismatch_hides_account_id_and_preserves_proof(reference):
     import json
     from datetime import UTC, datetime
 
-    from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
+    from base_harness.tools.builtin.common.auth_handoff import (
+        ACCOUNT_MISMATCH_MESSAGE,
+        CONTEXT_ID_AS_ACCOUNT_MESSAGE,
+        auth_context_handoff_tool,
+    )
     from base_harness.tools.transactions import TransactionStore
     from base_harness.types import ToolContext
 
@@ -459,15 +468,14 @@ def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof(re
         },
         ctx,
     )
-    assert bad.is_error
-    assert display in bad.content
-    if reference:
-        assert "test1" not in bad.content
+    # BUG-15: binding refusals are fixed text; neither the display label nor the private
+    # account ID of the bound account is echoed.
+    assert bad.is_error and bad.content == ACCOUNT_MISMATCH_MESSAGE
+    assert display not in bad.content and "test1-r8" not in bad.content
     for action in ("acquire", "revalidate"):
         hint = tool.handler({"action": action, "origin": BANK, "account_id": "w1-ctx"}, ctx)
-        assert hint.is_error and display in hint.content
-        if reference:
-            assert "test1" not in hint.content
+        assert hint.is_error and hint.content == CONTEXT_ID_AS_ACCOUNT_MESSAGE
+        assert display not in hint.content
 
     # Retrying with the real account_id and the same transaction_id succeeds immediately.
     good = tool.handler(
@@ -702,3 +710,43 @@ def test_public_auth_reason_passes_fixed_reasons_and_drops_values():
     assert reason(override.value) == "request must not override auth context headers"
     assert reason(unknown.value) == "unknown auth context"
     assert "store-secret-value" not in reason(override.value) + reason(unknown.value)
+
+
+def test_handoff_revalidate_fails_closed_once_the_identity_retry_budget_is_spent(clock):
+    """BUG-15 review: after three failed identity GETs, revalidate hands out no context ID
+    (the refusal names the retry limit); before that, each revalidate still succeeds."""
+    import json
+
+    from base_harness.tools.builtin.common.auth_handoff import (
+        NO_CONTEXT_MESSAGE,
+        auth_context_handoff_tool,
+    )
+    from base_harness.tools.transactions import TransactionStore
+
+    store, traffic = AuthContextStore(), TransactionStore()
+    traffic.bind_worker("w1", "run", "intent-1")
+    _login(store, "test2", "first")
+    _publish(store, "test2", "first")
+    clock(301)
+    tool = auth_context_handoff_tool(store, traffic)
+
+    def revalidate(call_id):
+        return tool.handler(
+            {"action": "revalidate", "origin": BANK, "account_id": "test2"},
+            ToolContext("w1", call_id),
+        )
+
+    for attempt in range(3):
+        granted = revalidate(f"revalidate-{attempt}")
+        assert not granted.is_error, granted.content
+        assert json.loads(granted.content)["auth_context_id"] == "first"
+        proof = f"w1:attempt-{attempt}"
+        store.inject("first", BANK + "/api/users/me", {}, identity_proof_id=proof)
+        store.finish_identity_attempt("first", proof, complete=False)
+    refused = revalidate("revalidate-spent")
+    assert refused.is_error
+    assert refused.content == (
+        f"{NO_CONTEXT_MESSAGE}: the identity check retry limit was reached; browser_login "
+        "may log the account in again"
+    )
+    assert "first" not in refused.content and "secret-first" not in refused.content

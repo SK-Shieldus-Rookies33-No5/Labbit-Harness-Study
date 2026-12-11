@@ -849,10 +849,15 @@ class AuthContextStore:
             context_id = self._account_contexts.get(key)
             context = self._contexts.get(context_id) if context_id else None
             now = time.monotonic()
+            state = self._account_state_locked(key, now)
             if (context is None or context.invalidated
                 or not context.observed_principal_id
-                or context.verified_until > now):
-                return None, self._account_state_locked(key, now)
+                or context.verified_until > now
+                # Fail closed on a spent identity retry budget (BUG-15): no context ID is
+                # handed out for a revalidation that inject() would refuse anyway, whether
+                # or not the revalidation was already pending.
+                or state == "revalidation_exhausted"):
+                return None, state
             if context.revalidation_pending:
                 # Idempotent while pending: a revalidation that was never published (worker
                 # ended, lease ran out) must not lock the account until a new login. The

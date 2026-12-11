@@ -185,9 +185,15 @@ def test_xss_proof_receives_run_local_handoff_with_login_tools():
         {"credential_id": "operator_ref"}, ToolContext("run", "ok")
     ) == ToolOutput("accepted")
     assert calls == [{"credential_id": "operator_ref"}]
-    assert worker_catalog.get("auth_context_handoff") is not None
+    # BUG-15: the task's list omitted auth_context_handoff, so it is not regranted.
+    assert worker_catalog.get("auth_context_handoff") is None
     assert worker_catalog.get("prepare_e2e_body") is None
     assert worker_catalog.get("unrelated") is None
+    listed_catalog, _ = _task_tooling(
+        snapshot, profile, ("http_request", "browser_login", "auth_context_handoff"),
+        5, public, executor,
+    )
+    assert listed_catalog.get("auth_context_handoff") is public.get("auth_context_handoff")
     bola_catalog, _ = _task_tooling(
         snapshot, snapshot.profiles["bola_idor"], ("browser_login",), 5, public, executor,
     )
@@ -807,8 +813,8 @@ def test_group_selector_expansion_rejects_unknown_ids(
 
 def test_file_download_worker_acquires_a_handed_off_session_without_logging_in():
     """BUG-15: an authenticated download route needs the account context another worker
-    published. The profile serves auth_context_handoff even when the planner's tool list
-    omits it, and still never browser_login."""
+    published. The profile-derived catalog serves auth_context_handoff and never
+    browser_login; a task or stage list that omits handoff keeps it excluded."""
     from base_harness.app import _task_tooling
     from base_harness.config import PolicyConfig, ToolLimits
     from base_harness.policy import DefaultPolicyGuard
@@ -826,10 +832,23 @@ def test_file_download_worker_acquires_a_handed_off_session_without_logging_in()
     snapshot = worker_profiles.load_snapshot()
     profile = snapshot.profiles["file_download_proof"]
     assert "auth_context_handoff" in profile.allowed_tools
+    derived, _ = _task_tooling(
+        snapshot, profile, (), 5, public, executor, derive_from_profile=True,
+    )
+    assert derived.get("auth_context_handoff") is not None
+    assert derived.get("browser_login") is None
+    listed, _ = _task_tooling(
+        snapshot, profile, ("http_request", "auth_context_handoff"), 5, public, executor,
+    )
+    assert listed.get("auth_context_handoff") is not None
     for names in (("http_request", "file_download_verify"), ("browser_login", "http_request")):
-        catalog, _ = _task_tooling(snapshot, profile, names, 5, public, executor)
-        assert catalog.get("auth_context_handoff") is not None, names
-        assert catalog.get("browser_login") is None, names
+        for derive in (False, True):
+            catalog, _ = _task_tooling(
+                snapshot, profile, names, 5, public, executor, derive_from_profile=derive,
+            )
+            # The exclusion is respected: nothing regrants handoff (BUG-15 review).
+            assert catalog.get("auth_context_handoff") is None, (names, derive)
+            assert catalog.get("browser_login") is None, (names, derive)
     # The skill tells the worker to acquire (or revalidate), not to log in.
     (instructions,) = _profile_instructions(profile)
     assert 'auth_context_handoff`의 `action="acquire"`' in instructions

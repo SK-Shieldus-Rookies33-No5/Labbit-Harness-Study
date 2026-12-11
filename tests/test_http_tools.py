@@ -818,3 +818,99 @@ def test_auth_context_refusal_names_the_host_reason_without_credentials(monkeypa
     output, error = call("leaky", auth_context_id="owner-ctx")
     assert output.is_error and error == "AuthContextError"
     assert "bug15-token-SECRET" not in output.content
+
+
+def test_invalid_response_charset_is_captured_without_quoting_it() -> None:
+    """BUG-15 review: a server-chosen charset name never reaches the worker in an exception
+    text; the body is still captured (UTF-8 fallback). A valid charset still decodes."""
+    marker = "x-bug15-charset-SECRET"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        charset = marker if request.url.path == "/bad" else "iso-8859-1"
+        return httpx.Response(
+            200, content="caf\u00e9".encode("iso-8859-1") if charset != marker else b"plain",
+            headers={"content-type": f"text/plain; charset={charset}"},
+        )
+
+    kit = Kit(respond)
+    bad = kit.call("http_request", "bad", url="http://localhost/bad")
+    record = kit.store.get("run", "bad")
+    assert not bad.is_error and record["execution"]["error"] is None
+    assert record["response"]["body"]["text"] == "plain"
+    assert marker not in bad.content.replace(
+        f"content-type: text/plain; charset={marker}", ""
+    )
+    good = kit.call("http_request", "good", url="http://localhost/good")
+    assert not good.is_error
+    assert kit.store.get("run", "good")["response"]["body"]["text"] == "caf\u00e9"
+
+
+@pytest.mark.parametrize("proxy", [
+    "socks9://bug15user:bug15pass@proxy.test:1",  # httpx: Unknown scheme for proxy URL ...
+    "http://bug15user:bug15pass@proxy.test:notaport",  # httpx.InvalidURL
+])
+def test_invalid_proxy_configuration_is_a_fixed_error(proxy: str) -> None:
+    """BUG-15 review: httpx quotes the proxy URL (user name included) when it rejects it.
+    The exchange is recorded with a fixed error and neither part of the URL is shown."""
+    store = TransactionStore()
+    request = http_tools(store, ToolLimits(), proxy=proxy)[0]
+    output = request.handler({"url": "http://localhost/"}, ToolContext("run", "c1"))
+    error = store.get("run", "c1")["execution"]["error"]
+    assert output.is_error and error == "HTTP_CLIENT_CONFIGURATION_INVALID"
+    for part in ("bug15user", "bug15pass", "proxy.test", "notaport", "socks9"):
+        assert part not in output.content and part not in error
+
+
+def test_unexpected_exchange_exception_records_only_its_class_name() -> None:
+    """BUG-15 review: an exception outside the reviewed cases (here raised by the transport)
+    is recorded as its class name; the message, which could quote a credential, is not."""
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("Authorization: Bearer bug15-unexpected-SECRET")
+
+    kit = Kit(respond)
+    output = kit.call("http_request", url="http://localhost")
+    error = kit.store.get("run", "c1")["execution"]["error"]
+    assert output.is_error and error == "RuntimeError"
+    assert "bug15-unexpected-SECRET" not in output.content
+
+
+def test_executor_shows_only_reviewed_text_for_auth_and_http_exceptions() -> None:
+    """BUG-15 review: a handler exception reaches the worker through the executor. An
+    AuthContextError shows its public reason or nothing, an httpx exception its class name;
+    any other exception keeps `Type: message` (paired allow case)."""
+    from base_harness.config import PolicyConfig
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import ToolRegistry
+    from base_harness.tools.auth import AuthContextError
+    from base_harness.tools.executor import DefaultToolExecutor
+    from base_harness.types import ToolCall
+
+    raised = {
+        "public_auth": AuthContextError("identity check retry limit reached"),
+        "computed_auth": AuthContextError("unknown auth context: bug15-ctx-SECRET"),
+        "leaky_auth": AuthContextError("rejected Bearer bug15-auth-SECRET"),
+        "proxy": httpx.ProxyError("http://bug15user:bug15-proxy-SECRET@proxy.test refused"),
+        "invalid_url": httpx.InvalidURL("bad URL http://bug15user:bug15-url-SECRET@h"),
+        "plain": ValueError("plain message"),
+    }
+    registry = ToolRegistry()
+    for name, exc in raised.items():
+        def handler(_args: dict[str, Any], _context: ToolContext, exc: Exception = exc) -> str:
+            raise exc
+        registry.register(ToolSpec(name, name, {"type": "object"}, handler))
+    executor = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",))), ToolLimits()
+    )
+    contents = {
+        name: executor.execute(ToolCall(name, name, {}), ToolContext("run", name)).content
+        for name in raised
+    }
+    assert contents == {
+        "public_auth": "AuthContextError: identity check retry limit reached",
+        "computed_auth": "AuthContextError: unknown auth context",
+        "leaky_auth": "AuthContextError",
+        "proxy": "ProxyError",
+        "invalid_url": "InvalidURL",
+        "plain": "ValueError: plain message",
+    }

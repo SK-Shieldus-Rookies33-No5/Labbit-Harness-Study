@@ -72,8 +72,9 @@ def test_bola_worker_instructions_load_without_loss():
         assert requirement.lower() in source.lower()
 
 
-def test_planned_multiworker_bola_catalog_includes_account_handoff():
-    """Two normal planner tasks receive handoff even when the model omits it."""
+def test_planned_bola_catalog_grants_account_handoff_only_when_the_task_lists_it():
+    """BUG-15: a task's own tool list decides; a task that omits handoff does not get it back,
+    and a task that lists it does (the profile allows it)."""
     auth, traffic = AuthContextStore(), TransactionStore()
     catalog = ToolRegistry()
     catalog.register(ToolSpec("http_request", "read", {"type": "object"}, lambda *_: "read"))
@@ -85,20 +86,22 @@ def test_planned_multiworker_bola_catalog_includes_account_handoff():
              "tools": ["http_request"], "max_steps": 3, "max_tool_calls": 3,
              "profile_id": "bola_idor"},
             {"id": "case", "task": "Acquire owner context", "instructions": "owner",
-             "tools": ["http_request"], "max_steps": 3, "max_tool_calls": 3,
-             "profile_id": "bola_idor"},
+             "tools": ["http_request", "auth_context_handoff"], "max_steps": 3,
+             "max_tool_calls": 3, "profile_id": "bola_idor"},
         ]}),
     )
     executor = DefaultToolExecutor(
         catalog, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("bank.test",))), ToolLimits()
     )
     snapshot = load_snapshot()
+    granted = {}
     for task in plan.tasks:
         worker_catalog, _ = _task_tooling(
             snapshot, snapshot.profiles[task.profile_id], task.tools,
             task.max_tool_calls, catalog, executor,
         )
-        assert worker_catalog.get("auth_context_handoff") is not None
+        granted[task.id] = worker_catalog.get("auth_context_handoff") is not None
+    assert granted == {"login": False, "case": True}
 
 
 def test_stamped_discovery_worker_catalog_is_exactly_the_stage_tools():

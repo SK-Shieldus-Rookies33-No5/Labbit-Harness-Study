@@ -10,6 +10,7 @@ from threading import Event, Thread
 from time import monotonic
 from typing import TYPE_CHECKING
 
+import httpx
 from jsonschema import Draft202012Validator
 
 from base_harness.config import ToolLimits
@@ -18,6 +19,7 @@ from base_harness.policy.guard import DefaultPolicyGuard
 from base_harness.protocols import PolicyGuard, ToolCatalog
 from base_harness.redaction import mask_known_secrets
 from base_harness.text_tools import PrivateTextCatalog
+from base_harness.tools.auth import AuthContextError, public_auth_reason
 from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolStatus
 
 if TYPE_CHECKING:
@@ -36,6 +38,21 @@ _QUIET_KEYWORDS = frozenset({
     "oneOf", "anyOf", "allOf", "not", "items", "prefixItems", "contains", "dependentRequired",
     "propertyNames", "unevaluatedProperties", "if", "then", "else",
 })
+
+
+def _exception_text(exc: BaseException) -> str:
+    """Worker-visible text of an exception a handler raised or the executor hit (BUG-15).
+
+    An `AuthContextError` shows only its reviewed public reason (`public_auth_reason`), and an
+    httpx exception only its class name: their messages can quote a proxy URL, a request URL,
+    a header or a server-chosen value. Other exceptions keep `Type: message`."""
+    name = type(exc).__name__
+    if isinstance(exc, AuthContextError):
+        reason = public_auth_reason(exc)
+        return f"{name}: {reason}" if reason else name
+    if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, httpx.CookieConflict)):
+        return name
+    return f"{name}: {exc}"
 
 
 def _declared_property_names(schema: object) -> frozenset[str]:
@@ -123,9 +140,7 @@ class DefaultToolExecutor:
         try:
             result = self._execute(call, context)
         except Exception as exc:
-            result = ToolResult(
-                call.id, call.name, ToolStatus.ERROR, f"{type(exc).__name__}: {exc}"
-            )
+            result = ToolResult(call.id, call.name, ToolStatus.ERROR, _exception_text(exc))
         content = result.content
         if self._extra_secrets is not None:
             secrets = self._extra_secrets()
@@ -297,7 +312,7 @@ class DefaultToolExecutor:
         call: ToolCall, output: object, *, self_authorizing: bool = False
     ) -> ToolResult:
         if isinstance(output, BaseException):
-            status, content = ToolStatus.ERROR, f"{type(output).__name__}: {output}"
+            status, content = ToolStatus.ERROR, _exception_text(output)
         elif isinstance(output, str):
             status, content = ToolStatus.OK, output
         elif isinstance(output, ToolOutput):

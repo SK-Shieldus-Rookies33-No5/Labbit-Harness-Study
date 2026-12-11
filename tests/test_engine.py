@@ -1961,13 +1961,26 @@ def _dependency_producer_artifact(intent, artifact, round_index, outcome):
         ToolActivitySummary("c0", "http_request", ToolStatus.ERROR, preview="refused"),
         ToolActivitySummary("c1", "http_request", ToolStatus.ERROR, preview="refused"),
     )
+    # Unsuccessful without being counted as tool errors: blocked by policy, timed out.
+    all_unsuccessful = (
+        ToolActivitySummary("c0", "http_request", ToolStatus.BLOCKED, preview="blocked"),
+        ToolActivitySummary("c1", "http_request", ToolStatus.TIMEOUT, preview="timed out"),
+    )
     stop, activities, errors = {
         "recovered": (StopReason.COMPLETED, error_then_ok, 1),
         "clean": (StopReason.COMPLETED, (error_then_ok[1],), 0),
+        "clean_no_activity_rows": (StopReason.COMPLETED, (), 0),
         "only_tool_errors": (StopReason.COMPLETED, all_errors, 2),
+        "errors_with_finding": (StopReason.COMPLETED, all_errors, 2),
+        "all_unsuccessful": (StopReason.COMPLETED, all_unsuccessful, 0),
+        "errors_unrecorded": (StopReason.COMPLETED, (), 1),
         "timed_out": (StopReason.TIMEOUT, error_then_ok, 1),
         "aborted": (StopReason.MAX_TOOL_CALLS, error_then_ok, 1),
     }[outcome]
+    findings = (
+        (Finding("file_download", Verdict.REVIEW, "lead", "/files/report.pdf", "seen"),)
+        if outcome == "errors_with_finding" else ()
+    )
     text = "A found /files/report.pdf"
     result = RunResult(
         artifact.worker_run_id, intent.task, stop, text, (), 2, len(activities), "", "",
@@ -1975,6 +1988,7 @@ def _dependency_producer_artifact(intent, artifact, round_index, outcome):
     summary = IntentExecutionSummary(
         intent.id, artifact.worker_run_id, round_index, intent.intent, "", stop, text, 2,
         len(activities), tool_activities=activities, tool_error_count=errors, progressed=True,
+        findings=findings,
     )
     return WorkerExecutionArtifact(intent.id, artifact.worker_run_id, result, "", "",
                                    summary=summary)
@@ -1987,7 +2001,14 @@ def _dependency_producer_artifact(intent, artifact, round_index, outcome):
         # BUG-15: one recovered tool error (an expired lease, then revalidate) no longer
         # strands every dependent intent.
         ("recovered", True, ""),
+        # A completed producer with no activity rows and no tool errors is a clean completion.
+        ("clean_no_activity_rows", True, ""),
         ("only_tool_errors", False, "dependency not ready: only_tool_errors"),
+        # BUG-15 review: all-unsuccessful activity is refused whatever else the producer
+        # reports: a finding does not stand in for a successful call, blocked or timed-out
+        # calls are not successes, and an error count with no activity rows is no evidence.
+        ("errors_with_finding", False, "dependency not ready: only_tool_errors"),
+        ("all_unsuccessful", False, "dependency not ready: only_tool_errors"),
         ("timed_out", False, "dependency not ready: stopped:timeout"),
         ("aborted", False, "dependency not ready: stopped:max_tool_calls"),
     ],
@@ -2035,3 +2056,71 @@ def test_depends_on_accepts_a_completed_producer_that_recovered_from_a_tool_erro
     else:
         assert "C" in result.skipped_intent_ids
         assert [(w.reason, w.detail) for w in skipped] == [("input_unavailable", detail)]
+
+
+def test_fail_fast_records_why_a_dependent_was_not_ready():
+    """BUG-15 review: when stop_on_worker_failure ends an ordered round, a dependent whose
+    producer failed is input_unavailable with the same "dependency not ready: <code>" detail
+    as the ordinary gate; one whose producer completed is skipped as before, without it."""
+    from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
+
+    started: list[str] = []
+
+    class _FailingProducerWorker(FakeWorker):
+        def execute_intent(self, intent, *, run_id, round_index, **kwargs):
+            started.append(intent.id)
+            artifact = super().execute_intent(
+                intent, run_id=run_id, round_index=round_index, **kwargs
+            )
+            if intent.id == "A":
+                return _dependency_producer_artifact(intent, artifact, round_index, "aborted")
+            return artifact
+
+    producer = IntentTask("A", "collect", "collect task", "A instr", (), 2, 2)
+    dependent = IntentTask("C", "download", "download task", "C instr", (), 2, 0,
+                           depends_on=("A",))
+    independent = _task("D")
+    ready_dependent = IntentTask("E", "follow", "follow task", "E instr", (), 2, 0,
+                                 depends_on=("D",))
+    planner = FakePlanner([
+        # D is listed first so it completes before A fails and ends the wave (fail-fast).
+        _continue(independent, producer, dependent, ready_dependent),
+        PlannerDecision(0, PlannerAction.COMPLETE, "done"),
+    ])
+    spec = ObjectiveSpec(
+        "obj", constraints=RunConstraints(
+            max_intents_per_round=4, max_total_intents=5, stop_on_worker_failure=True,
+        ),
+    )
+    result = ExplorationEngine(planner, _FailingProducerWorker()).run(spec)
+
+    assert result.stop_reason is EngineStopReason.WORKER_FAILED
+    assert "D" in started  # E's producer ran and completed
+    assert "C" not in started and "E" not in started
+    recorded = {
+        w.intent_id: (w.reason, w.detail) for w in result.incomplete_work
+        if w.intent_id in {"C", "E"}
+    }
+    assert recorded == {
+        "C": ("input_unavailable", "dependency not ready: stopped:max_tool_calls"),
+        "E": ("skipped", ""),
+    }
+
+
+def test_dependency_unmet_reason_refuses_tool_errors_without_activity_rows():
+    """BUG-15 review: an error count with no activity rows is missing evidence, not success.
+    The engine recounts errors from activity rows, so this branch is checked directly; the
+    paired clean case (no rows, no errors) is a call-free completion and stays ready."""
+    from dataclasses import replace
+
+    from base_harness.intent_context import dependency_unmet_reason
+
+    intent = IntentTask("A", "collect", "collect task", "A instr", (), 2, 2)
+    base = WorkerExecutionArtifact(
+        "A", "w", RunResult("w", "t", StopReason.COMPLETED, "", (), 0, 0, "", ""), "", "",
+    )
+    clean = _dependency_producer_artifact(intent, base, 0, "clean_no_activity_rows")
+    assert dependency_unmet_reason(clean) == ""
+    unrecorded = replace(clean, summary=replace(clean.summary, tool_error_count=1))
+    assert dependency_unmet_reason(unrecorded) == "only_tool_errors"
+

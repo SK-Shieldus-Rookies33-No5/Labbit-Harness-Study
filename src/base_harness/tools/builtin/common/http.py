@@ -118,6 +118,8 @@ _SOURCE_SCHEMA = {
 }
 _INTERNAL_HEADER_NAMES = CORRELATION_HEADERS
 _AUTH_NOT_CONFIGURED = "Authentication contexts are not configured"
+# Fixed execution error when the client cannot be built (proxy/TLS configuration).
+_CLIENT_CONFIGURATION_INVALID = "HTTP_CLIENT_CONFIGURATION_INVALID"
 
 ProxySource = str | HttpProxy | Callable[[], str | HttpProxy | None]
 
@@ -591,7 +593,7 @@ def _exchange(
                 if auth_context_id is not None and auth_store is not None else ""
             )
             with (
-                httpx.Client(**client_kwargs) as client,
+                _client(client_kwargs) as client,
                 closing(_send_prepared(
                     client, method, url, wire_headers, body, bola_post_gate,
                     context.run_id, context.call_id, auth_context_id or "", snapshot_id,
@@ -620,7 +622,7 @@ def _exchange(
                     "headers": _pairs(response.headers.multi_items()),
                     "body": {
                         "state": "captured",
-                        "text": raw.decode(response.charset_encoding or "utf-8", errors="replace"),
+                        "text": _decode_body(raw, response.charset_encoding),
                         "bytes": len(raw),
                         "truncated": truncated,
                     },
@@ -639,11 +641,17 @@ def _exchange(
         record["execution"]["error"] = "BOLA_READ_EXACT_GRANT_REQUIRED"
     except AuthContextError as exc:
         record["execution"]["error"] = _auth_error_text(exc)
+    except _ClientConfigurationInvalid:
+        record["execution"]["error"] = _CLIENT_CONFIGURATION_INVALID
     except httpx.HTTPError as exc:
         # Even without a session, transport exceptions may quote proxy credentials.
         record["execution"].update(
             timeout=isinstance(exc, httpx.TimeoutException), error=type(exc).__name__
         )
+    except Exception as exc:
+        # Anything else (an invalid URL, a cookie or hook failure) may quote the request URL,
+        # a header, a proxy URL or response text: only the class name is recorded (BUG-15).
+        record["execution"]["error"] = type(exc).__name__
 
     if identity_check:
         response_record = record["response"]
@@ -675,6 +683,34 @@ def _exchange(
 
     record["timing"]["duration_ms"] = int((time.monotonic() - started) * 1000)
     return record
+
+
+class _ClientConfigurationInvalid(Exception):
+    """The HTTP client could not be built from the proxy or TLS configuration."""
+
+
+def _client(client_kwargs: dict[str, Any]) -> httpx.Client:
+    """An httpx client for one exchange. A construction failure (an unknown proxy scheme, a
+    malformed proxy URL, a missing SOCKS extra) is raised as :class:`_ClientConfigurationInvalid`
+    without its message or cause, since httpx quotes the proxy URL, user name included."""
+    try:
+        return httpx.Client(**client_kwargs)
+    except Exception:
+        raise _ClientConfigurationInvalid() from None
+
+
+def _decode_body(raw: bytes, charset: str | None) -> str:
+    """Response text in the server-declared charset, else UTF-8 with replacement.
+
+    The charset is server-controlled: an unknown name raises LookupError quoting it, and a
+    non-text codec (base64, rot13, idna) can raise anyway. Either falls back to UTF-8 so the
+    exchange is still captured and no exception text built from the header reaches a worker."""
+    if charset:
+        try:
+            return raw.decode(charset, errors="replace")
+        except (LookupError, UnicodeError, ValueError, TypeError):
+            pass
+    return raw.decode("utf-8", errors="replace")
 
 
 def _auth_error_text(exc: AuthContextError) -> str:

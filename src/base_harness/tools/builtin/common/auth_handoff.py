@@ -26,6 +26,16 @@ AWAITING_PUBLICATION_MESSAGE = (
     "auth_context_handoff with action='acquire' shortly (not browser_login)"
 )
 NO_CONTEXT_MESSAGE = "No verified account context is available"
+# Binding refusals are fixed text: the bound account's label is never echoed (BUG-15), so a
+# worker that guessed or was handed a context ID learns nothing about whose context it is.
+CONTEXT_ID_AS_ACCOUNT_MESSAGE = (
+    "account_id received an auth_context_id instead of a login account_id; pass the account "
+    "label the planner listed or this tool returned"
+)
+ACCOUNT_MISMATCH_MESSAGE = (
+    "account_id does not match the account bound to this auth_context_id; publish with the "
+    "account_id used for its browser_login"
+)
 LEASE_FRESH_MESSAGE = (
     "Account context lease is still fresh and needs no revalidation; call "
     "auth_context_handoff with action='acquire'"
@@ -128,11 +138,7 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                 else:
                     actual_account = auth.describe_handoff_context_id(run_id, origin, account_id)
                     if actual_account:
-                        return ToolOutput(
-                            "account_id received an auth_context_id instead of a login account_id; "
-                            f"bound account_id={actual_account!r}",
-                            is_error=True,
-                        )
+                        return ToolOutput(CONTEXT_ID_AS_ACCOUNT_MESSAGE, is_error=True)
                     # Name the next step from the state read with the acquire itself:
                     # browser_login refuses an account whose context still exists, so "no
                     # context" here must not read as "not logged in". An exhausted identity
@@ -149,11 +155,7 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                 if candidate is None:
                     actual_account = auth.describe_handoff_context_id(run_id, origin, account_id)
                     if actual_account:
-                        return ToolOutput(
-                            "account_id received an auth_context_id instead of a login account_id; "
-                            f"bound account_id={actual_account!r}",
-                            is_error=True,
-                        )
+                        return ToolOutput(CONTEXT_ID_AS_ACCOUNT_MESSAGE, is_error=True)
                     # Same state vocabulary as acquire: a fresh lease is acquired, a login
                     # still awaiting publication is waited for, the rest have no context.
                     if state == "lease_fresh":
@@ -168,11 +170,7 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                     run_id, origin, context_id, unless_bound_to=account_id,
                 )
                 if actual_account:
-                    return ToolOutput(
-                        "account_id does not match this auth_context_id; "
-                        f"bound account_id={actual_account!r}",
-                        is_error=True,
-                    )
+                    return ToolOutput(ACCOUNT_MISMATCH_MESSAGE, is_error=True)
                 proof_context_id = context_id
                 proof_id = f"{context.run_id}:{args['transaction_id']}"
                 record = traffic.get(context.run_id, args["transaction_id"])

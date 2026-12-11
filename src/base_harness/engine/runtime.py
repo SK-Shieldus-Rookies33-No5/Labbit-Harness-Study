@@ -3312,7 +3312,10 @@ class ExplorationEngine:
                     return RunLifecycleStatus.CANCELLED, EngineStopReason.CANCELLED, token.reason
                 if outcome and outcome.worker_failed:
                     for item in pending:
-                        skip(item, "input_unavailable")
+                        skip(
+                            item, "input_unavailable",
+                            dependency_skip_detail(unmet(dep) for dep in item.depends_on),
+                        )
                     return (
                         RunLifecycleStatus.FAILED,
                         EngineStopReason.WORKER_FAILED,
@@ -3486,16 +3489,32 @@ class ExplorationEngine:
                 reason=reason,
             )
 
+        def not_ready(item: IntentTask) -> str:
+            return dependency_skip_detail(
+                dependency_unmet_reason(acc.worker_artifacts.get(dep)) for dep in item.depends_on
+            )
+
         while pending:
-            if token.is_cancelled() or (failed and stop_on_worker_failure):
+            if token.is_cancelled():
                 for item in pending:
-                    skip(item, "cancelled" if token.is_cancelled() else "skipped")
+                    skip(item, "cancelled")
+                break
+            if failed and stop_on_worker_failure:
+                # Fail-fast: a dependent whose producer is not ready is input_unavailable with
+                # the same "dependency not ready: <code>" detail as the ordinary gate (BUG-15);
+                # an intent with nothing unmet is skipped as before.
+                for item in pending:
+                    detail = not_ready(item)
+                    if detail:
+                        skip(item, "input_unavailable", detail)
+                    else:
+                        skip(item, "skipped")
                 break
             present = {item.id for item in pending}
             ready = [item for item in pending if not any(dep in present for dep in item.depends_on)]
             if not ready:
                 for item in pending:
-                    skip(item, "input_unavailable")
+                    skip(item, "input_unavailable", not_ready(item))
                 break
             for item in ready:
                 pending.remove(item)
@@ -3508,12 +3527,9 @@ class ExplorationEngine:
                     continue
                 # A producer that completed after recovering from a tool error satisfies
                 # depends_on; a failed, aborted, timed-out or output-less one does not (BUG-15).
-                not_ready = dependency_skip_detail(
-                    dependency_unmet_reason(acc.worker_artifacts.get(dep))
-                    for dep in item.depends_on
-                )
-                if not_ready:
-                    skip(item, "input_unavailable", not_ready)
+                detail = not_ready(item)
+                if detail:
+                    skip(item, "input_unavailable", detail)
                     continue
                 if item.inputs:
                     expected = {"document_summary": 1, "document_comparison": 2}.get(

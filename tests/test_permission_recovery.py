@@ -1278,3 +1278,34 @@ def test_recovery_depends_on_accepts_a_producer_that_recovered_from_a_tool_error
         assert skipped == []
     else:
         assert skipped == [("input_unavailable", "dependency not ready: only_tool_errors")]
+
+
+def test_recovery_fail_fast_records_why_the_dependent_was_not_ready(tmp_path):
+    """BUG-15 review: when the approved recovery wave fails fast on A, the dependent C is
+    input_unavailable with the same "dependency not ready: <code>" detail as the ordinary
+    gate, not a bare reason."""
+    manager, spec, docs, _planner, worker = setup(tmp_path)
+    spec = replace(spec, constraints=replace(spec.constraints, stop_on_worker_failure=True))
+    plain = worker.execute_intent
+
+    def execute(intent, **kwargs):
+        artifact = plain(intent, **kwargs)
+        if intent.id != "A":
+            return artifact
+        return replace(
+            artifact,
+            result=replace(artifact.result, stop_reason=StopReason.MODEL_ERROR),
+            summary=replace(artifact.summary, stop_reason=StopReason.MODEL_ERROR),
+        )
+
+    worker.execute_intent = execute
+    try:
+        manager.start_run(spec, run_id="run", documents=docs, background=True)
+        manager.wait("run", timeout_s=3)
+        result = manager.get_result("run")
+    finally:
+        manager.shutdown()
+    assert result.stop_reason.value == "worker_failed"
+    assert worker.calls == ["B", "A"]
+    skipped = [(w.reason, w.detail) for w in result.incomplete_work if w.intent_id == "C"]
+    assert skipped == [("input_unavailable", "dependency not ready: stopped:model_error")]
