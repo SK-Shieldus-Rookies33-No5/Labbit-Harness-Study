@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-11 19:30 KST (UTC+09:00)
+수정 일시: 2026-12-12 08:35 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2527,6 +2527,14 @@ Linux, Python 3.12.14, pytest 9.2.0, SQLite 3.53.1에서 지정 5건과 집중 4
 제공자 테스트에는 `auth_mode`와 `access_programs` 픽스처가 빠져 있었다. OAuth 제공자의 모델명만 수정하는 회귀 사례를 추가하자 두 설정이 디스크에서 사라졌다. UI 저장 시 기존 파일에서 두 값을 보존하고 클라이언트가 직접 보내거나 OAuth 주소를 바꾸면 원본 바이트를 유지하는지 확인했다.
 
 Linux, CPython 3.12.14에서 `uv run --locked pytest tests/test_ui_job_edit_guards.py tests/test_ui_pdf_analysis.py tests/test_ui_provider_config.py` 결과가 8건 실패·84건 통과·1건 건너뜀에서 93건 통과·1건 건너뜀으로 바뀌었다. `uv run --locked pytest tests/test_ui_provider_models.py tests/test_ui_provider_runtime_keys.py`는 20건 통과했다. 변경한 Python 파일에 대한 Ruff 0.17.5 검사에서 기준 커밋과 동일한 `ui_jobs.py`의 E501 47건을 확인했다. 검증 범위는 로컬 테스트이며 실제 제공자 호출과 전체 스위트는 실행하지 않았다.
+
+### 12월 12일 — BUG-16 · 게시 보고서를 열어 둔 동안 끝난 사후 Judge 판정이 보이지 않음
+
+`8d60948`에서 보고서 요약은 실행별 `judge-summary`를 한 번만 조회했다. 사후 Judge가 실행 폴더에 결과를 게시하기 전과 Judge를 선택하지 않은 실행 모두 서버가 `absent`를 반환하므로, 사용자가 보고서를 다시 열어야 나중에 나온 판정을 볼 수 있었다.
+
+요약 화면은 같은 실행의 결과를 3초 뒤 다시 조회하고 간격을 최대 15초까지 늘린다. Judge 실행 예산 15분과 게시 여유 1분을 기준으로 재시도 기간을 제한했다. 대기 중에는 Markdown에서 읽은 기존 표시를 유지하고 결과나 실패가 확인되면 조회를 멈춘다. 실행을 바꾸거나 화면을 닫으면 예약한 조회와 진행 중인 요청을 취소한다.
+
+Linux, Node.js 26.15.0, `artex-web/`에서 단일 조회를 분리한 뒤 `node --test src/lib/published-report.test.mjs`로 5건의 실패를 재현했다. 수정 후 `node --test src/lib/published-report.test.mjs src/lib/harness-report.test.mjs src/lib/harness-read/report-view.test.mjs` 34건과 `node_modules/.bin/tsc --noEmit --incremental false`가 통과했다. 오프라인 Chromium 159에서 모의 응답으로 판정 7건 자동 표시, 완료 후 조회 중단, 실행 전환과 화면 종료 시 정리를 확인했다. 실제 서버·제공자 연동과 Python 판정 경로는 검증 범위에서 제외했다.
 
 ## 나중에 고칠 항목
 

@@ -663,12 +663,11 @@ function emptyJudge(status: Layer3JudgeView["status"], source: Layer3JudgeView["
   };
 }
 
-/** `GET /runs/<id>/judge-summary` (ui_node_trace.read_judge_summary); null when there is no judge. */
-export function layer3JudgeFromSummary(value: unknown, runId?: string): Layer3JudgeView | null {
+function readJudgeSummary(value: unknown, runId?: string): Layer3JudgeView | "pending" | null {
   const doc = obj(value);
   if (doc?.schema !== "judge-summary-1") return null;
   if (runId !== undefined && doc.run_id !== runId) return null;
-  if (doc.status === "absent") return null;
+  if (doc.status === "absent" || doc.status === "pending" || doc.status === "running") return "pending";
   if (doc.status === "unavailable") return { ...emptyJudge("unavailable", "judge_summary"), error: str(doc.error) };
   if (doc.status !== "available") return emptyJudge("unreadable", "judge_summary");
   const verdicts = obj(doc.verdicts);
@@ -701,6 +700,52 @@ export function layer3JudgeFromSummary(value: unknown, runId?: string): Layer3Ju
         },
       ];
     }),
+  };
+}
+
+/** One snapshot of the run's Judge, or null when there is no result to display yet. */
+export function layer3JudgeFromSummary(value: unknown, runId?: string): Layer3JudgeView | null {
+  const result = readJudgeSummary(value, runId);
+  return result === "pending" ? null : result;
+}
+
+/** The server reports `absent` both during publication and for runs without a Judge.
+ * Bound retries to the post-run Judge's 15-minute budget plus a minute for publication. */
+export function watchLayer3Judge(runId: string, onView: (view: Layer3JudgeView) => void) {
+  const controller = new AbortController();
+  const deadline = Date.now() + 16 * 60_000;
+  let delay = 3000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  async function refresh() {
+    const { signal } = controller;
+    let result: Layer3JudgeView | "pending" | null;
+    try {
+      const response = await fetch(`/api/harness/runs/${encodeURIComponent(runId)}/judge-summary`, {
+        cache: "no-store",
+        credentials: "omit",
+        signal,
+      });
+      if (!response.ok && response.status < 500) return;
+      result = response.ok ? readJudgeSummary(await response.json(), runId) : "pending";
+    } catch {
+      result = "pending";
+    }
+    if (signal.aborted || result === null) return;
+    if (result !== "pending") {
+      onView(result);
+      return;
+    }
+    if (Date.now() < deadline) {
+      timer = setTimeout(refresh, delay);
+      delay = Math.min(delay * 2, 15_000);
+    }
+  }
+
+  void refresh();
+  return () => {
+    clearTimeout(timer);
+    controller.abort();
   };
 }
 
