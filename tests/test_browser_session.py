@@ -853,6 +853,33 @@ def test_g3_catalog_rows_are_masked_and_verified_before_insertion(monkeypatch):
     assert blind.refused_catalog_count == 1
 
 
+def test_catalog_rows_name_the_display_alias_not_the_private_username():
+    # A credential-reference login: the row's provenance holds the operator username, which
+    # the seal and owner checks compare; the catalog listing shows only the alias.
+    username = "private-operator-user-20261211"
+    auth, _traffic = published_context(account=username, credential_reference_login=True)
+    alias = auth.account_label(RUN, ORIGIN, username)
+    assert alias.startswith("account-") and username not in alias
+    owner = ("session", ORIGIN, username, USER_ID)
+    row = {**SESSION_ROW, "account_id": username}
+    page = _page(ORIGIN + "/app", ORIGIN + "/api/send")
+    catalog = BrowserE2ECatalog(account_label=auth.account_label)
+    seal = Seal()
+    seal.bind_provenance(auth_mode="session", account_id=username, session_ref="r" * 16)
+    assert catalog.add_page(RUN, owner, page, session=row, seal=seal) == 0
+    listed = catalog.list(RUN, pending_only=False, offset=0, limit=20)
+    (candidate,) = listed["candidates"]
+    assert candidate["account_id"] == alias
+    assert username not in json.dumps(listed)
+    # The stored row keeps the private ID: lookups by the real owner still succeed.
+    assert catalog.get(RUN, candidate["candidate_id"], owner)["account_id"] == username
+    # Paired case: a non-reference account has no alias and is listed unchanged.
+    plain = BrowserE2ECatalog(account_label=auth.account_label)
+    plain.add_page(RUN, OWNER, page, session=SESSION_ROW, seal=Seal())
+    (other,) = plain.list(RUN, pending_only=False, offset=0, limit=20)["candidates"]
+    assert other["account_id"] == "customer"
+
+
 # ------------------------------------------------------------------------------ T-T6 owners
 
 

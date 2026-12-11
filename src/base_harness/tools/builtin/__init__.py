@@ -292,7 +292,9 @@ def default_tools(
                 bola_post_gate=bola_post_gate, extra_secrets=param_discover_secrets,
             ),
         ]
-    browser_e2e_catalog = BrowserE2ECatalog()
+    browser_e2e_catalog = BrowserE2ECatalog(
+        account_label=auth_store.account_label if auth_store is not None else None,
+    )
     # Iteration 17 (lineage only): reuse of a verified account context. None (every legacy
     # and non-reuse run) registers exactly the tools and specs of the parent commit.
     sessions = (

@@ -213,10 +213,23 @@ def _public_page(page: dict[str, Any], secrets: tuple[str, ...]) -> dict[str, An
     return public
 
 
-def _public_candidate(item: dict[str, Any]) -> dict[str, Any]:
-    """Catalog entry for tool output: URLs lose query values, userinfo, secrets and fragments."""
+def _public_candidate(
+    item: dict[str, Any],
+    run_id: str = "",
+    account_label: Callable[[str, str, str], str] | None = None,
+) -> dict[str, Any]:
+    """Catalog entry for tool output: URLs lose query values, userinfo, secrets and fragments.
+
+    A session row's `account_id` is the private account ID (it may be an operator username)
+    that the row's provenance check compares; the output carries `account_label`'s display
+    alias instead."""
     public = dict(item)
-    public.pop("_owner", None)
+    owner = public.pop("_owner", None)
+    if (
+        account_label is not None and "account_id" in public
+        and isinstance(owner, tuple) and len(owner) >= 3 and owner[0] == "session"
+    ):
+        public["account_id"] = account_label(run_id, owner[1], public["account_id"])
     public_urls = public.pop("_public_urls", None) or {}
     for key in ("page_url", "declared_action_url", "observed_target_url"):
         if key in public:
@@ -253,9 +266,14 @@ class BrowserE2ECatalog:
     one account or mode is "not found" for any other.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, account_label: Callable[[str, str, str], str] | None = None,
+    ) -> None:
         self._entries: dict[str, dict[Owner, dict[str, dict[str, Any]]]] = {}
         self._lock = Lock()
+        # `AuthContextStore.account_label`: maps a session row's private account ID to the
+        # model-visible alias in `list`. None returns rows unchanged (no auth store).
+        self._account_label = account_label
 
     def add_page(
         self,
@@ -529,7 +547,8 @@ class BrowserE2ECatalog:
                 "total_count": len(values), "pending_count": len(pending),
                 "offset": offset, "returned_count": len(selected[offset:offset + limit]),
                 "candidates": [
-                    _public_candidate(item) for item in selected[offset:offset + limit]
+                    _public_candidate(item, run_id, self._account_label)
+                    for item in selected[offset:offset + limit]
                 ],
                 "more": offset + limit < len(selected),
             }
