@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import InitVar, asdict, dataclass
@@ -148,6 +149,12 @@ _KEYED_VALUE = re.compile(
 _PARAMETER = re.compile(r"^[^,|;%+\s=\x00-\x1f\x7f]+$")
 _SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _CLEANUP_GRACE_S = 5.0
+# How long the gateway waits, once sealed, for exchanges still in flight to settle (an upstream
+# connection has a 15 s timeout): an exchange still open after this leaves the log unattested.
+_GATEWAY_SETTLE_S = 20.0
+# The bytes the gateway's exchange log may hold (request bodies and decoded response bodies);
+# past it, the exchange is unrecorded and the log cannot attest the scan.
+_GATEWAY_LOG_MAX_BYTES = 64 * 1024 * 1024
 _MAX_PATH_SEGMENT_INDEX = 63
 # Headers sqlmap must not be pointed at: credentials and the ones the gateway owns.
 _UNTESTABLE_HEADERS = _SECRET_HEADERS | {
@@ -273,10 +280,12 @@ def sqlmap_scan_tool(
             )
 
         # Once the scan reaches the gateway it may forward traffic even if the HAR ends up
-        # absent or unparsable. Run-secret coverage stays complete only when the raw HAR
-        # attested every forwarded request and its secrets were registered; every other path
-        # after launch, an exception included, marks the coverage incomplete. A failure before
-        # launch (a missing executable) sent nothing and leaves the coverage as it was.
+        # absent or unparsable. Run-secret coverage stays complete only when every forwarded
+        # request was attested (by the raw HAR, or, when sqlmap left none to read, by the
+        # gateway's own exchange log, which a budget stop or timeout does not cut short) and
+        # its secrets were registered; every other path after launch, an exception included,
+        # marks the coverage incomplete. A failure before launch (a missing executable) sent
+        # nothing and leaves the coverage as it was.
         launched = attested = registered = False
 
         def on_launch() -> None:
@@ -703,7 +712,9 @@ class _ScanResult(_RawSecretsSlot):
     # SHA-256 of the manifest.json bytes as written: the per-call artifact digest.
     manifest_sha256: str = ""
     # Secrets harvested from the raw (unsanitized) HAR when it attests every request the
-    # gateway forwarded; None when it cannot (absent, unparsable, short, or a timeout).
+    # gateway forwarded; when no HAR could be read (a budget stop or a timeout kills sqlmap
+    # before it writes one), from the gateway's own exchange log (`_attest_gateway_log`).
+    # None when neither attests the scan.
     # Init-only: stored in the private slot, read through the `raw_secrets` property below.
     raw_secrets: InitVar[tuple[str, ...] | None] = None
     # The HAR entry the report payload names, matched on the raw HAR before masking.
@@ -754,9 +765,9 @@ def _run_scan(
 
     `on_launch` is called once the gateway has opened (its socket bound and serving), the
     first point at which traffic becomes possible; a failure before that (a missing executable,
-    a gateway that could not bind) sent nothing. `on_raw_secrets` receives the attested raw-HAR
-    secrets before the HAR is sanitized or any traffic artifact is written; it is not called
-    when the HAR cannot attest the scan (`raw_secrets` is then None)."""
+    a gateway that could not bind) sent nothing. `on_raw_secrets` receives the attested
+    secrets (raw HAR, else gateway log) before the HAR is sanitized or any traffic artifact is
+    written; it is not called when neither can attest the scan (`raw_secrets` is then None)."""
     arguments = {**arguments, "url": _ascii_url(arguments["url"])}
     parts = urlsplit(arguments["url"])
     _validate_arguments(arguments, parts)
@@ -850,6 +861,9 @@ def _run_scan(
                 )
             # Mark bodies the HAR itself shows as incomplete before any masking changes them.
             _mark_incomplete_bodies(raw_har_path)
+            # After the scan and its control: nothing is admitted any more, and the log holds
+            # every forwarded exchange once those still in flight have settled.
+            gateway_har, gateway_whole = gateway.seal(_GATEWAY_SETTLE_S)
             request_count = gateway.request_count
             budget_exceeded = gateway.budget_exceeded
             scope_violation = gateway.scope_violation
@@ -860,11 +874,27 @@ def _run_scan(
         raw_har = _read_json(raw_har_path)
         # Counted before `_canonicalize_har` drops a malformed (non-dict) entry in place.
         raw_entry_count = len(_har_entry_list(raw_har))
+        # The gateway's values mask the artifacts too: sqlmap's traffic log outlives a kill and
+        # carries response bodies no HAR is left to name.
+        masking = [
+            *_masking_secrets(raw_har, raw_traffic, context),
+            *_masking_secrets(gateway_har, "", context),
+        ]
         # Before sanitizing: _sanitize_har masks the raw HAR in place.
         raw_secrets = _attest_raw_har(raw_har, context, request_count, timed_out)
+        gateway_attested = False
+        if raw_secrets is None and raw_har is None:
+            # sqlmap stopped for its budget or the deadline writes no HAR (postmortem 14f39847
+            # 2.3); the gateway saw every request it forwarded and every response it relayed.
+            # Only without a HAR: a HAR that was read but cannot attest has records of its own
+            # to import, which the gateway's log does not vouch for, so its gap stays.
+            raw_secrets = _attest_gateway_log(
+                gateway_har if gateway_whole else None, masking, context, request_count
+            )
+            gateway_attested = raw_secrets is not None
         if raw_secrets is not None and on_raw_secrets is not None:
             on_raw_secrets(raw_secrets)
-        secrets.extend(_masking_secrets(raw_har, raw_traffic, context))
+        secrets.extend(masking)
         # The report payload names its HAR entry on the raw values: the masking below may
         # rewrite the very credential the payload carries, in the HAR and the report alike.
         primary_index = _raw_primary_har_index(raw_har, raw_report)
@@ -927,6 +957,9 @@ def _run_scan(
         manifest["path_segment_index"] = segment_index
     if "baseline_call_id" in arguments:
         manifest["baseline_call_id"] = arguments["baseline_call_id"]
+    if gateway_attested:
+        # The run secrets were attested by the gateway's exchange log, not by sqlmap's HAR.
+        manifest["secret_attestation"] = "gateway_log"
     if request_cap is not None:
         # The job's cap beside the call's `request_limit`; the tool handler always passes it.
         manifest["max_requests_cap"] = request_cap
@@ -984,6 +1017,29 @@ def _attest_raw_har(
         value for value in found if len(value) >= _MIN_HAR_SECRET and value != _MASK
     )
     # A stable sort: values of equal length keep the order of `found`.
+    return tuple(sorted(unique, key=len, reverse=True))
+
+
+def _attest_gateway_log(
+    gateway_har: dict[str, Any] | None,
+    masking: list[str],
+    context: ToolContext,
+    request_count: int,
+) -> tuple[str, ...] | None:
+    """The run secrets of a scan that left no readable raw HAR, or None.
+
+    `gateway_har` is the gateway's own exchange log as a HAR (`_GatewayState.seal`), None
+    when the log is not whole (an exchange unrecorded or still in flight). It attests by the
+    same rule and harvest as a raw HAR (`_attest_raw_har`, never as a timeout: the log is
+    sealed, not cut short). Every value the artifacts are masked with (`masking`: the log's
+    own and what the scanner's traffic log carries) is registered too, so nothing an artifact
+    hides is left out of the run's index. Longest first."""
+    attested = _attest_raw_har(gateway_har, context, request_count, False)
+    if attested is None:
+        return None
+    unique = dict.fromkeys(
+        value for value in (*attested, *masking) if len(value) >= _MIN_HAR_SECRET and value != _MASK
+    )
     return tuple(sorted(unique, key=len, reverse=True))
 
 
@@ -1525,6 +1581,14 @@ class _GatewayState:
         self._lock = threading.Lock()
         self.budget_exceeded = False
         self.scope_violation = ""
+        # The gateway's own exchange log: every admitted request settles exactly once, into a
+        # recorded HAR entry (`_gateway_exchange`) or as unrecorded. `seal` reads it.
+        self._settled = threading.Condition(self._lock)
+        self._pending = 0
+        self._sealed = False
+        self._exchanges: list[dict[str, Any]] = []
+        self._unrecorded = 0
+        self._log_bytes = 0
 
     @property
     def request_count(self) -> int:
@@ -1534,6 +1598,8 @@ class _GatewayState:
     def admit(self, method: str, target: str) -> bool:
         parsed = urlsplit(target)
         with self._lock:
+            if self._sealed:
+                return False
             if parsed.scheme or parsed.netloc:
                 self.scope_violation = self.scope_violation or "blocked absolute redirect target"
                 return False
@@ -1550,7 +1616,34 @@ class _GatewayState:
                 self.budget_exceeded = True
                 return False
             self._request_count += 1
+            self._pending += 1
             return True
+
+    def settle(self, exchange: dict[str, Any] | None, size: int) -> None:
+        """Close one admitted request: its recorded exchange, or None when the gateway could
+        not record it whole (it then can never attest the scan)."""
+        with self._lock:
+            self._pending -= 1
+            if exchange is None or self._log_bytes + size > _GATEWAY_LOG_MAX_BYTES:
+                self._unrecorded += 1
+            else:
+                self._log_bytes += size
+                self._exchanges.append(exchange)
+            self._settled.notify_all()
+
+    def seal(self, timeout: float) -> tuple[dict[str, Any], bool]:
+        """Admit nothing more, wait up to `timeout` for every admitted request to settle, and
+        return the recorded exchanges as a HAR and whether they are all of them (none still in
+        flight, none unrecorded): only a whole log can attest the scan."""
+        with self._lock:
+            self._sealed = True
+            self._settled.wait_for(lambda: self._pending == 0, timeout=timeout)
+            whole = (
+                not self._pending
+                and not self._unrecorded
+                and len(self._exchanges) == self._request_count
+            )
+            return {"log": {"entries": list(self._exchanges)}}, whole
 
     def _query_admitted(self, parsed: Any) -> bool:
         if self._segment_position is None:
@@ -1599,21 +1692,34 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         if not state.admit(self.command, self.path):
             self.send_error(429 if state.budget_exceeded else 403)
             return
+        recorded: tuple[dict[str, Any], int] | None = None
+        try:
+            recorded = self._relay(state)
+        finally:
+            state.settle(*(recorded or (None, 0)))
+
+    def _relay(self, state: _GatewayState) -> tuple[dict[str, Any], int] | None:
+        """Forward one admitted request; the exchange as recorded (`_gateway_exchange`), or
+        None when the request was refused before its body was read whole."""
         if self.headers.get("Transfer-Encoding"):
             state.scope_violation = "chunked scanner requests are unsupported"
             self.send_error(400)
-            return
+            return None
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             state.scope_violation = "invalid scanner Content-Length"
             self.send_error(400)
-            return
+            return None
         if length < 0 or length > 10_000_000:
             state.scope_violation = "scanner request body exceeded gateway limit"
             self.send_error(413)
-            return
+            return None
         body = self.rfile.read(length)
+        # Every header as the scanner sent it (a superset of those forwarded), on the URL the
+        # request was forwarded to.
+        received = list(self.headers.items())
+        url = f"{state.parts.scheme}://{_authority(state.parts)}{self.path}"
         headers = {
             name: value
             for name, value in self.headers.items()
@@ -1637,12 +1743,30 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 state.parts.port or 80,
                 timeout=15,
             )
+        self.close_connection = True
         try:
             connection.request(self.command, self.path, body=body or None, headers=headers)
             response = connection.getresponse()
             response_body = response.read()
-            self.send_response(response.status, response.reason)
-            for name, value in response.getheaders():
+            status, reason = response.status, response.reason
+            response_headers = response.getheaders()
+        except (OSError, http.client.HTTPException):
+            # No upstream response was read: the scanner sees only the gateway's own 502, and
+            # that is the response the exchange records.
+            recorded = _gateway_exchange(self.command, url, received, body, 502, "Bad Gateway",
+                                         [], b"")
+            with suppress(OSError):
+                self.send_error(502)
+            return recorded
+        finally:
+            connection.close()
+        # Recorded before it is relayed: a scanner stopped mid-response did not stop the
+        # gateway from forwarding the request and reading the answer.
+        recorded = _gateway_exchange(self.command, url, received, body, status, reason,
+                                     response_headers, response_body)
+        with suppress(OSError):
+            self.send_response(status, reason)
+            for name, value in response_headers:
                 if name.lower() not in {
                     "connection",
                     "content-length",
@@ -1659,14 +1783,104 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(response_body)
-        except (OSError, http.client.HTTPException):
-            self.send_error(502)
-        finally:
-            connection.close()
-            self.close_connection = True
+        return recorded
 
     def log_message(self, *_: Any) -> None:
         return
+
+
+def _gateway_exchange(
+    method: str,
+    url: str,
+    request_headers: list[tuple[str, str]],
+    request_body: bytes,
+    status: int,
+    reason: str,
+    response_headers: list[tuple[str, str]],
+    response_body: bytes,
+) -> tuple[dict[str, Any], int]:
+    """One forwarded exchange as the raw HAR entry sqlmap would write for it, and its size.
+
+    Bodies follow sqlmap's HAR (lib/utils/har.py): UTF-8 text, else base64. A response body
+    is recorded as the scanner reads it, after its Content-Encoding (gzip, deflate) is
+    undone; one the gateway cannot decode is marked truncated, so the log does not attest."""
+    request: dict[str, Any] = {
+        "method": method,
+        "url": url,
+        "httpVersion": "HTTP/1.1",
+        "headers": [{"name": name, "value": value} for name, value in request_headers],
+    }
+    if request_body:
+        request["postData"] = _gateway_body(request_body)
+    coding = ",".join(
+        value for name, value in response_headers if name.lower() == "content-encoding"
+    )
+    decoded = _gateway_decoded(coding, response_body)
+    content: dict[str, Any] = (
+        {"size": len(response_body), "text": "", "truncated": True}
+        if decoded is None
+        else {"size": len(decoded), **_gateway_body(decoded)}
+    )
+    entry = {
+        "request": request,
+        "response": {
+            "status": status,
+            "statusText": reason,
+            "httpVersion": "HTTP/1.1",
+            "headers": [{"name": name, "value": value} for name, value in response_headers],
+            "content": content,
+        },
+    }
+    size = len(request_body) + len(decoded if decoded is not None else response_body) + sum(
+        len(name) + len(value) for name, value in (*request_headers, *response_headers)
+    )
+    return entry, size
+
+
+def _gateway_body(data: bytes) -> dict[str, Any]:
+    try:
+        return {"text": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"encoding": "base64", "text": base64.b64encode(data).decode("ascii")}
+
+
+def _gateway_decoded(coding: str, data: bytes) -> bytes | None:
+    """`data` with its content codings undone (last applied first), or None for a coding the
+    gateway does not know, a stream that does not end where the body does, or one that would
+    inflate past the exchange log's limit."""
+    codings = [item.strip().lower() for item in coding.split(",") if item.strip()]
+    for item in reversed(codings):
+        if item == "identity":
+            continue
+        if item in {"gzip", "x-gzip"}:
+            inflated = _inflate(data, 16 + zlib.MAX_WBITS)
+        elif item == "deflate":
+            # RFC 9110 deflate is zlib-wrapped; some servers send the raw stream.
+            inflated = _inflate(data, zlib.MAX_WBITS)
+            if inflated is None:
+                inflated = _inflate(data, -zlib.MAX_WBITS)
+        else:
+            return None
+        if inflated is None:
+            return None
+        data = inflated
+    return data
+
+
+def _inflate(data: bytes, wbits: int) -> bytes | None:
+    inflater = zlib.decompressobj(wbits)
+    try:
+        output = inflater.decompress(data, _GATEWAY_LOG_MAX_BYTES + 1)
+    except zlib.error:
+        return None
+    if (
+        not inflater.eof
+        or inflater.unconsumed_tail
+        or inflater.unused_data
+        or len(output) > _GATEWAY_LOG_MAX_BYTES
+    ):
+        return None
+    return output
 
 
 class _BoundedGateway:
@@ -1714,6 +1928,9 @@ class _BoundedGateway:
     @property
     def scope_violation(self) -> str:
         return self._state.scope_violation
+
+    def seal(self, timeout: float) -> tuple[dict[str, Any], bool]:
+        return self._state.seal(timeout)
 
 
 def _artifact_directory(root: Path, run_id: str, call_id: str) -> Path:

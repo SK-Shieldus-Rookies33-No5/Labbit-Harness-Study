@@ -1069,7 +1069,16 @@ def test_p0_8_valid_raw_har_keeps_coverage_complete_and_excludes_the_cookie(tmp_
 
 
 @pytest.mark.parametrize("mode", ["missing", "unparsable", "timeout", "short"])
-def test_p0_9_unattested_raw_har_marks_the_coverage_gap(tmp_path, mode) -> None:
+@pytest.mark.parametrize("gateway_log", [True, False])
+def test_p0_9_unattested_raw_har_is_attested_only_by_a_whole_gateway_log(
+    tmp_path, monkeypatch, mode, gateway_log
+) -> None:
+    # BUG-14: the gateway's exchange log attests a scan that left no readable HAR (here every
+    # forwarded request got the gateway's own 502: nothing listens on 127.0.0.1:9). A log
+    # with no room for an exchange cannot, and neither can it vouch for the records of a HAR
+    # that was read but does not attest (timeout, short): their gap stays.
+    if not gateway_log:
+        monkeypatch.setattr(sqlmap_module, "_GATEWAY_LOG_MAX_BYTES", 0)
     store = _RecordingStore()
     tool = sqlmap_scan_tool(
         store, executable=_raw_scanner(tmp_path, mode), artifact_root=tmp_path / "artifacts",
@@ -1088,11 +1097,19 @@ def test_p0_9_unattested_raw_har_marks_the_coverage_gap(tmp_path, mode) -> None:
     else:
         har = json.loads((directory / "traffic.har").read_text())
         assert len(har["log"]["entries"]) == har_entries
-    assert store.marks == [RAW_RUN]
-    assert store.run_secret_index_state(RAW_RUN)[0] is False
-    assert set(store.provenances) <= {"sanitized"}
     assert len(store.provenances) == (har_entries or 0)
-    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is None
+    if not gateway_log or har_entries is not None:
+        assert "secret_attestation" not in manifest
+        assert store.marks == [RAW_RUN]
+        assert store.run_secret_index_state(RAW_RUN)[0] is False
+        assert set(store.provenances) <= {"sanitized"}
+        assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is None
+        return
+    assert manifest["secret_attestation"] == "gateway_log"
+    assert store.marks == []
+    assert store.run_secret_index_state(RAW_RUN)[0] is True
+    assert store.provenances == []
+    assert store.run_text_contains_secret(RAW_RUN, "intent-fresh-0001") is False
 
 
 def _entry(**changes) -> dict:

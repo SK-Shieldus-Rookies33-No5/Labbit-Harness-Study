@@ -56,6 +56,7 @@ from base_harness.tools.builtin.common.auth_handoff import (
     NO_CONTEXT_MESSAGE,
     auth_context_handoff_tool,
 )
+from base_harness.tools.builtin.sqli import sqlmap as sqlmap_module
 from base_harness.tools.builtin.sqli.sqlmap import sqlmap_scan_tool
 from base_harness.tools.secret_index import CoverageGap
 from base_harness.tools.transactions import TransactionStore
@@ -377,8 +378,29 @@ def test_p0_8_attested_sqlmap_run_keeps_coverage_and_excludes_its_raw_cookie(tmp
         record.card.label for record in before.snapshot.records]
 
 
+@pytest.mark.parametrize("mode", ["missing", "unparsable"])
+def test_bug14_sqlmap_run_without_a_har_is_gateway_attested_and_keeps_lineage(tmp_path, mode):
+    # BUG-14 (postmortem 14f39847 2.3): sqlmap stopped before it writes a readable HAR. The
+    # gateway's exchange log attests every forwarded request, so no gap opens and the next
+    # round's lineage keeps its labels instead of being blanked for the rest of the run.
+    run, before = _three_sealed_rounds()
+    _scan(run, tmp_path, mode)
+    assert run.transactions.run_secret_coverage_gaps(RUN) == {}
+    round_input, handoff = run.issue(4)
+    assert round_input.exclusion.epoch.complete is True
+    _assert_next_round_survives(round_input, handoff, before=before)
+    assert [record.card.label for record in round_input.snapshot.records] == [
+        record.card.label for record in before.snapshot.records]
+
+
 @pytest.mark.parametrize("mode", ["missing", "unparsable", "timeout", "short"])
-def test_p0_9_unattested_sqlmap_run_opens_a_gap_and_the_next_round_still_plans(tmp_path, mode):
+def test_p0_9_unattested_sqlmap_run_opens_a_gap_and_the_next_round_still_plans(
+    tmp_path, monkeypatch, mode
+):
+    # Without a HAR, only a gateway log that could not record every exchange leaves the
+    # scan unattested (BUG-14); a HAR that was read but cannot attest always does.
+    if mode in {"missing", "unparsable"}:
+        monkeypatch.setattr(sqlmap_module, "_GATEWAY_LOG_MAX_BYTES", 0)
     run, before = _three_sealed_rounds()
     _scan(run, tmp_path, mode)
     # One producer_unattested mark; each HAR entry the scan still imported is a sanitized

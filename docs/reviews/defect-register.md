@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-11 16:40 KST (UTC+09:00)
+수정 일시: 2026-12-11 18:45 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -350,6 +350,17 @@
 - **검증 명령·환경:** Iteration 4는 커밋 `34339ff`의 `tests/test_sqlmap_characterization.py`와 Astra R4 검토가 근거다. Iteration 5는 Mythos 5.2 Round 5 `APPROVE` 기준 관련 테스트 16개 파일 `pytest` **1,300개 통과, 3개 건너뜀**(119.81 s), 수정 `.py` 9개 `ruff check` 오류 0건, `git diff --check` 통과, 60,000-case 퍼즈 예외 0건, 5,842-case 무작위 누출 탐색 누출 0건, 실제 `sqlmap 1.10.11.91#dev` 루프백 연기 시험(`pre_attested` 유지, 누출 0건)이 근거다.
 - **미검증 범위(Iteration 5):** 전체 저장소 테스트 스위트, 인증된 실제 스캔(아래 F8), `V_POS`를 더한 탐침의 실제 제공자 실행(모의 HTTP 클라이언트로만 확인), F6 문장에 대한 실제 제공자 모델의 반응. 연기 시험은 형식이 올바른 실제 HAR 경로만 거치며 형식 오류 HAR은 테스트 입력으로만 확인했다.
 - **남은 항목(다음 스프린트):** F7 예산 한도로 멈춘 생산자 처리. F8 인증된 실제 실행: 지금까지의 실제 실행은 모두 로그인 전에 실패해(`browser_login`이 `page_navigation`에서 22 ms, 샌드박스 프록시 CA를 Chromium이 거부) 인증된 `pre_attested` sqlmap HAR을 실제로 만든 적이 없다. `sqlmap.py` 모듈 분할도 다음 스프린트로 미뤘다.
+
+### 12월 11일 — BUG-14 · 예산·시한으로 멈춘 sqlmap 스캔 하나가 실행 전체의 비밀 커버리지와 플래너 lineage를 무력화함
+
+Opus 5.5 실행 `14f39847`에서 sqlmap 스캔 두 건이 요청 예산에 걸려 종료됐다. 종료된 sqlmap은 `traffic.har`를 쓰지 못했고, 기준 `d102236`의 도구는 HAR 증명 실패를 실행 전체의 `producer_unattested` 공백으로 기록했다. 그 뒤 55분 동안 `api_inventory`·`run_api_inventory`는 `secret_coverage_incomplete`로 보류됐고, 플래너 lineage는 `subject`·`check`·`reason_code`·`accounts`를 비웠다. [사후 분석 2.3, P0-1](../engineering/postmortem-14f39847-b179fd4f.md)
+
+- **원인:** sqlmap이 보낸 모든 요청은 도구의 로컬 게이트웨이(`_BoundedGateway`)를 거쳐 대상에 전달되고 응답도 게이트웨이가 읽는다. 그러나 증명은 sqlmap이 정상 종료할 때만 쓰는 HAR에만 의존했다.
+- **수정:** 게이트웨이가 전달한 교환을 직접 기록한다(`_GatewayState.settle`). 스캔과 대조 요청이 끝나면 `seal`이 새 요청을 받지 않고 진행 중인 교환을 최대 20초 기다린다. HAR이 없거나 읽을 수 없을 때만 이 기록을 HAR과 같은 `_attest_raw_har` 규칙과 수집기로 증명한다. 응답 본문은 sqlmap이 읽는 형태(gzip·deflate 해제, UTF-8 아니면 base64)로 기록한다. 매니페스트에는 `secret_attestation: "gateway_log"`를 남긴다. 게이트웨이 기록의 값은 모든 산출물 마스킹에도 쓴다.
+- **유지한 실패 차단:** 기록되지 않은 교환(본문을 읽기 전 거부, 기록 한도 초과, 기한 내 미종결), 해제할 수 없는 응답 인코딩, UTF-8이 아닌 요청 본문이 있으면 증명하지 않고 기존 공백을 남긴다. 읽었지만 증명하지 못한 HAR(시한 초과 뒤 남은 HAR, 항목 부족)은 자체 레코드를 가져오므로 게이트웨이 기록으로 대신하지 않는다. 기존 HAR 증명 경로와 `CoverageGap` 값은 바꾸지 않았다.
+- **수정 전 실패 확인:** 실제 sqlmap(`1.10.11.91`, 로컬 SQLite HTTP 대상, `max_requests=6`, level 3)으로 예산 초과를 재현했다. 기준 소스에서는 `producer_unattested: 1`, 쿠키·토큰 판정 `None`, `run_api_inventory` 보류였다. 수정 후에는 공백 없음, 쿠키·토큰 `True`, 무관한 값 `False`, 보류 없음이었다. 같은 재현에서 기준 소스도 `traffic.txt` 산출물에 대상 응답의 쿠키·토큰 원문을 남겼다. 수정 후 게이트웨이 값으로 마스킹해 산출물에 원문이 없다.
+- **검증:** Linux, Python 3.12.14. `uv run --locked pytest -o addopts= -q tests/test_sqlmap_tool.py tests/test_sqlmap_attestation.py tests/test_sqlmap_gateway_attestation.py tests/test_intent_lineage_live_host.py` 358건 통과. 관련 비밀·인벤토리 스위트(`test_sqlmap_characterization`, `test_sqlmap_detection_options`, `test_private_sqlmap_tool`, `test_run_secret_coverage`, `test_api_inventory`, `test_run_api_inventory`, `test_proxy_secret_inventory`, `test_bola_inventory`, `test_oracle_secrets`, `test_har_sanitize`) 950건 통과. 파일별 전체 스위트는 기준 `d102236` 작업 트리와 실패 집합(72건)이 같다. 변경 파일의 `ruff check` 진단은 0건이다. 기존 계약 테스트 `test_p0_9_*` 두 개는 HAR이 없는 경우의 기대를 바꾸고, 게이트웨이 기록이 불완전한 짝 사례로 공백 유지를 계속 확인한다.
+- **미검증·후속:** 실제 공급자 실행과 `14f39847` 재실행은 하지 않았다. 증명 불가 공백이 생기면 실행 전체가 막히는 구조(P0-1 b), lineage가 호스트 상수 열거값을 비밀 검사에 넣는 문제(P0-1 c), `secret_coverage_gap` 이벤트(P0-1 d)는 계약 변경이라 이 수정에 포함하지 않았다. 독립 설계·구현 검토는 아직 없다.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 
