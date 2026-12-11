@@ -1110,3 +1110,65 @@ def test_domain_procedures_render_only_for_active_domain_and_stay_run_fixed(fami
     assert sys1 == sys2
     for name, fragment in all_fragments.items():
         assert (fragment in sys1) is (name == prompt_name), (family, name)
+
+
+
+# --------------------------------------------------------------------------- Iter42 slice 2
+
+
+def _repo_text(relative: str) -> str:
+    from pathlib import Path
+
+    return (Path(__file__).resolve().parents[1] / relative).read_text(encoding="utf-8")
+
+
+def test_iter42_login_and_bola_guidance_use_ensure_not_the_manual_publish():
+    login = load_prompt("planner/login_guidance.md")
+    assert "`action=ensure`" in login and "`published=true`" in login
+    assert "(`action=publish`) when the complete" not in login
+    # The scoped identity GET approval is still requested: ensure spends it.
+    assert "request a scoped GET for the observed `/api/users/me` identity endpoint" in login
+    bola = load_prompt("planner/bola_guidance.md")
+    assert "`action=ensure`" in bola
+    assert "or revalidate it with a fresh identity GET" not in bola
+
+
+def test_iter42_worker_skills_prefer_ensure_and_keep_a_fallback():
+    bola = _repo_text("skills/bola_idor/SKILL.md")
+    assert '`action="ensure"`' in bola and "`published=true`" in bola
+    assert "spend the returned context ID only on one" not in bola
+    assert "If `ensure` is not offered" in bola  # runs without host GET wiring
+    download = _repo_text("skills/file-download-prove/SKILL.md")
+    assert '`action="ensure"`' in download and '`action="acquire"`' in download
+    assert "`ensure`" in _repo_text("skills/xss-prove/SKILL.md")
+
+
+def test_iter42_checker_skills_name_the_baseline_helper_and_its_usable_flag():
+    for skill, remaining in (("skills/sqli-prove/SKILL.md", "`max_requests`"),
+                             ("skills/pentest-oracle/SKILL.md", "`oracle_kind`")):
+        text = _repo_text(skill)
+        assert "`verifier_baseline`" in text and "`usable=true`" in text
+        assert "`next`" in text and remaining in text
+
+
+def test_iter42_baseline_helper_is_on_exactly_the_checker_and_general_profiles():
+    import json
+    from pathlib import Path
+
+    holders = {
+        path.stem
+        for path in (Path(__file__).resolve().parents[1] / "profiles" / "workers").glob("*.json")
+        if "verifier_baseline" in (json.loads(path.read_text()).get("allowed_tools") or [])
+    }
+    assert holders == {"general", "sqli_proof", "pentest_oracle"}
+
+
+def test_iter42_changelog_records_the_prompt_changes_first():
+    changelog = _repo_text("prompts/CHANGELOG.md")
+    first = changelog.index("\n## ")
+    head = changelog[first:changelog.index("\n## ", first + 1)]
+    assert "Iter42 slice 2" in head
+    for name in ("`ensure`", "`verifier_baseline`", "login_guidance.md", "bola_guidance.md",
+                 "skills/bola_idor/SKILL.md", "skills/sqli-prove/SKILL.md",
+                 "skills/pentest-oracle/SKILL.md", "19,850"):
+        assert name in head, name

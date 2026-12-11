@@ -1058,7 +1058,12 @@ def test_b7_legacy_prompts_and_profile_are_byte_identical_to_the_base_commit():
         cwd=ROOT, capture_output=True, text=True, check=True).stdout.split()
     paths += [p for p in tracked if p not in paths]
     assert not any(Path(p).name in (*LINEAGE_FILES, *ITER16_LINEAGE_FILES) for p in tracked)
-    for path in paths:
+    # Iter42 slice 2 rewrote these three on purpose (prompts/CHANGELOG.md 2026-12-12 Iter42
+    # Slice 2: action=ensure guidance, verifier_baseline on pentest_oracle); the rest stay pinned.
+    iter42_slice2 = {"profiles/workers/pentest_oracle.json", "prompts/planner/login_guidance.md",
+                     "prompts/planner/bola_guidance.md"}
+    assert iter42_slice2 <= set(paths)
+    for path in (p for p in paths if p not in iter42_slice2):
         base = subprocess.run(["git", "show", f"{fx.BASE_COMMIT}:{path}"], cwd=ROOT,
                               capture_output=True, check=True).stdout
         assert (ROOT / path).read_bytes() == base, path

@@ -1,11 +1,27 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:45 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-12 (Iter42 slice 2) 계정 문맥 `ensure`와 기준선 도우미 `verifier_baseline`
+
+근거: Orca 작업 `task_3dddcdc7457c`, `docs/engineering/iter42-architecture-rfc.md` 2.2~2.5절과 4절, 검증 기록 `docs/engineering/iter42-account-ensure.md`. 겨냥한 비용은 워커가 `browser_login`→신원 확인 `http_request`→`publish`(5개 필드), 리스 만료 뒤 `acquire`→`revalidate`→신원 확인 GET→`publish`를 모델 호출로 이어 가는 것과, 검사 도구 전에 기준 요청을 기록하고 호출 ID를 옮겨 적는 것이다. 호스트가 이미 같은 규칙으로 검증할 수 있는 절차였다. 스크립트 시험(`tests/test_auth_ensure.py`, `tests/test_verifier_baseline.py`)으로만 확인했고, 실제 제공자 모델이 새 문구를 읽고 `ensure`·`verifier_baseline`을 고르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `auth_context_handoff` 도구(코드) | `action="ensure"` 추가(호스트 GET 배선이 있을 때만 스키마·설명에 나타남). 리스가 유효하면 그대로, 만료됐거나 이 워커의 미게시 로그인이면 호스트가 신원 확인 GET 한 번을 보내고 `publish`와 같은 검증기로 게시한다. 출력 `state`는 `fresh`·`revalidated`·`published`. `account_id`는 그 출처에 로그인한 계정이 정확히 하나일 때만 생략할 수 있다(A3). 설명 끝에 영어 문장 하나를 더했다 | 세 번의 모델 호출을 한 번으로 줄이되, 요청은 워커 자신의 `http_request` GET과 같은 범위·승인·게이트를 통과한다 |
+| `browser_login` 도구(코드) | 배선이 있으면 로그인 성공 뒤 호스트가 그 계정을 `ensure`로 게시하고 결과에 `published`(실패 시 `publish_error`)와 `identity_transaction_id`를 더한다(A2). 설명 끝에 영어 문장 하나 추가 | 로그인과 공유를 한 호출로 끝낸다. 실패해도 로그인은 유효하게 남는다 |
+| `verifier_baseline` 도구(신규, 코드) | 관찰한 GET URL을 그대로 한 번 기록하고 `baseline_call_id`, 상태, `usable`, `parameter_present`, `sqlmap_sqli_scan`·`pentest_oracle`용 `next` 인자를 돌려준다. `account_id`가 있으면 먼저 `ensure`(요청 최대 2건) | 검사 도구가 거부할 기준선(4xx·5xx, 전송 오류)을 스캔 전에 알린다 |
+| `profiles/workers/general.json`, `sqli_proof.json`, `pentest_oracle.json` | `allowed_tools`에 `verifier_baseline` 추가. 플래너 시스템 프롬프트가 커져 `tests/test_intent_lineage_integration.py`의 조립 압축 시험 창을 19,750에서 19,850으로 올렸다(19,800과 19,900은 실패). `tests/test_worker_profiles.py`의 general 도구 수(30→31)와 `tests/test_oracle_profile.py`의 도구 목록도 함께 고쳤다. `tests/test_intent_lineage_w2b.py`의 298520b 바이트 고정에서는 이 변경이 바꾼 세 파일(`pentest_oracle.json`, `login_guidance.md`, `bola_guidance.md`)만 제외하고 나머지 플래너 프롬프트는 계속 고정한다(모두 조정자 승인) | 검사 도구를 가진 프로필과 탐색 프로필이 기준선을 한 번에 기록한다 |
+| `prompts/planner/login_guidance.md` 로그인 워커 항목 | 로그인 뒤 GET·`publish` 5개 필드 절차를 "`browser_login` 결과가 `published=true`면 이미 게시, 아니면 `action=ensure`"로 교체. 이후 워커도 계정별 `ensure` | 플래너가 워커에게 옛 절차를 지시하지 않는다. 신원 확인 GET 승인 요청 문장은 그대로 둔다 |
+| `prompts/planner/bola_guidance.md` 인증 항목 | "acquire, 만료 시 revalidate와 신원 확인 GET"을 "계정별 `action=ensure`"로 교체 | 같은 이유 |
+| `skills/bola_idor/SKILL.md` 1·4단계 | 재사용은 `ensure`, 로그인 뒤 게시는 `published` 확인 후 `ensure`. `ensure`가 없는 실행을 위한 옛 절차 한 문장은 남겼다 | 워커가 세 번 호출하던 절차를 한 번으로 |
+| `skills/file-download-prove/SKILL.md` 1단계, `skills/xss-prove/SKILL.md` 인증 항목 | `ensure` 우선, 없으면 `acquire`(파일 다운로드는 `auth_context_handoff`의 `action="acquire"` 문구 유지) | 같은 이유 |
+| `skills/sqli-prove/SKILL.md` 요청 지정, `skills/pentest-oracle/SKILL.md` 1단계 | `verifier_baseline`이 있으면 그것으로 기준선을 기록하고 `usable=true`일 때 `next` 인자에 남은 선택(`technique`·`max_requests` 또는 `oracle_kind`)만 더한다 | 기준선 기록과 호출 ID 복사를 한 번에 |
 
 ## 2026-12-11 (Iter40, BUG-15) 인증 거부 사유 전달과 파일 다운로드 워커의 계정 문맥 재사용
 
