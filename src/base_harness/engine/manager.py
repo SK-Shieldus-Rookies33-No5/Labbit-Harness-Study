@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -185,6 +186,7 @@ class RunManager:
         background: bool = False,
         documents: Mapping[str, bytes] | None = None,
         engine_setup: Callable[[ExplorationEngine], None] | None = None,
+        after_run: Callable[[EngineRunResult, Path], None] | None = None,
     ) -> RunSnapshot:
         """Register and execute an isolated iterative run synchronously or in the background."""
         if self._read_only:
@@ -258,12 +260,12 @@ class RunManager:
                 raise
             self._runs[effective_run_id] = entry
             if background:
-                entry.future = self._pool.submit(self._execute_run, entry)
+                entry.future = self._pool.submit(self._execute_run, entry, after_run)
 
         if background:
             return copy.deepcopy(entry.snapshot())
 
-        self._execute_run(entry)
+        self._execute_run(entry, after_run)
         return copy.deepcopy(entry.snapshot())
 
     def run(
@@ -891,7 +893,9 @@ class RunManager:
             self._archives[run] = archive.path.resolve()
         return run
 
-    def _execute_run(self, entry: _ManagedRun) -> None:
+    def _execute_run(
+        self, entry: _ManagedRun, after_run: Callable[[EngineRunResult, Path], None] | None,
+    ) -> None:
         try:
             entry.run_dir.mkdir(parents=True, exist_ok=True)
             with entry.lock:
@@ -1146,6 +1150,16 @@ class RunManager:
                             entry.result,
                             status=entry.status,
                             error=entry.error,
+                        )
+            else:
+                # Publication has committed and the run's writers have closed. Keep revisions
+                # and exports behind done_event until the detached reader finishes.
+                if after_run is not None and entry.result is not None:
+                    try:
+                        after_run(entry.result, entry.run_dir)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning(
+                            "Post-run callback failed (%s)", type(exc).__name__
                         )
             finally:
                 entry.done_event.set()

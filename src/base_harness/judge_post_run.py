@@ -1,6 +1,6 @@
 """Run the detached Layer 3 judge once, after a run's archive is published and closed.
 
-Only run-plan calls this, and only when a judge provider was selected explicitly. The judge
+Run-plan and UI jobs call this when a judge provider was selected explicitly. The judge
 reads the closed run.sqlite3 at its published head revision under a digest computed here and
 writes beside the archive, never into it. A judge failure is reported as text; it never
 changes the run's settlement, exit code or archive.
@@ -34,6 +34,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import judge_cli
+from .config import ModelConfig
 from .redaction import sanitize_output_text
 from .run_db import NAME, RunDB, archive_revision_head
 
@@ -360,7 +361,9 @@ def _failure_section(run_id: str, error: str, revision: object, digest: object) 
     )
 
 
-def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> PostRunJudge:
+def run_post_commit_judge(
+    run_dir: Path, run_id: str, provider_file: Path | ModelConfig,
+) -> PostRunJudge:
     """Judge the closed archive in run_dir and publish the result as run_dir/judge.
 
     The staged output is accepted in memory first: the assessment must be bound to this run,
@@ -378,10 +381,15 @@ def run_post_commit_judge(run_dir: Path, run_id: str, provider_file: Path) -> Po
                 raise FileExistsError("judge output path already exists")
             revision, digest = _closed_archive(run_fd, run_dir / NAME, run_id)
             staging = _Staging()
+            model = None
+            if isinstance(provider_file, ModelConfig):
+                model = provider_file
+                provider_file = Path(model.provider_file)
             judge_cli.run(
                 Namespace(
                     run_dir=run_dir,
                     judge_provider_file=Path(provider_file),
+                    judge_model=model,
                     revision=revision,
                     expected_snapshot_sha256=digest,
                     out_dir=staging.path / JUDGE_DIR,

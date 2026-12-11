@@ -73,6 +73,7 @@ from base_harness.config import (
     Approval,
     HarnessConfig,
     LoopLimits,
+    ModelConfig,
     PentestOracleSettings,
     PolicyConfig,
     ToolLimits,
@@ -144,9 +145,12 @@ from base_harness.types import (
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
+    EngineRunResult,
+    EngineStopReason,
     ObjectiveOutcome,
     ObjectiveSpec,
     RunConstraints,
+    RunLifecycleStatus,
     RunSnapshot,
     ScopeSpec,
     objective_exit_code,
@@ -2193,16 +2197,25 @@ def _materialize_markdown_report(
     return target
 
 
-def _attach_post_run_judge(result: ExperimentResult, provider_file: Path) -> ExperimentResult:
-    """Run the opt-in Layer 3 judge on the closed archive and append its section to report.md.
+def should_judge_planner_abort(result: EngineRunResult) -> bool:
+    """An abort in the first planner round has no worker evidence to review."""
+    if result.status is not RunLifecycleStatus.FAILED:
+        return False
+    if result.stop_reason is not EngineStopReason.PLANNER_ABORTED:
+        return False
+    return bool(result.evidence_snapshots or result.state.findings) or any(
+        summary.findings or summary.transaction_ids for summary in result.state.summaries
+    )
 
-    Called only after the manager is shut down. It reads run.sqlite3 and never writes it, and
-    it changes nothing in the result but its reports: a judge failure becomes a report.md note.
-    """
+
+def publish_post_run_judge(
+    run_dir: Path, run_id: str, provider: Path | ModelConfig,
+) -> dict[str, str]:
+    """Publish the detached assessment and append its section to the materialized report."""
     from base_harness.judge_post_run import run_post_commit_judge
 
-    judged = run_post_commit_judge(result.run_dir, result.run_id, provider_file)
-    reports = dict(result.reports)
+    judged = run_post_commit_judge(run_dir, run_id, provider)
+    reports = {}
     if judged.json_path is not None and judged.markdown_path is not None:
         reports["judge_json"] = str(judged.json_path)
         reports["judge_markdown"] = str(judged.markdown_path)
@@ -2210,14 +2223,19 @@ def _attach_post_run_judge(result: ExperimentResult, provider_file: Path) -> Exp
         print(f"run-plan: Layer 3 judge unavailable ({judged.error})", file=sys.stderr)
     try:
         _materialize_markdown_report(
-            result.run_dir, result.run_id, judged.section.encode("utf-8")
+            run_dir, run_id, judged.section.encode("utf-8")
         )
     except (ConfigError, OSError) as exc:
         print(
             f"run-plan: Layer 3 judge section not written to report.md ({type(exc).__name__})",
             file=sys.stderr,
         )
-    return dataclasses.replace(result, reports=reports)
+    return reports
+
+
+def _attach_post_run_judge(result: ExperimentResult, provider_file: Path) -> ExperimentResult:
+    reports = publish_post_run_judge(result.run_dir, result.run_id, provider_file)
+    return dataclasses.replace(result, reports={**result.reports, **reports})
 
 
 def _run_lifecycle(
@@ -2753,7 +2771,9 @@ def run_experiment(
         _release_run_lock(run_lock)
     # Layer 3 is opt-in and post-commit: the archive is closed, and nothing below alters it,
     # the settlement, the outcome or the exit code.
-    if selections.judge[1] is not None:
+    if selections.judge[1] is not None and result is not None and (
+        snapshot.status is RunLifecycleStatus.COMPLETED or should_judge_planner_abort(result)
+    ):
         experiment = _attach_post_run_judge(experiment, selections.judge[1])
     return experiment
 

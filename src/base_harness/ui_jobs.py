@@ -97,9 +97,11 @@ from base_harness.run_plan import (  # noqa: PLC2701
     harness_config_for_selections,
     load_experiment,
     load_experiment_snapshot,
+    publish_post_run_judge,
     require_oracle_profile,
     require_ptai_install,
     resolve_provider_selections,
+    should_judge_planner_abort,
     unknown_worker_profile_ids,
     xss_browser_metadata,
 )
@@ -3582,7 +3584,9 @@ class UiJobService:
             )
 
             run_dir = self._out_dir / run_id
-            run_dir.mkdir(parents=True, exist_ok=False)
+            # Detached publication requires an owner-writable-only directory under any umask.
+            judge_model = base_config.judge_model
+            run_dir.mkdir(mode=0o700 if judge_model else 0o777, parents=True, exist_ok=False)
             record = effective_config(cfg, out_dir=self._out_dir)
             if criteria_approval:
                 record["criteria_approval"] = criteria_approval
@@ -3647,7 +3651,15 @@ class UiJobService:
         try:
             if reservation is not None:
                 reservation.write(attachments)
-            snap = manager.start_run(spec, run_id=run_id, background=True)
+
+            def judge_partial_run(result, directory):
+                if should_judge_planner_abort(result):
+                    publish_post_run_judge(directory, result.run_id, judge_model)
+
+            snap = manager.start_run(
+                spec, run_id=run_id, background=True,
+                **({"after_run": judge_partial_run} if judge_model is not None else {}),
+            )
         except Exception as exc:
             with self._lock:
                 self._managers.pop(run_id, None)

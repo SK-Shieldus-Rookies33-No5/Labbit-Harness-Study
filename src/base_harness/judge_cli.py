@@ -994,7 +994,11 @@ def run(args):
         expected_sha256=expected,
         with_provenance=True,
     )
-    config = load_model_config(args.judge_provider_file, _ProviderSecrets())
+    # UI jobs pin the selected endpoint and its in-memory key at start. The CLI loads its
+    # explicit provider file here, after the archive has been verified.
+    config = getattr(args, "judge_model", None) or load_model_config(
+        args.judge_provider_file, _ProviderSecrets(),
+    )
     projection, secrets = _project(source, config.api_key)
     if "worker_summary" in source.omitted_kinds and not source.contract_run:
         raise JudgeSummaryUnavailable()
