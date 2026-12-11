@@ -195,6 +195,7 @@ def default_tools(
     *,
     auth_store: AuthContextStore | None = None,
     credentials: Mapping[str, str] | None = None,
+    credential_origins: Mapping[str, str | None] | None = None,
     login_credentials: Mapping[str, CredentialReference] | None = None,
     xss_login_credentials: Mapping[str, CredentialReference] | None = None,
     enable_labbit_e2e_login: bool = False,
@@ -376,7 +377,7 @@ def default_tools(
             else []
         ),
         *(
-            [e2e_encrypt_login_password_tool(store, credentials)]
+            [e2e_encrypt_login_password_tool(store, credentials, credential_origins)]
             if enable_labbit_e2e_login and credentials
             else []
         ),

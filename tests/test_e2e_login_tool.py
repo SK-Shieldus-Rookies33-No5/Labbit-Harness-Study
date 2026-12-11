@@ -9,7 +9,8 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from base_harness.app import Harness
-from base_harness.config import HarnessConfig, ToolLimits
+from base_harness.config import HarnessConfig, PolicyConfig, ToolLimits
+from base_harness.tools import builtin
 from base_harness.tools.builtin import default_tools, e2e_encrypt_login_password_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -90,6 +91,110 @@ def test_e2e_login_rejects_untrusted_key_and_unknown_credential():
                         ToolContext("run", "c", frozenset({"key-call"}))).is_error
     record["request"]["url"] = "https://other.example/security/e2e-keys"
     assert spec.handler(args, ToolContext("run", "c", frozenset({"key-call"}))).is_error
+
+
+class OriginKeyStore:
+    """One trusted key response per origin, keyed by the worker's call ID."""
+
+    def __init__(self, records):
+        self.records = records
+
+    def get(self, run_id, call_id):
+        return self.records.get(call_id) if run_id == "run" else None
+
+
+def _record_for(public_key, origin):
+    record = _record(public_key)
+    record["request"]["url"] = origin + "/security/e2e-keys"
+    return record
+
+
+def _origin_pinned_spec(build):
+    """`build(store)` returns the e2e tool for a PIN pinned to bank.example only."""
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    store = OriginKeyStore({
+        "bank-key": _record_for(private_key.public_key(), "https://bank.example"),
+        "other-key": _record_for(private_key.public_key(), "https://other.example"),
+    })
+    return build(store), private_key
+
+
+def _pin_args(origin, key_call_id, credential_id="pin1"):
+    return {
+        "credential_id": credential_id,
+        "key_call_id": key_call_id,
+        "login_url": origin + "/auth/login/password",
+    }
+
+
+def _assert_pin_origin_enforced(spec, private_key):
+    context = ToolContext("run", "encrypt", frozenset({"bank-key", "other-key"}))
+    allowed = spec.handler(_pin_args("https://bank.example", "bank-key"), context)
+    assert not allowed.is_error, allowed.content
+    envelope = json.loads(allowed.content)
+    cek = private_key.decrypt(
+        base64.b64decode(envelope["encryptedKey"]),
+        padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+    )
+    plain = AESGCM(cek).decrypt(
+        base64.b64decode(envelope["iv"]),
+        base64.b64decode(envelope["ciphertext"]) + base64.b64decode(envelope["tag"]),
+        b"auth-key-1|POST /auth/login/password|password",
+    )
+    assert json.loads(plain)["v"] == "4821"
+    # Another in-scope host of the same job, with its own valid same-origin key response:
+    # the origin-pinned PIN is refused at use, and nothing is encrypted for that host.
+    refused = spec.handler(_pin_args("https://other.example", "other-key"), context)
+    assert refused.is_error
+    assert refused.content == "Credential is not bound to this login origin"
+    assert "4821" not in refused.content
+    # A default port and letter case normalize to the pinned origin; another port does not.
+    same = spec.handler(_pin_args("https://BANK.example:443", "bank-key"), context)
+    assert same.is_error and "same-origin E2E key" in same.content  # passed the origin check
+    port = spec.handler(_pin_args("https://bank.example:8443", "bank-key"), context)
+    assert port.content == "Credential is not bound to this login origin"
+    # An unbound PIN (origin None) keeps working on either host.
+    unbound = spec.handler(_pin_args("https://other.example", "other-key", "free"), context)
+    assert not unbound.is_error, unbound.content
+
+
+_PIN_CREDENTIALS = {"pin1": "4821", "free": "9999"}
+_PIN_ORIGINS = {"pin1": "https://bank.example", "free": None}
+
+
+def test_e2e_login_enforces_origin_pinned_pin_at_use():
+    spec, private_key = _origin_pinned_spec(
+        lambda store: e2e_encrypt_login_password_tool(store, _PIN_CREDENTIALS, _PIN_ORIGINS)
+    )
+    _assert_pin_origin_enforced(spec, private_key)
+
+
+def test_harness_passes_credential_origins_to_e2e_login_tool(monkeypatch):
+    # The multi-host job configuration ui_jobs builds: both hosts allowed, the PIN pinned.
+    # Only the key store is substituted; the origins reach the tool through Harness and
+    # default_tools as in a run.
+    holder = {}
+    real = builtin.e2e_encrypt_login_password_tool
+
+    def with_test_store(_store, credentials, credential_origins=None):
+        return real(holder["store"], credentials, credential_origins)
+
+    monkeypatch.setattr(builtin, "e2e_encrypt_login_password_tool", with_test_store)
+    config = HarnessConfig(
+        policy=PolicyConfig(allowed_hosts=("bank.example", "other.example")),
+        credentials=_PIN_CREDENTIALS,
+        credential_origins=_PIN_ORIGINS,
+        enable_labbit_e2e_login=True,
+    )
+
+    def build(store):
+        holder["store"] = store
+        spec = Harness(config)._registry.get("e2e_encrypt_login_password")
+        assert spec is not None
+        return spec
+
+    spec, private_key = _origin_pinned_spec(build)
+    _assert_pin_origin_enforced(spec, private_key)
 
 
 def test_default_tools_register_e2e_only_with_flag_and_credentials():

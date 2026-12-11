@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from base_harness.config import normalize_origin_from_url
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
@@ -28,14 +29,29 @@ def _decode_public_key(value: str) -> rsa.RSAPublicKey:
 
 
 def e2e_encrypt_login_password_tool(
-    store: TransactionStore, credentials: Mapping[str, str]
+    store: TransactionStore,
+    credentials: Mapping[str, str],
+    credential_origins: Mapping[str, str | None] | None = None,
 ) -> ToolSpec:
-    """Encrypt a configured password; the model supplies only its nonsecret credential ID."""
+    """Encrypt a configured password; the model supplies only its nonsecret credential ID.
+
+    `credential_origins` maps a credential ID to its normalized operator origin
+    (`HARNESS_CREDENTIAL_<ID>_ORIGIN`). A credential with an origin is used only for a login
+    URL of exactly that origin, even when another host of the run is in scope; an ID without
+    an origin (None or absent) stays unbound, as before.
+    """
+    origins = dict(credential_origins or {})
 
     def handler(args: dict, context: ToolContext) -> ToolOutput:
         password = credentials.get(args["credential_id"])
         if not password:
             return ToolOutput("Unknown credential ID", is_error=True)
+        bound_origin = origins.get(args["credential_id"])
+        if bound_origin is not None and (
+            normalize_origin_from_url(str(args["login_url"])) != bound_origin
+        ):
+            # Checked at use: the job-start scope filter admits every allowed host.
+            return ToolOutput("Credential is not bound to this login origin", is_error=True)
         login = urlsplit(args["login_url"])
         if (
             login.path != "/auth/login/password"
