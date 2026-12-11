@@ -13,6 +13,7 @@ carries count-only browser diagnostics. A FAIL still needs the unique probe to e
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.request
 from dataclasses import replace
@@ -26,7 +27,12 @@ import pytest
 from base_harness.app import _run_xss_browser_configuration, _xss_http_get_scope_check
 from base_harness.config import PolicyConfig
 from base_harness.tools.builtin.xss.api_spa import (
+    API_LOAD_QUERY_MISMATCH_REASON,
+    API_NON_SCOPE_BLOCK_REASON,
+    API_RELOAD_QUERY_MISMATCH_REASON,
+    API_SCOPE_BLOCK_REASON,
     _api_spa_browser_diagnostics,
+    _api_spa_network_reasons,
     xss_api_spa_plan_tool,
     xss_api_spa_verify_tool,
     xss_spa_inspect_tool,
@@ -51,6 +57,7 @@ ORIGINAL_REASONS = (
     "고유 실행이 버튼 클릭 후 API 응답 뒤에 일어났다는 근거가 없음",
 )
 BLOCKED_API_REASON = "브라우저 범위 정책이 검증 대상 API GET을 차단함"
+assert API_SCOPE_BLOCK_REASON == BLOCKED_API_REASON  # unchanged since 927fe51
 
 
 def _metadata(scope_mode: str, query_rules: list[dict[str, object]] | None = None) -> dict:
@@ -191,7 +198,12 @@ def test_capability_layer_grants_only_its_own_repeat_safe_api_decision() -> None
 # route renders the same keyword as text.
 _PAGE = b"""<!doctype html><html><head><link rel="icon" href="data:,"></head><body>
 <main id="app"></main><script>
-const routes = ['/support/notices', '/support/safe-notices', '/support/paged-notices'];
+// reload-paged adds page=0 only after a reload of the same tab; moved sends a
+// header the server answers with a redirect (scope approves the URL itself).
+const routes = ['/support/notices', '/support/safe-notices', '/support/paged-notices',
+  '/support/reload-paged-notices', '/support/moved-notices'];
+const reloaded = sessionStorage.getItem('seen') === '1';
+sessionStorage.setItem('seen', '1');
 function render(){
   const app = document.getElementById('app');
   const safe = location.hash === '#/support/safe-notices';
@@ -203,9 +215,12 @@ function render(){
   document.getElementById('f').onsubmit = async event => {
     event.preventDefault();
     const keyword = document.querySelector('input').value;
-    const fields = location.hash === '#/support/paged-notices' ? {keyword, page: '0'} : {keyword};
+    const paged = location.hash === '#/support/paged-notices' ||
+      (location.hash === '#/support/reload-paged-notices' && reloaded);
+    const fields = paged ? {keyword, page: '0'} : {keyword};
     const query = new URLSearchParams(fields).toString();
-    const data = await (await fetch('/api/notices/search?' + query)).json();
+    const headers = location.hash === '#/support/moved-notices' ? {'X-Moved': '1'} : {};
+    const data = await (await fetch('/api/notices/search?' + query, {headers})).json();
     const summary = document.getElementById('summary');
     const clean = data.keyword.replace(/<script\\b[^>]*>[\\s\\S]*?<\\/script\\s*>/gi, '');
     if (safe) summary.textContent = clean; else summary.innerHTML = clean;
@@ -222,6 +237,12 @@ class _Handler(BaseHTTPRequestHandler):
             body, media = _PAGE, "text/html; charset=utf-8"
         elif route.path == "/api/notices" and not route.query:
             body, media = b'{"items":[{"id":"n1","title":"notice"}]}', "application/json"
+        elif route.path == "/api/notices/search" and self.headers.get("X-Moved"):
+            self.send_response(302)
+            self.send_header("Location", "/api/notices/search?moved=1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         elif route.path == "/api/notices/search":
             keyword = parse_qs(route.query).get("keyword", [""])[0]
             body = json.dumps({"items": [], "keyword": keyword}).encode()
@@ -373,10 +394,14 @@ def test_pre_fix_bounded_observer_reproduces_the_live_review(notices_site) -> No
         assert not row["result_valid"] and not row["network_complete"]
         assert row["api_blocked_count"] == 2  # click on load and on reload
         assert row["blocked_reason_counts"] == {"query_not_allowed": 2}
+        assert row["api_blocked_reason_counts"] == {"query_not_allowed": 2}
         assert row["blocked_resource_types"] == {"fetch": 2}
-        assert row["blocked_request_paths"] == ["[redacted-path]"]
+        assert "blocked_request_paths" not in row
         assert row["api_get_count"] == 0 and not row["probe_executed"]
-    assert "keyword" not in json.dumps(output["browser_diagnostics"])
+    # A scope refusal is reported as one, and only as one.
+    assert API_NON_SCOPE_BLOCK_REASON not in finding.missing_evidence
+    serialized = json.dumps(output["browser_diagnostics"])
+    assert "keyword" not in serialized and "/api" not in serialized
 
 
 def test_spa_added_query_fields_stay_review_with_a_precise_reason(notices_site) -> None:
@@ -384,38 +409,149 @@ def test_spa_added_query_fields_stay_review_with_a_precise_reason(notices_site) 
     pytest.importorskip("playwright.sync_api")
     finding, output = _verify_chain(notices_site, "/support/paged-notices")
     assert finding.verdict is Verdict.REVIEW, output
-    assert "SPA가 같은 API 경로를 다른 쿼리로 요청함" in finding.missing_evidence
+    assert API_LOAD_QUERY_MISMATCH_REASON in finding.missing_evidence
+    assert API_RELOAD_QUERY_MISMATCH_REASON in finding.missing_evidence
     assert BLOCKED_API_REASON not in finding.missing_evidence
+    assert API_NON_SCOPE_BLOCK_REASON not in finding.missing_evidence
     for row in output["browser_diagnostics"]:
-        assert row["api_get_count"] == 0 and row["api_query_mismatch_count"] == 2
-        assert row["api_blocked_count"] == 0
+        assert row["api_get_count"] == row["api_reload_get_count"] == 0
+        assert row["api_query_mismatch_count"] == row["api_reload_query_mismatch_count"] == 1
+        assert row["api_blocked_count"] == 0 and row["api_blocked_reason_counts"] == {}
         assert row["blocked_reason_counts"] == {"query_not_allowed": 2}
         assert not row["probe_executed"]
 
 
-def test_diagnostics_are_bounded_counts_without_urls_or_values() -> None:
-    result = BrowserObservationResult(
+def test_reload_only_query_mismatch_is_explained_as_reload_only(notices_site) -> None:
+    """The first load matched; only the reload's click sent another query.
+
+    On 927fe51 the mismatch reason was gated on the first load's count and the two
+    phases shared one counter, so this case carried no mismatch explanation.
+    """
+    pytest.importorskip("playwright.sync_api")
+    finding, output = _verify_chain(notices_site, "/support/reload-paged-notices")
+    assert finding.verdict is Verdict.REVIEW, output
+    assert API_RELOAD_QUERY_MISMATCH_REASON in finding.missing_evidence
+    assert API_LOAD_QUERY_MISMATCH_REASON not in finding.missing_evidence
+    assert BLOCKED_API_REASON not in finding.missing_evidence
+    for row in output["browser_diagnostics"]:
+        # The reload's page=0 GET is not the approved URL, so scope aborts it; that
+        # is not counted as a block of the expected API GET.
+        assert row["blocked_reason_counts"] == {"query_not_allowed": 1}
+        assert row["api_blocked_count"] == 0 and row["api_blocked_reason_counts"] == {}
+        assert row["api_get_count"] == 1 and row["api_body_matches"]
+        assert row["api_query_mismatch_count"] == 0
+        assert row["api_reload_get_count"] == 0
+        assert row["api_reload_query_mismatch_count"] == 1
+    probe = output["browser_diagnostics"][1]
+    assert probe["probe_executed"] and probe["execution_after_response"]
+    assert not probe["reproduced_after_reload"]
+
+
+def test_approved_api_get_that_redirects_is_not_called_a_scope_block(notices_site) -> None:
+    """Scope allowed the exact expected URL; the server's redirect aborted it.
+
+    On 927fe51 this abort was counted as a scope block and explained as one.
+    """
+    pytest.importorskip("playwright.sync_api")
+    finding, output = _verify_chain(notices_site, "/support/moved-notices")
+    assert finding.verdict is Verdict.REVIEW, output
+    assert API_NON_SCOPE_BLOCK_REASON in finding.missing_evidence
+    assert BLOCKED_API_REASON not in finding.missing_evidence
+    for row in output["browser_diagnostics"]:
+        assert row["blocked_reason_counts"] == {"browser_get_redirect": 2}
+        assert row["api_blocked_reason_counts"] == {"browser_get_redirect": 2}
+        assert row["api_blocked_count"] == 2
+        assert row["api_get_count"] == 0 and not row["probe_executed"]
+
+
+def _result(**overrides: object) -> BrowserObservationResult:
+    values: dict[str, object] = dict(
         observation_complete=True, render_mode="text", literal_value_visible=False,
         dom_element_created=False, probe_executed=False, reproduced_after_reload=True,
         probe_before_render=None, probe_after_render=None, probe_after_reload=None,
-        requests_seen=7, observation_window_ms=1000, blocked_requests=3,
+        requests_seen=7, observation_window_ms=1000,
+        api_get_count=1, api_reload_get_count=1, api_status=200, api_reload_status=200,
+    )
+    values.update(overrides)
+    return BrowserObservationResult(**values)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("overrides", "expected"), [
+    ({}, []),
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("query_not_allowed", 1),)},
+     [API_SCOPE_BLOCK_REASON]),
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("path_not_allowed", 1),)},
+     [API_SCOPE_BLOCK_REASON]),
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("browser_get_redirect", 1),)},
+     [API_NON_SCOPE_BLOCK_REASON]),
+    ({"api_blocked_count": 1,
+      "api_blocked_reason_counts": (("browser_get_network_error", 1),)},
+     [API_NON_SCOPE_BLOCK_REASON]),
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("request_limit", 1),)},
+     [API_NON_SCOPE_BLOCK_REASON]),
+    ({"api_blocked_count": 2, "api_blocked_reason_counts": (
+        ("browser_get_redirect", 1), ("other_origin", 1),
+    )}, [API_SCOPE_BLOCK_REASON, API_NON_SCOPE_BLOCK_REASON]),
+    # A total without reason codes makes no causal claim either way.
+    ({"api_blocked_count": 3}, []),
+    ({"api_get_count": 0, "api_query_mismatch_count": 1}, [API_LOAD_QUERY_MISMATCH_REASON]),
+    ({"api_reload_get_count": 0, "api_reload_query_mismatch_count": 1},
+     [API_RELOAD_QUERY_MISMATCH_REASON]),
+    ({"api_get_count": 0, "api_query_mismatch_count": 1,
+      "api_reload_get_count": 0, "api_reload_query_mismatch_count": 1},
+     [API_LOAD_QUERY_MISMATCH_REASON, API_RELOAD_QUERY_MISMATCH_REASON]),
+    # Extra same-path GETs beside the one exact match are not the failure.
+    ({"api_query_mismatch_count": 2, "api_reload_query_mismatch_count": 2}, []),
+    # A reload-phase mismatch never explains a first-load count failure.
+    ({"api_get_count": 0, "api_reload_query_mismatch_count": 1}, []),
+])
+def test_network_reasons_follow_the_recorded_codes_and_phases(overrides, expected) -> None:
+    assert _api_spa_network_reasons(_result(**overrides)) == expected
+
+
+def test_diagnostics_are_counts_booleans_and_fixed_codes_without_paths() -> None:
+    result = _result(
+        render_mode="text", blocked_requests=3,
         blocked_request_paths=(
-            "[redacted-path]", "/assets/app.js", "/api/x?token=secret", "/a#frag",
-            "/" + "x" * 200,
+            "/tenant-acme-private/assets/app.js", "[redacted-path]",
+            "/api/x?token=secret", "/a#frag",
         ),
         blocked_reason_counts=(
-            ("query_not_allowed", 2), ("other_origin", 1), ("Bad Key", 9), ("neg", -1),
+            ("query_not_allowed", 2), ("other_origin", 1), ("tenant_acme", 4),
+            ("Bad Key", 9), ("neg", -1),
         ),
-        blocked_resource_types=(("fetch", 2), ("font", 1)),
+        blocked_resource_types=(("fetch", 2), ("font", 1), ("/tenant-acme", 1)),
         api_get_count=0, api_status=0, api_blocked_count=2,
+        api_blocked_reason_counts=(("query_not_allowed", 2),),
         api_query_mismatch_count=True,  # type: ignore[arg-type]
+        api_reload_query_mismatch_count=1,
     )
     row = _api_spa_browser_diagnostics("probe", result, "0" * 64)
+    assert "blocked_request_paths" not in row
     assert row["result_valid"] is False and row["network_complete"] is False
-    assert row["blocked_reason_counts"] == {"query_not_allowed": 2, "other_origin": 1}
+    # Unknown keys are folded, never echoed; negative counts are dropped.
+    assert row["blocked_reason_counts"] == {
+        "query_not_allowed": 2, "other_origin": 1, "unrecognized": 13,
+    }
+    assert row["blocked_resource_types"] == {"fetch": 2, "font": 1, "unrecognized": 1}
     assert row["blocked_external_count"] == 1
-    assert row["blocked_request_paths"] == ["[redacted-path]", "/assets/app.js"]
     assert row["api_blocked_count"] == 2
+    assert row["api_blocked_reason_counts"] == {"query_not_allowed": 2}
     assert row["api_query_mismatch_count"] is None  # bool is not a count
+    assert row["api_reload_query_mismatch_count"] == 1
     assert row["api_body_matches"] is False
-    assert "secret" not in json.dumps(row) and "frag" not in json.dumps(row)
+
+    def leaves(value: object) -> list[object]:
+        if isinstance(value, dict):
+            return [*value.keys(), *(x for v in value.values() for x in leaves(v))]
+        if isinstance(value, list):
+            return [x for v in value for x in leaves(v)]
+        return [value]
+
+    for leaf in leaves(row):
+        assert leaf is None or type(leaf) in {bool, int} or (
+            isinstance(leaf, str) and re.fullmatch(r"[a-z_]{1,40}", leaf)
+        ), leaf
+    serialized = json.dumps(row)
+    for secret in ("tenant", "acme", "/", "secret", "frag", "Bad Key"):
+        assert secret not in serialized, secret

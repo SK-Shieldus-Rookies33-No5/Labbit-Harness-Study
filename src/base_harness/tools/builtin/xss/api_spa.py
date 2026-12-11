@@ -25,6 +25,9 @@ from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionSt
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
 from .browser_runtime import (
+    BROWSER_BLOCK_REASONS,
+    BROWSER_BLOCKED_RESOURCE_TYPES,
+    BROWSER_SCOPE_BLOCK_REASONS,
     REFLECTED_BROWSER_MAX_REQUESTS,
     BrowserObservationRequest,
     BrowserObservationResult,
@@ -236,34 +239,67 @@ def _json_contains_string(body: str, value: str) -> bool:
     return False
 
 
-_DIAGNOSTIC_KEY = re.compile(r"[a-z_]{1,40}\Z")
-_DIAGNOSTIC_PATH = re.compile(r"[A-Za-z0-9._~/\[\]-]{1,160}\Z")
+# Reported when the expected API GET was aborted. The scope reason is used only
+# when a scope gate refused that exact fetch/xhr GET; a GET that scope approved
+# but whose own fetch then redirected, failed or hit a request limit gets the
+# second reason, so the explanation matches the recorded reason codes.
+API_SCOPE_BLOCK_REASON = "브라우저 범위 정책이 검증 대상 API GET을 차단함"
+API_NON_SCOPE_BLOCK_REASON = (
+    "검증 대상 API GET이 범위 정책이 아닌 사유(요청 한도·리디렉션·네트워크 오류)로 중단됨"
+)
+# Same-path GETs with another query, per phase: the first load's click and the
+# reload's click are separate evidence and are explained separately.
+API_LOAD_QUERY_MISMATCH_REASON = "첫 로드 클릭 후 SPA가 같은 API 경로를 다른 쿼리로 요청함"
+API_RELOAD_QUERY_MISMATCH_REASON = "재조회 클릭 후 SPA가 같은 API 경로를 다른 쿼리로 요청함"
 
 
 def _diagnostic_count(value: object) -> int | None:
     return value if type(value) is int and 0 <= value <= 1_000_000 else None
 
 
-def _diagnostic_counts(items: object) -> dict[str, int]:
+def _diagnostic_counts(items: object, allowed: frozenset[str]) -> dict[str, int]:
+    """Counts keyed only by fixed codes; anything else folds into `unrecognized`."""
     if not isinstance(items, tuple):
         return {}
     counts: dict[str, int] = {}
-    for item in items[:16]:
-        if (
-            isinstance(item, tuple) and len(item) == 2
-            and isinstance(item[0], str) and _DIAGNOSTIC_KEY.fullmatch(item[0])
-            and _diagnostic_count(item[1]) is not None
-        ):
-            counts[item[0]] = item[1]
+    for item in items[:32]:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        count = _diagnostic_count(item[1])
+        if count is None:
+            continue
+        key = item[0] if isinstance(item[0], str) and item[0] in allowed else "unrecognized"
+        counts[key] = counts.get(key, 0) + count
     return counts
+
+
+def _api_spa_network_reasons(result: BrowserObservationResult) -> list[str]:
+    """Explain an incomplete API GET from the runtime's own reason codes and phases."""
+    reasons: list[str] = []
+    blocked = _diagnostic_counts(result.api_blocked_reason_counts, BROWSER_BLOCK_REASONS)
+    if any(blocked.get(code) for code in BROWSER_SCOPE_BLOCK_REASONS):
+        reasons.append(API_SCOPE_BLOCK_REASON)
+    if any(count for code, count in blocked.items() if code not in BROWSER_SCOPE_BLOCK_REASONS):
+        reasons.append(API_NON_SCOPE_BLOCK_REASON)
+    if result.api_get_count != 1 and _diagnostic_count(result.api_query_mismatch_count):
+        reasons.append(API_LOAD_QUERY_MISMATCH_REASON)
+    if (
+        result.api_reload_get_count != 1
+        and _diagnostic_count(result.api_reload_query_mismatch_count)
+    ):
+        reasons.append(API_RELOAD_QUERY_MISMATCH_REASON)
+    return reasons
 
 
 def _api_spa_browser_diagnostics(
     label: str, result: BrowserObservationResult, expected_digest: str,
 ) -> dict[str, Any]:
-    """Bounded counts and booleans that explain a REVIEW without URLs, values or bodies."""
-    reasons = _diagnostic_counts(result.blocked_reason_counts)
-    paths = result.blocked_request_paths if isinstance(result.blocked_request_paths, tuple) else ()
+    """Counts, booleans and fixed reason codes only.
+
+    No URL, request path, query, value or body is serialized: even a sanitized
+    static path can name a private tenant or deployment.
+    """
+    reasons = _diagnostic_counts(result.blocked_reason_counts, BROWSER_BLOCK_REASONS)
     blocked = _diagnostic_count(result.blocked_requests)
     return {
         "observation": label,
@@ -274,12 +310,9 @@ def _api_spa_browser_diagnostics(
         "max_requests": REFLECTED_BROWSER_MAX_REQUESTS,
         "blocked_requests": blocked,
         "blocked_reason_counts": reasons,
-        "blocked_resource_types": _diagnostic_counts(result.blocked_resource_types),
-        "blocked_request_paths": [
-            path for path in paths[:12]
-            if isinstance(path, str) and _DIAGNOSTIC_PATH.fullmatch(path)
-            and mask_text(path) == path
-        ],
+        "blocked_resource_types": _diagnostic_counts(
+            result.blocked_resource_types, BROWSER_BLOCKED_RESOURCE_TYPES,
+        ),
         "blocked_external_count": reasons.get("other_origin", 0),
         "api_get_count": _diagnostic_count(result.api_get_count),
         "api_reload_get_count": _diagnostic_count(result.api_reload_get_count),
@@ -288,7 +321,13 @@ def _api_spa_browser_diagnostics(
         "api_body_matches": result.api_body_sha256 == expected_digest,
         "api_reload_body_matches": result.api_reload_body_sha256 == expected_digest,
         "api_blocked_count": _diagnostic_count(result.api_blocked_count),
+        "api_blocked_reason_counts": _diagnostic_counts(
+            result.api_blocked_reason_counts, BROWSER_BLOCK_REASONS,
+        ),
         "api_query_mismatch_count": _diagnostic_count(result.api_query_mismatch_count),
+        "api_reload_query_mismatch_count": _diagnostic_count(
+            result.api_reload_query_mismatch_count
+        ),
         "probe_executed": result.probe_executed is True,
         "dom_element_created": result.dom_element_created is True,
         "reproduced_after_reload": result.reproduced_after_reload is True,
@@ -937,13 +976,7 @@ def xss_api_spa_verify_tool(
                 diagnostics.append(
                     _api_spa_browser_diagnostics(label, result, expected_digest)
                 )
-                if _diagnostic_count(result.api_blocked_count):
-                    reasons.append("브라우저 범위 정책이 검증 대상 API GET을 차단함")
-                if (
-                    result.api_get_count != 1
-                    and _diagnostic_count(result.api_query_mismatch_count)
-                ):
-                    reasons.append("SPA가 같은 API 경로를 다른 쿼리로 요청함")
+                reasons.extend(_api_spa_network_reasons(result))
                 if (
                     result.api_get_count != 1 or result.api_reload_get_count != 1
                     or not 200 <= result.api_status < 300
