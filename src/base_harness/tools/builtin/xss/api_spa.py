@@ -25,6 +25,9 @@ from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionSt
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
 
 from .browser_runtime import (
+    BROWSER_BLOCK_REASONS,
+    BROWSER_BLOCKED_RESOURCE_TYPES,
+    BROWSER_SCOPE_BLOCK_REASONS,
     REFLECTED_BROWSER_MAX_REQUESTS,
     BrowserObservationRequest,
     BrowserObservationResult,
@@ -234,6 +237,114 @@ def _json_contains_string(body: str, value: str) -> bool:
         elif isinstance(item, list):
             pending.extend((child, depth + 1) for child in item)
     return False
+
+
+# Reported when the expected API GET was aborted. The scope reason is used only
+# when a scope gate refused that exact fetch/xhr GET; a GET that scope approved
+# but whose own fetch then redirected, failed or hit a request limit gets the
+# second reason, so the explanation matches the recorded reason codes. A code
+# outside BROWSER_BLOCK_REASONS (folded to `unrecognized`) supports neither
+# claim and gets the third reason.
+API_SCOPE_BLOCK_REASON = "브라우저 범위 정책이 검증 대상 API GET을 차단함"
+API_NON_SCOPE_BLOCK_REASON = (
+    "검증 대상 API GET이 범위 정책이 아닌 사유(요청 한도·리디렉션·네트워크 오류)로 중단됨"
+)
+API_UNRECOGNIZED_BLOCK_REASON = "검증 대상 API GET이 알 수 없는 사유 코드로 중단됨"
+_API_KNOWN_NON_SCOPE_BLOCK_REASONS = BROWSER_BLOCK_REASONS - BROWSER_SCOPE_BLOCK_REASONS
+# Same-path GETs with another query, per phase: the first load's click and the
+# reload's click are separate evidence and are explained separately.
+API_LOAD_QUERY_MISMATCH_REASON = "첫 로드 클릭 후 SPA가 같은 API 경로를 다른 쿼리로 요청함"
+API_RELOAD_QUERY_MISMATCH_REASON = "재조회 클릭 후 SPA가 같은 API 경로를 다른 쿼리로 요청함"
+
+
+def _diagnostic_count(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= 1_000_000 else None
+
+
+def _diagnostic_counts(items: object, allowed: frozenset[str]) -> dict[str, int]:
+    """Counts keyed only by fixed codes; anything else folds into `unrecognized`."""
+    if not isinstance(items, tuple):
+        return {}
+    counts: dict[str, int] = {}
+    for item in items[:32]:
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        count = _diagnostic_count(item[1])
+        if count is None:
+            continue
+        key = item[0] if isinstance(item[0], str) and item[0] in allowed else "unrecognized"
+        counts[key] = counts.get(key, 0) + count
+    return counts
+
+
+def _api_spa_network_reasons(result: BrowserObservationResult) -> list[str]:
+    """Explain an incomplete API GET from the runtime's own reason codes and phases."""
+    reasons: list[str] = []
+    blocked = _diagnostic_counts(result.api_blocked_reason_counts, BROWSER_BLOCK_REASONS)
+    if any(blocked.get(code) for code in BROWSER_SCOPE_BLOCK_REASONS):
+        reasons.append(API_SCOPE_BLOCK_REASON)
+    if any(blocked.get(code) for code in _API_KNOWN_NON_SCOPE_BLOCK_REASONS):
+        reasons.append(API_NON_SCOPE_BLOCK_REASON)
+    if blocked.get("unrecognized"):
+        reasons.append(API_UNRECOGNIZED_BLOCK_REASON)
+    if result.api_get_count != 1 and _diagnostic_count(result.api_query_mismatch_count):
+        reasons.append(API_LOAD_QUERY_MISMATCH_REASON)
+    if (
+        result.api_reload_get_count != 1
+        and _diagnostic_count(result.api_reload_query_mismatch_count)
+    ):
+        reasons.append(API_RELOAD_QUERY_MISMATCH_REASON)
+    return reasons
+
+
+def _api_spa_browser_diagnostics(
+    label: str, result: BrowserObservationResult, expected_digest: str,
+) -> dict[str, Any]:
+    """Counts, booleans and fixed reason codes only.
+
+    No URL, request path, query, value or body is serialized: even a sanitized
+    static path can name a private tenant or deployment.
+    """
+    reasons = _diagnostic_counts(result.blocked_reason_counts, BROWSER_BLOCK_REASONS)
+    blocked = _diagnostic_count(result.blocked_requests)
+    return {
+        "observation": label,
+        "result_valid": _result_valid(result, REFLECTED_BROWSER_MAX_REQUESTS),
+        "observation_complete": result.observation_complete is True,
+        "network_complete": blocked == 0,
+        "requests_seen": _diagnostic_count(result.requests_seen),
+        "max_requests": REFLECTED_BROWSER_MAX_REQUESTS,
+        "blocked_requests": blocked,
+        "blocked_reason_counts": reasons,
+        "blocked_resource_types": _diagnostic_counts(
+            result.blocked_resource_types, BROWSER_BLOCKED_RESOURCE_TYPES,
+        ),
+        "blocked_external_count": reasons.get("other_origin", 0),
+        "api_get_count": _diagnostic_count(result.api_get_count),
+        "api_reload_get_count": _diagnostic_count(result.api_reload_get_count),
+        "api_status": _diagnostic_count(result.api_status),
+        "api_reload_status": _diagnostic_count(result.api_reload_status),
+        "api_body_matches": result.api_body_sha256 == expected_digest,
+        "api_reload_body_matches": result.api_reload_body_sha256 == expected_digest,
+        "api_blocked_count": _diagnostic_count(result.api_blocked_count),
+        "api_blocked_reason_counts": _diagnostic_counts(
+            result.api_blocked_reason_counts, BROWSER_BLOCK_REASONS,
+        ),
+        "api_query_mismatch_count": _diagnostic_count(result.api_query_mismatch_count),
+        "api_reload_query_mismatch_count": _diagnostic_count(
+            result.api_reload_query_mismatch_count
+        ),
+        "probe_executed": result.probe_executed is True,
+        "dom_element_created": result.dom_element_created is True,
+        "reproduced_after_reload": result.reproduced_after_reload is True,
+        "execution_before_click": result.api_execution_before_click is True,
+        "reload_execution_before_click": result.api_reload_execution_before_click is True,
+        "execution_after_response": result.api_execution_after_response is True,
+        "reload_execution_after_response": (
+            result.api_reload_execution_after_response is True
+        ),
+        "observation_window_ms": _diagnostic_count(result.observation_window_ms),
+    }
 
 
 def xss_api_spa_plan_tool(
@@ -855,18 +966,23 @@ def xss_api_spa_verify_tool(
 
         observed_at = datetime.now(UTC)
         reasons: list[str] = []
+        diagnostics: list[dict[str, Any]] = []
         if error_kind or len(results) != 2:
             reasons.append("브라우저 관찰이 완료되지 않음")
         if observed_at <= probe_at:
             reasons.append("브라우저 관찰 시각이 API 프로브보다 이르거나 같음")
         if len(results) == 2 and not error_kind:
             control, effect = results
-            for result, expected_body in zip(
-                results, (baseline_body, probe_body), strict=True
+            for label, result, expected_body in zip(
+                ("baseline", "probe"), results, (baseline_body, probe_body), strict=True
             ):
                 if not _result_valid(result, REFLECTED_BROWSER_MAX_REQUESTS):
                     reasons.append("브라우저 관찰 또는 네트워크 범위가 불완전함")
                 expected_digest = hashlib.sha256(expected_body.encode("utf-8")).hexdigest()
+                diagnostics.append(
+                    _api_spa_browser_diagnostics(label, result, expected_digest)
+                )
+                reasons.extend(_api_spa_network_reasons(result))
                 if (
                     result.api_get_count != 1 or result.api_reload_get_count != 1
                     or not 200 <= result.api_status < 300
@@ -969,6 +1085,7 @@ def xss_api_spa_verify_tool(
             **asdict(finding), "observation_call_id": context.call_id,
             "display_url": display_url,
             "browser_error_type": error_kind,
+            "browser_diagnostics": diagnostics,
         }, ensure_ascii=False), findings=(finding,))
 
     return ToolSpec(

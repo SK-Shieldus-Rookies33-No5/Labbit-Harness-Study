@@ -119,6 +119,11 @@ class BrowserObservationRequest:
     interaction_input_signature: str = ""
     interaction_button_signature: str = ""
     expected_api_url: str = ""
+    # The exact expected_api_url, re-approved by the run-local capability layer
+    # with the same repeat-safe GET check that gates http_request. It lifts only
+    # the query-name restriction for that one fetch/xhr GET; host and path scope
+    # still apply. Never a model argument; the bounded observer always resets it.
+    approved_api_get_url: str = ""
     # Program-owned administrator interactions for linked customer writes.
     admin_action: str = ""
     admin_action_selector: str = ""
@@ -212,6 +217,17 @@ class BrowserObservationResult:
     api_reload_execution_before_click: bool = False
     api_execution_after_response: bool = False
     api_reload_execution_after_response: bool = False
+    # Count-only API/SPA diagnostics, never URLs. api_blocked_count counts aborts
+    # of the expected API GET itself (fetch/xhr GET to exactly expected_api_url);
+    # api_blocked_reason_counts says which fixed reason code aborted it, so a scope
+    # block is distinguishable from an approved request that later failed on its
+    # redirect, network or budget check. The query mismatch counts are same-path
+    # GETs after the click whose query differs from the expected URL, split by the
+    # first load and the reload.
+    api_blocked_count: int = 0
+    api_query_mismatch_count: int = 0
+    api_reload_query_mismatch_count: int = 0
+    api_blocked_reason_counts: tuple[tuple[str, int], ...] = ()
     admin_action: str = ""
     admin_action_completed: bool = False
     admin_probe_before_action: bool | None = None
@@ -874,6 +890,57 @@ def _approved_query_request(request: BrowserObservationRequest, target: str) -> 
     return True
 
 
+# Fixed reason codes the observer records for a blocked browser request. Scope
+# reasons come from _browser_block_reason; the others are limits or failures after
+# a scope decision (an approved GET whose own fetch redirected or failed).
+BROWSER_SCOPE_BLOCK_REASONS = frozenset({
+    "other_origin", "path_not_allowed", "query_not_allowed", "invalid_url",
+    "non_read_method",
+})
+BROWSER_BLOCK_REASONS = BROWSER_SCOPE_BLOCK_REASONS | frozenset({
+    "request_limit", "network_budget_exhausted", "local_signer_limit",
+    "post_replay_limit", "local_input_network", "local_login_reveal_network",
+    "browser_get_redirect", "browser_get_network_error", "websocket",
+})
+BROWSER_BLOCKED_RESOURCE_TYPES = frozenset({
+    "document", "stylesheet", "script", "image", "font", "xhr", "fetch", "media",
+    "other", "manifest", "websocket",
+})
+
+
+def _api_query_mismatch_request(
+    expected_api_url: str, url: str, method: str, resource_type: str,
+) -> bool:
+    """A fetch/xhr GET to the expected API's scheme, host and path with another query.
+
+    Same request filter as the api_blocked_reason_counts recorder: an image,
+    script, stylesheet or navigation GET to the same path is not the SPA's API
+    request, so it never explains a missing API GET.
+    """
+    if method != "GET" or resource_type not in {"fetch", "xhr"} or url == expected_api_url:
+        return False
+    try:
+        parts, expected = urlsplit(url), urlsplit(expected_api_url)
+    except ValueError:
+        return False
+    return (parts.scheme, parts.netloc, parts.path) == (
+        expected.scheme, expected.netloc, expected.path,
+    )
+
+
+def _approved_api_get_request(
+    request: BrowserObservationRequest, target: str, method: str, resource_type: str,
+) -> bool:
+    """Accept only the one capability-approved API GET of an API/SPA interaction."""
+    return (
+        request.interaction_input_index is not None
+        and bool(request.approved_api_get_url)
+        and target == request.approved_api_get_url == request.expected_api_url
+        and method == "GET"
+        and resource_type in {"fetch", "xhr"}
+    )
+
+
 def _browser_block_reason(
     request: BrowserObservationRequest,
     target: str,
@@ -913,6 +980,7 @@ def _browser_block_reason(
                 (parts.query or parts.fragment)
                 and not _versioned_font_request_allowed(request, target, method, resource_type)
                 and not (not parts.fragment and _approved_query_request(request, target))
+                and not _approved_api_get_request(request, target, method, resource_type)
             ):
                 return "query_not_allowed"
         if request.policy.url_scope_error("url", target) is not None:
@@ -1263,6 +1331,10 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         or not request.expected_api_url
         or _origin(request.expected_api_url) != _origin(request.display_url)
         or urlsplit(request.expected_api_url).fragment
+        or (
+            request.approved_api_get_url
+            and request.approved_api_get_url != request.expected_api_url
+        )
     ):
         raise ValueError("API display interaction needs one observed read-only control pair")
     if not interactive and (
@@ -1270,6 +1342,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
         or request.interaction_input_signature
         or request.interaction_button_signature
         or request.expected_api_url
+        or request.approved_api_get_url
     ):
         raise ValueError("API display interaction is incomplete")
     post_body = _post_navigation_payload(request)
@@ -1346,6 +1419,22 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             "firstValue=value;}});}"
         )
     counts = {"seen": 0, "blocked": 0}
+    api_blocked_reasons: dict[str, int] = {}
+    # Same-path, different-query GETs after the click: [first load, reload].
+    api_query_mismatches = [0, 0]
+    api_phase = {"reload": 0}
+
+    def record_api_block(target: str, method: str, resource_type: str, reason: str) -> None:
+        # Only the natural API GET itself is the verifier's evidence. A navigation,
+        # script or non-GET request to the same URL is a different request.
+        if (
+            interactive
+            and target == request.expected_api_url
+            and method.upper() == "GET"
+            and resource_type in {"fetch", "xhr"}
+        ):
+            api_blocked_reasons[reason] = api_blocked_reasons.get(reason, 0) + 1
+
     local_change_window = {"active": False}
     local_reveal_window = {"active": False}
     local_status = {"sent": 0, "pending": 0, "error": ""}
@@ -1492,6 +1581,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                 if reason is not None:
                     counts["blocked"] += 1
                     blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1
+                    record_api_block(target, method, resource_type, reason)
                     resource_type = route.request.resource_type
                     if resource_type not in {
                         "document", "stylesheet", "script", "image", "font",
@@ -1632,6 +1722,9 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                         if reason is not None:
                             counts["blocked"] += 1
                             blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1
+                            # Scope approved this GET; its own fetch redirected or
+                            # failed. Record that reason, not a scope block.
+                            record_api_block(target, method, resource_type, reason)
                             kind = resource_type if resource_type in {
                                 "document", "stylesheet", "script", "image", "font",
                                 "xhr", "fetch", "media", "other", "manifest",
@@ -1665,13 +1758,21 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             capture_api = {"active": False}
             preinteraction_api = {"count": 0}
             if interactive:
+
                 def collect_api_request(browser_request: Any) -> None:
-                    if (
-                        not capture_api["active"]
-                        and browser_request.url == request.expected_api_url
-                        and browser_request.method == "GET"
+                    if browser_request.method != "GET":
+                        return
+                    if browser_request.url == request.expected_api_url:
+                        if not capture_api["active"]:
+                            preinteraction_api["count"] += 1
+                        return
+                    if capture_api["active"] and _api_query_mismatch_request(
+                        request.expected_api_url, browser_request.url,
+                        browser_request.method, browser_request.resource_type,
                     ):
-                        preinteraction_api["count"] += 1
+                        # Count only: an SPA that adds, reorders or re-encodes
+                        # query fields never matches the exact expected URL.
+                        api_query_mismatches[api_phase["reload"]] += 1
 
                 def collect_api_response(response: Any) -> None:
                     if (
@@ -1693,6 +1794,7 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                 admin_action_completed = False
                 admin_probe_before_action: bool | None = None
                 preinteraction_api["count"] = 0
+                api_phase["reload"] = 1 if reload else 0
                 if post_body is not None:
                     if reload:
                         raise RuntimeError("browser POST replay cannot be reloaded")
@@ -2081,6 +2183,10 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             api_execution_boundaries[1][1]
             if len(api_execution_boundaries) > 1 else False
         ),
+        api_blocked_count=sum(api_blocked_reasons.values()),
+        api_query_mismatch_count=api_query_mismatches[0],
+        api_reload_query_mismatch_count=api_query_mismatches[1],
+        api_blocked_reason_counts=tuple(sorted(api_blocked_reasons.items())),
     )
 
 
