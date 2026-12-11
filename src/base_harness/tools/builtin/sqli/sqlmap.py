@@ -36,6 +36,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
 from base_harness.redaction import binds_recorded_context, harvest_record_secrets, is_sensitive_name
+from base_harness.supersession import verifier_subject
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.refusal import (
     INPUT_REJECTION_STATUSES,
@@ -2858,6 +2859,14 @@ def _finding(
 ) -> Finding:
     evidence = _evidence(result.techniques, records, arguments["technique"])
     secrets = list(dict.fromkeys(_sensitive_values(arguments) + list(secrets or ())))
+    # Iter42 supersession subject: the scanned route and the one named parameter (a path
+    # segment scan names none, so it is no parameter-level subject); authenticated only when
+    # the host injected an auth context.
+    subject = verifier_subject(
+        _masked_url(arguments["url"], secrets),
+        [arguments["parameter"]] if isinstance(arguments.get("parameter"), str) else None,
+        authenticated="auth_context_id" in arguments,
+    )
     scope = (
         f"sqlmap {result.version}; technique={arguments['technique']}; "
         f"level={arguments.get('level', 1)}; risk={arguments.get('risk', 1)}; "
@@ -2899,6 +2908,7 @@ def _finding(
             ),
             missing_evidence=missing,
             next_checks=next_checks,
+            collection={"subject": subject} if subject is not None else None,
         )
 
     if result.budget_exceeded:

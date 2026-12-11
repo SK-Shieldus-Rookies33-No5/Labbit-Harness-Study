@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from base_harness.redaction import (
     public_record_digest,
     public_transaction,
 )
+from base_harness.supersession import verifier_subject
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
@@ -50,6 +52,17 @@ from .verdict import XssObservationStore, bind_xss_scan_finding
 def _redacted(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _xss_subject(probe: Record, arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Iter42 supersession stamp of a reflected or DOM verdict: the probe's route and the one
+    input the call named; authenticated only when the probe carried a host auth context."""
+    parameter = arguments.get("parameter")
+    return verifier_subject(
+        _redacted(probe["request"]["url"]),
+        [parameter] if isinstance(parameter, str) else None,
+        authenticated=bool(probe["request"].get("auth_context_id")),
+    )
 
 
 def _blocked_browser_result(result: BrowserObservationResult, probe_id: str) -> ToolOutput:
@@ -1291,6 +1304,7 @@ def _verify_post_reflected(
     finding = bind_xss_scan_finding(
         finding, context, variant="reflected",
         observed_targets=[_redacted(probe["request"]["url"])],
+        subject=_xss_subject(probe, arguments),
     )
     return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
@@ -1453,6 +1467,7 @@ def _xss_verify_tool(
             context,
             variant=mode,
             observed_targets=[_redacted(probe["request"]["url"])],
+            subject=_xss_subject(probe, arguments),
         )
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 

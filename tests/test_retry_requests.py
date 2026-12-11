@@ -70,6 +70,7 @@ from base_harness.types import (
     RetryRequestFinding,
     RunConstraints,
     StopReason,
+    SupersessionLink,
     ToolCall,
     ToolContext,
     ToolSpec,
@@ -1574,3 +1575,130 @@ def test_the_retry_filter_drops_every_dependent_of_a_refused_retry_and_its_reque
     assert rr.retry_skip_detail(RetryRejection.DEPENDENCY_REFUSED) == (
         "retry_of:retry_dependency_refused")
     assert RetryRejection.DEPENDENCY_REFUSED in rr.RETRY_REJECTION_HINTS
+
+
+
+# =========================================================================== Iter42 supersession
+# RFC §1.5 "Retry ledger": a request whose source finding a later host-settled result superseded
+# becomes RESOLVED; charging, caps and settled keys are those of the same run without it.
+
+
+def _superseded_twins():
+    """a1 and b1 each ask on their own key; c1 then reports on a1's key without deciding it,
+    so a1 is charged a repeat. Returns (plain ledger, ledger with a1's request superseded)."""
+    b1 = _task("b1", target=URL + "?b=1")
+    c1 = _task("c1", instructions="look again")
+    decisions = [_decision(1, A, b1), _decision(2, c1)]
+    summaries = [
+        A_ASKS_BUDGET,
+        _summary("b1", 1, _finding(reason="budget_exhausted", target=URL + "?b=1")),
+        _summary("c1", 2, _finding(Verdict.REVIEW)),
+    ]
+    plain = _ledger(decisions, summaries, per_reason=2)
+    superseded = build_retry_ledger(
+        decisions, summaries, max_per_reason=2, max_per_target=3, superseded={("a1", 0)})
+    return plain, superseded
+
+
+def test_a_superseded_source_is_resolved_and_nothing_else_changes():
+    plain, superseded = _superseded_twins()
+    states = lambda ledger: {  # noqa: E731
+        item.request.source_intent_id: item.state for item in ledger.entries}
+    assert states(plain) == {"a1": RetryState.ACTIVE, "b1": RetryState.ACTIVE}
+    # The non-superseded twin stays open: an always-resolve implementation fails here.
+    assert states(superseded) == {"a1": RetryState.RESOLVED, "b1": RetryState.ACTIVE}
+    # c1's repeat is still charged to a1's key, and the caps and fences are unchanged.
+    a1 = superseded.entry("a1")
+    assert (a1.reason_left, a1.target_left) == (1, 2) == (
+        plain.entry("a1").reason_left, plain.entry("a1").target_left)
+    assert superseded.settled_keys == plain.settled_keys == frozenset()
+    assert superseded.work_sources == plain.work_sources
+    assert [row["source_intent_id"] for row in retry_request_rows(superseded)] == ["b1"]
+
+
+def test_superseding_another_finding_of_the_source_intent_leaves_the_request_open():
+    summary = _summary("a1", 1, _finding(Verdict.REVIEW),
+                       _finding(reason="budget_exhausted", hint={"min_tool_calls": 40}))
+    ledger = build_retry_ledger([_decision(1, A)], [summary], max_per_reason=1,
+                                max_per_target=3, superseded={("a1", 0)})
+    assert [item.state for item in ledger.entries] == [RetryState.ACTIVE]
+    asked = build_retry_ledger([_decision(1, A)], [summary], max_per_reason=1,
+                               max_per_target=3, superseded={("a1", 1)})
+    assert [item.state for item in asked.entries] == [RetryState.RESOLVED]
+
+
+def test_a_retried_request_stays_retried_when_its_source_is_superseded():
+    retry = _task("a2", retry_of="a1", max_tool_calls=40)
+    summaries = [A_ASKS_BUDGET, _summary("a2", 2, _finding(Verdict.REVIEW))]
+    ledger = build_retry_ledger([_decision(1, A), _decision(2, retry)], summaries,
+                                max_per_reason=1, max_per_target=3, superseded={("a1", 0)})
+    assert [(item.state, item.retried_by) for item in ledger.entries] == [
+        (RetryState.RETRIED, "a2")]
+
+
+def test_superseded_sources_maps_flat_positions_and_fails_closed_on_misalignment():
+    summaries = [
+        _summary("a1", 1, _finding(), _finding()),
+        _summary("b1", 1),
+        _summary("c1", 2, _finding()),
+    ]
+    assert rr.superseded_sources(summaries, 3, (1, 2)) == frozenset({("a1", 1), ("c1", 0)})
+    assert rr.superseded_sources(summaries, 3, ()) == frozenset()
+    # A flat list that is not the summaries' findings in order cannot be attributed.
+    assert rr.superseded_sources(summaries, 4, (1,)) == frozenset()
+
+
+def test_planner_retry_ledger_reads_the_state_superseded_positions():
+    from base_harness.types import ExplorationState, ObjectiveSpec
+
+    state = ExplorationState(
+        run_id="run", decisions=(_decision(1, A),), summaries=(A_ASKS_BUDGET,),
+        findings=A_ASKS_BUDGET.findings,
+    )
+    spec = ObjectiveSpec("x")
+    assert [e.state for e in iterative.retry_ledger(spec, state).entries] == [RetryState.ACTIVE]
+    closed = replace(state, superseded_finding_indexes=(0,))
+    assert [e.state for e in iterative.retry_ledger(spec, closed).entries] == [
+        RetryState.RESOLVED]
+
+
+def _superseding(monkeypatch):
+    """Make the run's supersession link a1's REVIEW to b1's row (the rules themselves are
+    covered in test_supersession.py); everything after the link is the real engine path."""
+    from base_harness.engine import run_state
+
+    def links(rows, tasks):
+        a1 = [row.vulnerability_id for row in rows if row.intent_id == "a1"]
+        b1 = [row.vulnerability_id for row in rows if row.intent_id == "b1"]
+        return (SupersessionLink(a1[0], b1[0], "settled", "host_subject"),) if a1 and b1 else ()
+
+    monkeypatch.setattr(run_state, "links_for_records", links)
+
+
+def _superseded_run(**engine: Any):
+    worker = ScriptWorker({"a1": Outcome(findings=(ASK,)), "b1": Outcome(findings=(DECIDED,))})
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x"), _intent("b1", target=TARGET + "/api/y")],
+        2: [_intent("z2")],
+    }
+    return _engine_run(rounds, worker, assurance=True, **NO_FLOOR, **engine)
+
+
+def test_engine_a_superseded_source_leaves_open_requests_and_planner_findings(monkeypatch):
+    open_run = _superseded_run()
+    payload = open_run.payload(2)
+    assert [row["source_intent_id"] for row in payload["lineage_unresolved"]["retry_requests"]
+            ] == ["a1"]
+    assert "findings_superseded_count" not in payload
+    assert [row["title"] for row in payload["findings"]] == [ASK.title, DECIDED.title]
+
+    _superseding(monkeypatch)
+    run = _superseded_run()
+    payload = run.payload(2)
+    assert payload["lineage_unresolved"]["retry_requests"] == []
+    assert payload["lineage_unresolved"]["retry_requests_total"] == 0
+    assert payload["findings_superseded_count"] == 1
+    assert [row["title"] for row in payload["findings"]] == [DECIDED.title]
+    # Planner projection only: the published state carries no superseded positions.
+    assert run.result.state.superseded_finding_indexes == ()
+    assert "superseded_finding_indexes" not in to_jsonable(run.result.state)

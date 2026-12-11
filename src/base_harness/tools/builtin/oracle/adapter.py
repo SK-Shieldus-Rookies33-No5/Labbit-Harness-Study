@@ -38,6 +38,7 @@ from base_harness.redaction import (
     mask_known_secrets,
     mask_text,
 )
+from base_harness.supersession import verifier_subject
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.http import (
     ProxySource,
@@ -441,7 +442,7 @@ def pentest_oracle_tool(
                 missing_evidence=("The artifact manifest of this oracle call.",),
                 next_checks=("Check the run directory and repeat the oracle call.",),
             )
-        finding = _finding(run, decision)
+        finding = _finding(run, decision, auth_id)
         receipt = report.receipt if report is not None else None
         replay = receipt.get("replay", {}) if isinstance(receipt, Mapping) else {}
         summary = {
@@ -463,9 +464,15 @@ def pentest_oracle_tool(
             verifier_artifact_sha256=digest,
         )
 
-    def _finding(run: _Run, decision: OracleDecision) -> Finding:
+    def _finding(run: _Run, decision: OracleDecision, auth_id: str | None) -> Finding:
         spec, baseline = run.spec, run.baseline
         failed = decision.verdict is Verdict.FAIL
+        # Iter42 supersession subject: the replayed route and its one target parameter;
+        # authenticated only when the gateway injected an auth context.
+        subject = verifier_subject(
+            run.mask(baseline.url_without_query), [run.target_param],
+            authenticated=auth_id is not None,
+        )
         return Finding(
             check=spec.check,
             verdict=decision.verdict,
@@ -482,6 +489,7 @@ def pentest_oracle_tool(
             next_checks=decision.next_checks,
             confirmed_impact=spec.confirmed_impact if failed else "",
             potential_impact=spec.potential_impact if failed else "",
+            collection={"subject": subject} if subject is not None else None,
         )
 
     # ------------------------------------------------------------------ artifacts

@@ -1,5 +1,6 @@
 """Report-only rules for chronological finding occurrences (Iter42 RFC §1)."""
 
+import json
 from dataclasses import replace
 
 import pytest
@@ -10,7 +11,9 @@ from base_harness.supersession import (
     SupersessionLink,
     build_links,
     occurrence,
+    settled_superseded_ids,
     subject_key,
+    verifier_subject,
 )
 from base_harness.types import (
     Finding,
@@ -164,3 +167,72 @@ def test_legacy_or_ambiguous_occurrence_and_later_doubt():
 def test_exact_claim_may_span_model_and_verifier_check_namespaces():
     source = replace(REVIEW, subject=replace(SUBJECT, family="check:headers"))
     assert build_links((source, PASS)) == (SupersessionLink("v1", "v2", "settled", "exact_claim"),)
+
+
+# --------------------------------------------------------------------------- Iter42 slice 1 wiring
+# Expected stamps are written from RFC §1.3 (origin, route, parameters, authenticated) and the
+# verifier call inputs; links from the M1 subset rule of §1.4.
+
+
+def test_verifier_subject_keeps_origin_route_and_named_parameters_only():
+    stamp = verifier_subject(
+        "https://Shop.Example:8443/api/search/?q=secret&page=2#frag", ["q"], authenticated=False,
+    )
+    assert stamp == {
+        "origin": "https://shop.example:8443", "route": "/api/search",
+        "parameters": ["q"], "authenticated": False,
+    }
+    assert verifier_subject("https://shop.example/", (), authenticated=True) == {
+        "origin": "https://shop.example", "route": "/", "parameters": [], "authenticated": True,
+    }
+    unknown = verifier_subject("https://shop.example/a", None, authenticated=None)
+    assert unknown["parameters"] is None and unknown["authenticated"] is None
+    # Duplicates fold, order is canonical.
+    assert verifier_subject("https://s.test/a", ["b", "a", "b"], authenticated=True)[
+        "parameters"] == ["a", "b"]
+    for url, names in (("BOLA case", ["q"]), ("/relative", ["q"]), ("https://s.test/a", [""]),
+                       ("https://s.test/a", [1])):
+        assert verifier_subject(url, names, authenticated=True) is None
+
+
+def test_a_stamp_survives_a_json_round_trip_and_reads_back_as_the_subject_key():
+    stamp = json.loads(json.dumps(
+        verifier_subject("https://shop.example/api/search?q=1", ["q"], authenticated=True)))
+    row = _record("https://shop.example/elsewhere", producer="verifier",
+                  tool="sqlmap_sqli_scan", subject=stamp)
+    assert subject_key(row, host_family="") == SubjectKey(
+        "sqli", "https://shop.example", "/api/search", frozenset({"q"}), True)
+
+
+def _settled(target, stamp, *, vid):
+    finding = Finding("sqli", Verdict.FAIL, "", target, "",
+                      collection=None if stamp is None else {"subject": stamp})
+    assessment = FindingAssessment(
+        "specialist_verifier", "R", "verifier", "sqlmap_sqli_scan", "call", "worker", 0, "")
+    return VulnerabilityRecord(
+        vid, "run", "i2", "worker", finding, VulnerabilityStatus.OPEN, assessment=assessment)
+
+
+@pytest.mark.parametrize(("stamped", "linked"), [
+    (None, True),       # no stamp: the target URL's query names {q, id} stand in (over-wide)
+    (["id"], False),    # the scan named only "id": the REVIEW about "q" stays open
+    (["q"], True),      # the scan named "q": M1 host subject
+])
+def test_a_verifier_stamp_narrows_the_subject_to_the_tested_parameter(stamped, linked):
+    review = replace(_record("https://shop.example/search?q=1"), vulnerability_id="v1")
+    scan_url = "https://shop.example/search?q=1&id=2"
+    stamp = None if stamped is None else verifier_subject(scan_url, stamped, authenticated=False)
+    later = _settled(scan_url, stamp, vid="v2")
+    occurrences = [occurrence(i, row, host_family="", retry_chain=())
+                   for i, row in enumerate((review, later))]
+    expected = (SupersessionLink("v1", "v2", "settled", "host_subject"),) if linked else ()
+    assert build_links(occurrences) == expected
+
+
+def test_only_settled_links_count_as_superseded():
+    links = (
+        SupersessionLink("v1", "v3", "settled", "host_subject"),
+        SupersessionLink("v2", "v3", "restated", "host_subject"),
+    )
+    assert settled_superseded_ids(links) == frozenset({"v1"})
+    assert settled_superseded_ids(()) == frozenset()

@@ -424,6 +424,7 @@ def build_retry_ledger(
     max_per_reason: int, max_per_target: int, assessed: AssessedVerdicts | None = None,
     incomplete: Iterable[IncompleteWork] = (),
     max_intent_steps: int | None = None, max_intent_tool_calls: int | None = None,
+    superseded: Set[tuple[str, int]] = frozenset(),
 ) -> RetryLedger:
     """The run's retry requests and what became of each.
 
@@ -443,6 +444,13 @@ def build_retry_ledger(
     first finding with valid metadata. A decided (assessed, when `assessed` is given) outcome
     for the same key settles every request that was not retried, including one recorded earlier
     in the same summary (BLOCK 6).
+
+    `superseded` (Iter42) names source finding occurrences as (intent ID, finding index in its
+    summary) that a later host-settled result superseded (`supersession`, settled links only;
+    see `superseded_sources`). A request recorded from such a finding and not retried is
+    RESOLVED: it leaves the planner's open requests and the final sweep. Nothing else reads
+    it: charging, caps, `work_sources` and `settled_keys` are those of the same run
+    without it.
     """
     tasks: dict[str, IntentTask] = {}
     round_of: dict[str, int] = {}
@@ -453,6 +461,7 @@ def build_retry_ledger(
     requests: dict[str, RetryRequest] = {}
     retried_by: dict[str, str] = {}
     resolved: set[str] = set()
+    superseded_requests: set[str] = set()
     chain_key: dict[str, tuple[str, str]] = {}
     repeat_key: dict[tuple[str, str], tuple[str, str]] = {}   # this summary's charged keys
     per_reason: dict[tuple[tuple[str, str], str], int] = {}
@@ -517,6 +526,7 @@ def build_retry_ledger(
                     repeat_key[key] = repeated.key
                     charge(repeated, task)
         own: RetryRequest | None = None
+        own_index = -1
         for index, finding in enumerate(summary.findings):
             own_key = keys[index]
             if Verdict(finding.verdict) is not Verdict.REVIEW:
@@ -529,8 +539,11 @@ def build_retry_ledger(
                 hint=parsed[1], check=finding.check, target=finding.target or summary.target,
                 key=chain_key.get(intent_id, repeat_key.get(own_key, own_key)),
             )
+            own_index = index
         if own is not None and INTENT_ID.match(intent_id):
             requests[intent_id] = own
+            if (intent_id, own_index) in superseded:
+                superseded_requests.add(intent_id)
             last_request[own.key] = seq
             if task is not None:
                 work_sources.setdefault(work_identity(task), set()).add(intent_id)
@@ -555,7 +568,7 @@ def build_retry_ledger(
         target_left = max(0, max_per_target - per_target.get(request.key, 0))
         if intent_id in retried_by:
             state = RetryState.RETRIED
-        elif intent_id in resolved:
+        elif intent_id in resolved or intent_id in superseded_requests:
             state = RetryState.RESOLVED
         elif not reason_left or not target_left:
             state = RetryState.CAP_EXHAUSTED
@@ -576,6 +589,30 @@ def build_retry_ledger(
         ),
         max_intent_steps=max_intent_steps, max_intent_tool_calls=max_intent_tool_calls,
     )
+
+
+def superseded_sources(
+    summaries: Sequence[IntentExecutionSummary], finding_count: int, indexes: Iterable[int],
+) -> frozenset[tuple[str, int]]:
+    """The `build_retry_ledger(superseded=...)` argument from positions in the run state's flat
+    `findings` (`ExplorationState.superseded_finding_indexes`).
+
+    A tier-aware run records each summary's findings right after the summary, so the flat list
+    is the summaries' findings in order. When the counts disagree the positions cannot be
+    attributed and nothing is superseded (fail closed: a request stays open)."""
+    wanted = set(indexes)
+    if not wanted:
+        return frozenset()
+    if sum(len(summary.findings) for summary in summaries) != finding_count:
+        return frozenset()
+    sources: set[tuple[str, int]] = set()
+    offset = 0
+    for summary in summaries:
+        for index in range(len(summary.findings)):
+            if offset + index in wanted:
+                sources.add((summary.intent_id, index))
+        offset += len(summary.findings)
+    return frozenset(sources)
 
 
 def _row_check(request: RetryRequest, excluded: Callable[[str], bool] | None = None) -> str:

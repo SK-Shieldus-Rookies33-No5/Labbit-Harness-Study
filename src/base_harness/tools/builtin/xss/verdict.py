@@ -389,14 +389,21 @@ def bind_xss_scan_finding(
     *,
     variant: str,
     observed_targets: list[str],
+    subject: Mapping[str, Any] | None = None,
 ) -> Finding:
-    """Bind a verifier Finding to the operator's scan target only when evidence matches."""
+    """Bind a verifier Finding to the operator's scan target only when evidence matches.
+
+    `subject` is the verifier's Iter42 supersession stamp (`supersession.verifier_subject`),
+    written to `collection["subject"]` of a finding that stays bound to what was collected.
+    A scope-mismatch REVIEW names the planned target instead, so it carries no stamp."""
     if not context.scan_check and not context.scan_target:
-        return finding
+        return _with_subject(finding, subject)
     checks = {"xss", f"{variant}_xss"}
     targets = {_canonical_target(value) for value in observed_targets}
     if context.scan_check in checks and context.scan_target and context.scan_target in targets:
-        return replace(finding, check=context.scan_check, target=context.scan_target)
+        return _with_subject(
+            replace(finding, check=context.scan_check, target=context.scan_target), subject,
+        )
     return replace(
         finding,
         check=context.scan_check,
@@ -411,6 +418,12 @@ def bind_xss_scan_finding(
             "점검 요청의 XSS 유형과 실제 HTTP·브라우저 표시 경로에 일치하는 대상 URL",
         ),
     )
+
+
+def _with_subject(finding: Finding, subject: Mapping[str, Any] | None) -> Finding:
+    if subject is None:
+        return finding
+    return replace(finding, collection={**(finding.collection or {}), "subject": dict(subject)})
 
 
 def _canonical_target(value: Any) -> str | None:

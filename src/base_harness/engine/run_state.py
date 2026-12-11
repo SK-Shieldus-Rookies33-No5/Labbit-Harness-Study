@@ -12,8 +12,10 @@ from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from base_harness.intent_context import (
     ExclusionState,
+    IntentContextSnapshot,
     IntentContextStore,
     LineageContractError,
+    LineageRoundInput,
     RejectionCode,
     RoundMembership,
     SkipKind,
@@ -24,7 +26,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.settlement import clean_tool_activities, specialist_proof_accepted
-from base_harness.supersession import links_for_records
+from base_harness.supersession import links_for_records, settled_superseded_ids
 from base_harness.types import (
     ActivityRecord,
     AssurancePolicy,
@@ -378,6 +380,9 @@ class _RunAccumulator:
         # Intent-lineage journal (RFC v6, section 5.6); None in legacy mode, where the note_*
         # methods do only what the call sites did before.
         self.lineage_journal: LineageJournal | None = None
+        # Iter42 supersession as of the latest issued round input (planner and retry ledger
+        # projections only); the published relation is `report_supersession`'s.
+        self.supersession: tuple[SupersessionLink, ...] = ()
 
         self._seen_assets: set[tuple[str, str]] = set()
         self.input_candidates: list[XssInputCandidate] = []
@@ -1098,9 +1103,27 @@ class _RunAccumulator:
             ).snapshot
         except LineageContractError:
             return ()
+        return self._visible_links(snapshot, exclusion, through_round=self.round_index)
+
+    def refresh_supersession(self, round_input: LineageRoundInput) -> None:
+        """Recompute the links the round's planner input and retry ledger read, from the
+        membership and exclusion state of the issued input itself: a row the round hides (a
+        tombstone, an excluded identifier) neither supersedes nor is superseded. A legacy run
+        or a run without an assurance policy keeps none."""
+        if self.assurance_policy is None or self.lineage_journal is None:
+            self.supersession = ()
+            return
+        self.supersession = self._visible_links(
+            round_input.snapshot, round_input.exclusion,
+            through_round=round_input.round_index - 1,
+        )
+
+    def _visible_links(
+        self, snapshot: IntentContextSnapshot, exclusion: ExclusionState, *, through_round: int,
+    ) -> tuple[SupersessionLink, ...]:
         visible = {(r.intent_id, r.worker_run_id) for r in snapshot.records if not r.redacted}
         tasks = {
-            e.intent_id: e.task for e in self.lineage_entries(self.round_index)
+            e.intent_id: e.task for e in self.lineage_entries(through_round)
             if e.state is EntryState.EXECUTED and e.task is not None and not e.id_suppressed
             and 0 <= e.summary_index < len(self.summaries)
             and (e.intent_id, self.summaries[e.summary_index].worker_run_id) in visible
@@ -1109,6 +1132,17 @@ class _RunAccumulator:
                 and (row.intent_id, row.worker_run_id) in visible
                 and not exclusion.excluded_identifier(row.vulnerability_id)]
         return links_for_records(rows, tasks)
+
+    def superseded_finding_indexes(self) -> tuple[int, ...]:
+        """Positions in `findings` (one per vulnerability record, same order) whose REVIEW a
+        settled link of `supersession` closed."""
+        ids = settled_superseded_ids(self.supersession)
+        if not ids or len(self.vulnerabilities) != len(self.findings):
+            return ()
+        return tuple(
+            index for index, row in enumerate(self.vulnerabilities)
+            if row.vulnerability_id in ids
+        )
 
     def public_worker_findings(self, intent_id: str, worker_run_id: str) -> tuple[Finding, ...]:
         """Finalized findings of one worker; empty until its findings were recorded."""
@@ -1126,6 +1160,8 @@ class _RunAccumulator:
             return state
         return replace(
             state,
+            # A planner projection of the latest round, not a published relation.
+            superseded_finding_indexes=(),
             findings=tuple(self.public_findings),
             summaries=tuple(
                 replace(
@@ -1180,4 +1216,5 @@ class _RunAccumulator:
             final_synthesis=self.final_synthesis,
             synthesis_status=self.synthesis_status,
             assessed_outcome=self.assessed_outcome,
+            superseded_finding_indexes=self.superseded_finding_indexes(),
         )

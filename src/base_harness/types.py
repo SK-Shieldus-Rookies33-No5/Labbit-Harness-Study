@@ -1924,6 +1924,14 @@ class ExplorationState:
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
     bola_candidates: tuple[BolaApiCandidate, ...] = ()
     e2e_observations: tuple[E2EObservation, ...] = ()
+    # Iter42 supersession: positions in `findings` whose REVIEW occurrence a later host-settled
+    # result superseded (settled links of the round's visible lineage only). Planner input in
+    # intent-lineage mode drops those rows and the retry ledger resolves the requests they
+    # raised (`retry_requests.superseded_sources`); public state never carries it
+    # (`_RunAccumulator.build_public_state`).
+    superseded_finding_indexes: tuple[int, ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
 
 
 def discovery_records(state: ExplorationState) -> tuple[Discovery, ...]:

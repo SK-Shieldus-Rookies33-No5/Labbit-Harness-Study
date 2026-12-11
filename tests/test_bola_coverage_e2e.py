@@ -111,6 +111,10 @@ def test_two_accounts_three_requests_close_the_route_and_the_run_is_achieved(tmp
     assert finding.collection == {
         "chain_evaluation": "BOLA_CASE_READ_CONFIRMED",
         "read_attestation": {"status": "not_attested", "reason": "ANONYMOUS_CONTROL_MISSING"},
+        # Iter42 supersession stamp (RFC §1.3): the cross request's route names the object;
+        # the requester's host auth context makes it authenticated.
+        "subject": {"origin": "https://bank.test", "route": "/api/accounts/A1",
+                    "parameters": [], "authenticated": True},
     }
     # Expected receipt bytes from inputs fixed before the run: the route and the worker's calls.
     expected = _csv((UNIT, "review", "verifier_review", "case-worker", "verify"))

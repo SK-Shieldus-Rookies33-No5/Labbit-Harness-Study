@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
@@ -73,6 +73,41 @@ def _url(target: str) -> SplitResult | None:
     except ValueError:
         return None
     return parts._replace(netloc=parts.netloc.lower(), path=parts.path.rstrip("/"), fragment="")
+
+
+def verifier_subject(
+    url: object, parameters: Iterable[str] | None, *, authenticated: bool | None,
+) -> dict[str, Any] | None:
+    """The `collection["subject"]` stamp a registered host verifier writes on its finding.
+
+    `url` is the (masked) URL the verifier tested; only its origin and path are kept.
+    `parameters` names the inputs the verifier tested: None when the call does not identify
+    them (a path segment, a whole request), an empty iterable for the whole route. Pass
+    `authenticated=True` only when the verifier's requests carried a host auth context and
+    False otherwise; a PASS stamped False never closes a REVIEW that may be authenticated.
+    None when the URL is not one absolute http(s) URL: the finding then has no stamp and
+    `subject_key` falls back to its target."""
+    parts = _url(url) if isinstance(url, str) else None
+    if parts is None:
+        return None
+    names = None
+    if parameters is not None:
+        given = list(parameters)
+        if not all(isinstance(p, str) and p for p in given):
+            return None
+        names = sorted(set(given))
+    return {
+        "origin": f"{parts.scheme}://{parts.netloc}",
+        "route": parts.path or "/",
+        "parameters": names,
+        "authenticated": authenticated if type(authenticated) is bool else None,
+    }
+
+
+def settled_superseded_ids(links: Iterable[SupersessionLink]) -> frozenset[str]:
+    """Occurrence IDs a later host-settled result superseded. `restated` links are display
+    only and never leave this function: a restated REVIEW is still open work."""
+    return frozenset(link.superseded_id for link in links if link.relation == "settled")
 
 
 def subject_key(record: VulnerabilityRecord, *, host_family: str) -> SubjectKey | None:

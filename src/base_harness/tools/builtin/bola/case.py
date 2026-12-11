@@ -14,6 +14,8 @@ from jsonschema import Draft202012Validator
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.prompts import load_prompt
+from base_harness.redaction import mask_url
+from base_harness.supersession import verifier_subject
 from base_harness.tools.auth import (
     AuthContextError,
     AuthContextStore,
@@ -332,6 +334,8 @@ def bola_case_tools(
                         "운영자 정책 근거가 이 사례에 결합됨; 요청 주체 독립 검증은 대기",
                     ),
                 )
+        if args["operation"] == "read":
+            finding = _with_read_subject(finding, records[2])
         return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
 
     spec = ToolSpec(
@@ -383,6 +387,31 @@ def bola_case_tools(
     )
     validator = Draft202012Validator(spec.parameters)
     return [spec]
+
+
+def _with_read_subject(finding: Finding, cross: dict) -> Finding:
+    """Iter42 supersession stamp of a read case: the masked route of the cross-account request,
+    authenticated when the host injected the requester's auth context.
+
+    A read case decides one object. With no query the object is in the route itself, so the
+    stamp covers that route (no parameters). With a query the object may be a query value,
+    which a subject does not hold, so the parameters are unknown and the stamp can never close
+    another object's REVIEW on the same route. A record without a usable URL stays unstamped."""
+    request = cross.get("request") if isinstance(cross, dict) else None
+    url = request.get("url") if isinstance(request, dict) else None
+    if not isinstance(url, str):
+        return finding
+    masked = mask_url(url)
+    try:
+        query = urlsplit(masked).query
+    except ValueError:
+        return finding
+    subject = verifier_subject(
+        masked, None if query else (), authenticated=bool(request.get("auth_context_id")),
+    )
+    if subject is None:
+        return finding
+    return replace(finding, collection={**(finding.collection or {}), "subject": subject})
 
 
 def _read_claim_review() -> Finding:

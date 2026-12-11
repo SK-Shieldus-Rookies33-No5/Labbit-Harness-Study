@@ -141,6 +141,7 @@ from base_harness.retry_requests import (
     dependents_of,
     retry_projection,
     retry_skip_detail,
+    superseded_sources,
     sweep_candidates,
     sweep_marker,
     unchanged_retries,
@@ -1167,6 +1168,8 @@ class ExplorationEngine:
                             lineage_store, acc, round_index=round_index, host=lineage_host,
                             origins=lineage_origins,
                         )
+                        # Iter42: the links this round's planner input and retry ledger read.
+                        acc.refresh_supersession(lineage_round_input)
                     except (LineageContractError, IntentContextConflict) as exc:
                         final_status = RunLifecycleStatus.FAILED
                         final_reason = EngineStopReason.PLANNER_ERROR
@@ -1529,6 +1532,9 @@ class ExplorationEngine:
                         max_per_target=constraints.max_retries_per_target,
                         assessed=assessed_verdicts(admission.round_input),
                         incomplete=acc.incomplete_work, **intent_caps,
+                        superseded=superseded_sources(
+                            acc.summaries, len(acc.findings), acc.superseded_finding_indexes(),
+                        ),
                     )
                     # BLOCK 2 (ENH-02 review): the candidates, and the source IDs the start
                     # event names, are decided under the host's exclusion state as it is now,
@@ -1747,6 +1753,9 @@ class ExplorationEngine:
                     max_per_target=constraints.max_retries_per_target,
                     assessed=assessed_verdicts(round_input), incomplete=acc.incomplete_work,
                     **intent_caps,
+                    superseded=superseded_sources(
+                        acc.summaries, len(acc.findings), acc.superseded_finding_indexes(),
+                    ),
                 )
             refused_retries: tuple[tuple[str, Any], ...] = ()
             if round_retries is not None and (
@@ -2468,6 +2477,7 @@ class ExplorationEngine:
                     lineage_store, acc, round_index=acc.round_index + 1, host=lineage_host,
                     origins=lineage_origins,
                 )
+                acc.refresh_supersession(round_input)
             except (LineageContractError, IntentContextConflict) as exc:
                 text = LINEAGE_UNAVAILABLE + fault_name(exc)
                 final_error = f"{final_error}; {text}" if final_error else text
