@@ -558,3 +558,25 @@ def test_only_absent_or_cut_short_hars_let_the_gateway_log_attest():
         b'{"log": "\x01', b'{"log": "\\u12x',
     ):
         assert _parse_raw_har(data) == (None, False), data
+
+
+def test_declared_charset_diverging_from_utf8_marks_truncated_and_preserves_masking():
+    from base_harness.tools.builtin.sqli.sqlmap import _gateway_exchange
+
+    # Valid ASCII/UTF-8 bytes that decode differently under declared charset=utf-7:
+    # "+ACI-" in UTF-7 is '"' (ASCII 0x22), revealing a JSON access_token only under utf-7.
+    raw = b'{+ACI-access_token+ACI-:+ACI-tok-utf7-secret-999+ACI-}'
+    entry, _ = _gateway_exchange(
+        "GET",
+        "https://example.test/api",
+        [],
+        b"",
+        200,
+        "OK",
+        [("Content-Type", "application/json; charset=utf-7")],
+        raw,
+    )
+    content = entry["response"]["content"]
+    assert content.get("truncated") is True
+    assert '"access_token":"tok-utf7-secret-999"' in content["text"]
+    assert raw.decode("utf-8") in content["text"]

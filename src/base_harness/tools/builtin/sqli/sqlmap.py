@@ -1926,19 +1926,23 @@ def _gateway_exchange(
     coding = ",".join(
         value for name, value in response_headers if name.lower() == "content-encoding"
     )
+    content_type = ",".join(
+        value for name, value in response_headers if name.lower() == "content-type"
+    )
     decoded = _gateway_decoded(coding, response_body)
     text = None if decoded is None else _clean_text(decoded)
+    alt = None if decoded is None else _masking_reading(decoded, content_type)
     content: dict[str, Any]
-    if decoded is not None and text is not None:
+    if decoded is not None and text is not None and alt == text:
         content = {"size": len(decoded), "text": text}
     else:
         unread = response_body if decoded is None else decoded
-        content_type = ",".join(
-            value for name, value in response_headers if name.lower() == "content-type"
-        )
+        masked_text = _masking_reading(unread, content_type) if alt is None else alt
+        if text is not None and masked_text != text:
+            masked_text = f"{text}\n{masked_text}"
         content = {
             "size": len(unread),
-            "text": _masking_reading(unread, content_type),
+            "text": masked_text,
             "truncated": True,
         }
     entry = {
