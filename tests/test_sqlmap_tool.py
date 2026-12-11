@@ -333,6 +333,9 @@ def test_request_budget_terminates_scanner_and_records_review(tmp_path):
     assert summary["next_checks"] == list(finding.next_checks) != []
     assert summary["missing_evidence"] == list(finding.missing_evidence)
     assert (summary["max_requests_allowed"], summary["max_requests_cap"]) == (2, 2)
+    # At the job's cap no larger budget exists: the remedy narrows the scan instead.
+    (step,) = summary["next_checks"]
+    assert "full request cap (2)" in step and "Repeat with a larger" not in step
     assert json.loads((tmp_path / "artifacts/run/budget/manifest.json").read_text())[
         "budget_exceeded"
     ]
@@ -348,9 +351,13 @@ def test_job_request_cap_is_the_schema_maximum_without_global_ceiling(tmp_path, 
         TransactionStore(), executable=tmp_path / "sqlmap.py",
         artifact_root=tmp_path / "artifacts", max_request_cap=cap,
     )
-    assert tool.parameters["properties"]["max_requests"] == {
+    schema = tool.parameters["properties"]["max_requests"]
+    assert {k: v for k, v in schema.items() if k != "description"} == {
         "type": "integer", "minimum": 1, "maximum": cap,
     }
+    # Optional: an omitted budget is the job's cap, which the schema text names.
+    assert f"full cap ({cap})" in schema["description"]
+    assert tool.parameters["required"] == ["technique"]
 
 
 @pytest.mark.parametrize("cap", [0, -1, True, 600.0, "600", None])
@@ -381,7 +388,71 @@ def test_runtime_clamps_and_records_the_job_request_cap(tmp_path, cap, asked, al
     assert (summary["max_requests_allowed"], summary["max_requests_cap"]) == (allowed, cap)
     manifest = json.loads((tmp_path / "artifacts/run/clamp/manifest.json").read_text())
     assert (manifest["request_limit"], manifest["request_count"]) == (allowed, allowed)
+    assert (manifest["max_requests_allowed"], manifest["max_requests_cap"]) == (allowed, cap)
     assert manifest["budget_exceeded"] is True
+    # Clamped to the cap: narrow the scan. Under it: ask for more, up to the cap, or omit it.
+    (step,) = summary["next_checks"]
+    if allowed == cap:
+        assert f"full request cap ({cap})" in step and "Repeat with a larger" not in step
+    else:
+        assert f"up to the job's cap of {cap} (this scan allowed {allowed})" in step
+        assert "omit max_requests" in step
+
+
+@pytest.mark.parametrize("cap", [3, 7])
+def test_omitted_max_requests_defaults_to_the_job_cap(tmp_path, cap):
+    # Workers that guessed a small budget stopped early (BUG-19): an omitted budget is the
+    # job's whole cap, recorded like an explicit one in the summary, manifest and request.
+    tool = sqlmap_scan_tool(
+        TransactionStore(),
+        executable=fake_scanner(tmp_path, budget_loop=True),
+        artifact_root=tmp_path / "artifacts",
+        max_request_cap=cap,
+    )
+    arguments = {k: v for k, v in ARGS.items() if k != "max_requests"}
+    output = tool.handler(arguments, ToolContext("run", "omit", timeout_s=3))
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    summary = json.loads(output.content)
+    directory = tmp_path / "artifacts/run/omit"
+    manifest = json.loads((directory / "manifest.json").read_text())
+    assert _budget(summary, manifest) == (cap, cap, cap, cap, cap, cap, cap)
+    request = json.loads((directory / "request.json").read_text())
+    assert request["request_limit"] == cap and "max_requests" not in request
+    (step,) = summary["next_checks"]
+    assert f"full request cap ({cap})" in step
+
+
+def test_omitted_max_requests_passes_the_schema_and_an_explicit_malformed_one_does_not(
+    tmp_path,
+):
+    executable = fake_scanner(tmp_path)
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=executable,
+        artifact_root=tmp_path / "artifacts", max_request_cap=50,
+    )
+    registry = ToolRegistry()
+    registry.register(tool)
+    guard = DefaultPolicyGuard(PolicyConfig(approvals=(
+        Approval("A-1", tool.name, "POST", "http://127.0.0.1:9/login"),)))
+    executor = DefaultToolExecutor(registry, guard, ToolLimits(timeout_s=5))
+    omitted = {k: v for k, v in ARGS.items() if k != "max_requests"}
+    for value in (None, 0, -5, True, 1.5, "100", 51):
+        refused = executor.execute(
+            ToolCall("bad", tool.name, dict(omitted, max_requests=value)),
+            ToolContext("run", "bad", timeout_s=3),
+        )
+        # Refused by the schema before the guard spends the approval or anything runs.
+        assert refused.status is ToolStatus.INVALID_ARGS, value
+        assert not refused.approval_ref, value
+    assert not (tmp_path / "artifacts").exists()
+    executed = executor.execute(
+        ToolCall("scan", tool.name, omitted), ToolContext("run", "scan", timeout_s=3)
+    )
+    assert executed.status is ToolStatus.OK and executed.approval_ref == "A-1"
+    summary = json.loads(executed.content)
+    assert summary["verdict"] == "FAIL"
+    assert (summary["max_requests_allowed"], summary["max_requests_cap"]) == (50, 50)
+    assert summary["request_count"] == 3
 
 
 @pytest.mark.parametrize("value", [0, -5, True, 1.5, "100", None])
@@ -406,11 +477,6 @@ def test_direct_handler_refuses_a_malformed_max_requests_before_any_side_effect(
     ):
         with pytest.raises(ValueError, match="max_requests must be a positive integer"):
             tool.handler(arguments, ToolContext("run", "scan", timeout_s=3))
-    with pytest.raises(ValueError, match="max_requests must be a positive integer"):
-        tool.handler(
-            {k: v for k, v in ARGS.items() if k != "max_requests"},
-            ToolContext("run", "scan", timeout_s=3),
-        )
     assert not (tmp_path / "artifacts").exists()
     assert store.ids("run") == []
     assert injected == []
@@ -2037,6 +2103,38 @@ def test_budget_exceeded_names_a_larger_request_budget(tmp_path):
     ), [_rec("scan", 200)])
     assert finding.reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
     assert any("max_requests" in step and "200" in step for step in finding.next_checks)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "allowed", "cap", "narrowing"),
+    [
+        ({}, 199, 600, None),
+        ({"technique": "auto", "level": 3}, 300, 600, None),
+        ({}, 600, 600, ["dbms"]),
+        ({"technique": "auto", "level": 3, "risk": 2, "dbms": "mysql"}, 600, 600,
+         ["instead of auto", "lower level than 3", "risk 1"]),
+    ],
+)
+def test_budget_exceeded_next_check_tells_under_cap_from_at_cap(
+    tmp_path, overrides, allowed, cap, narrowing
+):
+    finding = _finding(dict(ARGS, **overrides), _ScanResult(
+        report=None, console="", har=None, request_count=allowed, return_code=0,
+        timed_out=False, budget_exceeded=True, scope_violation="",
+        transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+    ), [_rec("scan", 200)], request_limit=allowed, request_cap=cap)
+    assert finding.reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    (step,) = finding.next_checks
+    if narrowing is None:
+        # Under the cap a larger budget may finish the scan; omitting it gives the whole cap.
+        assert f"up to the job's cap of {cap} (this scan allowed {allowed})" in step
+        assert "omit max_requests" in step and "do not ask" not in step
+    else:
+        # At the cap a larger budget does not exist: narrow technique or level instead.
+        assert f"full request cap ({cap})" in step and "do not ask for one" in step
+        assert "Repeat with a larger" not in step
+        assert all(hint in step for hint in narrowing), step
+        assert ("instead of auto" in step) is ("instead of auto" in narrowing)
 
 
 def test_baseline_not_usable_only_when_nothing_but_the_baseline_was_recorded(tmp_path):

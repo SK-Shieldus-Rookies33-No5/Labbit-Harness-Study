@@ -11,7 +11,7 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 호스트가 승인된 요청 하나로 sqlmap을 실행하고 `PASS / FAIL / REVIEW` 판정 하나를 직접 기록한다. 입력 하나당 한 번 호출이 기본이며, `sqli_plan` 절차나 `report_finding`을 덧붙이지 않는다. `sqlmap_sqli_scan`이 도구 목록에 있는 동안에는 `blind_sqli_plan`/`blind_sqli_verify`나 수동 `http_request` 비교로 판정을 대신하지 않는다. 스캔이 `REVIEW`로 끝나도 마찬가지다.
 
-필수 인자는 `technique`과 `max_requests`, 요청 지정(`baseline_call_id` 또는 `url`+`method`), 주입 지점 하나(`parameter` 또는 `path_segment_index`)다. 아래에 없는 인자 이름은 스키마가 거부한다.
+필수 인자는 `technique`, 요청 지정(`baseline_call_id` 또는 `url`+`method`), 주입 지점 하나(`parameter` 또는 `path_segment_index`)다. `max_requests`는 선택이며 생략하면 이 실행의 상한 전체를 쓴다. 아래에 없는 인자 이름은 스키마가 거부한다.
 
 ### 1. 요청 지정
 
@@ -33,7 +33,7 @@ description: Black-box-first verification of one SQL injection input. The host-r
 ### 3. 기법과 요청 상한
 
 - `technique`(필수): 기본은 `"auto"`(오류·Boolean·UNION을 한 번에). 한 기법만 확인하거나 상한이 작으면 `error`, `boolean`, `union` 중 하나를 고른다. 시간 기반·스택 쿼리 탐침은 제공되지 않으며 요청하지 않는다.
-- `max_requests`(필수): 1부터 도구 스키마의 `maximum`(이 실행의 상한)까지. 요청을 아끼려고 줄이지 않는다. 15~20 같은 작은 값은 Boolean/UNION 판정 전에 중단되어 `SCAN_REQUEST_BUDGET_EXCEEDED` `REVIEW`로 남는다. `level: 1`의 `auto`는 상한이 허용하면 100 이상, `level` 2 이상은 요청이 몇 배로 늘므로 200 이상(상한이 그보다 낮으면 상한값)을 준다. 상한이 작아 `auto`가 끝나지 않으면 기법을 하나로 좁힌다.
+- `max_requests`(선택): 생략하는 것이 기본이다. 생략하면 도구 스키마의 `maximum`(이 실행의 상한) 전체가 이번 호출의 예산이 된다. 값을 주면 1부터 상한까지의 정수여야 하며, 상한을 넘는 값은 스키마 검증에서 거부된다. 199, 300, 400 같은 값을 짐작해 넣지 않는다. 상한보다 작은 값은 판정 전에 중단되어 `SCAN_REQUEST_BUDGET_EXCEEDED` `REVIEW`로 남을 수 있다. 요청을 아끼려고 줄이지 않는다. 상한이 작아 `auto`가 끝나지 않으면 기법을 하나로 좁힌다.
 
 ### 4. 탐지 옵션(선택)
 
@@ -65,9 +65,9 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 도구가 기록한 판정과 사유 코드를 그대로 보고한다. 전송 실패, 범위 차단, 요청 상한·제한 시간 초과, 기준 응답이나 탐침 응답의 401/403/406/407/429/5xx, 빈 컬렉션 기준선, 요청한 주입 지점이 아닌 곳의 확인은 `REVIEW`로 남는다.
 
-같은 인자로 다시 호출하지 않는다. 재호출은 결과의 `next_checks`가 바뀐 조건을 지시할 때만, 그 조건을 바꿔서 한다: 더 큰 `max_requests`나 단일 기법(`SCAN_REQUEST_BUDGET_EXCEEDED`), `level: 3`+`boolean`(SQL 오류 4xx), 결과가 있는 기준선(빈 컬렉션). 호출 승인이 남아 있지 않아 거부되면 우회하지 말고 `REVIEW`와 사유 코드, 부족한 조건을 적어 마친다.
+같은 인자로 다시 호출하지 않는다. 재호출은 결과의 `next_checks`가 바뀐 조건을 지시할 때만, 그 조건을 바꿔서 한다: `max_requests` 생략(상한 전체), 또는 이미 상한이었으면 단일 기법·낮은 `level`(`SCAN_REQUEST_BUDGET_EXCEEDED`), `level: 3`+`boolean`(SQL 오류 4xx), 결과가 있는 기준선(빈 컬렉션). 호출 승인이 남아 있지 않아 거부되면 우회하지 말고 `REVIEW`와 사유 코드, 부족한 조건을 적어 마친다.
 
-`REVIEW` 결과에는 `next_checks`, `missing_evidence`, `max_requests_allowed`(이번 호출에 실제 적용된 요청 수), `max_requests_cap`(이 실행의 상한)이 함께 온다. `max_requests_allowed`가 `max_requests_cap`과 같으면 요청 수를 더 늘릴 수 없으니 단일 기법으로 좁힌다.
+`REVIEW` 결과에는 `next_checks`, `missing_evidence`, `max_requests_allowed`(이번 호출에 실제 적용된 요청 수), `max_requests_cap`(이 실행의 상한)이 함께 온다. `max_requests_allowed`가 `max_requests_cap`과 같으면 요청 수를 더 늘릴 수 없다. 더 큰 `max_requests`를 요청하지 말고 단일 기법이나 낮은 `level`로 좁힌다. 이때 `next_checks`도 같은 조치를 안내한다.
 
 스캔이나 검증기가 판정을 하나도 기록하지 못한 채 끝나게 되면(승인 없음, 기준선 캡처 실패, 호출 예산 소진, 도구 오류) 마치기 전에 `report_review`를 한 번 호출해 사유 코드와 부족한 조건을 기록한다. 기록 없이 글로만 마치면 플래너는 이 입력이 평가되지 않은 이유를 알 수 없다. 스캔이나 검증기가 이미 같은 검사·대상에 판정을 기록했으면 `report_review`를 덧붙이지 않는다. `report_review`는 `PASS`/`FAIL`을 기록하지 못한다.
 

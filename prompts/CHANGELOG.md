@@ -27,6 +27,17 @@
 | `xss_verify_stored_flow` 설명·`location` 열거(코드) | `multipart_body` 추가와 "기록된 파트·boundary를 그대로 다시 보낸다" 문장 | 기록된 multipart 쓰기를 한 필드만 바꿔 재생한다 |
 | `skills/xss-prove/SKILL.md` 저장형 절차 | 위 두 도구의 multipart 인자와 거부 조건(파일 파트 대상, 바이너리 첨부) 안내 | 워커가 multipart 쓰기를 form/JSON으로 잘못 표기하지 않게 한다 |
 
+## 2026-12-11 (Iter41, BUG-19) `sqlmap_sqli_scan.max_requests` 선택 인자화와 예산 초과 조치 구분
+
+근거: Orca 작업 `task_9544c5d60618`, 실행 `2837db70`(Opus 5.5, 작업 상한 `max_requests: 600`). 600 상한에 닿은 스캔은 0건이었지만(최대 `492/600`, `493/600`), 워커가 필수 인자 `max_requests`에 `199`, `300`(2건), `400`을 짐작해 넣은 스캔 4건이 `SCAN_REQUEST_BUDGET_EXCEEDED`로 끝났다. 스크립트 스캐너 시험(`tests/test_sqlmap_tool.py`)으로만 확인했고, 실제 제공자 모델이 인자를 생략하는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `sqlmap_sqli_scan` 스키마(코드) | `required`에서 `max_requests`를 뺐다(`technique`만 필수). `max_requests`에 "생략하면 작업 상한 전체(N)를 쓰고, 준 값은 상한으로 줄어든다"는 설명을 붙였다. 도구 설명 끝에 "Omit max_requests to use the job's full request cap (N); a smaller value can stop the scan early with SCAN_REQUEST_BUDGET_EXCEEDED"를 더했다 | 필수 인자라서 워커가 작업 상한보다 작은 값을 지어냈다 |
+| `SCAN_REQUEST_BUDGET_EXCEEDED` `next_checks`(코드) | 허용량이 상한보다 작으면 "상한 N까지 더 큰 `max_requests`를 주거나 생략하라"를 안내한다. 허용량이 상한과 같으면 "더 큰 값은 없으니 요청하지 말고 `auto` 대신 단일 기법, 낮은 `level`, `risk 1`, `dbms`로 좁히고, 이미 좁혔으면 REVIEW로 보고하라"를 안내한다. 이전 문장의 "this scan allowed"는 허용량이 아니라 전송 수를 보여 줬는데, 이제 허용량을 보여 준다 | 상한에서 더 큰 값을 요청하는 재호출은 같은 중단을 되풀이한다 |
+| SQL 오류 4xx `next_checks`(코드) | `level=3` 재호출 안내에 "or max_requests omitted for the job's full cap"을 더했다 | 같은 이유 |
+| `skills/sqli-prove/SKILL.md` 머리말, 3절 `max_requests`, 5절 재호출·`REVIEW` 문단 | `max_requests`를 선택 인자로 고치고 생략을 기본으로 했다. 짐작한 작은 값을 넣지 말라는 문장을 더했다. 재호출 조건을 "생략(상한 전체), 이미 상한이면 단일 기법·낮은 `level`"로 바꿨다 | 스킬이 `max_requests`(필수)라고 적고 있었다 |
+
 ## 2026-12-11 (Iter40, BUG-15) 인증 거부 사유 전달과 파일 다운로드 워커의 계정 문맥 재사용
 
 근거: Orca 작업 `task_ac7c4d352077`, `docs/engineering/known-issues.md`의 BUG-15(`14f39847`·`b179fd4f` 실증). 겨냥한 실패는 워커가 모든 인증 실패를 같은 불투명 문자열로 받아 만료·무효화·미게시를 구별하지 못하고, 인증 경로의 파일 다운로드 워커가 문맥을 얻을 도구가 없던 것이다. 스크립트 시험(`tests/test_auth_context_handoff.py`, `tests/test_http_tools.py`)으로만 확인했고, 실제 제공자 모델이 새 문구를 읽고 `revalidate`·`acquire`를 고르는지는 검증하지 않았다.
