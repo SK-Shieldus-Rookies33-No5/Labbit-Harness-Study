@@ -26,6 +26,7 @@ tier summary and binding on publish and on read.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import unicodedata
@@ -526,9 +527,17 @@ def _origin(url: Any) -> str | None:
     host = parts.hostname
     if parts.scheme.lower() not in {"http", "https"} or not host:
         return None
-    # A bracketed IPv6 literal was validated by urlsplit; any other host is dot-separated
-    # name characters (IDN letters included), never punctuation such as < or ".
-    if ":" not in host and _HOST_LABELS.fullmatch(host) is None:
+    # Only a plain IPv6 literal may carry a colon: urlsplit also admits bracketed IPvFuture
+    # text ("v1." and then anything) and a zone ID, which names a local interface and may
+    # hold any punctuation. Any other host is dot-separated name characters (IDN letters
+    # included), never punctuation such as < or ".
+    if ":" in host:
+        try:
+            if ipaddress.IPv6Address(host).scope_id is not None:
+                return None
+        except ValueError:
+            return None
+    elif _HOST_LABELS.fullmatch(host) is None:
         return None
     scheme = parts.scheme.lower()
     default = 443 if scheme == "https" else 80

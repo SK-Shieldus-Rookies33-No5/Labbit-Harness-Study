@@ -1704,6 +1704,58 @@ def test_settlement_rejects_an_api_spa_proof_on_a_malformed_host(tmp_path: Path,
         "incomplete")
 
 
+# Astra 6.2 review of 18e48c2: a host with a colon skipped the name-character check on the
+# assumption that urlsplit had validated it as IPv6, but urlsplit also admits bracketed
+# IPvFuture text ("v1." and then anything) and an IPv6 zone ID with any punctuation in it.
+# Only a plain IPv6 address may carry a colon in the host.
+
+_BAD_BRACKETED_HOSTS = [
+    "[v1.bad!host]",  # IPvFuture without a colon: the name-character check rejects it
+    "[v1.a:b!c]",  # IPvFuture with a colon
+    "[v7.x:y]",
+    "[v1.:]",
+    "[fe80::1%25bad!x]",  # zone ID with punctuation
+    "[fe80::1%25eth0]",  # a zone ID names a local interface, not a remote origin
+]
+
+
+@pytest.mark.parametrize("host", _BAD_BRACKETED_HOSTS)
+def test_origin_rejects_ipvfuture_and_zoned_bracketed_hosts(host) -> None:
+    assert _origin(f"https://{host}/api") is None
+
+
+@pytest.mark.parametrize("url, origin", [
+    ("https://[::1]/api", "https://::1"),
+    ("https://[2001:db8::1]:8443/api", "https://2001:db8::1:8443"),
+    ("https://[2001:DB8::1]/api", "https://2001:db8::1"),
+    ("https://[::ffff:192.0.2.1]/api", "https://::ffff:192.0.2.1"),
+])
+def test_origin_accepts_ipv6_literals(url, origin) -> None:
+    # Paired: an implementation that rejects every colon-bearing host fails here.
+    assert _origin(url) == origin
+
+
+@pytest.mark.parametrize("bad, good", [
+    ("[v1.a:b!c]", "[::1]"),
+    ("[v1.bad!host]", "[::1]"),
+    ("[fe80::1%25bad!x]", "[2001:db8::1]:8443"),
+], ids=["ipvfuture-colon", "ipvfuture", "zone-id"])
+def test_settlement_rejects_an_api_spa_proof_on_a_bracketed_non_ipv6_host(
+        tmp_path: Path, bad, good):
+    _result, artifact = _spa_chain()
+    _rows, snapshots = _spa_snapshots(artifact)
+    # Paired: the same rewrite to an IPv6 literal is still a proof, so only the bracketed
+    # host's syntax decides the case below.
+    ok, ok_snapshots = _rehosted(artifact, snapshots, good)
+    assert verified_xss_rows(SPA_RUN, {"i1": ok}, ok_snapshots) == [(WORKER, "v1")]
+    assert _spa_settle_in(tmp_path / "good", ok, ok_snapshots)["objective_outcome"] == (
+        "achieved")
+    rejected, rejected_snapshots = _rehosted(artifact, snapshots, bad)
+    assert verified_xss_rows(SPA_RUN, {"i1": rejected}, rejected_snapshots) == []
+    assert _spa_settle_in(tmp_path / "bad", rejected, rejected_snapshots)[
+        "objective_outcome"] == "incomplete"
+
+
 @pytest.mark.parametrize("change", [
     # The verifier output shows another SPA route than the finding it returned.
     {"output": lambda f: _spa_output(f, display_url=SPA_OTHER_ROUTE)},
