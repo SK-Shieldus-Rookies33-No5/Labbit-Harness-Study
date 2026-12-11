@@ -14,6 +14,8 @@ bodies (`is_sensitive_name`), so every rejected case is paired with a kept contr
 
 from __future__ import annotations
 
+import email
+import email.policy
 import json
 import shutil
 import sqlite3
@@ -375,3 +377,101 @@ def test_malformed_part_value_is_harvested_alone_for_a_standalone_echo(tmp_path)
     stored = _detached_store_record(tmp_path, record)
     assert stored["response"]["body"]["text"] == response.replace(SECRET, MASK)
     assert stored["request"]["body"]["text"] == public["request"]["body"]["text"]
+
+
+def _stdlib_name(header_line: str) -> str:
+    """The `name` Python's stdlib MIME parser (`email.policy.default`) reads from one header."""
+    message = email.message_from_string(f"{header_line}\r\n\r\n", policy=email.policy.default)
+    field, _, _ = header_line.partition(":")
+    return str(message.get_param("name", header=field.strip()))
+
+
+# RFC 2045/5322 comments in unquoted (and after quoted) continuation segments. Each one is read
+# as a sensitive name by the stdlib, while its segments joined with the comments kept are not.
+COMMENTED_CONTINUED_NAMES = (
+    "name*0=pass(c); name*1=word",
+    "name*0=pass(comment); name*1=word",
+    "name*0=(c)pass; name*1=(x)word",
+    'name*0="pass"(c); name*1=word',
+    "name*0=pass(a(nested)b); name*1=word",
+    "name*0=pass(a\\)b); name*1=word",  # a quoted-pair inside the comment
+)
+
+
+@pytest.mark.parametrize("parameters", COMMENTED_CONTINUED_NAMES)
+def test_rfc2231_continuation_with_mime_comment_is_masked(parameters, tmp_path):
+    assert is_sensitive_name(_stdlib_name(f"Content-Disposition: form-data; {parameters}"))
+    joined = "".join(segment.split("=", 1)[1].strip() for segment in parameters.split(";"))
+    assert not is_sensitive_name(joined)
+    body = _form(('name="title"', TITLE), (parameters, SECRET), ('name="content"', CONTENT))
+    expected = body.replace(SECRET, MASK)
+    assert _public_body(body) == expected
+    assert mask_text(body) == expected  # free text: boundary sniffed, no Content-Type
+
+    record = _record(body, f"multipart/form-data; boundary={BOUNDARY}")
+    assert _detached_store_record(tmp_path, record)["request"]["body"]["text"] == expected
+
+
+def test_rfc2231_continuation_with_mime_comment_keeps_non_sensitive_names():
+    body = _form(("name*0=ti(c); name*1=tle", TITLE), ("name*0=con(note); name*1=tent", CONTENT))
+    assert _public_body(body) == body
+    assert mask_text(body) == body
+
+
+def _raw_form(*parts: tuple[str, str]) -> str:
+    """A body from (whole part header block, value): headers written as given, CRLF framed."""
+    out = "".join(f"--{BOUNDARY}\r\n{headers}\r\n\r\n{value}\r\n" for headers, value in parts)
+    return out + f"--{BOUNDARY}--\r\n"
+
+
+SENSITIVE_DISPOSITION = "Content-Disposition: form-data; name*0=pass; name*1=word"
+# Another header of the same part with continuation segments of its own: read together with
+# the Content-Disposition segments they hide the name (`passwordz`, `passyz`, `xyz`).
+OTHER_SEGMENTED_HEADERS = (
+    "Content-Type: text/plain; name*0=x; name*1=y; name*2=z",
+    "Content-Disposition: form-data; name*1=y; name*2=z",
+)
+
+
+@pytest.mark.parametrize("other", OTHER_SEGMENTED_HEADERS)
+@pytest.mark.parametrize("disposition_first", [False, True])
+def test_rfc2231_continuations_are_read_per_header(other, disposition_first, tmp_path):
+    assert is_sensitive_name(_stdlib_name(SENSITIVE_DISPOSITION))
+    assert not is_sensitive_name(_stdlib_name(other))
+    headers = [other, SENSITIVE_DISPOSITION]
+    if disposition_first:
+        headers.reverse()
+    body = _raw_form(
+        ('Content-Disposition: form-data; name="title"', TITLE),
+        ("\r\n".join(headers), SECRET),
+        ('Content-Disposition: form-data; name="content"', CONTENT),
+    )
+    expected = body.replace(SECRET, MASK)
+    assert _public_body(body) == expected
+    assert mask_text(body) == expected
+
+    record = _record(body, f"multipart/form-data; boundary={BOUNDARY}")
+    assert _detached_store_record(tmp_path, record)["request"]["body"]["text"] == expected
+
+
+def test_rfc2231_segments_of_distinct_headers_are_not_joined():
+    # The allow control: `pass` in one header and `word` in another form no name any parser
+    # reads from a single header, so the field is published.
+    headers = (
+        "Content-Type: text/plain; name*0=pass\r\n"
+        "Content-Disposition: form-data; name*0=x; name*1=word"
+    )
+    assert not any(is_sensitive_name(_stdlib_name(line)) for line in headers.split("\r\n"))
+    body = _raw_form((headers, TITLE), ('Content-Disposition: form-data; name="content"', CONTENT))
+    assert _public_body(body) == body
+
+
+def test_header_line_too_long_for_the_stdlib_reading_fails_closed():
+    # Past 2 KiB the stdlib parameter parser is not run (it is quadratic in the segments of one
+    # header), so a part whose long header names a parameter is masked rather than guessed.
+    padding = "; ".join(f"name*{index}=a" for index in range(1, 300))
+    body = _raw_form(
+        ('Content-Disposition: form-data; name="title"', TITLE),
+        (f"Content-Disposition: form-data; name*0=t; {padding}", CONTENT),
+    )
+    assert _public_body(body) == body.replace(CONTENT, MASK)

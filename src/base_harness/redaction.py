@@ -15,6 +15,9 @@ import secrets
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
 from email.header import decode_header, make_header
+from email.message import Message
+from email.policy import default as _EMAIL_POLICY
+from email.utils import collapse_rfc2231_value
 from html.parser import HTMLParser
 from pathlib import PureWindowsPath
 from typing import Any
@@ -615,8 +618,12 @@ def _collect_json_secrets(value: Any, add_secret: Callable[[Any], None]) -> None
 # (`is_sensitive_name`, as for JSON keys and URL-encoded names): quoted, backslash-unescaped,
 # percent-decoded, RFC 2231 (continuations `name*0`/`name*1*` reassembled in index order first)
 # and RFC 2047, and the parameter text with its quotes stripped, so a name a server reads
-# differently from us (or a part with two names) is masked. Secrets are harvested from each
-# reading's own value span before the spans are joined for masking.
+# differently from us (or a part with two names) is masked. Continuations are reassembled
+# within one unfolded header line only (a server never joins the parameters of two headers),
+# read with RFC 2045/5322 comments `(...)` kept, dropped and turned into a space; and each
+# header line is also read by Python's stdlib MIME parser, whose `name` is one more reading.
+# Secrets are harvested from each reading's own value span before the spans are joined for
+# masking.
 # Every repeat that can meet a long run of text is possessive or bounded by a line end.
 _MULTIPART_MAX_DEPTH = 3
 _MULTIPART_MAX_BOUNDARIES = 8
@@ -639,6 +646,20 @@ _NAME_SECTION_RE = re.compile(
     r'(?:"((?:[^"\\\r\n]++|\\[^\r\n])*+)"?|([^;\r\n]*+))'
 )
 _FOLD_RE = re.compile(r"\r?\n[ \t]++")
+# The stdlib email parser ends a header line at CRLF, CR or LF; a lenient server at LF only.
+_ANY_FOLD_RE = re.compile(r"(?:\r\n|\r|\n)[ \t]++")
+_ANY_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+_HEADER_FIELD_RE = re.compile(
+    r"[ \t]*+([!#$%&'*+.^_`|~0-9A-Za-z-]++)[ \t]*+:[ \t]*+(.*+)", re.DOTALL
+)
+_NAME_WORD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])name")
+# Outside a comment: a quoted string (to its closing quote or the end), other text, or `(`.
+# Inside: text, a quoted-pair, or a nested `(` / `)`. An unclosed comment runs to the end.
+_OUTSIDE_COMMENT_RE = re.compile(r'"(?:[^"\\]++|\\.?)*+"?|[^"(]++|\(')
+_INSIDE_COMMENT_RE = re.compile(r"[^()\\]++|\\.?|[()]", re.DOTALL)
+# The stdlib parameter parser slows down quadratically with the number of segments of one
+# header (1 ms at 1 KiB, 1 s at 64 KiB); a longer line naming a parameter is masked unread.
+_STDLIB_MAX_HEADER_LINE = 2048
 _BACKSLASH_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
 _BOUNDARY_PARAM_RE = re.compile(
     r'(?i);[ \t]*+boundary[ \t]*+=[ \t]*+(?:"((?:[^"\\]++|\\.)*+)"?|([^;]*+))'
@@ -705,6 +726,68 @@ def _continued_names(source: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _header_lines(headers: str) -> list[str]:
+    """The unfolded header lines of a part that can hold a `name` parameter: as a lenient
+    server splits them (at LF) and as the stdlib email parser does (at CRLF, CR or LF)."""
+    lf_lines = (line.removesuffix("\r") for line in _FOLD_RE.sub(" ", headers).split("\n"))
+    any_lines = _ANY_LINE_BREAK_RE.split(_ANY_FOLD_RE.sub(" ", headers))
+    return [
+        line for line in dict.fromkeys(itertools.chain(lf_lines, any_lines))
+        if "name" in line.lower()
+    ]
+
+
+def _without_comments(line: str, replacement: str) -> str:
+    """`line` with each RFC 2045/5322 comment `(...)` outside a quoted string replaced."""
+    out: list[str] = []
+    position, depth = 0, 0
+    while position < len(line):
+        if depth:
+            match = _INSIDE_COMMENT_RE.match(line, position)
+            if match is None:  # cannot happen: every character starts an alternative
+                break
+            depth += {"(": 1, ")": -1}.get(match[0], 0)
+            if not depth:
+                out.append(replacement)
+        else:
+            match = _OUTSIDE_COMMENT_RE.match(line, position)
+            if match is None:
+                break
+            if match[0] == "(":
+                depth = 1
+            else:
+                out.append(match[0])
+        position = match.end()
+    if depth:
+        out.append(replacement)
+    return "".join(out)
+
+
+def _stdlib_names(line: str) -> list[str] | None:
+    """The `name` parameter Python's stdlib MIME parser reads from one unfolded header line
+    (as `email.policy.default` and as the compat32 `Message.get_param`), or None when the
+    line is too long to read in bounded time."""
+    field = _HEADER_FIELD_RE.fullmatch(line)
+    if field is None:
+        return []
+    header, value = field[1], field[2]
+    if len(value) > _STDLIB_MAX_HEADER_LINE:
+        return None
+    names: list[str] = []
+    kind = "content-type" if header.lower() == "content-type" else "content-disposition"
+    with suppress(Exception):  # a value the parser rejects (or recurses on) gives no name
+        name = _EMAIL_POLICY.header_factory(kind, value).params.get("name")
+        if name is not None:
+            names.append(str(name))
+    with suppress(Exception):
+        message = Message()
+        message[header] = value
+        param = message.get_param("name", header=header)
+        if param is not None:
+            names.append(collapse_rfc2231_value(param))
+    return names
+
+
 def _multipart_field_is_sensitive(headers: str) -> bool:
     """Whether any reading of any `name` parameter in a part's header text is sensitive."""
     raws: list[str] = []
@@ -714,7 +797,21 @@ def _multipart_field_is_sensitive(headers: str) -> bool:
         raws.extend(
             match[1].strip(" \t\"'\\") for match in _LOOSE_NAME_PARAM_RE.finditer(source)
         )
-        raws.extend(_continued_names(source))
+    for line in _header_lines(headers):
+        variants = [line]
+        if "(" in line:
+            variants += [_without_comments(line, ""), _without_comments(line, " ")]
+        for variant in dict.fromkeys(variants):
+            if variant is not line:
+                for match in _NAME_PARAM_RE.finditer(variant):
+                    raws.append(match[1] if match[1] is not None else match[2].strip())
+            raws.extend(_continued_names(variant))  # one header's segments, never two
+        stdlib = _stdlib_names(line)
+        if stdlib is None:
+            if _NAME_WORD_RE.search(line):
+                return True  # too long to read as the stdlib does: masked, not guessed
+            continue
+        raws.extend(stdlib)
     return any(is_sensitive_name(name) for raw in raws for name in _field_name_readings(raw))
 
 
