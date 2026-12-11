@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -65,6 +66,19 @@ from base_harness.types import (
     token_usage_counts,
 )
 from base_harness.verdict_tiers import (
+    _CONTAINER_FIELDS,
+    _HEADER_FIELD,
+    ABSENCE_COLLECTION_NOT_CITED,
+    ABSENCE_PASS_NOT_ADMISSIBLE,
+    EVIDENCE_NOT_LINKED,
+    HTTP_ANCHOR_TOOLS,
+    MISSING_EVIDENCE_DECLARED,
+    SUBJECT_MISMATCH,
+    SUBJECT_UNRESOLVED,
+    WITNESS_NOT_ADMISSIBLE,
+    _body_complete,
+    _redacted,
+    _witness,
     assess_finding,
     claim_digest,
     effective_finding,
@@ -112,6 +126,188 @@ _XSS_BROWSER_TOOL_NAMES = frozenset({
     "xss_browser_observe_stored_generic",
     "xss_browser_observe_admin_stored",
 })
+
+# ENH-07 pre-exit format & evidence gate. Only findings the model authored through these tools
+# are checked; a deterministic verifier's finding is never the worker's wording to repair.
+_MODEL_REPORT_TOOLS = frozenset({"report_finding", "report_review"})
+# Host assessment codes of a model PASS/FAIL the worker can fix by citing or wording the claim
+# differently. Codes that reserve the claim for a verifier, refuse a model verdict by policy or
+# need new traffic (VERIFIER_REQUIRED, LLM_VERDICT_NOT_ADMITTED, COMPARISON_NOT_SUPPORTED, ...)
+# are not format defects and never trigger the gate.
+_REPAIRABLE_CODES = frozenset({
+    EVIDENCE_NOT_LINKED,
+    WITNESS_NOT_ADMISSIBLE,
+    MISSING_EVIDENCE_DECLARED,
+    ABSENCE_COLLECTION_NOT_CITED,
+    ABSENCE_PASS_NOT_ADMISSIBLE,
+    SUBJECT_UNRESOLVED,
+    SUBJECT_MISMATCH,
+})
+_PRE_EXIT_GATE = "pre_exit_format_gate"
+# The repair turn needs one step for the corrected report and one for the closing reply, so a
+# granted turn never turns a completed run into a max_steps stop.
+_PRE_EXIT_MIN_STEPS = 2
+_PRE_EXIT_MAX_LISTED = 8
+_PRE_EXIT_MAX_CAPTURES = 10
+# Model-written identifiers are echoed in the feedback only in these shapes; anything else (a
+# quote, a URL, free text) is never repeated back.
+_SAFE_LABEL = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+_SAFE_POINTER = re.compile(r"/[A-Za-z0-9_/-]{0,80}")
+_CODE_HINTS = {
+    MISSING_EVIDENCE_DECLARED: (
+        "it claims {verdict} but lists missing_evidence; if the cited response decides it, "
+        "report it again without missing_evidence, otherwise report REVIEW"
+    ),
+    ABSENCE_COLLECTION_NOT_CITED: (
+        "it is an absence claim (missing / not set / without); cite the complete container it "
+        "is about with no quote: field /response/headers for a missing header, "
+        "/response/body/text for content absent from the body"
+    ),
+    ABSENCE_PASS_NOT_ADMISSIBLE: (
+        "a PASS needs an affirmative witness (/response/status, or an exact quote from "
+        "/response/body/text or /response/headers/<n>/value), not only a container"
+    ),
+    SUBJECT_UNRESOLVED: (
+        "target is not an absolute http(s) URL; set target to the URL of the cited request"
+    ),
+    SUBJECT_MISMATCH: (
+        "target names another origin than the cited captures; set target to the URL you "
+        "actually requested"
+    ),
+}
+
+
+@dataclass(frozen=True)
+class _GateDefect:
+    """One model PASS/FAIL the host would publish as REVIEW for a repairable reason."""
+
+    finding_index: int
+    producer_tool: str
+    producer_call_id: str
+    reason_code: str
+    line: str
+
+    def event(self) -> dict[str, Any]:
+        return {
+            "finding_index": self.finding_index,
+            "producer_tool": self.producer_tool,
+            "producer_call_id": self.producer_call_id,
+            "reason_code": self.reason_code,
+        }
+
+
+def _label(value: str) -> str:
+    return value if isinstance(value, str) and _SAFE_LABEL.fullmatch(value) else ""
+
+
+def _ref_problem(
+    ref: Any,
+    position: int,
+    successful: Mapping[str, str],
+    lookup: Callable[[str], Mapping[str, Any] | None],
+    worker_run_id: str,
+) -> str:
+    """Why one cited reference is no response witness, in words safe to show the model.
+
+    Mirrors the evidence gate of verdict_tiers.assess_finding with the same host inputs. It
+    names call IDs, tool names and field pointers only: never a quote or response content."""
+    shown = _label(ref.call_id)
+    cid = f"call_id {shown}" if shown else f"evidence #{position + 1}"
+    tool = successful.get(ref.call_id)
+    if tool is None:
+        return (
+            f"{cid} is not a successful, complete call of this worker (a failed, truncated, "
+            "report or earlier-worker call cannot anchor PASS/FAIL); send the request in this "
+            "worker and cite that call"
+        )
+    if tool not in HTTP_ANCHOR_TOOLS:
+        if ref.field or ref.quote:
+            return (
+                f"{cid} is a {_label(tool) or 'non-HTTP'} call; field/quote are read only from "
+                "http_request/http_send captures, so cite the HTTP call it is based on"
+            )
+        return ""  # named as context only; the claim still needs an HTTP witness
+    try:
+        record = lookup(ref.call_id)
+    except Exception:
+        record = None
+    if record is None or not owned_http_anchor(
+        record, call_id=ref.call_id, worker_run_id=worker_run_id
+    ):
+        return (
+            f"{cid} has no complete stored HTTP response of this worker (blocked, failed or "
+            "without a final response); cite another capture"
+        )
+    if _witness(ref, record)[0]:
+        return ""
+    field = ref.field or ("/response/body/text" if ref.quote else "")
+    where = field if _SAFE_POINTER.fullmatch(field) else "the cited field"
+    if not ref.quote:
+        if not field:
+            return (
+                f"{cid} is cited without field or quote; add field /response/status, or an "
+                "exact quote from /response/body/text or /response/headers/<n>/value"
+            )
+        return (
+            f"{cid}: {where} without a quote is not a witness; quote an exact substring of "
+            "it, or cite /response/status"
+        )
+    if _redacted(ref.quote):
+        return f"{cid}: the quote contains a masked marker; quote unmasked text next to it"
+    if field == "/response/body/text" and not _body_complete(record["response"]):
+        return (
+            f"{cid}: the stored body is truncated or was not captured, so a body quote cannot "
+            "be checked; cite /response/status or a header value instead"
+        )
+    if (
+        field not in {"/response/body/text", "/response/status"}
+        and not field.startswith("/request/")
+        and not _HEADER_FIELD.fullmatch(field)
+    ):
+        return (
+            f"{cid}: {where} is not a citable response field; use /response/body/text, "
+            "/response/status or /response/headers/<n>/name|value"
+        )
+    return (
+        f"{cid}: the quote was not found verbatim in {where} of the stored response (or that "
+        "header value is masked); copy the exact text, http_extract can read it"
+    )
+
+
+def _defect_hints(
+    finding: Finding,
+    code: str,
+    successful: Mapping[str, str],
+    lookup: Callable[[str], Mapping[str, Any] | None],
+    worker_run_id: str,
+) -> list[str]:
+    if code in _CODE_HINTS:
+        return [_CODE_HINTS[code].format(verdict=finding.verdict.value)]
+    if not finding.evidence:
+        return ["no evidence is cited; PASS/FAIL needs a response witness of this worker"]
+    hints = [
+        problem
+        for position, ref in enumerate(finding.evidence)
+        if (problem := _ref_problem(ref, position, successful, lookup, worker_run_id))
+    ]
+    if not hints and any(
+        ref.field.startswith("/request/") for ref in finding.evidence
+    ):
+        hints.append(
+            "a request field is context only; cite the response that shows the claim"
+        )
+    if not hints and any(
+        ref.field in _CONTAINER_FIELDS and not ref.quote for ref in finding.evidence
+    ) and finding.verdict is Verdict.FAIL:
+        hints.append(
+            "a container without a quote witnesses only an absence claim; quote the exact "
+            "text that shows the weakness, or word the claim as the absence it is"
+        )
+    return hints or [
+        "no cited evidence is a response witness; cite an http_request/http_send call of this "
+        "worker with field /response/status, or an exact quote from /response/body/text or "
+        "/response/headers/<n>/value"
+    ]
 
 
 def _utc_now() -> datetime:
@@ -220,6 +416,10 @@ class _RunState:
     timed_out: bool = False  # 시간 예산이 소진되어 남은 도구 호출을 건너뜀
     wrapup_completed: bool = False
     flagged: dict[str, tuple[str, ...]] = field(default_factory=dict)  # call_id → 인젝션 신호
+    # ENH-07: the step at which the one pre-exit repair turn was granted (0: never) and the
+    # finding count then, so the exit event can tell the repair's findings from earlier ones.
+    pre_exit_gate_step: int = 0
+    pre_exit_gate_findings: int = 0
 
     def record_usage(self, usage: Mapping[str, int]) -> dict[str, int]:
         """Keep the provider counts for the event and worker report, and sum engine counts."""
@@ -257,6 +457,7 @@ class AgentLoop:
         assurance_policy: AssurancePolicy | None = None,
         evidence_lookup: Callable[[str], Mapping[str, Any] | None] | None = None,
         pause_checkpoint: WorkerPauseCheckpoint | None = None,
+        pre_exit_format_gate: bool = True,
     ) -> None:
         self._model = model
         # Called right before each step's model call; parks while the run is paused and returns
@@ -290,6 +491,9 @@ class AgentLoop:
         self._trusted_bola_read_verifier = trusted_bola_read_verifier
         self._enable_budget_warnings = enable_budget_warnings
         self._enable_wrapup = enable_wrapup
+        # ENH-07: one deterministic pre-exit repair turn for model-authored PASS/FAIL the host
+        # would publish as REVIEW. Active only in tier-aware runs (policy and evidence lookup).
+        self._pre_exit_format_gate = pre_exit_format_gate
 
     def run(
         self,
@@ -419,6 +623,8 @@ class AgentLoop:
                 continue
             state.truncated_count = 0
             if not response.message.tool_calls:
+                if self._pre_exit_gate(state, step):
+                    continue
                 reason = StopReason.COMPLETED
                 break
             budget_exhausted, finding_limit_reached = self._execute_batch(
@@ -434,6 +640,8 @@ class AgentLoop:
             if budget_exhausted:
                 reason = StopReason.MAX_TOOL_CALLS
                 break
+        if state.pre_exit_gate_step:
+            self._emit_pre_exit_outcome(state, reason)
         if self._should_wrapup(
             reason, text_truncated=text_truncated, context_overflow=context_overflow
         ):
@@ -451,6 +659,152 @@ class AgentLoop:
 
     def _timestamp(self) -> str:
         return self._clock().astimezone(UTC).isoformat()
+
+    def _pre_exit_defects(self, state: _RunState, *, since: int = 0) -> list[_GateDefect]:
+        """Model-authored PASS/FAIL (from index `since`) the host assessed as REVIEW for a
+        repairable reason. Zero model calls: it reads the assessments this loop already made.
+
+        A claim the worker reported again later (same check and target) is judged by its last
+        report only, so a worker that already fixed a finding itself is not asked again."""
+        lookup = self._evidence_lookup
+        if lookup is None:
+            return []
+        model = [a for a in state.assessments if a.producer_tool in _MODEL_REPORT_TOOLS]
+        defects: list[_GateDefect] = []
+        for assessment in model:
+            index = assessment.finding_index
+            if (
+                index < since
+                or not 0 <= index < len(state.findings)
+                or assessment.assurance_tier != "unassessed"
+                or assessment.reason_code not in _REPAIRABLE_CODES
+            ):
+                continue
+            finding = state.findings[index]
+            if finding.verdict not in (Verdict.PASS, Verdict.FAIL) or any(
+                later.finding_index > index
+                and 0 <= later.finding_index < len(state.findings)
+                and state.findings[later.finding_index].check == finding.check
+                and state.findings[later.finding_index].target == finding.target
+                for later in model
+            ):
+                continue
+            hints = _defect_hints(
+                finding,
+                assessment.reason_code,
+                state.successful_tool_names,
+                lookup,
+                state.run_id,
+            )
+            check = _label(finding.check)
+            producer = _label(assessment.producer_call_id)
+            head = (
+                f"finding {index + 1} ({assessment.producer_tool}"
+                + (f" call {producer}" if producer else "")
+                + (f", check {check}" if check else "")
+                + f", {finding.verdict.value})"
+            )
+            defects.append(
+                _GateDefect(
+                    finding_index=index,
+                    producer_tool=assessment.producer_tool,
+                    producer_call_id=assessment.producer_call_id,
+                    reason_code=assessment.reason_code,
+                    line=f"- {head} -> {assessment.reason_code}: " + "; ".join(hints[:4]),
+                )
+            )
+        return defects
+
+    def _pre_exit_gate(self, state: _RunState, step: int) -> bool:
+        """ENH-07: grant at most one repair turn before a natural stop (True when granted).
+
+        Runs only in a tier-aware run, only once per worker run, and only when the worker
+        authored a PASS/FAIL the host would publish as REVIEW for a repairable reason. A run
+        with no such finding exits exactly as before, with no extra turn or event."""
+        if (
+            not self._pre_exit_format_gate
+            or self._assurance_policy is None
+            or self._evidence_lookup is None
+            or state.pre_exit_gate_step
+        ):
+            return False
+        defects = self._pre_exit_defects(state)
+        if not defects:
+            return False
+        steps_left = self._limits.max_steps - step
+        calls_left = self._limits.max_tool_calls - state.tool_calls
+        fields: dict[str, Any] = {
+            "kind": _PRE_EXIT_GATE,
+            "step": step,
+            "model_findings": sum(
+                a.producer_tool in _MODEL_REPORT_TOOLS for a in state.assessments
+            ),
+            "defects": [defect.event() for defect in defects],
+            "steps_left": steps_left,
+            "tool_calls_left": calls_left,
+        }
+        if (
+            steps_left < _PRE_EXIT_MIN_STEPS
+            or calls_left < 1
+            or self._finding_limit_reached(state)
+            or self._time_is_up()
+        ):
+            self._sink.emit(EventType.GUARD, action="skipped_no_budget", **fields)
+            return False
+        state.pre_exit_gate_step = step
+        state.pre_exit_gate_findings = len(state.findings)
+        state.messages.append(Message(role="user", content=self._pre_exit_feedback(state, defects)))
+        self._sink.emit(EventType.GUARD, action="repair_requested", **fields)
+        return True
+
+    @staticmethod
+    def _pre_exit_feedback(state: _RunState, defects: list[_GateDefect]) -> str:
+        captures = [
+            label
+            for call_id, tool in state.successful_tool_names.items()
+            if tool in HTTP_ANCHOR_TOOLS and (label := _label(call_id))
+        ][-_PRE_EXIT_MAX_CAPTURES:]
+        lines = [
+            "[harness pre-exit check] Before this worker ends: the host could not verify the "
+            f"evidence of {len(defects)} PASS/FAIL finding(s) you reported, so each will be "
+            "published as REVIEW (not assessed).",
+            *(defect.line for defect in defects[:_PRE_EXIT_MAX_LISTED]),
+        ]
+        if len(defects) > _PRE_EXIT_MAX_LISTED:
+            lines.append(f"- ... and {len(defects) - _PRE_EXIT_MAX_LISTED} more")
+        lines += [
+            "To repair, call report_finding again with the corrected finding; the earlier "
+            "record stays REVIEW and is not edited. A witness is field /response/status, or an "
+            "exact quote from /response/body/text or /response/headers/<n>/name|value of an "
+            "http_request/http_send call this worker made; an absence claim cites the complete "
+            "container (/response/headers or /response/body/text) without a quote. If the "
+            "evidence cannot show the claim, report REVIEW instead or just finish.",
+            "HTTP captures this worker can cite: " + (", ".join(captures) or "none"),
+            "This check runs once: after this repair turn the worker finishes normally.",
+        ]
+        return "\n".join(lines)
+
+    def _emit_pre_exit_outcome(self, state: _RunState, reason: StopReason) -> None:
+        """Measure the granted repair turn: what the worker reported after the feedback."""
+        since = state.pre_exit_gate_findings
+        new_model = [
+            a for a in state.assessments
+            if a.producer_tool in _MODEL_REPORT_TOOLS and a.finding_index >= since
+        ]
+        remaining = self._pre_exit_defects(state, since=since)
+        admitted = sum(a.assurance_tier != "unassessed" for a in new_model)
+        self._sink.emit(
+            EventType.GUARD,
+            kind=_PRE_EXIT_GATE,
+            action="exit_after_repair",
+            step=state.steps,
+            granted_at_step=state.pre_exit_gate_step,
+            stop_reason=reason,
+            new_model_findings=len(new_model),
+            new_admitted=admitted,
+            defects=[defect.event() for defect in remaining],
+            repaired=admitted > 0 and not remaining,
+        )
 
     @staticmethod
     def _time_is_up() -> bool:
