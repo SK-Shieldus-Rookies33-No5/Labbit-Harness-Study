@@ -17,7 +17,7 @@ import stat
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 
 import httpx2
@@ -787,6 +787,83 @@ def test_close_while_the_retry_is_prepared_stops_it_cleanly():
     # Once closed, the item's outcome stays on the first call: no retry ID to finish.
     model.close()
     assert model.retry_call_id is None
+
+
+class _Provider:
+    """A retry client that, like the real provider clients, clips its request to the ambient
+    deadline right before it sends (effective_timeout raises DeadlineExceeded when none is left)."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.invoked = []
+        self.sent = []
+
+    def complete_phase(self, phase, messages, tools):
+        from base_harness.deadline import effective_timeout
+
+        self.invoked.append(messages)
+        effective_timeout(30.0)
+        self.sent.append(messages)
+        return self.answer
+
+
+class _GapLock:
+    """The model's lock, running `gap` once right after the lock is released with a retry
+    admitted: the moment between the admission and the retry call."""
+
+    def __init__(self, model, gap):
+        self._inner, self._model, self._gap, self.fired = Lock(), model, gap, False
+
+    def __enter__(self):
+        self._inner.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._inner.release()
+        if self._model.retry_call_id is not None and not self.fired:
+            self.fired = True
+            self._gap()
+
+
+@pytest.mark.parametrize("gap", ["none", "close", "deadline"])
+def test_no_retry_is_sent_when_close_or_the_deadline_lands_right_before_dispatch(gap):
+    # Review of a14e0a4: after the last check under the lock the retry was invoked
+    # unconditionally, so a close() (or the item deadline) landing in between still sent it:
+    # with close() the request went out after close() had returned, with the deadline the
+    # retry was invoked and failed instead of the first answer being graded.
+    from base_harness.deadline import Deadline, deadline_scope
+
+    clock = _Clock()
+    invalid, good = _answer("{}"), _answer(json.dumps(ANSWER))
+    retry = _Provider(good)
+    model = judge_cli._FormatRetryModel(_Answers(invalid), lambda call_id: retry, _judge_packet())
+    closer = []
+
+    def close_from_another_thread():
+        thread = Thread(target=model.close)
+        thread.start()
+        thread.join(timeout=1.0)
+        closer.append(thread.is_alive())
+
+    def past_deadline():
+        clock.now = 200.0
+
+    model._lock = _GapLock(model, {
+        "none": lambda: None, "close": close_from_another_thread, "deadline": past_deadline,
+    }[gap])
+    with deadline_scope(Deadline(150.0, clock=clock, label="judge")):
+        result = model.complete_phase("judge", [Message("user", "u")], [])
+
+    assert model._lock.fired
+    if gap == "none":  # the paired positive case: the retry is sent once and graded
+        assert result is good and len(retry.sent) == 1 and model.retry_call_id is not None
+        return
+    assert result is invalid and retry.sent == []
+    if gap == "close":
+        assert closer == [False]  # close() still never waits on the retry
+        model.close()
+    else:
+        assert model.retry_call_id is None  # never sent: the first call keeps the outcome
 
 
 def test_item_timeout_during_the_first_answer_never_starts_a_retry():

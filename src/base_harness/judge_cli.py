@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .check_families import specialist_check
 from .config import load_model_config, read_experiment_env
-from .deadline import current_deadline
+from .deadline import Deadline, current_deadline, deadline_scope
 from .errors import HarnessError
 from .judge import (
     _CHAIN_FAULTS,
@@ -122,11 +122,13 @@ class _FormatRetryModel:
     reminder, through a second capture-bound client with its own logical call ID (an audited
     client is reserved for one logical call).
 
-    The decision to send the retry is taken under the lock as the last step before the
-    request: the item's deadline and close() are checked there, after the retry client is
-    bound and the messages are built, and retry_call_id is set only when the retry is sent.
-    close() takes the same lock, so once it returns no retry can start and retry_call_id no
-    longer changes; a retry already sent stays bounded by the item deadline of its scope."""
+    The retry is admitted under the lock, after the retry client is bound and its messages are
+    built: close() and the item deadline are checked there, and an admitted retry gets its own
+    window, a deadline no later than the item's. The retry runs only inside that window, which
+    is checked once more right before the call and again by the provider client right before
+    it sends (effective_timeout). close() takes the same lock and expires the window, so once
+    close() returns no retry request can be sent, even by a retry admitted just before it, and
+    retry_call_id no longer changes. A retry already sent stays bounded by the window."""
 
     def __init__(self, first, bind_retry, packet):
         self._first = first
@@ -134,12 +136,15 @@ class _FormatRetryModel:
         self._packet = packet
         self._lock = Lock()
         self._closed = False
+        self._window = None
         self.retry_call_id = None
 
     def close(self):
-        """End the item's window: no retry starts after this returns."""
+        """End the item's window: no retry request is sent after this returns."""
         with self._lock:
             self._closed = True
+            if self._window is not None:
+                self._window.expire()
 
     def _may_start(self, deadline):
         return not self._closed and self.retry_call_id is None and not (
@@ -160,12 +165,26 @@ class _FormatRetryModel:
         retry = self._bind_retry(call_id)
         retry_messages = [*messages, Message("user", _format_reminder(self._packet, problem))]
         with self._lock:
-            # Checked again immediately before dispatch: the window may have closed or the
-            # deadline passed while the retry was prepared. The unsent client is dropped.
+            # Checked again after the preparation: the window may have closed or the deadline
+            # passed meanwhile. The unsent client is dropped.
             if not self._may_start(deadline):
                 return response
+            # The retry's own window follows the item deadline (linked) and close() (expire).
+            window = (
+                deadline.child(None, label="judge-retry", linked=True)
+                if deadline is not None
+                else Deadline(None, label="judge-retry")
+            )
+            self._window = window
             self.retry_call_id = call_id
-        return retry.complete_phase(phase=phase, messages=retry_messages, tools=tools)
+        with deadline_scope(window):
+            # close() or the item deadline may land between the lock and this call.
+            if window.expired():
+                with self._lock:
+                    if not self._closed:
+                        self.retry_call_id = None  # never sent; the first call keeps the outcome
+                return response
+            return retry.complete_phase(phase=phase, messages=retry_messages, tools=tools)
 
 
 class JudgeSummaryUnavailable(ValueError):
