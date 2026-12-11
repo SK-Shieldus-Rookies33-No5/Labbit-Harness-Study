@@ -670,6 +670,37 @@ def test_settlement_reason_enum_survives_short_password_comp() -> None:
     assert other["clamps"][0]["reason"] == f"planner_reported_in{MASK}lete"
 
 
+def test_settlement_reason_exemption_is_only_the_finish_events_settlement() -> None:
+    # A worker's data may carry a "settlement" of its own: not host-built, so its reason is
+    # free text and a short credential in it is masked.
+    worker = mask_public_event_secrets(
+        "worker_event",
+        {"worker_event": {"run_id": "w-1", "event": "tool_result", "data": {
+            "status": "ok",
+            "settlement": {"reason": "login with comp failed", "reasons": ["used comp"]},
+        }}},
+        ["comp"], [],
+    )
+    settlement = worker["worker_event"]["data"]["settlement"]
+    assert settlement == {"reason": f"login with {MASK} failed", "reasons": [f"used {MASK}"]}
+    # Nor is a settlement nested elsewhere in the finish event, or on another event.
+    nested = mask_public_event_secrets(
+        "engine_run_finished", {"detail_map": {"settlement": {"reason": "comp"}}}, ["comp"], [],
+    )
+    assert nested["detail_map"]["settlement"]["reason"] == MASK
+    other = mask_public_event_secrets(
+        "report_updated", {"settlement": {"reason": "planner_reported_incomplete"}},
+        ["comp"], [],
+    )
+    assert other["settlement"]["reason"] == f"planner_reported_in{MASK}lete"
+    # The finish event's own settlement keeps its enum.
+    finished = mask_public_event_secrets(
+        "engine_run_finished", {"settlement": {"reason": "planner_reported_incomplete"}},
+        ["comp"], [],
+    )
+    assert finished["settlement"]["reason"] == "planner_reported_incomplete"
+
+
 def test_job_login_credentials_scope_and_job_precedence() -> None:
     def ref(credential_id: str, origin: str | None, password: str) -> CredentialReference:
         return CredentialReference(credential_id, credential_id, password, origin)

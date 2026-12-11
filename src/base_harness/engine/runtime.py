@@ -405,9 +405,11 @@ _EVENT_STRUCTURED_KEYS = frozenset({
 # Events whose top-level `reason` is a host-assigned code (`budget`, `input_unavailable`,
 # ...), not model text.
 _EVENT_ENUM_REASON = frozenset({EngineEventType.INTENT_SKIPPED.value})
-# Host-built subtrees whose `reason`/`reasons` are enum codes at every depth (the published
-# settlement decision: `planner_reported_incomplete`, `required_work_unfinished`, ...).
-_EVENT_ENUM_REASON_SUBTREES = frozenset({"settlement"})
+# The host finish event's published settlement decision: its `reason`/`reasons` are enum
+# codes at every depth (`planner_reported_incomplete`, `required_work_unfinished`, ...).
+# Only that top-level key of that event: a `settlement` elsewhere (a worker event's data,
+# a nested payload) is not host-built and keeps free-text reasons.
+_EVENT_ENUM_REASON_SUBTREE = (EngineEventType.ENGINE_RUN_FINISHED.value, "settlement")
 _EVENT_REASON_KEYS = frozenset({"reason", "reasons"})
 _MIN_STRUCTURED_SECRET_CHARS = 8
 
@@ -427,7 +429,7 @@ def mask_public_event_secrets(
     values unless a long secret occurs there, and other strings take the mode of the nearest
     enclosing key: the payload's top level is structured, a worker event's `data` is text.
     `stop_reason` is model text on a planner decision and `reason` is a code on a skip and
-    anywhere inside a settlement (`_EVENT_ENUM_REASON_SUBTREES`).
+    anywhere inside the finish event's settlement (`_EVENT_ENUM_REASON_SUBTREE`).
     """
     long_secrets = tuple(
         secret for secret in capture_secrets if len(secret) >= _MIN_STRUCTURED_SECRET_CHARS
@@ -466,7 +468,7 @@ def mask_public_event_secrets(
             return walk(item, True, True)
         if key in structured_keys:
             return walk(item, False, False, enum_reason)
-        return walk(item, text, False, enum_reason or key in _EVENT_ENUM_REASON_SUBTREES)
+        return walk(item, text, False, enum_reason)
 
     out: dict[str, Any] = {}
     for key, value in payload.items():
@@ -478,6 +480,8 @@ def mask_public_event_secrets(
                 if str(inner) not in _EVENT_STRUCTURED_KEYS else walk(item, False, False)
                 for inner, item in value.items()
             }
+        elif (name, key) == _EVENT_ENUM_REASON_SUBTREE:
+            out[key] = walk(value, False, False, True)
         else:
             out[key] = walk_key(
                 key, value, False, False,
