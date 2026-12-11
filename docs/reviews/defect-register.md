@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-11 10:02 KST (UTC+09:00)
+수정 일시: 2026-12-11 16:40 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -679,6 +679,20 @@ Claude 독립 구현 검토(task_de6e5c554250)는 b246d79를 승인했다. 별�
   - `.venv/bin/ruff check src/base_harness/judge.py src/base_harness/judge_cli.py tests/test_judge.py` 오류 0건, `git diff --check`(위 파일과 이 문서·수정 기록) 통과.
 - **미검증 범위:** 실제 judge 제공자 호출과 `2cf46676`의 재심사는 하지 않았다. Mythos 5.2 구현 리뷰 오프라인 패킷 재구성에서 `error_disclosure_r11`은 `missing_anchor`가 해소되어 `GET /api/catalog/search`(`call_960e48b7`, 400)가 포함되지만 `target_mismatch` 2건이 남아 있어 `judge-policy-4` 하에서는 결정론적으로 `REVIEW`를 유지한다(정책성 강등 3건 포함 이 실행에서 9A로 회복되는 `FAIL`은 0건). 스냅샷의 `run_id`·`worker_run_id`가 다른 아카이브는 검증된 판독기가 먼저 `AssessmentSourceError`로 거부하므로, `_packets`의 해당 검사는 단위 시험(`test_snapshot_conflict_predicate`)으로만 확인했다. 전체 저장소 스위트는 이 기록 시점에 실행하지 않았다. `judge-policy-4`로 같은 증거의 패킷 다이제스트가 바뀐다.
 - **후속 제안:** (1) `build_judge_packet`이 어휘 밖 사유를 받으면 거부하거나 경고를 남기기(현재는 검증 단계에서 막기만 한다). (2) 강등을 일으킨 조항(예: `omitted:target_mismatch`)을 평가 결과에 남기기(`judge-assessment-3` 스키마 변경). (3) judge 교환 DB를 현재 정책으로 재생하는 오프라인 도구. (4) 거래가 traffic에 없는 스냅샷 10건과 `unaccepted_activity`(패킷 38개 중 15개)의 원인 조사. (5) `target_mismatch`를 "다른 대상으로 확인됨"과 "바인딩 불가"로 나누면 Astra P1이 요구한 호스트 검증 가능한 계약의 첫 단계가 된다(사유 문자열 추가는 계약 변경 절차를 따른다).
+
+### 12월 11일 — BUG-12 · 플래너 중단과 정상 종료 뒤 UI 보고서에서 Layer 3 판정 누락
+
+기준 `11ad865`에서 UI는 선택한 Judge 모델을 로드한 뒤 엔진 종료 시 호출하지 않았다. CLI는 제공자가 선택되면 종료 사유와 무관하게 호출했다. 회귀 사례에서 워커가 HTTP 응답과 `REVIEW`를 기록하고 다음 라운드에서 플래너가 중단했을 때, 수정 전 UI의 Judge 호출은 0회였다.
+
+`164dbb0`의 UI는 증거가 있는 `planner_aborted` 실행이 끝나면 시작 시 선택한 모델로 닫힌 SQLite를 심사했다. 헤더 누락을 인용한 모의 응답에서 UI 판정 요약과 `report.md`의 Layer 3 절에 `llm_assessed / FAIL` 1건이 나타났다. SQLite의 정산은 `failed / planner_aborted`였다. 당시 정상 종료와 라운드·작업 예산 소진은 CLI에서만 대조했다.
+
+Linux, Python 3.12.14에서 `uv run --locked pytest -o addopts= -q tests/test_judge_post_run.py` 84건 통과. 테스트는 로컬 HTTP와 모의 제공자를 사용했다. 실제 제공자와 실행 `150a7e11` 재심사는 미검증이다.
+
+관련 스위트 `uv run --locked pytest -o addopts= -q -rs tests/test_*retrospective*.py tests/test_*judge*.py tests/test_app.py tests/test_app_entrypoint.py tests/test_ui_*.py tests/test_oracle_ui_jobs.py tests/test_experiment.py tests/test_manager_operations.py --tb=short` 결과는 1,775건 통과, 1건 건너뜀, 2건 실패였다. 승인 회고 보고서의 크기 초과 사례 두 건은 기준 커밋에서도 기대한 413 대신 422를 반환했다. 변경한 Python 파일에 대한 `uv run --locked ruff check` 결과는 기준 커밋과 동일한 E501 49건, SIM105 1건이었다.
+
+교차 검토에서 지적한 정상 종료 누락을 `164dbb0`에서 재현했다. 같은 워커 증거와 Judge 설정으로 UI 실행을 `planner_completed`, `max_rounds`, `max_total_intents`로 끝내면 세 경우 모두 Judge 호출이 0회였다. 별도 CLI 사례에서는 보고서 게시 실패를 매니저가 `failed / planner_aborted`로 기록하면서 앞선 워커 증거만으로 Judge가 호출됐다.
+
+후속 수정에서 CLI와 UI는 같은 함수로 심사 대상을 결정한다. Judge를 선택하고 보고서 게시가 성공했으면 정상 종료와 워커 증거가 있는 플래너 중단을 심사한다. 위 세 UI 정상 종료 사례에서 각각 모의 Judge 호출 1회와 공개 요약의 `FAIL` 1건을 확인했다. 증거 없는 중단, Judge 미선택, 증거 수집 뒤 취소, 보고서 게시 실패는 모두 건너뛰었다. Linux, Python 3.12.14에서 `uv run --locked pytest tests/test_judge_post_run.py` 90건, `uv run --locked pytest tests/test_ui_run_attachments.py` 19건이 통과했다. `uv run --locked ruff check`에서 변경 줄의 진단은 0건이었고 변경 파일 전체의 기존 진단 50건은 그대로였다. 실제 제공자 검증과 후속 수정의 독립 재검토는 미실시다.
 
 ## 6. 테스트 자체의 결함과 재현 조건
 

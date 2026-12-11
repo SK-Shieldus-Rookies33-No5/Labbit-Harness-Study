@@ -58,6 +58,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
     _CancellationClosed,
 )
+from base_harness.judge_post_run import should_run_post_run_judge
 from base_harness.planner.iterative import (
     FILE_DOWNLOAD_METADATA_KEY,
     FILE_DOWNLOAD_METADATA_VALUE,
@@ -97,6 +98,7 @@ from base_harness.run_plan import (  # noqa: PLC2701
     harness_config_for_selections,
     load_experiment,
     load_experiment_snapshot,
+    publish_post_run_judge,
     require_oracle_profile,
     require_ptai_install,
     resolve_provider_selections,
@@ -3582,7 +3584,9 @@ class UiJobService:
             )
 
             run_dir = self._out_dir / run_id
-            run_dir.mkdir(parents=True, exist_ok=False)
+            # Detached publication requires an owner-writable-only directory under any umask.
+            judge_model = base_config.judge_model
+            run_dir.mkdir(mode=0o700 if judge_model else 0o777, parents=True, exist_ok=False)
             record = effective_config(cfg, out_dir=self._out_dir)
             if criteria_approval:
                 record["criteria_approval"] = criteria_approval
@@ -3647,7 +3651,15 @@ class UiJobService:
         try:
             if reservation is not None:
                 reservation.write(attachments)
-            snap = manager.start_run(spec, run_id=run_id, background=True)
+
+            def judge_published_run(result, directory):
+                if should_run_post_run_judge(result, judge_model):
+                    publish_post_run_judge(directory, result.run_id, judge_model)
+
+            snap = manager.start_run(
+                spec, run_id=run_id, background=True,
+                **({"after_run": judge_published_run} if judge_model is not None else {}),
+            )
         except Exception as exc:
             with self._lock:
                 self._managers.pop(run_id, None)

@@ -17,15 +17,16 @@ import stat
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import httpx2
 import pytest
 from test_private_model_exchanges import KEY, body, response
 
+import base_harness.app as app
 import base_harness.run_plan as exp
-from base_harness import judge_cli, judge_post_run
+from base_harness import judge_cli, judge_post_run, ui_jobs
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.model.openai_compat import ExchangeHTTPClient
@@ -73,9 +74,14 @@ def target():
 class ReviewRun(Scripted):
     """One general worker fetches the target and reports one REVIEW item about that response."""
 
-    def __init__(self, base_url):
+    def __init__(self, base_url, *, abort_round=None, finding=None):
         super().__init__(base_url)
         self.worker_step = 0
+        self.abort_round = abort_round
+        self.finding = finding or {
+            "check": "denial", "title": "Scoped denial",
+            "rationale": "A 403 was observed; its meaning needs review.",
+        }
 
     def complete(self, messages, tools):
         try:
@@ -85,6 +91,12 @@ class ReviewRun(Scripted):
         planner = isinstance(state, dict) and (
             state.get("mode") == "finalize" or "round_index" in state
         )
+        if planner and self.abort_round and state.get("round_index") == self.abort_round:
+            decision = {
+                "action": "abort", "proposed_outcome": "incomplete",
+                "summary": "partial run", "intents": [],
+            }
+            return ModelResponse(Message("assistant", json.dumps(decision)), FinishReason.STOP)
         if planner or not tools:
             reply = super().complete(messages, tools)
             if planner and "round_index" in state and state["round_index"] == 1:
@@ -106,11 +118,9 @@ class ReviewRun(Scripted):
                 "report",
                 "report_finding",
                 {
-                    "check": "denial",
+                    **self.finding,
                     "verdict": "REVIEW",
                     "target": url,
-                    "title": "Scoped denial",
-                    "rationale": "A 403 was observed; its meaning needs review.",
                     "evidence": [{"call_id": "h0", "note": "observed response"}],
                 },
             )
@@ -179,6 +189,168 @@ def run(tmp_path, target, config=None, **kwargs):
 
 def published(result):
     return RunDB(result.run_dir / "run.sqlite3").report(result.run_id, "markdown")
+
+
+@pytest.mark.parametrize(("stop", "abort_round", "enabled", "status", "calls"), [
+    ("planner_completed", None, True, "completed", 1),
+    ("max_rounds", None, True, "completed", 1),
+    ("max_total_intents", None, True, "completed", 1),
+    ("planner_aborted", 2, True, "failed", 1),
+    ("planner_aborted", 1, True, "failed", 0),
+    ("planner_aborted", 2, False, "failed", 0),
+    ("planner_completed", None, False, "completed", 0),
+    ("cancelled", None, True, "cancelled", 0),
+])
+def test_ui_judge_at_terminal_boundaries(
+    tmp_path, target, monkeypatch, stop, abort_round, enabled, status, calls,
+):
+    # Simulate the model grades, exercising real publication, archive validation and UI reads.
+    answer = ANSWER | {
+        "verdict": "FAIL", "claim_kind": "weakness",
+        "rationale": "The sample lacks a content-type protection header.",
+        "citations": [{"handle": "E1", "field": "/response/headers", "quote": ""}],
+    }
+    sent = transport(monkeypatch, lambda request: response(body(json.dumps(answer))))
+    judge_file = provider(tmp_path, monkeypatch, key=None)
+    monkeypatch.delenv("TEST_JUDGE_KEY", raising=False)
+    monkeypatch.setenv("HARNESS_CAPTURE_MODEL_EXCHANGES", "0")
+    limits = {stop: 1} if stop in {"max_rounds", "max_total_intents"} else {}
+    config = experiment(
+        tmp_path, target, provider_file=judge_file.name, budgets=BASE["budgets"] | limits,
+        **({"judge_provider_file": judge_file.name} if enabled else {}),
+    )
+    real_harness = ui_jobs.Harness
+    worker_finished, resume_planner = Event(), Event()
+
+    def scripted(config, *, model, **kwargs):
+        header = {
+            "check": "security_headers", "title": "Content type protection",
+            "rationale": "Review the captured response for X-Content-Type-Options.",
+        }
+        worker = ReviewRun(f"http://{target}", abort_round=abort_round, finding=header)
+        if stop == "cancelled":
+            complete = worker.complete
+
+            def wait_for_cancellation(messages, tools):
+                if worker.worker_step == 3:
+                    worker_finished.set()
+                    assert resume_planner.wait(10)
+                return complete(messages, tools)
+
+            monkeypatch.setattr(worker, "complete", wait_for_cancellation)
+        return real_harness(config, model=worker, **kwargs)
+
+    monkeypatch.setattr(ui_jobs, "Harness", scripted)
+    service = ui_jobs.UiJobService(experiments_dir=tmp_path, out_dir=tmp_path / "out")
+    try:
+        http_status, started = service.start_job(
+            "owner", config.stem, "req-judge-0000001", api_key=KEY,
+        )
+        assert http_status == 201
+        run_id = started["run_id"]
+        if stop == "cancelled":
+            assert worker_finished.wait(10)
+            service.cancel_run("owner", run_id)
+            resume_planner.set()
+        snapshot = service.wait_run(run_id)
+        assert (snapshot.status.value, snapshot.stop_reason.value) == (status, stop)
+        archive = RunDB(tmp_path / "out" / run_id / "run.sqlite3")
+        report = json.loads(archive.report(run_id, "json"))
+        settlement = report["settlement"]
+        assert (settlement["status"], settlement["stop_reason"]) == (status, stop)
+        if status in {"failed", "cancelled"}:
+            assert snapshot.objective_outcome.value == settlement["objective_outcome"] == status
+        if stop == "cancelled":
+            worker_summary, = report["state"]["summaries"]
+            assert worker_summary["transaction_ids"] == ["h0"]
+        summary = service.get_judge_summary("owner", run_id)
+        assert len(sent) == calls
+        if calls:
+            assert summary["status"] == "available"
+            assert summary["verdicts"]["FAIL"] == 1
+            assert summary["items"][0]["check"] == "security_headers"
+            markdown = (archive.path.parent / "report.md").read_bytes()
+            initial = archive.report(run_id, "markdown")
+            assert markdown.startswith(initial)
+            assert b"| `FAIL` | `llm_assessed` |" in markdown[len(initial):]
+        else:
+            assert summary["status"] == "absent"
+            assert not (archive.path.parent / "judge").exists()
+    finally:
+        resume_planner.set()
+        service.close()
+
+
+@pytest.mark.parametrize(("abort_round", "limits", "stop", "expected_calls"), [
+    (1, {}, "planner_aborted", 0),
+    (2, {}, "planner_aborted", 1),
+    (None, {}, "planner_completed", 1),
+    (None, {"max_rounds": 1}, "max_rounds", 1),
+    (None, {"max_total_intents": 1}, "max_total_intents", 1),
+])
+def test_run_plan_judge_at_terminal_boundaries(
+    tmp_path, target, monkeypatch, abort_round, limits, stop, expected_calls,
+):
+    sent = transport(monkeypatch, lambda request: response(body(json.dumps(ANSWER))))
+    config = experiment(tmp_path, target, budgets=BASE["budgets"] | limits)
+    result = run_experiment(
+        load_experiment(config), model=ReviewRun(f"http://{target}", abort_round=abort_round),
+        out_dir=tmp_path / "out", capture_model_exchanges=False,
+        judge_provider_file=provider(tmp_path, monkeypatch),
+    )
+    assert result.stop_reason == result.settlement["stop_reason"] == stop
+    assert result.status == ("failed" if abort_round else "completed")
+    assert len(sent) == expected_calls
+    assert (result.run_dir / "judge").exists() == bool(expected_calls)
+    if abort_round:
+        assert result.objective_outcome.value == "failed" and result.exit_code == 1
+
+
+def test_run_plan_cancellation_after_worker_evidence_skips_judge(tmp_path, target, monkeypatch):
+    model = ReviewRun(f"http://{target}")
+    lifecycle = exp._run_lifecycle
+
+    def cancel_at_next_planner_call(manager, spec, run_id, *args):
+        complete = model.complete
+
+        def complete_or_cancel(messages, tools):
+            if model.worker_step == 3:  # The worker already returned its final summary.
+                manager.cancel_run(run_id, reason="operator cancelled")
+            return complete(messages, tools)
+
+        monkeypatch.setattr(model, "complete", complete_or_cancel)
+        return lifecycle(manager, spec, run_id, *args)
+
+    monkeypatch.setattr(exp, "_run_lifecycle", cancel_at_next_planner_call)
+    monkeypatch.setattr(
+        judge_post_run, "run_post_commit_judge", lambda *args: pytest.fail("judge ran"),
+    )
+    result = run_experiment(
+        load_experiment(experiment(tmp_path, target)), model=model, out_dir=tmp_path / "out",
+        capture_model_exchanges=False, judge_provider_file=provider(tmp_path, monkeypatch),
+    )
+    assert (result.status, result.stop_reason, result.exit_code) == ("cancelled", "cancelled", 130)
+    archived = json.loads(RunDB(result.run_dir / "run.sqlite3").report(result.run_id, "json"))
+    summary, = archived["state"]["summaries"]
+    assert summary["transaction_ids"] == ["h0"] and summary["findings"][0]["verdict"] == "REVIEW"
+    assert not (result.run_dir / "judge").exists()
+
+
+def test_run_plan_report_failure_after_worker_evidence_skips_judge(tmp_path, target, monkeypatch):
+    transactions = []
+
+    def fail_report(result, *args, **kwargs):
+        transactions.extend(result.state.summaries[0].transaction_ids)
+        raise OSError("report publication failed")
+
+    monkeypatch.setattr(app, "_write_engine_reports", fail_report)
+    monkeypatch.setattr(
+        judge_post_run, "run_post_commit_judge", lambda *args: pytest.fail("judge ran"),
+    )
+    result = run(tmp_path, target, judge_provider_file=provider(tmp_path, monkeypatch))
+    assert transactions == ["h0"]
+    assert (result.status, result.stop_reason) == ("failed", "planner_aborted")
+    assert not (result.run_dir / "judge").exists()
 
 
 def exchanges(run_dir):
