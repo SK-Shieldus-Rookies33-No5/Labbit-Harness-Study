@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from base_harness.call_scope import HostPolicyEvent, collect_host_policy_events
 from base_harness.config import LoopLimits
 from base_harness.context_compaction import (
     CompactionPlan,
@@ -825,8 +826,12 @@ class AgentLoop:
             scan_check=state.scan_check,
             scan_target=state.scan_target,
         )
+        # Decisions on requests the handler sent itself that the result does not carry
+        # (Iter42 host GETs): a second spent grant, or a denial inside a call that went on.
+        nested: list[HostPolicyEvent] = []
         try:
-            result = self._executor.execute(call, context)
+            with collect_host_policy_events(nested):
+                result = self._executor.execute(call, context)
         except Exception as exc:
             result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
         capture_result = getattr(self._sink, "capture_tool_result", None)
@@ -872,6 +877,23 @@ class AgentLoop:
                 arguments=call.arguments,
                 approval_ref=result.approval_ref,
             )
+        for event in nested:
+            if event.blocked_reason:
+                self._sink.emit(
+                    EventType.POLICY_BLOCK,
+                    call_id=call.id,
+                    name=call.name,
+                    arguments=call.arguments,
+                    reason=event.blocked_reason,
+                )
+            elif event.approval_ref:
+                self._sink.emit(
+                    EventType.APPROVAL_USED,
+                    call_id=call.id,
+                    name=call.name,
+                    arguments=call.arguments,
+                    approval_ref=event.approval_ref,
+                )
         self._inspect_output(state, call, result)
         for finding in result.findings:
             proposed = finding

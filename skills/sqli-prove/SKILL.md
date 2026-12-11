@@ -15,7 +15,7 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 ### 1. 요청 지정
 
-- **기록된 캡처(권장)**: 정상 요청의 캡처를 `baseline_call_id`로 넘긴다. 호스트가 그 기록에서 URL·메서드·본문과 비밀이 아닌 헤더를 읽는다. 이전 워커의 캡처면 그 워커의 `source_worker_run_id`도 준다(`baseline_call_id` 없이 주면 거부). `url`·`method`는 생략하고, 적는다면 기록과 같아야 한다.
+- **기록된 캡처(권장)**: 정상 요청의 캡처를 `baseline_call_id`로 넘긴다. 도구 목록에 `verifier_baseline`이 있으면 관찰한 GET URL과 `parameter`(인증이 필요하면 `account_id`)로 한 번 호출해 기준선을 기록하고, `usable=true`일 때 `next`의 `sqlmap_sqli_scan` 인자에 `technique`·`max_requests`만 더해 호출한다. `usable=false`면 스캔하지 않고 정상 응답이 나오는 값으로 다시 기록한다. 호스트가 그 기록에서 URL·메서드·본문과 비밀이 아닌 헤더를 읽는다. 이전 워커의 캡처면 그 워커의 `source_worker_run_id`도 준다(`baseline_call_id` 없이 주면 거부). `url`·`method`는 생략하고, 적는다면 기록과 같아야 한다.
 - **직접 지정**: 캡처가 없으면 `url`과 `method`, 필요한 `headers`·`body`를 적는다. `method`는 `GET` 또는 `POST`만 되고 `GET`에는 `body`를 줄 수 없다. URL은 프래그먼트와 자격 증명이 없는 절대 HTTP(S) URL이어야 한다.
 - **기준선은 정상 응답이어야 한다**: 캡처의 응답이 4xx·5xx이거나 전송 오류·시간 초과면 호출이 거부되고 요청은 나가지 않는다. 존재하는 레코드 등 2xx/3xx가 나오는 값으로 다시 기록한 뒤 그 캡처를 넘긴다.
 - **비어 있지 않은 기준선**: 검색·필터 엔드포인트(`keyword`, `q`, `category`, `search` 등)는 결과가 1건 이상 반환되는 값(목록 응답에서 실제 관찰한 단어나 카테고리)으로 기준선을 잡는다. `[]`나 `{"items":[]}` 같은 빈 컬렉션 기준선은 `boolean`·`union`·`auto`에서 차이를 만들지 못해 음성 결과가 `REVIEW`로 남는다.

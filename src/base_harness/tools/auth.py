@@ -874,6 +874,58 @@ class AuthContextStore:
             self._clear_trusted_principal(context)
             return context_id, "revalidation_pending"
 
+    def publication_candidate_or_state(
+        self, run_id: str, origin: str, account_id: str, *, worker_run_id: str,
+    ) -> tuple[str | None, str]:
+        """`(context_id, "unpublished")` for this worker's own unpublished login, else
+        `(None, state)`.
+
+        One locked read, like `acquire_account_or_state` and `revalidation_candidate_or_state`.
+        The context ID is returned only while the login is inside its publish grace, was
+        finished by `worker_run_id` (`finish_account_login(worker_run_id=...)`), and can still
+        reserve an identity GET; a login owned by another worker is never handed out, so
+        `auth_context_handoff` `ensure` cannot publish someone else's login. A spent identity
+        retry budget reports `revalidation_exhausted`. Nothing is changed.
+        `account_id` may be the account's display alias."""
+        with self._lock:
+            key = self._account_key_locked(run_id, origin, account_id)
+            context_id = self._account_contexts.get(key)
+            context = self._contexts.get(context_id) if context_id else None
+            state = self._account_state_locked(key, time.monotonic())
+            if state != "unpublished" or context is None:
+                return None, state
+            if self._identity_budget_spent(context):
+                return None, "revalidation_exhausted"
+            if not worker_run_id or context.owner_worker_run_id != worker_run_id:
+                return None, state
+            return context_id, state
+
+    def sole_account_id(self, run_id: str, origin: str) -> str | None:
+        """The one account with a login binding on (run, origin), or None.
+
+        Counts every account that has logged in, is logging in or is bound on this origin,
+        whatever its state, so a second account appearing anywhere makes the answer None
+        (never a guess). Host-side only: the result may be a private account ID and must not
+        be returned to a model (use `account_label`). XSS cookie sessions and operator
+        contexts are not account logins and are not counted."""
+        canonical = _origin(origin)
+        with self._lock:
+            accounts = {
+                key[2]
+                for keys in (self._account_contexts, self._logins_in_progress, self._login_counts)
+                for key in keys
+                if key[:2] == (run_id, canonical)
+            }
+        return next(iter(accounts)) if len(accounts) == 1 else None
+
+    def identity_url(self, context_id: str) -> str:
+        """The one identity endpoint URL of this context's origin (the single reader of the
+        identity path table). `is_identity_url` holds for the result."""
+        if len(_IDENTITY_FIELDS) != 1:
+            raise AuthContextError("untrusted identity endpoint")
+        (path,) = _IDENTITY_FIELDS
+        return self._get(context_id).origin + path
+
     def is_identity_url(self, context_id: str, url: str) -> bool:
         context = self._get(context_id)
         parts = urlsplit(url)
@@ -1249,6 +1301,14 @@ class AuthContextStore:
 
     def exists(self, context_id: str) -> bool:
         return context_id in self._contexts
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the store lock across several reads that must agree (Iter42 A3: the sole
+        account selected and the lease or candidate it is used for). Reentrant; never hold it
+        across a network request."""
+        with self._lock:
+            yield
 
     def usable_for(self, context_id: object, *, run_id: str, origin: str) -> bool:
         """True when `context_id` may authenticate a replay of a request to `origin` in

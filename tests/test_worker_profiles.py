@@ -510,7 +510,7 @@ def test_worker_resolves_tools_from_profile_intersected_with_catalog(with_login)
         (Path(worker_profiles.__file__).resolve().parents[2] / "profiles" / "workers"
          / "general.json").read_text(encoding="utf-8")
     )["allowed_tools"]
-    assert len(general_json) == 30
+    assert len(general_json) == 31  # verifier_baseline (prompts/CHANGELOG.md 2026-12-12 Iter42)
     assert sorted(general) == sorted(name for name in general_json if name in registry.names())
     assert ("browser_login" in general) is with_login
     assert not [n for n in general if n.startswith(("sqli_", "blind_sqli_", "bola_"))]

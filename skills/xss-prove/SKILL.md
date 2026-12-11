@@ -11,7 +11,7 @@ description: Discover XSS input candidates and verify one reflected, DOM, or sto
 
 - 로그인 페이지·POST는 이번 실행의 HTTP·JavaScript에서 확인한다. URL을 추정하거나 안전한 화면 관찰·승인 없이 로그인하지 않는다.
 - 운영자 계정은 `browser_login`에 출처가 묶인 `credential_id`만 준다. 비밀번호·`user_id`를 인자·지시·보고서에 쓰지 않는다. 정확한 POST 승인 후 받은 `auth_context_id`를 같은 실행의 HTTP·XSS 체인에 쓴다.
-- 다른 워커의 문맥은 `auth_context_handoff.acquire`로 얻는다. 새 로그인 문맥은 관찰된 계정 확인 GET의 완전한 응답으로만 `publish`한다. 확인 불가면 공유하지 않고 `REVIEW`한다. 쿠키·토큰·제3자 세션을 복사하지 않는다.
+- 다른 워커의 문맥은 `auth_context_handoff`의 `ensure`(없으면 `acquire`)로 얻는다. 새 로그인 문맥은 관찰된 계정 확인 GET의 완전한 응답으로만 게시된다: `browser_login` 결과가 `published=false`면 `ensure`로 게시한다. 확인 불가면 공유하지 않고 `REVIEW`한다. 쿠키·토큰·제3자 세션을 복사하지 않는다.
 - 관리자 표시 경로는 별도 출처·관리자 계정의 승인된 브라우저 문맥이 없으면 `REVIEW`다.
 
 ## 관리형 지연 발화 프로브

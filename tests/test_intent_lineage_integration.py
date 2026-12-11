@@ -2661,7 +2661,7 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
                 "arguments": {"url": "http://outside.invalid/x"}}],
     }
     run = _assembled_run(tmp_path, rounds, origin=origin, worker_script=script,
-                         planner_window=19_750)
+                         planner_window=19_850)
     # 19,000 until Iteration 1 slice D added about 120 tokens of vis/clean guidance (system
     # prompt and per-round lineage guidance); 19,200 until Iteration 17 added about 100 tokens
     # of browser E2E session-reuse guidance to the lineage system prompt (prompts/CHANGELOG.md
@@ -2669,8 +2669,9 @@ def test_assembled_run_iterative_compaction_reduces_the_model_visible_request(
     # retry_unlinked guidance (prompts/CHANGELOG.md 2026-12-11); 19,500 until ENH-02 added
     # about 85 tokens of final_review_sweep guidance (prompts/CHANGELOG.md 2026-12-11 Iter38);
     # 19,600 until BUG-15 added auth_context_handoff to the file_download_proof profile card
-    # (prompts/CHANGELOG.md 2026-12-11 Iter40); 19,750 keeps rounds 14-17 compacting (19,800
-    # already stops a round from compacting).
+    # (prompts/CHANGELOG.md 2026-12-11 Iter40); 19,750 until Iter42 added verifier_baseline to
+    # three profile cards (prompts/CHANGELOG.md 2026-12-12 Iter42); 19,850 keeps rounds 14-17
+    # compacting (19,800 and 19,900 both fail the request equality below).
     assert run.result.stop_reason.value == "planner_completed"
     # Each decide request on the wire is exactly the serialized projection of that round.
     sent = [request["input"][1]["content"] for request in run.planner_requests

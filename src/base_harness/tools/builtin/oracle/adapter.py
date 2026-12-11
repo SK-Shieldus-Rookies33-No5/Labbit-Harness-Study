@@ -25,6 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import httpx
 
@@ -163,6 +164,26 @@ def _body_sha256(part: Any) -> str:
     body = part.get("body") if isinstance(part, Mapping) else None
     text = body.get("text") if isinstance(body, Mapping) else None
     return _sha256(text.encode("utf-8")) if isinstance(text, str) else ""
+
+
+# The pre-send baseline rule of each tool `pentest_oracle_tool` built, by its handler: the
+# run's enabled kinds and locations, its approval scope and methods. Read by
+# `accepts_baseline` (Iter42 verifier_baseline offers an argument object only for a baseline
+# this rule accepts). Weak keys: a closed run's tool leaves no entry behind.
+_BASELINE_RULES: WeakKeyDictionary[
+    Callable[..., Any], Callable[[Mapping[str, Any], ToolContext], bool]
+] = WeakKeyDictionary()
+
+
+def accepts_baseline(
+    spec: ToolSpec, arguments: Mapping[str, Any], context: ToolContext,
+) -> bool:
+    """Whether this `pentest_oracle` spec's own `resolve_baseline` accepts these arguments
+    before anything is sent: an enabled kind and location, the recorded method, the approved
+    oracle scope, a real exchange with a status from 200, a plain HTTP(S) URL and the target
+    exactly once. Reads only. False for a spec this module did not build."""
+    rule = _BASELINE_RULES.get(spec.handler)
+    return rule is not None and rule(arguments, context)
 
 
 def pentest_oracle_tool(
@@ -597,6 +618,19 @@ def pentest_oracle_tool(
     locations = [
         location for location, method in LOCATION_METHODS.items() if method in methods
     ]
+
+    def accepts(arguments: Mapping[str, Any], context: ToolContext) -> bool:
+        kind = enabled.get(str(arguments.get("oracle_kind", "")))
+        if kind is None or arguments.get("location", "query") not in kind.locations:
+            return False
+        return not isinstance(
+            resolve_baseline(
+                store, context, arguments, kind, approval_url=approval_url, methods=methods,
+            ),
+            BaselineError,
+        )
+
+    _BASELINE_RULES[handler] = accepts
     return ToolSpec(
         name=PENTEST_ORACLE_TOOL,
         description=load_prompt("tools/pentest_oracle/description.md"),
@@ -702,6 +736,7 @@ __all__ = [
     "ORACLE_KINDS",
     "ORACLE_NOT_APPROVED",
     "OracleProcesses",
+    "accepts_baseline",
     "artifact_directory",
     "default_runner",
     "pentest_oracle_tool",

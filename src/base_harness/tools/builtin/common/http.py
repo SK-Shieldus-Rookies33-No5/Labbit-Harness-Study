@@ -632,6 +632,13 @@ def _exchange(
                     and not name.lower().startswith("x-base-harness-")
                 ]
                 record["request"]["headers"] = _pairs(filtered_req_headers)
+                if identity_check and auth_context_id is not None and (
+                    response.status_code == 401
+                ):
+                    # The status alone invalidates the context, before the body is read: a 401
+                    # whose body read fails (a reset, a decode error) must never leave a usable
+                    # context behind (Astra 6.2 re-review, item 5).
+                    auth_store.invalidate(auth_context_id)
                 raw, truncated = _read_capped(response, limits.max_response_bytes)
                 record["response"] = {
                     "status": response.status_code,
@@ -649,8 +656,6 @@ def _exchange(
                     _update_session_cookies(session.cookies, session_jar, response)
                 if auth_context_id is not None:
                     auth_store.update_cookies(auth_context_id, url, response)
-                    if response.status_code == 401 and identity_check:
-                        auth_store.invalidate(auth_context_id)
     except _NetworkRequestBudgetExceeded:
         record["execution"]["error"] = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"
     except _BolaPostDenied:

@@ -3,19 +3,45 @@
 from __future__ import annotations
 
 import json
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from threading import Lock
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
+from jsonschema import Draft202012Validator
+
+from base_harness.call_scope import (
+    CallScope,
+    HostPolicyEvent,
+    current_scope,
+    report_host_policy_event,
+)
+from base_harness.protocols import OracleAuthorize
 from base_harness.tools.auth import (
+    PUBLIC_AUTH_REASONS,
     AuthContextError,
     AuthContextStore,
     canonical_http_origin,
     public_auth_reason,
 )
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
+from base_harness.types import (
+    CompactionPolicy,
+    PolicyDecision,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+)
+
+from .http import RecordedSendRefused
+
+if TYPE_CHECKING:
+    from base_harness.bola_read_gate import BolaReadGate
 
 LEASE_EXPIRED_MESSAGE = (
     "Account context lease expired; call auth_context_handoff with action='revalidate' "
@@ -39,6 +65,46 @@ ACCOUNT_MISMATCH_MESSAGE = (
 LEASE_FRESH_MESSAGE = (
     "Account context lease is still fresh and needs no revalidation; call "
     "auth_context_handoff with action='acquire'"
+)
+# `ensure` (Iter42 slice 2): fixed text only, like every other refusal of this tool.
+ENSURE_UNAVAILABLE_MESSAGE = (
+    "action='ensure' is unavailable in this run; use acquire, revalidate and publish"
+)
+ENSURE_ACCOUNT_REQUIRED_MESSAGE = (
+    "ensure without account_id needs exactly one account login on this origin; pass the "
+    "account label the planner listed or this tool returned"
+)
+ENSURE_BUSY_MESSAGE = (
+    "Account context is busy with another identity check; retry auth_context_handoff with "
+    "action='ensure' shortly (not browser_login)"
+)
+# The same text the executor returns when it blocks a direct http_request call.
+XSS_GET_SCOPE_BLOCK = "blocked by XSS exact GET scope"
+BOLA_READ_CLAIM_BLOCK = "blocked by BOLA read case grant"
+# A host GET rides on the calling worker's own http_request: none in its tools, or a GET its
+# (possibly narrowed) http_request schema would not accept, sends nothing. Fixed text.
+HTTP_REQUEST_TOOL = "http_request"
+HTTP_REQUEST_UNAVAILABLE_BLOCK = (
+    "blocked: http_request is not among this worker's tools, so the host sends no GET for it"
+)
+HTTP_REQUEST_SCOPE_BLOCK = "blocked: the GET does not fit this worker's http_request tool"
+# The executor stopped waiting for this call, or too little of its time is left to start
+# another request: nothing is sent (no request outlives its call).
+CALL_TIME_EXHAUSTED = (
+    "not started: this tool call has no time left for another request; nothing was sent"
+)
+MIN_REQUEST_SECONDS = 0.5
+# What an ensure's identity GET showed (EnsureOutcome.identity; browser_login reports the
+# two failures as `identity_check`). Logged strings: a compatibility contract.
+IDENTITY_VERIFIED = "verified"
+IDENTITY_UNVERIFIED = "unverified"
+IDENTITY_INVALIDATED = "invalidated"
+ENSURE_DESCRIPTION = (
+    " Prefer action='ensure' (origin and account_id): one call returns a fresh lease, or "
+    "the host itself sends the one identity GET and publishes it for an expired lease or "
+    "for your own unpublished browser_login, under the same scope and approval as your "
+    "http_request GET of that endpoint. Omit account_id only when one account has logged in "
+    "on the origin. ensure never logs in; its refusals match acquire's."
 )
 # Why acquire or revalidate found no usable context, by `AuthContextStore` account state.
 # Each keeps the NO_CONTEXT_MESSAGE lead-in (the tool description's "no verified account
@@ -71,6 +137,7 @@ _PUBLIC_PUBLISH_REASONS = frozenset({
     "ambiguous identity response",
     "identity principal mismatch",
     "unknown handoff action",
+    "identity request was not answered",
 })
 
 
@@ -99,10 +166,530 @@ def _refusal(exc: Exception) -> str:
     return f"{NO_CONTEXT_MESSAGE}: {reason}" if reason else NO_CONTEXT_MESSAGE
 
 
-def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore) -> ToolSpec:
-    """Publish an identity GET or acquire its short-lived, account-bound context."""
+def _verified_principal(
+    record: dict[str, Any], *, auth: AuthContextStore, origin: str, context_id: str,
+    identity_field: str,
+) -> str:
+    """The canonical UUID principal of a stored identity GET, or a fixed refusal.
+
+    The one validator of an identity transaction, shared by `publish` and `ensure` so the
+    host-sent check can never be weaker than the worker's own: a GET under this context to
+    the canonical origin's identity endpoint, the expected identity field, status 200, a
+    complete captured body, a timezone-aware send time at most 60 s old, duplicate-free JSON
+    and a canonical UUID `id`. Raises `ValueError` with a fixed reason (or a parse error)."""
+    request = record["request"]
+    response = record["response"]
+    if (
+        request.get("method") != "GET"
+        or request.get("auth_context_id") != context_id
+        or canonical_http_origin(request["url"]) != origin
+        or auth.identity_field(context_id, request["url"]) != identity_field
+        or not isinstance(response, dict)
+        or response.get("status") != 200
+    ):
+        raise ValueError("identity response does not match context")
+    body = response.get("body", {})
+    if body.get("state") != "captured" or body.get("truncated"):
+        raise ValueError("identity response was incomplete")
+    captured_at = datetime.fromisoformat(record["execution"]["sent_at"])
+    if captured_at.tzinfo is None:
+        raise ValueError("identity response has no timestamp zone")
+    age = datetime.now(UTC) - captured_at
+    if not timedelta(0) <= age <= timedelta(minutes=1):
+        raise ValueError("identity response is stale")
+
+    def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("ambiguous identity response")
+        return result
+
+    identity = json.loads(body["text"], object_pairs_hook=unique_pairs)
+    principal_id = identity.get("id") if isinstance(identity, dict) else None
+    try:
+        canonical_principal = str(UUID(principal_id))
+    except (TypeError, ValueError, AttributeError):
+        canonical_principal = ""
+    if not isinstance(principal_id, str) or canonical_principal != principal_id:
+        raise ValueError("identity principal mismatch")
+    return principal_id
+
+
+# Sends one GET through `send_recorded` with the composition root's HTTP bindings; the third
+# argument is the producer call ID written to the record when it differs from the transaction.
+SendRecordedGet = Callable[[dict[str, Any], ToolContext, str], dict[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class HostGet:
+    """What one `HostGetSender.get` did: a stored record, or a refusal with nothing sent.
+
+    `approval_ref` / `approval_remaining` name the worker's http_request grant call the guard
+    spent (empty when the run needs no grant); a self-authorizing tool returns them."""
+
+    record: dict[str, Any] | None = None
+    refusal: str = ""
+    policy_blocked: bool = False
+    approval_ref: str = ""
+    approval_remaining: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HostGetSender:
+    """One host-sent GET under exactly the gates of the worker's own `http_request` GET.
+
+    The parity invariant of Iter42 (RFC section 2.3): a host tool sends nothing that this
+    worker's `http_request` GET of the same URL and context would be refused. Built once by
+    `default_tools`, so every field is the binding `http_request` itself gets:
+
+    - `send`: `send_recorded` over the same store, limits, transport, proxy, auth store,
+      network budget and BOLA gates as `http_tools` (proxy binding, redirect policy, body cap,
+      auth injection and the identity attempt budget live there);
+    - the worker's own `http_request`: the spec its executor would dispatch (the call scope's
+      narrowed catalog). None, or a GET that spec's schema refuses, sends nothing; no executor
+      serving the call (no scope) is the same refusal;
+    - `authorize`: the guard check of the registry's `http_request` spec `http_spec` (scope,
+      the intent-bound interactive grant and its spend), as `param_discover` uses it, and
+      `authorize_for` the same check of another (narrowed) spec the worker holds;
+    - `url_check`: the run's XSS exact-GET scope check (the executor applies it to
+      `http_request` by name; a host tool must apply it itself);
+    - `bola_read_gate`: a worker holding a BOLA read case grant sends no host GET at all,
+      because its reads belong to the case tools (stricter than the executor's preflight).
+
+    Every refusal and every spent grant is also reported to the call scope, so the loop
+    writes a POLICY_BLOCK / APPROVAL_USED event the tool result itself does not carry.
+    """
+
+    send: SendRecordedGet
+    authorize: OracleAuthorize
+    url_check: Callable[[str], bool] | None = None
+    bola_read_gate: BolaReadGate | None = None
+    http_spec: ToolSpec | None = None
+    authorize_for: Callable[[ToolSpec], OracleAuthorize] | None = None
+
+    def precheck(
+        self, url: str, context: ToolContext, *, auth_context_id: str | None = None,
+    ) -> HostGet | None:
+        """The gates that spend nothing, in the executor's order; None when all pass."""
+        scope = current_scope()
+        if scope is None:
+            return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
+        with scope.deciding() as open_:
+            if not open_:
+                return HostGet(refusal=CALL_TIME_EXHAUSTED)
+            gated = self._gates(scope, url, context, auth_context_id)
+            return gated if isinstance(gated, HostGet) else None
+
+    def _gates(
+        self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
+    ) -> HostGet | dict[str, Any]:
+        """`precheck` under the scope's decision gate (held by the caller): the refusal, or the
+        request to send, which is what the dispatching `http_request` spec resolved the GET to
+        (resolver-added headers included), as a direct call would send it."""
+        specs = scope.tool_specs(HTTP_REQUEST_TOOL)
+        if not specs:
+            return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
+        request: dict[str, Any] | None = None
+        for spec in specs:
+            request = _http_request_arguments(spec, url, auth_context_id, context)
+            if request is None:
+                return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
+        assert request is not None  # `specs` is not empty; the last one dispatches
+        if self.url_check is not None and not self.url_check(url):
+            return _blocked(XSS_GET_SCOPE_BLOCK)
+        if (
+            self.bola_read_gate is not None
+            and self.bola_read_gate.claim_for(context.run_id) is not None
+        ):
+            return _blocked(BOLA_READ_CLAIM_BLOCK)
+        return request
+
+    def _authorizer(self, spec: ToolSpec) -> OracleAuthorize | None:
+        if self.http_spec is None or spec is self.http_spec:
+            return self.authorize
+        return self.authorize_for(spec) if self.authorize_for is not None else None
+
+    def get(
+        self, url: str, context: ToolContext, *, transaction_id: str,
+        auth_context_id: str | None = None,
+    ) -> HostGet:
+        """Gate, authorize (one grant call when the run needs one), then send one GET stored
+        under `transaction_id` in this worker. No retry and no redirect is followed, and no
+        request starts once the call is out of time, also when the authorization itself took
+        that time (the deadline is checked again after the guard answers)."""
+        scope = current_scope()
+        if scope is None:
+            return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
+        # Gates, guard and the record of the grant it spends form one decision the executor's
+        # final audit snapshot either holds whole or never sees made (item 2).
+        with scope.deciding() as open_:
+            if not open_:
+                return HostGet(refusal=CALL_TIME_EXHAUSTED)
+            decided = self._decide(scope, url, context, auth_context_id)
+        if isinstance(decided, HostGet):
+            return decided
+        decision, request = decided
+        producer = context.call_id if transaction_id != context.call_id else ""
+        try:
+            record = self.send(request, replace(context, call_id=transaction_id), producer)
+        except RecordedSendRefused:
+            return HostGet(
+                refusal=ENSURE_BUSY_MESSAGE, approval_ref=decision.approval_ref,
+                approval_remaining=decision.approval_remaining,
+            )
+        return HostGet(
+            record=record, approval_ref=decision.approval_ref,
+            approval_remaining=decision.approval_remaining,
+        )
+
+    def _decide(
+        self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
+    ) -> HostGet | tuple[PolicyDecision, dict[str, Any]]:
+        """Under the decision gate: the refusal, or the guard's allowing decision for a GET
+        that may start now with the request to send."""
+        request = self._gates(scope, url, context, auth_context_id)
+        if isinstance(request, HostGet):
+            return request
+        if scope.time_left() < MIN_REQUEST_SECONDS:
+            return HostGet(refusal=CALL_TIME_EXHAUSTED)
+        # The guard of the spec the executor dispatches; every outer narrowing was checked in
+        # `_gates`.
+        spec = scope.tool_spec(HTTP_REQUEST_TOOL)
+        authorize = self._authorizer(spec) if spec is not None else None
+        if authorize is None:
+            return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
+        decision = authorize("GET", url, context.run_id)
+        if not decision.allowed:
+            label = f"{decision.rule}:{decision.code}" if decision.code else decision.rule
+            return _blocked(f"blocked by policy [{label}]: {decision.reason}")
+        if decision.approval_ref:
+            report_host_policy_event(HostPolicyEvent(
+                approval_ref=decision.approval_ref,
+                approval_remaining=decision.approval_remaining,
+            ))
+        if scope.time_left() < MIN_REQUEST_SECONDS:
+            # The authorization itself used up the call (item 3): the grant is spent and
+            # reported, but no request starts past the deadline.
+            return HostGet(
+                refusal=CALL_TIME_EXHAUSTED, approval_ref=decision.approval_ref,
+                approval_remaining=decision.approval_remaining,
+            )
+        return decision, request
+
+
+def _blocked(refusal: str) -> HostGet:
+    report_host_policy_event(HostPolicyEvent(blocked_reason=refusal))
+    return HostGet(refusal=refusal, policy_blocked=True)
+
+
+def _http_request_arguments(
+    spec: ToolSpec, url: str, auth_context_id: str | None, context: ToolContext,
+) -> dict[str, Any] | None:
+    """The arguments this `http_request` spec would dispatch for the GET as a direct call, or
+    None when it refuses it, as the executor checks one (executor.py `_execute`): its
+    schema, then its `resolve_arguments` on a copy, then the schema again on what it
+    resolved. A resolver that raises, returns no object or resolves to another URL, method or
+    context refuses the GET. Whatever else it resolved (headers it added, for example) is
+    sent with the host GET, as the handler of a direct call receives it (Astra 6.2,
+    BLOCK 1); the method is always the GET itself."""
+    parameters = spec.parameters if isinstance(spec.parameters, dict) else {}
+    properties = parameters.get("properties")
+    arguments: dict[str, Any] = {"url": url}
+    if isinstance(properties, dict) and "method" in properties:
+        arguments["method"] = "GET"
+    if auth_context_id is not None:
+        arguments["auth_context_id"] = auth_context_id
+    validator = Draft202012Validator(parameters)
+    if not validator.is_valid(arguments):
+        return None
+    resolved: object = arguments
+    if spec.resolve_arguments is not None:
+        try:
+            resolved = spec.resolve_arguments(deepcopy(arguments), context)
+        except Exception:
+            return None
+    if not (
+        isinstance(resolved, dict)
+        and validator.is_valid(resolved)
+        and resolved.get("url") == url
+        and str(resolved.get("method", "GET")).upper() == "GET"
+        and resolved.get("auth_context_id") == auth_context_id
+    ):
+        return None
+    request = {**resolved, "url": url, "method": "GET"}
+    if auth_context_id is None:
+        request.pop("auth_context_id", None)
+    return request
+
+
+# One `ensure` at a time per account binding, so two concurrent calls send one identity GET.
+_ensure_locks: WeakKeyDictionary[AuthContextStore, dict[tuple[str, str, str], Lock]] = (
+    WeakKeyDictionary()
+)
+_ensure_locks_guard = Lock()
+
+
+@contextmanager
+def _account_turn(
+    auth: AuthContextStore, key: tuple[str, str, str], timeout_s: float,
+) -> Iterator[bool]:
+    with _ensure_locks_guard:
+        lock = _ensure_locks.setdefault(auth, {}).setdefault(key, Lock())
+    acquired = lock.acquire(timeout=max(0.0, timeout_s))
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+
+
+def _failed_exchange(record: dict[str, Any], *, invalidated: bool) -> None:
+    """Raise the fixed reason of an identity GET that got no usable answer.
+
+    `invalidated`: the context is no longer usable after the GET. The sender invalidates on
+    the 401 status itself, before and whatever the body read does, so a 401 whose body could
+    not be read is reported as the invalidation it is, never as an unanswered request."""
+    if invalidated:
+        raise AuthContextError("auth context was invalidated")
+    error = (record.get("execution") or {}).get("error")
+    if error is None:
+        response = record.get("response")
+        if isinstance(response, dict) and response.get("status") == 401:
+            # The sender invalidated the context on this 401 (identity check).
+            raise AuthContextError("auth context was invalidated")
+        return
+    prefix = "AuthContextError: "
+    if isinstance(error, str) and error.startswith(prefix):
+        reason = error.removeprefix(prefix)
+        if reason in PUBLIC_AUTH_REASONS:
+            raise AuthContextError(reason)
+    raise ValueError("identity request was not answered")
+
+
+def _with_approval(output: ToolOutput, sent: HostGet | None) -> ToolOutput:
+    if sent is None or not sent.approval_ref:
+        return output
+    return replace(
+        output, approval_ref=sent.approval_ref, approval_remaining=sent.approval_remaining,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class EnsureOutcome:
+    """`ensure_account_context` and what its identity GET showed (browser_login A2 reads it).
+
+    `identity`: "" when no identity GET was answered (fresh lease, a refusal before sending,
+    a transport failure); IDENTITY_VERIFIED when it published or revalidated the context;
+    IDENTITY_INVALIDATED when the answer invalidated the context (401); IDENTITY_UNVERIFIED
+    when it was answered but failed the publish validator."""
+
+    output: ToolOutput
+    identity: str = ""
+
+
+def ensure_account_context(
+    auth: AuthContextStore,
+    traffic: TransactionStore,
+    sender: HostGetSender | None,
+    context: ToolContext,
+    origin: str,
+    account_id: str | None,
+    *,
+    identity_call_id: str = "",
+) -> ToolOutput:
+    """Acquire, revalidate or publish an account context in one host-side call.
+
+    `origin` must already be canonical. `account_id` None asks for the only account logged
+    in on (run, origin) and is refused when there is not exactly one, both when it is chosen
+    and when it is used (one locked compare-and-select). The flow and its request count:
+
+    - lease fresh: the context, state `fresh`, nothing sent;
+    - lease expired (`needs_revalidate` / `revalidation_pending`): the revalidation candidate,
+      one identity GET, the publish validator and `verify_account`, state `revalidated`;
+    - this worker's own unpublished login: one identity GET, validator, `verify_account`,
+      state `published`;
+    - another worker's unpublished login, or a login in progress: AWAITING_PUBLICATION_MESSAGE;
+    - anything else: the `acquire` refusal for that state. `ensure` never logs in.
+
+    The GET goes through `sender` (same gates as `http_request`), is stored in this worker
+    under `identity_call_id` (default: this call's ID) and spends the identity attempt budget
+    in `inject`; a failure releases the attempt. The output names the context, its display
+    label, the state and the identity transaction; never a token, cookie, principal or
+    response text."""
+    return ensure_account_context_outcome(
+        auth, traffic, sender, context, origin, account_id, identity_call_id=identity_call_id,
+    ).output
+
+
+def ensure_account_context_outcome(
+    auth: AuthContextStore,
+    traffic: TransactionStore,
+    sender: HostGetSender | None,
+    context: ToolContext,
+    origin: str,
+    account_id: str | None,
+    *,
+    identity_call_id: str = "",
+) -> EnsureOutcome:
+    """`ensure_account_context` with what the identity GET showed (`EnsureOutcome`)."""
+    if sender is None:
+        return EnsureOutcome(ToolOutput(ENSURE_UNAVAILABLE_MESSAGE, is_error=True))
+    sent: HostGet | None = None
+    run_id = ""
+    candidate = ""
+    proof_id = ""
+    answered = False
+    try:
+        run_id = traffic.cookie_run_id(context.run_id)
+        sole = account_id is None
+        if account_id is None:
+            account_id = auth.sole_account_id(run_id, origin)
+            if account_id is None:
+                return EnsureOutcome(ToolOutput(ENSURE_ACCOUNT_REQUIRED_MESSAGE, is_error=True))
+        key = (run_id, origin, auth.resolve_account_id(run_id, origin, account_id))
+        with _account_turn(auth, key, context.timeout_s / 2) as turn:
+            if not turn:
+                return EnsureOutcome(ToolOutput(ENSURE_BUSY_MESSAGE, is_error=True))
+            # Selection and use in one store-locked section (A3): an account that logged in
+            # after the sole account was chosen makes the omission ambiguous again.
+            with auth.exclusive():
+                if sole and auth.sole_account_id(run_id, origin) != account_id:
+                    return EnsureOutcome(
+                        ToolOutput(ENSURE_ACCOUNT_REQUIRED_MESSAGE, is_error=True)
+                    )
+                chosen = _ensure_candidate(auth, context, run_id, origin, account_id)
+                if isinstance(chosen, ToolOutput):
+                    return EnsureOutcome(chosen)
+                candidate, outcome = chosen
+                url = auth.identity_url(candidate)
+                identity_field = auth.identity_field(candidate, url)
+            transaction_id = identity_call_id or context.call_id
+            sent = sender.get(url, context, transaction_id=transaction_id,
+                              auth_context_id=candidate)
+            if sent.record is None:
+                return EnsureOutcome(_with_approval(
+                    ToolOutput(sent.refusal, is_error=True, policy_blocked=sent.policy_blocked),
+                    sent,
+                ))
+            proof_id = f"{context.run_id}:{transaction_id}"
+            record = traffic.get(context.run_id, transaction_id)
+            if record is None:
+                raise ValueError("identity transaction is not in this worker")
+            answered = isinstance(record.get("response"), dict)
+            _failed_exchange(
+                record, invalidated=not auth.usable_for(candidate, run_id=run_id, origin=origin),
+            )
+            principal_id = _verified_principal(
+                record, auth=auth, origin=origin, context_id=candidate,
+                identity_field=identity_field,
+            )
+            auth.verify_account(
+                run_id, origin, account_id, candidate,
+                principal_id=principal_id, proof_id=proof_id,
+            )
+            return EnsureOutcome(
+                _with_approval(
+                    _ensured(auth, run_id, origin, candidate, outcome, transaction_id), sent,
+                ),
+                IDENTITY_VERIFIED,
+            )
+    except (AuthContextError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        if candidate and proof_id:
+            with suppress(AuthContextError):
+                auth.finish_identity_attempt(candidate, proof_id, complete=False)
+        identity = ""
+        if candidate and sent is not None and sent.record is not None:
+            # The identity GET went out, yet no verified context: a 401 invalidated it (also
+            # one whose body could not be read, item 5), or the answer did not prove this
+            # account. A2 must then not claim an authenticated login.
+            if not auth.usable_for(candidate, run_id=run_id, origin=origin):
+                identity = IDENTITY_INVALIDATED
+            elif answered:
+                identity = IDENTITY_UNVERIFIED
+        return EnsureOutcome(_with_approval(ToolOutput(_refusal(exc), is_error=True), sent),
+                             identity)
+
+
+def _ensure_candidate(
+    auth: AuthContextStore, context: ToolContext, run_id: str, origin: str, account_id: str,
+) -> ToolOutput | tuple[str, str]:
+    """Under the store lock: the fresh context, a refusal, or (candidate, outcome state) for
+    an identity GET. Reads only, so the lock is never held across a request."""
+    acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
+    if acquired is not None:
+        return _ensured(auth, run_id, origin, acquired, "fresh", "")
+    found: str | None = None
+    outcome = ""
+    if state in {"needs_revalidate", "revalidation_pending"}:
+        found, state = auth.revalidation_candidate_or_state(run_id, origin, account_id)
+        outcome = "revalidated"
+    elif state == "unpublished":
+        found, state = auth.publication_candidate_or_state(
+            run_id, origin, account_id, worker_run_id=context.run_id,
+        )
+        outcome = "published"
+    if found is not None:
+        return found, outcome
+    if auth.describe_handoff_context_id(run_id, origin, account_id):
+        return ToolOutput(CONTEXT_ID_AS_ACCOUNT_MESSAGE, is_error=True)
+    if state in {"unpublished", "login_in_progress"}:
+        return ToolOutput(AWAITING_PUBLICATION_MESSAGE, is_error=True)
+    if state == "lease_fresh":
+        # Published between the two locked reads: hand it out like acquire.
+        acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
+        if acquired is not None:
+            return _ensured(auth, run_id, origin, acquired, "fresh", "")
+    return ToolOutput(_no_context(state), is_error=True)
+
+
+def _ensured(
+    auth: AuthContextStore, run_id: str, origin: str, context_id: str, state: str,
+    identity_transaction_id: str,
+) -> ToolOutput:
+    display = auth.describe_handoff_context_id(run_id, origin, context_id)
+    if display is None:
+        raise AuthContextError("account binding no longer available")
+    payload: dict[str, str] = {
+        "auth_context_id": context_id, "account_id": display, "state": state,
+    }
+    if identity_transaction_id:
+        payload["identity_transaction_id"] = identity_transaction_id
+    return ToolOutput(json.dumps(payload))
+
+
+def auth_context_handoff_tool(
+    auth: AuthContextStore, traffic: TransactionStore, *, sender: HostGetSender | None = None,
+) -> ToolSpec:
+    """Publish an identity GET or acquire its short-lived, account-bound context.
+
+    With `sender` (wired by `default_tools` from the run's own http_request bindings) the
+    tool also offers `action="ensure"` and asks the guard itself for that GET. Without it the
+    tool, its schema and its description are exactly the three-action tool, and a direct
+    `ensure` call returns ENSURE_UNAVAILABLE_MESSAGE with nothing sent."""
+
+    def ensure(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if sender is None:
+            return ToolOutput(ENSURE_UNAVAILABLE_MESSAGE, is_error=True)
+        try:
+            origin = canonical_http_origin(args.get("origin", ""))
+        except AuthContextError:
+            return ToolOutput("Invalid HTTP origin", is_error=True)
+        if args.get("origin") != origin:
+            return ToolOutput(
+                f"origin must be canonical with no trailing slash or path (use {origin!r})",
+                is_error=True,
+            )
+        account_id = args.get("account_id")
+        if account_id is not None and (not isinstance(account_id, str) or not account_id.strip()):
+            return ToolOutput("ensure requires a nonblank account_id when given", is_error=True)
+        return ensure_account_context(auth, traffic, sender, context, origin, account_id)
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        if args.get("action") == "ensure":
+            return ensure(args, context)
+        if sender is not None and "account_id" not in args:
+            # Only reachable when wired: the schema then leaves account_id optional for ensure.
+            return ToolOutput(f"{args.get('action')} requires account_id", is_error=True)
         if args.get("action") == "publish":
             for field in (
                 "auth_context_id", "origin", "account_id", "transaction_id", "identity_field"
@@ -176,41 +763,10 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                 record = traffic.get(context.run_id, args["transaction_id"])
                 if record is None:
                     raise ValueError("identity transaction is not in this worker")
-                request = record["request"]
-                response = record["response"]
-                if (
-                    request.get("method") != "GET"
-                    or request.get("auth_context_id") != context_id
-                    or canonical_http_origin(request["url"]) != origin
-                    or auth.identity_field(context_id, request["url"]) != args["identity_field"]
-                    or not isinstance(response, dict)
-                    or response.get("status") != 200
-                ):
-                    raise ValueError("identity response does not match context")
-                body = response.get("body", {})
-                if body.get("state") != "captured" or body.get("truncated"):
-                    raise ValueError("identity response was incomplete")
-                captured_at = datetime.fromisoformat(record["execution"]["sent_at"])
-                if captured_at.tzinfo is None:
-                    raise ValueError("identity response has no timestamp zone")
-                age = datetime.now(UTC) - captured_at
-                if not timedelta(0) <= age <= timedelta(minutes=1):
-                    raise ValueError("identity response is stale")
-
-                def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                    result = dict(pairs)
-                    if len(result) != len(pairs):
-                        raise ValueError("ambiguous identity response")
-                    return result
-
-                identity = json.loads(body["text"], object_pairs_hook=unique_pairs)
-                principal_id = identity.get("id") if isinstance(identity, dict) else None
-                try:
-                    canonical_principal = str(UUID(principal_id))
-                except (TypeError, ValueError, AttributeError):
-                    canonical_principal = ""
-                if not isinstance(principal_id, str) or canonical_principal != principal_id:
-                    raise ValueError("identity principal mismatch")
+                principal_id = _verified_principal(
+                    record, auth=auth, origin=origin, context_id=context_id,
+                    identity_field=args["identity_field"],
+                )
                 auth.verify_account(
                     run_id,
                     origin,
@@ -231,46 +787,58 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                     auth.finish_identity_attempt(proof_context_id, proof_id, complete=False)
             return ToolOutput(_refusal(exc), is_error=True)
 
+    description = (
+        "Share an account's run-local auth context across workers without repeating a login. "
+        "After browser_login, GET the observed exact /api/users/me endpoint using "
+        "the returned auth_context_id, then publish its complete response transaction_id with "
+        "that same auth_context_id, identity_field=id, origin, "
+        "and the submitted account_id. The top-level UUID id may differ from the login "
+        "alias. Publication records the token's observed principal for reuse; it does "
+        "not prove the alias-to-UUID mapping or trusted BOLA ownership. The UUID must "
+        "remain stable and distinct accounts cannot share one UUID. "
+        "Later workers acquire by origin and that account_id, or the account label this "
+        "tool returned or the planner listed for the account. "
+        "When acquire reports the lease expired (after five minutes), "
+        "use revalidate to obtain the old context for another identity GET and publish its "
+        "new transaction; do not log in again while revalidate can still succeed. When "
+        "acquire reports the context is awaiting publication, another worker just logged "
+        "in: retry acquire shortly instead of logging in. A 401 on "
+        "the identity GET invalidates the context. Only when the context is invalidated, "
+        "or acquire reports no verified account context, "
+        "browser_login may log the account in again within the run's bounded refresh "
+        "budget. No token, cookie, or password is returned."
+    )
+    parameters: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "action": {"enum": ["publish", "acquire", "revalidate"]},
+            "origin": {"type": "string", "pattern": "\\S"},
+            "account_id": {"type": "string", "pattern": "\\S"},
+            "auth_context_id": {"type": "string", "pattern": "\\S"},
+            "transaction_id": {"type": "string", "pattern": "\\S"},
+            "identity_field": {"type": "string", "pattern": "\\S"},
+        },
+        "required": ["action", "origin", "account_id"],
+        "if": {"properties": {"action": {"const": "publish"}}},
+        "then": {
+            "required": ["auth_context_id", "transaction_id", "identity_field"],
+        },
+        "additionalProperties": False,
+    }
+    if sender is not None:
+        description += ENSURE_DESCRIPTION
+        parameters["properties"]["action"] = {
+            "enum": ["publish", "acquire", "revalidate", "ensure"]
+        }
+        # account_id stays required for the three original actions (the handler refuses
+        # them without it) and may be omitted for ensure under the exactly-one rule.
+        parameters["required"] = ["action", "origin"]
     return ToolSpec(
         name="auth_context_handoff",
-        description=(
-            "Share an account's run-local auth context across workers without repeating a login. "
-            "After browser_login, GET the observed exact /api/users/me endpoint using "
-            "the returned auth_context_id, then publish its complete response transaction_id with "
-            "that same auth_context_id, identity_field=id, origin, "
-            "and the submitted account_id. The top-level UUID id may differ from the login "
-            "alias. Publication records the token's observed principal for reuse; it does "
-            "not prove the alias-to-UUID mapping or trusted BOLA ownership. The UUID must "
-            "remain stable and distinct accounts cannot share one UUID. "
-            "Later workers acquire by origin and that account_id, or the account label this "
-            "tool returned or the planner listed for the account. "
-            "When acquire reports the lease expired (after five minutes), "
-            "use revalidate to obtain the old context for another identity GET and publish its "
-            "new transaction; do not log in again while revalidate can still succeed. When "
-            "acquire reports the context is awaiting publication, another worker just logged "
-            "in: retry acquire shortly instead of logging in. A 401 on "
-            "the identity GET invalidates the context. Only when the context is invalidated, "
-            "or acquire reports no verified account context, "
-            "browser_login may log the account in again within the run's bounded refresh "
-            "budget. No token, cookie, or password is returned."
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "action": {"enum": ["publish", "acquire", "revalidate"]},
-                "origin": {"type": "string", "pattern": "\\S"},
-                "account_id": {"type": "string", "pattern": "\\S"},
-                "auth_context_id": {"type": "string", "pattern": "\\S"},
-                "transaction_id": {"type": "string", "pattern": "\\S"},
-                "identity_field": {"type": "string", "pattern": "\\S"},
-            },
-            "required": ["action", "origin", "account_id"],
-            "if": {"properties": {"action": {"const": "publish"}}},
-            "then": {
-                "required": ["auth_context_id", "transaction_id", "identity_field"],
-            },
-            "additionalProperties": False,
-        },
+        description=description,
+        parameters=parameters,
         handler=handler,
         compaction=CompactionPolicy(mode="pinned"),
+        # Only the ensure action asks the guard itself, for the identity URL it resolves.
+        self_authorizing=sender is not None,
     )

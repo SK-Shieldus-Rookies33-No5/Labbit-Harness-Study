@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+from base_harness.call_scope import narrowed_to
 from base_harness.protocols import ToolCatalog, ToolExecutor
 from base_harness.types import (
     CompactionPolicy,
@@ -48,4 +49,7 @@ class RestrictedExecutor:
             return ToolResult(
                 call.id, call.name, ToolStatus.BLOCKED, "tool is not allowed for this planned task"
             )
-        return self._executor.execute(call, context)
+        # A host tool that sends a request itself (Iter42) is held to this task's tools too:
+        # the executor below dispatches from the run catalog, narrowed here.
+        with narrowed_to(self._catalog):
+            return self._executor.execute(call, context)

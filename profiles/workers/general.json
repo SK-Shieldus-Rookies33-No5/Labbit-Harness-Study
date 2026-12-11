@@ -32,7 +32,8 @@
     "api_verify_response_fields",
     "api_verify_lifecycle",
     "param_discover",
-    "param_discover_post"
+    "param_discover_post",
+    "verifier_baseline"
   ],
   "skill_paths": [],
   "selection": {

@@ -788,3 +788,72 @@ def test_handoff_revalidate_fails_closed_once_the_identity_retry_budget_is_spent
         "may log the account in again"
     )
     assert "first" not in refused.content and "secret-first" not in refused.content
+
+
+
+# --------------------------------------------------------------------------- Iter42 ensure
+
+
+def test_publication_candidate_is_only_the_own_unpublished_login(clock):
+    store = AuthContextStore()
+    store.begin_account_login("run", BANK, "owner")
+    store.register("owner-ctx", origin=BANK, headers={"Authorization": "Bearer s"})
+    store.finish_account_login("run", BANK, "owner", "owner-ctx", worker_run_id="login-w")
+    assert store.publication_candidate_or_state(
+        "run", BANK, "owner", worker_run_id="login-w") == ("owner-ctx", "unpublished")
+    for other in ("other-w", ""):
+        assert store.publication_candidate_or_state(
+            "run", BANK, "owner", worker_run_id=other) == (None, "unpublished")
+    assert store.publication_candidate_or_state(
+        "run", BANK, "missing", worker_run_id="login-w") == (None, "missing")
+    # Reading changes nothing.
+    assert store.account_context_state("run", BANK, "owner") == "unpublished"
+    clock(301)
+    assert store.publication_candidate_or_state(
+        "run", BANK, "owner", worker_run_id="login-w") == (None, "unpublished_expired")
+
+
+def test_publication_candidate_fails_closed_on_a_spent_identity_budget(clock):
+    store = AuthContextStore()
+    store.begin_account_login("run", BANK, "owner")
+    store.register("owner-ctx", origin=BANK, headers={"Authorization": "Bearer s"})
+    store.finish_account_login("run", BANK, "owner", "owner-ctx", worker_run_id="w")
+    for attempt in range(3):
+        proof = f"w:{attempt}"
+        store.inject("owner-ctx", BANK + "/api/users/me", {}, identity_proof_id=proof)
+        store.finish_identity_attempt("owner-ctx", proof, complete=False)
+        expected = ("owner-ctx", "unpublished") if attempt < 2 else (None,
+                                                                     "revalidation_exhausted")
+        assert store.publication_candidate_or_state(
+            "run", BANK, "owner", worker_run_id="w") == expected
+
+
+def test_publication_candidate_is_none_once_published(clock):
+    store = AuthContextStore()
+    _login(store, "owner", "owner-ctx")
+    _publish(store, "owner", "owner-ctx")
+    assert store.publication_candidate_or_state(
+        "run", BANK, "owner", worker_run_id="") == (None, "lease_fresh")
+
+
+def test_sole_account_counts_every_login_binding_on_the_origin(clock):
+    store = AuthContextStore()
+    assert store.sole_account_id("run", BANK) is None
+    _login(store, "owner", "owner-ctx")
+    assert store.sole_account_id("run", BANK) == "owner"
+    assert store.sole_account_id("run", "https://elsewhere.test") is None
+    assert store.sole_account_id("other-run", BANK) is None
+    store.invalidate("owner-ctx")
+    assert store.sole_account_id("run", BANK) == "owner"  # state does not matter
+    store.begin_account_login("run", BANK, "requester")  # in progress counts
+    assert store.sole_account_id("run", BANK) is None
+
+
+def test_identity_url_is_the_one_identity_endpoint_of_the_context_origin():
+    store = AuthContextStore()
+    store.register("ctx", origin=BANK, headers={"Authorization": "Bearer s"})
+    url = store.identity_url("ctx")
+    assert url == BANK + "/api/users/me"
+    assert store.is_identity_url("ctx", url) and store.identity_field("ctx", url) == "id"
+    with pytest.raises(AuthContextError):
+        store.identity_url("unknown")

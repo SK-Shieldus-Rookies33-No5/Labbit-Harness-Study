@@ -12,7 +12,7 @@ from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
 from base_harness.protocols import OracleAuthorize, PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolSpec
+from base_harness.types import ToolContext, ToolSpec
 from base_harness.worker_profiles import VerifierRequirements
 from base_harness.xss_workflow import XssFireStoreProtocol
 
@@ -39,7 +39,12 @@ from .common.api_checks import (
 )
 from .common.api_inventory import api_inventory_tool
 from .common.api_lifecycle import api_verify_lifecycle_tool
-from .common.auth_handoff import auth_context_handoff_tool
+from .common.auth_handoff import (
+    EnsureOutcome,
+    HostGetSender,
+    auth_context_handoff_tool,
+    ensure_account_context_outcome,
+)
 from .common.browser_e2e_discover import (
     BrowserE2ECatalog,
     browser_e2e_catalog_tool,
@@ -58,11 +63,12 @@ from .common.e2e_crypto_probe import (
 from .common.endpoints import discover_endpoints_tool
 from .common.files import read_file_tool
 from .common.findings import report_finding_tool, report_review_tool
-from .common.http import ProxySource, http_tools
+from .common.http import ProxySource, http_tools, send_recorded
 from .common.param_discover import param_discover_tool
 from .common.param_discover_post import param_discover_post_tool
 from .common.request_budget import NetworkRequestBudget
 from .common.run_api_inventory import run_api_inventory_tool
+from .common.verifier_baseline import verifier_baseline_tool
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
 from .file_download.coverage import VerifiedDownloadSurfaces
@@ -156,6 +162,7 @@ __all__ = [
     "report_finding_tool",
     "report_review_tool",
     "sqlmap_scan_tool",
+    "verifier_baseline_tool",
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
     "xss_js_discover_inputs_tool",
@@ -274,12 +281,44 @@ def default_tools(
     # Hidden parameter discovery: only when the composition root supplies the guard check of
     # the real http_request / http_send specs, so each probe spends one call of that grant.
     discovery_specs: list[ToolSpec] = []
+    # Iter42: the one binding for host-sent GETs (auth_context_handoff ensure, browser_login's
+    # own publication, verifier_baseline). Only when the composition root supplies the guard
+    # check of the real http_request spec; otherwise those paths stay unregistered or refuse.
+    host_get: HostGetSender | None = None
     if param_discover_authorize_for is not None:
         by_name = {spec.name: spec for spec in http_specs}
+        # One guard check of the real http_request spec, shared by param_discover and the
+        # host GETs, so the factory is asked once per HTTP tool.
+        http_get_authorize = param_discover_authorize_for(by_name["http_request"])
+
+        def send_get(
+            arguments: dict[str, Any], context: ToolContext, producer_call_id: str = "",
+        ) -> dict[str, Any]:
+            # Exactly the bindings http_tools received above (the parity invariant).
+            return send_recorded(
+                arguments, None, context,
+                store=store, limits=limits, transport=transport, proxy=proxy,
+                auth_store=auth_store, network_budget=xss_network_budget,
+                producer_call_id=producer_call_id,
+                bola_post_gate=bola_post_gate, bola_read_gate=bola_read_gate,
+            )
+
+        host_get = HostGetSender(
+            send=send_get,
+            authorize=http_get_authorize,
+            # Each host GET is held to the calling worker's own http_request (its call scope);
+            # a narrowed spec in the worker's catalog is authorized as that spec.
+            http_spec=by_name["http_request"],
+            authorize_for=param_discover_authorize_for,
+            # The run's XSS exact-GET check, as param_discover receives it. It equals the
+            # executor's http_request check in exact mode and is stricter in origin mode.
+            url_check=param_discover_url_check,
+            bola_read_gate=bola_read_gate,
+        )
         discovery_specs = [
             param_discover_tool(
                 store, limits,
-                authorize=param_discover_authorize_for(by_name["http_request"]),
+                authorize=http_get_authorize,
                 auth_store=auth_store, transport=transport, proxy=proxy,
                 network_budget=xss_network_budget, bola_read_gate=bola_read_gate,
                 url_check=param_discover_url_check, extra_secrets=param_discover_secrets,
@@ -326,12 +365,17 @@ def default_tools(
                     store,
                     login_credentials=login_credentials,
                     local_signer_status=browser_login_local_signer_status,
+                    publish=_login_publisher(auth_store, store, host_get),
                 )
             ]
             if auth_store is not None and browser_login_policy is not None
             else []
         ),
-        *([auth_context_handoff_tool(auth_store, store)] if auth_store is not None else []),
+        *(
+            [auth_context_handoff_tool(auth_store, store, sender=host_get)]
+            if auth_store is not None else []
+        ),
+        *([verifier_baseline_tool(auth_store, store, host_get)] if host_get is not None else []),
         *(
             [browser_e2e_discover_tool(
                 browser_login_policy, browser_e2e_guard, store,
@@ -618,3 +662,20 @@ def default_tools(
         *blind_sqli_tools(store),
         sqli_review_captures_tool(store),
     ]
+
+
+def _login_publisher(
+    auth_store: AuthContextStore, store: TransactionStore, host_get: HostGetSender | None,
+) -> Callable[[ToolContext, str, str], EnsureOutcome] | None:
+    """browser_login's own publication (Iter42 A2): `ensure` for the account just logged in,
+    with the identity GET stored under `<call>.identity`. None when host GETs are not wired."""
+    if host_get is None:
+        return None
+
+    def publish(context: ToolContext, origin: str, account_id: str) -> EnsureOutcome:
+        return ensure_account_context_outcome(
+            auth_store, store, host_get, context, origin, account_id,
+            identity_call_id=f"{context.call_id}.identity",
+        )
+
+    return publish

@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from http.cookies import SimpleCookie
 from pathlib import Path
 from threading import RLock
@@ -19,6 +20,7 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .auth_handoff import IDENTITY_INVALIDATED, IDENTITY_UNVERIFIED, EnsureOutcome
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
 from .credential_refs import (
     PASSWORD_INPUT_ONLY_ERROR,
@@ -1026,6 +1028,52 @@ def _browser_login(
             browser.close()
 
 
+# Iter42 A2: the identity GET of a login's own publication needs this much of the call's
+# remaining time, and is given at most the cap below, so the login result is never lost to the
+# executor's timeout.
+_PUBLISH_MIN_S = 2.0
+_PUBLISH_MAX_S = 15.0
+LOGIN_PUBLISH_NO_TIME = "no time was left in this call to publish; call auth_context_handoff ensure"
+LOGIN_PUBLISH_DESCRIPTION = (
+    " After a successful login the host also publishes the context for this account itself "
+    "(published=true, identity_transaction_id). published=false leaves the login valid: call "
+    "auth_context_handoff with action='ensure' before another worker needs it."
+)
+
+
+def _publish_login(
+    publish: Callable[[ToolContext, str, str], EnsureOutcome],
+    context: ToolContext, started: float, origin: str, account_id: str,
+) -> dict[str, Any]:
+    """Result keys of the login's own publication; never a token, principal or account ID.
+
+    The identity GET may spend an http_request grant call; its approval reference is reported
+    as `identity_approval_ref` (the audit gets its own APPROVAL_USED event through the call
+    scope). An identity GET that was answered and invalidated the context (401) or did not
+    prove the account adds `identity_check`: the caller then reports no authenticated
+    context."""
+    remaining = (context.timeout_s or 30) - (time.monotonic() - started) - _PUBLISH_MIN_S
+    if remaining < _PUBLISH_MIN_S:
+        return {"published": False, "publish_error": LOGIN_PUBLISH_NO_TIME}
+    ensured = publish(
+        replace(context, timeout_s=min(remaining, _PUBLISH_MAX_S)), origin, account_id,
+    )
+    outcome = ensured.output
+    keys: dict[str, Any] = {"published": not outcome.is_error}
+    if outcome.is_error:
+        keys["publish_error"] = outcome.content
+        if ensured.identity in {IDENTITY_INVALIDATED, IDENTITY_UNVERIFIED}:
+            keys["identity_check"] = ensured.identity
+    else:
+        with contextlib.suppress(ValueError, TypeError, KeyError):
+            keys["identity_transaction_id"] = json.loads(outcome.content)[
+                "identity_transaction_id"
+            ]
+    if outcome.approval_ref:
+        keys["identity_approval_ref"] = outcome.approval_ref
+    return keys
+
+
 def browser_login_tool(
     auth_store: AuthContextStore,
     policy: PolicyConfig,
@@ -1033,8 +1081,14 @@ def browser_login_tool(
     *,
     login_credentials: Mapping[str, CredentialReference] | None = None,
     local_signer_status: bool = False,
+    publish: Callable[[ToolContext, str, str], EnsureOutcome] | None = None,
 ) -> ToolSpec:
-    """Register a browser UI login with one approved POST and run-local token handoff."""
+    """Register a browser UI login with one approved POST and run-local token handoff.
+
+    `publish` (Iter42 A2, wired by `default_tools` to `ensure_account_context`) is called
+    with (context, origin, account ID) after a successful account login: the result then says
+    whether the login was published. A refusal leaves the login valid and unpublished, so the
+    worker can still call `auth_context_handoff` `ensure`. None keeps the legacy result."""
 
     cred_map, cred_ids = snapshot_login_credentials(login_credentials)
     failed_attempts: set[tuple[Any, ...]] = set()
@@ -1056,6 +1110,7 @@ def browser_login_tool(
         )
 
     def handler(args: dict[str, Any], context: ToolContext) -> ToolOutput:
+        started = time.monotonic()
         try:
             login_arg = args.get("url", "")
             page_arg = args.get("page_url", "")
@@ -1209,6 +1264,25 @@ def browser_login_tool(
             and verdict_error.isidentifier()
         ):
             result_payload["e2e_verdict_error"] = verdict_error
+        if publish is not None and login_reserved and auth_store.exists(context_id):
+            result_payload.update(_publish_login(publish, context, started, origin, account_id))
+            if (
+                "identity_check" not in result_payload
+                and not auth_store.usable_for(context_id, run_id=run_id, origin=origin)
+            ):
+                # Whatever the publication reported, a context that is unusable by now is never
+                # handed out as authenticated: one the login's own identity GET left unusable
+                # (a 401, also one whose body could not be read; Astra 6.2 re-review, item 5),
+                # and one invalidated right after a successful publication (BLOCK 5).
+                result_payload["identity_check"] = IDENTITY_INVALIDATED
+            if "identity_check" in result_payload:
+                # Fail closed (A2): the identity endpoint answered and the context is either
+                # invalidated (401) or not shown to be this account. No authenticated context
+                # is claimed and its ID is not handed out; an unverified login stays in the
+                # store, so auth_context_handoff ensure can still retry its publication.
+                result_payload["authenticated"] = False
+                result_payload.pop("auth_context_id", None)
+                return ToolOutput(json.dumps(result_payload), is_error=True)
         return ToolOutput(json.dumps(result_payload))
 
     base_description = (
@@ -1240,6 +1314,8 @@ def browser_login_tool(
         "unknown) comparing the typed values with the approved POST body. "
         "Requires an explicit browser_login POST permission."
     )
+    if publish is not None:
+        base_description += LOGIN_PUBLISH_DESCRIPTION
     base_properties: dict[str, Any] = {
         "url": {"type": "string", "description": "Observed login POST endpoint"},
         "page_url": {"type": "string", "description": "Observed login page URL"},
