@@ -8,10 +8,8 @@ the STORED bytes; a failed write must leave them unchanged.
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
-import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,7 +20,6 @@ import pytest
 from base_harness.ui_jobs import UiJobServer, UiJobService
 from tests.test_ui_existing_jobs import _http_json, _ScriptedModel
 
-REPO = Path(__file__).resolve().parents[1]
 TARGET = {"base_url": "http://127.0.0.1:18080/", "allowed_hosts": ["127.0.0.1:18080"]}
 PROVIDER = {
     "schema_version": "provider-1",
@@ -116,31 +113,36 @@ def _sheet_edit(tmp_path: Path, summary: dict[str, Any], **extra: Any) -> dict[s
 # ------------------------------------------------------------- P1 file_download round trip
 
 
-def _copy_preset(tmp_path: Path, name: str) -> str:
-    """A temporary copy of a shipped preset with the provider and tool files it references."""
-    src = REPO / "experiments" / f"{name}.json"
-    doc = json.loads(src.read_text(encoding="utf-8"))
-    provider = REPO / "providers" / Path(doc["provider_file"]).name
-    (tmp_path / "providers").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(provider, tmp_path / "providers" / provider.name)
-    if "private_tools" in doc:
+@pytest.fixture(params=["file-download", "skill-checks"])
+def download_job(tmp_path: Path, request: pytest.FixtureRequest) -> str:
+    """Exercise both historical preset shapes independently of the live catalog."""
+    job = request.param
+    profiles = ["general", "file_download_proof"]
+    extra = {}
+    if job == "skill-checks":
+        profiles.extend(["bola_idor", "sqli_proof", "sqli_exposure", "xss_proof"])
         tool = tmp_path / ".local-tools" / "sqlmap" / "sqlmap.py"
         tool.parent.mkdir(parents=True, exist_ok=True)
         tool.write_text("# fixture\n", encoding="utf-8")
-    (tmp_path / "experiments").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, _job_path(tmp_path, name))
-    return name
+        extra["private_tools"] = {
+            "sqlmap_sqli_scan": {"executable": "../.local-tools/sqlmap/sqlmap.py", **SQLMAP}
+        }
+    _write(tmp_path / "providers" / "fixture.json", PROVIDER)
+    _output_fixture(
+        tmp_path, job, f"../runs/experiments/{job}",
+        provider_file="../providers/fixture.json",
+        worker_profiles=profiles,
+        file_download={"target_path": "/etc/passwd", "max_depth": 4, "expected_markers": ["root:"]},
+        **extra,
+    )
+    return job
 
 
-PRESETS = ("bank-file-download", "bank-skill-checks")
-
-
-@pytest.mark.parametrize("preset", PRESETS)
-def test_unrelated_edit_of_shipped_preset_keeps_the_raw_file_download(
-    tmp_path: Path, preset: str
+def test_unrelated_edit_keeps_the_raw_file_download(
+    tmp_path: Path, download_job: str
 ) -> None:
-    job = _copy_preset(tmp_path, preset)
-    original = copy.deepcopy(_stored(tmp_path, job))
+    job = download_job
+    original = _stored(tmp_path, job)
     with _server(tmp_path) as (_svc, srv):
         summary = _get(srv, job)
         # The public projection is redacted and therefore not an edit value.
@@ -163,11 +165,10 @@ def test_unrelated_edit_of_shipped_preset_keeps_the_raw_file_download(
         }
 
 
-@pytest.mark.parametrize("preset", PRESETS)
 def test_echoing_the_redacted_file_download_is_rejected_and_bytes_kept(
-    tmp_path: Path, preset: str
+    tmp_path: Path, download_job: str
 ) -> None:
-    job = _copy_preset(tmp_path, preset)
+    job = download_job
     with _server(tmp_path) as (_svc, srv):
         summary = _get(srv, job)
         before = _sha(_job_path(tmp_path, job))
@@ -178,11 +179,10 @@ def test_echoing_the_redacted_file_download_is_rejected_and_bytes_kept(
         assert _sha(_job_path(tmp_path, job)) == before
 
 
-@pytest.mark.parametrize("preset", PRESETS)
 def test_stale_revision_is_409_and_explicit_replace_and_remove_work(
-    tmp_path: Path, preset: str
+    tmp_path: Path, download_job: str
 ) -> None:
-    job = _copy_preset(tmp_path, preset)
+    job = download_job
     with _server(tmp_path) as (svc, srv):
         summary = _get(srv, job)
         before = _sha(_job_path(tmp_path, job))

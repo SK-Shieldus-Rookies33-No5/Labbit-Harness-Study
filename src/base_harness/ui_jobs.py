@@ -758,9 +758,7 @@ def save_provider(
             "invalid_provider_config",
             "field 'api_key' is forbidden; use 'api_key_env' instead",
         )
-    # Optional provider-1 fields an edit keeps when the payload omits them. Every optional
-    # field of config._PROVIDER_OPTIONAL the editor form does not always send belongs here;
-    # a field missing from this list is silently deleted by any Web UI edit.
+    # Editable optional fields an update keeps when the payload omits them.
     preserved_keys = (
         "context_window_tokens",
         "context_output_reserve_tokens",
@@ -819,7 +817,7 @@ def save_provider(
 
     # Clients omit keys they did not change. Explicit null or an empty string clears a field.
     omitted_preserved_keys = [key for key in preserved_keys if key not in payload]
-    if not create_only and omitted_preserved_keys:
+    if not create_only:
         try:
             existing = json.loads(target.read_text(encoding="utf-8"))
             if not isinstance(existing, dict):
@@ -830,7 +828,10 @@ def save_provider(
                 "invalid_provider_config",
                 "existing provider could not be read",
             ) from exc
-        doc.update({key: existing[key] for key in omitted_preserved_keys if key in existing})
+        # Auth mode and access programs can only come from the existing provider file.
+        for key in (*omitted_preserved_keys, "auth_mode", "access_programs"):
+            if key in existing:
+                doc[key] = existing[key]
     for key in preserved_keys:
         value = payload.get(key)
         if value is not None and value != "":
