@@ -6,12 +6,13 @@ Contract protected here, owned by `AgentLoop` (src/base_harness/loop/agent_loop.
   turn with host feedback, when at least one step and one tool call remain. The repair turn is
   one model call: only its report calls run, then the worker ends (no new traffic, no second
   model call), still COMPLETED with the closing reply it had given.
-- The feedback and the guard events name host-derived values only: finding ordinals, report
-  tool names, reason codes, fixed field pointers and call IDs the host recorded as this
-  worker's evidence that hold no text the worker saw elsewhere. Never a quote, response
-  content, or a model-written check / target / call ID / pointer (a copied token or secret).
-- A defect counts as repaired only by a later admitted report of the same claim; an unrelated
-  clean finding repairs nothing.
+- The feedback and the guard events name host-generated values only: finding ordinals,
+  evidence positions, HTTP capture ordinals, report tool names, reason codes and fixed field
+  pointers. Never a call ID (model- or provider-written, so a copied token of any length could
+  ride in it), a quote, response content, or a model-written check / target / pointer.
+- A defect counts as repaired only by a later admitted report of the same claim (same check;
+  same target, or for a SUBJECT_* defect a shared HTTP capture); an unrelated clean finding
+  repairs nothing.
 - Everything else exits exactly as before: a clean finding, no finding, a deterministic verifier
   finding, a non-repairable code, a legacy (non-tier-aware) loop, or no budget left. The gate
   never costs a model call there and never grants a second repair turn.
@@ -184,11 +185,12 @@ def test_clean_model_finding_exits_with_zero_extra_turns() -> None:
 @pytest.mark.parametrize(
     ("defective", "code", "hint"),
     [
-        (NO_WITNESS, WITNESS_NOT_ADMISSIBLE, "call_id h1 is cited without field or quote"),
+        (NO_WITNESS, WITNESS_NOT_ADMISSIBLE,
+         "evidence #1 (HTTP capture 1) is cited without field or quote"),
         # "ghost" is model-written and never recorded by the host: named by position only.
         (UNLINKED, EVIDENCE_NOT_LINKED, "evidence #1 is not a successful, complete call"),
-        (NOT_FOUND, WITNESS_NOT_ADMISSIBLE, "call_id h1: the quote was not found verbatim in "
-                                            "/response/body/text"),
+        (NOT_FOUND, WITNESS_NOT_ADMISSIBLE, "evidence #1 (HTTP capture 1): the quote was not "
+                                            "found verbatim in /response/body/text"),
     ],
 )
 def test_defective_finding_gets_one_repair_turn_and_the_repair_is_admitted(
@@ -211,7 +213,7 @@ def test_defective_finding_gets_one_repair_turn_and_the_repair_is_admitted(
     assert model.calls[3][0][-1].content == feedback  # the repair request is the latest turn
     assert f"finding 1 (report_finding, FAIL) -> {code}" in feedback
     assert hint in feedback
-    assert "HTTP captures this worker can cite: h1" in feedback
+    assert "HTTP captures this worker can cite: 1 (HTTP capture n is your n-th" in feedback
     # Never target data, the model's quote or the claimed URL.
     for leaked in (SECRET, "4111", "TOPSECRET", "alice", TARGET, "Card number exposed"):
         assert leaked not in feedback
@@ -221,7 +223,7 @@ def test_defective_finding_gets_one_repair_turn_and_the_repair_is_admitted(
         "kind": GATE, "action": "repair_requested", "step": 3, "model_findings": 1,
         "defects": [{"finding_index": 0, "producer_tool": "report_finding",
                      "reason_code": code,
-                     "evidence_call_ids": [] if defective is UNLINKED else ["h1"]}],
+                     "evidence_captures": [] if defective is UNLINKED else [1]}],
         "steps_left": 5, "tool_calls_left": 18,
     }
     assert outcome["action"] == "exit_after_repair" and outcome["repaired"] is True
@@ -248,7 +250,7 @@ def test_worker_still_defective_after_its_repair_turn_exits_without_a_second_one
     assert outcome["action"] == "exit_after_repair" and outcome["repaired"] is False
     assert outcome["defects"] == [{"finding_index": 1, "producer_tool": "report_finding",
                                    "reason_code": WITNESS_NOT_ADMISSIBLE,
-                                   "evidence_call_ids": ["h1"]}]
+                                   "evidence_captures": [1]}]
     assert outcome["repairs"] == [{"finding_index": 0, "reason_code": WITNESS_NOT_ADMISSIBLE,
                                    "repaired": False, "repair_finding_index": None}]
 
@@ -428,10 +430,12 @@ def test_model_written_identifiers_and_copied_tokens_never_reach_feedback_or_eve
     events = json.dumps(sink.gate(), default=str)
     for leaked in (SECRET, "SECRET", "9f2c", "4111", "nope"):
         assert leaked not in feedback and leaked not in events
-    # Host-recorded, unscreened IDs are still named, so the worker knows what to cite.
-    assert requested["defects"][0]["evidence_call_ids"] == ["h1"]
-    assert "evidence #1" in feedback and "evidence #2" in feedback and "call_id h1" in feedback
-    assert "HTTP captures this worker can cite: h1\n" in feedback
+    # References are named by position and host capture ordinal (h1 is capture 1, the copied
+    # request capture 2), so the worker still knows what to cite.
+    assert requested["defects"][0]["evidence_captures"] == [2, 1]
+    assert "evidence #1 (HTTP capture 2)" in feedback and "evidence #2 is not" in feedback
+    assert "evidence #3 (HTTP capture 1)" in feedback
+    assert "HTTP captures this worker can cite: 1, 2 (" in feedback
 
 
 def test_copied_token_screen_catches_a_token_split_across_separators() -> None:
@@ -443,7 +447,7 @@ def test_copied_token_screen_catches_a_token_split_across_separators() -> None:
 
     (feedback,) = _feedback(model)
     assert "SECRET" not in feedback and "SECRET" not in json.dumps(sink.gate(), default=str)
-    assert sink.gate()[0]["defects"][0]["evidence_call_ids"] == ["h1"]
+    assert sink.gate()[0]["defects"][0]["evidence_captures"] == [2, 1]
 
 
 UNRELATED = _finding(EvidenceRef("h1", field="/response/body/text", quote='"card": "4111"'),
@@ -483,3 +487,70 @@ def test_one_repair_report_cannot_repair_two_defects() -> None:
     outcome = sink.gate()[-1]
     assert [r["repaired"] for r in outcome["repairs"]] == [True, False]
     assert outcome["repaired"] is False
+
+
+# --- Review of a14e0a4 (Astra 6.2): each test below fails on a14e0a4 and passes after. ---
+
+
+MARKER = "483920"  # a 6-digit response marker: shorter than a14e0a4's 8-character screen
+
+
+@pytest.mark.parametrize("copied", [f"c-{MARKER}", f"call{MARKER}", MARKER])
+def test_short_marker_copied_into_a_recorded_call_id_is_never_echoed(copied) -> None:
+    # h1's response carries the marker; the worker copies it into the call ID of a request
+    # the host then runs and records. On a14e0a4 "c-483920" and "call483920" passed the
+    # screen and were named in the feedback and the guard event (only the bare marker was
+    # caught). Now no call ID is ever named, whatever its length or shape.
+    output = json.dumps({"order": MARKER, "status": "ok"})
+    finding = _finding(EvidenceRef(copied), EvidenceRef("h1"))
+    responses = [_http(), _http(copied), _report("f1"), _stop(), _stop()]
+    result, sink, model = _run(responses, {"f1": finding}, outputs={"h1": output})
+
+    (feedback,) = _feedback(model)
+    events = json.dumps(sink.gate(), default=str)
+    assert sink.gate()[0]["action"] == "repair_requested"
+    assert MARKER not in feedback and MARKER not in events
+    # The worker is still told what to cite, by host-generated position and capture ordinal.
+    assert sink.gate()[0]["defects"][0]["evidence_captures"] == [2, 1]
+    assert "evidence #1 (HTTP capture 2)" in feedback
+    assert "evidence #2 (HTTP capture 1)" in feedback
+    assert "HTTP captures this worker can cite: 1, 2 (" in feedback
+
+
+RELATIVE = _finding(EvidenceRef("h1", field="/response/body/text", quote='"card": "4111"'))
+RELATIVE = replace(RELATIVE, target="/items?id=1")  # no absolute URL: SUBJECT_UNRESOLVED
+
+
+@pytest.mark.parametrize(
+    ("repair", "repaired"),
+    [
+        # Same check, an absolute target, but on another capture: not this claim's repair.
+        (replace(CLEAN, evidence=(EvidenceRef("h2", field="/response/body/text",
+                                              quote='"card": "4111"'),)), False),
+        # An unrelated target and capture: on a14e0a4 the check alone earned the credit.
+        (replace(CLEAN, target=f"{ORIGIN}/admin",
+                 evidence=(EvidenceRef("h2", field="/response/status"),)), False),
+        # Same check, the target fixed, citing the capture the defective finding cited.
+        (CLEAN, True),
+    ],
+    ids=["other-capture", "unrelated-target-and-capture", "same-capture"],
+)
+def test_subject_unresolved_is_repaired_only_on_a_capture_the_defect_cited(
+    repair, repaired
+) -> None:
+    responses = [_http(), _http("h2"), _report("f1"), _stop(), _report("f2"), _stop()]
+    result, sink, model = _run(responses, {"f1": RELATIVE, "f2": repair})
+
+    assert [(a.assurance_tier, a.reason_code) for a in result.assessments] == [
+        ("unassessed", "SUBJECT_UNRESOLVED"), ("llm_assessed", EVIDENCE_ADMITTED),
+    ]
+    requested, outcome = sink.gate()
+    assert (outcome["new_admitted"], outcome["defects"]) == (1, [])
+    assert outcome["repaired"] is repaired
+    assert outcome["repairs"] == [{
+        "finding_index": 0, "reason_code": "SUBJECT_UNRESOLVED", "repaired": repaired,
+        "repair_finding_index": 1 if repaired else None,
+    }]
+    assert requested["defects"] == [{"finding_index": 0, "producer_tool": "report_finding",
+                                     "reason_code": "SUBJECT_UNRESOLVED",
+                                     "evidence_captures": [1]}]
