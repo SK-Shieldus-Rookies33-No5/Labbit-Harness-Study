@@ -15,6 +15,8 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+from email import policy as email_policy
+from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl
@@ -96,6 +98,41 @@ RECORDED_TOKEN = "recorded-token-zzzz9999"
 CUSTOMER_TOKEN = "customer-token-aaaa1111"
 ADMIN_TOKEN = "admin-token-bbbb2222"
 EVIDENCE = [f"{CALL}.http.0001", f"{CALL}.http.0002", f"{CALL}.http.0003"]
+MP_BOUNDARY = "----WebKitFormBoundaryQ7xRzL1dA9"
+MP_TYPE = f"multipart/form-data; boundary={MP_BOUNDARY}"
+MP_ATTACHMENT = "plain attachment\r\n-- second line --\r\n"
+
+
+def _mp(*parts: tuple[str, str, str], boundary: str = MP_BOUNDARY) -> str:
+    """A browser-shaped multipart body from (part headers after the name, name, value)."""
+    return "".join(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{extra}\r\n\r\n'
+        f"{value}\r\n"
+        for extra, name, value in parts
+    ) + f"--{boundary}--\r\n"
+
+
+MP_FILE = '; filename="note.txt"\r\nContent-Type: text/plain'
+MP_BODY = _mp(
+    ("", "nickname", "alice"), ("", "bio", "line one\r\nline two"),
+    ("\r\nContent-Type: text/plain; charset=utf-8", "topic", "general"),
+)
+# The same write with a file sibling: never resent, whichever part is the target.
+MP_BODY_WITH_FILE = _mp(
+    ("", "nickname", "alice"), ("", "bio", "line one\r\nline two"),
+    (MP_FILE, "attachment", MP_ATTACHMENT),
+)
+
+
+def _mime_fields(content_type: str, raw: bytes) -> list[tuple[str, str | None, bytes]]:
+    """The form as a server's MIME parser reads it (the standard library's, not ours)."""
+    message = BytesParser(policy=email_policy.HTTP).parsebytes(
+        f"Content-Type: {content_type}\r\n\r\n".encode() + raw)
+    return [
+        (part.get_param("name", header="content-disposition"), part.get_filename(),
+         part.get_payload(decode=True))
+        for part in message.iter_parts()
+    ]
 
 
 class App:
@@ -115,8 +152,15 @@ class App:
         if request.method == "POST" and path == "/api/profile":
             if self.write_status != 200:
                 return httpx.Response(self.write_status, json={"error": "refused"})
+            content_type = request.headers.get("content-type", "")
+            if content_type.startswith("multipart/form-data"):
+                parts = _mime_fields(content_type, request.content)
+                self.value = next(
+                    (value.decode("utf-8", "replace") for name, filename, value in parts
+                     if name == "nickname" and filename is None), self.value)
+                return httpx.Response(200, json={"ok": True})
             raw = request.content.decode("utf-8")
-            if "json" in request.headers.get("content-type", ""):
+            if "json" in content_type:
                 fields = json.loads(raw)
             else:
                 fields = dict(parse_qsl(raw, keep_blank_values=True))
@@ -253,7 +297,7 @@ class Kit:
         return self.available_for("POST", WRITE, WORKER)
 
     def record(
-        self, body: str, content_type: str, call_id: str = BASE,
+        self, body: str | bytes, content_type: str, call_id: str = BASE,
         extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """The worker's normal write, recorded through the HTTP tools' sending path."""
@@ -404,6 +448,106 @@ def test_form_body_stored_execution_is_fail(tmp_path: Path) -> None:
     assert post.headers["content-type"] == FORM_TYPE
     assert [ref.call_id for ref in finding.evidence] == EVIDENCE
     assert (output.approval_ref, output.approval_remaining) == (REF, 0)
+
+
+def test_multipart_body_stored_execution_is_fail_and_resends_every_other_part(
+    tmp_path: Path,
+) -> None:
+    """BUG-18: a recorded text-only multipart write is replayed with its exact Content-Type
+    (boundary included) and only the target text part changed."""
+    kit = Kit(tmp_path, body=MP_BODY, content_type=MP_TYPE)
+    output = kit.call(location="multipart_body")
+
+    finding = _finding(output)
+    assert (finding.verdict, finding.reason_code) == (Verdict.FAIL, "XSS_BROWSER_EXECUTION")
+    assert kit.app.seen() == [("GET", "/profile"), ("POST", "/api/profile"), ("GET", "/profile")]
+    (post,) = kit.app.posts()
+    # Byte for byte: the recorded body with only the nickname value replaced.
+    assert MP_BODY.count("\r\n\r\nalice\r\n") == 1
+    assert post.content.decode("utf-8") == MP_BODY.replace(
+        "\r\n\r\nalice\r\n", "\r\n\r\n" + CANARY + "\r\n")
+    assert post.headers["content-type"] == MP_TYPE
+    assert _mime_fields(MP_TYPE, post.content) == [
+        ("nickname", None, CANARY.encode()),
+        ("bio", None, b"line one\r\nline two"),
+        ("topic", None, b"general"),
+    ]
+    assert [ref.call_id for ref in finding.evidence] == EVIDENCE
+    assert (output.approval_ref, output.approval_remaining) == (REF, 0)
+    assert [(m, u, d.allowed) for m, u, _, d in kit.authorized] == [("POST", WRITE, True)]
+    manifest = kit.manifest()
+    assert manifest["template_id"] == "stored_post_multipart_body_img_onerror_variable_v1"
+    assert manifest["transactions"][1]["request_body_sha256"] == hashlib.sha256(
+        post.content).hexdigest()
+
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
+
+
+def _binary_attachment() -> bytes:
+    head, _, tail = MP_BODY_WITH_FILE.encode().partition(MP_ATTACHMENT.encode())
+    return head + _PNG_BYTES + tail
+
+
+@pytest.mark.parametrize(("body", "content_type", "changes"), [
+    # The target is a file part, not a text field.
+    (MP_BODY_WITH_FILE, MP_TYPE, {"target_field": "attachment"}),
+    # Review BLOCK 1: the target is a text field but a sibling is a (text) file part.
+    (MP_BODY_WITH_FILE, MP_TYPE, {}),
+    # Review BLOCK 2: an unquoted boundary with a tspecial (a server may end it at ":").
+    (_mp(("", "nickname", "alice"), boundary="a:b"), "multipart/form-data; boundary=a:b", {}),
+    # Review BLOCK 4: a sibling part's Content-Type is malformed.
+    (MP_BODY.replace("text/plain; charset=utf-8", "text/plain;"), MP_TYPE, {}),
+    # The recorded Content-Type has no boundary.
+    (MP_BODY, "multipart/form-data", {}),
+    # The recorded body was cut before its closing delimiter.
+    (MP_BODY[: MP_BODY.rindex(f"--{MP_BOUNDARY}--")], MP_TYPE, {}),
+    # A binary file part: its text record is lossy and could not be resent unchanged.
+    (_binary_attachment(), MP_TYPE, {}),
+    # The location does not match the recorded body.
+    (MP_BODY, MP_TYPE, {"location": "form_body"}),
+])
+def test_unreadable_multipart_write_is_refused_before_anything_is_sent(
+    tmp_path: Path, body: str | bytes, content_type: str, changes: dict[str, Any],
+) -> None:
+    kit = Kit(tmp_path, body=body, content_type=content_type)
+    output = kit.call(**{"location": "multipart_body", **changes})
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()
+
+
+def test_multipart_write_recorded_with_competing_content_types_is_refused_before_sending(
+    tmp_path: Path,
+) -> None:
+    """Review BLOCK 3: a recorded request with a second Content-Type line has no single
+    reading, so it is not a baseline; the paired single-line record is the FAIL case above."""
+    kit = Kit(tmp_path, body=MP_BODY, content_type=MP_TYPE)
+    kit.store.get(WORKER, BASE)["request"]["headers"].append(
+        {"name": "content-type", "value": "text/plain"})
+    output = kit.call(location="multipart_body")
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert "Content-Type" in output.content and output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()
+
+
+def test_multipart_write_with_a_credential_part_is_unreplayable_and_spends_nothing(
+    tmp_path: Path,
+) -> None:
+    body = _mp(("", "nickname", "alice"), ("", "password", "hunter2-not-a-secret"))
+    kit = Kit(tmp_path, body=body, content_type=MP_TYPE)
+    output = kit.call(location="multipart_body")
+
+    finding = _finding(output)
+    assert (finding.verdict, finding.reason_code) == (
+        Verdict.REVIEW, "XSS_FLOW_BASELINE_UNREPLAYABLE")
+    summary = _summary(output)
+    assert (summary["write_sent"], summary["approval_spent"]) == (False, False)
+    assert kit.app.posts() == [] and kit.authorized == [] and kit.available()
 
 
 def test_literal_display_without_execution_is_a_scoped_pass(tmp_path: Path) -> None:
@@ -1004,7 +1148,7 @@ def test_tool_is_bound_to_xss_proof_and_declared_as_designed() -> None:
         "write_baseline_call_id", "source_worker_run_id", "location", "target_field",
         "display_url", "read_url", "write_auth_context_id", "display_auth_context_id",
         "cleanup_mode"}
-    assert properties["location"]["enum"] == ["json_body", "form_body"]
+    assert properties["location"]["enum"] == ["json_body", "form_body", "multipart_body"]
     assert properties["cleanup_mode"]["enum"] == ["none"]  # restore is phase 3
     assert kit_spec.parameters["additionalProperties"] is False
     # Only xss_proof lists it, next to every tool it listed before.
@@ -1040,3 +1184,87 @@ def test_default_tools_register_the_flow_only_with_its_approval_wiring(tmp_path:
         xss_stored_flow_available=lambda m, u, w: False,
         xss_stored_flow_artifact_root=tmp_path / "xss_flow",
     )}
+
+
+class _SendsSecondContentType(httpx.BaseTransport):
+    """An intermediary that sends one more Content-Type line after the caller's own; the
+    application behind it answers the write with 200."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.headers = httpx.Headers(
+            [*request.headers.multi_items(), ("Content-Type", "text/plain")])
+        return httpx.Response(200, json={"ok": True})
+
+
+@pytest.mark.parametrize(("location", "body", "content_type"), [
+    # A parameter on the first line: the old comma-joined record read as JSON or a form.
+    ("json_body", JSON_BODY, JSON_TYPE + "; v=1"),
+    ("form_body", FORM_BODY, FORM_TYPE + "; v=1"),
+    ("multipart_body", MP_BODY, MP_TYPE),
+])
+def test_write_sent_with_two_content_type_lines_is_refused_from_capture_to_replay(
+    tmp_path: Path, location: str, body: str, content_type: str,
+) -> None:
+    """Astra re-review BLOCK: the second line is captured as its own record entry, so the
+    flow refuses the baseline before it authorizes, sends or spends anything."""
+    kit = Kit(tmp_path, body=body, content_type=content_type)
+    send_recorded(
+        {"method": "POST", "url": WRITE, "headers": {"Content-Type": content_type}},
+        body, ToolContext(WORKER, "w2", timeout_s=5.0), store=kit.store, limits=kit.limits,
+        transport=_SendsSecondContentType(), proxy=None, auth_store=None,
+    )
+    recorded = [
+        item["value"] for item in kit.store.get(WORKER, "w2")["request"]["headers"]
+        if item["name"].lower() == "content-type"
+    ]
+    assert recorded == [content_type, "text/plain"]
+
+    output = kit.call(write_baseline_call_id="w2", location=location)
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert "Content-Type" in output.content and output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()
+
+
+@pytest.mark.parametrize(("location", "body", "content_type"), [
+    ("json_body", JSON_BODY, JSON_TYPE + "; v=1"),
+    ("form_body", FORM_BODY, FORM_TYPE + "; v=1"),
+    # Astra re-review BLOCK: a ";" inside a quoted parameter value is not a delimiter, so
+    # "charset=example" there is no charset and the one valid line is still a baseline.
+    ("json_body", JSON_BODY, JSON_TYPE + '; profile="a,b;charset=example"'),
+    ("form_body", FORM_BODY, FORM_TYPE + '; profile="a,b;charset=example"'),
+])
+def test_write_with_one_parameterised_content_type_line_is_still_replayed(
+    tmp_path: Path, location: str, body: str, content_type: str,
+) -> None:
+    """The accepting pair of the test above: one line with the same parameter is a baseline
+    and the write is sent with exactly that Content-Type."""
+    kit = Kit(tmp_path, body=body, content_type=content_type)
+    output = kit.call(location=location)
+
+    assert not output.is_error, output.content
+    (post,) = kit.app.posts()
+    assert post.headers.get_list("content-type") == [content_type]
+    assert not kit.available()
+
+
+@pytest.mark.parametrize("location", ["json_body", "form_body"])
+@pytest.mark.parametrize("parameters", [
+    'profile="a,b;charset=example',  # an open quoted-string
+    'profile="a,b;charset=example"; charset=latin1',  # a real non-UTF-8 charset
+    'profile=a"b;charset=latin1"',  # a quote inside a token
+])
+def test_write_with_a_malformed_or_non_utf8_quoted_parameter_is_refused_before_sending(
+    tmp_path: Path, location: str, parameters: str,
+) -> None:
+    """The refusing pair of the quoted-semicolon cases above: nothing is authorized or sent."""
+    body, media = {"json_body": (JSON_BODY, JSON_TYPE), "form_body": (FORM_BODY, FORM_TYPE)}[
+        location]
+    kit = Kit(tmp_path, body=body, content_type=f"{media}; {parameters}")
+    output = kit.call(location=location)
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()

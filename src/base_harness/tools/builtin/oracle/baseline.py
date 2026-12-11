@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -12,7 +13,19 @@ from base_harness.redaction import MASK, is_sensitive_name, mask_known_secrets, 
 from base_harness.tools.transactions import REFERENCE_KEY, TransactionStore
 from base_harness.types import ToolContext
 
+from ..common.multipart_form import (
+    MULTIPART_MEDIA_TYPE,
+    multipart_boundary,
+    parse_multipart,
+    replace_text_field,
+    text_fields_only,
+)
 from .catalog import BODY_MEDIA_TYPES, LOCATION_METHODS
+
+# A multipart form body is read here for the stored XSS flow only. It is deliberately not in
+# the oracle catalog: no oracle kind or its schema lists it, so no oracle replays one.
+MULTIPART_LOCATION = "multipart_body"
+_LOCATION_METHODS: Mapping[str, str] = {**LOCATION_METHODS, MULTIPART_LOCATION: "POST"}
 
 # The only request headers copied from a record. Credentials never are: authentication
 # enters through an auth context.
@@ -53,6 +66,10 @@ class BaselineRequest:
     # `5`, `true`, `null`): the object is flat, so every member is a scalar.
     body: tuple[tuple[str, str], ...] = ()
     body_content_type: str = ""  # the recorded request Content-Type, sent again unchanged
+    # The recorded body text of a multipart form, replayed character for character apart from
+    # the target value (file parts, part headers and the boundary framing included). The
+    # fields in `body` are then its parts, each with its value as it appears in the body.
+    body_raw: str = field(default="", repr=False)
     # The auth context the baseline was sent with, as recorded: the raw id in an own record,
     # the mask in a reference copy (then `context_ref` names it under `context_scope`, the
     # capturing worker run). Never replayed or shown; the adapter binds the caller's id to it.
@@ -98,6 +115,19 @@ class BaselineRequest:
         def swapped(pairs: tuple[tuple[str, str], ...], new: str) -> list[tuple[str, str]]:
             return [(name, new if name == target_param else old) for name, old in pairs]
 
+        if self.location == MULTIPART_LOCATION:
+            if target_param is None:
+                return self.url_without_query, self.body_raw
+            recorded = self.value_of(target_param)
+            body = (
+                replace_text_field(
+                    self.body_raw, self.body_content_type, target_param, recorded, value
+                )
+                if recorded is not None else None
+            )
+            if body is None:
+                raise ValueError("the multipart field cannot be replaced without changing framing")
+            return self.url_without_query, body
         in_query = self.location == "query"
         query = urlencode(
             swapped(self.query, value) if in_query else list(self.query),
@@ -173,16 +203,43 @@ def _body_fields(
         or not isinstance(text, str)
     ):
         return refuse("the baseline request body was not recorded completely")
+    if _header_count(request.get("headers"), "Content-Type") > 1:
+        # Competing lines have no single reading: a server may use either one.
+        return refuse("the baseline request records more than one Content-Type header")
     content_type = _header(request.get("headers"), "Content-Type")
-    media, *parameters = (part.strip() for part in content_type.split(";"))
+    if _joined_field_value(content_type):
+        # A recorder that joined repeated lines (as httpx items() did before the capture
+        # kept every line) leaves one value with no single reading either.
+        return refuse(
+            "the baseline request Content-Type joins more than one value with a comma"
+        )
+    if location == MULTIPART_LOCATION:
+        boundary = multipart_boundary(content_type)
+        if boundary is None:
+            return refuse(
+                f"location {location} needs a recorded {MULTIPART_MEDIA_TYPE} request body "
+                "with exactly one valid boundary"
+            )
+        parts = parse_multipart(text, boundary)
+        if parts is None:
+            return refuse(
+                "the baseline multipart body is not a complete, strictly framed form"
+            )
+        if not text_fields_only(parts):
+            return refuse(
+                "the baseline multipart body has a file or binary part, which is never resent"
+            )
+        return content_type, tuple((part.name, part.value(text)) for part in parts)
+    # A media type has no quote, so the first ";" ends it; the rest is read quote-aware.
+    media, separator, rest = content_type.partition(";")
     expected = BODY_MEDIA_TYPES[location]
-    if media.lower() != expected or "\r" in content_type or "\n" in content_type:
+    if media.strip().lower() != expected or "\r" in content_type or "\n" in content_type:
         return refuse(f"location {location} needs a recorded {expected} request body")
-    for parameter in parameters:
-        name, _, charset = parameter.partition("=")
-        if name.strip().lower() == "charset" and charset.strip().strip('"').lower() not in {
-            "utf-8", "utf8",
-        }:
+    parameters = _media_type_parameters(separator + rest)
+    if parameters is None:
+        return refuse("the baseline request Content-Type has a malformed parameter")
+    for name, value in parameters:
+        if name.lower() == "charset" and value.lower() not in {"utf-8", "utf8"}:
             return refuse("the baseline request body is not UTF-8")
     if location == "form_body":
         if _stray_percent(text):
@@ -249,6 +306,67 @@ def in_approved_scope(approval_url: str, url: str) -> bool:
         and _port(approved) == _port(actual)
         and _glob(approved.path or "/", actual.path or "/")
     )
+
+
+def _header_count(headers: Any, name: str) -> int:
+    """How many recorded header lines carry `name`, whatever their values."""
+    if not isinstance(headers, Sequence) or isinstance(headers, str):
+        return 0
+    return sum(
+        1 for item in headers
+        if isinstance(item, Mapping) and str(item.get("name", "")).lower() == name.lower()
+    )
+
+
+def _joined_field_value(value: str) -> bool:
+    """True when a comma stands outside a quoted-string, or a quoted-string is left open.
+
+    A single media type (RFC 9110 8.3.1) has a comma only inside a quoted parameter value;
+    several header lines combined into one field value (RFC 9110 5.3) are comma-separated.
+    """
+    quoted = escaped = False
+    for ch in value:
+        if escaped:
+            escaped = False
+        elif quoted and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            return True
+    return quoted
+
+
+_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+# RFC 9110 5.6.4: qdtext and quoted-pair, obs-text included.
+_QUOTED_STRING = r'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+_MEDIA_PARAMETER = re.compile(
+    rf"[ \t]*;[ \t]*(?:(?P<name>{_TOKEN})=(?P<value>{_TOKEN}|{_QUOTED_STRING}))?[ \t]*"
+)
+_QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _media_type_parameters(text: str) -> list[tuple[str, str]] | None:
+    """The (name, unquoted value) parameters after a media type; None when one is malformed.
+
+    RFC 9110 8.3.1: each parameter is a token, "=" and a token or a whole quoted-string,
+    so a ";" or "," inside quotes is part of a value, never a delimiter. A quote inside a
+    token, text after a closing quote, an open quoted-string or a name with no value reads
+    as None: where a value ends has no single reading there, so a charset could hide.
+    """
+    parameters: list[tuple[str, str]] = []
+    position = 0
+    while position < len(text):
+        match = _MEDIA_PARAMETER.match(text, position)
+        if match is None or match.end() == position:
+            return None
+        position = match.end()
+        name, value = match.group("name"), match.group("value")
+        if name is not None:
+            if value.startswith('"'):
+                value = _QUOTED_PAIR.sub(r"\1", value[1:-1])
+            parameters.append((name, value))
+    return parameters
 
 
 def _header(headers: Any, name: str) -> str:
@@ -338,19 +456,20 @@ def _recorded_exchange(
 
 
 def _location_mismatch(location: str, method: str) -> BaselineError | None:
-    if LOCATION_METHODS.get(location) == method:
+    if _LOCATION_METHODS.get(location) == method:
         return None
     return BaselineError(
         BASELINE_LOCATION_MISMATCH,
         f"location {location} is replayed from a recorded "
-        f"{LOCATION_METHODS.get(location, 'supported')} request; the baseline is a {method}",
+        f"{_LOCATION_METHODS.get(location, 'supported')} request; the baseline is a {method}",
     )
 
 
 def _recorded_fields(
     request: Mapping[str, Any], location: str
-) -> tuple[tuple[tuple[str, str], ...], str, tuple[tuple[str, str], ...]] | BaselineError:
-    """The recorded query pairs, and for a body location the body Content-Type and fields."""
+) -> tuple[tuple[tuple[str, str], ...], str, tuple[tuple[str, str], ...], str] | BaselineError:
+    """The recorded query pairs, and for a body location the body Content-Type and fields,
+    and for a multipart body its recorded text."""
     raw_query = request.get("query")
     if not isinstance(raw_query, Sequence) or isinstance(raw_query, str) or not all(
         isinstance(item, Mapping)
@@ -362,6 +481,7 @@ def _recorded_fields(
     query = tuple((item["name"], item["value"]) for item in raw_query)
     body: tuple[tuple[str, str], ...] = ()
     body_content_type = ""
+    body_raw = ""
     if location != "query":
         if query:
             # One place for the parameter, and the approval covers the URL without a query.
@@ -373,7 +493,9 @@ def _recorded_fields(
         if isinstance(fields, BaselineError):
             return fields
         body_content_type, body = fields
-    return query, body_content_type, body
+        if location == MULTIPART_LOCATION:
+            body_raw = request["body"]["text"]
+    return query, body_content_type, body, body_raw
 
 
 def _baseline_request(
@@ -383,6 +505,7 @@ def _baseline_request(
     query: tuple[tuple[str, str], ...],
     body_content_type: str,
     body: tuple[tuple[str, str], ...],
+    body_raw: str = "",
 ) -> BaselineRequest:
     request, parts = exchange.request, exchange.parts
     headers = tuple(
@@ -405,6 +528,7 @@ def _baseline_request(
         location=location,
         body=body,
         body_content_type=body_content_type,
+        body_raw=body_raw,
         auth_context_id=_text(request.get("auth_context_id")),
         context_ref=_text(request.get("context_ref")),
         context_scope=(
@@ -491,7 +615,7 @@ def resolve_baseline(
     fields = _recorded_fields(exchange.request, location)
     if isinstance(fields, BaselineError):
         return fields
-    query, body_content_type, body = fields
+    query, body_content_type, body, body_raw = fields
     where = "query" if location == "query" else "body"
     found = [value for name, value in (query if where == "query" else body)
              if name == target_param]
@@ -510,7 +634,24 @@ def resolve_baseline(
             BASELINE_BODY_UNSUPPORTED,
             "target_param must be a string member of the baseline JSON object",
         )
-    return _baseline_request(exchange, context, location, query, body_content_type, body)
+    if location == MULTIPART_LOCATION and not _multipart_text_field(
+        body_raw, body_content_type, target_param
+    ):
+        return BaselineError(
+            BASELINE_BODY_UNSUPPORTED,
+            "target_param must be a text field of the baseline multipart body, not a file part",
+        )
+    return _baseline_request(
+        exchange, context, location, query, body_content_type, body, body_raw
+    )
+
+
+def _multipart_text_field(body: str, content_type: str, name: str) -> bool:
+    boundary = multipart_boundary(content_type)
+    parts = parse_multipart(body, boundary) if boundary is not None else None
+    return parts is not None and [
+        part.is_text_field for part in parts if part.name == name
+    ] == [True]
 
 
 def _text(value: Any) -> str:
@@ -563,6 +704,25 @@ def path_holds_secret(path: str, known_secrets: Sequence[str] = ()) -> bool:
     return False
 
 
+def _multipart_replayable(baseline: BaselineRequest, known_secrets: Sequence[str]) -> bool:
+    """A multipart body is replayed whole, so its part headers (names, filenames, part types)
+    are held to the same rules as its values; `body` alone covers names and values."""
+    if baseline.location != MULTIPART_LOCATION:
+        return True
+    raw = baseline.body_raw
+    boundary = multipart_boundary(baseline.body_content_type)
+    parts = parse_multipart(raw, boundary) if boundary is not None else None
+    return (
+        parts is not None
+        and MASK not in raw
+        and mask_known_secrets(raw, known_secrets) == raw
+        and mask_text(raw) == raw
+        and not any(
+            part.filename is not None and is_sensitive_name(part.filename) for part in parts
+        )
+    )
+
+
 def is_replayable(baseline: BaselineRequest, known_secrets: Sequence[str] = ()) -> bool:
     """False when the host must not rebuild the request for a child process: a masking mark
     stands where a value the replay needs was (a reference copy), or the path itself holds a
@@ -577,6 +737,7 @@ def is_replayable(baseline: BaselineRequest, known_secrets: Sequence[str] = ()) 
         and not any(MASK in name or MASK in value for name, value in baseline.query)
         and not path_holds_secret(baseline.path, known_secrets)
         and MASK not in baseline.body_content_type
+        and _multipart_replayable(baseline, known_secrets)
         and not any(
             MASK in name
             or MASK in text

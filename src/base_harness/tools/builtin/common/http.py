@@ -623,9 +623,11 @@ def _exchange(
                     intent_id=corr_intent_id if proxy_url else "",
                 )) as response,
             ):
+                # One record entry per header line as sent: items() would join repeated
+                # lines (two Content-Types, say) into one comma-separated value.
                 filtered_req_headers = [
                     (name, value)
-                    for name, value in response.request.headers.items()
+                    for name, value in response.request.headers.multi_items()
                     if name.lower() not in _INTERNAL_HEADER_NAMES
                     and not name.lower().startswith("x-base-harness-")
                 ]

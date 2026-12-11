@@ -1,6 +1,7 @@
 """The `xss_verify_stored_flow` tool: one host-executed stored XSS check.
 
-The model names a recorded write request of this run (a POST with a flat JSON or form body),
+The model names a recorded write request of this run (a POST with a flat JSON or form body,
+or a strictly framed multipart form of text fields only: any file part refuses it),
 one field of it and the display URL the stored value appears on. Everything else is the
 host's: it resolves the request, observes the display path before the write, sends the
 recorded request once with only that field replaced by a canary, observes the display path
@@ -42,9 +43,11 @@ from base_harness.tools.builtin.common.http import (
     display_secrets,
     send_recorded,
 )
+from base_harness.tools.builtin.common.multipart_form import multipart_boundary, parse_multipart
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.oracle.adapter import artifact_directory
 from base_harness.tools.builtin.oracle.baseline import (
+    MULTIPART_LOCATION,
     BaselineError,
     BaselineRequest,
     is_replayable,
@@ -77,7 +80,7 @@ from .verdict import XssObservationStore, bind_xss_scan_finding
 
 MANIFEST_SCHEMA = "base-harness-xss-flow-1"
 PROBE_PREFIX = "__xss_probe_"
-LOCATIONS = ("json_body", "form_body")
+LOCATIONS = ("json_body", "form_body", MULTIPART_LOCATION)
 WRITE_METHODS = ("POST",)  # PUT arrives with phase 3
 
 ROLE_BASELINE_READ = "baseline_read"
@@ -124,7 +127,10 @@ _POST_WRITE_BUDGET_S = 30.0
 
 _DESCRIPTION = (
     "Preferred stored XSS check: ONE call. Give the call ID of a recorded normal write "
-    "request of this run (write_baseline_call_id: a POST with a flat JSON or form body), "
+    "request of this run (write_baseline_call_id: a POST with a flat JSON or form body, or "
+    "a multipart/form-data body: location multipart_body, target a text field, never a "
+    "file part, and a form with any file or binary part is refused; the recorded parts and "
+    "boundary are resent unchanged), "
     "where its field lies (location), the field (target_field) and the queryless page the "
     "stored value is shown on (display_url; read_url when the value is only in a JSON GET "
     "the page loads). The host observes the page, sends that request once with only the "
@@ -193,6 +199,31 @@ def _body_sha256(part: Any) -> str:
     body = part.get("body") if isinstance(part, Mapping) else None
     text = body.get("text") if isinstance(body, Mapping) else None
     return _sha256(text.encode("utf-8")) if isinstance(text, str) else ""
+
+
+def _multipart_write_values(write: Record, content_type: str, probe_id: str) -> list[str]:
+    """The values of the sent multipart write that hold the probe ID, read with the
+    Content-Type it was sent with; [""] when that header or the form is not the recorded
+    one, or the probe ID also lies outside a single part value (a name, a filename)."""
+    request = write.get("request") or {}
+    headers = request.get("headers") or []
+    sent_types = [
+        str(item.get("value", "")) for item in headers
+        if isinstance(item, Mapping) and str(item.get("name", "")).lower() == "content-type"
+    ]
+    body = _body_text(write, response=False)
+    boundary = multipart_boundary(content_type)
+    parts = (
+        parse_multipart(body, boundary)
+        if sent_types == [content_type] and boundary is not None and body is not None
+        else None
+    )
+    if parts is None or body is None:
+        return [""]
+    values = [part.value(body) for part in parts if probe_id in part.value(body)]
+    if sum(value.count(probe_id) for value in values) != body.count(probe_id):
+        return [""]
+    return values
 
 
 def _status(record: Mapping[str, Any]) -> int:
@@ -494,6 +525,17 @@ def xss_verify_stored_flow_tool(
         observe_with, observe_policy, auth_headers, auth_cookies = session
         flow.probe_id = mint()
         flow.canary = stored_img_onerror_canary(flow.probe_id)
+        # Rebuilt before anything is sent or spent: a multipart form whose framing the canary
+        # would change is refused here rather than after the approval is spent.
+        try:
+            url, body = baseline.rebuilt(flow.target_field, flow.canary)
+        except ValueError:
+            return _conclude(flow, directory, _Stop(
+                XSS_FLOW_BASELINE_UNREPLAYABLE,
+                "기록된 쓰기 요청에서 대상 필드 하나만 바꾼 요청을 만들 수 없어 보내지 "
+                "않았습니다.",
+                "대상 텍스트 필드 하나만 바꿀 수 있는, 이 워커가 기록한 쓰기 요청",
+            ))
 
         def send(
             index: int, role: str, method: str, url: str, headers: Mapping[str, str],
@@ -626,7 +668,6 @@ def xss_verify_stored_flow_tool(
             "approval_ref": decision.approval_ref,
             "approval_remaining": decision.approval_remaining,
         }
-        url, body = baseline.rebuilt(flow.target_field, flow.canary)
         try:
             write = send(
                 2, ROLE_PROBE_WRITE, baseline.method, url, dict(baseline.replay_headers),
@@ -658,11 +699,16 @@ def xss_verify_stored_flow_tool(
                 "필요하면 기존 다단계 저장형 절차를 쓴다.",
             ))
         sent_body = (write.get("request") or {}).get("body") or {}
+        written = (
+            _multipart_write_values(write, baseline.body_content_type, flow.probe_id)
+            if baseline.location == MULTIPART_LOCATION
+            else _write_values(write, flow.probe_id)
+        )
         if (
             not isinstance(sent_body, Mapping)
             or sent_body.get("truncated") is not False
             or sent_body.get("text") != body
-            or _write_values(write, flow.probe_id) != [flow.canary]
+            or written != [flow.canary]
         ):
             return _conclude(flow, directory, _Stop(
                 XSS_FLOW_WRITE_NOT_SINGLE_FIELD,
