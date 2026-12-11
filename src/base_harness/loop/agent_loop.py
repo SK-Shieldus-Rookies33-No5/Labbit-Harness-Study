@@ -98,7 +98,15 @@ _XSS_VERIFIER_EVIDENCE_KEYS = {
     "xss_verify_admin_stored": (
         "baseline_call_id", "write_call_id", "read_call_id", "observation_call_id"
     ),
+    # Runs its own browser observation, so it cites no observation call: only the earlier SPA
+    # surface observation and the two JSON GETs, in this order (_verified_api_spa_execution).
+    "xss_api_spa_verify": ("surface_call_id", "baseline_call_id", "probe_call_id"),
 }
+_XSS_API_SPA_VERIFIER = "xss_api_spa_verify"
+# What xss_api_spa_verify shows the model beside its finding; nothing else may differ.
+_XSS_API_SPA_OUTPUT_KEYS = frozenset({
+    "observation_call_id", "display_url", "browser_error_type", "browser_diagnostics",
+})
 _XSS_BROWSER_TOOL_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_probe_post", "xss_browser_observe",
     "xss_browser_observe_stored_generic",
@@ -1272,6 +1280,8 @@ class AgentLoop:
             or finding.missing_evidence
         ):
             return False
+        if call.name == _XSS_API_SPA_VERIFIER:
+            return AgentLoop._verified_api_spa_execution(state, call, result, finding)
         post_reflected = (
             call.name == "xss_verify_reflected"
             and args.get("input_location") in {"form_body", "json_body"}
@@ -1317,6 +1327,48 @@ class AgentLoop:
             return json.loads(result.content) == json.loads(json.dumps(asdict(finding)))
         except (TypeError, ValueError):
             return False
+
+    @staticmethod
+    def _verified_api_spa_execution(
+        state: _RunState, call: ToolCall, result: ToolResult, finding: Finding
+    ) -> bool:
+        """Attest an xss_api_spa_verify FAIL (BUG-24b); the shared gate already ran.
+
+        The verifier observes the browser in its own call, so the proof it cites is the
+        worker's earlier calls only, exactly its arguments in order: a successful
+        xss_spa_inspect surface, then the baseline and probe JSON GETs, executed in that
+        order. A finding that cites the verifier's own call, another call, or the same calls in
+        another order is not attested. The output shown to the model must be this finding plus
+        the known API/SPA fields, with this call as the observation."""
+        args = call.arguments
+        ids = [args.get(key) for key in _XSS_VERIFIER_EVIDENCE_KEYS[call.name]]
+        refs = [ref.call_id for ref in finding.evidence]
+        positions = {call_id: index for index, call_id in enumerate(state.successful_tool_names)}
+        if (
+            finding.check != "xss"
+            or any(not isinstance(value, str) or not value for value in ids)
+            or len(set(ids)) != len(ids)
+            or refs != ids
+            or state.successful_tool_names.get(ids[0]) != "xss_spa_inspect"
+            or any(
+                state.successful_tool_names.get(value) not in {"http_request", "http_send"}
+                for value in ids[1:]
+            )
+            or not positions[ids[0]] < positions[ids[1]] < positions[ids[2]]
+        ):
+            return False
+        try:
+            shown = json.loads(result.content)
+            expected = json.loads(json.dumps(asdict(finding)))
+        except (TypeError, ValueError):
+            return False
+        return (
+            isinstance(shown, dict)
+            and shown.get("observation_call_id") == call.id
+            and set(expected) <= set(shown)
+            and set(shown) - set(expected) <= _XSS_API_SPA_OUTPUT_KEYS
+            and {key: shown[key] for key in expected} == expected
+        )
 
     def _inspect_output(self, state: _RunState, call: ToolCall, result: ToolResult) -> None:
         """대상에서 온 출력에 지시문처럼 보이는 텍스트가 있으면 기록하고 표시해 둔다."""

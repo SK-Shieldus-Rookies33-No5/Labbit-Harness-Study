@@ -26,8 +26,22 @@ FILE_DOWNLOAD_VERIFICATION_ARTIFACT = "file_download_verified_chain"
 FILE_DOWNLOAD_VERIFICATION_COLUMNS = ("worker_run_id", "verifier_call_id")
 _XSS_VERIFIER_NAMES = frozenset({
     "xss_verify_reflected", "xss_verify_dom", "xss_verify_stored",
-    "xss_verify_stored_generic", "xss_verify_admin_stored",
+    "xss_verify_stored_generic", "xss_verify_admin_stored", "xss_api_spa_verify",
 })
+# API/SPA proof, in the exact order xss_api_spa_verify cites it and
+# AgentLoop._verified_api_spa_execution attests it: the earlier SPA surface observation, then
+# the baseline and probe JSON GETs. Its browser observation is the verifier call itself, which
+# is never an evidence ID (BUG-24b).
+_XSS_API_SPA_NAME = "xss_api_spa_verify"
+_XSS_API_SPA_ROLES = (
+    frozenset({"xss_spa_inspect"}),
+    frozenset({"http_request", "http_send"}),
+    frozenset({"http_request", "http_send"}),
+)
+# The one-call stored XSS host verifier (worker_profiles.XSS_STORED_FLOW_TOOL). The loop attests
+# it as a host verifier (HostVerifierAttestation), not as a VerifiedXssExecution: its evidence
+# is the captures that call produced itself, never earlier evidence IDs.
+_XSS_STORED_FLOW_NAME = "xss_verify_stored_flow"
 _XSS_BROWSER_NAMES = frozenset({
     "xss_browser_probe", "xss_browser_observe", "xss_browser_observe_stored_generic",
     "xss_browser_observe_admin_stored",
@@ -1191,6 +1205,37 @@ def _xss_proofs(run, workers, snapshots):
                     )
                 }
                 method = None
+            elif proof.verifier_tool_name == _XSS_API_SPA_NAME:
+                # The three cited calls in their roles and in execution order before the
+                # verifier; both GETs on the origin of the displayed SPA route.
+                target_origin = (urlsplit(finding.target).scheme, urlsplit(finding.target).netloc)
+                if (
+                    finding.check != "xss"
+                    or len(refs) != len(_XSS_API_SPA_ROLES)
+                    or not all(
+                        (activity := activities.get(call_id)) is not None
+                        and activity.tool_name in allowed
+                        for call_id, allowed in zip(refs, _XSS_API_SPA_ROLES, strict=True)
+                    )
+                    or not all(
+                        positions[left] < positions[right]
+                        for left, right in zip(
+                            (*refs, proof.verifier_call_id)[:-1],
+                            (*refs, proof.verifier_call_id)[1:],
+                            strict=True,
+                        )
+                    )
+                    or not all(
+                        isinstance(record := artifact.masked_transactions.get(call_id), Mapping)
+                        and isinstance(request := record.get("request"), Mapping)
+                        and isinstance(url := request.get("url"), str)
+                        and (urlsplit(url).scheme, urlsplit(url).netloc) == target_origin
+                        for call_id in refs[1:]
+                    )
+                ):
+                    continue
+                http_ids = {refs[1]: _XSS_API_SPA_ROLES[1], refs[2]: _XSS_API_SPA_ROLES[2]}
+                method = "GET"
             elif post_reflected:
                 # Exactly the verifier's four-call form POST shape, each call in its role
                 # and in execution order before the verifier; nothing looser.
@@ -1255,6 +1300,47 @@ def _xss_proofs(run, workers, snapshots):
                 for call_id in refs
             ):
                 continue
+            rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
+        rows.update(_xss_stored_flow_proofs(run, artifact, ok_activities, snapshots))
+    return rows
+
+
+def _xss_stored_flow_proofs(run, artifact, ok_activities, snapshots):
+    """(worker_run_id, verifier_call_id, finding_index) of each host-attested stored flow FAIL.
+
+    xss_verify_stored_flow has no VerifiedXssExecution; its execution proof is the loop's host
+    attestation, accepted by the same predicate engine finalization applies
+    (verdict_tiers.host_attestation_accepted) against this worker's snapshots of this run. The
+    loop's assessment of that ordinal is the bound candidate; a run without one has no row."""
+    from base_harness.verdict_tiers import host_attestation_accepted
+
+    result = artifact.result
+    findings, candidates = result.findings, result.assessments
+    call_tools = {item.call_id: item.tool_name for item in ok_activities}
+    worker_snapshots = tuple(
+        snap for snap in snapshots
+        if snap.run_id == run
+        and snap.worker_run_id == artifact.worker_run_id
+        and snap.intent_id == artifact.intent_id
+    )
+    rows = set()
+    for proof in result.host_attestations:
+        index = proof.finding_index
+        if (
+            proof.producer_tool != _XSS_STORED_FLOW_NAME
+            or type(index) is not int
+            or not 0 <= index < min(len(findings), len(candidates))
+        ):
+            continue
+        finding = findings[index]
+        if (
+            finding.check in {"xss", "stored_xss"}
+            and finding.verdict.value == "FAIL"
+            and finding.reason_code == "XSS_BROWSER_EXECUTION"
+            and host_attestation_accepted(
+                artifact, index, candidates[index], worker_snapshots, call_tools, run_id=run,
+            )
+        ):
             rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
     return rows
 

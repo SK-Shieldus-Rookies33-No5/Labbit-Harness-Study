@@ -1064,11 +1064,14 @@ def xss_api_spa_verify_tool(
                 "프로브의 고유 실행 신호가 재조회 후에도 재현됐습니다."
                 if complete else "API 요청과 SPA 실행 증거의 연결이 불완전합니다."
             ),
+            # Only this worker's earlier evidence calls, in this order (BUG-24b). The browser
+            # observation is this verdict call's own, which is never evidence: it stays under
+            # this call ID in the observation store and as `observation_call_id` below.
+            # AgentLoop attests and settlement proves exactly these three references.
             evidence=(
                 EvidenceRef(surface_id, "공개 화면의 입력·버튼 관찰"),
                 EvidenceRef(baseline_id, "기준 JSON GET"),
                 EvidenceRef(probe_id, "프로브 JSON GET"),
-                EvidenceRef(context.call_id, "브라우저의 자연 API 응답과 실행 관찰"),
             ),
             reason_code=reason_code, missing_evidence=tuple(dict.fromkeys(reasons)),
             limitations=("관찰된 한 공개 SPA 입력·클릭과 JSON GET에 한정한다.",),

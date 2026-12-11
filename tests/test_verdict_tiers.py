@@ -23,17 +23,21 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote_plus, unquote_plus
 
 import pytest
 from jsonschema import Draft202012Validator
 
-from base_harness.config import LoopLimits
+from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.engine import ExplorationEngine
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
+from base_harness.policy import DefaultPolicyGuard
 from base_harness.publication_fields import _rendered_field, decision_header_lines
 from base_harness.report.exporter import render_report_json, render_report_markdown
 from base_harness.report.json_reporter import JsonReporter
@@ -42,8 +46,25 @@ from base_harness.report.summary import assurance_tally, impact_scope, summarize
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import RunDB, _decode_public_run_result, _validate_json_verdict
 from base_harness.server.api import _serialize_result
-from base_harness.settlement import Criteria, Rule, SettlementStore, verified_file_download_rows
+from base_harness.settlement import (
+    Criteria,
+    Rule,
+    SettlementStore,
+    verified_file_download_rows,
+    verified_xss_rows,
+)
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin.sqli import bind_sqli_verifier
+from base_harness.tools.builtin.xss.api_spa import (
+    _probe_value,
+    xss_api_spa_verify_tool,
+    xss_spa_inspect_tool,
+)
+from base_harness.tools.builtin.xss.browser_runtime import (
+    BrowserObservationRequest,
+    BrowserObservationResult,
+)
+from base_harness.tools.builtin.xss.verdict import XssObservationStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import TrafficStore
 from base_harness.types import (
@@ -73,11 +94,15 @@ from base_harness.types import (
     StopReason,
     ToolActivitySummary,
     ToolCall,
+    ToolContext,
+    ToolOutput,
     ToolResult,
+    ToolSpec,
     ToolStatus,
     Verdict,
     VerifiedFileDownloadExecution,
     VerifiedSqliExecution,
+    VerifiedXssExecution,
     VulnerabilityRecord,
     VulnerabilityStatus,
     WorkerExecutionArtifact,
@@ -1160,29 +1185,332 @@ def test_loop_untrusted_admin_stored_xss_fail_is_unattested() -> None:
     assert assessment.proposed_verdict == "FAIL"
 
 
-def test_loop_api_spa_xss_fail_is_a_verifier_outcome_not_verifier_required() -> None:
-    # The live shape of run 73611f85: xss_api_spa_verify cites the surface observation, both
-    # JSON GETs and its own call. The host now reads it as a verifier outcome. The loop has no
-    # attestation adapter for this tool yet, so it stays REVIEW, under the verifier reason.
+# --------------------------------------------------------------------------- BUG-24b: API/SPA
+# xss_api_spa_verify observes the browser in its own call. Its proof is the worker's earlier
+# SPA surface observation and the two JSON GETs, in that order; its own call is never evidence.
+
+SPA_IDS = ("s1", "h1", "h2")
+SPA_ARGS = {"surface_call_id": "s1", "baseline_call_id": "h1", "probe_call_id": "h2"}
+SPA_TARGET = "https://bank.example/#/support/notices"
+
+
+def _spa_output(finding, *, observation="v1", **extra):
+    """What xss_api_spa_verify shows the model: the finding plus its API/SPA fields."""
+    def produce(call):
+        content = {**asdict(finding), "observation_call_id": observation,
+                   "display_url": finding.target, "browser_error_type": "",
+                   "browser_diagnostics": [], **extra}
+        return ToolResult(call.id, call.name, ToolStatus.OK, json.dumps(content),
+                          findings=(finding,))
+    return produce
+
+
+def _spa_run(*, evidence=SPA_IDS, verdict=Verdict.FAIL, order=("s1", "h1", "h2"),
+             tools=None, args=SPA_ARGS, output=None, policy=ALL_RESERVED, trusted=True):
+    tools = tools or {"s1": "xss_spa_inspect", "h1": "http_request", "h2": "http_request"}
     finding = _finding(
-        Verdict.FAIL, check="xss", reason_code="XSS_BROWSER_EXECUTION",
-        evidence=tuple(EvidenceRef(call_id) for call_id in ("s1", "h1", "h2", "v1")),
+        verdict, check="xss", target=SPA_TARGET,
+        reason_code="XSS_BROWSER_EXECUTION" if verdict is Verdict.FAIL else "XSS_NOT_EXECUTED",
+        evidence=tuple(EvidenceRef(call_id) for call_id in evidence),
     )
+    return _run_loop(
+        [tuple(ToolCall(call_id, tools[call_id], {}) for call_id in order),
+         (ToolCall("v1", "xss_api_spa_verify", dict(args)),)],
+        {"v1": (output or _spa_output)(finding)},
+        policy=policy, trusted_xss_verifiers=trusted,
+        records={"h1": _record("h1"), "h2": _record("h2")},
+    )
+
+
+def test_loop_attests_an_api_spa_xss_fail_as_specialist() -> None:
+    result, sink = _spa_run()
+    assert result.verified_xss_executions == (
+        VerifiedXssExecution("v1", "xss_api_spa_verify", 0, SPA_IDS),
+    )
+    (assessment,) = result.assessments
+    assert (assessment.producer_kind, assessment.assurance_tier, assessment.reason_code) == (
+        "verifier", "specialist_verifier", VERIFIER_ATTESTED
+    )
+    assert [f.verdict for f in sink.findings] == [Verdict.FAIL]
+
+
+@pytest.mark.parametrize("change", [
+    # The live shape of run 73611f85 before BUG-24b: the finding also cites the verifier's own
+    # call, which is never an evidence ID.
+    {"evidence": ("s1", "h1", "h2", "v1")},
+    {"evidence": ("h1", "h2")},  # the surface observation is missing
+    {"evidence": ("s1", "h2", "h1")},  # the right calls in another order
+    {"evidence": ("s1", "h1", "h3")},  # a call the arguments do not name
+    {"args": {**SPA_ARGS, "probe_call_id": "h1"}},  # baseline and probe are one call
+    {"order": ("s1", "h2", "h1")},  # the probe GET ran before the baseline GET
+    {"order": ("h1", "s1", "h2")},  # the baseline GET ran before the surface was seen
+    {"tools": {"s1": "http_request", "h1": "http_request", "h2": "http_request"}},
+    {"tools": {"s1": "xss_spa_inspect", "h1": "xss_browser_observe", "h2": "http_request"}},
+    {"output": lambda f: _spa_output(f, observation="s1")},  # not this call's observation
+    {"output": lambda f: _spa_output(f, verdict="PASS")},  # the model saw another verdict
+    {"output": lambda f: _spa_output(f, extra="x")},  # an output field the tool never writes
+    {"output": _finding_result},  # no observation ID at all
+    {"verdict": Verdict.PASS},  # the tool never writes a PASS; a fabricated one stays REVIEW
+    {"trusted": False},  # the name alone, without the code-owned registry
+], ids=lambda change: "-".join(f"{key}={value}" for key, value in change.items())[:60])
+def test_loop_api_spa_fail_closes_on_unlinked_or_fabricated_proof(change) -> None:
+    result, sink = _spa_run(**change)
+    assert result.verified_xss_executions == ()
+    (assessment,) = result.assessments
+    assert (assessment.producer_kind, assessment.reason_code) == (
+        "verifier", VERIFIER_OUTCOME_UNATTESTED
+    )
+    assert assessment.reason_code != VERIFIER_REQUIRED
+    assert [f.verdict for f in sink.findings] == [Verdict.REVIEW]
+
+
+def test_model_finding_cannot_cite_the_api_spa_verifier_call() -> None:
+    # The verifier's call is a verdict, not evidence. A model FAIL that cites it next to the
+    # captured GET is not linked, even in a run that reserves no family.
+    cited = _finding(check="xss", reason_code="XSS_BROWSER_EXECUTION",
+                     evidence=(EvidenceRef("h1", field="/response/status"), EvidenceRef("v1")))
+    spa = _finding(check="xss", target=SPA_TARGET, reason_code="XSS_BROWSER_EXECUTION",
+                   evidence=tuple(EvidenceRef(call_id) for call_id in SPA_IDS))
     result, _ = _run_loop(
         [(ToolCall("s1", "xss_spa_inspect", {}), ToolCall("h1", "http_request", {}),
           ToolCall("h2", "http_request", {})),
-         (ToolCall("v1", "xss_api_spa_verify", {
-             "surface_call_id": "s1", "baseline_call_id": "h1", "probe_call_id": "h2",
-         }),)],
-        {"v1": _finding_result(finding)},
-        policy=ALL_RESERVED, trusted_xss_verifiers=True,
-        records={"h1": _record("h1"), "h2": _record("h2")},
+         (ToolCall("v1", "xss_api_spa_verify", dict(SPA_ARGS)),),
+         (ToolCall("f1", "report_finding", {}),)],
+        {"v1": _spa_output(spa), "f1": _finding_result(cited)},
+        trusted_xss_verifiers=True, records={"h1": _record("h1"), "h2": _record("h2")},
     )
+    assert [a.reason_code for a in result.assessments] == [VERIFIER_ATTESTED, EVIDENCE_NOT_LINKED]
+
+
+# The real chain: xss_spa_inspect and xss_api_spa_verify run through the real registry,
+# executor (with the Policy Guard) and loop; engine finalization and SQLite settlement read
+# the worker artifact. Scripted: the browser observer and the JSON API (an http_request
+# fixture that records a captured GET for its call ID).
+SPA_ORIGIN = "https://bank.example"
+SPA_DISPLAY = SPA_ORIGIN + "/#/support/notices"
+SPA_MARKER = "Marker123456"
+SPA_PROBE_ID = "__xss_probe_0123456789ab"
+SPA_RUN = "run-spa"
+SPA_INTENT = IntentTask("i1", "xss", "task", SPA_DISPLAY, (), 3, 3, profile_id="xss_proof")
+
+
+def _spa_browser(*, executes: bool):
+    """A browser that shows one input and button, and runs the probe when told to."""
+    def observe(request: BrowserObservationRequest) -> BrowserObservationResult:
+        controls = request.inspect_visible_controls
+        api_body = json.dumps({"keyword": request.observed_value})
+        executed = executes and request.observed_value == _probe_value(SPA_PROBE_ID)
+        digest = hashlib.sha256(api_body.encode()).hexdigest()
+        return BrowserObservationResult(
+            observation_complete=True, render_mode="html" if executed else "text",
+            literal_value_visible=True, dom_element_created=executed, probe_executed=executed,
+            reproduced_after_reload=True, probe_before_render=None,
+            probe_after_render=1 if executed else None,
+            probe_after_reload=1 if executed else None,
+            requests_seen=4, observation_window_ms=1500, blocked_requests=0,
+            visible_inputs=(("a" * 64, "text", "Search"),) if controls else (),
+            visible_buttons=(("b" * 64, "button", "Search"),) if controls else (),
+            api_get_count=1, api_status=200, api_body_sha256=digest,
+            api_reload_get_count=1, api_reload_status=200, api_reload_body_sha256=digest,
+            api_execution_before_click=False, api_reload_execution_before_click=False,
+            api_execution_after_response=executed,
+            api_reload_execution_after_response=executed,
+        )
+    return observe
+
+
+def _spa_capture(store: TransactionStore):
+    """http_request fixture: one captured, unauthenticated GET per call (its JSON echoes q)."""
+    def handler(arguments, context: ToolContext) -> ToolOutput:
+        time.sleep(0.002)  # the verifier requires surface < baseline < probe send times
+        url = arguments["url"]
+        if url.endswith(".js"):
+            media, body = "application/javascript", 'const route="/support/notices";'
+        else:
+            keyword = unquote_plus(url.split("keyword=", 1)[1])
+            media, body = "application/json", json.dumps({"keyword": keyword})
+        store.add(context.run_id, {
+            "run_id": context.run_id, "transaction_id": context.call_id,
+            "request": {"method": "GET", "url": url, "auth_context_id": "", "headers": []},
+            "response": {"status": 200, "headers": [{"name": "Content-Type", "value": media}],
+                         "body": {"state": "captured", "truncated": False, "text": body}},
+            "execution": {"error": None, "timeout": False, "redirects": [],
+                          "sent_at": datetime.now(UTC).isoformat()},
+        })
+        return ToolOutput(json.dumps({"status": 200}))
+    return ToolSpec(name="http_request", description="", handler=handler, url_params=("url",),
+                    parameters={"type": "object", "properties": {"url": {"type": "string"}},
+                                "required": ["url"], "additionalProperties": False})
+
+
+def _spa_chain(*, trusted: bool = True, executes: bool = True):
+    """One worker run of the API/SPA chain; returns the loop result and the worker artifact."""
+    store, observations = TransactionStore(), XssObservationStore()
+    observer = _spa_browser(executes=executes)
+    policy = PolicyConfig(allowed_hosts=("bank.example",),
+                          repeat_safe_get_targets=(SPA_ORIGIN + "/",))
+    probe_url = (SPA_ORIGIN + "/api/notices?keyword="
+                 + quote_plus(_probe_value(SPA_PROBE_ID), safe=""))
+    registry = ToolRegistry()
+    for spec in (
+        _spa_capture(store),
+        xss_spa_inspect_tool(store, observations, observer, policy=policy),
+        xss_api_spa_verify_tool(
+            store, observations, observer, policy=policy,
+            repeat_safe_target_check=lambda url: url.startswith(SPA_ORIGIN + "/api/notices?"),
+        ),
+    ):
+        registry.register(spec)
+    calls = [
+        (ToolCall("js", "http_request", {"url": SPA_ORIGIN + "/assets/app.js"}),),
+        (ToolCall("s1", "xss_spa_inspect", {"source_call_id": "js", "display_url": SPA_DISPLAY}),),
+        (ToolCall("h1", "http_request",
+                  {"url": SPA_ORIGIN + "/api/notices?keyword=" + SPA_MARKER}),),
+        (ToolCall("h2", "http_request", {"url": probe_url}),),
+        (ToolCall("v1", "xss_api_spa_verify", {
+            **SPA_ARGS, "marker": SPA_MARKER, "parameter": "keyword",
+            "probe_id": SPA_PROBE_ID, "input_index": 0, "button_index": 0,
+        }),),
+    ]
+    loop = AgentLoop(
+        ScriptedClient([*(_calls(*batch) for batch in calls), _stop()]),
+        registry, DefaultToolExecutor(registry, DefaultPolicyGuard(policy), ToolLimits()),
+        _Sink(), LIMITS, assurance_policy=ALL_RESERVED,
+        evidence_lookup=lambda call_id: store.record(WORKER, call_id),
+        trusted_xss_verifiers=trusted,
+    )
+    result = loop.run("task", run_id=WORKER)
+    order = [call.id for (call,) in calls]
+    tools = {call.id: call.name for (call,) in calls}
+    artifact = WorkerExecutionArtifact(
+        intent_id="i1", worker_run_id=WORKER, result=result, log_path="", transactions_path="",
+        summary=IntentExecutionSummary(
+            intent_id="i1", worker_run_id=WORKER, round_index=1, intent="xss",
+            target=SPA_DISPLAY, stop_reason=result.stop_reason, final_text="", steps=1,
+            tool_calls=len(order),
+            tool_activities=tuple(
+                ToolActivitySummary(call_id=c, tool_name=tools[c], status=ToolStatus.OK)
+                for c in order
+            ),
+            findings=result.findings,
+            evidence_ids=tuple(c for c in order if c != "v1"),
+        ),
+        masked_transactions=store.records(WORKER),
+    )
+    return result, artifact
+
+
+def _spa_settle(tmp_path: Path, artifact, snapshots) -> dict:
+    spec = ObjectiveSpec("Confirm SPA XSS", metadata={"goal_kind": "xss_execution"})
+    store = SettlementStore(tmp_path / "settlement.sqlite3")
+    store.start(SPA_RUN, spec.criteria)
+    store.collect_outputs(SPA_RUN, spec.criteria, {artifact.intent_id: artifact}, snapshots)
+    return store.settle(SPA_RUN, "completed", "planner_completed")
+
+
+def test_api_spa_fail_is_attested_finalized_and_settled_end_to_end(tmp_path: Path) -> None:
+    result, artifact = _spa_chain()
+    (finding,) = result.findings
+    assert (finding.verdict, finding.reason_code) == (Verdict.FAIL, "XSS_BROWSER_EXECUTION")
+    assert [ref.call_id for ref in finding.evidence] == list(SPA_IDS)
+    assert result.verified_xss_executions == (
+        VerifiedXssExecution("v1", "xss_api_spa_verify", 0, SPA_IDS),
+    )
+    (candidate,) = result.assessments
+    assert (candidate.assurance_tier, candidate.reason_code) == (
+        "specialist_verifier", VERIFIER_ATTESTED)
+    # Engine finalization: the settlement proof predicate accepts this exact occurrence.
+    acc = _RunAccumulator(SPA_RUN, ObjectiveSpec("objective"), ALL_RESERVED)
+    (row,) = acc.record_findings_and_snapshots(SPA_INTENT, artifact, revalidator=None)
+    assert (row.finding.verdict, row.assessment.assurance_tier, row.assessment.reason_code,
+            row.assessment.producer_tool) == (
+        Verdict.FAIL, "specialist_verifier", VERIFIER_ATTESTED, "xss_api_spa_verify")
+    # Settlement: the verifier row, and the XSS goal achieved in a real SQLite store.
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, acc.snapshots) == [(WORKER, "v1")]
+    assert _spa_settle(tmp_path, artifact, acc.snapshots)["objective_outcome"] == "achieved"
+
+
+def test_api_spa_fail_without_trusted_dispatch_is_never_settled(tmp_path: Path) -> None:
+    # Paired: the same real chain, the verifier not handed to the loop as trusted.
+    result, artifact = _spa_chain(trusted=False)
+    assert [f.verdict for f in result.findings] == [Verdict.FAIL]
     assert result.verified_xss_executions == ()
-    (assessment,) = result.assessments
-    assert assessment.producer_kind == "verifier"
-    assert assessment.reason_code == VERIFIER_OUTCOME_UNATTESTED
-    assert assessment.reason_code != VERIFIER_REQUIRED
+    acc = _RunAccumulator(SPA_RUN, ObjectiveSpec("objective"), ALL_RESERVED)
+    (row,) = acc.record_findings_and_snapshots(SPA_INTENT, artifact, revalidator=None)
+    assert (row.finding.verdict, row.assessment.reason_code) == (
+        Verdict.REVIEW, VERIFIER_OUTCOME_UNATTESTED)
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, acc.snapshots) == []
+    assert _spa_settle(tmp_path, artifact, acc.snapshots)["objective_outcome"] == "incomplete"
+
+
+def test_api_spa_review_without_execution_is_not_a_proof() -> None:
+    result, artifact = _spa_chain(executes=False)
+    assert [(f.verdict, f.reason_code) for f in result.findings] == [
+        (Verdict.REVIEW, "XSS_API_SPA_EVIDENCE_INCOMPLETE")]
+    assert result.verified_xss_executions == ()
+    acc = _RunAccumulator(SPA_RUN, ObjectiveSpec("objective"), ALL_RESERVED)
+    acc.record_findings_and_snapshots(SPA_INTENT, artifact, revalidator=None)
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, acc.snapshots) == []
+
+
+def _spa_tampered(artifact, *, proof=None, activities=None, records=None, evidence_ids=None):
+    result = artifact.result
+    summary = artifact.summary
+    return replace(
+        artifact,
+        result=replace(result, verified_xss_executions=proof or result.verified_xss_executions),
+        summary=replace(
+            summary,
+            tool_activities=activities or summary.tool_activities,
+            evidence_ids=evidence_ids if evidence_ids is not None else summary.evidence_ids,
+        ),
+        masked_transactions=records or artifact.masked_transactions,
+    )
+
+
+def _activities(*pairs):
+    return tuple(ToolActivitySummary(call_id=c, tool_name=t, status=ToolStatus.OK)
+                 for c, t in pairs)
+
+
+def _foreign_baseline(records):
+    moved = json.loads(json.dumps(records["h1"]))
+    moved["request"]["url"] = "https://other.example/api/notices?keyword=" + SPA_MARKER
+    return {**records, "h1": moved}
+
+
+@pytest.mark.parametrize("tamper", [
+    # The verifier's own call cited as evidence (the pre-BUG-24b proof shape).
+    lambda a: _spa_tampered(a, proof=(VerifiedXssExecution(
+        "v1", "xss_api_spa_verify", 0, (*SPA_IDS, "v1")),)),
+    # A prior call missing from the worker's evidence IDs.
+    lambda a: _spa_tampered(a, evidence_ids=("js", "s1", "h2")),
+    # The surface observation recorded as another tool.
+    lambda a: _spa_tampered(a, activities=_activities(
+        ("js", "http_request"), ("s1", "http_request"), ("h1", "http_request"),
+        ("h2", "http_request"), ("v1", "xss_api_spa_verify"))),
+    # The probe GET executed before the baseline GET.
+    lambda a: _spa_tampered(a, activities=_activities(
+        ("js", "http_request"), ("s1", "xss_spa_inspect"), ("h2", "http_request"),
+        ("h1", "http_request"), ("v1", "xss_api_spa_verify"))),
+    # The verifier executed before its probe GET.
+    lambda a: _spa_tampered(a, activities=_activities(
+        ("js", "http_request"), ("s1", "xss_spa_inspect"), ("h1", "http_request"),
+        ("v1", "xss_api_spa_verify"), ("h2", "http_request"))),
+    # A baseline GET on another origin than the displayed SPA route.
+    lambda a: _spa_tampered(a, records=_foreign_baseline(a.masked_transactions)),
+    # The proof names another verifier tool than the activity record.
+    lambda a: _spa_tampered(a, proof=(VerifiedXssExecution(
+        "v1", "xss_verify_dom", 0, SPA_IDS),)),
+], ids=["self-cited", "not-evidence", "surface-tool", "probe-first", "verifier-early",
+        "foreign-origin", "tool-mismatch"])
+def test_settlement_rejects_an_api_spa_proof_it_cannot_reconstruct(tamper) -> None:
+    _result, artifact = _spa_chain()
+    acc = _RunAccumulator(SPA_RUN, ObjectiveSpec("objective"), ALL_RESERVED)
+    acc.record_findings_and_snapshots(SPA_INTENT, artifact, revalidator=None)
+    # Paired: the untampered artifact is a proof with the same snapshots.
+    assert verified_xss_rows(SPA_RUN, {"i1": artifact}, acc.snapshots) == [(WORKER, "v1")]
+    assert verified_xss_rows(SPA_RUN, {"i1": tamper(artifact)}, acc.snapshots) == []
 
 
 SQLI_IDS = [f"s{i}" for i in range(9)]

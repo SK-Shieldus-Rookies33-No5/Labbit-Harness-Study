@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+from dataclasses import replace
 from email import policy as email_policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -29,6 +30,7 @@ from base_harness.engine.run_state import _RunAccumulator
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.settlement import SettlementStore, verified_xss_rows
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools
@@ -1052,9 +1054,9 @@ def _run_loop(kit: Kit, *, trusted: bool = True, **changes: Any):
     return loop.run("task", run_id=WORKER), sink
 
 
-def _finalized(kit: Kit, result):
-    """Engine finalization of the worker's findings (the published verdict tier)."""
-    artifact = WorkerExecutionArtifact(
+def _artifact(kit: Kit, result) -> WorkerExecutionArtifact:
+    """The worker artifact the engine receives for the one flow call."""
+    return WorkerExecutionArtifact(
         intent_id="i1", worker_run_id=WORKER, result=result, log_path="",
         transactions_path="",
         summary=IntentExecutionSummary(
@@ -1066,10 +1068,30 @@ def _finalized(kit: Kit, result):
         ),
         masked_transactions=kit.store.records(WORKER),
     )
-    accumulator = _RunAccumulator(
+
+
+def _finalized(kit: Kit, result, accumulator: _RunAccumulator | None = None):
+    """Engine finalization of the worker's findings (the published verdict tier)."""
+    accumulator = accumulator or _RunAccumulator(
         RUN, ObjectiveSpec("objective"), policy_from_requirements(VerifierRequirements()))
     intent = IntentTask("i1", "proof", "task", "", (), 3, 3, profile_id="xss_proof")
-    return accumulator.record_findings_and_snapshots(intent, artifact, revalidator=None)
+    return accumulator.record_findings_and_snapshots(
+        intent, _artifact(kit, result), revalidator=None)
+
+
+def _settled(tmp_path: Path, kit: Kit, result) -> tuple[list, str]:
+    """Finalize, then settle an XSS execution goal in a real SQLite settlement store: the
+    verifier rows and the objective outcome."""
+    accumulator = _RunAccumulator(
+        RUN, ObjectiveSpec("objective"), policy_from_requirements(VerifierRequirements()))
+    _finalized(kit, result, accumulator)
+    workers = {"i1": _artifact(kit, result)}
+    spec = ObjectiveSpec("Confirm stored XSS", metadata={"goal_kind": "xss_execution"})
+    store = SettlementStore(tmp_path / "settlement.sqlite3")
+    store.start(RUN, spec.criteria)
+    store.collect_outputs(RUN, spec.criteria, workers, accumulator.snapshots)
+    decision = store.settle(RUN, "completed", "planner_completed")
+    return verified_xss_rows(RUN, workers, accumulator.snapshots), decision["objective_outcome"]
 
 
 @pytest.mark.parametrize(("render", "verdict"), [("html", Verdict.FAIL), ("text", Verdict.PASS)])
@@ -1107,6 +1129,57 @@ def test_loop_attests_and_the_engine_publishes_the_specialist_verifier_tier(
     (unattested,) = _finalized(untrusted, plain)
     assert (unattested.finding.verdict, unattested.assessment.reason_code) == (
         Verdict.REVIEW, VERIFIER_OUTCOME_UNATTESTED)
+
+
+@pytest.mark.parametrize(("body", "content_type", "location"), [
+    (MP_BODY, MP_TYPE, "multipart_body"),  # BUG-18
+    (JSON_BODY, JSON_TYPE, "json_body"),
+], ids=["multipart", "json"])
+def test_attested_stored_flow_fail_is_finalized_and_settled(
+    tmp_path: Path, body: str, content_type: str, location: str,
+) -> None:
+    """BUG-24b: the host-attested FAIL is also the settlement's XSS execution proof."""
+    kit = Kit(tmp_path, body=body, content_type=content_type)
+    result, _ = _run_loop(kit, location=location)
+    (finding,) = result.findings
+    assert (finding.verdict, finding.reason_code) == (Verdict.FAIL, "XSS_BROWSER_EXECUTION")
+    (proof,) = result.host_attestations
+    assert (proof.producer_tool, proof.verifier_call_id, proof.evidence_call_ids) == (
+        TOOL, CALL, tuple(EVIDENCE))
+    (row,) = _finalized(kit, result)
+    assert (row.finding.verdict, row.assessment.assurance_tier, row.assessment.reason_code) == (
+        Verdict.FAIL, "specialist_verifier", VERIFIER_ATTESTED)
+    assert _settled(tmp_path, kit, result) == ([(WORKER, CALL)], "achieved")
+
+
+def test_stored_flow_fail_without_attestation_is_never_settled(tmp_path: Path) -> None:
+    # Paired: the same multipart flow, the tool not handed to the loop as trusted.
+    kit = Kit(tmp_path, body=MP_BODY, content_type=MP_TYPE)
+    result, _ = _run_loop(kit, trusted=False, location="multipart_body")
+    assert [f.verdict for f in result.findings] == [Verdict.FAIL]
+    assert result.host_attestations == ()
+    assert _settled(tmp_path, kit, result) == ([], "incomplete")
+
+
+def test_stored_flow_proof_moved_to_another_claim_is_never_settled(tmp_path: Path) -> None:
+    # The attestation binds the claim it saw: a finding changed after the call (here, its
+    # target) has no proof, in finalization and in settlement alike.
+    kit = Kit(tmp_path, body=MP_BODY, content_type=MP_TYPE)
+    result, _ = _run_loop(kit, location="multipart_body")
+    (finding,) = result.findings
+    moved = replace(result, findings=(replace(finding, target=ORIGIN + "/elsewhere"),))
+    (row,) = _finalized(kit, moved)
+    assert row.finding.verdict is Verdict.REVIEW
+    assert _settled(tmp_path, kit, moved) == ([], "incomplete")
+
+
+def test_stored_flow_pass_is_finalized_but_is_no_execution_proof(tmp_path: Path) -> None:
+    kit = Kit(tmp_path, app=App(render="text"))
+    result, _ = _run_loop(kit)
+    (row,) = _finalized(kit, result)
+    assert (row.finding.verdict, row.assessment.assurance_tier) == (
+        Verdict.PASS, "specialist_verifier")
+    assert _settled(tmp_path, kit, result) == ([], "incomplete")
 
 
 def test_loop_attests_no_review_and_audits_a_block(tmp_path: Path) -> None:

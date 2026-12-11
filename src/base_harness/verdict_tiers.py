@@ -928,7 +928,8 @@ def host_attestation_accepted(
 
     The per-finding proof predicate of the host verifier tools in
     `worker_profiles.HOST_VERIFIER_TOOLS` (the other specialist verifiers have theirs in
-    settlement, which these tools do not feed). Every part is read from host records:
+    settlement). Settlement also applies it to an xss_verify_stored_flow FAIL before that
+    attestation counts as an XSS execution row. Every part is read from host records:
 
     - exactly one :class:`HostVerifierAttestation` of the worker's result names this ordinal,
       and its call is named by no other proof;

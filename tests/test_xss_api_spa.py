@@ -24,8 +24,8 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
     XssSpaAuthRequired,
-    _spa_auth_redirect,
     _safe_visible_hash_link,
+    _spa_auth_redirect,
     playwright_browser_observer,
 )
 from base_harness.tools.builtin.xss.document_links import (
@@ -134,7 +134,9 @@ def test_spa_auth_redirect_is_typed_review_without_redirect_parameter() -> None:
     assert _spa_auth_redirect(ORIGIN + "/#/support/inquiry/new", login) == (
         ORIGIN + "/#/login"
     )
-    assert _spa_auth_redirect(ORIGIN + "/#/support/inquiry/new", "https://other.test/#/login") is None
+    assert _spa_auth_redirect(
+        ORIGIN + "/#/support/inquiry/new", "https://other.test/#/login"
+    ) is None
     assert _spa_auth_redirect(ORIGIN + "/#/support/inquiry/new", ORIGIN + "/#/other") is None
     store, observations = TransactionStore(), XssObservationStore()
     store.add("worker", record(
@@ -503,9 +505,13 @@ def test_api_spa_plan_and_verify_require_observed_controls_and_natural_get() -> 
     )
     assert verified.findings, verified.content
     assert verified.findings[0].verdict is Verdict.FAIL, verified.content
+    # Only earlier evidence calls; the verifier's own browser run is its observation, never
+    # evidence (BUG-24b): settlement requires every cited call to be an evidence ID.
     assert [item.call_id for item in verified.findings[0].evidence] == [
-        "surface", "baseline", "probe", "verify",
+        "surface", "baseline", "probe",
     ]
+    assert json.loads(verified.content)["observation_call_id"] == "verify"
+    assert observations.get("worker", "verify")["observation_kind"] == "api_spa"
     assert seen[1].expected_api_url == marker_url
     assert seen[2].expected_api_url == plan["probe_url"]
     assert seen[1].interaction_input_signature == "a" * 64
