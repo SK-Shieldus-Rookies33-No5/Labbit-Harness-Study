@@ -187,7 +187,7 @@ def test_v_pos_req2_repeats_req1_exactly(texts, config):
 
 def test_v_pos_is_a_default_variant_with_its_own_valid_salt():
     assert probe.VARIANTS[0] == probe.POSITIVE_CONTROL == "V_POS"
-    assert probe.VARIANTS[1:] == ("V0", "V1", "V2", "V3", "V4")
+    assert probe.DEFAULT_VARIANTS[1:] == ("V0", "V1", "V2", "V3", "V4")
     assert probe.parse_variants("v_pos,V0") == ["V_POS", "V0"]
     salt = probe.variant_salt("run", "V_POS")
     assert salt == "run-v-pos"
@@ -217,7 +217,7 @@ def test_every_shape_concatenates_to_the_v0_string(texts, config, variant, reque
     payload = probe.build_payload(variant, texts, request_no, config, v4_shape=v4_shape)
     expected = probe.expected_user_text(variant, texts, request_no)
     assert probe.joined_user_text(payload) == expected
-    if variant != "V4":
+    if variant not in {"V4", "V6"}:
         v0_request = 1 if variant == probe.POSITIVE_CONTROL else request_no
         v0 = probe.build_payload("V0", texts, v0_request, config)
         assert expected == v0["input"][1]["content"]
@@ -227,8 +227,8 @@ def test_every_shape_concatenates_to_the_v0_string(texts, config, variant, reque
 
 def test_req2_shares_the_prefix_and_diverges_only_after_it(texts, config):
     for variant in probe.VARIANTS:
-        if variant == probe.POSITIVE_CONTROL:
-            continue  # never diverges: see test_v_pos_req2_repeats_req1_exactly
+        if variant in {probe.POSITIVE_CONTROL, "V6"}:
+            continue  # exact repeat or extension, both tested separately
         one = probe.joined_user_text(probe.build_payload(variant, texts, 1, config))
         two = probe.joined_user_text(probe.build_payload(variant, texts, 2, config))
         common = next(i for i, (a, b) in enumerate(zip(one, two, strict=False)) if a != b)
@@ -344,7 +344,7 @@ def test_dry_run_builds_twelve_payloads_without_network_or_key(tmp_path):
     assert code == 0, err.getvalue()
     document = json.loads(out.getvalue())
     assert document["payloads"] == 12 and document["valid"] is True
-    assert document["variants"] == list(probe.VARIANTS)
+    assert document["variants"] == list(probe.DEFAULT_VARIANTS)
 
 
 def test_dry_run_cli_subprocess_exit_zero(tmp_path):
@@ -428,7 +428,7 @@ def test_live_run_with_mocked_http_reports_table_and_never_prints_the_key(tmp_pa
     assert rows["V0"][-1] == "SYSTEM_ONLY" and rows["V3"][-1] == "SYSTEM_ONLY"
     assert rows["V1"][-1] == rows["V2"][-1] == rows["V4"][-1] == "PREFIX_HIT"
     assert rows["V_POS"][-1] == "PREFIX_HIT"
-    assert list(rows) == list(probe.VARIANTS)  # no note lines: the control hit
+    assert list(rows) == list(probe.DEFAULT_VARIANTS)  # no note lines: the control hit
     assert rows["V0"][1:5] == ["10000", "0", "10500", "4096"]
 
 
@@ -708,6 +708,73 @@ def _run_live(tmp_path, handler, *extra_args, base_url="https://provider.invalid
 def _assert_no_key_material(text):
     assert FAKE_KEY not in text
     assert FAKE_KEY[:8] not in text  # not even the prefix a truncation could leave behind
+
+
+def test_interleaved_and_transcript_probes_use_only_the_measured_pair(tmp_path):
+    seen = []
+
+    def handler(request):
+        assert request.headers["authorization"] == f"Bearer {FAKE_KEY}"
+        assert FAKE_KEY.encode() not in request.content
+        seen.append(json.loads(request.content)["input"])
+        cached = [0, 101, 102, 9984, 0, 4096][len(seen) - 1]
+        return httpx.Response(200, json=_usage_body(10_500, cached))
+
+    code, out, err = _run_live(
+        tmp_path, handler, "--variants", "V5,V6", "--churn-requests", "2",
+        "--churn-chars", "384", "--json",
+    )
+    assert code == 0, err
+    first, churn1, churn2, second, initial, continued = seen
+    v5 = probe.build_texts("s-v5")
+    assert first == [
+        {"role": "system", "content": v5.system},
+        {"role": "user", "content": v5.prefix + v5.tail1},
+    ]
+    assert second == [first[0], {"role": "user", "content": v5.prefix + v5.tail2}]
+    salts = [items[0]["content"].splitlines()[0] for items in (first, churn1, churn2)]
+    assert len(set(salts)) == 3
+    assert churn1[1] != churn2[1]
+    assert all(len(churn[1]["content"]) == 384 for churn in (churn1, churn2))
+    v6 = probe.build_texts("s-v6")
+    assert initial == [
+        {"role": "system", "content": v6.system},
+        {"role": "user", "content": v6.prefix},
+    ]
+    assert continued == [
+        *initial, {"role": "assistant", "content": "OK"}, {"role": "user", "content": v6.tail2}
+    ]
+    results = json.loads(out)["results"]
+    assert [(r["variant"], r["req1_cached"], r["req2_cached"], r["verdict"]) for r in results] == [
+        ("V5", 0, 9984, "PREFIX_HIT"), ("V6", 0, 4096, "SYSTEM_ONLY")
+    ]
+
+
+def test_interleaved_and_transcript_dry_run_validates_churn_offline(tmp_path):
+    out = io.StringIO()
+    with httpx.Client(transport=httpx.MockTransport(_no_network)) as client:
+        code = probe.main(
+            ["--provider-file", str(_provider_file(tmp_path)), "--dry-run", "--json",
+             "--variants", "V5,V6", "--churn-requests", "3"],
+            env={}, client=client, stdout=out,
+        )
+    document = json.loads(out.getvalue())
+    assert code == 0 and document["valid"] and document["payloads"] == 7
+
+
+def test_secret_in_churn_filler_blocks_the_entire_pair_before_sending(tmp_path):
+    code, out, err = _run_live(
+        tmp_path, _no_network, "--variants", "V5", "--churn-requests", "1",
+        key="s-v5-churn-0",
+    )
+    assert code == 2 and "payload contains a secret value" in err
+    assert "s-v5-churn-0" not in out + err
+
+
+@pytest.mark.parametrize("option,value", [("--churn-requests", "-1"), ("--churn-chars", "0")])
+def test_invalid_churn_sizes_are_rejected_before_sending(tmp_path, option, value):
+    code, _, err = _run_live(tmp_path, _no_network, "--variants", "V5", option, value)
+    assert code == 2 and option in err
 
 
 @pytest.mark.parametrize("output", ["table", "json"])
