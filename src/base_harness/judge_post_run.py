@@ -1,9 +1,10 @@
 """Run the detached Layer 3 judge once, after a run's archive is published and closed.
 
-Run-plan and UI jobs call this when a judge provider was selected explicitly. The judge
-reads the closed run.sqlite3 at its published head revision under a digest computed here and
-writes beside the archive, never into it. A judge failure is reported as text; it never
-changes the run's settlement, exit code or archive.
+Run-plan and UI jobs invoke the selected judge after a normally completed run (including
+budget stops), or a planner abort with recorded worker evidence. Cancellation and hard
+failures skip the judge. It reads the closed run.sqlite3 at its published head revision
+under a digest computed here and writes beside the archive. Judge output is advisory and
+preserves the run's status, stop reason, settlement and exit code.
 
 The judge writes into a private staging directory under the system temporary directory. Its
 output is read completely into memory through pinned directory descriptors, checked and
@@ -37,6 +38,7 @@ from . import judge_cli
 from .config import ModelConfig
 from .redaction import sanitize_output_text
 from .run_db import NAME, RunDB, archive_revision_head
+from .types import EngineRunResult, EngineStopReason, RunLifecycleStatus
 
 JUDGE_DIR = "judge"
 HEADING = "## Layer 3 · LLM 근거 기반 사후 판정 (참고용)"
@@ -57,6 +59,23 @@ _NOTICE = (
 )
 _TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}")
 _MARKUP = re.compile(r"([\\`*_\[\]#|~!])")
+
+
+def should_run_post_run_judge(
+    result: EngineRunResult | None, judge_model: Path | ModelConfig | None,
+) -> bool:
+    """Decide from the managed result after report publication and run cleanup."""
+    # Manager exceptions can also produce failed/planner_aborted with earlier worker state.
+    # Only a successful report publication returns the run_db artifact to the manager.
+    if judge_model is None or result is None or "run_db" not in result.reports:
+        return False
+    if result.status is RunLifecycleStatus.COMPLETED:
+        return True
+    return (
+        result.status is RunLifecycleStatus.FAILED
+        and result.stop_reason is EngineStopReason.PLANNER_ABORTED
+        and bool(result.evidence_snapshots or result.state.findings or result.state.summaries)
+    )
 
 
 @dataclass(frozen=True, slots=True)

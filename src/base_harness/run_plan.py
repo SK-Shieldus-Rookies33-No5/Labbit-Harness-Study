@@ -145,12 +145,9 @@ from base_harness.types import (
     REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
     WORKER_PROFILE_ID_RE,
-    EngineRunResult,
-    EngineStopReason,
     ObjectiveOutcome,
     ObjectiveSpec,
     RunConstraints,
-    RunLifecycleStatus,
     RunSnapshot,
     ScopeSpec,
     objective_exit_code,
@@ -2197,17 +2194,6 @@ def _materialize_markdown_report(
     return target
 
 
-def should_judge_planner_abort(result: EngineRunResult) -> bool:
-    """An abort in the first planner round has no worker evidence to review."""
-    if result.status is not RunLifecycleStatus.FAILED:
-        return False
-    if result.stop_reason is not EngineStopReason.PLANNER_ABORTED:
-        return False
-    return bool(result.evidence_snapshots or result.state.findings) or any(
-        summary.findings or summary.transaction_ids for summary in result.state.summaries
-    )
-
-
 def publish_post_run_judge(
     run_dir: Path, run_id: str, provider: Path | ModelConfig,
 ) -> dict[str, str]:
@@ -2771,10 +2757,12 @@ def run_experiment(
         _release_run_lock(run_lock)
     # Layer 3 is opt-in and post-commit: the archive is closed, and nothing below alters it,
     # the settlement, the outcome or the exit code.
-    if selections.judge[1] is not None and result is not None and (
-        snapshot.status is RunLifecycleStatus.COMPLETED or should_judge_planner_abort(result)
-    ):
-        experiment = _attach_post_run_judge(experiment, selections.judge[1])
+    judge_provider = selections.judge[1]
+    if judge_provider is not None:
+        from base_harness.judge_post_run import should_run_post_run_judge
+
+        if should_run_post_run_judge(result, judge_provider):
+            experiment = _attach_post_run_judge(experiment, judge_provider)
     return experiment
 
 

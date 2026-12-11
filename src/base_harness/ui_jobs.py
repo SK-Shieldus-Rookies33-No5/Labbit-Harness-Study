@@ -58,6 +58,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
     _CancellationClosed,
 )
+from base_harness.judge_post_run import should_run_post_run_judge
 from base_harness.planner.iterative import (
     FILE_DOWNLOAD_METADATA_KEY,
     FILE_DOWNLOAD_METADATA_VALUE,
@@ -101,7 +102,6 @@ from base_harness.run_plan import (  # noqa: PLC2701
     require_oracle_profile,
     require_ptai_install,
     resolve_provider_selections,
-    should_judge_planner_abort,
     unknown_worker_profile_ids,
     xss_browser_metadata,
 )
@@ -3652,13 +3652,13 @@ class UiJobService:
             if reservation is not None:
                 reservation.write(attachments)
 
-            def judge_partial_run(result, directory):
-                if should_judge_planner_abort(result):
+            def judge_published_run(result, directory):
+                if should_run_post_run_judge(result, judge_model):
                     publish_post_run_judge(directory, result.run_id, judge_model)
 
             snap = manager.start_run(
                 spec, run_id=run_id, background=True,
-                **({"after_run": judge_partial_run} if judge_model is not None else {}),
+                **({"after_run": judge_published_run} if judge_model is not None else {}),
             )
         except Exception as exc:
             with self._lock:

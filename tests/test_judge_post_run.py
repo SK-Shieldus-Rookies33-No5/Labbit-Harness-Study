@@ -17,13 +17,14 @@ import stat
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import httpx2
 import pytest
 from test_private_model_exchanges import KEY, body, response
 
+import base_harness.app as app
 import base_harness.run_plan as exp
 from base_harness import judge_cli, judge_post_run, ui_jobs
 from base_harness.engine.manager import RunManager
@@ -190,9 +191,18 @@ def published(result):
     return RunDB(result.run_dir / "run.sqlite3").report(result.run_id, "markdown")
 
 
-@pytest.mark.parametrize(("abort_round", "enabled"), [(2, True), (1, True), (2, False)])
-def test_ui_judges_only_evidenced_opt_in_planner_abort(
-    tmp_path, target, monkeypatch, abort_round, enabled,
+@pytest.mark.parametrize(("stop", "abort_round", "enabled", "status", "calls"), [
+    ("planner_completed", None, True, "completed", 1),
+    ("max_rounds", None, True, "completed", 1),
+    ("max_total_intents", None, True, "completed", 1),
+    ("planner_aborted", 2, True, "failed", 1),
+    ("planner_aborted", 1, True, "failed", 0),
+    ("planner_aborted", 2, False, "failed", 0),
+    ("planner_completed", None, False, "completed", 0),
+    ("cancelled", None, True, "cancelled", 0),
+])
+def test_ui_judge_at_terminal_boundaries(
+    tmp_path, target, monkeypatch, stop, abort_round, enabled, status, calls,
 ):
     # Simulate the model grades, exercising real publication, archive validation and UI reads.
     answer = ANSWER | {
@@ -204,11 +214,13 @@ def test_ui_judges_only_evidenced_opt_in_planner_abort(
     judge_file = provider(tmp_path, monkeypatch, key=None)
     monkeypatch.delenv("TEST_JUDGE_KEY", raising=False)
     monkeypatch.setenv("HARNESS_CAPTURE_MODEL_EXCHANGES", "0")
+    limits = {stop: 1} if stop in {"max_rounds", "max_total_intents"} else {}
     config = experiment(
-        tmp_path, target, provider_file=judge_file.name,
+        tmp_path, target, provider_file=judge_file.name, budgets=BASE["budgets"] | limits,
         **({"judge_provider_file": judge_file.name} if enabled else {}),
     )
     real_harness = ui_jobs.Harness
+    worker_finished, resume_planner = Event(), Event()
 
     def scripted(config, *, model, **kwargs):
         header = {
@@ -216,24 +228,44 @@ def test_ui_judges_only_evidenced_opt_in_planner_abort(
             "rationale": "Review the captured response for X-Content-Type-Options.",
         }
         worker = ReviewRun(f"http://{target}", abort_round=abort_round, finding=header)
+        if stop == "cancelled":
+            complete = worker.complete
+
+            def wait_for_cancellation(messages, tools):
+                if worker.worker_step == 3:
+                    worker_finished.set()
+                    assert resume_planner.wait(10)
+                return complete(messages, tools)
+
+            monkeypatch.setattr(worker, "complete", wait_for_cancellation)
         return real_harness(config, model=worker, **kwargs)
 
     monkeypatch.setattr(ui_jobs, "Harness", scripted)
     service = ui_jobs.UiJobService(experiments_dir=tmp_path, out_dir=tmp_path / "out")
     try:
-        status, started = service.start_job("owner", config.stem, "req-abort-0000001", api_key=KEY)
-        assert status == 201
+        http_status, started = service.start_job(
+            "owner", config.stem, "req-judge-0000001", api_key=KEY,
+        )
+        assert http_status == 201
         run_id = started["run_id"]
+        if stop == "cancelled":
+            assert worker_finished.wait(10)
+            service.cancel_run("owner", run_id)
+            resume_planner.set()
         snapshot = service.wait_run(run_id)
-        assert (snapshot.status.value, snapshot.stop_reason.value,
-                snapshot.objective_outcome.value) == ("failed", "planner_aborted", "failed")
+        assert (snapshot.status.value, snapshot.stop_reason.value) == (status, stop)
         archive = RunDB(tmp_path / "out" / run_id / "run.sqlite3")
         report = json.loads(archive.report(run_id, "json"))
-        assert report["settlement"]["stop_reason"] == "planner_aborted"
-        assert report["settlement"]["objective_outcome"] == "failed"
+        settlement = report["settlement"]
+        assert (settlement["status"], settlement["stop_reason"]) == (status, stop)
+        if status in {"failed", "cancelled"}:
+            assert snapshot.objective_outcome.value == settlement["objective_outcome"] == status
+        if stop == "cancelled":
+            worker_summary, = report["state"]["summaries"]
+            assert worker_summary["transaction_ids"] == ["h0"]
         summary = service.get_judge_summary("owner", run_id)
-        if enabled and abort_round == 2:
-            assert len(sent) == 1
+        assert len(sent) == calls
+        if calls:
             assert summary["status"] == "available"
             assert summary["verdicts"]["FAIL"] == 1
             assert summary["items"][0]["check"] == "security_headers"
@@ -242,8 +274,10 @@ def test_ui_judges_only_evidenced_opt_in_planner_abort(
             assert markdown.startswith(initial)
             assert b"| `FAIL` | `llm_assessed` |" in markdown[len(initial):]
         else:
-            assert sent == [] and summary["status"] == "absent"
+            assert summary["status"] == "absent"
+            assert not (archive.path.parent / "judge").exists()
     finally:
+        resume_planner.set()
         service.close()
 
 
@@ -299,6 +333,23 @@ def test_run_plan_cancellation_after_worker_evidence_skips_judge(tmp_path, targe
     archived = json.loads(RunDB(result.run_dir / "run.sqlite3").report(result.run_id, "json"))
     summary, = archived["state"]["summaries"]
     assert summary["transaction_ids"] == ["h0"] and summary["findings"][0]["verdict"] == "REVIEW"
+    assert not (result.run_dir / "judge").exists()
+
+
+def test_run_plan_report_failure_after_worker_evidence_skips_judge(tmp_path, target, monkeypatch):
+    transactions = []
+
+    def fail_report(result, *args, **kwargs):
+        transactions.extend(result.state.summaries[0].transaction_ids)
+        raise OSError("report publication failed")
+
+    monkeypatch.setattr(app, "_write_engine_reports", fail_report)
+    monkeypatch.setattr(
+        judge_post_run, "run_post_commit_judge", lambda *args: pytest.fail("judge ran"),
+    )
+    result = run(tmp_path, target, judge_provider_file=provider(tmp_path, monkeypatch))
+    assert transactions == ["h0"]
+    assert (result.status, result.stop_reason) == ("failed", "planner_aborted")
     assert not (result.run_dir / "judge").exists()
 
 
