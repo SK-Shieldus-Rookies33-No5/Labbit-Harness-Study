@@ -1,5 +1,6 @@
 # Iter42 Slice 1 — REVIEW 후속 판정과 반복 관측 보고
 작성 일시: 2026-12-12 00:15 KST (UTC+09:00)
+수정 일시: 2026-12-12 01:05 KST (UTC+09:00)
 
 ## 인수 기준
 
@@ -40,4 +41,75 @@ git diff --cached --check
 
 ## 검증 범위
 
-스크립트 워커와 로컬 SQLite로 검증했다. 실제 모델 제공자·외부 점검 대상은 검증 범위 밖이다. 코디네이터가 승인한 보고 전용 범위에 따라 워커의 검증기 스탬프 생성, 플래너 입력, 재시도 원장은 이번 변경에서 제외했다. 테스트와 작업자 자체 검토를 실행했으며, 독립 Claude 구현 검토는 대기 중이다.
+스크립트 워커와 로컬 SQLite로 검증했다. 실제 모델 제공자·외부 점검 대상은 검증 범위 밖이다. 보고 전용 1차 변경(`f7b1666`)에서는 워커의 검증기 스탬프 생성, 플래너 입력, 재시도 원장을 제외했고, 아래 2차 변경에서 추가했다. 테스트와 작업자 자체 검토를 실행했으며, 독립 Claude 구현 검토는 대기 중이다.
+
+## 2차 변경: 재시도 원장·플래너 입력·검증기 스탬프
+
+기준 커밋은 `f7b1666`이다. 범위는 RFC 1.3절의 스탬프, 1.5절의 "Retry ledger"·"Planner findings" 행, 1.8절의 해당 테스트다.
+
+### 인수 기준
+
+- 후속 판정이 대체한 REVIEW(`settled` 관계만)에서 나온 재시도 요청은 아직 재시도되지 않았다면 `RESOLVED`가 된다. 그 요청은 `lineage_unresolved.retry_requests`와 최종 REVIEW 스윕 후보에서 빠진다. 과금, 상한, `settled_keys`, `work_sources`는 대체가 없는 같은 실행과 같다. 같은 의도의 다른 발견을 대체해도 요청은 열린 채로 남는다.
+- intent_lineage 모드의 플래너 입력 `findings`에서 대체된 행을 빼고, 뺀 행이 있을 때만 `findings` 바로 뒤에 `findings_superseded_count`를 둔다. 대체한 행은 남긴다. legacy 모드 입력은 바이트 단위로 같다. `restated`는 플래너 입력과 원장에 영향을 주지 않는다.
+- 등록된 호스트 검증기는 자기 `Finding.collection["subject"]`에 `{"origin", "route", "parameters", "authenticated"}`를 기록한다. `types.Finding`의 필드는 바뀌지 않는다. 기존 판정 집계와 과거 보증 해시도 바뀌지 않는다.
+
+### 누가 무엇을 만들고 누가 읽는가
+
+- **실행 중 관계(엔진).** 엔진은 라운드 입력을 발급할 때마다(`runtime.py`의 라운드 발급과 `finalize_lineage`) `_RunAccumulator.refresh_supersession(round_input)`을 호출한다. 이 메서드는 발급된 입력의 스냅샷 구성원과 제외 상태로 보이는 행만 골라, 게시용 `report_supersession`과 같은 `_visible_links`·`links_for_records` 경로로 관계를 계산해 `acc.supersession`에 보관한다. 이 값은 정책이 있고 lineage 저널이 있는 실행에서만 채워진다. 그 밖의 실행에서는 항상 비어 있다.
+- **상태 투영.** `build_state()`는 `settled` 관계의 대체된 발생 ID를 같은 순서의 `findings` 위치로 바꿔 `ExplorationState.superseded_finding_indexes`(omit-default)에 담는다. 기록과 발견 개수가 다르면 위치를 만들지 않는다. `build_public_state()`는 이 값을 비운다. 따라서 게시 상태, 관찰자 스냅샷, 보관 보고서에는 나타나지 않는다. 게시용 관계는 1차 변경대로 `EngineRunResult.supersession`이 정본이다.
+- **재시도 원장.** `build_retry_ledger(..., superseded=...)`는 (의도 ID, 요약 안 발견 순번) 쌍을 받는다. 플래너 쪽 `iterative.retry_ledger()`와 엔진 쪽 두 호출(라운드 재시도 필터, 스윕 시작 판정)은 모두 `retry_requests.superseded_sources(summaries, len(findings), superseded_finding_indexes)`로 같은 입력을 만든다. 따라서 플래너에게 보여 준 요청과 엔진이 집행하는 요청이 같다. 요약들의 발견을 이어 붙인 수가 평면 `findings` 수와 다르면 빈 집합을 넘긴다(요청은 열린 채로 남음).
+- **플래너 입력.** `_findings_payload(state, lineage=...)`가 결정·종결 두 페이로드의 `findings` 항목을 만든다. `_planner_findings`는 기존 `chain_evaluation`과 함께 `subject` 스탬프도 플래너 입력에서 지운다. 그래서 legacy 입력은 스탬프가 생기기 전과 같다.
+- **검증기 스탬프.** 생성자는 아래 표의 도구이고, `supersession.verifier_subject`가 문법을 소유한다. `subject_key`는 `producer_kind == "verifier"`이고 `producer_tool`이 `_STAMP_TOOLS`에 있는 행에서만 스탬프를 읽는다. `authenticated`는 호스트가 인증 문맥을 주입했을 때만 `true`다. 그 밖에는 `false`이며, 이 값은 PASS 연결을 막는 방향으로만 작용한다.
+
+| 도구 | route 출처 | parameters | authenticated |
+|------|-----------|------------|---------------|
+| `sqlmap_sqli_scan` | 마스킹된 `arguments.url` | `[parameter]`, 경로 세그먼트 스캔이면 `null` | `auth_context_id` 인자 유무 |
+| `pentest_oracle` | 마스킹된 기준 요청 `url_without_query` | `[target_param]` | `auth_context_id` 유무 |
+| `bola_verify_case`(read) | 교차 요청 URL(`mask_url`) | 쿼리가 없으면 `[]`(경로가 객체를 지정), 있으면 `null` | 교차 요청의 `auth_context_id` 유무 |
+| `xss_verify_reflected`, `xss_verify_dom`(GET·POST) | 프로브 URL의 경로 | `[parameter]` | 프로브의 `auth_context_id` 유무 |
+
+- XSS 스탬프는 `bind_xss_scan_finding(subject=...)`이 붙인다. 점검 범위 불일치로 REVIEW가 된 발견에는 붙이지 않는다. 그 발견의 대상은 계획한 대상이기 때문이다.
+- report-v2(`json_reporter.public_finding`)는 스탬프를 빼고 게시한다. 스탬프만 있던 `collection`은 생략한다. report-v2의 `$defs.collection`에는 스탬프를 둘 자리가 없기 때문이다. `claim_digest`는 `collection`을 포함하지 않으므로 보증 해시는 바뀌지 않는다. 엔진 실행 보고서(`verdict_tiers.PUBLIC_FINDING_FIELDS`)는 스탬프를 그대로 게시한다. 복원 시 재계산도 같은 행을 읽는다.
+
+### 브리프와 다른 점
+
+- 브리프의 `superseded: Set[str]`(취약점 ID)를 `Set[tuple[str, int]]`(의도 ID, 발견 순번)로 바꿨다. 원장은 결정과 요약만 읽고 `vulnerability_id`를 알지 못한다. 요청의 원 발견은 요약 안 순번으로만 식별된다. 호출자가 ID 형식(`vuln-{run8}-{n}`)을 원장 안에서 다시 만드는 결합을 피하려고 변환을 `superseded_sources` 한 곳에 두었다.
+- `tests/test_bola_coverage_e2e.py`의 `collection` 정확 비교에 스탬프를 추가했다. 의도된 추가 필드다.
+- `report/json_reporter.py`를 변경했다. 범위 표에는 없지만, 스탬프가 report-v2 스키마 계약을 깨지 않게 하려면 필요했다.
+
+### `f7b1666` 점검
+
+`build_links`, `_match`, `subject_key`, `report_supersession`, 게시 경로를 RFC 1.4의 규칙과 대조했다. 이번 변경을 막는 결함은 찾지 못했다. 관찰 사항은 다음과 같다.
+
+- `run_db`의 복원 재계산은 모든 결정의 의도를 작업 목록으로 쓴다. 실행 당시 제외·톰스톤 상태는 쓰지 않는다. 그래서 제외가 있던 실행은 정상이어도 경고가 날 수 있다(1차 문서에 이미 적힌 한계).
+- `finding_superseded` 이벤트는 게시 시점에만 발행된다. 실행 중 플래너가 행을 보지 않게 된 시점은 이벤트 로그에 남지 않는다.
+- `_STAMP_TOOLS`에는 저장형 XSS 검증기 세 개(`xss_verify_stored`, `xss_verify_stored_generic`, `xss_verify_stored_flow`)가 있다. 하지만 이 도구들은 아직 스탬프를 쓰지 않는다. 이 행들은 대상 URL 대체 규칙으로 처리된다(아래 후속 제안 1).
+
+### 오프라인 검증(2차)
+
+`f7b1666` 위 작업 트리, CPython 3.12.14, Ruff 0.17.5, 작업 트리의 `.venv`에서 실행했다.
+
+```sh
+uv run --locked pytest -q tests/test_supersession.py tests/test_retry_requests.py \
+  tests/test_final_review_sweep.py tests/test_contracts.py tests/test_engine.py \
+  tests/test_supersession_projection.py
+.venv/bin/ruff check <변경한 Python 파일 전체와 위 테스트 파일>
+```
+
+- 위 명령의 테스트는 모두 통과했다. Ruff 검사도 통과했다.
+- 새 테스트 `tests/test_supersession_projection.py`는 기준 트리(`f7b1666`, `PYTHONPATH=src`)에서 수집 단계에 `ImportError`로 실패하고, 변경 후 통과한다. 재시도 원장 테스트에는 대체가 없는 쌍둥이 요청을 두었다. 항상 해소하는 구현은 이 쌍둥이에서 실패한다.
+- 엔진 수준 테스트는 `run_state.links_for_records`만 고정 링크로 바꾼다. 그 뒤의 라운드 발급, 상태 투영, 플래너 원장, 엔진 원장은 실제 경로다. 2라운드 입력에서 요청이 사라지고 `findings_superseded_count == 1`이며, 게시 상태에는 위치가 남지 않는 것을 확인했다. 링크 규칙 자체는 `test_supersession.py`가 검사한다.
+- 전체 테스트 파일 401개를 두 묶음으로 나눠 한 프로세스씩 실행했다. 실패한 파일은 기준 트리에서 다시 실행해 FAILED 집합을 비교했다. 기준과 다른 실패는 두 가지였다. 하나는 위 `test_bola_coverage_e2e`의 의도된 기대값 변경으로, 갱신 후 통과했다. 다른 하나는 `tests/test_proxy.py`의 소켓 시간 의존 실패로, 실행할 때마다 다른 사례가 실패했고 재실행에서 23건이 모두 통과했다. 변경하지 않은 영역이다. 그 밖의 기존 실패 74건(legacy 바이트 기준선, BOLA 메시지 고정값, 실험 설정 로드 등)은 기준 트리에서도 같게 실패한다.
+- legacy 바이트 보존을 지키던 기존 테스트(`test_intent_lineage_*`의 I1 계열)는 기준 트리에서 이미 실패한다. 그래서 이번 변경의 legacy 동일성은 새 테스트(`test_legacy_findings_payload_and_decision_bytes_ignore_supersession_and_stamps`)로만 확인했다.
+
+미검증 범위: 실제 모델 제공자와 점검 대상, 실제 sqlmap·oracle 실행에서 스탬프가 붙은 연결의 비율, 저장형 XSS 검증기 행의 연결, 실행 중 관계가 바뀔 때 플래너가 `findings_superseded_count`를 해석하는 방식(프롬프트에 설명이 없음).
+
+### 후속 제안
+
+1. **저장형 XSS 스탬프.** 쓰기 엔드포인트와 필드, 표시 경로 중 무엇을 주제로 삼을지 정해 세 도구에 스탬프를 붙인다. 정하기 전에는 `_STAMP_TOOLS`에서 빼 두는 것이 등록부와 실제 생성자를 일치시킨다.
+2. **매개변수 위치.** `SubjectKey.parameters`에는 이름만 있다. 그래서 쿼리 `id`에 대한 REVIEW가 본문 `id`를 스캔한 결과로 닫힐 수 있다. `location`(query/body/path)을 스탬프와 키에 추가하는 것을 제안한다.
+3. **report-v2 `$defs.collection`.** 이 정의는 SQLi 단계 수집 형태만 허용한다(`additionalProperties: false`, 필수 키). BOLA의 `read_attestation`·`chain_evaluation`은 단일 스캔 report-v2에서 이미 이 계약을 벗어난다. `oneOf`로 수집 종류를 구분하는 스키마 개정이 필요하다(계약 변경 절차 대상).
+4. **플래너 프롬프트.** `prompts/planner/intent_lineage_guidance.md`에 `findings_superseded_count`의 의미를 한 줄 추가한다(slice 2 소유 파일).
+5. **실행 중 관계 이벤트.** 실행 중 처음 생긴 `settled` 관계를 별도 이벤트로 남기면, 플래너가 행을 보지 않게 된 시점을 감사할 수 있다.
+6. **"같은 작업" 키 통합(RFC S-1).** 재시도 원장의 `(target, check)` 키와 `SubjectKey`가 여전히 따로 있다. 원장의 반복 과금도 `SubjectKey`로 옮기면 세 규칙이 하나가 된다.
+7. **legacy 바이트 기준선 복구.** 기준 트리에서도 실패하는 I1 계열 테스트의 기준선을 갱신해야 legacy 바이트 보존 계약이 다시 기존 테스트로 보호된다.
