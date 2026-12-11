@@ -17,6 +17,8 @@ tests/test_sqlmap_attestation.py): not a provider or live-target verification.
 
 from __future__ import annotations
 
+import json
+
 import lineage_fakes as fx
 import pytest
 from test_sqlmap_attestation import (
@@ -27,6 +29,7 @@ from test_sqlmap_attestation import (
 )
 
 from base_harness.app import _RunLineageHost
+from base_harness.config import CredentialReference, PolicyConfig
 from base_harness.intent_context import (
     POLICY_1,
     POLICY_1_ID,
@@ -41,7 +44,9 @@ from base_harness.intent_context import (
     disclose_prior_intent,
     freeze_handoff,
 )
+from base_harness.planner.lineage_payload import LineagePayloadBuilder
 from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.builtin.common import browser_login
 from base_harness.tools.builtin.sqli.sqlmap import sqlmap_scan_tool
 from base_harness.tools.secret_index import CoverageGap
 from base_harness.tools.transactions import TransactionStore
@@ -88,6 +93,42 @@ class _Run:
             exclusion=state,
         )
         return round_input, handoff
+
+
+def test_reference_logins_expose_distinct_stable_aliases_in_planner_payload(monkeypatch):
+    run = _Run()
+    refs = {
+        "account_a": CredentialReference("account_a", "operator.alice", "password-one", ORIGIN),
+        "account_b": CredentialReference("account_b", "operator.bob", "password-two", ORIGIN),
+    }
+    monkeypatch.setattr(browser_login, "_browser_login", lambda *args, **kwargs: "token")
+    login = browser_login.browser_login_tool(
+        run.auth, PolicyConfig(), run.transactions, login_credentials=refs,
+    )
+    builder = LineagePayloadBuilder("guidance")
+    prior_aliases = set()
+    for round_index, name in enumerate(refs, 1):
+        result = login.handler(
+            {"credential_id": name, "url": ORIGIN + "/login", "page_url": ORIGIN + "/",
+             "user_selector": "#user", "password_selector": "#password",
+             "submit_selector": "#submit", "storage_key": "auth", "token_field": "token",
+             "method": "POST", "context_id": f"session{round_index}"},
+            ToolContext(RUN, f"login{round_index}"),
+        )
+        assert not result.is_error, result.content
+        round_input, handoff = run.issue(round_index)
+        payload = builder.decide_payload(
+            {"prior_summaries": []}, round_input, handoff, expected_run_id=RUN,
+            round_index=round_index, expected_policy_id=POLICY_1_ID, open_required_work={},
+        )
+        serialized = json.dumps(payload)
+        assert all(ref.user_id not in serialized for ref in refs.values())
+        rows = payload["pinned_facts"]["accounts"]
+        aliases = {row["account"] for row in rows}
+        assert len(rows) == len(aliases) == round_index
+        assert all(row["origin"] == ORIGIN and row["state"] == "unpublished" for row in rows)
+        assert prior_aliases < aliases
+        prior_aliases = aliases
 
 
 def _ids(round_input: LineageRoundInput) -> list[str]:

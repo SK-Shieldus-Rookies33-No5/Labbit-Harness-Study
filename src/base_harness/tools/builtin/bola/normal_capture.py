@@ -942,6 +942,7 @@ def browser_observe_normal_request_tool(
             auth_store.finish_account_login(
                 run_id, origin, args["account_id"], context_id,
                 worker_run_id=context.run_id,
+                credential_reference_login=resolved.used_reference,
             )
             login_finished = True
             snapshot = auth_store.snapshot_id(context_id, result.url)

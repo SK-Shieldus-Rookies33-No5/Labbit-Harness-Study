@@ -298,6 +298,7 @@ class AuthContextStore:
         self._transaction_store = transaction_store
         self._snapshot_key = token_bytes(32)
         self._account_contexts: dict[tuple[str, str, str], str] = {}
+        self._planner_account_aliases: dict[tuple[str, str, str], str] = {}
         self._login_counts: dict[tuple[str, str, str], int] = {}
         self._logins_in_progress: set[tuple[str, str, str]] = set()
         self._identity_proofs: set[tuple[str, str, str]] = set()
@@ -480,6 +481,7 @@ class AuthContextStore:
         context_id: str | None,
         *,
         worker_run_id: str = "",
+        credential_reference_login: bool = False,
     ) -> None:
         key = (run_id, _origin(origin), account_id)
         with self._lock:
@@ -491,6 +493,12 @@ class AuthContextStore:
                 context.account_login_at = time.monotonic()
                 self._clear_trusted_principal(context)
                 self._account_contexts[key] = context_id
+                if credential_reference_login:
+                    # Keep the private binding for lease checks. Its display alias survives
+                    # release and refresh and cannot be guessed from a list of usernames.
+                    payload = json.dumps(["planner-account", *key]).encode()
+                    digest = hmac.digest(self._snapshot_key, payload, "sha256").hex()
+                    self._planner_account_aliases[key] = "account-" + digest[:32]
                 self._login_counts[key] = self._login_counts.get(key, 0) + 1
 
     def release_unpublished_worker_logins(self, worker_run_id: str) -> int:
@@ -1149,15 +1157,15 @@ class AuthContextStore:
         rows: list[tuple[str, str, str]] = []
         with self._lock:
             now = time.monotonic()
-            for (bound_run, bound_origin, account_id), context_id in (
-                self._account_contexts.items()
-            ):
+            for key, context_id in self._account_contexts.items():
+                bound_run, bound_origin, account_id = key
                 if bound_run != run_id or bound_origin not in canonical:
                     continue
                 context = self._contexts.get(context_id)
                 if context is None:
                     continue
-                rows.append((bound_origin, account_id, self._lease_state(context, now)))
+                alias = self._planner_account_aliases.get(key, account_id)
+                rows.append((bound_origin, alias, self._lease_state(context, now)))
         return tuple(sorted(rows))
 
     def exists(self, context_id: str) -> bool:
@@ -1466,6 +1474,7 @@ class AuthContextStore:
         with self._lock:
             self._contexts.clear()
             self._account_contexts.clear()
+            self._planner_account_aliases.clear()
             self._login_counts.clear()
             self._logins_in_progress.clear()
             self._identity_proofs.clear()

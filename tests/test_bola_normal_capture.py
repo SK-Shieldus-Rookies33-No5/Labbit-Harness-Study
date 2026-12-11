@@ -1173,6 +1173,9 @@ def test_bola_normal_capture_credential_ref_schema_resolution_and_args_unmutated
     assert called[0]["user_id"] == "test-a"
     assert called[0]["password"] == "RefSecret!1234"
     assert "RefSecret!1234" not in out.content
+    ((origin, alias, state),) = auth.account_lease_states("run-1", ["https://bank.test"])
+    assert (origin, state) == ("https://bank.test", "unpublished")
+    assert alias and refs["test_a"].user_id not in alias
 
 
 def test_bola_normal_capture_credential_ref_enforces_password_type_and_b3(monkeypatch):

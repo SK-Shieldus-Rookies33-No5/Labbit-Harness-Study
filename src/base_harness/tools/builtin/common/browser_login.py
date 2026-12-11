@@ -1191,6 +1191,7 @@ def browser_login_tool(
                     run_id, origin, account_id,
                     context_id if auth_store.exists(context_id) else None,
                     worker_run_id=context.run_id,
+                    credential_reference_login=resolved.used_reference,
                 )
         result_payload: dict[str, Any] = {
             "authenticated": True,
