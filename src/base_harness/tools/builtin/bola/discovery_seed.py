@@ -373,10 +373,12 @@ class AccountDiscoverySeedRegistry:
         if not isinstance(identity_url, str) or not isinstance(list_url, str):
             raise ValueError("stage-one URL missing")
         origin = canonical_http_origin(list_url)
+        # Workers name accounts by display alias; receipts hold the private account ID.
+        account_id = self.auth.resolve_account_id(review.root_run_id, origin, review.account_id)
         if (
             identity_url != origin + "/api/users/me"
             or list_url != origin + "/api/accounts"
-            or self.auth.acquire_account(review.root_run_id, origin, review.account_id)
+            or self.auth.acquire_account(review.root_run_id, origin, account_id)
             != review.auth_context_id
         ):
             raise ValueError("stage-one account or URL mismatch")
@@ -438,7 +440,7 @@ class AccountDiscoverySeedRegistry:
         receipt = SeedListReceipt(
             receipt_id="bsl_" + token_urlsafe(18), root_run_id=review.root_run_id,
             source_worker_run_id=review.worker_run_id, source_intent_id=binding[1],
-            account_id=review.account_id, auth_context_id=review.auth_context_id,
+            account_id=account_id, auth_context_id=review.auth_context_id,
             auth_snapshot_id=snapshot, origin=origin, object_id=object_id,
             identity_transaction_id=review.identity_transaction_id,
             list_transaction_id=review.list_transaction_id,
@@ -709,10 +711,14 @@ def bola_discovery_seed_tools(
             return ToolOutput(STAGE_ONE_UNAVAILABLE, is_error=True)
         try:
             receipt = registry.pin_list(review)
+            # The receipt keeps the private ID; the worker only ever sees its label.
+            label = registry.auth.account_label(
+                receipt.root_run_id, receipt.origin, receipt.account_id,
+            )
         except (AttributeError, KeyError, TypeError, ValueError):
             return ToolOutput("REVIEW: account list discovery evidence incomplete", is_error=True)
         return ToolOutput(json.dumps({
-            "receipt_id": receipt.receipt_id, "account_id": receipt.account_id,
+            "receipt_id": receipt.receipt_id, "account_id": label,
             "object_id": receipt.object_id, "detail_url": receipt.detail_url,
             "source_kind": "approved_discovery_get_pending",
         }))

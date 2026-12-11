@@ -364,9 +364,9 @@ def test_inquiry_family_source_stage_requires_three_exact_own_gets():
 def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
     lead = javascript_account_route()
     class Auth:
-        def verified_accounts(self, run, origin):
+        def verified_account_labels(self, run, origin):
             assert (run, origin) == ("run", "https://bank.example")
-            return ("A", "B")
+            return {"private-user-a": "account-a", "private-user-b": "account-b"}
     class Seeds:
         grounded = True
         receipts = ()
@@ -407,13 +407,18 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
     spec = ObjectiveSpec("Check BOLA", constraints=RunConstraints(
         max_planner_steps_per_round=3, min_intent_steps=0, min_intent_tool_calls=0,
     ))
-    first_planner = Planner(ScriptedClient([text(json.dumps(list_plan))]), registry,
+    model = ScriptedClient([text(json.dumps(list_plan))])
+    first_planner = Planner(model, registry,
         bola_routes=BANK_ROUTES,
             bola_list_registry=object(), bola_discovery_registry=seeds, auth_store=Auth())
     first = first_planner.decide(spec, ExplorationState("run", bola_candidates=(lead,)))
     assert first.action is PlannerAction.CONTINUE
     assert first_planner.pending_discovery_case["phase"] == "list"
     assert "does not assess cross-user" in first.intents[0].instructions
+    for output in ("\n".join(message.content for message in model.calls[0][0]),
+                   first.intents[0].instructions):
+        assert "account-a" in output and "account-b" in output
+        assert "private-user-" not in output
     for steps, calls in ((7, 8), (8, 7)):
         under_budget = json.loads(json.dumps(list_plan))
         under_budget["intents"][0]["max_steps"] = steps
@@ -440,10 +445,10 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
         "Pinned lists", 10, 10,
     )
     seeds.receipts = (
-        SimpleNamespace(account_id="A", js_transaction_id="js-transaction",
+        SimpleNamespace(account_id="private-user-a", js_transaction_id="js-transaction",
                         object_id="owner-id", detail_url="https://bank.example/api/accounts/owner-id",
                         receipt_id="seed-A"),
-        SimpleNamespace(account_id="B", js_transaction_id="js-transaction",
+        SimpleNamespace(account_id="private-user-b", js_transaction_id="js-transaction",
                         object_id="requester-id", detail_url="https://bank.example/api/accounts/requester-id",
                         receipt_id="seed-B"),
     )
@@ -539,8 +544,8 @@ def test_js_account_discovery_requires_grounded_route_and_two_exact_stages():
 def test_js_account_discovery_denial_does_not_promote_candidate():
     lead = javascript_account_route()
     class Auth:
-        def verified_accounts(self, _run, _origin):
-            return ("A", "B")
+        def verified_account_labels(self, _run, _origin):
+            return {"A": "A", "B": "B"}
     class Seeds:
         def list_route_lead(self, *_args):
             return False

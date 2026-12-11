@@ -293,6 +293,8 @@ class BolaListReceiptRegistry:
             raise ValueError("list must use exact queryless /api/accounts")
         if identity_url != origin + "/api/users/me":
             raise ValueError("identity must use exact queryless /api/users/me")
+        # Workers name accounts by display alias; receipts hold the private account ID.
+        account_id = self.auth.resolve_account_id(run_id, origin, account_id)
         if self.auth.acquire_account(run_id, origin, account_id) != auth_context_id:
             raise ValueError("account context mismatch")
         identity_text = _captured(identity, "GET", identity_url, auth_context_id)

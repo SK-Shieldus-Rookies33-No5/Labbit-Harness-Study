@@ -719,6 +719,37 @@ def _playwright_observe(
                 lease.close()
 
 
+def normal_flow_account_id(
+    auth_store: AuthContextStore,
+    run_id: str,
+    login_url: object,
+    account_ref: object,
+    user_id: str,
+    credential_id: object = None,
+) -> str | None:
+    """Private account ID that a normal-flow `account_id` names, else None.
+
+    A plaintext login names its account by its user ID. A credential-reference login
+    (`credential_id` set) may instead name it by that credential ID or by the display alias
+    an earlier reference login of the same account was given, so a worker that is never
+    shown the operator username can still bind it. Either way the result is the private
+    ID that approvals, leases and account logins are keyed by."""
+    if not isinstance(account_ref, str) or not account_ref or not user_id:
+        return None
+    if account_ref == user_id:
+        return user_id
+    if not isinstance(credential_id, str) or not credential_id:
+        return None
+    if account_ref == credential_id:
+        return user_id
+    try:
+        origin = _origin(login_url) if isinstance(login_url, str) else ""
+        resolved = auth_store.resolve_account_id(run_id, origin, account_ref)
+    except (TypeError, ValueError):
+        return None
+    return user_id if origin and resolved == user_id else None
+
+
 def browser_observe_normal_request_tool(
     store: TransactionStore,
     auth_store: AuthContextStore,
@@ -753,9 +784,12 @@ def browser_observe_normal_request_tool(
             )
         except CredentialResolutionError as exc:
             return ToolOutput(f"Invalid normal flow credentials: {exc}", is_error=True)
-        if not isinstance(args.get("approval_ref"), str) or not isinstance(
-            args.get("account_id"), str
-        ) or resolved.user_id != args["account_id"]:
+        account_id = normal_flow_account_id(
+            auth_store, run_id, args.get("login_url"), args.get("account_id"),
+            resolved.user_id,
+            args.get("credential_id") if resolved.used_reference else None,
+        )
+        if not isinstance(args.get("approval_ref"), str) or account_id is None:
             return ToolOutput("Trusted approval and account binding required", is_error=True)
         try:
             method = args["expected_method"]
@@ -825,7 +859,7 @@ def browser_observe_normal_request_tool(
                 "run_id": run_id,
                 "worker_run_id": worker_run_id,
                 "intent_id": intent_id,
-                "account_id": args["account_id"],
+                "account_id": account_id,
                 "approval_ref": args["approval_ref"],
                 "allowed_requests": allowed_requests.copy(),
                 "preview_method": method,
@@ -848,7 +882,7 @@ def browser_observe_normal_request_tool(
             run_id=run_id,
             worker_run_id=worker_run_id,
             intent_id=intent_id,
-            account_id=args["account_id"],
+            account_id=account_id,
             approval_ref=args["approval_ref"],
             requests=allowed_requests,
             preview_method=method,
@@ -871,7 +905,7 @@ def browser_observe_normal_request_tool(
                 worker_run_id=worker_run_id,
                 intent_id=intent_id,
                 approval_ref=args["approval_ref"],
-                account_id=args["account_id"],
+                account_id=account_id,
                 requests=allowed_requests,
                 preview_method=method,
                 preview_url=args["expected_url"],
@@ -891,7 +925,7 @@ def browser_observe_normal_request_tool(
         login_reserved = False
         login_finished = False
         try:
-            auth_store.begin_account_login(run_id, origin, args["account_id"])
+            auth_store.begin_account_login(run_id, origin, account_id)
             login_reserved = True
             if runner is _playwright_observe:
                 result = _playwright_observe(
@@ -940,8 +974,9 @@ def browser_observe_normal_request_tool(
             )
             registered = True
             auth_store.finish_account_login(
-                run_id, origin, args["account_id"], context_id,
+                run_id, origin, account_id, context_id,
                 worker_run_id=context.run_id,
+                credential_reference_login=resolved.used_reference,
             )
             login_finished = True
             snapshot = auth_store.snapshot_id(context_id, result.url)
@@ -960,7 +995,7 @@ def browser_observe_normal_request_tool(
                     raw_body=result.body,
                     run_id=run_id,
                     intent_id=intent_id,
-                    account_id=args["account_id"],
+                    account_id=account_id,
                     approval_ref=args["approval_ref"],
                 )
             )
@@ -987,7 +1022,7 @@ def browser_observe_normal_request_tool(
             if registered:
                 auth_store.invalidate(context_id)
             if login_reserved and not login_finished:
-                auth_store.finish_account_login(run_id, origin, args["account_id"], None)
+                auth_store.finish_account_login(run_id, origin, account_id, None)
             detail = (
                 f"{type(exc).__name__}: {PASSWORD_INPUT_ONLY_ERROR}"
                 if isinstance(exc, BrowserLoginError) and PASSWORD_INPUT_ONLY_ERROR in str(exc)

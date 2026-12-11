@@ -72,6 +72,12 @@ def capture(worker: str, tx: str, url: str, context: str, body: object) -> dict:
 
 
 class Auth:
+    def resolve_account_id(self, run: str, origin: str, account: str) -> str:
+        return account
+
+    def account_label(self, run: str, origin: str, account: str) -> str:
+        return account
+
     def acquire_account(self, run: str, origin: str, account: str) -> str:
         assert run == ROOT and origin == ORIGIN
         return "ctx-" + account
@@ -427,8 +433,8 @@ def _response(value: dict) -> ModelResponse:
 
 
 class _StageAuth:
-    def verified_accounts(self, run, origin):
-        return ("A", "B")
+    def verified_account_labels(self, run, origin):
+        return {"A": "A", "B": "B"}
 
 
 class _StageSeeds:

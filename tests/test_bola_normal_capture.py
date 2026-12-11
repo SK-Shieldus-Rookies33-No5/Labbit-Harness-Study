@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -21,6 +22,7 @@ from base_harness.tools.builtin.bola.normal_capture import (
     NormalRequestPreviewRegistry,
     _playwright_observe,
     browser_observe_normal_request_tool,
+    normal_flow_account_id,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -1173,6 +1175,10 @@ def test_bola_normal_capture_credential_ref_schema_resolution_and_args_unmutated
     assert called[0]["user_id"] == "test-a"
     assert called[0]["password"] == "RefSecret!1234"
     assert "RefSecret!1234" not in out.content
+    ((origin, alias, state),) = auth.account_lease_states("run-1", ["https://bank.test"])
+    assert (origin, state) == ("https://bank.test", "unpublished")
+    assert re.fullmatch(r"account-[0-9a-f]{32}", alias)
+    assert refs["test_a"].user_id not in alias
 
 
 def test_bola_normal_capture_credential_ref_enforces_password_type_and_b3(monkeypatch):
@@ -1366,3 +1372,50 @@ def test_bola_normal_capture_reference_blocks_307_redirect_real_chromium() -> No
         main.server_close()
         evil.shutdown()
         evil.server_close()
+
+
+def test_reference_normal_capture_binds_account_without_operator_username():
+    """BUG-02: a credential-reference worker never sees `test-a`, so it may name the account
+    by its credential ID (or a later alias); approvals and leases still key the private ID."""
+    refs = _bola_cred_refs()
+    auth, ledger = AuthContextStore(), _approval_ledger()
+    reviewed: list[dict[str, object]] = []
+    called: list[dict[str, object]] = []
+
+    def review(**kwargs: object):
+        reviewed.append(kwargs)
+        return tuple(ledger._grants.values())
+
+    def runner(r_args, policy, timeout_s, allowed, lease):
+        called.append(dict(r_args))
+        return _mock_success(_observed())(r_args, policy, timeout_s, allowed, lease)
+
+    tool = browser_observe_normal_request_tool(
+        TransactionStore(), auth, POLICY, runner=runner, approval_ledger=ledger,
+        operator_review_provider=review, run_id="run-1", worker_run_id="worker",
+        intent_id="bola-1", login_credentials=refs,
+    )
+    ref_args = {k: v for k, v in _args().items() if k not in {"user_id", "password"}}
+    ref_args["credential_id"] = "test_a"
+
+    # Paired rejections: an unissued alias, and a plaintext login naming a credential ID.
+    for bad in (
+        {**ref_args, "account_id": "account-" + "0" * 32},
+        {**_args(), "account_id": "test_a"},
+    ):
+        assert tool.handler(bad, ToolContext("worker", "bad")).content == (
+            "Trusted approval and account binding required"
+        )
+    assert called == [] and reviewed == []
+
+    out = tool.handler({**ref_args, "account_id": "test_a"}, ToolContext("worker", "tx"))
+    assert not out.is_error, out.content
+    assert "test-a" not in out.content
+    assert reviewed[0]["account_id"] == "test-a" and called[0]["user_id"] == "test-a"
+    ((_origin, alias, _state),) = auth.account_lease_states("run-1", ["https://bank.test"])
+    login = "https://bank.test/api/login"
+    # The alias the planner now shows resolves to the same private ID for this credential
+    # only; a plaintext login cannot borrow it.
+    assert normal_flow_account_id(auth, "run-1", login, alias, "test-a", "test_a") == "test-a"
+    assert normal_flow_account_id(auth, "run-1", login, alias, "test-a") is None
+    assert normal_flow_account_id(auth, "run-1", login, alias, "other", "test_a") is None

@@ -401,7 +401,9 @@ def test_release_unpublished_worker_logins_preserves_published_context():
     assert store.acquire_account("run", BANK, "test1") == "w1-ctx"
 
 
-def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
+@pytest.mark.parametrize("reference", [False, True])
+def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof(reference):
+    import json
     from datetime import UTC, datetime
 
     from base_harness.tools.builtin.common.auth_handoff import auth_context_handoff_tool
@@ -413,7 +415,10 @@ def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
     traffic.bind_worker("w1", "run", "intent-1")
     store.begin_account_login("run", BANK, "test1")
     store.register("w1-ctx", origin=BANK, headers={"Authorization": "Bearer tok-1"})
-    store.finish_account_login("run", BANK, "test1", "w1-ctx", worker_run_id="w1")
+    store.finish_account_login(
+        "run", BANK, "test1", "w1-ctx", worker_run_id="w1", credential_reference_login=reference,
+    )
+    ((_, display, _),) = store.account_lease_states("run", (BANK,))
 
     tx_id = "call_me_1"
     proof_id = f"w1:{tx_id}"
@@ -455,7 +460,14 @@ def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
         ctx,
     )
     assert bad.is_error
-    assert "account_id='test1'" in bad.content
+    assert display in bad.content
+    if reference:
+        assert "test1" not in bad.content
+    for action in ("acquire", "revalidate"):
+        hint = tool.handler({"action": action, "origin": BANK, "account_id": "w1-ctx"}, ctx)
+        assert hint.is_error and display in hint.content
+        if reference:
+            assert "test1" not in hint.content
 
     # Retrying with the real account_id and the same transaction_id succeeds immediately.
     good = tool.handler(
@@ -470,6 +482,8 @@ def test_auth_handoff_publish_mismatch_reports_account_id_and_preserves_proof():
         ctx,
     )
     assert not good.is_error
+    assert json.loads(good.content)["account_id"] == display
+    assert store.verified_accounts("run", BANK) == (display,)
     assert store.acquire_account("run", BANK, "test1") == "w1-ctx"
 
 

@@ -298,6 +298,9 @@ class AuthContextStore:
         self._transaction_store = transaction_store
         self._snapshot_key = token_bytes(32)
         self._account_contexts: dict[tuple[str, str, str], str] = {}
+        self._planner_account_aliases: dict[tuple[str, str, str], str] = {}
+        # Reverse index of the above: (run, origin, display alias) -> private account ID.
+        self._planner_alias_accounts: dict[tuple[str, str, str], str] = {}
         self._login_counts: dict[tuple[str, str, str], int] = {}
         self._logins_in_progress: set[tuple[str, str, str]] = set()
         self._identity_proofs: set[tuple[str, str, str]] = set()
@@ -480,6 +483,7 @@ class AuthContextStore:
         context_id: str | None,
         *,
         worker_run_id: str = "",
+        credential_reference_login: bool = False,
     ) -> None:
         key = (run_id, _origin(origin), account_id)
         with self._lock:
@@ -491,6 +495,14 @@ class AuthContextStore:
                 context.account_login_at = time.monotonic()
                 self._clear_trusted_principal(context)
                 self._account_contexts[key] = context_id
+                if credential_reference_login:
+                    # Keep the private binding for lease checks. Its display alias survives
+                    # release and refresh and cannot be guessed from a list of usernames.
+                    payload = json.dumps(["planner-account", *key]).encode()
+                    digest = hmac.digest(self._snapshot_key, payload, "sha256").hex()
+                    alias = "account-" + digest[:32]
+                    self._planner_account_aliases[key] = alias
+                    self._planner_alias_accounts[(key[0], key[1], alias)] = account_id
                 self._login_counts[key] = self._login_counts.get(key, 0) + 1
 
     def release_unpublished_worker_logins(self, worker_run_id: str) -> int:
@@ -527,9 +539,10 @@ class AuthContextStore:
         self, run_id: str, origin: str, account_id: str, context_id: str,
         *, principal_id: str, proof_id: str, lease_seconds: float = 300.0,
     ) -> None:
-        key = (run_id, _origin(origin), account_id)
         with self._lock:
+            key = self._account_key_locked(run_id, origin, account_id)
             context = self._get(context_id)
+            account_id = key[2]
             if (self._account_contexts.get(key) != context_id or context.invalidated
                 or context.run_id != run_id or context.account_id != account_id):
                 raise AuthContextError("account context binding mismatch")
@@ -575,11 +588,46 @@ class AuthContextStore:
                 context.identity_proof_id = ""
                 context.identity_ready = False
 
+    def _account_key_locked(
+        self, run_id: str, origin: str, account_ref: str
+    ) -> tuple[str, str, str]:
+        """Binding key for a model-supplied account reference. Caller holds `_lock`.
+
+        `account_ref` is the private account ID or the display alias that planner facts and
+        handoff replies show for a credential-reference login. An ID that has itself logged in
+        always means itself, so an alias can never redirect a real account's lookups; an
+        unknown reference resolves to itself and simply finds no binding."""
+        key = (run_id, _origin(origin), account_ref)
+        if key in self._login_counts or key in self._logins_in_progress:
+            return key
+        account_id = self._planner_alias_accounts.get(key)
+        return key if account_id is None else (key[0], key[1], account_id)
+
+    def resolve_account_id(self, run_id: str, origin: str, account_ref: str) -> str:
+        """Private account ID for an account ID or display alias; unknown values unchanged.
+
+        Host-side only: the result may be an operator username and must not be returned to a
+        model. Use it to canonicalize a model-supplied reference before recording it."""
+        with self._lock:
+            return self._account_key_locked(run_id, origin, account_ref)[2]
+
+    def account_label(self, run_id: str, origin: str, account_id: str) -> str:
+        """Model-visible label for a private account ID (or alias): the display alias of a
+        credential-reference login, else the ID itself. Use it before echoing a receipt's
+        `account_id` to a model."""
+        with self._lock:
+            key = self._account_key_locked(run_id, origin, account_id)
+            return self._planner_account_aliases.get(key, key[2])
+
     def acquire_account(self, run_id: str, origin: str, account_id: str) -> str:
-        context_id, _state = self.acquire_account_or_state(run_id, origin, account_id)
-        if context_id is None:
-            raise AuthContextError("no current verified account context")
-        return context_id
+        """Fresh context for a private account ID. Display aliases are not resolved here:
+        callers record `account_id` on receipts and must hold the private ID (see
+        `resolve_account_id`)."""
+        key = (run_id, _origin(origin), account_id)
+        with self._lock:
+            if self._account_state_locked(key, time.monotonic()) != "lease_fresh":
+                raise AuthContextError("no current verified account context")
+            return self._account_contexts[key]
 
     def acquire_account_or_state(
         self, run_id: str, origin: str, account_id: str
@@ -587,9 +635,10 @@ class AuthContextStore:
         """`(context_id, "lease_fresh")`, or `(None, state)` read under the same lock.
 
         One locked read decides both, so a login or publication that lands between an
-        acquire and a later state lookup can never turn into a misleading hint."""
-        key = (run_id, _origin(origin), account_id)
+        acquire and a later state lookup can never turn into a misleading hint.
+        `account_id` may be the account's display alias."""
         with self._lock:
+            key = self._account_key_locked(run_id, origin, account_id)
             context_id = self._account_contexts.get(key)
             state = self._account_state_locked(key, time.monotonic())
             return (context_id if state == "lease_fresh" else None), state
@@ -601,11 +650,11 @@ class AuthContextStore:
         inside its publish grace), `unpublished_expired`, `lease_fresh`,
         `revalidation_pending`, `needs_revalidate` or `revalidation_exhausted`. A scheduling
         hint only; no ID, credential or principal."""
-        try:
-            key = (run_id, _origin(origin), account_id)
-        except (AuthContextError, ValueError):
-            return "missing"
         with self._lock:
+            try:
+                key = self._account_key_locked(run_id, origin, account_id)
+            except (AuthContextError, ValueError):
+                return "missing"
             return self._account_state_locked(key, time.monotonic())
 
     def _account_state_locked(self, key: tuple[str, str, str], now: float) -> str:
@@ -647,23 +696,29 @@ class AuthContextStore:
         return "needs_revalidate"
 
     def describe_handoff_context_id(
-        self, run_id: str, origin: str, maybe_context_id: str
+        self, run_id: str, origin: str, maybe_context_id: str,
+        *, unless_bound_to: str | None = None,
     ) -> str | None:
-        """If maybe_context_id is an existing context ID for this run/origin, return its
-        account_id."""
+        """Return the context's display label, optionally only for a mismatched binding.
+
+        `unless_bound_to` may be the private account ID or its display alias."""
         if not run_id or not maybe_context_id:
             return None
         target_origin = _origin(origin)
         with self._lock:
+            if unless_bound_to:
+                unless_bound_to = self._account_key_locked(run_id, origin, unless_bound_to)[2]
             context = self._contexts.get(maybe_context_id)
             if (
                 context is None
                 or context.run_id != run_id
                 or context.origin != target_origin
                 or not context.account_id
+                or context.account_id == unless_bound_to
             ):
                 return None
-            return context.account_id
+            key = (run_id, target_origin, context.account_id)
+            return self._planner_account_aliases.get(key, context.account_id)
 
     def acquire_spa_session(
         self, run_id: str, origin: str, account_id: str,
@@ -755,23 +810,29 @@ class AuthContextStore:
 
         This is a scheduling signal only. It is not ownership or delegation proof.
         """
+        return tuple(self.verified_account_labels(run_id, origin).values())
+
+    def verified_account_labels(self, run_id: str, origin: str) -> dict[str, str]:
+        """Private account IDs used on receipts as keys, model-visible labels as values."""
         canonical = _origin(origin)
         with self._lock:
-            return tuple(sorted(
-                account_id
-                for (bound_run, bound_origin, account_id), context_id
-                in self._account_contexts.items()
-                if bound_run == run_id and bound_origin == canonical
+            now = time.monotonic()
+            return {
+                key[2]: self._planner_account_aliases.get(key, key[2])
+                for key, context_id in sorted(self._account_contexts.items())
+                if key[:2] == (run_id, canonical)
                 and (context := self._contexts.get(context_id)) is not None
                 and not context.invalidated
                 and bool(context.observed_principal_id)
-                and context.verified_until > time.monotonic()
-            ))
+                and context.verified_until > now
+            }
 
     def revalidation_candidate(self, run_id: str, origin: str, account_id: str) -> str:
-        """Return only a previously verified account context for an identity GET."""
-        key = (run_id, _origin(origin), account_id)
+        """Return only a previously verified account context for an identity GET.
+
+        `account_id` may be the account's display alias."""
         with self._lock:
+            key = self._account_key_locked(run_id, origin, account_id)
             context_id = self._account_contexts.get(key)
             context = self._contexts.get(context_id) if context_id else None
             if (context is None or context.invalidated
@@ -1149,15 +1210,15 @@ class AuthContextStore:
         rows: list[tuple[str, str, str]] = []
         with self._lock:
             now = time.monotonic()
-            for (bound_run, bound_origin, account_id), context_id in (
-                self._account_contexts.items()
-            ):
+            for key, context_id in self._account_contexts.items():
+                bound_run, bound_origin, account_id = key
                 if bound_run != run_id or bound_origin not in canonical:
                     continue
                 context = self._contexts.get(context_id)
                 if context is None:
                     continue
-                rows.append((bound_origin, account_id, self._lease_state(context, now)))
+                alias = self._planner_account_aliases.get(key, account_id)
+                rows.append((bound_origin, alias, self._lease_state(context, now)))
         return tuple(sorted(rows))
 
     def exists(self, context_id: str) -> bool:
@@ -1466,6 +1527,8 @@ class AuthContextStore:
         with self._lock:
             self._contexts.clear()
             self._account_contexts.clear()
+            self._planner_account_aliases.clear()
+            self._planner_alias_accounts.clear()
             self._login_counts.clear()
             self._logins_in_progress.clear()
             self._identity_proofs.clear()

@@ -269,6 +269,11 @@ class BolaFamilyReceiptRegistry:
             reviewed_read_ref,
         )
         run_id, _intent_id = binding
+        if account_id:
+            # Workers name accounts by display alias; reviews hold the private account ID.
+            account_id = self.auth.resolve_account_id(
+                run_id, canonical_http_origin(list_url), account_id,
+            )
         listing = self.traffic.get(worker_run_id, list_transaction_id)
         detail = self.traffic.get(worker_run_id, detail_transaction_id)
         if (
@@ -384,6 +389,9 @@ class BolaFamilyReceiptRegistry:
             raise ValueError("unbound or conflicting family source")
         run_id, intent_id = binding
         review = source.review
+        account_id = self.auth.resolve_account_id(
+            run_id, canonical_http_origin(source.list_url), account_id,
+        )
         if (
             review.run_id != run_id
             or review.worker_run_id != worker_run_id

@@ -166,11 +166,13 @@ class InquiryDiscoverySeedRegistry(AccountDiscoverySeedRegistry):
         if not isinstance(identity_url, str) or not isinstance(list_url, str):
             raise ValueError("inquiry source URL missing")
         origin = canonical_http_origin(list_url)
+        # Workers name accounts by display alias; receipts hold the private account ID.
+        account_id = self.auth.resolve_account_id(review.root_run_id, origin, review.account_id)
         if (
             identity_url != origin + "/api/users/me"
             or list_url != origin + "/api/inquiries"
             or self.auth.acquire_account(
-                review.root_run_id, origin, review.account_id,
+                review.root_run_id, origin, account_id,
             ) != review.auth_context_id
         ):
             raise ValueError("inquiry account or exact list URL mismatch")
@@ -247,7 +249,7 @@ class InquiryDiscoverySeedRegistry(AccountDiscoverySeedRegistry):
         receipt = InquiryListReceipt(
             receipt_id="bil_" + token_urlsafe(18), root_run_id=review.root_run_id,
             source_worker_run_id=review.worker_run_id, source_intent_id=binding[1],
-            account_id=review.account_id, auth_context_id=review.auth_context_id,
+            account_id=account_id, auth_context_id=review.auth_context_id,
             auth_snapshot_id=snapshot, observed_principal_id=principal,
             origin=origin, object_id=object_id,
             identity_transaction_id=review.identity_transaction_id,
