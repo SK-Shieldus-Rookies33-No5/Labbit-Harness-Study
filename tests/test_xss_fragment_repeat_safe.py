@@ -199,6 +199,48 @@ def test_exact_scope_admits_fragment_query_only_on_a_target_path(tmp_path):
     assert _plan(_record(FAQ), check=check)["plan_status"] == "ready"
 
 
+@pytest.mark.parametrize("scope_mode", ["exact", "origin"])
+@pytest.mark.parametrize("url", [
+    "https://example.test:0/",
+    "https://example.test:0/#/faq?q=" + MARKER,
+])
+def test_explicit_port_zero_is_refused_for_a_default_port_target(tmp_path, scope_mode, url):
+    """An explicit ":0" is not the omitted default port; both scope modes refuse it."""
+    browser = dict(BROWSER, scope_mode=scope_mode)
+    if scope_mode == "exact":
+        del browser["scope_mode"]
+    check = _check(tmp_path, browser)
+    # Paired allow case: the same URL with the port omitted or explicit 443 is admitted.
+    assert check(url.replace(":0/", "/")) is True
+    assert check(url.replace(":0/", ":443/")) is True
+    assert check(url) is False
+    plan = _plan(_record(url), check=check, input_location="fragment_query")
+    assert plan["plan_status"] == "REVIEW"
+    assert plan["reason_code"] == SIDE_EFFECT_UNKNOWN
+    assert plan["probes"] == []
+
+
+@pytest.mark.parametrize("scope_mode", ["exact", "origin"])
+def test_explicit_port_zero_target_url_is_refused_at_configuration(tmp_path, scope_mode):
+    browser = dict(BROWSER, scope_mode=scope_mode)
+    if scope_mode == "exact":
+        del browser["scope_mode"]
+    spec = _spec(tmp_path, browser)
+    zero = ObjectiveSpec(
+        "x", scope=ScopeSpec(allowed_hosts=("example.test",),
+                             target_urls=("https://example.test:0/",)),
+        metadata=spec.metadata,
+    )
+    with pytest.raises(PlannerError, match="invalid target URL"):
+        _run_xss_browser_configuration(
+            zero, PolicyConfig(allowed_hosts=("example.test",)), _observer,
+        )
+    # The check built from that spec refuses everything rather than defaulting to 443.
+    check = _xss_http_get_scope_check(zero, PolicyConfig(allowed_hosts=("example.test",)))
+    assert check(FAQ) is False
+    assert check("https://example.test:0/#/faq?q=" + MARKER) is False
+
+
 def test_query_reflected_and_stored_contracts_are_unchanged(tmp_path):
     check = _check(tmp_path)
     query_url = ORIGIN + "/search?q=" + MARKER

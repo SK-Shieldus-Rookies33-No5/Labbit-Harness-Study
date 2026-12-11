@@ -26,7 +26,7 @@ from threading import Condition, Lock, RLock
 from time import monotonic
 from types import MappingProxyType
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
 
 from base_harness import worker_profiles
@@ -4103,6 +4103,20 @@ def _format_host_port(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
+def _xss_effective_port(parts: SplitResult) -> int:
+    """Return the explicit port, or the scheme default only when the port is omitted.
+
+    An explicit ":0" is not the default port: it raises ValueError so every caller fails
+    closed, matching canonical_http_origin in origin scope mode.
+    """
+    port = parts.port
+    if port is None:
+        return 443 if parts.scheme == "https" else 80
+    if port == 0:
+        raise ValueError("explicit port 0")
+    return port
+
+
 def _scope_check(scope: ScopeSpec) -> Callable[[str], tuple[bool, str]]:
     """실행 ObjectiveSpec 범위로 URL을 검사하는 코드 측 바인딩(Reporter와 같은 판정 함수)."""
 
@@ -4204,8 +4218,7 @@ def _xss_http_get_scope_check(
         )
         target = urlsplit(spec.scope.target_urls[0])
         expected_origin = (
-            target.scheme, target.hostname,
-            target.port or (443 if target.scheme == "https" else 80),
+            target.scheme, target.hostname, _xss_effective_port(target),
         )
     except (IndexError, KeyError, TypeError, ValueError):
         return lambda _url: False
@@ -4227,7 +4240,7 @@ def _xss_http_get_scope_check(
                 if not isinstance(item, str) or not 1 <= len(item) <= 2048:
                     raise ValueError("invalid customer GET target")
                 parsed = urlsplit(item)
-                origin = (parsed.scheme, parsed.hostname, parsed.port or 443)
+                origin = (parsed.scheme, parsed.hostname, _xss_effective_port(parsed))
                 if (
                     parsed.scheme != "https" or not parsed.hostname
                     or origin == expected_origin
@@ -4255,10 +4268,7 @@ def _xss_http_get_scope_check(
             if origin_mode:
                 # Validate the complete authority, including the IPv6 bracket and port.
                 canonical_http_origin(f"{parts.scheme}://{parts.netloc}")
-            origin = (
-                parts.scheme, parts.hostname,
-                parts.port or (443 if parts.scheme == "https" else 80),
-            )
+            origin = (parts.scheme, parts.hostname, _xss_effective_port(parts))
             if (
                 len(url) > 2048
                 or parts.username is not None or parts.password is not None
@@ -4342,7 +4352,7 @@ def _run_xss_browser_configuration(
                 or any(ord(char) <= 32 or ord(char) == 127 for char in raw_url)
             ):
                 raise ValueError
-            port = parts.port or (443 if parts.scheme == "https" else 80)
+            port = _xss_effective_port(parts)
         except ValueError:
             raise PlannerError("xss_browser has an invalid target URL") from None
         host = parts.hostname.lower()
