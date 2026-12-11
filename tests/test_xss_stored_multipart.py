@@ -18,14 +18,23 @@ from email import policy
 from email.parser import BytesParser
 from typing import Any
 
+import httpx
 import pytest
 from jsonschema import Draft202012Validator
 
+from base_harness.config import ToolLimits
+from base_harness.tools.builtin.common.http import send_recorded
 from base_harness.tools.builtin.common.multipart_form import (
     multipart_boundary,
     parse_multipart,
     replace_text_field,
 )
+from base_harness.tools.builtin.oracle.baseline import (
+    BaselineError,
+    BaselineRequest,
+    resolve_baseline,
+)
+from base_harness.tools.builtin.oracle.catalog import ORACLE_KINDS
 from base_harness.tools.builtin.xss.probe_plan import xss_probe_plan_tool
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext
@@ -54,7 +63,15 @@ def _form(*parts: tuple[str, str, str], boundary: str = BOUNDARY) -> str:
 
 
 FILE_HEADERS = '; filename="notes.txt"\r\nContent-Type: text/plain'
+# The accepted form: text fields only, one of them a typed UTF-8 text part.
 BODY = _form(
+    ("", "title", MARKER),
+    ("", "body", "first line\r\nsecond line"),
+    ("\r\nContent-Type: text/plain; charset=UTF-8", "category", "general"),
+)
+# The same form with a file sibling: never replayed (its bytes may be binary, and a text
+# record of them is no proof of what was sent).
+BODY_WITH_FILE = _form(
     ("", "title", MARKER),
     ("", "body", "first line\r\nsecond line"),
     (FILE_HEADERS, "attachment", ATTACHMENT),
@@ -128,11 +145,17 @@ def test_reader_keeps_every_other_character_when_one_text_field_changes() -> Non
     assert [(p.name, p.filename, p.is_text_field, p.value(BODY)) for p in parts] == [
         ("title", None, True, MARKER),
         ("body", None, True, "first line\r\nsecond line"),
-        ("attachment", "notes.txt", False, ATTACHMENT),
         ("category", None, True, "general"),
     ]
     replaced = replace_text_field(BODY, CONTENT_TYPE, "title", MARKER, CANARY)
     assert replaced == BODY.replace(MARKER, CANARY)
+    # The reader still reads a file part (so a planner can name why it refuses the form).
+    with_file = parse_multipart(BODY_WITH_FILE, BOUNDARY)
+    assert with_file is not None
+    assert [(p.name, p.filename, p.is_text_field) for p in with_file] == [
+        ("title", None, True), ("body", None, True), ("attachment", "notes.txt", False),
+        ("category", None, True),
+    ]
 
 
 @pytest.mark.parametrize("content_type", [
@@ -173,7 +196,8 @@ def test_reader_refuses_a_value_that_would_change_the_framing() -> None:
     assert replace_text_field(
         BODY, CONTENT_TYPE, "title", MARKER, f"x\r\n--{BOUNDARY}--\r\n") is None
     assert replace_text_field(BODY, CONTENT_TYPE, "title", "other", CANARY) is None
-    assert replace_text_field(BODY, CONTENT_TYPE, "attachment", ATTACHMENT, CANARY) is None
+    assert replace_text_field(
+        BODY_WITH_FILE, CONTENT_TYPE, "attachment", ATTACHMENT, CANARY) is None
 
 
 # --------------------------------------------------------------------------- xss_probe_plan
@@ -199,12 +223,11 @@ def test_multipart_stored_write_replaces_only_the_marked_text_field() -> None:
         "headers": {"Content-Type": CONTENT_TYPE}, "body": expected,
     }
     assert probe["read_request_arguments"] == {"url": READ, "method": "GET"}
-    # As a server's MIME parser reads it: title holds the canary, siblings and the file
-    # part (name, filename, bytes) are the recorded ones, in recorded order.
+    # As a server's MIME parser reads it: title holds the canary, the sibling fields are
+    # the recorded ones, in recorded order.
     assert _mime_fields(CONTENT_TYPE, probe["request_arguments"]["body"]) == [
         ("title", None, CANARY.encode()),
         ("body", None, b"first line\r\nsecond line"),
-        ("attachment", "notes.txt", ATTACHMENT.encode()),
         ("category", None, b"general"),
     ]
     # Planning is read-only.
@@ -259,7 +282,7 @@ def _marker_inside_value() -> str:
     ({"body": _marker_in_file_part(), "parameter": "attachment"},
      "XSS_STORED_MULTIPART_FILE_PART_UNSUPPORTED"),
     ({"body": _sensitive_target(), "parameter": "password"}, "XSS_MARKER_INPUT_MISMATCH"),
-    ({"body": _marker_in_filename()}, "XSS_MARKER_INPUT_MISMATCH"),
+    ({"body": _marker_in_filename()}, "XSS_STORED_MULTIPART_FILE_PART_UNSUPPORTED"),
     ({"body": _marker_in_sibling()}, "XSS_MARKER_INPUT_MISMATCH"),
     ({"body": _repeated_field()}, "XSS_MARKER_INPUT_MISMATCH"),
     ({"body": _marker_inside_value()}, "XSS_MARKER_INPUT_MISMATCH"),
@@ -333,3 +356,175 @@ def test_form_location_still_refuses_a_multipart_content_type() -> None:
     result, _ = _plan(location="form_body", body=f"title={MARKER}")
     assert (result["plan_status"], result["reason_code"]) == (
         "REVIEW", "XSS_MARKER_INPUT_MISMATCH")
+
+
+# --------------------------------------------------------------------------- review BLOCKs
+#
+# Iter41 BUG-18 cross-review. Each refusal is checked at the shared reader, at the planner
+# (read-only: it records nothing and no approval exists for it to spend) and at the recorded
+# baseline the stored flow resolves before it sends or spends anything. Each is paired with
+# an accepted case, so an implementation that always refuses fails here too. The stored
+# flow's own "nothing sent, approval unspent" checks are in test_xss_stored_flow.py.
+
+
+def _recorded(body: str, content_type: str, extra_types: tuple[str, ...]) -> TransactionStore:
+    """The worker's normal write as the HTTP tools record it, with any further Content-Type
+    header lines appended to the recorded request as a proxy or HAR import could leave them."""
+    store = TransactionStore()
+    send_recorded(
+        {"method": "POST", "url": WRITE, "headers": {"Content-Type": content_type}},
+        body, ToolContext("run", "write", timeout_s=1.0), store=store, limits=ToolLimits(),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": 1})),
+        proxy=None, auth_store=None,
+    )
+    headers = store.get("run", "write")["request"]["headers"]
+    headers.extend({"name": "Content-Type", "value": value} for value in extra_types)
+    return store
+
+
+def _resolved(
+    body: str, content_type: str = CONTENT_TYPE, *, extra_types: tuple[str, ...] = (),
+    location: str = "multipart_body", param: str = "title",
+) -> BaselineRequest | BaselineError:
+    return resolve_baseline(
+        _recorded(body, content_type, extra_types), ToolContext("run", "flow"),
+        {"baseline_call_id": "write", "target_param": param, "location": location},
+        ORACLE_KINDS["reflection"], approval_url=WRITE, methods=("POST",),
+    )
+
+
+def _refused(got: BaselineRequest | BaselineError) -> str:
+    assert isinstance(got, BaselineError), got
+    return got.code
+
+
+def test_a_text_only_form_is_a_baseline_whose_one_field_is_replaced() -> None:
+    baseline = _resolved(BODY)
+    assert isinstance(baseline, BaselineRequest)
+    assert baseline.body_content_type == CONTENT_TYPE
+    assert baseline.rebuilt("title", CANARY) == (WRITE, BODY.replace(MARKER, CANARY))
+
+
+def _with_sibling(extra: str, value: str = "data") -> str:
+    return _form(("", "title", MARKER), (extra, "attachment", value))
+
+
+# BLOCK 1: a file or binary sibling is never resent, whichever part the marker is in.
+FILE_SIBLINGS = {
+    "text_file": _with_sibling('; filename="notes.txt"\r\nContent-Type: text/plain'),
+    "empty_file_input": _with_sibling(
+        '; filename=""\r\nContent-Type: application/octet-stream', ""),
+    "file_without_type": _with_sibling('; filename="a.bin"'),
+    "binary_part_without_filename": _with_sibling(
+        "\r\nContent-Type: application/octet-stream"),
+    "image_part_without_filename": _with_sibling("\r\nContent-Type: image/png", "\x89PNG"),
+}
+
+
+@pytest.mark.parametrize("body", list(FILE_SIBLINGS.values()), ids=list(FILE_SIBLINGS))
+def test_a_form_with_any_file_or_binary_part_is_refused(body: str) -> None:
+    parts = parse_multipart(body, BOUNDARY)
+    assert parts is not None
+    assert [part.is_text_field for part in parts] == [True, False]
+    assert replace_text_field(body, CONTENT_TYPE, "title", MARKER, CANARY) is None
+
+    result, store = _plan(body=body)
+    assert (result["plan_status"], result["reason_code"]) == (
+        "REVIEW", "XSS_STORED_MULTIPART_FILE_PART_UNSUPPORTED")
+    assert result["probes"] == [] and store.ids("run") == ["baseline"]
+
+    assert _refused(_resolved(body)) == "BASELINE_BODY_UNSUPPORTED"
+
+
+# BLOCK 2: unquoted, a boundary is an RFC 2045 token, so no tspecial; quoted, any bchars.
+@pytest.mark.parametrize("boundary", ["a:b", "x(y", "x)y", "x,y", "x/y", "x=y", "x?y"])
+def test_an_unquoted_boundary_with_a_tspecial_is_refused_and_the_quoted_one_accepted(
+    boundary: str,
+) -> None:
+    body = _form(("", "title", MARKER), ("", "body", "text"), boundary=boundary)
+    quoted = f'multipart/form-data; boundary="{boundary}"'
+    unquoted = f"multipart/form-data; boundary={boundary}"
+
+    assert multipart_boundary(quoted) == boundary
+    assert replace_text_field(body, quoted, "title", MARKER, CANARY) == body.replace(
+        MARKER, CANARY)
+    accepted, _ = _plan(body=body, content_type=quoted)
+    assert accepted["plan_status"] == "approval_required"
+    assert accepted["probes"][0]["request_arguments"]["headers"] == {"Content-Type": quoted}
+    assert isinstance(_resolved(body, quoted), BaselineRequest)
+
+    assert multipart_boundary(unquoted) is None
+    assert replace_text_field(body, unquoted, "title", MARKER, CANARY) is None
+    refused, store = _plan(body=body, content_type=unquoted)
+    assert (refused["plan_status"], refused["reason_code"]) == (
+        "REVIEW", "XSS_STORED_MULTIPART_INVALID")
+    assert refused["probes"] == [] and store.ids("run") == ["baseline"]
+    assert _refused(_resolved(body, unquoted)) == "BASELINE_BODY_UNSUPPORTED"
+
+    validator = Draft202012Validator(xss_probe_plan_tool(TransactionStore()).parameters)
+    base = {"mode": "stored", "marker_call_id": "b", "marker": MARKER, "parameter": "title",
+            "input_location": "multipart_body", "stored_write_method": "POST"}
+    assert validator.is_valid({**base, "stored_write_content_type": quoted})
+    assert not validator.is_valid({**base, "stored_write_content_type": unquoted})
+
+
+# BLOCK 3: a record whose request names more than one Content-Type has no single reading.
+@pytest.mark.parametrize("extra", [
+    CONTENT_TYPE,  # the same value twice
+    f'multipart/form-data; boundary="{BOUNDARY}"',
+    "multipart/form-data; boundary=OtherBoundary123",
+    "text/plain",
+])
+def test_a_record_with_competing_content_types_is_refused(extra: str) -> None:
+    assert isinstance(_resolved(BODY), BaselineRequest)
+    got = _resolved(BODY, extra_types=(extra,))
+    assert _refused(got) == "BASELINE_BODY_UNSUPPORTED"
+    assert isinstance(got, BaselineError) and "Content-Type" in got.detail
+
+
+@pytest.mark.parametrize(("location", "content_type", "body"), [
+    ("json_body", "application/json", '{"title": "hello"}'),
+    ("form_body", "application/x-www-form-urlencoded", "title=hello"),
+])
+def test_competing_content_types_are_refused_for_every_body_location(
+    location: str, content_type: str, body: str,
+) -> None:
+    assert isinstance(_resolved(body, content_type, location=location), BaselineRequest)
+    assert _refused(_resolved(
+        body, content_type, location=location, extra_types=(content_type,),
+    )) == "BASELINE_BODY_UNSUPPORTED"
+
+
+# BLOCK 4: a part Content-Type is type/subtype with well-formed parameters, or the form is
+# unreadable.
+@pytest.mark.parametrize("value", [
+    "", "text", "text/", "/plain", "text/plain;", "text/plain; charset", "text/plain; charset=",
+    'text/plain; charset="utf-8', 'text/plain; charset=utf-8"', "text/plain charset=utf-8",
+    "text/plain; charset=utf-8; charset=latin1", "text/plain; charset=utf 8", "t\u00ebxt/plain",
+    "text/plain, text/html", "text/plain;; charset=utf-8", "text/plain; charset=\"a\\\"b\"",
+])
+def test_a_part_with_a_malformed_content_type_makes_the_form_unreadable(value: str) -> None:
+    body = _form(("", "title", MARKER), (f"\r\nContent-Type: {value}", "body", "text"))
+    assert parse_multipart(body, BOUNDARY) is None
+    assert replace_text_field(body, CONTENT_TYPE, "title", MARKER, CANARY) is None
+
+    result, store = _plan(body=body)
+    assert (result["plan_status"], result["reason_code"]) == (
+        "REVIEW", "XSS_STORED_MULTIPART_INVALID")
+    assert result["probes"] == [] and store.ids("run") == ["baseline"]
+
+    assert _refused(_resolved(body)) == "BASELINE_BODY_UNSUPPORTED"
+
+
+@pytest.mark.parametrize("value", [
+    "text/plain", "text/plain; charset=utf-8", 'Text/Plain; Charset="UTF-8"',
+    "text/plain;charset=utf8",
+])
+def test_a_part_with_a_well_formed_utf8_text_type_is_a_text_field(value: str) -> None:
+    body = _form(("", "title", MARKER), (f"\r\nContent-Type: {value}", "body", "text"))
+    parts = parse_multipart(body, BOUNDARY)
+    assert parts is not None and [part.content_type for part in parts] == ["", value]
+    assert all(part.is_text_field for part in parts)
+    result, _ = _plan(body=body)
+    assert result["plan_status"] == "approval_required"
+    assert isinstance(_resolved(body), BaselineRequest)

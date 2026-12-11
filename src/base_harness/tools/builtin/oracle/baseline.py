@@ -17,6 +17,7 @@ from ..common.multipart_form import (
     multipart_boundary,
     parse_multipart,
     replace_text_field,
+    text_fields_only,
 )
 from .catalog import BODY_MEDIA_TYPES, LOCATION_METHODS
 
@@ -201,6 +202,9 @@ def _body_fields(
         or not isinstance(text, str)
     ):
         return refuse("the baseline request body was not recorded completely")
+    if _header_count(request.get("headers"), "Content-Type") > 1:
+        # Competing lines have no single reading: a server may use either one.
+        return refuse("the baseline request records more than one Content-Type header")
     content_type = _header(request.get("headers"), "Content-Type")
     if location == MULTIPART_LOCATION:
         boundary = multipart_boundary(content_type)
@@ -213,6 +217,10 @@ def _body_fields(
         if parts is None:
             return refuse(
                 "the baseline multipart body is not a complete, strictly framed form"
+            )
+        if not text_fields_only(parts):
+            return refuse(
+                "the baseline multipart body has a file or binary part, which is never resent"
             )
         return content_type, tuple((part.name, part.value(text)) for part in parts)
     media, *parameters = (part.strip() for part in content_type.split(";"))
@@ -289,6 +297,16 @@ def in_approved_scope(approval_url: str, url: str) -> bool:
         and _port(approved) is not None
         and _port(approved) == _port(actual)
         and _glob(approved.path or "/", actual.path or "/")
+    )
+
+
+def _header_count(headers: Any, name: str) -> int:
+    """How many recorded header lines carry `name`, whatever their values."""
+    if not isinstance(headers, Sequence) or isinstance(headers, str):
+        return 0
+    return sum(
+        1 for item in headers
+        if isinstance(item, Mapping) and str(item.get("name", "")).lower() == name.lower()
     )
 
 

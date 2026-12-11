@@ -1,7 +1,7 @@
 """The `xss_verify_stored_flow` tool: one host-executed stored XSS check.
 
 The model names a recorded write request of this run (a POST with a flat JSON or form body,
-or a strictly framed multipart form whose target is a text field, never a file part),
+or a strictly framed multipart form of text fields only: any file part refuses it),
 one field of it and the display URL the stored value appears on. Everything else is the
 host's: it resolves the request, observes the display path before the write, sends the
 recorded request once with only that field replaced by a canary, observes the display path
@@ -129,7 +129,8 @@ _DESCRIPTION = (
     "Preferred stored XSS check: ONE call. Give the call ID of a recorded normal write "
     "request of this run (write_baseline_call_id: a POST with a flat JSON or form body, or "
     "a multipart/form-data body: location multipart_body, target a text field, never a "
-    "file part; the recorded parts and boundary are resent unchanged), "
+    "file part, and a form with any file or binary part is refused; the recorded parts and "
+    "boundary are resent unchanged), "
     "where its field lies (location), the field (target_field) and the queryless page the "
     "stored value is shown on (display_url; read_url when the value is only in a JSON GET "
     "the page loads). The host observes the page, sends that request once with only the "

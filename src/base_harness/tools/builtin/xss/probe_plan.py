@@ -23,6 +23,7 @@ from ..common.multipart_form import (
     multipart_boundary,
     parse_multipart,
     replace_text_field,
+    text_fields_only,
 )
 from .filter_profile import make_calibration, profile_filter_response
 from .payload_portfolio import MAX_EXPANDED_PROBES, candidate_templates
@@ -45,9 +46,11 @@ _POST_MEDIA_TYPES = {
 # Reflected POST probes stay form/JSON only: their browser replay has no multipart contract.
 _MULTIPART_LOCATION = "multipart_body"
 # What the schema admits for stored_write_content_type; the handler reads it strictly.
+# Quoted, a boundary may use any RFC 2046 bchars; unquoted it is an RFC 2045 token, so
+# none of the tspecials ( ) , / : = ? (a server may end the boundary at one of them).
 _MULTIPART_CONTENT_TYPE_PATTERN = (
     "^multipart/form-data; ?boundary=(\"[0-9A-Za-z'()+_,./:=?-]{1,70}\""
-    "|[0-9A-Za-z'()+_,./:=?-]{1,70})$"
+    "|[0-9A-Za-z'+_.-]{1,70})$"
 )
 
 
@@ -161,8 +164,9 @@ def _multipart_marker_field(
     """Why a multipart stored write template cannot be planned, or "" when it can.
 
     "invalid": no valid boundary, or the body is not a complete, strictly framed form
-    (a missing closing delimiter means it was cut short). "file_part": the named part is
-    a file upload. "mismatch": the marker is not the whole value of exactly one text field
+    (a missing closing delimiter means it was cut short) or a part header is malformed.
+    "file_part": any part, the named one or a sibling, is a file upload or a non-text part,
+    which is never resent. "mismatch": the marker is not the whole value of exactly one text field
     named `parameter`, or it also occurs elsewhere (another field, a file, a filename or
     a header)."""
     boundary = multipart_boundary(content_type)
@@ -173,8 +177,7 @@ def _multipart_marker_field(
     )
     if parts is None or not isinstance(body, str):
         return "invalid"
-    named = [part for part in parts if part.name == parameter]
-    if len(named) == 1 and not named[0].is_text_field:
+    if not text_fields_only(parts):
         return "file_part"
     if (
         is_sensitive_name(parameter)
@@ -788,7 +791,7 @@ def xss_probe_plan_tool(
                 if problem == "file_part":
                     return review(
                         "XSS_STORED_MULTIPART_FILE_PART_UNSUPPORTED",
-                        "파일 업로드 파트가 아닌 multipart 텍스트 필드의 마커",
+                        "파일·바이너리 파트가 하나도 없고 텍스트 필드만 있는 multipart 본문",
                     )
                 if problem:
                     return review(
@@ -1586,8 +1589,9 @@ def xss_probe_plan_tool(
             f"expanded accepts 1..{MAX_EXPANDED_PROBES}. Expanded plans reference the source "
             "record URL for exact marked-value replacement rather than repeating long GET URLs. "
             "Stored GET/POST planning (POST: form, JSON or multipart_body with the exact "
-            "multipart/form-data; boundary=... Content-Type; only a text field, never a file "
-            "part) additionally requires an operator-declared write target, "
+            "multipart/form-data; boundary=... Content-Type; text fields only: a form with any "
+            "file or binary part is refused) additionally requires an operator-declared write "
+            "target, "
             "baseline read, separate write approval, post-write GET and restoration. POST body "
             "without a proven DOM sink is not treated as DOM XSS."
         ),

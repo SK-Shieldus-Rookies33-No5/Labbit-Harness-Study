@@ -115,6 +115,11 @@ def _mp(*parts: tuple[str, str, str], boundary: str = MP_BOUNDARY) -> str:
 MP_FILE = '; filename="note.txt"\r\nContent-Type: text/plain'
 MP_BODY = _mp(
     ("", "nickname", "alice"), ("", "bio", "line one\r\nline two"),
+    ("\r\nContent-Type: text/plain; charset=utf-8", "topic", "general"),
+)
+# The same write with a file sibling: never resent, whichever part is the target.
+MP_BODY_WITH_FILE = _mp(
+    ("", "nickname", "alice"), ("", "bio", "line one\r\nline two"),
     (MP_FILE, "attachment", MP_ATTACHMENT),
 )
 
@@ -448,8 +453,8 @@ def test_form_body_stored_execution_is_fail(tmp_path: Path) -> None:
 def test_multipart_body_stored_execution_is_fail_and_resends_every_other_part(
     tmp_path: Path,
 ) -> None:
-    """BUG-18: a recorded multipart write is replayed with its exact Content-Type (boundary
-    included) and only the target text part changed."""
+    """BUG-18: a recorded text-only multipart write is replayed with its exact Content-Type
+    (boundary included) and only the target text part changed."""
     kit = Kit(tmp_path, body=MP_BODY, content_type=MP_TYPE)
     output = kit.call(location="multipart_body")
 
@@ -465,7 +470,7 @@ def test_multipart_body_stored_execution_is_fail_and_resends_every_other_part(
     assert _mime_fields(MP_TYPE, post.content) == [
         ("nickname", None, CANARY.encode()),
         ("bio", None, b"line one\r\nline two"),
-        ("attachment", "note.txt", MP_ATTACHMENT.encode()),
+        ("topic", None, b"general"),
     ]
     assert [ref.call_id for ref in finding.evidence] == EVIDENCE
     assert (output.approval_ref, output.approval_remaining) == (REF, 0)
@@ -480,13 +485,19 @@ _PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
 
 
 def _binary_attachment() -> bytes:
-    head, _, tail = MP_BODY.encode().partition(MP_ATTACHMENT.encode())
+    head, _, tail = MP_BODY_WITH_FILE.encode().partition(MP_ATTACHMENT.encode())
     return head + _PNG_BYTES + tail
 
 
 @pytest.mark.parametrize(("body", "content_type", "changes"), [
     # The target is a file part, not a text field.
-    (MP_BODY, MP_TYPE, {"target_field": "attachment"}),
+    (MP_BODY_WITH_FILE, MP_TYPE, {"target_field": "attachment"}),
+    # Review BLOCK 1: the target is a text field but a sibling is a (text) file part.
+    (MP_BODY_WITH_FILE, MP_TYPE, {}),
+    # Review BLOCK 2: an unquoted boundary with a tspecial (a server may end it at ":").
+    (_mp(("", "nickname", "alice"), boundary="a:b"), "multipart/form-data; boundary=a:b", {}),
+    # Review BLOCK 4: a sibling part's Content-Type is malformed.
+    (MP_BODY.replace("text/plain; charset=utf-8", "text/plain;"), MP_TYPE, {}),
     # The recorded Content-Type has no boundary.
     (MP_BODY, "multipart/form-data", {}),
     # The recorded body was cut before its closing delimiter.
@@ -504,6 +515,22 @@ def test_unreadable_multipart_write_is_refused_before_anything_is_sent(
 
     assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
     assert output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()
+
+
+def test_multipart_write_recorded_with_competing_content_types_is_refused_before_sending(
+    tmp_path: Path,
+) -> None:
+    """Review BLOCK 3: a recorded request with a second Content-Type line has no single
+    reading, so it is not a baseline; the paired single-line record is the FAIL case above."""
+    kit = Kit(tmp_path, body=MP_BODY, content_type=MP_TYPE)
+    kit.store.get(WORKER, BASE)["request"]["headers"].append(
+        {"name": "content-type", "value": "text/plain"})
+    output = kit.call(location="multipart_body")
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert "Content-Type" in output.content and output.findings == ()
     assert kit.app.requests == [] and kit.authorized == []
     assert kit.available() and not kit.directory().exists()
 
