@@ -1,6 +1,6 @@
 # Iter42 synthetic cache probe verification
 작성 일시: 2026-12-11 23:46 KST (UTC+09:00)
-수정 일시: 2026-12-12 00:15 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:28 KST (UTC+09:00)
 
 The probe CLI implements RFC §3.6 item 9. Select `--variants V5,V6` to include the new measurements. V5 sends a pair of requests with a shared prefix and inserts four independently salted requests between them by default. `--churn-requests` sets the count and `--churn-chars` sets the user filler length (default 24,000). V6 appends a synthetic assistant reply and user update to the original request. The CLI reports the two measured requests’ raw cached-token counts and the verdict for each pair.
 
@@ -28,9 +28,9 @@ Base commit `82c372f`. RFC §3.4 Step 1, §3.5 and §3.6 items 1–8 and 10.
   - A round is not continued when the continued message characters exceed `MAX_REPLAY_GROWTH = 2.0` times its own snapshot's characters. The check is a strict `>`, and it runs before the budget check.
 
   Every other reset rule (RFC §3.5) is the existing client-independent code. The session-resuming (`claude_cli`) path takes none of the new branches.
-- **Run event log.** For a replay client only, `Planner._decide` emits one event per request actually sent (see "Review fixes" below; the first version emitted one per round, before the request): `guard` with `kind="planner_round_shape"`, `scope="planner"`, `round_index`, `request`, `projected`, `mode`, `delta_rounds`, `prefix_chars` and `total_chars`.
+- **Run event log.** For a replay client only, `Planner._decide` emits one event per request the client actually sends, as the client reports it (see the two "Review fixes" sections below; the first version emitted one per round, before the request, and the second one per model step charged): `guard` with `kind="planner_round_shape"`, `scope="planner"`, `round_index`, `request`, `projected`, `mode`, `delta_rounds`, `prefix_chars` and `total_chars`.
   - `mode` is `"snapshot"` or `"delta"`. These strings are a log contract (`round_session.SHAPE_SNAPSHOT` / `SHAPE_DELTA`).
-  - `request` is the 1-based order of the request within the round (a correction retry is request 2).
+  - `request` is the 1-based order of the HTTP send within the round. An adapter retry of the same model step is a send of its own, and so is a correction retry.
   - `prefix_chars` counts the message-content characters carried over unchanged from the previous round's request and its reply. It is 0 for a snapshot and after a rebase inside the round. `total_chars` counts all message content of the request.
   - `projected` is true once a request of the round was a compacted projection (`PlannerContextRecovery.projected`). `total_chars` then counts the messages before projection, not the projected request.
   - Both are content characters, not wire bytes or tokens. Compare them with the provider's `cached_tokens` in `private/model_exchanges.sqlite3` to tell expected from observed reuse.
@@ -98,4 +98,33 @@ Reviewer: Astra 6.2. Base commit: `4de3d22`. It reported three BLOCK findings, a
 ### Not verified
 
 - No provider was contacted. Whether V5/V6 with typed items are accepted by the target vLLM server, and what it caches, is still unmeasured.
+
+## Review fixes: Astra 6.2 on `db5a640`
+
+Reviewer: Astra 6.2. Base commit: `db5a640`. Items 1 and 3 passed. Item 2 was a BLOCK: `planner_round_shape` was counted from the model steps `run_planner_conversation` charges, which differ from what the adapter sends. The commit after it addresses Item 2 and has **not** been re-reviewed, so under AGENTS.md this step is still not marked as reviewed.
+
+| Finding | Change | Test (before → after) |
+|---|---|---|
+| One event per charged model step diverged from the adapter's HTTP sends in three cases: an adapter retry (2 sends, 1 event), a deadline that ends during the retry backoff (1 send, 0 events), and an OAuth token preflight that fails (0 sends, 1 event). | The client reports its own sends. `OpenAICompatClient.observe_sends(on_send)` is a context manager. Inside it, `_send` calls `on_send` right before it hands the request to the SDK, after the deadline preflight (`_request_options`) and, under OAuth, after `_bearer()` returned a token. The call happens once per attempt of the bounded retry. The observer is held in a `ContextVar` together with the client instance, so another client's requests in the same context are not counted. `protocols.observe_model_sends` is the only caller. `_AuditedModel` forwards it. A client without `observe_sends` gets a `nullcontext` and no event, because no send is inferred. `Planner._decide` wraps `run_planner_conversation` in that context. `_CostTally` no longer emits events: `on_request` was removed, and it again only counts cost. `iterative.py` and `types.py` are unchanged. | On the real client and SDK with a mocked `httpx2` transport: `test_shape_events_follow_the_http_sends_of_the_real_client` (500 then 200: at `db5a640` 1 event, now 2 = sends), `test_a_deadline_ending_in_the_retry_backoff_keeps_the_event_of_the_send_made` (at `db5a640` 0 events, now 1 = sends), `test_an_oauth_token_that_cannot_be_obtained_sends_nothing_and_records_no_event` (token never obtained: at `db5a640` 1 event, now 0 = sends; paired with a token obtained on the retry: 1 send, 1 event, both before and after). Also `test_send_observation_is_scoped_to_one_client_and_forwarded_by_the_capture_wrapper` and `test_a_replay_client_that_does_not_report_its_sends_records_no_shape_event`. |
+| (Optional hygiene) The V5 churn requests were untyped. A strict server that rejects untyped multi-turn items could therefore reject the filler between the typed V5 pair. | Churn requests use the shape `CHURN_SHAPE = "V5_CHURN"`: V0 content, items typed `"message"`, part of `TYPED_VARIANTS`. It cannot be selected with `--variants`, and `run_variant` still measures only the V5 pair. | The V5/V6 mock-HTTP test now requires typed churn items (it required untyped ones before). |
+
+### What the event means now
+
+- **Producer.** The client (`OpenAICompatClient._send`, through `observe_sends`) reports a send. The planner (`request_sent` in `Planner._decide`) writes the event to the run event sink, with the shape that `RoundTurn.shape()` gives at that moment.
+- **Reader.** An operator compares it with the `cached_tokens` of the same requests in `private/model_exchanges.sqlite3`.
+- **Timing.** The event is written before the request is handed over. A send that then fails, whether a connection error or a 5xx, keeps its event.
+- **Count.** Events, HTTP sends and `request` correspond 1:1 within a round when the SDK client is the one `OpenAICompatClient` builds, because it has `max_retries=0`.
+- **Limit.** An injected SDK client that retries on its own is observed once per adapter attempt, not once per SDK retry.
+- **Redirects.** A redirect the SDK follows is part of one send.
+
+### Verification (2026-12-12, Python 3.12.14, locked uv environment, Linux)
+
+- `uv run --locked pytest -q tests/test_planner_replay_session.py tests/test_planner_round_session.py tests/test_model_responses.py tests/test_config.py tests/test_ui_provider_config.py tests/test_probe_prompt_cache.py` → **549 passed** (JUnit count). `ruff check` on every touched Python file → **All checks passed!**
+- **Before the fix.** The new tests were copied into a worktree at `db5a640`, with `observe_model_sends` stubbed to a `nullcontext` so the file imports. The retry, deadline-backoff and OAuth-failure cases fail there for the three reported reasons (1 ≠ 2, 0 ≠ 1, 1 ≠ 0). The scoping test and the non-reporting-client test also fail there. The OAuth success case passes at both commits.
+- **Wider sweep, same tests at `db5a640` and with the change.** `test_engine`, `test_exchanges_readonly`, `test_intent_lineage_integration`, `test_model_responses`, `test_openai_oauth`, `test_planner_context_folding`, `test_planner_defects`, `test_planner`, `test_probe_prompt_cache`, `test_time_budgets` and every other test file that uses exchange capture (`test_loop`, `test_private_model_exchanges`, `test_app`, `test_judge*`, `test_claude_cli_provider`, among others): the same five failures at both commits (three `test_intent_lineage_integration` baseline-tree checks, `test_loop::test_budget_warnings_channel_four_request_only_and_not_saved`, `test_claude_cli_provider::test_run_plan_check_and_config_need_no_anthropic_key`). No failure is new.
+
+### Not verified
+
+- No provider was contacted. The 1:1 correspondence is shown on a mocked transport, not on a real vLLM or OpenAI endpoint.
+- The SDK-retry limit and redirects above are documented, not tested.
 - A `ModelError` that an adapter raises before sending but without `pre_send` is still charged a model step, so it would still produce an event. No adapter path is known to do this.

@@ -57,6 +57,7 @@ from base_harness.protocols import (
     await_salvaged_decision,
     complete_phase,
     decision_outcome,
+    observe_model_sends,
 )
 from base_harness.scan_selection import decode_scan_profiles, is_category_scan_tool
 from base_harness.types import (
@@ -138,11 +139,8 @@ class _CostTally:
     the steps and tool calls that attempt consumed, with or without a sink.
     """
 
-    def __init__(
-        self, sink: EventSink | None, *, on_request: Callable[[], None] | None = None
-    ) -> None:
+    def __init__(self, sink: EventSink | None) -> None:
         self._sink = sink
-        self._on_request = on_request  # called once per model step charged (a request sent)
         self.steps = 0
         self.tool_calls = 0
 
@@ -151,9 +149,6 @@ class _CostTally:
             self._sink.emit(event, **data)
 
     def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
-        if self._on_request is not None:
-            for _ in range(steps):
-                self._on_request()
         self.steps += steps
         self.tool_calls += tool_calls
         record = getattr(self._sink, "_record_planner_cost", None)
@@ -1576,10 +1571,14 @@ class Planner:
         requests_sent = 0
 
         def request_sent() -> None:
-            """Each request the round is charged a model step for: one planner_round_shape.
+            """Each request the client actually sends: one planner_round_shape.
 
-            A request refused before it was sent (a deadline preflight, an input too large to
-            send) is charged nothing and has no event, so events and requests correspond 1:1.
+            Reported by the client itself (`protocols.observe_model_sends`), not inferred from
+            the model steps the round is charged: an adapter retry is a second send, a request
+            refused before it was sent (deadline preflight, an OAuth token that could not be
+            obtained, an input too large to send) is none, and a deadline that ends during a
+            retry backoff leaves only the sends already made. A client that does not report its
+            sends records no event.
             """
             nonlocal requests_sent
             requests_sent += 1
@@ -1592,7 +1591,7 @@ class Planner:
                     projected=context_recovery.projected, **shape,
                 )
 
-        tally = _CostTally(event_sink, on_request=request_sent)
+        tally = _CostTally(event_sink)
         # One extra iteration checks a salvage started after the last attempt.
         for attempt in range(1, _MAX_DECISION_ATTEMPTS + 2):
             if salvage_error is None:
@@ -1616,19 +1615,20 @@ class Planner:
                 )
                 tallied = (tally.steps, tally.tool_calls)
                 try:
-                    content, steps, calls = run_planner_conversation(
-                        self._model,
-                        self._catalog,
-                        attempt_spec,
-                        messages,
-                        executor=executor,
-                        event_sink=tally,
-                        run_id=normalized_state.run_id,
-                        error_cls=PlannerError,
-                        reproject_initial_user=reproject_initial_user,
-                        context_recovery=context_recovery,
-                        output_guard=self._output_guard,
-                    )
+                    with observe_model_sends(self._model, request_sent):
+                        content, steps, calls = run_planner_conversation(
+                            self._model,
+                            self._catalog,
+                            attempt_spec,
+                            messages,
+                            executor=executor,
+                            event_sink=tally,
+                            run_id=normalized_state.run_id,
+                            error_cls=PlannerError,
+                            reproject_initial_user=reproject_initial_user,
+                            context_recovery=context_recovery,
+                            output_guard=self._output_guard,
+                        )
                 except PlannerError as exc:
                     if isinstance(exc, PlannerRoundBudgetExhausted):
                         exc.steps += planner_steps

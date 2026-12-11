@@ -3,7 +3,8 @@
 Contract owners: `planner/round_session.py` (`PlannerRoundSession` with a client that declares
 `protocols.model_replays_transcript`, `MAX_REPLAY_GROWTH`, `MAX_REPLAY_ROUNDS`,
 `RoundTurn.shape`), its use in `Planner.decide` (`planner/planning.py`: the
-`planner_round_shape` event), `OpenAICompatClient.replays_transcript` / `replay_rounds` and
+`planner_round_shape` event, counted on `OpenAICompatClient.observe_sends`),
+`OpenAICompatClient.replays_transcript` / `replay_rounds` and
 `ModelConfig.cross_round_delta` / `cross_round_delta_rounds`. Acceptance list:
 docs/engineering/iter42-architecture-rfc.md section 3.6.
 
@@ -23,11 +24,14 @@ so none of this shows the cache share a real server reports (AGENTS.md).
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx2
+import openai
 import pytest
 import test_planner_round_session as round_session_tests
 from test_model_responses import fake_client, response, text
@@ -37,6 +41,7 @@ from test_planner_round_session import (
     GUIDED,
     INVALID,
     SYSTEM,
+    Call,
     PlainModel,
     ResumingModel,
     _finish,
@@ -50,10 +55,10 @@ from test_planner_round_session import (
     run_rounds,
 )
 
-from base_harness.config import ModelConfig
-from base_harness.deadline import DeadlineExceeded
+from base_harness.config import OPENAI_OAUTH_BASE_URL, ModelConfig
+from base_harness.deadline import Deadline, DeadlineExceeded, deadline_scope
 from base_harness.errors import ModelContextLimitError, ModelError, PlannerError
-from base_harness.model import OpenAICompatClient, ScriptedClient
+from base_harness.model import OpenAICompatClient, ScriptedClient, openai_oauth
 from base_harness.model.exchanges import ExchangeCapture, _AuditedModel
 from base_harness.planner import Planner
 from base_harness.planner.round_delta import same_json
@@ -71,6 +76,7 @@ from base_harness.protocols import (
     model_replay_rounds,
     model_replays_transcript,
     model_resumes_sessions,
+    observe_model_sends,
 )
 from base_harness.tools import ToolRegistry
 from base_harness.types import EventType, ExplorationState, Message
@@ -85,13 +91,40 @@ cli = round_session_tests.cli
 
 
 class ReplayModel(PlainModel):
-    """A scripted stateless model declaring what an opted-in `OpenAICompatClient` declares."""
+    """A scripted stateless model declaring what an opted-in `OpenAICompatClient` declares.
+
+    It reports its sends (`observe_sends`) as that client does: one per call, except a scripted
+    refusal the client raises before anything is sent (a deadline preflight, a `pre_send`
+    context-limit error). The real client's own accounting is tested on a mocked transport
+    (`test_shape_events_follow_the_http_sends_of_the_real_client`).
+    """
 
     replays_transcript = True
 
     def __init__(self, replies, rounds: int | None = None) -> None:
         super().__init__(replies)
         self.replay_rounds = rounds
+        self._on_send = None
+
+    @contextmanager
+    def observe_sends(self, on_send):
+        previous, self._on_send = self._on_send, on_send
+        try:
+            yield
+        finally:
+            self._on_send = previous
+
+    def complete(self, messages, tools, **kwargs):
+        self.calls.append(Call(list(messages), kwargs))
+        reply = next(self.replies)
+        refused = isinstance(reply, DeadlineExceeded) or (
+            isinstance(reply, ModelContextLimitError) and reply.pre_send
+        )
+        if self._on_send is not None and not refused:
+            self._on_send()
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 class Events:
@@ -495,6 +528,174 @@ def test_no_shape_event_for_clients_that_do_not_replay(snapshots, model_type):
     events = Events()
     run_rounds(Planner(model_type([go(1), go(2)]), ToolRegistry()), 2, event_sink=events)
     assert events.shapes() == []
+
+
+def test_a_replay_client_that_does_not_report_its_sends_records_no_shape_event(snapshots):
+    # No send is inferred from the model steps charged; only the client can say it sent.
+    class Silent(PlainModel):
+        replays_transcript = True
+
+    model, events = Silent([go(1), INVALID, go(2)]), Events()
+    run_rounds(Planner(model, ToolRegistry()), 2, event_sink=events)
+    assert len(model.calls) == 3 and events.shapes() == []
+
+
+# -------------------------------------------------- shape events on the real client's HTTP sends
+
+
+def _decision_body(n: int) -> dict[str, Any]:
+    return response(text(go(n).message.content)).model_dump(mode="json")
+
+
+def _server_error() -> httpx2.Response:
+    return httpx2.Response(500, json={"error": {"message": "upstream", "type": "server_error"}})
+
+
+def http_replay_client(
+    replies, config: ModelConfig | None = None, **kwargs: Any
+) -> tuple[OpenAICompatClient, list[dict[str, Any]]]:
+    """The real Responses client and SDK on a mocked HTTP transport.
+
+    `replies` are the transport's responses in order; the returned list holds the body of each
+    request that reached the transport, which is what "sent" means here.
+    """
+    pending, sent = list(replies), []
+
+    def transport(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content))
+        return pending.pop(0)
+
+    sdk = openai.OpenAI(
+        api_key="test-key",
+        base_url=(config or ModelConfig()).base_url,
+        http_client=httpx2.Client(transport=httpx2.MockTransport(transport)),
+        max_retries=0,
+    )
+    config = config or ModelConfig(model="m", cross_round_delta=True)
+    kwargs.setdefault("sleep", lambda seconds: None)
+    return OpenAICompatClient(config, client=sdk, **kwargs), sent
+
+
+def _decide_round(client, events: Events) -> Any:
+    return Planner(client, ToolRegistry()).decide(
+        _spec(), ExplorationState(run_id="run-1"), event_sink=events
+    )
+
+
+def _request_texts(sent: list[dict[str, Any]]) -> list[int]:
+    return [sum(len(item["content"]) for item in body["input"]) for body in sent]
+
+
+def test_shape_events_follow_the_http_sends_of_the_real_client(snapshots):
+    # A transient 5xx is retried by the adapter inside one model step: two HTTP sends, two
+    # events (at db5a640: one, the step charged). Each event describes the request it precedes.
+    client, sent = http_replay_client(
+        [_server_error(), httpx2.Response(200, json=_decision_body(1))]
+    )
+    events = Events()
+    decision = _decide_round(client, events)
+    assert [intent.id for intent in decision.intents] == ["i1"]
+    assert len(sent) == 2 and sent[0] == sent[1]
+    shapes = events.shapes()
+    assert [(s["round_index"], s["request"], s["mode"]) for s in shapes] == [
+        (1, 1, SHAPE_SNAPSHOT), (1, 2, SHAPE_SNAPSHOT)]
+    assert [s["total_chars"] for s in shapes] == _request_texts(sent)
+
+
+def test_a_deadline_ending_in_the_retry_backoff_keeps_the_event_of_the_send_made(snapshots):
+    # The first send fails with a 5xx; the backoff (60 s) is longer than the 30 s left, so the
+    # adapter raises DeadlineExceeded without a second send: one send, one event (at db5a640:
+    # none, as a deadline is not charged a model step).
+    now = [1000.0]
+    deadline = Deadline.after(30.0, clock=lambda: now[0], label="planner")
+    config = ModelConfig(model="m", cross_round_delta=True, retry_backoff_base_s=60.0)
+    slept: list[float] = []
+    client, sent = http_replay_client(
+        [_server_error(), httpx2.Response(200, json=_decision_body(1))], config,
+        sleep=slept.append,
+    )
+    events = Events()
+    with deadline_scope(deadline), pytest.raises(DeadlineExceeded, match="no time to retry"):
+        _decide_round(client, events)
+    assert len(sent) == 1 and slept == []
+    (shape,) = events.shapes()
+    assert (shape["request"], shape["mode"], shape["total_chars"]) == (
+        1, SHAPE_SNAPSHOT, _request_texts(sent)[0])
+
+
+def _oauth_config() -> ModelConfig:
+    return ModelConfig(
+        model="m", base_url=OPENAI_OAUTH_BASE_URL, auth_mode="openai_oauth",
+        api_format="openai_responses", max_output_tokens=None, cross_round_delta=True,
+    )
+
+
+def _sse_completed(n: int) -> httpx2.Response:
+    events = [
+        {"type": "response.created", "sequence_number": 0,
+         "response": {**_decision_body(n), "output": []}},
+        {"type": "response.completed", "sequence_number": 1, "response": _decision_body(n)},
+    ]
+    body = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+    return httpx2.Response(200, content=body.encode(),
+                           headers={"content-type": "text/event-stream"})
+
+
+@pytest.mark.parametrize(
+    ("tokens", "sends"),
+    [(["token-1", openai_oauth.OAuthError("signed out")], 0),
+     (["token-1", openai_oauth.OAuthError("refresh pending", retryable=True), "token-2"], 1)],
+    ids=["token never obtained", "token obtained on the retry"],
+)
+def test_an_oauth_token_that_cannot_be_obtained_sends_nothing_and_records_no_event(
+    snapshots, tokens, sends,
+):
+    # The token is asked for before each send (the first value is the constructor's check).
+    # A failed token preflight sends nothing: no event (at db5a640: one, the step charged).
+    # Paired: once the token is obtained the request is sent and has its event.
+    pending = list(tokens)
+
+    def access_token() -> str:
+        value = pending.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    client, sent = http_replay_client(
+        [_sse_completed(1)], _oauth_config(), access_token=access_token
+    )
+    events = Events()
+    if sends:
+        _decide_round(client, events)
+    else:
+        with pytest.raises(PlannerError, match="signed out"):
+            _decide_round(client, events)
+    assert pending == [] and len(sent) == sends
+    assert [s["request"] for s in events.shapes()] == list(range(1, sends + 1))
+    assert [s["total_chars"] for s in events.shapes()] == _request_texts(sent)
+
+
+def test_send_observation_is_scoped_to_one_client_and_forwarded_by_the_capture_wrapper(
+    tmp_path,
+):
+    seen: list[str] = []
+    observed, sent = http_replay_client(
+        [httpx2.Response(200, json=_decision_body(n)) for n in (1, 2)]
+    )
+    other, other_sent = http_replay_client([httpx2.Response(200, json=_decision_body(1))])
+    audited = ExchangeCapture.bind(observed, ExchangeCapture(tmp_path / "run"))
+    assert isinstance(audited, _AuditedModel)
+    with observe_model_sends(audited, lambda: seen.append("send")):
+        other.complete([Message("user", "another client")], [])
+        assert seen == [] and len(other_sent) == 1
+        observed.complete([Message("user", "the observed client")], [])
+    assert seen == ["send"] and len(sent) == 1
+    observed.complete([Message("user", "after the context")], [])  # not reported
+    assert seen == ["send"] and len(sent) == 2
+    # A client that cannot report its sends gets a context that never calls back.
+    with observe_model_sends(object(), lambda: seen.append("never")):
+        pass
+    assert seen == ["send"]
 
 
 # ------------------------------------------------------------------ host briefs after the state

@@ -21,8 +21,10 @@ Two additional shapes can be selected with --variants:
 The measured V5 and V6 requests stand for the replayed planner conversation, so their input
 items are written as the production client writes them (`ResponsesAdapter.payload`): every
 message item carries `"type": "message"`, which strict servers such as vLLM require on a
-multi-turn input (BUG-13). V_POS and V0..V4, and the V5 churn requests (V0 wire shape), keep the
-untyped items their recorded measurements were taken with.
+multi-turn input (BUG-13). The V5 churn requests are sent between them to the same server, so
+they are typed too (shape V5_CHURN: V0 content, typed items); a strict server would otherwise
+reject them and the V5 pair would not be interleaved. V_POS and V0..V4 keep the untyped items
+their recorded measurements were taken with.
 
 Every request text is synthetic and deterministic apart from a per-variant salt placed at the
 very start of the system prompt, so no variant (and no earlier probe run) can warm another
@@ -90,8 +92,10 @@ POSITIVE_CONTROL = "V_POS"
 DEFAULT_VARIANTS = (POSITIVE_CONTROL, "V0", "V1", "V2", "V3", "V4")
 VARIANTS = (*DEFAULT_VARIANTS, "V5", "V6")
 TRANSCRIPT_REPLY = "OK"
-# Variants whose message items carry the production wire type (see the module docstring).
-TYPED_VARIANTS = frozenset({"V5", "V6"})
+# The unmeasured filler requests V5 sends between its measured pair: V0 content, typed items.
+CHURN_SHAPE = "V5_CHURN"
+# Shapes whose message items carry the production wire type (see the module docstring).
+TYPED_VARIANTS = frozenset({"V5", "V6", CHURN_SHAPE})
 DEFAULT_CHURN_REQUESTS = 4
 V4_SHAPES = ("parts", "items")
 
@@ -180,7 +184,7 @@ def user_segments(variant: str, texts: ProbeTexts, request: int) -> list[str]:
     if variant == POSITIVE_CONTROL:
         return [texts.prefix + texts.tail1]  # req2 repeats req1 byte for byte
     tail = texts.tail1 if request == 1 else texts.tail2
-    if variant in {"V0", "V3", "V5"}:
+    if variant in {"V0", "V3", "V5", CHURN_SHAPE}:
         return [texts.prefix + tail]
     if variant == "V6":
         return [texts.prefix] if request == 1 else [texts.prefix, texts.tail2]
@@ -553,7 +557,7 @@ def post_response(
 def request_sequence(
     variant: str, texts: ProbeTexts, churn_requests: int, churn_chars: int
 ) -> Iterator[tuple[str, ProbeTexts, int]]:
-    """Yield measured requests and, for V5, intervening V0-shaped filler requests."""
+    """Yield measured requests and, for V5, intervening typed filler requests (CHURN_SHAPE)."""
     yield variant, texts, 1
     if variant == "V5":
         for index in range(churn_requests):
@@ -563,7 +567,7 @@ def request_sequence(
                 prefix=synthetic_text("churn", churn_chars, seed=index),
                 tail1="", tail2="", growth="",
             )
-            yield "V0", churn, 1
+            yield CHURN_SHAPE, churn, 1
     yield variant, texts, 2
 
 

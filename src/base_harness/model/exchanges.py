@@ -9,8 +9,8 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Iterable, Sequence
-from contextlib import closing, suppress
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager, closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +29,7 @@ from base_harness.protocols import (
     model_replays_transcript,
     model_resumes_sessions,
     model_supports_tool_choice_none,
+    observe_model_sends,
     release_model_sessions,
 )
 from base_harness.types import Message, ModelResponse, to_jsonable
@@ -718,6 +719,9 @@ class _AuditedModel:
 
     def release_sessions(self, prompt_cache_key: str) -> None:
         release_model_sessions(self._model, prompt_cache_key)
+
+    def observe_sends(self, on_send: Callable[[], None]) -> AbstractContextManager[object]:
+        return observe_model_sends(self._model, on_send)
 
     def estimate_payload_bytes(
         self,

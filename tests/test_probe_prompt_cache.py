@@ -773,8 +773,11 @@ def test_interleaved_and_transcript_probes_use_only_the_measured_pair(tmp_path):
         *initial, {"type": "message", "role": "assistant", "content": "OK"},
         {"type": "message", "role": "user", "content": v6.tail2},
     ]
-    # The churn requests keep the V0 wire shape (untyped), as the docstring says.
-    assert all("type" not in item for churn in (churn1, churn2) for item in churn)
+    # The churn requests are V0 content with typed items, so a strict server accepts them too.
+    for churn in (churn1, churn2):
+        assert [(item["type"], item["role"]) for item in churn] == [
+            ("message", "system"), ("message", "user")]
+        assert isinstance(churn[1]["content"], str)  # one string, as V0 sends it
     results = json.loads(out)["results"]
     assert [(r["variant"], r["req1_cached"], r["req2_cached"], r["verdict"]) for r in results] == [
         ("V5", 0, 9984, "PREFIX_HIT"), ("V6", 0, 4096, "SYSTEM_ONLY")

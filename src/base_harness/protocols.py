@@ -10,6 +10,7 @@ import inspect
 import re
 import ssl
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.intent_context import (
@@ -151,6 +152,20 @@ def model_replay_rounds(model: Any) -> int | None:
     """
     rounds = getattr(model, "replay_rounds", None)
     return rounds if type(rounds) is int and rounds >= 1 else None
+
+
+def observe_model_sends(
+    model: Any, on_send: Callable[[], None]
+) -> AbstractContextManager[object]:
+    """A context in which `model` calls `on_send` once per request it actually sends.
+
+    A client that can tell declares `observe_sends(on_send)` returning such a context (the
+    OpenAI Responses client: once per HTTP send, retries included, nothing for a request
+    refused before it was sent). A wrapper forwards the wrapped client's. A client that
+    cannot tell gets a context in which `on_send` is never called: no send is inferred.
+    """
+    observe = getattr(model, "observe_sends", None)
+    return observe(on_send) if callable(observe) else nullcontext()
 
 
 def model_holds_session(model: Any, prompt_cache_key: str) -> bool:

@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-12 00:15 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:28 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -618,8 +618,10 @@ as before, with no `prompt_cache_key`.
   is kept); at most `cross_round_delta_rounds` (default 4) rounds per snapshot; a snapshot
   again when the conversation would exceed 2× the round's snapshot (`MAX_REPLAY_GROWTH`); and
   one `guard` event `kind=planner_round_shape` (`request`, `projected`, `mode`
-  `snapshot`|`delta`, `delta_rounds`, `prefix_chars`, `total_chars`) per request sent,
-  including rounds without a run ID. A request refused before sending has no event. See
+  `snapshot`|`delta`, `delta_rounds`, `prefix_chars`, `total_chars`) per HTTP send the
+  client reports (`OpenAICompatClient.observe_sends`), adapter retries included, also in
+  rounds without a run ID. A request refused before sending (deadline preflight, an OAuth
+  token not obtained, a deadline ending in the retry backoff) has no event. See
   `docs/engineering/iter42-planner-replay.md`.
 - **Not verified.** The synthetic CLI and scripted models only
   (`tests/test_planner_round_session.py`, `tests/test_planner_round_delta.py`). The cache hit
