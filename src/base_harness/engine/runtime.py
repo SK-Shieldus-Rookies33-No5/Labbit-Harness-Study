@@ -125,6 +125,15 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
+from base_harness.retry_requests import (
+    RetryLedger,
+    assessed_verdicts,
+    build_retry_ledger,
+    retry_projection,
+    retry_skip_detail,
+    unchanged_retries,
+    without_rejected_retries,
+)
 from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
@@ -848,6 +857,7 @@ class ExplorationEngine:
         permission_round_handled = False
         xss_replans = 0
         unavailable_xss_decisions = 0
+        refused_retry_decisions = 0
         # The run catalog the planner validated against; the engine rechecks declared XSS
         # chains (including delayed_fire, which stamps no tools) against the same names.
         planner_catalog = getattr(self._planner, "catalog", None)
@@ -1586,6 +1596,70 @@ class ExplorationEngine:
                         round_index=round_index, intent_id=item.id, reason="input_unavailable",
                     )
 
+            round_retries: RetryLedger | None = None
+            if lineage_mode or any(item.retry_of is not None for item in decision.intents):
+                # ENH-01: the retry caps are enforced here for every planner, whatever its own
+                # validation did, against the same assessed outcomes and disclosure projection
+                # the planner was shown. A refused retry is skipped; nothing else changes.
+                round_input = admission.round_input if admission is not None else None
+                round_retries = build_retry_ledger(
+                    acc.decisions, acc.summaries,
+                    max_per_reason=constraints.max_retries_per_reason,
+                    max_per_target=constraints.max_retries_per_target,
+                    assessed=assessed_verdicts(round_input), incomplete=acc.incomplete_work,
+                )
+            refused_retries: tuple[tuple[str, Any], ...] = ()
+            if round_retries is not None and (
+                round_retries.entries
+                or any(item.retry_of is not None for item in decision.intents)
+            ):
+                retry_filter = without_rejected_retries(
+                    decision, round_retries,
+                    projection=(
+                        retry_projection(round_retries, admission.round_input)
+                        if admission is not None else None
+                    ),
+                    refuse_repeats=lineage_mode,
+                )
+                decision, refused_retries = retry_filter.decision, retry_filter.refused
+                if refused_retries and admission is not None:
+                    # BLOCK 4: the admission tracks requests by their ORIGINAL index; keep its
+                    # map in step with the renumbered decision, and record the removal so the
+                    # grant fence and G2 see the refused owners as gone.
+                    admission.current_requests = tuple(
+                        admission.current_requests[position]
+                        for position in retry_filter.kept_requests
+                    )
+                    admission.note_removed(
+                        (intent_id for intent_id, _ in refused_retries), "retry_of",
+                    )
+                for intent_id, code in refused_retries:
+                    acc.note_skipped(intent_id, round_index, "input_unavailable")
+                    acc.add_incomplete(
+                        intent_id, round_index, "input_unavailable", retry_skip_detail(code),
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=intent_id,
+                        reason="input_unavailable",
+                    )
+                if refused_retries and not decision.intents:
+                    # Only refused retries were proposed. Like an unavailable XSS chain, one
+                    # such round is planner feedback; a second in a row ends the run as an
+                    # incomplete planner completion instead of a planner error.
+                    refused_retry_decisions += 1
+                    acc.record_decision(decision)
+                    notify_state()
+                    if refused_retry_decisions >= 2:
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        planner_terminal_outcome = "incomplete"
+                        break
+                    continue
+            # A post-fit refusal (below) of every fitted intent continues this streak.
+            refused_retry_streak = refused_retry_decisions
+            refused_retry_decisions = 0
+
             review_stopped = False
             gate_already_handled = False
             by_intent = {item.id: item for item in decision.intents}
@@ -1792,6 +1866,85 @@ class ExplorationEngine:
                 remaining_steps=post_rem_steps,
                 remaining_tool_calls=post_rem_tools,
             )
+            clamped_retries = (
+                unchanged_retries(fit.kept, round_retries) if round_retries is not None else ()
+            )
+            if clamped_retries:
+                # BLOCK 3: the fit may clamp a retry's larger budget back to its source's. A
+                # retry that, as the worker would receive it, changes nothing is refused like
+                # one the planner proposed unchanged; its slot spends nothing.
+                gone_retries = {intent_id for intent_id, _ in clamped_retries}
+                retry_fenced: dict[str, list[list[int]]] = {}
+                if admission is not None:
+                    admission.note_removed(gone_retries, "retry_of")
+                    # What the fit dropped is removed first, so a grant a refused retry shares
+                    # only with a budget-dropped intent is withdrawn too (re-review edge 5).
+                    admission.note_removed((item.id for item in fit.dropped), "budget")
+                    # Re-review edge case 5: the permission gate already granted these
+                    # intents' requests; withdraw every grant only they and dropped intents
+                    # owned.
+                    try:
+                        withdrawn = admission.fence_grants_of(self._grant_fence, gone_retries)
+                    except LineageContractError as exc:
+                        lineage_failed(exc)
+                        break
+                    for index, withdrawal in withdrawn:
+                        for owner in admission.owners.get(index, ()):
+                            if owner in gone_retries:
+                                retry_fenced.setdefault(owner, []).append([
+                                    admission.fence_positions[index],
+                                    withdrawal.withdrawn_calls, withdrawal.used_calls,
+                                ])
+                for intent_id, code in clamped_retries:
+                    acc.note_skipped(intent_id, round_index, "input_unavailable")
+                    acc.add_incomplete(
+                        intent_id, round_index, "input_unavailable", retry_skip_detail(code),
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=intent_id,
+                        reason="input_unavailable",
+                        **(
+                            {"permission_fenced": retry_fenced[intent_id]}
+                            if intent_id in retry_fenced else {}
+                        ),
+                    )
+                emptied_by_retries = bool(fit.kept) and all(
+                    item.id in gone_retries for item in fit.kept
+                )
+                fit = replace(
+                    fit,
+                    kept=tuple(item for item in fit.kept if item.id not in gone_retries),
+                    clamped=tuple(c for c in fit.clamped if c.intent_id not in gone_retries),
+                )
+                decision = replace(
+                    decision,
+                    intents=tuple(item for item in decision.intents
+                                  if item.id not in gone_retries),
+                )
+                if emptied_by_retries:
+                    # Mythos F5: what the fit dropped is still recorded as dropped for budget,
+                    # as on the main path below.
+                    if admission is not None:
+                        admission.note_removed((item.id for item in fit.dropped), "budget")
+                    for dropped in fit.dropped:
+                        acc.note_skipped(dropped.id, round_index, "budget")
+                        acc.add_incomplete(
+                            dropped.id, round_index, "budget", "dropped to fit budget",
+                        )
+                        emit(
+                            EngineEventType.INTENT_SKIPPED,
+                            round_index=round_index, intent_id=dropped.id, reason="budget",
+                        )
+                    refused_retry_decisions = refused_retry_streak + 1
+                    acc.record_decision(replace(decision, intents=()))
+                    notify_state()
+                    if refused_retry_decisions >= 2:
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        planner_terminal_outcome = "incomplete"
+                        break
+                    continue
             g2_emptied = False
             if admission is not None:
                 # G2 (section 5.5): after the fit, before xss_workflow_issue and `effective`,
@@ -3166,6 +3319,7 @@ class ExplorationEngine:
                     {"prior_intent_refs": list(item.prior_intent_refs)}
                     if item.prior_intent_refs else {}
                 ),
+                **({"retry_of": item.retry_of} if item.retry_of is not None else {}),
             )
 
         abort_remaining = Event()

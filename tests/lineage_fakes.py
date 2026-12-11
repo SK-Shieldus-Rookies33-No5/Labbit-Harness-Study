@@ -844,7 +844,8 @@ class FakePayloadBuilder:
     static `*_guidance` keys before the segment, as production does. Everything else Iteration 2
     added to `LineagePayloadBuilder` is production-only and deliberately not modelled: the
     `prior_decisions` intent-ID scrub, the decide-payload `findings` fold (with
-    `findings_folded` and the Iteration 3 owner stamp) and the `prior_decisions` summary fold.
+    `findings_folded` and the Iteration 3 owner stamp), the `prior_decisions` summary fold and
+    the ENH-01 `retry_requests` projection (the argument is accepted and ignored).
     A test that needs those bytes must use the production builder.
     """
 
@@ -868,7 +869,8 @@ class FakePayloadBuilder:
         return ref.splice_payload(legacy_payload, seg, hoist=True)
 
     def decide_payload(self, legacy_payload, round_input, handoff, *, expected_run_id,
-                       round_index, expected_policy_id, open_required_work):
+                       round_index, expected_policy_id, open_required_work,
+                       retry_requests=None):
         return self._build(
             legacy_payload, round_input, handoff, decide=True, expected_run_id=expected_run_id,
             round_index=round_index, expected_policy_id=expected_policy_id,
@@ -876,7 +878,8 @@ class FakePayloadBuilder:
         )
 
     def finalize_payload(self, legacy_payload, round_input, handoff, *, expected_run_id,
-                         round_index, expected_policy_id, open_required_work):
+                         round_index, expected_policy_id, open_required_work,
+                         retry_requests=None):
         return self._build(
             legacy_payload, round_input, handoff, decide=False, expected_run_id=expected_run_id,
             round_index=round_index, expected_policy_id=expected_policy_id,

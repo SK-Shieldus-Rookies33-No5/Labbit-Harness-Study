@@ -29,6 +29,7 @@ from base_harness.redaction import (
     sanitize_output,
     sanitize_output_text,
 )
+from base_harness.retry_requests import PRIVATE_RETRY_FIELDS
 from base_harness.types import (
     CSV_COLUMNS,
     CitedObservation,
@@ -428,6 +429,9 @@ def _sanitized_vulnerability_payload(vuln: VulnerabilityRecord) -> dict[str, Any
     for key in ("confirmed_impact", "potential_impact"):
         if not finding[key]:
             finding.pop(key)
+    # A worker's retry request is planner input, not a public finding field (ENH-01, BLOCK 5).
+    for key in PRIVATE_RETRY_FIELDS:
+        finding.pop(key, None)
     payload: dict[str, Any] = {
         "vulnerability_id": vuln.vulnerability_id,
         "run_id": vuln.run_id,

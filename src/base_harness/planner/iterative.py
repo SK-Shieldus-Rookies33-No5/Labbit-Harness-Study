@@ -73,6 +73,14 @@ from base_harness.protocols import (
     model_supports_tool_choice_none,
 )
 from base_harness.redaction import fence_untrusted
+from base_harness.retry_requests import (
+    RETRY_REJECTION_HINTS,
+    RetryLedger,
+    assessed_verdicts,
+    build_retry_ledger,
+    check_retries,
+    retry_projection,
+)
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
     BROWSER_E2E_PERMISSION_TOOLS,
@@ -344,7 +352,7 @@ def _schema_error_message(error: Any) -> str:
 
 # Intent-lineage mode (RFC v6 section 5.4 a): a schema error at one of these paths can carry a
 # model-supplied ID in `error.message`; it is reported by path and validator keyword only.
-_LINEAGE_ID_KEYS = ("id", "depends_on", "prior_intent_refs")
+_LINEAGE_ID_KEYS = ("id", "depends_on", "prior_intent_refs", "retry_of")
 _LINEAGE_SCHEMA_KEYWORDS = {
     "type": "type",
     "pattern": "pattern",
@@ -629,6 +637,28 @@ def lineage_mode(context_mode: str) -> bool:
     return context_mode == CONTEXT_MODE_INTENT_LINEAGE
 
 
+def retry_ledger(
+    spec: ObjectiveSpec, state: ExplorationState, round_input: LineageRoundInput | None = None,
+) -> RetryLedger:
+    """The run's worker retry requests under the spec's caps (ENH-01), settled by the round's
+    assessed outcomes when the run has an assurance policy (the engine builds the same)."""
+    return build_retry_ledger(
+        state.decisions, state.summaries,
+        max_per_reason=spec.constraints.max_retries_per_reason,
+        max_per_target=spec.constraints.max_retries_per_target,
+        assessed=assessed_verdicts(round_input), incomplete=state.incomplete_work,
+    )
+
+
+def _retry_payload_argument(
+    spec: ObjectiveSpec, state: ExplorationState, round_input: LineageRoundInput,
+) -> dict[str, Any]:
+    """The optional `retry_requests` argument of a payload builder call: passed only once a
+    worker has asked for a retry, so a run without one builds the same payload as before."""
+    ledger = retry_ledger(spec, state, round_input)
+    return {"retry_requests": ledger} if ledger.entries else {}
+
+
 def _ledger_pins(spec: ObjectiveSpec, state: ExplorationState) -> frozenset[str]:
     """Intent IDs whose ledger card keeps its detail whatever its age (Iteration 29): the intents
     of every open `required_work` entry, and per account the latest intent that logged in (the
@@ -724,9 +754,9 @@ def decision_schema(
     is advertised in `remaining_budgets.max_intents_this_round` and enforced by the
     engine's intent fitting (`types.fit_intents_to_budget`).
 
-    `context_mode="intent_lineage"` adds `prior_intent_refs` to the intent item and applies
-    `card_overrides` (slice B's `lineage_profile_card_overrides()` when None) to the matching
-    `x-available_profiles` cards. Legacy mode ignores `card_overrides` and is unchanged.
+    `context_mode="intent_lineage"` adds `prior_intent_refs` and `retry_of` to the intent item and
+    applies `card_overrides` (slice B's `lineage_profile_card_overrides()` when None) to the
+    matching `x-available_profiles` cards. Legacy mode ignores `card_overrides` and is unchanged.
     """
     del max_intents
     profile_snapshot = snapshot or load_snapshot()
@@ -743,7 +773,9 @@ def decision_schema(
                 "maxItems": MAX_PRIOR_INTENT_REFS,
                 "uniqueItems": True,
                 "items": {"type": "string", "pattern": _ID_PATTERN},
-            }
+            },
+            # ENH-01: the source_intent_id of one lineage_unresolved.retry_requests row.
+            "retry_of": {"type": "string", "pattern": _ID_PATTERN},
         }
         if lineage
         else {}
@@ -1594,6 +1626,7 @@ def build_decision_messages(
             expected_run_id=state.run_id, round_index=round_index,
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
+            **_retry_payload_argument(spec, state, lineage.round_input),
         )
         if "sqli_input_queue" in user_payload:
             # Only intent IDs the transformed payload still shows may be cited (P-1d).
@@ -1675,9 +1708,13 @@ _LEDGER_VERIFICATION_FIELDS = (
 
 
 def _planner_findings(findings: Any) -> Any:
-    """Findings as the planner reads them: without the verifier's ledger marker."""
+    """Findings as the planner reads them: without the verifier's ledger marker, and without a
+    worker's private `retry_hint`. A hint reaches the planner only through the disclosure
+    projection of `lineage_unresolved.retry_requests` (ENH-01, BLOCK 5)."""
     data = to_jsonable(findings)
     for finding in data:
+        if isinstance(finding, dict):
+            finding.pop("retry_hint", None)
         collection = finding.get("collection") if isinstance(finding, dict) else None
         if isinstance(collection, dict) and "chain_evaluation" in collection:
             remaining = {k: v for k, v in collection.items() if k != "chain_evaluation"}
@@ -2008,6 +2045,7 @@ def build_finalize_messages(
             expected_run_id=state.run_id, round_index=finalize_round,
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
+            **_retry_payload_argument(spec, state, lineage.round_input),
         )
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -3218,6 +3256,7 @@ def validate_decision_payload(
             discovery_ids=tuple(item.get("discovery_ids", ())),
             xss_chain=item.get("xss_chain", ""),
             prior_intent_refs=tuple(item.get("prior_intent_refs", ())),
+            retry_of=item.get("retry_of"),
         )
         for item in raw_intents
     )
@@ -3266,6 +3305,32 @@ def validate_decision_payload(
     )
     if len({item.id for item in intents}) != len(intents):
         errors.append("duplicate intent IDs in decision")
+    ledger = (
+        retry_ledger(spec, state, round_input)
+        if round_input is not None or any(item.retry_of is not None for item in intents)
+        else None
+    )
+    if ledger is not None and (ledger.entries or any(item.retry_of for item in intents)):
+        # ENH-01: a retry names an open request the round discloses, stays within the caps and
+        # changes what the request's reason names. Checked on the floored budgets the worker
+        # would receive; the engine checks again after its budget fit. In lineage mode an
+        # intent without retry_of may not repeat the work identity of an open or spent request
+        # (BLOCK 1). The schema admits retry_of in lineage mode only; texts name positions and
+        # codes.
+        # The projection hides excluded, tombstoned and private intents, so an excluded
+        # retry_of is refused as unknown there (Mythos F6: no separate branch).
+        refused = dict(check_retries(
+            intents, ledger,
+            projection=retry_projection(ledger, round_input) if round_input is not None else None,
+            refuse_repeats=round_input is not None,
+        ))
+        for position in range(len(intents)):
+            code = refused.get(position)
+            if code is not None:
+                errors.append(
+                    f"retry_of rejected for intents[{_intent_position(position)}]: "
+                    f"{code.value}. {RETRY_REJECTION_HINTS[code]}"
+                )
 
     bola_by_id = {candidate.candidate_id: candidate for candidate in state.bola_candidates}
     bola_intents = [item for item in intents if item.bola_candidate_id in bola_by_id]
@@ -3589,7 +3654,9 @@ def decision_to_json(decision: PlannerDecision) -> str:
                     for key, value in asdict(item).items()
                     if key != "tools"
                     and not (
-                        key in ("xss_chain", "bola_candidate_id", "prior_intent_refs")
+                        key in (
+                            "xss_chain", "bola_candidate_id", "prior_intent_refs", "retry_of",
+                        )
                         and not value
                     )
                 }

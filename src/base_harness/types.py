@@ -186,6 +186,23 @@ class Finding:
     potential_impact: str = ""  # 추가 피해 가능성 (확인된 노출과 구분)
 
 
+@dataclass(frozen=True, slots=True)
+class RetryRequestFinding(Finding):
+    """A REVIEW finding whose worker asks for the same check to run again (ENH-01).
+
+    The worker says a changed precondition would finish the check; `base_harness.retry_requests`
+    owns the rules. It is a separate type so that `Finding` keeps its field set: verifier tools
+    and the loop compare `dataclasses.asdict(finding)` with stored bytes, so a new field on
+    `Finding` itself would change every finding's serialized form. Only `report_finding` and
+    `report_review` build this type, and only when a retry is requested. The public report-v2
+    finding never carries these fields (`report/json_reporter.PUBLIC_FINDING_FIELDS`).
+    """
+
+    retry_requested: bool = False
+    retry_reason: str | None = dc_field(default=None, metadata={"omit_default": True})
+    retry_hint: dict[str, Any] | None = dc_field(default=None, metadata={"omit_default": True})
+
+
 # --------------------------------------------------------------------------- 도구
 
 
@@ -970,6 +987,8 @@ class ScopeSpec:
 CONTEXT_MODE_LEGACY = "legacy"
 CONTEXT_MODE_INTENT_LINEAGE = "intent_lineage"
 CONTEXT_MODES: tuple[str, ...] = (CONTEXT_MODE_LEGACY, CONTEXT_MODE_INTENT_LINEAGE)
+# Upper bound of RunConstraints.max_retries_per_reason / max_retries_per_target.
+MAX_RETRY_CAP = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -1033,6 +1052,11 @@ class RunConstraints:
     max_consecutive_planner_errors: int = dc_field(default=0, metadata={"omit_default": True})
     # Opt-in planner context mode; omitted from serialized constraints at its default.
     context_mode: str = dc_field(default=CONTEXT_MODE_LEGACY, metadata={"omit_default": True})
+    # Hard caps of the worker retry queue (ENH-01, base_harness.retry_requests), counted per
+    # logical (target, check): retries answering one retry_reason, and retries over all
+    # reasons. 0 refuses every retry. Omitted from serialized constraints at their defaults.
+    max_retries_per_reason: int = dc_field(default=1, metadata={"omit_default": True})
+    max_retries_per_target: int = dc_field(default=3, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         if type(self.context_mode) is not str or self.context_mode not in CONTEXT_MODES:
@@ -1090,6 +1114,10 @@ class RunConstraints:
             or not 0 <= self.max_consecutive_planner_errors <= 10
         ):
             raise ValueError("max_consecutive_planner_errors must be an integer in 0..10")
+        for key in ("max_retries_per_reason", "max_retries_per_target"):
+            value = getattr(self, key)
+            if type(value) is not int or not 0 <= value <= MAX_RETRY_CAP:
+                raise ValueError(f"{key} must be an integer in 0..{MAX_RETRY_CAP}")
         raw_tools = self.planner_tools
         if not isinstance(raw_tools, (tuple, list)) or any(
             not isinstance(name, str) or not name.strip() for name in raw_tools
@@ -1344,6 +1372,10 @@ class IntentTask:
     # Planner-declared, host-validated references to intents of earlier rounds (intent-lineage
     # mode only); omitted from serialized output at its default.
     prior_intent_refs: tuple[str, ...] = dc_field(default=(), metadata={"omit_default": True})
+    # The earlier intent whose retry request this intent answers (ENH-01): the same target and
+    # check again under a changed precondition. The intent ID itself is always new. Host
+    # validated (base_harness.retry_requests); omitted from serialized output at its default.
+    retry_of: str | None = dc_field(default=None, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         # A frozen task must not change through a caller-owned list. Mutable sequences are

@@ -40,6 +40,7 @@ SHARED = {
     "check_families",
     "verdict_tiers",
     "intent_context",
+    "retry_requests",
 }
 MODULES = [
     "model",
