@@ -3,19 +3,30 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import hashlib
 import hmac
 import html
 import io
+import itertools
 import json
 import re
 import secrets
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import suppress
+from email.header import decode_header, make_header
 from html.parser import HTMLParser
 from pathlib import PureWindowsPath
 from typing import Any
-from urllib.parse import parse_qsl, quote, quote_plus, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import (
+    parse_qsl,
+    quote,
+    quote_plus,
+    unquote,
+    unquote_plus,
+    urlsplit,
+    urlunsplit,
+)
 
 from base_harness.types import (
     AUTH_SCHEME_TOKEN_RE,
@@ -531,7 +542,8 @@ def _harvest_secrets(record: Mapping[str, Any]) -> list[str]:
                 add_secret(value)
         body = section.get("body")
         if isinstance(body, Mapping) and isinstance(body.get("text"), str):
-            _collect_body_secrets(body["text"], add_secret)
+            content_types = _header_values(section.get("headers"), "content-type")
+            _collect_body_secrets(body["text"], add_secret, content_types)
 
     req = record.get("request")
     if isinstance(req, Mapping):
@@ -551,7 +563,10 @@ def _harvest_secrets(record: Mapping[str, Any]) -> list[str]:
     return sorted(dict.fromkeys(found), key=len, reverse=True)
 
 
-def _collect_body_secrets(text: str, add_secret: Callable[[Any], None]) -> None:
+def _collect_body_secrets(
+    text: str, add_secret: Callable[[Any], None], content_types: Sequence[str] = (),
+    *, _depth: int = 0,
+) -> None:
     stripped = text.strip()
     if stripped.startswith(("{", "[")):
         try:
@@ -561,6 +576,8 @@ def _collect_body_secrets(text: str, add_secret: Callable[[Any], None]) -> None:
         if doc is not None:
             _collect_json_secrets(doc, add_secret)
             return
+    if _collect_multipart_secrets(text, add_secret, content_types, _depth):
+        return
     _sensitive_html_values(text, add_secret)
     if "=" in text and "\n" not in text and "<" not in text:
         for key, value in parse_qsl(text, keep_blank_values=True):
@@ -580,6 +597,286 @@ def _collect_json_secrets(value: Any, add_secret: Callable[[Any], None]) -> None
             _collect_json_secrets(item, add_secret)
 
 
+# multipart/form-data (Iter41 Astra 6.2 BLOCK). The strict reader in
+# `tools.builtin.common.multipart_form` returns None for any form it cannot replay exactly,
+# which is right for a probe write and wrong for redaction: a form it refuses (a file part, an
+# LF-framed or truncated body, a second Content-Type) is still published. Redaction reads
+# leniently and masks more where the form is unclear:
+#   - framed: every boundary the Content-Type headers declare (quoted or not, in any case and
+#     position) and every `--` line just above a part's Content-Disposition, split at CRLF or LF
+#     delimiter lines. A part with no end of headers, or the last part of a body with no closing
+#     delimiter, runs to the end of what is there;
+#   - loose: after every Content-Disposition line at a line start, whatever the boundary, the
+#     value of a sensitive field runs to the last `--` line before the next part's headers (or
+#     the end of the text), so a value cut short, a smuggled part or a boundary that does not
+#     match the declared one is still masked.
+# A field is sensitive when any reading of any `name` parameter of its part headers is
+# (`is_sensitive_name`, as for JSON keys and URL-encoded names): quoted, backslash-unescaped,
+# percent-decoded, RFC 2231 and RFC 2047, and the parameter text with its quotes stripped, so a
+# name a server reads differently from us (or a part with two names) is masked.
+# Every repeat that can meet a long run of text is possessive or bounded by a line end.
+_MULTIPART_MAX_DEPTH = 3
+_MULTIPART_MAX_BOUNDARIES = 8
+_MULTIPART_MAX_PLAIN = 1024
+_MULTIPART_MAX_HEADER_SPANS = 16
+_DISPOSITION_LINE_RE = re.compile(r"(?im)^[ \t]*+content-disposition[ \t]*+:")
+_BLANK_LINE_RE = re.compile(r"\r?\n\r?\n")
+_DASH_LINE_RE = re.compile(r"(?m)^--")
+_PART_HEADER_RE = re.compile(r"(?m)^([!#$%&'*+.^_`|~0-9A-Za-z-]++)[ \t]*+:[ \t]*+([^\r\n]*+)")
+_PART_CONTENT_TYPE_RE = re.compile(r"(?im)^content-type[ \t]*+:[ \t]*+([^\r\n]*+)")
+_NAME_PARAM_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9_.-])name\*?[ \t]*+=[ \t]*+'
+    r'(?:"((?:[^"\\\r\n]++|\\[^\r\n])*+)"?|([^;\r\n]*+))'
+)
+_LOOSE_NAME_PARAM_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])name\*?[ \t]*+=([^;\r\n]*+)")
+_FOLD_RE = re.compile(r"\r?\n[ \t]++")
+_BACKSLASH_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
+_BOUNDARY_PARAM_RE = re.compile(
+    r'(?i);[ \t]*+boundary[ \t]*+=[ \t]*+(?:"((?:[^"\\]++|\\.)*+)"?|([^;]*+))'
+)
+
+
+def _field_name_readings(raw: str) -> set[str]:
+    """Every name a server could read from one `name` parameter value."""
+    readings = {raw, _BACKSLASH_PAIR_RE.sub(r"\1", raw)}
+    for reading in list(readings):
+        readings.add(html.unescape(reading))
+        readings.add(unquote(reading))
+        readings.add(unquote(reading.split("'", 2)[-1]))  # RFC 2231: charset'language'value
+        if "=?" in reading:
+            with suppress(Exception):
+                readings.add(str(make_header(decode_header(reading))))  # RFC 2047
+    return readings
+
+
+def _multipart_field_is_sensitive(headers: str) -> bool:
+    """Whether any reading of any `name` parameter in a part's header text is sensitive."""
+    raws: list[str] = []
+    for source in dict.fromkeys((headers, _FOLD_RE.sub(" ", headers))):
+        for match in _NAME_PARAM_RE.finditer(source):
+            raws.append(match[1] if match[1] is not None else match[2].strip())
+        raws.extend(
+            match[1].strip(" \t\"'\\") for match in _LOOSE_NAME_PARAM_RE.finditer(source)
+        )
+    return any(is_sensitive_name(name) for raw in raws for name in _field_name_readings(raw))
+
+
+def _declared_boundaries(content_type: str) -> list[str]:
+    if "multipart/" not in content_type.lower():
+        return []
+    found: list[str] = []
+    for match in _BOUNDARY_PARAM_RE.finditer(content_type):
+        value = _BACKSLASH_PAIR_RE.sub(r"\1", match[1]) if match[1] is not None else match[2]
+        value = value.strip(" \t")
+        found.append(value)
+        found.append(value.split(",", 1)[0].strip(" \t"))  # a comma-joined second media type
+    return found
+
+
+def _sniffed_boundaries(text: str) -> list[str]:
+    """The `--` line nearest above each of the first part headers, without its dashes."""
+    found: list[str] = []
+    for count, match in enumerate(_DISPOSITION_LINE_RE.finditer(text)):
+        if count >= 8 * _MULTIPART_MAX_BOUNDARIES or len(found) >= _MULTIPART_MAX_BOUNDARIES:
+            break
+        lines = text[max(0, match.start() - 4096):match.start()].splitlines()
+        for line in reversed(lines[-8:]):
+            if line.startswith("--"):
+                found.append(line[2:].rstrip(" \t"))
+                break
+            if not line.strip():
+                break
+    return found
+
+
+def _trim_line_break(text: str, start: int, end: int) -> int:
+    """`end` moved before the CRLF or LF that ends text[start:end]."""
+    if end - 2 >= start and text.startswith("\r\n", end - 2):
+        return end - 2
+    if end - 1 >= start and text.startswith("\n", end - 1):
+        return end - 1
+    return end
+
+
+# (value start, value end, sensitive, the part's Content-Type)
+_Span = tuple[int, int, bool, str]
+
+
+def _framed_part_spans(text: str, start: int, end: int) -> list[_Span]:
+    if start >= end:
+        return []
+    if text.startswith("\r\n", start) or text.startswith("\n", start):
+        head_end = start
+        value_start = start + (2 if text.startswith("\r\n", start) else 1)
+    else:
+        blank = _BLANK_LINE_RE.search(text, start, end)
+        if blank is None:
+            # No end of headers: what is header and what is value cannot be told apart.
+            sensitive = _multipart_field_is_sensitive(text[start:end])
+            return [(start, end, True, "")] if sensitive else []
+        head_end, value_start = blank.start(), blank.end()
+    value_start = min(value_start, end)
+    headers = text[start:head_end]
+    spans: list[_Span] = []
+    for header in _PART_HEADER_RE.finditer(text, start, head_end):
+        if header[2] and is_sensitive_name(header[1]):
+            if len(spans) >= _MULTIPART_MAX_HEADER_SPANS:
+                spans = [(start, head_end, True, "")]  # the whole header block, in bounded memory
+                break
+            spans.append((header.start(2), header.end(2), True, ""))
+    if _multipart_field_is_sensitive(headers):
+        spans.append((value_start, end, True, ""))
+    else:
+        content_type = _PART_CONTENT_TYPE_RE.search(headers)
+        spans.append((value_start, end, False, content_type[1].strip() if content_type else ""))
+    return spans
+
+
+_Pair = tuple[re.Match[str], re.Match[str] | None]
+
+
+def _pairs(matches: Iterator[re.Match[str]]) -> Iterator[_Pair]:
+    """Each match with the one after it (None for the last), holding two at a time."""
+    current = next(matches, None)
+    while current is not None:
+        following = next(matches, None)
+        yield current, following
+        current = following
+
+
+def _framed_spans(text: str, boundary: str) -> Iterator[_Span]:
+    delimiter = re.compile(rf"(?m)^--{re.escape(boundary)}(--)?[ \t]*+(?:\r?\n|\Z)")
+    for match, following in _pairs(delimiter.finditer(text)):
+        if match[1]:
+            return  # the closing delimiter; an epilogue is read by the loose pass only
+        if following is not None:
+            end = _trim_line_break(text, match.end(), following.start())
+        else:
+            end = len(text)  # no closing delimiter: the body was cut short
+        yield from _framed_part_spans(text, match.end(), end)
+
+
+def _loose_spans(text: str) -> Iterator[_Span]:
+    for match, following in _pairs(_DISPOSITION_LINE_RE.finditer(text)):
+        start = match.start()
+        limit = following.start() if following is not None else len(text)
+        blank = _BLANK_LINE_RE.search(text, start, limit)
+        if not _multipart_field_is_sensitive(text[start:blank.start() if blank else limit]):
+            continue
+        if blank is not None:
+            value_start = blank.end()
+        else:
+            line_end = text.find("\n", start, limit)
+            if line_end < 0:
+                continue  # a part header line and nothing after it
+            value_start = line_end + 1
+        end = limit
+        for dash in _DASH_LINE_RE.finditer(text, value_start, limit):
+            end = dash.start()
+        end = _trim_line_break(text, value_start, end)
+        if end > value_start:
+            yield (value_start, end, True, "")
+
+
+def _multipart_spans(
+    text: str, content_types: Sequence[str] = (), *, plain: bool = True,
+) -> list[_Span]:
+    """Sorted, non-overlapping value spans of the form fields in `text`, if it is a form.
+
+    Sensitive spans are all kept. Other field values (`plain`) are kept, for masking as bodies
+    of their own, up to `_MULTIPART_MAX_PLAIN`: past that the whole text is still masked as
+    free text, and the memory stays bounded whatever the number of parts."""
+    declared = [b for ct in content_types for b in _declared_boundaries(ct)]
+    if len(text) >= 1 << 32 or (not declared and _DISPOSITION_LINE_RE.search(text) is None):
+        return []
+    boundaries = list(dict.fromkeys(b for b in [*declared, *_sniffed_boundaries(text)] if b))
+    sensitive: list[int] = []  # start << 32 | end: one int a span, the memory a span count needs
+    others: list[_Span] = []
+    readers = [_framed_spans(text, b) for b in boundaries[:_MULTIPART_MAX_BOUNDARIES]]
+    for span in itertools.chain(*readers, _loose_spans(text)):
+        if span[2]:
+            sensitive.append(span[0] << 32 | span[1])
+        elif plain and len(others) < _MULTIPART_MAX_PLAIN:
+            others.append(span)
+    if not sensitive and not others:
+        return []
+
+    # Sensitive spans are joined where they meet or overlap; a field value is kept for its own
+    # masking only where it overlaps no sensitive span and no value kept before it.
+    sensitive.sort()
+    masked: list[list[int]] = []
+    for packed in sensitive:
+        start, end = packed >> 32, packed & 0xFFFFFFFF
+        if masked and start <= masked[-1][1]:
+            masked[-1][1] = max(masked[-1][1], end)
+        else:
+            masked.append([start, end])
+    del sensitive
+    out: list[_Span] = [(start, end, True, "") for start, end in masked]
+    masked_starts = [start for start, _ in masked]
+    kept_end = -1
+    for start, end, _sensitive, content_type in sorted(others):
+        index = bisect.bisect_left(masked_starts, end)  # masked spans starting before `end`
+        if start < kept_end or (index and masked[index - 1][1] > start):
+            continue
+        out.append((start, end, False, content_type))
+        kept_end = end
+    return sorted(out)
+
+
+def _mask_multipart(
+    text: str, content_types: Sequence[str], secrets: Sequence[str] | None, depth: int,
+) -> str | None:
+    """`text` with every sensitive field value masked, or None when it holds no form field.
+
+    With `secrets` (a request or response body), every other field value is masked as a body
+    of its own part Content-Type, to a bounded depth; without (free text), it is kept."""
+    spans = _multipart_spans(text, content_types, plain=secrets is not None)
+    if not spans:
+        return None
+    out = io.StringIO()
+    cursor = 0
+    for start, end, sensitive, content_type in spans:
+        out.write(text[cursor:start])
+        value = text[start:end]
+        if sensitive:
+            out.write(MASK)
+        elif secrets is not None and depth < _MULTIPART_MAX_DEPTH:
+            part_headers = [{"name": "Content-Type", "value": content_type}] if content_type else []
+            out.write(_mask_body_text(value, part_headers, secrets, _depth=depth + 1))
+        else:
+            out.write(value)
+        cursor = end
+    out.write(text[cursor:])
+    return out.getvalue()
+
+
+def _collect_multipart_secrets(
+    text: str, add_secret: Callable[[Any], None], content_types: Sequence[str], depth: int,
+) -> bool:
+    spans = _multipart_spans(text, content_types)
+    for start, end, sensitive, content_type in spans:
+        value = text[start:end]
+        if sensitive:
+            add_secret(value)
+            add_secret(value.strip())
+        elif depth < _MULTIPART_MAX_DEPTH:
+            _collect_body_secrets(
+                value, add_secret, (content_type,) if content_type else (), _depth=depth + 1
+            )
+    return bool(spans)
+
+
+def _header_values(headers: Any, name: str) -> list[str]:
+    if not isinstance(headers, (list, tuple)):
+        return []
+    return [
+        str(header.get("value", ""))
+        for header in headers
+        if isinstance(header, Mapping) and str(header.get("name", "")).lower() == name
+    ]
+
+
 def _mask_set_cookie(match: re.Match[str]) -> str:
     """Mask the cookie value, keep the name and attributes, mask continuation lines as one."""
     folded = f"{match[4]}{MASK}" if match[4] else ""
@@ -590,7 +887,8 @@ def mask_text(text: str, secrets: Sequence[str] = ()) -> str:
     """Redact Bearer/Basic tokens, secret header lines, inline URLs, and harvested secrets."""
     if not text:
         return text
-    masked = _BEARER_RE.sub(rf"\1 {MASK}", text)
+    masked = _mask_multipart(text, (), None, 0) or text
+    masked = _BEARER_RE.sub(rf"\1 {MASK}", masked)
     masked = _HEADER_LINE_RE.sub(rf"\1{MASK}", masked)
     masked = _SET_COOKIE_LINE_RE.sub(_mask_set_cookie, masked)
     masked = _INLINE_URL_RE.sub(lambda match: mask_url(match.group(0)), masked)
@@ -628,7 +926,7 @@ def _mask_json_value(value: Any, secrets: Sequence[str]) -> tuple[Any, bool]:
     return value, False
 
 
-def _mask_body_text(text: str, headers: Any, secrets: Sequence[str]) -> str:
+def _mask_body_text(text: str, headers: Any, secrets: Sequence[str], *, _depth: int = 0) -> str:
     if not isinstance(text, str) or not text:
         return text
     stripped = text.strip()
@@ -643,15 +941,11 @@ def _mask_body_text(text: str, headers: Any, secrets: Sequence[str]) -> str:
                 return json.dumps(masked_doc, ensure_ascii=False)
             return mask_text(text, secrets)
 
-    content_type = ""
-    if isinstance(headers, list):
-        for header in headers:
-            if (
-                isinstance(header, Mapping)
-                and str(header.get("name", "")).lower() == "content-type"
-            ):
-                content_type = str(header.get("value", "")).lower()
-                break
+    content_types = _header_values(headers, "content-type")
+    multipart = _mask_multipart(text, content_types, secrets, _depth)
+    if multipart is not None:
+        return mask_text(multipart, secrets)
+    content_type = content_types[0].lower() if content_types else ""
     is_form = "application/x-www-form-urlencoded" in content_type or (
         not content_type
         and "=" in text
