@@ -197,6 +197,34 @@ def test_harness_passes_credential_origins_to_e2e_login_tool(monkeypatch):
     _assert_pin_origin_enforced(spec, private_key)
 
 
+def test_invalid_credential_origin_drops_the_pin_fail_closed(caplog):
+    env = {
+        "OPENAI_API_KEY": "dummy",
+        "HARNESS_ENABLE_LABBIT_E2E_LOGIN": "1",
+        # A short PIN whose operator scope is malformed (a path is not an origin).
+        "HARNESS_CREDENTIAL_PINBAD": "4821",
+        "HARNESS_CREDENTIAL_PINBAD_ORIGIN": "https://bank.example/login",
+        # Paired allowed cases: a valid origin and no origin at all.
+        "HARNESS_CREDENTIAL_PINOK": "9137",
+        "HARNESS_CREDENTIAL_PINOK_ORIGIN": "https://bank.example",
+        "HARNESS_CREDENTIAL_PINFREE": "5555",
+    }
+    config = HarnessConfig.from_env(env, provider_file="providers/openai-gpt-6-luna.json")
+    assert dict(config.credentials) == {"pinok": "9137", "pinfree": "5555"}
+    assert dict(config.credential_origins) == {
+        "pinok": "https://bank.example", "pinfree": None,
+    }
+    assert "pinbad" in caplog.text and "4821" not in caplog.text
+    # A non-UI Harness caller cannot use the dropped PIN on any host.
+    spec = Harness(config)._registry.get("e2e_encrypt_login_password")
+    assert spec is not None
+    refused = spec.handler(
+        _pin_args("https://bank.example", "key-call", "pinbad"),
+        ToolContext("run", "encrypt", frozenset({"key-call"})),
+    )
+    assert refused.is_error and refused.content == "Unknown credential ID"
+
+
 def test_default_tools_register_e2e_only_with_flag_and_credentials():
     store = TransactionStore()
     assert "e2e_encrypt_login_password" not in [
@@ -241,11 +269,11 @@ def test_config_loads_credential_references_without_showing_password(caplog):
     )
     assert dict(config.credentials) == {
         "test1": "private-test-password",
-        "pathorig": "long-enough-secret",
         "short": "1234567",
         "nouser": "long-enough-secret",
-        "badorig": "long-enough-secret",
     }
+    # An invalid _ORIGIN (a path, a non-HTTP scheme) drops the credential fail-closed.
+    assert "pathorig" not in config.credentials and "badorig" not in config.credentials
     assert "test1_user" not in config.credentials
     assert "test1_origin" not in config.credentials
     assert list(config.login_credentials) == ["test1"]

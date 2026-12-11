@@ -730,17 +730,18 @@ class HarnessConfig:
                             raw_id.lower(),
                         )
                     break
-        credentials = MappingProxyType(
-            {cred_id: value for cred_id, (_, value) in raw_credentials.items()}
-        )
         login_credentials: dict[str, CredentialReference] = {}
         credential_origins: dict[str, str | None] = {}
+        invalid_origin_ids: set[str] = set()
         for cred_id in sorted(raw_credentials):
             raw_id, password = raw_credentials[cred_id]
             raw_origin = env.get(f"HARNESS_CREDENTIAL_{raw_id}_ORIGIN", "").strip()
             normalized_origin = _normalize_credential_origin(raw_origin) if raw_origin else None
             if raw_origin and normalized_origin is None:
+                # Fail closed: an operator who scoped the credential never meant it unbound,
+                # so it is dropped from `credentials` too, not only from the references.
                 logger.warning("skipping scoped credential reference %r: invalid _ORIGIN", cred_id)
+                invalid_origin_ids.add(cred_id)
                 continue
             credential_origins[cred_id] = normalized_origin
             user_id = env.get(f"HARNESS_CREDENTIAL_{raw_id}_USER", "").strip()
@@ -765,6 +766,10 @@ class HarnessConfig:
                 password=password,
                 origin=normalized_origin,
             )
+        credentials = MappingProxyType({
+            cred_id: value for cred_id, (_, value) in raw_credentials.items()
+            if cred_id not in invalid_origin_ids
+        })
         d_loop, d_tools, d_policy = LoopLimits(), ToolLimits(), PolicyConfig()
         return cls(
             model=model,
