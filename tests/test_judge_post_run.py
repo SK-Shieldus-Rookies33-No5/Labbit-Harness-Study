@@ -1080,6 +1080,223 @@ def test_no_retry_reaches_the_transport_when_close_or_the_deadline_lands_at_the_
     assert states == [("not_received",)]
 
 
+# --- Review of 1622b5c (Astra): fails on 1622b5c and passes after. ---
+
+
+class _Uncaptured:
+    """A retry client bound without an exchange capture: the provider client itself, so the
+    HTTP send wrapper runs its no-capture path (no active logical call)."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def observe_sends(self, on_send):
+        return self._client.observe_sends(on_send)
+
+    def complete_phase(self, phase, messages, tools):
+        return self._client.complete(messages, tools)
+
+
+@pytest.mark.parametrize("captured", [True, False], ids=["capture", "no-capture"])
+@pytest.mark.parametrize("gap", ["none", "close", "deadline"])
+def test_no_retry_reaches_the_transport_when_close_or_the_deadline_lands_in_transport_selection(
+    tmp_path, monkeypatch, gap, captured
+):
+    # On 1622b5c the handoff check ran in ExchangeHTTPClient._send_single_request before
+    # httpx selected the transport (_transport_for_url). A close() from another thread or the
+    # item deadline landing during that selection still handed the retry to the transport, in
+    # both the capture and the no-capture path.
+    from test_private_model_exchanges import model as provider_client
+
+    from base_harness.deadline import Deadline, deadline_scope
+    from base_harness.model.exchanges import ExchangeCapture
+
+    sent, closers, fired = [], [], []
+
+    def handler(request):
+        sent.append(json.loads(request.content))  # the request reached the transport
+        return response(body(json.dumps(ANSWER)))
+
+    clock = _Clock()
+    invalid = _answer("{}")
+    retry = provider_client(handler)  # an ExchangeHTTPClient over an in-process MockTransport
+    (tmp_path / "judge").mkdir(mode=0o700)
+    capture = ExchangeCapture(tmp_path / "judge")
+    capture.prepare()
+    model = judge_cli._FormatRetryModel(
+        _Answers(invalid),
+        (lambda call_id: ExchangeCapture.bind(retry, capture, logical_call_id=call_id))
+        if captured
+        else (lambda call_id: _Uncaptured(retry)),
+        _judge_packet(),
+    )
+
+    def close_from_another_thread():
+        thread = Thread(target=model.close)
+        thread.start()
+        thread.join(timeout=0.2)
+        closers.append((thread, thread.is_alive()))
+
+    def past_deadline():
+        clock.now = 200.0
+
+    gaps = {"none": lambda: None, "close": close_from_another_thread, "deadline": past_deadline}
+    select = httpx2.Client._transport_for_url
+
+    def select_then_gap(client, url):
+        selected = select(client, url)
+        if not fired:
+            fired.append(gap)  # the request is built (and recorded); its transport is chosen
+            gaps[gap]()
+        return selected
+
+    monkeypatch.setattr(httpx2.Client, "_transport_for_url", select_then_gap)
+    try:
+        with deadline_scope(Deadline(150.0, clock=clock, label="judge")):
+            result = model.complete_phase("judge", [Message("user", "u")], [])
+    finally:
+        retry._client.close()
+    for thread, _alive in closers:
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
+    assert fired == [gap]
+    assert not capture.failed
+    if gap == "none":  # the paired positive case: the retry is sent once and graded
+        assert len(sent) == 1 and json.loads(result.message.content) == ANSWER
+        assert model.retry_call_id is not None
+        return
+    assert sent == []  # nothing reached MockTransport
+    assert result is invalid  # the first answer keeps the outcome
+    if gap == "close":
+        # close() was called while the send was in flight and waited for its refusal.
+        assert [alive for _thread, alive in closers] == [True]
+    else:
+        assert model.retry_call_id is None
+    with closing(sqlite3.connect(f"file:{capture._path}?mode=ro", uri=True)) as db:
+        states = db.execute(
+            "SELECT response_state FROM attempts WHERE phase='judge' ORDER BY seq"
+        ).fetchall()
+    # Captured: the refused request was recorded before its handoff and never answered.
+    # Uncaptured: nothing is recorded at all.
+    assert states == ([("not_received",)] if captured else [])
+
+
+def test_external_close_never_waits_past_the_item_deadline_for_a_held_transport(tmp_path):
+    # On 1622b5c an external close() waited without a bound for a retry send in flight, so a
+    # transport that held the request kept close() (and the judge loop) past the item deadline.
+    import time
+
+    from test_private_model_exchanges import model as provider_client
+
+    from base_harness.deadline import Deadline, deadline_scope
+    from base_harness.model.exchanges import ExchangeCapture
+
+    entered, release, sent = Event(), Event(), []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        entered.set()
+        release.wait(10.0)  # the transport holds the handed-over request
+        return response(body(json.dumps(ANSWER)))
+
+    retry = provider_client(handler)
+    (tmp_path / "judge").mkdir(mode=0o700)
+    capture = ExchangeCapture(tmp_path / "judge")
+    capture.prepare()
+    model = judge_cli._FormatRetryModel(
+        _Answers(_answer("{}")),
+        lambda call_id: ExchangeCapture.bind(retry, capture, logical_call_id=call_id),
+        _judge_packet(),
+    )
+    item = Deadline.after(1.0, label="judge")
+    results = []
+
+    def judge_item():
+        with deadline_scope(item):
+            try:
+                results.append(model.complete_phase("judge", [Message("user", "u")], []))
+            except Exception as exc:  # noqa: BLE001 - recorded for the assertion below
+                results.append(exc)
+
+    worker = Thread(target=judge_item)
+    worker.start()
+    try:
+        assert entered.wait(5.0)  # the retry was handed over and is held in the transport
+        closer = Thread(target=model.close)
+        started = time.monotonic()
+        closer.start()
+        closer.join(timeout=item.remaining() + 1.0)
+        closed_after = time.monotonic() - started
+        assert not closer.is_alive()  # close() returned by the item deadline ...
+        assert not release.is_set() and results == []  # ... while the transport still held it
+        assert closed_after < 2.0
+        # No retry is admitted once close() has been called.
+        with pytest.raises(judge_cli._RetryNotSent):
+            model._admit_send()
+    finally:
+        release.set()
+        worker.join(timeout=5.0)
+        retry._client.close()
+    assert not worker.is_alive()
+    assert len(sent) == 1  # the one retry handed over inside its window, never another
+
+
+@pytest.mark.parametrize("shared_sdk", [False, True], ids=["own-sdk-client", "shared-sdk-client"])
+@pytest.mark.parametrize("nested_gate", [False, True])
+def test_a_separate_nested_client_never_runs_the_outer_clients_handoff_check(
+    shared_sdk, nested_gate
+):
+    # On 1622b5c the handoff check lived in a context variable every ExchangeHTTPClient read, so
+    # a separate OpenAICompatClient sending inside the outer client's send (here: from the
+    # outer request's transport) ran the outer client's check, and was refused by it.
+    from contextlib import contextmanager
+
+    from test_private_model_exchanges import model as provider_client
+
+    from base_harness.model.openai_compat import OpenAICompatClient
+
+    sent, checks = [], []
+
+    def handler(request):
+        sent.append(json.loads(request.content)["input"][-1]["content"])
+        if len(sent) == 1:  # the outer request: a separate client sends from inside it
+            if nested_gate:
+                with nested.observe_sends(lambda: gate("nested")):
+                    nested.complete([Message("user", "nested")], [])
+            else:
+                nested.complete([Message("user", "nested")], [])
+        return response(body(json.dumps(ANSWER)))
+
+    @contextmanager
+    def gate(name):
+        def check():
+            checks.append(name)
+            if name == "outer" and checks.count("outer") > 1:
+                raise judge_cli._RetryNotSent("the outer send was already handed over")
+
+        yield check
+
+    outer = provider_client(handler)
+    nested = (
+        OpenAICompatClient(outer.model_config, client=outer._client, sleep=lambda _: None)
+        if shared_sdk
+        else provider_client(handler)
+    )
+    try:
+        with outer.observe_sends(lambda: gate("outer")):
+            answer = outer.complete([Message("user", "outer")], [])
+    finally:
+        outer._client.close()
+        nested._client.close()
+
+    assert json.loads(answer.message.content) == ANSWER
+    assert len(sent) == 2  # the nested request was sent, not refused by the outer check
+    # The outer check ran once, for the outer request (paired positive); the nested request
+    # ran only its own client's check, when it had one.
+    assert checks == (["outer", "nested"] if nested_gate else ["outer"])
+
+
 def _missing_key(tmp_path, monkeypatch):
     path = provider(tmp_path, monkeypatch, key=None)
     monkeypatch.delenv("TEST_JUDGE_KEY", raising=False)

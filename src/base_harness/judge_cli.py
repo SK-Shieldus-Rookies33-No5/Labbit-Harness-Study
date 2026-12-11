@@ -137,15 +137,17 @@ class _FormatRetryModel:
 
     - its SDK call runs inside a gate (a send in flight), entered under the lock only while the
       window is open; close() expires the window under the same lock and then waits for a send
-      already in flight to leave its gate, so none is still being handed over once it returns;
-    - the HTTP send wrapper calls the gate's handoff check right before the request is handed
-      to the transport (after it was built and recorded); under the lock it refuses the request
-      once close() has run or the window has expired, and nothing reaches the transport.
+      already in flight to leave its gate, at most until the item deadline;
+    - the HTTP send wrapper calls the gate's handoff check inside the selected transport, right
+      before the request is handed over (after the transport was selected and the request was
+      built and recorded); under the lock it refuses the request once close() has been called
+      or the window has expired, and nothing reaches the transport.
 
-    So once close() returns no retry request reaches the transport, and none does after the
-    window expired before its handoff; retry_call_id no longer changes either. A refused retry
-    sent nothing: the first answer keeps the outcome. A retry already handed over stays bounded
-    by the window, and close() waits for it (its transport timeout is clipped to the window).
+    So no retry request is admitted to the transport once close() has been called, nor after
+    the window expired; retry_call_id no longer changes either. A refused retry sent nothing:
+    the first answer keeps the outcome. A retry already handed over stays bounded by the window
+    (its transport timeout is clipped to it); close() waits for it to leave the gate, but never
+    past the item deadline, so a transport that holds the request cannot hold close() longer.
 
     A provider client that cannot report its sends (no observe_sends) keeps only the checks
     before the call and its own deadline preflight; one whose HTTP client does not run the
@@ -158,6 +160,7 @@ class _FormatRetryModel:
         self._lock = Lock()
         self._closed = False
         self._window = None
+        self._item_deadline = None
         self._sent = 0
         self._in_flight = 0
         self._sender = None
@@ -166,17 +169,22 @@ class _FormatRetryModel:
         self.retry_call_id = None
 
     def close(self):
-        """End the item's window: no retry request reaches the transport after this returns.
+        """End the item's window: no retry request is handed to the transport after this call.
 
-        A send already in flight (inside its gate) is waited for: it is refused at its handoff
-        or already handed over. Not waited for from the sending thread itself."""
+        A send already in flight (inside its gate) is waited for, at most for what is left of
+        the item deadline: it is refused at its handoff or was already handed over. A transport
+        that holds a handed-over request past the item deadline does not hold close() with it
+        (the request was admitted inside the window). Not waited for from the sending thread
+        itself."""
         with self._lock:
             self._closed = True
             if self._window is not None:
                 self._window.expire()
             wait = self._in_flight and self._sender != get_ident()
+            item_deadline = self._item_deadline
         if wait:
-            self._settled.wait()
+            remaining = None if item_deadline is None else item_deadline.remaining()
+            self._settled.wait(None if remaining is None else max(0.0, remaining))
 
     def _refuse_unless_open(self, when):
         """Under the lock: raise unless the retry's window is open."""
@@ -257,6 +265,7 @@ class _FormatRetryModel:
                 else Deadline(None, label="judge-retry")
             )
             self._window = window
+            self._item_deadline = deadline
             self.retry_call_id = call_id
         with deadline_scope(window):
             # close() or the item deadline may land between the lock and this call.

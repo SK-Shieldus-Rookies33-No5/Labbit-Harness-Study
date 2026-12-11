@@ -68,9 +68,13 @@ _send_observer: ContextVar[tuple[object, Callable[[], Any]] | None] = ContextVar
     "openai_compat_send_observer", default=None
 )
 
-# The handoff check of the send in progress (see `OpenAICompatClient.observe_sends`): called by
-# the HTTP send wrapper right before the request is handed to the transport.
-_handoff_check: ContextVar[Callable[[], None] | None] = ContextVar(
+# The handoff check of the send in progress (see `OpenAICompatClient.observe_sends`): the HTTP
+# client it is scoped to (the sending OpenAICompatClient's) and the check, run by that client's
+# transport wrapper (`_HandoffTransport`) right before a request is handed to the transport.
+# Every OpenAICompatClient send sets it for its own SDK call (None when it has no gate), so a
+# separate client sending inside another client's send never runs that send's check, even
+# when both share one SDK client.
+_handoff_check: ContextVar[tuple[object, Callable[[], None]] | None] = ContextVar(
     "openai_compat_handoff_check", default=None
 )
 
@@ -90,15 +94,36 @@ class _HandoffRefused(openai.OpenAIError):
         self.reason = reason
 
 
-def _hand_off() -> None:
-    """Run the handoff check of the send in progress, if any, right before the transport."""
-    check = _handoff_check.get()
-    if check is None:
+def _hand_off(http_client: object) -> None:
+    """Run the handoff check of the send in progress, if `http_client` is the one it is scoped
+    to, right before the transport."""
+    scoped = _handoff_check.get()
+    if scoped is None or scoped[0] is not http_client:
         return
     try:
-        check()
+        scoped[1]()
     except Exception as exc:
         raise _HandoffRefused(exc) from None
+
+
+class _HandoffTransport(httpx2.BaseTransport):
+    """The transport `ExchangeHTTPClient` selected for one request, behind the handoff check.
+
+    The check runs inside `handle_request`, after the transport was selected and the request
+    was built and recorded: nothing that happens before it (transport selection included) can
+    hand a request over that the check would refuse. A refusal raises before the wrapped
+    transport is called."""
+
+    def __init__(self, client: object, transport: httpx2.BaseTransport) -> None:
+        self._client = client
+        self._transport = transport
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        _hand_off(self._client)
+        return self._transport.handle_request(request)
+
+    def close(self) -> None:
+        self._transport.close()
 
 
 def _incomplete_decoding(response: httpx2.Response, decoded_bytes: int) -> bool:
@@ -192,10 +217,14 @@ def _requests_stream(body: bytes) -> bool:
 class ExchangeHTTPClient(openai.DefaultHttpxClient):
     """Observe every send, including SDK retries and redirects on mounted transports."""
 
+    def _transport_for_url(self, url: httpx2.URL) -> httpx2.BaseTransport:
+        # Every request is handed over through the handoff check (also on mounted transports):
+        # the check is the last step before the selected transport, never before its selection.
+        return _HandoffTransport(self, super()._transport_for_url(url))
+
     def _send_single_request(self, request: httpx2.Request) -> httpx2.Response:
         call = active_call.get()
         if call is None:
-            _hand_off()
             return super()._send_single_request(request)
         try:
             body = b""
@@ -206,9 +235,9 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
                 call.capture.fail()
             call.capture.check()
             try:
-                # The last check before the transport; a refusal sends nothing (the attempt is
-                # recorded as not_received, like any send that failed before a response).
-                _hand_off()
+                # The selected transport runs the handoff check last; a refusal sends nothing
+                # (the attempt is recorded as not_received, like any send that failed before a
+                # response).
                 response = super()._send_single_request(request)
             except Exception:
                 call.response("not_received")
@@ -360,10 +389,13 @@ class OpenAICompatClient:
 
         `on_send` may return a gate: a context manager the whole SDK call of that send runs
         inside. What entering it returns, when callable, is the handoff check: the HTTP send
-        wrapper (`ExchangeHTTPClient`) calls it right before each request is handed to the
-        transport, after the request was built and recorded. An exception it raises propagates
-        from `complete` as it is, unretried, and nothing is handed over. A plain SDK HTTP client
-        (not `ExchangeHTTPClient`) never calls the check; the gate still spans the SDK call.
+        wrapper (`ExchangeHTTPClient`) calls it inside the selected transport, right before each
+        request is handed over (after the transport was selected and the request was built and
+        recorded). An exception it raises propagates from `complete` as it is, unretried, and
+        nothing is handed over. The check is scoped to this client's HTTP client and to its own
+        send: a separate client sending meanwhile in the same context never runs it. A plain
+        SDK HTTP client (not `ExchangeHTTPClient`) never calls the check; the gate still spans
+        the SDK call.
         """
         token = _send_observer.set((self, on_send))
         try:
@@ -377,10 +409,19 @@ class OpenAICompatClient:
         observer = _send_observer.get()
         gate = observer[1]() if observer is not None and observer[0] is self else None
         if gate is None:
-            yield
+            # This send runs no check, in particular not that of an enclosing send of another
+            # client (a nested client's request is never refused by the outer client's gate).
+            token = _handoff_check.set(None)
+            try:
+                yield
+            finally:
+                _handoff_check.reset(token)
             return
         with gate as check:
-            token = _handoff_check.set(check if callable(check) else None)
+            http_client = getattr(self._client, "_client", None)
+            token = _handoff_check.set(
+                (http_client, check) if callable(check) and http_client is not None else None
+            )
             try:
                 yield
             except _HandoffRefused as refused:
