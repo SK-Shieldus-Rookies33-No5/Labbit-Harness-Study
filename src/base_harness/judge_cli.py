@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .check_families import specialist_check
 from .config import load_model_config, read_experiment_env
-from .deadline import Deadline, current_deadline, deadline_scope
+from .deadline import Deadline, DeadlineExceeded, current_deadline, deadline_scope
 from .errors import HarnessError
 from .judge import (
     _CHAIN_FAULTS,
@@ -38,6 +38,7 @@ from .judge import (
 )
 from .model import build_model_client
 from .model.exchanges import ExchangeCapture
+from .protocols import observe_model_sends
 from .redaction import mask_text, sanitize_output_text
 from .report.assessment_projection import harvest_selected_secrets, project_selected_evidence
 from .report.assessment_source import AssessmentSourceError, read_assessment_source
@@ -114,6 +115,10 @@ def _format_reminder(packet, problem):
     )
 
 
+class _RetryNotSent(DeadlineExceeded):
+    """The retry's window closed before its request was handed to the provider's transport."""
+
+
 class _FormatRetryModel:
     """One judge item's model: at most one bounded format-repair retry (ENH-07).
 
@@ -125,10 +130,18 @@ class _FormatRetryModel:
     The retry is admitted under the lock, after the retry client is bound and its messages are
     built: close() and the item deadline are checked there, and an admitted retry gets its own
     window, a deadline no later than the item's. The retry runs only inside that window, which
-    is checked once more right before the call and again by the provider client right before
-    it sends (effective_timeout). close() takes the same lock and expires the window, so once
-    close() returns no retry request can be sent, even by a retry admitted just before it, and
-    retry_call_id no longer changes. A retry already sent stays bounded by the window."""
+    is checked once more right before the call and by the provider client's deadline preflight
+    (effective_timeout). Neither check is the send itself: close() or the deadline can land
+    after them, while the SDK request is still being built. So the send is gated too: through
+    the client's send observer (observe_model_sends), each request is admitted under the lock,
+    right before it is handed to the HTTP transport, only while the window is open, and is
+    refused otherwise (nothing is sent; the first answer keeps the outcome). close() takes the
+    same lock and expires the window, so a request is either admitted before close() takes the
+    lock or never sent: once close() returns no retry request is sent, and retry_call_id no
+    longer changes. A retry already sent stays bounded by the window.
+
+    A provider client that cannot report its sends (no observe_sends) keeps only the checks
+    before the call and its own deadline preflight."""
 
     def __init__(self, first, bind_retry, packet):
         self._first = first
@@ -137,6 +150,7 @@ class _FormatRetryModel:
         self._lock = Lock()
         self._closed = False
         self._window = None
+        self._sent = 0
         self.retry_call_id = None
 
     def close(self):
@@ -145,6 +159,20 @@ class _FormatRetryModel:
             self._closed = True
             if self._window is not None:
                 self._window.expire()
+
+    def _admit_send(self):
+        """The provider client is about to hand a retry request to its transport."""
+        with self._lock:
+            if self._closed or self._window is None or self._window.expired():
+                raise _RetryNotSent("judge-retry window closed before the retry was sent")
+            self._sent += 1
+
+    def _not_sent(self, response):
+        """The retry sent nothing: the first answer keeps the outcome."""
+        with self._lock:
+            if not self._closed:
+                self.retry_call_id = None
+        return response
 
     def _may_start(self, deadline):
         return not self._closed and self.retry_call_id is None and not (
@@ -180,11 +208,16 @@ class _FormatRetryModel:
         with deadline_scope(window):
             # close() or the item deadline may land between the lock and this call.
             if window.expired():
+                return self._not_sent(response)
+            try:
+                with observe_model_sends(retry, self._admit_send):
+                    return retry.complete_phase(phase=phase, messages=retry_messages, tools=tools)
+            except _RetryNotSent:
                 with self._lock:
-                    if not self._closed:
-                        self.retry_call_id = None  # never sent; the first call keeps the outcome
-                return response
-            return retry.complete_phase(phase=phase, messages=retry_messages, tools=tools)
+                    sent = self._sent
+                if sent:
+                    raise  # an earlier attempt of this retry was sent: it failed in its window
+                return self._not_sent(response)
 
 
 class JudgeSummaryUnavailable(ValueError):

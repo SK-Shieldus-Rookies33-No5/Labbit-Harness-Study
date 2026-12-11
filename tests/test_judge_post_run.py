@@ -896,6 +896,80 @@ def test_item_timeout_during_the_first_answer_never_starts_a_retry():
     assert bound == [] and retry.calls == [] and model.retry_call_id is None
 
 
+# --- Review of 0fa27e6 (Astra 6.2): fails on 0fa27e6 and passes after. ---
+
+
+@pytest.mark.parametrize("gap", ["none", "close", "deadline"])
+def test_no_retry_reaches_the_transport_when_close_or_the_deadline_lands_after_the_preflight(
+    tmp_path, gap
+):
+    # The real OpenAI Responses client checks the ambient deadline (effective_timeout) while it
+    # builds the request options, and only then hands the request to the SDK. On 0fa27e6
+    # nothing was checked after that preflight, so a close() (or the item deadline) landing
+    # between it and the SDK call still sent the retry, with close() already returned.
+    from test_private_model_exchanges import model as provider_client
+
+    from base_harness.deadline import Deadline, deadline_scope
+    from base_harness.model.exchanges import ExchangeCapture
+
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        return response(body(json.dumps(ANSWER)))
+
+    clock = _Clock()
+    invalid = _answer("{}")
+    retry = provider_client(handler)  # a capture transport over an in-process MockTransport
+    (tmp_path / "judge").mkdir(mode=0o700)
+    capture = ExchangeCapture(tmp_path / "judge")
+    capture.prepare()
+    # Bound as run() binds it: the audited model forwards the client's send observer.
+    model = judge_cli._FormatRetryModel(
+        _Answers(invalid),
+        lambda call_id: ExchangeCapture.bind(retry, capture, logical_call_id=call_id),
+        _judge_packet(),
+    )
+    preflight, fired, closer = retry._request_options, [], []
+
+    def close_from_another_thread():
+        thread = Thread(target=model.close)
+        thread.start()
+        thread.join(timeout=1.0)
+        closer.append(thread.is_alive())
+
+    def past_deadline():
+        clock.now = 200.0
+
+    gaps = {"none": lambda: None, "close": close_from_another_thread, "deadline": past_deadline}
+
+    def preflight_then_gap(payload):
+        options = preflight(payload)  # effective_timeout passed: time was left
+        if not fired:
+            fired.append(gap)
+            gaps[gap]()
+        return options
+
+    retry._request_options = preflight_then_gap
+    try:
+        with deadline_scope(Deadline(150.0, clock=clock, label="judge")):
+            result = model.complete_phase("judge", [Message("user", "u")], [])
+    finally:
+        retry._client.close()
+
+    assert fired == [gap]
+    if gap == "none":  # the paired positive case: the retry is sent once and graded
+        assert len(sent) == 1 and json.loads(result.message.content) == ANSWER
+        assert model.retry_call_id is not None and not capture.failed
+        return
+    assert sent == []  # nothing reached the transport
+    assert result is invalid and not capture.failed  # the first answer keeps the outcome
+    if gap == "close":
+        assert closer == [False]  # close() never waits on the retry
+        model.close()
+    else:
+        assert model.retry_call_id is None
+
 def _missing_key(tmp_path, monkeypatch):
     path = provider(tmp_path, monkeypatch, key=None)
     monkeypatch.delenv("TEST_JUDGE_KEY", raising=False)
