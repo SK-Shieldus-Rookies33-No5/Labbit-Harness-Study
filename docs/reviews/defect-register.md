@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-11 18:45 KST (UTC+09:00)
+수정 일시: 2026-12-11 18:58 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -361,6 +361,14 @@ Opus 5.5 실행 `14f39847`에서 sqlmap 스캔 두 건이 요청 예산에 걸�
 - **수정 전 실패 확인:** 실제 sqlmap(`1.10.11.91`, 로컬 SQLite HTTP 대상, `max_requests=6`, level 3)으로 예산 초과를 재현했다. 기준 소스에서는 `producer_unattested: 1`, 쿠키·토큰 판정 `None`, `run_api_inventory` 보류였다. 수정 후에는 공백 없음, 쿠키·토큰 `True`, 무관한 값 `False`, 보류 없음이었다. 같은 재현에서 기준 소스도 `traffic.txt` 산출물에 대상 응답의 쿠키·토큰 원문을 남겼다. 수정 후 게이트웨이 값으로 마스킹해 산출물에 원문이 없다.
 - **검증:** Linux, Python 3.12.14. `uv run --locked pytest -o addopts= -q tests/test_sqlmap_tool.py tests/test_sqlmap_attestation.py tests/test_sqlmap_gateway_attestation.py tests/test_intent_lineage_live_host.py` 358건 통과. 관련 비밀·인벤토리 스위트(`test_sqlmap_characterization`, `test_sqlmap_detection_options`, `test_private_sqlmap_tool`, `test_run_secret_coverage`, `test_api_inventory`, `test_run_api_inventory`, `test_proxy_secret_inventory`, `test_bola_inventory`, `test_oracle_secrets`, `test_har_sanitize`) 950건 통과. 파일별 전체 스위트는 기준 `d102236` 작업 트리와 실패 집합(72건)이 같다. 변경 파일의 `ruff check` 진단은 0건이다. 기존 계약 테스트 `test_p0_9_*` 두 개는 HAR이 없는 경우의 기대를 바꾸고, 게이트웨이 기록이 불완전한 짝 사례로 공백 유지를 계속 확인한다.
 - **미검증·후속:** 실제 공급자 실행과 `14f39847` 재실행은 하지 않았다. 증명 불가 공백이 생기면 실행 전체가 막히는 구조(P0-1 b), lineage가 호스트 상수 열거값을 비밀 검사에 넣는 문제(P0-1 c), `secret_coverage_gap` 이벤트(P0-1 d)는 계약 변경이라 이 수정에 포함하지 않았다. 독립 설계·구현 검토는 아직 없다.
+- **Astra 6.2 교차 검토(기준 `72f4bb0`, 구현 검토) BLOCK 5건과 반영:** 모두 반영했다. 위 "유지한 실패 차단"과 "HAR이 없거나 읽을 수 없을 때만"은 아래 규칙으로 좁혀졌다.
+  1. 증명하지 못한 경로(응답 인코딩 `br`, 기록 한도 초과)의 `traffic.txt`에 응답 본문 토큰이 남았다. 게이트웨이는 이제 읽은 모든 교환에서 값을 수집한다(`_GatewayState.observe`). 기록 한도를 넘어 기록하지 못한 교환과 깨끗하게 읽지 못한 본문도 포함하며, 증명 여부와 관계없이 이 값을 마스킹에 쓴다.
+  2. UTF-16 JSON 응답이 토큰을 찾지 못한 채 증명됐다. UTF-8이 아니거나 BOM 또는 NUL이 있는 본문(`_clean_text`)은 `truncated`로 기록해 증명하지 않는다. BOM이 없는 UTF-16도 유효한 UTF-8이므로 NUL로 걸러 낸다. 응답 본문은 BOM, 선언된 charset, UTF-16 순서로 최선의 해독(`_masking_reading`)을 남겨 마스킹에만 쓴다.
+  3. 상류 응답을 읽다가 끊긴 교환(상태 줄·헤더·본문 일부, 시간 초과, 리셋)이 빈 502로 증명됐다. 이제는 기록하지 않으므로 증명할 수 없다. 연결 실패나 요청 송신 실패처럼 상류에서 아무것도 읽지 않은 경우만 게이트웨이 502로 기록한다.
+  4. 파싱됐지만 객체가 아닌 HAR(`[]`, `"str"`, `123`)을 게이트웨이 기록이 대신 증명했다. UTF-8이 아닌 HAR 바이트에서는 `UnicodeDecodeError`로 도구가 중단됐다. `_read_raw_har`는 HAR이 없거나, UTF-8 텍스트가 JSON이 되기 전에 끊긴 경우에만 게이트웨이 대체를 허용한다. 객체가 아닌 JSON 값, UTF-8이 아닌 바이트, BOM이 있는 HAR은 읽은 HAR로 보고 공백을 남긴다. `_read_json`도 `ValueError`·`RecursionError`를 `None`으로 처리한다.
+  5. 읽을 수 있는 HAR이 증명하면 게이트웨이만 본 값이 등록되지 않았다. 이제 HAR 증명값과 게이트웨이 수집값의 합집합을 등록한다(`_run_secrets`). 게이트웨이 기록이 증명할 때는 이전처럼 모든 마스킹 값을 함께 등록한다. HAR 경로에 `traffic.txt`의 값까지 더하는 안은 `test_sqlmap_characterization`이 고정한 등록 목록을 바꾸므로 넣지 않았다.
+- **검토 반영 검증(2026-12-11 18:58):** Linux, Python 3.12.14. `tests/test_sqlmap_gateway_attestation.py`에 BLOCK별 회귀 사례 10건을 추가했다. 짝을 이루는 허용 사례도 함께 넣었다: 일반 UTF-8 본문, 중간에 끊긴 HAR, 연결 거부 502. 기준 `72f4bb0` 소스에서는 12건이 실패했고 수정 후 모두 통과한다. 12건은 새 거부 사례 9건, 산출물 전체 마스킹 검사로 강화한 기존 거부 사례 2건(`br`, 한도 초과), 요청 본문에 `truncated`를 기대하도록 바꾼 단위 사례 1건이다. 중간에 끊긴 HAR 사례는 허용 짝이라 기준 소스에서도 통과한다. `uv run --locked pytest tests/test_sqlmap_gateway_attestation.py tests/test_sqlmap_attestation.py tests/test_sqlmap_tool.py` 355건 통과(22+133+200). `test_sqlmap_characterization`(297), `test_sqlmap_detection_options`(245), `test_intent_lineage_live_host`(13), `test_har_sanitize`(251), `test_har_sanitize_framing`(426)도 통과했다. 변경 파일의 `ruff check` 진단은 0건이다. 실제 sqlmap(`1.10.11.91`, 로컬 JSON 대상)에서 예산 초과(`max_requests=3`)는 `gateway_log`로 증명되고, 정상 완료는 HAR로 증명됐다. 두 경우 모두 공백과 산출물 원문 노출이 없었다. 기준 소스와 결과가 같아 회귀는 없다. 이 실제 실행은 BLOCK 사례를 재현하지 않는다.
+- **검토 반영 미검증:** 실제 brotli·UTF-16 대상에 대한 실제 sqlmap 실행, 전체 저장소 스위트, 수정 구현에 대한 독립 재검토.
 
 ## 2. 입력 계약: 생성자가 허용한 값을 다음 단계가 거부했다
 

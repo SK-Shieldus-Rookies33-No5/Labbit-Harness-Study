@@ -12,6 +12,8 @@ OWASP Benchmark 사례, 정답 라벨, 특정 DBMS 오류 문구를 알지 않�
 from __future__ import annotations
 
 import base64
+import codecs
+import email.message
 import hashlib
 import http.client
 import http.server
@@ -801,6 +803,7 @@ def _run_scan(
             request_limit,
             arguments.get("ca_bundle", ""),
             path_segment_index=segment_index,
+            observe=lambda entry: _masking_secrets({"log": {"entries": [entry]}}, "", context),
         ) as gateway:
             if on_launch is not None:
                 on_launch()
@@ -864,6 +867,7 @@ def _run_scan(
             # After the scan and its control: nothing is admitted any more, and the log holds
             # every forwarded exchange once those still in flight have settled.
             gateway_har, gateway_whole = gateway.seal(_GATEWAY_SETTLE_S)
+            gateway_observed = gateway.observed()
             request_count = gateway.request_count
             budget_exceeded = gateway.budget_exceeded
             scope_violation = gateway.scope_violation
@@ -871,27 +875,33 @@ def _run_scan(
         raw_console = _read_text(raw_console_path)
         raw_traffic = _read_text(raw_traffic_path)
         raw_report = _read_json(raw_report_path)
-        raw_har = _read_json(raw_har_path)
+        raw_har, gateway_may_attest = _read_raw_har(raw_har_path)
         # Counted before `_canonicalize_har` drops a malformed (non-dict) entry in place.
         raw_entry_count = len(_har_entry_list(raw_har))
-        # The gateway's values mask the artifacts too: sqlmap's traffic log outlives a kill and
-        # carries response bodies no HAR is left to name.
-        masking = [
-            *_masking_secrets(raw_har, raw_traffic, context),
-            *_masking_secrets(gateway_har, "", context),
-        ]
+        # The gateway's values mask the artifacts too, whether or not its log attests: sqlmap's
+        # traffic log outlives a kill and carries response bodies no HAR is left to name, and
+        # the gateway read every exchange, recorded in its log or not.
+        masking = [*_masking_secrets(raw_har, raw_traffic, context), *gateway_observed]
         # Before sanitizing: _sanitize_har masks the raw HAR in place.
         raw_secrets = _attest_raw_har(raw_har, context, request_count, timed_out)
         gateway_attested = False
-        if raw_secrets is None and raw_har is None:
+        if raw_secrets is None and gateway_may_attest:
             # sqlmap stopped for its budget or the deadline writes no HAR (postmortem 14f39847
             # 2.3); the gateway saw every request it forwarded and every response it relayed.
-            # Only without a HAR: a HAR that was read but cannot attest has records of its own
-            # to import, which the gateway's log does not vouch for, so its gap stays.
-            raw_secrets = _attest_gateway_log(
-                gateway_har if gateway_whole else None, masking, context, request_count
+            # Only without a HAR (`_read_raw_har`): one that was read but cannot attest has
+            # records of its own, which the gateway's log does not vouch for, so its gap stays.
+            # Never as a timeout: the log is sealed, not cut short.
+            raw_secrets = _attest_raw_har(
+                gateway_har if gateway_whole else None, context, request_count, False
             )
             gateway_attested = raw_secrets is not None
+        if raw_secrets is not None:
+            # Whichever attested, the gateway's values are registered with it: a HAR that
+            # attests may not carry a value the gateway relayed. A log that attests also
+            # registers every masking value (no HAR names them).
+            raw_secrets = _run_secrets(
+                raw_secrets, masking if gateway_attested else gateway_observed
+            )
         if raw_secrets is not None and on_raw_secrets is not None:
             on_raw_secrets(raw_secrets)
         secrets.extend(masking)
@@ -1020,25 +1030,19 @@ def _attest_raw_har(
     return tuple(sorted(unique, key=len, reverse=True))
 
 
-def _attest_gateway_log(
-    gateway_har: dict[str, Any] | None,
-    masking: list[str],
-    context: ToolContext,
-    request_count: int,
-) -> tuple[str, ...] | None:
-    """The run secrets of a scan that left no readable raw HAR, or None.
+def _run_secrets(attested: tuple[str, ...], observed: list[str]) -> tuple[str, ...]:
+    """The run secrets of an attested scan: the attested harvest (`_attest_raw_har` over the
+    raw HAR, else over the gateway's exchange log) with the values `observed` beside it.
 
-    `gateway_har` is the gateway's own exchange log as a HAR (`_GatewayState.seal`), None
-    when the log is not whole (an exchange unrecorded or still in flight). It attests by the
-    same rule and harvest as a raw HAR (`_attest_raw_har`, never as a timeout: the log is
-    sealed, not cut short). Every value the artifacts are masked with (`masking`: the log's
-    own and what the scanner's traffic log carries) is registered too, so nothing an artifact
-    hides is left out of the run's index. Longest first."""
-    attested = _attest_raw_har(gateway_har, context, request_count, False)
-    if attested is None:
-        return None
+    Over a raw HAR those are the values of every exchange the gateway read: a HAR that attests
+    may still not carry a value the gateway relayed (Astra 6.2 review of BUG-14, BLOCK 5).
+    Over the gateway's log they are every value the artifacts are masked with (the log's own,
+    the scanner's traffic log's), so nothing an artifact hides is left out of the run's index.
+    Longest first; the attested values lead among equal lengths."""
     unique = dict.fromkeys(
-        value for value in (*attested, *masking) if len(value) >= _MIN_HAR_SECRET and value != _MASK
+        value
+        for value in (*attested, *observed)
+        if len(value) >= _MIN_HAR_SECRET and value != _MASK
     )
     return tuple(sorted(unique, key=len, reverse=True))
 
@@ -1589,6 +1593,11 @@ class _GatewayState:
         self._exchanges: list[dict[str, Any]] = []
         self._unrecorded = 0
         self._log_bytes = 0
+        # Every value the gateway harvested from an exchange it read (`observe`), recorded in
+        # the log or not: what the scanner was relayed masks its artifacts even when the log
+        # cannot attest (an exchange past the log's limit, a body it cannot read cleanly).
+        self.observe: Callable[[dict[str, Any]], list[str]] | None = None
+        self._observed: dict[str, None] = {}
 
     @property
     def request_count(self) -> int:
@@ -1619,17 +1628,26 @@ class _GatewayState:
             self._pending += 1
             return True
 
-    def settle(self, exchange: dict[str, Any] | None, size: int) -> None:
+    def settle(
+        self, exchange: dict[str, Any] | None, size: int, observed: tuple[str, ...] = ()
+    ) -> None:
         """Close one admitted request: its recorded exchange, or None when the gateway could
-        not record it whole (it then can never attest the scan)."""
+        not record it whole (it then can never attest the scan), and the values harvested
+        from what it read (`observed`), kept for masking either way."""
         with self._lock:
             self._pending -= 1
+            self._observed.update(dict.fromkeys(observed))
             if exchange is None or self._log_bytes + size > _GATEWAY_LOG_MAX_BYTES:
                 self._unrecorded += 1
             else:
                 self._log_bytes += size
                 self._exchanges.append(exchange)
             self._settled.notify_all()
+
+    def observed(self) -> list[str]:
+        """The values harvested from every exchange the gateway read, in the order seen."""
+        with self._lock:
+            return list(self._observed)
 
     def seal(self, timeout: float) -> tuple[dict[str, Any], bool]:
         """Admit nothing more, wait up to `timeout` for every admitted request to settle, and
@@ -1693,10 +1711,17 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(429 if state.budget_exceeded else 403)
             return
         recorded: tuple[dict[str, Any], int] | None = None
+        observed: tuple[str, ...] = ()
         try:
             recorded = self._relay(state)
+            if recorded is not None and state.observe is not None:
+                try:
+                    observed = tuple(state.observe(recorded[0]))
+                except _HARVEST_ERRORS:
+                    # Its values cannot be read, so its absence of secrets is not attested.
+                    recorded = None
         finally:
-            state.settle(*(recorded or (None, 0)))
+            state.settle(*(recorded or (None, 0)), observed)
 
     def _relay(self, state: _GatewayState) -> tuple[dict[str, Any], int] | None:
         """Forward one admitted request; the exchange as recorded (`_gateway_exchange`), or
@@ -1745,19 +1770,29 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
             )
         self.close_connection = True
         try:
-            connection.request(self.command, self.path, body=body or None, headers=headers)
-            response = connection.getresponse()
-            response_body = response.read()
-            status, reason = response.status, response.reason
-            response_headers = response.getheaders()
-        except (OSError, http.client.HTTPException):
-            # No upstream response was read: the scanner sees only the gateway's own 502, and
-            # that is the response the exchange records.
-            recorded = _gateway_exchange(self.command, url, received, body, 502, "Bad Gateway",
-                                         [], b"")
-            with suppress(OSError):
-                self.send_error(502)
-            return recorded
+            try:
+                connection.request(self.command, self.path, body=body or None, headers=headers)
+            except (OSError, http.client.HTTPException):
+                # Not connected, or the request was not sent whole: nothing was read from the
+                # upstream, so the scanner sees only the gateway's own 502, and that is the
+                # response the exchange records.
+                recorded = _gateway_exchange(self.command, url, received, body, 502,
+                                             "Bad Gateway", [], b"")
+                with suppress(OSError):
+                    self.send_error(502)
+                return recorded
+            try:
+                response = connection.getresponse()
+                response_body = response.read()
+                status, reason = response.status, response.reason
+                response_headers = response.getheaders()
+            except (OSError, http.client.HTTPException):
+                # The upstream's answer was cut short (a status line, headers or a body read in
+                # part, a timeout, a reset): the gateway read something it cannot record whole,
+                # so the exchange is unrecorded and never attests as a clean empty 502.
+                with suppress(OSError):
+                    self.send_error(502)
+                return None
         finally:
             connection.close()
         # Recorded before it is relayed: a scanner stopped mid-response did not stop the
@@ -1803,7 +1838,11 @@ def _gateway_exchange(
 
     Bodies follow sqlmap's HAR (lib/utils/har.py): UTF-8 text, else base64. A response body
     is recorded as the scanner reads it, after its Content-Encoding (gzip, deflate) is
-    undone; one the gateway cannot decode is marked truncated, so the log does not attest."""
+    undone. A body that is not clean UTF-8 text (`_clean_text`: one the gateway cannot
+    decode, non-UTF-8 bytes such as UTF-16, a BOM, a NUL) is not the text the harvest reads
+    keyed values from, so it is marked truncated and the log does not attest; a response
+    body keeps the gateway's best reading of it (`_masking_reading`), harvested for masking
+    only."""
     request: dict[str, Any] = {
         "method": method,
         "url": url,
@@ -1812,15 +1851,26 @@ def _gateway_exchange(
     }
     if request_body:
         request["postData"] = _gateway_body(request_body)
+        if _clean_text(request_body) is None:
+            request["postData"]["truncated"] = True
     coding = ",".join(
         value for name, value in response_headers if name.lower() == "content-encoding"
     )
     decoded = _gateway_decoded(coding, response_body)
-    content: dict[str, Any] = (
-        {"size": len(response_body), "text": "", "truncated": True}
-        if decoded is None
-        else {"size": len(decoded), **_gateway_body(decoded)}
-    )
+    text = None if decoded is None else _clean_text(decoded)
+    content: dict[str, Any]
+    if decoded is not None and text is not None:
+        content = {"size": len(decoded), "text": text}
+    else:
+        unread = response_body if decoded is None else decoded
+        content_type = ",".join(
+            value for name, value in response_headers if name.lower() == "content-type"
+        )
+        content = {
+            "size": len(unread),
+            "text": _masking_reading(unread, content_type),
+            "truncated": True,
+        }
     entry = {
         "request": request,
         "response": {
@@ -1842,6 +1892,55 @@ def _gateway_body(data: bytes) -> dict[str, Any]:
         return {"text": data.decode("utf-8")}
     except UnicodeDecodeError:
         return {"encoding": "base64", "text": base64.b64encode(data).decode("ascii")}
+
+
+def _clean_text(data: bytes) -> str | None:
+    """`data` as UTF-8 text the secret harvest reads as sent, or None: bytes that are not
+    UTF-8, a leading BOM, or a NUL (UTF-16 or UTF-32 text without a BOM is valid UTF-8 with
+    NULs between its characters, so a token in it is never matched)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if text.startswith("\ufeff") or "\x00" in text:
+        return None
+    return text
+
+
+# Byte order marks, longest first (UTF-32LE begins with the UTF-16LE mark).
+_BOM_CODECS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+
+
+def _masking_reading(data: bytes, content_type: str) -> str:
+    """The gateway's best reading of a body it cannot record cleanly, for masking only (it
+    never attests): its BOM's codec, else its declared charset, else UTF-16 when it holds
+    NULs (little-endian when they follow the characters), else UTF-8; the first that decodes
+    it strictly, else UTF-8 with replacement. A scanner decodes the page by its charset, so its
+    traffic log can carry a token in clear that only this reading finds."""
+    candidates = [codec for bom, codec in _BOM_CODECS if data.startswith(bom)][:1]
+    message = email.message.Message()
+    message["Content-Type"] = content_type
+    charset = message.get_content_charset()
+    if charset:
+        candidates.append(charset)
+    if b"\x00" in data:
+        odd = data[1::2].count(0) >= data[0::2].count(0)
+        candidates.append("utf-16-le" if odd else "utf-16-be")
+    candidates.append("utf-8")
+    for codec in candidates:
+        try:
+            text = data.decode(codec)
+        except (LookupError, UnicodeDecodeError):
+            continue
+        if "\x00" not in text:
+            return text.removeprefix("\ufeff")
+    return data.decode("utf-8", "replace")
 
 
 def _gateway_decoded(coding: str, data: bytes) -> bytes | None:
@@ -1892,10 +1991,12 @@ class _BoundedGateway:
         ca_bundle: str,
         *,
         path_segment_index: int | None = None,
+        observe: Callable[[dict[str, Any]], list[str]] | None = None,
     ) -> None:
         self._state = _GatewayState(
             parts, method, limit, ca_bundle, path_segment_index=path_segment_index
         )
+        self._state.observe = observe
         self._server = _GatewayServer(self._state)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -1931,6 +2032,9 @@ class _BoundedGateway:
 
     def seal(self, timeout: float) -> tuple[dict[str, Any], bool]:
         return self._state.seal(timeout)
+
+    def observed(self) -> list[str]:
+        return self._state.observed()
 
 
 def _artifact_directory(root: Path, run_id: str, call_id: str) -> Path:
@@ -2264,9 +2368,39 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return None
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    # ValueError: not JSON, or bytes that are not UTF-8 (UnicodeDecodeError).
+    except (OSError, ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
+
+
+def _read_raw_har(path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """sqlmap's raw HAR (None unless it is a JSON object), and whether the gateway's exchange
+    log may attest the scan in its place.
+
+    It may only when no HAR is left to read: none was written (a stop before sqlmap writes
+    it), or the bytes are UTF-8 text cut short before they were JSON (a stop mid-write), so
+    nothing of it is imported. A HAR that parsed, as an object or as any other JSON value
+    (`[]`, `"str"`, `123`), or whose bytes are not plain UTF-8 (invalid bytes, or a BOM), was
+    read and is not the HAR the import expects: the log does not vouch for it, and the gap
+    stays."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None, True
+    except OSError:
+        return None, False
+    if data.startswith(codecs.BOM_UTF8):
+        return None, False
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, False
+    except json.JSONDecodeError:
+        return None, True
+    except RecursionError:
+        return None, False
+    return (value if isinstance(value, dict) else None), False
 
 
 def _raw_request(arguments: dict[str, Any], *, authority: str) -> bytes:

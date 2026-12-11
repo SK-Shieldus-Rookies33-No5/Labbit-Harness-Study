@@ -45,11 +45,24 @@ class _Target:
     """A loopback target answering every GET with a session cookie and a JSON access token.
 
     `coding` is the Content-Encoding of the body: "" (plain), "gzip", or "br" (a coding the
-    gateway does not decode; the body is sent as is)."""
+    gateway does not decode; the body is sent as is). `body` is how the JSON is sent: "json"
+    (UTF-8), "utf16" (UTF-16 with its BOM), "utf16le" (UTF-16LE, no BOM: valid UTF-8 bytes
+    with a NUL after every ASCII character), "utf8bom" (UTF-8 behind a BOM), or "partial"
+    (UTF-8, but the connection closes before the Content-Length it announced)."""
 
-    def __init__(self, coding: str = "") -> None:
-        body = json.dumps({"items": [1], "access_token": TOKEN}).encode()
-        payload = gzip.compress(body) if coding == "gzip" else body
+    def __init__(self, coding: str = "", *, body: str = "json") -> None:
+        text = json.dumps({"items": [1], "access_token": TOKEN})
+        content_type = "application/json"
+        if body == "utf16":
+            raw, content_type = text.encode("utf-16"), content_type + "; charset=utf-16"
+        elif body == "utf16le":
+            raw, content_type = text.encode("utf-16-le"), content_type + "; charset=utf-16le"
+        elif body == "utf8bom":
+            raw = b"\xef\xbb\xbf" + text.encode()
+        else:
+            raw = text.encode()
+        payload = gzip.compress(raw) if coding == "gzip" else raw
+        announced = len(payload) + (64 if body == "partial" else 0)
         self.requests = 0
         target = self
 
@@ -57,13 +70,14 @@ class _Target:
             def do_GET(self):  # noqa: N802
                 target.requests += 1
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Set-Cookie", f"session={COOKIE}; HttpOnly")
                 if coding:
                     self.send_header("Content-Encoding", coding)
-                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Content-Length", str(announced))
                 self.end_headers()
                 self.wfile.write(payload)
+                self.close_connection = True
 
             def log_message(self, *_):
                 return
@@ -79,28 +93,50 @@ class _Target:
 
 
 _SCANNER = r'''
-import http.client, sys, time
+import http.client, json, sys, time
 MODE = __MODE__
 request = open(sys.argv[sys.argv.index("-r") + 1], newline="").read()
 head = request.split("\r\n\r\n", 1)[0].split("\r\n")
 target = head[0].split(" ")[1]
 headers = dict(line.split(": ", 1) for line in head[1:])
 host, port = headers.pop("Host").rsplit(":", 1)
-traffic = open(sys.argv[sys.argv.index("-t") + 1], "w")
-for index in range(2 if MODE == "timeout" else 20):
+traffic = open(sys.argv[sys.argv.index("-t") + 1], "w", encoding="utf-8")
+har_path = next(arg for arg in sys.argv if arg.startswith("--har="))[len("--har="):]
+# A HAR left before the stop: read, but not one the gateway's log may stand in for (or, cut
+# short mid-write, one that is no JSON at all).
+LEFT = {"har-list": b"[]", "har-str": b'"str"', "har-num": b"123",
+        "har-badutf8": b'{"log": {"entries": []}}\xff', "har-cut": b'{"log": {"entries": ['}
+if MODE in LEFT:
+    open(har_path, "wb").write(LEFT[MODE])
+entries = []
+for index in range({"timeout": 2, "har-omits": 2}.get(MODE, 20)):
     connection = http.client.HTTPConnection(host, int(port), timeout=5)
     probe = target if index == 0 else target.replace("id=1", f"id=1%20AND%20{index}={index}")
     connection.request("GET", probe, body=b"\xff\xfe" if MODE == "binary" else None,
                        headers=headers)
     response = connection.getresponse()
     body = response.read()
-    # sqlmap's -t log, written as it goes: it survives the kill and is a masked artifact.
+    # sqlmap's -t log, written as it goes: it survives the kill and is a masked artifact. The
+    # page is decoded by its declared charset, as sqlmap decodes it (lib/request/basic.py).
+    charset = response.msg.get_content_charset() or "utf-8"
     traffic.write(f"HTTP response [#{index + 1}] ({response.status}):\n"
                   f"Set-Cookie: {response.getheader('Set-Cookie', '')}\n\n"
-                  + body.decode("utf-8", "replace") + "\n\n")
+                  + body.decode(charset, "replace") + "\n\n")
     traffic.flush()
     connection.close()
+    # A whole HAR entry that does not carry the response body (only the gateway saw its token).
+    entries.append({
+        "request": {"method": "GET", "url": f"http://{host}:{port}{probe}",
+                    "headers": [{"name": name, "value": value}
+                                for name, value in headers.items()]},
+        "response": {"status": response.status, "headers": [
+            {"name": "Set-Cookie", "value": response.getheader("Set-Cookie", "")}],
+            "content": {"size": 2, "text": "ok"}},
+    })
     time.sleep(0.05)
+if MODE == "har-omits":
+    open(har_path, "w").write(json.dumps({"log": {"entries": entries}}))
+    sys.exit(0)
 time.sleep(30)  # stopped before it writes its HAR or its report
 '''
 
@@ -111,8 +147,10 @@ def _scanner(path: Path, mode: str) -> Path:
     return script
 
 
-def _scan(tmp_path: Path, mode: str, *, coding: str = "", timeout_s: float = 600):
-    target = _Target(coding)
+def _scan(
+    tmp_path: Path, mode: str, *, coding: str = "", body: str = "json", timeout_s: float = 600
+):
+    target = _Target(coding, body=body)
     store = TransactionStore()
     store.bind_worker(WORKER, RUN, "sqli")
     try:
@@ -131,6 +169,25 @@ def _scan(tmp_path: Path, mode: str, *, coding: str = "", timeout_s: float = 600
     directory = tmp_path / f"artifacts/{WORKER}/scan"
     manifest = json.loads((directory / "manifest.json").read_text())
     return store, output, manifest, directory, target
+
+
+def _assert_artifacts_masked(directory: Path) -> None:
+    """No secret the target sent or the scan carried is left in any artifact of the scan."""
+    for path in directory.iterdir():
+        text = path.read_bytes().decode("utf-8", "replace")
+        for secret in (COOKIE, TOKEN, BEARER):
+            assert secret not in text, (path.name, secret)
+
+
+def _assert_coverage_gap(store: TransactionStore, manifest: dict, origin: str) -> None:
+    """Fail closed: one producer_unattested gap, no certified absence, inventories withheld."""
+    assert "secret_attestation" not in manifest
+    assert store.run_secret_coverage_gaps(RUN) == {"producer_unattested": 1}
+    assert store.run_secret_index_state(WORKER)[0] is False
+    assert store.run_text_contains_secret(RUN, FRESH) is None
+    run_wide, local = _inventories(store, origin)
+    assert run_wide["withheld_reason"] == "secret_coverage_incomplete"
+    assert COVERAGE_WITHHELD in json.dumps(local["issues"])
 
 
 def _inventories(store: TransactionStore, origin: str) -> tuple[dict, dict]:
@@ -166,6 +223,7 @@ def test_budget_stopped_scan_without_har_is_attested_by_the_gateway_log(tmp_path
     assert "Set-Cookie: session=" in traffic and COOKIE not in traffic
     if not coding:
         assert '"access_token": "[masked]"' in traffic and TOKEN not in traffic
+    _assert_artifacts_masked(directory)
     # Later inventories are not withheld for this scan.
     run_wide, local = _inventories(store, target.url)
     assert "withheld_reason" not in run_wide
@@ -202,15 +260,85 @@ def test_gateway_log_that_cannot_attest_keeps_the_coverage_gap(
     assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
     assert manifest["request_count"] == target.requests == 3
     assert not (directory / "traffic.har").exists()
-    assert "secret_attestation" not in manifest
-    # Fail closed: one producer_unattested gap, no certified absence, inventories withheld.
-    assert store.run_secret_coverage_gaps(RUN) == {"producer_unattested": 1}
-    assert store.run_secret_index_state(WORKER)[0] is False
-    assert store.run_text_contains_secret(RUN, FRESH) is None
-    assert COOKIE not in (directory / "traffic.txt").read_text()
-    run_wide, local = _inventories(store, target.url)
-    assert run_wide["withheld_reason"] == "secret_coverage_incomplete"
-    assert COVERAGE_WITHHELD in json.dumps(local["issues"])
+    _assert_coverage_gap(store, manifest, target.url)
+    # Review BLOCK 1: the rejected scan's traffic log is masked as fully as an attested one,
+    # the response token included (the gateway saw it even where it could not attest).
+    assert "Set-Cookie: session=" in (directory / "traffic.txt").read_text()
+    _assert_artifacts_masked(directory)
+
+
+@pytest.mark.parametrize("body", ["utf16", "utf16le", "utf8bom"])
+def test_response_body_that_is_not_clean_utf8_keeps_the_coverage_gap(tmp_path, body):
+    # Review BLOCK 2: a UTF-16 JSON body (with its BOM, or without one, which is valid UTF-8
+    # with a NUL after every character) or a UTF-8 one behind a BOM is not the text the
+    # harvest reads keyed values from, so its token went unregistered while the log attested.
+    # The accepted pair is the plain UTF-8 body of the budget test above.
+    store, output, manifest, directory, target = _scan(tmp_path, "budget", body=body)
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert manifest["request_count"] == target.requests == 3
+    assert not (directory / "traffic.har").exists()
+    _assert_coverage_gap(store, manifest, target.url)
+    # The scanner decoded the page by its charset, so its traffic log names the token in
+    # clear: the gateway's reading of the same body masks it.
+    assert '"access_token": "[masked]"' in (directory / "traffic.txt").read_text()
+    _assert_artifacts_masked(directory)
+
+
+def test_interrupted_upstream_read_is_unrecorded_not_an_empty_502(tmp_path):
+    # Review BLOCK 3: the upstream answered (status, a Set-Cookie, part of a token-bearing
+    # body) and then closed short of its Content-Length. That is not the gateway's own 502 of
+    # an upstream it never read: the exchange is unrecorded and the log cannot attest. (A
+    # refused connection, nothing read, still records the 502: test_sqlmap_attestation p0_9.)
+    store, output, manifest, directory, target = _scan(tmp_path, "budget", body="partial")
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert manifest["request_count"] == target.requests == 3
+    assert not (directory / "traffic.har").exists()
+    _assert_coverage_gap(store, manifest, target.url)
+    _assert_artifacts_masked(directory)
+
+
+@pytest.mark.parametrize("mode", ["har-list", "har-str", "har-num", "har-badutf8"])
+def test_har_that_was_left_but_is_no_json_object_keeps_the_coverage_gap(tmp_path, mode):
+    # Review BLOCK 4: a HAR left as a JSON value that is not an object, or as bytes that are
+    # not UTF-8, was read (and raised UnicodeDecodeError) rather than absent: the gateway's
+    # log does not stand in for it, and the scan ends with its artifacts written.
+    store, output, manifest, directory, target = _scan(tmp_path, mode)
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert manifest["request_count"] == target.requests == 3
+    assert not (directory / "traffic.har").exists()
+    assert (directory / "traffic.har.invalid.txt").exists()
+    _assert_coverage_gap(store, manifest, target.url)
+    _assert_artifacts_masked(directory)
+
+
+def test_har_cut_short_mid_write_is_attested_by_the_gateway_log(tmp_path):
+    # The accepted pair of the case above: valid UTF-8 that is no JSON at all is a HAR write
+    # the stop cut short; nothing of it can be imported, so the gateway's log attests.
+    store, _output, manifest, directory, target = _scan(tmp_path, "har-cut")
+    assert manifest["request_count"] == target.requests == 3
+    assert (directory / "traffic.har.invalid.txt").exists()
+    assert manifest["secret_attestation"] == "gateway_log"
+    assert store.run_secret_coverage_gaps(RUN) == {}
+    assert store.run_text_contains_secret(RUN, TOKEN) is True
+    assert store.run_text_contains_secret(RUN, FRESH) is False
+
+
+def test_attested_har_registers_the_secrets_only_the_gateway_saw(tmp_path):
+    # Review BLOCK 5: sqlmap's HAR attests the scan but does not carry the response token the
+    # gateway relayed. The run secrets are the union of both, or the token would be certified
+    # absent from a later intent that carries it.
+    store, _output, manifest, directory, target = _scan(tmp_path, "har-omits")
+    assert manifest["request_count"] == target.requests == 2
+    assert not manifest["budget_exceeded"] and not manifest["timed_out"]
+    har = (directory / "traffic.har").read_text()
+    assert len(json.loads(har)["log"]["entries"]) == 2
+    assert "secret_attestation" not in manifest  # sqlmap's HAR attested, not the log
+    assert store.run_secret_coverage_gaps(RUN) == {}
+    assert store.run_secret_index_state(WORKER) == (True, 2)  # its two records imported
+    for secret in (COOKIE, TOKEN, BEARER):
+        assert store.run_text_contains_secret(RUN, f"intent-{secret}-x") is True
+    assert store.run_text_contains_secret(RUN, FRESH) is False
+    _assert_artifacts_masked(directory)
 
 
 def _state() -> _GatewayState:
@@ -256,7 +384,8 @@ def test_gateway_records_bodies_as_sqlmap_har_does():
         "POST", "http://127.0.0.1:9/login", [], b"\xff\xfe", 200, "OK",
         [("Content-Encoding", "gzip")], gzip.compress("caf\u00e9".encode()),
     )
-    assert entry["request"]["postData"] == {"encoding": "base64", "text": "//4="}
+    # A request body that is not clean UTF-8 text never attests (Review BLOCK 2).
+    assert entry["request"]["postData"] == {"encoding": "base64", "text": "//4=", "truncated": True}
     assert entry["response"]["content"] == {"size": 5, "text": "caf\u00e9"}
     unread, _size = _gateway_exchange(
         "GET", "http://127.0.0.1:9/", [], b"", 200, "OK", [("Content-Encoding", "br")], b"x",
