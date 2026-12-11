@@ -277,17 +277,24 @@ class HostGetSender:
         with scope.deciding() as open_:
             if not open_:
                 return HostGet(refusal=CALL_TIME_EXHAUSTED)
-            return self._gates(scope, url, context, auth_context_id)
+            gated = self._gates(scope, url, context, auth_context_id)
+            return gated if isinstance(gated, HostGet) else None
 
     def _gates(
         self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
-    ) -> HostGet | None:
-        """`precheck` under the scope's decision gate (held by the caller)."""
+    ) -> HostGet | dict[str, Any]:
+        """`precheck` under the scope's decision gate (held by the caller): the refusal, or the
+        request to send, which is what the dispatching `http_request` spec resolved the GET to
+        (resolver-added headers included), as a direct call would send it."""
         specs = scope.tool_specs(HTTP_REQUEST_TOOL)
         if not specs:
             return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
-        if not all(_fits_http_request(spec, url, auth_context_id, context) for spec in specs):
-            return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
+        request: dict[str, Any] | None = None
+        for spec in specs:
+            request = _http_request_arguments(spec, url, auth_context_id, context)
+            if request is None:
+                return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
+        assert request is not None  # `specs` is not empty; the last one dispatches
         if self.url_check is not None and not self.url_check(url):
             return _blocked(XSS_GET_SCOPE_BLOCK)
         if (
@@ -295,7 +302,7 @@ class HostGetSender:
             and self.bola_read_gate.claim_for(context.run_id) is not None
         ):
             return _blocked(BOLA_READ_CLAIM_BLOCK)
-        return None
+        return request
 
     def _authorizer(self, spec: ToolSpec) -> OracleAuthorize | None:
         if self.http_spec is None or spec is self.http_spec:
@@ -321,11 +328,8 @@ class HostGetSender:
             decided = self._decide(scope, url, context, auth_context_id)
         if isinstance(decided, HostGet):
             return decided
-        request: dict[str, Any] = {"url": url, "method": "GET"}
-        if auth_context_id is not None:
-            request["auth_context_id"] = auth_context_id
+        decision, request = decided
         producer = context.call_id if transaction_id != context.call_id else ""
-        decision = decided
         try:
             record = self.send(request, replace(context, call_id=transaction_id), producer)
         except RecordedSendRefused:
@@ -340,12 +344,12 @@ class HostGetSender:
 
     def _decide(
         self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
-    ) -> HostGet | PolicyDecision:
+    ) -> HostGet | tuple[PolicyDecision, dict[str, Any]]:
         """Under the decision gate: the refusal, or the guard's allowing decision for a GET
-        that may start now."""
-        blocked = self._gates(scope, url, context, auth_context_id)
-        if blocked is not None:
-            return blocked
+        that may start now with the request to send."""
+        request = self._gates(scope, url, context, auth_context_id)
+        if isinstance(request, HostGet):
+            return request
         if scope.time_left() < MIN_REQUEST_SECONDS:
             return HostGet(refusal=CALL_TIME_EXHAUSTED)
         # The guard of the spec the executor dispatches; every outer narrowing was checked in
@@ -370,7 +374,7 @@ class HostGetSender:
                 refusal=CALL_TIME_EXHAUSTED, approval_ref=decision.approval_ref,
                 approval_remaining=decision.approval_remaining,
             )
-        return decision
+        return decision, request
 
 
 def _blocked(refusal: str) -> HostGet:
@@ -378,13 +382,16 @@ def _blocked(refusal: str) -> HostGet:
     return HostGet(refusal=refusal, policy_blocked=True)
 
 
-def _fits_http_request(
+def _http_request_arguments(
     spec: ToolSpec, url: str, auth_context_id: str | None, context: ToolContext,
-) -> bool:
-    """Whether this `http_request` spec accepts the GET as a direct call, as the executor
-    checks one (executor.py `_execute`): its schema, then its `resolve_arguments` on a copy,
-    then the schema again on what it resolved. A resolver that raises, returns no object or
-    resolves to another request than the one the host sends refuses the GET."""
+) -> dict[str, Any] | None:
+    """The arguments this `http_request` spec would dispatch for the GET as a direct call, or
+    None when it refuses it, as the executor checks one (executor.py `_execute`): its
+    schema, then its `resolve_arguments` on a copy, then the schema again on what it
+    resolved. A resolver that raises, returns no object or resolves to another URL, method or
+    context refuses the GET. Whatever else it resolved (headers it added, for example) is
+    sent with the host GET, as the handler of a direct call receives it (Astra 6.2,
+    BLOCK 1); the method is always the GET itself."""
     parameters = spec.parameters if isinstance(spec.parameters, dict) else {}
     properties = parameters.get("properties")
     arguments: dict[str, Any] = {"url": url}
@@ -394,20 +401,25 @@ def _fits_http_request(
         arguments["auth_context_id"] = auth_context_id
     validator = Draft202012Validator(parameters)
     if not validator.is_valid(arguments):
-        return False
-    if spec.resolve_arguments is None:
-        return True
-    try:
-        resolved = spec.resolve_arguments(deepcopy(arguments), context)
-    except Exception:
-        return False
-    return (
+        return None
+    resolved: object = arguments
+    if spec.resolve_arguments is not None:
+        try:
+            resolved = spec.resolve_arguments(deepcopy(arguments), context)
+        except Exception:
+            return None
+    if not (
         isinstance(resolved, dict)
         and validator.is_valid(resolved)
         and resolved.get("url") == url
         and str(resolved.get("method", "GET")).upper() == "GET"
         and resolved.get("auth_context_id") == auth_context_id
-    )
+    ):
+        return None
+    request = {**resolved, "url": url, "method": "GET"}
+    if auth_context_id is None:
+        request.pop("auth_context_id", None)
+    return request
 
 
 # One `ensure` at a time per account binding, so two concurrent calls send one identity GET.

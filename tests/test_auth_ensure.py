@@ -1126,3 +1126,74 @@ def test_login_identity_401_with_an_unreadable_body_claims_no_context(fake_brows
     assert result.status is ToolStatus.OK
     assert payload["authenticated"] is True and "identity_check" not in payload
     assert kit.state("alice") == "unpublished"
+
+
+# --------------------------------------------------------------------------- Astra 6.2 re-review
+# Paired regression tests for the re-review of 4a9e0a7 (each deny case failed before its fix).
+
+
+@pytest.mark.parametrize("resolver", ["adds_header", "passes"])
+def test_host_get_sends_the_headers_the_worker_resolver_added(resolver):
+    """BLOCK 1: the worker's http_request resolve_arguments adds a header. The executor hands
+    a direct call's handler what the resolver returned, so the worker's own GET carries the
+    header; the host identity GET must carry it as well (4a9e0a7 ran the resolver only as a
+    check and sent the unresolved request). Twin: a pass-through resolver adds nothing."""
+    kit = Kit()
+    kit.login("alice")
+
+    def resolve(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        if resolver == "adds_header":
+            return {**arguments, "headers": {"X-Worker-Tag": "tag-1"}}
+        return arguments
+
+    narrowed = replace(kit.registry.get("http_request"), resolve_arguments=resolve)
+    executor = kit.worker("auth_context_handoff", extra=(narrowed,))
+    assert _ok(kit.call(LOGIN_WORKER, "auth_context_handoff", _ensure_args(), "ens",
+                        executor))["state"] == "published"
+    own = kit.call(LOGIN_WORKER, "http_request", {"url": ORIGIN + "/api/own"}, "own", executor)
+    assert own.status is ToolStatus.OK, own.content
+    host, direct = kit.target.requests
+    assert host.url.path == "/api/users/me" and direct.url.path == "/api/own"
+    expected = "tag-1" if resolver == "adds_header" else None
+    assert direct.headers.get("X-Worker-Tag") == expected
+    assert host.headers.get("X-Worker-Tag") == expected
+    # The host still sends the GET itself with the context's own credential.
+    assert host.method == "GET"
+    assert host.headers["Authorization"] == f"Bearer {TOKEN}-alice"
+    stored = kit.traffic.get(LOGIN_WORKER, "ens")["request"]
+    assert stored["method"] == "GET" and stored["auth_context_id"] == "ctx-alice"
+
+
+@pytest.mark.parametrize("invalidated", [True, False])
+def test_context_invalidated_right_after_publication_claims_no_context(
+    fake_browser, invalidated,
+):
+    """BLOCK 5 (A2): the login's own publication succeeds and the context is invalidated
+    right after it. browser_login must not return authenticated=true with that context ID
+    (4a9e0a7 skipped usable_for once the publication succeeded). Twin: a context that stays
+    usable is returned as authenticated."""
+    kit = Kit(login_policy=True)
+    context_id = f"{LOGIN_WORKER}-alice"
+    verify = kit.auth.verify_account
+
+    def verify_then_invalidate(*args: Any, **kwargs: Any) -> None:
+        verify(*args, **kwargs)
+        if invalidated:
+            kit.auth.invalidate(context_id)
+
+    kit.auth.verify_account = verify_then_invalidate  # type: ignore[method-assign]
+    result = _login_result(kit)
+    payload = json.loads(result.content)
+    assert payload["published"] is True
+    assert kit.target.identity_count() == 1
+    if not invalidated:
+        assert result.status is ToolStatus.OK
+        assert payload["authenticated"] is True and payload["auth_context_id"] == context_id
+        assert "identity_check" not in payload
+        assert kit.state("alice") == "lease_fresh"
+        return
+    assert result.status is ToolStatus.ERROR
+    assert payload["authenticated"] is False
+    assert payload["identity_check"] == "invalidated"
+    assert "auth_context_id" not in payload and context_id not in result.content
+    assert kit.state("alice") == "invalidated"

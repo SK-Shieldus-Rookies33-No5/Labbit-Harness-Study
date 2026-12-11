@@ -323,7 +323,9 @@ class DefaultToolExecutor:
                     remaining += 1
         if not decision.approval_ref and remaining is None and outcome.approval_ref:
             # The handler asked the guard for the URL it resolved; keep what it consumed.
-            deliver_host_policy_events(_not_carried(recorded, outcome, outcome.approval_ref))
+            deliver_host_policy_events(_not_carried(
+                recorded, outcome, outcome.approval_ref, outcome.approval_remaining,
+            ))
             return outcome
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
         final = replace(
@@ -368,20 +370,31 @@ class DefaultToolExecutor:
 
 def _not_carried(
     recorded: Sequence[HostPolicyEvent], result: ToolResult, carried_ref: str,
+    carried_remaining: int | None = None,
 ) -> tuple[HostPolicyEvent, ...]:
     """Host-request decisions the result itself does not already report to the loop.
 
-    `carried_ref` is a handler-reported grant the result carries as its `approval_ref`
-    (one matching spent grant is left out); a BLOCKED result already makes the loop write
+    `carried_ref` is a handler-reported grant the result carries as its `approval_ref`, with
+    `carried_remaining` its `approval_remaining`: the one spent grant that is that very
+    decision is left out, so a grant spent twice in one call is reported with each balance
+    once (1 delivered here, 0 on the result) and never the carried balance twice (Astra 6.2,
+    BLOCK 2). That is the latest recorded spend of the reference with the carried balance (a
+    handler reports its last GET's grant), else the latest spend of the reference. A BLOCKED
+    result already makes the loop write
     one policy block (the last recorded denial is left out). Everything else (a second grant
     spent in the same call, a grant spent before a later denial, a denial inside a call that
     still succeeded) is delivered so the loop writes an APPROVAL_USED / POLICY_BLOCK event."""
     events = list(recorded)
     if carried_ref:
-        for index, event in enumerate(events):
-            if not event.blocked_reason and event.approval_ref == carried_ref:
-                del events[index]
-                break
+        spends = [
+            index for index, event in enumerate(events)
+            if not event.blocked_reason and event.approval_ref == carried_ref
+        ]
+        exact = [
+            index for index in spends if events[index].approval_remaining == carried_remaining
+        ]
+        if exact or spends:
+            del events[(exact or spends)[-1]]
     if result.status is ToolStatus.BLOCKED:
         for index in range(len(events) - 1, -1, -1):
             if events[index].blocked_reason:

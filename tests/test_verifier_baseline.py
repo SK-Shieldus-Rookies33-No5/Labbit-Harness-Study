@@ -12,11 +12,13 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
 
+from base_harness.call_scope import HostPolicyEvent, collect_host_policy_events
 from base_harness.config import Approval, PentestOracleSettings, PolicyConfig, ToolLimits
 from base_harness.planner import RestrictedCatalog, RestrictedExecutor
 from base_harness.tools import ToolRegistry
@@ -626,3 +628,40 @@ def test_next_applies_the_oracle_baseline_scope_and_minimum_status(approval_url,
     payload = json.loads(result.content)
     assert payload["usable"] is True and payload["status"] == status
     assert [entry["tool"] for entry in payload["next"]] == offered
+
+
+# --------------------------------------------------------------------------- Astra 6.2 re-review
+# Paired regression test for the re-review of 4a9e0a7 (the deny case failed before its fix).
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_one_grant_spent_twice_reports_each_balance_once(shared):
+    """BLOCK 2: one approval covers both GETs of an account baseline (identity, then the
+    baseline of the same URL). The result carries the second spend (remaining 0); the scope
+    must deliver the first (remaining 1). 4a9e0a7 dropped the first matching spend instead,
+    so the audit saw 0 twice. Twin: two grants of one call each keep their own balance."""
+    kit = _search_kit(require_permissions=True)
+    if shared:
+        kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 2))
+        url = ME
+    else:
+        kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 1))
+        kit.guard.grant_http_permission(
+            Approval("APR-search", "http_request", "GET", ORIGIN + "/api/search", 1))
+        url = SEARCH
+    kit.login("alice")
+    delivered: list[HostPolicyEvent] = []
+    with collect_host_policy_events(delivered):
+        result = _baseline(kit, {"url": url, "account_id": "alice"}, worker=LOGIN_WORKER)
+    assert result.status is ToolStatus.OK, result.content
+    spends = [
+        *((event.approval_ref, event.approval_remaining) for event in delivered),
+        (result.approval_ref, result.approval_remaining),
+    ]
+    if shared:
+        assert spends == [("APR-me", 1), ("APR-me", 0)]
+    else:
+        assert spends == [("APR-me", 0), ("APR-search", 0)]
+    assert [request.url.path for request in kit.target.requests] == [
+        "/api/users/me", urlsplit(url).path,
+    ]

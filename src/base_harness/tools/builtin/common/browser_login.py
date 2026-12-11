@@ -1268,12 +1268,12 @@ def browser_login_tool(
             result_payload.update(_publish_login(publish, context, started, origin, account_id))
             if (
                 "identity_check" not in result_payload
-                and not result_payload.get("published")
                 and not auth_store.usable_for(context_id, run_id=run_id, origin=origin)
             ):
-                # Whatever the publication reported, a context the login's own identity GET
-                # left unusable (a 401, also one whose body could not be read) is never handed
-                # out as authenticated (Astra 6.2 re-review, item 5).
+                # Whatever the publication reported, a context that is unusable by now is never
+                # handed out as authenticated: one the login's own identity GET left unusable
+                # (a 401, also one whose body could not be read; Astra 6.2 re-review, item 5),
+                # and one invalidated right after a successful publication (BLOCK 5).
                 result_payload["identity_check"] = IDENTITY_INVALIDATED
             if "identity_check" in result_payload:
                 # Fail closed (A2): the identity endpoint answered and the context is either
