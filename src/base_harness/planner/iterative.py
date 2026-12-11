@@ -6,7 +6,7 @@ import importlib
 import json
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
@@ -80,6 +80,7 @@ from base_harness.retry_requests import (
     build_retry_ledger,
     check_retries,
     retry_projection,
+    superseded_sources,
 )
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
@@ -653,6 +654,9 @@ def retry_ledger(
         assessed=assessed_verdicts(round_input), incomplete=state.incomplete_work,
         max_intent_steps=loop_limits.max_steps if loop_limits is not None else None,
         max_intent_tool_calls=loop_limits.max_tool_calls if loop_limits is not None else None,
+        superseded=superseded_sources(
+            state.summaries, len(state.findings), state.superseded_finding_indexes,
+        ),
     )
 
 
@@ -1596,7 +1600,7 @@ def build_decision_messages(
             for d in state.decisions
         ],
         "executed_intent_ids": [s.intent_id for s in state.summaries],
-        "findings": _planner_findings(state.findings),
+        **_findings_payload(state, lineage=lineage is not None),
         "round_index": round_index,
         "remaining_budgets": {
             "rounds": (
@@ -1804,20 +1808,46 @@ _LEDGER_VERIFICATION_FIELDS = (
 )
 
 
-def _planner_findings(findings: Any) -> Any:
-    """Findings as the planner reads them: without the verifier's ledger marker, and without a
+# Host markers a verifier writes into `Finding.collection` for host readers only: the coverage
+# ledger's chain marker. (The Iter42 supersession subject never enters a finding: it travels on
+# the host-private `ToolOutput.verifier_subject` channel.)
+_HOST_COLLECTION_KEYS = frozenset({"chain_evaluation"})
+
+
+def _planner_findings(findings: Any, superseded: Collection[int] = ()) -> Any:
+    """Findings as the planner reads them: without the verifier's host markers, and without a
     worker's private `retry_hint`. A hint reaches the planner only through the disclosure
-    projection of `lineage_unresolved.retry_requests` (ENH-01, BLOCK 5)."""
+    projection of `lineage_unresolved.retry_requests` (ENH-01, BLOCK 5).
+
+    `superseded` holds positions to leave out (Iter42; callers pass it in intent-lineage mode
+    only, see `_findings_payload`)."""
     data = to_jsonable(findings)
+    if superseded:
+        dropped = set(superseded)
+        data = [finding for index, finding in enumerate(data) if index not in dropped]
     for finding in data:
         if isinstance(finding, dict):
             finding.pop("retry_hint", None)
         collection = finding.get("collection") if isinstance(finding, dict) else None
-        if isinstance(collection, dict) and "chain_evaluation" in collection:
-            remaining = {k: v for k, v in collection.items() if k != "chain_evaluation"}
-            # A finding whose collection held nothing else had none before the marker existed.
+        if isinstance(collection, dict) and not _HOST_COLLECTION_KEYS.isdisjoint(collection):
+            remaining = {k: v for k, v in collection.items() if k not in _HOST_COLLECTION_KEYS}
+            # A finding whose collection held nothing else had none before the markers existed.
             finding["collection"] = remaining or None
     return data
+
+
+def _findings_payload(state: ExplorationState, *, lineage: bool) -> dict[str, Any]:
+    """The payload's `findings` entry. In intent-lineage mode a REVIEW row a later host-settled
+    result superseded is left out and `findings_superseded_count` (right after `findings`,
+    only when non-zero) counts them; the superseding row stays. Legacy mode reads every row."""
+    indexes = (
+        frozenset(i for i in state.superseded_finding_indexes if 0 <= i < len(state.findings))
+        if lineage else frozenset()
+    )
+    payload: dict[str, Any] = {"findings": _planner_findings(state.findings, indexes)}
+    if indexes:
+        payload["findings_superseded_count"] = len(indexes)
+    return payload
 
 
 _MAX_PLANNER_DISCOVERIES = 100
@@ -2128,7 +2158,7 @@ def build_finalize_messages(
         "remaining_steps": None if remaining_steps is None else max(0, remaining_steps),
         "prior_summaries": prior_summaries,
         "discovered_assets": to_jsonable(state.assets),
-        "findings": _planner_findings(state.findings),
+        **_findings_payload(state, lineage=lineage is not None),
         "incomplete_work": to_jsonable(state.incomplete_work),
     }
     if spec.required_work:

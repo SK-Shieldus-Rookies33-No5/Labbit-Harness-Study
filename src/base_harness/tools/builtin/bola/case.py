@@ -14,6 +14,8 @@ from jsonschema import Draft202012Validator
 from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.prompts import load_prompt
+from base_harness.redaction import mask_url
+from base_harness.supersession import REJECTED_SUBJECT, record_secrets, verifier_subject
 from base_harness.tools.auth import (
     AuthContextError,
     AuthContextStore,
@@ -26,7 +28,15 @@ from base_harness.tools.transactions import (
     resolve_pointer,
 )
 from base_harness.tools.urls import resolve_http_url
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+    VerifierSubjectRejection,
+)
 
 from .family_receipts import BolaFamilyClaim
 from .list_receipts import BolaListClaim
@@ -332,7 +342,13 @@ def bola_case_tools(
                         "운영자 정책 근거가 이 사례에 결합됨; 요청 주체 독립 검증은 대기",
                     ),
                 )
-        return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+        subject = (
+            _read_subject(records, store, context.run_id) if args["operation"] == "read" else None
+        )
+        return ToolOutput(
+            json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,),
+            verifier_subject=subject,
+        )
 
     spec = ToolSpec(
         "bola_verify_case",
@@ -383,6 +399,60 @@ def bola_case_tools(
     )
     validator = Draft202012Validator(spec.parameters)
     return [spec]
+
+
+def _read_subject(
+    records: list[dict], store: TransactionStore, worker_run_id: str,
+) -> dict[str, Any] | VerifierSubjectRejection:
+    """Iter42 supersession subject of a read case, for the host only
+    (`ToolOutput.verifier_subject`): the masked route of the cross-account request (the third
+    record), authenticated when the host injected the requester's auth context.
+
+    A read case decides one object. With no query the object is in the route itself, so the
+    subject covers that route (no parameters). With a query the object may be a query value,
+    which a subject does not hold, so the parameters are unknown and the subject can never
+    close another object's REVIEW on the same route.
+
+    Fail closed on credentials, in every part of the URL and not only the path: the raw URL as
+    recorded, its host (origin), route and query. A value the case's records carry as a
+    credential (any length, case-insensitive), a recognized credential pattern or redaction
+    marker (`supersession.carries_credential`), or a fingerprinted run secret (also when the
+    run's secret index cannot rule one out) rejects the subject. So do records that cannot be
+    read for credentials and a record without a usable URL. Every refusal is explicit
+    (`REJECTED_SUBJECT`), so `subject_key` never rebuilds the route from the finding's target."""
+    cross = records[2] if len(records) >= 3 else None
+    request = cross.get("request") if isinstance(cross, dict) else None
+    url = request.get("url") if isinstance(request, dict) else None
+    if not isinstance(url, str):
+        return REJECTED_SUBJECT
+    masked = mask_url(url)
+    try:
+        raw, parts = urlsplit(url), urlsplit(masked)
+    except ValueError:
+        return REJECTED_SUBJECT
+    secrets = record_secrets(records)
+    if secrets is None or any(
+        store.candidate_contains_run_secret(worker_run_id, probe) is not False
+        for probe in _run_secret_probes(raw)
+    ):
+        return REJECTED_SUBJECT
+    return verifier_subject(
+        masked, None if parts.query else (),
+        authenticated=bool(request.get("auth_context_id")), secrets=secrets,
+    )
+
+
+def _run_secret_probes(raw: Any) -> tuple[str, ...]:
+    """The texts of a raw cross-account URL to look up in the run-secret index: host, path,
+    query and fragment, each as recorded, percent-decoded and case-folded (the index holds
+    exact-case fingerprints; folding catches a lower-case secret written in upper case, as a
+    host may be). Each part stays within the index's 512-character bound on its own."""
+    probes: dict[str, None] = {}
+    for part in (raw.netloc, raw.path, raw.query, raw.fragment):
+        for form in (part, unquote(part)):
+            if form:
+                probes.update(dict.fromkeys((form, form.casefold())))
+    return tuple(probes)
 
 
 def _read_claim_review() -> Finding:

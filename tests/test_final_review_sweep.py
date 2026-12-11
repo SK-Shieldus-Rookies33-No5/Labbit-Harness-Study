@@ -1105,3 +1105,19 @@ def test_rereview_block3_a_sweep_round_through_recovery_keeps_the_reserve_and_th
     assert _details(run, "b3") == [("b3", "budget", "")]
     assert 4 not in run.model.payloads
     assert (_outcome(run), settled) == (("completed", "planner_completed"), ["achieved"])
+
+
+
+# =========================================================================== Iter42 supersession
+
+
+def test_a_superseded_request_is_no_sweep_candidate_while_its_twin_still_is():
+    """RFC §1.5: a request whose source finding a later host-settled result superseded leaves
+    the final sweep; the same request without that link is still swept."""
+    open_ledger = _asks("budget_exhausted")
+    closed = _asks("budget_exhausted", superseded={("a1", 0)})
+    everything = _projection("a1")
+    assert [item.request.source_intent_id for item in sweep_candidates(
+        open_ledger, everything, _facts(open_ledger))] == ["a1"]
+    assert [item.state for item in closed.entries] == [RetryState.RESOLVED]
+    assert sweep_candidates(closed, everything, _facts(closed)) == ()

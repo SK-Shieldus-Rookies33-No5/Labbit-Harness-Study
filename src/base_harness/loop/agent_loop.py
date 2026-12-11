@@ -58,6 +58,8 @@ from base_harness.types import (
     VerifiedFileDownloadExecution,
     VerifiedSqliExecution,
     VerifiedXssExecution,
+    VerifierSubjectRejection,
+    VerifierSubjectStamp,
     add_token_counts,
     token_usage_counts,
 )
@@ -182,6 +184,7 @@ class _RunState:
     attested_sqli_reviews: list[AttestedSqliReview] = field(default_factory=list)
     verified_bola_read_executions: list[VerifiedBolaReadExecution] = field(default_factory=list)
     host_attestations: list[HostVerifierAttestation] = field(default_factory=list)
+    verifier_subjects: list[VerifierSubjectStamp] = field(default_factory=list)
     assessments: list[FindingAssessment] = field(default_factory=list)
     verified_file_download_executions: list[VerifiedFileDownloadExecution] = field(
         default_factory=list
@@ -939,9 +942,42 @@ class AgentLoop:
                     assessment = replace(assessment, claim_digest=claim_digest(finding))
                 state.assessments.append(assessment)
                 published = effective_finding(finding, assessment)
+            self._keep_verifier_subject(state, call, result)
             state.findings.append(finding)
             self._sink.emit(EventType.FINDING, call_id=call.id, finding=published)
         return result
+
+    @staticmethod
+    def _keep_verifier_subject(state: _RunState, call: ToolCall, result: ToolResult) -> None:
+        """Keep a verifier's Iter42 supersession subject in process, beside the finding about to
+        be appended. Only the one finding of a real, successful handler execution of this call
+        qualifies; the engine also checks the finding's host assessment before reading it. The
+        subject never reaches an event, the tool content or any serialized result.
+
+        A verifier's explicit rejection (`VerifierSubjectRejection`) is kept as such, so the
+        engine can tell it from absence and never let the finding's target stand in. A subject
+        that is neither a mapping nor a rejection, or a mapping that does not survive a JSON
+        copy, is kept as a rejection too (fail closed)."""
+        subject = result.verifier_subject
+        if (
+            subject is None
+            or result.dispatched_spec is None
+            or result.call_id != call.id
+            or result.name != call.name
+            or result.status is not ToolStatus.OK
+            or result.synthetic
+            or len(result.findings) != 1
+        ):
+            return
+        kept: Mapping[str, Any] | VerifierSubjectRejection = VerifierSubjectRejection()
+        if isinstance(subject, Mapping):
+            try:
+                kept = json.loads(json.dumps(dict(subject)))
+            except (TypeError, ValueError, RecursionError):
+                kept = VerifierSubjectRejection()
+        state.verifier_subjects.append(
+            VerifierSubjectStamp(call.id, len(state.findings), kept)
+        )
 
     @staticmethod
     def _file_download_order_ok(state: _RunState, ids: list[str]) -> bool:
@@ -1335,6 +1371,7 @@ class AgentLoop:
             verified_bola_read_executions=tuple(state.verified_bola_read_executions),
             host_attestations=tuple(state.host_attestations),
             assessments=tuple(state.assessments),
+            verifier_subjects=tuple(state.verifier_subjects),
         )
         self._sink.emit(
             EventType.RUN_END,

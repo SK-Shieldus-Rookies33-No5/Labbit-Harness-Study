@@ -234,6 +234,12 @@ class ToolOutput:
     approval_ref: str = ""
     approval_remaining: int | None = None
     policy_blocked: bool = False
+    # Iter42 supersession subject of a registered host verifier's one finding
+    # (`supersession.verifier_subject`). The executor copies it and the loop keeps it in process
+    # (`RunResult.verifier_subjects`); it is never shown to the model or serialized. None: the
+    # verifier names no subject (the row's target may stand in). A `VerifierSubjectRejection`:
+    # the verifier refused its subject (a credential, unreadable records), so nothing may.
+    verifier_subject: Mapping[str, Any] | VerifierSubjectRejection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +346,11 @@ class ToolResult:
     # event when it is set, so existing event bytes do not change.
     verifier_artifact_sha256: str = dc_field(
         default="", repr=False, compare=False, metadata={"serialize": False}
+    )
+    # ToolOutput.verifier_subject of a real handler execution (the executor copies it). Never
+    # serialized and never in the audit log: only the agent loop reads it.
+    verifier_subject: Mapping[str, Any] | VerifierSubjectRejection | None = dc_field(
+        default=None, repr=False, compare=False, metadata={"serialize": False}
     )
 
     @property
@@ -459,6 +470,33 @@ class HostVerifierAttestation:
     check: str  # the Finding.check this tool decided
     oracle_kind: str = ""  # "" for sqlmap_sqli_scan
     attestation_version: str = HOST_ATTESTATION_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierSubjectRejection:
+    """A registered host verifier's explicit refusal of its own Iter42 supersession subject.
+
+    Distinct from absence (None): absence lets `supersession.subject_key` fall back to the
+    row's target URL, a rejection never does. A verifier rejects when its subject would carry a
+    credential or when it cannot rule one out (records it cannot read, an unsure run-secret
+    index, a URL it cannot parse); the row's target usually names the same route, so falling
+    back would rebuild the very subject the verifier refused. Carries no reason and no value:
+    it stays in process like the subject itself and is never serialized."""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierSubjectStamp:
+    """The Iter42 supersession subject a registered host verifier returned for one finding.
+
+    Written by the agent loop only, from the `ToolResult` of a real handler execution of the
+    call that produced the finding (never from tool content or model text). Read by the engine
+    (`engine/run_state`), which keeps it beside the occurrence for `supersession.subject_key`.
+    In process only: not serialized and in no public copy, so verifier findings, events and
+    reports keep the bytes they had before subjects existed."""
+
+    verifier_call_id: str
+    finding_index: int  # ordinal in the worker result
+    subject: Mapping[str, Any] | VerifierSubjectRejection
 
 
 @dataclass(frozen=True, slots=True)
@@ -621,6 +659,11 @@ class RunResult:
     engine_token_counts: Mapping[str, int] | None = dc_field(
         default=None, metadata={"serialize": False}
     )
+    # Iter42 supersession subjects of registered host verifiers' findings
+    # (`VerifierSubjectStamp`); never public and never serialized.
+    verifier_subjects: tuple[VerifierSubjectStamp, ...] = dc_field(
+        default=(), metadata={"serialize": False}
+    )
 
 
 # --------------------------------------------------------------------------- 이벤트
@@ -640,6 +683,7 @@ class EventType(StrEnum):
     FINDING = "finding"
     GUARD = "guard"  # 루프 가드 개입(반복 호출, 한도 도달, 잘린 응답, 인젝션 의심)
     RUN_END = "run_end"
+    FINDING_SUPERSEDED = "finding_superseded"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1923,6 +1967,14 @@ class ExplorationState:
     candidate_assessments: tuple[XssCandidateAssessment, ...] = ()
     bola_candidates: tuple[BolaApiCandidate, ...] = ()
     e2e_observations: tuple[E2EObservation, ...] = ()
+    # Iter42 supersession: positions in `findings` whose REVIEW occurrence a later host-settled
+    # result superseded (settled links of the round's visible lineage only). Planner input in
+    # intent-lineage mode drops those rows and the retry ledger resolves the requests they
+    # raised (`retry_requests.superseded_sources`); public state never carries it
+    # (`_RunAccumulator.build_public_state`).
+    superseded_finding_indexes: tuple[int, ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
 
 
 def discovery_records(state: ExplorationState) -> tuple[Discovery, ...]:
@@ -2272,6 +2324,16 @@ class RunOperationResult:
     revision: Any | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SupersessionLink:
+    """Public report relation between two occurrence IDs in the same run."""
+
+    superseded_id: str
+    by_id: str
+    relation: str
+    match: str
+
+
 @dataclass(frozen=True)
 class EngineRunResult:
     """반복 탐색 엔진 실행 전체 결과."""
@@ -2309,6 +2371,9 @@ class EngineRunResult:
     # LLM token counts the engine observed (planner / workers / total); None when the model
     # clients reported none, so results and reports of such runs keep their bytes.
     token_usage: Mapping[str, Any] | None = dc_field(default=None, metadata={"omit_default": True})
+    supersession: tuple[SupersessionLink, ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
 
     def __post_init__(self) -> None:
         if self.token_usage is not None:

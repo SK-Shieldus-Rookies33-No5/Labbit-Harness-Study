@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -22,9 +23,18 @@ from base_harness.redaction import (
     public_record_digest,
     public_transaction,
 )
+from base_harness.supersession import REJECTED_SUBJECT, record_secrets, verifier_subject
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+    VerifierSubjectRejection,
+)
 from base_harness.xss_browser_evidence import browser_requests_complete
 
 from .browser_runtime import (
@@ -44,12 +54,47 @@ from .evidence_criteria import (
     is_verified_script_top_level_string_probe,
 )
 from .http_chain import _origin, _sent_at
-from .verdict import XssObservationStore, bind_xss_scan_finding
+from .verdict import XSS_SCAN_SCOPE_MISMATCH, XssObservationStore, bind_xss_scan_finding
 
 
 def _redacted(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+def _xss_subject(
+    probe: Record, arguments: Mapping[str, Any],
+) -> dict[str, Any] | VerifierSubjectRejection:
+    """Iter42 supersession subject of a reflected or DOM verdict: the probe's route and the one
+    input the call named; authenticated only when the probe carried a host auth context.
+    Credential values observed in the probe record (any length) reject the subject
+    (`verifier_subject`), and so does a probe record that cannot be read for credentials. A
+    rejection is explicit (`REJECTED_SUBJECT`, not None): the finding's target is the same
+    redacted probe route, so falling back to it would rebuild the refused subject."""
+    parameter = arguments.get("parameter")
+    secrets = record_secrets([probe])
+    if secrets is None:
+        return REJECTED_SUBJECT
+    return verifier_subject(
+        _redacted(probe["request"]["url"]),
+        [parameter] if isinstance(parameter, str) else None,
+        authenticated=bool(probe["request"].get("auth_context_id")),
+        secrets=secrets,
+    )
+
+
+def _verdict_output(finding: Finding, probe: Record, arguments: Mapping[str, Any]) -> ToolOutput:
+    """The verdict as the model sees it (unchanged bytes) and, beside it for the host only,
+    the supersession subject. A scope-mismatch REVIEW names the planned target, not what was
+    collected, so the verifier names no subject (None) and the target rule applies."""
+    subject = (
+        None if finding.reason_code == XSS_SCAN_SCOPE_MISMATCH
+        else _xss_subject(probe, arguments)
+    )
+    return ToolOutput(
+        json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,),
+        verifier_subject=subject,
+    )
 
 
 def _blocked_browser_result(result: BrowserObservationResult, probe_id: str) -> ToolOutput:
@@ -1292,7 +1337,7 @@ def _verify_post_reflected(
         finding, context, variant="reflected",
         observed_targets=[_redacted(probe["request"]["url"])],
     )
-    return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+    return _verdict_output(finding, probe, arguments)
 
 
 def _xss_verify_tool(
@@ -1454,7 +1499,7 @@ def _xss_verify_tool(
             variant=mode,
             observed_targets=[_redacted(probe["request"]["url"])],
         )
-        return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+        return _verdict_output(finding, probe, arguments)
 
     return ToolSpec(
         name=f"xss_verify_{mode}",

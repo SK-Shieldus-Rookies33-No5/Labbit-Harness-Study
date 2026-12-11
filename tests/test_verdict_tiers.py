@@ -81,6 +81,7 @@ from base_harness.types import (
     VulnerabilityRecord,
     VulnerabilityStatus,
     WorkerExecutionArtifact,
+    to_jsonable,
 )
 from base_harness.verdict_tiers import (
     ABSENCE_COLLECTION_NOT_CITED,
@@ -2671,6 +2672,193 @@ def test_archive_refuses_to_publish_an_impossible_pair(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- real archive
+
+
+@pytest.mark.parametrize(("mode", "json_hash", "revision_json_hash"), [
+    ("legacy", "f6134092fcbb9dd5f59a1ff1da0e0f13fa83c69038e4ecd4b3cdfe03a3109e12",
+     "5887f7d21794bb158d768202a8137dd000124cb5fded49d9bab7b113f677d082"),
+    ("intent_lineage", "288831956b08c46b8d09d41660cf02c22e28bc90a23da533b7a875cb15e0ca0d",
+     "877e4d106b6a07d70620424f5268e747c967bc4c23e73b5067dc5a63ddd5d5e7"),
+])
+def test_no_supersession_preserves_historical_report_bytes_and_binding(
+    mode, json_hash, revision_json_hash,
+) -> None:
+    from base_harness.report.reporter import (
+        ReportHistory,
+        _render_revision_json,
+        _render_revision_markdown,
+    )
+
+    # SHA-256 of the four UTF-8 renderings from an isolated f11462a source tree.
+    result = _engine_result()
+    result = replace(result, objective=replace(
+        result.objective, constraints=replace(result.objective.constraints, context_mode=mode)))
+    kwargs = dict(result=result, revision=1, created_at="fixed", note="", binding_outcomes=(),
+                  revalidation_entries=(), history=ReportHistory(), issues=(),
+                  original_evidence={"ids": []})
+    initial = render_report_json(result)
+    documents = (initial, render_report_markdown(result), _render_revision_json(**kwargs),
+                 _render_revision_markdown(**kwargs))
+    assert [hashlib.sha256(body.encode()).hexdigest() for body in documents] == [
+        json_hash,
+        "7c44b756aaa2a169ffc488c5a77d3e283164016a9f05cd009e0e7077e7e51e15",
+        revision_json_hash,
+        "a8730ebcb1bfee1750dac2dc3fcd984e818d4f18a1dfe003ab8a77b267dae180",
+    ]
+    assert json.loads(initial)["assurance_binding"]["digest"] == (
+        "3cb79cd60f9da35d6b5c0a5db2252384b0684eec6765323e3b44d546d3edd088")
+
+
+def _report_only_engine(host, policy):
+    review = _finding(Verdict.REVIEW, evidence=())
+    later = _finding()
+    repeat = _finding(Verdict.REVIEW, target=f"{ORIGIN}/docs", evidence=())
+    rows = (review, later, repeat, repeat)
+    candidates = [replace(_assess(row), finding_index=i) for i, row in enumerate(rows)]
+    artifact = _artifact(rows, candidates,
+                         activities=[("h1", "http_request"), ("find-1", "report_finding")])
+
+    class Planner:
+        def decide(self, spec, state, **kwargs):
+            task = replace(INTENT, tools=(), profile_id="general")
+            if not state.round_index:
+                return PlannerDecision(1, PlannerAction.CONTINUE, "read stored findings", (task,))
+            return PlannerDecision(2, PlannerAction.COMPLETE, "done")
+
+    class Worker:
+        def execute_intent(self, *args, **kwargs):
+            return artifact
+
+    return ExplorationEngine(Planner(), Worker(), lineage_host=host, assurance_policy=policy)
+
+
+@pytest.mark.parametrize(("mode", "policy", "excluded"), [
+    ("legacy", GENERAL, ()), ("intent_lineage", None, ()), ("intent_lineage", GENERAL, (WORKER,)),
+])
+def test_supersession_gate_and_tombstones_leave_raw_rows(mode, policy, excluded):
+    from lineage_fakes import FakeLineageHost
+
+    from base_harness.types import RunConstraints
+
+    host = FakeLineageHost("report42", secrets=excluded)
+    events = []
+    result = _report_only_engine(host, policy).run(
+        ObjectiveSpec("report", constraints=RunConstraints(context_mode=mode)),
+        run_id="report42", on_event=events.append,
+    )
+    assert len(result.vulnerabilities) == 4
+    assert result.supersession == ()
+    assert "supersession" not in to_jsonable(result)
+    assert all(event.event != "finding_superseded" for event in events)
+    doc = json.loads(render_report_json(result))
+    assert "supersession" not in doc["summary"] and "open_review_findings" not in doc["summary"]
+    assert all("supersession" not in row for row in doc["vulnerabilities"])
+
+
+def test_supersession_report_and_audit_survive_detached_archive(tmp_path: Path, caplog) -> None:
+    from lineage_fakes import FakeLineageHost
+
+    from base_harness.types import RunConstraints, SupersessionLink
+
+    run = "report42"
+    original = tmp_path / "original"
+    original.mkdir()
+    archive = RunDB(original / "run.sqlite3")
+    archive.initialize(run)
+    event_digests = {}
+    expected_bytes = {}
+
+    def store_event(event):
+        entry = to_jsonable(event)
+        expected = entry
+        if entry["event"] == "worker_event":
+            body = entry["data"]["worker_event"]
+            expected = {**entry, "data": {"worker_event": {
+                k: body[k] for k in ("seq", "event", "ts", "run_id") if k in body}}}
+        event_digests[entry["seq"]] = hashlib.sha256(
+            json.dumps(expected, ensure_ascii=False).encode()
+        ).digest()
+        archive.append_events([entry])
+
+    def publish(result):
+        expected_bytes["json"] = render_report_json(result).encode()
+        expected_bytes["markdown"] = render_report_markdown(result).encode()
+        archive.publish(run, 0, {"revision": 0, "run_id": run},
+                        expected_bytes["json"], expected_bytes["markdown"], previous=None)
+
+    result = _report_only_engine(FakeLineageHost(run), GENERAL).run(
+        ObjectiveSpec("report", constraints=RunConstraints(context_mode="intent_lineage")),
+        run_id=run, settlement_store=SettlementStore(archive.path),
+        on_event=store_event, publish_result=publish,
+    )
+    v1, v2, v3, v4 = (f"vuln-report42-{i}" for i in range(1, 5))
+    assert result.supersession == (
+        SupersessionLink(v1, v2, "settled", "host_subject"),
+        SupersessionLink(v3, v4, "restated", "exact_claim"),
+    )
+    detached = tmp_path / "detached" / "run.sqlite3"
+    detached.parent.mkdir()
+    archive.backup(detached)
+    shutil.rmtree(original)
+    reader = RunDB(detached)
+    assert reader.result(run, revision=0).supersession == result.supersession
+    for fmt, expected in expected_bytes.items():
+        assert reader.report(run, fmt, 0) == expected
+    events = reader.events(run)
+    with reader.connect() as db:
+        assert {seq: hashlib.sha256(body.encode()).digest()
+                for seq, body in db.execute("SELECT seq, body FROM public_events")} == event_digests
+    assert [e["data"] for e in events if e["event"] == "finding_superseded"] == [
+        {"superseded": v1, "by": v2, "relation": "settled", "match": "host_subject",
+         "rule": "supersession-1"}]
+    doc = json.loads(expected_bytes["json"])
+    assert doc["vulnerabilities"][1]["snapshot_ids"] == ["snap-worker-1-1"]
+    assert doc["summary"]["verdicts"] == {"PASS": 0, "FAIL": 1, "REVIEW": 3}
+    assert doc["summary"]["review_findings"] == 3
+    assert doc["summary"]["supersession"] == {
+        "rule": "supersession-1", "superseded_review_findings": 1,
+        "restated_review_findings": 1, "open_review_findings": 2}
+    assert "후속 판정으로 대체 1 · 미해결 2" in expected_bytes["markdown"].decode()
+    assert "<summary>이전 시도 1건</summary>" in expected_bytes["markdown"].decode()
+    assert f"후속 판정: `{v2}`" in expected_bytes["markdown"].decode()
+
+    disputed_rows = tuple(replace(r, revalidation_status=RevalidationStatus.REFUTED)
+                          if r.vulnerability_id == v2 else r for r in result.vulnerabilities)
+    disputed = json.loads(render_report_json(replace(result, vulnerabilities=disputed_rows)))
+    assert "supersession" not in disputed["vulnerabilities"][0]
+    assert disputed["summary"]["open_review_findings"] == 3
+    assert disputed["vulnerabilities"][2]["supersession"]["relation"] == "restated"
+
+    for field, value in (("by", v3), ("by", v1), ("by", "missing"), ("match", "exact_claim")):
+        modified = json.loads(expected_bytes["json"])
+        modified["vulnerabilities"][0]["supersession"][field] = value
+        with pytest.raises(ValueError):
+            validate_public_assurance(modified)
+
+    # A previously published, structurally valid link can disagree with a recomputation
+    # from the surviving public rows. Restore its recorded value and surface the discrepancy.
+    bind_public_assurance(modified)
+    recovered = _decode_public_run_result(modified, run, detached)
+    assert recovered.supersession[0].match == "exact_claim"
+    assert "using the published revision" in caplog.text
+
+    for change in (
+        lambda d: d["summary"].update(open_review_findings=3),
+        lambda d: d["summary"]["supersession"].update(restated_review_findings=True),
+        lambda d: d["vulnerabilities"][1].update(revalidation_status="inconclusive"),
+        lambda d: d["objective"]["constraints"].update(context_mode="legacy"),
+    ):
+        with pytest.raises(ValueError, match="supersession"):
+            validate_public_assurance(_tamper(doc, change), check_binding=False)
+
+    with TrafficStore(tmp_path / "empty-traffic.sqlite3") as traffic:
+        revised = TrafficReporter(traffic)(reader.result(run), out_dir=detached.parent,
+                                           auto_discover=False)
+    assert revised.revision == 1
+    revision = json.loads(reader.report(run, "json", 1))
+    assert revision["summary"]["supersession"] == doc["summary"]["supersession"]
+    assert revision["summary"]["by_assurance"] == doc["summary"]["by_assurance"]
+    assert "이전 시도 1건" in reader.report(run, "markdown", 1).decode()
 
 
 def test_closed_archive_keeps_tiers_across_published_revisions(tmp_path: Path) -> None:

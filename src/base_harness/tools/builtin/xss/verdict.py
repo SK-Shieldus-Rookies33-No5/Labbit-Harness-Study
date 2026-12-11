@@ -383,6 +383,11 @@ def _same_http_context(record: Record, reference: Record) -> bool:
     )
 
 
+# Reason code of the REVIEW `bind_xss_scan_finding` returns when the planned check or target is
+# not what was collected (a published compatibility string).
+XSS_SCAN_SCOPE_MISMATCH = "XSS_SCAN_SCOPE_MISMATCH"
+
+
 def bind_xss_scan_finding(
     finding: Finding,
     context: ToolContext,
@@ -404,7 +409,7 @@ def bind_xss_scan_finding(
         remediation="",
         next_checks=(),
         verdict=Verdict.REVIEW,
-        reason_code="XSS_SCAN_SCOPE_MISMATCH",
+        reason_code=XSS_SCAN_SCOPE_MISMATCH,
         rationale="계획한 점검 항목·대상이 수집된 XSS 표시 경로와 연결되지 않았습니다.",
         missing_evidence=(
             *finding.missing_evidence,

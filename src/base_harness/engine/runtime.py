@@ -141,6 +141,7 @@ from base_harness.retry_requests import (
     dependents_of,
     retry_projection,
     retry_skip_detail,
+    superseded_sources,
     sweep_candidates,
     sweep_marker,
     unchanged_retries,
@@ -149,6 +150,7 @@ from base_harness.retry_requests import (
 from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
+from base_harness.supersession import SUPERSESSION_RULE
 from base_harness.types import (
     CONTEXT_MODE_INTENT_LINEAGE,
     AssurancePolicy,
@@ -1166,6 +1168,8 @@ class ExplorationEngine:
                             lineage_store, acc, round_index=round_index, host=lineage_host,
                             origins=lineage_origins,
                         )
+                        # Iter42: the links this round's planner input and retry ledger read.
+                        acc.refresh_supersession(lineage_round_input)
                     except (LineageContractError, IntentContextConflict) as exc:
                         final_status = RunLifecycleStatus.FAILED
                         final_reason = EngineStopReason.PLANNER_ERROR
@@ -1528,6 +1532,9 @@ class ExplorationEngine:
                         max_per_target=constraints.max_retries_per_target,
                         assessed=assessed_verdicts(admission.round_input),
                         incomplete=acc.incomplete_work, **intent_caps,
+                        superseded=superseded_sources(
+                            acc.summaries, len(acc.findings), acc.superseded_finding_indexes(),
+                        ),
                     )
                     # BLOCK 2 (ENH-02 review): the candidates, and the source IDs the start
                     # event names, are decided under the host's exclusion state as it is now,
@@ -1746,6 +1753,9 @@ class ExplorationEngine:
                     max_per_target=constraints.max_retries_per_target,
                     assessed=assessed_verdicts(round_input), incomplete=acc.incomplete_work,
                     **intent_caps,
+                    superseded=superseded_sources(
+                        acc.summaries, len(acc.findings), acc.superseded_finding_indexes(),
+                    ),
                 )
             refused_retries: tuple[tuple[str, Any], ...] = ()
             if round_retries is not None and (
@@ -2467,6 +2477,7 @@ class ExplorationEngine:
                     lineage_store, acc, round_index=acc.round_index + 1, host=lineage_host,
                     origins=lineage_origins,
                 )
+                acc.refresh_supersession(round_input)
             except (LineageContractError, IntentContextConflict) as exc:
                 text = LINEAGE_UNAVAILABLE + fault_name(exc)
                 final_error = f"{final_error}; {text}" if final_error else text
@@ -2575,6 +2586,12 @@ class ExplorationEngine:
                 }
             ),
         )
+        supersession = ()
+        if (lineage_finalize_ready and lineage_store is not None
+                and self._assurance_policy is not None and len(acc.vulnerabilities) >= 2):
+            exclusion = self._sweep_exclusion(effective_run_id)
+            if exclusion is not None:
+                supersession = acc.report_supersession(lineage_store, exclusion)
         result = EngineRunResult(
             run_id=effective_run_id,
             objective=objective_spec,
@@ -2599,6 +2616,7 @@ class ExplorationEngine:
             assurance_policy=self._assurance_policy,
             checklist=self._checklist,
             token_usage=acc.token_usage.report(),
+            supersession=supersession,
         )
         with publication(settlement_store.path):
             file_download_goal = any(
@@ -2676,6 +2694,11 @@ class ExplorationEngine:
             result = replace(result, settlement=decision)
             if publish_result is not None:
                 publish_result(result)
+            for link in result.supersession:
+                if link.relation == "settled":
+                    emit(EventType.FINDING_SUPERSEDED.value, superseded=link.superseded_id,
+                         by=link.by_id, relation=link.relation, match=link.match,
+                         rule=SUPERSESSION_RULE)
             emit(
                 EngineEventType.ENGINE_RUN_FINISHED,
                 status=final_status,

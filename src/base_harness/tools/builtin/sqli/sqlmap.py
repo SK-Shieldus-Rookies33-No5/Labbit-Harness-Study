@@ -36,6 +36,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
 from base_harness.redaction import binds_recorded_context, harvest_record_secrets, is_sensitive_name
+from base_harness.supersession import REJECTED_SUBJECT, record_secrets, verifier_subject
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.refusal import (
     INPUT_REJECTION_STATUSES,
@@ -88,7 +89,15 @@ from base_harness.tools.har_sanitize import _header_line_value as _header_line_v
 from base_harness.tools.har_sanitize import _malformed_section_secrets as _malformed_section_secrets
 from base_harness.tools.har_sanitize import _members_field as _members_field
 from base_harness.tools.transactions import REFERENCE_KEY, SCHEMA_VERSION, TransactionStore
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+    VerifierSubjectRejection,
+)
 
 # sqlmap --technique letters. Only error (E), boolean (B) and UNION (U) probes are offered;
 # `auto` runs those three in one call. Time-based (T), stacked (S) and inline (Q) are prohibited.
@@ -340,9 +349,10 @@ def sqlmap_scan_tool(
             if value and supplied.get(name) != value
             and len(str(value)) >= _MIN_AUTH_CREDENTIAL
         ]
+        secrets = _sensitive_values(scan_arguments) + injected
         finding = _finding(
             arguments, result, records,
-            secrets=_sensitive_values(scan_arguments) + injected,
+            secrets=secrets,
             request_limit=request_limit, request_cap=max_request_cap,
         )
         summary = {
@@ -367,6 +377,7 @@ def sqlmap_scan_tool(
             json.dumps(summary, ensure_ascii=False),
             findings=(finding,),
             verifier_artifact_sha256=result.manifest_sha256,
+            verifier_subject=_subject(arguments, records, secrets),
         )
 
     return ToolSpec(
@@ -2897,6 +2908,29 @@ def _budget_next_check(
         "max_requests to use the job's full cap; levels 2 to 5 send several times more "
         "requests than level 1, so give them 200 or more where the cap allows, or scan one "
         "technique at a time."
+    )
+
+
+def _subject(
+    arguments: dict[str, Any], records: list[dict[str, Any]], secrets: list[str] | None = None,
+) -> dict[str, Any] | VerifierSubjectRejection:
+    """Iter42 supersession subject of a scan, for the host only (`ToolOutput.verifier_subject`):
+    the scanned route and the one named parameter (a path segment scan names none, so it is no
+    parameter-level subject); authenticated only when the host injected an auth context. The
+    call's own sensitive values and the credentials recorded in its traffic reject it, and so
+    does traffic that cannot be read for credentials (`REJECTED_SUBJECT`, never None, so the
+    finding's target does not stand in)."""
+    observed = record_secrets(records)
+    if observed is None:
+        return REJECTED_SUBJECT
+    secrets = list(dict.fromkeys(
+        _sensitive_values(arguments) + list(secrets or ()) + list(observed)
+    ))
+    return verifier_subject(
+        _masked_url(arguments["url"], secrets),
+        [arguments["parameter"]] if isinstance(arguments.get("parameter"), str) else None,
+        authenticated="auth_context_id" in arguments,
+        secrets=secrets,
     )
 
 

@@ -38,6 +38,7 @@ from base_harness.redaction import (
     mask_known_secrets,
     mask_text,
 )
+from base_harness.supersession import verifier_subject
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.http import (
     ProxySource,
@@ -49,7 +50,15 @@ from base_harness.tools.builtin.common.http import (
 from base_harness.tools.builtin.common.refusal import INPUT_REJECTION_STATUSES
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+    VerifierSubjectRejection,
+)
 from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 
 from .baseline import BaselineError, BaselineRequest, is_replayable, resolve_baseline
@@ -461,6 +470,17 @@ def pentest_oracle_tool(
             json.dumps(summary, ensure_ascii=False),
             findings=(finding,),
             verifier_artifact_sha256=digest,
+            verifier_subject=_subject(run, auth_id),
+        )
+
+    def _subject(run: _Run, auth_id: str | None) -> dict[str, Any] | VerifierSubjectRejection:
+        """Iter42 supersession subject, for the host only (`ToolOutput.verifier_subject`): the
+        replayed route and its one target parameter; authenticated only when the gateway
+        injected an auth context. A route or name holding a run secret is rejected
+        (`supersession.REJECTED_SUBJECT`), so the finding's target does not stand in."""
+        return verifier_subject(
+            run.mask(run.baseline.url_without_query), [run.target_param],
+            authenticated=auth_id is not None, secrets=run.secrets(),
         )
 
     def _finding(run: _Run, decision: OracleDecision) -> Finding:

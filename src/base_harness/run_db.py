@@ -1156,6 +1156,14 @@ def _decode_public_run_result(doc, run, path):
     # The decoder never rebuilds a finding and its assessment independently of each other.
     # The binding itself is checked by the callers, against the settlement the bytes embed.
     _validate_json_assurance(doc, check_binding=False)
+    # The selected revision is canonical. Public links live on their source rows, whereas
+    # EngineRunResult stores the ordered relation as one omit-default tuple.
+    if isinstance(doc.get("summary"), dict) and "supersession" in doc["summary"]:
+        doc = {**doc, "supersession": [
+            {"superseded_id": row["vulnerability_id"], "by_id": link["by"],
+             "relation": link["relation"], "match": link["match"]}
+            for row in doc["vulnerabilities"] if (link := row.get("supersession"))
+        ]}
     for row in doc["state"].get("summaries", []):
         row.setdefault("final_text", "")
     doc.update(
@@ -1164,7 +1172,22 @@ def _decode_public_run_result(doc, run, path):
         worker_artifacts={},
         events_path=str(path),
     )
-    return decode(EngineRunResult, doc)
+    result = decode(EngineRunResult, doc)
+    if result.supersession:
+        import logging
+
+        from base_harness.supersession import links_for_records, reproducible_from_public_rows
+
+        tasks = {t.id: t for d in result.state.decisions for t in d.intents}
+        # Verifier subjects are host-private, so only a run without stamping-verifier rows can
+        # be recomputed from its public rows; the published revision stays canonical either way.
+        if reproducible_from_public_rows(result.vulnerabilities) and (
+            links_for_records(result.vulnerabilities, tasks) != result.supersession
+        ):
+            logging.getLogger(__name__).warning(
+                "Public rows recompute different supersession links; using the published revision"
+            )
+    return result
 
 
 class RunReportNotPublished(KeyError):

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, replace
 from typing import Any
 
+from base_harness.supersession import SUPERSESSION_RULE
 from base_harness.types import (
+    CONTEXT_MODE_INTENT_LINEAGE,
     EngineRunResult,
     EvidenceSnapshot,
     Finding,
     IncompleteWork,
     RevalidationStatus,
+    SupersessionLink,
     Verdict,
     VulnerabilityRecord,
     freeze_mapping,
@@ -25,7 +29,7 @@ from base_harness.verdict_tiers import (
     tier_matrix,
 )
 
-from .target_summary import AI_CANDIDATE, is_ai_candidate
+from .target_summary import AI_CANDIDATE, is_ai_candidate, target_summary_lines
 
 FAIL_TALLY_LABEL = "FAIL 판정 수 (Finding verdict 집계)"
 
@@ -281,6 +285,86 @@ def detail_unavailable(result: EngineRunResult) -> bool:
     """Whether this result was restored from a publication that omitted the finding detail."""
     detail = result.finding_detail
     return detail is not None and detail.get("available") is False
+
+
+def report_links(result: EngineRunResult) -> tuple[SupersessionLink, ...]:
+    """Use terminal publication pairs. A disputed result reopens its review."""
+    if (not result.supersession or result.assurance_policy is None or detail_unavailable(result)
+            or result.objective.constraints.context_mode != CONTEXT_MODE_INTENT_LINEAGE):
+        return ()
+    disputed = {r.vulnerability_id for r in result.vulnerabilities
+                if r.revalidation_status in (RevalidationStatus.REFUTED,
+                                             RevalidationStatus.INCONCLUSIVE)}
+    return tuple(link for link in result.supersession
+                 if link.relation != "settled" or link.by_id not in disputed)
+
+
+def publish_supersession(result: EngineRunResult, payload: dict[str, Any]) -> None:
+    links = report_links(result)
+    if not links:
+        return
+    # IDs in the public rows have already passed through this renderer's redaction.
+    rows = {record.vulnerability_id: row
+            for record, row in zip(result.vulnerabilities, payload["vulnerabilities"], strict=True)}
+    for link in links:
+        rows[link.superseded_id]["supersession"] = {
+            "relation": link.relation, "by": rows[link.by_id]["vulnerability_id"],
+            "match": link.match,
+            "rule": SUPERSESSION_RULE,
+        }
+    settled = sum(link.relation == "settled" for link in links)
+    summary = payload["summary"]
+    summary["open_review_findings"] = summary["review_findings"] - settled
+    summary["supersession"] = {
+        "rule": SUPERSESSION_RULE,
+        "superseded_review_findings": settled,
+        "restated_review_findings": len(links) - settled,
+        "open_review_findings": summary["open_review_findings"],
+    }
+
+
+def review_count_text(result: EngineRunResult, raw: int, shown: str) -> str:
+    links = report_links(result)
+    if not links:
+        return shown
+    settled = sum(link.relation == "settled" for link in links)
+    return f"{shown} (후속 판정으로 대체 {settled} · 미해결 {raw - settled})"
+
+
+def current_target_summary_lines(result: EngineRunResult) -> list[str]:
+    folded = {link.superseded_id for link in report_links(result)}
+    if folded:
+        result = replace(result, vulnerabilities=tuple(
+            row for row in result.vulnerabilities if row.vulnerability_id not in folded))
+    return target_summary_lines(result)
+
+
+def markdown_findings(
+    result: EngineRunResult, cell: Callable[[str], str],
+) -> Iterator[tuple[list[str], VulnerabilityRecord, list[str]]]:
+    links = {link.superseded_id: link for link in report_links(result)}
+    attempts = defaultdict(list)
+    settled = []
+    for row in result.vulnerabilities:
+        link = links.get(row.vulnerability_id)
+        if link is not None:
+            if link.relation == "restated":
+                attempts[link.by_id].append(row)
+            else:
+                settled.append((row, link))
+    for row in result.vulnerabilities:
+        if row.vulnerability_id in links:
+            continue
+        yield [], row, []
+        group = attempts.get(row.vulnerability_id, ())
+        for i, earlier in enumerate(group):
+            before = ["", f"<details><summary>이전 시도 {len(group)}건</summary>", ""]
+            after = ["", "</details>", ""] if i + 1 == len(group) else []
+            yield before if i == 0 else [], earlier, after
+    for i, (row, link) in enumerate(settled):
+        before = ["", "## 대체된 REVIEW", ""] if i == 0 else []
+        before.append(f"후속 판정: `{cell(link.by_id)}`")
+        yield before, row, []
 
 
 def assurance_tally(result: EngineRunResult) -> dict[str, Any] | None:

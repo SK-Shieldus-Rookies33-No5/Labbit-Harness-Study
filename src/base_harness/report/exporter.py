@@ -61,20 +61,23 @@ from .summary import (
     assurance_badge,
     assurance_header_rows,
     assurance_tally,
+    current_target_summary_lines,
     denied_sqli_qualifier,
     detail_unavailable,
     fail_revalidation_summary,
     impact_lines,
     impact_scope,
     linked_http_evidence,
+    markdown_findings,
     owned_snapshot,
     planner_diagnostic_rows,
     public_token_usage,
+    publish_supersession,
+    review_count_text,
     sqli_finding_evidence_notes,
     summarize_findings,
     token_usage_rows,
 )
-from .target_summary import target_summary_lines
 from .xss_document_link_leads import public_document_link_review_candidates
 
 EXPORT_SCHEMA_VERSION = "base-harness-export-1"
@@ -626,6 +629,7 @@ def render_report_json(
         payload["assurance_policy"] = public_policy(result.assurance_policy)
         # Binds the policy and every public assessment of this document together; checked on
         # publish and wherever the selected verdict is read.
+        publish_supersession(result, payload)
         bind_public_assurance(payload)
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
@@ -781,7 +785,7 @@ def render_report_markdown(
         *([f"- **판정:** `{result.settlement['id']}` · `{result.settlement['assessment']}` · "
            f"{cell(str(result.settlement['reason']))}"] if result.settlement else []),
         *verdict_tally_lines(result),
-        *target_summary_lines(result),
+        *current_target_summary_lines(result),
         "",
         "## 실행 정보",
         "",
@@ -802,7 +806,8 @@ def render_report_markdown(
             if (reval_summary := fail_revalidation_summary(result))
             else []
         ),
-        f"- **추가 확인 필요 (REVIEW):** {shown(summary.review_findings)}",
+        "- **추가 확인 필요 (REVIEW):** "
+        + review_count_text(result, summary.review_findings, shown(summary.review_findings)),
         f"- **증거 스냅샷:** {shown(len(result.evidence_snapshots))}",
     ]
     tally = assurance_tally(result)
@@ -844,7 +849,8 @@ def render_report_markdown(
                 + "`, 워커 `" + cell(candidate["worker_run_id"])
                 + "`; 정확한 반복 안전 GET 별도 승인 필요)."
             )
-        lines.extend(["", "링크 변화 관찰만 기록했습니다. GET 프로브와 브라우저 실행을 검증한 Finding이 아닙니다."])
+        lines.extend(["", "링크 변화 관찰만 기록했습니다. "
+                          "GET 프로브와 브라우저 실행을 검증한 Finding이 아닙니다."])
     lines.extend(["", "## 취약점", ""])
     if not result.vulnerabilities:
         lines.append(
@@ -853,7 +859,8 @@ def render_report_markdown(
         )
     else:
         snaps_by_id = {snap.snapshot_id: snap for snap in result.evidence_snapshots}
-        for v in result.vulnerabilities:
+        for before, v, after in markdown_findings(result, cell):
+            lines.extend(before)
             badge = assurance_badge(v, show_tier=tally is not None)
             lines.append(
                 f"- `{cell(v.vulnerability_id)}` [{badge}] "
@@ -888,6 +895,7 @@ def render_report_markdown(
                         indent="    ",
                     )
                 )
+            lines.extend(after)
     if projected := _citation_payloads(result, citations):
         lines.extend(["", "## Cited observations", ""])
         for row in projected:
