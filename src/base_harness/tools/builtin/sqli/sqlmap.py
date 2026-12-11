@@ -1753,6 +1753,9 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
         }
         headers["Host"] = _authority(state.parts)
         headers["Connection"] = "close"
+        for name in [name for name in headers if name.lower() == "accept-encoding"]:
+            # sqlmap asks for Brotli (and zstd), which it decodes and the gateway cannot.
+            headers[name] = _gateway_accept_encoding(headers[name])
         connection: http.client.HTTPConnection
         if state.parts.scheme == "https":
             context = ssl.create_default_context(cafile=state.ca_bundle or None)
@@ -1768,6 +1771,8 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 state.parts.port or 80,
                 timeout=15,
             )
+        # A head the upstream closed before it ended is not read whole (`_WholeHeadResponse`).
+        connection.response_class = _WholeHeadResponse
         self.close_connection = True
         try:
             try:
@@ -1795,6 +1800,17 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
                 return None
         finally:
             connection.close()
+        coding = ",".join(
+            value for name, value in response_headers if name.lower() == "content-encoding"
+        )
+        if response_body and _gateway_decoded(coding, response_body) is None:
+            # A coding the gateway cannot undo (Brotli, which sqlmap decodes in-tree), a stream
+            # that does not end where the body does, or one past the log's limit: relayed, the
+            # scanner could read a token the gateway never saw, so it is not relayed at all.
+            # The scanner sees the gateway's 502 and the exchange is unrecorded.
+            with suppress(OSError):
+                self.send_error(502)
+            return None
         # Recorded before it is relayed: a scanner stopped mid-response did not stop the
         # gateway from forwarding the request and reading the answer.
         recorded = _gateway_exchange(self.command, url, received, body, status, reason,
@@ -1822,6 +1838,60 @@ class _GatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, *_: Any) -> None:
         return
+
+
+# Content codings `_gateway_decoded` undoes: the only ones the gateway asks the upstream for.
+_GATEWAY_CODINGS = frozenset({"gzip", "x-gzip", "deflate", "identity"})
+
+
+def _gateway_accept_encoding(value: str) -> str:
+    """The scanner's Accept-Encoding with only the codings the gateway undoes kept, each with
+    its weight, else `identity` (as sqlmap filters a pasted header, lib/request/connect.py).
+    `*` is dropped: it would let the upstream pick a coding the gateway cannot undo."""
+    kept = [
+        item.strip()
+        for item in value.split(",")
+        if item.split(";", 1)[0].strip().lower() in _GATEWAY_CODINGS
+    ]
+    return ", ".join(kept) or "identity"
+
+
+class _WholeHeadResponse(http.client.HTTPResponse):
+    """An upstream response whose head must end before the connection does.
+
+    http.client reads the end of the stream as the end of the headers, so a status line and
+    headers cut short by a close parse as a whole response (a 200 with an empty body, read to
+    the close). Every line of the head must end in a line break; one that does not (or the
+    end of the stream where the next line was due) raises, and the exchange is unrecorded."""
+
+    def begin(self) -> None:
+        reader = _HeadLines(self.fp)
+        self.fp = reader  # type: ignore[assignment]
+        try:
+            super().begin()
+        finally:
+            if self.fp is reader:
+                self.fp = reader.raw
+        if reader.cut:
+            raise http.client.HTTPException("upstream closed inside the response head")
+
+
+class _HeadLines:
+    """The response stream as `HTTPResponse.begin` reads it (line by line), noting whether a
+    line ended without its line break."""
+
+    def __init__(self, raw: Any) -> None:
+        self.raw = raw
+        self.cut = False
+
+    def readline(self, limit: int = -1) -> bytes:
+        line = self.raw.readline(limit)
+        if not line.endswith(b"\n"):
+            self.cut = True
+        return line
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.raw, name)
 
 
 def _gateway_exchange(
@@ -2379,28 +2449,69 @@ def _read_raw_har(path: Path) -> tuple[dict[str, Any] | None, bool]:
     log may attest the scan in its place.
 
     It may only when no HAR is left to read: none was written (a stop before sqlmap writes
-    it), or the bytes are UTF-8 text cut short before they were JSON (a stop mid-write), so
+    it), or the bytes are a JSON document cut short (a stop mid-write; `_parse_raw_har`), so
     nothing of it is imported. A HAR that parsed, as an object or as any other JSON value
-    (`[]`, `"str"`, `123`), or whose bytes are not plain UTF-8 (invalid bytes, or a BOM), was
-    read and is not the HAR the import expects: the log does not vouch for it, and the gap
-    stays."""
+    (`[]`, `"str"`, `123`), or that is no prefix of one (bytes that are not plain UTF-8
+    text, trailing data, an integer too long to load), was read and is not the HAR the
+    import expects: the log does not vouch for it, and the gap stays."""
     try:
         data = path.read_bytes()
     except FileNotFoundError:
         return None, True
     except OSError:
         return None, False
-    if data.startswith(codecs.BOM_UTF8):
+    return _parse_raw_har(data)
+
+
+def _parse_raw_har(data: bytes) -> tuple[dict[str, Any] | None, bool]:
+    """`_read_raw_har` for the bytes of a HAR that was written.
+
+    sqlmap writes its HAR with `json.dump` (ASCII, escaped), so a stop mid-write leaves a
+    prefix of a JSON document (`_json_cut_short`), possibly empty. Anything else was read and
+    is not that: a BOM or a NUL (UTF-16 text, which is valid UTF-8 without its BOM), bytes
+    that are not UTF-8, JSON that ended and was followed by more (`{} trailing`), text that
+    could never be JSON, or JSON that cannot be loaded (an integer past
+    `sys.get_int_max_str_digits()`, nesting past the recursion limit)."""
+    if data.startswith(codecs.BOM_UTF8) or b"\x00" in data:
         return None, False
     try:
-        value = json.loads(data.decode("utf-8"))
-    except UnicodeDecodeError:
-        return None, False
-    except json.JSONDecodeError:
-        return None, True
-    except RecursionError:
+        text = data.decode("utf-8")
+        value = json.loads(text)
+    except json.JSONDecodeError as error:
+        return None, _json_cut_short(text, error)
+    # UnicodeDecodeError; ValueError for an integer past int_max_str_digits.
+    except (ValueError, RecursionError):
         return None, False
     return (value if isinstance(value, dict) else None), False
+
+
+# What the decoder may stop on when a JSON text ends before its value does: a literal or a
+# sign begun (`Expecting value`), and a number's fraction or exponent begun, which the decoder
+# leaves out of the number and then expects a delimiter at.
+_JSON_LITERAL_PREFIXES = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
+_JSON_NUMBER_TAIL = re.compile(r"\.|[eE][-+]?")
+# The decoder also reports a whole \uXXXX escape that ends the text as invalid.
+_JSON_ESCAPE_BEGUN = re.compile(r"u[0-9A-Fa-f]{0,4}")
+
+
+def _json_cut_short(text: str, error: json.JSONDecodeError) -> bool:
+    """Whether `text` failed to load only because it ended: it is a proper prefix of some JSON
+    document, so more of the same write would have completed it."""
+    rest = text[error.pos:]
+    if not rest:
+        # The decoder wanted a value, a name, ':' or ',' and found the end.
+        return error.msg != "Extra data"
+    if error.msg.startswith("Unterminated string"):
+        return True  # the string ran to the end (a lone backslash included)
+    if error.msg == "Invalid \\uXXXX escape":
+        return _JSON_ESCAPE_BEGUN.fullmatch(rest) is not None
+    if error.msg == "Expecting value":
+        return any(
+            literal.startswith(rest) and literal != rest for literal in _JSON_LITERAL_PREFIXES
+        )
+    if error.msg == "Expecting ',' delimiter":
+        return text[error.pos - 1].isdigit() and _JSON_NUMBER_TAIL.fullmatch(rest) is not None
+    return False
 
 
 def _raw_request(arguments: dict[str, Any], *, authority: str) -> bytes:

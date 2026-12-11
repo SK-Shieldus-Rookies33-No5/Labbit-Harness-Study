@@ -11,6 +11,7 @@ Real gateway, real TransactionStore, a scripted scanner and a loopback target; n
 
 from __future__ import annotations
 
+import base64
 import gzip
 import http.server
 import json
@@ -25,9 +26,11 @@ from base_harness.tools.builtin.common.api_inventory import api_inventory_tool
 from base_harness.tools.builtin.common.run_api_inventory import run_api_inventory_tool
 from base_harness.tools.builtin.sqli import sqlmap as sqlmap_module
 from base_harness.tools.builtin.sqli.sqlmap import (
+    _gateway_accept_encoding,
     _gateway_decoded,
     _gateway_exchange,
     _GatewayState,
+    _parse_raw_har,
     sqlmap_scan_tool,
 )
 from base_harness.tools.transactions import TransactionStore
@@ -45,10 +48,14 @@ class _Target:
     """A loopback target answering every GET with a session cookie and a JSON access token.
 
     `coding` is the Content-Encoding of the body: "" (plain), "gzip", or "br" (a coding the
-    gateway does not decode; the body is sent as is). `body` is how the JSON is sent: "json"
+    gateway does not decode; the body is sent base64-encoded, which the scripted scanner undoes
+    as sqlmap's in-tree Brotli decoder does). `body` is how the JSON is sent: "json"
     (UTF-8), "utf16" (UTF-16 with its BOM), "utf16le" (UTF-16LE, no BOM: valid UTF-8 bytes
-    with a NUL after every ASCII character), "utf8bom" (UTF-8 behind a BOM), or "partial"
-    (UTF-8, but the connection closes before the Content-Length it announced)."""
+    with a NUL after every ASCII character), "utf8bom" (UTF-8 behind a BOM), "partial"
+    (UTF-8, but the connection closes before the Content-Length it announced), "head-cut" (the
+    connection closes inside the response head, before the blank line that ends it) or
+    "head-whole" (a whole head without Content-Length, the body delimited by the close).
+    `accept_encodings` keeps the Accept-Encoding of every request the target was sent."""
 
     def __init__(self, coding: str = "", *, body: str = "json") -> None:
         text = json.dumps({"items": [1], "access_token": TOKEN})
@@ -61,14 +68,29 @@ class _Target:
             raw = b"\xef\xbb\xbf" + text.encode()
         else:
             raw = text.encode()
-        payload = gzip.compress(raw) if coding == "gzip" else raw
+        payload = (
+            gzip.compress(raw) if coding == "gzip"
+            else base64.b64encode(raw) if coding == "br" else raw
+        )
         announced = len(payload) + (64 if body == "partial" else 0)
         self.requests = 0
+        self.accept_encodings: list[str | None] = []
         target = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 target.requests += 1
+                target.accept_encodings.append(self.headers.get("Accept-Encoding"))
+                if body in {"head-cut", "head-whole"}:
+                    # Written raw: the head ends where the connection closes, or whole.
+                    head = (f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
+                            f"Set-Cookie: session={COOKIE}; HttpOnly\r\n")
+                    self.wfile.write(
+                        (head + "X-Cut: par").encode() if body == "head-cut"
+                        else (head + "\r\n").encode() + payload
+                    )
+                    self.close_connection = True
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Set-Cookie", f"session={COOKIE}; HttpOnly")
@@ -99,13 +121,18 @@ request = open(sys.argv[sys.argv.index("-r") + 1], newline="").read()
 head = request.split("\r\n\r\n", 1)[0].split("\r\n")
 target = head[0].split(" ")[1]
 headers = dict(line.split(": ", 1) for line in head[1:])
+# sqlmap's default (lib/core/settings.py): it decodes Brotli with an in-tree decoder.
+headers["Accept-Encoding"] = "gzip, deflate, br"
 host, port = headers.pop("Host").rsplit(":", 1)
 traffic = open(sys.argv[sys.argv.index("-t") + 1], "w", encoding="utf-8")
 har_path = next(arg for arg in sys.argv if arg.startswith("--har="))[len("--har="):]
 # A HAR left before the stop: read, but not one the gateway's log may stand in for (or, cut
 # short mid-write, one that is no JSON at all).
 LEFT = {"har-list": b"[]", "har-str": b'"str"', "har-num": b"123",
-        "har-badutf8": b'{"log": {"entries": []}}\xff', "har-cut": b'{"log": {"entries": ['}
+        "har-badutf8": b'{"log": {"entries": []}}\xff', "har-cut": b'{"log": {"entries": [',
+        "har-trailing": b'{"log": {"entries": []}} trailing',
+        "har-utf16": '{"log": {"entries": []}}'.encode("utf-16-le"),
+        "har-bigint": b'{"log": {"entries": [], "n": ' + b"1" * 5000 + b'}}'}
 if MODE in LEFT:
     open(har_path, "wb").write(LEFT[MODE])
 entries = []
@@ -116,6 +143,10 @@ for index in range({"timeout": 2, "har-omits": 2}.get(MODE, 20)):
                        headers=headers)
     response = connection.getresponse()
     body = response.read()
+    if response.getheader("Content-Encoding") == "br":  # the in-tree decoder, stood in for
+        body = __import__("base64").b64decode(body)
+    elif response.getheader("Content-Encoding") == "gzip":  # decodePage, as sqlmap does
+        body = __import__("gzip").decompress(body)
     # sqlmap's -t log, written as it goes: it survives the kill and is a masked artifact. The
     # page is decoded by its declared charset, as sqlmap decodes it (lib/request/basic.py).
     charset = response.msg.get_content_charset() or "utf-8"
@@ -221,8 +252,7 @@ def test_budget_stopped_scan_without_har_is_attested_by_the_gateway_log(tmp_path
     # including the response body token only the gateway's log names (no HAR is left).
     traffic = (directory / "traffic.txt").read_text()
     assert "Set-Cookie: session=" in traffic and COOKIE not in traffic
-    if not coding:
-        assert '"access_token": "[masked]"' in traffic and TOKEN not in traffic
+    assert '"access_token": "[masked]"' in traffic and TOKEN not in traffic
     _assert_artifacts_masked(directory)
     # Later inventories are not withheld for this scan.
     run_wide, local = _inventories(store, target.url)
@@ -246,7 +276,6 @@ def test_timed_out_scan_without_har_is_attested_by_the_gateway_log(tmp_path):
     ("mode", "coding", "log_limit"),
     [
         ("binary", "", None),   # a request body that is not UTF-8: its secrets are unreadable
-        ("budget", "br", None),  # a response coding the gateway cannot undo
         ("budget", "", 64),     # the log ran out of room: an exchange went unrecorded
     ],
 )
@@ -418,3 +447,113 @@ def test_inflation_past_the_log_limit_is_not_recorded(monkeypatch):
     monkeypatch.setattr(sqlmap_module, "_GATEWAY_LOG_MAX_BYTES", 1024)
     assert _gateway_decoded("gzip", gzip.compress(b"a" * 1024)) == b"a" * 1024
     assert _gateway_decoded("gzip", gzip.compress(b"a" * 1025)) is None
+
+
+def test_response_coding_the_gateway_cannot_undo_is_never_relayed(tmp_path):
+    # Review 6.2 edge 1: sqlmap advertises and decodes Brotli in-tree; the gateway cannot.
+    # Relayed as is, the page reached sqlmap's traffic log decoded, with its token in clear,
+    # while the gateway's reading of the compressed bytes found nothing to mask. The gateway
+    # asks the upstream only for codings it undoes, and withholds (502) a body it still cannot
+    # undo: whatever the scanner reads, the gateway read first.
+    store, output, manifest, directory, target = _scan(tmp_path, "budget", coding="br")
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert manifest["request_count"] == target.requests == 3
+    assert not (directory / "traffic.har").exists()
+    _assert_artifacts_masked(directory)
+    traffic = (directory / "traffic.txt").read_text()
+    assert traffic.count("(502):") == 3 and "access_token" not in traffic
+    assert "Set-Cookie: session=" not in traffic
+    _assert_coverage_gap(store, manifest, target.url)
+    assert target.accept_encodings == ["gzip, deflate"] * 3
+
+
+def test_gzip_response_is_still_relayed_and_negotiated(tmp_path):
+    # The accepted pair: a coding the gateway undoes is asked for, relayed and attested.
+    store, _output, manifest, directory, target = _scan(tmp_path, "budget", coding="gzip")
+    assert target.accept_encodings == ["gzip, deflate"] * 3
+    assert manifest["secret_attestation"] == "gateway_log"
+    traffic = (directory / "traffic.txt").read_text()
+    assert traffic.count("(200):") == 3
+    assert '"access_token": "[masked]"' in traffic and TOKEN not in traffic
+
+
+@pytest.mark.parametrize(
+    ("value", "forwarded"),
+    [
+        ("gzip, deflate, br", "gzip, deflate"),
+        ("gzip;q=0.5, br;q=1.0, zstd", "gzip;q=0.5"),
+        ("br", "identity"),
+        ("*", "identity"),
+        ("X-GZIP, Deflate, identity", "X-GZIP, Deflate, identity"),
+    ],
+)
+def test_forwarded_accept_encoding_names_only_codings_the_gateway_undoes(value, forwarded):
+    assert _gateway_accept_encoding(value) == forwarded
+
+
+@pytest.mark.parametrize("body", ["head-cut", "head-whole"])
+def test_upstream_close_inside_the_response_head_is_unrecorded(tmp_path, body):
+    # Review 6.2 edge 2: http.client takes EOF before the blank line that ends a response head
+    # as the end of the headers, so a head cut short read as a whole 200 and attested. A head
+    # closed before it ended is unrecorded; one that ended, its body delimited by the close
+    # (the accepted pair), still attests.
+    store, output, manifest, directory, target = _scan(tmp_path, "budget", body=body)
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert manifest["request_count"] == target.requests == 3
+    assert not (directory / "traffic.har").exists()
+    traffic = (directory / "traffic.txt").read_text()
+    if body == "head-cut":
+        _assert_coverage_gap(store, manifest, target.url)
+        assert traffic.count("(502):") == 3
+    else:
+        assert manifest["secret_attestation"] == "gateway_log"
+        assert store.run_secret_coverage_gaps(RUN) == {}
+        assert store.run_text_contains_secret(RUN, TOKEN) is True
+        assert traffic.count("(200):") == 3 and '"access_token": "[masked]"' in traffic
+    _assert_artifacts_masked(directory)
+
+
+@pytest.mark.parametrize("mode", ["har-trailing", "har-utf16", "har-bigint"])
+def test_har_that_is_no_cut_short_json_keeps_the_coverage_gap(tmp_path, mode):
+    # Review 6.2 edge 3: a HAR whose JSON ended and was followed by garbage, BOM-less UTF-16
+    # (UTF-8 bytes with NULs), or one holding an integer past int_max_str_digits (a ValueError
+    # that aborted the tool) is not a write the stop cut short: the gateway's log does not
+    # stand in for it. The accepted pair is test_har_cut_short_mid_write_... above.
+    store, output, manifest, directory, target = _scan(tmp_path, mode)
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert manifest["request_count"] == target.requests == 3
+    assert not (directory / "traffic.har").exists()
+    assert (directory / "traffic.har.invalid.txt").exists()
+    _assert_coverage_gap(store, manifest, target.url)
+    _assert_artifacts_masked(directory)
+
+
+_SQLMAP_HAR = json.dumps(
+    # As sqlmap writes it (sqlmap.py: json.dump, indent=4, ASCII escapes), with every kind of
+    # token a stop can cut: strings with escapes and surrogate pairs, numbers with fractions
+    # and exponents, literals, and the non-finite floats json.dump writes bare.
+    {"log": {"version": "1.2", "entries": [{
+        "time": -12.5e-3, "size": 1024, "ok": True, "gone": False, "none": None,
+        "nan": float("nan"), "inf": float("inf"), "ninf": float("-inf"), "zero": 0,
+        "text": "caf\u00e9 \U0001f600 \"q\" \\ \n\t", "list": [1.5, -0.25e+10, [], {}],
+    }]}},
+    indent=4, separators=(",", ": "),
+)
+
+
+def test_only_absent_or_cut_short_hars_let_the_gateway_log_attest():
+    assert _parse_raw_har(_SQLMAP_HAR.encode())[1] is False
+    assert isinstance(_parse_raw_har(_SQLMAP_HAR.encode())[0], dict)
+    # Every stop mid-write leaves a prefix of the document: all of them fall back.
+    for end in range(len(_SQLMAP_HAR)):
+        assert _parse_raw_har(_SQLMAP_HAR[:end].encode()) == (None, True), _SQLMAP_HAR[:end]
+    for data in (
+        b"{} trailing", b'{"log": {}}x', b"{}{}", b'{"log": {}}\x00',  # JSON that ended
+        _SQLMAP_HAR.encode("utf-16-le"), _SQLMAP_HAR.encode("utf-16-be"),  # no BOM
+        _SQLMAP_HAR[:40].encode("utf-16-le"),             # cut short, but not UTF-8 text
+        b'{"log": {"n": ' + b"9" * 5000 + b"}}",          # int_max_str_digits
+        b'{"log": {"n": ' + b"9" * 5000,                  # the same, cut short after it
+        b'{"log": x', b'{"log": [1.e', b'{"log": "\\x', b'{"a": tru}',  # never JSON
+        b'{"log": "\x01', b'{"log": "\\u12x',
+    ):
+        assert _parse_raw_har(data) == (None, False), data
