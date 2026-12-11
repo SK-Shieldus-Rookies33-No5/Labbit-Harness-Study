@@ -73,18 +73,22 @@ _FORMAT_PROBLEMS = {
 
 
 def _format_problem(response, packet):
-    """Why a judge answer would be graded JUDGE_INVALID_FORMAT by its schema, or None.
+    """Why a judge answer would be graded JUDGE_INVALID_FORMAT, or None.
 
-    Mirrors evaluate_judge_packet: a tool call, a refusal or another finish reason is not a
-    format failure this retry can fix; a cut-off answer (length) or a STOP answer that the
-    strict parser (or the judge-policy-5 claim_kind vocabulary) rejects is."""
+    Mirrors evaluate_judge_packet branch for branch, so every answer it grades
+    JUDGE_INVALID_FORMAT (and only those) gets the retry: a tool call or a refusal is graded
+    otherwise and never retried; a cut-off answer (length), an answer that ended for another
+    reason (other) or under another role, and a STOP answer that the strict parser (or the
+    judge-policy-5 claim_kind vocabulary) rejects are format failures."""
     message = response.message
-    if message.tool_calls or message.role != "assistant":
+    if message.tool_calls or response.finish_reason == FinishReason.TOOL_CALLS:
+        return None
+    if response.finish_reason == FinishReason.REFUSAL:
         return None
     if response.finish_reason == FinishReason.LENGTH:
         return "the answer was cut off at the output limit; keep it much shorter"
-    if response.finish_reason != FinishReason.STOP:
-        return None
+    if response.finish_reason != FinishReason.STOP or message.role != "assistant":
+        return "the answer did not end normally; reply with only the JSON object as plain text"
     try:
         proposal = parse_judge_response(message.content, policy=packet.policy_version)
     except json.JSONDecodeError:
@@ -116,8 +120,13 @@ class _FormatRetryModel:
     The retry runs in the same detached call as the first answer, so evaluate_judge_packet's
     item timeout and run deadline bound both. It resends the item's own messages plus a fixed
     reminder, through a second capture-bound client with its own logical call ID (an audited
-    client is reserved for one logical call). After close() no retry starts, so a late first
-    answer never sends a request outside the item's window."""
+    client is reserved for one logical call).
+
+    The decision to send the retry is taken under the lock as the last step before the
+    request: the item's deadline and close() are checked there, after the retry client is
+    bound and the messages are built, and retry_call_id is set only when the retry is sent.
+    close() takes the same lock, so once it returns no retry can start and retry_call_id no
+    longer changes; a retry already sent stays bounded by the item deadline of its scope."""
 
     def __init__(self, first, bind_retry, packet):
         self._first = first
@@ -128,22 +137,35 @@ class _FormatRetryModel:
         self.retry_call_id = None
 
     def close(self):
+        """End the item's window: no retry starts after this returns."""
         with self._lock:
             self._closed = True
+
+    def _may_start(self, deadline):
+        return not self._closed and self.retry_call_id is None and not (
+            deadline is not None and deadline.expired()
+        )
 
     def complete_phase(self, phase, messages, tools):
         response = self._first.complete_phase(phase=phase, messages=messages, tools=tools)
         problem = _format_problem(response, self._packet)
         deadline = current_deadline()
-        if problem is None or (deadline is not None and deadline.expired()):
+        if problem is None:
             return response
         with self._lock:
-            if self._closed or self.retry_call_id is not None:
+            if not self._may_start(deadline):
                 return response
-            self.retry_call_id = uuid4().hex
-            retry = self._bind_retry(self.retry_call_id)
-        reminder = Message("user", _format_reminder(self._packet, problem))
-        return retry.complete_phase(phase=phase, messages=[*messages, reminder], tools=tools)
+        # Prepared outside the lock so close() never waits on it; nothing is sent yet.
+        call_id = uuid4().hex
+        retry = self._bind_retry(call_id)
+        retry_messages = [*messages, Message("user", _format_reminder(self._packet, problem))]
+        with self._lock:
+            # Checked again immediately before dispatch: the window may have closed or the
+            # deadline passed while the retry was prepared. The unsent client is dropped.
+            if not self._may_start(deadline):
+                return response
+            self.retry_call_id = call_id
+        return retry.complete_phase(phase=phase, messages=retry_messages, tools=tools)
 
 
 class JudgeSummaryUnavailable(ValueError):

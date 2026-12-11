@@ -26,7 +26,7 @@ from test_private_model_exchanges import KEY, body, response
 
 import base_harness.app as app
 import base_harness.run_plan as exp
-from base_harness import judge_cli, judge_post_run, ui_jobs
+from base_harness import judge, judge_cli, judge_post_run, ui_jobs
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError
 from base_harness.model.openai_compat import ExchangeHTTPClient
@@ -658,7 +658,7 @@ def _answer(text, finish=FinishReason.STOP, calls=()):
         _answer(json.dumps(ANSWER)),  # valid: graded as it is
         _answer("", FinishReason.REFUSAL),  # a refusal is not a format failure
         _answer("", FinishReason.TOOL_CALLS, (ToolCall("t", "x", {}),)),
-        _answer("x", FinishReason.OTHER),
+        _answer("", FinishReason.TOOL_CALLS),  # graded JUDGE_TOOL_CALL_REJECTED, not a format
     ],
 )
 def test_format_retry_only_follows_a_schema_failure(first):
@@ -675,6 +675,10 @@ def test_format_retry_only_follows_a_schema_failure(first):
         (_answer("{}"), "exactly the required keys"),
         (_answer(json.dumps(ANSWER | {"claim_kind": "proven"})), "claim_kind is not"),
         (_answer('{"verdict"', FinishReason.LENGTH), "cut off at the output limit"),
+        # evaluate_judge_packet grades these JUDGE_INVALID_FORMAT too (review of ecb7860).
+        (_answer(json.dumps(ANSWER), FinishReason.OTHER), "did not end normally"),
+        (ModelResponse(Message("user", json.dumps(ANSWER)), FinishReason.STOP),
+         "did not end normally"),
     ],
 )
 def test_format_retry_is_bounded_to_one_attempt(first, problem):
@@ -703,6 +707,116 @@ def test_format_retry_never_starts_after_the_item_window_closed():
     with deadline_scope(Deadline(0.0, label="judge")):
         assert expired.complete_phase("judge", [], []) is invalid
     assert bound == [] and retry.calls == []
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        _answer(json.dumps(ANSWER)),
+        _answer("", FinishReason.REFUSAL),
+        _answer("", FinishReason.TOOL_CALLS, (ToolCall("t", "x", {}),)),
+        _answer("", FinishReason.TOOL_CALLS),
+        _answer(json.dumps(ANSWER), FinishReason.OTHER),
+        _answer("x", FinishReason.OTHER),
+        _answer('{"verdict"', FinishReason.LENGTH),
+        ModelResponse(Message("user", json.dumps(ANSWER)), FinishReason.STOP),
+        _answer(PROSE),
+        _answer("{}"),
+        _answer(json.dumps(ANSWER | {"claim_kind": "proven"})),
+    ],
+    ids=["valid", "refusal", "tool-call", "tool-finish", "other-json", "other-text", "length",
+         "user-role", "prose", "empty-object", "bad-claim-kind"],
+)
+def test_format_retry_eligibility_matches_the_invalid_format_grade(first):
+    # The retry follows exactly the answers evaluate_judge_packet grades JUDGE_INVALID_FORMAT.
+    # On ecb7860 an OTHER finish (or a non-assistant answer) was graded so but never retried.
+    packet = _judge_packet()
+    graded = judge.evaluate_judge_packet(packet, _Answers(first), model_id="m").reason_code
+    assert (judge_cli._format_problem(first, packet) is not None) is (
+        graded == "JUDGE_INVALID_FORMAT"
+    )
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 100.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_format_retry_rechecks_the_deadline_right_before_it_is_sent():
+    # The item deadline passes while the retry is being prepared (after the first answer was
+    # judged retryable). On ecb7860 the deadline was checked only before that, so the retry
+    # was still sent after the item window ended.
+    from base_harness.deadline import Deadline, deadline_scope
+
+    clock = _Clock()
+    invalid = _answer("{}")
+    _first, retry, bound, bind_retry = _bound(invalid, _answer(json.dumps(ANSWER)))
+
+    def slow_bind(call_id):
+        clock.now = 200.0  # past the deadline below
+        return bind_retry(call_id)
+
+    model = judge_cli._FormatRetryModel(_first, slow_bind, _judge_packet())
+    with deadline_scope(Deadline(150.0, clock=clock, label="judge")):
+        assert model.complete_phase("judge", [], []) is invalid
+    assert retry.calls == [] and model.retry_call_id is None
+
+
+def test_close_while_the_retry_is_prepared_stops_it_cleanly():
+    # close() (the item's window ending) lands after the first answer was judged retryable
+    # but before the retry is sent. On ecb7860 close() had to wait for the retry client to be
+    # bound and the retry was then sent anyway.
+    invalid = _answer("{}")
+    _first, retry, bound, bind_retry = _bound(invalid, _answer(json.dumps(ANSWER)))
+    closer = []
+
+    def bind_while_closing(call_id):
+        thread = Thread(target=model.close)
+        thread.start()
+        thread.join(timeout=1.0)
+        closer.append(thread.is_alive())
+        return bind_retry(call_id)
+
+    model = judge_cli._FormatRetryModel(_first, bind_while_closing, _judge_packet())
+    assert model.complete_phase("judge", [], []) is invalid
+    assert closer == [False]  # close() never waits on the retry
+    assert retry.calls == [] and model.retry_call_id is None
+    # Once closed, the item's outcome stays on the first call: no retry ID to finish.
+    model.close()
+    assert model.retry_call_id is None
+
+
+def test_item_timeout_during_the_first_answer_never_starts_a_retry():
+    # evaluate_judge_packet gives up on the item while the first answer is still running; the
+    # caller closes the model, then the late (invalid) first answer arrives.
+    release = Event()
+    finished = Event()
+
+    class _Late:
+        def complete_phase(self, phase, messages, tools):
+            release.wait(5)
+            return _answer("{}")
+
+    _unused, retry, bound, bind_retry = _bound(_answer("{}"), _answer(json.dumps(ANSWER)))
+    model = judge_cli._FormatRetryModel(_Late(), bind_retry, _judge_packet())
+    original = model.complete_phase
+
+    def tracked(phase, messages, tools):
+        try:
+            return original(phase, messages, tools)
+        finally:
+            finished.set()
+
+    model.complete_phase = tracked
+    graded = judge.evaluate_judge_packet(_judge_packet(), model, model_id="m", timeout_s=0.2)
+    model.close()
+    release.set()
+    assert finished.wait(5)
+    assert graded.reason_code == "JUDGE_UNAVAILABLE"
+    assert bound == [] and retry.calls == [] and model.retry_call_id is None
 
 
 def _missing_key(tmp_path, monkeypatch):
