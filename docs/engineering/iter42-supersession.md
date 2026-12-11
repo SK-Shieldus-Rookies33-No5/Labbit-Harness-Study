@@ -1,6 +1,6 @@
 # Iter42 Slice 1 — REVIEW 후속 판정과 반복 관측 보고
 작성 일시: 2026-12-12 00:15 KST (UTC+09:00)
-수정 일시: 2026-12-12 01:35 KST (UTC+09:00)
+수정 일시: 2026-12-12 01:53 KST (UTC+09:00)
 
 ## 인수 기준
 
@@ -163,3 +163,53 @@ uv run --locked ruff check <변경한 Python 파일>
 2. **`app.py` 문서 워커 경로.** 발견을 비울 때 `host_attestations` 등은 비우지만 `verifier_subjects`는 남긴다. 발견이 없으므로 읽히지 않지만, 같은 줄에 `verifier_subjects=()`를 추가하면 비공개 기록이 일관된다(slice 1 밖 파일이라 이번에는 건드리지 않았다).
 3. **JWT 형태 인식.** 공유 리댁터는 `Bearer <token>`과 키=값 형태를 인식하지만, 경로 세그먼트에 단독으로 있는 JWT(`eyJ...`)는 인식하지 않는다. 호출자가 관측한 값과 실행 비밀 색인이 이를 보완한다. 리댁터에 JWT 패턴을 추가하면 모든 공개 경로가 함께 좋아진다.
 4. **복원 재계산.** 검증기 행이 있는 실행은 공개 행만으로 관계를 재계산할 수 없다. 주제를 비공개로 SQLite에 저장하고 복원 검사에만 쓰는 방안이 있지만, 저장 계약이 바뀐다.
+
+
+## 4차 변경: 거부와 부재의 구분, 전 구성요소 자격 증명 검사
+
+기준 커밋은 `d2db46b`다. 검토자는 Astra 6.2다. 이 검토는 legacy 바이트 보존은 PASS로, 자격 증명을 담은 주제는 BLOCK으로 판정했다. 이 절에서 BLOCK을 반영했다. 이번 구현에 대한 독립 검토는 아직 대기 중이다.
+
+| 지적 | 위치(`d2db46b`) | 반영 |
+|------|------------------|------|
+| 생산자의 거부와 주제 부재가 모두 `None`이었다. 그래서 `subject_key`가 `finding.target`으로 대체했고, 생산자가 거부한 자격 증명 포함 XSS 경로를 다시 만들었다 | `xss/reflected_dom.py:63,1467`, `supersession.py:229,234` | 거부는 `types.VerifierSubjectRejection`(`supersession.REJECTED_SUBJECT`)으로 표시하고, 실행기·루프·엔진이 이 값을 그대로 전달한다. `subject_key`는 거부 표식이 있으면 대상 URL로 대체하지 않고 주제 없음을 반환한다. 대상 URL 대체 경로도 원문 대상 전체를 검사한다. |
+| BOLA가 경로만 실행 비밀 색인과 대조했다. 그래서 호스트(origin)에 든 합성 자격 증명이 주제에 남았다 | `bola/case.py:426` | 원문 교차 요청 URL의 호스트·경로·쿼리·프래그먼트를 각각 원문, 퍼센트 디코딩, 소문자 접기 형태로 색인과 대조한다. |
+| 호스트를 소문자로 바꾼 뒤 검사했고, 수집에 4자 하한이 있었다. 그래서 대소문자가 섞였거나 짧은 관측 자격 증명이 주제에 남았다 | `supersession.py:76,96,108` | 정규화 전 원문 URL과 남는 구성요소(origin, route, 매개변수 이름)를 모두 대소문자 구분 없이 검사한다. 관측 값 수집에는 길이 하한이 없다. 4자 미만 값은 문자·숫자와 붙지 않은 온전한 토큰으로 나타날 때 일치로 본다. |
+
+### 인수 기준(4차)
+
+- 생산자가 거부한 주제는 어떤 경로로도 `finding.target`에서 다시 만들어지지 않는다. 대상 URL 대체는 생산자가 주제를 내지 않은 경우(부재, `None`)에만 적용한다. 거부를 받은 행은 다른 행을 종결하지도, 종결되지도 않는다.
+- 검증기 주제와 대상 URL 대체 주제 모두 다음을 검사한다. 정규화 전 원문 URL, origin, route, 매개변수 이름이다. 검사 대상은 공유 리댁터가 인식하는 자격 증명, 대소문자와 무관한 `[masked]` 표식, 호출자가 관측한 값이다. 관측 값은 길이와 대소문자에 관계없이 검사한다. BOLA는 같은 범위를 실행 비밀 색인과도 대조한다.
+- 거부 사례마다 자격 증명이 없는 쌍둥이 사례가 주제를 유지한다. 항상 거부하는 구현은 테스트에서 실패한다.
+- 공개 바이트는 바뀌지 않는다. 거부 표식도 주제처럼 프로세스 안에만 있고 직렬화되지 않는다.
+
+### 누가 무엇을 만들고 누가 읽는가(4차 변경분)
+
+- **생성.** 등록된 검증기(`sqlmap_sqli_scan`, `pentest_oracle`, `bola_verify_case` read, `xss_verify_reflected`/`xss_verify_dom`)는 주제를 만들 수 없으면 `None` 대신 `REJECTED_SUBJECT`를 `ToolOutput.verifier_subject`에 담는다. 해당 경우는 URL 해석 실패, 자격 증명 일치, 기록 수집 실패, 실행 비밀 색인의 일치 또는 불확실(`None`)이다. `verifier_subject`는 `None`을 반환하지 않는다. 주제를 처음부터 내지 않는 경우는 부재로 남는다. BOLA write·observed_post와 XSS 범위 불일치 REVIEW가 여기에 해당한다.
+- **수집.** `supersession.record_secrets`는 `redaction.harvest_record_secrets`의 결과에 `_record_values`의 결과를 더한다. `_record_values`는 같은 구조적 위치(자격 증명 헤더, 쿠키·set-cookie 값, 민감 본문·쿼리 필드, URL userinfo)에서 길이 하한 없이 값을 모은다. `redaction._harvest_secrets`가 `min_length`와 관계없이 4자 하한을 적용하기 때문이다.
+- **전달.** `AgentLoop._keep_verifier_subject`는 거부 표식을 `VerifierSubjectStamp.subject`에 그대로 보관한다. 매핑도 거부도 아닌 값, JSON 복사가 실패한 매핑도 거부로 보관한다(실패 시 닫힘). 보관 조건(실제 핸들러 실행, 같은 호출, OK, 비합성, 발견 1건)은 그대로다.
+- **보관·조회.** `engine/run_state._verifier_subject`와 비공개 맵 `_verifier_subjects`는 주제와 거부를 같은 자리에 담는다. `links_for_records` → `occurrence` → `subject_key`가 거부를 읽으면 주제가 없다. 복원(run_db)은 등록된 검증기 행이 있으면 재계산하지 않으므로 바뀌지 않는다.
+
+### 오프라인 검증(4차)
+
+`d2db46b` 위 작업 트리에서 CPython 3.12.14, Ruff, 작업 트리의 `.venv`로 실행했다.
+
+```sh
+uv run --locked pytest -q tests/test_supersession.py tests/test_supersession_projection.py \
+  tests/test_retry_requests.py tests/test_final_review_sweep.py tests/test_contracts.py \
+  tests/test_engine.py tests/test_bola_coverage_e2e.py
+uv run --locked ruff check <변경한 Python 파일 10개>
+```
+
+- 위 7개 파일이 모두 통과했고 Ruff 검사도 통과했다.
+- 수정 전 실패 확인: 같은 입력을 `d2db46b` 분리 작업 트리의 소스로 실행했다. 쿠키로 관측된 값을 경로에 담은 XSS 프로브에서 생산자는 `None`을 냈고, `subject_key`는 `/share/opaque-share-key-77/page` 경로의 주제를 다시 만들었다. BOLA는 세 경우 모두 주제를 유지했다. 호스트에 실행 비밀이 든 경우, `X-Api-Key: TenantKey9`를 관측했는데 호스트가 `TenantKey9.bank.example`인 경우(origin이 소문자로 남음), `sid=k9` 쿠키를 관측했는데 경로가 `/api/k9/...`인 경우다. HEAD에서는 네 경우 모두 거부된다. 새 테스트는 `REJECTED_SUBJECT`를 가져오므로 기준 트리에서는 수집 단계에서 `ImportError`로 실패한다.
+- 기존 테스트 13곳의 기대값을 `None`에서 `REJECTED_SUBJECT`로 바꿨다. 거부와 부재를 구분하는 계약 변경에 따른 것이다. XSS 범위 불일치의 `None`(부재) 기대값은 그대로다.
+- 전체 테스트 파일을 파일별 프로세스로 실행하고 `d2db46b` 분리 작업 트리의 FAILED 집합과 비교했다. HEAD에만 나온 실패는 2건이었다. `tests/test_read_runs.py`의 1건은 단독으로 8회 실행했을 때 모두 통과했다. `tests/test_proxy.py::test_read_proxy_rejects_wrong_auth_and_duplicate_call_before_upstream[None]`은 앞서 적은 소켓 시간 의존 실패다. 단독 실행에서 HEAD는 8회 중 2회, 기준 트리는 24회 중 1회 실패했다. 이 테스트는 변경한 모듈을 쓰지 않는다.
+
+미검증 범위: 실제 모델 제공자와 점검 대상. 실제 트래픽에서 짧은 쿠키 값(예: `lang=en`)이 온전한 경로 토큰과 일치해 주제가 빠지는 빈도. 실행 비밀 색인은 정확한 대소문자의 HMAC 지문만 갖는다. 그래서 대문자가 섞인 비밀이 소문자로 쓰인 호스트에 나타나는 경우는 색인으로 잡지 못한다. 같은 사례 기록에서 관측된 값이면 `record_secrets` 경로가 잡는다.
+
+### 후속 제안(4차)
+
+1. **리댁터의 길이 하한.** `redaction._harvest_secrets`의 `add_secret`가 4자 하한을 고정해 `harvest_record_secrets(min_length=...)`의 인자를 무시한다. 공개 마스킹에 쓰는 하한과 구조적 수집을 분리하면 `supersession._record_values`의 중복 수집 코드를 없앨 수 있다. 이 코드는 비공개 이름(`_SECRET_HEADERS`, `_collect_body_secrets`)도 가져다 쓴다(slice 1 밖 파일).
+2. **실행 비밀 색인의 짧은 값과 대소문자.** `_RunSecretIndex.add`도 `min_length=4`로 수집하고 정확한 대소문자로 지문을 만든다. 호스트처럼 대소문자를 구분하지 않는 구성요소에 대해서는 색인 쪽에서 접힌 형태의 지문을 함께 두는 방안이 있다(slice 1 밖 파일).
+3. **XSS 범위 불일치의 부재 처리.** 범위 불일치 REVIEW는 계획 대상을 이름으로 갖는다. 지금은 부재(`None`)로 두어 대상 URL 대체를 허용한다. 이 대체가 의도인지 RFC에서 정하는 것이 좋다. 의도가 아니면 `REJECTED_SUBJECT`로 바꾸면 된다.
+4. **모델 행의 대상 URL.** 모델이 쓴 REVIEW 행은 관측 값이 없어서 인식 패턴과 표식만 검사한다. 엔진이 실행 비밀 색인을 `links_for_records`에 넘기면 모델 행 대체 주제도 같은 수준으로 검사할 수 있다.
