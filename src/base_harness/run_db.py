@@ -1699,7 +1699,7 @@ class RunDB:
                 **result.planner_diagnostics(),
                 "objective_outcome": result.objective_outcome.value,
                 "objective": to_jsonable(redactor.mask(result.objective)),
-                "settlement": to_jsonable(redactor.mask(result.settlement, settlement=True)),
+                "settlement": to_jsonable(result.settlement),
                 "state": {"run_id": run},
                 "completed": result.completed,
                 "exit_code": result.exit_code,

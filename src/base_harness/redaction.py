@@ -493,6 +493,20 @@ def expand_literal_secrets(
     return tuple(sorted(found, key=len, reverse=True))
 
 
+def run_credential_pattern(credentials: Sequence[str]) -> re.Pattern[str] | None:
+    """Match long literals anywhere and short credentials as tokens, including beside '_'."""
+    values = {s for s in credentials if s and s != MASK}
+    if not values:
+        return None
+    # Consume existing markers whole, including when "masked" itself is a password.
+    values.add(MASK)
+    return re.compile("|".join(
+        re.escape(s) if len(s) >= LITERAL_SECRET_MIN_LENGTH
+        else rf"(?<![^\W_]){re.escape(s)}(?![^\W_])"
+        for s in sorted(values, key=len, reverse=True)
+    ))
+
+
 def mask_known_secrets(value: Any, secrets: Sequence[str]) -> Any:
     """Replace exact occurrences of known secret values inside nested str/dict/list data.
 

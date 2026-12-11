@@ -20,7 +20,8 @@ from base_harness.report.credentials import ReportRedactor
 from base_harness.report.exporter import DefaultRunExporter
 from base_harness.report.reporter import EvidenceBindingSpec, TrafficReporter
 from base_harness.report.revision_view import load_revision_view
-from base_harness.run_db import RunDB
+from base_harness.run_db import RunDB, verified_revision_decision
+from base_harness.settlement import SettlementStore
 from base_harness.types import ExportFormat, ObjectiveSpec
 
 
@@ -113,8 +114,7 @@ def test_managed_fallback_masks_queued_cancel_and_setup_failure(tmp_path: Path) 
         raise RuntimeError("private detail 4821")
 
     try:
-        # Both secrets become known after manager creation. The second occurs in the
-        # default settlement reason, which is independent of the cancellation message.
+        # The second credential collides with a fixed ledger reason code.
         harness._register_literal_secret("4821")
         harness._register_literal_secret("criteria")
         objective = ObjectiveSpec("Use 4821", metadata={"number": "4821"})
@@ -132,12 +132,61 @@ def test_managed_fallback_masks_queued_cancel_and_setup_failure(tmp_path: Path) 
     ):
         detached = tmp_path / f"{run}.sqlite3"
         RunDB(tmp_path / run / "run.sqlite3").backup(detached)
-        doc = json.loads(RunDB(detached).report(run, "json", 0))
+        archive = RunDB(detached)
+        doc = json.loads(archive.report(run, "json", 0))
+        with archive.revision_snapshot(run) as (db, ruleset, head):
+            decision = verified_revision_decision(db, run, 0, head, ruleset, doc)
+        assert decision["reason"] == doc["settlement"]["reason"] == "criteria_unspecified"
         assert doc["status"] == doc["settlement"]["status"] == status
         assert doc["objective"]["objective"] == "Use [masked]"
         assert doc["objective"]["metadata"]["number"] == "[masked]"
         assert doc["error"] == error
-        assert doc["settlement"]["reason"] == "[masked]_unspecified"
+
+
+def test_correction_masks_pin_before_publication_and_report_update(tmp_path: Path) -> None:
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False),
+        model=ScriptedClient([]), tools=[],
+    )
+    harness._register_literal_secret("4821")
+    result = harness.run_iterative(
+        "Review records", planner_model=ScriptedClient([_decision_json("complete", "Done")]),
+    )
+    run = result.run_id
+    archive = RunDB(result.reports["run_db"])
+    ledger = SettlementStore(archive.path)
+    correction = ledger.correct(
+        run, result.settlement["id"], reason="Reviewed with 4821", assessment="incomplete",
+        run_credentials=harness._event_secrets(),
+    )
+    expected = "Reviewed with [masked]"
+    assert ledger.correct(
+        run, result.settlement["id"], reason=expected, assessment="incomplete",
+    ) == correction
+
+    def published(revision: int) -> tuple[bytes, bytes]:
+        return archive.report(run, "json", revision), archive.report(run, "markdown", revision)
+
+    original = {1: published(1)}
+    harness.update_report(archive.result(run), archive.path.parent)
+    original[2] = published(2)
+    detached = tmp_path / "detached.sqlite3"
+    archive.backup(detached)
+    restored = RunDB(detached)
+    with restored.revision_snapshot(run) as (db, ruleset, head):
+        assert head == 2
+        for revision, expected_bytes in original.items():
+            raw = restored.report(run, "json", revision)
+            markdown = restored.report(run, "markdown", revision)
+            assert (raw, markdown) == expected_bytes
+            doc = json.loads(raw)
+            decision = verified_revision_decision(db, run, revision, head, ruleset, doc)
+            assert decision == correction["decision"]
+            assert decision["reason"] == doc["settlement"]["reason"] == expected
+            if revision == 1:
+                assert doc["operator_correction"]["reason"] == expected
+            assert expected.encode() in markdown
+            assert b"Reviewed with 4821" not in raw and b"Reviewed with 4821" not in markdown
 
 
 def test_short_pins_preserve_checklist_ids_across_revisions(tmp_path: Path) -> None:
@@ -162,13 +211,14 @@ def test_short_pins_preserve_checklist_ids_across_revisions(tmp_path: Path) -> N
         assert [item["title"] for item in items] == ["Item [masked]", "Item [masked]"]
 
 
-def test_settlement_reason_and_existing_mask_are_redacted_once() -> None:
+def test_settlement_is_structural_and_existing_mask_is_preserved() -> None:
     redactor = ReportRedactor(("masked", "6"))
     text = "Already [masked], then masked and 6"
     expected = "Already [masked], then [masked] and [masked]"
     result = replace(_sample_engine_result(), settlement={"id": "decision-6", "reason": text})
     public = redactor.mask(result)
-    assert public.settlement == {"id": "decision-6", "reason": expected}
+    assert public.settlement == {"id": "decision-6", "reason": text}
+    assert redactor.mask(text) == expected
     assert redactor.mask(expected) == expected
     assert redactor.public_offset(text, len(text)) == len(expected)
     assert result.settlement["reason"] == text

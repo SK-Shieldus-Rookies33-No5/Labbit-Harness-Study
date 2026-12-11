@@ -2221,17 +2221,20 @@ class SettlementStore:
             )
             return [dict(row) for row in rows]
 
-    def correct(self, run, parent, *, reason, assessment):
+    def correct(self, run, parent, *, reason, assessment, run_credentials: Sequence[str] = ()):
+        """Mask supplied run credentials before deriving the correction ID and publishing."""
         if (
             not isinstance(reason, str)
             or not reason.strip()
             or assessment not in ("complete", "incomplete")
         ):
             raise ValueError("correction requires a reason and assessment")
-        from base_harness.redaction import sanitize_output_text
+        from base_harness.redaction import MASK, run_credential_pattern, sanitize_output_text
         from base_harness.types import EngineStopReason
 
         reason = sanitize_output_text(reason.strip())
+        if pattern := run_credential_pattern(run_credentials):
+            reason = pattern.sub(MASK, reason)
         if len(reason.encode()) > 4096:
             raise ValueError("correction reason exceeds limit")
         key = identity([run, parent, VERSION, reason, assessment])
