@@ -450,6 +450,44 @@ def _redact(body: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
     return bytes(out), json.dumps(positions)
 
 
+# One JSON string token of a json.dumps document (keys included); escapes are consumed whole.
+_JSON_STRING_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"')
+
+
+def _redact_json_strings(document: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
+    """Redact inside the string tokens of serialized JSON only.
+
+    A numeric PIN such as "1234" must not turn a token count `1234` into `[redacted]`
+    (invalid JSON), so numbers, booleans, null and structure are never touched. Each string's
+    escaped body is redacted as `_redact` would (raw, escaped, percent and base64 forms); if
+    that would split an escape sequence, the whole string body is redacted instead, so the
+    result always parses. Positions refer to the original document, as in `_redact`.
+    """
+    if not keys:
+        return document, "[]"
+    out = bytearray()
+    positions: list[dict[str, int]] = []
+    cursor = 0
+    for match in _JSON_STRING_TOKEN.finditer(document):
+        start, end = match.start() + 1, match.end() - 1
+        inner = document[start:end]
+        safe, spans = _redact(inner, keys)
+        if safe == inner:
+            continue
+        try:
+            json.loads(b'"' + safe + b'"')
+        except ValueError:
+            safe, spans = b"[redacted]", json.dumps([{"offset": 0, "length": len(inner)}])
+        out += document[cursor:start] + safe
+        cursor = end
+        positions.extend(
+            {"offset": start + span["offset"], "length": span["length"]}
+            for span in json.loads(spans)
+        )
+    out += document[cursor:]
+    return bytes(out), json.dumps(positions)
+
+
 _B64_RUNS = (
     (re.compile(rb"[A-Za-z0-9+/]+=*"), b"+/"),
     (re.compile(rb"[A-Za-z0-9_-]+=*"), b"-_"),
@@ -579,7 +617,8 @@ class LogicalCall:
         if not self.attempt:
             self.capture.fail()
         payload = json.dumps(to_jsonable(result), ensure_ascii=False).encode()
-        safe, positions = _redact(payload, self.capture.redaction_keys)
+        # String values only: a numeric PIN never rewrites a usage count or other number.
+        safe, positions = _redact_json_strings(payload, self.capture.redaction_keys)
         self.capture.write(
             "UPDATE attempts SET normalized_response=?, normalized_redactions=?, "
             "normalized_finish_reason=?, normalized_tool_calls=? "

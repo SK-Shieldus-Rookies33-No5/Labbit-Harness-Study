@@ -539,3 +539,44 @@ def test_exchange_capture_redacts_short_run_credentials_in_private_reasoning(
     # share: there a 4-character value would rewrite enums such as "complete".
     assert short_password not in capture.keys and pin not in capture.keys
     assert {short_password, pin} <= set(capture.redaction_keys)
+
+
+def test_numeric_pin_never_corrupts_normalized_response_json(tmp_path: Path) -> None:
+    # A 4-digit PIN equal to the prompt token count: the number must stay a number and the
+    # document must parse, while the PIN echoed in reasoning text is redacted.
+    from base_harness.model.exchanges import LogicalCall
+
+    pin = "1234"
+    config = HarnessConfig(
+        model=ModelConfig(),
+        policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        credentials={"pin1": pin},
+        credential_origins={"pin1": "https://bank.test"},
+        enable_labbit_e2e_login=True,
+        capture_model_exchanges=True,
+    )
+    harness = Harness(config, model=ScriptedClient([]))
+    exchange_dir = tmp_path / "exchanges"
+    capture = ExchangeCapture(exchange_dir)
+    harness._bind_literal_capture(capture)
+    call = LogicalCall(capture, "worker", "call-1")
+    call.request(b'{"messages": []}')
+    call.response("received", 200, None, b'{"choices": []}')
+    call.normalized(ModelResponse(
+        Message("assistant", "done"), FinishReason.STOP,
+        usage={"prompt_tokens": 1234, "completion_tokens": 12341, "total_tokens": 13575},
+        reasoning=f"the PIN is {pin}; escaped \"{pin}\" and tab\t{pin}",
+    ))
+    with sqlite3.connect(exchange_dir / "private" / "model_exchanges.sqlite3") as db:
+        stored, positions = db.execute(
+            "SELECT normalized_response, normalized_redactions FROM attempts"
+        ).fetchone()
+    normalized = json.loads(stored)
+    assert normalized["usage"] == {
+        "prompt_tokens": 1234, "completion_tokens": 12341, "total_tokens": 13575,
+    }
+    assert pin not in normalized["reasoning"]
+    assert normalized["reasoning"].startswith("the PIN is [redacted]")
+    assert normalized["message"]["content"] == "done"
+    # One span per echo in the reasoning; the three numbers contribute none.
+    assert len(json.loads(positions)) == 3
