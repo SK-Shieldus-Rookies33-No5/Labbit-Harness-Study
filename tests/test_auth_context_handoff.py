@@ -1299,3 +1299,106 @@ def test_revalidate_and_publish_refusals_name_the_reason_without_credentials() -
     )
     for content in outputs:
         assert "SECRET" not in content and unknown not in content
+
+
+
+# --------------------------------------------------------------------------- Iter42 ensure
+
+
+def _iter42_twins():
+    """Twin stores with a published login and an expired one, for byte comparisons."""
+    from base_harness.tools.builtin.common.auth_handoff import HostGetSender
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("the three original actions must not use the host sender")
+
+    wired_sender = HostGetSender(send=never, authorize=never)
+    kits = []
+    for sender in (None, wired_sender):
+        auth, traffic = AuthContextStore(), TransactionStore()
+        traffic.bind_worker("worker", "run")
+        get = http_tools(traffic, ToolLimits(), auth_store=auth, transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"id": str(uuid5(NAMESPACE_DNS, "owner"))})
+        ))[0]
+        kits.append((auth, traffic, get, auth_context_handoff_tool(auth, traffic, sender=sender)))
+    return kits
+
+
+def test_iter42_original_actions_are_byte_identical_with_and_without_ensure(monkeypatch):
+    now = auth_module.time.monotonic()
+    clock = [now]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock[0])
+    outputs: list[list[tuple[str, bool]]] = []
+    for auth, _traffic, get, handoff in _iter42_twins():
+        clock[0] = now
+        seen: list[tuple[str, bool]] = []
+
+        def call(arguments, call_id, handoff=handoff, seen=seen):
+            result = handoff.handler(arguments, ToolContext("worker", call_id))
+            seen.append((result.content, result.is_error))
+
+        acquire = {"action": "acquire", "origin": ORIGIN, "account_id": "owner"}
+        revalidate = {"action": "revalidate", "origin": ORIGIN, "account_id": "owner"}
+        call(acquire, "a0")  # missing
+        auth.begin_account_login("run", ORIGIN, "owner")
+        auth.register("owner-ctx", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+        auth.finish_account_login("run", ORIGIN, "owner", "owner-ctx", worker_run_id="worker")
+        call(acquire, "a1")  # awaiting publication
+        assert not get.handler({"url": ORIGIN + "/api/users/me", "auth_context_id": "owner-ctx"},
+                               ToolContext("worker", "id1")).is_error
+        publish = {"action": "publish", "origin": ORIGIN, "account_id": "owner",
+                   "auth_context_id": "owner-ctx", "transaction_id": "id1",
+                   "identity_field": "id"}
+        call(publish, "p1")
+        call(publish, "p1-again")  # proof already used
+        call(acquire, "a2")
+        call(revalidate, "r0")  # lease still fresh
+        clock[0] = now + 301
+        call(acquire, "a3")  # lease expired
+        call(revalidate, "r1")
+        call({"action": "acquire", "origin": ORIGIN + "/", "account_id": "owner"}, "bad")
+        outputs.append(seen)
+    assert outputs[0] == outputs[1]
+    assert sum(error for _, error in outputs[0]) == 6  # the refusals are compared too
+
+
+def test_iter42_wired_schema_differs_only_by_ensure_and_optional_account():
+    (_, _, _, legacy), (_, _, _, wired) = _iter42_twins()
+    old, new = dict(legacy.parameters), dict(wired.parameters)
+    assert old["properties"]["action"] == {"enum": ["publish", "acquire", "revalidate"]}
+    assert new["properties"]["action"] == {
+        "enum": ["publish", "acquire", "revalidate", "ensure"]}
+    assert old["required"] == ["action", "origin", "account_id"]
+    assert new["required"] == ["action", "origin"]
+    for key in ("properties", "required"):
+        old.pop(key), new.pop(key)
+    assert old == new
+    assert {k: v for k, v in legacy.parameters["properties"].items() if k != "action"} == {
+        k: v for k, v in wired.parameters["properties"].items() if k != "action"}
+    assert wired.description.startswith(legacy.description)
+    assert "action='ensure'" in wired.description and "ensure" not in legacy.description
+    assert (legacy.self_authorizing, wired.self_authorizing) == (False, True)
+
+
+def test_iter42_publish_and_ensure_share_one_validator():
+    """publish refuses a non-UUID identity with the validator's fixed reason (unchanged)."""
+    from base_harness.tools.builtin.common import auth_handoff
+
+    auth, traffic = AuthContextStore(), TransactionStore()
+    traffic.bind_worker("worker", "run")
+    auth.begin_account_login("run", ORIGIN, "owner")
+    auth.register("owner-ctx", origin=ORIGIN, headers={"Authorization": "Bearer secret"})
+    auth.finish_account_login("run", ORIGIN, "owner", "owner-ctx", worker_run_id="worker")
+    get = http_tools(traffic, ToolLimits(), auth_store=auth, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"id": "owner"})))[0]
+    assert not get.handler({"url": ORIGIN + "/api/users/me", "auth_context_id": "owner-ctx"},
+                           ToolContext("worker", "id1")).is_error
+    record = traffic.get("worker", "id1")
+    with pytest.raises(ValueError, match="identity principal mismatch"):
+        auth_handoff._verified_principal(
+            record, auth=auth, origin=ORIGIN, context_id="owner-ctx", identity_field="id")
+    result = auth_context_handoff_tool(auth, traffic).handler(
+        {"action": "publish", "origin": ORIGIN, "account_id": "owner",
+         "auth_context_id": "owner-ctx", "transaction_id": "id1", "identity_field": "id"},
+        ToolContext("worker", "p1"))
+    assert result.content == "No verified account context is available: identity principal mismatch"
