@@ -33,7 +33,7 @@ description: Black-box-first verification of one SQL injection input. The host-r
 ### 3. 기법과 요청 상한
 
 - `technique`(필수): 기본은 `"auto"`(오류·Boolean·UNION을 한 번에). 한 기법만 확인하거나 상한이 작으면 `error`, `boolean`, `union` 중 하나를 고른다. 시간 기반·스택 쿼리 탐침은 제공되지 않으며 요청하지 않는다.
-- `max_requests`(선택): 생략하는 것이 기본이다. 생략하면 도구 스키마의 `maximum`(이 실행의 상한) 전체가 이번 호출의 예산이 된다. 값을 주면 1부터 상한까지의 정수여야 하고, 상한을 넘는 값은 상한으로 줄어든다. 199, 300, 400 같은 값을 짐작해 넣지 않는다. 상한보다 작은 값은 판정 전에 중단되어 `SCAN_REQUEST_BUDGET_EXCEEDED` `REVIEW`로 남을 수 있다. 요청을 아끼려고 줄이지 않는다. 상한이 작아 `auto`가 끝나지 않으면 기법을 하나로 좁힌다.
+- `max_requests`(선택): 생략하는 것이 기본이다. 생략하면 도구 스키마의 `maximum`(이 실행의 상한) 전체가 이번 호출의 예산이 된다. 값을 주면 1부터 상한까지의 정수여야 하며, 상한을 넘는 값은 스키마 검증에서 거부된다. 199, 300, 400 같은 값을 짐작해 넣지 않는다. 상한보다 작은 값은 판정 전에 중단되어 `SCAN_REQUEST_BUDGET_EXCEEDED` `REVIEW`로 남을 수 있다. 요청을 아끼려고 줄이지 않는다. 상한이 작아 `auto`가 끝나지 않으면 기법을 하나로 좁힌다.
 
 ### 4. 탐지 옵션(선택)
 

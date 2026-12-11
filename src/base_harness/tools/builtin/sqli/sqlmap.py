@@ -518,7 +518,8 @@ def sqlmap_scan_tool(
                     "maximum": max_request_cap,
                     "description": (
                         "Optional HTTP request budget for this scan. Omit it to use the job's "
-                        f"full cap ({max_request_cap}); a given value is capped at it."
+                        f"full cap ({max_request_cap}); if provided, must be an integer in "
+                        f"1..{max_request_cap} (values above the cap are rejected)."
                     ),
                 },
             },
