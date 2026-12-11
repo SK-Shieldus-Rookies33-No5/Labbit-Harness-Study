@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
+수정 일시: 2026-12-11 14:30 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -705,7 +705,8 @@ below calls it and none re-implements a rule.
   `max_steps` for `budget_exhausted` (compared after the `min_intent_*` floor) that also
   reaches the request's hint floor (`budget_floor`: each `retry_hint.min_tool_calls` /
   `min_steps` the worker listed, capped at the planner's per-intent maximum `LoopLimits`, so
-  it is always reachable; a caller that knows no per-intent maximum enforces no floor), another
+  it is always reachable; a caller that knows no per-intent maximum applies the hint as listed
+  and the engine's post-fit check compares it with what the run can give), another
   `profile_id` for `wrong_profile`, a new `depends_on`, `prior_intent_refs` (a reference to
   the source alone does not count), `discovery_ids`, input or candidate for `auth_expired`
   and `precondition_missing`; removing a link the source had is not a change. Targets are
@@ -726,8 +727,14 @@ below calls it and none re-implements a rule.
   the same way, every grant the permission gate gave only to such retries is withdrawn
   through the grant fence (`RoundAdmission.fence_grants_of`; the skip event carries
   `permission_fenced`), and intents the fit dropped are still skipped for `budget`. A
-  same-round intent that `depends_on` a refused retry is skipped `input_unavailable` by the
-  ordered executor. An admitted retry carries `retry_of` in its `intent_scheduled` event.
+  same-round intent whose `depends_on` reaches a refused intent, directly or through another
+  dependent, could never start: it is skipped with it, `input_unavailable` and
+  `incomplete_work.detail = retry_of:retry_dependency_refused` (`retry_requests.dependents_of`).
+  Before the gate its permission requests are removed with the refused intent's; after the fit
+  its grants are fenced the same way. A round that goes through permission recovery
+  (`_handle_permission_denial`) applies the same post-fit check to every wave it schedules,
+  so recovery cannot dispatch a retry the ordinary approval path would refuse. An admitted
+  retry carries `retry_of` in its `intent_scheduled` event.
 - **Not done.** The published report still lists the source intent's interim `REVIEW` next to
   the retry's outcome; settlement is unchanged. `retry_hint.recommended_profile` and
   `precondition` are advice; the two minimums are enforced for `budget_exhausted` only (see
@@ -764,11 +771,16 @@ ordinary `retry_of` intent checked and charged by the ENH-01 rules above.
   `context_mode="intent_lineage"` (the legacy schema has no `retry_of`),
   `max_final_review_sweep_rounds > 0`, at least one candidate, and room to finish: the sweep
   rounds plus the round of the closing `COMPLETE` fit in `max_rounds` (the sweep is shortened
-  to fit), an intent slot and a tool call are left, the step budget covers two planner rounds
-  and one worker, and the work deadline has time. Without room the `COMPLETE` is terminal as
-  before, so a run that could complete does not end on a limit because of the sweep. The
-  engine records the triggering decision as `CONTINUE` without a `proposed_outcome` and emits
-  `final_review_sweep_started` (`rounds`, `intent_ids` = the candidates' source intents).
+  to fit), two intent slots are left (the retry's and one so the closing round can start), the
+  candidate check counts one tool call fewer than remain, the step budget covers two planner
+  rounds and one worker, and the work deadline has time. Without room the `COMPLETE` is
+  terminal as before, so a run that could complete does not end on a limit because of the
+  sweep. Candidates are also re-checked against the host's exclusion state read at that moment
+  (`LineageHost.exclusion_state`), not only the one the round was issued with: a source or
+  hint value excluded while the planner decided is no candidate, and a host that gives no valid
+  state starts no sweep. The engine records the triggering decision as `CONTINUE` without a
+  `proposed_outcome` and emits `final_review_sweep_started` (`rounds`, `intent_ids` = the
+  remaining candidates' source intents).
 - **What a sweep round is.** An ordinary planner round with two differences. The planner
   payload carries `lineage_unresolved.final_review_sweep = {"active": true, "round": <1-based>,
   "rounds_left": <sweep rounds after this one>}` beside the unchanged `retry_requests` rows
@@ -777,8 +789,12 @@ ordinary `retry_of` intent checked and charged by the ENH-01 rules above.
   permission gate with reason `input_unavailable` and
   `incomplete_work.detail = retry_of:retry_sweep_only`, through the same filter as a refused
   retry, so a permission request owned only by skipped intents is never shown to the operator
-  and the lineage admission records the removal. The planner's own decision validation does
-  not apply the retries-only rule; the engine does, for every planner.
+  and the lineage admission records the removal; a retry that `depends_on` a skipped intent is
+  skipped with it (`retry_dependency_refused`) before the gate, so it holds no grant. The
+  budget fit of a sweep round keeps one intent, one step and one tool call for the closing
+  round; when nothing fits beside that reserve the sweep ends as `refused_only` and the
+  planner is asked again. The planner's own decision validation does not apply the
+  retries-only rule; the engine does, for every planner.
 - **How it ends.** `final_review_sweep_finished` carries `outcome` and `rounds_used`:
   `rounds_exhausted` (every allowed round started), `planner_completed` (a `COMPLETE` during
   the sweep, which is terminal), `refused_only` (a sweep round proposed nothing the host
@@ -790,9 +806,13 @@ ordinary `retry_of` intent checked and charged by the ENH-01 rules above.
   the terminal `COMPLETE`, never the one that started the sweep. Settlement itself is
   unchanged.
 - **Caps and cost.** Sweep retries spend `max_retries_per_reason` / `max_retries_per_target`
-  like any retry, and sweep rounds count toward `max_rounds` and every run budget. A run that
-  starts a sweep and then runs out of budget or time ends on that limit, not as
-  `planner_completed`.
+  like any retry, and sweep rounds count toward `max_rounds` and every run budget. If the run
+  then stops on `max_total_intents`, `max_total_steps`, `max_total_tool_calls` or
+  `max_rounds` before the planner declares complete again, and no ordinary round continued
+  the run after the sweep, the `COMPLETE` that started the sweep stands: the run ends
+  `planner_completed` with that `proposed_outcome` (without the sweep it would have ended
+  there). A deadline, cancel, error or permission-recovery round still ends the run on its own
+  cause.
 - **Not done.** An early `REVIEW` whose worker did not set `retry_requested` is not swept: it
   is not in the ledger. `resolvable` is a filter on host facts, not proof that the retry will
   succeed; `precondition_missing` in particular is satisfied by any later shareable intent,

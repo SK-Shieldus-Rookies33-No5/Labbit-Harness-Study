@@ -82,6 +82,10 @@ class RetryRejection(StrEnum):
     WORK_CLOSED = "retry_work_closed"
     # No retry_of during the final REVIEW sweep (ENH-02): the phase accepts retries only.
     SWEEP_RETRIES_ONLY = "retry_sweep_only"
+    # The intent's depends_on names, directly or through another dependent, an intent of the
+    # same round the engine refused for a retry rule: it could never start, so it is skipped
+    # with its prerequisite and the permission gate never grants it (ENH-02 review BLOCK 1).
+    DEPENDENCY_REFUSED = "retry_dependency_refused"
 
 
 RETRY_REASONS: tuple[str, ...] = tuple(item.value for item in RetryReason)
@@ -140,6 +144,10 @@ RETRY_REJECTION_HINTS: Mapping[RetryRejection, str] = MappingProxyType({
         "lineage_unresolved.final_review_sweep is active: every intent of this round sets"
         " retry_of to a listed source_intent_id; declare complete when no listed request is"
         " worth a retry"
+    ),
+    RetryRejection.DEPENDENCY_REFUSED: (
+        "this intent depends_on an intent of the same round that a retry_of rule refused;"
+        " propose it again only with prerequisites the round accepts"
     ),
 })
 
@@ -319,7 +327,8 @@ class RetryLedger:
     # Keys whose latest event is a decided (assessed) outcome after their latest request.
     settled_keys: frozenset[tuple[str, str]] = frozenset()
     # The planner's per-intent schema maxima (`LoopLimits`), when the caller knows them. They
-    # cap the `retry_hint` floor of a budget retry (`budget_floor`); None enforces no floor.
+    # cap the `retry_hint` floor of a budget retry (`budget_floor`); None leaves the hint
+    # uncapped (the floor still applies).
     max_intent_steps: int | None = None
     max_intent_tool_calls: int | None = None
 
@@ -690,9 +699,11 @@ def _added_links(task: IntentTask, source: IntentTask) -> bool:
 
 def budget_floor(request: RetryRequest, ledger: RetryLedger) -> tuple[int, int]:
     """(steps, tool calls) a retry of `request` must at least be given: for budget_exhausted,
-    each `retry_hint` minimum the worker listed, capped at the per-intent schema maximum so the
-    floor is always reachable. (0, 0) for any other reason, for a dimension the hint does not
-    list, and for a dimension whose maximum the ledger does not know.
+    each `retry_hint` minimum the worker listed, capped at the per-intent schema maximum when the
+    ledger knows it, so the floor is always reachable. (0, 0) for any other reason; 0 for a
+    dimension the hint does not list. An unknown maximum does not drop the floor: the hint
+    applies as listed, and the engine's post-fit check (`unchanged_retries`) compares it with
+    what the run's budget actually gives (ENH-02 review: retry_requests.py:711).
 
     Without it a retry of 16 -> 17 tool calls answers a request that said 40 were needed and
     spends the key's single per-reason retry on an attempt the worker already called too small
@@ -708,7 +719,9 @@ def _hint_floor(
 
     def floor(key: str, cap: int | None) -> int:
         hinted = request.hint.get(key)
-        return min(hinted, cap) if type(hinted) is int and cap is not None else 0
+        if type(hinted) is not int:
+            return 0
+        return hinted if cap is None else min(hinted, cap)
 
     return floor("min_steps", max_steps), floor("min_tool_calls", max_tool_calls)
 
@@ -825,6 +838,27 @@ def unchanged_retries(
     return tuple(out)
 
 
+def dependents_of(intents: Sequence[IntentTask], ids: Iterable[str]) -> tuple[str, ...]:
+    """The IDs of `intents` whose `depends_on` reaches one of `ids`, directly or through
+    another such intent, in batch order; `ids` themselves are not included. One round's
+    intents can only depend on intents of the same round, so a dependent of a removed intent
+    can never start."""
+    removed = set(ids)
+    out: list[str] = []
+    changed = True
+    while changed:
+        changed = False
+        for task in intents:
+            if task.id in removed:
+                continue
+            if any(dep in removed for dep in task.depends_on):
+                removed.add(task.id)
+                out.append(task.id)
+                changed = True
+    order = {task.id: position for position, task in enumerate(intents)}
+    return tuple(sorted(out, key=lambda identifier: order[identifier]))
+
+
 def retry_skip_detail(code: RetryRejection) -> str:
     """`IncompleteWork.detail` of an intent the engine skipped for a retry rule. A logged
     contract: `retry_of:<code>` (Mythos F7, one constructor for both engine paths)."""
@@ -850,16 +884,27 @@ def without_rejected_retries(
     projection: RetryProjection | None = None, refuse_repeats: bool = True,
     retries_only: bool = False,
 ) -> RetryFilter:
-    """Drop the intents `check_retries` refuses; keep every other intent.
+    """Drop the intents `check_retries` refuses, and every intent of the batch whose
+    `depends_on` reaches one of them (`retry_dependency_refused`); keep every other intent.
 
     A permission request mapped only to dropped intents is removed and the indexes are
     renumbered; a shared one keeps its other intents. The decision is returned unchanged when
-    nothing is refused.
+    nothing is refused. Dropping the dependents here, before the permission gate, is what
+    keeps a dependent that could never start from receiving a grant (ENH-02 review BLOCK 1).
     """
     refused = check_retries(
         decision.intents, ledger, projection=projection, refuse_repeats=refuse_repeats,
         retries_only=retries_only,
     )
+    if refused:
+        gone_ids = {decision.intents[position].id for position, _ in refused}
+        dependents = set(dependents_of(decision.intents, gone_ids))
+        refused = tuple(sorted(
+            (*refused,
+             *((position, RetryRejection.DEPENDENCY_REFUSED)
+               for position, task in enumerate(decision.intents) if task.id in dependents)),
+            key=lambda item: item[0],
+        ))
     if not refused:
         return RetryFilter(decision, (), tuple(range(len(decision.permission_requests))))
     dropped = tuple((decision.intents[position].id, code) for position, code in refused)
@@ -924,9 +969,12 @@ def build_sweep_facts(
     ledger: RetryLedger, round_input: LineageRoundInput,
     summaries: Iterable[IntentExecutionSummary], *,
     remaining_steps: int, remaining_tool_calls: int, profiles: Set[str] | None,
+    excluded: Callable[[str], bool] | None = None,
 ) -> SweepFacts:
     """The sweep facts of one round: the source tasks and schema maxima of `ledger`, the
-    finish order and logins of `summaries`, and the shareable records `round_input` shows."""
+    finish order and logins of `summaries`, and the shareable records `round_input` shows.
+    `excluded` is a later exclusion test than the round's (the host's state when the planner
+    declared complete): a record it names is not shareable either."""
     exclusion = round_input.exclusion
     finished: dict[str, int] = {}
     logins: set[str] = set()
@@ -945,6 +993,7 @@ def build_sweep_facts(
             record.intent_id: record.round_index for record in round_input.snapshot.records
             if not record.redacted and record.visibility is Visibility.SHAREABLE
             and not exclusion.excluded_identifier(record.intent_id)
+            and (excluded is None or not excluded(record.intent_id))
         }),
     )
 
@@ -1008,16 +1057,29 @@ def resolvable(entry: RetryEntry, facts: SweepFacts) -> bool:
 
 
 def sweep_candidates(
-    ledger: RetryLedger, projection: RetryProjection, facts: SweepFacts,
+    ledger: RetryLedger, projection: RetryProjection, facts: SweepFacts, *,
+    excluded: Callable[[str], bool] | None = None,
 ) -> tuple[RetryEntry, ...]:
     """The requests a final REVIEW sweep is worth starting for: active, disclosed by the round's
     `projection` (the planner can name them) and `resolvable`.
+
+    `excluded` is the host's exclusion test at the moment the sweep would start; a request
+    whose source or a hint value it names is no candidate, so the start event never names an
+    identifier excluded after the round was issued (ENH-02 review BLOCK 2).
 
     A terminal REVIEW never enters the ledger, and a retried, resolved or cap-exhausted request
     is excluded by its state, so nothing here filters terminal blockers by name."""
     return tuple(
         item for item in ledger.active()
-        if not projection.hidden(item.request.source_intent_id) and resolvable(item, facts)
+        if not projection.hidden(item.request.source_intent_id)
+        and (excluded is None or not _excluded_request(item.request, excluded))
+        and resolvable(item, facts)
+    )
+
+
+def _excluded_request(request: RetryRequest, excluded: Callable[[str], bool]) -> bool:
+    return excluded(request.source_intent_id) or any(
+        type(value) is str and excluded(value) for value in request.hint.values()
     )
 
 

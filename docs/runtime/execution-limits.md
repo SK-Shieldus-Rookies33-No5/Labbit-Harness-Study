@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
+수정 일시: 2026-12-11 14:30 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -54,7 +54,7 @@
 | `finalize_reserve_s` | 120 | 최종 합성용으로 `max_run_seconds`에서 떼어 두는 시간 |
 | `max_retries_per_reason` | 1 | 워커가 `retry_requested`로 요청한 재시도를 같은 `(target, check)`·같은 `retry_reason`에 대해 허용하는 횟수 (`0..10`, `0`이면 재시도 없음). 기본값은 직렬화한 제약에서 생략한다. [재시도 큐](planner.md#worker-retry-requests-and-the-bounded-retry-queue-enh-01-iteration-37) |
 | `max_retries_per_target` | 3 | 같은 `(target, check)`에 대해 사유를 통틀어 허용하는 재시도 횟수 (`0..10`). 기본값은 직렬화한 제약에서 생략한다 |
-| `max_final_review_sweep_rounds` | 1 | 플래너가 `complete`를 선언했을 때 아직 열려 있고 지금은 조건을 바꿀 수 있는 워커 재시도 요청이 있으면, 엔진이 Judge로 넘기기 전에 실행당 한 번 여는 재시도 전용 라운드 수 (`0..2`, `0`이면 끔). `context_mode="intent_lineage"`에서만 쓰이며 레거시 모드에서는 값과 무관하게 동작하지 않는다. 스윕 라운드는 `max_rounds`와 모든 실행 예산에 포함되고, 스윕 라운드와 마무리 `complete` 라운드가 `max_rounds` 안에 들어가지 않으면 열지 않는다. 기본값은 직렬화한 제약에서 생략한다. [최종 REVIEW 스윕](planner.md#pre-judge-final-review-sweep-enh-02-iteration-38) |
+| `max_final_review_sweep_rounds` | 1 | 플래너가 `complete`를 선언했을 때 아직 열려 있고 지금은 조건을 바꿀 수 있는 워커 재시도 요청이 있으면, 엔진이 Judge로 넘기기 전에 실행당 한 번 여는 재시도 전용 라운드 수 (`0..2`, `0`이면 끔). `context_mode="intent_lineage"`에서만 쓰이며 레거시 모드에서는 값과 무관하게 동작하지 않는다. 스윕 라운드는 `max_rounds`와 모든 실행 예산에 포함되고, 스윕 라운드와 마무리 `complete` 라운드가 `max_rounds` 안에 들어가지 않거나 재시도와 마무리 라운드에 쓸 intent 2개가 남지 않으면 열지 않으며, 스윕 라운드의 예산 배정은 마무리 라운드 몫으로 intent·step·도구 호출을 1개씩 남긴다. 기본값은 직렬화한 제약에서 생략한다. [최종 REVIEW 스윕](planner.md#pre-judge-final-review-sweep-enh-02-iteration-38) |
 | `max_consecutive_planner_errors` | 0 | 같은 라운드에서 연속으로 복구할 플래너 오류 수 (`0..10`, `0`이면 즉시 실패). 아래 "플래너 라운드 복구" 참고. 기본값 `0`은 직렬화한 제약에서 생략한다 |
 
 기본값 변경 기록: `max_run_seconds` 1800초는 이전에 시간 제한이 없던 라이브러리 호출자에게 새 동작이다. 30분을 넘는 실행은 `deadline_exceeded`로 끝난다. 무제한이 필요하면 `None`(실험 JSON은 `run_s: null`)을 쓴다. 플래너 라운드 상한 `max_planner_steps_per_round`·`max_planner_tool_calls_per_round`의 기본값은 예전 2/2에서 8/8로 바뀌었다. 2/2는 플래너 도구 사용을 사실상 막았다.

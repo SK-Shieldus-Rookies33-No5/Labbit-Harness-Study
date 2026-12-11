@@ -48,6 +48,9 @@ from test_retry_requests import (
 )
 
 from base_harness import retry_requests as rr
+from base_harness.engine import ExplorationEngine
+from base_harness.engine.permissions import GrantWithdrawal, PermissionWindow
+from base_harness.errors import PermissionRequestDenied
 from base_harness.intent_context import LineageContractError
 from base_harness.planner import Planner, iterative, lineage_payload
 from base_harness.retry_requests import (
@@ -322,7 +325,11 @@ def test_sweep_facts_come_from_the_round_snapshot_and_the_summaries():
     ((12, 64), 40, True),
     ((12, 32), 31, False),      # the floor is min(40, 32)
     ((12, 32), 32, True),
-    ((None, None), 17, True),   # a caller that knows no per-intent maximum enforces no floor
+    # A caller that knows no per-intent maximum still enforces the hint as listed (ENH-02
+    # review, retry_requests.py:711): the floor is not dropped.
+    ((None, None), 17, False),
+    ((None, None), 39, False),
+    ((None, None), 40, True),
 ])
 def test_a_budget_retry_reaches_the_hint_floor_capped_at_the_intent_maximum(
         caps, retry_calls, accepted):
@@ -563,8 +570,9 @@ NO_SWEEP_ROUNDS = {1: [_intent("a1", target=X)], 2: _complete("achieved")}
     # No worker asked: a terminal REVIEW is not a candidate.
     (Finding(check="sqli", verdict=Verdict.REVIEW, title="blocked", target=X,
              rationale="WAF block"), {}),
-    # The run cannot give the retry the 4 tool calls its request names.
-    (_ask(), {"max_total_tool_calls": 3}),
+    # The run cannot give the retry the 4 tool calls its request names and keep one for the
+    # closing round (ENH-02 review BLOCK 3).
+    (_ask(), {"max_total_tool_calls": 4}),
     # Only the source's own profile could run it, and a new input is what it asks for.
     (_ask(reason="precondition_missing", hint={}), {}),
     # No room for a sweep round and the closing round within max_rounds.
@@ -582,10 +590,11 @@ def test_the_sweep_does_not_start_without_a_reason_or_room(finding, options):
 
 
 def test_the_budget_case_starts_once_the_run_can_give_the_hinted_tool_calls():
-    # The pair of "budget_spent" above: one more tool call in the run's budget.
+    # The pair of "budget_spent" above: one more tool call in the run's budget (4 for the
+    # retry, 1 kept for the closing round).
     rounds = {**NO_SWEEP_ROUNDS, 3: _complete("achieved")}
     worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
-    run = _engine_run(rounds, worker, max_rounds=8, max_total_tool_calls=4, **NO_FLOOR)
+    run = _engine_run(rounds, worker, max_rounds=8, max_total_tool_calls=5, **NO_FLOOR)
     assert [name for name, _, _ in _sweep_events(run)] == [STARTED, FINISHED]
 
 
@@ -762,3 +771,251 @@ def test_a_planner_written_before_the_keyword_gets_the_sweep_without_the_marker(
     assert [event.intent_id for event in run.events_of(SKIPPED)] == ["n3"]
     assert _marker(run, 3) is None
     assert [name for name, _, _ in _sweep_events(run)] == [STARTED, FINISHED]
+
+
+# =========================================================================== ENH-02 review BLOCKs
+# Each case below failed on ea6f142 and is paired with the case the same rule must allow.
+
+
+@pytest.fixture
+def fence(monkeypatch) -> list[tuple[str, int]]:
+    """Every grant the engine withdraws, as (request URL, position): a recording grant fence
+    passed to every ExplorationEngine the test builds."""
+    calls: list[tuple[str, int]] = []
+    original = ExplorationEngine.__init__
+
+    def withdraw(requests, position):
+        calls.append((requests[position]["url"], position))
+        limit = requests[position]["max_calls"]
+        return GrantWithdrawal(grants=1, max_calls=limit, used_calls=0, withdrawn_calls=limit)
+
+    def init(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("grant_fence", withdraw)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ExplorationEngine, "__init__", init)
+    return calls
+
+
+def _details(run, *intent_ids: str) -> list[tuple[str, str, str]]:
+    return [(work.intent_id, work.reason, work.detail)
+            for work in run.result.state.incomplete_work if work.intent_id in intent_ids]
+
+
+def test_block1_a_retry_that_depends_on_a_skipped_intent_is_never_granted(settled):
+    seen: list[tuple[Any, ...]] = []
+
+    def gate(requests, mapping=None):
+        seen.append(tuple(requests))
+        return True
+
+    get_a = {"tool": "http_request", "method": "GET", "url": X, "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=X)],
+        2: _complete("achieved"),
+        # The sweep skips n3 (new work); a3 answers a1 but waits for n3, so it could never
+        # start: before the fix it still reached the gate and kept its grant.
+        3: {"intents": [_intent("n3", target=TARGET + "/n"),
+                        _retry("a3", "a1", depends_on=["n3"])],
+            "permission_requests": [get_a], "permission_intents": {"0": ["a3"]}},
+        4: _complete("incomplete"),
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
+    run = _engine_run(rounds, worker, gate=gate, max_rounds=8, **NO_FLOOR)
+    assert worker.started == ["a1"]
+    assert seen == []
+    assert _details(run, "n3", "a3") == [
+        ("n3", "input_unavailable", "retry_of:retry_sweep_only"),
+        ("a3", "input_unavailable", "retry_of:retry_dependency_refused"),
+    ]
+    assert _sweep_events(run)[-1] == (
+        FINISHED, 3, {"outcome": "refused_only", "rounds_used": 1})
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["incomplete"])
+
+
+def test_block1_a_dependent_of_a_retry_the_fit_refuses_has_its_grant_fenced(fence):
+    # The ordinary path's post-fit check: the fit leaves a2 3 tool calls against a hint of 4,
+    # so a2 is refused after the gate granted d2's request; d2 depends on a2 and goes with it.
+    get_d = {"tool": "http_request", "method": "GET", "url": TARGET + "/d", "max_calls": 1}
+    rounds = {
+        1: [_intent("a1", target=X)],
+        2: {"intents": [_intent("d2", target=TARGET + "/d", max_tool_calls=1,
+                                depends_on=["a2"]),
+                        _retry("a2", "a1")],
+            "permission_requests": [get_d], "permission_intents": {"0": ["d2"]}},
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
+    run = _engine_run(
+        rounds, worker, gate=lambda requests, mapping=None: True, max_rounds=3,
+        max_total_tool_calls=4, **NO_FLOOR)
+    assert worker.started == ["a1"]
+    assert _details(run, "a2", "d2") == [
+        ("a2", "input_unavailable", "retry_of:retry_unchanged"),
+        ("d2", "input_unavailable", "retry_of:retry_dependency_refused"),
+    ]
+    assert fence == [(TARGET + "/d", 0)]
+    fenced = {event.intent_id: event.data.get("permission_fenced")
+              for event in run.events_of(SKIPPED)}
+    # Event data is frozen on record: [position, withdrawn calls, used calls] as a tuple.
+    assert fenced == {"a2": None, "d2": ((0, 1, 0),)}
+
+
+def test_block1_pair_the_same_round_runs_when_the_fit_keeps_the_floor(fence):
+    get_d = {"tool": "http_request", "method": "GET", "url": TARGET + "/d", "max_calls": 1}
+    rounds = {
+        1: [_intent("a1", target=X)],
+        2: {"intents": [_retry("a2", "a1"),
+                        _intent("d2", target=TARGET + "/d", max_tool_calls=1,
+                                depends_on=["a2"])],
+            "permission_requests": [get_d], "permission_intents": {"0": ["d2"]}},
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
+    run = _engine_run(
+        rounds, worker, gate=lambda requests, mapping=None: True, max_rounds=3,
+        max_total_tool_calls=8, **NO_FLOOR)
+    assert worker.started == ["a1", "a2", "d2"]
+    assert [detail for _, _, detail in _details(run, "a2", "d2")
+            if detail.startswith("retry_of:")] == []
+    assert fence == []
+
+
+def test_block2_the_start_event_names_no_source_excluded_while_the_planner_decided(settled):
+    host = fx.FakeLineageHost()
+
+    def on_round(round_index: int) -> None:
+        if round_index == 2:
+            host.register("b1")       # b1 becomes an excluded identifier during round 2
+
+    rounds = {
+        1: [_intent("a1", target=X), _intent("b1", target=Y)],
+        2: _complete("achieved"),
+        3: [_retry("a3", "a1")],
+        4: _complete("incomplete"),
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(X),)), "b1": Outcome(findings=(_ask(Y),)),
+                           "a3": Outcome(findings=(_decided(),))})
+    run = _engine_run(rounds, worker, host=host, on_round=on_round, max_rounds=8, **NO_FLOOR)
+    assert _sweep_events(run)[0] == (STARTED, 2, {"rounds": 1, "intent_ids": ["a1"]})
+    assert "b1" not in json.dumps([event.data for event in run.events_of(STARTED)])
+    assert worker.started == ["a1", "b1", "a3"]
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["incomplete"])
+
+
+def test_block2_no_sweep_starts_when_every_candidate_was_excluded(settled):
+    host = fx.FakeLineageHost()
+    rounds = {1: [_intent("a1", target=X)], 2: _complete("achieved")}
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
+    run = _engine_run(
+        rounds, worker, host=host,
+        on_round=lambda index: host.register("a1") if index == 2 else None,
+        max_rounds=8, **NO_FLOOR)
+    assert _sweep_events(run) == []
+    assert 3 not in run.model.payloads
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["achieved"])
+
+
+def test_block3_no_sweep_when_the_retry_would_spend_the_last_intent(settled):
+    # One intent left after a1: before the fix the sweep took it and the run ended on
+    # max_total_intents with no planner outcome; the COMPLETE of round 2 now stands.
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),))})
+    rounds = {**NO_SWEEP_ROUNDS, 3: [_retry("a3", "a1")], 4: _complete("incomplete")}
+    run = _engine_run(rounds, worker, max_rounds=8, max_total_intents=2, **NO_FLOOR)
+    assert worker.started == ["a1"]
+    assert _sweep_events(run) == []
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["achieved"])
+
+
+def test_block3_pair_one_more_intent_lets_the_sweep_and_its_closing_complete_run(settled):
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),)),
+                           "a3": Outcome(findings=(_decided(),))})
+    rounds = {**NO_SWEEP_ROUNDS, 3: [_retry("a3", "a1")], 4: _complete("incomplete")}
+    run = _engine_run(rounds, worker, max_rounds=8, max_total_intents=3, **NO_FLOOR)
+    assert worker.started == ["a1", "a3"]
+    assert [name for name, _, _ in _sweep_events(run)] == [STARTED, FINISHED]
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["incomplete"])
+
+
+def test_block3_a_second_sweep_round_cannot_take_the_closing_rounds_intent(settled, fence):
+    # Three intents left after a1, two sweep rounds: a3 takes one, the reserve keeps one for
+    # the closing round, so b4 of the second sweep round is dropped and the planner is asked.
+    # b4's request was granted before the fit; the run goes on, so the grant is withdrawn.
+    get_y = {"tool": "http_request", "method": "GET", "url": Y, "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=X), _intent("b1", target=Y)],
+        2: _complete("achieved"),
+        3: [_retry("a3", "a1")],
+        4: {"intents": [_retry("b4", "b1", target=Y)], "permission_requests": [get_y],
+            "permission_intents": {"0": ["b4"]}},
+        5: _complete("incomplete"),
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(X),)), "b1": Outcome(findings=(_ask(Y),)),
+                           "a3": Outcome(findings=(_decided(X),))})
+    run = _engine_run(rounds, worker, gate=lambda requests, mapping=None: True, max_rounds=8,
+                      max_total_intents=4, max_final_review_sweep_rounds=2, **NO_FLOOR)
+    assert worker.started == ["a1", "b1", "a3"]
+    assert _details(run, "b4") == [("b4", "budget", "dropped to fit budget")]
+    assert fence == [(Y, 0)]
+    assert _sweep_events(run)[-1] == (
+        FINISHED, 4, {"outcome": "refused_only", "rounds_used": 2})
+    assert _actions(run)[-1] == (5, "complete", "incomplete", [])
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["incomplete"])
+
+
+def test_block3_a_limit_the_sweep_spent_keeps_the_held_complete(settled):
+    # The safety net: a3's worker reports 5 tool calls against the 4 it was given, so the
+    # closing round cannot start (max_total_tool_calls). The COMPLETE that started the sweep
+    # is the run's outcome rather than none.
+    rounds = {**NO_SWEEP_ROUNDS, 3: [_retry("a3", "a1")], 4: _complete("incomplete")}
+    worker = ScriptWorker({
+        "a1": Outcome(findings=(_ask(),)),
+        "a3": Outcome(findings=(_decided(),), transactions=("t1", "t2", "t3", "t4", "t5")),
+    })
+    run = _engine_run(rounds, worker, max_rounds=8, max_total_tool_calls=5, **NO_FLOOR)
+    assert worker.started == ["a1", "a3"]
+    assert 4 not in run.model.payloads
+    assert _sweep_events(run)[-1][2]["outcome"] == "rounds_exhausted"
+    assert (_outcome(run), settled) == (("completed", "planner_completed"), ["achieved"])
+
+
+def _recovery_run(tmp_path, **constraints: Any):
+    """a1 asks for 4 tool calls; round 2's retry a2 owns a request the original gate denies
+    (invalid_url), and the revised request is approved: a2 runs through permission recovery."""
+    request = {"tool": "http_request", "method": "GET", "url": f"{X}?q=1", "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=X)],
+        2: {"intents": [_retry("a2", "a1")], "permission_requests": [request],
+            "permission_intents": {"0": ["a2"]}},
+    }
+
+    def gate(requests, mapping=None):
+        raise PermissionRequestDenied("invalid_url", 0)
+
+    worker = ScriptWorker({"a1": Outcome(findings=(_ask(),)),
+                           "a2": Outcome(findings=(_decided(),))})
+    return _engine_run(
+        rounds, worker, gate=gate,
+        recovery_gate=lambda requests, commit, details: commit(lambda: None),
+        window=PermissionWindow(tmp_path / "permission-window.jsonl"), max_rounds=3,
+        **constraints, **NO_FLOOR)
+
+
+def test_block4_permission_recovery_refuses_a_retry_the_fit_left_below_its_floor(
+        tmp_path, fence):
+    # Three tool calls left: the fit gives a2 3 against the hint of 4, which the ordinary
+    # approval path refuses; before the fix recovery dispatched it.
+    run = _recovery_run(tmp_path, max_total_tool_calls=3)
+    decisions = [event.data for event in run.events if event.event == "permission_decision"]
+    assert [d.get("revision_status") for d in decisions] == [None, "approved"]
+    assert run.worker.started == ["a1"]
+    assert _details(run, "a2") == [("a2", "input_unavailable", "retry_of:retry_unchanged")]
+    # The approved revision's grant is withdrawn: a2 was its only owner.
+    assert fence == [(X, 0)]
+    (skip,) = [event for event in run.events_of(SKIPPED) if event.intent_id == "a2"]
+    assert skip.data["permission_fenced"] == ((0, 2, 0),)
+
+
+def test_block4_pair_recovery_runs_the_retry_when_the_fit_keeps_its_floor(tmp_path, fence):
+    run = _recovery_run(tmp_path, max_total_tool_calls=8)
+    assert run.worker.started == ["a1", "a2"]
+    assert _details(run, "a2") == []
+    assert fence == []

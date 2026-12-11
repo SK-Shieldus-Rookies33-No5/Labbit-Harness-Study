@@ -1509,3 +1509,68 @@ def test_f1_an_inheriting_retry_does_not_shadow_an_independent_key():
 
     assert left(before) == {"a1": ("sqli", 2), "b1": ("xss", 3), "a2": ("sqli", 2)}
     assert left(after) == {"a1": ("sqli", 1), "b1": ("xss", 2), "a2": ("sqli", 1)}
+
+
+# =========================================================================== ENH-02 review
+
+
+def test_a_budget_floor_applies_when_the_intent_maxima_are_unknown():
+    # ENH-02 review (retry_requests.py:711): a ledger built without the planner's per-intent
+    # maxima kept no floor, so a 16 -> 17 retry answered a request that said 40 were needed.
+    ledger = build_retry_ledger(
+        [_decision(1, A)],
+        [_summary("a1", 1, _finding(
+            reason="budget_exhausted", hint={"min_steps": 10, "min_tool_calls": 40}))],
+        max_per_reason=1, max_per_target=3,
+    )
+    assert (ledger.max_intent_steps, ledger.max_intent_tool_calls) == (None, None)
+    entry = ledger.entry("a1")
+    assert entry is not None
+    assert rr.budget_floor(entry.request, ledger) == (10, 40)
+    assert check_retries([_task("a2", retry_of="a1", max_tool_calls=17)], ledger) == (
+        (0, RetryRejection.UNCHANGED),)
+    assert rr.unchanged_retries(
+        [_task("a2", retry_of="a1", max_steps=10, max_tool_calls=39)], ledger) == (
+        ("a2", RetryRejection.UNCHANGED),)
+    # The pair: the hint as listed is accepted.
+    assert check_retries(
+        [_task("a2", retry_of="a1", max_steps=10, max_tool_calls=40)], ledger) == ()
+
+
+def test_dependents_of_follows_depends_on_transitively_in_batch_order():
+    batch = [
+        _task("e2", depends_on=("d2",)), _task("r2"), _task("d2", depends_on=("r2",)),
+        _task("i2"), _task("j2", depends_on=("i2",)),
+    ]
+    assert rr.dependents_of(batch, {"r2"}) == ("e2", "d2")
+    assert rr.dependents_of(batch, {"i2"}) == ("j2",)
+    assert rr.dependents_of(batch, set()) == ()
+
+
+def test_the_retry_filter_drops_every_dependent_of_a_refused_retry_and_its_request():
+    # ENH-02 review BLOCK 1: a dependent of a refused intent stayed in the decision, reached
+    # the permission gate and was granted, then could never start.
+    ledger = _ledger([_decision(1, A)], [A_ASKS_BUDGET])
+    refused = _task("a2", retry_of="a1", max_tool_calls=17)          # below the floor of 40
+    child = _task("d2", target=URL + "/d", depends_on=("a2",))
+    grandchild = _task("g2", target=URL + "/g", depends_on=("d2",))
+    free = _task("f2", target=URL + "/f")
+    decision = replace(
+        _decision(2, refused, child, grandchild, free),
+        permission_requests=({"url": "d"}, {"url": "g"}, {"url": "f"}),
+        permission_intents={0: ("d2",), 1: ("g2", "f2"), 2: ("f2",)},
+    )
+    result = without_rejected_retries(decision, ledger, refuse_repeats=False)
+    assert result.refused == (
+        ("a2", RetryRejection.UNCHANGED),
+        ("d2", RetryRejection.DEPENDENCY_REFUSED),
+        ("g2", RetryRejection.DEPENDENCY_REFUSED),
+    )
+    assert [task.id for task in result.decision.intents] == ["f2"]
+    assert result.decision.permission_requests == ({"url": "g"}, {"url": "f"})
+    assert dict(result.decision.permission_intents) == {0: ("f2",), 1: ("f2",)}
+    assert result.kept_requests == (1, 2)
+    assert RetryRejection.DEPENDENCY_REFUSED.value == "retry_dependency_refused"
+    assert rr.retry_skip_detail(RetryRejection.DEPENDENCY_REFUSED) == (
+        "retry_of:retry_dependency_refused")
+    assert RetryRejection.DEPENDENCY_REFUSED in rr.RETRY_REJECTION_HINTS

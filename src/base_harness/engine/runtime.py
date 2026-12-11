@@ -104,6 +104,7 @@ from base_harness.errors import (
 from base_harness.intent_context import (
     POLICY_1,
     DisclosurePolicy,
+    ExclusionState,
     IntentContextConflict,
     IntentContextStore,
     LineageContractError,
@@ -131,9 +132,11 @@ from base_harness.retry_requests import (
     SWEEP_END_ROUNDS,
     SWEEP_END_STOPPED,
     RetryLedger,
+    RetryRejection,
     assessed_verdicts,
     build_retry_ledger,
     build_sweep_facts,
+    dependents_of,
     retry_projection,
     retry_skip_detail,
     sweep_candidates,
@@ -215,6 +218,12 @@ def _expired_at(deadline: Deadline, returned_at: float) -> bool:
 
 
 _POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
+# Limits on which a run that held its COMPLETE for the final REVIEW sweep keeps that COMPLETE's
+# outcome, when the sweep spent what the closing planner round needed (ENH-02 review BLOCK 3).
+_SWEEP_FALLBACK_REASONS = frozenset({
+    EngineStopReason.MAX_TOTAL_INTENTS, EngineStopReason.MAX_TOTAL_STEPS,
+    EngineStopReason.MAX_TOTAL_TOOL_CALLS, EngineStopReason.MAX_ROUNDS,
+})
 _PLANNER_RETRY_BASE_S = 15.0  # first recovery cooldown; doubles per consecutive failure
 _PLANNER_RETRY_MAX_S = 60.0
 _PLANNER_RETRY_ERROR_CHARS = 300
@@ -873,8 +882,12 @@ class ExplorationEngine:
         sweep_rounds_total = 0
         sweep_rounds_left = 0
         sweep_open = False
+        # The proposed outcome of the COMPLETE that started the sweep, until a round outside
+        # the sweep continues the run. If the run then stops on a limit before the planner can
+        # declare complete again, this outcome is the run's (ENH-02 review BLOCK 3).
+        sweep_held_outcome: str | None = None
         # The planner's per-intent schema maxima cap a budget retry's hint floor; a planner
-        # that exposes none gets no floor (retry_requests.budget_floor).
+        # that exposes none leaves the hint uncapped (retry_requests.budget_floor).
         planner_limits = getattr(self._planner, "loop_limits", None)
         intent_caps: dict[str, int | None] = {
             key: value if type(value) is int else None
@@ -1483,8 +1496,10 @@ class ExplorationEngine:
                     continue
                 # ENH-02: one retry-only phase before the run goes to the Judge. The sweep
                 # rounds and the round of the closing COMPLETE must fit in max_rounds, and the
-                # budget must cover two planner rounds and one worker, so a run that could
-                # complete here does not end on a limit instead.
+                # budget must cover two planner rounds and one worker and still leave the
+                # closing round one intent and one tool call (the loop stops before a planner
+                # round without them), so a run that could complete here does not end on a
+                # limit instead. A sweep round's budget fit keeps the same reserve.
                 sweep_rounds = (
                     constraints.max_final_review_sweep_rounds
                     if lineage_mode and admission is not None and not sweep_latched else 0
@@ -1492,10 +1507,10 @@ class ExplorationEngine:
                 if constraints.max_rounds:
                     sweep_rounds = min(sweep_rounds, constraints.max_rounds - round_index - 1)
                 sweep_steps = work_step_limit - acc.steps_used - 2
-                sweep_tools = constraints.max_total_tool_calls - acc.tool_calls_used
+                sweep_tools = constraints.max_total_tool_calls - acc.tool_calls_used - 1
                 if (
                     sweep_rounds > 0 and admission is not None
-                    and constraints.max_total_intents - acc.intents_executed > 0
+                    and constraints.max_total_intents - acc.intents_executed > 1
                     and sweep_steps > 0 and sweep_tools > 0
                     and not work_deadline.insufficient()
                 ):
@@ -1506,16 +1521,26 @@ class ExplorationEngine:
                         assessed=assessed_verdicts(admission.round_input),
                         incomplete=acc.incomplete_work, **intent_caps,
                     )
+                    # BLOCK 2 (ENH-02 review): the candidates, and the source IDs the start
+                    # event names, are decided under the host's exclusion state as it is now,
+                    # not the one the round was issued with: an ID excluded while the planner
+                    # decided is neither a candidate nor emitted.
+                    current = (
+                        self._sweep_exclusion(admission.round_input.run_id)
+                        if open_retries.entries else None
+                    )
                     candidates = sweep_candidates(
                         open_retries, retry_projection(open_retries, admission.round_input),
                         build_sweep_facts(
                             open_retries, admission.round_input, acc.summaries,
                             remaining_steps=sweep_steps, remaining_tool_calls=sweep_tools,
-                            profiles=run_profile_ids,
+                            profiles=run_profile_ids, excluded=current.excluded_identifier,
                         ),
-                    ) if open_retries.entries else ()
+                        excluded=current.excluded_identifier,
+                    ) if current is not None else ()
                     if candidates:
                         sweep_latched = sweep_open = True
+                        sweep_held_outcome = decision.proposed_outcome
                         sweep_rounds_total = sweep_rounds_left = sweep_rounds
                         # Not terminal: the outcome of the run is the COMPLETE after the sweep.
                         acc.record_decision(replace(
@@ -1540,6 +1565,10 @@ class ExplorationEngine:
                 final_reason = EngineStopReason.PLANNER_ABORTED
                 final_error = decision.stop_reason or decision.summary
                 break
+            if sweep_round is None:
+                # The planner continued outside the sweep: the COMPLETE that started it no
+                # longer stands for the run.
+                sweep_held_outcome = None
 
             blocked_routes = {
                 candidate_id for candidate_id, count in
@@ -1920,6 +1949,7 @@ class ExplorationEngine:
                         notify_state=notify_state,
                         permission_window=permission_window,
                         admission=admission,
+                        retry_ledger=round_retries,
                         **(
                             {
                                 "pause_gate": pause_control,
@@ -1967,16 +1997,29 @@ class ExplorationEngine:
                 break
 
             # Intent COUNT is fitted too: first N within the per-round cap / remaining intents.
+            # A sweep round keeps one intent, step and tool call for the closing round (BLOCK 3
+            # of the ENH-02 review): a retry may not spend what the planner's COMPLETE needs.
+            sweep_reserve = 1 if sweep_round is not None else 0
             fit = fit_intents_to_budget(
                 decision.intents,
-                remaining_intents=min(post_rem_intents, constraints.max_intents_per_round),
-                remaining_steps=post_rem_steps,
-                remaining_tool_calls=post_rem_tools,
+                remaining_intents=max(0, min(
+                    post_rem_intents - sweep_reserve, constraints.max_intents_per_round,
+                )),
+                remaining_steps=max(0, post_rem_steps - sweep_reserve),
+                remaining_tool_calls=max(0, post_rem_tools - sweep_reserve),
             )
-            clamped_retries = (
+            clamped_retries: tuple[tuple[str, RetryRejection], ...] = (
                 unchanged_retries(fit.kept, round_retries) if round_retries is not None else ()
             )
             if clamped_retries:
+                # BLOCK 1 (ENH-02 review): a kept intent that depends on a refused retry could
+                # never start; it is refused with it, and its grant fenced below.
+                clamped_retries = (*clamped_retries, *(
+                    (intent_id, RetryRejection.DEPENDENCY_REFUSED)
+                    for intent_id in dependents_of(
+                        fit.kept, (intent_id for intent_id, _ in clamped_retries),
+                    )
+                ))
                 # BLOCK 3: the fit may clamp a retry's larger budget back to its source's. A
                 # retry that, as the worker would receive it, changes nothing is refused like
                 # one the planner proposed unchanged; its slot spends nothing.
@@ -2137,6 +2180,22 @@ class ExplorationEngine:
                     final_reason = EngineStopReason.PLANNER_COMPLETED
                     planner_terminal_outcome = "incomplete"
                     break
+                continue
+            if not fit.kept and sweep_round is not None and post_rem_intents > 0:
+                # Nothing of the sweep round fits beside the closing round's reserve: the sweep
+                # ends and the planner is asked once more (its COMPLETE is the run's outcome).
+                # The run goes on, so a grant the gate gave only to dropped intents is withdrawn
+                # (they were recorded as removed for budget above).
+                if admission is not None:
+                    try:
+                        admission.fence_grants_of(
+                            self._grant_fence, (item.id for item in fit.dropped),
+                        )
+                    except LineageContractError as exc:
+                        lineage_failed(exc)
+                        break
+                end_sweep(SWEEP_END_REFUSED, round_index)
+                notify_state()
                 continue
             if not fit.kept:
                 final_status = RunLifecycleStatus.COMPLETED
@@ -2322,6 +2381,18 @@ class ExplorationEngine:
             else SWEEP_END_STOPPED,
             acc.round_index,
         )
+        if (
+            sweep_held_outcome is not None and planner_terminal_outcome is None
+            and not permission_round_handled
+            and final_status is RunLifecycleStatus.COMPLETED
+            and final_reason in _SWEEP_FALLBACK_REASONS
+        ):
+            # BLOCK 3 (ENH-02 review): the sweep spent a limit the closing round needed, so
+            # the planner could not declare complete again. Without the sweep the run would
+            # have ended on the COMPLETE that started it; that decision stays the run's
+            # outcome instead of being lost to the limit.
+            final_reason = EngineStopReason.PLANNER_COMPLETED
+            planner_terminal_outcome = sweep_held_outcome
         if pause_control is not None:
             # Finalization and settlement have begun: later pause requests are refused.
             pause_control.wake()
@@ -2606,6 +2677,21 @@ class ExplorationEngine:
         notify_state()
         return result
 
+    def _sweep_exclusion(self, run_id: str) -> ExclusionState | None:
+        """The host's exclusion state as it is now, for the final REVIEW sweep trigger (ENH-02
+        review BLOCK 2); None when the host gives no valid state for the run, so no sweep
+        starts and the planner's COMPLETE stands (fail closed: nothing is emitted)."""
+        host = self._lineage_host
+        if host is None:
+            return None
+        try:
+            state = host.exclusion_state(run_id)
+        except Exception:  # noqa: BLE001 - any host failure only withholds the sweep
+            return None
+        if not isinstance(state, ExclusionState) or state.run_id != run_id:
+            return None
+        return state
+
     def _intent_can_use(self, item: IntentTask, tool_name: str) -> bool:
         """Whether a mapped intent's worker would hold `tool_name` (permission recovery).
 
@@ -2641,11 +2727,17 @@ class ExplorationEngine:
         notify_state: Callable[[], None],
         permission_window: PermissionWindow | None,
         admission: RoundAdmission | None = None,
+        retry_ledger: RetryLedger | None = None,
         pause_gate: PauseControl | None = None,
         pause_adjusted_remaining: Callable[[Deadline], float | None] | None = None,
         worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
     ) -> tuple[RunLifecycleStatus, EngineStopReason, str]:
-        """One original round: independent pinned work, one revision, then original dependents."""
+        """One original round: independent pinned work, one revision, then original dependents.
+
+        `retry_ledger` is the round's ENH-01 ledger: every wave applies the same post-fit
+        retry check as the ordinary approval path (`unchanged_retries`), so a retry the fit
+        left below its request's hint floor is refused, its dependents with it, and their
+        grants fenced (ENH-02 review BLOCK 4)."""
         acc.record_decision(decision)
         # A LineageFault at a recovery G2 ends the run with the fixed text (section 5.5).
         lineage_error: list[str] = []
@@ -2679,18 +2771,56 @@ class ExplorationEngine:
         skipped: set[str] = set()
         scheduled: set[str] = set()
 
-        def skip(item: IntentTask, reason: str) -> None:
+        def skip(item: IntentTask, reason: str, detail: str = "", **data: Any) -> None:
             if item.id in skipped or item.id in scheduled:
                 return
             skipped.add(item.id)
             acc.note_skipped(item.id, round_index, reason)
-            acc.add_incomplete(item.id, round_index, reason)
+            acc.add_incomplete(item.id, round_index, reason, *((detail,) if detail else ()))
             emit(
                 EngineEventType.INTENT_SKIPPED,
                 round_index=round_index,
                 intent_id=item.id,
                 reason=reason,
+                **data,
             )
+
+        def refuse_unchanged_retries(kept: tuple[IntentTask, ...]) -> tuple[IntentTask, ...] | None:
+            """The post-fit retry check of the ordinary path; None after a LineageFault."""
+            if retry_ledger is None:
+                return kept
+            refused: list[tuple[str, RetryRejection]] = list(unchanged_retries(kept, retry_ledger))
+            if not refused:
+                return kept
+            refused.extend(
+                (intent_id, RetryRejection.DEPENDENCY_REFUSED)
+                for intent_id in dependents_of(
+                    decision.intents, (intent_id for intent_id, _ in refused),
+                )
+                if intent_id not in skipped and intent_id not in scheduled
+            )
+            gone = {intent_id for intent_id, _ in refused}
+            fenced: dict[str, list[list[int]]] = {}
+            if admission is not None:
+                admission.note_removed(gone, "retry_of")
+                try:
+                    withdrawn = admission.fence_grants_of(self._grant_fence, gone)
+                except LineageContractError as exc:
+                    lineage_abort(exc)
+                    return None
+                for index, withdrawal in withdrawn:
+                    for owner in admission.owners.get(index, ()):
+                        if owner in gone:
+                            fenced.setdefault(owner, []).append([
+                                admission.fence_positions[index],
+                                withdrawal.withdrawn_calls, withdrawal.used_calls,
+                            ])
+            for intent_id, code in refused:
+                skip(
+                    by_id[intent_id], "input_unavailable", retry_skip_detail(code),
+                    **({"permission_fenced": fenced[intent_id]} if intent_id in fenced else {}),
+                )
+            return tuple(item for item in kept if item.id not in gone)
 
         def completed(identifier: str) -> bool:
             return artifact_clean(acc.worker_artifacts.get(identifier))
@@ -2779,6 +2909,14 @@ class ExplorationEngine:
                 skip(item, "budget")
             if admission is not None:
                 admission.note_removed((item.id for item in fit.dropped), "budget")
+            checked = refuse_unchanged_retries(fit.kept)
+            if checked is None:
+                return None
+            fit = replace(
+                fit, kept=checked,
+                clamped=tuple(c for c in fit.clamped if c.intent_id in {i.id for i in checked}),
+            )
+            if admission is not None:
                 admitted = lineage_gate(fit.kept)
                 if admitted is None:
                     return None
