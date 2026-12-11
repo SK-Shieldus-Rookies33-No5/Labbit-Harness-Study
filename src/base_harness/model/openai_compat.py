@@ -64,13 +64,41 @@ _OAUTH_PLACEHOLDER_KEY = "openai-oauth-token-is-set-per-request"
 # The send observer of the current context (`OpenAICompatClient.observe_sends`): the client it
 # belongs to and the callback. Scoped to one client, so a request another client sends in the
 # same context (a tool's own model, say) is never counted as this client's.
-_send_observer: ContextVar[tuple[object, Callable[[], None]] | None] = ContextVar(
+_send_observer: ContextVar[tuple[object, Callable[[], Any]] | None] = ContextVar(
     "openai_compat_send_observer", default=None
+)
+
+# The handoff check of the send in progress (see `OpenAICompatClient.observe_sends`): called by
+# the HTTP send wrapper right before the request is handed to the transport.
+_handoff_check: ContextVar[Callable[[], None] | None] = ContextVar(
+    "openai_compat_handoff_check", default=None
 )
 
 
 class _CaptureAbort(openai.OpenAIError):
     """The SDK propagates OpenAIErrors without treating them as connection failures."""
+
+
+class _HandoffRefused(openai.OpenAIError):
+    """The send's handoff check refused it: nothing was handed to the transport.
+
+    An OpenAIError, so the SDK propagates it unwrapped and never retries it; `_send` re-raises
+    the check's own exception."""
+
+    def __init__(self, reason: Exception) -> None:
+        super().__init__(str(reason))
+        self.reason = reason
+
+
+def _hand_off() -> None:
+    """Run the handoff check of the send in progress, if any, right before the transport."""
+    check = _handoff_check.get()
+    if check is None:
+        return
+    try:
+        check()
+    except Exception as exc:
+        raise _HandoffRefused(exc) from None
 
 
 def _incomplete_decoding(response: httpx2.Response, decoded_bytes: int) -> bool:
@@ -167,6 +195,7 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
     def _send_single_request(self, request: httpx2.Request) -> httpx2.Response:
         call = active_call.get()
         if call is None:
+            _hand_off()
             return super()._send_single_request(request)
         try:
             body = b""
@@ -177,6 +206,9 @@ class ExchangeHTTPClient(openai.DefaultHttpxClient):
                 call.capture.fail()
             call.capture.check()
             try:
+                # The last check before the transport; a refusal sends nothing (the attempt is
+                # recorded as not_received, like any send that failed before a response).
+                _hand_off()
                 response = super()._send_single_request(request)
             except Exception:
                 call.response("not_received")
@@ -314,7 +346,7 @@ class OpenAICompatClient:
         return token
 
     @contextmanager
-    def observe_sends(self, on_send: Callable[[], None]) -> Iterator[None]:
+    def observe_sends(self, on_send: Callable[[], Any]) -> Iterator[None]:
         """Call `on_send` once per request this client sends while the context is open.
 
         "Sent" means handed to the SDK's HTTP transport: after the deadline preflight
@@ -325,6 +357,13 @@ class OpenAICompatClient:
         injected SDK client that retries on its own is not observed per retry). Only sends by
         this instance, in this thread or context, are reported. `on_send` runs before the
         request is handed over; an exception it raises propagates and nothing is sent.
+
+        `on_send` may return a gate: a context manager the whole SDK call of that send runs
+        inside. What entering it returns, when callable, is the handoff check: the HTTP send
+        wrapper (`ExchangeHTTPClient`) calls it right before each request is handed to the
+        transport, after the request was built and recorded. An exception it raises propagates
+        from `complete` as it is, unretried, and nothing is handed over. A plain SDK HTTP client
+        (not `ExchangeHTTPClient`) never calls the check; the gate still spans the SDK call.
         """
         token = _send_observer.set((self, on_send))
         try:
@@ -332,22 +371,34 @@ class OpenAICompatClient:
         finally:
             _send_observer.reset(token)
 
-    def _sending(self) -> None:
+    @contextmanager
+    def _sending(self) -> Iterator[None]:
+        """Report the send to this client's observer and run it inside the observer's gate."""
         observer = _send_observer.get()
-        if observer is not None and observer[0] is self:
-            observer[1]()
+        gate = observer[1]() if observer is not None and observer[0] is self else None
+        if gate is None:
+            yield
+            return
+        with gate as check:
+            token = _handoff_check.set(check if callable(check) else None)
+            try:
+                yield
+            except _HandoffRefused as refused:
+                raise refused.reason from None
+            finally:
+                _handoff_check.reset(token)
 
     def _send(self, payload: dict[str, Any]) -> Any:
         options = self._request_options(payload)
         if not self._oauth:
-            self._sending()
-            return self._client.responses.create(**options)
+            with self._sending():
+                return self._client.responses.create(**options)
         # Asked for on every attempt, so a token that expired mid-run is refreshed here.
         headers = {"Authorization": f"Bearer {self._bearer()}"}
-        self._sending()
-        return self._responses.completed(
-            self._client.responses.create(**options, extra_headers=headers)
-        )
+        with self._sending():
+            return self._responses.completed(
+                self._client.responses.create(**options, extra_headers=headers)
+            )
 
     def complete(
         self,

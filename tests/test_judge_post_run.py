@@ -14,6 +14,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -969,6 +970,115 @@ def test_no_retry_reaches_the_transport_when_close_or_the_deadline_lands_after_t
         model.close()
     else:
         assert model.retry_call_id is None
+
+
+# --- Review of 916f5de (Astra 6.2): fails on 916f5de and passes after. ---
+
+
+@pytest.mark.parametrize("gap", ["none", "close", "deadline", "close-in-transport"])
+def test_no_retry_reaches_the_transport_when_close_or_the_deadline_lands_at_the_handoff(
+    tmp_path, gap
+):
+    # On 916f5de the send observer admitted the retry under the lock in OpenAICompatClient._send,
+    # before the SDK built the request, and released the lock there. A close() or the item
+    # deadline landing after that, at the capture check in ExchangeHTTPClient._send_single_request
+    # (the last statement before the HTTP transport handoff), still handed the retry to the
+    # transport, with close() already returned.
+    from test_private_model_exchanges import model as provider_client
+
+    from base_harness.deadline import Deadline, deadline_scope
+    from base_harness.model.exchanges import ExchangeCapture
+
+    sent, closers = [], []
+
+    def close_from_another_thread():
+        thread = Thread(target=model.close)
+        thread.start()
+        thread.join(timeout=0.2)
+        closers.append((thread, thread.is_alive()))
+
+    def handler(request):
+        sent.append(json.loads(request.content))  # the request reached the transport
+        if gap == "close-in-transport":
+            close_from_another_thread()
+        return response(body(json.dumps(ANSWER)))
+
+    clock = _Clock()
+    invalid = _answer("{}")
+    retry = provider_client(handler)  # a capture transport over an in-process MockTransport
+    (tmp_path / "judge").mkdir(mode=0o700)
+    capture = ExchangeCapture(tmp_path / "judge")
+    capture.prepare()
+    model = judge_cli._FormatRetryModel(
+        _Answers(invalid),
+        lambda call_id: ExchangeCapture.bind(retry, capture, logical_call_id=call_id),
+        _judge_packet(),
+    )
+
+    def past_deadline():
+        clock.now = 200.0
+
+    gaps = {
+        "none": lambda: None,
+        "close": close_from_another_thread,
+        "deadline": past_deadline,
+        "close-in-transport": lambda: None,
+    }
+    check, fired = capture.check, []
+
+    def check_then_gap():
+        check()
+        caller = sys._getframe(1).f_code
+        if (
+            caller.co_name == "_send_single_request"
+            and caller.co_filename.endswith("openai_compat.py")
+            and not fired
+        ):
+            # The request is built and recorded; the next statement hands it to the transport.
+            fired.append(gap)
+            gaps[gap]()
+
+    capture.check = check_then_gap
+    try:
+        with deadline_scope(Deadline(150.0, clock=clock, label="judge")):
+            result = model.complete_phase("judge", [Message("user", "u")], [])
+    finally:
+        retry._client.close()
+    for thread, _alive in closers:
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+
+    assert fired == [gap]
+    assert not capture.failed
+    if gap in {"none", "close-in-transport"}:
+        # Paired positive cases: a retry handed over before close() is sent once and graded.
+        assert len(sent) == 1 and json.loads(result.message.content) == ANSWER
+        assert model.retry_call_id is not None
+        if gap == "close-in-transport":
+            # close() landed while the request was in the transport: it waited for that send
+            # instead of returning while it was still being handed over.
+            assert [alive for _thread, alive in closers] == [True]
+            model.close()
+            assert len(sent) == 1
+        return
+    assert sent == []  # nothing reached the transport
+    assert result is invalid  # the first answer keeps the outcome
+    retry_id = model.retry_call_id
+    if gap == "close":
+        # close() was called while the send was in flight: it returned only after the send was
+        # refused at its handoff, and the outcome stays fixed once it has returned.
+        assert [alive for _thread, alive in closers] == [True]
+        model.close()
+        assert model.retry_call_id == retry_id is not None
+    else:
+        assert retry_id is None
+    # The refused request was recorded before its handoff and never answered.
+    with closing(sqlite3.connect(f"file:{capture._path}?mode=ro", uri=True)) as db:
+        states = db.execute(
+            "SELECT response_state FROM attempts WHERE phase='judge' ORDER BY seq"
+        ).fetchall()
+    assert states == [("not_received",)]
+
 
 def _missing_key(tmp_path, monkeypatch):
     path = provider(tmp_path, monkeypatch, key=None)
