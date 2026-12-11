@@ -639,6 +639,37 @@ def test_public_event_short_password_never_rewrites_structured_enums(short_secre
     assert leaked == {"status": f"x{MASK}"}
 
 
+def test_settlement_reason_enum_survives_short_password_comp() -> None:
+    # The finish event publishes the settlement decision; its reasons are host codes.
+    payload = {
+        "status": "completed",
+        "settlement": {
+            "assessment": "incomplete", "reason": "planner_reported_incomplete",
+            "objective_outcome": "incomplete",
+            "nested": {"reasons": ["coverage_unfinished", "planner_reported_incomplete"]},
+            "summary": "planner echoed comp",
+        },
+        "error": "operator typed comp",
+    }
+    out = mask_public_event_secrets("engine_run_finished", payload, ["comp"], [])
+    settlement = out["settlement"]
+    assert settlement["reason"] == "planner_reported_incomplete"
+    assert settlement["nested"]["reasons"] == [
+        "coverage_unfinished", "planner_reported_incomplete",
+    ]
+    assert settlement["objective_outcome"] == "incomplete"
+    assert out["status"] == "completed"
+    # Free text beside the enums, inside the settlement and outside it, is still masked.
+    assert settlement["summary"] == f"planner echoed {MASK}"
+    assert out["error"] == f"operator typed {MASK}"
+    # Outside a settlement a nested reason stays free text.
+    other = mask_public_event_secrets(
+        "planner_decision_adjusted", {"clamps": [{"reason": "planner_reported_incomplete"}]},
+        ["comp"], [],
+    )
+    assert other["clamps"][0]["reason"] == f"planner_reported_in{MASK}lete"
+
+
 def test_job_login_credentials_scope_and_job_precedence() -> None:
     def ref(credential_id: str, origin: str | None, password: str) -> CredentialReference:
         return CredentialReference(credential_id, credential_id, password, origin)

@@ -405,6 +405,10 @@ _EVENT_STRUCTURED_KEYS = frozenset({
 # Events whose top-level `reason` is a host-assigned code (`budget`, `input_unavailable`,
 # ...), not model text.
 _EVENT_ENUM_REASON = frozenset({EngineEventType.INTENT_SKIPPED.value})
+# Host-built subtrees whose `reason`/`reasons` are enum codes at every depth (the published
+# settlement decision: `planner_reported_incomplete`, `required_work_unfinished`, ...).
+_EVENT_ENUM_REASON_SUBTREES = frozenset({"settlement"})
+_EVENT_REASON_KEYS = frozenset({"reason", "reasons"})
 _MIN_STRUCTURED_SECRET_CHARS = 8
 
 
@@ -422,7 +426,8 @@ def mask_public_event_secrets(
     way down. Outside free text, structured keys (`_EVENT_STRUCTURED_KEYS`) keep their
     values unless a long secret occurs there, and other strings take the mode of the nearest
     enclosing key: the payload's top level is structured, a worker event's `data` is text.
-    `stop_reason` is model text on a planner decision and `reason` is a code on a skip.
+    `stop_reason` is model text on a planner decision and `reason` is a code on a skip and
+    anywhere inside a settlement (`_EVENT_ENUM_REASON_SUBTREES`).
     """
     long_secrets = tuple(
         secret for secret in capture_secrets if len(secret) >= _MIN_STRUCTURED_SECRET_CHARS
@@ -435,11 +440,14 @@ def mask_public_event_secrets(
     if name in _EVENT_ENUM_REASON:
         top_text_keys.discard("reason")
 
-    def walk(value: Any, text: bool, forced: bool) -> Any:
+    def walk(value: Any, text: bool, forced: bool, enum_reason: bool = False) -> Any:
         if isinstance(value, Mapping):
-            return {key: walk_key(str(key), item, text, forced) for key, item in value.items()}
+            return {
+                key: walk_key(str(key), item, text, forced, enum_reason=enum_reason)
+                for key, item in value.items()
+            }
         if isinstance(value, (list, tuple)):
-            return [walk(item, text, forced) for item in value]
+            return [walk(item, text, forced, enum_reason) for item in value]
         if isinstance(value, str):
             return mask_known_secrets(value, text_secrets if text else long_secrets)
         return value
@@ -448,12 +456,17 @@ def mask_public_event_secrets(
         key: str, item: Any, text: bool, forced: bool,
         text_keys: frozenset[str] | set[str] = _EVENT_FREE_TEXT_KEYS,
         structured_keys: frozenset[str] | set[str] = _EVENT_STRUCTURED_KEYS,
+        enum_reason: bool = False,
     ) -> Any:
-        if forced or key in text_keys:
+        if forced:
             return walk(item, True, True)  # free text all the way down
+        if enum_reason and key in _EVENT_REASON_KEYS:
+            return walk(item, False, False, True)
+        if key in text_keys:
+            return walk(item, True, True)
         if key in structured_keys:
-            return walk(item, False, False)
-        return walk(item, text, False)
+            return walk(item, False, False, enum_reason)
+        return walk(item, text, False, enum_reason or key in _EVENT_ENUM_REASON_SUBTREES)
 
     out: dict[str, Any] = {}
     for key, value in payload.items():
