@@ -384,6 +384,97 @@ def test_runtime_clamps_and_records_the_job_request_cap(tmp_path, cap, asked, al
     assert manifest["budget_exceeded"] is True
 
 
+@pytest.mark.parametrize("value", [0, -5, True, 1.5, "100", None])
+def test_direct_handler_refuses_a_malformed_max_requests_before_any_side_effect(
+    tmp_path, monkeypatch, value
+):
+    # The handler is callable without the executor's schema check: a malformed budget is
+    # refused before the store is read, a credential injected, a directory made or sqlmap run.
+    store = TransactionStore()
+    auth = AuthContextStore()
+    injected: list[str] = []
+    monkeypatch.setattr(auth, "inject", lambda *args: injected.append("inject") or {})
+    executable = fake_scanner(tmp_path)
+    tool = sqlmap_scan_tool(
+        store, executable=executable, artifact_root=tmp_path / "artifacts", auth_store=auth,
+    )
+    for arguments in (
+        dict(ARGS, max_requests=value),
+        dict(ARGS, max_requests=value, auth_context_id="ctx"),
+        {**{k: v for k, v in ARGS.items() if k not in {"url", "method"}},
+         "baseline_call_id": "missing", "max_requests": value},
+    ):
+        with pytest.raises(ValueError, match="max_requests must be a positive integer"):
+            tool.handler(arguments, ToolContext("run", "scan", timeout_s=3))
+    with pytest.raises(ValueError, match="max_requests must be a positive integer"):
+        tool.handler(
+            {k: v for k, v in ARGS.items() if k != "max_requests"},
+            ToolContext("run", "scan", timeout_s=3),
+        )
+    assert not (tmp_path / "artifacts").exists()
+    assert store.ids("run") == []
+    assert injected == []
+    # The paired accepted call: the smallest valid budget runs the same scan to a verdict.
+    output = tool.handler(dict(ARGS, max_requests=1), ToolContext("run", "scan", timeout_s=3))
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    assert (tmp_path / "artifacts/run/scan/manifest.json").is_file()
+
+
+def _budget(summary: dict, manifest: dict) -> tuple:
+    return (
+        summary["max_requests_allowed"], summary["max_requests_cap"], summary["request_count"],
+        manifest["request_limit"], manifest["max_requests_cap"], manifest["request_count"],
+    )
+
+
+def test_every_outcome_records_its_request_budget(tmp_path):
+    # FAIL: a confirmed injection, under both the call's budget and the job's cap.
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=fake_scanner(tmp_path),
+        artifact_root=tmp_path / "artifacts", max_request_cap=50,
+    )
+    output = tool.handler(dict(ARGS, max_requests=20), ToolContext("run", "fail", timeout_s=3))
+    assert output.findings[0].verdict is Verdict.FAIL
+    summary = json.loads(output.content)
+    manifest = json.loads((tmp_path / "artifacts/run/fail/manifest.json").read_text())
+    assert _budget(summary, manifest) == (20, 50, 3, 20, 50, 3)
+    assert summary["requests"] == 3
+    assert "missing_evidence" not in summary
+
+    # REVIEW: the budget is spent; the call asked for more than the cap and was clamped.
+    (tmp_path / "review").mkdir()
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=fake_scanner(tmp_path / "review", budget_loop=True),
+        artifact_root=tmp_path / "artifacts", max_request_cap=4,
+    )
+    output = tool.handler(dict(ARGS, max_requests=9), ToolContext("run", "review", timeout_s=3))
+    assert output.findings[0].verdict is Verdict.REVIEW
+    summary = json.loads(output.content)
+    manifest = json.loads((tmp_path / "artifacts/run/review/manifest.json").read_text())
+    assert _budget(summary, manifest) == (4, 4, 4, 4, 4, 4)
+
+    # PASS: a clean negative against a loopback target.
+    upstream = _Upstream(lambda value: (200, b'{"items":[1]}'))
+    try:
+        (tmp_path / "pass").mkdir()
+        tool = sqlmap_scan_tool(
+            TransactionStore(), executable=refusing_scanner(tmp_path / "pass", PAYLOADS),
+            artifact_root=tmp_path / "artifacts", max_request_cap=30,
+        )
+        output = tool.handler(
+            {"url": upstream.url + "/items?id=1", "method": "GET", "parameter": "id",
+             "technique": "boolean", "max_requests": 10},
+            ToolContext("run", "pass", timeout_s=10),
+        )
+    finally:
+        upstream.close()
+    assert output.findings[0].verdict is Verdict.PASS
+    summary = json.loads(output.content)
+    manifest = json.loads((tmp_path / "artifacts/run/pass/manifest.json").read_text())
+    requests = len(PAYLOADS) + 1
+    assert _budget(summary, manifest) == (10, 30, requests, 10, 30, requests)
+
+
 def test_header_injection_and_multi_parameter_scope_are_rejected(tmp_path):
     tool = sqlmap_scan_tool(
         TransactionStore(),
