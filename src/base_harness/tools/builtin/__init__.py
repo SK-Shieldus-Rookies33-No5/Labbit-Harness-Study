@@ -67,6 +67,7 @@ from .common.param_discover import param_discover_tool
 from .common.param_discover_post import param_discover_post_tool
 from .common.request_budget import NetworkRequestBudget
 from .common.run_api_inventory import run_api_inventory_tool
+from .common.verifier_baseline import verifier_baseline_tool
 from .cve import cve_applicability_tool
 from .file_download.case import TraversalCase
 from .file_download.coverage import VerifiedDownloadSurfaces
@@ -160,6 +161,7 @@ __all__ = [
     "report_finding_tool",
     "report_review_tool",
     "sqlmap_scan_tool",
+    "verifier_baseline_tool",
     "xss_reflection_context_tool",
     "xss_discover_inputs_tool",
     "xss_js_discover_inputs_tool",
@@ -368,6 +370,7 @@ def default_tools(
             [auth_context_handoff_tool(auth_store, store, sender=host_get)]
             if auth_store is not None else []
         ),
+        *([verifier_baseline_tool(auth_store, store, host_get)] if host_get is not None else []),
         *(
             [browser_e2e_discover_tool(
                 browser_login_policy, browser_e2e_guard, store,
