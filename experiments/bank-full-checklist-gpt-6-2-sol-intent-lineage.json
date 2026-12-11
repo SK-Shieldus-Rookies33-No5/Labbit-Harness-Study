@@ -107,7 +107,7 @@
         "GET",
         "POST"
       ],
-      "max_requests": 200,
+      "max_requests": 600,
       "timeout_s": 540,
       "max_calls": 500
     }

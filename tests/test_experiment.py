@@ -285,7 +285,7 @@ def test_private_sqlmap_is_explicit_and_target_scoped(tmp_path):
         load_experiment(write(tmp_path, mutated(private_tools={"sqlmap_sqli_scan": invalid})))
 
 
-def test_private_sqlmap_call_count_is_unbounded_and_request_cap_is_200(tmp_path):
+def test_private_sqlmap_call_count_and_request_cap_are_per_job_without_ceiling(tmp_path):
     (tmp_path / "sqlmap.py").write_text("# fixture\n")
     settings = {
         "executable": "sqlmap.py", "approval_url": "http://127.0.0.1:9/*", "methods": ["GET"],
@@ -301,10 +301,14 @@ def test_private_sqlmap_call_count_is_unbounded_and_request_cap_is_200(tmp_path)
     # One scan per input: the author sets the call count, as for pentest_oracle.
     assert load(max_calls=11).max_calls == 11
     assert load(max_calls=250).max_calls == 250
-    assert load(max_requests=200).max_requests == 200
+    # BUG-10: each job's max_requests is its own cap, with no global ceiling (was 1..200).
+    for cap in (1, 40, 200, 201, 600, 2000, 5000):
+        assert load(max_requests=cap).max_requests == cap
     for invalid, path in (
         ({"max_calls": 0}, "max_calls"), ({"max_calls": True}, "max_calls"),
-        ({"max_requests": 201}, "max_requests"), ({"max_requests": 0}, "max_requests"),
+        ({"max_requests": 0}, "max_requests"), ({"max_requests": -1}, "max_requests"),
+        ({"max_requests": True}, "max_requests"), ({"max_requests": 600.0}, "max_requests"),
+        ({"max_requests": "600"}, "max_requests"), ({"max_requests": None}, "max_requests"),
     ):
         with pytest.raises(ExperimentError, match=rf"sqlmap_sqli_scan\.{path}"):
             load(**invalid)
@@ -314,11 +318,12 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
     (tmp_path / "sqlmap.py").write_text("# fixture\n")
     data = mutated(private_tools={"sqlmap_sqli_scan": {
         "executable": "sqlmap.py", "approval_url": "http://127.0.0.1:9/*",
-        "methods": ["GET"],
+        "methods": ["GET"], "max_requests": 5000,
     }})
 
     class Model:
         worker_tools = None
+        sqlmap_schema = None
 
         def __init__(self, profile_id="sqli_proof"):
             self.profile_id = profile_id
@@ -341,6 +346,10 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
                     "summary": "done", "intents": []}
             else:
                 self.worker_tools = {item["function"]["name"] for item in tools}
+                self.sqlmap_schema = next((
+                    item["function"]["parameters"] for item in tools
+                    if item["function"]["name"] == "sqlmap_sqli_scan"
+                ), None)
                 answer = "done"
             return ModelResponse(Message("assistant", json.dumps(answer) if isinstance(answer, dict)
                                          else answer), FinishReason.STOP)
@@ -349,6 +358,10 @@ def test_private_sqlmap_reaches_only_sqli_proof_worker(tmp_path):
     run_experiment(load_experiment(write(tmp_path, data)), model=model,
                    auto_approve_in_scope=True, capture_model_exchanges=False)
     assert "sqlmap_sqli_scan" in model.worker_tools
+    # The job's own max_requests (above the former global 200) is the schema maximum it sees.
+    assert model.sqlmap_schema["properties"]["max_requests"] == {
+        "type": "integer", "minimum": 1, "maximum": 5000,
+    }
     general = Model("general")
     run_experiment(load_experiment(write(tmp_path, data, "general.json")), model=general,
                    auto_approve_in_scope=True, capture_model_exchanges=False)

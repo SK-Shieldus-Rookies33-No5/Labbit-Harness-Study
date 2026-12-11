@@ -206,10 +206,15 @@ def sqlmap_scan_tool(
 ) -> ToolSpec:
     """승인된 단일 요청을 오류·불리언·UNION 기반으로 검사하는 ToolSpec을 만든다."""
 
-    if max_request_cap < 1:
-        raise ValueError("max_request_cap must be positive")
+    # The job's own cap (`private_tools.sqlmap_sqli_scan.max_requests`): no global ceiling, so
+    # each job sizes its budget. It is the schema `maximum` and the gateway's request budget.
+    if type(max_request_cap) is not int or max_request_cap < 1:
+        raise ValueError("max_request_cap must be a positive integer")
 
     def resolve(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        # First, so the directly callable handler (which bypasses the schema) refuses a
+        # malformed budget before it reads the store, injects credentials or writes anything.
+        _validate_max_requests(arguments)
         resolved = _resolve_request(store, arguments, context)
         # An auth context the handler could not inject must not cost an approval. The id is
         # not echoed: a free-form context name can itself be a credential.
@@ -293,6 +298,7 @@ def sqlmap_scan_tool(
                 executable=executable,
                 directory=directory,
                 request_limit=request_limit,
+                request_cap=max_request_cap,
                 scan_timeout_s=timeout_s,
                 control_allowed=control_allowed,
                 on_launch=on_launch,
@@ -329,15 +335,18 @@ def sqlmap_scan_tool(
             "verdict": finding.verdict,
             "reason_code": finding.reason_code,
             "requests": result.request_count,
+            # Every outcome (PASS, FAIL, REVIEW) carries its budget: what this call was allowed,
+            # the job's cap, and what the gateway forwarded.
+            "request_count": result.request_count,
+            "max_requests_allowed": request_limit,
+            "max_requests_cap": max_request_cap,
             "return_code": result.return_code,
             "techniques": result.techniques,
             "artifacts": str(directory),
         }
         if finding.verdict is Verdict.REVIEW:
             # A REVIEW without its remedy made workers repeat the same scan: tell the model
-            # what the verifier recorded as missing, and the budget it may ask for.
-            summary["max_requests_allowed"] = request_limit
-            summary["max_requests_cap"] = max_request_cap
+            # what the verifier recorded as missing (the budget it may ask for is above).
             summary["missing_evidence"] = list(finding.missing_evidence)
             summary["next_checks"] = list(finding.next_checks)
         return ToolOutput(
@@ -736,6 +745,7 @@ def _run_scan(
     directory: Path,
     request_limit: int,
     scan_timeout_s: float,
+    request_cap: int | None = None,
     control_allowed: Callable[[], bool] | None = None,
     on_launch: Callable[[], None] | None = None,
     on_raw_secrets: Callable[[tuple[str, ...]], None] | None = None,
@@ -900,6 +910,7 @@ def _run_scan(
         "call_id": context.call_id,
         "technique": arguments["technique"],
         "request_limit": request_limit,
+        "max_requests_allowed": request_limit,
         "request_count": request_count,
         "return_code": return_code,
         "timed_out": timed_out,
@@ -916,6 +927,9 @@ def _run_scan(
         manifest["path_segment_index"] = segment_index
     if "baseline_call_id" in arguments:
         manifest["baseline_call_id"] = arguments["baseline_call_id"]
+    if request_cap is not None:
+        # The job's cap beside the call's `request_limit`; the tool handler always passes it.
+        manifest["max_requests_cap"] = request_cap
     _atomic_json(directory / "manifest.json", manifest)
     manifest_sha256 = hashlib.sha256((directory / "manifest.json").read_bytes()).hexdigest()
     return _ScanResult(
@@ -1716,6 +1730,14 @@ def _safe_component(value: str) -> str:
     prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", value)[:24].strip("._-") or "id"
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
     return f"{prefix}-{digest}"
+
+
+def _validate_max_requests(arguments: dict[str, Any]) -> None:
+    """Refuse a missing or malformed `max_requests`: a strictly positive int, never a bool,
+    float, string or None (the schema says so, but a direct handler call skips the schema)."""
+    value = arguments.get("max_requests")
+    if type(value) is not int or value < 1:
+        raise ValueError("max_requests must be a positive integer")
 
 
 def _validate_arguments(arguments: dict[str, Any], parts: Any) -> None:
