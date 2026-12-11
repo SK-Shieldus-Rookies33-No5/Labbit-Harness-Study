@@ -31,6 +31,7 @@ from base_harness.tools.builtin.xss.api_spa import (
     API_NON_SCOPE_BLOCK_REASON,
     API_RELOAD_QUERY_MISMATCH_REASON,
     API_SCOPE_BLOCK_REASON,
+    API_UNRECOGNIZED_BLOCK_REASON,
     _api_spa_browser_diagnostics,
     _api_spa_network_reasons,
     xss_api_spa_plan_tool,
@@ -40,6 +41,7 @@ from base_harness.tools.builtin.xss.api_spa import (
 from base_harness.tools.builtin.xss.browser_runtime import (
     BrowserObservationRequest,
     BrowserObservationResult,
+    _api_query_mismatch_request,
     _browser_block_reason,
     playwright_browser_observer,
 )
@@ -200,8 +202,9 @@ _PAGE = b"""<!doctype html><html><head><link rel="icon" href="data:,"></head><bo
 <main id="app"></main><script>
 // reload-paged adds page=0 only after a reload of the same tab; moved sends a
 // header the server answers with a redirect (scope approves the URL itself).
+// image-notices loads a same-path image with another query instead of the API GET.
 const routes = ['/support/notices', '/support/safe-notices', '/support/paged-notices',
-  '/support/reload-paged-notices', '/support/moved-notices'];
+  '/support/reload-paged-notices', '/support/moved-notices', '/support/image-notices'];
 const reloaded = sessionStorage.getItem('seen') === '1';
 sessionStorage.setItem('seen', '1');
 function render(){
@@ -215,6 +218,12 @@ function render(){
   document.getElementById('f').onsubmit = async event => {
     event.preventDefault();
     const keyword = document.querySelector('input').value;
+    if (location.hash === '#/support/image-notices') {
+      const img = document.createElement('img');
+      img.src = '/api/notices/search?thumb=1';
+      document.getElementById('summary').appendChild(img);
+      return;
+    }
     const paged = location.hash === '#/support/paged-notices' ||
       (location.hash === '#/support/reload-paged-notices' && reloaded);
     const fields = paged ? {keyword, page: '0'} : {keyword};
@@ -464,6 +473,48 @@ def test_approved_api_get_that_redirects_is_not_called_a_scope_block(notices_sit
         assert row["api_get_count"] == 0 and not row["probe_executed"]
 
 
+def test_same_path_image_get_is_not_an_api_query_mismatch(notices_site) -> None:
+    """Only a fetch/xhr GET is the SPA's API request, as for api_blocked_reason_counts.
+
+    On f8a4fa7 a same-path <img> GET with another query counted as an API query
+    mismatch, and with no API GET the REVIEW claimed the SPA had sent another query.
+    """
+    pytest.importorskip("playwright.sync_api")
+    finding, output = _verify_chain(notices_site, "/support/image-notices")
+    assert finding.verdict is Verdict.REVIEW, output
+    assert API_LOAD_QUERY_MISMATCH_REASON not in finding.missing_evidence
+    assert API_RELOAD_QUERY_MISMATCH_REASON not in finding.missing_evidence
+    assert BLOCKED_API_REASON not in finding.missing_evidence
+    for row in output["browser_diagnostics"]:
+        # Paired check: the image request really happened and was seen by the
+        # observer (scope aborted it), so a zero below is not a missed request.
+        assert row["blocked_resource_types"] == {"image": 2}
+        assert row["blocked_reason_counts"] == {"query_not_allowed": 2}
+        assert row["api_blocked_count"] == 0 and row["api_blocked_reason_counts"] == {}
+        assert row["api_get_count"] == row["api_reload_get_count"] == 0
+        assert row["api_query_mismatch_count"] == row["api_reload_query_mismatch_count"] == 0
+
+
+@pytest.mark.parametrize(("url", "method", "resource_type", "expected"), [
+    (ORIGIN + "/api/notices/search?keyword=x&page=0", "GET", "fetch", True),
+    (ORIGIN + "/api/notices/search?page=0", "GET", "xhr", True),
+    (ORIGIN + "/api/notices/search?thumb=1", "GET", "image", False),
+    (ORIGIN + "/api/notices/search?v=2", "GET", "script", False),
+    (ORIGIN + "/api/notices/search?v=2", "GET", "stylesheet", False),
+    (ORIGIN + "/api/notices/search?page=0", "GET", "document", False),
+    (ORIGIN + "/api/notices/search?page=0", "POST", "fetch", False),
+    # The exact expected URL is the API GET itself, not a mismatch.
+    (API, "GET", "fetch", False),
+    (ORIGIN + "/api/notices?page=0", "GET", "fetch", False),
+    ("http://127.0.0.1:10/api/notices/search?page=0", "GET", "fetch", False),
+    ("http://[::1/api/notices/search?page=0", "GET", "fetch", False),
+])
+def test_query_mismatch_counts_only_same_path_fetch_or_xhr_gets(
+    url, method, resource_type, expected,
+) -> None:
+    assert _api_query_mismatch_request(API, url, method, resource_type) is expected
+
+
 def _result(**overrides: object) -> BrowserObservationResult:
     values: dict[str, object] = dict(
         observation_complete=True, render_mode="text", literal_value_visible=False,
@@ -492,6 +543,20 @@ def _result(**overrides: object) -> BrowserObservationResult:
     ({"api_blocked_count": 2, "api_blocked_reason_counts": (
         ("browser_get_redirect", 1), ("other_origin", 1),
     )}, [API_SCOPE_BLOCK_REASON, API_NON_SCOPE_BLOCK_REASON]),
+    # A code outside the fixed set is folded to `unrecognized`; it is neither a
+    # scope block nor a known redirect/network/limit failure.
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("tenant_acme", 1),)},
+     [API_UNRECOGNIZED_BLOCK_REASON]),
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("unrecognized", 1),)},
+     [API_UNRECOGNIZED_BLOCK_REASON]),
+    ({"api_blocked_count": 2, "api_blocked_reason_counts": (
+        ("browser_get_redirect", 1), ("Bad Key", 1),
+    )}, [API_NON_SCOPE_BLOCK_REASON, API_UNRECOGNIZED_BLOCK_REASON]),
+    ({"api_blocked_count": 2, "api_blocked_reason_counts": (
+        ("query_not_allowed", 1), ("future_code", 1),
+    )}, [API_SCOPE_BLOCK_REASON, API_UNRECOGNIZED_BLOCK_REASON]),
+    # A dropped (invalid) count is no evidence of any cause.
+    ({"api_blocked_count": 1, "api_blocked_reason_counts": (("future_code", -1),)}, []),
     # A total without reason codes makes no causal claim either way.
     ({"api_blocked_count": 3}, []),
     ({"api_get_count": 0, "api_query_mismatch_count": 1}, [API_LOAD_QUERY_MISMATCH_REASON]),

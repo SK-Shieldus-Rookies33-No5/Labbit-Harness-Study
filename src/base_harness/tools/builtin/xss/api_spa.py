@@ -242,11 +242,15 @@ def _json_contains_string(body: str, value: str) -> bool:
 # Reported when the expected API GET was aborted. The scope reason is used only
 # when a scope gate refused that exact fetch/xhr GET; a GET that scope approved
 # but whose own fetch then redirected, failed or hit a request limit gets the
-# second reason, so the explanation matches the recorded reason codes.
+# second reason, so the explanation matches the recorded reason codes. A code
+# outside BROWSER_BLOCK_REASONS (folded to `unrecognized`) supports neither
+# claim and gets the third reason.
 API_SCOPE_BLOCK_REASON = "브라우저 범위 정책이 검증 대상 API GET을 차단함"
 API_NON_SCOPE_BLOCK_REASON = (
     "검증 대상 API GET이 범위 정책이 아닌 사유(요청 한도·리디렉션·네트워크 오류)로 중단됨"
 )
+API_UNRECOGNIZED_BLOCK_REASON = "검증 대상 API GET이 알 수 없는 사유 코드로 중단됨"
+_API_KNOWN_NON_SCOPE_BLOCK_REASONS = BROWSER_BLOCK_REASONS - BROWSER_SCOPE_BLOCK_REASONS
 # Same-path GETs with another query, per phase: the first load's click and the
 # reload's click are separate evidence and are explained separately.
 API_LOAD_QUERY_MISMATCH_REASON = "첫 로드 클릭 후 SPA가 같은 API 경로를 다른 쿼리로 요청함"
@@ -279,8 +283,10 @@ def _api_spa_network_reasons(result: BrowserObservationResult) -> list[str]:
     blocked = _diagnostic_counts(result.api_blocked_reason_counts, BROWSER_BLOCK_REASONS)
     if any(blocked.get(code) for code in BROWSER_SCOPE_BLOCK_REASONS):
         reasons.append(API_SCOPE_BLOCK_REASON)
-    if any(count for code, count in blocked.items() if code not in BROWSER_SCOPE_BLOCK_REASONS):
+    if any(blocked.get(code) for code in _API_KNOWN_NON_SCOPE_BLOCK_REASONS):
         reasons.append(API_NON_SCOPE_BLOCK_REASON)
+    if blocked.get("unrecognized"):
+        reasons.append(API_UNRECOGNIZED_BLOCK_REASON)
     if result.api_get_count != 1 and _diagnostic_count(result.api_query_mismatch_count):
         reasons.append(API_LOAD_QUERY_MISMATCH_REASON)
     if (

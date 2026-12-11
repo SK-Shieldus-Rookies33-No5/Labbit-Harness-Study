@@ -908,6 +908,26 @@ BROWSER_BLOCKED_RESOURCE_TYPES = frozenset({
 })
 
 
+def _api_query_mismatch_request(
+    expected_api_url: str, url: str, method: str, resource_type: str,
+) -> bool:
+    """A fetch/xhr GET to the expected API's scheme, host and path with another query.
+
+    Same request filter as the api_blocked_reason_counts recorder: an image,
+    script, stylesheet or navigation GET to the same path is not the SPA's API
+    request, so it never explains a missing API GET.
+    """
+    if method != "GET" or resource_type not in {"fetch", "xhr"} or url == expected_api_url:
+        return False
+    try:
+        parts, expected = urlsplit(url), urlsplit(expected_api_url)
+    except ValueError:
+        return False
+    return (parts.scheme, parts.netloc, parts.path) == (
+        expected.scheme, expected.netloc, expected.path,
+    )
+
+
 def _approved_api_get_request(
     request: BrowserObservationRequest, target: str, method: str, resource_type: str,
 ) -> bool:
@@ -1738,7 +1758,6 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
             capture_api = {"active": False}
             preinteraction_api = {"count": 0}
             if interactive:
-                expected_api_parts = urlsplit(request.expected_api_url)
 
                 def collect_api_request(browser_request: Any) -> None:
                     if browser_request.method != "GET":
@@ -1747,13 +1766,9 @@ def playwright_browser_observer(request: BrowserObservationRequest) -> BrowserOb
                         if not capture_api["active"]:
                             preinteraction_api["count"] += 1
                         return
-                    try:
-                        parts = urlsplit(browser_request.url)
-                    except ValueError:
-                        return
-                    if capture_api["active"] and (parts.scheme, parts.netloc, parts.path) == (
-                        expected_api_parts.scheme, expected_api_parts.netloc,
-                        expected_api_parts.path,
+                    if capture_api["active"] and _api_query_mismatch_request(
+                        request.expected_api_url, browser_request.url,
+                        browser_request.method, browser_request.resource_type,
                     ):
                         # Count only: an SPA that adds, reorders or re-encodes
                         # query fields never matches the exact expected URL.
