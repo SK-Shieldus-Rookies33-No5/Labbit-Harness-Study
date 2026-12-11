@@ -1485,3 +1485,27 @@ def test_edge5_a_grant_shared_with_a_budget_dropped_intent_is_withdrawn(monkeypa
     allowed = run(max_total_intents=8, max_total_tool_calls=8)
     assert allowed.worker.started[:1] == ["a1"] and "a2" in allowed.worker.started
     assert fenced == []
+
+
+def test_f1_an_inheriting_retry_does_not_shadow_an_independent_key():
+    # alpha = (URL, sqli): a1 asks. beta = (URL, xss): b1 asks independently. a2 retries a1,
+    # reports on beta and asks again: its request inherits alpha. u3, unlinked, then reports
+    # undecided findings on both keys and must be charged once to alpha and once to beta.
+    a1, b1 = _task("a1"), _task("b1", instructions="check xss")
+    a2 = _task("a2", retry_of="a1", max_tool_calls=40)
+    u3 = _task("u3", instructions="reworded repeat of both")
+    summaries = [
+        A_ASKS_BUDGET, _summary("b1", 1, _finding(reason="budget_exhausted", check="xss")),
+        _summary("a2", 2, _finding(reason="budget_exhausted", check="xss")),
+    ]
+    decisions = [_decision(1, a1, b1), _decision(2, a2), _decision(3, u3)]
+    before = _ledger(decisions, summaries, per_reason=5)
+    after = _ledger(decisions, summaries + [
+        _summary("u3", 3, _finding(), _finding(check="xss"))], per_reason=5)
+
+    def left(ledger):
+        return {e.request.source_intent_id: (e.request.key[1], e.target_left)
+                for e in ledger.entries}
+
+    assert left(before) == {"a1": ("sqli", 2), "b1": ("xss", 3), "a2": ("sqli", 2)}
+    assert left(after) == {"a1": ("sqli", 1), "b1": ("xss", 2), "a2": ("sqli", 1)}

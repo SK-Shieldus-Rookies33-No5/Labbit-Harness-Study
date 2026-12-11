@@ -470,13 +470,20 @@ def build_retry_ledger(
             for key in dict.fromkeys(keys):
                 if key in decided_keys:
                     continue
-                repeated = next((
+                candidates = [
                     request for request in reversed(requests.values())
                     if request.round_index < scheduled and request.source_intent_id != intent_id
-                    and matches(request, key)
+                    and matches(request, key) and request.key not in charged
                     and not any(matches(request, other) for other in decided_keys)
-                ), None)
-                if repeated is not None and repeated.key not in charged:
+                ]
+                # A request whose own logical key is this key wins over a newer retry that
+                # inherited another key but reported this one, so the inheriting retry cannot
+                # shadow an independent request (Astra re-review: alpha/beta overlap).
+                repeated = next(
+                    (request for request in candidates if request.key == key),
+                    candidates[0] if candidates else None,
+                )
+                if repeated is not None:
                     charged.add(repeated.key)
                     repeat_key[key] = repeated.key
                     charge(repeated, task)
