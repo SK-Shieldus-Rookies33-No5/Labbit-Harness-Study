@@ -450,8 +450,19 @@ def _redact(body: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
     return bytes(out), json.dumps(positions)
 
 
-# One JSON string token of a json.dumps document (keys included); escapes are consumed whole.
-_JSON_STRING_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"')
+# A JSON string token (escapes consumed whole) or a container bracket of a json.dumps document.
+_JSON_TOKEN = re.compile(rb'"(?:[^"\\]|\\.)*"|[{}\[\]]')
+# Keys of the normalized ModelResponse envelope (`to_jsonable(ModelResponse)`): readers such as
+# the UI trace depend on them, so they are kept even when a short credential ("sage") occurs
+# in one. Every other key, and every key inside a model-controlled `arguments` value, is
+# redacted like a string value.
+_NORMALIZED_SCHEMA_KEYS = frozenset({
+    "message", "role", "content", "tool_calls", "tool_call_id", "id", "name", "arguments",
+    "raw_arguments", "parse_error", "type", "function", "finish_reason", "model", "latency_s",
+    "usage", "prompt_tokens", "completion_tokens", "total_tokens", "cached_tokens",
+    "cache_creation_tokens", "cache_creation_5m_tokens", "cache_creation_1h_tokens",
+    "reasoning", "reasoning_tokens",
+})
 
 
 def _redact_json_strings(document: bytes, keys: tuple[str, ...]) -> tuple[bytes, str]:
@@ -463,17 +474,39 @@ def _redact_json_strings(document: bytes, keys: tuple[str, ...]) -> tuple[bytes,
     that would split an escape sequence, the whole string body is redacted instead, so the
     result always parses. Positions refer to the original document, as in `_redact`.
 
-    Object keys are left as they are: they are the reader's schema (`message`, `usage`),
-    and a credential such as "sage" must not rename them. Only string values are redacted.
+    String values are always redacted. An object key is kept only when it is an envelope key
+    (`_NORMALIZED_SCHEMA_KEYS`) outside any `arguments` value; keys the model controls
+    (tool-call argument names at any depth) and unknown keys are redacted too.
     """
     if not keys:
         return document, "[]"
     out = bytearray()
     positions: list[dict[str, int]] = []
     cursor = 0
-    for match in _JSON_STRING_TOKEN.finditer(document):
-        if document[match.end():].lstrip()[:1] == b":":
-            continue  # an object key
+    in_arguments = [False]  # per open container: inside a model-controlled arguments value
+    after_arguments_key = False
+    for match in _JSON_TOKEN.finditer(document):
+        token = match[0]
+        if token in (b"{", b"["):
+            in_arguments.append(in_arguments[-1] or after_arguments_key)
+            after_arguments_key = False
+            continue
+        if token in (b"}", b"]"):
+            if len(in_arguments) > 1:
+                in_arguments.pop()
+            after_arguments_key = False
+            continue
+        is_key = document[match.end():].lstrip()[:1] == b":"
+        if is_key:
+            try:
+                name = json.loads(token)
+            except ValueError:
+                name = None
+            after_arguments_key = name == "arguments" and not in_arguments[-1]
+            if name in _NORMALIZED_SCHEMA_KEYS and not in_arguments[-1]:
+                continue  # an envelope key: the reader's schema
+        else:
+            after_arguments_key = False
         start, end = match.start() + 1, match.end() - 1
         inner = document[start:end]
         safe, spans = _redact(inner, keys)

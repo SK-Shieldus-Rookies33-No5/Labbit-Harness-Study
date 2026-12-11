@@ -583,15 +583,18 @@ def test_numeric_pin_never_corrupts_normalized_response_json(tmp_path: Path) -> 
 
 
 def test_credential_sage_never_renames_normalized_response_keys(tmp_path: Path) -> None:
-    # "sage" occurs inside the keys "message" and "usage"; keys are the reader's schema and
-    # stay intact, while the credential inside string values is redacted.
+    # "sage" occurs inside the keys "message" and "usage"; envelope keys are the reader's
+    # schema and stay intact, while the credential inside string values is redacted. A
+    # credential the model uses as a key inside tool-call arguments is redacted too, even
+    # under an argument name that matches an envelope key.
     from base_harness.model.exchanges import LogicalCall
 
     secret = "sage"
+    nested_key = "Zq7xKpin"
     config = HarnessConfig(
         model=ModelConfig(),
         policy=PolicyConfig(allowed_hosts=("bank.test",)),
-        credentials={"pin1": secret},
+        credentials={"pin1": secret, "pin2": nested_key},
         credential_origins={"pin1": "https://bank.test"},
         enable_labbit_e2e_login=True,
         capture_model_exchanges=True,
@@ -604,7 +607,10 @@ def test_credential_sage_never_renames_normalized_response_keys(tmp_path: Path) 
     call.request(b'{"messages": []}')
     call.response("received", 200, None, b'{"choices": []}')
     call.normalized(ModelResponse(
-        Message("assistant", f"the code is {secret}"), FinishReason.STOP,
+        Message("assistant", f"the code is {secret}", tool_calls=(ToolCall(
+            "call-a", "http_request",
+            {"outer": {nested_key: "v", "message": f"{secret} here"}, "usage": [nested_key]},
+        ),)), FinishReason.TOOL_CALLS,
         usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
         reasoning=f"echoed {secret}",
     ))
@@ -616,3 +622,12 @@ def test_credential_sage_never_renames_normalized_response_keys(tmp_path: Path) 
     assert normalized["message"]["content"] == "the code is [redacted]"
     assert normalized["reasoning"] == "echoed [redacted]"
     assert b'"message"' in stored and b'"usage"' in stored
+    (tool_call,) = normalized["message"]["tool_calls"]
+    assert tool_call["name"] == "http_request" and tool_call["id"] == "call-a"
+    arguments = tool_call["arguments"]
+    # The model-controlled key is gone from the stored bytes; argument names that happen to
+    # equal envelope keys are not protected inside arguments.
+    assert nested_key.encode() not in stored
+    assert secret not in json.dumps(arguments)
+    assert arguments["outer"] == {"[redacted]": "v", "mes[redacted]": "[redacted] here"}
+    assert arguments["u[redacted]"] == ["[redacted]"]
