@@ -427,8 +427,8 @@ def _response(value: dict) -> ModelResponse:
 
 
 class _StageAuth:
-    def verified_accounts(self, run, origin):
-        return ("A", "B")
+    def verified_account_labels(self, run, origin):
+        return {"A": "A", "B": "B"}
 
 
 class _StageSeeds:

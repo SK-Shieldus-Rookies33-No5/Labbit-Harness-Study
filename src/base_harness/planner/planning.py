@@ -1163,7 +1163,7 @@ class Planner:
                 origin = urlsplit(lead.url)
                 root = f"{origin.scheme}://{origin.netloc}"
                 try:
-                    accounts = self._auth_store.verified_accounts(
+                    account_labels = self._auth_store.verified_account_labels(
                         normalized_state.run_id, root
                     )
                     grounded = registry.list_route_lead(
@@ -1172,12 +1172,14 @@ class Planner:
                     )
                 except (AttributeError, KeyError, TypeError, ValueError):
                     continue
-                if not grounded or len(accounts) < 2:
+                if not grounded or len(account_labels) < 2:
                     continue
+                account_ids = tuple(account_labels)[:2]
+                accounts = tuple(account_labels[account_id] for account_id in account_ids)
                 try:
                     receipts = tuple(receipt for receipt in registry.list_receipts(
                         normalized_state.run_id
-                    ) if receipt.account_id in accounts[:2]
+                    ) if receipt.account_id in account_ids
                         and receipt.js_transaction_id == lead.source_transaction_id)
                 except (AttributeError, KeyError, TypeError, ValueError):
                     continue
@@ -1200,7 +1202,7 @@ class Planner:
                         )
                         continue
                     discovery_case = {
-                        "phase": "list", "lead": lead, "accounts": accounts[:2],
+                        "phase": "list", "lead": lead, "accounts": accounts,
                         "origin": root, "exact_urls": routes.account_list_grants(root),
                     }
                 else:
@@ -1213,7 +1215,7 @@ class Planner:
                     detail_url = receipt.detail_url
                     discovery_case = {
                         "phase": "detail", "lead": lead,
-                        "accounts": accounts[:2], "origin": root,
+                        "accounts": accounts, "origin": root,
                         "receipt_id": receipt.receipt_id,
                         "object_id": receipt.object_id,
                         "exact_urls": {detail_url: 1},
@@ -1986,10 +1988,8 @@ class Planner:
                     decision = replace(decision, intents=tuple(
                             replace(intent, instructions=(
                                 intent.instructions + "\nPinned list receipts: "
-                                f"owner={receipt_case['owner_receipt_id']} "
-                                f"({receipt_case['owner_account_id']}), "
-                                f"requester={receipt_case['requester_receipt_id']} "
-                                f"({receipt_case['requester_account_id']}). "
+                                f"owner={receipt_case['owner_receipt_id']}, "
+                                f"requester={receipt_case['requester_receipt_id']}. "
                                 f"Exact owner URL {receipt_case['owner_url']}; "
                                 f"exact requester URL {receipt_case['requester_url']}. "
                                 f"Use case_id={pending_get.candidate_id} and both original "

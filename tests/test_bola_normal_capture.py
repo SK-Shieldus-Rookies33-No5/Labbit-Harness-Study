@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -1175,7 +1176,8 @@ def test_bola_normal_capture_credential_ref_schema_resolution_and_args_unmutated
     assert "RefSecret!1234" not in out.content
     ((origin, alias, state),) = auth.account_lease_states("run-1", ["https://bank.test"])
     assert (origin, state) == ("https://bank.test", "unpublished")
-    assert alias and refs["test_a"].user_id not in alias
+    assert re.fullmatch(r"account-[0-9a-f]{32}", alias)
+    assert refs["test_a"].user_id not in alias
 
 
 def test_bola_normal_capture_credential_ref_enforces_password_type_and_b3(monkeypatch):

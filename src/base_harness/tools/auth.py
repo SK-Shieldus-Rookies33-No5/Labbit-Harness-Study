@@ -655,10 +655,10 @@ class AuthContextStore:
         return "needs_revalidate"
 
     def describe_handoff_context_id(
-        self, run_id: str, origin: str, maybe_context_id: str
+        self, run_id: str, origin: str, maybe_context_id: str,
+        *, unless_bound_to: str | None = None,
     ) -> str | None:
-        """If maybe_context_id is an existing context ID for this run/origin, return its
-        account_id."""
+        """Return the context's display label, optionally only for a mismatched binding."""
         if not run_id or not maybe_context_id:
             return None
         target_origin = _origin(origin)
@@ -669,9 +669,11 @@ class AuthContextStore:
                 or context.run_id != run_id
                 or context.origin != target_origin
                 or not context.account_id
+                or context.account_id == unless_bound_to
             ):
                 return None
-            return context.account_id
+            key = (run_id, target_origin, context.account_id)
+            return self._planner_account_aliases.get(key, context.account_id)
 
     def acquire_spa_session(
         self, run_id: str, origin: str, account_id: str,
@@ -763,18 +765,22 @@ class AuthContextStore:
 
         This is a scheduling signal only. It is not ownership or delegation proof.
         """
+        return tuple(self.verified_account_labels(run_id, origin).values())
+
+    def verified_account_labels(self, run_id: str, origin: str) -> dict[str, str]:
+        """Private account IDs used on receipts as keys, model-visible labels as values."""
         canonical = _origin(origin)
         with self._lock:
-            return tuple(sorted(
-                account_id
-                for (bound_run, bound_origin, account_id), context_id
-                in self._account_contexts.items()
-                if bound_run == run_id and bound_origin == canonical
+            now = time.monotonic()
+            return {
+                key[2]: self._planner_account_aliases.get(key, key[2])
+                for key, context_id in sorted(self._account_contexts.items())
+                if key[:2] == (run_id, canonical)
                 and (context := self._contexts.get(context_id)) is not None
                 and not context.invalidated
                 and bool(context.observed_principal_id)
-                and context.verified_until > time.monotonic()
-            ))
+                and context.verified_until > now
+            }
 
     def revalidation_candidate(self, run_id: str, origin: str, account_id: str) -> str:
         """Return only a previously verified account context for an identity GET."""

@@ -130,6 +130,9 @@ def _baseline_snapshot() -> Any:
 
 
 class _Auth:
+    def verified_account_labels(self, run, origin):
+        return {label: label for label in self.verified_accounts(run, origin)}
+
     def verified_accounts(self, run, origin):
         assert (run, origin) == ("run", ROOT)
         return ("A", "B")

@@ -61,7 +61,7 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                     if actual_account:
                         return ToolOutput(
                             "account_id received an auth_context_id instead of a login account_id; "
-                            f"retry auth_context_handoff with account_id={actual_account!r}",
+                            f"bound account_id={actual_account!r}",
                             is_error=True,
                         )
                     # Name the next step from the state read with the acquire itself:
@@ -81,17 +81,19 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                     if actual_account:
                         return ToolOutput(
                             "account_id received an auth_context_id instead of a login account_id; "
-                            f"retry auth_context_handoff with account_id={actual_account!r}",
+                            f"bound account_id={actual_account!r}",
                             is_error=True,
                         )
                     raise
             elif args["action"] == "publish":
                 context_id = args["auth_context_id"]
-                actual_account = auth.describe_handoff_context_id(run_id, origin, context_id)
-                if actual_account and actual_account != account_id:
+                actual_account = auth.describe_handoff_context_id(
+                    run_id, origin, context_id, unless_bound_to=account_id,
+                )
+                if actual_account:
                     return ToolOutput(
                         "account_id does not match this auth_context_id; "
-                        f"retry auth_context_handoff publish with account_id={actual_account!r}",
+                        f"bound account_id={actual_account!r}",
                         is_error=True,
                     )
                 proof_context_id = context_id
@@ -140,7 +142,10 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                 )
             else:
                 raise ValueError("unknown handoff action")
-            return ToolOutput(json.dumps({"auth_context_id": context_id, "account_id": account_id}))
+            display = auth.describe_handoff_context_id(run_id, origin, context_id)
+            if display is None:
+                raise AuthContextError("account binding no longer available")
+            return ToolOutput(json.dumps({"auth_context_id": context_id, "account_id": display}))
         except (AuthContextError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             if proof_context_id and proof_id:
                 with suppress(AuthContextError):
