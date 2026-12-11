@@ -18,6 +18,8 @@ tests/test_sqlmap_attestation.py): not a provider or live-target verification.
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC, datetime
 
 import lineage_fakes as fx
 import pytest
@@ -45,8 +47,14 @@ from base_harness.intent_context import (
     freeze_handoff,
 )
 from base_harness.planner.lineage_payload import LineagePayloadBuilder
+from base_harness.tools import auth as auth_module
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common import browser_login
+from base_harness.tools.builtin.common.auth_handoff import (
+    LEASE_EXPIRED_MESSAGE,
+    NO_CONTEXT_MESSAGE,
+    auth_context_handoff_tool,
+)
 from base_harness.tools.builtin.sqli.sqlmap import sqlmap_scan_tool
 from base_harness.tools.secret_index import CoverageGap
 from base_harness.tools.transactions import TransactionStore
@@ -129,6 +137,107 @@ def test_reference_logins_expose_distinct_stable_aliases_in_planner_payload(monk
         assert all(row["origin"] == ORIGIN and row["state"] == "unpublished" for row in rows)
         assert prior_aliases < aliases
         prior_aliases = aliases
+
+
+def test_worker_acquires_reference_login_by_planner_alias_without_username(monkeypatch):
+    """BUG-02: the planner only ever shows `account-<hmac>`, so that alias must work as
+    `account_id` for publish, acquire and revalidate, and no reply may name the operator."""
+    now = [auth_module.time.monotonic()]
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: now[0])
+    run = _Run()
+    username = "operator.alice"
+    refs = {"account_a": CredentialReference("account_a", username, "password-one", ORIGIN)}
+    monkeypatch.setattr(browser_login, "_browser_login", lambda *args, **kwargs: "token")
+    login = browser_login.browser_login_tool(
+        run.auth, PolicyConfig(), run.transactions, login_credentials=refs,
+    )
+    handoff = auth_context_handoff_tool(run.auth, run.transactions)
+    run.bind("w-login")
+    run.bind("w-reuse")
+    login_worker, reuse_worker = ToolContext("w-login", "c1"), ToolContext("w-reuse", "c2")
+
+    logged_in = login.handler(
+        {"credential_id": "account_a", "url": ORIGIN + "/login", "page_url": ORIGIN + "/",
+         "user_selector": "#user", "password_selector": "#password",
+         "submit_selector": "#submit", "storage_key": "auth", "token_field": "token",
+         "method": "POST", "context_id": "sessionalias"},
+        login_worker,
+    )
+    assert not logged_in.is_error, logged_in.content
+    context_id = json.loads(logged_in.content)["auth_context_id"]
+
+    def planner_accounts(round_index: int) -> list[dict]:
+        round_input, frozen = run.issue(round_index)
+        payload = LineagePayloadBuilder("guidance").decide_payload(
+            {"prior_summaries": []}, round_input, frozen, expected_run_id=RUN,
+            round_index=round_index, expected_policy_id=POLICY_1_ID, open_required_work={},
+        )
+        assert username not in json.dumps(payload)
+        return payload["pinned_facts"]["accounts"]
+
+    def call(worker: ToolContext, action: str, account_id: str, **extra: str):
+        result = handoff.handler(
+            {"action": action, "origin": ORIGIN, "account_id": account_id, **extra}, worker,
+        )
+        assert username not in result.content
+        return result
+
+    def publish(transaction_id: str, account_id: str):
+        proof_id = f"w-login:{transaction_id}"
+        run.auth.inject(context_id, ORIGIN + "/api/users/me", {}, identity_proof_id=proof_id)
+        run.auth.finish_identity_attempt(context_id, proof_id, complete=True)
+        run.transactions.add("w-login", {
+            "transaction_id": transaction_id,
+            "request": {"method": "GET", "url": ORIGIN + "/api/users/me",
+                        "auth_context_id": context_id},
+            "response": {"status": 200, "body": {
+                "state": "captured", "truncated": False,
+                "text": '{"id":"76867bce-074f-4ead-81bd-5473e6882a10"}',
+            }},
+            "execution": {"sent_at": datetime.now(UTC).isoformat()},
+        })
+        return call(
+            login_worker, "publish", account_id, auth_context_id=context_id,
+            transaction_id=transaction_id, identity_field="id",
+        )
+
+    (row,) = planner_accounts(1)
+    alias = row["account"]
+    assert re.fullmatch(r"account-[0-9a-f]{32}", alias) and row["state"] == "unpublished"
+    expected = {"auth_context_id": context_id, "account_id": alias}
+
+    # The alias is the only account name a reference-login worker is ever shown.
+    published = publish("call_me_1", alias)
+    assert not published.is_error, published.content
+    assert json.loads(published.content) == expected
+    assert planner_accounts(2) == [{**row, "state": "lease_fresh"}]
+
+    acquired = call(reuse_worker, "acquire", alias)
+    assert not acquired.is_error, acquired.content
+    assert json.loads(acquired.content) == expected
+    # Existing host-side callers keep the private ID; the reply still shows only the alias.
+    assert json.loads(call(reuse_worker, "acquire", username).content) == expected
+    assert run.auth.acquire_account(RUN, ORIGIN, username) == context_id
+    assert run.auth.resolve_account_id(RUN, ORIGIN, alias) == username
+
+    # A well-formed alias this run never issued, or one from another origin, opens nothing.
+    for origin, unknown in ((ORIGIN, "account-" + "0" * 32), ("https://other.test", alias)):
+        refused = handoff.handler(
+            {"action": "acquire", "origin": origin, "account_id": unknown}, reuse_worker,
+        )
+        assert refused.is_error and refused.content == NO_CONTEXT_MESSAGE
+    # Receipt tools record `account_id`, so their lookup stays on the private ID.
+    with pytest.raises(auth_module.AuthContextError):
+        run.auth.acquire_account(RUN, ORIGIN, alias)
+
+    now[0] += 301
+    expired = call(reuse_worker, "acquire", alias)
+    assert expired.is_error and expired.content == LEASE_EXPIRED_MESSAGE
+    revalidating = call(login_worker, "revalidate", alias)
+    assert not revalidating.is_error, revalidating.content
+    assert json.loads(revalidating.content) == expected
+    assert not publish("call_me_2", alias).is_error
+    assert json.loads(call(reuse_worker, "acquire", alias).content) == expected
 
 
 def _ids(round_input: LineageRoundInput) -> list[str]:
