@@ -7,9 +7,10 @@ Contract protected here, owned by `AgentLoop` (src/base_harness/loop/agent_loop.
   one model call: only its report calls run, then the worker ends (no new traffic, no second
   model call), still COMPLETED with the closing reply it had given.
 - The feedback and the guard events name host-generated values only: finding ordinals,
-  evidence positions, HTTP capture ordinals, report tool names, reason codes and fixed field
-  pointers. Never a call ID (model- or provider-written, so a copied token of any length could
-  ride in it), a quote, response content, or a model-written check / target / pointer.
+  evidence positions, HTTP capture ordinals, report tool names, reason codes and fixed host
+  wording for the kind of field cited. Never a call ID (model- or provider-written, so a copied
+  token of any length could ride in it), a quote, response content, or a model-written check /
+  target / field pointer (not even a well-formed one: its header index is the model's digits).
 - A defect counts as repaired only by a later admitted report of the same claim (same check;
   same target, or for a SUBJECT_* defect a shared HTTP capture); an unrelated clean finding
   repairs nothing.
@@ -554,3 +555,32 @@ def test_subject_unresolved_is_repaired_only_on_a_capture_the_defect_cited(
     assert requested["defects"] == [{"finding_index": 0, "producer_tool": "report_finding",
                                      "reason_code": "SUBJECT_UNRESOLVED",
                                      "evidence_captures": [1]}]
+
+
+# --- Review of 0fa27e6 (Astra 6.2): fails on 0fa27e6 and passes after. ---
+
+
+@pytest.mark.parametrize(
+    ("pointer", "words"),
+    [
+        ("/response/headers/073/value", "the cited header value"),
+        ("/response/headers/12/name", "the cited header name"),
+        ("/response/body/text", "/response/body/text"),  # paired: host wording, not the model's
+    ],
+)
+def test_model_written_field_pointer_is_never_echoed(pointer, words) -> None:
+    # A well-formed header pointer still carries the model's own digits ("073"). On 0fa27e6
+    # any pointer of a citable shape was named back verbatim in the feedback; now only fixed
+    # host wording for the kind of field is, beside the evidence position and capture ordinal.
+    finding = _finding(EvidenceRef("h1", field=pointer, quote="nope-not-in-the-response"))
+    responses = [_http(), _report("f1"), _stop(), _report("f2"), _stop()]
+    result, sink, model = _run(responses, {"f1": finding, "f2": CLEAN})
+
+    (feedback,) = _feedback(model)
+    events = json.dumps(sink.gate(), default=str)
+    assert sink.gate()[0]["action"] == "repair_requested"
+    assert sink.gate()[-1]["repaired"] is True  # the worker could still act on the feedback
+    assert f"evidence #1 (HTTP capture 1): the quote was not found verbatim in {words} " in feedback
+    if words != pointer:
+        assert pointer not in feedback and pointer not in events
+        assert "073" not in feedback and "/12/" not in feedback

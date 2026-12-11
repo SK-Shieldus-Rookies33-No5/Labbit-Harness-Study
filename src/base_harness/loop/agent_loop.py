@@ -155,10 +155,16 @@ _PRE_EXIT_MAX_CAPTURES = 10
 _SUBJECT_CODES = frozenset({SUBJECT_UNRESOLVED, SUBJECT_MISMATCH})
 # The gate's feedback and guard events carry host-generated values only: finding ordinals,
 # evidence positions, capture ordinals (_capture_ordinals), report tool names, verdict and
-# reason enums, fixed field pointers. No call ID is named back: a call ID is written by the
-# model (or its provider), so a response token copied into one, however short, would be echoed.
-_CITABLE_POINTERS = frozenset({"/response/status", "/response/body/text", "/response/headers"})
-_HEADER_POINTER = re.compile(r"/response/headers/\d{1,3}/(?:name|value)")
+# reason enums, and fixed host wording for the kind of field cited (_pointer). No call ID and
+# no cited field pointer is named back: both are written by the model (or its provider), so a
+# response token copied into one, however short, would be echoed. That holds even for a
+# well-formed pointer: the index in /response/headers/073/value is the model's own digits.
+_POINTER_WORDS = {
+    "/response/status": "/response/status",
+    "/response/body/text": "/response/body/text",
+    "/response/headers": "/response/headers",
+}
+_HEADER_POINTER = re.compile(r"/response/headers/\d+/(name|value)")
 _CODE_HINTS = {
     MISSING_EVIDENCE_DECLARED: (
         "it claims {verdict} but lists missing_evidence; if the cited response decides it, "
@@ -236,9 +242,14 @@ def _capture_ordinals(state: _RunState) -> dict[str, int]:
 
 
 def _pointer(field_name: str) -> str:
-    """A cited field pointer in words safe to show: only the fixed citable shapes verbatim."""
-    if field_name in _CITABLE_POINTERS or _HEADER_POINTER.fullmatch(field_name):
-        return field_name
+    """The kind of a cited field, in fixed host wording: never the model's pointer itself.
+
+    Every return value is a constant of this module, so no character the model wrote (not even
+    a header index) reaches the feedback."""
+    if (words := _POINTER_WORDS.get(field_name)) is not None:
+        return words
+    if (header := _HEADER_POINTER.fullmatch(field_name)) is not None:
+        return "the cited header name" if header.group(1) == "name" else "the cited header value"
     if field_name.startswith("/request/"):
         return "the cited request field"
     return "the cited field"
