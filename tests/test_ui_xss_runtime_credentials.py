@@ -13,7 +13,9 @@ import pytest
 
 from base_harness import ui_jobs
 from base_harness.config import CredentialReference, HarnessConfig
+from base_harness.engine.runtime import mask_public_event_secrets
 from base_harness.model.scripted import ScriptedClient
+from base_harness.redaction import MASK
 from base_harness.run_db import RunDB
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.browser_login import browser_login_tool
@@ -562,6 +564,79 @@ def test_public_event_masks_short_ui_password_and_preserves_planner_action(tmp_p
     assert payload["action"] == "complete"
     assert payload["summary"] == "operator password was [masked]"
     assert payload["stop_reason"] == "reason echoed [masked]"
+
+
+def test_public_event_masks_secret_in_nested_planner_rejection_reason() -> None:
+    # Free text is masked at every depth, including a rejection's reason and message nested
+    # inside an otherwise structured payload; the identifiers beside it stay intact.
+    payload = {
+        "kept_ids": ["i-1"],
+        "clamps": [{"intent_id": "i-2", "reason": "rejected: PIN 4821 echoed"}],
+        "permission_fenced": {"rejections": [
+            {"intent_id": "i-3", "code": "gate_denied",
+             "detail": {"message": "login with 4821 refused", "status": "denied"}},
+        ]},
+    }
+    out = mask_public_event_secrets(
+        "planner_decision_adjusted", payload, ["4821"], [],
+    )
+    assert out["clamps"] == [{"intent_id": "i-2", "reason": f"rejected: PIN {MASK} echoed"}]
+    rejection = out["permission_fenced"]["rejections"][0]
+    assert rejection["detail"]["message"] == f"login with {MASK} refused"
+    assert rejection["intent_id"] == "i-3" and rejection["code"] == "gate_denied"
+    assert "4821" not in json.dumps(out)
+
+
+@pytest.mark.parametrize("short_secret", ["ok", "pass", "fail", "comp", "budg"])
+def test_public_event_short_password_never_rewrites_structured_enums(short_secret) -> None:
+    long_secret = "long-capture-secret-20261211"
+    adjusted = mask_public_event_secrets(
+        "planner_decision_adjusted",
+        {
+            "status": "passed", "action": "complete", "verdict": "failed",
+            "phase": "completed", "kind": "ok_pass_fail", "stop_reason": "planner_completed",
+            "clamps": [{"intent_id": "comp-ok-pass-fail", "status": "ok",
+                        "reason": f"echo {short_secret}"}],
+        },
+        [long_secret, short_secret], [long_secret],
+    )
+    assert adjusted["status"] == "passed" and adjusted["action"] == "complete"
+    assert adjusted["verdict"] == "failed" and adjusted["phase"] == "completed"
+    assert adjusted["kind"] == "ok_pass_fail" and adjusted["stop_reason"] == "planner_completed"
+    assert adjusted["clamps"][0]["intent_id"] == "comp-ok-pass-fail"
+    assert adjusted["clamps"][0]["status"] == "ok"
+    assert adjusted["clamps"][0]["reason"] == f"echo {MASK}"
+    # A skip's reason is a host code, and the worker event envelope and status are enums;
+    # the worker's free text is still masked.
+    skipped = mask_public_event_secrets(
+        "intent_skipped", {"reason": "budget"}, [short_secret], [],
+    )
+    assert skipped == {"reason": "budget"}
+    worker = mask_public_event_secrets(
+        "worker_event",
+        {"worker_event": {
+            "run_id": "w-comp-ok", "event": "tool_result",
+            "data": {"status": "ok", "verdict": "PASS", "name": "http_request",
+                     "content": f"server said {short_secret}"},
+        }},
+        [short_secret], [],
+    )
+    assert worker["worker_event"]["run_id"] == "w-comp-ok"
+    assert worker["worker_event"]["event"] == "tool_result"
+    data = worker["worker_event"]["data"]
+    assert data["status"] == "ok" and data["verdict"] == "PASS"
+    assert data["content"] == f"server said {MASK}"
+    # stop_reason is model text on a planner decision and an enum on the finish event.
+    decision = mask_public_event_secrets(
+        "planner_decision", {"stop_reason": f"done {short_secret}", "action": "complete"},
+        [short_secret], [],
+    )
+    assert decision == {"stop_reason": f"done {MASK}", "action": "complete"}
+    # A long secret is still removed from a structured field.
+    leaked = mask_public_event_secrets(
+        "engine_run_finished", {"status": f"x{long_secret}"}, [long_secret], [long_secret],
+    )
+    assert leaked == {"status": f"x{MASK}"}
 
 
 def test_job_login_credentials_scope_and_job_precedence() -> None:

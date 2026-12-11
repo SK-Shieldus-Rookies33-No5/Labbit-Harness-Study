@@ -44,7 +44,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext, suppress
 from dataclasses import replace
@@ -383,6 +383,96 @@ class _PlannerEventAdapter:
         self._emit(kind, round_index=self._round_index, **data)
 
 
+# Public engine event redaction (`public_event_data`). Short run credentials (UI passwords,
+# PINs) are masked in free text at every depth, but never inside structured identifiers and
+# enums, where a 4-character PIN such as "comp" or "pass" would rewrite "complete" or
+# "passed" and break the log/report enum contract.
+_EVENT_FREE_TEXT_KEYS = frozenset({
+    "summary", "text", "detail", "details", "error", "errors", "reason", "reasons",
+    "objective", "scope", "intent", "target", "content", "arguments", "signals", "message",
+    "messages", "rationale", "explanation", "description", "rejection_reason", "hint",
+    "note", "notes", "title", "output",
+})
+# Values of these keys are identifiers or enums at any depth: masked only by the run's long
+# (>= _MIN_STRUCTURED_SECRET_CHARS) secrets, never by a short one.
+_EVENT_STRUCTURED_KEYS = frozenset({
+    "status", "action", "stop_reason", "verdict", "event", "kind", "phase", "state",
+    "intent_id", "intent_ids", "worker_run_id", "run_id", "call_id", "id", "ids", "kept_ids",
+    "dropped_ids", "clamped_ids", "vulnerability_id", "code", "codes", "outcome",
+    "proposed_outcome", "objective_outcome", "disposition", "name", "tool", "profile_id",
+    "check", "severity", "auth_mode", "lost_reason", "finish_reason", "type", "decision",
+})
+# Events whose top-level `reason` is a host-assigned code (`budget`, `input_unavailable`,
+# ...), not model text.
+_EVENT_ENUM_REASON = frozenset({EngineEventType.INTENT_SKIPPED.value})
+_MIN_STRUCTURED_SECRET_CHARS = 8
+
+
+def mask_public_event_secrets(
+    name: str,
+    payload: Mapping[str, Any],
+    text_secrets: Sequence[str],
+    capture_secrets: Sequence[str],
+) -> dict[str, Any]:
+    """Mask run secrets in one public event payload without corrupting its structure.
+
+    Every string under a free-text key (`_EVENT_FREE_TEXT_KEYS`), at any nesting depth and
+    including a nested planner rejection's `reason`/`message`, is masked with
+    `text_secrets`, which holds short credentials too. A free-text subtree is text all the
+    way down. Outside free text, structured keys (`_EVENT_STRUCTURED_KEYS`) keep their
+    values unless a long secret occurs there, and other strings take the mode of the nearest
+    enclosing key: the payload's top level is structured, a worker event's `data` is text.
+    `stop_reason` is model text on a planner decision and `reason` is a code on a skip.
+    """
+    long_secrets = tuple(
+        secret for secret in capture_secrets if len(secret) >= _MIN_STRUCTURED_SECRET_CHARS
+    )
+    top_text_keys = set(_EVENT_FREE_TEXT_KEYS)
+    top_structured_keys = set(_EVENT_STRUCTURED_KEYS)
+    if name == EngineEventType.PLANNER_DECISION:
+        top_structured_keys.discard("stop_reason")
+        top_text_keys.add("stop_reason")  # model text here, an enum on the finish event
+    if name in _EVENT_ENUM_REASON:
+        top_text_keys.discard("reason")
+
+    def walk(value: Any, text: bool, forced: bool) -> Any:
+        if isinstance(value, Mapping):
+            return {key: walk_key(str(key), item, text, forced) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [walk(item, text, forced) for item in value]
+        if isinstance(value, str):
+            return mask_known_secrets(value, text_secrets if text else long_secrets)
+        return value
+
+    def walk_key(
+        key: str, item: Any, text: bool, forced: bool,
+        text_keys: frozenset[str] | set[str] = _EVENT_FREE_TEXT_KEYS,
+        structured_keys: frozenset[str] | set[str] = _EVENT_STRUCTURED_KEYS,
+    ) -> Any:
+        if forced or key in text_keys:
+            return walk(item, True, True)  # free text all the way down
+        if key in structured_keys:
+            return walk(item, False, False)
+        return walk(item, text, False)
+
+    out: dict[str, Any] = {}
+    for key, value in payload.items():
+        if key == "worker_event" and isinstance(value, Mapping):
+            # Envelope fields are structured; the worker's `data` defaults to text, with its
+            # structured keys (status, verdict, ...) still preserved.
+            out[key] = {
+                str(inner): walk(item, inner == "data", False)
+                if str(inner) not in _EVENT_STRUCTURED_KEYS else walk(item, False, False)
+                for inner, item in value.items()
+            }
+        else:
+            out[key] = walk_key(
+                key, value, False, False,
+                text_keys=top_text_keys, structured_keys=top_structured_keys,
+            )
+    return out
+
+
 def _intent_budget(item: IntentTask) -> dict[str, Any]:
     return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
 
@@ -639,26 +729,12 @@ class ExplorationEngine:
             if self._event_secrets is None:
                 return redact_event_data(mask_known_secrets(payload, capture_secrets))
 
-            # Short PINs can also occur in protocol enums and settlement references.
-            # Apply run credentials to public text before truncation or persistence.
-            text_keys = {
-                "summary", "text", "detail", "error", "reason", "objective", "scope",
-                "intent", "target", "content", "arguments", "signals",
-            }
-            if name == EngineEventType.PLANNER_DECISION:
-                text_keys.add("stop_reason")  # model text here, an enum on the finish event
             text_secrets = sorted(
                 set(self._event_secrets()).union(capture_secrets), key=len, reverse=True
             )
-            worker_event = payload.get("worker_event")
-            if isinstance(worker_event, dict) and "data" in worker_event:
-                worker_event["data"] = mask_known_secrets(worker_event["data"], text_secrets)
-            return redact_event_data({
-                key: mask_known_secrets(
-                    value, text_secrets if key in text_keys else capture_secrets
-                )
-                for key, value in payload.items()
-            })
+            return redact_event_data(
+                mask_public_event_secrets(name, payload, text_secrets, capture_secrets)
+            )
 
         def emit(
             event: EngineEventType | str,
