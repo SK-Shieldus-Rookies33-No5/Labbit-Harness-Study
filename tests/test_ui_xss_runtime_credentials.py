@@ -373,6 +373,7 @@ _JOB_SECRET = "job-bearer-password-canary"
 
 def _run_env_login_job(
     tmp_path: Path, monkeypatch, *, with_bearer: bool, allow_originless: bool,
+    echoed_password: str = _ENV_SECRETS["TEST2"], bearer_password: str = _JOB_SECRET,
 ) -> dict:
     """Start one UI job on the production config path and run it to a terminal state."""
     env = _operator_env(tmp_path / "providers" / "fixture.json")
@@ -388,7 +389,7 @@ def _run_env_login_job(
 
     def scripted_harness(config, *, model, **kwargs):  # noqa: ANN001
         assert model is None  # the production path: no model_factory
-        models.append(_scripted_complete(_ENV_SECRETS["TEST2"]))
+        models.append(_scripted_complete(echoed_password))
         return real_harness(config, model=models[-1], **kwargs)
 
     monkeypatch.setattr(ui_jobs, "Harness", scripted_harness)
@@ -408,7 +409,7 @@ def _run_env_login_job(
                 # A job-scoped bearer reference with an env credential's ID overrides it.
                 status, created, raw = _request(listing_url + "/customer", "PUT", {
                     "kind": "customer_bearer", "origin": _ORIGIN,
-                    "user_id": "job-customer", "password": _JOB_SECRET,
+                    "user_id": "job-customer", "password": bearer_password,
                 })
                 assert status == 200
                 out["raw"].append(raw)
@@ -445,13 +446,13 @@ def _planner_decision_rows(db: Path) -> list[str]:
     with closing(sqlite3.connect(db)) as conn:
         return [
             body for (body,) in conn.execute(
-                "SELECT body FROM public_events WHERE body LIKE '%\"planner_decision\"%'"
+                "SELECT body FROM public_events WHERE event = 'planner_decision'"
             )
         ]
 
 
 def _scripted_complete(leaked: str) -> ScriptedClient:
-    """A capture-supported planner that completes at once and echoes an offered password.
+    """A scripted planner that completes at once and echoes an offered password.
 
     The echo goes through the run's real redaction (the Harness registers every offered
     login password as a literal secret), so the report check below exercises redaction
@@ -460,6 +461,7 @@ def _scripted_complete(leaked: str) -> ScriptedClient:
     complete = json.dumps({
         "action": "complete", "proposed_outcome": "achieved",
         "summary": f"operator password was {leaked}", "intents": [],
+        "stop_reason": f"reason echoed {leaked}",
     })
     return ScriptedClient([
         ModelResponse(Message("assistant", text), FinishReason.STOP)
@@ -490,7 +492,7 @@ def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
         tmp_path, monkeypatch, with_bearer=with_bearer, allow_originless=allow_originless,
     )
     harness, snapshot, run_id = out["harness"], out["snapshot"], out["run_id"]
-    # The run reached a clean terminal state through the capture-supported model.
+    # The run reached a clean terminal state through the scripted model.
     assert snapshot is not None
     assert snapshot.status is RunLifecycleStatus.COMPLETED, snapshot
     assert snapshot.stop_reason == "planner_completed"
@@ -531,37 +533,35 @@ def test_ui_job_keeps_operator_env_login_credentials_in_scope_and_private(
     assert {ref.password for ref in login.values()} <= set(harness._literal_secret_raw)
     assert not any(secret in repr(harness._config) for secret in _ENV_SECRETS.values())
     assert not any(secret in caplog.text for secret in secrets)
-    # Known gap (see the xfail test below): only the planner_decision public event holds
-    # the planner's raw summary. Everything else on disk must be clean.
-    leaked_rows = [
-        row for row in _planner_decision_rows(out["db"]) if _ENV_SECRETS["TEST2"] in row
-    ]
     for path in tmp_path.rglob("*"):
         if not path.is_file():
             continue
         content = path.read_bytes()
-        if path == out["db"]:
-            for row in leaked_rows:
-                content = content.replace(row.encode(), b"")
         hits = [secret for secret in secrets if secret.encode() in content]
         assert hits == [], (path, hits)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "engine/runtime.py stores the planner_decision summary in run.sqlite3 public_events "
-        "without the run's literal-secret redaction (the /runs/<id>/events API check lives "
-        "in the passing test above)"
-    ),
-)
 def test_planner_decision_event_redacts_offered_login_password(
     tmp_path: Path, monkeypatch,
 ) -> None:
     out = _run_env_login_job(tmp_path, monkeypatch, with_bearer=False, allow_originless=False)
     assert out["snapshot"].status is RunLifecycleStatus.COMPLETED
-    assert _planner_decision_rows(out["db"])  # the row exists; only its content is the gap
-    assert not any(_ENV_SECRETS["TEST2"] in row for row in _planner_decision_rows(out["db"]))
+    (row,) = _planner_decision_rows(out["db"])
+    payload = json.loads(row)["data"]
+    assert payload["summary"] == "operator password was [masked]"
+    assert payload["stop_reason"] == "reason echoed [masked]"
+
+
+def test_public_event_masks_short_ui_password_and_preserves_planner_action(tmp_path, monkeypatch):
+    # The password overlaps a protocol enum. The free-form echo must still be masked.
+    out = _run_env_login_job(tmp_path, monkeypatch, with_bearer=True, allow_originless=False,
+                             echoed_password="comp", bearer_password="comp")
+    assert out["snapshot"].status is RunLifecycleStatus.COMPLETED
+    (row,) = _planner_decision_rows(out["db"])
+    payload = json.loads(row)["data"]
+    assert payload["action"] == "complete"
+    assert payload["summary"] == "operator password was [masked]"
+    assert payload["stop_reason"] == "reason echoed [masked]"
 
 
 def test_job_login_credentials_scope_and_job_precedence() -> None:

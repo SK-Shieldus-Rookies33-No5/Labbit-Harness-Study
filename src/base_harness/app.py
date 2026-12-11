@@ -1491,6 +1491,15 @@ class Harness:
         with self._literal_secret_lock:
             return self._literal_secret_cache
 
+    def _event_secrets(self) -> tuple[str, ...]:
+        # Even short UI passwords and PINs must be masked in public event text.
+        with self._literal_secret_lock:
+            values = set(self._literal_secret_cache)
+            values.update(self._literal_secret_raw)
+            if self._config.enable_labbit_e2e_login:
+                values.update(self._config.credentials.values())
+            return tuple(values)
+
     def _exchange_literal_secrets(self, values: Sequence[str] | None = None) -> tuple[str, ...]:
         if values is None:
             with self._literal_secret_lock:
@@ -3052,6 +3061,7 @@ class Harness:
                 assurance_policy=assurance_policy,
                 checklist=self._checklist_binding,
                 model_capture=capture,
+                event_secrets=self._event_secrets,
                 planner_executor=run_executor,
                 permission_gate=lambda requests, mapping=None: permission_gate(
                     requests, run_guard, permission_intents=mapping,
@@ -3709,6 +3719,7 @@ class Harness:
             planner=planner,
             worker=worker,
             model_capture=capture,
+            event_secrets=self._event_secrets,
             planner_executor=run_executor,
             permission_gate=lambda requests, mapping=None: permission_gate(
                 requests, run_guard, proxy_guard, permission_intents=mapping,
@@ -3935,6 +3946,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         document_reader: Callable[[str, str], str] | None = None,
         permission_approval_mode: str = "interactive",
         model_capture: ExchangeCapture | None = None,
+        event_secrets: Callable[[], tuple[str, ...]],
         contract_runner: ContractRunner | None = None,
         assurance_policy: AssurancePolicy,
         checklist: Mapping[str, Any] | None = None,
@@ -3956,6 +3968,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             document_reader=document_reader,
             permission_approval_mode=permission_approval_mode,
             model_capture=model_capture,
+            event_secrets=event_secrets,
             contract_runner=contract_runner,
             assurance_policy=assurance_policy,
             checklist=checklist,

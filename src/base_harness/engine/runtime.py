@@ -416,6 +416,7 @@ class ExplorationEngine:
         monotonic: Clock = time.monotonic,
         capability_digest: str | None = None,
         model_capture: RunModelAudit | None = None,
+        event_secrets: Callable[[], tuple[str, ...]] | None = None,
         contract_runner: ContractRunner | None = None,
         assurance_policy: AssurancePolicy | None = None,
         checklist: Mapping[str, Any] | None = None,
@@ -447,6 +448,7 @@ class ExplorationEngine:
         self._monotonic = monotonic
         self._capability_digest = capability_digest
         self._model_capture = model_capture
+        self._event_secrets = event_secrets
         self._planner = planner
         self._worker = worker
         self._planner_executor = planner_executor
@@ -628,6 +630,36 @@ class ExplorationEngine:
         seq_counter = 0
         settled = Event()  # set once ENGINE_RUN_FINISHED was emitted; later emits are dropped
 
+        def capture_keys() -> tuple[str, ...]:
+            return tuple(self._model_capture.keys) if self._model_capture is not None else ()
+
+        def public_event_data(name: str, data: dict[str, Any]) -> dict[str, Any]:
+            payload = to_jsonable(data)
+            capture_secrets = capture_keys()
+            if self._event_secrets is None:
+                return redact_event_data(mask_known_secrets(payload, capture_secrets))
+
+            # Short PINs can also occur in protocol enums and settlement references.
+            # Apply run credentials to public text before truncation or persistence.
+            text_keys = {
+                "summary", "text", "detail", "error", "reason", "objective", "scope",
+                "intent", "target", "content", "arguments", "signals",
+            }
+            if name == EngineEventType.PLANNER_DECISION:
+                text_keys.add("stop_reason")  # model text here, an enum on the finish event
+            text_secrets = sorted(
+                set(self._event_secrets()).union(capture_secrets), key=len, reverse=True
+            )
+            worker_event = payload.get("worker_event")
+            if isinstance(worker_event, dict) and "data" in worker_event:
+                worker_event["data"] = mask_known_secrets(worker_event["data"], text_secrets)
+            return redact_event_data({
+                key: mask_known_secrets(
+                    value, text_secrets if key in text_keys else capture_secrets
+                )
+                for key, value in payload.items()
+            })
+
         def emit(
             event: EngineEventType | str,
             *,
@@ -659,10 +691,7 @@ class ExplorationEngine:
                     round_index=round_index,
                     intent_id=intent_id,
                     worker_run_id=worker_run_id,
-                    data=redact_event_data(
-                        mask_known_secrets(to_jsonable(data), self._model_capture.keys)
-                        if self._model_capture is not None else to_jsonable(data)
-                    ),
+                    data=public_event_data(name, data),
                 )
                 if on_event is not None:
                     on_event(record)
@@ -682,9 +711,6 @@ class ExplorationEngine:
         lineage_round_input: Any = None
         lineage_handoff: Any = None
         rejected_only_decisions = 0
-
-        def capture_keys() -> tuple[str, ...]:
-            return tuple(self._model_capture.keys) if self._model_capture is not None else ()
 
         def notify_state() -> None:
             if on_state is not None:
