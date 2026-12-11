@@ -45,6 +45,7 @@ from base_harness.types import (
 )
 
 MASK = "[masked]"
+LITERAL_SECRET_MIN_LENGTH = 8
 # The inside of a double-quoted JSON string: runs of ordinary characters and backslash escapes.
 # Both repeats are possessive. The two alternatives cannot start on the same character, so no
 # other split of the text exists to go back to and the pattern reads exactly what the plain
@@ -452,7 +453,7 @@ def harvest_record_secrets(
 
 
 def expand_literal_secrets(
-    values: Iterable[str], *, min_length: int = 8
+    values: Iterable[str], *, min_length: int = LITERAL_SECRET_MIN_LENGTH
 ) -> tuple[str, ...]:
     """Return raw, percent, HTML, base64, and JSON-escaped variants of configured secrets."""
     found: set[str] = set()
