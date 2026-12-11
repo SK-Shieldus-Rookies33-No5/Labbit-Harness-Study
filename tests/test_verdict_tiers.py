@@ -135,6 +135,7 @@ from base_harness.verdict_tiers import (
     VERIFIER_TOOLS,
     WITNESS_NOT_ADMISSIBLE,
     _binding_digest,
+    _origin,
     accepted_evidence_ids,
     assess_finding,
     bind_public_assurance,
@@ -1619,6 +1620,85 @@ def test_settlement_rejects_malformed_api_spa_urls_without_raising(tmp_path: Pat
     # Paired: the well-formed artifact is a proof.
     assert verified_xss_rows(SPA_RUN, {"i1": artifact}, snapshots) == [(WORKER, "v1")]
     bad, bad_snapshots = malform(artifact, snapshots)
+    assert verified_xss_rows(SPA_RUN, {"i1": bad}, bad_snapshots) == []
+    assert _spa_settle_in(tmp_path / "bad", bad, bad_snapshots)["objective_outcome"] == (
+        "incomplete")
+
+
+# Astra 6.2 review of 6878f44: urlsplit keeps a space or an invisible format character inside
+# the host and silently drops tabs and newlines, so a claim and its GETs that all name the
+# same malformed host resolved to one "origin" and settled as a proof.
+
+@pytest.mark.parametrize("url", [
+    "https://bad host/api",
+    "https://bad\thost/api",  # urlsplit would read badhost
+    "https://bad\nhost/api",
+    "https://bank.example\r/api",
+    " https://bank.example/api",  # urlsplit would strip the leading space
+    "https://bad\u00a0host/api",  # no-break space
+    "https://bank\u200b.example/api",  # zero-width space (a format character)
+    "https://bank.example\x00/api",
+    "https://bank.example\x7f/api",
+    "https://user name@bank.example/api",
+    "https://bad<host>/api",
+    "https://bank.example:8 443/api",
+], ids=repr)
+def test_origin_rejects_whitespace_and_controls_in_the_authority(url) -> None:
+    assert _origin(url) is None
+
+
+@pytest.mark.parametrize("url, origin", [
+    ("https://Bank.Example/api", "https://bank.example"),
+    ("https://bank.example:443/api", "https://bank.example"),
+    ("http://bank.example:8080", "http://bank.example:8080"),
+    ("https://[::1]:8443/api", "https://::1:8443"),
+    ("https://bank.example/#/support/notices", "https://bank.example"),
+    # Outside the authority a space is not part of the origin.
+    ("https://bank.example/api?keyword=a b", "https://bank.example"),
+])
+def test_origin_accepts_well_formed_authorities(url, origin) -> None:
+    # Paired: an implementation that rejects every URL fails here.
+    assert _origin(url) == origin
+
+
+def _swap_host(url: str, host: str) -> str:
+    assert url.startswith(SPA_ORIGIN)
+    return "https://" + host + url[len(SPA_ORIGIN):]
+
+
+def _rehosted(artifact, snapshots, host):
+    """The claim, both captured GETs and every snapshot consistently name another host."""
+    (finding,) = artifact.result.findings
+    moved = replace(finding, target=_swap_host(finding.target, host))
+    (candidate,) = artifact.result.assessments
+    result = replace(artifact.result, findings=(moved,),
+                     assessments=(replace(candidate, claim_digest=claim_digest(moved)),))
+    records = json.loads(json.dumps(artifact.masked_transactions))
+    for record in records.values():
+        record["request"]["url"] = _swap_host(record["request"]["url"], host)
+
+    def rehost(snap):
+        record = json.loads(json.dumps(snap.masked_transaction))
+        if isinstance(record.get("request"), dict):
+            record["request"]["url"] = _swap_host(record["request"]["url"], host)
+        return replace(snap, finding_target=moved.target, masked_transaction=record)
+
+    return (replace(artifact, result=result, masked_transactions=records),
+            [rehost(snap) for snap in snapshots])
+
+
+@pytest.mark.parametrize("host", ["bad host", "bad\thost", "bank\u200b.example"],
+                         ids=["space", "tab", "zero-width"])
+def test_settlement_rejects_an_api_spa_proof_on_a_malformed_host(tmp_path: Path, host):
+    _result, artifact = _spa_chain()
+    _rows, snapshots = _spa_snapshots(artifact)
+    # Paired: the same rewrite to a well-formed host is still a proof, so only the host
+    # syntax decides the case below.
+    good, good_snapshots = _rehosted(artifact, snapshots, "bank2.example")
+    assert verified_xss_rows(SPA_RUN, {"i1": good}, good_snapshots) == [(WORKER, "v1")]
+    assert _spa_settle_in(tmp_path / "good", good, good_snapshots)["objective_outcome"] == (
+        "achieved")
+    bad, bad_snapshots = _rehosted(artifact, snapshots, host)
     assert verified_xss_rows(SPA_RUN, {"i1": bad}, bad_snapshots) == []
     assert _spa_settle_in(tmp_path / "bad", bad, bad_snapshots)["objective_outcome"] == (
         "incomplete")

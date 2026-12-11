@@ -496,17 +496,43 @@ def _quote_found(quote: str, value: Any) -> bool:
     return quote.strip() == json.dumps(value, ensure_ascii=False)
 
 
+_URL_AUTHORITY = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
+_HOST_LABELS = re.compile(r"[\w.-]+")
+
+
+def _malformed_text(text: str) -> bool:
+    """Whitespace (Unicode included) or a control, format or unassigned code point."""
+    return any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text)
+
+
 def _origin(url: Any) -> str | None:
+    """The scheme://host[:port] origin of an absolute HTTP(S) URL, or None if it has none.
+
+    The scheme and authority are checked as written before urlsplit sees them: urlsplit
+    silently drops tabs and newlines and strips leading whitespace, and it keeps a space or
+    an invisible format character inside the host. Either way a malformed host could resolve
+    to the same origin as the claim, so it has none. The path, query and fragment are not
+    part of the origin and are not checked here."""
+    if not isinstance(url, str):
+        return None
+    authority = _URL_AUTHORITY.match(url)
+    if authority is None or _malformed_text(authority.group()):
+        return None
     try:
-        parts = urlsplit(url) if isinstance(url, str) else None
-        port = parts.port if parts is not None else None
+        parts = urlsplit(url)
+        port = parts.port
     except ValueError:
         return None
-    if parts is None or parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+    host = parts.hostname
+    if parts.scheme.lower() not in {"http", "https"} or not host:
+        return None
+    # A bracketed IPv6 literal was validated by urlsplit; any other host is dot-separated
+    # name characters (IDN letters included), never punctuation such as < or ".
+    if ":" not in host and _HOST_LABELS.fullmatch(host) is None:
         return None
     scheme = parts.scheme.lower()
     default = 443 if scheme == "https" else 80
-    host = parts.hostname.lower()
+    host = host.lower()
     return f"{scheme}://{host}" + (f":{port}" if port not in (None, default) else "")
 
 
