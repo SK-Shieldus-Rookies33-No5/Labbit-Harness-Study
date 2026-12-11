@@ -19,6 +19,11 @@ from base_harness.redaction import is_sensitive_name
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
 
+from ..common.multipart_form import (
+    multipart_boundary,
+    parse_multipart,
+    replace_text_field,
+)
 from .filter_profile import make_calibration, profile_filter_response
 from .payload_portfolio import MAX_EXPANDED_PROBES, candidate_templates
 from .xss_context import xss_reflection_context_tool
@@ -36,6 +41,14 @@ _POST_MEDIA_TYPES = {
     "form_body": "application/x-www-form-urlencoded",
     "json_body": "application/json",
 }
+# A stored write may also be a multipart form (title/body plus an optional attachment).
+# Reflected POST probes stay form/JSON only: their browser replay has no multipart contract.
+_MULTIPART_LOCATION = "multipart_body"
+# What the schema admits for stored_write_content_type; the handler reads it strictly.
+_MULTIPART_CONTENT_TYPE_PATTERN = (
+    "^multipart/form-data; ?boundary=(\"[0-9A-Za-z'()+_,./:=?-]{1,70}\""
+    "|[0-9A-Za-z'()+_,./:=?-]{1,70})$"
+)
 
 
 def _target(url: str) -> str | None:
@@ -142,8 +155,46 @@ def _replace_body_value(
     return body.replace(original_token, json.dumps(payload, ensure_ascii=False), 1)
 
 
-def _sensitive_body_field(body: str, location: str) -> bool:
+def _multipart_marker_field(
+    body: Any, content_type: Any, parameter: str, marker: str,
+) -> str:
+    """Why a multipart stored write template cannot be planned, or "" when it can.
+
+    "invalid": no valid boundary, or the body is not a complete, strictly framed form
+    (a missing closing delimiter means it was cut short). "file_part": the named part is
+    a file upload. "mismatch": the marker is not the whole value of exactly one text field
+    named `parameter`, or it also occurs elsewhere (another field, a file, a filename or
+    a header)."""
+    boundary = multipart_boundary(content_type)
+    parts = (
+        parse_multipart(body, boundary)
+        if boundary is not None and isinstance(body, str) and len(body) <= _POST_BODY_LIMIT
+        else None
+    )
+    if parts is None or not isinstance(body, str):
+        return "invalid"
+    named = [part for part in parts if part.name == parameter]
+    if len(named) == 1 and not named[0].is_text_field:
+        return "file_part"
+    if (
+        is_sensitive_name(parameter)
+        or body.count(marker) != 1
+        or replace_text_field(body, content_type, parameter, marker, marker) is None
+    ):
+        return "mismatch"
+    return ""
+
+
+def _sensitive_body_field(body: str, location: str, content_type: str = "") -> bool:
     """Stored write plans cannot display caller-provided credential fields."""
+    if location == _MULTIPART_LOCATION:
+        boundary = multipart_boundary(content_type)
+        parts = parse_multipart(body, boundary) if boundary is not None else None
+        return parts is None or any(
+            is_sensitive_name(part.name)
+            or (part.filename is not None and is_sensitive_name(part.filename))
+            for part in parts
+        )
     if location == "form_body":
         return any(is_sensitive_name(name) for name, _ in parse_qsl(
             body, keep_blank_values=True
@@ -721,7 +772,30 @@ def xss_probe_plan_tool(
             write_location = arguments.get("input_location", "form_body")
             write_media_type = arguments.get("stored_write_content_type")
             write_body = arguments.get("stored_write_body")
-            if (
+            if write_location == _MULTIPART_LOCATION:
+                problem = (
+                    "mismatch" if marker in write_url
+                    else _multipart_marker_field(
+                        write_body, write_media_type, parameter, marker
+                    )
+                )
+                if problem == "invalid":
+                    return review(
+                        "XSS_STORED_MULTIPART_INVALID",
+                        "boundary가 하나 있는 정확한 multipart/form-data Content-Type과 "
+                        "닫는 구분자까지 잘리지 않은 엄격한 multipart 본문",
+                    )
+                if problem == "file_part":
+                    return review(
+                        "XSS_STORED_MULTIPART_FILE_PART_UNSUPPORTED",
+                        "파일 업로드 파트가 아닌 multipart 텍스트 필드의 마커",
+                    )
+                if problem:
+                    return review(
+                        "XSS_MARKER_INPUT_MISMATCH",
+                        "쓰기 POST multipart 본문의 단일 텍스트 필드 값 전체에만 있는 고유 마커",
+                    )
+            elif (
                 write_location not in _POST_MEDIA_TYPES
                 or write_media_type != _POST_MEDIA_TYPES[write_location]
                 or not isinstance(write_body, str)
@@ -734,7 +808,7 @@ def xss_probe_plan_tool(
                     "XSS_MARKER_INPUT_MISMATCH",
                     "쓰기 POST 본문의 단일 form/JSON 필드와 정확한 Content-Type",
                 )
-            if _sensitive_body_field(write_body, write_location):
+            if _sensitive_body_field(write_body, write_location, write_media_type):
                 return review(
                     "XSS_STORED_BODY_SECRET_UNSAFE",
                     "민감 보조 필드를 노출하지 않는 저장형 POST 쓰기 템플릿",
@@ -769,8 +843,10 @@ def xss_probe_plan_tool(
             write_tool = "xss_stored_get_write"
         else:
             assert write_body is not None and write_media_type is not None
-            exact_write_body = _replace_body_value(
-                write_body, write_location, parameter, marker, value
+            exact_write_body = (
+                replace_text_field(write_body, write_media_type, parameter, marker, value)
+                if write_location == _MULTIPART_LOCATION
+                else _replace_body_value(write_body, write_location, parameter, marker, value)
             )
             assert exact_write_body is not None
             write_arguments = {
@@ -1509,7 +1585,9 @@ def xss_probe_plan_tool(
             "accepts max_probes 1..3; "
             f"expanded accepts 1..{MAX_EXPANDED_PROBES}. Expanded plans reference the source "
             "record URL for exact marked-value replacement rather than repeating long GET URLs. "
-            "Stored GET/POST planning additionally requires an operator-declared write target, "
+            "Stored GET/POST planning (POST: form, JSON or multipart_body with the exact "
+            "multipart/form-data; boundary=... Content-Type; only a text field, never a file "
+            "part) additionally requires an operator-declared write target, "
             "baseline read, separate write approval, post-write GET and restoration. POST body "
             "without a proven DOM sink is not treated as DOM XSS."
         ),
@@ -1519,7 +1597,9 @@ def xss_probe_plan_tool(
                 "mode": {"type": "string", "enum": ["reflected", "dom", "stored"]},
                 "input_location": {
                     "type": "string",
-                    "enum": ["query", "fragment_query", "form_body", "json_body"],
+                    "enum": [
+                        "query", "fragment_query", "form_body", "json_body", _MULTIPART_LOCATION,
+                    ],
                 },
                 "marker_call_id": {"type": "string", "minLength": 1},
                 "marker": {"type": "string", "pattern": "^[A-Za-z0-9_-]{8,80}$"},
@@ -1531,7 +1611,11 @@ def xss_probe_plan_tool(
                 "stored_write_body": {"type": "string", "maxLength": _POST_BODY_LIMIT},
                 "stored_write_content_type": {
                     "type": "string",
-                    "enum": list(_POST_MEDIA_TYPES.values()),
+                    "maxLength": 200,
+                    "anyOf": [
+                        {"enum": list(_POST_MEDIA_TYPES.values())},
+                        {"pattern": _MULTIPART_CONTENT_TYPE_PATTERN},
+                    ],
                 },
                 "max_probes": {"type": "integer", "minimum": 1, "maximum": MAX_EXPANDED_PROBES},
                 "payload_portfolio": {"type": "string", "enum": ["core", "expanded"]},

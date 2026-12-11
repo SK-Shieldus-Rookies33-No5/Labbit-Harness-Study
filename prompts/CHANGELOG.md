@@ -1,11 +1,21 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-11 13:26 KST (UTC+09:00)
+수정 일시: 2026-12-11 23:35 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-11 (Iter41, BUG-18) 저장형 XSS의 `multipart/form-data` 쓰기
+
+근거: Orca 작업 `task_e675574ee40f`, 실행 `14f39847`·`2837db70`. `POST /api/inquiries` 같은 저장형 쓰기가 multipart(제목·본문·선택 첨부)여서 `xss_probe_plan`이 계획을 거부했고 `runs/xss-fires.sqlite3`에 프로브·발화가 0건이었다. 스크립트 시험(`tests/test_xss_stored_multipart.py`, `tests/test_xss_stored_flow.py`)으로만 확인했고, 실제 제공자 모델이 새 위치 값을 고르는지와 실제 대상에서의 재생은 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `xss_probe_plan` 설명·스키마(코드) | `input_location`에 `multipart_body`, `stored_write_content_type`에 `multipart/form-data; boundary=...` 형식 허용. 설명에 "텍스트 필드만, 파일 파트는 아님" 추가 | 저장형 POST 계획에만 적용하며 반사형 POST 위치는 그대로다 |
+| `xss_verify_stored_flow` 설명·`location` 열거(코드) | `multipart_body` 추가와 "기록된 파트·boundary를 그대로 다시 보낸다" 문장 | 기록된 multipart 쓰기를 한 필드만 바꿔 재생한다 |
+| `skills/xss-prove/SKILL.md` 저장형 절차 | 위 두 도구의 multipart 인자와 거부 조건(파일 파트 대상, 바이너리 첨부) 안내 | 워커가 multipart 쓰기를 form/JSON으로 잘못 표기하지 않게 한다 |
 
 ## 2026-12-11 (Iter40, BUG-15) 인증 거부 사유 전달과 파일 다운로드 워커의 계정 문맥 재사용
 
