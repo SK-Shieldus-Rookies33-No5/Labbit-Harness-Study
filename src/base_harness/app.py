@@ -4186,6 +4186,9 @@ def _xss_http_get_scope_check(
 
     With xss_scope_mode=origin the check also accepts any fragment-free URL on the single
     target origin that browser_policy (the scoped policy confined to that origin) allows.
+    In both modes a URL with a fragment passes only on a configured target path with no
+    network query; the fragment may carry its own hash-route query (#/faq?q=...), which the
+    browser keeps client-side, so a DOM fragment_query probe does not change the GET sent.
     Other origins, userinfo, control characters and ambiguous paths (dot, empty, encoded-dot
     or encoded-separator segments) stay refused, and the reviewed customer-URL exception
     does not apply: nothing outside the one origin passes this check in origin mode.
@@ -4261,7 +4264,9 @@ def _xss_http_get_scope_check(
                 or parts.username is not None or parts.password is not None
                 or any(ord(char) <= 32 or ord(char) == 127 for char in url)
                 or "*" in url or "\\" in url
-                or ("?" in url and not parts.query)
+                # Refuse a bare network "?" (empty query). A "?" inside the fragment is a
+                # client-side hash-route query (#/faq?q=...) that never reaches the server.
+                or ("?" in url.partition("#")[0] and not parts.query)
             ):
                 return False
         except ValueError:
