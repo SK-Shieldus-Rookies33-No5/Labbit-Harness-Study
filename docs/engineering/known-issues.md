@@ -15,6 +15,9 @@
 | **BUG-03** | 관측성 / **Medium** | `b54e577` 이후에도 라이브 실행(`19751271`)에서 Claude CLI(`Mythos 5.2`, `Opus 5.5`)의 `normalized_response.reasoning` 필드가 빈 문자열(`0/35`, `0/9`)로 남음 (Basalt Qwen4는 `46/51` 정상 캡처) | `src/base_harness/model/claude_cli.py` | Open — `claude_cli` `stream-json` 실제 출력 이벤트 포맷과 thinking 블록 파서 일치 여부 점검 |
 | **BUG-04** | 테스트 / **Low** | 기존 사전 실패 테스트(Pre-existing) 8건이 `main`에서 상시 실패 | `tests/test_ui_job_edit_guards.py` (6건), `tests/test_ui_pdf_analysis.py` (1건), `tests/test_ui_provider_config.py` (1건) | Open — 프리셋/MIME 경계 변경에 맞춰 테스트 픽스처 정리 |
 | **BUG-05** | 보안·정책 / **Low** | `HarnessConfig.credentials` PIN 맵이 호스트 스코프 필터 없이 `default_tools`로 전달됨; `objective` 보간기에서 자격증명 변수 보호 강화 필요 (Opus 5.5 / Astra 6.2 지적) | `src/base_harness/ui_jobs.py` | Open — PIN 맵 스코프 필터링 및 `objective` 보간기 격리 검토 |
+| **BUG-06** | 보안 / **Medium** | 4자 이하 짧은 작업 비밀번호가 `run.sqlite3` `public_reports` 및 발행 JSON/Markdown 보고서의 `planner_terminal`에 그대로 에코될 수 있음 (BUG-01 작업 중 Astra 6.2·Opus 5.5 교차 발견) | `src/base_harness/reports/` · `public_reports` | Open — 발행 보고서·`public_reports` 저장 경계에도 run credential redactor 적용 |
+| **BUG-07** | 플래너·예산 / **Medium** | `sqli_proof` 등 전문 검증 워커에 플래너가 8회 같은 작은 툴콜 예산을 배정하면 `prior_intent_refs` 조회만으로 예산이 소진돼 기준선 GET·`sqlmap`을 못 쏘고 `WORKER_BUDGET_EXHAUSTED_BEFORE_BASELINE` `REVIEW`로 종료됨 (`r9_sqli_consult_appno_v2` 실측) | `budgets.min_intent_tool_calls` · 플래너 가이던스 | Open — 전문 검증 프로필(`sqli_proof`, `bola_idor`, `xss_proof` 등) 최소 툴콜 하한을 16~20 이상으로 상향 |
+| **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
 
 ---
 
