@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -249,8 +250,6 @@ _XSS_ARTIFACT_RE = re.compile(
     rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})/artifact/(dom|cookies|screenshot)$"
 )
 _MAX_XSS_ARTIFACT_RESPONSE = 16 * 1024 * 1024
-
-_RUNTIME_ENV_PLACEHOLDER = re.compile(r"\{\{ENV:([A-Z][A-Z0-9_]*)\}\}")
 
 
 class UiJobApiError(HarnessError):
@@ -2420,23 +2419,17 @@ class _StartStore:
 
 
 def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
+    """UI objectives can use the public target URL. Environment references stay literal."""
     base_url = cfg.target.base_url.rstrip("/")
+    return selected_objective(cfg.objective.replace("{base_url}", base_url), cfg.scan_profiles)
 
-    def replace_env(match: re.Match[str]) -> str:
-        name = match.group(1)
-        val = read_experiment_env(name)
-        if not val:
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST,
-                "missing_objective_env",
-                f"objective environment variable {name} is missing",
-            )
-        return val
 
-    objective = _RUNTIME_ENV_PLACEHOLDER.sub(
-        replace_env, cfg.objective.replace("{base_url}", base_url)
-    )
-    return selected_objective(objective, cfg.scan_profiles)
+def _credential_in_job_scope(
+    origin: str | None, policy: PolicyConfig, *, allow_originless: bool,
+) -> bool:
+    if origin is None:
+        return allow_originless
+    return policy.url_scope_error("origin", origin + "/") is None
 
 
 def _job_login_credentials(
@@ -2459,11 +2452,7 @@ def _job_login_credentials(
     in_scope = {
         credential_id: ref
         for credential_id, ref in operator_credentials.items()
-        if (ref.origin is None and allow_originless)
-        or (
-            ref.origin is not None
-            and policy.url_scope_error("origin", str(ref.origin) + "/") is None
-        )
+        if _credential_in_job_scope(ref.origin, policy, allow_originless=allow_originless)
     }
     return {**in_scope, **job_credentials}
 
@@ -3497,13 +3486,25 @@ class UiJobService:
                     "xss_browser_unavailable",
                     "XSS browser observation is disabled on this UI jobs server",
                 )
+            policy = PolicyConfig(
+                allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
+            )
+            credential_origins = {
+                cred_id: origin
+                for cred_id, origin in base_config.credential_origins.items()
+                if _credential_in_job_scope(
+                    origin, policy, allow_originless=self._allow_originless_env_credentials
+                )
+            }
             harness_config = dataclasses.replace(
                 base_config,
                 loop=cfg.loop,
                 tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
-                policy=PolicyConfig(
-                    allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
-                ),
+                policy=policy,
+                credentials=MappingProxyType({
+                    cred_id: base_config.credentials[cred_id] for cred_id in credential_origins
+                }),
+                credential_origins=credential_origins,
                 xss_login_credentials=xss_credentials,
                 # Keep the operator's in-scope env login references (browser_login's
                 # credential_id); replacing them with the job's bearer references dropped them.
@@ -5444,7 +5445,7 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-env-login-credentials",
         action="store_true",
         help=(
-            "Also offer HARNESS_CREDENTIAL_<ID> login references without _ORIGIN to every "
+            "Also offer HARNESS_CREDENTIAL_<ID> PINs and login references without _ORIGIN to every "
             "job's hosts (also HARNESS_UI_ALLOW_ENV_LOGIN_CREDENTIALS=1). Off by default: "
             "only references whose _ORIGIN is inside the job scope are offered."
         ),

@@ -529,6 +529,11 @@ class HarnessConfig:
     file_download_profile: object | None = None
     capture_model_exchanges: bool = True
     credentials: Mapping[str, str] = field(default_factory=dict, repr=False, compare=False)
+    # Raw credentials, including short PINs, can have an origin without a login reference.
+    # None denotes an unbound credential. An invalid declaration has no entry.
+    credential_origins: Mapping[str, str | None] = field(
+        default_factory=dict, repr=False, compare=False, kw_only=True
+    )
     login_credentials: Mapping[str, CredentialReference] = field(
         default_factory=lambda: MappingProxyType({}), repr=False, compare=False, kw_only=True
     )
@@ -560,6 +565,9 @@ class HarnessConfig:
     )
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "credential_origins", MappingProxyType(dict(self.credential_origins))
+        )
         if not isinstance(self.login_credentials, MappingProxyType):
             object.__setattr__(
                 self, "login_credentials", MappingProxyType(dict(self.login_credentials))
@@ -726,8 +734,15 @@ class HarnessConfig:
             {cred_id: value for cred_id, (_, value) in raw_credentials.items()}
         )
         login_credentials: dict[str, CredentialReference] = {}
+        credential_origins: dict[str, str | None] = {}
         for cred_id in sorted(raw_credentials):
             raw_id, password = raw_credentials[cred_id]
+            raw_origin = env.get(f"HARNESS_CREDENTIAL_{raw_id}_ORIGIN", "").strip()
+            normalized_origin = _normalize_credential_origin(raw_origin) if raw_origin else None
+            if raw_origin and normalized_origin is None:
+                logger.warning("skipping scoped credential reference %r: invalid _ORIGIN", cred_id)
+                continue
+            credential_origins[cred_id] = normalized_origin
             user_id = env.get(f"HARNESS_CREDENTIAL_{raw_id}_USER", "").strip()
             if not user_id:
                 logger.warning("skipping login credential reference %r: missing _USER", cred_id)
@@ -738,15 +753,6 @@ class HarnessConfig:
                     cred_id,
                 )
                 continue
-            raw_origin = env.get(f"HARNESS_CREDENTIAL_{raw_id}_ORIGIN", "").strip()
-            normalized_origin: str | None = None
-            if raw_origin:
-                normalized_origin = _normalize_credential_origin(raw_origin)
-                if normalized_origin is None:
-                    logger.warning(
-                        "skipping login credential reference %r: invalid _ORIGIN", cred_id
-                    )
-                    continue
             if _WEAK_OVERMASK_PASSWORD_RE.fullmatch(password):
                 logger.warning(
                     "login credential reference %r uses a short lowercase/digit password "
@@ -796,6 +802,7 @@ class HarnessConfig:
             log_dir=Path(env.get("HARNESS_LOG_DIR", "runs")),
             capture_model_exchanges=capture == "1",
             credentials=credentials,
+            credential_origins=credential_origins,
             planner_model=planner_model,
             judge_model=judge_model,
             login_credentials=MappingProxyType(login_credentials),
