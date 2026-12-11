@@ -950,29 +950,68 @@ def intent_budget_floor(
 ) -> tuple[int, int]:
     """(steps, tool calls) floor of one tool-using intent on `profile_id`.
 
-    Every profile gets the run floor (`min_intent_steps` / `min_intent_tool_calls`) capped at
-    the loop's per-intent maxima. A specialist verification profile
-    (`SPECIALIST_VERIFICATION_PROFILES`, BUG-07) is raised to at least
-    `SPECIALIST_MIN_INTENT_STEPS` / `SPECIALIST_MIN_INTENT_TOOL_CALLS`, each capped at the loop's
-    per-intent maximum and the run's remaining budget, so a tight run or an end-of-run tail
-    intent is never floored past what remains. A run floor of 0 turns that dimension's floor
-    off for every profile. A `harness_sized` intent (bound to a BOLA candidate: the harness
-    sizes and checks that stage worker itself, e.g. the 8/8 read case, and packs up to three
-    per round) keeps the run floor only. The aggregate fit (`types.fit_intents_to_budget`)
-    still applies after this floor; values only rise here and never pass the schema maxima."""
-    steps = min(loop_limits.max_steps, constraints.min_intent_steps)
-    calls = min(loop_limits.max_tool_calls, constraints.min_intent_tool_calls)
+    Every profile gets the run floor (`min_intent_steps` / `min_intent_tool_calls`). A
+    specialist verification profile (`SPECIALIST_VERIFICATION_PROFILES`, BUG-07) is raised to
+    at least `SPECIALIST_MIN_INTENT_STEPS` / `SPECIALIST_MIN_INTENT_TOOL_CALLS`. A run floor of
+    0 turns that dimension's floor off for every profile. A `harness_sized` intent (bound to a
+    BOLA candidate: the harness sizes and checks that stage worker itself, e.g. the 8/8 read
+    case, and packs up to three per round) keeps the run floor only.
+
+    Each dimension is `min(floor, loop limit, remaining)`: the floor never passes the loop's
+    per-intent maximum nor what the run has left (a negative remainder counts as 0), so a tight
+    run or an end-of-run tail intent is never floored past the remaining capacity. This is the
+    floor of one intent alone; `raise_to_budget_floors` shares the remaining capacity between
+    the intents of one round."""
+    steps = constraints.min_intent_steps
+    calls = constraints.min_intent_tool_calls
     if profile_id in SPECIALIST_VERIFICATION_PROFILES and not harness_sized:
-        if constraints.min_intent_steps > 0:
-            steps = max(steps, min(
-                SPECIALIST_MIN_INTENT_STEPS, loop_limits.max_steps, max(0, remaining_steps),
-            ))
-        if constraints.min_intent_tool_calls > 0:
-            calls = max(calls, min(
-                SPECIALIST_MIN_INTENT_TOOL_CALLS, loop_limits.max_tool_calls,
-                max(0, remaining_tool_calls),
-            ))
-    return steps, calls
+        if steps > 0:
+            steps = max(steps, SPECIALIST_MIN_INTENT_STEPS)
+        if calls > 0:
+            calls = max(calls, SPECIALIST_MIN_INTENT_TOOL_CALLS)
+    return (
+        min(steps, loop_limits.max_steps, max(0, remaining_steps)),
+        min(calls, loop_limits.max_tool_calls, max(0, remaining_tool_calls)),
+    )
+
+
+def raise_to_budget_floors(
+    intents: Sequence[IntentTask],
+    floor_passes: Sequence[Sequence[tuple[int, int] | None]],
+    *,
+    remaining_steps: int,
+    remaining_tool_calls: int,
+) -> tuple[IntentTask, ...]:
+    """Raise the intents of one round toward their floors without oversubscribing it.
+
+    Each pass gives, per intent in decision order, a (steps, tool calls) floor or None for an
+    intent it does not raise. Values only rise, so every intent keeps its own requested budget.
+    The raises are paid only from the headroom the requested budgets leave, `remaining -
+    sum(requested)` per dimension, counting every intent of the round (tool-free and unfloored
+    ones too), and spent pass by pass, each pass in decision order. Raising therefore never
+    pushes the round's `sum(max_steps)` or `sum(max_tool_calls)` above the remaining budget
+    (BUG-07 review: two specialist intents raised to 16 calls each against 20 remaining). A
+    decision that already asks for more than remains is left as asked; the engine's aggregate
+    fit (`types.fit_intents_to_budget`) clamps it."""
+    result = list(intents)
+    steps_room = max(0, remaining_steps - sum(item.max_steps for item in result))
+    calls_room = max(0, remaining_tool_calls - sum(item.max_tool_calls for item in result))
+    for floors in floor_passes:
+        for position, floor in enumerate(floors):
+            if floor is None:
+                continue
+            item = result[position]
+            add_steps = min(steps_room, max(0, floor[0] - item.max_steps))
+            add_calls = min(calls_room, max(0, floor[1] - item.max_tool_calls))
+            if add_steps or add_calls:
+                steps_room -= add_steps
+                calls_room -= add_calls
+                result[position] = replace(
+                    item,
+                    max_steps=item.max_steps + add_steps,
+                    max_tool_calls=item.max_tool_calls + add_calls,
+                )
+    return tuple(result)
 
 
 _LOGIN_GUIDANCE_TOOLS = frozenset({"prepare_e2e_body", "browser_login", "auth_context_handoff"})
@@ -3345,25 +3384,42 @@ def validate_decision_payload(
             and profile.allowed_tools != ()
         )
 
-    # Per-intent floor (run floor; specialist verification profiles higher, BUG-07). The
-    # specialist part is capped by what the run has left, so this needs the effective budgets.
+    # Per-intent floor (run floor; specialist verification profiles higher, BUG-07), capped at
+    # the loop maxima and what the run has left, and shared across the round so the raises never
+    # oversubscribe it: every floored intent first gets the run floor, then the specialist part.
     _, floor_steps_left, floor_tools_left, _ = compute_budgets(
         spec, state, remaining_intents, remaining_steps, remaining_tool_calls,
     )
+    # A floored intent's own request is held to the loop maxima (unchanged pre-BUG-07 rule).
+    intents = tuple(
+        replace(
+            item,
+            max_steps=min(loop_limits.max_steps, item.max_steps),
+            max_tool_calls=min(loop_limits.max_tool_calls, item.max_tool_calls),
+        )
+        if floored(item)
+        else item
+        for item in intents
+    )
 
-    def raised(item: IntentTask) -> IntentTask:
-        min_steps, min_calls = intent_budget_floor(
+    def floors(item: IntentTask, *, run_floor_only: bool) -> tuple[int, int] | None:
+        if not floored(item):
+            return None
+        return intent_budget_floor(
             item.profile_id, spec.constraints, loop_limits,
             remaining_steps=floor_steps_left, remaining_tool_calls=floor_tools_left,
-            harness_sized=bool(item.bola_candidate_id),
-        )
-        return replace(
-            item,
-            max_steps=min(loop_limits.max_steps, max(item.max_steps, min_steps)),
-            max_tool_calls=min(loop_limits.max_tool_calls, max(item.max_tool_calls, min_calls)),
+            # harness_sized yields the run floor alone, which is what the first pass hands out.
+            harness_sized=run_floor_only or bool(item.bola_candidate_id),
         )
 
-    intents = tuple(raised(item) if floored(item) else item for item in intents)
+    intents = raise_to_budget_floors(
+        intents,
+        (
+            [floors(item, run_floor_only=True) for item in intents],
+            [floors(item, run_floor_only=False) for item in intents],
+        ),
+        remaining_steps=floor_steps_left, remaining_tool_calls=floor_tools_left,
+    )
     if len({item.id for item in intents}) != len(intents):
         errors.append("duplicate intent IDs in decision")
     ledger = (

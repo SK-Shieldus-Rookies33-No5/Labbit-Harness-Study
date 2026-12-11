@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-12-11 17:50 KST (UTC+09:00)
+수정 일시: 2026-12-11 17:56 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -40,7 +40,7 @@
 | `max_total_steps` | 24 | 실행 전체 모델 단계 상한 (플래너 + 워커 + 종료 평가 1단계 예약) |
 | `max_total_tool_calls` | 60 | 실행 전체 도구 호출 상한 |
 | `min_intent_steps` | 8 | 도구를 선택한 intent에 보장하려는 계획 단계 예산 하한. 플래너가 더 작은 값을 정해도 결정 검증(`planner/iterative.py`)이 이 값까지 올리되 `loop.max_steps`를 넘지 않는다. 실제 배정은 전체 잔여 예산으로 제한. 실험 설정에서 생략하면 `min(8, loop.max_steps)` |
-| `min_intent_tool_calls` | 16 | 도구를 선택한 intent에 보장하려는 계획 도구 호출 예산 하한. 플래너가 더 작은 값을 정해도 이 값까지 올리되 `loop.max_tool_calls`를 넘지 않는다. 실제 배정은 전체 잔여 예산으로 제한. 실험 설정에서 생략하면 `min(16, loop.max_tool_calls)`. 전문 검증 프로필(`sqli_proof`, `bola_idor`, `xss_proof`, `file_download_proof`, `pentest_oracle`)은 BUG-07에 따라 이 값과 별도로 최소 12단계·16호출까지 올린다. 이 전문 하한은 `loop.max_*`와 실행 잔여 예산을 넘지 않고, 해당 차원의 실행 하한이 `0`이면 꺼지며, BOLA 후보에 묶인 하네스 단계 intent(`bola_candidate_id`)에는 적용하지 않는다(`planner/iterative.py` `intent_budget_floor`) |
+| `min_intent_tool_calls` | 16 | 도구를 선택한 intent에 보장하려는 계획 도구 호출 예산 하한. 플래너가 더 작은 값을 정해도 이 값까지 올리되 `loop.max_tool_calls`를 넘지 않는다. 실제 배정은 전체 잔여 예산으로 제한. 실험 설정에서 생략하면 `min(16, loop.max_tool_calls)`. 전문 검증 프로필(`sqli_proof`, `bola_idor`, `xss_proof`, `file_download_proof`, `pentest_oracle`)은 BUG-07에 따라 이 값과 별도로 최소 12단계·16호출까지 올린다. 전문 하한은 해당 차원의 실행 하한이 `0`이면 꺼지며, BOLA 후보에 묶인 하네스 단계 intent(`bola_candidate_id`)에는 적용하지 않는다. 실행 하한과 전문 하한 모두 `min(하한, loop.max_*, 실행 잔여 예산)`이고(`intent_budget_floor`), 한 라운드의 올림은 planner가 요청한 예산 합이 남긴 여유분만 나눠 쓴다. 모든 대상 intent에 실행 하한을 먼저, 그다음 전문 하한을 결정 순서대로 채우므로 올림 때문에 라운드의 `max_steps`·`max_tool_calls` 합이 잔여 예산을 넘지 않는다. 요청 자체가 잔여 예산을 넘으면 낮추지 않고 엔진의 `fit_intents_to_budget`이 조정한다(`planner/iterative.py` `raise_to_budget_floors`) |
 | `max_concurrency` | 2 | 라운드 안 워커 동시 실행 수 |
 | `max_no_progress_rounds` | 2 | 연속 무진전 라운드 상한 |
 | `stop_on_worker_failure` | `False` | 워커 실패 시 나머지 intent 중단 |

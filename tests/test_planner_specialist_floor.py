@@ -1,11 +1,13 @@
 """BUG-07 (Iter39): per-intent budget floor of specialist verification profiles.
 
-Contract (planner/iterative.py `intent_budget_floor`, owned by planner decision validation):
-a tool-using intent on a specialist verification profile is raised to at least 12 steps and
-16 tool calls, capped at the loop's per-intent maxima and the run's remaining budgets; other
-profiles keep the run floor; a run floor of 0 turns the floor off. Observable failure when it
-breaks: a specialist worker given 8 calls spends them on prior_intent_refs and baselines and
-stops with WORKER_BUDGET_EXHAUSTED_BEFORE_BASELINE before any verifier call
+Contract (planner/iterative.py `intent_budget_floor` and `raise_to_budget_floors`, owned by
+planner decision validation): a tool-using intent on a specialist verification profile is raised
+to at least 12 steps and 16 tool calls; other profiles keep the run floor; a run floor of 0 turns
+the floor off. Every floor is min(floor, loop limit, remaining), and the raises of one round share
+the headroom its requested budgets leave, so raising never pushes the round's sum(max_steps) or
+sum(max_tool_calls) above the remaining budget (BUG-07 review BLOCKs 1 and 2). Observable
+failure when it breaks: a specialist worker given 8 calls spends them on prior_intent_refs and
+baselines and stops with WORKER_BUDGET_EXHAUSTED_BEFORE_BASELINE before any verifier call
 (r9_sqli_consult_appno_v2, under the intent-lineage presets' 4-step / 6-call run floor).
 """
 
@@ -151,15 +153,105 @@ def test_remaining_budget_defaults_to_the_run_totals_minus_state_use():
     assert (decision.intents[0].max_steps, decision.intents[0].max_tool_calls) == (8, 11)
 
 
-def test_remaining_below_the_run_floor_keeps_the_existing_run_floor():
+@pytest.mark.parametrize("profile_id", ("file_download_proof", "general"))
+def test_remaining_below_the_run_floor_clamps_strictly_to_what_remains(profile_id):
+    # BLOCK 1: 2 steps / 3 calls left under the 4/6 run floor. The floor is
+    # min(floor, loop limit, remaining), for the run floor as for the specialist one.
     planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
     budgets = _budgets(
         planner, PRESET_FLOOR,
-        _intent("spec", "file_download_proof", 1, 1),
+        _intent("spec", profile_id, 1, 1),
         remaining_steps=2, remaining_tool_calls=3,
     )
-    # Unchanged pre-BUG-07 behaviour: the run floor; the engine fit clamps to what remains.
-    assert budgets["spec"] == (4, 6)
+    assert budgets["spec"] == (2, 3)
+    steps, calls = budgets["spec"]
+    assert steps <= 2 and calls <= 3
+
+
+def test_requested_budget_at_or_below_remaining_is_kept_in_a_tight_tail():
+    planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
+    budgets = _budgets(
+        planner, PRESET_FLOOR,
+        _intent("spec", "sqli_proof", 2, 2),
+        remaining_steps=2, remaining_tool_calls=3,
+    )
+    assert budgets["spec"] == (2, 3)  # raised to what remains, not past it
+
+
+def test_contested_specialist_round_never_oversubscribes_remaining_calls():
+    # BLOCK 2: two specialists, 20 calls left. Raising each to 16 alone would ask for 32.
+    planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
+    budgets = _budgets(
+        planner, PRESET_FLOOR,
+        _intent("first", "sqli_proof", 8, 8),
+        _intent("second", "xss_proof", 8, 8),
+        remaining_steps=30, remaining_tool_calls=20,
+    )
+    assert sum(calls for _, calls in budgets.values()) <= 20
+    assert sum(steps for steps, _ in budgets.values()) <= 30
+    # The 4 spare calls and 14 spare steps go in decision order; nothing is lowered.
+    assert budgets == {"first": (12, 12), "second": (12, 8)}
+    # The engine's aggregate fit then keeps both whole: no clamp, no drop.
+    decision = planner.parse_decision(
+        ObjectiveSpec("Verify", constraints=PRESET_FLOOR),
+        json.dumps({"action": "continue", "summary": "go", "intents": [
+            _intent("first", "sqli_proof", 8, 8), _intent("second", "xss_proof", 8, 8),
+        ]}),
+        remaining_steps=30, remaining_tool_calls=20,
+    )
+    fit = fit_intents_to_budget(
+        decision.intents, remaining_intents=2, remaining_steps=30, remaining_tool_calls=20,
+    )
+    assert [item.id for item in fit.kept] == ["first", "second"] and not fit.adjusted
+
+
+def test_contested_round_with_room_for_both_floors_raises_both():
+    planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
+    budgets = _budgets(
+        planner, PRESET_FLOOR,
+        _intent("first", "sqli_proof", 8, 8),
+        _intent("second", "bola_idor", 8, 8),
+        remaining_steps=24, remaining_tool_calls=32,
+    )
+    assert budgets == {"first": (12, 16), "second": (12, 16)}
+
+
+def test_contested_round_gives_every_intent_its_run_floor_before_specialist_raises():
+    # 10 calls left for a specialist and a general intent that each ask for 1: the run floor
+    # (6) of both comes before the specialist part, so the general intent is not starved.
+    planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
+    budgets = _budgets(
+        planner, PRESET_FLOOR,
+        _intent("spec", "sqli_proof", 1, 1),
+        _intent("gen", "general", 1, 1),
+        remaining_steps=40, remaining_tool_calls=10,
+    )
+    assert budgets["spec"][1] + budgets["gen"][1] <= 10
+    assert budgets == {"spec": (12, 6), "gen": (4, 4)}
+
+
+def test_tool_free_intents_count_against_the_round_steps():
+    planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
+    budgets = _budgets(
+        planner, PRESET_FLOOR,
+        _intent("free", "general", 6, 0),
+        _intent("spec", "sqli_proof", 2, 2),
+        remaining_steps=10, remaining_tool_calls=20,
+    )
+    assert budgets == {"free": (6, 0), "spec": (4, 16)}
+
+
+def test_requests_above_remaining_are_kept_and_not_raised_further():
+    # Values only rise: a decision that already asks for more than remains is left as asked
+    # (the engine's aggregate fit clamps it); the floor adds nothing on top.
+    planner = _planner(LoopLimits(max_steps=40, max_tool_calls=60))
+    budgets = _budgets(
+        planner, PRESET_FLOOR,
+        _intent("first", "sqli_proof", 12, 16),
+        _intent("second", "xss_proof", 8, 8),
+        remaining_steps=40, remaining_tool_calls=20,
+    )
+    assert budgets == {"first": (12, 16), "second": (12, 8)}
 
 
 def test_zero_run_floor_turns_the_specialist_floor_off():
@@ -190,8 +282,11 @@ def test_intent_budget_floor_helper():
     )
     assert floor("sqli_proof", 100, 100) == (12, 16)
     assert floor("general", 100, 100) == (4, 6)
-    assert floor("sqli_proof", 0, 0) == (4, 6)
-    assert floor("sqli_proof", -5, -5) == (4, 6)
+    # min(floor, loop limit, remaining), for the run floor too (BLOCK 1).
+    assert floor("sqli_proof", 2, 3) == (2, 3)
+    assert floor("general", 2, 3) == (2, 3)
+    assert floor("sqli_proof", 0, 0) == (0, 0)
+    assert floor("sqli_proof", -5, -5) == (0, 0)
 
 
 def test_bola_candidate_bound_stage_keeps_the_run_floor():

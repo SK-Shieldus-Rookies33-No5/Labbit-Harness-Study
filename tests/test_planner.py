@@ -1216,7 +1216,11 @@ def test_form_inspection_cannot_request_post_permission():
 def test_worker_budget_floor_prevents_underallocated_tool_intent():
     spec = ObjectiveSpec(
         "Explore one page",
-        constraints=RunConstraints(min_intent_steps=40, min_intent_tool_calls=60),
+        constraints=RunConstraints(
+            min_intent_steps=40, min_intent_tool_calls=60,
+            # The floor is capped at what the run has left (BUG-07 review), so leave room.
+            max_total_steps=200, max_total_tool_calls=300,
+        ),
     )
     decision = planner(loop_limits=LoopLimits(max_steps=80, max_tool_calls=100)).parse_decision(
         spec,
@@ -3043,7 +3047,12 @@ def test_intent_floor_applies_to_tool_using_profile_intents_only():
         "http_request", "read_file", loop_limits=LoopLimits(max_steps=200, max_tool_calls=300)
     )
     spec = ObjectiveSpec(
-        "Floor", constraints=RunConstraints(min_intent_steps=40, min_intent_tool_calls=60)
+        "Floor",
+        constraints=RunConstraints(
+            min_intent_steps=40, min_intent_tool_calls=60,
+            # The round's floors share what the run has left (BUG-07 review), so leave room.
+            max_total_steps=200, max_total_tool_calls=300,
+        ),
     )
     content = _decision_text(
         intent_item("gen", max_steps=5, max_tool_calls=3),
