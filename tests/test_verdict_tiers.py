@@ -107,6 +107,7 @@ from base_harness.verdict_tiers import (
     VERIFIER_ATTESTED,
     VERIFIER_OUTCOME_UNATTESTED,
     VERIFIER_REQUIRED,
+    VERIFIER_TOOLS,
     WITNESS_NOT_ADMISSIBLE,
     _binding_digest,
     accepted_evidence_ids,
@@ -125,7 +126,7 @@ from base_harness.verdict_tiers import (
     read_assurance_tier,
     validate_public_assurance,
 )
-from base_harness.worker_profiles import VerifierRequirements
+from base_harness.worker_profiles import VERIFIER_GATES, VerifierRequirements
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "worker-1"
@@ -340,6 +341,68 @@ def test_unattested_verifier_is_review_never_llm_assessed(policy, tool, check, v
     assert published.verdict is Verdict.REVIEW
     assert published.reason_code == VERIFIER_OUTCOME_UNATTESTED
     assert f"Proposed {verdict.value}" in published.limitations[-1]
+
+
+# BUG-24 (live run 73611f85): an attested FAIL of a program-owned XSS verifier that the gate did
+# not list was read as a model-directed rule and demoted to VERIFIER_REQUIRED.
+BUG24_XSS_VERIFIERS = ("xss_api_spa_verify", "xss_verify_stored_flow", "xss_verify_admin_stored")
+
+
+@pytest.mark.parametrize("verdict", [Verdict.FAIL, Verdict.PASS])
+@pytest.mark.parametrize("tool", BUG24_XSS_VERIFIERS)
+def test_attested_xss_verifier_outcome_is_specialist_not_verifier_required(tool, verdict) -> None:
+    finding = _finding(verdict, check="xss", reason_code="XSS_BROWSER_EXECUTION")
+    assessment = _assess(finding, tool=tool, attested=True, policy=ALL_RESERVED)
+    assert assessment.producer_kind == "verifier"
+    assert assessment.assurance_tier == "specialist_verifier"
+    assert assessment.reason_code == VERIFIER_ATTESTED
+    assert assessment.proposed_verdict is None
+    assert effective_finding(finding, assessment) == finding
+
+
+@pytest.mark.parametrize("tool", BUG24_XSS_VERIFIERS)
+def test_unattested_xss_verifier_outcome_stays_review(tool) -> None:
+    # Naming the verifier earns nothing: without the loop's attestation of that exact call the
+    # claim is REVIEW and never falls through to the model evidence gate.
+    finding = _finding(Verdict.FAIL, check="xss", reason_code="XSS_BROWSER_EXECUTION")
+    for policy in (GENERAL, ALL_RESERVED):
+        assessment = _assess(finding, tool=tool, attested=False, policy=policy)
+        assert assessment.assurance_tier == "unassessed"
+        assert assessment.reason_code == VERIFIER_OUTCOME_UNATTESTED
+        assert assessment.proposed_verdict == "FAIL"
+        published = effective_finding(finding, assessment)
+        assert published.verdict is Verdict.REVIEW
+        assert f"from {tool} was not admitted by the host: VERIFIER_OUTCOME_UNATTESTED" in (
+            published.limitations[-1]
+        )
+
+
+@pytest.mark.parametrize("attested", [False, True])
+def test_model_authored_xss_fail_still_requires_the_verifier(attested) -> None:
+    # The attestation flag cannot lift a report_finding claim: only a verifier tool reads it.
+    finding = _finding(Verdict.FAIL, check="xss", reason_code="XSS_BROWSER_EXECUTION")
+    assessment = _assess(finding, tool="report_finding", attested=attested, policy=ALL_RESERVED)
+    assert assessment.producer_kind == "model"
+    assert assessment.assurance_tier == "unassessed"
+    assert assessment.reason_code == VERIFIER_REQUIRED
+    assert effective_finding(finding, assessment).verdict is Verdict.REVIEW
+
+
+def test_every_program_owned_xss_verdict_tool_is_in_the_xss_gate() -> None:
+    """profiles/workers/xss_proof.json is the list of XSS tools a worker can call. Each of its
+    deterministic verdict tools (xss_verify_*, xss_api_spa_verify) must be a gate verifier, or
+    its attested outcome is demoted to VERIFIER_REQUIRED; the gate names no unlisted tool."""
+    profile = json.loads((ROOT / "profiles/workers/xss_proof.json").read_text(encoding="utf-8"))
+    listed = set(profile["allowed_tools"])
+    verdict_tools = {
+        name for name in listed
+        if name.startswith("xss_verify_") or name == "xss_api_spa_verify"
+    }
+    gate_profile, gate_tools = VERIFIER_GATES["xss"]
+    assert gate_profile == profile["id"] == "xss_proof"
+    assert set(BUG24_XSS_VERIFIERS) <= verdict_tools
+    assert verdict_tools == gate_tools
+    assert verdict_tools <= VERIFIER_TOOLS
 
 
 @pytest.mark.parametrize(
@@ -1047,6 +1110,79 @@ def test_loop_custom_verifier_name_without_trusted_dispatch_is_unattested() -> N
     (assessment,) = result.assessments
     assert assessment.reason_code == VERIFIER_OUTCOME_UNATTESTED
     assert assessment.proposed_verdict == "FAIL"
+
+
+ADMIN_STORED_IDS = ("b1", "w1", "r1", "o1")
+
+
+def _admin_stored_run(*, trusted: bool):
+    finding = _finding(
+        Verdict.FAIL, check="xss", reason_code="XSS_BROWSER_EXECUTION",
+        evidence=tuple(EvidenceRef(call_id) for call_id in ADMIN_STORED_IDS),
+    )
+    args = dict(zip(
+        ("baseline_call_id", "write_call_id", "read_call_id", "observation_call_id"),
+        ADMIN_STORED_IDS, strict=True,
+    ))
+    return _run_loop(
+        [(ToolCall("b1", "http_request", {}), ToolCall("w1", "http_send", {}),
+          ToolCall("r1", "http_request", {}),
+          ToolCall("o1", "xss_browser_observe_admin_stored", {})),
+         (ToolCall("v1", "xss_verify_admin_stored", args),)],
+        {"v1": _finding_result(finding)},
+        policy=ALL_RESERVED,
+        records={call_id: _record(call_id) for call_id in ("b1", "w1", "r1")},
+        trusted_xss_verifiers=trusted,
+    )
+
+
+def test_loop_attested_admin_stored_xss_fail_is_specialist() -> None:
+    # BUG-24: the loop attested this FAIL, but the tool was missing from the XSS gate, so the
+    # host read it as a model-directed rule and published REVIEW / VERIFIER_REQUIRED.
+    result, _ = _admin_stored_run(trusted=True)
+    assert [proof.verifier_tool_name for proof in result.verified_xss_executions] == [
+        "xss_verify_admin_stored"
+    ]
+    (assessment,) = result.assessments
+    assert (assessment.producer_kind, assessment.assurance_tier, assessment.reason_code) == (
+        "verifier", "specialist_verifier", VERIFIER_ATTESTED
+    )
+    assert result.findings[0].verdict is Verdict.FAIL
+
+
+def test_loop_untrusted_admin_stored_xss_fail_is_unattested() -> None:
+    result, _ = _admin_stored_run(trusted=False)
+    assert result.verified_xss_executions == ()
+    (assessment,) = result.assessments
+    assert (assessment.producer_kind, assessment.reason_code) == (
+        "verifier", VERIFIER_OUTCOME_UNATTESTED
+    )
+    assert assessment.proposed_verdict == "FAIL"
+
+
+def test_loop_api_spa_xss_fail_is_a_verifier_outcome_not_verifier_required() -> None:
+    # The live shape of run 73611f85: xss_api_spa_verify cites the surface observation, both
+    # JSON GETs and its own call. The host now reads it as a verifier outcome. The loop has no
+    # attestation adapter for this tool yet, so it stays REVIEW, under the verifier reason.
+    finding = _finding(
+        Verdict.FAIL, check="xss", reason_code="XSS_BROWSER_EXECUTION",
+        evidence=tuple(EvidenceRef(call_id) for call_id in ("s1", "h1", "h2", "v1")),
+    )
+    result, _ = _run_loop(
+        [(ToolCall("s1", "xss_spa_inspect", {}), ToolCall("h1", "http_request", {}),
+          ToolCall("h2", "http_request", {})),
+         (ToolCall("v1", "xss_api_spa_verify", {
+             "surface_call_id": "s1", "baseline_call_id": "h1", "probe_call_id": "h2",
+         }),)],
+        {"v1": _finding_result(finding)},
+        policy=ALL_RESERVED, trusted_xss_verifiers=True,
+        records={"h1": _record("h1"), "h2": _record("h2")},
+    )
+    assert result.verified_xss_executions == ()
+    (assessment,) = result.assessments
+    assert assessment.producer_kind == "verifier"
+    assert assessment.reason_code == VERIFIER_OUTCOME_UNATTESTED
+    assert assessment.reason_code != VERIFIER_REQUIRED
 
 
 SQLI_IDS = [f"s{i}" for i in range(9)]

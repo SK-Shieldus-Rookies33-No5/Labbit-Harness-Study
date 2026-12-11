@@ -98,7 +98,7 @@ _FAIL_ATTRIBUTION: Mapping[str, str] = {
 # they had (`sqli_verify` decides no row; BOLA has `_READ_FAIL_ATTRIBUTION`).
 _GATE_FAIL_ATTRIBUTION: Mapping[str, tuple[frozenset[str], Callable[[str], bool]]] = {
     "xss": (
-        VERIFIER_GATES["xss"][1] | {"xss_verify_admin_stored", "xss_api_spa_verify"},
+        VERIFIER_GATES["xss"][1],
         lambda check: check != "unescaped_reflection" and is_xss_check(check),
     ),
     "file_download": (VERIFIER_GATES["file_download"][1], is_file_download_check),

@@ -386,6 +386,12 @@ def load_profiles() -> dict[str, WorkerProfileDefinition]:
 
 
 # Specialist profile and the deterministic verifier tools whose verdicts report_finding defers to.
+# A tool listed here is a verifier producer (verdict_tiers.VERIFIER_TOOLS): its PASS/FAIL is
+# specialist_verifier only under the loop's attestation of that exact call, and is otherwise
+# VERIFIER_OUTCOME_UNATTESTED. A deterministic verifier missing here is read as a
+# model-directed rule, so its attested outcome in a reserved family is VERIFIER_REQUIRED
+# (BUG-24). Every program-owned XSS verdict tool of profiles/workers/xss_proof.json belongs in
+# the "xss" set (tests/test_verdict_tiers.py checks the profile against it).
 VERIFIER_GATES: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
     "sqli": ("sqli_proof", frozenset({"sqli_verify", "blind_sqli_verify"})),
     "bola": ("bola_idor", frozenset({"bola_verify_case"})),
@@ -396,6 +402,11 @@ VERIFIER_GATES: Mapping[str, tuple[str, frozenset[str]]] = MappingProxyType({
             "xss_verify_dom",
             "xss_verify_stored",
             "xss_verify_stored_generic",
+            "xss_verify_admin_stored",
+            "xss_api_spa_verify",
+            # Also a HOST_VERIFIER_TOOLS binding (XSS_STORED_FLOW_TOOL below): the binding
+            # decides its attestation and checks; listing it here only gates the family.
+            "xss_verify_stored_flow",
         }),
     ),
     "file_download": ("file_download_proof", frozenset({"file_download_verify"})),
