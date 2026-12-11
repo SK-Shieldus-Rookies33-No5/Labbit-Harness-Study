@@ -6,7 +6,9 @@ import copy
 import json
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import Lock
 from typing import Any
 
@@ -57,6 +59,14 @@ _PLAN_USAGE_URL = "https://chatgpt.com/settings/usage"
 # What the SDK client is constructed with under auth_mode "openai_oauth". Every request
 # replaces it with the current access token, so this is never a usable credential.
 _OAUTH_PLACEHOLDER_KEY = "openai-oauth-token-is-set-per-request"
+
+
+# The send observer of the current context (`OpenAICompatClient.observe_sends`): the client it
+# belongs to and the callback. Scoped to one client, so a request another client sends in the
+# same context (a tool's own model, say) is never counted as this client's.
+_send_observer: ContextVar[tuple[object, Callable[[], None]] | None] = ContextVar(
+    "openai_compat_send_observer", default=None
+)
 
 
 class _CaptureAbort(openai.OpenAIError):
@@ -250,6 +260,17 @@ class OpenAICompatClient:
     def supports_tool_choice_none(self) -> bool:
         return self._config.supports_tool_choice_none
 
+    @property
+    def replays_transcript(self) -> bool:
+        """Opted in to the planner's cross-round transcript replay (`cross_round_delta`)."""
+        return self._config.cross_round_delta
+
+    @property
+    def replay_rounds(self) -> int | None:
+        """Rounds one snapshot may be extended by, when transcript replay is on."""
+        config = self._config
+        return config.cross_round_delta_rounds if config.cross_round_delta else None
+
     def estimate_payload_bytes(
         self,
         messages: Sequence[Message],
@@ -292,12 +313,38 @@ class OpenAICompatClient:
             call.capture.add_keys((token,))
         return token
 
+    @contextmanager
+    def observe_sends(self, on_send: Callable[[], None]) -> Iterator[None]:
+        """Call `on_send` once per request this client sends while the context is open.
+
+        "Sent" means handed to the SDK's HTTP transport: after the deadline preflight
+        (`_request_options`) and, under OAuth, after the access token was obtained. Each attempt
+        of the bounded retry in `complete` is one send; a refused preflight, a token that could
+        not be obtained, or a deadline that ends during a backoff sends nothing further. The SDK
+        client this instance builds has `max_retries=0`, so a send is one HTTP request (an
+        injected SDK client that retries on its own is not observed per retry). Only sends by
+        this instance, in this thread or context, are reported. `on_send` runs before the
+        request is handed over; an exception it raises propagates and nothing is sent.
+        """
+        token = _send_observer.set((self, on_send))
+        try:
+            yield
+        finally:
+            _send_observer.reset(token)
+
+    def _sending(self) -> None:
+        observer = _send_observer.get()
+        if observer is not None and observer[0] is self:
+            observer[1]()
+
     def _send(self, payload: dict[str, Any]) -> Any:
         options = self._request_options(payload)
         if not self._oauth:
+            self._sending()
             return self._client.responses.create(**options)
         # Asked for on every attempt, so a token that expired mid-run is refreshed here.
         headers = {"Authorization": f"Bearer {self._bearer()}"}
+        self._sending()
         return self._responses.completed(
             self._client.responses.create(**options, extra_headers=headers)
         )

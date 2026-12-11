@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Synthetic prompt-cache probe for Responses-API providers (Mythos Iter3 S1 Step 0).
 
-Six request shapes, each sent as two requests (req1 = P + T1, req2 = P + T2) back to back:
+Six default request shapes, each measured with two requests:
 
 - V_POS  positive control: req2 repeats req1 exactly (P + T1 twice, V0 wire shape); any
          provider whose cache the probe can observe must report PREFIX_HIT here, otherwise
@@ -12,6 +12,19 @@ Six request shapes, each sent as two requests (req1 = P + T1, req2 = P + T2) bac
 - V3  V0 + prompt_cache_key                                    (routing key alone)
 - V4  append-only ledger: req2 grows P by a chunk C and keeps boundaries at the old end (P)
       and the new end (P + C); shape is parts (default) or items (--v4-shape)
+
+Two additional shapes can be selected with --variants:
+
+- V5  V0 with unrelated, separately salted requests between the measured requests
+- V6  req1 = [system, user P]; req2 appends a synthetic assistant reply and a user update
+
+The measured V5 and V6 requests stand for the replayed planner conversation, so their input
+items are written as the production client writes them (`ResponsesAdapter.payload`): every
+message item carries `"type": "message"`, which strict servers such as vLLM require on a
+multi-turn input (BUG-13). The V5 churn requests are sent between them to the same server, so
+they are typed too (shape V5_CHURN: V0 content, typed items); a strict server would otherwise
+reject them and the V5 pair would not be interleaved. V_POS and V0..V4 keep the untyped items
+their recorded measurements were taken with.
 
 Every request text is synthetic and deterministic apart from a per-variant salt placed at the
 very start of the system prompt, so no variant (and no earlier probe run) can warm another
@@ -65,7 +78,7 @@ import re
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, TextIO
 from urllib.parse import urlsplit
@@ -76,7 +89,14 @@ from base_harness.config import ModelConfig, parse_model_config, validate_prompt
 from base_harness.errors import ConfigError
 
 POSITIVE_CONTROL = "V_POS"
-VARIANTS: tuple[str, ...] = (POSITIVE_CONTROL, "V0", "V1", "V2", "V3", "V4")
+DEFAULT_VARIANTS = (POSITIVE_CONTROL, "V0", "V1", "V2", "V3", "V4")
+VARIANTS = (*DEFAULT_VARIANTS, "V5", "V6")
+TRANSCRIPT_REPLY = "OK"
+# The unmeasured filler requests V5 sends between its measured pair: V0 content, typed items.
+CHURN_SHAPE = "V5_CHURN"
+# Shapes whose message items carry the production wire type (see the module docstring).
+TYPED_VARIANTS = frozenset({"V5", "V6", CHURN_SHAPE})
+DEFAULT_CHURN_REQUESTS = 4
 V4_SHAPES = ("parts", "items")
 
 # Approximate sizes (about 4 characters per token for the English-like filler below).
@@ -164,8 +184,10 @@ def user_segments(variant: str, texts: ProbeTexts, request: int) -> list[str]:
     if variant == POSITIVE_CONTROL:
         return [texts.prefix + texts.tail1]  # req2 repeats req1 byte for byte
     tail = texts.tail1 if request == 1 else texts.tail2
-    if variant in {"V0", "V3"}:
+    if variant in {"V0", "V3", "V5", CHURN_SHAPE}:
         return [texts.prefix + tail]
+    if variant == "V6":
+        return [texts.prefix] if request == 1 else [texts.prefix, texts.tail2]
     if variant in {"V1", "V2"}:
         return [texts.prefix, tail]
     if variant == "V4":
@@ -179,6 +201,8 @@ def expected_user_text(variant: str, texts: ProbeTexts, request: int) -> str:
     """The V0-equivalent single string every shape must concatenate to."""
     if variant == POSITIVE_CONTROL:
         return texts.prefix + texts.tail1
+    if variant == "V6" and request == 1:
+        return texts.prefix
     tail = texts.tail1 if request == 1 else texts.tail2
     if variant == "V4" and request == 2:
         return texts.prefix + texts.growth + tail
@@ -187,6 +211,12 @@ def expected_user_text(variant: str, texts: ProbeTexts, request: int) -> str:
 
 def cache_key_for(texts: ProbeTexts) -> str:
     return validate_prompt_cache_key(f"bh-probe-{texts.salt}"[:64])
+
+
+def message_item(variant: str, role: str, content: Any) -> dict[str, Any]:
+    """One input message item; typed as ResponsesAdapter.payload types it for TYPED_VARIANTS."""
+    item = {"role": role, "content": content}
+    return {"type": "message", **item} if variant in TYPED_VARIANTS else item
 
 
 def build_payload(
@@ -202,10 +232,16 @@ def build_payload(
     if v4_shape not in V4_SHAPES:
         raise ValueError(f"v4_shape must be one of {V4_SHAPES}")
     segments = user_segments(variant, texts, request)
-    items: list[dict[str, Any]] = [{"role": "system", "content": texts.system}]
+    items: list[dict[str, Any]] = [message_item(variant, "system", texts.system)]
     as_items = variant == "V2" or (variant == "V4" and v4_shape == "items")
     if len(segments) == 1:
-        items.append({"role": "user", "content": segments[0]})
+        items.append(message_item(variant, "user", segments[0]))
+    elif variant == "V6":
+        items.extend([
+            message_item(variant, "user", segments[0]),
+            message_item(variant, "assistant", TRANSCRIPT_REPLY),
+            message_item(variant, "user", segments[1]),
+        ])
     elif as_items:
         items.extend({"role": "user", "content": segment} for segment in segments)
     else:
@@ -266,14 +302,30 @@ def validate_payload(
     if not isinstance(items, list) or not items:
         return [*problems, f"{where}: input must be a nonempty list"]
     first = items[0]
-    if first != {"role": "system", "content": texts.system}:
+    if first != message_item(variant, "system", texts.system):
         problems.append(f"{where}: first item must be the synthetic system message")
     elif not first["content"].startswith(f"probe-salt: {texts.salt}\n"):
         problems.append(f"{where}: system prompt must start with the salt")
+    if ("prompt_cache_key" in payload) != (variant == "V3"):
+        problems.append(f"{where}: prompt_cache_key must appear in V3 and only in V3")
+    if payload.get("store") is not False:
+        problems.append(f"{where}: store must be false")
+    if variant == "V6":
+        expected = [message_item(variant, "user", texts.prefix)]
+        if request == 2:
+            expected.extend([
+                message_item(variant, "assistant", TRANSCRIPT_REPLY),
+                message_item(variant, "user", texts.tail2),
+            ])
+        if items[1:] != expected:
+            problems.append(f"{where}: unexpected transcript roles or content")
+        return problems
     for item in items[1:]:
         if not isinstance(item, Mapping) or item.get("role") != "user":
             problems.append(f"{where}: only user items may follow the system item")
             continue
+        if item.get("type") != ("message" if variant in TYPED_VARIANTS else None):
+            problems.append(f"{where}: message item type differs from the variant's wire form")
         content = item.get("content")
         if isinstance(content, list):
             for part in content:
@@ -289,10 +341,6 @@ def validate_payload(
             problems.append(f"{where}: user content must be a nonempty string or parts")
     if not problems and joined_user_text(payload) != expected_user_text(variant, texts, request):
         problems.append(f"{where}: concatenated user text differs from the V0 string")
-    if ("prompt_cache_key" in payload) != (variant == "V3"):
-        problems.append(f"{where}: prompt_cache_key must appear in V3 and only in V3")
-    if payload.get("store") is not False:
-        problems.append(f"{where}: store must be false")
     return problems
 
 
@@ -344,6 +392,8 @@ def judge(result: VariantResult, texts: ProbeTexts) -> VariantResult:
         result.verdict = "NO_USAGE"
         return result
     total_chars = len(texts.system) + len(expected_user_text(result.variant, texts, 2))
+    if result.variant == "V6":
+        total_chars += len(TRANSCRIPT_REPLY)
     share = result.req2_in / total_chars
     result.system_est = round(len(texts.system) * share)
     result.prefix_est = round(len(texts.prefix) * share)
@@ -504,6 +554,23 @@ def post_response(
     return body
 
 
+def request_sequence(
+    variant: str, texts: ProbeTexts, churn_requests: int, churn_chars: int
+) -> Iterator[tuple[str, ProbeTexts, int]]:
+    """Yield measured requests and, for V5, intervening typed filler requests (CHURN_SHAPE)."""
+    yield variant, texts, 1
+    if variant == "V5":
+        for index in range(churn_requests):
+            salt = f"{texts.salt}-churn-{index}"
+            churn = ProbeTexts(
+                salt=salt, system=f"probe-salt: {salt}\nReply with OK.",
+                prefix=synthetic_text("churn", churn_chars, seed=index),
+                tail1="", tail2="", growth="",
+            )
+            yield CHURN_SHAPE, churn, 1
+    yield variant, texts, 2
+
+
 def run_variant(
     variant: str,
     texts: ProbeTexts,
@@ -514,13 +581,18 @@ def run_variant(
     v4_shape: str = "parts",
     gap_s: float = DEFAULT_GAP_S,
     sleep: Callable[[float], None] = time.sleep,
+    churn_requests: int = DEFAULT_CHURN_REQUESTS,
+    churn_chars: int = PREFIX_CHARS,
 ) -> VariantResult:
     result = VariantResult(variant)
-    for request in (1, 2):
+    for shape, sample, request in request_sequence(variant, texts, churn_requests, churn_chars):
         payload = build_payload(
-            variant, texts, request, config, max_output_tokens=max_output_tokens, v4_shape=v4_shape
+            shape, sample, request, config, max_output_tokens=max_output_tokens, v4_shape=v4_shape
         )
-        usage = parse_usage(send(payload))
+        body = send(payload)
+        if shape != variant:
+            continue
+        usage = parse_usage(body)
         if request == 1:
             result.req1_in, result.req1_cached = usage.input_tokens, usage.cached_tokens
             if gap_s > 0:
@@ -613,8 +685,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--provider-file", required=True, help="provider-1 JSON file")
     parser.add_argument(
-        "--variants", type=parse_variants, default=list(VARIANTS), help="e.g. V_POS,V0,V1,V3"
+        "--variants", type=parse_variants, default=list(DEFAULT_VARIANTS),
+        help="comma-separated variants (V5 and V6 are opt-in)",
     )
+    parser.add_argument("--churn-requests", type=int, default=DEFAULT_CHURN_REQUESTS,
+                        help="unrelated requests between the V5 pair (default: 4)")
+    parser.add_argument("--churn-chars", type=int, default=PREFIX_CHARS,
+                        help="user filler characters per unrelated V5 request (default: 24000)")
     parser.add_argument(
         "--dry-run", action="store_true", help="build and validate every payload; no network"
     )
@@ -666,6 +743,9 @@ def main(
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
     args = build_parser().parse_args(argv)
+    if args.churn_requests < 0 or args.churn_chars < 1:
+        print("error: --churn-requests must be >= 0 and --churn-chars must be >= 1", file=err)
+        return 2
     if args.max_output_tokens < 16:
         print("error: --max-output-tokens must be >= 16", file=err)
         return 2
@@ -684,16 +764,18 @@ def main(
     problems: list[str] = []
     built = 0
     for variant, texts in variant_texts.items():
-        for request in (1, 2):
+        for shape, sample, request in request_sequence(
+            variant, texts, args.churn_requests, args.churn_chars
+        ):
             payload = build_payload(
-                variant,
-                texts,
+                shape,
+                sample,
                 request,
                 config,
                 max_output_tokens=args.max_output_tokens,
                 v4_shape=args.v4_shape,
             )
-            problems.extend(validate_payload(payload, variant, texts, request, secrets=secrets))
+            problems.extend(validate_payload(payload, shape, sample, request, secrets=secrets))
             built += 1
     if problems:
         for problem in problems:
@@ -717,6 +799,8 @@ def main(
             "growth": len(sample.growth),
         },
     }
+    if "V5" in variant_texts:
+        meta.update(churn_requests=args.churn_requests, churn_chars=args.churn_chars)
     if args.dry_run:
         if args.json:
             print(json.dumps({**meta, "dry_run": True, "valid": True}, indent=2), file=out)
@@ -749,6 +833,8 @@ def main(
                         v4_shape=args.v4_shape,
                         gap_s=args.gap_s,
                         sleep=sleep,
+                        churn_requests=args.churn_requests,
+                        churn_chars=args.churn_chars,
                     )
                 )
             except ProbeHTTPError as exc:

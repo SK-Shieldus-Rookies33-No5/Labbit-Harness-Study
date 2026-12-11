@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 14:40 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:28 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -586,6 +586,13 @@ as before, with no `prompt_cache_key`.
   new state (`round_delta.marked_values`). When any is missing from the new state, whether
   removed or replaced by another, also in the same list slot, the round is a snapshot, so the
   revoked text is in nothing the model is sent. Only added guidance is sent as an update.
+- **Host briefs after the state.** `Planner._decide` writes some of a round's instructions as
+  user messages after the state message, outside the payload (a BOLA case, a discovery stage,
+  a lead that remains REVIEW). It passes them to `RoundTurn.start(instructions=...)`, which
+  sends them last in either form and keeps them with the accepted round. The next round is a
+  snapshot when it does not repeat every brief of the round it extends (one withdrawn or
+  reworded), so a withdrawn brief is never left in the conversation. A brief added this round
+  is sent after the update.
 - **What the CLI client does with it.** A matching call resumes; a call that does not extend
   the kept session (the truncation nudge, a lost transcript) sends the conversation as the
   planner holds it in a new session and deletes the stale one. A kept session always holds
@@ -603,6 +610,19 @@ as before, with no `prompt_cache_key`.
   state, and with the limits above 5 of 45 rounds send a snapshot. Counted in request bytes,
   87% of the planner input would be read from the session instead of 7% (the run reported
   8.9% in tokens), and the bytes written fresh fall from 15.9 MB to 3.4 MB.
+- **Stateless Responses clients (Iter42, opt-in).** A provider file with `cross_round_delta:
+  true` (`api_format` `openai_responses` only; default off in every checked-in file) makes
+  `OpenAICompatClient` declare `replays_transcript`. The same conversation is then sent whole
+  with every request, so the provider's prefix cache can reuse the previous request and reply.
+  Differences from the CLI path: no per-run `prompt_cache_key` (the file's static key, if any,
+  is kept); at most `cross_round_delta_rounds` (default 4) rounds per snapshot; a snapshot
+  again when the conversation would exceed 2× the round's snapshot (`MAX_REPLAY_GROWTH`); and
+  one `guard` event `kind=planner_round_shape` (`request`, `projected`, `mode`
+  `snapshot`|`delta`, `delta_rounds`, `prefix_chars`, `total_chars`) per HTTP send the
+  client reports (`OpenAICompatClient.observe_sends`), adapter retries included, also in
+  rounds without a run ID. A request refused before sending (deadline preflight, an OAuth
+  token not obtained, a deadline ending in the retry backoff) has no event. See
+  `docs/engineering/iter42-planner-replay.md`.
 - **Not verified.** The synthetic CLI and scripted models only
   (`tests/test_planner_round_session.py`, `tests/test_planner_round_delta.py`). The cache hit
   rate a real provider reports, and how well a real model plans from update turns, have not

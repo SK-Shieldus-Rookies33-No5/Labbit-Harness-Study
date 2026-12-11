@@ -45,6 +45,8 @@ OPTIONAL_VALUES: dict[str, Any] = {
     "prompt_cache_ttl": "1h",
 }
 OAUTH_VALUES = {"auth_mode": "openai_oauth", "access_programs": {"cyber": "daybreak_blue"}}
+# Planner transcript replay (Iter42): an OpenAI Responses-only opt-in kept in the file alone.
+REPLAY_VALUES = {"cross_round_delta": True, "cross_round_delta_rounds": 2}
 CATALOG = Path(__file__).resolve().parents[1] / "providers"
 
 
@@ -60,7 +62,32 @@ def _edit(providers: Path, payload: dict[str, Any], provider_id: str = "sample")
 
 
 def test_every_optional_provider_field_has_a_fixture_value() -> None:
-    assert set(OPTIONAL_VALUES) | set(OAUTH_VALUES) == set(config._PROVIDER_OPTIONAL)
+    assert set(OPTIONAL_VALUES) | set(OAUTH_VALUES) | set(REPLAY_VALUES) == set(
+        config._PROVIDER_OPTIONAL
+    )
+
+
+def test_unrelated_provider_edit_preserves_the_stored_replay_opt_in(tmp_path: Path) -> None:
+    path = _write(tmp_path, {**REQUIRED, **REPLAY_VALUES})
+
+    _edit(tmp_path, {**REQUIRED, "model": "edited"})
+    assert json.loads(path.read_text()) == {**REQUIRED, **REPLAY_VALUES, "model": "edited"}
+    loaded = load_model_config(path, ENV)
+    assert (loaded.cross_round_delta, loaded.cross_round_delta_rounds) == (True, 2)
+
+    # The form cannot set it: only the provider file does.
+    saved = path.read_bytes()
+    for key, value in REPLAY_VALUES.items():
+        with pytest.raises(ui_jobs.UiJobApiError) as rejected:
+            _edit(tmp_path, {**REQUIRED, key: value})
+        assert rejected.value.code == "invalid_provider_config"
+        assert path.read_bytes() == saved
+
+    # Switching to another API format drops it, since only the Responses client replays.
+    _edit(tmp_path, {**REQUIRED, "api_format": "anthropic"})
+    stored = json.loads(path.read_text())
+    assert not set(REPLAY_VALUES) & stored.keys() and stored["api_format"] == "anthropic"
+    assert load_model_config(path, ENV).cross_round_delta is False
 
 
 def test_unrelated_provider_edit_preserves_stored_oauth_settings(tmp_path: Path) -> None:

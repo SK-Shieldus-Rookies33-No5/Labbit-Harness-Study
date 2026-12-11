@@ -55,7 +55,7 @@ from base_harness.planner.round_session import (
     PlannerRoundSession,
 )
 from base_harness.prompts import load_prompt
-from base_harness.protocols import model_resumes_sessions
+from base_harness.protocols import model_replays_transcript, model_resumes_sessions
 from base_harness.tools import ToolRegistry
 from base_harness.types import (
     EngineStopReason,
@@ -211,7 +211,21 @@ def test_only_clients_that_declare_it_resume_sessions(tmp_path, cli):
     assert model_resumes_sessions(raw) and model_resumes_sessions(audited)
     assert not model_resumes_sessions(plain)
     assert not model_resumes_sessions(SimpleNamespace(resumes_sessions="yes"))
+    # Transcript replay (Iter42) is a different capability: the CLI never declares it, so a
+    # CLI planner keeps its session path, its per-run key and its bound of MAX_DELTA_ROUNDS.
+    for client in (raw, audited):
+        assert not model_replays_transcript(client)
+        session = PlannerRoundSession(client)
+        assert session.resumes and not session.replays
+        assert session.max_delta_rounds == MAX_DELTA_ROUNDS
     raw.close()
+
+
+def test_a_resuming_model_records_no_round_shape_event(snapshots):
+    events: list[dict[str, Any]] = []
+    sink = SimpleNamespace(emit=lambda _event, **data: events.append(data))
+    run_rounds(Planner(ResumingModel([go(1), go(2)]), ToolRegistry()), 2, event_sink=sink)
+    assert all(data.get("kind") != "planner_round_shape" for data in events)
 
 
 # ------------------------------------------------------------------ the continued conversation
@@ -439,12 +453,12 @@ def _payload(round_index: int, **extra: Any) -> dict[str, Any]:
 
 def _start(session: PlannerRoundSession, round_index: int, *, payload=None, system=SYSTEM,
            run_id="run-1", fits=lambda _messages, _share: True, compacted=False,
-           recorded=None):
+           recorded=None, instructions=()):
     payload = payload if payload is not None else _payload(round_index)
     content = "{}" if compacted else json.dumps(payload, ensure_ascii=False)
     turn = session.open(run_id)
     turn.start([system, Message("user", content)], payload, round_index=round_index,
-               resumable=True, fits=fits, recorded=recorded)
+               resumable=True, fits=fits, recorded=recorded, instructions=instructions)
     return turn
 
 

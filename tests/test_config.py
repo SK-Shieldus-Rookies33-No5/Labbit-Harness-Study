@@ -1115,3 +1115,74 @@ def test_invalid_profile_id_error_precedes_file_access(tmp_path):
         )
     assert long_key not in str(err.value)
     assert len(str(err.value)) < 200
+
+
+# --- planner transcript replay (Iter42 slice 3) ------------------------------------------
+
+
+def test_cross_round_delta_defaults_off_and_validates_on_the_dataclass():
+    defaults = ModelConfig()
+    assert defaults.cross_round_delta is False and defaults.cross_round_delta_rounds == 4
+    on = ModelConfig(cross_round_delta=True, cross_round_delta_rounds=8)
+    assert on.cross_round_delta is True and on.cross_round_delta_rounds == 8
+    assert ModelConfig(cross_round_delta_rounds=1).cross_round_delta_rounds == 1
+    for value in (0, 9, -1, True, 4.0, "4", None):
+        with pytest.raises(ConfigError, match="cross_round_delta_rounds must be an integer"):
+            ModelConfig(cross_round_delta_rounds=value)  # type: ignore[arg-type]
+    for value in (1, "true", None):
+        with pytest.raises(ConfigError, match="cross_round_delta must be a boolean"):
+            ModelConfig(cross_round_delta=value)  # type: ignore[arg-type]
+    for api_format in ("anthropic", "claude_cli"):
+        other = {"api_format": api_format, "base_url": "https://provider.example.invalid/v1",
+                 **({"api_key": ""} if api_format == "claude_cli" else {})}
+        ModelConfig(**other)  # the defaults are valid for every format
+        for settings in ({"cross_round_delta": True}, {"cross_round_delta_rounds": 2}):
+            with pytest.raises(ConfigError, match="requires api_format 'openai_responses'"):
+                ModelConfig(**other, **settings)
+
+
+def test_provider_cross_round_delta_keys_parse_and_absent_keys_change_nothing(tmp_path):
+    env = {"PROVIDER_API_KEY": "test-only"}
+    plain = load_model_config(_provider_file(tmp_path), env)
+    # An absent key leaves the config equal to one built before the keys existed.
+    assert plain == replace(plain, cross_round_delta=False, cross_round_delta_rounds=4)
+    assert (plain.cross_round_delta, plain.cross_round_delta_rounds) == (False, 4)
+    on = load_model_config(_provider_file(tmp_path, {**PROVIDER, "cross_round_delta": True}), env)
+    assert (on.cross_round_delta, on.cross_round_delta_rounds) == (True, 4)
+    assert on == replace(plain, cross_round_delta=True)
+    bounded = load_model_config(
+        _provider_file(
+            tmp_path, {**PROVIDER, "cross_round_delta": True, "cross_round_delta_rounds": 8}
+        ),
+        env,
+    )
+    assert (bounded.cross_round_delta, bounded.cross_round_delta_rounds) == (True, 8)
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        ({"cross_round_delta": "true"}, "cross_round_delta must be a boolean"),
+        ({"cross_round_delta": 1}, "cross_round_delta must be a boolean"),
+        ({"cross_round_delta": None}, "cross_round_delta must be a boolean"),
+        ({"cross_round_delta_rounds": 0}, "cross_round_delta_rounds must be an integer"),
+        ({"cross_round_delta_rounds": 9}, "cross_round_delta_rounds must be an integer"),
+        ({"cross_round_delta_rounds": 4.0}, "cross_round_delta_rounds must be an integer"),
+        ({"cross_round_delta_rounds": True}, "cross_round_delta_rounds must be an integer"),
+        ({"cross_round_delta": True, "api_format": "anthropic"},
+         "cross_round_delta requires api_format 'openai_responses'"),
+        ({"cross_round_delta_rounds": 2, "api_format": "anthropic"},
+         "cross_round_delta requires api_format 'openai_responses'"),
+    ],
+)
+def test_provider_cross_round_delta_keys_are_strict(tmp_path, settings, match):
+    path = _provider_file(tmp_path, {**PROVIDER, **settings})
+    with pytest.raises(ConfigError, match=match):
+        load_model_config(path, {"PROVIDER_API_KEY": "test-only"})
+
+
+def test_a_claude_cli_provider_file_rejects_cross_round_delta(tmp_path):
+    document = {"schema_version": "provider-1", "api_format": "claude_cli", "model": "opus",
+                "cross_round_delta": True}
+    with pytest.raises(ConfigError, match="cross_round_delta"):
+        load_model_config(_provider_file(tmp_path, document), {})

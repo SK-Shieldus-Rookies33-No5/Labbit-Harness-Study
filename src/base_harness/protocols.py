@@ -10,6 +10,7 @@ import inspect
 import re
 import ssl
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Protocol, runtime_checkable
 
 from base_harness.intent_context import (
@@ -131,6 +132,40 @@ def model_resumes_sessions(model: Any) -> bool:
     answer.
     """
     return getattr(model, "resumes_sessions", None) is True
+
+
+def model_replays_transcript(model: Any) -> bool:
+    """Whether a stateless `model` opts in to being sent the planner's whole conversation.
+
+    Such a client keeps no session: every request carries the full message list, and only a
+    provider-side prefix cache can reuse what an earlier request sent. A client declares it
+    with `replays_transcript = True` (`ModelConfig.cross_round_delta` for the OpenAI
+    Responses client). A wrapper forwards the wrapped client's answer.
+    """
+    return getattr(model, "replays_transcript", None) is True
+
+
+def model_replay_rounds(model: Any) -> int | None:
+    """How many rounds a transcript-replaying `model` lets extend one snapshot, if it says.
+
+    None when the client names no bound or the value is not a positive integer.
+    """
+    rounds = getattr(model, "replay_rounds", None)
+    return rounds if type(rounds) is int and rounds >= 1 else None
+
+
+def observe_model_sends(
+    model: Any, on_send: Callable[[], None]
+) -> AbstractContextManager[object]:
+    """A context in which `model` calls `on_send` once per request it actually sends.
+
+    A client that can tell declares `observe_sends(on_send)` returning such a context (the
+    OpenAI Responses client: once per HTTP send, retries included, nothing for a request
+    refused before it was sent). A wrapper forwards the wrapped client's. A client that
+    cannot tell gets a context in which `on_send` is never called: no send is inferred.
+    """
+    observe = getattr(model, "observe_sends", None)
+    return observe(on_send) if callable(observe) else nullcontext()
 
 
 def model_holds_session(model: Any, prompt_cache_key: str) -> bool:

@@ -187,6 +187,20 @@ def _bounded_number(prefix: str, key: str, value: object) -> float:
     return float(value)
 
 
+# Planner transcript replay for stateless Responses clients (ModelConfig.cross_round_delta).
+CROSS_ROUND_DELTA_ROUNDS_DEFAULT = 4
+CROSS_ROUND_DELTA_ROUNDS_MAX = 8
+
+
+def _cross_round_delta_rounds(prefix: str, value: object) -> int:
+    if type(value) is not int or not 1 <= value <= CROSS_ROUND_DELTA_ROUNDS_MAX:
+        raise ConfigError(
+            f"{prefix}cross_round_delta_rounds must be an integer from 1 to "
+            f"{CROSS_ROUND_DELTA_ROUNDS_MAX}"
+        )
+    return value
+
+
 def _bounded_integer(prefix: str, key: str, value: object) -> int:
     minimum, maximum = _MODEL_INTEGER_BOUNDS[key]
     if type(value) is not int or value < minimum:
@@ -235,6 +249,12 @@ class ModelConfig:
     auth_mode: str = "api_key"
     # OpenAI Responses API 전용 access_programs.cyber 티어(예: "daybreak_blue"). None이면 생략.
     access_programs_cyber: str | None = None
+    # api_format="openai_responses" 전용 옵트인. True이면 세션을 이어 쓰지 않는(stateless) 이
+    # 클라이언트에게도 플래너가 라운드 사이 대화(스냅샷 + 상태 변경 목록)를 통째로 다시 보낸다
+    # (planner/round_session.py). 기본 False는 매 라운드 [system, user(state)] 두 메시지 그대로다.
+    cross_round_delta: bool = False
+    # cross_round_delta가 켜졌을 때 한 스냅샷 위에 이어 붙일 수 있는 라운드 수(1..8).
+    cross_round_delta_rounds: int = CROSS_ROUND_DELTA_ROUNDS_DEFAULT
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -282,6 +302,16 @@ class ModelConfig:
                 raise ConfigError(
                     f"{where}executable must be a command name or an absolute path"
                 )
+        if type(self.cross_round_delta) is not bool:
+            raise ConfigError(f"{where}cross_round_delta must be a boolean")
+        _cross_round_delta_rounds(where, self.cross_round_delta_rounds)
+        if self.api_format != "openai_responses" and (
+            self.cross_round_delta
+            or self.cross_round_delta_rounds != CROSS_ROUND_DELTA_ROUNDS_DEFAULT
+        ):
+            raise ConfigError(
+                f"{where}cross_round_delta requires api_format 'openai_responses'"
+            )
         if self.api_format == "claude_cli" and self.api_key:
             # The adapter never sends a key: the CLI's own `claude auth login` session is used.
             raise ConfigError(f"{where}api_format 'claude_cli' takes no API key")
@@ -1090,6 +1120,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "prompt_cache_ttl",
         "auth_mode",
         "access_programs",
+        "cross_round_delta",
+        "cross_round_delta_rounds",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1271,6 +1303,19 @@ def parse_model_config(
                 f"{where} access_programs must contain only a nonempty cyber string"
             )
         access_programs_cyber = cyber.strip()
+    cross_round_delta = defaults.cross_round_delta
+    cross_round_delta_rounds = defaults.cross_round_delta_rounds
+    if "cross_round_delta" in document or "cross_round_delta_rounds" in document:
+        if api_format != "openai_responses":
+            raise ConfigError(
+                f"{where} cross_round_delta requires api_format 'openai_responses'"
+            )
+        cross_round_delta = document.get("cross_round_delta", cross_round_delta)
+        if type(cross_round_delta) is not bool:
+            raise ConfigError(f"{where} cross_round_delta must be a boolean")
+        cross_round_delta_rounds = _cross_round_delta_rounds(
+            f"{where} ", document.get("cross_round_delta_rounds", cross_round_delta_rounds)
+        )
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -1299,6 +1344,8 @@ def parse_model_config(
         prompt_cache_ttl=prompt_cache_ttl,
         auth_mode=auth_mode,
         access_programs_cyber=access_programs_cyber,
+        cross_round_delta=cross_round_delta,
+        cross_round_delta_rounds=cross_round_delta_rounds,
     )
 
 
