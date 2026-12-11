@@ -640,3 +640,56 @@ def test_a_comma_inside_a_quoted_parameter_is_one_value(location: str, content_t
     got = _resolve(_historical(content_type, body), location)
     assert isinstance(got, BaselineRequest), got
     assert got.body_content_type == content_type
+
+
+# Astra re-review BLOCK: a semicolon inside a quoted-string is part of one parameter value,
+# so it neither starts a parameter nor hides one. "charset=example" in a quoted profile is
+# not a charset; a real non-UTF-8 charset or a malformed parameter still fails closed.
+QUOTED_SEMICOLON = {
+    "json_body": 'application/json; profile="a,b;charset=example"',
+    "form_body": 'application/x-www-form-urlencoded; profile="a,b;charset=example"',
+}
+
+
+@pytest.mark.parametrize(("location", "content_type"), [
+    *QUOTED_SEMICOLON.items(),
+    ("json_body", 'application/json; profile="a;charset=latin1"; charset=utf-8'),
+    ("form_body", 'application/x-www-form-urlencoded;profile="a\\";charset=latin1"'),
+    ("json_body", 'application/json; profile="a;b" ; charset="UTF-8"'),
+    ("form_body", 'application/x-www-form-urlencoded; charset="utf\\-8"'),
+])
+def test_a_semicolon_inside_a_quoted_parameter_is_one_value(
+    location: str, content_type: str,
+) -> None:
+    body = WIRE_CASES[location][1]
+    got = _resolve(_historical(content_type, body), location)
+    assert isinstance(got, BaselineRequest), got
+    assert got.body_content_type == content_type
+
+
+@pytest.mark.parametrize("location", list(QUOTED_SEMICOLON))
+@pytest.mark.parametrize("parameters", [
+    # An open quoted-string, also one whose only closing quote is escaped.
+    'profile="a,b;charset=example',
+    'profile="a,b\\";charset=example',
+    # A real charset that is not UTF-8, after or instead of a quoted semicolon.
+    'profile="a,b;charset=example"; charset=latin1',
+    'profile="a;b";charset="ISO-8859-1"',
+    'charset="latin1;utf-8"',
+    'charset=utf-8; charset=latin1',
+    # A quote inside a token: a server that splits on every ";" reads charset=latin1.
+    'profile=a"b;charset=latin1"',
+    # Text after a closing quote, a parameter with no value and an empty name.
+    'profile="a;b"x; charset=utf-8',
+    'profile="a;b"; charset',
+    '="a;b"',
+])
+def test_a_malformed_or_non_utf8_quoted_parameter_is_refused(
+    location: str, parameters: str,
+) -> None:
+    media, body = QUOTED_SEMICOLON[location].split(";")[0], WIRE_CASES[location][1]
+    accepted = _resolve(_historical(QUOTED_SEMICOLON[location], body), location)
+    assert isinstance(accepted, BaselineRequest), accepted
+
+    got = _resolve(_historical(f"{media}; {parameters}", body), location)
+    assert _refused(got) == "BASELINE_BODY_UNSUPPORTED"

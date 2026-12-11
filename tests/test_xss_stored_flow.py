@@ -1230,6 +1230,10 @@ def test_write_sent_with_two_content_type_lines_is_refused_from_capture_to_repla
 @pytest.mark.parametrize(("location", "body", "content_type"), [
     ("json_body", JSON_BODY, JSON_TYPE + "; v=1"),
     ("form_body", FORM_BODY, FORM_TYPE + "; v=1"),
+    # Astra re-review BLOCK: a ";" inside a quoted parameter value is not a delimiter, so
+    # "charset=example" there is no charset and the one valid line is still a baseline.
+    ("json_body", JSON_BODY, JSON_TYPE + '; profile="a,b;charset=example"'),
+    ("form_body", FORM_BODY, FORM_TYPE + '; profile="a,b;charset=example"'),
 ])
 def test_write_with_one_parameterised_content_type_line_is_still_replayed(
     tmp_path: Path, location: str, body: str, content_type: str,
@@ -1243,3 +1247,24 @@ def test_write_with_one_parameterised_content_type_line_is_still_replayed(
     (post,) = kit.app.posts()
     assert post.headers.get_list("content-type") == [content_type]
     assert not kit.available()
+
+
+@pytest.mark.parametrize("location", ["json_body", "form_body"])
+@pytest.mark.parametrize("parameters", [
+    'profile="a,b;charset=example',  # an open quoted-string
+    'profile="a,b;charset=example"; charset=latin1',  # a real non-UTF-8 charset
+    'profile=a"b;charset=latin1"',  # a quote inside a token
+])
+def test_write_with_a_malformed_or_non_utf8_quoted_parameter_is_refused_before_sending(
+    tmp_path: Path, location: str, parameters: str,
+) -> None:
+    """The refusing pair of the quoted-semicolon cases above: nothing is authorized or sent."""
+    body, media = {"json_body": (JSON_BODY, JSON_TYPE), "form_body": (FORM_BODY, FORM_TYPE)}[
+        location]
+    kit = Kit(tmp_path, body=body, content_type=f"{media}; {parameters}")
+    output = kit.call(location=location)
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()

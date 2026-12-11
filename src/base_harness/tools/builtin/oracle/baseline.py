@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -229,15 +230,16 @@ def _body_fields(
                 "the baseline multipart body has a file or binary part, which is never resent"
             )
         return content_type, tuple((part.name, part.value(text)) for part in parts)
-    media, *parameters = (part.strip() for part in content_type.split(";"))
+    # A media type has no quote, so the first ";" ends it; the rest is read quote-aware.
+    media, separator, rest = content_type.partition(";")
     expected = BODY_MEDIA_TYPES[location]
-    if media.lower() != expected or "\r" in content_type or "\n" in content_type:
+    if media.strip().lower() != expected or "\r" in content_type or "\n" in content_type:
         return refuse(f"location {location} needs a recorded {expected} request body")
-    for parameter in parameters:
-        name, _, charset = parameter.partition("=")
-        if name.strip().lower() == "charset" and charset.strip().strip('"').lower() not in {
-            "utf-8", "utf8",
-        }:
+    parameters = _media_type_parameters(separator + rest)
+    if parameters is None:
+        return refuse("the baseline request Content-Type has a malformed parameter")
+    for name, value in parameters:
+        if name.lower() == "charset" and value.lower() not in {"utf-8", "utf8"}:
             return refuse("the baseline request body is not UTF-8")
     if location == "form_body":
         if _stray_percent(text):
@@ -333,6 +335,38 @@ def _joined_field_value(value: str) -> bool:
         elif ch == "," and not quoted:
             return True
     return quoted
+
+
+_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+# RFC 9110 5.6.4: qdtext and quoted-pair, obs-text included.
+_QUOTED_STRING = r'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
+_MEDIA_PARAMETER = re.compile(
+    rf"[ \t]*;[ \t]*(?:(?P<name>{_TOKEN})=(?P<value>{_TOKEN}|{_QUOTED_STRING}))?[ \t]*"
+)
+_QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _media_type_parameters(text: str) -> list[tuple[str, str]] | None:
+    """The (name, unquoted value) parameters after a media type; None when one is malformed.
+
+    RFC 9110 8.3.1: each parameter is a token, "=" and a token or a whole quoted-string,
+    so a ";" or "," inside quotes is part of a value, never a delimiter. A quote inside a
+    token, text after a closing quote, an open quoted-string or a name with no value reads
+    as None: where a value ends has no single reading there, so a charset could hide.
+    """
+    parameters: list[tuple[str, str]] = []
+    position = 0
+    while position < len(text):
+        match = _MEDIA_PARAMETER.match(text, position)
+        if match is None or match.end() == position:
+            return None
+        position = match.end()
+        name, value = match.group("name"), match.group("value")
+        if name is not None:
+            if value.startswith('"'):
+                value = _QUOTED_PAIR.sub(r"\1", value[1:-1])
+            parameters.append((name, value))
+    return parameters
 
 
 def _header(headers: Any, name: str) -> str:
