@@ -42,8 +42,8 @@
   "worker_profile_provider_files": {
     "group:recon_auth": "../providers/basalt-qwen4-low.json",
     "group:machine_oracle": "../providers/basalt-qwen4-low.json",
-    "group:browser_verify": "../providers/basalt-qwen4-low.json",
-    "group:authz_logic": "../providers/basalt-qwen4-low.json"
+    "group:browser_verify": "../providers/basalt-qwen4.json",
+    "group:authz_logic": "../providers/basalt-qwen4.json"
   },
   "judge_provider_file": "../providers/spark-vllm-qwen4-high.json",
   "output": {
