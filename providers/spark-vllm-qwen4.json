@@ -8,7 +8,7 @@
   "context_output_reserve_tokens": 32768,
   "max_output_tokens": 0,
   "reasoning": {
-    "effort": "medium"
+    "effort": "low"
   },
   "max_retries": 5,
   "retry_backoff_base_s": 5.0,
