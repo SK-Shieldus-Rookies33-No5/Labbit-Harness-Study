@@ -124,6 +124,7 @@ from base_harness.report.revision_export import export_report_revision
 from base_harness.report.revision_view import load_revision_view
 from base_harness.report.scan import write_scan_report
 from base_harness.report.xss_document_link_leads import project_document_link_input_leads
+from base_harness.retry_requests import masked_retry_hint
 from base_harness.run_db import (
     NAME,
     REVIEW_OPERATIONS,
@@ -4559,7 +4560,8 @@ def _mask_worker_result(result: RunResult, secrets: Sequence[str]) -> RunResult:
 
     findings = tuple(
         replace(
-            finding,
+            # A retry hint holds identifiers only: a secret value is dropped, never rewritten.
+            masked_retry_hint(finding, text),
             title=text(finding.title),
             target=text(finding.target),
             rationale=text(finding.rationale),

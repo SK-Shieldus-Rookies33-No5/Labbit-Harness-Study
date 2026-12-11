@@ -77,8 +77,10 @@ from base_harness.retry_requests import (
     RETRY_REJECTION_HINTS,
     RetryLedger,
     RetryRejection,
+    assessed_verdicts,
     build_retry_ledger,
     check_retries,
+    retry_projection,
 )
 from base_harness.settlement import blocking_tool_activities, clean_tool_activities
 from base_harness.types import (
@@ -636,19 +638,25 @@ def lineage_mode(context_mode: str) -> bool:
     return context_mode == CONTEXT_MODE_INTENT_LINEAGE
 
 
-def retry_ledger(spec: ObjectiveSpec, state: ExplorationState) -> RetryLedger:
-    """The run's worker retry requests under the spec's caps (ENH-01)."""
+def retry_ledger(
+    spec: ObjectiveSpec, state: ExplorationState, round_input: LineageRoundInput | None = None,
+) -> RetryLedger:
+    """The run's worker retry requests under the spec's caps (ENH-01), settled by the round's
+    assessed outcomes when the run has an assurance policy (the engine builds the same)."""
     return build_retry_ledger(
         state.decisions, state.summaries,
         max_per_reason=spec.constraints.max_retries_per_reason,
         max_per_target=spec.constraints.max_retries_per_target,
+        assessed=assessed_verdicts(round_input),
     )
 
 
-def _retry_payload_argument(spec: ObjectiveSpec, state: ExplorationState) -> dict[str, Any]:
+def _retry_payload_argument(
+    spec: ObjectiveSpec, state: ExplorationState, round_input: LineageRoundInput,
+) -> dict[str, Any]:
     """The optional `retry_requests` argument of a payload builder call: passed only once a
     worker has asked for a retry, so a run without one builds the same payload as before."""
-    ledger = retry_ledger(spec, state)
+    ledger = retry_ledger(spec, state, round_input)
     return {"retry_requests": ledger} if ledger.entries else {}
 
 
@@ -1619,7 +1627,7 @@ def build_decision_messages(
             expected_run_id=state.run_id, round_index=round_index,
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
-            **_retry_payload_argument(spec, state),
+            **_retry_payload_argument(spec, state, lineage.round_input),
         )
         if "sqli_input_queue" in user_payload:
             # Only intent IDs the transformed payload still shows may be cited (P-1d).
@@ -1701,9 +1709,13 @@ _LEDGER_VERIFICATION_FIELDS = (
 
 
 def _planner_findings(findings: Any) -> Any:
-    """Findings as the planner reads them: without the verifier's ledger marker."""
+    """Findings as the planner reads them: without the verifier's ledger marker, and without a
+    worker's private `retry_hint`. A hint reaches the planner only through the disclosure
+    projection of `lineage_unresolved.retry_requests` (ENH-01, BLOCK 5)."""
     data = to_jsonable(findings)
     for finding in data:
+        if isinstance(finding, dict):
+            finding.pop("retry_hint", None)
         collection = finding.get("collection") if isinstance(finding, dict) else None
         if isinstance(collection, dict) and "chain_evaluation" in collection:
             remaining = {k: v for k, v in collection.items() if k != "chain_evaluation"}
@@ -2034,7 +2046,7 @@ def build_finalize_messages(
             expected_run_id=state.run_id, round_index=finalize_round,
             expected_policy_id=lineage.policy_id,
             open_required_work=open_required_work(spec, state),
-            **_retry_payload_argument(spec, state),
+            **_retry_payload_argument(spec, state, lineage.round_input),
         )
     if input_budget is None:
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -3294,11 +3306,25 @@ def validate_decision_payload(
     )
     if len({item.id for item in intents}) != len(intents):
         errors.append("duplicate intent IDs in decision")
-    if any(item.retry_of is not None for item in intents):
-        # ENH-01: a retry names an open request, stays within the caps and changes what the
-        # request's reason names. Checked on the floored budgets the worker would receive.
-        # The schema admits retry_of in lineage mode only; texts name positions and codes.
-        refused = dict(check_retries(intents, retry_ledger(spec, state)))
+    ledger = (
+        retry_ledger(spec, state, round_input)
+        if round_input is not None or any(item.retry_of is not None for item in intents)
+        else None
+    )
+    if ledger is not None and (ledger.entries or any(item.retry_of for item in intents)):
+        # ENH-01: a retry names an open request the round discloses, stays within the caps and
+        # changes what the request's reason names. Checked on the floored budgets the worker
+        # would receive; the engine checks again after its budget fit. In lineage mode an
+        # intent without retry_of may not repeat the work identity of an open or spent request
+        # (BLOCK 1). The schema admits retry_of in lineage mode only; texts name positions and
+        # codes.
+        withheld = (
+            retry_projection(ledger, round_input).withheld if round_input is not None
+            else frozenset()
+        )
+        refused = dict(check_retries(
+            intents, ledger, withheld=withheld, refuse_repeats=round_input is not None,
+        ))
         for position, item in enumerate(intents):
             code = refused.get(position)
             if (

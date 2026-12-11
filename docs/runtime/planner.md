@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 11:00 KST (UTC+09:00)
+수정 일시: 2026-12-11 12:37 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -645,11 +645,23 @@ below calls it and none re-implements a rule.
   the loop compare `dataclasses.asdict(finding)` with stored bytes. The fields are not part of
   the public report-v2 finding (`report/json_reporter.PUBLIC_FINDING_FIELDS`); they appear in
   the worker `finding` event and in the planner's `findings`.
-- **Who derives the queue.** `build_retry_ledger(state.decisions, state.summaries, caps)`
-  recomputes the ledger from the recorded decisions and worker summaries each time it is
-  needed; nothing is stored. A request is `active`, `retried` (an intent whose `retry_of`
-  names it has run), `resolved` (a later worker recorded PASS or FAIL for the same target and
-  check) or `cap_exhausted`. A retry that was scheduled but never ran spends nothing.
+- **Who derives the queue.** `build_retry_ledger(state.decisions, state.summaries, caps,
+  assessed=...)` recomputes the ledger from the recorded decisions and worker summaries each
+  time it is needed; nothing is stored. The planner and the engine pass the same
+  `assessed_verdicts(round_input)` (the round snapshot's assessed outcome facts; `None` for a
+  run without an assurance policy, where the worker's own verdict applies). A request is
+  `active`, `retried` (an intent whose `retry_of` names it has run), `resolved` (a decided,
+  and in an assurance run host-admitted, PASS or FAIL for the same target and check, from any
+  worker including a later finding of the requesting worker's own summary) or
+  `cap_exhausted`. Every retry that ran is charged to both caps, even when a same-round
+  sibling settled its source first. A retry that was scheduled but never ran spends nothing.
+- **Host work identity.** `work_identity(task)` is the normalized target (scheme and host
+  lower-cased, no fragment, no trailing slash) and the `profile_id`. The ledger remembers
+  which logical keys each identity's attempts counted against. In lineage mode an intent
+  without `retry_of` whose identity has an open request is refused `retry_unlinked` (it must
+  be linked), and one whose requests are all spent is refused `retry_cap_exhausted`. An
+  executed unlinked repeat from a later round is charged as a retry of the open request.
+  Legacy mode, whose planner neither sees requests nor writes `retry_of`, keeps its intents.
 - **Caps.** `budgets.max_retries_per_reason` (default 1) and `budgets.max_retries_per_target`
   (default 3), each 0..10, counted per logical key `(target, check)`. A retry inherits the key
   of its source, so a chain `wrong_profile -> budget_exhausted -> auth_expired` counts against
@@ -660,29 +672,44 @@ below calls it and none re-implements a rule.
   `retry_requests_omitted` to `lineage_unresolved`. A row is `{source_intent_id, check,
   retry_reason, retry_hint, retries_left: {reason, target}}`. Only active requests are listed;
   a row is omitted and counted when its source is not a visible record of the round's snapshot
-  or an identifier is excluded. A run in which no worker asked keeps the earlier four keys, so
-  its payload bytes are unchanged. Legacy mode has no projection.
+  (a tombstone or a private document) or an identifier is excluded. The rows come from
+  `retry_projection(ledger, round_input)`, whose `withheld` set both `retry_of` gates use:
+  a `retry_of` naming a withheld source is refused `retry_source_unknown`, so admission
+  accepts exactly what egress could show. A run in which no worker asked keeps the earlier
+  four keys, so its payload bytes are unchanged. Legacy mode has no projection.
+- **Where a hint is not.** The planner's raw `findings` (and `prior_summaries` findings) drop
+  `retry_hint`; `retry_requested` and `retry_reason` stay. Worker-result masking drops a
+  hint value that is a known secret (the closed grammar cannot hold a masked value). The
+  public vulnerability export (`report/exporter.py`) drops all three retry fields.
 - **`retry_of` versus a follow-up intent.** `IntentTask.retry_of` (lineage decision schema
   only; the intent ID is still new) means the same target and check again under a changed
   condition. `check_retries` refuses it unless it names an active request, a cap remains, the
   target is unchanged and the condition the reason names changed: a larger `max_tool_calls` or
   `max_steps` for `budget_exhausted` (compared after the `min_intent_*` floor), another
-  `profile_id` for `wrong_profile`, a different `depends_on`, `prior_intent_refs` (a reference
-  to the source alone does not count), `discovery_ids` or candidate for `auth_expired` and
-  `precondition_missing`. Work that must first produce a precondition is an ordinary intent
+  `profile_id` for `wrong_profile`, a new `depends_on`, `prior_intent_refs` (a reference to
+  the source alone does not count), `discovery_ids`, input or candidate for `auth_expired`
+  and `precondition_missing`; removing a link the source had is not a change. Work that must first produce a precondition is an ordinary intent
   linked by `depends_on` / `prior_intent_refs`; it carries no `retry_of` and spends no retry.
 - **Who enforces.** `validate_decision_payload` reports a refusal by position and code
   (`retry_of rejected for intents[<i>]: <code>. <hint>`), so the planner model can correct the
   decision in the same round. The engine applies the same check to every planner
   (`without_rejected_retries` in `engine/runtime.py`): a refused retry is skipped with reason
   `input_unavailable` and `incomplete_work.detail = retry_of:<code>`; two consecutive rounds
-  that proposed only refused retries end the run as an incomplete planner completion. An
-  admitted retry carries `retry_of` in its `intent_scheduled` event.
+  that proposed only refused retries end the run as an incomplete planner completion. When a
+  refused retry owned a permission request, the lineage admission's `current_requests` (the
+  original index of each request position) is remapped with the filter's `kept_requests` and
+  the refused intents are recorded as removed, so grants and the grant fence keep their
+  original indexes. After `fit_intents_to_budget` the engine checks each retry again with
+  `unchanged_retries`: a retry whose budget the fit clamped back to its source's is skipped
+  the same way. An admitted retry carries `retry_of` in its `intent_scheduled` event.
 - **Not done.** The published report still lists the source intent's interim `REVIEW` next to
-  the retry's outcome; settlement is unchanged. The aggregate budget fit
-  (`fit_intents_to_budget`) may still clamp an admitted retry below the budget its request
-  asked for. Verified with scripted models and a scripted worker only
-  (`tests/test_retry_requests.py`); no provider run has exercised the fields.
+  the retry's outcome; settlement is unchanged. `retry_hint.min_tool_calls` / `min_steps` are
+  advice, not enforced minimums. A same-round intent that `depends_on` a refused retry is not
+  skipped with it. The work identity cannot see the check an intent will run, so a repeat on
+  the same target under a profile no attempt has used is new work until its findings are
+  recorded. Verified with scripted models and a scripted worker only
+  (`tests/test_retry_requests.py`, including the Astra 6.2 BLOCK regressions); no provider run
+  has exercised the fields.
 
 ## Backend extensions added after d3ea043 (2026-11-17)
 

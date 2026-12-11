@@ -47,7 +47,7 @@ from base_harness.intent_context import (
     Visibility,
     require_round_input,
 )
-from base_harness.retry_requests import MAX_RETRY_REQUESTS, RetryLedger, retry_request_rows
+from base_harness.retry_requests import RetryLedger, retry_projection
 from base_harness.types import CONTEXT_MODE_INTENT_LINEAGE, CONTEXT_MODE_LEGACY
 
 __all__ = [
@@ -413,9 +413,10 @@ def _retry_requests(
     which no worker has asked for a retry, so its payload keeps the earlier shape.
 
     Only active requests are listed: one that was retried, resolved or ran out of retry budget
-    is gone from the list. A request is omitted (and counted) when its source intent is not a
-    visible record of this snapshot or an identifier is excluded; a row holds host-validated
-    identifiers, fixed tokens and integers only.
+    is gone from the list. What is shown is `retry_requests.retry_projection`, the same
+    projection both `retry_of` gates admit against: a request is omitted (and counted) when its
+    source intent is not a visible record of this snapshot or an identifier is excluded; a row
+    holds host-validated identifiers, fixed tokens and integers only.
     """
     if retry_requests is None:
         return {}
@@ -423,29 +424,11 @@ def _retry_requests(
         raise LineageContractError("retry_requests must be a RetryLedger")
     if not retry_requests.entries:
         return {}
-    exclusion = round_input.exclusion
-    visible = frozenset(
-        record.intent_id for record in round_input.snapshot.records if not record.redacted
-    )
-    rows: list[dict[str, Any]] = []
-    total = 0
-    for row in retry_request_rows(retry_requests):
-        total += 1
-        source = row["source_intent_id"]
-        if (
-            len(rows) >= MAX_RETRY_REQUESTS or source not in visible
-            or not INTENT_ID.match(source) or exclusion.excluded_identifier(source)
-            or any(
-                type(value) is str and exclusion.excluded_identifier(value)
-                for value in row["retry_hint"].values()
-            )
-        ):
-            continue
-        rows.append(row)
+    projection = retry_projection(retry_requests, round_input)
     return {
-        "retry_requests": rows,
-        "retry_requests_total": total,
-        "retry_requests_omitted": total - len(rows),
+        "retry_requests": [dict(row) for row in projection.rows],
+        "retry_requests_total": projection.total,
+        "retry_requests_omitted": projection.total - len(projection.rows),
     }
 
 
