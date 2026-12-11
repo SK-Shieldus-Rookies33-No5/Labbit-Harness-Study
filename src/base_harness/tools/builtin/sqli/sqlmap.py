@@ -36,7 +36,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
 from base_harness.redaction import binds_recorded_context, harvest_record_secrets, is_sensitive_name
-from base_harness.supersession import record_secrets, verifier_subject
+from base_harness.supersession import REJECTED_SUBJECT, record_secrets, verifier_subject
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.refusal import (
     INPUT_REJECTION_STATUSES,
@@ -89,7 +89,15 @@ from base_harness.tools.har_sanitize import _header_line_value as _header_line_v
 from base_harness.tools.har_sanitize import _malformed_section_secrets as _malformed_section_secrets
 from base_harness.tools.har_sanitize import _members_field as _members_field
 from base_harness.tools.transactions import REFERENCE_KEY, SCHEMA_VERSION, TransactionStore
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+    VerifierSubjectRejection,
+)
 
 # sqlmap --technique letters. Only error (E), boolean (B) and UNION (U) probes are offered;
 # `auto` runs those three in one call. Time-based (T), stacked (S) and inline (Q) are prohibited.
@@ -2851,15 +2859,16 @@ def _option_summary(arguments: dict[str, Any]) -> str:
 
 def _subject(
     arguments: dict[str, Any], records: list[dict[str, Any]], secrets: list[str] | None = None,
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | VerifierSubjectRejection:
     """Iter42 supersession subject of a scan, for the host only (`ToolOutput.verifier_subject`):
     the scanned route and the one named parameter (a path segment scan names none, so it is no
     parameter-level subject); authenticated only when the host injected an auth context. The
-    call's own sensitive values and the credentials recorded in its traffic drop it, and so does
-    traffic that cannot be read for credentials."""
+    call's own sensitive values and the credentials recorded in its traffic reject it, and so
+    does traffic that cannot be read for credentials (`REJECTED_SUBJECT`, never None, so the
+    finding's target does not stand in)."""
     observed = record_secrets(records)
     if observed is None:
-        return None
+        return REJECTED_SUBJECT
     secrets = list(dict.fromkeys(
         _sensitive_values(arguments) + list(secrets or ()) + list(observed)
     ))

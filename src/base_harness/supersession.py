@@ -2,18 +2,40 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 
-from base_harness.redaction import MASK, harvest_record_secrets, mask_url, sanitize_output_text
-from base_harness.types import IntentTask, SupersessionLink, VulnerabilityRecord
+from base_harness.redaction import (
+    _SECRET_HEADERS,
+    MASK,
+    _collect_body_secrets,
+    harvest_record_secrets,
+    is_sensitive_name,
+    mask_url,
+    sanitize_output_text,
+)
+from base_harness.types import (
+    IntentTask,
+    SupersessionLink,
+    VerifierSubjectRejection,
+    VulnerabilityRecord,
+)
 from base_harness.verdict_tiers import _words, host_family_for_intent, resolve_family
 from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SQLMAP_SCAN_TOOL, XSS_STORED_FLOW_TOOL
 
 SUPERSESSION_RULE = "supersession-1"
+# A verifier's explicit refusal of its subject (`types.VerifierSubjectRejection`): unlike None,
+# `subject_key` never replaces it with the row's target.
+REJECTED_SUBJECT = VerifierSubjectRejection()
+# An observed credential at least this long matches anywhere in a component (substring); a
+# shorter one matches only as a whole token, so a one-character cookie value does not drop
+# every route that merely contains that letter.
+_SUBSTRING_SECRET = 4
 _STAMP_TOOLS = frozenset(
     {
         PENTEST_ORACLE_TOOL,
@@ -76,39 +98,112 @@ def _url(target: str) -> SplitResult | None:
     return parts._replace(netloc=parts.netloc.lower(), path=parts.path.rstrip("/"), fragment="")
 
 
+def _observed_in(folded: str, secret: str) -> bool:
+    if len(secret) >= _SUBSTRING_SECRET:
+        return secret in folded
+    # A short value counts only where no letter or digit touches it on either side.
+    return re.search(rf"(?<![^\W_]){re.escape(secret)}(?![^\W_])", folded) is not None
+
+
 def carries_credential(text: object, secrets: Iterable[str] = ()) -> bool:
-    """Whether a subject component (origin, route, parameter name) holds a credential.
+    """Whether a subject component (origin, route, parameter name) or the raw URL it came from
+    holds a credential.
 
     Fail closed: a non-string, text the shared redactor (`redaction.sanitize_output_text`,
-    `redaction.mask_url` for matrix session segments) would change, text already holding the
-    redaction marker, and text containing one of `secrets` (values the caller observed, such
-    as harvested credential headers) all count, both as written and percent-decoded. A subject
-    with such a component is dropped whole, never masked: a masked route would let two
+    `redaction.mask_url` for matrix session segments and credential query values) would change,
+    text already holding the redaction marker, and text containing one of `secrets` (values the
+    caller observed, such as harvested credential headers, of any length) all count, both as
+    written and percent-decoded. The marker and `secrets` match case-insensitively: a host is
+    case-insensitive, so `AbC.example` and `abc.example` carry the same value. A secret shorter
+    than four characters matches only as a whole token (not touching a letter or digit). A
+    subject with such a component is dropped whole, never masked: a masked route would let two
     different credentials share one subject and link unrelated rows."""
     if not isinstance(text, str):
         return True
-    known = [s for s in secrets if isinstance(s, str) and s]
+    known = {
+        s.casefold() for s in secrets if isinstance(s, str) and s and s.casefold().strip()
+    }
+    marker = MASK.casefold()
     for form in dict.fromkeys((text, unquote(text))):
+        folded = form.casefold()
         if (
-            MASK in form
+            marker in folded
             or sanitize_output_text(form, redact_paths=False) != form
             or mask_url("https://subject.invalid" + form) != "https://subject.invalid" + form
-            or any(secret in form for secret in known)
+            or ("://" in form and mask_url(form) != form)
+            or any(_observed_in(folded, secret) for secret in known)
         ):
             return True
     return False
 
 
+def _record_values(record: Mapping[str, Any]) -> list[str]:
+    """Every credential value `redaction.harvest_record_secrets` would collect from one record,
+    without its four-character floor (`redaction._harvest_secrets` applies one regardless of
+    `min_length`). The locations are the same structural ones: credential headers, cookie and
+    set-cookie values, sensitive body/query fields, URL userinfo. Nothing is guessed."""
+    found: list[str] = []
+
+    def add(value: Any) -> None:
+        if isinstance(value, str) and value and value != MASK:
+            found.append(value)
+
+    for section_name in ("request", "response"):
+        section = record.get(section_name)
+        if not isinstance(section, Mapping):
+            continue
+        for header in section.get("headers") or ():
+            if not isinstance(header, Mapping):
+                continue
+            name = str(header.get("name", "")).lower()
+            value = str(header.get("value", ""))
+            if not value:
+                continue
+            if name == "cookie":
+                for pair in value.split(";"):
+                    add(pair.strip().partition("=")[2].strip())
+                add(value)
+            elif name == "set-cookie":
+                add(value.split(";", 1)[0].partition("=")[2].strip())
+            elif name in _SECRET_HEADERS or is_sensitive_name(name):
+                if value.lower().startswith(("bearer ", "basic ")):
+                    add(value.partition(" ")[2].strip())
+                add(value)
+        body = section.get("body")
+        if isinstance(body, Mapping) and isinstance(body.get("text"), str):
+            _collect_body_secrets(body["text"], add)
+    request = record.get("request")
+    if isinstance(request, Mapping):
+        raw_url = request.get("url")
+        if isinstance(raw_url, str) and raw_url:
+            with suppress(ValueError):
+                parts = urlsplit(raw_url)
+                add(parts.password)
+                add(parts.username)
+                for name, value in parse_qsl(parts.query, keep_blank_values=True):
+                    if is_sensitive_name(name):
+                        add(value)
+        for item in request.get("query") or ():
+            if isinstance(item, Mapping) and is_sensitive_name(str(item.get("name", ""))):
+                add(str(item.get("value", "")))
+    return found
+
+
 def record_secrets(records: Iterable[Mapping[str, Any]]) -> tuple[str, ...] | None:
-    """Credential values the verifier's own records carry (`redaction.harvest_record_secrets`),
-    for `verifier_subject(secrets=...)`. None when the records cannot be read (a body nested
-    too deep to parse, say): the caller then gives no subject rather than an unchecked one."""
+    """Credential values the verifier's own records carry, of any length, for
+    `verifier_subject(secrets=...)`: `redaction.harvest_record_secrets` plus the shorter values
+    its floor drops (`_record_values`). An exact observed credential of one to three characters
+    still drops a subject (`carries_credential` matches it as a whole token). None when the
+    records cannot be read (a body nested too deep to parse, say): the caller then rejects its
+    subject rather than give an unchecked one."""
     try:
-        return harvest_record_secrets(
-            [record for record in records if isinstance(record, Mapping)], min_length=4,
-        )
+        readable = [record for record in records if isinstance(record, Mapping)]
+        found = dict.fromkeys(harvest_record_secrets(readable, min_length=1))
+        for record in readable:
+            found.update(dict.fromkeys(_record_values(record)))
     except (RecursionError, ValueError, TypeError):
         return None
+    return tuple(sorted(found, key=len, reverse=True))
 
 
 def verifier_subject(
@@ -117,7 +212,7 @@ def verifier_subject(
     *,
     authenticated: bool | None,
     secrets: Iterable[str] = (),
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | VerifierSubjectRejection:
     """The supersession subject a registered host verifier returns beside its finding.
 
     The verifier hands it to the host as `ToolOutput.verifier_subject`, an in-process channel
@@ -130,22 +225,25 @@ def verifier_subject(
     them (a path segment, a whole request), an empty iterable for the whole route. Pass
     `authenticated=True` only when the verifier's requests carried a host auth context and
     False otherwise; a PASS stamped False never closes a REVIEW that may be authenticated.
-    None when the URL is not one absolute http(s) URL, or when the origin, the route or a
-    parameter name carries a credential (`carries_credential` with the caller's `secrets`):
-    the finding then has no stamp and `subject_key` falls back to its target."""
+
+    `REJECTED_SUBJECT` (never None) when the URL is not one absolute http(s) URL, a parameter
+    name is not a non-empty string, or the raw URL as given, the origin, the route or a
+    parameter name carries a credential (`carries_credential` with the caller's `secrets`,
+    case-insensitive). A rejected finding has no subject at all: `subject_key` does not fall
+    back to its target, which usually names the same credential-bearing route."""
     parts = _url(url) if isinstance(url, str) else None
     if parts is None:
-        return None
+        return REJECTED_SUBJECT
     names = None
     if parameters is not None:
         given = list(parameters)
         if not all(isinstance(p, str) and p for p in given):
-            return None
+            return REJECTED_SUBJECT
         names = sorted(set(given))
     origin, route = f"{parts.scheme}://{parts.netloc}", parts.path or "/"
     secrets = tuple(secrets)
-    if any(carries_credential(part, secrets) for part in (origin, route, *(names or ()))):
-        return None
+    if any(carries_credential(part, secrets) for part in (url, origin, route, *(names or ()))):
+        return REJECTED_SUBJECT
     return {
         "origin": origin,
         "route": route,
@@ -173,13 +271,21 @@ def settled_superseded_ids(links: Iterable[SupersessionLink]) -> frozenset[str]:
 
 
 def subject_key(
-    record: VulnerabilityRecord, *, host_family: str, stamp: Mapping[str, Any] | None = None,
+    record: VulnerabilityRecord,
+    *,
+    host_family: str,
+    stamp: Mapping[str, Any] | VerifierSubjectRejection | None = None,
 ) -> SubjectKey | None:
     """The row's subject. `stamp` is the host-private verifier subject the engine kept for
     this occurrence (`verifier_subject`); it is trusted only on a verifier row of a registered
-    stamping tool. `Finding.collection` is never read: a `subject` there is model or legacy
-    data. No key carries a credential (`carries_credential`): such a row has no subject."""
+    stamping tool. A `VerifierSubjectRejection` stamp means the producer refused its subject:
+    the row has none, and its target never stands in. Only an absent stamp (None) falls back to
+    the target URL. `Finding.collection` is never read: a `subject` there is model or legacy
+    data. No key carries a credential (`carries_credential` on the raw target or stamp and on
+    each kept component): such a row has no subject."""
     finding, assessment = record.finding, record.assessment
+    if isinstance(stamp, VerifierSubjectRejection):
+        return None
     if assessment is None or not isinstance(finding.check, str):
         return None
     family, ambiguous = resolve_family(finding.check, host_family=host_family)
@@ -216,7 +322,10 @@ def subject_key(
                     or not all(isinstance(p, str) and p for p in params)
                 )
             )
-            or any(carries_credential(part) for part in (origin, route, *(params or ())))
+            or any(
+                carries_credential(part)
+                for part in (origin + route, origin, route, *(params or ()))
+            )
         ):
             return None
         return SubjectKey(
@@ -231,7 +340,9 @@ def subject_key(
         return None
     names = frozenset(k for k, _ in parse_qsl(parts.query, keep_blank_values=True))
     origin = f"{parts.scheme}://{parts.netloc}"
-    if any(carries_credential(part) for part in (origin, parts.path, *names)):
+    # The raw target first: `_url` lowercases the host and drops the fragment, and the query
+    # values it does not keep still name what the row was about.
+    if any(carries_credential(part) for part in (finding.target, origin, parts.path, *names)):
         return None
     return SubjectKey(family, origin, parts.path, names or None, None)
 
@@ -242,7 +353,7 @@ def occurrence(
     *,
     host_family: str,
     retry_chain: tuple[str, ...],
-    stamp: Mapping[str, Any] | None = None,
+    stamp: Mapping[str, Any] | VerifierSubjectRejection | None = None,
 ) -> Occurrence | None:
     assessment = record.assessment
     if assessment is None:
@@ -353,12 +464,12 @@ def build_links(occurrences: Sequence[Occurrence]) -> tuple[SupersessionLink, ..
 def links_for_records(
     records: Sequence[VulnerabilityRecord],
     tasks: Mapping[str, IntentTask],
-    subjects: Mapping[str, Mapping[str, Any]] | None = None,
+    subjects: Mapping[str, Mapping[str, Any] | VerifierSubjectRejection] | None = None,
 ) -> tuple[SupersessionLink, ...]:
     """Read reviewed occurrences in recording order, using the supplied host task identities.
 
-    `subjects` maps a vulnerability ID to the host-private verifier subject the engine kept
-    for it. A reader of public rows (restore) has none and passes nothing."""
+    `subjects` maps a vulnerability ID to the host-private verifier subject (or rejection) the
+    engine kept for it. A reader of public rows (restore) has none and passes nothing."""
     subjects = subjects or {}
     occurrences = []
     for index, row in enumerate(records):

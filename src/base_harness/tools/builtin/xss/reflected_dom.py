@@ -23,10 +23,18 @@ from base_harness.redaction import (
     public_record_digest,
     public_transaction,
 )
-from base_harness.supersession import record_secrets, verifier_subject
+from base_harness.supersession import REJECTED_SUBJECT, record_secrets, verifier_subject
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+    VerifierSubjectRejection,
+)
 from base_harness.xss_browser_evidence import browser_requests_complete
 
 from .browser_runtime import (
@@ -54,15 +62,19 @@ def _redacted(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
-def _xss_subject(probe: Record, arguments: Mapping[str, Any]) -> dict[str, Any] | None:
+def _xss_subject(
+    probe: Record, arguments: Mapping[str, Any],
+) -> dict[str, Any] | VerifierSubjectRejection:
     """Iter42 supersession subject of a reflected or DOM verdict: the probe's route and the one
     input the call named; authenticated only when the probe carried a host auth context.
-    Credential values observed in the probe record drop the subject (`verifier_subject`), and so
-    does a probe record that cannot be read for credentials."""
+    Credential values observed in the probe record (any length) reject the subject
+    (`verifier_subject`), and so does a probe record that cannot be read for credentials. A
+    rejection is explicit (`REJECTED_SUBJECT`, not None): the finding's target is the same
+    redacted probe route, so falling back to it would rebuild the refused subject."""
     parameter = arguments.get("parameter")
     secrets = record_secrets([probe])
     if secrets is None:
-        return None
+        return REJECTED_SUBJECT
     return verifier_subject(
         _redacted(probe["request"]["url"]),
         [parameter] if isinstance(parameter, str) else None,
@@ -74,7 +86,7 @@ def _xss_subject(probe: Record, arguments: Mapping[str, Any]) -> dict[str, Any] 
 def _verdict_output(finding: Finding, probe: Record, arguments: Mapping[str, Any]) -> ToolOutput:
     """The verdict as the model sees it (unchanged bytes) and, beside it for the host only,
     the supersession subject. A scope-mismatch REVIEW names the planned target, not what was
-    collected, so it has no subject."""
+    collected, so the verifier names no subject (None) and the target rule applies."""
     subject = (
         None if finding.reason_code == XSS_SCAN_SCOPE_MISMATCH
         else _xss_subject(probe, arguments)

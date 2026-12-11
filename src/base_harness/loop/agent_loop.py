@@ -58,6 +58,7 @@ from base_harness.types import (
     VerifiedFileDownloadExecution,
     VerifiedSqliExecution,
     VerifiedXssExecution,
+    VerifierSubjectRejection,
     VerifierSubjectStamp,
     add_token_counts,
     token_usage_counts,
@@ -951,10 +952,15 @@ class AgentLoop:
         """Keep a verifier's Iter42 supersession subject in process, beside the finding about to
         be appended. Only the one finding of a real, successful handler execution of this call
         qualifies; the engine also checks the finding's host assessment before reading it. The
-        subject never reaches an event, the tool content or any serialized result."""
+        subject never reaches an event, the tool content or any serialized result.
+
+        A verifier's explicit rejection (`VerifierSubjectRejection`) is kept as such, so the
+        engine can tell it from absence and never let the finding's target stand in. A subject
+        that is neither a mapping nor a rejection, or a mapping that does not survive a JSON
+        copy, is kept as a rejection too (fail closed)."""
         subject = result.verifier_subject
         if (
-            not isinstance(subject, Mapping)
+            subject is None
             or result.dispatched_spec is None
             or result.call_id != call.id
             or result.name != call.name
@@ -963,12 +969,14 @@ class AgentLoop:
             or len(result.findings) != 1
         ):
             return
-        try:
-            copied = json.loads(json.dumps(dict(subject)))
-        except (TypeError, ValueError):
-            return
+        kept: Mapping[str, Any] | VerifierSubjectRejection = VerifierSubjectRejection()
+        if isinstance(subject, Mapping):
+            try:
+                kept = json.loads(json.dumps(dict(subject)))
+            except (TypeError, ValueError, RecursionError):
+                kept = VerifierSubjectRejection()
         state.verifier_subjects.append(
-            VerifierSubjectStamp(call.id, len(state.findings), copied)
+            VerifierSubjectStamp(call.id, len(state.findings), kept)
         )
 
     @staticmethod

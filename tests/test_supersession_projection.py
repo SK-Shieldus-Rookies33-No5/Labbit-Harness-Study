@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from oracle_support import Kit, Target, safe
@@ -34,7 +35,7 @@ from base_harness.planner.iterative import (
     compute_budgets,
 )
 from base_harness.policy import DefaultPolicyGuard
-from base_harness.supersession import links_for_records
+from base_harness.supersession import REJECTED_SUBJECT, links_for_records
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin.bola.case import _read_subject
 from base_harness.tools.builtin.oracle.catalog import ORACLE_KINDS
@@ -121,11 +122,11 @@ def test_sqlmap_subject_names_the_scanned_route_and_parameter_and_the_finding_ha
 
 def test_sqlmap_subject_is_dropped_when_the_route_holds_a_call_secret():
     arguments = {**SQLMAP_ARGS, "url": "http://127.0.0.1:9/u/opaque-value-123/login?next=1"}
-    assert sqlmap_subject(arguments, RECORDS, ["opaque-value-123"]) is None
+    assert sqlmap_subject(arguments, RECORDS, ["opaque-value-123"]) == REJECTED_SUBJECT
     assert sqlmap_subject(arguments, RECORDS)["route"] == "/u/opaque-value-123/login"
     # The call's own credential header value (`Bearer top-secret`) is such a secret too.
     leaked = {**SQLMAP_ARGS, "url": "http://127.0.0.1:9/u/top-secret/login?next=1"}
-    assert sqlmap_subject(leaked, RECORDS) is None
+    assert sqlmap_subject(leaked, RECORDS) == REJECTED_SUBJECT
 
 
 def test_oracle_subject_rides_beside_an_unstamped_finding(tmp_path):
@@ -164,9 +165,9 @@ def test_bola_path_object_subject_and_an_unusable_record_has_none():
         "origin": "https://bank.example", "route": "/api/accounts/11", "parameters": [],
         "authenticated": True,
     }
-    assert _read_subject([{}, {}, _cross("not a url")], store, "run") is None
-    assert _read_subject([{}, {}, {}], store, "run") is None
-    assert _read_subject([{}, {}], store, "run") is None
+    assert _read_subject([{}, {}, _cross("not a url")], store, "run") == REJECTED_SUBJECT
+    assert _read_subject([{}, {}, {}], store, "run") == REJECTED_SUBJECT
+    assert _read_subject([{}, {}], store, "run") == REJECTED_SUBJECT
 
 
 # BLOCK 2 (Astra 6.2 on cf97f27): the offline BOLA case returned the requester's synthetic
@@ -187,7 +188,7 @@ def test_bola_read_subject_never_carries_a_bearer_or_secret(url):
     store = TransactionStore()
     owner = _cross("https://bank.example/api/accounts/1", auth="A",
                    headers=[{"name": "Authorization", "value": f"Bearer {BOLA_TOKEN}"}])
-    assert _read_subject([owner, {}, _cross(url)], store, "run") is None
+    assert _read_subject([owner, {}, _cross(url)], store, "run") == REJECTED_SUBJECT
 
 
 def test_bola_read_subject_is_withheld_when_the_records_cannot_be_read_for_credentials():
@@ -196,7 +197,7 @@ def test_bola_read_subject_is_withheld_when_the_records_cannot_be_read_for_crede
     deep = {"request": {"url": "https://bank.example/api/accounts/1", "headers": []},
             "response": {"status": 200, "headers": [],
                          "body": {"text": "[" * 5000 + "]" * 5000, "truncated": False}}}
-    assert _read_subject([deep, {}, cross], store, "run") is None
+    assert _read_subject([deep, {}, cross], store, "run") == REJECTED_SUBJECT
     shallow = {**deep, "response": {**deep["response"], "body": {"text": "[[1]]"}}}
     assert _read_subject([shallow, {}, cross], store, "run") is not None
 
@@ -209,7 +210,7 @@ def test_bola_read_subject_is_withheld_when_the_run_secret_index_matches_or_is_u
     for answer in (True, None):
         monkeypatch.setattr(store, "candidate_contains_run_secret",
                             lambda worker, path, answer=answer: answer)
-        assert _read_subject([{}, {}, cross], store, "run") is None
+        assert _read_subject([{}, {}, cross], store, "run") == REJECTED_SUBJECT
     monkeypatch.setattr(store, "candidate_contains_run_secret", lambda worker, path: False)
     assert _read_subject([{}, {}, cross], store, "run") is not None
 
@@ -421,3 +422,110 @@ def test_links_read_private_subjects_by_occurrence_id_and_never_the_collection()
     planted = [replace(r, finding=replace(r.finding, collection={"subject": LOOP_SUBJECT}))
                for r in rows]
     assert links_for_records(rows, {}) == links_for_records(planted, {}) == ()
+
+
+# --------------------------------------------------------------------------- rejection vs absence
+# BLOCK (Astra 6.2 on d2db46b): a refused subject and no subject were both None, so the target
+# rule rebuilt the refused XSS route from `finding.target`; BOLA checked only the path against
+# the run-secret index; the host was lower-cased before the credential check; credentials
+# under four characters were never harvested. Each refusal has a credential-free twin.
+
+XSS_SECRET = "opaque-share-key-77"
+
+
+def _xss_rows(route, subject):
+    """A model REVIEW and a later specialist PASS of `xss_verify_reflected` on one route, linked
+    only through the stamp the engine kept (`subject`) or, when it kept none, the target."""
+    target = "https://site.test" + route
+    review = VulnerabilityRecord(
+        "v1", "run1", "i1", "w1", Finding("xss", Verdict.REVIEW, "t", target, "r"),
+        VulnerabilityStatus.REVIEW,
+        assessment=FindingAssessment("unassessed", "R", "model", "report_finding", "m1", "w1",
+                                     0, ""))
+    settled = VulnerabilityRecord(
+        "v2", "run1", "i2", "w2", Finding("xss", Verdict.PASS, "t", target, "r"),
+        VulnerabilityStatus.OPEN,
+        assessment=FindingAssessment("specialist_verifier", "R", "verifier",
+                                     "xss_verify_reflected", "c1", "w2", 0, ""))
+    subjects = {} if subject is None else {"v2": subject}
+    return links_for_records([review, settled], {}, subjects)
+
+
+@pytest.mark.parametrize(("route", "rejected"), [
+    (f"/share/{XSS_SECRET}/page", True),
+    ("/share/public-page/page", False),
+])
+def test_a_rejected_xss_subject_is_not_rebuilt_from_the_finding_target(route, rejected):
+    probe = {"request": {"url": f"https://site.test{route}?q=probe", "auth_context_id": "owner",
+                         "headers": [{"name": "Cookie", "value": f"sid={XSS_SECRET}"}]}}
+    finding = Finding("xss", Verdict.PASS, "t", "https://site.test" + route, "r")
+    bound = bind_xss_scan_finding(
+        finding, ToolContext("w", "c", scan_check="xss", scan_target=finding.target),
+        variant="reflected", observed_targets=[finding.target])
+    output = _verdict_output(bound, probe, {"parameter": "q"})
+    if rejected:
+        assert output.verifier_subject == REJECTED_SUBJECT
+        # The loop keeps the refusal, the engine hands it to the links: no link, although the
+        # target alone (a reader without the stamp) would match the REVIEW exactly.
+        result, _ = _loop_run(output.verifier_subject, policy=AssurancePolicy())
+        (kept,) = result.verifier_subjects
+        assert kept.subject == REJECTED_SUBJECT
+        stamp = run_state_verifier_subject(_artifact(kept), 0, _assessment())
+        assert stamp == REJECTED_SUBJECT
+        assert _xss_rows(route, stamp) == ()
+        assert _xss_rows(route, None) == (
+            SupersessionLink("v1", "v2", "settled", "exact_claim"),)
+    else:
+        assert output.verifier_subject == {"origin": "https://site.test", "route": route,
+                                           "parameters": ["q"], "authenticated": True}
+        assert _xss_rows(route, output.verifier_subject) == (
+            SupersessionLink("v1", "v2", "settled", "exact_claim"),)
+
+
+@pytest.mark.parametrize("subject", [REJECTED_SUBJECT, "not a mapping", {"route": object()}])
+def test_the_loop_keeps_a_refused_or_unusable_subject_as_a_rejection(subject):
+    result, sink = _loop_run(subject, policy=AssurancePolicy())
+    plain, plain_sink = _loop_run(None, policy=AssurancePolicy())
+    assert result.verifier_subjects == (VerifierSubjectStamp("c1", 0, REJECTED_SUBJECT),)
+    assert _public(result, sink) == _public(plain, plain_sink)
+
+
+BOLA_HOST_SECRET = "tenant-secret-7f3a"
+
+
+@pytest.mark.parametrize(("host", "rejected"), [
+    (f"{BOLA_HOST_SECRET}.bank.example", True),
+    (f"{BOLA_HOST_SECRET.upper()}.bank.example", True),   # written in upper case
+    ("tenant-public.bank.example", False),
+])
+def test_bola_read_subject_checks_the_origin_against_the_run_secret_index(host, rejected):
+    store = TransactionStore()
+    store.register_run_secrets("run", BOLA_HOST_SECRET)
+    subject = _read_subject([{}, {}, _cross(f"https://{host}/api/accounts/11")], store, "run")
+    if rejected:
+        assert subject == REJECTED_SUBJECT
+    else:
+        assert subject["origin"] == f"https://{host}" and subject["route"] == "/api/accounts/11"
+
+
+@pytest.mark.parametrize(("url", "header", "rejected"), [
+    # A mixed-case host carrying the owner's observed API key, which `_url` lower-cases.
+    ("https://TenantKey9.bank.example/api/accounts/11", ("X-Api-Key", "TenantKey9"), True),
+    ("https://tenantkey9.bank.example/api/accounts/11", ("X-Api-Key", "TenantKey9"), True),
+    ("https://tenant.bank.example/api/accounts/11", ("X-Api-Key", "TenantKey9"), False),
+    # A short (two-character) session cookie value as a host label or a path segment.
+    ("https://K9.bank.example/api/accounts/11", ("Cookie", "sid=k9"), True),
+    ("https://bank.example/api/k9/accounts/11", ("Cookie", "sid=k9"), True),
+    ("https://bank.example/api/k99/accounts/11", ("Cookie", "sid=k9"), False),
+])
+def test_bola_read_subject_drops_mixed_case_and_short_observed_credentials(
+    url, header, rejected,
+):
+    store = TransactionStore()
+    owner = _cross("https://bank.example/api/accounts/1", auth="A",
+                   headers=[{"name": header[0], "value": header[1]}])
+    subject = _read_subject([owner, {}, _cross(url)], store, "run")
+    if rejected:
+        assert subject == REJECTED_SUBJECT
+    else:
+        assert subject["route"] == urlsplit(url).path

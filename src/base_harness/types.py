@@ -236,8 +236,10 @@ class ToolOutput:
     policy_blocked: bool = False
     # Iter42 supersession subject of a registered host verifier's one finding
     # (`supersession.verifier_subject`). The executor copies it and the loop keeps it in process
-    # (`RunResult.verifier_subjects`); it is never shown to the model or serialized.
-    verifier_subject: Mapping[str, Any] | None = None
+    # (`RunResult.verifier_subjects`); it is never shown to the model or serialized. None: the
+    # verifier names no subject (the row's target may stand in). A `VerifierSubjectRejection`:
+    # the verifier refused its subject (a credential, unreadable records), so nothing may.
+    verifier_subject: Mapping[str, Any] | VerifierSubjectRejection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,7 +349,7 @@ class ToolResult:
     )
     # ToolOutput.verifier_subject of a real handler execution (the executor copies it). Never
     # serialized and never in the audit log: only the agent loop reads it.
-    verifier_subject: Mapping[str, Any] | None = dc_field(
+    verifier_subject: Mapping[str, Any] | VerifierSubjectRejection | None = dc_field(
         default=None, repr=False, compare=False, metadata={"serialize": False}
     )
 
@@ -471,6 +473,18 @@ class HostVerifierAttestation:
 
 
 @dataclass(frozen=True, slots=True)
+class VerifierSubjectRejection:
+    """A registered host verifier's explicit refusal of its own Iter42 supersession subject.
+
+    Distinct from absence (None): absence lets `supersession.subject_key` fall back to the
+    row's target URL, a rejection never does. A verifier rejects when its subject would carry a
+    credential or when it cannot rule one out (records it cannot read, an unsure run-secret
+    index, a URL it cannot parse); the row's target usually names the same route, so falling
+    back would rebuild the very subject the verifier refused. Carries no reason and no value:
+    it stays in process like the subject itself and is never serialized."""
+
+
+@dataclass(frozen=True, slots=True)
 class VerifierSubjectStamp:
     """The Iter42 supersession subject a registered host verifier returned for one finding.
 
@@ -482,7 +496,7 @@ class VerifierSubjectStamp:
 
     verifier_call_id: str
     finding_index: int  # ordinal in the worker result
-    subject: Mapping[str, Any]
+    subject: Mapping[str, Any] | VerifierSubjectRejection
 
 
 @dataclass(frozen=True, slots=True)

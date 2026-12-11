@@ -50,6 +50,7 @@ from base_harness.types import (
     SynthesisStatus,
     ToolStatus,
     Verdict,
+    VerifierSubjectRejection,
     VulnerabilityRecord,
     VulnerabilityStatus,
     WorkerExecutionArtifact,
@@ -387,7 +388,8 @@ class _RunAccumulator:
         # Host-private verifier subjects by vulnerability ID (tier-aware runs only): what
         # `supersession.subject_key` reads for a verifier row. Never part of a record, a
         # finding or any public view.
-        self._verifier_subjects: dict[str, Mapping[str, Any]] = {}
+        # Vulnerability ID -> the verifier's subject or its explicit rejection (never public).
+        self._verifier_subjects: dict[str, Mapping[str, Any] | VerifierSubjectRejection] = {}
 
         self._seen_assets: set[tuple[str, str]] = set()
         self.input_candidates: list[XssInputCandidate] = []
@@ -1230,10 +1232,10 @@ class _RunAccumulator:
 
 def _verifier_subject(
     artifact: WorkerExecutionArtifact, index: int, assessment: FindingAssessment | None,
-) -> Mapping[str, Any] | None:
-    """The loop-kept verifier subject of finding `index`, only when the host assessment says a
-    verifier call produced this very occurrence (same ordinal, same call). Legacy runs have no
-    assessment and keep none."""
+) -> Mapping[str, Any] | VerifierSubjectRejection | None:
+    """The loop-kept verifier subject of finding `index` (or the verifier's explicit rejection
+    of it), only when the host assessment says a verifier call produced this very occurrence
+    (same ordinal, same call). Legacy runs have no assessment and keep none."""
     if (
         assessment is None
         or assessment.producer_kind != "verifier"

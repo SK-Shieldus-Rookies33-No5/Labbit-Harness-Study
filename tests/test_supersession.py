@@ -6,11 +6,13 @@ from dataclasses import replace
 import pytest
 
 from base_harness.supersession import (
+    REJECTED_SUBJECT,
     Occurrence,
     SubjectKey,
     SupersessionLink,
     build_links,
     occurrence,
+    record_secrets,
     reproducible_from_public_rows,
     settled_superseded_ids,
     subject_key,
@@ -200,7 +202,7 @@ def test_verifier_subject_keeps_origin_route_and_named_parameters_only():
         "parameters"] == ["a", "b"]
     for url, names in (("BOLA case", ["q"]), ("/relative", ["q"]), ("https://s.test/a", [""]),
                        ("https://s.test/a", [1])):
-        assert verifier_subject(url, names, authenticated=True) is None
+        assert verifier_subject(url, names, authenticated=True) == REJECTED_SUBJECT
 
 
 def test_a_stamp_survives_a_json_round_trip_and_reads_back_as_the_subject_key():
@@ -260,7 +262,7 @@ CREDENTIAL_ROUTES = [
 
 @pytest.mark.parametrize("route", CREDENTIAL_ROUTES)
 def test_a_route_with_a_recognized_credential_gives_no_stamp_and_no_key(route):
-    assert verifier_subject("https://bank.test" + route, (), authenticated=True) is None
+    assert verifier_subject("https://bank.test" + route, (), authenticated=True) == REJECTED_SUBJECT
     stamp = {"origin": "https://bank.test", "route": route, "parameters": [],
              "authenticated": True}
     row = _record("BOLA case", check="bola", producer="verifier", tool="bola_verify_case")
@@ -285,15 +287,16 @@ def test_an_observed_credential_value_drops_the_stamp_only_when_the_caller_names
     assert verifier_subject(url, (), authenticated=True)["route"] == (
         "/api/accounts/session-token-for-bob")
     assert verifier_subject(url, (), authenticated=True,
-                            secrets=("session-token-for-bob",)) is None
+                            secrets=("session-token-for-bob",)) == REJECTED_SUBJECT
     # Percent-encoding does not hide it.
     encoded = "https://bank.test/api/accounts/session%2Dtoken%2Dfor%2Dbob"
     assert verifier_subject(encoded, (), authenticated=True,
-                            secrets=("session-token-for-bob",)) is None
+                            secrets=("session-token-for-bob",)) == REJECTED_SUBJECT
 
 
 def test_a_parameter_name_carrying_a_credential_gives_no_stamp():
-    assert verifier_subject("https://s.test/a", ["token=abcdef0123"], authenticated=False) is None
+    assert verifier_subject(
+        "https://s.test/a", ["token=abcdef0123"], authenticated=False) == REJECTED_SUBJECT
     assert verifier_subject("https://s.test/a", ["token"], authenticated=False)[
         "parameters"] == ["token"]
 
@@ -308,3 +311,70 @@ def test_only_runs_without_stamping_verifier_rows_recompute_from_public_rows():
     assert reproducible_from_public_rows([model_row, other_verifier])
     assert not reproducible_from_public_rows([model_row, verifier_row])
     assert reproducible_from_public_rows([replace(verifier_row, assessment=None)])
+
+
+# --------------------------------------------------------------------------- rejection vs absence
+# BLOCK (Astra 6.2 on d2db46b): a producer's refusal and "no subject" were both None, so
+# `subject_key` rebuilt the refused route from `finding.target`; the host was lower-cased before
+# the credential check, and observed credentials shorter than four characters were never
+# harvested. Each refused case is paired with a credential-free twin that keeps its subject.
+
+
+def test_a_rejected_stamp_never_falls_back_to_the_target_but_absence_does():
+    row = _record("https://bank.test/share/opaque-share-key/view", check="xss",
+                  producer="verifier", tool="xss_verify_reflected")
+    fallback = SubjectKey("xss", "https://bank.test", "/share/opaque-share-key/view", None, None)
+    assert subject_key(row, host_family="", stamp=None) == fallback          # absence
+    assert subject_key(row, host_family="", stamp=REJECTED_SUBJECT) is None  # refusal
+    assert occurrence(0, row, host_family="", retry_chain=(),
+                      stamp=REJECTED_SUBJECT).subject is None
+
+
+@pytest.mark.parametrize(("url", "secret"), [
+    ("https://AbCdEf42.bank.test/a", "abcdef42"),     # observed lower, host written mixed
+    ("https://abcdef42.bank.test/a", "AbCdEf42"),     # observed mixed, host lower-cased
+    ("https://bank.test/api/k9/a", "k9"),             # short value as a whole path segment
+    ("https://k9.bank.test/a", "K9"),                 # short value as a host label, any case
+    ("https://bank.test/api/x", "x"),                 # one character
+])
+def test_a_mixed_case_or_short_observed_credential_rejects_the_subject(url, secret):
+    assert verifier_subject(url, (), authenticated=True, secrets=(secret,)) == REJECTED_SUBJECT
+    assert verifier_subject(url, (), authenticated=True, secrets=("unrelated-value",))[
+        "route"] == url.split(".test", 1)[1]
+
+
+def test_a_short_observed_credential_matches_only_as_a_whole_token():
+    for url in ("https://bank.test/api/k99/a", "https://bank.test/api/ak9/a",
+                "https://k9x.bank.test/a"):
+        assert isinstance(verifier_subject(url, (), authenticated=True, secrets=("k9",)), dict)
+
+
+def test_an_upper_case_redaction_marker_rejects_the_subject():
+    assert verifier_subject("https://bank.test/files/%5BMASKED%5D", (),
+                            authenticated=True) == REJECTED_SUBJECT
+    assert verifier_subject("https://bank.test/files/masked", (), authenticated=True)[
+        "route"] == "/files/masked"
+
+
+def test_the_target_fallback_checks_the_raw_target_as_well_as_its_kept_parts():
+    # The query value is not kept in the key, but the raw target names a credential.
+    leaked = _record("https://bank.test/api/a?access_token=sk-live-0123456789abcdef")
+    assert subject_key(leaked, host_family="sqli") is None
+    twin = _record("https://bank.test/api/a?page=2")
+    assert subject_key(twin, host_family="sqli") == SubjectKey(
+        "sqli", "https://bank.test", "/api/a", frozenset({"page"}), None)
+    stamp = {"origin": "https://bank.test", "route": "/files/[MASKED]", "parameters": [],
+             "authenticated": True}
+    verifier = _record("BOLA case", check="bola", producer="verifier", tool="bola_verify_case")
+    assert subject_key(verifier, host_family="bola", stamp=stamp) is None
+    assert subject_key(verifier, host_family="bola", stamp=stamp | {"route": "/files/a"}) == (
+        SubjectKey("bola", "https://bank.test", "/files/a", frozenset(), True))
+
+
+def test_record_secrets_keep_short_observed_values():
+    record = {"request": {"url": "https://bank.test/a?api_key=z1", "headers": [
+        {"name": "Cookie", "value": "sid=k9; theme=dark"},
+        {"name": "X-Api-Key", "value": "Q"},
+    ]}, "response": {"headers": [{"name": "Set-Cookie", "value": "t=ab; HttpOnly"}]}}
+    secrets = record_secrets([record])
+    assert {"k9", "dark", "Q", "ab", "z1"} <= set(secrets)
