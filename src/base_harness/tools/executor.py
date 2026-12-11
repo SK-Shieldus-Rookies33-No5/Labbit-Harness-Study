@@ -13,6 +13,13 @@ from typing import TYPE_CHECKING
 import httpx
 from jsonschema import Draft202012Validator
 
+from base_harness.call_scope import (
+    CallScope,
+    HostPolicyEvent,
+    deliver_host_policy_events,
+    open_scope,
+    serving,
+)
 from base_harness.config import ToolLimits
 from base_harness.deadline import DeadlineExceeded, effective_timeout
 from base_harness.policy.guard import DefaultPolicyGuard
@@ -38,6 +45,10 @@ _QUIET_KEYWORDS = frozenset({
     "oneOf", "anyOf", "allOf", "not", "items", "prefixItems", "contains", "dependentRequired",
     "propertyNames", "unevaluatedProperties", "if", "then", "else",
 })
+# Tools whose schema errors are always quiet, whatever the run opts into: their arguments can
+# carry a URL with credentials or a free-form name (Iter42 verifier_baseline, a new tool, so no
+# legacy message bytes change).
+ALWAYS_QUIET_SCHEMA_TOOLS = frozenset({"verifier_baseline"})
 
 
 def _exception_text(exc: BaseException) -> str:
@@ -131,7 +142,7 @@ class DefaultToolExecutor:
         )
 
     def _schema_messages(self, spec: ToolSpec, errors: list[ValidationError]) -> list[str]:
-        if spec.name in self._quiet_schema_tools:
+        if spec.name in self._quiet_schema_tools or spec.name in ALWAYS_QUIET_SCHEMA_TOOLS:
             declared = _declared_property_names(spec.parameters)
             return [_quiet_schema_message(error, declared) for error in errors]
         return [
@@ -243,22 +254,26 @@ class DefaultToolExecutor:
         output_queue: Queue[str | ToolOutput | BaseException] = Queue(maxsize=1)
         policy_finished = Event()
         allowed = False
+        # The worker's narrowed catalog, this call's deadline and the decisions on requests
+        # the handler sends itself (Iter42 host GETs), entered in the handler's thread.
+        scope = open_scope(self.catalog, timeout)
 
         def run() -> None:
             policy_finished.wait()
             if not allowed:
                 return
             try:
-                output_queue.put(
-                    spec.handler(
-                        arguments,
-                        replace(
-                            context,
-                            timeout_s=timeout,
-                            approval_ref=decision.approval_ref,
-                        ),
+                with serving(scope):
+                    output_queue.put(
+                        spec.handler(
+                            arguments,
+                            replace(
+                                context,
+                                timeout_s=timeout,
+                                approval_ref=decision.approval_ref,
+                            ),
+                        )
                     )
-                )
             except BaseException as exc:
                 output_queue.put(exc)
 
@@ -287,6 +302,8 @@ class DefaultToolExecutor:
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:
+            # A handler still running may not start another request of its own.
+            scope.cancel()
             outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
         else:
             outcome = self._normalise(call, output, self_authorizing=spec.self_authorizing)
@@ -303,13 +320,16 @@ class DefaultToolExecutor:
                     remaining += 1
         if not decision.approval_ref and remaining is None and outcome.approval_ref:
             # The handler asked the guard for the URL it resolved; keep what it consumed.
+            deliver_host_policy_events(_not_carried(scope, outcome, outcome.approval_ref))
             return outcome
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
-        return replace(
+        final = replace(
             outcome,
             approval_ref=decision.approval_ref,
             approval_remaining=remaining,
         )
+        deliver_host_policy_events(_not_carried(scope, final, ""))
+        return final
 
     @staticmethod
     def _normalise(
@@ -341,3 +361,27 @@ class DefaultToolExecutor:
             status = ToolStatus.ERROR
             content = f"invalid handler return type: {type(output).__name__}"
         return ToolResult(call.id, call.name, status, content)
+
+
+def _not_carried(
+    scope: CallScope, result: ToolResult, carried_ref: str,
+) -> tuple[HostPolicyEvent, ...]:
+    """Host-request decisions the result itself does not already report to the loop.
+
+    `carried_ref` is a handler-reported grant the result carries as its `approval_ref`
+    (one matching spent grant is left out); a BLOCKED result already makes the loop write
+    one policy block (the last recorded denial is left out). Everything else (a second grant
+    spent in the same call, a grant spent before a later denial, a denial inside a call that
+    still succeeded) is delivered so the loop writes an APPROVAL_USED / POLICY_BLOCK event."""
+    events = list(scope.events())
+    if carried_ref:
+        for index, event in enumerate(events):
+            if not event.blocked_reason and event.approval_ref == carried_ref:
+                del events[index]
+                break
+    if result.status is ToolStatus.BLOCKED:
+        for index in range(len(events) - 1, -1, -1):
+            if events[index].blocked_reason:
+                del events[index]
+                break
+    return tuple(events)

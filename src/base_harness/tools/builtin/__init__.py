@@ -12,7 +12,7 @@ from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
 from base_harness.protocols import OracleAuthorize, PolicyGuard
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import ToolContext, ToolSpec
 from base_harness.worker_profiles import VerifierRequirements
 from base_harness.xss_workflow import XssFireStoreProtocol
 
@@ -40,9 +40,10 @@ from .common.api_checks import (
 from .common.api_inventory import api_inventory_tool
 from .common.api_lifecycle import api_verify_lifecycle_tool
 from .common.auth_handoff import (
+    EnsureOutcome,
     HostGetSender,
     auth_context_handoff_tool,
-    ensure_account_context,
+    ensure_account_context_outcome,
 )
 from .common.browser_e2e_discover import (
     BrowserE2ECatalog,
@@ -305,6 +306,10 @@ def default_tools(
         host_get = HostGetSender(
             send=send_get,
             authorize=http_get_authorize,
+            # Each host GET is held to the calling worker's own http_request (its call scope);
+            # a narrowed spec in the worker's catalog is authorized as that spec.
+            http_spec=by_name["http_request"],
+            authorize_for=param_discover_authorize_for,
             # The run's XSS exact-GET check, as param_discover receives it. It equals the
             # executor's http_request check in exact mode and is stricter in origin mode.
             url_check=param_discover_url_check,
@@ -661,14 +666,14 @@ def default_tools(
 
 def _login_publisher(
     auth_store: AuthContextStore, store: TransactionStore, host_get: HostGetSender | None,
-) -> Callable[[ToolContext, str, str], ToolOutput] | None:
+) -> Callable[[ToolContext, str, str], EnsureOutcome] | None:
     """browser_login's own publication (Iter42 A2): `ensure` for the account just logged in,
     with the identity GET stored under `<call>.identity`. None when host GETs are not wired."""
     if host_get is None:
         return None
 
-    def publish(context: ToolContext, origin: str, account_id: str) -> ToolOutput:
-        return ensure_account_context(
+    def publish(context: ToolContext, origin: str, account_id: str) -> EnsureOutcome:
+        return ensure_account_context_outcome(
             auth_store, store, host_get, context, origin, account_id,
             identity_call_id=f"{context.call_id}.identity",
         )

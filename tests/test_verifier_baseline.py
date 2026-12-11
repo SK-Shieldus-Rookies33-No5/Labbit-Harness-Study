@@ -7,13 +7,21 @@ Expected values come from the RFC and from the checkers' existing baseline rule
 from __future__ import annotations
 
 import json
+import sys
+import time
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from jsonschema import Draft202012Validator
 
-from base_harness.config import Approval, PolicyConfig
+from base_harness.config import Approval, PentestOracleSettings, PolicyConfig, ToolLimits
+from base_harness.tools.builtin.common.auth_handoff import (
+    HTTP_REQUEST_SCOPE_BLOCK,
+    HTTP_REQUEST_UNAVAILABLE_BLOCK,
+)
 from base_harness.tools.builtin.common.verifier_baseline import (
     CHECKER_TOOLS,
     NO_HTTP_RESPONSE,
@@ -23,18 +31,29 @@ from base_harness.tools.builtin.common.verifier_baseline import (
     baseline_unusable_reason,
     verifier_baseline_tool,
 )
+from base_harness.tools.builtin.oracle import pentest_oracle_tool
 from base_harness.tools.builtin.sqli import sqlmap
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolStatus
+from base_harness.types import (
+    EventType,
+    PolicyDecision,
+    ToolCall,
+    ToolContext,
+    ToolSpec,
+    ToolStatus,
+)
 from tests.test_auth_ensure import (
     BODY_MARKER,
     COOKIE_MARKER,
     LOGIN_WORKER,
+    ME,
     ORIGIN,
     TOKEN,
     Kit,
+    _audit,
     _no_secret,
     clock,  # noqa: F401 - fixture
+    principal,
 )
 
 SEARCH = ORIGIN + "/api/search?q=shoes&page=1"
@@ -49,9 +68,34 @@ def _answer(kit: Kit, respond) -> None:
     kit.target.paths["/api/search"] = respond
 
 
-def _search_kit(respond=None, **options: Any) -> Kit:
+def checker_specs(kit: Kit, *, oracle_methods: tuple[str, ...] = ("GET",)) -> tuple[ToolSpec, ...]:
+    """The real private checker specs over this kit's stores (their handlers never run here:
+    verifier_baseline reads only their schemas and resolve_arguments)."""
+    return (
+        sqlmap.sqlmap_scan_tool(
+            kit.traffic, executable=Path(sys.executable),
+            artifact_root=Path("/nonexistent/sqlmap"), auth_store=kit.auth,
+        ),
+        pentest_oracle_tool(
+            kit.traffic,
+            settings=PentestOracleSettings(
+                python=sys.executable, ptai_version="1.6.2", bundles=("sqli",),
+                intensity="normal", max_requests=40, timeout_s=20.0,
+            ),
+            artifact_root=Path("/nonexistent/oracle"), limits=ToolLimits(),
+            authorize=lambda method, url, worker: PolicyDecision(False),
+            approval_url=ORIGIN + "/*", methods=oracle_methods, auth_store=kit.auth,
+        ),
+    )
+
+
+def _search_kit(respond=None, *, checkers: bool = True, **options: Any) -> Kit:
+    """A kit whose run registry also holds both private checkers (one worker holding every
+    tool, as the run executor dispatches them)."""
     kit = Kit(**options)
     _answer(kit, respond or (lambda request: httpx.Response(200, json={"items": [1]})))
+    if checkers:
+        kit.registry.register_all(checker_specs(kit))
     return kit
 
 
@@ -288,3 +332,184 @@ def test_unwired_helper_refuses_and_sends_nothing():
     result = spec.handler({"url": SEARCH}, ToolContext(WORKER, "x"))
     assert result.is_error and result.content == UNAVAILABLE_MESSAGE
     assert kit.target.requests == []
+
+
+# --------------------------------------------------------------------------- Astra 6.2 review
+# Paired regression tests for the review of 7b73a7a (each failed before its fix).
+
+
+@pytest.mark.parametrize("holds_http_request", [False, True])
+def test_baseline_needs_http_request_in_the_worker_tools(holds_http_request):
+    """Fix 1: a task narrowed to verifier_baseline without http_request sends nothing."""
+    kit = _search_kit()
+    names = ("verifier_baseline", "http_request") if holds_http_request else (
+        "verifier_baseline",
+    )
+    result = kit.call(WORKER, "verifier_baseline", {"url": SEARCH, "parameter": "q"}, "base-1",
+                      kit.restricted(*names))
+    if holds_http_request:
+        assert result.status is ToolStatus.OK, result.content
+        return
+    assert result.status is ToolStatus.BLOCKED
+    assert result.content == HTTP_REQUEST_UNAVAILABLE_BLOCK
+    assert kit.target.requests == []
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_baseline_is_held_to_the_worker_narrowed_http_request_spec(allowed):
+    """Fix 1: a worker http_request spec narrowed to other URLs refuses the baseline GET."""
+    kit = _search_kit()
+    base = kit.registry.get("http_request")
+    parameters = json.loads(json.dumps(base.parameters))
+    path = "/api/search" if allowed else "/api/other"
+    parameters["properties"]["url"] = {
+        "type": "string", "pattern": "^" + (ORIGIN + path).replace(".", "\\.") + "(\\?.*)?$",
+    }
+    executor = kit.worker("verifier_baseline", extra=(replace(base, parameters=parameters),))
+    result = kit.call(WORKER, "verifier_baseline", {"url": SEARCH}, "base-1", executor)
+    if allowed:
+        assert result.status is ToolStatus.OK, result.content
+        return
+    assert result.status is ToolStatus.BLOCKED
+    assert result.content == HTTP_REQUEST_SCOPE_BLOCK
+    assert kit.target.requests == []
+
+
+def test_grant_spent_on_identity_before_a_blocked_baseline_is_audited():
+    """Fix 2: ensure publishes the lease with the identity grant, then the baseline GET is
+    denied. The BLOCKED result carries no approval, yet the spent grant gets its
+    APPROVAL_USED event, and the denial exactly one POLICY_BLOCK."""
+    kit = _search_kit(require_permissions=True)
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 1))
+    kit.login("alice")
+    sink = kit.loop(LOGIN_WORKER, ToolCall("base-1", "verifier_baseline",
+                                           {"url": SEARCH, "account_id": "alice"}))
+    [result] = sink.data(EventType.TOOL_RESULT)
+    assert result["status"] is ToolStatus.BLOCKED
+    approvals, blocks = _audit(sink)
+    assert approvals == ["APR-me"]
+    assert len(blocks) == 1 and blocks[0].startswith("blocked by policy")
+    assert kit.state("alice") == "lease_fresh"
+    assert [request.url.path for request in kit.target.requests] == ["/api/users/me"]
+
+
+def test_both_grants_of_an_account_baseline_are_audited():
+    """Fix 2 twin: both GETs allowed; each spent grant has one APPROVAL_USED event."""
+    kit = _search_kit(require_permissions=True)
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 1))
+    kit.guard.grant_http_permission(
+        Approval("APR-search", "http_request", "GET", ORIGIN + "/api/search", 1))
+    kit.login("alice")
+    sink = kit.loop(LOGIN_WORKER, ToolCall("base-1", "verifier_baseline",
+                                           {"url": SEARCH, "account_id": "alice"}))
+    [result] = sink.data(EventType.TOOL_RESULT)
+    assert result["status"] is ToolStatus.OK
+    approvals, blocks = _audit(sink)
+    assert sorted(approvals) == ["APR-me", "APR-search"] and blocks == []
+
+
+@pytest.mark.parametrize("slow", [True, False])
+def test_timed_out_call_starts_no_second_request(slow):
+    """Fix 3: the executor gives up on the call while the identity GET is in flight; the
+    handler must not send the baseline GET afterwards. Twin: in time, both are sent."""
+    kit = _search_kit(limits=ToolLimits(timeout_s=1.0))
+    kit.login("alice")
+    if slow:
+        def late(request: httpx.Request) -> httpx.Response:
+            time.sleep(1.3)
+            return httpx.Response(200, json={"id": principal("alice")})
+
+        kit.target.answers["alice"] = late
+    result = _baseline(kit, {"url": SEARCH, "account_id": "alice"}, worker=LOGIN_WORKER)
+    if not slow:
+        assert result.status is ToolStatus.OK, result.content
+        assert [r.url.path for r in kit.target.requests] == ["/api/users/me", "/api/search"]
+        return
+    assert result.status is ToolStatus.TIMEOUT
+    deadline = time.monotonic() + 5
+    while kit.traffic.get(LOGIN_WORKER, "base-1.identity") is None:
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+    time.sleep(0.5)  # what the abandoned handler would do next
+    assert [request.url.path for request in kit.target.requests] == ["/api/users/me"]
+    assert kit.traffic.get(LOGIN_WORKER, "base-1") is None
+
+
+@pytest.mark.parametrize("arguments", [
+    {"url": SEARCH, "parameter": "p" * 129 + TOKEN},
+    {"url": "ftp://user:" + TOKEN + "@bank.test/x"},
+    {"url": SEARCH, "account_id": {"token": TOKEN}},
+])
+def test_schema_errors_never_quote_argument_values(arguments):
+    """Fix 4: a refused argument (too long, wrong scheme, wrong type) is never echoed."""
+    kit = _search_kit()
+    result = _baseline(kit, arguments)
+    assert result.status is ToolStatus.INVALID_ARGS
+    assert TOKEN not in result.content
+    assert kit.target.requests == []
+    # Twin: the valid call is accepted.
+    assert _baseline(_search_kit(), {"url": SEARCH, "parameter": "q"}).status is ToolStatus.OK
+
+
+@pytest.mark.parametrize("secret_parameter", [True, False])
+def test_parameter_holding_a_record_credential_is_not_echoed(secret_parameter):
+    """Fix 4: the parameter is echoed only in next; a parameter that carries the baseline's
+    own credential (here the auth context's bearer token) is never echoed. Twin: an ordinary
+    parameter of the same request is offered."""
+    kit = _search_kit()
+    kit.login("alice")
+    name = f"{TOKEN}-alice"
+    url = ORIGIN + f"/api/search?{name}=1&q=shoes"
+    parameter = name if secret_parameter else "q"
+    result = _baseline(kit, {"url": url, "parameter": parameter, "account_id": "alice"},
+                       worker=LOGIN_WORKER)
+    assert result.status is ToolStatus.OK, result.content
+    payload = json.loads(result.content)
+    assert payload["usable"] is True and payload["parameter_present"] is True
+    if secret_parameter:
+        assert payload["next"] == []
+        assert TOKEN not in result.content
+    else:
+        assert [entry["tool"] for entry in payload["next"]] == list(CHECKER_TOOLS)
+
+
+@pytest.mark.parametrize("held, offered", [
+    ((), []),
+    (("sqlmap_sqli_scan",), ["sqlmap_sqli_scan"]),
+    (("pentest_oracle",), ["pentest_oracle"]),
+    (("sqlmap_sqli_scan", "pentest_oracle"), ["sqlmap_sqli_scan", "pentest_oracle"]),
+])
+def test_next_lists_only_checkers_in_the_worker_tools(held, offered):
+    """Fix 7: next names only checker tools the calling worker holds (private host verifiers
+    included, as app.py adds them to the worker catalog)."""
+    kit = _search_kit(checkers=False)
+    specs = {spec.name: spec for spec in checker_specs(kit)}
+    executor = kit.worker("verifier_baseline", "http_request",
+                          extra=tuple(specs[name] for name in held))
+    result = kit.call(WORKER, "verifier_baseline", {"url": SEARCH, "parameter": "q"}, "base-1",
+                      executor)
+    assert result.status is ToolStatus.OK, result.content
+    assert [entry["tool"] for entry in json.loads(result.content)["next"]] == offered
+
+
+@pytest.mark.parametrize("url, parameter, oracle_methods, offered", [
+    # The allowed twin: both contracts accept q.
+    (SEARCH, "q", ("GET",), ["sqlmap_sqli_scan", "pentest_oracle"]),
+    # sqlmap's parameter pattern refuses whitespace (sqli/sqlmap.py schema).
+    (ORIGIN + "/api/search?a%20b=1", "a b", ("GET",), ["pentest_oracle"]),
+    # Both checkers need the target exactly once (oracle/baseline.py TARGET_PARAM_REPEATED).
+    (ORIGIN + "/api/search?q=1&q=2", "q", ("GET",), []),
+    # A run whose oracle replays no GET has no query location to offer.
+    (SEARCH, "q", ("POST",), ["sqlmap_sqli_scan"]),
+    # A credential-named target is never replayed by the oracle.
+    (ORIGIN + "/api/search?password=x", "password", ("GET",), ["sqlmap_sqli_scan"]),
+])
+def test_next_drops_arguments_a_checker_contract_refuses(url, parameter, oracle_methods, offered):
+    """Fix 7: each offered argument object passes that checker's own contract."""
+    kit = _search_kit(checkers=False)
+    kit.registry.register_all(checker_specs(kit, oracle_methods=oracle_methods))
+    result = _baseline(kit, {"url": url, "parameter": parameter})
+    assert result.status is ToolStatus.OK, result.content
+    payload = json.loads(result.content)
+    assert payload["usable"] is True and payload["parameter_present"] is True
+    assert [entry["tool"] for entry in payload["next"]] == offered

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import NAMESPACE_DNS, uuid5
@@ -19,7 +20,9 @@ from uuid import NAMESPACE_DNS, uuid5
 import httpx
 import pytest
 
-from base_harness.config import Approval, PolicyConfig, ToolLimits
+from base_harness.config import Approval, LoopLimits, PolicyConfig, ToolLimits
+from base_harness.loop import AgentLoop
+from base_harness.planner import RestrictedCatalog, RestrictedExecutor
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools import auth as auth_module
@@ -32,6 +35,8 @@ from base_harness.tools.builtin.common.auth_handoff import (
     ENSURE_ACCOUNT_REQUIRED_MESSAGE,
     ENSURE_DESCRIPTION,
     ENSURE_UNAVAILABLE_MESSAGE,
+    HTTP_REQUEST_SCOPE_BLOCK,
+    HTTP_REQUEST_UNAVAILABLE_BLOCK,
     NO_CONTEXT_MESSAGE,
 )
 from base_harness.tools.builtin.common.browser_login import (
@@ -40,7 +45,8 @@ from base_harness.tools.builtin.common.browser_login import (
 )
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolCall, ToolContext, ToolStatus
+from base_harness.types import EventType, ToolCall, ToolContext, ToolSpec, ToolStatus
+from tests.test_loop import ScriptedModel, Sink, response
 
 RUN = "run-iter42"
 ORIGIN = "https://bank.test"
@@ -158,13 +164,38 @@ class Kit:
             self.traffic.bind_worker(worker, RUN)
             self._bound.add(worker)
 
-    def call(self, worker: str, name: str, arguments: dict[str, Any], call_id: str = ""):
+    def call(
+        self, worker: str, name: str, arguments: dict[str, Any], call_id: str = "",
+        executor: Any = None,
+    ):
         self.bind(worker)
         self._calls += 1
         call_id = call_id or f"{name}-{self._calls}"
-        return self.executor.execute(
+        return (executor or self.executor).execute(
             ToolCall(call_id, name, arguments), ToolContext(worker, call_id),
         )
+
+    def restricted(self, *names: str) -> RestrictedExecutor:
+        """A planned task's executor: the run executor narrowed to these tool names."""
+        return RestrictedExecutor(self.executor, RestrictedCatalog(self.registry, names))
+
+    def worker(self, *names: str, extra: tuple[ToolSpec, ...] = ()) -> DefaultToolExecutor:
+        """A worker's own catalog (as app.py builds one): these registry tools plus extra
+        specs, such as a narrowed http_request or private host verifiers."""
+        catalog = ToolRegistry()
+        catalog.register_all([*(self.registry.get(name) for name in names), *extra])
+        return self.executor.with_catalog(catalog)
+
+    def loop(self, worker: str, *calls: ToolCall) -> Sink:
+        """Run these calls as `worker` through the real AgentLoop over this kit's executor;
+        the sink holds the audit events the loop wrote."""
+        self.bind(worker)
+        sink = Sink()
+        model = ScriptedModel([response(*calls), response(text="done")])
+        AgentLoop(model, self.registry, self.executor, sink, LoopLimits()).run(
+            "task", run_id=worker,
+        )
+        return sink
 
     def login(self, account: str, worker: str = LOGIN_WORKER) -> str:
         """A finished browser login of this worker (unpublished), as browser_login leaves it."""
@@ -627,7 +658,9 @@ def test_original_actions_still_require_account_id_when_wired():
 
 def _login_args(account: str) -> dict[str, Any]:
     return {"url": ORIGIN + "/login", "page_url": ORIGIN + "/", "context_id": account,
-            "user_id": account, "password": "pw-" + account}
+            "user_id": account, "password": "pw-" + account, "user_selector": "#user",
+            "password_selector": "#password", "submit_selector": "#login",
+            "storage_key": "session", "token_field": "token", "method": "POST"}
 
 
 @pytest.fixture
@@ -638,11 +671,16 @@ def fake_browser(monkeypatch):
     )
 
 
-def _login_payload(kit: Kit, timeout_s: float = 60) -> dict[str, Any]:
-    kit.bind(LOGIN_WORKER)
-    result = kit.registry.get("browser_login").handler(
-        _login_args("alice"), ToolContext(LOGIN_WORKER, "login-1", timeout_s=timeout_s))
+def _login_result(kit: Kit, executor: Any = None):
+    """browser_login through the real executor and guard (the login POST approval)."""
+    result = kit.call(LOGIN_WORKER, "browser_login", _login_args("alice"), "login-1", executor)
     _no_secret(result.content, "alice")
+    return result
+
+
+def _login_payload(kit: Kit, executor: Any = None) -> dict[str, Any]:
+    result = _login_result(kit, executor)
+    assert result.status in {ToolStatus.OK, ToolStatus.ERROR}, result.content
     return json.loads(result.content)
 
 
@@ -657,21 +695,50 @@ def test_browser_login_publishes_its_own_login(fake_browser):
     assert _ok(kit.ensure("later", "alice"))["state"] == "fresh"
 
 
-def test_failed_self_publication_leaves_the_login_valid(fake_browser):
+def test_unverified_self_publication_claims_no_authenticated_context(fake_browser):
+    """Fix 5 (Astra 6.2): an identity GET answered without proving the account (403) must not
+    leave a login result that claims an authenticated context. The unverified login stays in
+    the store, so ensure can publish it once the endpoint answers correctly."""
     kit = Kit(login_policy=True)
     kit.target.answers["alice"] = _json("{}", 403)
-    payload = _login_payload(kit)
-    assert payload["authenticated"] is True and payload["published"] is False
+    result = _login_result(kit)
+    payload = json.loads(result.content)
+    assert result.status is ToolStatus.ERROR
+    assert payload["authenticated"] is False and payload["published"] is False
+    assert payload["identity_check"] == "unverified"
+    assert "auth_context_id" not in payload
     assert payload["publish_error"].startswith(NO_CONTEXT_MESSAGE)
     assert kit.state("alice") == "unpublished"
     kit.target.answers.clear()
     assert _ok(kit.ensure(LOGIN_WORKER, "alice"))["state"] == "published"
 
 
+def test_identity_401_after_login_claims_no_authenticated_context(fake_browser):
+    """Fix 5: a 401 on the login's own identity GET invalidates the context, so the result
+    says not authenticated and hands out no context ID. Twin: a 200 publishes."""
+    kit = Kit(login_policy=True)
+    kit.target.answers["alice"] = lambda request: httpx.Response(401)
+    result = _login_result(kit)
+    payload = json.loads(result.content)
+    assert result.status is ToolStatus.ERROR
+    assert payload["authenticated"] is False and payload["published"] is False
+    assert payload["identity_check"] == "invalidated"
+    assert "auth_context_id" not in payload
+    assert payload["publish_error"] == f"{NO_CONTEXT_MESSAGE}: auth context was invalidated"
+    assert kit.state("alice") == "invalidated"
+    assert kit.target.identity_count() == 1
+    twin = Kit(login_policy=True)
+    twin_payload = _login_payload(twin)
+    assert twin_payload["authenticated"] is True and twin_payload["published"] is True
+    assert "identity_check" not in twin_payload
+
+
 def test_self_publication_needs_the_identity_grant(fake_browser):
     kit = Kit(login_policy=True, require_permissions=True)
     payload = _login_payload(kit)
     assert payload["published"] is False
+    # Nothing was sent, so the login itself stays authenticated (not an identity failure).
+    assert payload["authenticated"] is True and "identity_check" not in payload
     assert payload["publish_error"].startswith("blocked by policy")
     assert kit.target.identity_count() == 0
     granted = Kit(login_policy=True, require_permissions=True)
@@ -682,7 +749,11 @@ def test_self_publication_needs_the_identity_grant(fake_browser):
 
 def test_self_publication_is_skipped_without_time_left(fake_browser):
     kit = Kit(login_policy=True)
-    payload = _login_payload(kit, timeout_s=3)
+    kit.bind(LOGIN_WORKER)
+    # A direct handler call with a 3 s budget (browser_login's own spec timeout is longer):
+    # the time check comes before any host GET, so no executor scope is needed.
+    payload = json.loads(kit.registry.get("browser_login").handler(
+        _login_args("alice"), ToolContext(LOGIN_WORKER, "login-1", timeout_s=3)).content)
     assert payload["published"] is False
     assert payload["publish_error"] == LOGIN_PUBLISH_NO_TIME
     assert kit.target.requests == []
@@ -695,3 +766,157 @@ def test_unwired_login_result_is_unchanged(fake_browser):
         "authenticated": True, "auth_context_id": f"{LOGIN_WORKER}-alice",
     }
     assert kit.target.requests == []
+
+
+# --------------------------------------------------------------------------- Astra 6.2 review
+# Paired regression tests for the review of 7b73a7a (each failed before its fix).
+
+
+@pytest.mark.parametrize("holds_http_request", [False, True])
+def test_ensure_needs_http_request_in_the_worker_tools(holds_http_request):
+    """Fix 1: a task narrowed to auth_context_handoff without http_request gets no host GET
+    (the run's global http_request spec is not borrowed). Twin: with it, ensure publishes."""
+    kit = Kit()
+    kit.login("alice")
+    names = ("auth_context_handoff", "http_request") if holds_http_request else (
+        "auth_context_handoff",
+    )
+    result = kit.call(LOGIN_WORKER, "auth_context_handoff",
+                      {"action": "ensure", "origin": ORIGIN, "account_id": "alice"},
+                      "ens", kit.restricted(*names))
+    if holds_http_request:
+        assert _ok(result)["state"] == "published"
+        assert kit.target.identity_count() == 1
+        return
+    assert result.status is ToolStatus.BLOCKED
+    assert result.content == HTTP_REQUEST_UNAVAILABLE_BLOCK
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+    assert kit.auth._contexts["ctx-alice"].identity_proof_id == ""
+
+
+@pytest.mark.parametrize("allowed_path", ["/api/search", "/api/users/me"])
+def test_ensure_is_held_to_the_worker_narrowed_http_request_spec(allowed_path):
+    """Fix 1: a worker whose http_request spec only accepts some URLs gets no identity GET
+    outside them. Twin: a narrowed spec that admits the identity URL publishes."""
+    kit = Kit()
+    kit.login("alice")
+    base = kit.registry.get("http_request")
+    narrowed_parameters = json.loads(json.dumps(base.parameters))
+    narrowed_parameters["properties"]["url"] = {
+        "type": "string", "pattern": "^" + (ORIGIN + allowed_path).replace(".", "\\.") + "$",
+    }
+    narrowed = replace(base, parameters=narrowed_parameters)
+    executor = kit.worker("auth_context_handoff", extra=(narrowed,))
+    result = kit.call(LOGIN_WORKER, "auth_context_handoff",
+                      {"action": "ensure", "origin": ORIGIN, "account_id": "alice"},
+                      "ens", executor)
+    if allowed_path == "/api/users/me":
+        assert _ok(result)["state"] == "published"
+        return
+    assert result.status is ToolStatus.BLOCKED
+    assert result.content == HTTP_REQUEST_SCOPE_BLOCK
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+
+
+def test_host_get_outside_an_executor_sends_nothing():
+    """Fix 1: a handler run with no executor serving it (no call scope, so no known worker
+    tools) fails closed instead of using the run-wide spec."""
+    kit = Kit()
+    kit.login("alice")
+    kit.bind(LOGIN_WORKER)
+    direct = kit.registry.get("auth_context_handoff").handler(
+        {"action": "ensure", "origin": ORIGIN, "account_id": "alice"},
+        ToolContext(LOGIN_WORKER, "direct"),
+    )
+    assert direct.is_error and direct.policy_blocked
+    assert direct.content == HTTP_REQUEST_UNAVAILABLE_BLOCK
+    assert kit.target.requests == []
+
+
+@pytest.mark.parametrize("holds_http_request", [False, True])
+def test_self_publication_needs_http_request_in_the_login_worker_tools(
+    fake_browser, holds_http_request,
+):
+    """Fix 1 (A2): browser_login's own identity GET is held to the login task's tools."""
+    kit = Kit(login_policy=True)
+    names = ("browser_login", "http_request") if holds_http_request else ("browser_login",)
+    payload = _login_payload(kit, kit.restricted(*names))
+    assert payload["authenticated"] is True
+    if holds_http_request:
+        assert payload["published"] is True
+        assert kit.target.identity_count() == 1
+        return
+    assert payload["published"] is False
+    assert payload["publish_error"] == HTTP_REQUEST_UNAVAILABLE_BLOCK
+    assert kit.target.requests == []
+
+
+def _audit(sink: Sink) -> tuple[list[str], list[str]]:
+    """(approval refs of APPROVAL_USED, reasons of POLICY_BLOCK) the loop wrote."""
+    return (
+        [event["approval_ref"] for event in sink.data(EventType.APPROVAL_USED)],
+        [event["reason"] for event in sink.data(EventType.POLICY_BLOCK)],
+    )
+
+
+def test_login_and_identity_grants_are_both_audited(fake_browser):
+    """Fix 2 (A2): the login POST approval and the identity GET's http_request grant each get
+    an APPROVAL_USED event (before: the identity grant appeared only in the result text)."""
+    kit = Kit(login_policy=True, require_permissions=True)
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 1))
+    sink = kit.loop(LOGIN_WORKER, ToolCall("login-1", "browser_login", _login_args("alice")))
+    approvals, blocks = _audit(sink)
+    assert sorted(approvals) == ["APR-login", "APR-me"]
+    assert blocks == []
+    assert kit.state("alice") == "lease_fresh"
+
+
+def test_identity_denial_inside_a_successful_login_is_audited(fake_browser):
+    """Fix 2 (A2): a denied identity GET inside a login that still succeeded writes a
+    POLICY_BLOCK event. Twin above: with the grant there is no block event."""
+    kit = Kit(login_policy=True, require_permissions=True)
+    sink = kit.loop(LOGIN_WORKER, ToolCall("login-1", "browser_login", _login_args("alice")))
+    approvals, blocks = _audit(sink)
+    assert approvals == ["APR-login"]
+    assert len(blocks) == 1 and blocks[0].startswith("blocked by policy")
+    [result] = sink.data(EventType.TOOL_RESULT)
+    assert result["status"] is ToolStatus.OK
+    assert kit.target.identity_count() == 0
+
+
+def test_ensure_grant_is_audited_once():
+    """Fix 2: a grant the ensure result already carries is not written twice."""
+    kit = Kit(require_permissions=True)
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 2))
+    kit.login("alice")
+    sink = kit.loop(LOGIN_WORKER, ToolCall("ens-1", "auth_context_handoff",
+                                           {"action": "ensure", "origin": ORIGIN,
+                                            "account_id": "alice"}))
+    assert _audit(sink) == (["APR-me"], [])
+
+
+@pytest.mark.parametrize("second_login", [True, False])
+def test_sole_account_is_rechecked_where_it_is_used(monkeypatch, second_login):
+    """Fix 6 (A3): an account that starts logging in between the choice of the sole account
+    and its use makes the omission ambiguous again: refused, nothing sent. Twin: no second
+    login, the sole account is published."""
+    kit = Kit()
+    kit.login("alice")
+    resolve = kit.auth.resolve_account_id
+
+    def interleaved(run_id: str, origin: str, account: str) -> str:
+        if second_login:
+            kit.auth.begin_account_login(RUN, ORIGIN, "bob")
+        return resolve(run_id, origin, account)
+
+    monkeypatch.setattr(kit.auth, "resolve_account_id", interleaved)
+    result = kit.ensure(LOGIN_WORKER, None)
+    if not second_login:
+        assert _ok(result)["state"] == "published"
+        return
+    assert result.status is ToolStatus.ERROR
+    assert result.content == ENSURE_ACCOUNT_REQUIRED_MESSAGE
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"

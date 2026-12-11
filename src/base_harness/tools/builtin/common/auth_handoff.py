@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
+from jsonschema import Draft202012Validator
+
+from base_harness.call_scope import HostPolicyEvent, current_scope, report_host_policy_event
 from base_harness.protocols import OracleAuthorize
 from base_harness.tools.auth import (
     PUBLIC_AUTH_REASONS,
@@ -66,6 +69,24 @@ ENSURE_BUSY_MESSAGE = (
 # The same text the executor returns when it blocks a direct http_request call.
 XSS_GET_SCOPE_BLOCK = "blocked by XSS exact GET scope"
 BOLA_READ_CLAIM_BLOCK = "blocked by BOLA read case grant"
+# A host GET rides on the calling worker's own http_request: none in its tools, or a GET its
+# (possibly narrowed) http_request schema would not accept, sends nothing. Fixed text.
+HTTP_REQUEST_TOOL = "http_request"
+HTTP_REQUEST_UNAVAILABLE_BLOCK = (
+    "blocked: http_request is not among this worker's tools, so the host sends no GET for it"
+)
+HTTP_REQUEST_SCOPE_BLOCK = "blocked: the GET does not fit this worker's http_request tool"
+# The executor stopped waiting for this call, or too little of its time is left to start
+# another request: nothing is sent (no request outlives its call).
+CALL_TIME_EXHAUSTED = (
+    "not started: this tool call has no time left for another request; nothing was sent"
+)
+MIN_REQUEST_SECONDS = 0.5
+# What an ensure's identity GET showed (EnsureOutcome.identity; browser_login reports the
+# two failures as `identity_check`). Logged strings: a compatibility contract.
+IDENTITY_VERIFIED = "verified"
+IDENTITY_UNVERIFIED = "unverified"
+IDENTITY_INVALIDATED = "invalidated"
 ENSURE_DESCRIPTION = (
     " Prefer action='ensure' (origin and account_id): one call returns a fresh lease, or "
     "the host itself sends the one identity GET and publishes it for an expired lease or "
@@ -212,45 +233,78 @@ class HostGetSender:
     - `send`: `send_recorded` over the same store, limits, transport, proxy, auth store,
       network budget and BOLA gates as `http_tools` (proxy binding, redirect policy, body cap,
       auth injection and the identity attempt budget live there);
-    - `authorize`: the guard check of the registry's own `http_request` spec (scope, the
-      intent-bound interactive grant and its spend), as `param_discover` uses it;
+    - the worker's own `http_request`: the spec its executor would dispatch (the call scope's
+      narrowed catalog). None, or a GET that spec's schema refuses, sends nothing; no executor
+      serving the call (no scope) is the same refusal;
+    - `authorize`: the guard check of the registry's `http_request` spec `http_spec` (scope,
+      the intent-bound interactive grant and its spend), as `param_discover` uses it, and
+      `authorize_for` the same check of another (narrowed) spec the worker holds;
     - `url_check`: the run's XSS exact-GET scope check (the executor applies it to
       `http_request` by name; a host tool must apply it itself);
     - `bola_read_gate`: a worker holding a BOLA read case grant sends no host GET at all,
       because its reads belong to the case tools (stricter than the executor's preflight).
+
+    Every refusal and every spent grant is also reported to the call scope, so the loop
+    writes a POLICY_BLOCK / APPROVAL_USED event the tool result itself does not carry.
     """
 
     send: SendRecordedGet
     authorize: OracleAuthorize
     url_check: Callable[[str], bool] | None = None
     bola_read_gate: BolaReadGate | None = None
+    http_spec: ToolSpec | None = None
+    authorize_for: Callable[[ToolSpec], OracleAuthorize] | None = None
 
-    def precheck(self, url: str, context: ToolContext) -> HostGet | None:
+    def precheck(
+        self, url: str, context: ToolContext, *, auth_context_id: str | None = None,
+    ) -> HostGet | None:
         """The gates that spend nothing, in the executor's order; None when all pass."""
+        scope = current_scope()
+        spec = scope.tool_spec(HTTP_REQUEST_TOOL) if scope is not None else None
+        if spec is None:
+            return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
+        if not _fits_http_request(spec, url, auth_context_id):
+            return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
         if self.url_check is not None and not self.url_check(url):
-            return HostGet(refusal=XSS_GET_SCOPE_BLOCK, policy_blocked=True)
+            return _blocked(XSS_GET_SCOPE_BLOCK)
         if (
             self.bola_read_gate is not None
             and self.bola_read_gate.claim_for(context.run_id) is not None
         ):
-            return HostGet(refusal=BOLA_READ_CLAIM_BLOCK, policy_blocked=True)
+            return _blocked(BOLA_READ_CLAIM_BLOCK)
         return None
+
+    def _authorizer(self, spec: ToolSpec) -> OracleAuthorize | None:
+        if self.http_spec is None or spec is self.http_spec:
+            return self.authorize
+        return self.authorize_for(spec) if self.authorize_for is not None else None
 
     def get(
         self, url: str, context: ToolContext, *, transaction_id: str,
         auth_context_id: str | None = None,
     ) -> HostGet:
         """Gate, authorize (one grant call when the run needs one), then send one GET stored
-        under `transaction_id` in this worker. No retry and no redirect is followed."""
-        blocked = self.precheck(url, context)
+        under `transaction_id` in this worker. No retry and no redirect is followed, and no
+        request starts once the call is out of time."""
+        blocked = self.precheck(url, context, auth_context_id=auth_context_id)
         if blocked is not None:
             return blocked
-        decision = self.authorize("GET", url, context.run_id)
+        scope = current_scope()
+        if scope is None or scope.time_left() < MIN_REQUEST_SECONDS:
+            return HostGet(refusal=CALL_TIME_EXHAUSTED)
+        spec = scope.tool_spec(HTTP_REQUEST_TOOL)
+        authorize = self._authorizer(spec) if spec is not None else None
+        if authorize is None:
+            return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
+        decision = authorize("GET", url, context.run_id)
         if not decision.allowed:
             label = f"{decision.rule}:{decision.code}" if decision.code else decision.rule
-            return HostGet(
-                refusal=f"blocked by policy [{label}]: {decision.reason}", policy_blocked=True,
-            )
+            return _blocked(f"blocked by policy [{label}]: {decision.reason}")
+        if decision.approval_ref:
+            report_host_policy_event(HostPolicyEvent(
+                approval_ref=decision.approval_ref,
+                approval_remaining=decision.approval_remaining,
+            ))
         request: dict[str, Any] = {"url": url, "method": "GET"}
         if auth_context_id is not None:
             request["auth_context_id"] = auth_context_id
@@ -266,6 +320,23 @@ class HostGetSender:
             record=record, approval_ref=decision.approval_ref,
             approval_remaining=decision.approval_remaining,
         )
+
+
+def _blocked(refusal: str) -> HostGet:
+    report_host_policy_event(HostPolicyEvent(blocked_reason=refusal))
+    return HostGet(refusal=refusal, policy_blocked=True)
+
+
+def _fits_http_request(spec: ToolSpec, url: str, auth_context_id: str | None) -> bool:
+    """Whether the worker's `http_request` schema accepts this GET as a direct call."""
+    parameters = spec.parameters if isinstance(spec.parameters, dict) else {}
+    properties = parameters.get("properties")
+    arguments: dict[str, Any] = {"url": url}
+    if isinstance(properties, dict) and "method" in properties:
+        arguments["method"] = "GET"
+    if auth_context_id is not None:
+        arguments["auth_context_id"] = auth_context_id
+    return Draft202012Validator(parameters).is_valid(arguments)
 
 
 # One `ensure` at a time per account binding, so two concurrent calls send one identity GET.
@@ -314,6 +385,19 @@ def _with_approval(output: ToolOutput, sent: HostGet | None) -> ToolOutput:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class EnsureOutcome:
+    """`ensure_account_context` and what its identity GET showed (browser_login A2 reads it).
+
+    `identity`: "" when no identity GET was answered (fresh lease, a refusal before sending,
+    a transport failure); IDENTITY_VERIFIED when it published or revalidated the context;
+    IDENTITY_INVALIDATED when the answer invalidated the context (401); IDENTITY_UNVERIFIED
+    when it was answered but failed the publish validator."""
+
+    output: ToolOutput
+    identity: str = ""
+
+
 def ensure_account_context(
     auth: AuthContextStore,
     traffic: TransactionStore,
@@ -327,8 +411,8 @@ def ensure_account_context(
     """Acquire, revalidate or publish an account context in one host-side call.
 
     `origin` must already be canonical. `account_id` None asks for the only account logged
-    in on (run, origin) and is refused when there is not exactly one. The flow and its
-    request count:
+    in on (run, origin) and is refused when there is not exactly one, both when it is chosen
+    and when it is used (one locked compare-and-select). The flow and its request count:
 
     - lease fresh: the context, state `fresh`, nothing sent;
     - lease expired (`needs_revalidate` / `revalidation_pending`): the revalidation candidate,
@@ -343,60 +427,66 @@ def ensure_account_context(
     in `inject`; a failure releases the attempt. The output names the context, its display
     label, the state and the identity transaction; never a token, cookie, principal or
     response text."""
+    return ensure_account_context_outcome(
+        auth, traffic, sender, context, origin, account_id, identity_call_id=identity_call_id,
+    ).output
+
+
+def ensure_account_context_outcome(
+    auth: AuthContextStore,
+    traffic: TransactionStore,
+    sender: HostGetSender | None,
+    context: ToolContext,
+    origin: str,
+    account_id: str | None,
+    *,
+    identity_call_id: str = "",
+) -> EnsureOutcome:
+    """`ensure_account_context` with what the identity GET showed (`EnsureOutcome`)."""
     if sender is None:
-        return ToolOutput(ENSURE_UNAVAILABLE_MESSAGE, is_error=True)
+        return EnsureOutcome(ToolOutput(ENSURE_UNAVAILABLE_MESSAGE, is_error=True))
     sent: HostGet | None = None
+    run_id = ""
     candidate = ""
     proof_id = ""
+    answered = False
     try:
         run_id = traffic.cookie_run_id(context.run_id)
+        sole = account_id is None
         if account_id is None:
             account_id = auth.sole_account_id(run_id, origin)
             if account_id is None:
-                return ToolOutput(ENSURE_ACCOUNT_REQUIRED_MESSAGE, is_error=True)
+                return EnsureOutcome(ToolOutput(ENSURE_ACCOUNT_REQUIRED_MESSAGE, is_error=True))
         key = (run_id, origin, auth.resolve_account_id(run_id, origin, account_id))
         with _account_turn(auth, key, context.timeout_s / 2) as turn:
             if not turn:
-                return ToolOutput(ENSURE_BUSY_MESSAGE, is_error=True)
-            acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
-            if acquired is not None:
-                return _ensured(auth, run_id, origin, acquired, "fresh", "")
-            found: str | None = None
-            outcome = ""
-            if state in {"needs_revalidate", "revalidation_pending"}:
-                found, state = auth.revalidation_candidate_or_state(run_id, origin, account_id)
-                outcome = "revalidated"
-            elif state == "unpublished":
-                found, state = auth.publication_candidate_or_state(
-                    run_id, origin, account_id, worker_run_id=context.run_id,
-                )
-                outcome = "published"
-            if found is None:
-                if auth.describe_handoff_context_id(run_id, origin, account_id):
-                    return ToolOutput(CONTEXT_ID_AS_ACCOUNT_MESSAGE, is_error=True)
-                if state in {"unpublished", "login_in_progress"}:
-                    return ToolOutput(AWAITING_PUBLICATION_MESSAGE, is_error=True)
-                if state == "lease_fresh":
-                    # Published between the two locked reads: hand it out like acquire.
-                    acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
-                    if acquired is not None:
-                        return _ensured(auth, run_id, origin, acquired, "fresh", "")
-                return ToolOutput(_no_context(state), is_error=True)
-            candidate = found
-            url = auth.identity_url(candidate)
-            identity_field = auth.identity_field(candidate, url)
+                return EnsureOutcome(ToolOutput(ENSURE_BUSY_MESSAGE, is_error=True))
+            # Selection and use in one store-locked section (A3): an account that logged in
+            # after the sole account was chosen makes the omission ambiguous again.
+            with auth.exclusive():
+                if sole and auth.sole_account_id(run_id, origin) != account_id:
+                    return EnsureOutcome(
+                        ToolOutput(ENSURE_ACCOUNT_REQUIRED_MESSAGE, is_error=True)
+                    )
+                chosen = _ensure_candidate(auth, context, run_id, origin, account_id)
+                if isinstance(chosen, ToolOutput):
+                    return EnsureOutcome(chosen)
+                candidate, outcome = chosen
+                url = auth.identity_url(candidate)
+                identity_field = auth.identity_field(candidate, url)
             transaction_id = identity_call_id or context.call_id
             sent = sender.get(url, context, transaction_id=transaction_id,
                               auth_context_id=candidate)
             if sent.record is None:
-                return _with_approval(
+                return EnsureOutcome(_with_approval(
                     ToolOutput(sent.refusal, is_error=True, policy_blocked=sent.policy_blocked),
                     sent,
-                )
+                ))
             proof_id = f"{context.run_id}:{transaction_id}"
             record = traffic.get(context.run_id, transaction_id)
             if record is None:
                 raise ValueError("identity transaction is not in this worker")
+            answered = isinstance(record.get("response"), dict)
             _failed_exchange(record)
             principal_id = _verified_principal(
                 record, auth=auth, origin=origin, context_id=candidate,
@@ -406,14 +496,59 @@ def ensure_account_context(
                 run_id, origin, account_id, candidate,
                 principal_id=principal_id, proof_id=proof_id,
             )
-            return _with_approval(
-                _ensured(auth, run_id, origin, candidate, outcome, transaction_id), sent,
+            return EnsureOutcome(
+                _with_approval(
+                    _ensured(auth, run_id, origin, candidate, outcome, transaction_id), sent,
+                ),
+                IDENTITY_VERIFIED,
             )
     except (AuthContextError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
         if candidate and proof_id:
             with suppress(AuthContextError):
                 auth.finish_identity_attempt(candidate, proof_id, complete=False)
-        return _with_approval(ToolOutput(_refusal(exc), is_error=True), sent)
+        identity = ""
+        if answered:
+            # Answered, yet no verified context: the 401 invalidated it, or the answer did
+            # not prove this account (A2 must then not claim an authenticated login).
+            identity = (
+                IDENTITY_UNVERIFIED
+                if auth.usable_for(candidate, run_id=run_id, origin=origin)
+                else IDENTITY_INVALIDATED
+            )
+        return EnsureOutcome(_with_approval(ToolOutput(_refusal(exc), is_error=True), sent),
+                             identity)
+
+
+def _ensure_candidate(
+    auth: AuthContextStore, context: ToolContext, run_id: str, origin: str, account_id: str,
+) -> ToolOutput | tuple[str, str]:
+    """Under the store lock: the fresh context, a refusal, or (candidate, outcome state) for
+    an identity GET. Reads only, so the lock is never held across a request."""
+    acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
+    if acquired is not None:
+        return _ensured(auth, run_id, origin, acquired, "fresh", "")
+    found: str | None = None
+    outcome = ""
+    if state in {"needs_revalidate", "revalidation_pending"}:
+        found, state = auth.revalidation_candidate_or_state(run_id, origin, account_id)
+        outcome = "revalidated"
+    elif state == "unpublished":
+        found, state = auth.publication_candidate_or_state(
+            run_id, origin, account_id, worker_run_id=context.run_id,
+        )
+        outcome = "published"
+    if found is not None:
+        return found, outcome
+    if auth.describe_handoff_context_id(run_id, origin, account_id):
+        return ToolOutput(CONTEXT_ID_AS_ACCOUNT_MESSAGE, is_error=True)
+    if state in {"unpublished", "login_in_progress"}:
+        return ToolOutput(AWAITING_PUBLICATION_MESSAGE, is_error=True)
+    if state == "lease_fresh":
+        # Published between the two locked reads: hand it out like acquire.
+        acquired, state = auth.acquire_account_or_state(run_id, origin, account_id)
+        if acquired is not None:
+            return _ensured(auth, run_id, origin, acquired, "fresh", "")
+    return ToolOutput(_no_context(state), is_error=True)
 
 
 def _ensured(

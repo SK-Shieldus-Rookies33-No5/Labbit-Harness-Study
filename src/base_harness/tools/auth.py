@@ -1302,6 +1302,14 @@ class AuthContextStore:
     def exists(self, context_id: str) -> bool:
         return context_id in self._contexts
 
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Hold the store lock across several reads that must agree (Iter42 A3: the sole
+        account selected and the lease or candidate it is used for). Reentrant; never hold it
+        across a network request."""
+        with self._lock:
+            yield
+
     def usable_for(self, context_id: object, *, run_id: str, origin: str) -> bool:
         """True when `context_id` may authenticate a replay of a request to `origin` in
         `run_id` (the planner run that owns account contexts, `cookie_run_id`).

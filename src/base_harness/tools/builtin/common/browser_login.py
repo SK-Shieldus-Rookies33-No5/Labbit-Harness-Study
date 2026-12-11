@@ -20,6 +20,7 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from .auth_handoff import IDENTITY_INVALIDATED, IDENTITY_UNVERIFIED, EnsureOutcome
 from .browser_permissions import _is_loopback, grant_scoped_loopback_access
 from .credential_refs import (
     PASSWORD_INPUT_ONLY_ERROR,
@@ -1041,22 +1042,28 @@ LOGIN_PUBLISH_DESCRIPTION = (
 
 
 def _publish_login(
-    publish: Callable[[ToolContext, str, str], ToolOutput],
+    publish: Callable[[ToolContext, str, str], EnsureOutcome],
     context: ToolContext, started: float, origin: str, account_id: str,
 ) -> dict[str, Any]:
     """Result keys of the login's own publication; never a token, principal or account ID.
 
     The identity GET may spend an http_request grant call; its approval reference is reported
-    as `identity_approval_ref` because this call's audited approval is the login POST's."""
+    as `identity_approval_ref` (the audit gets its own APPROVAL_USED event through the call
+    scope). An identity GET that was answered and invalidated the context (401) or did not
+    prove the account adds `identity_check`: the caller then reports no authenticated
+    context."""
     remaining = (context.timeout_s or 30) - (time.monotonic() - started) - _PUBLISH_MIN_S
     if remaining < _PUBLISH_MIN_S:
         return {"published": False, "publish_error": LOGIN_PUBLISH_NO_TIME}
-    outcome = publish(
+    ensured = publish(
         replace(context, timeout_s=min(remaining, _PUBLISH_MAX_S)), origin, account_id,
     )
+    outcome = ensured.output
     keys: dict[str, Any] = {"published": not outcome.is_error}
     if outcome.is_error:
         keys["publish_error"] = outcome.content
+        if ensured.identity in {IDENTITY_INVALIDATED, IDENTITY_UNVERIFIED}:
+            keys["identity_check"] = ensured.identity
     else:
         with contextlib.suppress(ValueError, TypeError, KeyError):
             keys["identity_transaction_id"] = json.loads(outcome.content)[
@@ -1074,7 +1081,7 @@ def browser_login_tool(
     *,
     login_credentials: Mapping[str, CredentialReference] | None = None,
     local_signer_status: bool = False,
-    publish: Callable[[ToolContext, str, str], ToolOutput] | None = None,
+    publish: Callable[[ToolContext, str, str], EnsureOutcome] | None = None,
 ) -> ToolSpec:
     """Register a browser UI login with one approved POST and run-local token handoff.
 
@@ -1259,6 +1266,14 @@ def browser_login_tool(
             result_payload["e2e_verdict_error"] = verdict_error
         if publish is not None and login_reserved and auth_store.exists(context_id):
             result_payload.update(_publish_login(publish, context, started, origin, account_id))
+            if "identity_check" in result_payload:
+                # Fail closed (A2): the identity endpoint answered and the context is either
+                # invalidated (401) or not shown to be this account. No authenticated context
+                # is claimed and its ID is not handed out; an unverified login stays in the
+                # store, so auth_context_handoff ensure can still retry its publication.
+                result_payload["authenticated"] = False
+                result_payload.pop("auth_context_id", None)
+                return ToolOutput(json.dumps(result_payload), is_error=True)
         return ToolOutput(json.dumps(result_payload))
 
     base_description = (

@@ -16,15 +16,21 @@ evidence ownership works as for `http_request`.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
+from jsonschema import Draft202012Validator
+
+from base_harness.call_scope import CallScope, current_scope
+from base_harness.redaction import is_sensitive_name, mask_known_secrets
 from base_harness.tools.auth import AuthContextError, AuthContextStore, canonical_http_origin
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
 from .auth_handoff import HostGetSender, ensure_account_context
+from .http import display_secrets
 
 VERIFIER_BASELINE_TOOL = "verifier_baseline"
 
@@ -38,8 +44,9 @@ UNUSABLE_BASELINE_FROM = 400
 NO_HTTP_RESPONSE = "no_http_response"
 UNUSABLE_STATUS = "unusable_status"
 
-# Checker tools a ready argument object is offered for, in this order. A worker uses only
-# the entries whose tool is in its own tool list.
+# Checker tools a ready argument object is offered for, in this order. `next` lists only the
+# entries whose tool is in the calling worker's own tool list and whose arguments that tool's
+# contract accepts for this baseline (`checker_offers`).
 CHECKER_TOOLS = ("sqlmap_sqli_scan", "pentest_oracle")
 
 UNAVAILABLE_MESSAGE = (
@@ -115,6 +122,114 @@ def checker_arguments(
     return [{"tool": tool, "arguments": by_tool[tool]} for tool in CHECKER_TOOLS]
 
 
+def _record_secrets(*records: object) -> tuple[str, ...]:
+    """The credential values the records hold (auth header, cookies), longest first, with
+    their JSON-escaped forms: what the helper's own output must never quote."""
+    present = [record for record in records if isinstance(record, Mapping)]
+    secrets = display_secrets(*present) if present else ()
+    escaped = tuple(
+        form for secret in secrets
+        if (form := json.dumps(secret)[1:-1]) != secret
+    )
+    return tuple(sorted({*secrets, *escaped}, key=len, reverse=True))
+
+
+def _properties_fit(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool:
+    properties = spec.parameters.get("properties") if isinstance(spec.parameters, dict) else None
+    if not isinstance(properties, dict):
+        return False
+    return all(
+        isinstance(properties.get(name), dict)
+        and Draft202012Validator(properties[name]).is_valid(value)
+        for name, value in arguments.items()
+    )
+
+
+def _first_enum(spec: ToolSpec, name: str) -> Any:
+    """The first allowed value of an enum property (a choice the model still makes), or None."""
+    properties = spec.parameters.get("properties") if isinstance(spec.parameters, dict) else None
+    schema = properties.get(name) if isinstance(properties, dict) else None
+    values = schema.get("enum") if isinstance(schema, dict) else None
+    return values[0] if isinstance(values, list) and values else None
+
+
+def _sqlmap_accepts(
+    spec: ToolSpec, arguments: dict[str, Any], record: Mapping[str, Any], context: ToolContext,
+) -> bool:
+    """sqlmap_sqli_scan's own contract: its schema (the parameter pattern, sqli/sqlmap.py) and
+    its `resolve_arguments` on the recorded baseline, which the executor runs before the
+    guard (exactly-one occurrence, credential and header names, auth context binding). The
+    choices the model still makes are filled with their first allowed values."""
+    properties = spec.parameters.get("properties", {})
+    technique = _first_enum(spec, "technique")
+    budget = properties.get("max_requests", {}).get("minimum", 1)
+    if technique is None or type(budget) is not int:
+        return False
+    call = {**arguments, "technique": technique, "max_requests": budget}
+    validator = Draft202012Validator(spec.parameters)
+    if not validator.is_valid(call):
+        return False
+    if spec.resolve_arguments is not None:
+        try:
+            resolved = spec.resolve_arguments(deepcopy(call), context)
+        except Exception:
+            return False
+        if not isinstance(resolved, dict) or not validator.is_valid(resolved):
+            return False
+    return True
+
+
+def _oracle_accepts(
+    spec: ToolSpec, arguments: dict[str, Any], record: Mapping[str, Any], context: ToolContext,
+) -> bool:
+    """pentest_oracle's own contract: its schema (the run's enabled locations and kinds, the
+    target length) and the baseline rule of oracle/baseline.py `resolve_baseline`: the
+    target occurs exactly once in the recorded query, and a credential-named target is never
+    replayed (oracle/adapter.py)."""
+    kind = _first_enum(spec, "oracle_kind")
+    if kind is None or not Draft202012Validator(spec.parameters).is_valid(
+        {**arguments, "oracle_kind": kind}
+    ):
+        return False
+    target = arguments["target_param"]
+    request = record.get("request")
+    query = request.get("query") if isinstance(request, Mapping) else None
+    names = [
+        item.get("name") for item in query if isinstance(item, Mapping)
+    ] if isinstance(query, list) else []
+    return names.count(target) == 1 and not is_sensitive_name(target)
+
+
+_CHECKER_CONTRACTS: dict[
+    str, Callable[[ToolSpec, dict[str, Any], Mapping[str, Any], ToolContext], bool]
+] = {
+    "sqlmap_sqli_scan": _sqlmap_accepts,
+    "pentest_oracle": _oracle_accepts,
+}
+
+
+def checker_offers(
+    scope: CallScope | None, record: Mapping[str, Any], context: ToolContext,
+    parameter: str, auth_context_id: str | None,
+) -> list[dict[str, Any]]:
+    """The `checker_arguments` entries this worker can actually call: the tool is in its own
+    tool list (the call scope's catalog, private host verifiers included) and that tool's
+    contract accepts the arguments for this baseline. No scope: nothing is offered."""
+    if scope is None:
+        return []
+    offers = []
+    for entry in checker_arguments(context.call_id, parameter, auth_context_id):
+        spec = scope.tool_spec(entry["tool"])
+        accepts = _CHECKER_CONTRACTS[entry["tool"]]
+        if (
+            spec is not None
+            and _properties_fit(spec, entry["arguments"])
+            and accepts(spec, entry["arguments"], record, context)
+        ):
+            offers.append(entry)
+    return offers
+
+
 def verifier_baseline_tool(
     auth: AuthContextStore | None,
     traffic: TransactionStore,
@@ -152,6 +267,8 @@ def verifier_baseline_tool(
             payload["account_id"] = context_payload["account_id"]
             if "identity_transaction_id" in context_payload:
                 payload["identity_transaction_id"] = context_payload["identity_transaction_id"]
+        # The second request of this call (after an identity GET) starts only while the call
+        # still has time: `HostGetSender.get` refuses once the executor stopped waiting.
         sent = sender.get(
             url, context, transaction_id=context.call_id, auth_context_id=auth_context_id,
         )
@@ -171,11 +288,24 @@ def verifier_baseline_tool(
         present = isinstance(parameter, str) and parameter in _query_names(url)
         if parameter is not None:
             payload["parameter_present"] = present
+        # Record-aware redaction: the parameter is echoed only inside `next`, and never when
+        # it holds a credential of the baseline or of its identity exchange.
+        identity = (
+            traffic.get(context.run_id, payload["identity_transaction_id"])
+            if "identity_transaction_id" in payload else None
+        )
+        secrets = _record_secrets(record, identity)
+        echo_safe = (
+            isinstance(parameter, str) and mask_known_secrets(parameter, secrets) == parameter
+        )
         payload["next"] = (
-            checker_arguments(context.call_id, parameter, auth_context_id)
-            if not reason and present and isinstance(parameter, str) else []
+            checker_offers(current_scope(), record, context, parameter, auth_context_id)
+            if not reason and present and echo_safe and isinstance(parameter, str) else []
         )
         failed = response is None or record["execution"].get("error") is not None
+        # Every other value is a host identifier this worker already holds (its own call ID,
+        # the context ID and label ensure returned); masking the whole JSON with short cookie
+        # values would corrupt those identifiers and the tool names.
         return ToolOutput(
             json.dumps(payload), is_error=failed,
             approval_ref=sent.approval_ref, approval_remaining=sent.approval_remaining,
@@ -222,5 +352,6 @@ __all__ = [
     "VERIFIER_BASELINE_TOOL",
     "baseline_unusable_reason",
     "checker_arguments",
+    "checker_offers",
     "verifier_baseline_tool",
 ]
