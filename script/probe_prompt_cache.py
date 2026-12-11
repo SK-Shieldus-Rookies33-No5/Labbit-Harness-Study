@@ -18,6 +18,12 @@ Two additional shapes can be selected with --variants:
 - V5  V0 with unrelated, separately salted requests between the measured requests
 - V6  req1 = [system, user P]; req2 appends a synthetic assistant reply and a user update
 
+The measured V5 and V6 requests stand for the replayed planner conversation, so their input
+items are written as the production client writes them (`ResponsesAdapter.payload`): every
+message item carries `"type": "message"`, which strict servers such as vLLM require on a
+multi-turn input (BUG-13). V_POS and V0..V4, and the V5 churn requests (V0 wire shape), keep the
+untyped items their recorded measurements were taken with.
+
 Every request text is synthetic and deterministic apart from a per-variant salt placed at the
 very start of the system prompt, so no variant (and no earlier probe run) can warm another
 variant's cache. No run data, prompt file or secret ever enters a payload. The API key is read
@@ -84,6 +90,8 @@ POSITIVE_CONTROL = "V_POS"
 DEFAULT_VARIANTS = (POSITIVE_CONTROL, "V0", "V1", "V2", "V3", "V4")
 VARIANTS = (*DEFAULT_VARIANTS, "V5", "V6")
 TRANSCRIPT_REPLY = "OK"
+# Variants whose message items carry the production wire type (see the module docstring).
+TYPED_VARIANTS = frozenset({"V5", "V6"})
 DEFAULT_CHURN_REQUESTS = 4
 V4_SHAPES = ("parts", "items")
 
@@ -201,6 +209,12 @@ def cache_key_for(texts: ProbeTexts) -> str:
     return validate_prompt_cache_key(f"bh-probe-{texts.salt}"[:64])
 
 
+def message_item(variant: str, role: str, content: Any) -> dict[str, Any]:
+    """One input message item; typed as ResponsesAdapter.payload types it for TYPED_VARIANTS."""
+    item = {"role": role, "content": content}
+    return {"type": "message", **item} if variant in TYPED_VARIANTS else item
+
+
 def build_payload(
     variant: str,
     texts: ProbeTexts,
@@ -214,15 +228,15 @@ def build_payload(
     if v4_shape not in V4_SHAPES:
         raise ValueError(f"v4_shape must be one of {V4_SHAPES}")
     segments = user_segments(variant, texts, request)
-    items: list[dict[str, Any]] = [{"role": "system", "content": texts.system}]
+    items: list[dict[str, Any]] = [message_item(variant, "system", texts.system)]
     as_items = variant == "V2" or (variant == "V4" and v4_shape == "items")
     if len(segments) == 1:
-        items.append({"role": "user", "content": segments[0]})
+        items.append(message_item(variant, "user", segments[0]))
     elif variant == "V6":
         items.extend([
-            {"role": "user", "content": segments[0]},
-            {"role": "assistant", "content": TRANSCRIPT_REPLY},
-            {"role": "user", "content": segments[1]},
+            message_item(variant, "user", segments[0]),
+            message_item(variant, "assistant", TRANSCRIPT_REPLY),
+            message_item(variant, "user", segments[1]),
         ])
     elif as_items:
         items.extend({"role": "user", "content": segment} for segment in segments)
@@ -284,7 +298,7 @@ def validate_payload(
     if not isinstance(items, list) or not items:
         return [*problems, f"{where}: input must be a nonempty list"]
     first = items[0]
-    if first != {"role": "system", "content": texts.system}:
+    if first != message_item(variant, "system", texts.system):
         problems.append(f"{where}: first item must be the synthetic system message")
     elif not first["content"].startswith(f"probe-salt: {texts.salt}\n"):
         problems.append(f"{where}: system prompt must start with the salt")
@@ -293,11 +307,11 @@ def validate_payload(
     if payload.get("store") is not False:
         problems.append(f"{where}: store must be false")
     if variant == "V6":
-        expected = [{"role": "user", "content": texts.prefix}]
+        expected = [message_item(variant, "user", texts.prefix)]
         if request == 2:
             expected.extend([
-                {"role": "assistant", "content": TRANSCRIPT_REPLY},
-                {"role": "user", "content": texts.tail2},
+                message_item(variant, "assistant", TRANSCRIPT_REPLY),
+                message_item(variant, "user", texts.tail2),
             ])
         if items[1:] != expected:
             problems.append(f"{where}: unexpected transcript roles or content")
@@ -306,6 +320,8 @@ def validate_payload(
         if not isinstance(item, Mapping) or item.get("role") != "user":
             problems.append(f"{where}: only user items may follow the system item")
             continue
+        if item.get("type") != ("message" if variant in TYPED_VARIANTS else None):
+            problems.append(f"{where}: message item type differs from the variant's wire form")
         content = item.get("content")
         if isinstance(content, list):
             for part in content:

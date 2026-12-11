@@ -453,12 +453,12 @@ def _payload(round_index: int, **extra: Any) -> dict[str, Any]:
 
 def _start(session: PlannerRoundSession, round_index: int, *, payload=None, system=SYSTEM,
            run_id="run-1", fits=lambda _messages, _share: True, compacted=False,
-           recorded=None):
+           recorded=None, instructions=()):
     payload = payload if payload is not None else _payload(round_index)
     content = "{}" if compacted else json.dumps(payload, ensure_ascii=False)
     turn = session.open(run_id)
     turn.start([system, Message("user", content)], payload, round_index=round_index,
-               resumable=True, fits=fits, recorded=recorded)
+               resumable=True, fits=fits, recorded=recorded, instructions=instructions)
     return turn
 
 

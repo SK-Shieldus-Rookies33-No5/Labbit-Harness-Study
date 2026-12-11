@@ -138,8 +138,11 @@ class _CostTally:
     the steps and tool calls that attempt consumed, with or without a sink.
     """
 
-    def __init__(self, sink: EventSink | None) -> None:
+    def __init__(
+        self, sink: EventSink | None, *, on_request: Callable[[], None] | None = None
+    ) -> None:
         self._sink = sink
+        self._on_request = on_request  # called once per model step charged (a request sent)
         self.steps = 0
         self.tool_calls = 0
 
@@ -148,6 +151,9 @@ class _CostTally:
             self._sink.emit(event, **data)
 
     def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
+        if self._on_request is not None:
+            for _ in range(steps):
+                self._on_request()
         self.steps += steps
         self.tool_calls += tool_calls
         record = getattr(self._sink, "_record_planner_cost", None)
@@ -1063,28 +1069,10 @@ class Planner:
 
         messages = decision_messages()
         system_prompt = messages[0].content
-        # For a model that resumes sessions this may be the previous round's conversation plus
-        # one state update instead of the two messages built above (see round_session).
-        messages = turn.start(
-            messages, original_payload, round_index=round_index,
-            resumable=not normalized_spec.constraints.planner_tools,
-            recorded=(
-                _recorded_decision(
-                    normalized_state.decisions[-1], normalized_state.decisions[-1].round_index
-                )
-                if normalized_state.decisions else None
-            ),
-            fits=lambda candidate, share: input_budget is None or (
-                estimate_client_input_tokens(self._model, candidate, []) <= input_budget * share
-            ),
-        )
-        # A transcript-replay client's first request of the round: what share of it repeats the
-        # previous request, so expected and observed prefix-cache reuse compare from the run.
-        if event_sink is not None and (shape := turn.shape()) is not None:
-            event_sink.emit(
-                EventType.GUARD, kind="planner_round_shape", scope="planner",
-                round_index=round_index, **shape,
-            )
+        # This round's host briefs (BOLA cases, discovery stages, blockers): user messages after
+        # the state, outside its payload. They reach the model only through `turn.start`, which
+        # compares them with the briefs of the round a conversation would extend.
+        briefs: list[Message] = []
 
         def reproject_initial_user() -> PayloadCompactionResult:
             tool_names = normalized_spec.constraints.planner_tools
@@ -1098,10 +1086,6 @@ class Planner:
                 mode="reactive",
             )
 
-        context_recovery = PlannerContextRecovery(
-            prompt_cache_key=turn.prompt_cache_key,
-            rebase=turn.rebase if turn.continued else None,
-        )
         planner_steps = 0
         planner_tool_calls = 0
         previous_error: PlannerError | None = None
@@ -1430,7 +1414,7 @@ class Planner:
                     }
         if pending_get is not None and self._bola_list_registry is not None:
             if receipt_case is None:
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"Selected GET candidate {pending_get.candidate_id} at "
                     f"{pending_get.url} has no complete pinned owner/requester account-list "
                     "receipt pair. " + (
@@ -1443,7 +1427,7 @@ class Planner:
                     )
                 ))
             else:
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"Selected GET candidate {pending_get.candidate_id} has pinned "
                     f"list receipts {receipt_case['owner_receipt_id']} and "
                     f"{receipt_case['requester_receipt_id']}. Exact derived owner URL: "
@@ -1455,7 +1439,7 @@ class Planner:
         elif unselected_account_get is not None and family_candidate is None:
             # First collection round: without this brief the first decision is
             # rejected by _list_collection_issue and only the retry explains why.
-            messages.append(Message(
+            briefs.append(Message(
                 "user", f"GET BOLA candidate {unselected_account_get.candidate_id} at "
                 f"{unselected_account_get.url} has no pinned owner/requester account-list "
                 "receipt pair yet. Collect and pin exact identity and account lists in "
@@ -1463,7 +1447,7 @@ class Planner:
                 + _list_collection_brief(unselected_account_get, _required(routes))
             ))
         if family_candidate is not None and family_receipt_case is not None:
-            messages.append(Message(
+            briefs.append(Message(
                 "user", f"Reviewed normal GET candidate {family_candidate.candidate_id} "
                 f"for exact route {family_candidate.url} has a fresh, family-scoped A/B "
                 "receipt pair. Select this candidate as the first bola_idor intent; "
@@ -1479,7 +1463,7 @@ class Planner:
             phase = discovery_case["phase"]
             routes = _required(routes)
             if phase == "list":
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"JS-grounded BOLA account route {lead.candidate_id} "
                     f"({lead.url}) has two verified account contexts. Assign one "
                     "bola_idor bootstrap worker, bound to this lead, using "
@@ -1492,7 +1476,7 @@ class Planner:
                     "each with bola_seed_account_list. Do not request a detail or cross GET."
                 ))
             elif phase == "inquiry_list":
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"JS-grounded inquiry detail route {lead.candidate_id} "
                     "has two verified account contexts. Assign one bola_idor "
                     "discovery worker with http_request, auth_context_handoff, "
@@ -1504,7 +1488,7 @@ class Planner:
                     "A missing or empty list is REVIEW; do not invent an inquiry ID."
                 ))
             elif phase == "inquiry_family":
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"Inquiry source stage for JS lead {lead.candidate_id} "
                     f"has list receipt {discovery_case['receipt_id']}. Assign one "
                     "bola_idor worker with http_request, auth_context_handoff, "
@@ -1518,7 +1502,7 @@ class Planner:
                 ))
             elif phase == "detail":
                 detail_url = next(iter(discovery_case["exact_urls"]))
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"BOLA account discovery lead {lead.candidate_id} has "
                     f"an attested singleton list receipt {discovery_case['receipt_id']}. "
                     "Assign one bola_idor worker with http_request, "
@@ -1528,7 +1512,7 @@ class Planner:
                     "bola_seed_account_detail. Do not send a cross request in this stage."
                 ))
             else:
-                messages.append(Message(
+                briefs.append(Message(
                     "user", f"BOLA account transactions lead {lead.candidate_id} has "
                     "two attested account-list receipts. Assign one bola_idor worker "
                     "with http_request, auth_context_handoff, "
@@ -1541,11 +1525,32 @@ class Planner:
                 ))
         elif discovery_blocker is not None:
             lead, reason = discovery_blocker
-            messages.append(Message(
+            briefs.append(Message(
                 "user", f"Account discovery lead {lead.candidate_id} ({lead.url}) "
                 f"remains REVIEW: {reason}. Continue another independent route if "
                 "available; a terminal decision must name this lead and blocker."
             ))
+        # For a model that resumes sessions or replays the transcript this may be the previous
+        # round's conversation plus one state update instead of the two messages built above
+        # (see round_session); the round's briefs follow either form.
+        messages = turn.start(
+            messages, original_payload, round_index=round_index,
+            resumable=not normalized_spec.constraints.planner_tools,
+            recorded=(
+                _recorded_decision(
+                    normalized_state.decisions[-1], normalized_state.decisions[-1].round_index
+                )
+                if normalized_state.decisions else None
+            ),
+            fits=lambda candidate, share: input_budget is None or (
+                estimate_client_input_tokens(self._model, candidate, []) <= input_budget * share
+            ),
+            instructions=briefs,
+        )
+        context_recovery = PlannerContextRecovery(
+            prompt_cache_key=turn.prompt_cache_key,
+            rebase=turn.rebase if turn.continued else None,
+        )
         observed_http_urls = {
             activity.target
             for summary in normalized_state.summaries
@@ -1568,7 +1573,26 @@ class Planner:
         excluded_streak = 0  # consecutive attempts whose every own ID was id_excluded
         # Iteration 29: one minimal-context retry per round after a model refusal (lineage only).
         minimal_context_retried = False
-        tally = _CostTally(event_sink)
+        requests_sent = 0
+
+        def request_sent() -> None:
+            """Each request the round is charged a model step for: one planner_round_shape.
+
+            A request refused before it was sent (a deadline preflight, an input too large to
+            send) is charged nothing and has no event, so events and requests correspond 1:1.
+            """
+            nonlocal requests_sent
+            requests_sent += 1
+            if event_sink is not None and (shape := turn.shape()) is not None:
+                # What share of this request repeats the previous round's request and reply,
+                # so expected and observed prefix-cache reuse compare from the run.
+                event_sink.emit(
+                    EventType.GUARD, kind="planner_round_shape", scope="planner",
+                    round_index=round_index, request=requests_sent,
+                    projected=context_recovery.projected, **shape,
+                )
+
+        tally = _CostTally(event_sink, on_request=request_sent)
         # One extra iteration checks a salvage started after the last attempt.
         for attempt in range(1, _MAX_DECISION_ATTEMPTS + 2):
             if salvage_error is None:

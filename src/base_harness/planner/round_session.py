@@ -24,6 +24,10 @@ makes the next round a snapshot again:
 * the new state no longer carries some guidance value of the previous one (`REVOCABLE`:
   removed, or replaced by another, also in the same list slot): a revoked instruction is
   never left to the model to subtract from what it read earlier;
+* the round no longer repeats some host brief of the previous round: the user messages the
+  planner sends after the state, outside its payload (`start`'s `instructions`), are kept
+  by the conversation like guidance values, so a brief that was withdrawn or reworded is
+  treated as revoked guidance (a brief added this round is sent after the update);
 * too many or too large updates, a conversation near the input budget.
 
 Each run has its own conversation and its own `prompt_cache_key`, so two runs that share a
@@ -39,6 +43,10 @@ static key, if any, is still sent), its rounds are bounded by `model_replay_roun
 (`MAX_REPLAY_ROUNDS` when it names none), and a round is not continued when the conversation
 would be longer than `MAX_REPLAY_GROWTH` times the round's own snapshot. A client that both
 resumes sessions and replays is treated as resuming.
+
+For a replay client every request the round is charged a model step for is described by
+`RoundTurn.shape` at the time it is sent (the planner's `planner_round_shape` event); a round
+without a run ID, which keeps no conversation, is described as a snapshot.
 
 A `RoundTurn` is one round's part of this. For a model that neither resumes sessions nor
 replays the transcript it returns the snapshot messages untouched and does nothing else.
@@ -92,6 +100,7 @@ MAX_REPLAY_ROUNDS = 4
 # the provider did not keep it), so the conversation never costs more than twice the state.
 MAX_REPLAY_GROWTH = 2.0
 # Values of `RoundTurn.shape()["mode"]`, written to the run's event log (planner_round_shape).
+# These strings are a log contract.
 SHAPE_SNAPSHOT = "snapshot"
 SHAPE_DELTA = "delta"
 # Runs one planner keeps a conversation for. An older run starts again from a snapshot.
@@ -108,6 +117,7 @@ class _Base:
     state: str  # the round's whole payload, serialized
     delta_rounds: int
     decision: object  # what the engine must have recorded for the round (`RoundTurn.accept`)
+    instructions: tuple[Message, ...] = ()  # the round's briefs after its state (`start`)
 
 
 @dataclass(slots=True)
@@ -197,22 +207,31 @@ class RoundTurn:
         self._round_index = 0
         self._delta_rounds = 0
         self._accepted: _Base | None = None
-        self._shape: dict[str, object] | None = None
+        self._instructions: tuple[Message, ...] = ()
 
     @property
     def continued(self) -> bool:
         return self._snapshot is not None
 
     def shape(self) -> dict[str, object] | None:
-        """What the round's first request was, for a transcript-replay client; else None.
+        """What a request of `messages` sent now holds, for a transcript-replay client; else None.
 
         `mode` is SHAPE_DELTA when the request extends the previous round's request and reply,
         else SHAPE_SNAPSHOT. `prefix_chars` counts the message characters carried over from
         the previous round unchanged (0 for a snapshot), `total_chars` those of every message
-        sent, `delta_rounds` how many rounds now extend the same snapshot. Fixed at `start`:
-        a later rebase inside the round does not change it.
+        in `messages`, `delta_rounds` how many rounds now extend the same snapshot. It is read
+        when the request is sent, so a request after a rebase inside the round is a snapshot.
+        A round without a run ID (no conversation kept) is a snapshot too.
         """
-        return None if self._shape is None else dict(self._shape)
+        if not self._session.replays:
+            return None
+        carried = self._prefix - 1 if self.continued else 0
+        return {
+            "mode": SHAPE_DELTA if self.continued else SHAPE_SNAPSHOT,
+            "delta_rounds": self._delta_rounds,
+            "prefix_chars": _chars(self.messages[:carried]),
+            "total_chars": _chars(self.messages),
+        }
 
     def start(
         self,
@@ -223,55 +242,49 @@ class RoundTurn:
         resumable: bool,
         fits: Callable[[Sequence[Message], float], bool],
         recorded: object = None,
+        instructions: Sequence[Message] = (),
     ) -> list[Message]:
         """The messages this round sends first: `snapshot` itself, or a continued list.
 
         `snapshot` is the round's `[system, user(state)]` pair and `payload` the state it was
-        serialized from. `fits(messages, share)` tells whether `messages` stay within `share`
-        of the input budget. `resumable` is False for a round whose requests do not all have
-        one shape (planner tools change the tool list and reply mode within a round).
+        serialized from. `instructions` are the round's host briefs: messages sent after the
+        state but not part of `payload`. Both forms end with them, and the round is continued
+        only when they repeat every brief of the round it extends (a brief withdrawn or changed
+        is revoked guidance the model would otherwise still read). `fits(messages, share)`
+        tells whether `messages` stay within `share` of the input budget. `resumable` is
+        False for a round whose requests do not all have one shape (planner tools change the
+        tool list and reply mode within a round).
         `recorded` describes the decision the engine recorded for the previous round; the
         round is continued only when it equals what `accept` was given for that round.
         """
-        self.messages = snapshot
+        self._instructions = tuple(instructions)
+        whole = [*snapshot, *self._instructions] if self._instructions else snapshot
+        self.messages = whole
         run = self._run
         if run is None:
-            return snapshot
+            return whole
         if not resumable or len(snapshot) != 2:
             # The run leaves the conversation (it now uses planner tools): what it kept is
             # superseded, and `close` resets the base because nothing is accepted.
             self._session._release(run)
-            self._record_shape(0)
-            return snapshot
+            return whole
         if self._session.resumes:
             # The client finds the run's session by this key. A replay client keeps none, and
             # a field the provider file did not set could be rejected by a local server.
             self.prompt_cache_key = run.cache_key
-        continued = self._continued(run, snapshot, payload, round_index, fits, recorded)
+        continued = self._continued(run, snapshot, whole, payload, round_index, fits, recorded)
         if continued is None:
             # The run's earlier conversation is superseded: nothing resumes its sessions.
             self._session._release(run)
-            self._record_shape(0)
-            return snapshot
+            return whole
         self.messages = continued
-        self._record_shape(self._prefix - 1)
         return continued
-
-    def _record_shape(self, carried: int) -> None:
-        """Note the first request's shape; `carried`: leading messages of the previous round."""
-        if not self._session.replays:
-            return
-        self._shape = {
-            "mode": SHAPE_DELTA if self.continued else SHAPE_SNAPSHOT,
-            "delta_rounds": self._delta_rounds,
-            "prefix_chars": _chars(self.messages[:carried]),
-            "total_chars": _chars(self.messages),
-        }
 
     def _continued(
         self,
         run: _Run,
         snapshot: list[Message],
+        whole: list[Message],
         payload: Mapping[str, object],
         round_index: int,
         fits: Callable[[Sequence[Message], float], bool],
@@ -289,6 +302,7 @@ class RoundTurn:
             or base.transcript[0] != snapshot[0]
             or base.delta_rounds >= self._session.max_delta_rounds
             or not model_holds_session(self._session._model, run.cache_key)
+            or _brief_keys(base.instructions) - _brief_keys(self._instructions)
         ):
             return None
         changes = _state_changes(base, state)
@@ -302,12 +316,13 @@ class RoundTurn:
                 "changes": changes,
             }
         }
-        continued = [*base.transcript, Message("user", _json(update))]
-        if self._session.replays and _chars(continued) > MAX_REPLAY_GROWTH * _chars(snapshot):
+        head = [*base.transcript, Message("user", _json(update))]
+        continued = [*head, *self._instructions]
+        if self._session.replays and _chars(continued) > MAX_REPLAY_GROWTH * _chars(whole):
             return None  # every replayed character is sent again: bounded growth
         if not fits(continued, SESSION_BUDGET_SHARE):
             return None
-        self._snapshot, self._prefix = tuple(snapshot), len(continued)
+        self._snapshot, self._prefix = tuple(snapshot), len(head)
         self._delta_rounds = base.delta_rounds + 1
         return continued
 
@@ -340,7 +355,7 @@ class RoundTurn:
         if self._state is not None and sent_as_written:
             self._accepted = _Base(
                 self._round_index, (*self.messages, Message("assistant", content)),
-                self._state, self._delta_rounds, decision,
+                self._state, self._delta_rounds, decision, self._instructions,
             )
 
     def close(self) -> None:
@@ -355,6 +370,11 @@ def _json(value: object) -> str:
 
 def _chars(messages: Sequence[Message]) -> int:
     return sum(len(message.content) for message in messages)
+
+
+def _brief_keys(messages: Sequence[Message]) -> set[tuple[str, str]]:
+    """Briefs compared by role and text: a withdrawn or reworded brief is no longer in the set."""
+    return {(message.role, message.content) for message in messages}
 
 
 def _state_changes(base: _Base, state: str) -> list[Change] | None:

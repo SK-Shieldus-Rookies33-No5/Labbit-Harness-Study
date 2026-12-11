@@ -23,6 +23,7 @@ so none of this shows the cache share a real server reports (AGENTS.md).
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -50,8 +51,9 @@ from test_planner_round_session import (
 )
 
 from base_harness.config import ModelConfig
-from base_harness.errors import PlannerError
-from base_harness.model import OpenAICompatClient
+from base_harness.deadline import DeadlineExceeded
+from base_harness.errors import ModelContextLimitError, ModelError, PlannerError
+from base_harness.model import OpenAICompatClient, ScriptedClient
 from base_harness.model.exchanges import ExchangeCapture, _AuditedModel
 from base_harness.planner import Planner
 from base_harness.planner.round_delta import same_json
@@ -72,6 +74,7 @@ from base_harness.protocols import (
 )
 from base_harness.tools import ToolRegistry
 from base_harness.types import EventType, ExplorationState, Message
+from tests.support import bola_route_message_scenarios as bola_scenarios
 
 ROOT = Path(__file__).resolve().parents[1]
 # The fixtures of the session-resuming suite, used by name here: the host-built state of each
@@ -430,21 +433,61 @@ def test_a_conversation_longer_than_twice_its_snapshot_starts_again_from_the_sna
 # ------------------------------------------------------------------ round shape event
 
 
-def test_each_round_records_one_shape_event_that_matches_what_was_sent(snapshots):
+def test_each_request_sent_records_one_shape_event_that_matches_it(snapshots):
     model, events = ReplayModel([go(1), INVALID, go(2), go(3)]), Events()
     run_rounds(Planner(model, ToolRegistry()), 3, event_sink=events)
     shapes = events.shapes()
-    assert [(s["round_index"], s["mode"], s["delta_rounds"]) for s in shapes] == [
-        (1, SHAPE_SNAPSHOT, 0), (2, SHAPE_DELTA, 1), (3, SHAPE_DELTA, 2)]
-    assert all(set(s) == {"kind", "scope", "round_index", "mode", "delta_rounds",
-                          "prefix_chars", "total_chars"} and s["scope"] == "planner"
-               for s in shapes)
-    first, second, _correction, third = model.calls  # one event per round, not per request
+    first, second, correction, third = model.calls
+    assert len(shapes) == len(model.calls)  # one event per request, the correction included
+    assert [(s["round_index"], s["request"], s["mode"], s["delta_rounds"]) for s in shapes] == [
+        (1, 1, SHAPE_SNAPSHOT, 0), (2, 1, SHAPE_DELTA, 1), (2, 2, SHAPE_DELTA, 1),
+        (3, 1, SHAPE_DELTA, 2)]
+    assert all(set(s) == {"kind", "scope", "round_index", "request", "projected", "mode",
+                          "delta_rounds", "prefix_chars", "total_chars"}
+               and s["scope"] == "planner" and s["projected"] is False for s in shapes)
     assert (shapes[0]["prefix_chars"], shapes[0]["total_chars"]) == (0, chars(first.messages))
     assert shapes[1]["prefix_chars"] == chars(first.messages) + len(go(1).message.content)
     assert shapes[1]["total_chars"] == chars(second.messages)
-    assert shapes[2]["prefix_chars"] == chars(third.messages[:-1])
-    assert shapes[2]["total_chars"] == chars(third.messages)
+    # The correction request carries the same previous-round prefix and what it really sent.
+    assert shapes[2]["prefix_chars"] == shapes[1]["prefix_chars"]
+    assert shapes[2]["total_chars"] == chars(correction.messages) > chars(second.messages)
+    assert shapes[3]["prefix_chars"] == chars(third.messages[:-1])
+    assert shapes[3]["total_chars"] == chars(third.messages)
+
+
+@pytest.mark.parametrize(
+    ("failure", "sent"),
+    [(DeadlineExceeded("planner phase deadline exhausted before the call"), False),
+     (ModelContextLimitError("estimated input over the window", pre_send=True), False),
+     (ModelError("HTTP 500 from the provider"), True)],
+    ids=["deadline preflight refusal", "refused before sending", "failed after sending"],
+)
+def test_a_request_refused_before_it_was_sent_records_no_shape_event(snapshots, failure, sent):
+    # The scripted model raises what the adapter raises: a preflight refusal is raised before
+    # any byte is sent, a provider failure after the request went out.
+    model, events = ReplayModel([failure]), Events()
+    with pytest.raises((PlannerError, ModelError)):
+        Planner(model, ToolRegistry()).decide(_spec(), ExplorationState(run_id="run-1"),
+                                              event_sink=events)
+    assert len(model.calls) == 1
+    if sent:
+        (shape,) = events.shapes()
+        assert (shape["request"], shape["mode"], shape["total_chars"]) == (
+            1, SHAPE_SNAPSHOT, chars(model.calls[0].messages))
+    else:
+        assert events.shapes() == []
+
+
+@pytest.mark.parametrize("state", [None, ExplorationState(run_id="")], ids=["no state", "no id"])
+def test_a_round_without_a_run_id_records_a_snapshot_shape_for_its_request(snapshots, state):
+    model, events = ReplayModel([go(1), go(1)]), Events()
+    planner = Planner(model, ToolRegistry())
+    for _ in range(2):  # unrelated callers: no conversation, but each request is described
+        planner.decide(_spec(), state, event_sink=events)
+    assert [len(call.messages) for call in model.calls] == [2, 2]
+    assert [(s["round_index"], s["request"], s["mode"], s["delta_rounds"], s["prefix_chars"],
+             s["total_chars"]) for s in events.shapes()] == [
+        (1, 1, SHAPE_SNAPSHOT, 0, 0, chars(call.messages)) for call in model.calls]
 
 
 @pytest.mark.parametrize("model_type", [PlainModel, ResumingModel])
@@ -452,6 +495,89 @@ def test_no_shape_event_for_clients_that_do_not_replay(snapshots, model_type):
     events = Events()
     run_rounds(Planner(model_type([go(1), go(2)]), ToolRegistry()), 2, event_sink=events)
     assert events.shapes() == []
+
+
+# ------------------------------------------------------------------ host briefs after the state
+
+BRIEF = Message("user", "Synthetic brief: lead L1 remains REVIEW until its receipts are pinned.")
+ADDED = Message("user", "Synthetic brief: lead L2 has two verified account contexts.")
+
+
+@pytest.mark.parametrize("make_session", [replay_session, round_session_tests._session],
+                         ids=["replay", "resuming"])
+@pytest.mark.parametrize(
+    ("second", "continued"),
+    [((BRIEF,), True), ((BRIEF, ADDED), True), ((), False),
+     ((Message("user", BRIEF.content + " Reworded."),), False), ((ADDED,), False)],
+    ids=["repeated", "one added", "withdrawn", "reworded", "replaced"],
+)
+def test_a_brief_the_next_round_withdraws_or_changes_sends_the_state_whole(
+    make_session, second, continued,
+):
+    session = make_session()
+    first = start(session, 1, instructions=(BRIEF,))
+    assert first.messages[2:] == [BRIEF]  # after the state, outside its payload
+    _finish(first)
+    turn = start(session, 2, instructions=second)
+    assert turn.continued is continued
+    assert turn.messages[len(turn.messages) - len(second):] == list(second)
+    assert same_json(read_state(turn.messages), _state(2))
+    if continued:
+        assert turn.messages[:4] == [*first.messages, Message("assistant", "decision")]
+        assert is_update(turn.messages[4]) and len(turn.messages) == 5 + len(second)
+        # A rebase inside the round keeps this round's briefs after the whole state.
+        assert turn.rebase()
+        assert turn.messages[2:] == list(second)
+    else:
+        state = Message("user", json.dumps(_state(2), ensure_ascii=False))
+        assert turn.messages == [SYSTEM, state, *second]
+
+
+def _blocker_round_pair(promote: bool):
+    """Two planner rounds of the BOLA discovery_blocker scenario on a replay client.
+
+    Round 1 sends the host brief that the lead remains REVIEW. Before round 2 the discovery
+    registry gains the two account receipts when `promote` is set, so round 2's brief becomes
+    the detail stage; the state payload is the same either way.
+    """
+    lead = bola_scenarios._account_lead()
+    reply = bola_scenarios._reply(bola_scenarios._terminal(
+        f"REVIEW {lead.candidate_id}: missing complete approved identity/list receipts"))
+    model = ScriptedClient([reply, reply])
+    model.replays_transcript = True
+    seeds = bola_scenarios._AccountSeeds()
+    planner = bola_scenarios._planner(
+        model, bola_list_registry=object(), bola_discovery_registry=seeds,
+        auth_store=bola_scenarios._Auth(),
+    )
+    prior = bola_scenarios._prior(
+        1, "seed-list", lead.candidate_id,
+        ("http_request", "auth_context_handoff", "bola_seed_account_list"))
+    state = bola_scenarios._state(
+        round_index=1, decisions=(prior,), summaries=(bola_scenarios._done("seed-list"),),
+        candidates=(lead,))
+    decision = planner.decide(bola_scenarios._SPEC, state)
+    if promote:
+        seeds.receipts = bola_scenarios._account_receipts()
+    planner.decide(bola_scenarios._SPEC, replace(
+        state, round_index=2, decisions=(*state.decisions, decision)))
+    return [messages for messages, _tools in model.calls]
+
+
+def test_a_planner_round_whose_brief_changed_does_not_keep_the_withdrawn_one(snapshots):
+    blocker = "remains REVIEW: missing complete approved identity/list receipts"
+    kept_first, kept_second = _blocker_round_pair(promote=False)
+    changed_first, changed_second = _blocker_round_pair(promote=True)
+    # The only difference between the two second rounds is the brief: the same state was built.
+    assert snapshots[1] == snapshots[3] and kept_first == changed_first
+    assert blocker in kept_first[2].content and len(kept_first) == 3
+    # The same brief again: the round extends round 1 and repeats it after the update.
+    assert kept_second[:4] == [*kept_first, kept_second[3]] and is_update(kept_second[4])
+    assert kept_second[5] == kept_first[2]
+    # A new brief: the state is sent whole with only that brief; the blocker is gone.
+    assert len(changed_second) == 3 and json.loads(changed_second[1].content) == snapshots[3]
+    assert "detail" in changed_second[2].content
+    assert all(blocker not in message.content for message in changed_second)
 
 
 # ------------------------------------------------------------------ 8. provider files stay off

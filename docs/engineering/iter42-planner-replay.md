@@ -1,6 +1,6 @@
 # Iter42 synthetic cache probe verification
 작성 일시: 2026-12-11 23:46 KST (UTC+09:00)
-수정 일시: 2026-12-12 00:02 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:15 KST (UTC+09:00)
 
 The probe CLI implements RFC §3.6 item 9. Select `--variants V5,V6` to include the new measurements. V5 sends a pair of requests with a shared prefix and inserts four independently salted requests between them by default. `--churn-requests` sets the count and `--churn-chars` sets the user filler length (default 24,000). V6 appends a synthetic assistant reply and user update to the original request. The CLI reports the two measured requests’ raw cached-token counts and the verdict for each pair.
 
@@ -28,9 +28,11 @@ Base commit `82c372f`. RFC §3.4 Step 1, §3.5 and §3.6 items 1–8 and 10.
   - A round is not continued when the continued message characters exceed `MAX_REPLAY_GROWTH = 2.0` times its own snapshot's characters. The check is a strict `>`, and it runs before the budget check.
 
   Every other reset rule (RFC §3.5) is the existing client-independent code. The session-resuming (`claude_cli`) path takes none of the new branches.
-- **Run event log.** For a replay client only, `Planner._decide` emits one event per round, at the round's first request: `guard` with `kind="planner_round_shape"`, `scope="planner"`, `round_index`, `mode`, `delta_rounds`, `prefix_chars` and `total_chars`.
+- **Run event log.** For a replay client only, `Planner._decide` emits one event per request actually sent (see "Review fixes" below; the first version emitted one per round, before the request): `guard` with `kind="planner_round_shape"`, `scope="planner"`, `round_index`, `request`, `projected`, `mode`, `delta_rounds`, `prefix_chars` and `total_chars`.
   - `mode` is `"snapshot"` or `"delta"`. These strings are a log contract (`round_session.SHAPE_SNAPSHOT` / `SHAPE_DELTA`).
-  - `prefix_chars` counts the message-content characters carried over unchanged from the previous request and its reply. It is 0 for a snapshot. `total_chars` counts all message content sent.
+  - `request` is the 1-based order of the request within the round (a correction retry is request 2).
+  - `prefix_chars` counts the message-content characters carried over unchanged from the previous round's request and its reply. It is 0 for a snapshot and after a rebase inside the round. `total_chars` counts all message content of the request.
+  - `projected` is true once a request of the round was a compacted projection (`PlannerContextRecovery.projected`). `total_chars` then counts the messages before projection, not the projected request.
   - Both are content characters, not wire bytes or tokens. Compare them with the provider's `cached_tokens` in `private/model_exchanges.sqlite3` to tell expected from observed reuse.
   - `types.py` is unchanged. Resuming and plain clients emit no such event, so their event streams are unchanged.
 
@@ -74,3 +76,26 @@ Base commit `82c372f`. RFC §3.4 Step 1, §3.5 and §3.6 items 1–8 and 10.
 - **Rounds that send planner tools.** These are always snapshots, as for the CLI.
 - **The UI cannot show the opt-in.** `ui_jobs._provider_summary` does not report `cross_round_delta`, so the provider editor cannot show that a file opted in. Add it to the summary, read-only, when the flag is first used.
 - **The worker wrapper is out of scope.** `app._CancellableModelClient` wraps worker clients only and does not forward `resumes_sessions` or `replays_transcript`. That is correct today, because only the planner uses them. A future planner wrapper must forward both, the way `_AuditedModel` does.
+
+## Review fixes: Astra 6.2 on `4de3d22`
+
+Reviewer: Astra 6.2. Base commit: `4de3d22`. It reported three BLOCK findings, and all three are addressed in the commit after it. That commit has **not** been re-reviewed. Under AGENTS.md this step is still not marked as reviewed.
+
+| Finding | Change | Test (before → after) |
+|---|---|---|
+| Host briefs appended after `turn.start` (`planning.py`) entered the accepted transcript without being checked: a brief that a later round withdrew stayed in the conversation. Only payload guidance was checked (`_state_changes`). | `_decide` collects the briefs in `briefs` and calls `turn.start(..., instructions=briefs)` after building them. `RoundTurn` sends them last in both forms and stores them in `_Base.instructions`. `_continued` returns a snapshot when a brief of the base round is missing from the new round (withdrawn, reworded or replaced). The growth bound and budget check count the briefs. This applies to resuming clients as well. | Unit: `test_a_brief_the_next_round_withdraws_or_changes_sends_the_state_whole` (repeated or added → delta; withdrawn, reworded or replaced → snapshot; replay and resuming). Planner: `test_a_planner_round_whose_brief_changed_does_not_keep_the_withdrawn_one` (BOLA `discovery_blocker`; at `4de3d22` round 2 sent 6 messages and kept the "remains REVIEW" brief next to the new detail-stage brief; now it sends 3) |
+| `planner_round_shape` was emitted at `turn.start`. A deadline preflight refusal produced one event with no request. A round without a run ID produced a request with no event. | The event is emitted from `_CostTally` once per model step charged by `run_planner_conversation`, which is once per request sent. A `DeadlineExceeded` preflight, a `pre_send` context-limit refusal and an input too large to send are not charged. `RoundTurn.shape()` is read when the request is sent and also describes inert turns (no run ID) as snapshots. | `test_a_request_refused_before_it_was_sent_records_no_shape_event` (deadline and pre-send → 0 events; a failure after sending → 1), `test_a_round_without_a_run_id_records_a_snapshot_shape_for_its_request` (at `4de3d22`: 0 events; now 1 per request), `test_each_request_sent_records_one_shape_event_that_matches_it` (events = requests, correction included) |
+| V6 probe items had no `"type"` (`script/probe_prompt_cache.py`), unlike `ResponsesAdapter.payload` (BUG-13). | `TYPED_VARIANTS = {V5, V6}`: every message item of their measured requests carries `"type": "message"`, and `validate_payload` enforces it. V_POS, V0–V4 and the V5 churn requests keep the untyped items their recorded measurements used. | `test_v5_and_v6_message_items_carry_type_message_like_the_production_client` compares the items with `ResponsesAdapter.payload` for the same messages and checks that the validator rejects an untyped item. The V5/V6 mock-HTTP test is updated. |
+
+### Verification (2026-12-12, Python 3.12.14, locked uv environment, Linux)
+
+- `uv run --locked pytest -q tests/test_planner_replay_session.py tests/test_planner_round_session.py tests/test_model_responses.py tests/test_config.py tests/test_ui_provider_config.py tests/test_probe_prompt_cache.py` → **542 passed in 3.02s**. `ruff check` on every touched Python file → **All checks passed!**
+- **Wider planner sweep.** `tests/test_planner.py`, `test_planner_context_folding.py`, `test_intent_lineage_integration.py`, `test_engine.py`, `test_bola_route_neutrality.py`, `test_bola_three_functional_workers_integration.py`, `test_planner_defects.py` and `test_time_budgets.py` → 3 failed, 390 passed. The same three `test_intent_lineage_integration.py` baseline-tree checks fail at `4de3d22`, so no failure is new.
+- **Mutation check.** With the brief comparison removed from `_continued`, the withdrawn, reworded and replaced unit cases fail for both clients, and so does the planner-level BOLA test. The comparison was then restored.
+- **Byte identity of the moved briefs.** `tests/support/bola_route_message_scenarios.run_all()` was dumped at `4de3d22` and with the change. The two 1,184,913-byte JSON dumps are identical (`cmp`), so every message the planner sends in the 17 BOLA scenarios is unchanged. `tests/test_bola_route_message_fixtures.py` cannot show this today: its prompt-manifest checks already fail at `4de3d22` (`iterative_system.md differs from the reviewed post-refactor manifest`), with the same failures before and after the change.
+- **Before the fix.** The new tests were run against `4de3d22`. The planner-level brief test, the deadline-refusal test and the no-run-ID test fail there for the reported reasons. The unit brief tests fail there because `start` has no `instructions` parameter.
+
+### Not verified
+
+- No provider was contacted. Whether V5/V6 with typed items are accepted by the target vLLM server, and what it caches, is still unmeasured.
+- A `ModelError` that an adapter raises before sending but without `pre_send` is still charged a model step, so it would still produce an event. No adapter path is known to do this.

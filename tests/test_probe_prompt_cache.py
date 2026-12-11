@@ -199,6 +199,32 @@ def test_v4_items_shape(texts, config):
     assert [item["content"] for item in req2] == [texts.prefix, texts.growth, texts.tail2]
 
 
+@pytest.mark.parametrize("variant", sorted(probe.TYPED_VARIANTS))
+def test_v5_and_v6_message_items_carry_type_message_like_the_production_client(
+    texts, config, variant,
+):
+    # BUG-13: a strict Responses server (vLLM) rejects a multi-turn input whose message items
+    # have no "type". The measured V5/V6 requests stand for the replayed planner conversation,
+    # so each item must be what ResponsesAdapter.payload writes for the same messages.
+    from test_model_responses import fake_client
+
+    from base_harness.model import OpenAICompatClient
+    from base_harness.types import Message
+
+    adapter = OpenAICompatClient(config, client=fake_client()[0])._responses
+    for request in (1, 2):
+        payload = probe.build_payload(variant, texts, request, config)
+        assert payload["input"] and all(item["type"] == "message" for item in payload["input"])
+        messages = [Message(item["role"], item["content"]) for item in payload["input"]]
+        assert payload["input"] == adapter.payload(messages, [])["input"]
+        assert probe.validate_payload(payload, variant, texts, request) == []
+        untyped = json.loads(json.dumps(payload))
+        del untyped["input"][-1]["type"]
+        assert probe.validate_payload(untyped, variant, texts, request)
+    assert [item["role"] for item in payload["input"]] == (
+        ["system", "user", "assistant", "user"] if variant == "V6" else ["system", "user"])
+
+
 def test_reasoning_none_adds_temperature_like_the_adapter(texts):
     cfg = ModelConfig(model="m", api_key=FAKE_KEY, reasoning_effort="none", temperature=0.0)
     payload = probe.build_payload("V0", texts, 1, cfg)
@@ -728,22 +754,27 @@ def test_interleaved_and_transcript_probes_use_only_the_measured_pair(tmp_path):
     first, churn1, churn2, second, initial, continued = seen
     v5 = probe.build_texts("s-v5")
     assert first == [
-        {"role": "system", "content": v5.system},
-        {"role": "user", "content": v5.prefix + v5.tail1},
+        {"type": "message", "role": "system", "content": v5.system},
+        {"type": "message", "role": "user", "content": v5.prefix + v5.tail1},
     ]
-    assert second == [first[0], {"role": "user", "content": v5.prefix + v5.tail2}]
+    assert second == [
+        first[0], {"type": "message", "role": "user", "content": v5.prefix + v5.tail2}
+    ]
     salts = [items[0]["content"].splitlines()[0] for items in (first, churn1, churn2)]
     assert len(set(salts)) == 3
     assert churn1[1] != churn2[1]
     assert all(len(churn[1]["content"]) == 384 for churn in (churn1, churn2))
     v6 = probe.build_texts("s-v6")
     assert initial == [
-        {"role": "system", "content": v6.system},
-        {"role": "user", "content": v6.prefix},
+        {"type": "message", "role": "system", "content": v6.system},
+        {"type": "message", "role": "user", "content": v6.prefix},
     ]
     assert continued == [
-        *initial, {"role": "assistant", "content": "OK"}, {"role": "user", "content": v6.tail2}
+        *initial, {"type": "message", "role": "assistant", "content": "OK"},
+        {"type": "message", "role": "user", "content": v6.tail2},
     ]
+    # The churn requests keep the V0 wire shape (untyped), as the docstring says.
+    assert all("type" not in item for churn in (churn1, churn2) for item in churn)
     results = json.loads(out)["results"]
     assert [(r["variant"], r["req1_cached"], r["req2_cached"], r["verdict"]) for r in results] == [
         ("V5", 0, 9984, "PREFIX_HIT"), ("V6", 0, 4096, "SYSTEM_ONLY")
