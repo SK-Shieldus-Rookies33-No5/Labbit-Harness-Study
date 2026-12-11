@@ -1,7 +1,7 @@
 # Iter42 Slice 2: account context `ensure`, login self-publication, and `verifier_baseline`
 
 작성 일시: 2026-12-12 00:50 KST (UTC+09:00)
-수정 일시: 2026-12-12 01:20 KST (UTC+09:00)
+수정 일시: 2026-12-12 01:40 KST (UTC+09:00)
 
 - Baseline: `HEAD = f11462a`, branch `ctype-lab/iter42-slice2-account-ensure`, worktree `e2e-auth-reuse`.
 - Design source: `docs/engineering/iter42-architecture-rfc.md` sections 2.2–2.5 and 4.
@@ -149,3 +149,48 @@ Observed on 2026-12-12 01:15 KST, in the same environment as section 4:
 2. **Make the call scope a `ToolContext` field** (Slice 1, `types.py`) once that file can change. The context-variable channel then becomes an explicit argument, and the per-thread entry in the executor disappears.
 3. **A list-valued approval field on `ToolResult`** would let the executor report every spent grant in the result itself, instead of using the loop-side collection (8.1).
 4. **The executor's own XSS exact-GET check** should be the host GETs' `url_check` (deviation 2, `app.py`).
+
+## 9. Astra 6.2 re-review of 7bcb388: edge cases and fixes
+
+Review record (AGENTS.md): the base snapshot is commit `7bcb388`. Astra 6.2 re-reviewed the section 8 fixes. The Orca coordinator relayed the result as task `task_fb9d1ec4d40a`, with 6 remaining edge cases. Item 6 of section 8 (the A3 lock) passed. All 6 edge cases are fixed in the commit after `7bcb388`. That fix has not been re-reviewed, so the implementation is still **not** marked as reviewed.
+
+### 9.1 What changed in the call-scope information flow
+
+| Producer | Recorded where | Read by, and for what |
+|---|---|---|
+| `CallScope.tool_specs(name)` returns every distinct spec that the catalogs in the chain hold, outermost first. `tool_spec` still returns the dispatching spec. | In memory, for the life of the call. | `HostGetSender` requires the GET to fit **every** `http_request` spec in the chain. That means its schema, then its `resolve_arguments` on a copy, then the schema again on the resolved arguments, as `executor.py` `_execute` does. The guard is still asked once, for the dispatching spec. `checker_offers` requires every checker spec in the chain to accept the arguments. |
+| `HostGetSender` runs each host GET decision inside `CallScope.deciding()`, the scope's decision gate: gates, deadline, guard, the record of a spent grant, and a second deadline check. The network send happens outside the gate. | The scope's event list. | When the executor ends the call (result, error or timeout), it calls `CallScope.close()`. `close` stops new requests, waits for a decision that is in progress, and returns the final snapshot that `_not_carried` filters for the loop. After `close`, no gate, guard or grant is consulted, and `record` drops what arrives. |
+| `send_recorded` (`http.py`) invalidates the auth context on an identity GET's 401 **status**, before reading the body. | `AuthContextStore`. | `ensure_account_context_outcome` reports `invalidated` whenever the context is unusable after its sent identity GET, even if the request is "not answered". `browser_login` additionally checks `usable_for` before it claims an authenticated context. |
+| `pentest_oracle_tool` (`oracle/adapter.py`) registers its pre-send baseline rule by handler. The rule covers enabled kinds and locations, approval scope and methods, and is applied through `resolve_baseline`. | A module-level `WeakKeyDictionary`. | `verifier_baseline` calls `accepts_baseline(spec, arguments, context)` before it lists `pentest_oracle` in `next`. A spec that `pentest_oracle_tool` did not build is never offered. |
+
+### 9.2 Edge cases, fixes and paired tests
+
+Each deny case below failed on `7bcb388` and passes after the fix. The check ran the new test files against a clean `7bcb388` worktree. The allowed twin of each pair passes on both.
+
+| # | Edge case | Fix | Tests (fail before → pass after) |
+|---|---|---|---|
+| 1 | An inner (dispatching) catalog overwrote an outer narrowed spec. Host GETs also skipped the worker spec's `resolve_arguments`. | `tool_specs` intersection, and `_fits_http_request` runs the resolver. A resolver that raises, returns no object, or resolves to another URL, method or context refuses the GET with `HTTP_REQUEST_SCOPE_BLOCK`. `checker_offers` checks every spec in the chain. | `test_outer_narrowing_is_not_replaced_by_the_dispatching_catalog[/api/search]`, `test_host_get_runs_the_worker_http_request_resolver[refuses, rewrites]`, `test_next_honours_an_outer_narrowing_of_a_checker[False]` |
+| 2 | A grant spent by a guard check that finished after the executor's timeout snapshot got no `APPROVAL_USED` event. | The decision gate plus `CallScope.close()` (9.1). | `test_grant_spent_around_the_timeout_is_audited[True]` (`[]` before, `["APR-me"]` after) |
+| 3 | A slow authorization could push a host GET past the deadline. | The deadline is checked again after the guard answers. Below `MIN_REQUEST_SECONDS`, the result is `CALL_TIME_EXHAUSTED` with nothing sent. The spent grant is still reported, both in the result's approval fields and through the scope. | `test_no_request_starts_when_authorization_used_up_the_call[True]`, `test_slow_baseline_authorization_starts_no_second_request[True]` |
+| 4 | Credential values of 1 to 3 characters in query parameters were not masked: the query harvest in `redaction.py` `_harvest_secrets` starts at 4 characters. The parameter name itself was never checked. | `next` is empty when the parameter is credential-named (`is_sensitive_name`) or equals the value of a credential-named query parameter in the URL or in the baseline or identity records, at any length. Header and cookie values were already masked at any length by `display_secrets`. | `test_short_or_credential_named_parameters_are_never_echoed[zz, p, api_key]`. The `password` row of `test_next_drops_arguments_a_checker_contract_refuses` now expects `[]`. Before, it expected `["sqlmap_sqli_scan"]`, and the change is intentional. |
+| 5 | A 401 whose body read failed left the context usable, and `browser_login` returned it as authenticated. | Invalidation on the status, before the body read (9.1). `_failed_exchange` and the ensure error path then report `auth context was invalidated` / `identity_check: "invalidated"`. | `test_identity_401_with_an_unreadable_body_invalidates[401]`, `test_login_identity_401_with_an_unreadable_body_claims_no_context[401]` |
+| 6 | `next` offered `pentest_oracle` for a baseline outside the oracle approval scope, or with a status below 200. | `_oracle_accepts` uses the tool's own `resolve_baseline` through `accepts_baseline`. | `test_next_applies_the_oracle_baseline_scope_and_minimum_status[/api/other/*, other.test, 199]` |
+
+No new logged string was added. `CALL_TIME_EXHAUSTED`, `HTTP_REQUEST_SCOPE_BLOCK` and `identity_check: "invalidated"` were already contracts and now cover more cases.
+
+### 9.3 Verification
+
+Observed on 2026-12-12 01:36 KST, in the same environment as section 4:
+
+- Required set: `uv run --locked pytest -q tests/test_auth_ensure.py tests/test_verifier_baseline.py tests/test_auth_context_handoff.py tests/test_auth_context_store.py tests/test_prompts.py tests/test_worker_profiles.py tests/test_oracle_profile.py` passed in full.
+- Fail-before check: the 27 new and changed cases (17 deny cases, 10 twins) were run against a clean `7bcb388` worktree, using this tree's virtualenv with `PYTHONPATH` set to that worktree's `src`. Every deny case failed there and every twin passed on both trees.
+- Regression comparison: 120 test files that name the executor, `RestrictedExecutor`, `send_recorded`, `pentest_oracle_tool`, `browser_login`, `http_tools`, `default_tools` or the call scope were run one file at a time in both trees. Files with `live` or `real_proxy` in the name were excluded. The FAILED node IDs are identical: 29 in each tree, all failures that were already there.
+- `ruff check`: clean on every touched source and test file.
+- Unverified: no provider model, live target or proxy. Items 2 and 3 are timing tests that use real sleeps (margins of 0.1 s or more), not an injected clock.
+
+### 9.4 Follow-ups and design notes
+
+1. **`RestrictedExecutor` does not hold a direct call to its own narrowed spec.** It checks only that the name is in its catalog, then dispatches the inner executor's spec. Host GETs are now stricter than the worker's own direct call when the two specs differ. The structural fix is for the restriction to dispatch its own spec, or to require that the specs are identical.
+2. **Grant refund for authorized-but-unsent host GETs** (item 3). The grant is spent and audited, which is consistent with the executor's own timeout path. `DefaultPolicyGuard.refund_read_permission` could return it, because nothing was dispatched. That needs the guard wired into `HostGetSender` (`app.py`).
+3. **The oracle baseline rule is published through a handler-keyed registry** because `ToolSpec` (`types.py`, Slice 1) has no field for it. Once `types.py` can change, a typed `ToolSpec` hook (for example a read-only `preflight`) should replace `_BASELINE_RULES`, and the sqlmap baseline check should move there too.
+4. **One shared credential-value harvester.** `redaction._harvest_secrets` (4-character floor), `http._display_secrets` (no floor for headers) and `verifier_baseline._credential_query_values` each harvest credential values with different floors. A single harvester with an explicit `min_length` per source would end this class of gap.
