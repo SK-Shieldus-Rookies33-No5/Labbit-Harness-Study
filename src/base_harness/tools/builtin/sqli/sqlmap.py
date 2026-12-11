@@ -267,7 +267,9 @@ def sqlmap_scan_tool(
         if directory.exists():
             return ToolOutput(f"artifact directory already exists: {directory}", is_error=True)
         directory.mkdir(parents=True)
-        request_limit = min(arguments["max_requests"], max_request_cap)
+        # An omitted budget is the job's full cap; an explicit one (validated above) is
+        # clamped to it, since a direct handler call bypasses the schema `maximum`.
+        request_limit = min(arguments.get("max_requests", max_request_cap), max_request_cap)
         context_id = arguments.get("auth_context_id")
 
         def control_allowed() -> bool:
@@ -341,6 +343,7 @@ def sqlmap_scan_tool(
         finding = _finding(
             arguments, result, records,
             secrets=_sensitive_values(scan_arguments) + injected,
+            request_limit=request_limit, request_cap=max_request_cap,
         )
         summary = {
             "verdict": finding.verdict,
@@ -377,7 +380,9 @@ def sqlmap_scan_tool(
             "request as url+method (with headers/body), or as baseline_call_id of a recorded "
             "normal request, from which the host reads URL, method, body and non-secret "
             "headers. Stores sanitized HAR/JSON/console artifacts and imports HTTP exchanges "
-            "into the common transaction store. Do not call report_finding after this tool."
+            "into the common transaction store. Omit max_requests to use the job's full "
+            f"request cap ({max_request_cap}); a smaller value can stop the scan early with "
+            "SCAN_REQUEST_BUDGET_EXCEEDED. Do not call report_finding after this tool."
         ),
         parameters={
             "type": "object",
@@ -511,11 +516,15 @@ def sqlmap_scan_tool(
                     "type": "integer",
                     "minimum": 1,
                     "maximum": max_request_cap,
+                    "description": (
+                        "Optional HTTP request budget for this scan. Omit it to use the job's "
+                        f"full cap ({max_request_cap}); a given value is capped at it."
+                    ),
                 },
             },
             # url+method or baseline_call_id, and parameter or path_segment_index: checked by
             # `resolve_arguments` before the policy guard, so the schema stays flat.
-            "required": ["technique", "max_requests"],
+            "required": ["technique"],
             "additionalProperties": False,
         },
         handler=handler,
@@ -2128,9 +2137,12 @@ def _safe_component(value: str) -> str:
 
 
 def _validate_max_requests(arguments: dict[str, Any]) -> None:
-    """Refuse a missing or malformed `max_requests`: a strictly positive int, never a bool,
-    float, string or None (the schema says so, but a direct handler call skips the schema)."""
-    value = arguments.get("max_requests")
+    """Refuse a malformed `max_requests`. Omitted, the job's cap applies; given, it must be a
+    strictly positive int, never a bool, float, string or None (the schema says so, but a
+    direct handler call skips the schema)."""
+    if "max_requests" not in arguments:
+        return
+    value = arguments["max_requests"]
     if type(value) is not int or value < 1:
         raise ValueError("max_requests must be a positive integer")
 
@@ -2849,12 +2861,52 @@ def _option_summary(arguments: dict[str, Any]) -> str:
     return f"options={','.join(named)}; " if named else ""
 
 
+def _budget_next_check(
+    arguments: dict[str, Any],
+    result: _ScanResult,
+    request_limit: int | None,
+    request_cap: int | None,
+) -> str:
+    """The remedy for `SCAN_REQUEST_BUDGET_EXCEEDED`. Under the job's cap a larger budget, or
+    none (which is the cap), may let the scan finish. At the cap no larger budget exists, so
+    asking for one only repeats the stop: the scan itself has to shrink."""
+    allowed = result.request_count if request_limit is None else request_limit
+    if request_cap is not None and allowed >= request_cap:
+        narrower = []
+        if arguments.get("technique") == "auto":
+            narrower.append("one technique (error, boolean or union) instead of auto")
+        level = int(arguments.get("level", 1) or 1)
+        if level > 1:
+            narrower.append(f"a lower level than {level}")
+        if int(arguments.get("risk", 1) or 1) > 1:
+            narrower.append("risk 1")
+        if not arguments.get("dbms"):
+            narrower.append("dbms, when errors or the stack identify the back end")
+        return (
+            f"This scan already had the job's full request cap ({request_cap}); a larger "
+            "max_requests is not available, so do not ask for one. "
+            + (f"Narrow the scan instead: {'; '.join(narrower)}. " if narrower else "")
+            + "If the scan is already this narrow, report the REVIEW instead of repeating it."
+        )
+    ceiling = (
+        f", up to the job's cap of {request_cap}" if request_cap is not None else ""
+    )
+    return (
+        f"Repeat with a larger max_requests{ceiling} (this scan allowed {allowed}), or omit "
+        "max_requests to use the job's full cap; levels 2 to 5 send several times more "
+        "requests than level 1, so give them 200 or more where the cap allows, or scan one "
+        "technique at a time."
+    )
+
+
 def _finding(
     arguments: dict[str, Any],
     result: _ScanResult,
     records: list[dict[str, Any]],
     *,
     secrets: list[str] | None = None,
+    request_limit: int | None = None,
+    request_cap: int | None = None,
 ) -> Finding:
     evidence = _evidence(result.techniques, records, arguments["technique"])
     secrets = list(dict.fromkeys(_sensitive_values(arguments) + list(secrets or ())))
@@ -2907,11 +2959,7 @@ def _finding(
             "SCAN_REQUEST_BUDGET_EXCEEDED",
             "The active scan exceeded its HTTP request budget and was terminated.",
             missing=("A complete scan within an approved request budget is required.",),
-            next_checks=(
-                f"Repeat with a larger max_requests (this scan allowed {result.request_count}); "
-                "levels 2 to 5 send several times more requests than level 1, so give them "
-                "200 or more where the cap allows, or scan one technique at a time.",
-            ),
+            next_checks=(_budget_next_check(arguments, result, request_limit, request_cap),),
         )
     if result.scope_violation:
         return finding(
@@ -3122,8 +3170,9 @@ def _finding(
             "column) or a numeric list (IN (...)). "
             + (
                 "Repeat sqlmap_sqli_scan on the same request and parameter with level=3, "
-                "technique=boolean and max_requests of 200 or more where the cap allows (level "
-                "3 sends several times more requests), which adds ORDER BY/GROUP BY and "
+                "technique=boolean and max_requests of 200 or more where the cap allows, or "
+                "max_requests omitted for the job's full cap (level 3 sends several times "
+                "more requests), which adds ORDER BY/GROUP BY and "
                 "parameter-replace payloads; a sqlmap 'not injectable' at a lower level does "
                 "not close this item."
                 if level < 3
