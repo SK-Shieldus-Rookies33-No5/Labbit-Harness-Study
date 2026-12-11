@@ -42,6 +42,7 @@ from base_harness.verdict_tiers import (
 )
 
 from .checklist_matrix import checklist_lines, checklist_matrix
+from .credentials import ReportRedactor
 from .exporter import (
     _contract_lines,
     _evidence_text,
@@ -1193,8 +1194,10 @@ class TrafficReporter:
         storage: str | None = None,
         wait_reason: TrafficReadWait | None = None,
         original_receipt_public_key: bytes | None = None,
+        run_credentials: Sequence[str] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._redactor = ReportRedactor(run_credentials)
         self._original_receipt_public_key = original_receipt_public_key
         self._wait_reason = wait_reason
         self._storage = storage or ("available" if traffic_store is not None else "not_configured")
@@ -2204,12 +2207,20 @@ class TrafficReporter:
                 max(item.revision for item in revisions_list) + 1 if revisions_list else 1
             )
             enriched_result = replace(result, reports={"run_db": str(archive.path)})
+            public_result = self._redactor.mask(enriched_result)
+            note = self._redactor.mask(note)
+            binding_outcomes = self._redactor.mask(binding_outcomes)
+            vulnerability_outcomes = self._redactor.mask(vulnerability_outcomes)
+            revalidation_entries = self._redactor.mask(revalidation_entries)
+            issues = self._redactor.mask(issues)
 
             # Save offsets in the exact public string that the immutable archive will contain.
             # Older accepted snapshots keep their original recorded span (or its absence).
             new_ids = set(added_snapshot_ids)
             quote_spans = {}
-            for snapshot in enriched_result.evidence_snapshots:
+            for source, snapshot in zip(
+                enriched_result.evidence_snapshots, public_result.evidence_snapshots, strict=True
+            ):
                 if snapshot.snapshot_id not in new_ids or not snapshot.quote:
                     continue
                 value, quote = _citation_value(
@@ -2217,6 +2228,15 @@ class TrafficReporter:
                 )
                 start = explicit_starts.get(snapshot.snapshot_id)
                 if start is not None:
+                    if source is not snapshot:
+                        original, _ = _citation_value(
+                            source.masked_transaction, source.field, source.quote
+                        )
+                        if isinstance(original, str):
+                            start = self._redactor.public_offset(original, start)
+                        if not isinstance(value, str) or not value.startswith(quote, start):
+                            quote_spans[snapshot.snapshot_id] = None
+                            continue
                     span = {
                         "start": start,
                         "end": start + len(quote),
@@ -2272,7 +2292,7 @@ class TrafficReporter:
 
             json_text = _render_revision_json(
                 original_evidence=original_evidence,
-                result=enriched_result,
+                result=public_result,
                 revision=next_revision,
                 created_at=created_at,
                 note=note,
@@ -2284,7 +2304,7 @@ class TrafficReporter:
             )
             md_text = _render_revision_markdown(
                 original_evidence=original_evidence,
-                result=enriched_result,
+                result=public_result,
                 revision=next_revision,
                 created_at=created_at,
                 note=note,
@@ -2294,9 +2314,11 @@ class TrafficReporter:
                 history=updated_history,
                 issues=issues,
             )
-            archive.publish(result.run_id, next_revision, sanitize_output(to_jsonable(meta)),
-                            json_text.encode(), sanitize_output_markdown(md_text, result).encode(),
-                            previous=revisions_list[-1].revision if revisions_list else None)
+            archive.publish(
+                result.run_id, next_revision, sanitize_output(to_jsonable(meta)),
+                json_text.encode(), sanitize_output_markdown(md_text, public_result).encode(),
+                previous=revisions_list[-1].revision if revisions_list else None,
+            )
 
             return (
                 enriched_result,

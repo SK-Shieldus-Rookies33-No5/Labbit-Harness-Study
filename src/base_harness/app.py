@@ -92,6 +92,7 @@ from base_harness.protocols import (
     model_supports_tool_choice_none,
 )
 from base_harness.redaction import (
+    LITERAL_SECRET_MIN_LENGTH,
     expand_literal_secrets,
     fence_untrusted,
     harvest_record_secrets,
@@ -104,6 +105,7 @@ from base_harness.redaction import (
 )
 from base_harness.report import write_reports
 from base_harness.report.checklist_matrix import checklist_binding, strip_control_format
+from base_harness.report.credentials import ReportRedactor
 from base_harness.report.exporter import (
     DefaultRunExporter,
     render_report_json,
@@ -1516,7 +1518,7 @@ class Harness:
             return self._literal_secret_cache
 
     def _event_secrets(self) -> tuple[str, ...]:
-        # Even short UI passwords and PINs must be masked in public event text.
+        # Public events and reports also mask short UI passwords and PINs.
         with self._literal_secret_lock:
             values = set(self._literal_secret_cache)
             values.update(self._literal_secret_raw)
@@ -1545,7 +1547,9 @@ class Harness:
             self._active_captures.append(capture)
 
     def _register_literal_secret(self, value: str) -> None:
-        if not isinstance(value, str) or len(value) < 8:
+        # Keep short values for the run credential list. expand_literal_secrets still
+        # excludes them from the global substring replacements used by other consumers.
+        if not isinstance(value, str) or not value:
             return
         with self._literal_secret_lock:
             if value not in self._literal_secret_raw:
@@ -2141,7 +2145,7 @@ class Harness:
                     run_dir,
                     provider_keys=(
                         self._provider_keys(planner_model, worker_profile_models)
-                        + self._literal_secrets()
+                        + self._event_secrets()
                     ),
                 )
             ),
@@ -2216,14 +2220,14 @@ class Harness:
                 pop_cleanup=run_cleanup,
             )
 
+        def report_credentials() -> tuple[str, ...]:
+            return self._provider_keys(planner_model, worker_profile_models) + self._event_secrets()
+
         def on_complete(result: EngineRunResult, run_dir: Path) -> tuple[dict[str, str], str]:
             events_path = str(run_dir / NAME)
             reports = _write_engine_reports(
                 result, run_dir, events_path=events_path,
-                provider_keys=(
-                    self._provider_keys(planner_model, worker_profile_models)
-                    + self._literal_secrets()
-                ),
+                provider_keys=report_credentials(),
             )
             return reports, events_path
 
@@ -2245,6 +2249,7 @@ class Harness:
             max_concurrent_runs=max_concurrent_runs,
             exporter=effective_exporter,
             on_run_complete=on_complete,
+            summary_credentials=report_credentials,
             update_report=self.update_report,
             revalidate=revalidate_cb,
             search_traffic=self.search_traffic,
@@ -2303,6 +2308,7 @@ class Harness:
                 store,
                 storage=storage,
                 wait_reason=wait_reason,
+                run_credentials=self._event_secrets(),
                 original_receipt_public_key=self._original_receipt_public_key,
             ).verify_and_bind(result, out_dir=run_dir, **options)
 
@@ -6655,8 +6661,12 @@ def _write_engine_reports(
     )
     archive = RunDB(run_dir / NAME)
     archive.initialize(result.run_id)
+    enriched = ReportRedactor(provider_keys).mask(enriched)
     report_json = render_report_json(enriched)
     report_md = sanitize_output_markdown(render_report_markdown(enriched), enriched)
+    # Keep the pre-existing long-secret backstop for generated text and dynamic keys.
+    # Never substitute short tokens in serialized JSON or Markdown syntax.
+    long_keys = tuple(key for key in provider_keys if len(key) >= LITERAL_SECRET_MIN_LENGTH)
     archive.publish(
         result.run_id,
         0,
@@ -6670,8 +6680,8 @@ def _write_engine_reports(
             "vulnerabilities_count": len(result.vulnerabilities),
             "evidence_snapshots_count": len(result.evidence_snapshots),
         },
-        mask_known_secrets(report_json, provider_keys).encode(),
-        mask_known_secrets(report_md, provider_keys).encode(),
+        mask_known_secrets(report_json, long_keys).encode(),
+        mask_known_secrets(report_md, long_keys).encode(),
         previous=None,
     )
     reports = {"run_db": str(archive.path)}

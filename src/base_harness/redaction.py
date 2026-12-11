@@ -45,6 +45,7 @@ from base_harness.types import (
 )
 
 MASK = "[masked]"
+LITERAL_SECRET_MIN_LENGTH = 8
 # The inside of a double-quoted JSON string: runs of ordinary characters and backslash escapes.
 # Both repeats are possessive. The two alternatives cannot start on the same character, so no
 # other split of the text exists to go back to and the pattern reads exactly what the plain
@@ -452,7 +453,7 @@ def harvest_record_secrets(
 
 
 def expand_literal_secrets(
-    values: Iterable[str], *, min_length: int = 8
+    values: Iterable[str], *, min_length: int = LITERAL_SECRET_MIN_LENGTH
 ) -> tuple[str, ...]:
     """Return raw, percent, HTML, base64, and JSON-escaped variants of configured secrets."""
     found: set[str] = set()
@@ -490,6 +491,20 @@ def expand_literal_secrets(
             if item and item != MASK and item != raw and len(item) >= min_length:
                 found.add(item)
     return tuple(sorted(found, key=len, reverse=True))
+
+
+def run_credential_pattern(credentials: Sequence[str]) -> re.Pattern[str] | None:
+    """Match long literals anywhere and short credentials as tokens, including beside '_'."""
+    values = {s for s in credentials if s and s != MASK}
+    if not values:
+        return None
+    # Consume existing markers whole, including when "masked" itself is a password.
+    values.add(MASK)
+    return re.compile("|".join(
+        re.escape(s) if len(s) >= LITERAL_SECRET_MIN_LENGTH
+        else rf"(?<![^\W_]){re.escape(s)}(?![^\W_])"
+        for s in sorted(values, key=len, reverse=True)
+    ))
 
 
 def mask_known_secrets(value: Any, secrets: Sequence[str]) -> Any:
