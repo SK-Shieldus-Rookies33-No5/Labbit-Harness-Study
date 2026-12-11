@@ -30,8 +30,18 @@ Each run has its own conversation and its own `prompt_cache_key`, so two runs th
 planner never share a client session. When a run starts again from a snapshot, the sessions
 of its superseded conversation are released (`protocols.release_model_sessions`).
 
-A `RoundTurn` is one round's part of this. For a model that does not resume sessions it
-returns the snapshot messages untouched and does nothing else.
+A stateless client that opts in (`protocols.model_replays_transcript`, the OpenAI Responses
+client with `cross_round_delta` in its provider file) takes the same conversation, sent whole
+with every request: what it gains is that each round's request starts with the bytes of the
+previous request and its reply, which a provider-side prefix cache can reuse. Such a client
+keeps no session, so it is never sent the run's `prompt_cache_key` (the provider file's own
+static key, if any, is still sent), its rounds are bounded by `model_replay_rounds`
+(`MAX_REPLAY_ROUNDS` when it names none), and a round is not continued when the conversation
+would be longer than `MAX_REPLAY_GROWTH` times the round's own snapshot. A client that both
+resumes sessions and replays is treated as resuming.
+
+A `RoundTurn` is one round's part of this. For a model that neither resumes sessions nor
+replays the transcript it returns the snapshot messages untouched and does nothing else.
 """
 
 from __future__ import annotations
@@ -53,6 +63,8 @@ from base_harness.planner.round_delta import (
 from base_harness.prompts import load_prompt
 from base_harness.protocols import (
     model_holds_session,
+    model_replay_rounds,
+    model_replays_transcript,
     model_resumes_sessions,
     release_model_sessions,
 )
@@ -72,6 +84,16 @@ SESSION_BUDGET_SHARE = 0.6
 # lacks any of its values (a list counts per item), the round is a snapshot: the instruction
 # is then simply absent. Added guidance is sent as an update.
 REVOCABLE = "guidance"
+# Transcript replay (a stateless client that opted in): rounds on one snapshot when the client
+# names no bound. Smaller than MAX_DELTA_ROUNDS: a local model must combine every change list.
+MAX_REPLAY_ROUNDS = 4
+# Transcript replay: a round is a snapshot again when the continued conversation would be longer
+# than this many times its own snapshot. Every replayed character is sent (and prefilled when
+# the provider did not keep it), so the conversation never costs more than twice the state.
+MAX_REPLAY_GROWTH = 2.0
+# Values of `RoundTurn.shape()["mode"]`, written to the run's event log (planner_round_shape).
+SHAPE_SNAPSHOT = "snapshot"
+SHAPE_DELTA = "delta"
 # Runs one planner keeps a conversation for. An older run starts again from a snapshot.
 MAX_RUNS = 8
 _UPDATE_PROMPT = "planner/round_update.md"
@@ -97,14 +119,27 @@ class _Run:
     current: RoundTurn | None = None
 
 
+def planner_delta_rounds(model: object) -> int:
+    """Rounds that may extend one snapshot for `model`: its replay bound, else MAX_DELTA_ROUNDS."""
+    if not model_resumes_sessions(model) and model_replays_transcript(model):
+        return model_replay_rounds(model) or MAX_REPLAY_ROUNDS
+    return MAX_DELTA_ROUNDS
+
+
 class PlannerRoundSession:
     """What the next planning round of each run may extend. Thread-safe."""
 
     def __init__(
-        self, model: object, *, enabled: bool = True, max_delta_rounds: int = MAX_DELTA_ROUNDS
+        self, model: object, *, enabled: bool = True, max_delta_rounds: int | None = None
     ) -> None:
-        self.enabled = enabled and model_resumes_sessions(model)
-        self.max_delta_rounds = max_delta_rounds
+        """`max_delta_rounds` None: MAX_DELTA_ROUNDS, or the replay client's own bound."""
+        self.resumes = model_resumes_sessions(model)
+        # A stateless client that opted in is sent the whole conversation with every request.
+        self.replays = not self.resumes and model_replays_transcript(model)
+        self.enabled = enabled and (self.resumes or self.replays)
+        self.max_delta_rounds = (
+            planner_delta_rounds(model) if max_delta_rounds is None else max_delta_rounds
+        )
         self._model = model
         self._lock = Lock()
         self._runs: dict[str, _Run] = {}  # least recently planned first
@@ -162,10 +197,22 @@ class RoundTurn:
         self._round_index = 0
         self._delta_rounds = 0
         self._accepted: _Base | None = None
+        self._shape: dict[str, object] | None = None
 
     @property
     def continued(self) -> bool:
         return self._snapshot is not None
+
+    def shape(self) -> dict[str, object] | None:
+        """What the round's first request was, for a transcript-replay client; else None.
+
+        `mode` is SHAPE_DELTA when the request extends the previous round's request and reply,
+        else SHAPE_SNAPSHOT. `prefix_chars` counts the message characters carried over from
+        the previous round unchanged (0 for a snapshot), `total_chars` those of every message
+        sent, `delta_rounds` how many rounds now extend the same snapshot. Fixed at `start`:
+        a later rebase inside the round does not change it.
+        """
+        return None if self._shape is None else dict(self._shape)
 
     def start(
         self,
@@ -194,15 +241,32 @@ class RoundTurn:
             # The run leaves the conversation (it now uses planner tools): what it kept is
             # superseded, and `close` resets the base because nothing is accepted.
             self._session._release(run)
+            self._record_shape(0)
             return snapshot
-        self.prompt_cache_key = run.cache_key
+        if self._session.resumes:
+            # The client finds the run's session by this key. A replay client keeps none, and
+            # a field the provider file did not set could be rejected by a local server.
+            self.prompt_cache_key = run.cache_key
         continued = self._continued(run, snapshot, payload, round_index, fits, recorded)
         if continued is None:
             # The run's earlier conversation is superseded: nothing resumes its sessions.
             self._session._release(run)
+            self._record_shape(0)
             return snapshot
         self.messages = continued
+        self._record_shape(self._prefix - 1)
         return continued
+
+    def _record_shape(self, carried: int) -> None:
+        """Note the first request's shape; `carried`: leading messages of the previous round."""
+        if not self._session.replays:
+            return
+        self._shape = {
+            "mode": SHAPE_DELTA if self.continued else SHAPE_SNAPSHOT,
+            "delta_rounds": self._delta_rounds,
+            "prefix_chars": _chars(self.messages[:carried]),
+            "total_chars": _chars(self.messages),
+        }
 
     def _continued(
         self,
@@ -239,6 +303,8 @@ class RoundTurn:
             }
         }
         continued = [*base.transcript, Message("user", _json(update))]
+        if self._session.replays and _chars(continued) > MAX_REPLAY_GROWTH * _chars(snapshot):
+            return None  # every replayed character is sent again: bounded growth
         if not fits(continued, SESSION_BUDGET_SHARE):
             return None
         self._snapshot, self._prefix = tuple(snapshot), len(continued)
@@ -285,6 +351,10 @@ class RoundTurn:
 
 def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _chars(messages: Sequence[Message]) -> int:
+    return sum(len(message.content) for message in messages)
 
 
 def _state_changes(base: _Base, state: str) -> list[Change] | None:

@@ -813,3 +813,41 @@ def test_multi_turn_message_items_include_explicit_type_message() -> None:
         {"type": "message", "role": "assistant", "content": '{"invalid": true}'},
         {"type": "message", "role": "user", "content": "fix your json"},
     ]
+
+
+def test_replay_capability_follows_the_provider_flag_and_is_forwarded(tmp_path) -> None:
+    from base_harness.protocols import model_replay_rounds, model_replays_transcript
+
+    cases = (
+        (ModelConfig(), False, None),
+        (ModelConfig(cross_round_delta_rounds=6), False, None),
+        (ModelConfig(cross_round_delta=True), True, 4),
+        (ModelConfig(cross_round_delta=True, cross_round_delta_rounds=2), True, 2),
+    )
+    for config, replays, rounds in cases:
+        client = OpenAICompatClient(config, capture_transport=True)
+        try:
+            assert (client.replays_transcript, client.replay_rounds) == (replays, rounds)
+            audited = ExchangeCapture.bind(client, ExchangeCapture(tmp_path))
+            assert isinstance(audited, _AuditedModel)
+            for model in (client, audited):
+                assert model_replays_transcript(model) is replays
+                assert model_replay_rounds(model) == rounds
+        finally:
+            client._client.close()
+    unsupported = _AuditedModel(object(), ExchangeCapture(tmp_path))
+    assert not model_replays_transcript(unsupported) and model_replay_rounds(unsupported) is None
+    for value in (True, 0, "4", 4.0):
+        assert model_replay_rounds(SimpleNamespace(replay_rounds=value)) is None
+    assert not model_replays_transcript(SimpleNamespace(replays_transcript="yes"))
+
+
+def test_the_replay_flag_does_not_change_a_request_body() -> None:
+    messages = [Message("system", "규칙"), Message("user", "hi"),
+                Message("assistant", "ok"), Message("user", "update")]
+    bodies = []
+    for config in (ModelConfig(model="m"), ModelConfig(model="m", cross_round_delta=True)):
+        client, create = _cache_client(config)
+        client.complete(messages, [TOOL])
+        bodies.append(json.dumps(create.call_args.kwargs, ensure_ascii=False))
+    assert bodies[0] == bodies[1] and "prompt_cache_key" not in bodies[0]

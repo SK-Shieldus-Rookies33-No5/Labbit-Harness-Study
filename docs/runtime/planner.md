@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-11 14:40 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:02 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -603,6 +603,15 @@ as before, with no `prompt_cache_key`.
   state, and with the limits above 5 of 45 rounds send a snapshot. Counted in request bytes,
   87% of the planner input would be read from the session instead of 7% (the run reported
   8.9% in tokens), and the bytes written fresh fall from 15.9 MB to 3.4 MB.
+- **Stateless Responses clients (Iter42, opt-in).** A provider file with `cross_round_delta:
+  true` (`api_format` `openai_responses` only; default off in every checked-in file) makes
+  `OpenAICompatClient` declare `replays_transcript`. The same conversation is then sent whole
+  with every request, so the provider's prefix cache can reuse the previous request and reply.
+  Differences from the CLI path: no per-run `prompt_cache_key` (the file's static key, if any,
+  is kept); at most `cross_round_delta_rounds` (default 4) rounds per snapshot; a snapshot
+  again when the conversation would exceed 2× the round's snapshot (`MAX_REPLAY_GROWTH`); and
+  one `guard` event `kind=planner_round_shape` (`mode` `snapshot`|`delta`, `delta_rounds`,
+  `prefix_chars`, `total_chars`) per round. See `docs/engineering/iter42-planner-replay.md`.
 - **Not verified.** The synthetic CLI and scripted models only
   (`tests/test_planner_round_session.py`, `tests/test_planner_round_delta.py`). The cache hit
   rate a real provider reports, and how well a real model plans from update turns, have not

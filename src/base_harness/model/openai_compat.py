@@ -250,6 +250,17 @@ class OpenAICompatClient:
     def supports_tool_choice_none(self) -> bool:
         return self._config.supports_tool_choice_none
 
+    @property
+    def replays_transcript(self) -> bool:
+        """Opted in to the planner's cross-round transcript replay (`cross_round_delta`)."""
+        return self._config.cross_round_delta
+
+    @property
+    def replay_rounds(self) -> int | None:
+        """Rounds one snapshot may be extended by, when transcript replay is on."""
+        config = self._config
+        return config.cross_round_delta_rounds if config.cross_round_delta else None
+
     def estimate_payload_bytes(
         self,
         messages: Sequence[Message],

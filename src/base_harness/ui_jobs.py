@@ -733,6 +733,11 @@ def _provider_models(
     return {"models": sorted(models)}
 
 
+# Planner transcript replay (ModelConfig.cross_round_delta): set by editing the provider file
+# only; the editor form neither shows nor sends it, and an unrelated edit keeps it.
+_FILE_ONLY_REPLAY = ("cross_round_delta", "cross_round_delta_rounds")
+
+
 def save_provider(
     providers_dir: Path,
     provider_id: str,
@@ -829,8 +834,9 @@ def save_provider(
                 "invalid_provider_config",
                 "existing provider could not be read",
             ) from exc
-        # Auth mode and access programs can only come from the existing provider file.
-        for key in (*omitted_preserved_keys, "auth_mode", "access_programs"):
+        # Auth mode, access programs and the planner replay opt-in can only come from the
+        # existing provider file.
+        for key in (*omitted_preserved_keys, "auth_mode", "access_programs", *_FILE_ONLY_REPLAY):
             if key in existing:
                 doc[key] = existing[key]
     for key in preserved_keys:
@@ -843,6 +849,10 @@ def save_provider(
         for key in anthropic_only_keys:
             if key in omitted_preserved_keys:
                 doc.pop(key, None)
+    if doc.get("api_format", "openai_responses") != "openai_responses":
+        # The planner replay opt-in is valid only for the Responses client (config.py).
+        for key in _FILE_ONLY_REPLAY:
+            doc.pop(key, None)
 
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(root))
     tmp_path = Path(tmp_name)

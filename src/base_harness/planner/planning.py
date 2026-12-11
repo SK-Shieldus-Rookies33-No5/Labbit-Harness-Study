@@ -117,7 +117,7 @@ from .iterative import (
     wait_before_in_round_retry,
 )
 from .restricted import RestrictedCatalog
-from .round_session import PlannerRoundSession, RoundTurn
+from .round_session import PlannerRoundSession, RoundTurn, planner_delta_rounds
 
 # One decision and at most three corrective retries per round, each after an in-round backoff
 # (iterative.in_round_retry_delay).
@@ -558,8 +558,13 @@ class Planner:
         cross_round_session: bool = True,
     ) -> None:
         self._model = model
-        # Cross-round conversation for a model that resumes sessions; inert for every other.
-        self._round_session = PlannerRoundSession(model, enabled=cross_round_session)
+        # Cross-round conversation for a model that resumes sessions or that opted in to being
+        # sent it whole (transcript replay, bounded by the client's own round count); inert for
+        # every other.
+        self._round_session = PlannerRoundSession(
+            model, enabled=cross_round_session,
+            max_delta_rounds=planner_delta_rounds(model),
+        )
         # Intent-lineage seams (RFC v6 sections 9.2-9.3), used only when the spec's
         # context_mode is intent_lineage. None resolves slice B's production functions lazily.
         self._payload_builder = payload_builder
@@ -1073,6 +1078,13 @@ class Planner:
                 estimate_client_input_tokens(self._model, candidate, []) <= input_budget * share
             ),
         )
+        # A transcript-replay client's first request of the round: what share of it repeats the
+        # previous request, so expected and observed prefix-cache reuse compare from the run.
+        if event_sink is not None and (shape := turn.shape()) is not None:
+            event_sink.emit(
+                EventType.GUARD, kind="planner_round_shape", scope="planner",
+                round_index=round_index, **shape,
+            )
 
         def reproject_initial_user() -> PayloadCompactionResult:
             tool_names = normalized_spec.constraints.planner_tools

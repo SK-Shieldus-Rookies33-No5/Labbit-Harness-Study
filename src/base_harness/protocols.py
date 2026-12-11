@@ -133,6 +133,26 @@ def model_resumes_sessions(model: Any) -> bool:
     return getattr(model, "resumes_sessions", None) is True
 
 
+def model_replays_transcript(model: Any) -> bool:
+    """Whether a stateless `model` opts in to being sent the planner's whole conversation.
+
+    Such a client keeps no session: every request carries the full message list, and only a
+    provider-side prefix cache can reuse what an earlier request sent. A client declares it
+    with `replays_transcript = True` (`ModelConfig.cross_round_delta` for the OpenAI
+    Responses client). A wrapper forwards the wrapped client's answer.
+    """
+    return getattr(model, "replays_transcript", None) is True
+
+
+def model_replay_rounds(model: Any) -> int | None:
+    """How many rounds a transcript-replaying `model` lets extend one snapshot, if it says.
+
+    None when the client names no bound or the value is not a positive integer.
+    """
+    rounds = getattr(model, "replay_rounds", None)
+    return rounds if type(rounds) is int and rounds >= 1 else None
+
+
 def model_holds_session(model: Any, prompt_cache_key: str) -> bool:
     """Whether a session-resuming `model` still keeps a session for `prompt_cache_key`.
 

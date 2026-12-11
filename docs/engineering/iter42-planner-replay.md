@@ -1,5 +1,6 @@
 # Iter42 synthetic cache probe verification
 작성 일시: 2026-12-11 23:46 KST (UTC+09:00)
+수정 일시: 2026-12-12 00:02 KST (UTC+09:00)
 
 The probe CLI implements RFC §3.6 item 9. Select `--variants V5,V6` to include the new measurements. V5 sends a pair of requests with a shared prefix and inserts four independently salted requests between them by default. `--churn-requests` sets the count and `--churn-chars` sets the user filler length (default 24,000). V6 appends a synthetic assistant reply and user update to the original request. The CLI reports the two measured requests’ raw cached-token counts and the verdict for each pair.
 
@@ -11,3 +12,65 @@ Base commit `f11462a`, Python 3.12.14, locked uv environment.
 - `uv run --locked pytest tests/test_planner_round_session.py tests/test_model_responses.py tests/test_probe_prompt_cache.py tests/test_config.py` returned **457 passed in 2.78s**. Mock HTTP requests verified the wire order, distinct churn salts, filler lengths and measured counters. Dry-run built seven payloads for a three-request churn test. A credential matching a churn salt stopped the probe before its first HTTP request.
 - `uv run --locked ruff check script/probe_prompt_cache.py tests/test_probe_prompt_cache.py` returned **All checks passed!**
 - The requested five-file pytest invocation exited 4 before collection because `tests/test_planner_replay_session.py` is absent. Runtime replay, round-shape events and their acceptance tests remain outstanding. Actual provider cache retention is unmeasured.
+
+## Step 1: transcript replay for stateless Responses clients
+
+Base commit `82c372f`. RFC §3.4 Step 1, §3.5 and §3.6 items 1–8 and 10.
+
+### What changed, and who reads it
+
+- **Operator → provider file.** `cross_round_delta: true` (default `false`) and optionally `cross_round_delta_rounds` (integer 1–8, default 4) are added to a provider-1 file. `config.parse_model_config` accepts them only with `api_format: "openai_responses"`. The `claude_cli` parser rejects them as unknown fields. `ModelConfig.__post_init__` checks the same rules, so a config built in code cannot bypass them. No checked-in file under `providers/` sets either key, and a test enforces this.
+- **UI provider editor (`ui_jobs.save_provider`).** The form cannot set either key. An unrelated edit keeps the values stored in the file, as it does for `auth_mode` and `access_programs`. Switching `api_format` away from `openai_responses` drops both keys. Without this, the first UI edit of an opted-in file would have silently removed the opt-in. `tests/test_ui_provider_config.py::test_every_optional_provider_field_has_a_fixture_value` caught the gap.
+- **Client → planner.** `OpenAICompatClient.replays_transcript` returns the flag. `replay_rounds` returns the bound, or `None` when the flag is off. The exchange-capture wrapper `_AuditedModel` forwards both. Without the wrapper forwarding, the capability would disappear whenever capture is on, which is the default. `protocols.model_replays_transcript` and `protocols.model_replay_rounds` are the only readers. `model_resumes_sessions` is unchanged.
+- **Planner (`planner/round_session.py`).** `PlannerRoundSession` is enabled for a client that resumes sessions or replays the transcript. A client that declares both is treated as resuming. For a replay client:
+  - No per-run `prompt_cache_key` is sent. The provider file's own static key, if any, is still sent by `ResponsesAdapter`.
+  - The round bound is `model_replay_rounds`, or `MAX_REPLAY_ROUNDS = 4` when the client gives none (`planner_delta_rounds`, passed by `Planner.__init__`).
+  - A round is not continued when the continued message characters exceed `MAX_REPLAY_GROWTH = 2.0` times its own snapshot's characters. The check is a strict `>`, and it runs before the budget check.
+
+  Every other reset rule (RFC §3.5) is the existing client-independent code. The session-resuming (`claude_cli`) path takes none of the new branches.
+- **Run event log.** For a replay client only, `Planner._decide` emits one event per round, at the round's first request: `guard` with `kind="planner_round_shape"`, `scope="planner"`, `round_index`, `mode`, `delta_rounds`, `prefix_chars` and `total_chars`.
+  - `mode` is `"snapshot"` or `"delta"`. These strings are a log contract (`round_session.SHAPE_SNAPSHOT` / `SHAPE_DELTA`).
+  - `prefix_chars` counts the message-content characters carried over unchanged from the previous request and its reply. It is 0 for a snapshot. `total_chars` counts all message content sent.
+  - Both are content characters, not wire bytes or tokens. Compare them with the provider's `cached_tokens` in `private/model_exchanges.sqlite3` to tell expected from observed reuse.
+  - `types.py` is unchanged. Resuming and plain clients emit no such event, so their event streams are unchanged.
+
+### Verification (2026-12-12, Python 3.12.14, locked uv environment, Linux)
+
+- `uv run --locked pytest tests/test_planner_replay_session.py tests/test_planner_round_session.py tests/test_model_responses.py tests/test_probe_prompt_cache.py tests/test_config.py` → **502 passed in 2.95s** (457 before this step, plus 45 new).
+- `uv run --locked pytest tests/test_ui_provider_config.py` → all passed, including the new preservation test.
+- `uv run --locked ruff check` on every touched Python file except `ui_jobs.py` → **All checks passed!** `ui_jobs.py` has 48 E501 findings both before and after this change, none of them in changed lines.
+- **Mutation check.** Six deliberate breaks were each caught by at least one new test, and each was reverted:
+  - growth bound removed
+  - per-run key sent to replay clients
+  - wrapper forwarding dropped
+  - "both" not treated as resuming
+  - off-by-one in `prefix_chars`
+  - replay bound ignored
+- **Regression sweep.** Each `tests/test_*.py` ran in its own process (`xargs -P 12`) at HEAD with the change and in a detached worktree at `82c372f`, and the FAILED/ERROR sets were diffed. HEAD had 72 failures and the base had 73. No failure is new. The one extra base failure, `test_proxy.py::test_read_proxy_rejects_wrong_auth_and_duplicate_call_before_upstream[None]`, passed 3 of 3 reruns, so it is flaky.
+- **RFC §3.6 mapping.** All tests are in `tests/test_planner_replay_session.py` unless noted.
+
+  | Item | Tests |
+  |---|---|
+  | 1 | The body is compared byte for byte with `ResponsesAdapter.payload` of the host-built `[system, user(state)]`. This is derived from the recorded snapshot, not from a stored fixture file. |
+  | 2 | Wire-level check through the real `OpenAICompatClient` on a mocked SDK. |
+  | 3 | One parametrized break/keep pair per §3.5 row, plus the ending, abandoned, planner-tools and failed-round tests. |
+  | 4 | The cache-key tests. |
+  | 5 | The wrapper tests, plus `test_model_responses.py`. |
+  | 6 | The CLI and "both" tests, plus `test_planner_round_session.py`. |
+  | 7 | An exact boundary test at 2.0×. |
+  | 8 | `test_config.py`, plus the provider-file guard. |
+  | 10 | A synthetic seven-round sequence, in which at least 5 rounds continue, each with a stable-prefix share ≥ 0.75. |
+
+### Not verified
+
+- No provider was contacted. Retention across the worker phase (RFC §3.2, Step 0 `V5`) is unmeasured, so the replay flag must stay off until `script/probe_prompt_cache.py --variants V_POS,V0,V5,V6` has been run against the target server. Record the command, endpoint origin and date.
+- How well a local model plans from change lists has not been measured, including invalid-decision rate, `retry_of` rejections and repeated intents. This needs an A/B run before any provider file is switched on.
+- The 2.0× growth bound and the default of 4 rounds come from the RFC. They are not tuned on a real run.
+- **Independent review.** This step has not been reviewed. Per AGENTS.md, it is not marked reviewed until a separate implementation review happens.
+
+### Follow-ups found while implementing
+
+- **The update prompt bounds small states.** Every update carries `how_to_read` (`prompts/planner/round_update.md`, 1,342 bytes). With the 2.0× growth bound, a state under a few KB therefore never continues. Real planner states are 58–160 KB (RFC §3.2), so this is harmless there. It does mean the update text is paid once per continued round, not once per conversation.
+- **Rounds that send planner tools.** These are always snapshots, as for the CLI.
+- **The UI cannot show the opt-in.** `ui_jobs._provider_summary` does not report `cross_round_delta`, so the provider editor cannot show that a file opted in. Add it to the summary, read-only, when the flag is first used.
+- **The worker wrapper is out of scope.** `app._CancellableModelClient` wraps worker clients only and does not forward `resumes_sessions` or `replays_transcript`. That is correct today, because only the planner uses them. A future planner wrapper must forward both, the way `_AuditedModel` does.
