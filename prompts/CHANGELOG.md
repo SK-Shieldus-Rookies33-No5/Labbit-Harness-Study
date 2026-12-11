@@ -1,11 +1,20 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-11 12:37 KST (UTC+09:00)
+수정 일시: 2026-12-11 12:56 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-11 (Iter37, ENH-01 재검토 반영) 반복 판정을 작업 지시 전체로 좁힘
+
+근거: Orca 작업 `task_f9f4063ea0c0`, 독립 검토(Mythos 5.2 F1·F2, Astra 6.2 재검토, `8ff9fba`). 바로 아래 항목의 규칙은 같은 대상·`profile_id`의 독립 작업(다른 매개변수, 다른 검사)까지 거부했다. 호스트는 이제 작업 지시 전체(대상, `profile_id`, intent·task·instructions 문장, 선택자)가 같은 `retry_of` 없는 intent만 거부하므로, 안내 문장에서 "다른 대상이나 `profile_id`로 배정하라"는 조건을 빼고 거부 조건을 그에 맞게 고쳤다. 레거시 `prompts/planner/*.md` 바이트는 그대로다. 스크립트 모델로만 확인했다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/intent_lineage_guidance.md` `lineage_unresolved` 항목 | "선행 조건 intent는 출처와 다른 대상이나 `profile_id`로" 조건 삭제. 거부 조건을 "출처의 작업 지시(대상, `profile_id`, 문장)를 되풀이하는 `retry_of` 없는 intent는 `retry_unlinked`, 재시도가 소진된 뒤에는 `retry_work_closed`"로 수정 | 같은 대상·프로필의 독립 작업은 더 이상 거부되지 않는다 |
+| 플래너 결정 거부 문장(코드) | 새 코드 `retry_work_closed`("재시도됐거나 재시도가 소진된 요청의 작업 지시를 되풀이한다, REVIEW를 최종으로 둔다") 추가. `retry_unlinked` 조치 문장을 작업 지시 기준으로 수정 | 소진된 작업의 반복을 상한 초과(`retry_cap_exhausted`)와 구별해 알린다 |
 
 ## 2026-12-11 (Iter37, ENH-01 검토 반영) 연결 없는 반복 거부
 

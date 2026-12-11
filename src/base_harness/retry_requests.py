@@ -33,6 +33,7 @@ from urllib.parse import urlsplit, urlunsplit
 from base_harness.intent_context import INTENT_ID, LineageRoundInput, Visibility
 from base_harness.types import (
     Finding,
+    IncompleteWork,
     IntentExecutionSummary,
     IntentTask,
     PlannerDecision,
@@ -67,9 +68,12 @@ class RetryRejection(StrEnum):
     DUPLICATE = "retry_duplicate"                # a second intent of the batch names the source
     TARGET_CHANGED = "retry_target_changed"      # a retry keeps the target of its source
     UNCHANGED = "retry_unchanged"                # the precondition the reason names is the same
-    # No retry_of, but the same host work identity (target, profile) as an open request: a
-    # repeat must be linked so the caps count it (Astra 6.2 BLOCK 1).
+    # No retry_of, but the same work order (work_identity) as an attempt on a key with an open
+    # request: a repeat must be linked so the caps count it (Astra 6.2 BLOCK 1).
     UNLINKED = "retry_unlinked"
+    # No retry_of, the same work order as an attempt on a key whose requests were retried
+    # without a new request or ran out of retries: the REVIEW is final (re-review edge 3).
+    WORK_CLOSED = "retry_work_closed"
 
 
 RETRY_REASONS: tuple[str, ...] = tuple(item.value for item in RetryReason)
@@ -114,9 +118,13 @@ RETRY_REJECTION_HINTS: Mapping[RetryRejection, str] = MappingProxyType({
         " after the round's budget fit"
     ),
     RetryRejection.UNLINKED: (
-        "an intent with the target and profile_id of a listed retry request repeats that"
-        " work: set retry_of to its source_intent_id, or give preparatory work another"
-        " target or profile_id"
+        "this intent repeats the work order (target, profile_id, intent, task, instructions"
+        " and selectors) of a listed retry request's attempt: set retry_of to its"
+        " source_intent_id"
+    ),
+    RetryRejection.WORK_CLOSED: (
+        "this intent repeats the work order of an attempt whose retry request was already"
+        " retried or ran out of retries; keep its REVIEW as final"
     ),
 })
 
@@ -207,14 +215,18 @@ PRIVATE_RETRY_FIELDS: tuple[str, ...] = ("retry_requested", "retry_reason", "ret
 # --------------------------------------------------------------------------- ledger
 
 
-WorkIdentity = tuple[str, str]
+# Host work identity of an intent: see `work_identity`.
+WorkIdentity = tuple[Any, ...]
 # Intent ID -> finding index -> assessed verdict, from the host's assessed outcome facts.
 AssessedVerdicts = Mapping[str, Mapping[int, str]]
+# The IncompleteWork reason of a dispatched worker that raised (engine/runtime.py).
+WORKER_ERROR = "worker_error"
 
 
 def _normal_target(target: object) -> str:
     """A target as the host compares work: scheme and host lower-cased, no fragment and no
-    trailing slash, so a reworded URL is still the same work."""
+    trailing slash, so a reworded URL is still the same work. Every target comparison of this
+    module (the cap key, the retry target check, the work identity) uses it."""
     text = target.strip() if isinstance(target, str) else ""
     parts = urlsplit(text)
     if not (parts.scheme and parts.netloc):
@@ -224,12 +236,30 @@ def _normal_target(target: object) -> str:
     ))
 
 
+def _normal_text(text: object) -> str:
+    return " ".join(text.split()).casefold() if isinstance(text, str) else ""
+
+
 def work_identity(task: IntentTask) -> WorkIdentity:
-    """The host-owned identity of the work an intent attempts: its normalized target and its
-    profile. Model-chosen intent IDs and free text never enter it, so omitting `retry_of`
-    cannot make a repeat look like new work (Astra 6.2 BLOCK 1)."""
-    profile = task.profile_id.strip() if isinstance(task.profile_id, str) else ""
-    return (_normal_target(task.target), profile)
+    """The host-owned identity of the work order an intent hands its worker: the normalized
+    target, the profile, the work text (intent, task, instructions, whitespace and case
+    folded) and the host selectors (inputs, XSS / BOLA candidate, XSS chain).
+
+    It is deliberately the whole order, not (target, profile): an intent carries no check
+    field and names a parameter only in its text, so anything coarser would refuse
+    independent work on the same URL (another parameter, another check; Mythos F1). Two
+    intents with one identity tell their workers the same thing, so one is a repeat of the
+    other. A reworded repeat is not caught here: it runs, and the ledger charges it by the
+    (target, check) key its findings report on (`build_retry_ledger`). IDs, budgets and
+    links (`depends_on`, `prior_intent_refs`, `discovery_ids`, `retry_of`) are not part of
+    it: changing those is how a linked retry differs from its source."""
+    return (
+        _normal_target(task.target),
+        task.profile_id.strip() if isinstance(task.profile_id, str) else "",
+        _normal_text(task.intent), _normal_text(task.task), _normal_text(task.instructions),
+        tuple(sorted(item for item in task.inputs if isinstance(item, str))),
+        task.candidate_id, task.bola_candidate_id, task.xss_chain,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,10 +293,13 @@ class RetryLedger:
     executed: frozenset[str]
     max_per_reason: int
     max_per_target: int
-    # Host work identity -> the logical keys its attempts (sources and retries) counted against.
+    # Work identity of every attempt on a key (a requesting source, a retry, a charged repeat)
+    # -> the keys it counted against.
     work_keys: Mapping[WorkIdentity, frozenset[tuple[str, str]]] = field(
         default_factory=lambda: MappingProxyType({}),
     )
+    # Keys whose latest event is a decided (assessed) outcome after their latest request.
+    settled_keys: frozenset[tuple[str, str]] = frozenset()
 
     def active(self) -> tuple[RetryEntry, ...]:
         return tuple(item for item in self.entries if item.state is RetryState.ACTIVE)
@@ -276,24 +309,36 @@ class RetryLedger:
             (item for item in self.entries if item.request.source_intent_id == intent_id), None
         )
 
-    def repeat_rejection(self, task: IntentTask) -> RetryRejection | None:
-        """Why an intent without `retry_of` is refused: its work identity is that of an attempt
-        whose key still has an open request (UNLINKED: it must be linked) or only spent ones
-        (CAP_EXHAUSTED). None for new work or work whose requests were all settled."""
-        keys = self.work_keys.get(work_identity(task))
+    def repeat_rejection(
+        self, task: IntentTask, withheld: Set[str] = frozenset(),
+    ) -> RetryRejection | None:
+        """Why an intent without `retry_of` is refused: it hands its worker the very work order
+        of an attempt on a key that is not settled. UNLINKED while the key has an open request
+        (answer it with `retry_of`); WORK_CLOSED once the key's requests were retried without
+        a new request or ran out of retries (Astra 6.2 re-review, edge case 3).
+
+        Only requests the round discloses count (Mythos F2): a request in `withheld` fences
+        nothing, so the planner is never refused for a request it cannot see or name."""
+        keys = {
+            key for key in self.work_keys.get(work_identity(task), frozenset())
+            if key not in self.settled_keys
+        }
         if not keys:
             return None
-        states = {item.state for item in self.entries if item.request.key in keys}
+        states = {
+            item.state for item in self.entries
+            if item.request.key in keys and item.request.source_intent_id not in withheld
+        }
         if RetryState.ACTIVE in states:
             return RetryRejection.UNLINKED
-        if RetryState.CAP_EXHAUSTED in states:
-            return RetryRejection.CAP_EXHAUSTED
+        if states & {RetryState.RETRIED, RetryState.CAP_EXHAUSTED}:
+            return RetryRejection.WORK_CLOSED
         return None
 
 
 def _key(target: object, check: object) -> tuple[str, str]:
     return (
-        target.strip() if isinstance(target, str) else "",
+        _normal_target(target),
         check.strip().lower() if isinstance(check, str) else "",
     )
 
@@ -315,8 +360,9 @@ def assessed_verdicts(round_input: LineageRoundInput | None) -> AssessedVerdicts
     """The host-assessed verdict of every finding the round's snapshot holds an outcome fact
     for, or None for a run without an assurance policy (raw worker verdicts then apply).
 
-    A finding with no fact (omitted, or on a tombstone) is not a decided outcome: a worker's
-    PASS or FAIL the host did not admit never settles a retry request (BLOCK 6)."""
+    A finding with no fact (omitted, on a tombstone, or of an intent the snapshot has no record
+    of) is not a decided outcome: a worker's PASS or FAIL the host did not admit never settles
+    a retry request (BLOCK 6, Mythos F3)."""
     if round_input is None or not round_input.assurance_policy_present:
         return None
     return MappingProxyType({
@@ -331,8 +377,8 @@ def assessed_verdicts(round_input: LineageRoundInput | None) -> AssessedVerdicts
 def _decided(
     assessed: AssessedVerdicts | None, intent_id: str, index: int, finding: Finding,
 ) -> bool:
-    if assessed is not None and intent_id in assessed:
-        verdict = assessed[intent_id].get(index, Verdict.REVIEW.value)
+    if assessed is not None:
+        verdict = assessed.get(intent_id, {}).get(index, Verdict.REVIEW.value)
     else:
         verdict = Verdict(finding.verdict).value
     return verdict in (Verdict.PASS.value, Verdict.FAIL.value)
@@ -341,18 +387,26 @@ def _decided(
 def build_retry_ledger(
     decisions: Iterable[PlannerDecision], summaries: Iterable[IntentExecutionSummary], *,
     max_per_reason: int, max_per_target: int, assessed: AssessedVerdicts | None = None,
+    incomplete: Iterable[IncompleteWork] = (),
 ) -> RetryLedger:
     """The run's retry requests and what became of each.
 
-    Every retry that ran is charged to both caps of its source's key, whatever else settled the
-    source meanwhile (a same-round sibling may resolve it first; BLOCK 2); a skipped retry
-    spends nothing and its request stays open. An executed intent without `retry_of` whose
-    work identity is that of an attempt with an open request from an earlier round is charged
-    as a retry of that request too (BLOCK 1). A retry inherits the logical key of its source,
-    so a chain keeps counting against one key even when a worker words the target differently.
-    An intent records at most one request: the first finding with valid metadata. A decided
-    (assessed, when `assessed` is given) outcome for the same key settles every request that
-    was not retried, including one recorded earlier in the same summary (BLOCK 6).
+    Charging (every dispatch, never a schedule):
+    - a retry that ran is charged to both caps of its source's key, whatever else settled the
+      source meanwhile (a same-round sibling may resolve it first; BLOCK 2);
+    - a retry whose worker raised (an `incomplete` entry with reason `worker_error`) is
+      charged the same way, but leaves its request open: it produced no answer (edge case 4);
+    - an executed intent without `retry_of`, scheduled after a request, whose findings report
+      on that request's (target, check) key without deciding it is charged as a repeat of it
+      (Mythos F1: the key, not the target and profile, identifies the work; the request stays
+      open). One that decides the key settles the request instead and is not charged;
+    - a retry that was scheduled but never dispatched spends nothing.
+
+    A retry inherits the logical key of its source, so a chain keeps counting against one key
+    even when a worker words the target differently. An intent records at most one request: the
+    first finding with valid metadata. A decided (assessed, when `assessed` is given) outcome
+    for the same key settles every request that was not retried, including one recorded earlier
+    in the same summary (BLOCK 6).
     """
     tasks: dict[str, IntentTask] = {}
     round_of: dict[str, int] = {}
@@ -367,43 +421,53 @@ def build_retry_ledger(
     per_reason: dict[tuple[tuple[str, str], str], int] = {}
     per_target: dict[tuple[str, str], int] = {}
     work_keys: dict[WorkIdentity, set[tuple[str, str]]] = {}
+    last_request: dict[tuple[str, str], int] = {}
+    last_decided: dict[tuple[str, str], int] = {}
     executed: list[str] = []
 
-    def implicit_source(task: IntentTask, intent_id: str) -> str | None:
-        keys = work_keys.get(work_identity(task), set())
-        scheduled = round_of.get(intent_id, 0)
-        return next((
-            other for other, request in reversed(requests.items())
-            if request.key in keys and request.round_index < scheduled
-            and other not in retried_by and other not in resolved
-        ), None)
+    def charge(request: RetryRequest, task: IntentTask) -> None:
+        slot = (request.key, request.reason)
+        per_reason[slot] = per_reason.get(slot, 0) + 1
+        per_target[request.key] = per_target.get(request.key, 0) + 1
+        work_keys.setdefault(work_identity(task), set()).add(request.key)
 
-    for summary in summaries:
+    def matches(request: RetryRequest, key: tuple[str, str]) -> bool:
+        return key in (request.key, _key(request.target, request.check))
+
+    for seq, summary in enumerate(summaries):
         intent_id = summary.intent_id
         executed.append(intent_id)
         task = tasks.get(intent_id)
-        link: str | None = None
-        if task is not None:
+        keys = [
+            _key(finding.target or summary.target, finding.check) for finding in summary.findings
+        ]
+        decided_keys = {
+            keys[index] for index, finding in enumerate(summary.findings)
+            if Verdict(finding.verdict) is not Verdict.REVIEW
+            and _decided(assessed, intent_id, index, finding)
+        }
+        if task is not None and task.retry_of is not None:
             source = task.retry_of
-            if source is None:
-                link = implicit_source(task, intent_id)
-            elif source != intent_id and source in requests:
-                link = source
-        if link is not None and task is not None:
-            answered = requests[link]
-            retried_by.setdefault(link, intent_id)
-            chain_key[intent_id] = answered.key
-            slot = (answered.key, answered.reason)
-            per_reason[slot] = per_reason.get(slot, 0) + 1
-            per_target[answered.key] = per_target.get(answered.key, 0) + 1
-            work_keys.setdefault(work_identity(task), set()).add(answered.key)
+            if source != intent_id and source in requests:
+                answered = requests[source]
+                retried_by.setdefault(source, intent_id)
+                chain_key[intent_id] = answered.key
+                charge(answered, task)
+        elif task is not None:
+            scheduled = round_of.get(intent_id, 0)
+            repeated = next((
+                request for request in reversed(requests.values())
+                if request.round_index < scheduled and request.source_intent_id != intent_id
+                and any(matches(request, key) for key in keys if key not in decided_keys)
+                and not any(matches(request, key) for key in decided_keys)
+            ), None)
+            if repeated is not None:
+                chain_key[intent_id] = repeated.key
+                charge(repeated, task)
         own: RetryRequest | None = None
-        decided_keys: set[tuple[str, str]] = set()
         for index, finding in enumerate(summary.findings):
-            own_key = _key(finding.target or summary.target, finding.check)
+            own_key = keys[index]
             if Verdict(finding.verdict) is not Verdict.REVIEW:
-                if _decided(assessed, intent_id, index, finding):
-                    decided_keys.add(own_key)
                 continue
             parsed = _own_request(finding)
             if parsed is None or own is not None or intent_id in requests:
@@ -415,16 +479,24 @@ def build_retry_ledger(
             )
         if own is not None and INTENT_ID.match(intent_id):
             requests[intent_id] = own
+            last_request[own.key] = seq
             if task is not None:
                 work_keys.setdefault(work_identity(task), set()).add(own.key)
         if decided_keys:
             # After the summary's own request is known, so a later result in the same summary
             # settles it as well as every earlier open request of the key.
-            resolved.update(
-                other for other, request in requests.items()
-                if other not in retried_by
-                and decided_keys & {request.key, _key(request.target, request.check)}
-            )
+            for other, request in requests.items():
+                if any(matches(request, key) for key in decided_keys):
+                    last_decided[request.key] = seq
+                    if other not in retried_by:
+                        resolved.add(other)
+    for work in incomplete:
+        task = tasks.get(work.intent_id)
+        if work.reason != WORKER_ERROR or task is None or task.retry_of is None:
+            continue
+        source = requests.get(task.retry_of)
+        if source is not None and source.round_index < work.round_index:
+            charge(source, task)
     entries: list[RetryEntry] = []
     for intent_id, request in requests.items():
         reason_left = max(0, max_per_reason - per_reason.get((request.key, request.reason), 0))
@@ -447,23 +519,39 @@ def build_retry_ledger(
         work_keys=MappingProxyType({
             identity: frozenset(keys) for identity, keys in work_keys.items()
         }),
+        settled_keys=frozenset(
+            key for key, seq in last_decided.items() if seq >= last_request.get(key, -1)
+        ),
     )
 
 
+def _row_check(request: RetryRequest, excluded: Callable[[str], bool] | None = None) -> str:
+    """The check token a planner row shows: the key's check when it is a closed token and no
+    identifier the round excludes; `other` otherwise (Astra edge case 6)."""
+    check = request.key[1]
+    if not _CHECK.match(check):
+        return OTHER_CHECK
+    if excluded is not None and (
+        excluded(check) or (isinstance(request.check, str) and excluded(request.check))
+    ):
+        return OTHER_CHECK
+    return check
+
+
+def _row(item: RetryEntry, excluded: Callable[[str], bool] | None = None) -> dict[str, Any]:
+    return {
+        "source_intent_id": item.request.source_intent_id,
+        "check": _row_check(item.request, excluded),
+        "retry_reason": item.request.reason,
+        "retry_hint": dict(item.request.hint),
+        "retries_left": {"reason": item.reason_left, "target": item.target_left},
+    }
+
+
 def retry_request_rows(ledger: RetryLedger) -> list[dict[str, Any]]:
-    """The active requests as planner-facing rows: identifiers, fixed tokens and integers only."""
-    return [
-        {
-            "source_intent_id": item.request.source_intent_id,
-            "check": (
-                item.request.key[1] if _CHECK.match(item.request.key[1]) else OTHER_CHECK
-            ),
-            "retry_reason": item.request.reason,
-            "retry_hint": dict(item.request.hint),
-            "retries_left": {"reason": item.reason_left, "target": item.target_left},
-        }
-        for item in ledger.active()
-    ]
+    """The active requests as rows: identifiers, fixed tokens and integers only. Planner input
+    goes through `retry_projection`, which also applies the round's exclusions."""
+    return [_row(item) for item in ledger.active()]
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,12 +560,18 @@ class RetryProjection:
 
     `rows` is the `lineage_unresolved.retry_requests` list, `total` counts every active
     request. `withheld` names every request source (whatever its state) the round's
-    disclosure rules hide: a `retry_of` naming one is refused as unknown at admission, so
-    admission accepts exactly what egress could show (BLOCK 5)."""
+    disclosure rules hide; `visible` the intents the round shows as records. A `retry_of`
+    naming a withheld or invisible intent is refused as unknown at admission, so admission
+    accepts exactly what egress could show and says nothing about hidden intents (BLOCK 5,
+    Mythos F6); a withheld request fences no work identity (Mythos F2)."""
 
     rows: tuple[Mapping[str, Any], ...]
     total: int
     withheld: frozenset[str]
+    visible: frozenset[str] = frozenset()
+
+    def hidden(self, intent_id: str) -> bool:
+        return intent_id in self.withheld or intent_id not in self.visible
 
 
 def _disclosable(
@@ -501,27 +595,33 @@ def retry_projection(ledger: RetryLedger, round_input: LineageRoundInput) -> Ret
 
     A source is disclosable only as a visible record of the round's snapshot: not a tombstone
     and not a private document. An identifier the exclusion state names, in the source or a
-    hint value, hides the request; past MAX_RETRY_REQUESTS rows an active request is withheld.
+    hint value, hides the request; an excluded check is shown as `other`; past
+    MAX_RETRY_REQUESTS rows an active request is withheld.
     """
+    exclusion = round_input.exclusion
     visible = frozenset(
         record.intent_id for record in round_input.snapshot.records
         if not record.redacted and record.visibility is not Visibility.PRIVATE_DOCUMENT
+        and not exclusion.excluded_identifier(record.intent_id)
     )
     rows: list[Mapping[str, Any]] = []
     withheld: set[str] = set()
-    active = {row["source_intent_id"]: row for row in retry_request_rows(ledger)}
+    active = [item for item in ledger.entries if item.state is RetryState.ACTIVE]
+    active_ids = {item.request.source_intent_id for item in active}
     for item in ledger.entries:
         source = item.request.source_intent_id
         if not _disclosable(item.request, round_input, visible):
             withheld.add(source)
             continue
-        if source not in active:
+        if source not in active_ids:
             continue
         if len(rows) >= MAX_RETRY_REQUESTS:
             withheld.add(source)
             continue
-        rows.append(active[source])
-    return RetryProjection(rows=tuple(rows), total=len(active), withheld=frozenset(withheld))
+        rows.append(_row(item, exclusion.excluded_identifier))
+    return RetryProjection(
+        rows=tuple(rows), total=len(active), withheld=frozenset(withheld), visible=visible,
+    )
 
 
 # --------------------------------------------------------------------------- retry_of checks
@@ -557,14 +657,16 @@ def precondition_changed(reason: str, source: IntentTask, retry: IntentTask) -> 
 
 
 def check_retries(
-    intents: Sequence[IntentTask], ledger: RetryLedger, *, withheld: Set[str] = frozenset(),
-    refuse_repeats: bool = True,
+    intents: Sequence[IntentTask], ledger: RetryLedger, *,
+    projection: RetryProjection | None = None, refuse_repeats: bool = True,
 ) -> tuple[tuple[int, RetryRejection], ...]:
     """(position, code) for every intent of one batch that is refused, in order.
 
-    An intent with `retry_of` must answer an open, disclosed request (`withheld` is the
-    round projection's hidden sources) within its caps; one without `retry_of` must not repeat
-    the work identity of an attempt whose key has an open or spent request. The batch is
+    An intent with `retry_of` must answer an open request the round's `projection` discloses
+    (any intent it hides is `retry_source_unknown`, whatever it did) within its caps; one
+    without `retry_of` must not hand its worker the same work order as an attempt on a key with
+    an open (`retry_unlinked`) or closed (`retry_work_closed`) request the round discloses.
+    No projection (a planner without lineage input) hides nothing. The batch is
     counted as it would run: an accepted retry spends the budget of its key, so two intents of
     one round cannot together exceed a cap. `refuse_repeats=False` (legacy mode, whose planner
     can neither see requests nor write `retry_of`) leaves intents without `retry_of` alone.
@@ -577,7 +679,9 @@ def check_retries(
         source = task.retry_of
         code: RetryRejection | None = None
         if source is None:
-            code = ledger.repeat_rejection(task) if refuse_repeats else None
+            code = ledger.repeat_rejection(
+                task, projection.withheld if projection is not None else frozenset(),
+            ) if refuse_repeats else None
             if code is not None:
                 out.append((position, code))
             continue
@@ -585,7 +689,8 @@ def check_retries(
         source_task = ledger.tasks.get(source) if isinstance(source, str) else None
         if (
             not isinstance(source, str) or source == task.id or source not in ledger.executed
-            or source_task is None or source in withheld
+            or source_task is None
+            or (projection is not None and projection.hidden(source))
         ):
             code = RetryRejection.SOURCE_UNKNOWN
         elif entry is None:
@@ -604,7 +709,7 @@ def check_retries(
                 or entry.target_left - spent_target.get(request.key, 0) < 1
             ):
                 code = RetryRejection.CAP_EXHAUSTED
-            elif task.target.strip() != source_task.target.strip():
+            elif _normal_target(task.target) != _normal_target(source_task.target):
                 code = RetryRejection.TARGET_CHANGED
             elif not precondition_changed(request.reason, source_task, task):
                 code = RetryRejection.UNCHANGED
@@ -637,6 +742,12 @@ def unchanged_retries(
     return tuple(out)
 
 
+def retry_skip_detail(code: RetryRejection) -> str:
+    """`IncompleteWork.detail` of an intent the engine skipped for a retry rule. A logged
+    contract: `retry_of:<code>` (Mythos F7, one constructor for both engine paths)."""
+    return f"retry_of:{RetryRejection(code).value}"
+
+
 @dataclass(frozen=True, slots=True)
 class RetryFilter:
     """The result of `without_rejected_retries`.
@@ -652,8 +763,8 @@ class RetryFilter:
 
 
 def without_rejected_retries(
-    decision: PlannerDecision, ledger: RetryLedger, *, withheld: Set[str] = frozenset(),
-    refuse_repeats: bool = True,
+    decision: PlannerDecision, ledger: RetryLedger, *,
+    projection: RetryProjection | None = None, refuse_repeats: bool = True,
 ) -> RetryFilter:
     """Drop the intents `check_retries` refuses; keep every other intent.
 
@@ -662,7 +773,7 @@ def without_rejected_retries(
     nothing is refused.
     """
     refused = check_retries(
-        decision.intents, ledger, withheld=withheld, refuse_repeats=refuse_repeats,
+        decision.intents, ledger, projection=projection, refuse_repeats=refuse_repeats,
     )
     if not refused:
         return RetryFilter(decision, (), tuple(range(len(decision.permission_requests))))

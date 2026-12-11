@@ -867,10 +867,10 @@ def _spent_after_one_retry():
 def test_block1_an_unlinked_repeat_of_spent_work_is_refused_at_admission():
     ledger = _spent_after_one_retry()
     assert [e.state for e in ledger.entries] == [RetryState.RETRIED, RetryState.CAP_EXHAUSTED]
-    # The same target (reworded: trailing slash, upper-case host) and profile, no retry_of.
+    # The same work order (target reworded: trailing slash, upper-case host), no retry_of.
     repeat = _task("u3", target=URL.replace("bank.example", "BANK.example") + "/",
                    max_tool_calls=60)
-    assert check_retries([repeat], ledger) == ((0, RetryRejection.CAP_EXHAUSTED),)
+    assert check_retries([repeat], ledger) == ((0, RetryRejection.WORK_CLOSED),)
     # The paired allow cases: other work (target or profile) and legacy mode are not refused.
     assert check_retries([_task("o3", target=URL + "/other")], ledger) == ()
     assert check_retries([_task("o4", profile_id="sqli_proof")], ledger) == ()
@@ -887,14 +887,15 @@ def test_block1_an_unlinked_repeat_of_an_open_request_must_be_linked():
 
 
 def test_block1_an_executed_unlinked_repeat_is_charged_to_the_caps():
-    # u2 repeats a1's work in a later round without retry_of (a planner that bypassed the gate).
-    repeat = _task("u2", max_tool_calls=40)
+    # u2 repeats a1's work in a later round without retry_of (a planner that bypassed the gate)
+    # and reports on the same (target, check) key: charged, and a1 stays unanswered.
+    repeat = _task("u2", max_tool_calls=40, instructions="reworded, so the gate missed it")
     ledger = _ledger(
         [_decision(1, A), _decision(2, repeat)],
         [A_ASKS_BUDGET, _summary("u2", 2, _finding(reason="budget_exhausted"))],
     )
     assert [(e.request.source_intent_id, e.state, e.retried_by) for e in ledger.entries] == [
-        ("a1", RetryState.RETRIED, "u2"), ("u2", RetryState.CAP_EXHAUSTED, "")]
+        ("a1", RetryState.CAP_EXHAUSTED, ""), ("u2", RetryState.CAP_EXHAUSTED, "")]
     assert (ledger.entries[1].reason_left, ledger.entries[1].target_left) == (0, 2)
     assert retry_request_rows(ledger) == []
 
@@ -903,7 +904,9 @@ def test_block1_engine_skips_an_unlinked_repeat_of_requested_work(monkeypatch):
     monkeypatch.setattr(iterative, "check_retries", lambda *args, **kwargs: ())
     rounds = {
         1: [_intent("a1", target=TARGET + "/api/x")],
-        2: [_intent("a2", target=TARGET + "/api/x", max_tool_calls=4),
+        # a2 hands its worker a1's very work order; b2 is other work.
+        2: [_intent("a2", target=TARGET + "/api/x", intent="Inspect a1", task="Do a1",
+                    max_tool_calls=4),
             _intent("b2", target=TARGET + "/api/y")],
     }
     worker = ScriptWorker({"a1": Outcome(findings=(ASK,))})
@@ -1096,12 +1099,14 @@ def test_block6_only_an_assessed_decided_outcome_settles_a_request():
     other = _task("b1", profile_id="sqli_proof")
     decisions = [_decision(1, A), _decision(2, other)]
     summaries = [A_ASKS_BUDGET, _summary("b1", 2, _finding(Verdict.FAIL))]
-    # The host did not admit b1's FAIL (its assessed verdict is REVIEW): a1 stays open.
+    # The host did not admit b1's FAIL (its assessed verdict is REVIEW): a1 is not settled. b1
+    # reported on a1's key without deciding it, so it is charged as a repeat (reason cap 2
+    # keeps a1 open with one retry left).
     unadmitted = build_retry_ledger(
-        decisions, summaries, max_per_reason=1, max_per_target=3,
+        decisions, summaries, max_per_reason=2, max_per_target=3,
         assessed={"a1": {}, "b1": {0: "REVIEW"}},
     )
-    assert [e.state for e in unadmitted.entries] == [RetryState.ACTIVE]
+    assert [(e.state, e.reason_left) for e in unadmitted.entries] == [(RetryState.ACTIVE, 1)]
     admitted = build_retry_ledger(
         decisions, summaries, max_per_reason=1, max_per_target=3,
         assessed={"a1": {}, "b1": {0: "FAIL"}},
@@ -1115,3 +1120,270 @@ def test_block6_assessed_verdicts_come_from_the_round_snapshot():
         "r3_recon_notices": {}, "r5_params_notices": {0: "REVIEW"}, "r5_export": {}}
     raw, *_ = fx.issue(fx.round6_records(assurance=False), for_round=6, assurance=False)
     assert rr.assessed_verdicts(raw) is None and rr.assessed_verdicts(None) is None
+
+
+# =========================================================================== review of 8ff9fba
+# Mythos 5.2 F1/F2 and the Astra 6.2 re-review edge cases 3-6. Each failed on 8ff9fba and
+# passes with its fix; each refusal is paired with an allow case.
+
+
+def _projection(*, withheld=(), visible=("a1", "a2", "b1", "quiet1")):
+    return rr.RetryProjection(
+        rows=(), total=0, withheld=frozenset(withheld), visible=frozenset(visible))
+
+
+# ---- F1: independent work on the same target and profile is never refused
+
+
+@pytest.mark.parametrize("work", [
+    {"instructions": "Test the sort parameter instead"},           # another parameter
+    {"intent": "check xss on search", "task": "check xss on search"},  # another check
+])
+def test_f1_other_work_on_the_same_target_and_profile_is_not_refused(work):
+    other = _task("n2", **work)
+    # While a1's request is open ...
+    assert check_retries([other], _asks("budget_exhausted")) == ()
+    # ... and after its key's retries are spent.
+    assert check_retries([other], _spent_after_one_retry()) == ()
+    # The paired refusal: a1's own work order, unlinked.
+    assert check_retries([_task("n2")], _asks("budget_exhausted")) == (
+        (0, RetryRejection.UNLINKED),)
+
+
+def test_f1_engine_runs_new_work_on_a_target_whose_retries_are_spent():
+    # Default planner validation: a1 asks, a2 retries and asks again (the reason cap of 1 is
+    # spent), then c3 tests something else on the same target and profile.
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x")],
+        2: [_intent("a2", target=TARGET + "/api/x", retry_of="a1", max_tool_calls=4)],
+        3: [_intent("c3", target=TARGET + "/api/x")],
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(ASK,)), "a2": Outcome(findings=(ASK,))})
+    run = _engine_run(rounds, worker, **NO_FLOOR)
+    assert worker.started == ["a1", "a2", "c3"]
+    assert not [w for w in run.result.state.incomplete_work if w.detail.startswith("retry_of:")]
+    assert run.result.status.value == "completed"
+
+
+# ---- F2: a withheld request fences nothing; a hidden intent is unknown, whatever it did
+
+
+def test_f2_a_withheld_request_does_not_fence_its_work_order():
+    ledger = _asks("budget_exhausted")
+    repeat = _task("u2")
+    assert check_retries([repeat], ledger, projection=_projection(withheld={"a1"})) == ()
+    # The paired refusal: disclosed, the same repeat must be linked.
+    assert check_retries([repeat], ledger, projection=_projection()) == (
+        (0, RetryRejection.UNLINKED),)
+    # A spent key behind a withheld request fences nothing either.
+    spent = _spent_after_one_retry()
+    assert check_retries(
+        [_task("u3")], spent, projection=_projection(withheld={"a1", "a2"})) == ()
+    assert check_retries([_task("u3")], spent, projection=_projection()) == (
+        (0, RetryRejection.WORK_CLOSED),)
+
+
+def test_f6_a_hidden_intent_is_unknown_whether_or_not_it_asked():
+    ledger = _ledger(
+        [_decision(1, A, _task("quiet1", target=URL + "/q"))],
+        [A_ASKS_BUDGET, _summary("quiet1", 1, _finding(target=URL + "/q"))],
+    )
+    hidden = _projection(visible=())
+    for source in ("a1", "quiet1"):
+        retry = _task("n2", retry_of=source, max_tool_calls=40)
+        assert check_retries([retry], ledger, projection=hidden) == (
+            (0, RetryRejection.SOURCE_UNKNOWN),)
+    # Visible, the two get their own codes.
+    shown = _projection()
+    assert check_retries([_task("n2", retry_of="a1", max_tool_calls=40)], ledger,
+                         projection=shown) == ()
+    assert check_retries([_task("n2", retry_of="quiet1", max_tool_calls=40)], ledger,
+                         projection=shown) == ((0, RetryRejection.NOT_REQUESTED),)
+
+
+# ---- edge case 3: an unanswered REVIEW after a spent retry closes the work
+
+
+def test_edge3_an_unanswered_review_after_a_retry_closes_the_work_order():
+    retry = _task("a2", retry_of="a1", max_tool_calls=40)
+    decisions = [_decision(1, A), _decision(2, retry)]
+    # a2 ran and recorded a plain REVIEW: no new request, nothing decided.
+    ledger = _ledger(decisions, [A_ASKS_BUDGET, _summary("a2", 2, _finding())])
+    assert [e.state for e in ledger.entries] == [RetryState.RETRIED]
+    for repeat in (_task("u3"), _task("u3", max_tool_calls=40)):     # a1's and a2's order
+        assert check_retries([repeat], ledger) == ((0, RetryRejection.WORK_CLOSED),)
+    assert "final" in rr.RETRY_REJECTION_HINTS[RetryRejection.WORK_CLOSED]
+    # The paired allow case: once a decided outcome settles the key, the work is open again.
+    settled = _ledger(
+        decisions + [_decision(3, _task("b3", profile_id="sqli_proof"))],
+        [A_ASKS_BUDGET, _summary("a2", 2, _finding()), _summary("b3", 3, _finding(Verdict.FAIL))],
+    )
+    assert check_retries([_task("u4")], settled) == ()
+
+
+# ---- edge case 4: a retry whose worker raised is charged
+
+
+def test_edge4_a_retry_whose_worker_raised_is_charged_to_both_caps():
+    from base_harness.types import IncompleteWork
+
+    retry = _task("a2", retry_of="a1", max_tool_calls=40)
+    decisions = [_decision(1, A), _decision(2, retry)]
+    raised = IncompleteWork("a2", 2, "worker_error", "RuntimeError: boom")
+    ledger = build_retry_ledger(
+        decisions, [A_ASKS_BUDGET], max_per_reason=1, max_per_target=3, incomplete=[raised])
+    (entry,) = ledger.entries
+    # Charged (the reason cap of 1 is spent) but not answered: a1 is not RETRIED.
+    assert (entry.state, entry.reason_left, entry.target_left, entry.retried_by) == (
+        RetryState.CAP_EXHAUSTED, 0, 2, "")
+    # The paired allow case: a retry that never started spends nothing.
+    for reason in ("timeout", "skipped", "cancelled", "input_unavailable"):
+        idle = build_retry_ledger(
+            decisions, [A_ASKS_BUDGET], max_per_reason=1, max_per_target=3,
+            incomplete=[IncompleteWork("a2", 2, reason)])
+        assert idle.entries[0].state is RetryState.ACTIVE, reason
+
+
+class _RaisingWorker(ScriptWorker):
+    def __init__(self, outcomes, raises):
+        super().__init__(outcomes)
+        self.raises = set(raises)
+
+    def execute_intent(self, intent, **kwargs):
+        if intent.id in self.raises:
+            with self._lock:
+                self.started.append(intent.id)
+            raise RuntimeError("worker crashed")
+        return super().execute_intent(intent, **kwargs)
+
+
+def test_edge4_engine_charges_a_retry_whose_worker_raised():
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x")],
+        2: [_intent("a2", target=TARGET + "/api/x", retry_of="a1", max_tool_calls=4)],
+        3: [_intent("z3")],
+    }
+    worker = _RaisingWorker({"a1": Outcome(findings=(ASK,))}, {"a2"})
+    run = _engine_run(rounds, worker, **NO_FLOOR)
+    assert [(w.intent_id, w.reason) for w in run.result.state.incomplete_work
+            if w.intent_id == "a2"] == [("a2", "worker_error")]
+    # The planner of round 3 is no longer offered a1: its single budget retry was spent.
+    unresolved = run.payload(3)["lineage_unresolved"]
+    assert (unresolved["retry_requests"], unresolved["retry_requests_total"]) == ([], 0)
+    ledger = iterative.retry_ledger(
+        replace(LSPEC, constraints=RunConstraints()), run.result.state)
+    assert [(e.state, e.reason_left) for e in ledger.entries] == [
+        (RetryState.CAP_EXHAUSTED, 0)]
+
+
+# ---- edge case 5: a post-fit refusal withdraws the grant it was given
+
+
+def test_edge5_a_post_fit_refusal_withdraws_its_grant(monkeypatch):
+    from base_harness.engine import runtime as runtime_module
+    from base_harness.engine.permissions import GrantWithdrawal
+
+    fenced: list[tuple[tuple[Any, ...], int]] = []
+
+    def fence(requests, position):
+        fenced.append((tuple(requests), position))
+        return GrantWithdrawal(grants=1, max_calls=2, used_calls=0, withdrawn_calls=2)
+
+    original_init = runtime_module.ExplorationEngine.__init__
+
+    def init(self, *args, **kwargs):
+        kwargs.setdefault("grant_fence", fence)
+        original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(runtime_module.ExplorationEngine, "__init__", init)
+    get_x = {"tool": "http_request", "method": "GET", "url": f"{TARGET}/api/x", "max_calls": 2}
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x")],
+        # a2 asks for 4 calls; the run's remaining 2 clamp it back to a1's 2 after the gate
+        # granted its request.
+        2: {"intents": [_intent("a2", target=TARGET + "/api/x", retry_of="a1",
+                                max_tool_calls=4)],
+            "permission_requests": [get_x], "permission_intents": {"0": ["a2"]}},
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(ASK,))})
+    run = _engine_run(rounds, worker, gate=lambda requests, mapping=None: True,
+                      max_total_tool_calls=2, **NO_FLOOR)
+    assert worker.started == ["a1"]
+    assert fenced == [((get_x,), 0)]
+    (skip,) = [e for e in run.events_of(SKIPPED) if e.intent_id == "a2"]
+    assert json.loads(json.dumps(skip.data["permission_fenced"])) == [[0, 2, 0]]
+    # The paired allow case: with budget left the retry runs and nothing is withdrawn.
+    fenced.clear()
+    allowed = _engine_run(rounds, ScriptWorker({"a1": Outcome(findings=(ASK,))}),
+                          gate=lambda requests, mapping=None: True,
+                          max_total_tool_calls=8, **NO_FLOOR)
+    assert allowed.worker.started == ["a1", "a2"] and fenced == []
+
+
+def test_f5_a_post_fit_refusal_of_every_kept_intent_keeps_the_budget_drops():
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x")],
+        # Two intents fit one remaining slot: b2 is dropped for budget, a2 is clamped back.
+        2: [_intent("a2", target=TARGET + "/api/x", retry_of="a1", max_tool_calls=4),
+            _intent("b2", target=TARGET + "/api/y")],
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(ASK,))})
+    run = _engine_run(rounds, worker, max_total_intents=2, max_total_tool_calls=2, **NO_FLOOR)
+    assert worker.started == ["a1"]
+    skips = [(e.intent_id, e.data["reason"]) for e in run.events_of(SKIPPED)]
+    assert ("a2", "input_unavailable") in skips and ("b2", "budget") in skips
+    assert ("b2", "budget") in {(w.intent_id, w.reason) for w in run.result.state.incomplete_work}
+
+
+# ---- edge case 6: an excluded check never reaches the planner row
+
+
+def test_edge6_an_excluded_check_is_shown_as_other():
+    ledger, _ = _round6_ledger()
+    host = fx.FakeLineageHost()
+    host.add_secret("sqli")
+    (row,) = _unresolved(ledger, host=host)["retry_requests"]
+    assert row["check"] == "other" and "sqli" not in json.dumps(row)
+    # The paired allow case: not excluded, the check is shown.
+    assert _unresolved(ledger)["retry_requests"][0]["check"] == "sqli"
+
+
+# ---- non-blocking findings of the same review
+
+
+def test_f3_an_intent_missing_from_the_assessed_view_decides_nothing():
+    other = _task("b1", profile_id="sqli_proof")
+    decisions = [_decision(1, A), _decision(2, other)]
+    summaries = [A_ASKS_BUDGET, _summary("b1", 2, _finding(Verdict.FAIL))]
+    missing = build_retry_ledger(
+        decisions, summaries, max_per_reason=2, max_per_target=3, assessed={"a1": {}})
+    assert missing.entries[0].state is RetryState.ACTIVE
+    raw = build_retry_ledger(decisions, summaries, max_per_reason=2, max_per_target=3)
+    assert raw.entries[0].state is RetryState.RESOLVED
+
+
+def test_f4_one_target_normalization_for_keys_and_the_retry_target():
+    ledger = _asks("budget_exhausted")
+    slash = _task("a2", retry_of="a1", max_tool_calls=40, target=URL + "/")
+    assert check_retries([slash], ledger) == ()
+    moved = _task("a2", retry_of="a1", max_tool_calls=40, target=URL + "/other")
+    assert check_retries([moved], ledger) == ((0, RetryRejection.TARGET_CHANGED),)
+    decided = _ledger(
+        [_decision(1, A), _decision(2, _task("b2", profile_id="sqli_proof"))],
+        [A_ASKS_BUDGET, _summary("b2", 2, _finding(Verdict.FAIL, target=URL + "/"))],
+    )
+    assert decided.entries[0].state is RetryState.RESOLVED
+
+
+def test_a_same_round_dependent_of_a_refused_retry_is_skipped(monkeypatch):
+    monkeypatch.setattr(iterative, "check_retries", lambda *args, **kwargs: ())
+    rounds = {
+        1: [_intent("a1", target=TARGET + "/api/x")],
+        2: [_intent("a2", target=TARGET + "/api/x", retry_of="a1"),     # unchanged: refused
+            _intent("d2", depends_on=["a2"]), _intent("e2")],
+    }
+    worker = ScriptWorker({"a1": Outcome(findings=(ASK,))})
+    run = _engine_run(rounds, worker, **NO_FLOOR)
+    assert worker.started == ["a1", "e2"]
+    skips = [(e.intent_id, e.data["reason"]) for e in run.events_of(SKIPPED)]
+    assert ("a2", "input_unavailable") in skips and ("d2", "input_unavailable") in skips

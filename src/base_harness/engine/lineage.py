@@ -446,6 +446,30 @@ class RoundAdmission:
         ]
         return self._fence(fence, eligible)
 
+    def fence_grants_of(
+        self, fence: GrantFence | None, ids: Iterable[str],
+    ) -> tuple[tuple[int, GrantWithdrawal], ...]:
+        """Withdraw every committed grant that one of `ids` owns, whose owners are all removed
+        and none dispatched: the engine refused those intents after the permission gate (ENH-01:
+        a retry the budget fit clamped back to its source's), for a cause that is not a lineage
+        code, so `fence_orphaned_grants` would leave the grant live."""
+        if fence is None:
+            return ()
+        targets = frozenset(ids)
+        granted = {
+            index for batch in self.grants for index in batch.original_indexes
+            if index is not None
+        }
+        eligible = [
+            index for index in granted
+            if index not in self.fenced
+            and (owners := self.owners.get(index, ()))
+            and all(owner in self.removed for owner in owners)
+            and not any(owner in self.dispatched for owner in owners)
+            and any(owner in targets for owner in owners)
+        ]
+        return self._fence(fence, eligible)
+
     def fence_on_fault(
         self, fence: GrantFence | None,
     ) -> tuple[tuple[int, GrantWithdrawal], ...]:

@@ -76,7 +76,6 @@ from base_harness.redaction import fence_untrusted
 from base_harness.retry_requests import (
     RETRY_REJECTION_HINTS,
     RetryLedger,
-    RetryRejection,
     assessed_verdicts,
     build_retry_ledger,
     check_retries,
@@ -647,7 +646,7 @@ def retry_ledger(
         state.decisions, state.summaries,
         max_per_reason=spec.constraints.max_retries_per_reason,
         max_per_target=spec.constraints.max_retries_per_target,
-        assessed=assessed_verdicts(round_input),
+        assessed=assessed_verdicts(round_input), incomplete=state.incomplete_work,
     )
 
 
@@ -3318,20 +3317,15 @@ def validate_decision_payload(
         # intent without retry_of may not repeat the work identity of an open or spent request
         # (BLOCK 1). The schema admits retry_of in lineage mode only; texts name positions and
         # codes.
-        withheld = (
-            retry_projection(ledger, round_input).withheld if round_input is not None
-            else frozenset()
-        )
+        # The projection hides excluded, tombstoned and private intents, so an excluded
+        # retry_of is refused as unknown there (Mythos F6: no separate branch).
         refused = dict(check_retries(
-            intents, ledger, withheld=withheld, refuse_repeats=round_input is not None,
+            intents, ledger,
+            projection=retry_projection(ledger, round_input) if round_input is not None else None,
+            refuse_repeats=round_input is not None,
         ))
-        for position, item in enumerate(intents):
+        for position in range(len(intents)):
             code = refused.get(position)
-            if (
-                code is None and item.retry_of is not None and round_input is not None
-                and round_input.exclusion.excluded_identifier(item.retry_of)
-            ):
-                code = RetryRejection.SOURCE_UNKNOWN
             if code is not None:
                 errors.append(
                     f"retry_of rejected for intents[{_intent_position(position)}]: "
