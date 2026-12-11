@@ -206,6 +206,12 @@ def _body_fields(
         # Competing lines have no single reading: a server may use either one.
         return refuse("the baseline request records more than one Content-Type header")
     content_type = _header(request.get("headers"), "Content-Type")
+    if _joined_field_value(content_type):
+        # A recorder that joined repeated lines (as httpx items() did before the capture
+        # kept every line) leaves one value with no single reading either.
+        return refuse(
+            "the baseline request Content-Type joins more than one value with a comma"
+        )
     if location == MULTIPART_LOCATION:
         boundary = multipart_boundary(content_type)
         if boundary is None:
@@ -308,6 +314,25 @@ def _header_count(headers: Any, name: str) -> int:
         1 for item in headers
         if isinstance(item, Mapping) and str(item.get("name", "")).lower() == name.lower()
     )
+
+
+def _joined_field_value(value: str) -> bool:
+    """True when a comma stands outside a quoted-string, or a quoted-string is left open.
+
+    A single media type (RFC 9110 8.3.1) has a comma only inside a quoted parameter value;
+    several header lines combined into one field value (RFC 9110 5.3) are comma-separated.
+    """
+    quoted = escaped = False
+    for ch in value:
+        if escaped:
+            escaped = False
+        elif quoted and ch == "\\":
+            escaped = True
+        elif ch == '"':
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            return True
+    return quoted
 
 
 def _header(headers: Any, name: str) -> str:

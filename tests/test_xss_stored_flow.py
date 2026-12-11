@@ -1184,3 +1184,62 @@ def test_default_tools_register_the_flow_only_with_its_approval_wiring(tmp_path:
         xss_stored_flow_available=lambda m, u, w: False,
         xss_stored_flow_artifact_root=tmp_path / "xss_flow",
     )}
+
+
+class _SendsSecondContentType(httpx.BaseTransport):
+    """An intermediary that sends one more Content-Type line after the caller's own; the
+    application behind it answers the write with 200."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.headers = httpx.Headers(
+            [*request.headers.multi_items(), ("Content-Type", "text/plain")])
+        return httpx.Response(200, json={"ok": True})
+
+
+@pytest.mark.parametrize(("location", "body", "content_type"), [
+    # A parameter on the first line: the old comma-joined record read as JSON or a form.
+    ("json_body", JSON_BODY, JSON_TYPE + "; v=1"),
+    ("form_body", FORM_BODY, FORM_TYPE + "; v=1"),
+    ("multipart_body", MP_BODY, MP_TYPE),
+])
+def test_write_sent_with_two_content_type_lines_is_refused_from_capture_to_replay(
+    tmp_path: Path, location: str, body: str, content_type: str,
+) -> None:
+    """Astra re-review BLOCK: the second line is captured as its own record entry, so the
+    flow refuses the baseline before it authorizes, sends or spends anything."""
+    kit = Kit(tmp_path, body=body, content_type=content_type)
+    send_recorded(
+        {"method": "POST", "url": WRITE, "headers": {"Content-Type": content_type}},
+        body, ToolContext(WORKER, "w2", timeout_s=5.0), store=kit.store, limits=kit.limits,
+        transport=_SendsSecondContentType(), proxy=None, auth_store=None,
+    )
+    recorded = [
+        item["value"] for item in kit.store.get(WORKER, "w2")["request"]["headers"]
+        if item["name"].lower() == "content-type"
+    ]
+    assert recorded == [content_type, "text/plain"]
+
+    output = kit.call(write_baseline_call_id="w2", location=location)
+
+    assert output.is_error and "BASELINE_BODY_UNSUPPORTED" in output.content
+    assert "Content-Type" in output.content and output.findings == ()
+    assert kit.app.requests == [] and kit.authorized == []
+    assert kit.available() and not kit.directory().exists()
+
+
+@pytest.mark.parametrize(("location", "body", "content_type"), [
+    ("json_body", JSON_BODY, JSON_TYPE + "; v=1"),
+    ("form_body", FORM_BODY, FORM_TYPE + "; v=1"),
+])
+def test_write_with_one_parameterised_content_type_line_is_still_replayed(
+    tmp_path: Path, location: str, body: str, content_type: str,
+) -> None:
+    """The accepting pair of the test above: one line with the same parameter is a baseline
+    and the write is sent with exactly that Content-Type."""
+    kit = Kit(tmp_path, body=body, content_type=content_type)
+    output = kit.call(location=location)
+
+    assert not output.is_error, output.content
+    (post,) = kit.app.posts()
+    assert post.headers.get_list("content-type") == [content_type]
+    assert not kit.available()

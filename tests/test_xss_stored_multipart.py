@@ -528,3 +528,115 @@ def test_a_part_with_a_well_formed_utf8_text_type_is_a_text_field(value: str) ->
     result, _ = _plan(body=body)
     assert result["plan_status"] == "approval_required"
     assert isinstance(_resolved(body), BaselineRequest)
+
+
+# Astra re-review BLOCK: header multiplicity is kept from the wire to the baseline. A
+# transport that sends a second Content-Type line used to be recorded as one comma-joined
+# value (httpx Headers.items()), which a JSON or form reading still accepted.
+class _SendsSecondContentType(httpx.BaseTransport):
+    """Sends the request with one more Content-Type line after the caller's own, as an
+    intermediary that adds its own header would; the application answers 200."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        request.headers = httpx.Headers(
+            [*request.headers.multi_items(), ("Content-Type", self.value)])
+        return httpx.Response(200, json={"ok": 1})
+
+
+SECOND_TYPE = "text/plain"
+# Each first value has a parameter, so the old joined value still started with the right
+# media type and failed no charset check: "application/json; v=1, text/plain".
+WIRE_CASES = {
+    "json_body": ("application/json; v=1", '{"title": "hello"}'),
+    "form_body": ("application/x-www-form-urlencoded; v=1", "title=hello"),
+    "multipart_body": (CONTENT_TYPE, BODY),
+}
+
+
+def _captured(body: str, content_type: str, transport: httpx.BaseTransport) -> TransactionStore:
+    store = TransactionStore()
+    send_recorded(
+        {"method": "POST", "url": WRITE, "headers": {"Content-Type": content_type}},
+        body, ToolContext("run", "write", timeout_s=1.0), store=store, limits=ToolLimits(),
+        transport=transport, proxy=None, auth_store=None,
+    )
+    return store
+
+
+def _resolve(store: TransactionStore, location: str) -> BaselineRequest | BaselineError:
+    return resolve_baseline(
+        store, ToolContext("run", "flow"),
+        {"baseline_call_id": "write", "target_param": "title", "location": location},
+        ORACLE_KINDS["reflection"], approval_url=WRITE, methods=("POST",),
+    )
+
+
+@pytest.mark.parametrize("location", list(WIRE_CASES))
+def test_a_second_content_type_line_on_the_wire_is_recorded_and_refused(location: str) -> None:
+    content_type, body = WIRE_CASES[location]
+    single = _captured(
+        body, content_type, httpx.MockTransport(lambda request: httpx.Response(200)))
+    assert isinstance(_resolve(single, location), BaselineRequest)
+
+    store = _captured(body, content_type, _SendsSecondContentType(SECOND_TYPE))
+    recorded = [
+        item["value"] for item in store.get("run", "write")["request"]["headers"]
+        if item["name"].lower() == "content-type"
+    ]
+    assert recorded == [content_type, SECOND_TYPE]  # one entry per line, in wire order
+    got = _resolve(store, location)
+    assert _refused(got) == "BASELINE_BODY_UNSUPPORTED"
+    assert isinstance(got, BaselineError) and "more than one Content-Type" in got.detail
+
+
+def test_other_request_headers_are_recorded_as_sent() -> None:
+    store = _captured(
+        "title=hello", "application/x-www-form-urlencoded",
+        httpx.MockTransport(lambda request: httpx.Response(200)))
+    names = [item["name"].lower() for item in store.get("run", "write")["request"]["headers"]]
+    assert len(names) == len(set(names)) and "content-type" in names
+
+
+def _historical(content_type: str, body: str) -> TransactionStore:
+    """A record kept before the capture preserved repeated lines: one joined value."""
+    store = _captured(
+        body, "application/octet-stream",
+        httpx.MockTransport(lambda request: httpx.Response(200)))
+    for item in store.get("run", "write")["request"]["headers"]:
+        if item["name"].lower() == "content-type":
+            item["value"] = content_type
+    return store
+
+
+@pytest.mark.parametrize(("location", "joined"), [
+    ("json_body", "application/json; v=1, text/plain"),
+    ("json_body", "application/json; charset=utf-8, application/json"),
+    ("form_body", "application/x-www-form-urlencoded; v=1, text/plain"),
+    ("form_body", 'application/x-www-form-urlencoded; v="1", text/plain'),
+    ("multipart_body", f"{CONTENT_TYPE}, text/plain"),
+    ("multipart_body", f'multipart/form-data; boundary="{BOUNDARY}", text/plain'),
+    # An open quoted-string: no single media type ends inside one.
+    ("json_body", 'application/json; v="1'),
+])
+def test_a_historical_comma_joined_content_type_is_refused(location: str, joined: str) -> None:
+    body = WIRE_CASES[location][1]
+    got = _resolve(_historical(joined, body), location)
+    assert _refused(got) == "BASELINE_BODY_UNSUPPORTED"
+    assert isinstance(got, BaselineError) and "Content-Type" in got.detail
+
+
+@pytest.mark.parametrize(("location", "content_type"), [
+    ("json_body", 'application/json; profile="a,b"'),
+    ("form_body", 'application/x-www-form-urlencoded; v="a\\",b"'),
+    ("multipart_body", 'multipart/form-data; boundary="x,y"'),
+])
+def test_a_comma_inside_a_quoted_parameter_is_one_value(location: str, content_type: str) -> None:
+    body = WIRE_CASES[location][1]
+    if location == "multipart_body":
+        body = _form(("", "title", "hello"), boundary="x,y")
+    got = _resolve(_historical(content_type, body), location)
+    assert isinstance(got, BaselineRequest), got
+    assert got.body_content_type == content_type
