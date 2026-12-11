@@ -4504,10 +4504,24 @@ def _run_xss_browser_configuration(
         repeat_safe_get_targets=tuple(targets),
     )
 
+    # The API/SPA verifier's natural API GET carries a query. In origin mode the
+    # HTTP-side repeat-safe check approves it without a declared query rule, so the
+    # browser needs the same decision for that one exact URL (BUG-17). The grant is
+    # recomputed here and never taken from the incoming request.
+    api_get_check = _xss_http_get_scope_check(spec, browser_policy)
+
     def bounded_observer(request: BrowserObservationRequest) -> BrowserObservationResult:
+        approved_api_get_url = (
+            request.expected_api_url
+            if request.interaction_input_index is not None
+            and request.expected_api_url
+            and api_get_check(request.expected_api_url)
+            else ""
+        )
         bounded = replace(
             request,
             policy=browser_policy,
+            approved_api_get_url=approved_api_get_url,
             external_static_origins=tuple(external_origins),
             local_signer_status=local_signer_status,
             exact_display_or_queryless_get=True,
