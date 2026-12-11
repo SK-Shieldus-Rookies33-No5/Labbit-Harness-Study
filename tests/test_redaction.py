@@ -296,3 +296,82 @@ def test_dense_sensitive_form_in_free_text_is_masked_in_bounded_memory():
         tracemalloc.stop()
     assert masked == text.replace("\n\nv\n", f"\n\n{MASK}\n")
     assert peak < 8 * len(text), f"{peak / len(text):.1f} bytes for each character"
+
+
+def _detached_store_record(tmp_path, record: dict) -> dict:
+    """`record` appended to a TrafficStore, then read back from a detached copy of the closed DB.
+
+    Every file of the copy is checked for the synthetic secret's bytes, and the row read by plain
+    SQLite must equal the one the read-only store returns."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    with TrafficStore(origin / "run.sqlite3") as store:
+        store.append(run_id="run-1", worker_run_id="w-1", record=record)
+    detached = tmp_path / "detached"
+    shutil.copytree(origin, detached)
+    for path in detached.iterdir():
+        assert SECRET.encode() not in path.read_bytes(), path.name
+    conn = sqlite3.connect(f"file:{detached / 'run.sqlite3'}?mode=ro", uri=True)
+    try:
+        (record_json,) = conn.execute("SELECT record_json FROM traffic_entries").fetchone()
+    finally:
+        conn.close()
+    stored = json.loads(record_json)
+    with TrafficStore(detached / "run.sqlite3", read_only=True) as reader:
+        again = reader.get("run-1", "w-1", "tx-multipart")
+        assert again is not None and json.loads(json.dumps(again.record)) == stored
+    return stored
+
+
+# RFC 2231 continuations: one name split into ordered segments, each of which alone is not
+# a sensitive name (asserted below), so only the reassembled name can be.
+CONTINUED_NAMES = (
+    'name*0="pass"; name*1="word"',  # quoted segments
+    "name*0=pass; name*1=word",  # unquoted segments
+    "name*0*=utf-8''pass%77; name*1*=ord",  # extended segments, charset on the first
+    "name*0*=utf-8''api%5F; name*1=key",  # extended then plain
+    'name*1="word"; name*0="pass"',  # out of order: the index orders them
+    "name*0*=UTF-8'en'to; name*1*=k%65n",
+)
+
+
+@pytest.mark.parametrize("parameters", CONTINUED_NAMES)
+def test_rfc2231_continued_name_is_reassembled_before_the_check(parameters, tmp_path):
+    assert not any(is_sensitive_name(piece) for piece in ("pass", "word", "api_", "key", "to"))
+    body = _form(('name="title"', TITLE), (parameters, SECRET), ('name="content"', CONTENT))
+    expected = body.replace(SECRET, MASK)
+    assert _public_body(body) == expected
+    assert mask_text(body) == expected  # free text: boundary sniffed, no Content-Type
+
+    record = _record(body, f"multipart/form-data; boundary={BOUNDARY}")
+    assert _detached_store_record(tmp_path, record)["request"]["body"]["text"] == expected
+
+
+def test_rfc2231_continued_non_sensitive_name_is_kept():
+    # The allow control: reassembly reads the name, it does not mask every continued field.
+    body = _form(('name*0="ti"; name*1="tle"', TITLE), ("name*0*=utf-8''con; name*1=tent", CONTENT))
+    assert _public_body(body) == body
+    assert mask_text(body) == body
+
+
+def test_malformed_part_value_is_harvested_alone_for_a_standalone_echo(tmp_path):
+    # No blank line ends the part headers: the framed reading masks the whole part and the
+    # loose one the line after the header, so the merged masked span is a superset of the value.
+    # The value alone must still be harvested, or a response that echoes it stays public.
+    body = (
+        f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="title"\r\n\r\n{TITLE}\r\n'
+        f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="password"\r\n{SECRET}\r\n'
+        f"--{BOUNDARY}--\r\n"
+    )
+    response = f"<p>Saved {TITLE}</p><!-- echoed: {SECRET} -->"
+    record = _record(body, f"multipart/form-data; boundary={BOUNDARY}", response=response)
+    assert SECRET in harvest_record_secrets([record])
+
+    public = public_transaction(record, "run-1")
+    assert SECRET not in public["request"]["body"]["text"]
+    assert TITLE in public["request"]["body"]["text"]
+    assert public["response"]["body"]["text"] == response.replace(SECRET, MASK)
+
+    stored = _detached_store_record(tmp_path, record)
+    assert stored["response"]["body"]["text"] == response.replace(SECRET, MASK)
+    assert stored["request"]["body"]["text"] == public["request"]["body"]["text"]

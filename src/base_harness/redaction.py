@@ -24,6 +24,7 @@ from urllib.parse import (
     quote_plus,
     unquote,
     unquote_plus,
+    unquote_to_bytes,
     urlsplit,
     urlunsplit,
 )
@@ -612,8 +613,10 @@ def _collect_json_secrets(value: Any, add_secret: Callable[[Any], None]) -> None
 #     match the declared one is still masked.
 # A field is sensitive when any reading of any `name` parameter of its part headers is
 # (`is_sensitive_name`, as for JSON keys and URL-encoded names): quoted, backslash-unescaped,
-# percent-decoded, RFC 2231 and RFC 2047, and the parameter text with its quotes stripped, so a
-# name a server reads differently from us (or a part with two names) is masked.
+# percent-decoded, RFC 2231 (continuations `name*0`/`name*1*` reassembled in index order first)
+# and RFC 2047, and the parameter text with its quotes stripped, so a name a server reads
+# differently from us (or a part with two names) is masked. Secrets are harvested from each
+# reading's own value span before the spans are joined for masking.
 # Every repeat that can meet a long run of text is possessive or bounded by a line end.
 _MULTIPART_MAX_DEPTH = 3
 _MULTIPART_MAX_BOUNDARIES = 8
@@ -629,6 +632,12 @@ _NAME_PARAM_RE = re.compile(
     r'(?:"((?:[^"\\\r\n]++|\\[^\r\n])*+)"?|([^;\r\n]*+))'
 )
 _LOOSE_NAME_PARAM_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])name\*?[ \t]*+=([^;\r\n]*+)")
+# RFC 2231 continuations: `name*0=...; name*1*=...`, a segment index and an optional `*` that
+# marks a percent-encoded segment (the first may carry `charset'language'`).
+_NAME_SECTION_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9_.-])name\*([0-9]++)(\*?)[ \t]*+=[ \t]*+'
+    r'(?:"((?:[^"\\\r\n]++|\\[^\r\n])*+)"?|([^;\r\n]*+))'
+)
 _FOLD_RE = re.compile(r"\r?\n[ \t]++")
 _BACKSLASH_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
 _BOUNDARY_PARAM_RE = re.compile(
@@ -649,6 +658,53 @@ def _field_name_readings(raw: str) -> set[str]:
     return readings
 
 
+def _decode_sections(sections: Sequence[tuple[bool, str]]) -> str:
+    """RFC 2231 reading of ordered segments; extended ones are percent-decoded bytes."""
+    charset = "utf-8"
+    data = bytearray()
+    for position, (extended, value) in enumerate(sections):
+        if not extended:
+            data += value.encode("utf-8", "surrogatepass")
+            continue
+        if position == 0 and value.count("'") >= 2:
+            charset, _language, value = value.split("'", 2)
+        data += unquote_to_bytes(value)
+    try:
+        return bytes(data).decode(charset or "utf-8", "replace")
+    except LookupError:
+        return bytes(data).decode("utf-8", "replace")
+
+
+def _continued_names(source: str) -> list[str]:
+    """Every name the RFC 2231 continuations (`name*0`, `name*1*`, ...) of `source` can form.
+
+    Segments are ordered by index. A repeated index is read both ways (first and last wins),
+    and a gap both ends the name (RFC 2231) and does not (a lenient server), each assembly as
+    the raw joined text (read further by `_field_name_readings`) and as decoded bytes."""
+    sections: dict[tuple[int, str], list[tuple[bool, str]]] = {}
+    for match in _NAME_SECTION_RE.finditer(source):
+        digits = match[1].lstrip("0") or "0"
+        value = (
+            _BACKSLASH_PAIR_RE.sub(r"\1", match[3]) if match[3] is not None else match[4].strip()
+        )
+        sections.setdefault((len(digits), digits), []).append((bool(match[2]), value))
+    if not sections:
+        return []
+    order = sorted(sections)
+    contiguous = []
+    for index, key in enumerate(order):
+        if key != (len(str(index)), str(index)):
+            break
+        contiguous.append(key)
+    names: list[str] = []
+    for keys in dict.fromkeys((tuple(order), tuple(contiguous))):
+        for pick in (0, -1):
+            chosen = [sections[key][pick] for key in keys]
+            names.append("".join(value for _extended, value in chosen))
+            names.append(_decode_sections(chosen))
+    return list(dict.fromkeys(names))
+
+
 def _multipart_field_is_sensitive(headers: str) -> bool:
     """Whether any reading of any `name` parameter in a part's header text is sensitive."""
     raws: list[str] = []
@@ -658,6 +714,7 @@ def _multipart_field_is_sensitive(headers: str) -> bool:
         raws.extend(
             match[1].strip(" \t\"'\\") for match in _LOOSE_NAME_PARAM_RE.finditer(source)
         )
+        raws.extend(_continued_names(source))
     return any(is_sensitive_name(name) for raw in raws for name in _field_name_readings(raw))
 
 
@@ -778,6 +835,18 @@ def _loose_spans(text: str) -> Iterator[_Span]:
             yield (value_start, end, True, "")
 
 
+def _unmerged_spans(text: str, content_types: Sequence[str] = ()) -> Iterator[_Span]:
+    """Every value span each reading (framed per boundary, then loose) finds, as found: they
+    can repeat, overlap and nest, and a malformed part can give one reading a span that holds
+    more than the value."""
+    declared = [b for ct in content_types for b in _declared_boundaries(ct)]
+    if len(text) >= 1 << 32 or (not declared and _DISPOSITION_LINE_RE.search(text) is None):
+        return iter(())
+    boundaries = list(dict.fromkeys(b for b in [*declared, *_sniffed_boundaries(text)] if b))
+    readers = [_framed_spans(text, b) for b in boundaries[:_MULTIPART_MAX_BOUNDARIES]]
+    return itertools.chain(*readers, _loose_spans(text))
+
+
 def _multipart_spans(
     text: str, content_types: Sequence[str] = (), *, plain: bool = True,
 ) -> list[_Span]:
@@ -786,14 +855,9 @@ def _multipart_spans(
     Sensitive spans are all kept. Other field values (`plain`) are kept, for masking as bodies
     of their own, up to `_MULTIPART_MAX_PLAIN`: past that the whole text is still masked as
     free text, and the memory stays bounded whatever the number of parts."""
-    declared = [b for ct in content_types for b in _declared_boundaries(ct)]
-    if len(text) >= 1 << 32 or (not declared and _DISPOSITION_LINE_RE.search(text) is None):
-        return []
-    boundaries = list(dict.fromkeys(b for b in [*declared, *_sniffed_boundaries(text)] if b))
     sensitive: list[int] = []  # start << 32 | end: one int a span, the memory a span count needs
     others: list[_Span] = []
-    readers = [_framed_spans(text, b) for b in boundaries[:_MULTIPART_MAX_BOUNDARIES]]
-    for span in itertools.chain(*readers, _loose_spans(text)):
+    for span in _unmerged_spans(text, content_types):
         if span[2]:
             sensitive.append(span[0] << 32 | span[1])
         elif plain and len(others) < _MULTIPART_MAX_PLAIN:
@@ -855,12 +919,23 @@ def _collect_multipart_secrets(
     text: str, add_secret: Callable[[Any], None], content_types: Sequence[str], depth: int,
 ) -> bool:
     spans = _multipart_spans(text, content_types)
-    for start, end, sensitive, content_type in spans:
-        value = text[start:end]
-        if sensitive:
+    if not spans:
+        return False
+    # Secrets come from each reading's own span, before the spans are joined for masking: a
+    # joined span (a malformed part read two ways) can hold more than the value, and only the
+    # value itself matches where a response echoes it on its own.
+    harvested: set[int] = set()
+    for start, end, sensitive, _content_type in _unmerged_spans(text, content_types):
+        if sensitive and (start << 32 | end) not in harvested:
+            harvested.add(start << 32 | end)
+            value = text[start:end]
             add_secret(value)
             add_secret(value.strip())
-        elif depth < _MULTIPART_MAX_DEPTH:
+    for start, end, sensitive, content_type in spans:
+        if sensitive:
+            continue  # harvested above, reading by reading
+        value = text[start:end]
+        if depth < _MULTIPART_MAX_DEPTH:
             _collect_body_secrets(
                 value, add_secret, (content_type,) if content_type else (), _depth=depth + 1
             )
