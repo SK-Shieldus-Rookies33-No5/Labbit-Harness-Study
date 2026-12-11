@@ -17,7 +17,6 @@ import {
   formatTokenCount,
   type Layer3JudgeView,
   layer3JudgeFromMarkdown,
-  layer3JudgeFromSummary,
   reportOverview,
   showsTierColumn,
   type TargetSummaryRow,
@@ -27,6 +26,7 @@ import {
   VERDICT_LABELS,
   type VerdictClass,
   verdictCounts,
+  watchLayer3Judge,
 } from "@/lib/harness-report";
 import { copyText } from "@/lib/utils";
 
@@ -114,36 +114,15 @@ function AiAssessmentSummary({ report }: { report: unknown }) {
   );
 }
 
-type JudgeState = { view: Layer3JudgeView | null; loading: boolean };
-
-/** The post-run judge of runId from the job server, else the section of a report.md Markdown. */
-function useLayer3Judge(runId: string | undefined, markdown: string): JudgeState {
-  const fromMarkdown = React.useMemo(() => layer3JudgeFromMarkdown(markdown), [markdown]);
-  const [state, setState] = React.useState<JudgeState>({ view: null, loading: Boolean(runId) });
-  React.useEffect(() => {
-    if (!runId) {
-      setState({ view: null, loading: false });
-      return;
-    }
-    const controller = new AbortController();
-    setState({ view: null, loading: true });
-    void fetch(`/api/harness/runs/${encodeURIComponent(runId)}/judge-summary`, {
-      credentials: "omit",
-      signal: controller.signal,
-    })
-      .then(async (res) => (res.ok ? ((await res.json()) as unknown) : null))
-      .catch(() => null)
-      .then((body) => {
-        if (!controller.signal.aborted) setState({ view: layer3JudgeFromSummary(body, runId), loading: false });
-      });
-    return () => controller.abort();
-  }, [runId]);
-  return { view: state.view ?? fromMarkdown, loading: state.loading && fromMarkdown === null };
-}
-
 function Layer3JudgeSummary({ runId, markdown }: { runId?: string; markdown: string }) {
-  const { view, loading } = useLayer3Judge(runId, markdown);
-  if (loading || view === null) return null;
+  const fromMarkdown = React.useMemo(() => layer3JudgeFromMarkdown(markdown), [markdown]);
+  const [summary, setSummary] = React.useState<Layer3JudgeView | null>(null);
+  React.useEffect(() => {
+    if (runId) return watchLayer3Judge(runId, setSummary);
+  }, [runId]);
+
+  const view = summary ?? fromMarkdown;
+  if (view === null) return null;
   return (
     <section
       aria-labelledby="layer3-judge-heading"
@@ -295,7 +274,7 @@ function TargetSummary({ report, markdown, runId }: { report: unknown; markdown:
     <div className="grid gap-4">
       <VerdictTotals rows={rows} aiTotal={aiTotal} />
       <AiAssessmentSummary report={report} />
-      <Layer3JudgeSummary runId={runId} markdown={markdown} />
+      <Layer3JudgeSummary key={runId} runId={runId} markdown={markdown} />
       <section aria-labelledby="target-summary-heading" className="grid gap-2">
         <h3 id="target-summary-heading" className="font-medium text-sm">
           점검 대상별 결과 요약
