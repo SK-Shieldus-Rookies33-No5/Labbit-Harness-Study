@@ -185,6 +185,37 @@ def test_connection_error_is_recorded() -> None:
     assert record["response"] is None and record["execution"]["timeout"] is False
 
 
+def test_transport_diagnostics_omit_credentials_outside_the_request() -> None:
+    # A proxy or transport can report credentials absent from the request's secret index.
+    canaries = ("fixture-bearer-value", "fixture-cookie-value", "fixture-password-value")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        token, cookie, password = canaries
+        raise httpx.LocalProtocolError(
+            f"Authorization: Bearer {token}, Cookie: sid={cookie}, password={password}",
+            request=request,
+        )
+
+    kit = Kit(respond)
+    output = kit.call("http_request", url="http://localhost")
+    assert output.is_error and "LocalProtocolError" in output.content
+    error = kit.store.get("run", "c1")["execution"]["error"]
+    assert "LocalProtocolError" in error
+    for secret in canaries:
+        assert secret not in output.content
+        assert secret not in error
+
+
+def test_unconfigured_auth_reports_configuration_error_without_dispatch() -> None:
+    kit = Kit(lambda _: pytest.fail("request reached transport without an auth store"))
+    output = kit.call("http_request", url="http://localhost", auth_context_id="sample")
+    assert output.is_error
+    assert "Authentication contexts are not configured" in output.content
+    assert kit.store.get("run", "c1")["execution"]["error"] == (
+        "Authentication contexts are not configured"
+    )
+
+
 def test_duplicate_transaction_id_is_rejected_before_second_request() -> None:
     requests: list[httpx.Request] = []
 

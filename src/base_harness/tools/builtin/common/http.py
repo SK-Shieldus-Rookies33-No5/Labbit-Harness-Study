@@ -117,6 +117,7 @@ _SOURCE_SCHEMA = {
     ),
 }
 _INTERNAL_HEADER_NAMES = CORRELATION_HEADERS
+_AUTH_NOT_CONFIGURED = "Authentication contexts are not configured"
 
 ProxySource = str | HttpProxy | Callable[[], str | HttpProxy | None]
 
@@ -559,7 +560,7 @@ def _exchange(
     try:
         if auth_context_id is not None:
             if auth_store is None:
-                raise AuthContextError("Authentication contexts are not configured")
+                raise AuthContextError(_AUTH_NOT_CONFIGURED)
             headers = auth_store.inject(
                 auth_context_id, url, headers, method=method,
                 identity_proof_id=f"{context.run_id}:{context.call_id}",
@@ -636,12 +637,15 @@ def _exchange(
         record["execution"]["error"] = "BOLA_POST_EXACT_GRANT_REQUIRED"
     except _BolaReadDenied:
         record["execution"]["error"] = "BOLA_READ_EXACT_GRANT_REQUIRED"
-    except (httpx.HTTPError, AuthContextError) as exc:
-        # A transport error may quote a rejected credential-bearing header.
-        detail = (
-            type(exc).__name__ if auth_context_id or session_id else f"{type(exc).__name__}: {exc}"
+    except AuthContextError as exc:
+        record["execution"]["error"] = (
+            _AUTH_NOT_CONFIGURED if exc.args == (_AUTH_NOT_CONFIGURED,) else "AuthContextError"
         )
-        record["execution"].update(timeout=isinstance(exc, httpx.TimeoutException), error=detail)
+    except httpx.HTTPError as exc:
+        # Even without a session, transport exceptions may quote proxy credentials.
+        record["execution"].update(
+            timeout=isinstance(exc, httpx.TimeoutException), error=type(exc).__name__
+        )
 
     if identity_check:
         response_record = record["response"]

@@ -39,11 +39,14 @@ def auth_context_handoff_tool(auth: AuthContextStore, traffic: TransactionStore)
                         else f"publish requires nonblank {field}"
                     )
                     return ToolOutput(message, is_error=True)
+        try:
+            origin = canonical_http_origin(args.get("origin", ""))
+        except AuthContextError:
+            return ToolOutput("Invalid HTTP origin", is_error=True)
         proof_context_id = ""
         proof_id = ""
         try:
             run_id = traffic.cookie_run_id(context.run_id)
-            origin = canonical_http_origin(args["origin"])
             account_id = args["account_id"]
             if args["origin"] != origin:
                 return ToolOutput(

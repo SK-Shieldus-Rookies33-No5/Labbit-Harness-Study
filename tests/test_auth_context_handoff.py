@@ -26,6 +26,20 @@ from base_harness.worker_profiles import load_snapshot
 ORIGIN = "https://bank.test"
 
 
+def test_handoff_rejects_credential_bearing_origin_without_echoing_it() -> None:
+    handoff = auth_context_handoff_tool(AuthContextStore(), TransactionStore())
+    result = handoff.handler(
+        {
+            "action": "acquire",
+            "origin": "https://fixture-user:fixture-password@bank.test",
+            "account_id": "owner",
+        },
+        ToolContext("worker", "invalid-origin"),
+    )
+    assert result.is_error
+    assert result.content == "Invalid HTTP origin"
+
+
 def test_uuid_alias_handoff_across_workers_keeps_bola_review(monkeypatch) -> None:
     """A /me UUID supports reuse, while an unconfirmed access policy cannot earn a verdict."""
     auth, traffic = AuthContextStore(), TransactionStore()
