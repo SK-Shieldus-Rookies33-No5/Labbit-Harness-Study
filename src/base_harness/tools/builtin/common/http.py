@@ -42,7 +42,7 @@ from base_harness.redaction import (
     mask_text,
     mask_url,
 )
-from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.auth import AuthContextError, AuthContextStore, public_auth_reason
 from base_harness.tools.transactions import (
     REFERENCE_KEY,
     SCHEMA_VERSION,
@@ -638,9 +638,7 @@ def _exchange(
     except _BolaReadDenied:
         record["execution"]["error"] = "BOLA_READ_EXACT_GRANT_REQUIRED"
     except AuthContextError as exc:
-        record["execution"]["error"] = (
-            _AUTH_NOT_CONFIGURED if exc.args == (_AUTH_NOT_CONFIGURED,) else "AuthContextError"
-        )
+        record["execution"]["error"] = _auth_error_text(exc)
     except httpx.HTTPError as exc:
         # Even without a session, transport exceptions may quote proxy credentials.
         record["execution"].update(
@@ -677,6 +675,16 @@ def _exchange(
 
     record["timing"]["duration_ms"] = int((time.monotonic() - started) * 1000)
     return record
+
+
+def _auth_error_text(exc: AuthContextError) -> str:
+    """The worker-visible error of a refused auth context: the store's fixed reason, so a
+    worker can tell an expired lease from an unknown or invalidated context, never the raw
+    message (BUG-15). A reason outside the public list stays the bare class name."""
+    if exc.args == (_AUTH_NOT_CONFIGURED,):
+        return _AUTH_NOT_CONFIGURED
+    reason = public_auth_reason(exc)
+    return f"AuthContextError: {reason}" if reason else "AuthContextError"
 
 
 def _send_prepared(

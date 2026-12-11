@@ -768,3 +768,53 @@ def test_trailing_bytes_after_an_inner_stream_are_dropped_not_buffered() -> None
         tracemalloc.stop()
     assert decoded == (body, False)
     assert peak < 4_000_000, peak  # the trailing bytes never pile up in unused_data
+
+
+
+def test_auth_context_refusal_names_the_host_reason_without_credentials(monkeypatch) -> None:
+    """BUG-15: an expired or unpublished account context, an unknown context ID and a
+    header override reach the worker as the store's fixed reason, never as a credential;
+    an unlisted message is reduced to the bare class name."""
+    from base_harness.tools.auth import AuthContextError, AuthContextStore
+
+    origin = "https://bank.test"
+    token = "Bearer bug15-token-SECRET"
+    auth, traffic = AuthContextStore(), TransactionStore()
+    auth.begin_account_login("run", origin, "owner")
+    auth.register("owner-ctx", origin=origin, headers={"Authorization": token})
+    auth.finish_account_login("run", origin, "owner", "owner-ctx")
+    auth.register("static-ctx", origin=origin, headers={"Authorization": token})
+    request = http_tools(
+        traffic, ToolLimits(), auth_store=auth,
+        transport=httpx.MockTransport(lambda _: pytest.fail("refused request was sent")),
+    )[0]
+
+    def call(call_id: str, **args: Any) -> tuple[ToolOutput, str]:
+        output = request.handler(
+            {"url": origin + "/api/files/1", **args}, ToolContext("run", call_id)
+        )
+        return output, traffic.get("run", call_id)["execution"]["error"]
+
+    cases = {
+        "lease": ({"auth_context_id": "owner-ctx"},
+                  "AuthContextError: identity GET is required before account reuse"),
+        "unknown": ({"auth_context_id": token},
+                    "AuthContextError: unknown auth context"),
+        "override": ({"auth_context_id": "static-ctx",
+                      "headers": {"authorization": "Bearer worker-supplied"}},
+                     "AuthContextError: request must not override auth context headers"),
+    }
+    for call_id, (args, expected) in cases.items():
+        output, error = call(call_id, **args)
+        assert output.is_error and error == expected, call_id
+        assert f"request failed: {expected}" in output.content
+        assert "bug15-token-SECRET" not in output.content + error
+
+    # A message outside the reviewed list (here one quoting the credential) stays opaque.
+    def leaky_inject(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        raise AuthContextError(f"rejected {token}")
+
+    monkeypatch.setattr(auth, "inject", leaky_inject)
+    output, error = call("leaky", auth_context_id="owner-ctx")
+    assert output.is_error and error == "AuthContextError"
+    assert "bug15-token-SECRET" not in output.content

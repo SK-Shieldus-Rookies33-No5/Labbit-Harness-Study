@@ -627,3 +627,78 @@ def test_cookie_authenticated_contexts_keep_every_response_cookie():
         store.update_cookies(context, url, _set_cookie_response(url, "transferGrade=vip; Path=/"))
         assert "transferGrade" in store.metadata(context)["cookie_names"]
     assert store.cookie_auth_possible("unknown-context")
+
+
+
+def _auth_error_messages() -> tuple[set[str], list[str]]:
+    """Constant and computed first arguments of every `AuthContextError(...)` raised by the
+    auth store and the shared auth contract (source walk)."""
+    import ast
+    from pathlib import Path
+
+    from base_harness import auth_contract
+
+    constants: set[str] = set()
+    computed: list[str] = []
+    for module in (auth_module, auth_contract):
+        tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "AuthContextError" and node.args):
+                first = node.args[0]
+                if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                    constants.add(first.value)
+                elif isinstance(first, ast.JoinedStr) and isinstance(first.values[0], ast.Constant):
+                    computed.append(first.values[0].value)
+                elif isinstance(first, ast.BinOp) and isinstance(first.left, ast.Constant):
+                    computed.append(first.left.value)
+                else:
+                    computed.append("")
+    return constants, computed
+
+
+def test_every_store_auth_reason_is_reviewed_into_the_public_list():
+    """BUG-15: a worker sees a store reason only from the reviewed list. A new fixed reason
+    fails here until it is added; a computed one must start with a public lead-in."""
+    constants, computed = _auth_error_messages()
+    assert constants == set(auth_module.PUBLIC_AUTH_REASONS)
+    assert computed and all(
+        any(text == prefix + ": " for prefix in auth_module.PUBLIC_AUTH_REASON_PREFIXES)
+        for text in computed
+    ), computed
+
+
+def test_public_auth_reason_passes_fixed_reasons_and_drops_values():
+    reason = auth_module.public_auth_reason
+    assert reason(AuthContextError("identity GET is required before account reuse")) == (
+        "identity GET is required before account reuse"
+    )
+    # Computed messages keep only the fixed lead-in, whatever the value holds.
+    assert reason(AuthContextError("unknown auth context: Bearer sk-live-SECRET")) == (
+        "unknown auth context"
+    )
+    assert reason(AuthContextError(
+        "request must not override auth context headers: authorization, cookie"
+    )) == "request must not override auth context headers"
+    # Anything else is withheld: unlisted text, extra args, other classes, non-strings.
+    for refused in (
+        AuthContextError("token=sk-live-SECRET rejected"),
+        AuthContextError("auth context was invalidated", "Cookie: sid=SECRET"),
+        AuthContextError("unknown auth context"),  # a lead-in without its separator
+        AuthContextError(b"identity check retry limit reached"),
+        ValueError("identity check retry limit reached"),
+    ):
+        assert reason(refused) == ""
+    # The store's real refusals carry their listed reason, not the credential.
+    store = AuthContextStore()
+    store.register(
+        "owner", origin="https://example.test",
+        headers={"Authorization": "Bearer store-secret-value"},
+    )
+    with pytest.raises(AuthContextError) as override:
+        store.inject("owner", "https://example.test", {"Authorization": "Bearer mine"})
+    with pytest.raises(AuthContextError) as unknown:
+        store.inject("Bearer store-secret-value", "https://example.test", {})
+    assert reason(override.value) == "request must not override auth context headers"
+    assert reason(unknown.value) == "unknown auth context"
+    assert "store-secret-value" not in reason(override.value) + reason(unknown.value)

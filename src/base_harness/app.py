@@ -973,7 +973,8 @@ def _task_tooling(
         if derive_from_profile
         else profile.tools_for(names)
     )
-    if (profile.id in {"bola_idor", "xss_proof"} and "auth_context_handoff" in public.names()
+    if (profile.id in {"bola_idor", "xss_proof", "file_download_proof"}
+        and "auth_context_handoff" in public.names()
         and "auth_context_handoff" in (profile.allowed_tools or ())
         and "auth_context_handoff" not in assigned):
         assigned = (*assigned, "auth_context_handoff")

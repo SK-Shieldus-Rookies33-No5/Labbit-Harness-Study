@@ -1943,3 +1943,95 @@ def test_engine_passes_masked_bounded_prerequisite_outputs_without_mutating_inst
     assert "inline_leak_999" not in dep_text
     assert MASK in dep_text
     assert dep_text.endswith("\n...[truncated]")
+
+
+
+def _dependency_producer_artifact(intent, artifact, round_index, outcome):
+    """Producer A's artifact for the BUG-15 depends_on readiness cases."""
+    from base_harness.types import ToolActivitySummary, ToolStatus
+
+    error_then_ok = (
+        ToolActivitySummary(
+            "c0", "http_request", ToolStatus.ERROR,
+            preview="AuthContextError: identity GET is required before account reuse",
+        ),
+        ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+    )
+    all_errors = (
+        ToolActivitySummary("c0", "http_request", ToolStatus.ERROR, preview="refused"),
+        ToolActivitySummary("c1", "http_request", ToolStatus.ERROR, preview="refused"),
+    )
+    stop, activities, errors = {
+        "recovered": (StopReason.COMPLETED, error_then_ok, 1),
+        "clean": (StopReason.COMPLETED, (error_then_ok[1],), 0),
+        "only_tool_errors": (StopReason.COMPLETED, all_errors, 2),
+        "timed_out": (StopReason.TIMEOUT, error_then_ok, 1),
+        "aborted": (StopReason.MAX_TOOL_CALLS, error_then_ok, 1),
+    }[outcome]
+    text = "A found /files/report.pdf"
+    result = RunResult(
+        artifact.worker_run_id, intent.task, stop, text, (), 2, len(activities), "", "",
+    )
+    summary = IntentExecutionSummary(
+        intent.id, artifact.worker_run_id, round_index, intent.intent, "", stop, text, 2,
+        len(activities), tool_activities=activities, tool_error_count=errors, progressed=True,
+    )
+    return WorkerExecutionArtifact(intent.id, artifact.worker_run_id, result, "", "",
+                                   summary=summary)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "runs", "detail"),
+    [
+        ("clean", True, ""),
+        # BUG-15: one recovered tool error (an expired lease, then revalidate) no longer
+        # strands every dependent intent.
+        ("recovered", True, ""),
+        ("only_tool_errors", False, "dependency not ready: only_tool_errors"),
+        ("timed_out", False, "dependency not ready: stopped:timeout"),
+        ("aborted", False, "dependency not ready: stopped:max_tool_calls"),
+    ],
+)
+def test_depends_on_accepts_a_completed_producer_that_recovered_from_a_tool_error(
+    outcome, runs, detail,
+):
+    from test_time_budgets import FakePlanner, FakeWorker, _continue, _task
+
+    started: list[str] = []
+    prerequisites: dict[str, Any] = {}
+
+    class _ProducerWorker(FakeWorker):
+        def execute_intent(self, intent, *, run_id, round_index, **kwargs):
+            started.append(intent.id)
+            if "prerequisite_outputs" in kwargs:
+                prerequisites[intent.id] = kwargs["prerequisite_outputs"]
+            artifact = super().execute_intent(
+                intent, run_id=run_id, round_index=round_index, **kwargs
+            )
+            if intent.id == "A":
+                return _dependency_producer_artifact(intent, artifact, round_index, outcome)
+            return artifact
+
+    producer = IntentTask("A", "collect", "collect task", "A instr", (), 2, 2)
+    dependent = IntentTask("C", "download", "download task", "C instr", (), 2, 0,
+                           depends_on=("A",))
+    independent = _task("D")
+    planner = FakePlanner([
+        _continue(producer, dependent, independent),
+        PlannerDecision(0, PlannerAction.COMPLETE, "done"),
+    ])
+    spec = ObjectiveSpec(
+        "obj", constraints=RunConstraints(max_intents_per_round=3, max_total_intents=4),
+    )
+    result = ExplorationEngine(planner, _ProducerWorker()).run(spec)
+
+    assert ("C" in started) is runs
+    assert "D" in started  # an independent intent is never held back by A
+    skipped = [w for w in result.incomplete_work if w.intent_id == "C"]
+    if runs:
+        assert prerequisites["C"] == (("A", "A found /files/report.pdf"),)
+        assert "C" not in result.skipped_intent_ids
+        assert skipped == []
+    else:
+        assert "C" in result.skipped_intent_ids
+        assert [(w.reason, w.detail) for w in skipped] == [("input_unavailable", detail)]

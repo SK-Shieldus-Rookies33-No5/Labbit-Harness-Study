@@ -112,6 +112,8 @@ from base_harness.intent_context import (
     LineageRejection,
     SnapshotFault,
     artifact_clean,
+    dependency_skip_detail,
+    dependency_unmet_reason,
 )
 from base_harness.pause_checkpoint import WorkerPauseCheckpoint, worker_pause_scope
 from base_harness.protocols import (
@@ -2846,6 +2848,11 @@ class ExplorationEngine:
         def completed(identifier: str) -> bool:
             return artifact_clean(acc.worker_artifacts.get(identifier))
 
+        def unmet(identifier: str) -> str:
+            # depends_on readiness: a completed producer that recovered from a tool error
+            # still counts (BUG-15); `completed` stays the recovery-completion check.
+            return dependency_unmet_reason(acc.worker_artifacts.get(identifier))
+
         def lineage_gate(
             items: tuple[IntentTask, ...],
         ) -> tuple[IntentTask, ...] | None:
@@ -3281,7 +3288,7 @@ class ExplorationEngine:
             pending = [item for item in decision.intents if item.id in blocked or item in held]
             while pending:
                 pending = drop_removed(pending)
-                ready = [item for item in pending if all(completed(dep) for dep in item.depends_on)]
+                ready = [item for item in pending if not any(unmet(dep) for dep in item.depends_on)]
                 if not ready:
                     break
                 for item in ready:
@@ -3312,7 +3319,10 @@ class ExplorationEngine:
                         outcome.failure_detail,
                     )
             for item in pending:
-                skip(item, "input_unavailable")
+                skip(
+                    item, "input_unavailable",
+                    dependency_skip_detail(unmet(dep) for dep in item.depends_on),
+                )
         else:
             for item in decision.intents:
                 if item.id in blocked or item in held:
@@ -3462,16 +3472,13 @@ class ExplorationEngine:
         progressed = failed = timed_out = False
         failure_detail = ""
 
-        def clean(identifier: str) -> bool:
-            return artifact_clean(acc.worker_artifacts.get(identifier))
-
         def blocks(identifier: str) -> tuple[tuple[str, str], ...]:
             return lineage_blocks(identifier) if lineage_blocks is not None else ()
 
-        def skip(item: IntentTask, reason: str) -> None:
+        def skip(item: IntentTask, reason: str, detail: str = "") -> None:
             acc.release_reservation(1, item.max_steps, item.max_tool_calls)
             acc.note_skipped(item.id, round_index, reason)
-            acc.add_incomplete(item.id, round_index, reason)
+            acc.add_incomplete(item.id, round_index, reason, *((detail,) if detail else ()))
             emit(
                 EngineEventType.INTENT_SKIPPED,
                 round_index=round_index,
@@ -3496,11 +3503,17 @@ class ExplorationEngine:
             prerequisite_outputs: dict[str, tuple[tuple[str, str], ...]] = {}
             known_secrets = self._model_capture.keys if self._model_capture is not None else ()
             for item in ready:
-                if any(
-                    by_id.get(dep) is None or by_id[dep].inputs or not clean(dep)
-                    for dep in item.depends_on
-                ):
+                if any(by_id.get(dep) is None or by_id[dep].inputs for dep in item.depends_on):
                     skip(item, "input_unavailable")
+                    continue
+                # A producer that completed after recovering from a tool error satisfies
+                # depends_on; a failed, aborted, timed-out or output-less one does not (BUG-15).
+                not_ready = dependency_skip_detail(
+                    dependency_unmet_reason(acc.worker_artifacts.get(dep))
+                    for dep in item.depends_on
+                )
+                if not_ready:
+                    skip(item, "input_unavailable", not_ready)
                     continue
                 if item.inputs:
                     expected = {"document_summary": 1, "document_comparison": 2}.get(

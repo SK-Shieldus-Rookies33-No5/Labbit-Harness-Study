@@ -58,6 +58,7 @@ from base_harness.intent_context import (
     artifact_clean,
     build_entry_record,
     build_policy,
+    dependency_unmet_reason,
     disclose_prior_intent,
     render_worker_view,
     reproject,
@@ -710,8 +711,20 @@ def test_d9_artifact_clean_agrees_with_the_inline_copies():
     assert [artifact_clean(v) for v in variants] == [_baseline_clean(v) for v in variants]
     assert [artifact_clean(v) for v in variants] == [
         False, True, False, False, False, False, False, False, False]
+    # BUG-15: the depends_on gate drops only the zero-tool-error clause; artifact_clean stays
+    # the permission-recovery completion check.
+    # The tool-error variant keeps its one OK activity: a recovered producer is ready.
+    assert [dependency_unmet_reason(v) for v in variants] == [
+        "no_artifact", "", "stopped:max_steps", "no_output", "worker_error", "no_summary",
+        "stopped:timeout", "worker_error", ""]
+    all_failed = replace(base, summary=replace(
+        base.summary, tool_error_count=1,
+        tool_activities=(ToolActivitySummary("c0", "http_request", ToolStatus.ERROR),),
+    ))
+    assert dependency_unmet_reason(all_failed) == "only_tool_errors"
     source = RUNTIME.read_text(encoding="utf-8")
-    assert source.count("artifact_clean(acc.worker_artifacts.get(identifier))") == 2
+    assert source.count("artifact_clean(acc.worker_artifacts.get(identifier))") == 1
+    assert source.count("dependency_unmet_reason(acc.worker_artifacts.get(") == 2
 
 
 # --------------------------------------------------------------------------- recovery harness

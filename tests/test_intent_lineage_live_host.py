@@ -226,7 +226,12 @@ def test_worker_acquires_reference_login_by_planner_alias_without_username(monke
         refused = handoff.handler(
             {"action": "acquire", "origin": origin, "account_id": unknown}, reuse_worker,
         )
-        assert refused.is_error and refused.content == NO_CONTEXT_MESSAGE
+        assert refused.is_error and refused.content == (
+            f"{NO_CONTEXT_MESSAGE}: no login or published context exists for this account_id "
+            "on this origin; use the account label the planner listed or this tool returned, "
+            "or log in with browser_login"
+        )
+        assert unknown not in refused.content
     # Receipt tools record `account_id`, so their lookup stays on the private ID.
     with pytest.raises(auth_module.AuthContextError):
         run.auth.acquire_account(RUN, ORIGIN, alias)

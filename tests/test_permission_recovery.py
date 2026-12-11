@@ -38,6 +38,7 @@ from base_harness.types import (
     RunConstraints,
     RunResult,
     StopReason,
+    ToolActivitySummary,
     ToolCall,
     ToolContext,
     ToolSpec,
@@ -1234,3 +1235,46 @@ def test_postrun_revision_rejects_unsupported_candidate_field(tmp_path, monkeypa
     assert "revision candidate needs exact" in capsys.readouterr().err
     assert db_path.read_bytes() == before
     assert worker.calls == ["B"]
+
+
+@pytest.mark.parametrize(("outcome", "c_runs"), [("recovered", True), ("only_tool_errors", False)])
+def test_recovery_depends_on_accepts_a_producer_that_recovered_from_a_tool_error(
+    tmp_path, outcome, c_runs,
+):
+    """BUG-15: the approved recovery wave readies C on A's completion, not on A's zero tool
+    errors; an A whose every call failed still holds C back with a concise reason."""
+    manager, spec, docs, _planner, worker = setup(tmp_path)
+    plain = worker.execute_intent
+    activities = {
+        "recovered": (
+            ToolActivitySummary("c0", "http_request", ToolStatus.ERROR, preview="lease expired"),
+            ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+        ),
+        "only_tool_errors": (
+            ToolActivitySummary("c0", "http_request", ToolStatus.ERROR, preview="refused"),
+        ),
+    }[outcome]
+
+    def execute(intent, **kwargs):
+        artifact = plain(intent, **kwargs)
+        if intent.id != "A":
+            return artifact
+        return replace(artifact, summary=replace(
+            artifact.summary, tool_activities=activities, tool_error_count=1,
+        ))
+
+    worker.execute_intent = execute
+    try:
+        manager.start_run(spec, run_id="run", documents=docs, background=True)
+        manager.wait("run", timeout_s=3)
+        result = manager.get_result("run")
+    finally:
+        manager.shutdown()
+    assert ("C" in worker.calls) is c_runs
+    assert worker.calls[:2] == ["B", "A"]
+    skipped = [(w.reason, w.detail) for w in result.incomplete_work if w.intent_id == "C"]
+    if c_runs:
+        assert worker.prerequisites["C"] == (("A", "text\nA\n"),)
+        assert skipped == []
+    else:
+        assert skipped == [("input_unavailable", "dependency not ready: only_tool_errors")]

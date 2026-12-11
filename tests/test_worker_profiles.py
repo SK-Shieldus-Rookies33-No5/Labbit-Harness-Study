@@ -227,12 +227,14 @@ def test_file_download_profile_loads_skill_and_limits_tools():
             "file_download_find_candidates",
             "file_download_plan",
             "file_download_verify",
+            "auth_context_handoff",
         )
     ) == (
         "http_request",
         "file_download_find_candidates",
         "file_download_plan",
         "file_download_verify",
+        "auth_context_handoff",
     )
     (instructions,) = _profile_instructions(profile)
     assert "file_download_find_candidates" in instructions
@@ -800,3 +802,34 @@ def test_group_selector_expansion_rejects_unknown_ids(
     snapshot = _selector_catalog(tmp_path, roots[0])
     with pytest.raises(ValueError, match=message):
         worker_profiles.expand_worker_profile_selectors(selectors, snapshot)
+
+
+
+def test_file_download_worker_acquires_a_handed_off_session_without_logging_in():
+    """BUG-15: an authenticated download route needs the account context another worker
+    published. The profile serves auth_context_handoff even when the planner's tool list
+    omits it, and still never browser_login."""
+    from base_harness.app import _task_tooling
+    from base_harness.config import PolicyConfig, ToolLimits
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor
+    from base_harness.types import ToolSpec
+
+    public = ToolRegistry()
+    for name in ("browser_login", "http_request", "auth_context_handoff", "file_download_verify"):
+        public.register(ToolSpec(name, name, {
+            "type": "object", "properties": {}, "additionalProperties": False,
+        }, lambda *_: "unused"))
+    executor = DefaultToolExecutor(
+        public, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("example.test",))), ToolLimits()
+    )
+    snapshot = worker_profiles.load_snapshot()
+    profile = snapshot.profiles["file_download_proof"]
+    assert "auth_context_handoff" in profile.allowed_tools
+    for names in (("http_request", "file_download_verify"), ("browser_login", "http_request")):
+        catalog, _ = _task_tooling(snapshot, profile, names, 5, public, executor)
+        assert catalog.get("auth_context_handoff") is not None, names
+        assert catalog.get("browser_login") is None, names
+    # The skill tells the worker to acquire (or revalidate), not to log in.
+    (instructions,) = _profile_instructions(profile)
+    assert 'auth_context_handoff`의 `action="acquire"`' in instructions

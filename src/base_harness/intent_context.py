@@ -1178,6 +1178,42 @@ def artifact_clean(artifact: WorkerExecutionArtifact | None) -> bool:
     )
 
 
+def dependency_unmet_reason(artifact: WorkerExecutionArtifact | None) -> str:
+    """Why a same-round producer cannot satisfy `depends_on`, or "" when it can (BUG-15).
+
+    `artifact_clean` minus its zero-tool-error clause: a producer that completed with final
+    text and no worker error still hands its output to dependents after recovering from a
+    tool error (a "lease expired, use revalidate" refusal, one blocked probe). A producer
+    that is missing, stopped for any other reason (failed, aborted, timed out, hit a limit),
+    reported an error, wrote nothing, or whose recorded tool calls all failed with no
+    finding does not. `artifact_clean` stays the quality and recovery-completion signal.
+    The reason is a fixed code: no intent ID, model text or tool output."""
+    if artifact is None:
+        return "no_artifact"
+    summary = artifact.summary
+    if artifact.result.stop_reason is not StopReason.COMPLETED:
+        return f"stopped:{artifact.result.stop_reason.value}"
+    if summary is None:
+        return "no_summary"
+    if summary.stop_reason is not StopReason.COMPLETED:
+        return f"stopped:{summary.stop_reason.value}"
+    if artifact.result.error or summary.error:
+        return "worker_error"
+    if not artifact.result.final_text.strip():
+        return "no_output"
+    if summary.tool_error_count and not summary.findings and not any(
+        activity.status is ToolStatus.OK for activity in summary.tool_activities
+    ):
+        return "only_tool_errors"
+    return ""
+
+
+def dependency_skip_detail(reasons: Iterable[str]) -> str:
+    """The `IncompleteWork` detail of an `input_unavailable` dependency skip."""
+    codes = sorted({reason for reason in reasons if reason})
+    return "dependency not ready: " + ", ".join(codes) if codes else ""
+
+
 def artifact_disclosable(
     artifact: WorkerExecutionArtifact | None, summary: IntentExecutionSummary,
 ) -> bool:

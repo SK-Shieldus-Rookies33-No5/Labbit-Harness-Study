@@ -10,7 +10,8 @@
     "file_download_discover_urls",
     "file_download_find_candidates",
     "file_download_plan",
-    "file_download_verify"
+    "file_download_verify",
+    "auth_context_handoff"
   ],
   "skill_paths": ["file-download-prove/SKILL.md"],
   "selection": {

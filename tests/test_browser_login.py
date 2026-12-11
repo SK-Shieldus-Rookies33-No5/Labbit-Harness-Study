@@ -1714,7 +1714,9 @@ def test_live_local_browser_login_and_auth_context_handoff(monkeypatch) -> None:
         assert before_identity.is_error
         before_record = tx_store.get("run1", "me_before_identity")
         assert before_record is not None
-        assert before_record["execution"]["error"] == "AuthContextError"
+        assert before_record["execution"]["error"] == (
+            "AuthContextError: identity GET is required before account reuse"
+        )
 
         identity_output = http_request.handler(
             {"url": f"{base_url}/api/users/me", "auth_context_id": auth_context_id},
