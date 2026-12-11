@@ -9,32 +9,40 @@ import sys
 import time
 import unicodedata
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event, Lock, get_ident
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from .check_families import specialist_check
 from .config import load_model_config, read_experiment_env
+from .deadline import Deadline, DeadlineExceeded, current_deadline, deadline_scope
 from .errors import HarnessError
 from .judge import (
     _CHAIN_FAULTS,
+    _LEGACY_POLICY,
+    CLAIM_KINDS,
     INPUT_TOO_LARGE,
     MAX_HANDLES,
     NO_ADMISSIBLE_EVIDENCE,
     JudgeCandidate,
     build_judge_packet,
     canonical,
+    claim_kind_required,
     evaluate_judge_packet,
     packet_reaches_model,
+    parse_judge_response,
 )
 from .model import build_model_client
 from .model.exchanges import ExchangeCapture
+from .protocols import observe_model_sends
 from .redaction import mask_text, sanitize_output_text
 from .report.assessment_projection import harvest_selected_secrets, project_selected_evidence
 from .report.assessment_source import AssessmentSourceError, read_assessment_source
+from .types import FinishReason, Message
 
 CAVEAT = (
     "Judge findings are llm_assessed for cited samples only. They do not modify "
@@ -46,6 +54,232 @@ _VERDICT_ORDER = {"FAIL": 0, "REVIEW": 1, "PASS": 2}
 _CELL_LIMIT = 96
 _CELL_TOKEN = re.compile(r"[A-Za-z0-9_]{1,64}")
 _CELL_MARKUP = re.compile(r"([\\`*_\[\]#|~!])")
+
+
+# ENH-07: what a strict-parse failure tells the model on its one repair attempt. Fixed texts only:
+# neither the rejected answer nor any evidence is ever echoed back.
+_FORMAT_PROBLEMS = {
+    "invalid response size": "the answer exceeds 8192 UTF-8 bytes",
+    "duplicate key": "a key appears twice",
+    "invalid fields": "the object does not have exactly the required keys",
+    "invalid enum": "verdict or confidence is outside its allowed values",
+    "invalid text": "rationale or missing_evidence is not a string within its byte limit",
+    "invalid claim_kind": "claim_kind is not a short string",
+    "invalid citations": "rationale is empty or citations is not a list within its limit",
+    "invalid citation": (
+        "a citation does not have exactly handle, field and quote as strings, or a handle "
+        "is not like E1"
+    ),
+}
+
+
+def _format_problem(response, packet):
+    """Why a judge answer would be graded JUDGE_INVALID_FORMAT, or None.
+
+    Mirrors evaluate_judge_packet branch for branch, so every answer it grades
+    JUDGE_INVALID_FORMAT (and only those) gets the retry: a tool call or a refusal is graded
+    otherwise and never retried; a cut-off answer (length), an answer that ended for another
+    reason (other) or under another role, and a STOP answer that the strict parser (or the
+    judge-policy-5 claim_kind vocabulary) rejects are format failures."""
+    message = response.message
+    if message.tool_calls or response.finish_reason == FinishReason.TOOL_CALLS:
+        return None
+    if response.finish_reason == FinishReason.REFUSAL:
+        return None
+    if response.finish_reason == FinishReason.LENGTH:
+        return "the answer was cut off at the output limit; keep it much shorter"
+    if response.finish_reason != FinishReason.STOP or message.role != "assistant":
+        return "the answer did not end normally; reply with only the JSON object as plain text"
+    try:
+        proposal = parse_judge_response(message.content, policy=packet.policy_version)
+    except json.JSONDecodeError:
+        return "the answer is not one raw JSON object (no prose, no markdown code fences)"
+    except (ValueError, RecursionError) as exc:
+        return _FORMAT_PROBLEMS.get(str(exc), "the answer does not match the required schema")
+    if claim_kind_required(packet) and proposal.claim_kind not in CLAIM_KINDS:
+        return "claim_kind is not weakness, control_held or observation_only"
+    return None
+
+
+def _format_reminder(packet, problem):
+    keys = (
+        "verdict, confidence, citations, rationale, missing_evidence"
+        if packet.policy_version == _LEGACY_POLICY
+        else "verdict, claim_kind, confidence, citations, rationale, missing_evidence"
+    )
+    return (
+        f"[host format check] Your previous answer was rejected before grading: {problem}. "
+        f"Answer again with only one raw JSON object with exactly these keys: {keys}. Follow "
+        "the system instructions and byte limits; keep rationale to a few short sentences. "
+        "This is the only retry."
+    )
+
+
+class _RetryNotSent(DeadlineExceeded):
+    """The retry's window closed before its request was handed to the provider's transport."""
+
+
+class _FormatRetryModel:
+    """One judge item's model: at most one bounded format-repair retry (ENH-07).
+
+    The retry runs in the same detached call as the first answer, so evaluate_judge_packet's
+    item timeout and run deadline bound both. It resends the item's own messages plus a fixed
+    reminder, through a second capture-bound client with its own logical call ID (an audited
+    client is reserved for one logical call).
+
+    The retry is admitted under the lock, after the retry client is bound and its messages are
+    built: close() and the item deadline are checked there, and an admitted retry gets its own
+    window, a deadline no later than the item's. The retry runs only inside that window, which
+    is checked once more right before the call and by the provider client's deadline preflight
+    (effective_timeout). Neither check is the send itself: close() or the deadline can land
+    after them, while the SDK request is still being built. So each send is gated twice through
+    the client's send observer (observe_model_sends):
+
+    - its SDK call runs inside a gate (a send in flight), entered under the lock only while the
+      window is open; close() expires the window under the same lock and then waits for a send
+      already in flight to leave its gate, at most until the item deadline;
+    - the HTTP send wrapper calls the gate's handoff check inside the selected transport, right
+      before the request is handed over (after the transport was selected and the request was
+      built and recorded); under the lock it refuses the request once close() has been called
+      or the window has expired, and nothing reaches the transport.
+
+    So no retry request is admitted to the transport once close() has been called, nor after
+    the window expired; retry_call_id no longer changes either. A refused retry sent nothing:
+    the first answer keeps the outcome. A retry already handed over stays bounded by the window
+    (its transport timeout is clipped to it); close() waits for it to leave the gate, but never
+    past the item deadline, so a transport that holds the request cannot hold close() longer.
+
+    A provider client that cannot report its sends (no observe_sends) keeps only the checks
+    before the call and its own deadline preflight; one whose HTTP client does not run the
+    handoff check (not ExchangeHTTPClient) keeps the gate, so close() still waits for it."""
+
+    def __init__(self, first, bind_retry, packet):
+        self._first = first
+        self._bind_retry = bind_retry
+        self._packet = packet
+        self._lock = Lock()
+        self._closed = False
+        self._window = None
+        self._item_deadline = None
+        self._sent = 0
+        self._in_flight = 0
+        self._sender = None
+        self._settled = Event()
+        self._settled.set()
+        self.retry_call_id = None
+
+    def close(self):
+        """End the item's window: no retry request is handed to the transport after this call.
+
+        A send already in flight (inside its gate) is waited for, at most for what is left of
+        the item deadline: it is refused at its handoff or was already handed over. A transport
+        that holds a handed-over request past the item deadline does not hold close() with it
+        (the request was admitted inside the window). Not waited for from the sending thread
+        itself."""
+        with self._lock:
+            self._closed = True
+            if self._window is not None:
+                self._window.expire()
+            wait = self._in_flight and self._sender != get_ident()
+            item_deadline = self._item_deadline
+        if wait:
+            remaining = None if item_deadline is None else item_deadline.remaining()
+            self._settled.wait(None if remaining is None else max(0.0, remaining))
+
+    def _refuse_unless_open(self, when):
+        """Under the lock: raise unless the retry's window is open."""
+        if self._closed or self._window is None or self._window.expired():
+            raise _RetryNotSent(f"judge-retry window closed before the retry {when}")
+
+    def _admit_send(self):
+        """The provider client is about to send a retry request: its gate, or a refusal."""
+        with self._lock:
+            self._refuse_unless_open("was sent")
+        return self._send_gate()
+
+    @contextmanager
+    def _send_gate(self):
+        """One send in flight; yields the handoff check its HTTP send wrapper runs."""
+        with self._lock:
+            self._refuse_unless_open("was sent")
+            self._in_flight += 1
+            self._sender = get_ident()
+            self._settled.clear()
+            # Counted as sent unless its handoff is refused before anything was handed over.
+            self._sent += 1
+        handed = []
+
+        def hand_off():
+            with self._lock:
+                if self._closed or self._window.expired():
+                    if not handed:
+                        self._sent -= 1
+                    raise _RetryNotSent(
+                        "judge-retry window closed before the retry reached the transport"
+                    )
+                handed.append(True)
+
+        try:
+            yield hand_off
+        finally:
+            with self._lock:
+                self._in_flight -= 1
+                if not self._in_flight:
+                    self._sender = None
+                    self._settled.set()
+
+    def _not_sent(self, response):
+        """The retry sent nothing: the first answer keeps the outcome."""
+        with self._lock:
+            if not self._closed:
+                self.retry_call_id = None
+        return response
+
+    def _may_start(self, deadline):
+        return not self._closed and self.retry_call_id is None and not (
+            deadline is not None and deadline.expired()
+        )
+
+    def complete_phase(self, phase, messages, tools):
+        response = self._first.complete_phase(phase=phase, messages=messages, tools=tools)
+        problem = _format_problem(response, self._packet)
+        deadline = current_deadline()
+        if problem is None:
+            return response
+        with self._lock:
+            if not self._may_start(deadline):
+                return response
+        # Prepared outside the lock so close() never waits on it; nothing is sent yet.
+        call_id = uuid4().hex
+        retry = self._bind_retry(call_id)
+        retry_messages = [*messages, Message("user", _format_reminder(self._packet, problem))]
+        with self._lock:
+            # Checked again after the preparation: the window may have closed or the deadline
+            # passed meanwhile. The unsent client is dropped.
+            if not self._may_start(deadline):
+                return response
+            # The retry's own window follows the item deadline (linked) and close() (expire).
+            window = (
+                deadline.child(None, label="judge-retry", linked=True)
+                if deadline is not None
+                else Deadline(None, label="judge-retry")
+            )
+            self._window = window
+            self._item_deadline = deadline
+            self.retry_call_id = call_id
+        with deadline_scope(window):
+            # close() or the item deadline may land between the lock and this call.
+            if window.expired():
+                return self._not_sent(response)
+            try:
+                with observe_model_sends(retry, self._admit_send):
+                    return retry.complete_phase(phase=phase, messages=retry_messages, tools=tools)
+            except _RetryNotSent:
+                with self._lock:
+                    sent = self._sent
+                if sent:
+                    raise  # an earlier attempt of this retry was sent: it failed in its window
+                return self._not_sent(response)
 
 
 class JudgeSummaryUnavailable(ValueError):
@@ -1022,34 +1256,54 @@ def run(args):
         for index in order:
             packet = selected[index]
             call_id = uuid4().hex
-            model = capture.bind(client, capture, logical_call_id=call_id)
-            capture.check()
-            assessment = evaluate_judge_packet(
+            model = _FormatRetryModel(
+                capture.bind(client, capture, logical_call_id=call_id),
+                lambda retry_id: capture.bind(client, capture, logical_call_id=retry_id),
                 packet,
-                model,
-                model_id=config.model,
-                deadline=end,
-                timeout_s=args.item_timeout_s,
-                redactor=lambda s: sanitize_output_text(mask_text(s, secrets)),
             )
-            linked = capture.finish_judge(
-                call_id,
-                assessment.reason_code,
-                assessment.verdict,
-                allow_no_attempt=assessment.reason_code
-                in {
-                    "JUDGE_BUDGET_EXCEEDED",
-                    "JUDGE_UNAVAILABLE",
-                    INPUT_TOO_LARGE,
-                    NO_ADMISSIBLE_EVIDENCE,
-                }
+            capture.check()
+            try:
+                assessment = evaluate_judge_packet(
+                    packet,
+                    model,
+                    model_id=config.model,
+                    deadline=end,
+                    timeout_s=args.item_timeout_s,
+                    redactor=lambda s: sanitize_output_text(mask_text(s, secrets)),
+                )
+            finally:
+                model.close()
+            no_attempt = assessment.reason_code in {
+                "JUDGE_BUDGET_EXCEEDED",
+                "JUDGE_UNAVAILABLE",
+                INPUT_TOO_LARGE,
+                NO_ADMISSIBLE_EVIDENCE,
+            } or (
                 # judge-policy-5 grades an undecidable packet without a request. Allowed only
                 # when the host itself computed that, never from the reason code alone.
-                or (
-                    assessment.reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
-                    and not packet_reaches_model(packet)
-                ),
+                assessment.reason_code == "JUDGE_INCOMPLETE_EVIDENCE"
+                and not packet_reaches_model(packet)
             )
+            linked = None
+            if model.retry_call_id is not None:
+                # The retry's exchange carries the item's outcome; a retry that never reached
+                # the capture (the item's window closed first) leaves the outcome on the first.
+                linked = capture.finish_judge(
+                    model.retry_call_id,
+                    assessment.reason_code,
+                    assessment.verdict,
+                    allow_no_attempt=no_attempt,
+                )
+            if linked is None:
+                linked = capture.finish_judge(
+                    call_id,
+                    assessment.reason_code,
+                    assessment.verdict,
+                    allow_no_attempt=no_attempt,
+                )
+            else:
+                # The first answer's own disposition: rejected by the strict parser.
+                capture.finish_judge(call_id, "JUDGE_INVALID_FORMAT", "REVIEW")
             graded[index] = asdict(replace(assessment, exchange_call_id=linked))
     # Recorded in source order, index for index with packet_manifests.
     assessments = [graded[index] for index in range(len(selected))]
