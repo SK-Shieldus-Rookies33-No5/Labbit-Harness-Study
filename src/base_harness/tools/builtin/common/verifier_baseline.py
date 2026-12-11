@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -29,6 +30,7 @@ from base_harness.tools.auth import AuthContextError, AuthContextStore, canonica
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
 
+from ..oracle.adapter import accepts_baseline
 from .auth_handoff import HostGetSender, ensure_account_context
 from .http import display_secrets
 
@@ -134,6 +136,36 @@ def _record_secrets(*records: object) -> tuple[str, ...]:
     return tuple(sorted({*secrets, *escaped}, key=len, reverse=True))
 
 
+def _credential_query_values(url: str, *records: object) -> frozenset[str]:
+    """The values of credential-named query parameters of the URL and the records' requests,
+    however short.
+
+    The display masking (`_record_secrets`, http.py `display_secrets`) already takes header
+    and cookie values at any length, but query values only from four characters on
+    (redaction.py `_harvest_secrets`), so a one to three character token equal to the
+    parameter would still be echoed. Compared for equality only."""
+    values: set[str] = set()
+
+    def add_from(raw_url: object) -> None:
+        if isinstance(raw_url, str):
+            with suppress(ValueError):
+                for name, value in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):
+                    if is_sensitive_name(name):
+                        values.add(value)
+
+    add_from(url)
+    for record in records:
+        request = record.get("request") if isinstance(record, Mapping) else None
+        if not isinstance(request, Mapping):
+            continue
+        add_from(request.get("url"))
+        for item in request.get("query") or ():
+            if isinstance(item, Mapping) and is_sensitive_name(str(item.get("name", ""))):
+                values.add(str(item.get("value", "")))
+    values.discard("")
+    return frozenset(values)
+
+
 def _properties_fit(spec: ToolSpec, arguments: Mapping[str, Any]) -> bool:
     properties = spec.parameters.get("properties") if isinstance(spec.parameters, dict) else None
     if not isinstance(properties, dict):
@@ -183,21 +215,17 @@ def _oracle_accepts(
     spec: ToolSpec, arguments: dict[str, Any], record: Mapping[str, Any], context: ToolContext,
 ) -> bool:
     """pentest_oracle's own contract: its schema (the run's enabled locations and kinds, the
-    target length) and the baseline rule of oracle/baseline.py `resolve_baseline`: the
-    target occurs exactly once in the recorded query, and a credential-named target is never
-    replayed (oracle/adapter.py)."""
+    target length), then that tool's own `resolve_baseline` on the recorded baseline
+    (oracle/adapter.py `accepts_baseline`: the run's approved oracle scope and methods, a
+    real exchange with a status from 200, the target exactly once), and a credential-named
+    target is never replayed (oracle/adapter.py). The kind is the first allowed one."""
     kind = _first_enum(spec, "oracle_kind")
-    if kind is None or not Draft202012Validator(spec.parameters).is_valid(
-        {**arguments, "oracle_kind": kind}
-    ):
+    call = {**arguments, "oracle_kind": kind}
+    if kind is None or not Draft202012Validator(spec.parameters).is_valid(call):
         return False
-    target = arguments["target_param"]
-    request = record.get("request")
-    query = request.get("query") if isinstance(request, Mapping) else None
-    names = [
-        item.get("name") for item in query if isinstance(item, Mapping)
-    ] if isinstance(query, list) else []
-    return names.count(target) == 1 and not is_sensitive_name(target)
+    return not is_sensitive_name(arguments["target_param"]) and accepts_baseline(
+        spec, call, context,
+    )
 
 
 _CHECKER_CONTRACTS: dict[
@@ -219,12 +247,13 @@ def checker_offers(
         return []
     offers = []
     for entry in checker_arguments(context.call_id, parameter, auth_context_id):
-        spec = scope.tool_spec(entry["tool"])
+        # Every spec on the way (an outer narrowing included) must accept the arguments.
+        specs = scope.tool_specs(entry["tool"])
         accepts = _CHECKER_CONTRACTS[entry["tool"]]
-        if (
-            spec is not None
-            and _properties_fit(spec, entry["arguments"])
+        if specs and all(
+            _properties_fit(spec, entry["arguments"])
             and accepts(spec, entry["arguments"], record, context)
+            for spec in specs
         ):
             offers.append(entry)
     return offers
@@ -296,7 +325,10 @@ def verifier_baseline_tool(
         )
         secrets = _record_secrets(record, identity)
         echo_safe = (
-            isinstance(parameter, str) and mask_known_secrets(parameter, secrets) == parameter
+            isinstance(parameter, str)
+            and not is_sensitive_name(parameter)
+            and parameter not in _credential_query_values(url, record, identity)
+            and mask_known_secrets(parameter, secrets) == parameter
         )
         payload["next"] = (
             checker_offers(current_scope(), record, context, parameter, auth_context_id)

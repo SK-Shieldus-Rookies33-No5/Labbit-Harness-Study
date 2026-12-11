@@ -46,7 +46,9 @@ class HostPolicyEvent:
 class CallScope:
     """What the executor knows about the one call a handler is serving."""
 
-    __slots__ = ("_catalogs", "_clock", "_deadline", "_cancelled", "_events", "_lock")
+    __slots__ = (
+        "_catalogs", "_clock", "_deadline", "_cancelled", "_events", "_lock", "_gate", "_closed",
+    )
 
     def __init__(
         self, catalogs: tuple[ToolCatalog, ...], timeout_s: float,
@@ -58,18 +60,33 @@ class CallScope:
         self._cancelled = Event()
         self._events: list[HostPolicyEvent] = []
         self._lock = Lock()
+        # Held while a host request is gated, authorized and its decisions recorded; `close`
+        # takes it, so a decision is either wholly in the executor's final snapshot or never
+        # made (Astra 6.2 re-review, item 2).
+        self._gate = Lock()
+        self._closed = False
 
-    def tool_spec(self, name: str) -> ToolSpec | None:
-        """The spec this worker's executor would dispatch for `name`, or None.
+    def tool_specs(self, name: str) -> tuple[ToolSpec, ...]:
+        """Every distinct spec the catalogs on the way hold for `name`; () when one lacks it.
 
-        Every catalog on the way (outermost restriction first, the dispatching executor's
-        own catalog last) must hold the tool; the dispatching catalog's spec is returned."""
-        spec: ToolSpec | None = None
+        Outermost restriction first, the dispatching executor's own spec last. A host request
+        must satisfy all of them: an inner catalog never replaces a narrower spec an outer
+        restriction holds (the constraints intersect)."""
+        specs: list[ToolSpec] = []
         for catalog in self._catalogs:
             spec = catalog.get(name)
             if spec is None:
-                return None
-        return spec
+                return ()
+            if not any(spec is known for known in specs):
+                specs.append(spec)
+        return tuple(specs)
+
+    def tool_spec(self, name: str) -> ToolSpec | None:
+        """The spec the dispatching executor would run for `name` (every catalog on the way
+        must hold the tool), or None. Its constraints alone are not the worker's: check every
+        spec of `tool_specs`."""
+        specs = self.tool_specs(name)
+        return specs[-1] if specs else None
 
     def time_left(self) -> float:
         """Seconds before the executor stops waiting for this call; 0 once it has."""
@@ -81,9 +98,32 @@ class CallScope:
         """The executor stopped waiting (timeout): no further request may start."""
         self._cancelled.set()
 
-    def record(self, event: HostPolicyEvent) -> None:
+    @contextmanager
+    def deciding(self) -> Iterator[bool]:
+        """Hold while one host request is gated, authorized and its decisions recorded.
+
+        Yields False once the executor closed this scope: then no gate, guard or grant may be
+        consulted, because nothing it decided could reach the audit any more. The guard check
+        only takes locks, so `close` never waits on a network request."""
+        with self._gate:
+            yield not self._closed
+
+    def close(self) -> tuple[HostPolicyEvent, ...]:
+        """The executor is done with this call (result, error or timeout): every decision
+        recorded, for the audit. Stops new requests first, then waits for a decision in
+        progress, so a grant spent around the timeout is in the snapshot, never after it."""
+        self._cancelled.set()
+        with self._gate:
+            self._closed = True
+            return self.events()
+
+    def record(self, event: HostPolicyEvent) -> bool:
+        """Keep a decision for the audit; False (dropped) once the scope is closed."""
         with self._lock:
+            if self._closed:
+                return False
             self._events.append(event)
+            return True
 
     def events(self) -> tuple[HostPolicyEvent, ...]:
         with self._lock:

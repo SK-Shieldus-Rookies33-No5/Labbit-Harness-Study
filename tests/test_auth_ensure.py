@@ -20,6 +20,7 @@ from uuid import NAMESPACE_DNS, uuid5
 import httpx
 import pytest
 
+from base_harness.call_scope import current_scope
 from base_harness.config import Approval, LoopLimits, PolicyConfig, ToolLimits
 from base_harness.loop import AgentLoop
 from base_harness.planner import RestrictedCatalog, RestrictedExecutor
@@ -31,6 +32,7 @@ from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.common import auth_handoff, browser_login
 from base_harness.tools.builtin.common.auth_handoff import (
     AWAITING_PUBLICATION_MESSAGE,
+    CALL_TIME_EXHAUSTED,
     CONTEXT_ID_AS_ACCOUNT_MESSAGE,
     ENSURE_ACCOUNT_REQUIRED_MESSAGE,
     ENSURE_DESCRIPTION,
@@ -919,4 +921,208 @@ def test_sole_account_is_rechecked_where_it_is_used(monkeypatch, second_login):
     assert result.status is ToolStatus.ERROR
     assert result.content == ENSURE_ACCOUNT_REQUIRED_MESSAGE
     assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+
+
+# --------------------------------------------------------------------------- Astra 6.2 re-review
+# Paired regression tests for the re-review of 7bcb388 (each deny case failed on 7bcb388; its
+# allowed twin passes on both).
+
+
+def _narrowed_http_request(kit: Kit, path_pattern: str) -> ToolSpec:
+    """The registry's http_request with a url schema that admits only this path pattern."""
+    base = kit.registry.get("http_request")
+    parameters = json.loads(json.dumps(base.parameters))
+    parameters["properties"]["url"] = {
+        "type": "string", "pattern": "^" + ORIGIN.replace(".", "\\.") + path_pattern + "$",
+    }
+    return replace(base, parameters=parameters)
+
+
+def _ensure_args() -> dict[str, Any]:
+    return {"action": "ensure", "origin": ORIGIN, "account_id": "alice"}
+
+
+@pytest.mark.parametrize("allowed_path", ["/api/search", "/api/users/me"])
+def test_outer_narrowing_is_not_replaced_by_the_dispatching_catalog(allowed_path):
+    """Item 1: a task restriction over a worker catalog whose http_request is narrowed, while
+    the executor below dispatches the run's broad spec. The inner catalog must not overwrite
+    the outer narrowing (7bcb388 checked only the dispatching spec and published). Twin: an
+    outer narrowing that admits the identity URL publishes."""
+    kit = Kit()
+    kit.login("alice")
+    outer = ToolRegistry()
+    outer.register_all([
+        kit.registry.get("auth_context_handoff"), _narrowed_http_request(kit, allowed_path),
+    ])
+    executor = RestrictedExecutor(
+        kit.executor, RestrictedCatalog(outer, ("auth_context_handoff", "http_request")),
+    )
+    result = kit.call(LOGIN_WORKER, "auth_context_handoff", _ensure_args(), "ens", executor)
+    if allowed_path == "/api/users/me":
+        assert _ok(result)["state"] == "published"
+        assert kit.target.identity_count() == 1
+        return
+    assert result.status is ToolStatus.BLOCKED
+    assert result.content == HTTP_REQUEST_SCOPE_BLOCK
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+
+
+@pytest.mark.parametrize("resolver", ["refuses", "rewrites", "passes"])
+def test_host_get_runs_the_worker_http_request_resolver(resolver):
+    """Item 1: the worker's http_request resolve_arguments runs on the host GET as the
+    executor runs it on a direct call (executor.py _execute). A resolver that refuses the
+    identity GET, or resolves it to another URL, sends nothing; the worker's own direct GET
+    is refused alike. Twin: a resolver that passes the call through publishes."""
+    kit = Kit()
+    kit.login("alice")
+    seen: list[str] = []
+
+    def resolve(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        seen.append(arguments["url"])
+        if resolver == "refuses":
+            raise ValueError("refused by the worker's resolver")
+        if resolver == "rewrites":
+            return {**arguments, "url": ORIGIN + "/api/elsewhere"}
+        return arguments
+
+    narrowed = replace(kit.registry.get("http_request"), resolve_arguments=resolve)
+    executor = kit.worker("auth_context_handoff", extra=(narrowed,))
+    result = kit.call(LOGIN_WORKER, "auth_context_handoff", _ensure_args(), "ens", executor)
+    if resolver == "passes":
+        assert _ok(result)["state"] == "published"
+        assert kit.target.identity_count() == 1
+        return
+    assert seen and seen[0] == ME
+    assert result.status is ToolStatus.BLOCKED
+    assert result.content == HTTP_REQUEST_SCOPE_BLOCK
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+    if resolver == "refuses":
+        own = kit.call(LOGIN_WORKER, "http_request", {"url": ME, "auth_context_id": "ctx-alice"},
+                       "own", executor)
+        assert own.status is ToolStatus.INVALID_ARGS
+        assert kit.target.requests == []
+
+
+def _guard_answers_after_the_call_timed_out(kit: Kit) -> None:
+    """The http_request guard check of a host GET returns only after the executor stopped
+    waiting for the call (the call scope's time is up), as a slow guard would."""
+    check = kit.guard.check
+
+    def slow(spec: ToolSpec, arguments: dict[str, Any], **kwargs: Any):
+        if spec.name == "http_request":
+            scope = current_scope()
+            assert scope is not None
+            give_up = time.monotonic() + 5
+            while scope.time_left() > 0 and time.monotonic() < give_up:
+                time.sleep(0.01)
+            time.sleep(0.3)  # past the executor's own wait, which ends just after the scope's
+        return check(spec, arguments, **kwargs)
+
+    kit.guard.check = slow  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("late_guard", [True, False])
+def test_grant_spent_around_the_timeout_is_audited(late_guard):
+    """Item 2: the identity grant is spent by a guard check that finishes after the executor
+    timed the call out. On 7bcb388 the executor had already taken its audit snapshot, so the
+    spent grant got no APPROVAL_USED event. Now the executor waits for the decision in
+    progress, and no request starts after it (item 3). Twin: in time, one event as well."""
+    kit = Kit(require_permissions=True, limits=ToolLimits(timeout_s=1.0))
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 1))
+    kit.login("alice")
+    if late_guard:
+        _guard_answers_after_the_call_timed_out(kit)
+    sink = kit.loop(LOGIN_WORKER, ToolCall("ens-1", "auth_context_handoff", _ensure_args()))
+    [result] = sink.data(EventType.TOOL_RESULT)
+    approvals, blocks = _audit(sink)
+    assert approvals == ["APR-me"] and blocks == []
+    if not late_guard:
+        assert result["status"] is ToolStatus.OK
+        assert kit.state("alice") == "lease_fresh"
+        return
+    assert result["status"] is ToolStatus.TIMEOUT
+    time.sleep(0.5)  # what the abandoned handler would do next
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+
+
+@pytest.mark.parametrize("slow_authorization", [True, False])
+def test_no_request_starts_when_authorization_used_up_the_call(slow_authorization):
+    """Item 3: the deadline is checked again after the guard answers. A guard check that
+    leaves less than MIN_REQUEST_SECONDS of the call sends no identity GET (7bcb388 sent it).
+    Twin: a prompt guard check publishes."""
+    kit = Kit(limits=ToolLimits(timeout_s=1.0))
+    kit.login("alice")
+    check = kit.guard.check
+
+    def slow(spec: ToolSpec, arguments: dict[str, Any], **kwargs: Any):
+        if slow_authorization and spec.name == "http_request":
+            time.sleep(0.7)  # leaves about 0.3 s of the 1 s call, under the 0.5 s minimum
+        return check(spec, arguments, **kwargs)
+
+    kit.guard.check = slow  # type: ignore[method-assign]
+    result = kit.ensure(LOGIN_WORKER, "alice", "ens")
+    if not slow_authorization:
+        assert _ok(result)["state"] == "published"
+        return
+    assert result.status is ToolStatus.ERROR
+    assert result.content == CALL_TIME_EXHAUSTED
+    assert kit.target.requests == []
+    assert kit.state("alice") == "unpublished"
+
+
+class _UnreadableBody(httpx.SyncByteStream):
+    """A response body whose read fails (a reset connection, after the status line)."""
+
+    def __iter__(self):
+        raise httpx.ReadError("connection reset while reading the body")
+        yield b""  # pragma: no cover - makes this a generator
+
+
+def _unreadable(status: int):
+    return lambda request: httpx.Response(status, stream=_UnreadableBody())
+
+
+@pytest.mark.parametrize("status", [401, 200])
+def test_identity_401_with_an_unreadable_body_invalidates(status):
+    """Item 5: a 401 invalidates the context on its status, before the body is read, so a
+    failed body read cannot leave it usable (7bcb388: "not answered", context still usable).
+    Twin: the same failed read on a 200 proves nothing either way and invalidates nothing."""
+    kit = Kit()
+    kit.login("alice")
+    kit.target.answers["alice"] = _unreadable(status)
+    result = kit.ensure(LOGIN_WORKER, "alice")
+    assert result.status is ToolStatus.ERROR
+    assert kit.target.identity_count() == 1
+    if status == 401:
+        assert result.content == f"{NO_CONTEXT_MESSAGE}: auth context was invalidated"
+        assert kit.state("alice") == "invalidated"
+        return
+    assert result.content == f"{NO_CONTEXT_MESSAGE}: identity request was not answered"
+    assert kit.state("alice") == "unpublished"
+
+
+@pytest.mark.parametrize("status", [401, 200])
+def test_login_identity_401_with_an_unreadable_body_claims_no_context(fake_browser, status):
+    """Item 5 (A2): browser_login whose own identity GET gets a 401 with an unreadable body
+    reports authenticated=false, identity_check=invalidated and no context ID (7bcb388
+    returned an authenticated context). Twin: the failed read on a 200 leaves the login
+    authenticated and unpublished, as any transport failure does."""
+    kit = Kit(login_policy=True)
+    kit.target.answers["alice"] = _unreadable(status)
+    result = _login_result(kit)
+    payload = json.loads(result.content)
+    assert payload["published"] is False
+    if status == 401:
+        assert result.status is ToolStatus.ERROR
+        assert payload["authenticated"] is False
+        assert payload["identity_check"] == "invalidated"
+        assert "auth_context_id" not in payload
+        assert kit.state("alice") == "invalidated"
+        return
+    assert result.status is ToolStatus.OK
+    assert payload["authenticated"] is True and "identity_check" not in payload
     assert kit.state("alice") == "unpublished"

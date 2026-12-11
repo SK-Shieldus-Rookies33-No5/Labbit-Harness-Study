@@ -14,7 +14,6 @@ import httpx
 from jsonschema import Draft202012Validator
 
 from base_harness.call_scope import (
-    CallScope,
     HostPolicyEvent,
     deliver_host_policy_events,
     open_scope,
@@ -302,10 +301,14 @@ class DefaultToolExecutor:
         try:
             output = output_queue.get(timeout=timeout)
         except Empty:
-            # A handler still running may not start another request of its own.
-            scope.cancel()
+            # A handler still running may not start another request of its own. A host request
+            # it is deciding right now (gate, guard, grant spend) is waited for, so the grant it
+            # spends is in this snapshot; once closed, no further decision is made.
+            recorded = scope.close()
             outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
         else:
+            # The handler returned or raised: everything it decided is recorded by now.
+            recorded = scope.close()
             outcome = self._normalise(call, output, self_authorizing=spec.self_authorizing)
             if isinstance(output, (str, ToolOutput)):
                 # Only a handler that actually ran and returned output is attributable to this spec.
@@ -320,7 +323,7 @@ class DefaultToolExecutor:
                     remaining += 1
         if not decision.approval_ref and remaining is None and outcome.approval_ref:
             # The handler asked the guard for the URL it resolved; keep what it consumed.
-            deliver_host_policy_events(_not_carried(scope, outcome, outcome.approval_ref))
+            deliver_host_policy_events(_not_carried(recorded, outcome, outcome.approval_ref))
             return outcome
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
         final = replace(
@@ -328,7 +331,7 @@ class DefaultToolExecutor:
             approval_ref=decision.approval_ref,
             approval_remaining=remaining,
         )
-        deliver_host_policy_events(_not_carried(scope, final, ""))
+        deliver_host_policy_events(_not_carried(recorded, final, ""))
         return final
 
     @staticmethod
@@ -364,7 +367,7 @@ class DefaultToolExecutor:
 
 
 def _not_carried(
-    scope: CallScope, result: ToolResult, carried_ref: str,
+    recorded: Sequence[HostPolicyEvent], result: ToolResult, carried_ref: str,
 ) -> tuple[HostPolicyEvent, ...]:
     """Host-request decisions the result itself does not already report to the loop.
 
@@ -373,7 +376,7 @@ def _not_carried(
     one policy block (the last recorded denial is left out). Everything else (a second grant
     spent in the same call, a grant spent before a later denial, a denial inside a call that
     still succeeded) is delivered so the loop writes an APPROVAL_USED / POLICY_BLOCK event."""
-    events = list(scope.events())
+    events = list(recorded)
     if carried_ref:
         for index, event in enumerate(events):
             if not event.blocked_reason and event.approval_ref == carried_ref:

@@ -18,7 +18,10 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from base_harness.config import Approval, PentestOracleSettings, PolicyConfig, ToolLimits
+from base_harness.planner import RestrictedCatalog, RestrictedExecutor
+from base_harness.tools import ToolRegistry
 from base_harness.tools.builtin.common.auth_handoff import (
+    CALL_TIME_EXHAUSTED,
     HTTP_REQUEST_SCOPE_BLOCK,
     HTTP_REQUEST_UNAVAILABLE_BLOCK,
 )
@@ -68,7 +71,10 @@ def _answer(kit: Kit, respond) -> None:
     kit.target.paths["/api/search"] = respond
 
 
-def checker_specs(kit: Kit, *, oracle_methods: tuple[str, ...] = ("GET",)) -> tuple[ToolSpec, ...]:
+def checker_specs(
+    kit: Kit, *, oracle_methods: tuple[str, ...] = ("GET",),
+    oracle_approval_url: str = ORIGIN + "/*",
+) -> tuple[ToolSpec, ...]:
     """The real private checker specs over this kit's stores (their handlers never run here:
     verifier_baseline reads only their schemas and resolve_arguments)."""
     return (
@@ -84,7 +90,7 @@ def checker_specs(kit: Kit, *, oracle_methods: tuple[str, ...] = ("GET",)) -> tu
             ),
             artifact_root=Path("/nonexistent/oracle"), limits=ToolLimits(),
             authorize=lambda method, url, worker: PolicyDecision(False),
-            approval_url=ORIGIN + "/*", methods=oracle_methods, auth_store=kit.auth,
+            approval_url=oracle_approval_url, methods=oracle_methods, auth_store=kit.auth,
         ),
     )
 
@@ -501,8 +507,9 @@ def test_next_lists_only_checkers_in_the_worker_tools(held, offered):
     (ORIGIN + "/api/search?q=1&q=2", "q", ("GET",), []),
     # A run whose oracle replays no GET has no query location to offer.
     (SEARCH, "q", ("POST",), ["sqlmap_sqli_scan"]),
-    # A credential-named target is never replayed by the oracle.
-    (ORIGIN + "/api/search?password=x", "password", ("GET",), ["sqlmap_sqli_scan"]),
+    # A credential-named parameter is never echoed in next (Astra 6.2 re-review item 4; it
+    # was offered to sqlmap before): the oracle never replays it either.
+    (ORIGIN + "/api/search?password=x", "password", ("GET",), []),
 ])
 def test_next_drops_arguments_a_checker_contract_refuses(url, parameter, oracle_methods, offered):
     """Fix 7: each offered argument object passes that checker's own contract."""
@@ -512,4 +519,110 @@ def test_next_drops_arguments_a_checker_contract_refuses(url, parameter, oracle_
     assert result.status is ToolStatus.OK, result.content
     payload = json.loads(result.content)
     assert payload["usable"] is True and payload["parameter_present"] is True
+    assert [entry["tool"] for entry in payload["next"]] == offered
+
+
+# --------------------------------------------------------------------------- Astra 6.2 re-review
+# Paired regression tests for the re-review of 7bcb388 (each deny case failed on 7bcb388; its
+# allowed twin passes on both).
+
+
+@pytest.mark.parametrize("admits_q", [False, True])
+def test_next_honours_an_outer_narrowing_of_a_checker(admits_q):
+    """Item 1: a task restriction holds a pentest_oracle spec narrowed to other target
+    parameters while the executor below dispatches the run's broad one. next must not offer
+    what the outer spec refuses (7bcb388 asked only the dispatching spec). Twin: an outer
+    narrowing that admits q offers both checkers."""
+    kit = _search_kit()
+    oracle = kit.registry.get("pentest_oracle")
+    parameters = json.loads(json.dumps(oracle.parameters))
+    parameters["properties"]["target_param"] = {
+        "type": "string", "enum": ["page", "q"] if admits_q else ["page"],
+    }
+    outer = ToolRegistry()
+    outer.register_all([
+        kit.registry.get("verifier_baseline"), kit.registry.get("http_request"),
+        kit.registry.get("sqlmap_sqli_scan"), replace(oracle, parameters=parameters),
+    ])
+    executor = RestrictedExecutor(kit.executor, RestrictedCatalog(outer, tuple(outer.names())))
+    result = kit.call(WORKER, "verifier_baseline", {"url": SEARCH, "parameter": "q"}, "base-1",
+                      executor)
+    assert result.status is ToolStatus.OK, result.content
+    offered = [entry["tool"] for entry in json.loads(result.content)["next"]]
+    assert offered == (list(CHECKER_TOOLS) if admits_q else ["sqlmap_sqli_scan"])
+
+
+@pytest.mark.parametrize("slow", [True, False])
+def test_slow_baseline_authorization_starts_no_second_request(slow):
+    """Item 3: the identity GET goes out, then the guard check of the baseline GET uses up
+    the call. The deadline is checked again after the guard answers, so the second GET is
+    not sent (7bcb388 sent it). Twin: a prompt guard check sends both."""
+    kit = _search_kit(limits=ToolLimits(timeout_s=1.0))
+    kit.login("alice")
+    check = kit.guard.check
+
+    def slow_check(spec: ToolSpec, arguments: dict[str, Any], **kwargs: Any):
+        if slow and spec.name == "http_request" and "/api/search" in str(arguments.get("url")):
+            time.sleep(0.7)  # leaves about 0.25 s of the 1 s call, under the 0.5 s minimum
+        return check(spec, arguments, **kwargs)
+
+    kit.guard.check = slow_check  # type: ignore[method-assign]
+    result = _baseline(kit, {"url": SEARCH, "account_id": "alice"}, worker=LOGIN_WORKER)
+    paths = [request.url.path for request in kit.target.requests]
+    if not slow:
+        assert result.status is ToolStatus.OK, result.content
+        assert paths == ["/api/users/me", "/api/search"]
+        return
+    assert result.status is ToolStatus.ERROR
+    assert result.content == CALL_TIME_EXHAUSTED
+    assert paths == ["/api/users/me"]
+    assert kit.traffic.get(LOGIN_WORKER, "base-1") is None
+
+
+@pytest.mark.parametrize("url, parameter, echoed", [
+    # The two- and one-character values of a credential-named query parameter of the same
+    # URL: under the four characters the query harvest takes, so 7bcb388 echoed them.
+    (ORIGIN + "/api/search?token=zz&zz=1", "zz", False),
+    (ORIGIN + "/api/search?password=p&p=1", "p", False),
+    # A credential-named parameter itself (7bcb388 offered it to sqlmap).
+    (ORIGIN + "/api/search?api_key=abc&q=1", "api_key", False),
+    # The allowed twin: an ordinary parameter of the same request is offered.
+    (ORIGIN + "/api/search?token=zz&q=shoes", "q", True),
+])
+def test_short_or_credential_named_parameters_are_never_echoed(url, parameter, echoed):
+    """Item 4: is_sensitive_name is applied to the parameter itself, and a parameter equal to
+    the value of a credential-named query parameter is never echoed in next, however short
+    the value (header and cookie values were already masked at any length)."""
+    kit = _search_kit()
+    result = _baseline(kit, {"url": url, "parameter": parameter})
+    assert result.status is ToolStatus.OK, result.content
+    payload = json.loads(result.content)
+    assert payload["usable"] is True and payload["parameter_present"] is True
+    if echoed:
+        assert [entry["tool"] for entry in payload["next"]] == list(CHECKER_TOOLS)
+        return
+    assert payload["next"] == []
+    assert f'"{parameter}"' not in result.content
+
+
+@pytest.mark.parametrize("approval_url, status, offered", [
+    # The allowed twin: inside the oracle's approved scope with a 200 baseline.
+    (ORIGIN + "/*", 200, list(CHECKER_TOOLS)),
+    # Outside the oracle's approved path (oracle/baseline.py in_approved_scope).
+    (ORIGIN + "/api/other/*", 200, ["sqlmap_sqli_scan"]),
+    # Another host than the oracle approval.
+    ("https://other.test/*", 200, ["sqlmap_sqli_scan"]),
+    # Usable for sqlmap, but the oracle's own minimum status is 200 (_recorded_exchange).
+    (ORIGIN + "/*", 199, ["sqlmap_sqli_scan"]),
+])
+def test_next_applies_the_oracle_baseline_scope_and_minimum_status(approval_url, status, offered):
+    """Item 6: pentest_oracle is offered only for a baseline its own resolve_baseline would
+    accept: inside the run's oracle approval scope, with a status from 200 (7bcb388 offered
+    it for every usable baseline whose query held the target once)."""
+    kit = _search_kit(lambda request: httpx.Response(status), checkers=False)
+    kit.registry.register_all(checker_specs(kit, oracle_approval_url=approval_url))
+    result = _baseline(kit, {"url": SEARCH, "parameter": "q"})
+    assert result.status is ToolStatus.OK, result.content
+    payload = json.loads(result.content)
+    assert payload["usable"] is True and payload["status"] == status
     assert [entry["tool"] for entry in payload["next"]] == offered

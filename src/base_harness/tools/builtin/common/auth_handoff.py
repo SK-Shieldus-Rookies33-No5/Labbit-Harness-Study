@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from threading import Lock
@@ -14,7 +15,12 @@ from weakref import WeakKeyDictionary
 
 from jsonschema import Draft202012Validator
 
-from base_harness.call_scope import HostPolicyEvent, current_scope, report_host_policy_event
+from base_harness.call_scope import (
+    CallScope,
+    HostPolicyEvent,
+    current_scope,
+    report_host_policy_event,
+)
 from base_harness.protocols import OracleAuthorize
 from base_harness.tools.auth import (
     PUBLIC_AUTH_REASONS,
@@ -24,7 +30,13 @@ from base_harness.tools.auth import (
     public_auth_reason,
 )
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import CompactionPolicy, ToolContext, ToolOutput, ToolSpec
+from base_harness.types import (
+    CompactionPolicy,
+    PolicyDecision,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+)
 
 from .http import RecordedSendRefused
 
@@ -260,10 +272,21 @@ class HostGetSender:
     ) -> HostGet | None:
         """The gates that spend nothing, in the executor's order; None when all pass."""
         scope = current_scope()
-        spec = scope.tool_spec(HTTP_REQUEST_TOOL) if scope is not None else None
-        if spec is None:
+        if scope is None:
             return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
-        if not _fits_http_request(spec, url, auth_context_id):
+        with scope.deciding() as open_:
+            if not open_:
+                return HostGet(refusal=CALL_TIME_EXHAUSTED)
+            return self._gates(scope, url, context, auth_context_id)
+
+    def _gates(
+        self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
+    ) -> HostGet | None:
+        """`precheck` under the scope's decision gate (held by the caller)."""
+        specs = scope.tool_specs(HTTP_REQUEST_TOOL)
+        if not specs:
+            return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
+        if not all(_fits_http_request(spec, url, auth_context_id, context) for spec in specs):
             return _blocked(HTTP_REQUEST_SCOPE_BLOCK)
         if self.url_check is not None and not self.url_check(url):
             return _blocked(XSS_GET_SCOPE_BLOCK)
@@ -285,13 +308,48 @@ class HostGetSender:
     ) -> HostGet:
         """Gate, authorize (one grant call when the run needs one), then send one GET stored
         under `transaction_id` in this worker. No retry and no redirect is followed, and no
-        request starts once the call is out of time."""
-        blocked = self.precheck(url, context, auth_context_id=auth_context_id)
+        request starts once the call is out of time, also when the authorization itself took
+        that time (the deadline is checked again after the guard answers)."""
+        scope = current_scope()
+        if scope is None:
+            return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
+        # Gates, guard and the record of the grant it spends form one decision the executor's
+        # final audit snapshot either holds whole or never sees made (item 2).
+        with scope.deciding() as open_:
+            if not open_:
+                return HostGet(refusal=CALL_TIME_EXHAUSTED)
+            decided = self._decide(scope, url, context, auth_context_id)
+        if isinstance(decided, HostGet):
+            return decided
+        request: dict[str, Any] = {"url": url, "method": "GET"}
+        if auth_context_id is not None:
+            request["auth_context_id"] = auth_context_id
+        producer = context.call_id if transaction_id != context.call_id else ""
+        decision = decided
+        try:
+            record = self.send(request, replace(context, call_id=transaction_id), producer)
+        except RecordedSendRefused:
+            return HostGet(
+                refusal=ENSURE_BUSY_MESSAGE, approval_ref=decision.approval_ref,
+                approval_remaining=decision.approval_remaining,
+            )
+        return HostGet(
+            record=record, approval_ref=decision.approval_ref,
+            approval_remaining=decision.approval_remaining,
+        )
+
+    def _decide(
+        self, scope: CallScope, url: str, context: ToolContext, auth_context_id: str | None,
+    ) -> HostGet | PolicyDecision:
+        """Under the decision gate: the refusal, or the guard's allowing decision for a GET
+        that may start now."""
+        blocked = self._gates(scope, url, context, auth_context_id)
         if blocked is not None:
             return blocked
-        scope = current_scope()
-        if scope is None or scope.time_left() < MIN_REQUEST_SECONDS:
+        if scope.time_left() < MIN_REQUEST_SECONDS:
             return HostGet(refusal=CALL_TIME_EXHAUSTED)
+        # The guard of the spec the executor dispatches; every outer narrowing was checked in
+        # `_gates`.
         spec = scope.tool_spec(HTTP_REQUEST_TOOL)
         authorize = self._authorizer(spec) if spec is not None else None
         if authorize is None:
@@ -305,21 +363,14 @@ class HostGetSender:
                 approval_ref=decision.approval_ref,
                 approval_remaining=decision.approval_remaining,
             ))
-        request: dict[str, Any] = {"url": url, "method": "GET"}
-        if auth_context_id is not None:
-            request["auth_context_id"] = auth_context_id
-        producer = context.call_id if transaction_id != context.call_id else ""
-        try:
-            record = self.send(request, replace(context, call_id=transaction_id), producer)
-        except RecordedSendRefused:
+        if scope.time_left() < MIN_REQUEST_SECONDS:
+            # The authorization itself used up the call (item 3): the grant is spent and
+            # reported, but no request starts past the deadline.
             return HostGet(
-                refusal=ENSURE_BUSY_MESSAGE, approval_ref=decision.approval_ref,
+                refusal=CALL_TIME_EXHAUSTED, approval_ref=decision.approval_ref,
                 approval_remaining=decision.approval_remaining,
             )
-        return HostGet(
-            record=record, approval_ref=decision.approval_ref,
-            approval_remaining=decision.approval_remaining,
-        )
+        return decision
 
 
 def _blocked(refusal: str) -> HostGet:
@@ -327,8 +378,13 @@ def _blocked(refusal: str) -> HostGet:
     return HostGet(refusal=refusal, policy_blocked=True)
 
 
-def _fits_http_request(spec: ToolSpec, url: str, auth_context_id: str | None) -> bool:
-    """Whether the worker's `http_request` schema accepts this GET as a direct call."""
+def _fits_http_request(
+    spec: ToolSpec, url: str, auth_context_id: str | None, context: ToolContext,
+) -> bool:
+    """Whether this `http_request` spec accepts the GET as a direct call, as the executor
+    checks one (executor.py `_execute`): its schema, then its `resolve_arguments` on a copy,
+    then the schema again on what it resolved. A resolver that raises, returns no object or
+    resolves to another request than the one the host sends refuses the GET."""
     parameters = spec.parameters if isinstance(spec.parameters, dict) else {}
     properties = parameters.get("properties")
     arguments: dict[str, Any] = {"url": url}
@@ -336,7 +392,22 @@ def _fits_http_request(spec: ToolSpec, url: str, auth_context_id: str | None) ->
         arguments["method"] = "GET"
     if auth_context_id is not None:
         arguments["auth_context_id"] = auth_context_id
-    return Draft202012Validator(parameters).is_valid(arguments)
+    validator = Draft202012Validator(parameters)
+    if not validator.is_valid(arguments):
+        return False
+    if spec.resolve_arguments is None:
+        return True
+    try:
+        resolved = spec.resolve_arguments(deepcopy(arguments), context)
+    except Exception:
+        return False
+    return (
+        isinstance(resolved, dict)
+        and validator.is_valid(resolved)
+        and resolved.get("url") == url
+        and str(resolved.get("method", "GET")).upper() == "GET"
+        and resolved.get("auth_context_id") == auth_context_id
+    )
 
 
 # One `ensure` at a time per account binding, so two concurrent calls send one identity GET.
@@ -360,8 +431,14 @@ def _account_turn(
             lock.release()
 
 
-def _failed_exchange(record: dict[str, Any]) -> None:
-    """Raise the fixed reason of an identity GET that got no usable answer."""
+def _failed_exchange(record: dict[str, Any], *, invalidated: bool) -> None:
+    """Raise the fixed reason of an identity GET that got no usable answer.
+
+    `invalidated`: the context is no longer usable after the GET. The sender invalidates on
+    the 401 status itself, before and whatever the body read does, so a 401 whose body could
+    not be read is reported as the invalidation it is, never as an unanswered request."""
+    if invalidated:
+        raise AuthContextError("auth context was invalidated")
     error = (record.get("execution") or {}).get("error")
     if error is None:
         response = record.get("response")
@@ -487,7 +564,9 @@ def ensure_account_context_outcome(
             if record is None:
                 raise ValueError("identity transaction is not in this worker")
             answered = isinstance(record.get("response"), dict)
-            _failed_exchange(record)
+            _failed_exchange(
+                record, invalidated=not auth.usable_for(candidate, run_id=run_id, origin=origin),
+            )
             principal_id = _verified_principal(
                 record, auth=auth, origin=origin, context_id=candidate,
                 identity_field=identity_field,
@@ -507,14 +586,14 @@ def ensure_account_context_outcome(
             with suppress(AuthContextError):
                 auth.finish_identity_attempt(candidate, proof_id, complete=False)
         identity = ""
-        if answered:
-            # Answered, yet no verified context: the 401 invalidated it, or the answer did
-            # not prove this account (A2 must then not claim an authenticated login).
-            identity = (
-                IDENTITY_UNVERIFIED
-                if auth.usable_for(candidate, run_id=run_id, origin=origin)
-                else IDENTITY_INVALIDATED
-            )
+        if candidate and sent is not None and sent.record is not None:
+            # The identity GET went out, yet no verified context: a 401 invalidated it (also
+            # one whose body could not be read, item 5), or the answer did not prove this
+            # account. A2 must then not claim an authenticated login.
+            if not auth.usable_for(candidate, run_id=run_id, origin=origin):
+                identity = IDENTITY_INVALIDATED
+            elif answered:
+                identity = IDENTITY_UNVERIFIED
         return EnsureOutcome(_with_approval(ToolOutput(_refusal(exc), is_error=True), sent),
                              identity)
 
