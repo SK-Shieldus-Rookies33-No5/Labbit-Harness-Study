@@ -166,6 +166,9 @@ class ExchangeCapture:
         self._failed = False
         self._ready = False
         self._keys: set[str] = set()
+        # Run credentials of any length (short UI passwords, PINs), redacted only in this
+        # private store; see `redaction_keys`.
+        self._short_keys: set[str] = set()
         self._decisions: dict[int, tuple[object, LogicalCall]] = {}
         self._salvaged: tuple[object, LogicalCall] | None = None
 
@@ -179,6 +182,22 @@ class ExchangeCapture:
             for key in keys:
                 if isinstance(key, str) and key:
                     self._keys.add(key)
+
+    @property
+    def redaction_keys(self) -> tuple[str, ...]:
+        """`keys` plus every offered run credential, short ones included: what this store
+        and provider error text redact. `keys` itself stays the long-secret set shared with
+        public event, lineage and report consumers, whose enums a 4-character value such as
+        "comp" would rewrite."""
+        with self._lock:
+            return tuple(sorted(self._keys | self._short_keys, key=len, reverse=True))
+
+    def add_run_credentials(self, values: Iterable[str]) -> None:
+        """Raw run credentials of any length, for `redaction_keys` only."""
+        with self._lock:
+            for value in values:
+                if isinstance(value, str) and value:
+                    self._short_keys.add(value)
 
     @property
     def failed(self) -> bool:
@@ -482,7 +501,7 @@ class LogicalCall:
     attempt: int = 0
 
     def request(self, body: bytes) -> None:
-        safe, positions = _redact(body, self.capture.keys)
+        safe, positions = _redact(body, self.capture.redaction_keys)
         tools = _json_object(body).get("tools", [])
         self.attempt += 1
         self.capture.write(
@@ -509,9 +528,11 @@ class LogicalCall:
         wire_bytes: int | None = None,
         encoding_observation: str | None = None,
     ) -> None:
-        safe, positions = _redact(body, self.capture.keys) if body is not None else (None, None)
+        safe, positions = (
+            _redact(body, self.capture.redaction_keys) if body is not None else (None, None)
+        )
         if encoding is not None:
-            encoding = _redact(encoding.encode(), self.capture.keys)[0].decode()
+            encoding = _redact(encoding.encode(), self.capture.redaction_keys)[0].decode()
         obj = _json_object(safe) if safe is not None else {}
         provider_status = obj.get("status")
         reason = obj.get("finish_reason")
@@ -558,7 +579,7 @@ class LogicalCall:
         if not self.attempt:
             self.capture.fail()
         payload = json.dumps(to_jsonable(result), ensure_ascii=False).encode()
-        safe, positions = _redact(payload, self.capture.keys)
+        safe, positions = _redact(payload, self.capture.redaction_keys)
         self.capture.write(
             "UPDATE attempts SET normalized_response=?, normalized_redactions=?, "
             "normalized_finish_reason=?, normalized_tool_calls=? "

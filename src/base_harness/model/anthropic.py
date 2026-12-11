@@ -975,7 +975,7 @@ def _redact_secrets(text: str, api_key: str | None) -> str:
     """Replace the configured key and every key registered with an active capture."""
     keys = {api_key}
     if (call := active_call.get()) is not None:
-        keys.update(call.capture.keys)
+        keys.update(call.capture.redaction_keys)
     for key in sorted(filter(None, keys), key=len, reverse=True):
         text = text.replace(key, "[redacted]")
     return text

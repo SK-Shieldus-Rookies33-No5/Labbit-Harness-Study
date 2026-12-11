@@ -379,7 +379,7 @@ class OpenAICompatClient:
         with self._token_lock:
             keys.update(self._tokens)
         if (call := active_call.get()) is not None:
-            keys.update(call.capture.keys)
+            keys.update(call.capture.redaction_keys)
         for key in sorted(filter(None, keys), key=len, reverse=True):
             text = text.replace(key, "[redacted]")
         return text

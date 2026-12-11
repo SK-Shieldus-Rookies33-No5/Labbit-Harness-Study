@@ -488,3 +488,54 @@ def test_harness_run_redacts_reflected_credential_end_to_end(tmp_path: Path) -> 
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_exchange_capture_redacts_short_run_credentials_in_private_reasoning(
+    tmp_path: Path,
+) -> None:
+    # A 4-character UI password and a 4-digit PIN are offered to the run; the model echoes both
+    # in its private reasoning summary and in the raw response.
+    from base_harness.model.exchanges import LogicalCall
+
+    short_password, pin = "p4ss", "4821"
+    config = HarnessConfig(
+        model=ModelConfig(),
+        policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        xss_login_credentials={
+            "ui": CredentialReference("ui", "ui-user", short_password, "https://bank.test")
+        },
+        credentials={"pin1": pin},
+        credential_origins={"pin1": "https://bank.test"},
+        enable_labbit_e2e_login=True,
+        capture_model_exchanges=True,
+    )
+    harness = Harness(config, model=ScriptedClient([]))
+    exchange_dir = tmp_path / "exchanges"
+    capture = ExchangeCapture(exchange_dir)
+    harness._bind_literal_capture(capture)
+    call = LogicalCall(capture, "worker", "call-1")
+    call.request(json.dumps({"messages": [{"role": "user", "content": "log in"}]}).encode())
+    echoed = f"the password is {short_password} and the PIN is {pin}"
+    call.response("received", 200, None, json.dumps({
+        "choices": [{"message": {"content": "done", "reasoning_content": echoed}}],
+    }).encode())
+    call.normalized(ModelResponse(
+        Message("assistant", "done"), FinishReason.STOP, reasoning=echoed,
+    ))
+    db_path = exchange_dir / "private" / "model_exchanges.sqlite3"
+    with sqlite3.connect(db_path) as db:
+        row = db.execute(
+            "SELECT normalized_response, response_body FROM attempts"
+        ).fetchone()
+        everything = json.dumps(
+            [list(map(repr, r)) for r in db.execute("SELECT * FROM attempts").fetchall()]
+        )
+    normalized = json.loads(row[0])
+    assert normalized["reasoning"] == "the password is [redacted] and the PIN is [redacted]"
+    assert short_password.encode() not in row[1] and pin.encode() not in row[1]
+    assert short_password not in everything and pin not in everything
+    assert short_password.encode() not in db_path.read_bytes()
+    # The short values stay out of `keys`, which public event, lineage and report consumers
+    # share: there a 4-character value would rewrite enums such as "complete".
+    assert short_password not in capture.keys and pin not in capture.keys
+    assert {short_password, pin} <= set(capture.redaction_keys)

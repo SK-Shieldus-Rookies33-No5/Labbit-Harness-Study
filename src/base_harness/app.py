@@ -1538,6 +1538,9 @@ class Harness:
         keys = self._exchange_literal_secrets()
         if keys:
             capture.add_keys(keys)
+        # Every offered run credential, short UI passwords and PINs included (the same set
+        # public events mask), so an echo in a private reasoning summary is redacted too.
+        capture.add_run_credentials(self._event_secrets())
         with self._literal_secret_lock:
             self._active_captures.append(capture)
 
