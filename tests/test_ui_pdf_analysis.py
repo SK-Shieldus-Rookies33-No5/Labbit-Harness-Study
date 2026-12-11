@@ -4,6 +4,7 @@ import base64
 import gzip
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -1049,6 +1050,13 @@ def test_real_manager_planner_worker_capture_is_identical_with_pdf(tmp_path, mon
                     events = RunDB(out / run_id / NAME).events(run_id, after=0, limit=100)
                     (worker_id,) = {row["worker_run_id"] for row in events if row["worker_run_id"]}
                     capture = json.dumps(to_jsonable(model.calls), ensure_ascii=False)
+                    # The worker system prompt declares a fresh trust nonce for each run.
+                    capture, count = re.subn(
+                        r"\[harness: trust_boundary=[0-9a-f]{16}\]",
+                        "[harness: trust_boundary=<nonce>]",
+                        capture,
+                    )
+                    assert count == 1
                     return capture.replace(run_id, "<run>").replace(worker_id, "<worker>")
 
                 execution_calls = [

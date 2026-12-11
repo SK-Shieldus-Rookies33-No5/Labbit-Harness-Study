@@ -27,8 +27,7 @@ REQUIRED = {
 # Fields the editor form always submits; a blank input intentionally removes them.
 # "reasoning" is not one of them: the form sends it only when the operator changes the effort.
 FORM_OWNED = ("timeout_s", "temperature", "max_output_tokens", "max_retries")
-# One valid value for every optional provider-1 field. A new field in
-# `config._PROVIDER_OPTIONAL` without a value here fails the coverage test below.
+# Anthropic and OpenAI-only settings need separate valid provider documents.
 OPTIONAL_VALUES: dict[str, Any] = {
     "timeout_s": 900,
     "temperature": 0.2,
@@ -45,6 +44,7 @@ OPTIONAL_VALUES: dict[str, Any] = {
     "anthropic_version": "2023-06-01",
     "prompt_cache_ttl": "1h",
 }
+OAUTH_VALUES = {"auth_mode": "openai_oauth", "access_programs": {"cyber": "daybreak_blue"}}
 CATALOG = Path(__file__).resolve().parents[1] / "providers"
 
 
@@ -60,7 +60,30 @@ def _edit(providers: Path, payload: dict[str, Any], provider_id: str = "sample")
 
 
 def test_every_optional_provider_field_has_a_fixture_value() -> None:
-    assert set(OPTIONAL_VALUES) == set(config._PROVIDER_OPTIONAL)
+    assert set(OPTIONAL_VALUES) | set(OAUTH_VALUES) == set(config._PROVIDER_OPTIONAL)
+
+
+def test_unrelated_provider_edit_preserves_stored_oauth_settings(tmp_path: Path) -> None:
+    form = {**REQUIRED, "base_url": config.OPENAI_OAUTH_BASE_URL}
+    path = _write(tmp_path, {**form, **OAUTH_VALUES})
+
+    _edit(tmp_path, {**form, "model": "edited"})
+    assert json.loads(path.read_text()) == {**form, **OAUTH_VALUES, "model": "edited"}
+    loaded = load_model_config(path, {})
+    assert loaded.auth_mode == "openai_oauth"
+    assert loaded.access_programs_cyber == "daybreak_blue"
+
+    saved = path.read_bytes()
+    for invalid in (
+        {"auth_mode": "api_key"},
+        {"access_programs": None},
+        {"base_url": "https://other.example.invalid/v1"},
+    ):
+        with pytest.raises(ui_jobs.UiJobApiError) as rejected:
+            _edit(tmp_path, {**form, **invalid})
+        assert rejected.value.status == HTTPStatus.BAD_REQUEST
+        assert rejected.value.code == "invalid_provider_config"
+        assert path.read_bytes() == saved
 
 
 def test_edit_that_omits_optional_fields_keeps_every_setting_the_form_does_not_send(
