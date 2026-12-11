@@ -2490,6 +2490,7 @@ def _parse_raw_har(data: bytes) -> tuple[dict[str, Any] | None, bool]:
 # leaves out of the number and then expects a delimiter at.
 _JSON_LITERAL_PREFIXES = ("true", "false", "null", "NaN", "Infinity", "-Infinity")
 _JSON_NUMBER_TAIL = re.compile(r"\.|[eE][-+]?")
+_JSON_NUMBER_PREFIX = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d*)?(?:[eE][-+]?)?")
 # The decoder also reports a whole \uXXXX escape that ends the text as invalid.
 _JSON_ESCAPE_BEGUN = re.compile(r"u[0-9A-Fa-f]{0,4}")
 
@@ -2510,7 +2511,14 @@ def _json_cut_short(text: str, error: json.JSONDecodeError) -> bool:
             literal.startswith(rest) and literal != rest for literal in _JSON_LITERAL_PREFIXES
         )
     if error.msg == "Expecting ',' delimiter":
-        return text[error.pos - 1].isdigit() and _JSON_NUMBER_TAIL.fullmatch(rest) is not None
+        if error.pos <= 0 or not text[error.pos - 1].isdigit():
+            return False
+        if _JSON_NUMBER_TAIL.fullmatch(rest) is None:
+            return False
+        start = error.pos
+        while start > 0 and text[start - 1] in "0123456789.+-eE":
+            start -= 1
+        return _JSON_NUMBER_PREFIX.fullmatch(text[start:]) is not None
     return False
 
 

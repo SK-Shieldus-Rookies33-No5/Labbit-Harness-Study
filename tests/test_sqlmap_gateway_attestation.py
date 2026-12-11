@@ -554,6 +554,7 @@ def test_only_absent_or_cut_short_hars_let_the_gateway_log_attest():
         b'{"log": {"n": ' + b"9" * 5000 + b"}}",          # int_max_str_digits
         b'{"log": {"n": ' + b"9" * 5000,                  # the same, cut short after it
         b'{"log": x', b'{"log": [1.e', b'{"log": "\\x', b'{"a": tru}',  # never JSON
+        b'{"time":1.2.', b'{"time":1e2e', b'{"time":1e2.', b'{"time":1.2e+3e-',
         b'{"log": "\x01', b'{"log": "\\u12x',
     ):
         assert _parse_raw_har(data) == (None, False), data
