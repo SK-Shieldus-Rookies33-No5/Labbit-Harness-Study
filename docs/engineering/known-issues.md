@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` / `ctype-lab/intent-context-lineage` (`0a381ba`)
+- **기준 브랜치**: `main` / `ctype-lab/intent-context-lineage` (`f611a34`)
 - **최종 갱신**: 2026-12-11
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -13,12 +13,10 @@
 | **BUG-06** | 보안 / **Medium** | 4자 이하 짧은 작업 비밀번호가 `run.sqlite3` `public_reports` 및 발행 JSON/Markdown 보고서의 `planner_terminal`에 그대로 에코될 수 있음 (BUG-01 작업 중 Astra 6.2·Opus 5.5 교차 발견) | `src/base_harness/reports/` · `public_reports` | Open — 발행 보고서·`public_reports` 저장 경계에도 run credential redactor 적용 |
 | **BUG-07** | 플래너·예산 / **Medium** | `sqli_proof` 등 전문 검증 워커에 플래너가 8회 같은 작은 툴콜 예산을 배정하면 `prior_intent_refs` 조회만으로 예산이 소진돼 기준선 GET·`sqlmap`을 못 쏘고 `WORKER_BUDGET_EXHAUSTED_BEFORE_BASELINE` `REVIEW`로 종료됨 (`r9_sqli_consult_appno_v2` 실측) | `budgets.min_intent_tool_calls` · 플래너 가이던스 | Open — 전문 검증 프로필(`sqli_proof`, `bola_idor`, `xss_proof` 등) 최소 툴콜 하한을 16~20 이상으로 상향 |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **ENH-01** | 아키텍처·재시도 / **Medium** | 종결성 `REVIEW`(WAF·도구 부재)와 조건 변경 시 해결 가능한 재시도 건(예산 소진·프로필 오배정·세션 만료)이 모두 동일 `REVIEW`로 섞여 플래너가 재시도를 놓칠 수 있음 | `report_review` · `lineage_unresolved` | In Progress (Mythos 5.2) — 워커에 명시적 `retry_requested` + `retry_reason`/`retry_hint` 및 `retry_of` 추가, 엔진이 `lineage_unresolved.retry_requests`에 노출 (**동일 사유당 1회 · 대상당 총 2~3회 상한** + 전제조건 변경 검증, 설정 가능) |
 | **BUG-09** | XSS·병목 / **High** | 프리셋에 `repeat_safe_get_confirmed: true`가 켜져 있는데도 `xss_probe_plan`이 SPA 해시 라우트 `fragment_query`를 `XSS_GET_SIDE_EFFECT_UNKNOWN`으로 차단해 DOM XSS 프로브 생성이 멈춤 (`150a7e11` `r4_xss_faq_dom`·`r5_xss_faq_dom_retry` 실측) | `src/base_harness/tools/builtin/xss/` | Open — `repeat_safe_get_confirmed` 활성화 시 `fragment_query` DOM GET을 안전 경로로 인정하도록 수정 |
 | **BUG-10** | SQLi·병목 / **Medium** | 프리셋 `sqlmap_sqli_scan.max_requests: 200` 고정 상한 때문에 `groupBy` 등 SQLi 스캔이 `SCAN_REQUEST_BUDGET_EXCEEDED`로 결론 전 중단되며 재시도 시에도 예산 확대 불가 (`150a7e11` `r5_sqli_stats_groupby_retry` 실측) | `experiments/*.json` · `sqlmap` 설정 | Open — `sqlmap_sqli_scan.max_requests` 상향(예: 500~800) 및 재시도 시 예산 확장 경로 검토 |
 | **BUG-11** | Download·병목 / **Medium** | `file_download_proof`가 `/etc/passwd` 고정 마커(`root:x:0:0:`)에만 의존해, 상담 첨부 `fileId` 등 실제 경로 탐색 표면을 찾아 프로브를 돌려도 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 (`150a7e11` `r9_file_download_proof` 실측) | `src/base_harness/tools/builtin/file_download/` | Open — 응답 차이·대상 파일 다중 마커/상대경로 검증 보강 |
 | **BUG-12** | Judge·병목 / **High** | 실행이 `planner_aborted`로 종료되면 사후 Layer 3 LLM Judge가 자동 실행되지 않아, 이미 증거와 함께 수집된 패시브 취약점(보안 헤더·CORS 반사·DB 에러 노출 등)이 `FAIL`로 승격되지 못함 (`150a7e11` 실측) | `src/base_harness/ui_jobs.py` · `judge` 실행 경로 | Open — `planner_aborted`(부분 완료) 종료 시에도 수집된 증거가 있으면 Layer 3 Judge 자동 실행 |
-| **ENH-02** | 아키텍처·재시도 / **Medium** | 초반 라운드에서 미인증·시드 누락·예산 소진으로 `REVIEW`에 묻힌 항목들이 후반에 전제조건이 충족돼도 재검증 없이 Judge로 넘어감 | `engine/runtime.py` · `retry_requests.py` | Planned (ENH-01 직후 연결 구현) — 플래너 `complete` 선언 직전 1회 한정 `final_review_sweep` 페이즈 개시, 종결성 `REVIEW` 제외 후 전제조건 충족 가능 항목만 1~2라운드 스윕(`ENH-01` 재시도 상한 공유) |
 
 ---
 
@@ -37,6 +35,8 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **Iter38 (ENH-02)** | 초반 라운드에서 미인증·시드 누락·예산 소진으로 `REVIEW`에 묻힌 항목들이 후반에 전제조건이 충족돼도 재검증 없이 Judge로 넘어감 | Pre-Judge 1회성 `COMPLETE` 래치 + `final_review_sweep`(`max_final_review_sweep_rounds` 0~2 기본 1), `retry_hint` 최소 예산 하한, 종속/권한복구 grant 회수 및 held `COMPLETE` 폴백 (235/235 통과, Astra 6.2 PASS) | `ea6f142`, `a28a603`, `f611a34` |
+| **Iter37 (ENH-01)** | 종결성 `REVIEW`와 조건 변경 시 해결 가능한 재시도 건이 섞여 플래너가 재시도를 놓침 | `retry_requests.py`, `RetryRequestFinding`, `IntentTask.retry_of`, `lineage_unresolved.retry_requests`, `max_retries_per_reason=1`/`max_retries_per_target=3`, grant 회수·키 섀도잉 방지 (143/143 통과, Mythos 5.2 + Astra 6.2 PASS) | `04c2b88`, `8ff9fba`, `661325e`, `6482a47`, `3663702`, `7f2271a` |
 | **Iter36 (BUG-01~05)** | `public_events` 요약 미마스킹, 플래너·BOLA·브라우저 세션 원본 `user_id` 노출, Claude CLI thinking 미캡처(`omitted`), 사전 실패 UI 테스트 8건 및 OAuth 편집 데이터 유실, PIN 오리진 미검증·`{{ENV:}}` 보간 | `mask_public_event_secrets` 재귀 마스킹(`engine_run_finished` `settlement` 보호), run-local 불투명 별칭(`account-<hmac>`) + BOLA 영수증/브라우저 세션 역조회·투영, `--thinking-display=summarized`, OAuth 제공자 보존 + 8개 테스트 수정, PIN `_ORIGIN` fail-closed + 실행 시점 검증 + `ExchangeCapture` JSON 값·인자키 마스킹 (Astra 6.2 통합 리뷰 PASS) | `cd02e54`, `7c96da5`..`30233f1`, `82a9680`, `052117c`, `c08d013`, `9964806`..`0a381ba` |
 | **Iter35-B** | Claude CLI 플래너가 매 라운드 새 `--session-id`를 열어 300K 토큰을 매번 `1h cache write` (캐시율 8.9%), 스레드별 세션 단절 | 크로스-라운드 `--resume` + 델타 업데이트(`round_session.py`, `round_delta.py`), run 단위 `prompt_cache_key`, `compact_boundary` 리베이스, 가이던스 교체 시 스냅샷 강제, 인플라이트 해제 레이스 방지 (라이브 R2 59.9% → R3 68.5%+, 리플레이 87%) | `fc6d01e`, `bac8dc7`, `c4c89b4` |
 | **Iter35-A** | UI 작업 서버(`8766`) 실행 시 `ui_jobs.py`가 `base_config.login_credentials`를 빈 `bearer_credentials`로 덮어써 `browser_login`에 `credential_id`가 사라지고 로그인 전면 실패 | `_job_login_credentials`로 `.env` 자격증명 보존 + 기본값 `_ORIGIN` 필수(fail-closed) 및 `PolicyConfig` 호스트 스코프 검증 + 로컬 `.env` `_ORIGIN` 설정 | `6599361`, `81bf2d6`, `436e649`, `884a1df` |
