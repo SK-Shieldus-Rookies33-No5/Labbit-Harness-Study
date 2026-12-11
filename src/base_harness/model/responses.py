@@ -85,7 +85,7 @@ class ResponsesAdapter:
                     items.extend(copy.deepcopy(self._reasoning_items.get(key, [])))
             if message.content or not message.tool_calls:
                 role = "developer" if self._oauth and message.role == "system" else message.role
-                items.append({"role": role, "content": message.content})
+                items.append({"type": "message", "role": role, "content": message.content})
             items.extend(
                 {
                     "type": "function_call",

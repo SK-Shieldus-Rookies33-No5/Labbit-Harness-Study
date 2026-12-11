@@ -752,8 +752,8 @@ def test_responses_requests_carry_the_current_token_and_record_usage(
     assert (sent["stream"], sent["store"], sent["model"]) == (True, False, "gpt-6.2-sol")
     assert not {"temperature", "max_output_tokens", "previous_response_id"} & set(sent)
     assert sent["input"] == [
-        {"role": "developer", "content": "rules"},
-        {"role": "user", "content": "go"},
+        {"type": "message", "role": "developer", "content": "rules"},
+        {"type": "message", "role": "user", "content": "go"},
         {
             "type": "function_call",
             "call_id": "call_1",
@@ -785,7 +785,7 @@ def test_api_key_requests_are_unchanged_by_the_oauth_request_shape():
     assert api.requests[0].headers["authorization"] == "Bearer sk-plain"
     assert json.loads(api.requests[0].content) == {
         "model": "m",
-        "input": [{"role": "system", "content": "rules"}],
+        "input": [{"type": "message", "role": "system", "content": "rules"}],
         "store": False,
         "reasoning": {"effort": "none"},
         "temperature": 0.0,

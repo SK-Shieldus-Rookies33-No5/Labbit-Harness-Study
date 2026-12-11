@@ -114,8 +114,8 @@ def test_default_responses_text_protocol_usage_and_latency() -> None:
     assert result.usage == {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
     payload = create.call_args.kwargs
     assert payload["input"] == [
-        {"role": "system", "content": "rules"},
-        {"role": "user", "content": "hi"},
+        {"type": "message", "role": "system", "content": "rules"},
+        {"type": "message", "role": "user", "content": "hi"},
     ]
     assert payload["max_output_tokens"] == 123
     assert not {"messages", "max_tokens", "reasoning_effort", "response_format"} & payload.keys()
@@ -158,7 +158,7 @@ def test_medium_reasoning_function_and_tool_result_round_trip() -> None:
         assert payload["tools"] == [{"type": "function", "strict": False, **TOOL["function"]}]
     replay_payload = create.call_args.kwargs
     assert replay_payload["input"] == [
-        {"role": "user", "content": "검사"},
+        {"type": "message", "role": "user", "content": "검사"},
         {**reasoning, "summary": []},
         {
             "type": "function_call",
@@ -403,7 +403,7 @@ def test_duplicate_ids_and_fallback_arguments_in_history() -> None:
     client.complete([first, second, Message("assistant", "note", (fallback,))], [])
     items = create.call_args.kwargs["input"]
     assert items[1]["call_id"] == second.tool_calls[0].id
-    assert items[-2] == {"role": "assistant", "content": "note"}
+    assert items[-2] == {"type": "message", "role": "assistant", "content": "note"}
     assert json.loads(items[-1]["arguments"]) == {"a": 1}
 
 
@@ -600,8 +600,8 @@ def test_default_options_keep_historical_request_bytes() -> None:
     with_tools, explicit_none, tool_free = (call.kwargs for call in create.call_args_list)
     tool_wire = {"type": "function", "strict": False, **TOOL["function"]}
     expected = (
-        '{"model": "m", "input": [{"role": "system", "content": "규칙"}, '
-        '{"role": "user", "content": "hi"}], "store": false, '
+        '{"model": "m", "input": [{"type": "message", "role": "system", "content": "규칙"}, '
+        '{"type": "message", "role": "user", "content": "hi"}], "store": false, '
         '"reasoning": {"effort": "none"}, "temperature": 0.0, '
         f'"tools": [{json.dumps(tool_wire, ensure_ascii=False)}]}}'
     )
@@ -793,3 +793,23 @@ def test_invalid_retry_backoff_config_rejected(kwargs):
 
     with pytest.raises(ConfigError):
         ModelConfig(**kwargs)
+
+
+def test_multi_turn_message_items_include_explicit_type_message() -> None:
+    """Strict Responses servers (e.g. vLLM) require explicit type='message' on input items."""
+    fake, create = fake_client(response(text("retry ok")))
+    client = OpenAICompatClient(ModelConfig(), client=fake)
+    history = [
+        Message("system", "rules"),
+        Message("user", "round 2"),
+        Message("assistant", '{"invalid": true}'),
+        Message("user", "fix your json"),
+    ]
+    result = client.complete(history, [])
+    assert result.message.content == "retry ok"
+    assert create.call_args.kwargs["input"] == [
+        {"type": "message", "role": "system", "content": "rules"},
+        {"type": "message", "role": "user", "content": "round 2"},
+        {"type": "message", "role": "assistant", "content": '{"invalid": true}'},
+        {"type": "message", "role": "user", "content": "fix your json"},
+    ]
