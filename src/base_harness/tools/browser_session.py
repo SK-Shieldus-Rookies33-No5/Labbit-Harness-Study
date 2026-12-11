@@ -481,6 +481,16 @@ class SessionGate:
             "session_lost_spend_count": 0, "companion_request_count": 0,
         }
 
+    @property
+    def account_label(self) -> str:
+        """Model-visible label of the bound account: the auth store's display alias of a
+        credential-reference login, else the account ID itself. `binding.account_id` may be a
+        private operator username; it stays host-side (owner keys, seal provenance, catalog)."""
+        label = getattr(self._auth, "account_label", None)
+        if label is None:
+            return self.binding.account_id
+        return label(self.binding.run_id, self.binding.origin, self.binding.account_id)
+
     # -- liveness ------------------------------------------------------------------------
 
     def _count(self, key: str, amount: int = 1) -> None:

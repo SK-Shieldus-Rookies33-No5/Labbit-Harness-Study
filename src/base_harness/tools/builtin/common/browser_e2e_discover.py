@@ -1195,7 +1195,8 @@ def _session_discover_result(
         public_pages.append(public)
     return {
         "auth_mode": "session",
-        "account_id": binding.account_id,
+        # The model sees the display alias; the catalog row above keeps the private ID.
+        "account_id": gate.account_label,
         "session_ref": binding.session_ref,
         "pages": public_pages,
         "visited_page_count": len(visited),

@@ -468,7 +468,7 @@ def _probe_runner(
         }
         if gate is not None:
             result.update({
-                "auth_mode": "session", "account_id": gate.binding.account_id,
+                "auth_mode": "session", "account_id": gate.account_label,
                 "session_ref": gate.binding.session_ref, "session_lost": False,
                 **gate.counters(),
             })

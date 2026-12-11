@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
-from test_browser_session import COOKIE, TOKEN, USER_ID, WORKER, published_context
+from test_browser_session import COOKIE, RUN, TOKEN, USER_ID, WORKER, published_context
 
 from base_harness.config import Approval, PolicyConfig, ToolLimits
 from base_harness.lineage_capabilities import SESSION_TOOL_NAMES
@@ -185,16 +185,17 @@ def servers():
         s.close()
 
 
-def _setup(servers: _Servers, gets: list[str]) -> dict[str, Any]:
+def _setup(servers: _Servers, gets: list[str], **context: Any) -> dict[str, Any]:
     a, b = servers.origin_a, servers.origin_b
     policy = PolicyConfig(allowed_hosts=(a.split("//")[1], b.split("//")[1]))
-    return _setup_with_policy(servers, policy, gets)
+    return _setup_with_policy(servers, policy, gets, **context)
 
 
 def _setup_with_policy(servers: _Servers, policy: PolicyConfig, gets: list[str],
-                       extra_gets: tuple[str, ...] | list[str] = ()) -> dict[str, Any]:
+                       extra_gets: tuple[str, ...] | list[str] = (),
+                       **context: Any) -> dict[str, Any]:
     a, b = servers.origin_a, servers.origin_b
-    auth, traffic = published_context(a)
+    auth, traffic = published_context(a, **context)
     guard = DefaultPolicyGuard(policy, require_http_permissions=True)
     for url in [a + path for path in gets] + list(extra_gets):
         guard.grant_http_permission(Approval(f"get{url}", "http_request", "GET", url,
@@ -363,6 +364,34 @@ def test_session_probe_aborts_the_action_post_and_records_the_transport(servers)
     assert data["auth_mode"] == "session"
     assert not [e for e in servers.entries("A") if e["method"] == "POST"]
     assert _secret_free(result.content)
+
+
+def test_session_probe_returns_the_display_alias_not_the_private_username(servers):
+    # A credential-reference login: the account ID is the operator's private username.
+    username = "private-operator-user-20261211"
+    h = _setup(servers, ["/app", "/api/me"], account=username, credential_reference_login=True)
+    a = h["a"]
+    alias = h["auth"].account_label(RUN, a, username)
+    assert alias.startswith("account-") and username not in alias
+    found = _run(h, "browser_e2e_session_discover",
+                 {"auth_context_id": "ctx-1", "url": a + "/app", "max_pages": 1})
+    assert found.status is ToolStatus.OK, found.content
+    assert json.loads(found.content)["account_id"] == alias
+    assert username not in found.content
+    rows = _run(h, "browser_e2e_catalog", {"pending_only": True})
+    row = next(r for r in json.loads(rows.content)["candidates"] if r["kind"] == "form")
+    result = _run(h, "browser_e2e_session_probe", {
+        "auth_context_id": "ctx-1", "url": a + "/app", "candidate_id": row["candidate_id"],
+        "resource_urls": [a + "/api/me"],
+        "fields": [{"selector": row["fields"][0]["selector"], "value": "7"}],
+    })
+    assert result.status is ToolStatus.OK, result.content
+    data = json.loads(result.content)
+    assert data["transport_verified"] is True and data["auth_mode"] == "session"
+    assert data["account_id"] == alias
+    assert username not in result.content
+    # Paired allowed case: a non-reference login has no alias and keeps its account ID.
+    assert h["auth"].account_label(RUN, a, "customer") == "customer"
 
 
 def test_companion_status_under_session_reuse_carries_no_credential(servers):

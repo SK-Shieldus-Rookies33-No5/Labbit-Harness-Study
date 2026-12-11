@@ -844,7 +844,7 @@ class _DispatchProbe:
 
 def _session_fields(gate: SessionGate) -> dict[str, Any]:
     return {
-        "auth_mode": "session", "account_id": gate.binding.account_id,
+        "auth_mode": "session", "account_id": gate.account_label,
         "session_ref": gate.binding.session_ref, "session_lost": bool(gate.lost_reason),
         "lost_reason": gate.lost_reason, **gate.counters(),
     }

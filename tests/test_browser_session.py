@@ -62,6 +62,7 @@ def published_context(
     context_id: str = "ctx-1", account: str = "customer", user_id: str = USER_ID,
     auth: AuthContextStore | None = None, traffic: TransactionStore | None = None,
     extra_headers: dict[str, str] | None = None, spa: bool = True, publish: bool = True,
+    credential_reference_login: bool = False,
 ) -> tuple[AuthContextStore, TransactionStore]:
     """A browser-login account context published through the real handoff tool."""
     traffic = traffic if traffic is not None else TransactionStore()
@@ -77,7 +78,10 @@ def published_context(
         **({"spa_storage_key": "app.session", "spa_token_field": "accessToken",
             "spa_user_id": user_id} if spa else {}),
     )
-    auth.finish_account_login(RUN, origin, account, context_id, worker_run_id="login-worker")
+    auth.finish_account_login(
+        RUN, origin, account, context_id, worker_run_id="login-worker",
+        credential_reference_login=credential_reference_login,
+    )
     if not publish:
         return auth, traffic
     identity = http_tools(
