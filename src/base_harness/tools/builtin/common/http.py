@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 import subprocess
 import sys
 import time
@@ -494,10 +495,23 @@ def _exchange(
     headers = dict(arguments.get("headers", {}))
     session_id = arguments.get("session_id")
     auth_context_id = arguments.get("auth_context_id")
-    proxy_url = (proxy() if callable(proxy) else proxy) if transport is None else None
-    proxy_instance = proxy_url if isinstance(proxy_url, HttpProxy) else None
-    if proxy_instance is not None:
-        proxy_url = proxy_instance.proxy_url
+    # Proxy resolution and the inspection TLS context run before the client is built; either
+    # can raise with the proxy URL, a user name or a CA path in its message. A failure is held
+    # here and raised inside the try below as the fixed HTTP_CLIENT_CONFIGURATION_INVALID,
+    # before any auth context, budget or network is spent (BUG-15).
+    client_configuration_failed = False
+    proxy_url: str | HttpProxy | None = None
+    proxy_instance: HttpProxy | None = None
+    proxy_verify: ssl.SSLContext | None = None
+    try:
+        proxy_url = (proxy() if callable(proxy) else proxy) if transport is None else None
+        if isinstance(proxy_url, HttpProxy):
+            proxy_instance = proxy_url
+            proxy_url = proxy_instance.proxy_url
+            proxy_verify = proxy_instance.client_ssl_context()
+    except Exception:
+        client_configuration_failed = True
+        proxy_url, proxy_instance, proxy_verify = None, None, None
     wire_headers = {
         name: value for name, value in headers.items()
         if name.lower() not in _INTERNAL_HEADER_NAMES
@@ -555,11 +569,13 @@ def _exchange(
     }
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
-        if proxy_instance is not None:
-            client_kwargs["verify"] = proxy_instance.client_ssl_context()
+        if proxy_verify is not None:
+            client_kwargs["verify"] = proxy_verify
         client_kwargs["trust_env"] = False
     identity_check = False
     try:
+        if client_configuration_failed:
+            raise _ClientConfigurationInvalid()
         if auth_context_id is not None:
             if auth_store is None:
                 raise AuthContextError(_AUTH_NOT_CONFIGURED)

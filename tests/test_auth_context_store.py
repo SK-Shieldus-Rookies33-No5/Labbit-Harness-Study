@@ -335,6 +335,44 @@ def test_pending_revalidation_keeps_the_identity_attempt_cap_and_invalidation(cl
         store.revalidation_candidate("run", BANK, "test2")
 
 
+@pytest.mark.parametrize("failed_attempts,exhausted", [(2, False), (3, True)])
+def test_refresh_login_in_progress_does_not_mask_a_spent_identity_budget(
+    clock, failed_attempts, exhausted,
+):
+    """BUG-15 Astra 6.2 re-review: while a refresh login is in progress the account state is
+    `login_in_progress`, which hid `revalidation_exhausted`, so a pending revalidation handed
+    the old context ID out again. A spent budget now fails closed whatever the state reports;
+    with an attempt left (paired allow case) the pending context is still returned."""
+    store = AuthContextStore()
+    _login(store, "test2", "first")
+    _publish(store, "test2", "first")
+    clock(301)
+    for attempt in range(failed_attempts):
+        assert store.revalidation_candidate("run", BANK, "test2") == "first"
+        proof = f"worker:attempt-{attempt}"
+        store.inject("first", BANK + "/api/users/me", {}, identity_proof_id=proof)
+        store.finish_identity_attempt("first", proof, complete=False)
+    store.begin_account_login("run", BANK, "test2")
+    assert store.account_context_state("run", BANK, "test2") == "login_in_progress"
+    if exhausted:
+        assert store.revalidation_candidate_or_state("run", BANK, "test2") == (
+            None, "login_in_progress",
+        )
+        with pytest.raises(AuthContextError, match="does not need revalidation"):
+            store.revalidation_candidate("run", BANK, "test2")
+        with pytest.raises(AuthContextError, match="identity check retry limit reached"):
+            store.inject("first", BANK + "/api/users/me", {}, identity_proof_id="worker:late")
+    else:
+        assert store.revalidation_candidate_or_state("run", BANK, "test2") == (
+            "first", "revalidation_pending",
+        )
+        store.inject("first", BANK + "/api/users/me", {}, identity_proof_id="worker:last")
+    # The refresh login still completes and replaces the old context.
+    store.register("second", origin=BANK, headers={"Authorization": "Bearer secret-second"})
+    store.finish_account_login("run", BANK, "test2", "second")
+    assert store.account_context_state("run", BANK, "test2") == "unpublished"
+
+
 def test_unbound_login_context_of_another_run_is_never_usable():
     """A login registers its context before finish_account_login binds the run: in that
     window run_id is empty, and it must not pass as a run-free operator context."""

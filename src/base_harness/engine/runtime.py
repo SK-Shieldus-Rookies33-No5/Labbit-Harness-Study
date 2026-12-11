@@ -3208,7 +3208,14 @@ class ExplorationEngine:
                 permission_window.close()
             for item in decision.intents:
                 if item.id in blocked or item in held:
-                    skip(item, "input_unavailable" if item.depends_on else "permission_denied")
+                    if item.depends_on:
+                        # The same "dependency not ready: <code>" detail as the ordinary gate
+                        # and the recovery wave's fail-fast (BUG-15).
+                        skip(item, "input_unavailable", dependency_skip_detail(
+                            unmet(dep) for dep in item.depends_on
+                        ))
+                    else:
+                        skip(item, "permission_denied")
             return (
                 RunLifecycleStatus.FAILED,
                 EngineStopReason.WORKER_FAILED,

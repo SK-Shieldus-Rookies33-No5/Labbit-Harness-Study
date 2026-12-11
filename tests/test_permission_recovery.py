@@ -1047,14 +1047,13 @@ def test_independent_worker_failure_precedes_denial_when_stop_configured(tmp_pat
         assert result.status.value == "failed"
         assert result.stop_reason.value == "worker_failed"
         assert worker.calls == ["B"]
-        assert any(
-            item.intent_id == "A" and item.reason == "permission_denied"
-            for item in result.incomplete_work
-        )
-        assert any(
-            item.intent_id == "C" and item.reason == "input_unavailable"
-            for item in result.incomplete_work
-        )
+        skipped = {
+            item.intent_id: (item.reason, item.detail) for item in result.incomplete_work
+        }
+        assert skipped["A"] == ("permission_denied", "")
+        # BUG-15 Astra 6.2 re-review: the independent-wave failure path records the same
+        # "dependency not ready: <code>" detail as the ordinary gate; A never ran.
+        assert skipped["C"] == ("input_unavailable", "dependency not ready: no_artifact")
     finally:
         manager.shutdown()
 

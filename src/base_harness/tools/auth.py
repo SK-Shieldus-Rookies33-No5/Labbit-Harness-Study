@@ -677,11 +677,15 @@ class AuthContextStore:
         state = self._lease_state(context, now)
         if (
             state in {"needs_revalidate", "revalidation_pending"}
-            and context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT
-            and not context.identity_ready
+            and self._identity_budget_spent(context)
         ):
             return "revalidation_exhausted"
         return state
+
+    @staticmethod
+    def _identity_budget_spent(context: _AuthContext) -> bool:
+        """No identity GET may be reserved on this context any more (`inject` would refuse)."""
+        return context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT and not context.identity_ready
 
     @staticmethod
     def _lease_state(context: _AuthContext, now: float) -> str:
@@ -855,8 +859,11 @@ class AuthContextStore:
                 or context.verified_until > now
                 # Fail closed on a spent identity retry budget (BUG-15): no context ID is
                 # handed out for a revalidation that inject() would refuse anyway, whether
-                # or not the revalidation was already pending.
-                or state == "revalidation_exhausted"):
+                # or not the revalidation was already pending. Read from the context, not
+                # from `state`: a refresh login in progress reports `login_in_progress`
+                # first and would otherwise hide the exhaustion and leak the old ID.
+                or state == "revalidation_exhausted"
+                or self._identity_budget_spent(context)):
                 return None, state
             if context.revalidation_pending:
                 # Idempotent while pending: a revalidation that was never published (worker

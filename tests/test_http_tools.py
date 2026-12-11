@@ -1,6 +1,7 @@
 """HTTP 수집·추출·비교 도구와 트랜잭션 저장소를 네트워크 없이 검증한다."""
 
 import json
+import ssl
 import time
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +13,7 @@ from base_harness.config import ToolLimits
 from base_harness.redaction import harvest_record_secrets, mask_known_secrets
 from base_harness.tools.builtin import http_tools
 from base_harness.tools.builtin.common import http as http_common
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import (
     MASK,
     PointerError,
@@ -913,4 +915,110 @@ def test_executor_shows_only_reviewed_text_for_auth_and_http_exceptions() -> Non
         "proxy": "ProxyError",
         "invalid_url": "InvalidURL",
         "plain": "ValueError: plain message",
+    }
+
+
+class _BrokenTlsProxy:
+    """An HttpProxy whose inspection CA cannot be loaded: the error quotes its path."""
+
+    proxy_url = "http://bug15user:bug15-tls-SECRET@proxy.test:8080"
+
+    def client_ssl_context(self) -> ssl.SSLContext:
+        raise FileNotFoundError(2, "No such file", "/srv/bug15-ca-SECRET.pem")
+
+
+class _BrokenUrlProxy:
+    """An HttpProxy whose URL property itself fails with the URL in its message."""
+
+    @property
+    def proxy_url(self) -> str:
+        raise ValueError("bad proxy http://bug15user:bug15-url-SECRET@proxy.test")
+
+    def client_ssl_context(self) -> ssl.SSLContext:
+        return ssl.create_default_context()
+
+
+def _raising_proxy_source() -> str:
+    raise RuntimeError("proxy lookup failed for http://bug15user:bug15-source-SECRET@proxy.test")
+
+
+@pytest.mark.parametrize("proxy", [
+    _raising_proxy_source,
+    lambda: _BrokenTlsProxy(),
+    lambda: _BrokenUrlProxy(),
+    _BrokenTlsProxy(),
+], ids=["source_raises", "tls_context_raises", "proxy_url_raises", "instance_tls_raises"])
+def test_proxy_resolution_and_tls_setup_failures_are_the_fixed_error(proxy: Any) -> None:
+    """BUG-15 Astra 6.2 re-review: proxy resolution and the inspection TLS context ran before
+    the fixed error handler, so their exceptions escaped with raw text (a proxy credential or
+    CA path). Both now end as HTTP_CLIENT_CONFIGURATION_INVALID, before the network request
+    budget is reserved."""
+    store, budget = TransactionStore(), NetworkRequestBudget(1)
+    request = http_tools(store, ToolLimits(), proxy=proxy, network_budget=budget)[0]
+    output = request.handler({"url": "http://localhost/"}, ToolContext("run", "c1"))
+    record = store.get("run", "c1")
+    assert output.is_error
+    assert record["execution"]["error"] == "HTTP_CLIENT_CONFIGURATION_INVALID"
+    assert record["response"] is None
+    text = json.dumps(record) + output.content
+    for part in ("bug15user", "SECRET", "proxy.test", "/srv/"):
+        assert part not in text
+    # Nothing was spent: the one http_tool request is still available.
+    assert budget.reserve("http_tool")
+
+
+def test_working_proxy_configuration_is_not_reported_as_invalid() -> None:
+    """Paired allow case: a proxy that resolves and builds its TLS context reaches the
+    transport, so a refused connection is a transport error, not the configuration error."""
+
+    class _Proxy:
+        proxy_url = "http://127.0.0.1:1"
+
+        def client_ssl_context(self) -> ssl.SSLContext:
+            return ssl.create_default_context()
+
+    store = TransactionStore()
+    request = http_tools(store, ToolLimits(), proxy=lambda: _Proxy())[0]
+    output = request.handler({"url": "http://localhost/"}, ToolContext("run", "c1"))
+    error = store.get("run", "c1")["execution"]["error"]
+    assert output.is_error and error in {"ConnectError", "ProxyError", "ConnectTimeout"}
+
+
+def test_executor_shows_only_the_class_name_of_httpx_stream_errors() -> None:
+    """BUG-15 Astra 6.2 re-review: httpx.StreamError derives from RuntimeError, not
+    httpx.HTTPError, so its message reached the worker. Every stream error now shows only its
+    class name; an unrelated RuntimeError keeps `Type: message` (paired allow case)."""
+    from base_harness.config import PolicyConfig
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import ToolRegistry
+    from base_harness.tools.executor import DefaultToolExecutor
+    from base_harness.types import ToolCall
+
+    raised = {
+        "stream": httpx.StreamError("Authorization: Bearer bug15-stream-SECRET"),
+        "consumed": httpx.StreamConsumed(),
+        "closed": httpx.StreamClosed(),
+        "response_not_read": httpx.ResponseNotRead(),
+        "request_not_read": httpx.RequestNotRead(),
+        "runtime": RuntimeError("plain runtime message"),
+    }
+    registry = ToolRegistry()
+    for name, exc in raised.items():
+        def handler(_args: dict[str, Any], _context: ToolContext, exc: Exception = exc) -> str:
+            raise exc
+        registry.register(ToolSpec(name, name, {"type": "object"}, handler))
+    executor = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",))), ToolLimits()
+    )
+    contents = {
+        name: executor.execute(ToolCall(name, name, {}), ToolContext("run", name)).content
+        for name in raised
+    }
+    assert contents == {
+        "stream": "StreamError",
+        "consumed": "StreamConsumed",
+        "closed": "StreamClosed",
+        "response_not_read": "ResponseNotRead",
+        "request_not_read": "RequestNotRead",
+        "runtime": "RuntimeError: plain runtime message",
     }

@@ -45,12 +45,16 @@ def _exception_text(exc: BaseException) -> str:
 
     An `AuthContextError` shows only its reviewed public reason (`public_auth_reason`), and an
     httpx exception only its class name: their messages can quote a proxy URL, a request URL,
-    a header or a server-chosen value. Other exceptions keep `Type: message`."""
+    a header or a server-chosen value. `httpx.StreamError` (StreamConsumed, StreamClosed,
+    ResponseNotRead, RequestNotRead) derives from RuntimeError, not `httpx.HTTPError`, so it is
+    named separately. Other exceptions keep `Type: message`."""
     name = type(exc).__name__
     if isinstance(exc, AuthContextError):
         reason = public_auth_reason(exc)
         return f"{name}: {reason}" if reason else name
-    if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL, httpx.CookieConflict)):
+    if isinstance(
+        exc, (httpx.HTTPError, httpx.StreamError, httpx.InvalidURL, httpx.CookieConflict)
+    ):
         return name
     return f"{name}: {exc}"
 
