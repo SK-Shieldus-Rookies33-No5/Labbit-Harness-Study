@@ -47,6 +47,7 @@ from base_harness.verdict_tiers import (
     LLM_VERDICT_NOT_ADMITTED,
     MISSING_EVIDENCE_DECLARED,
     SUBJECT_MISMATCH,
+    SUBJECT_UNRESOLVED,
     VERIFIER_OUTCOME_UNATTESTED,
     VERIFIER_REQUIRED,
     WITNESS_NOT_ADMISSIBLE,
@@ -336,3 +337,60 @@ def test_note_comes_before_the_pre_exit_gate_and_the_gate_still_runs() -> None:
             if d.get("kind") == "pre_exit_format_gate"] == ["repair_requested",
                                                             "exit_after_repair"]
     assert result.stop_reason is StopReason.COMPLETED
+
+
+@pytest.mark.parametrize(
+    ("target", "code", "hint"),
+    [
+        pytest.param(f"items-{MARK}", SUBJECT_UNRESOLVED,
+                     "target is not an absolute http(s) URL; set target to the URL of the cited "
+                     "request", id="subject-unresolved"),
+        pytest.param(f"http://evil.example/{MARK}", SUBJECT_MISMATCH,
+                     "target names another origin than the cited captures; set target to the URL "
+                     "you actually requested", id="subject-mismatch"),
+    ],
+)
+def test_subject_repair_keeps_the_check_and_a_cited_capture_not_the_target(
+    target, code, hint
+) -> None:
+    """A SUBJECT_* defect is the target itself: the note must not also say "same target". Its
+    repair rule is the gate's (_GateDefect.repaired_by): same check and a shared HTTP capture."""
+    result, _sink, model = _run(_finding(QUOTE, target=target))
+
+    (note,) = _notes(_tool_message(model)[1])
+    assert result.assessments[0].reason_code == code
+    assert hint in note
+    assert (
+        "call report_finding again with the corrected finding (same check, the corrected "
+        "target, and at least one of the same HTTP captures cited)"
+    ) in note
+    assert "same target" not in note and "check and target" not in note
+    for echoed in (MARK, "evil.example", "items-", TARGET, "h1"):
+        assert echoed not in note
+
+
+def test_non_subject_repair_still_names_the_same_check_and_target() -> None:
+    """Paired case: only SUBJECT_* defects drop "same target" from the repair instruction."""
+    _result, _sink, model = _run(_finding(EvidenceRef("h1")))
+
+    (note,) = _notes(_tool_message(model)[1])
+    assert f"({WITNESS_NOT_ADMISSIBLE})" in note
+    assert "call report_finding again with the corrected finding (same check and target)" in note
+    assert "corrected target" not in note
+
+
+@pytest.mark.parametrize("bad_target", [f"items-{MARK}", f"http://evil.example/{MARK}"],
+                         ids=["subject-unresolved", "subject-mismatch"])
+def test_following_the_subject_note_is_admitted(bad_target) -> None:
+    """The repair the note asks for (same check, corrected target, same capture) is admitted."""
+    bad = _finding(QUOTE, target=bad_target)
+    fixed = _finding(QUOTE)
+    model = ScriptedClient([_http(), _report(call_id="f1"), _report(call_id="f2"), _stop(),
+                            _stop()])
+    loop = AgentLoop(model, _Catalog(), _Executor({"f1": bad, "f2": fixed}), _Sink(), LIMITS,
+                     assurance_policy=GENERAL, evidence_lookup=RECORDS.get)
+    result = loop.run("task", run_id=WORKER, boundary=BOUNDARY)
+
+    assert [a.reason_code for a in result.assessments][1] == EVIDENCE_ADMITTED
+    (note,) = _notes(_tool_message(model, "f2")[1])
+    assert note.startswith(f"{NOTE} finding 2 (report_finding, FAIL) -> admissible now as FAIL")

@@ -1582,10 +1582,18 @@ class AgentLoop:
             hints = _defect_hints(
                 finding, code, state.successful_tool_names, lookup, state.run_id, captures
             )[:_ADMISSION_MAX_HINTS]
+            # Same repair rule as the gate (_GateDefect.repaired_by): a SUBJECT_* defect is the
+            # target itself, so its repair keeps the check and a cited HTTP capture, not the target.
+            same = (
+                "same check, the corrected target, and at least one of the same HTTP captures "
+                "cited"
+                if code in _SUBJECT_CODES
+                else "same check and target"
+            )
             action = (
-                "To fix it, call report_finding again with the corrected finding (same check and "
-                "target); this record stays REVIEW and is not edited. If the evidence cannot show "
-                "the claim, report REVIEW and list what is missing in missing_evidence."
+                f"To fix it, call report_finding again with the corrected finding ({same}); this "
+                "record stays REVIEW and is not edited. If the evidence cannot show the claim, "
+                "report REVIEW and list what is missing in missing_evidence."
             )
         elif code == VERIFIER_REQUIRED:
             family, _ = resolve_family(finding.check, state.scan_check, state.host_family)
