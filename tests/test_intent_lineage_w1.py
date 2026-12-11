@@ -611,7 +611,8 @@ def test_p1_5_the_record_validator_enforces_the_split():
     assert replace(clean, card=replace(clean.card, clean=False), error_code="tool_errors")
     assert replace(not_clean, error_code="tool_errors")
     assert ic.artifact_disclosable(None, replace(fx.R5_SUMMARY)) is False
-    # artifact_clean (the legacy depends_on gate) is untouched by the split.
+    # artifact_clean (the recovery-completion check; depends_on readiness moved to
+    # dependency_unmet_reason in BUG-15) is untouched by the split.
     errored = replace(fx.R5_SUMMARY, tool_error_count=1)
     assert ic.artifact_clean(fx.artifact_for(errored)) is False
     assert ic.artifact_disclosable(fx.artifact_for(errored), errored) is True

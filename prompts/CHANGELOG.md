@@ -7,6 +7,18 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-11 (Iter40, BUG-15) 인증 거부 사유 전달과 파일 다운로드 워커의 계정 문맥 재사용
+
+근거: Orca 작업 `task_ac7c4d352077`, `docs/engineering/known-issues.md`의 BUG-15(`14f39847`·`b179fd4f` 실증). 겨냥한 실패는 워커가 모든 인증 실패를 같은 불투명 문자열로 받아 만료·무효화·미게시를 구별하지 못하고, 인증 경로의 파일 다운로드 워커가 문맥을 얻을 도구가 없던 것이다. 스크립트 시험(`tests/test_auth_context_handoff.py`, `tests/test_http_tools.py`)으로만 확인했고, 실제 제공자 모델이 새 문구를 읽고 `revalidate`·`acquire`를 고르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `auth_context_handoff` 거부 문구(코드) | `No verified account context is available` 뒤에 상태별 사유(알 수 없는 계정, 무효화, 게시 시한 경과, 신원 확인 재시도 소진)나 게시 실패 사유를 붙인다. 리스가 아직 유효한데 `revalidate`하면 `acquire`를 쓰라고 알린다 | 같은 문자열로 축소되던 실패를 다음 단계와 함께 구별한다 |
+| `http_request` 오류(코드) | `AuthContextError` 대신 `AuthContextError: <호스트 고정 사유>`(예: `identity GET is required before account reuse`) | 고정 허용 목록의 사유만 전달하며 자격 증명 값은 담지 않는다 |
+| `skills/file-download-prove/SKILL.md` 1단계 | "앞선 인증 작업이 반환한 `auth_context_id`를 쓴다"를 `acquire`→(리스 만료 시)`revalidate`·신원 확인 GET·`publish` 절차와 거부 상태 기록으로 교체 | `file_download_proof` 프로필에 `auth_context_handoff`를 추가했다 |
+| `file_download_proof` 프로필 카드(`profiles/workers/file_download_proof.json`) | `allowed_tools`에 `auth_context_handoff` 추가. 플래너 시스템 프롬프트가 커져 `tests/test_intent_lineage_integration.py`의 조립 압축 시험 창을 19,600에서 19,750으로 올렸다(19,800이면 14~17라운드 중 한 라운드가 압축되지 않는다) | 인증 경로의 다운로드 워커가 로그인 없이 게시된 계정 문맥을 얻는다 |
+| 교차 검토 BLOCK 반영(코드, 같은 날) | `auth_context_handoff`의 문맥 ID 오용·게시 계정 불일치 거부에서 `bound account_id=<라벨>`을 지우고 고정 문구(`CONTEXT_ID_AS_ACCOUNT_MESSAGE`, `ACCOUNT_MISMATCH_MESSAGE`)로 바꾼다. 신원 확인 재시도를 소진한 계정의 `revalidate`는 문맥 ID 대신 재시도 한도 거부를 돌려준다. `http_request`/`http_send`는 프록시·TLS 설정으로 클라이언트를 만들 수 없으면 `HTTP_CLIENT_CONFIGURATION_INVALID`, 그 밖의 예상하지 못한 예외는 클래스 이름만 기록한다. `auth_context_handoff`는 작업·단계 도구 목록이 뺐으면 다시 붙이지 않는다 | 계정 식별자와 프록시 URL·서버 charset 같은 원문 예외 문자열이 워커에 닿지 않게 하고, 작업 카탈로그의 제외를 지킨다 |
+
 ## 2026-12-11 (Iter38, ENH-02) Judge 직전 최종 `REVIEW` 스윕 안내
 
 근거: Orca 작업 `task_274b3a21cbf4`, `docs/engineering/known-issues.md`의 ENH-02, ENH-01 검토 기록의 미결 항목 (b). 겨냥한 실패는 초반 라운드의 재시도 요청이 나중에 조건이 충족됐는데도 재검증 없이 Judge로 넘어가는 것이다. 이 작업에서 실행 기록으로 재현하지는 않았다. 레거시 `prompts/planner/*.md` 바이트는 그대로다. 스크립트 모델과 스크립트 워커(`tests/test_final_review_sweep.py`)로만 확인했고, 실제 제공자 모델이 스윕 표시를 읽고 `retry_of`만 내는지는 검증하지 않았다.

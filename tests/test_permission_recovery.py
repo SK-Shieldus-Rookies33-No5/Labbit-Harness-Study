@@ -38,6 +38,7 @@ from base_harness.types import (
     RunConstraints,
     RunResult,
     StopReason,
+    ToolActivitySummary,
     ToolCall,
     ToolContext,
     ToolSpec,
@@ -1046,14 +1047,13 @@ def test_independent_worker_failure_precedes_denial_when_stop_configured(tmp_pat
         assert result.status.value == "failed"
         assert result.stop_reason.value == "worker_failed"
         assert worker.calls == ["B"]
-        assert any(
-            item.intent_id == "A" and item.reason == "permission_denied"
-            for item in result.incomplete_work
-        )
-        assert any(
-            item.intent_id == "C" and item.reason == "input_unavailable"
-            for item in result.incomplete_work
-        )
+        skipped = {
+            item.intent_id: (item.reason, item.detail) for item in result.incomplete_work
+        }
+        assert skipped["A"] == ("permission_denied", "")
+        # BUG-15 Astra 6.2 re-review: the independent-wave failure path records the same
+        # "dependency not ready: <code>" detail as the ordinary gate; A never ran.
+        assert skipped["C"] == ("input_unavailable", "dependency not ready: no_artifact")
     finally:
         manager.shutdown()
 
@@ -1234,3 +1234,77 @@ def test_postrun_revision_rejects_unsupported_candidate_field(tmp_path, monkeypa
     assert "revision candidate needs exact" in capsys.readouterr().err
     assert db_path.read_bytes() == before
     assert worker.calls == ["B"]
+
+
+@pytest.mark.parametrize(("outcome", "c_runs"), [("recovered", True), ("only_tool_errors", False)])
+def test_recovery_depends_on_accepts_a_producer_that_recovered_from_a_tool_error(
+    tmp_path, outcome, c_runs,
+):
+    """BUG-15: the approved recovery wave readies C on A's completion, not on A's zero tool
+    errors; an A whose every call failed still holds C back with a concise reason."""
+    manager, spec, docs, _planner, worker = setup(tmp_path)
+    plain = worker.execute_intent
+    activities = {
+        "recovered": (
+            ToolActivitySummary("c0", "http_request", ToolStatus.ERROR, preview="lease expired"),
+            ToolActivitySummary("c1", "http_request", ToolStatus.OK),
+        ),
+        "only_tool_errors": (
+            ToolActivitySummary("c0", "http_request", ToolStatus.ERROR, preview="refused"),
+        ),
+    }[outcome]
+
+    def execute(intent, **kwargs):
+        artifact = plain(intent, **kwargs)
+        if intent.id != "A":
+            return artifact
+        return replace(artifact, summary=replace(
+            artifact.summary, tool_activities=activities, tool_error_count=1,
+        ))
+
+    worker.execute_intent = execute
+    try:
+        manager.start_run(spec, run_id="run", documents=docs, background=True)
+        manager.wait("run", timeout_s=3)
+        result = manager.get_result("run")
+    finally:
+        manager.shutdown()
+    assert ("C" in worker.calls) is c_runs
+    assert worker.calls[:2] == ["B", "A"]
+    skipped = [(w.reason, w.detail) for w in result.incomplete_work if w.intent_id == "C"]
+    if c_runs:
+        assert worker.prerequisites["C"] == (("A", "text\nA\n"),)
+        assert skipped == []
+    else:
+        assert skipped == [("input_unavailable", "dependency not ready: only_tool_errors")]
+
+
+def test_recovery_fail_fast_records_why_the_dependent_was_not_ready(tmp_path):
+    """BUG-15 review: when the approved recovery wave fails fast on A, the dependent C is
+    input_unavailable with the same "dependency not ready: <code>" detail as the ordinary
+    gate, not a bare reason."""
+    manager, spec, docs, _planner, worker = setup(tmp_path)
+    spec = replace(spec, constraints=replace(spec.constraints, stop_on_worker_failure=True))
+    plain = worker.execute_intent
+
+    def execute(intent, **kwargs):
+        artifact = plain(intent, **kwargs)
+        if intent.id != "A":
+            return artifact
+        return replace(
+            artifact,
+            result=replace(artifact.result, stop_reason=StopReason.MODEL_ERROR),
+            summary=replace(artifact.summary, stop_reason=StopReason.MODEL_ERROR),
+        )
+
+    worker.execute_intent = execute
+    try:
+        manager.start_run(spec, run_id="run", documents=docs, background=True)
+        manager.wait("run", timeout_s=3)
+        result = manager.get_result("run")
+    finally:
+        manager.shutdown()
+    assert result.stop_reason.value == "worker_failed"
+    assert worker.calls == ["B", "A"]
+    skipped = [(w.reason, w.detail) for w in result.incomplete_work if w.intent_id == "C"]
+    assert skipped == [("input_unavailable", "dependency not ready: stopped:model_error")]

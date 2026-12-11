@@ -677,11 +677,15 @@ class AuthContextStore:
         state = self._lease_state(context, now)
         if (
             state in {"needs_revalidate", "revalidation_pending"}
-            and context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT
-            and not context.identity_ready
+            and self._identity_budget_spent(context)
         ):
             return "revalidation_exhausted"
         return state
+
+    @staticmethod
+    def _identity_budget_spent(context: _AuthContext) -> bool:
+        """No identity GET may be reserved on this context any more (`inject` would refuse)."""
+        return context.identity_attempts >= _IDENTITY_ATTEMPT_LIMIT and not context.identity_ready
 
     @staticmethod
     def _lease_state(context: _AuthContext, now: float) -> str:
@@ -831,22 +835,44 @@ class AuthContextStore:
         """Return only a previously verified account context for an identity GET.
 
         `account_id` may be the account's display alias."""
+        context_id, _state = self.revalidation_candidate_or_state(run_id, origin, account_id)
+        if context_id is None:
+            raise AuthContextError("account context does not need revalidation")
+        return context_id
+
+    def revalidation_candidate_or_state(
+        self, run_id: str, origin: str, account_id: str
+    ) -> tuple[str | None, str]:
+        """`(context_id, state)` for a revalidation, or `(None, state)` when refused.
+
+        Like `acquire_account_or_state`, one locked read decides both, so the refusal can
+        name why (`lease_fresh`, `missing`, `invalidated`, `unpublished`, ...) without a
+        second lookup racing a login or publication. `account_id` may be the display alias."""
         with self._lock:
             key = self._account_key_locked(run_id, origin, account_id)
             context_id = self._account_contexts.get(key)
             context = self._contexts.get(context_id) if context_id else None
+            now = time.monotonic()
+            state = self._account_state_locked(key, now)
             if (context is None or context.invalidated
                 or not context.observed_principal_id
-                or context.verified_until > time.monotonic()):
-                raise AuthContextError("account context does not need revalidation")
+                or context.verified_until > now
+                # Fail closed on a spent identity retry budget (BUG-15): no context ID is
+                # handed out for a revalidation that inject() would refuse anyway, whether
+                # or not the revalidation was already pending. Read from the context, not
+                # from `state`: a refresh login in progress reports `login_in_progress`
+                # first and would otherwise hide the exhaustion and leak the old ID.
+                or state == "revalidation_exhausted"
+                or self._identity_budget_spent(context)):
+                return None, state
             if context.revalidation_pending:
                 # Idempotent while pending: a revalidation that was never published (worker
                 # ended, lease ran out) must not lock the account until a new login. The
                 # identity GETs on this context stay capped at 3 attempts (see inject).
-                return context_id
+                return context_id, "revalidation_pending"
             context.revalidation_pending = True
             self._clear_trusted_principal(context)
-            return context_id
+            return context_id, "revalidation_pending"
 
     def is_identity_url(self, context_id: str, url: str) -> bool:
         context = self._get(context_id)
@@ -1545,11 +1571,105 @@ class AuthContextStore:
             raise AuthContextError(f"unknown auth context: {context_id}") from exc
 
 
+
+# Host-authored AuthContextError reasons a worker may read (BUG-15). Each is a fixed string
+# raised in this module or `auth_contract`; none carries a credential, header value, cookie,
+# account name, principal or context ID. `tests/test_auth_context_store.py` checks that every
+# constant message raised there is listed, so a new reason is reviewed before it is shown.
+PUBLIC_AUTH_REASONS = frozenset({
+    "account context already exists; use auth_context_handoff with action='acquire' "
+    "(not browser_login); if acquire reports the context is awaiting publication, retry "
+    "acquire shortly",
+    "account context binding mismatch",
+    "account context does not need revalidation",
+    "account login is already in progress",
+    "account login refresh limit reached",
+    "ambiguous reviewed object inventory",
+    "auth context id must be nonempty and unique",
+    "auth context origin does not match request origin",
+    "Auth context registration changed",
+    "auth context was invalidated",
+    "Duplicate auth context",
+    "Expected a bare HTTP origin",
+    "fresh identity check is required",
+    "identity attempt is pending",
+    "identity capture belongs to another run",
+    "identity capture does not match current credentials",
+    "identity capture is incomplete or stale",
+    "identity capture is unavailable",
+    "identity capture was already bound",
+    "identity check retry limit reached",
+    "identity GET is required before account reuse",
+    "identity principal changed",
+    "identity revalidation is unavailable",
+    "identity transaction already used",
+    "identity transaction was not the scoped check",
+    "identity transaction was not verified",
+    "invalid browser SPA session metadata",
+    "Invalid configured Cookie header",
+    "Invalid HTTP origin",
+    "invalid operator binding",
+    "Invalid PHPSESSID value",
+    "invalid reviewed inventory scope",
+    "invalid XSS cookie session scope",
+    "Inventory origin mismatch",
+    "no current verified account context",
+    "no verified XSS cookie session is available",
+    "owned and delegated object inventories must both be provided or both omitted",
+    "principal is bound to another account",
+    "Response origin or request URL mismatch",
+    "reviewed inventory credentials changed",
+    "reviewed owner or nondelegation proof missing",
+    "run and account are required",
+    "run and credential reference are required",
+    "scoped identity transaction is required",
+    "trusted principal prerequisites are missing",
+    "untrusted identity endpoint",
+    "verified SPA browser session is unavailable",
+    "verified XSS cookie session already exists",
+    "XSS browser session outside verified scope",
+    "XSS cookie domain outside approved host",
+    "XSS cookie login already in progress",
+    "XSS cookie login refresh limit reached",
+    "XSS cookie login reservation mismatch",
+    "XSS cookie session verification expired",
+})
+# Messages built from runtime values: only the fixed lead-in is public. The value after it (a
+# model-supplied context ID or header names) is dropped, whatever it holds.
+PUBLIC_AUTH_REASON_PREFIXES = (
+    "forbidden auth context header",
+    "request must not override auth context headers",
+    "unknown auth context",
+)
+
+
+def public_auth_reason(exc: BaseException) -> str:
+    """The worker-visible reason of an `AuthContextError`, or "" when it has none.
+
+    Only an exact reason from `PUBLIC_AUTH_REASONS`, or the fixed lead-in of a
+    `PUBLIC_AUTH_REASON_PREFIXES` message, is returned; anything else (another class, extra
+    arguments, text built elsewhere) yields "", so a token, cookie or password that reached
+    an exception message can never be passed on through this function."""
+    if not isinstance(exc, AuthContextError) or len(exc.args) != 1:
+        return ""
+    message = exc.args[0]
+    if not isinstance(message, str):
+        return ""
+    if message in PUBLIC_AUTH_REASONS:
+        return message
+    for prefix in PUBLIC_AUTH_REASON_PREFIXES:
+        if message.startswith(prefix + ":"):
+            return prefix
+    return ""
+
 __all__ = (
     "OPERATOR_PHP_AUTH_CONTEXT_ID",
+    "PUBLIC_AUTH_REASONS",
+    "PUBLIC_AUTH_REASON_PREFIXES",
     "AuthContextError",
     "AuthContextStore",
     "canonical_http_origin",
     "is_session_like_set_cookie",
+    "public_auth_reason",
     "validate_php_session_value",
 )

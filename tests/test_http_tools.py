@@ -1,6 +1,7 @@
 """HTTP 수집·추출·비교 도구와 트랜잭션 저장소를 네트워크 없이 검증한다."""
 
 import json
+import ssl
 import time
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +13,7 @@ from base_harness.config import ToolLimits
 from base_harness.redaction import harvest_record_secrets, mask_known_secrets
 from base_harness.tools.builtin import http_tools
 from base_harness.tools.builtin.common import http as http_common
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import (
     MASK,
     PointerError,
@@ -183,6 +185,37 @@ def test_connection_error_is_recorded() -> None:
     assert output.is_error and "ConnectError" in output.content
     record = kit.store.get("run", "c1")
     assert record["response"] is None and record["execution"]["timeout"] is False
+
+
+def test_transport_diagnostics_omit_credentials_outside_the_request() -> None:
+    # A proxy or transport can report credentials absent from the request's secret index.
+    canaries = ("fixture-bearer-value", "fixture-cookie-value", "fixture-password-value")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        token, cookie, password = canaries
+        raise httpx.LocalProtocolError(
+            f"Authorization: Bearer {token}, Cookie: sid={cookie}, password={password}",
+            request=request,
+        )
+
+    kit = Kit(respond)
+    output = kit.call("http_request", url="http://localhost")
+    assert output.is_error and "LocalProtocolError" in output.content
+    error = kit.store.get("run", "c1")["execution"]["error"]
+    assert "LocalProtocolError" in error
+    for secret in canaries:
+        assert secret not in output.content
+        assert secret not in error
+
+
+def test_unconfigured_auth_reports_configuration_error_without_dispatch() -> None:
+    kit = Kit(lambda _: pytest.fail("request reached transport without an auth store"))
+    output = kit.call("http_request", url="http://localhost", auth_context_id="sample")
+    assert output.is_error
+    assert "Authentication contexts are not configured" in output.content
+    assert kit.store.get("run", "c1")["execution"]["error"] == (
+        "Authentication contexts are not configured"
+    )
 
 
 def test_duplicate_transaction_id_is_rejected_before_second_request() -> None:
@@ -737,3 +770,255 @@ def test_trailing_bytes_after_an_inner_stream_are_dropped_not_buffered() -> None
         tracemalloc.stop()
     assert decoded == (body, False)
     assert peak < 4_000_000, peak  # the trailing bytes never pile up in unused_data
+
+
+
+def test_auth_context_refusal_names_the_host_reason_without_credentials(monkeypatch) -> None:
+    """BUG-15: an expired or unpublished account context, an unknown context ID and a
+    header override reach the worker as the store's fixed reason, never as a credential;
+    an unlisted message is reduced to the bare class name."""
+    from base_harness.tools.auth import AuthContextError, AuthContextStore
+
+    origin = "https://bank.test"
+    token = "Bearer bug15-token-SECRET"
+    auth, traffic = AuthContextStore(), TransactionStore()
+    auth.begin_account_login("run", origin, "owner")
+    auth.register("owner-ctx", origin=origin, headers={"Authorization": token})
+    auth.finish_account_login("run", origin, "owner", "owner-ctx")
+    auth.register("static-ctx", origin=origin, headers={"Authorization": token})
+    request = http_tools(
+        traffic, ToolLimits(), auth_store=auth,
+        transport=httpx.MockTransport(lambda _: pytest.fail("refused request was sent")),
+    )[0]
+
+    def call(call_id: str, **args: Any) -> tuple[ToolOutput, str]:
+        output = request.handler(
+            {"url": origin + "/api/files/1", **args}, ToolContext("run", call_id)
+        )
+        return output, traffic.get("run", call_id)["execution"]["error"]
+
+    cases = {
+        "lease": ({"auth_context_id": "owner-ctx"},
+                  "AuthContextError: identity GET is required before account reuse"),
+        "unknown": ({"auth_context_id": token},
+                    "AuthContextError: unknown auth context"),
+        "override": ({"auth_context_id": "static-ctx",
+                      "headers": {"authorization": "Bearer worker-supplied"}},
+                     "AuthContextError: request must not override auth context headers"),
+    }
+    for call_id, (args, expected) in cases.items():
+        output, error = call(call_id, **args)
+        assert output.is_error and error == expected, call_id
+        assert f"request failed: {expected}" in output.content
+        assert "bug15-token-SECRET" not in output.content + error
+
+    # A message outside the reviewed list (here one quoting the credential) stays opaque.
+    def leaky_inject(*_args: Any, **_kwargs: Any) -> dict[str, str]:
+        raise AuthContextError(f"rejected {token}")
+
+    monkeypatch.setattr(auth, "inject", leaky_inject)
+    output, error = call("leaky", auth_context_id="owner-ctx")
+    assert output.is_error and error == "AuthContextError"
+    assert "bug15-token-SECRET" not in output.content
+
+
+def test_invalid_response_charset_is_captured_without_quoting_it() -> None:
+    """BUG-15 review: a server-chosen charset name never reaches the worker in an exception
+    text; the body is still captured (UTF-8 fallback). A valid charset still decodes."""
+    marker = "x-bug15-charset-SECRET"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        charset = marker if request.url.path == "/bad" else "iso-8859-1"
+        return httpx.Response(
+            200, content="caf\u00e9".encode("iso-8859-1") if charset != marker else b"plain",
+            headers={"content-type": f"text/plain; charset={charset}"},
+        )
+
+    kit = Kit(respond)
+    bad = kit.call("http_request", "bad", url="http://localhost/bad")
+    record = kit.store.get("run", "bad")
+    assert not bad.is_error and record["execution"]["error"] is None
+    assert record["response"]["body"]["text"] == "plain"
+    assert marker not in bad.content.replace(
+        f"content-type: text/plain; charset={marker}", ""
+    )
+    good = kit.call("http_request", "good", url="http://localhost/good")
+    assert not good.is_error
+    assert kit.store.get("run", "good")["response"]["body"]["text"] == "caf\u00e9"
+
+
+@pytest.mark.parametrize("proxy", [
+    "socks9://bug15user:bug15pass@proxy.test:1",  # httpx: Unknown scheme for proxy URL ...
+    "http://bug15user:bug15pass@proxy.test:notaport",  # httpx.InvalidURL
+])
+def test_invalid_proxy_configuration_is_a_fixed_error(proxy: str) -> None:
+    """BUG-15 review: httpx quotes the proxy URL (user name included) when it rejects it.
+    The exchange is recorded with a fixed error and neither part of the URL is shown."""
+    store = TransactionStore()
+    request = http_tools(store, ToolLimits(), proxy=proxy)[0]
+    output = request.handler({"url": "http://localhost/"}, ToolContext("run", "c1"))
+    error = store.get("run", "c1")["execution"]["error"]
+    assert output.is_error and error == "HTTP_CLIENT_CONFIGURATION_INVALID"
+    for part in ("bug15user", "bug15pass", "proxy.test", "notaport", "socks9"):
+        assert part not in output.content and part not in error
+
+
+def test_unexpected_exchange_exception_records_only_its_class_name() -> None:
+    """BUG-15 review: an exception outside the reviewed cases (here raised by the transport)
+    is recorded as its class name; the message, which could quote a credential, is not."""
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("Authorization: Bearer bug15-unexpected-SECRET")
+
+    kit = Kit(respond)
+    output = kit.call("http_request", url="http://localhost")
+    error = kit.store.get("run", "c1")["execution"]["error"]
+    assert output.is_error and error == "RuntimeError"
+    assert "bug15-unexpected-SECRET" not in output.content
+
+
+def test_executor_shows_only_reviewed_text_for_auth_and_http_exceptions() -> None:
+    """BUG-15 review: a handler exception reaches the worker through the executor. An
+    AuthContextError shows its public reason or nothing, an httpx exception its class name;
+    any other exception keeps `Type: message` (paired allow case)."""
+    from base_harness.config import PolicyConfig
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import ToolRegistry
+    from base_harness.tools.auth import AuthContextError
+    from base_harness.tools.executor import DefaultToolExecutor
+    from base_harness.types import ToolCall
+
+    raised = {
+        "public_auth": AuthContextError("identity check retry limit reached"),
+        "computed_auth": AuthContextError("unknown auth context: bug15-ctx-SECRET"),
+        "leaky_auth": AuthContextError("rejected Bearer bug15-auth-SECRET"),
+        "proxy": httpx.ProxyError("http://bug15user:bug15-proxy-SECRET@proxy.test refused"),
+        "invalid_url": httpx.InvalidURL("bad URL http://bug15user:bug15-url-SECRET@h"),
+        "plain": ValueError("plain message"),
+    }
+    registry = ToolRegistry()
+    for name, exc in raised.items():
+        def handler(_args: dict[str, Any], _context: ToolContext, exc: Exception = exc) -> str:
+            raise exc
+        registry.register(ToolSpec(name, name, {"type": "object"}, handler))
+    executor = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",))), ToolLimits()
+    )
+    contents = {
+        name: executor.execute(ToolCall(name, name, {}), ToolContext("run", name)).content
+        for name in raised
+    }
+    assert contents == {
+        "public_auth": "AuthContextError: identity check retry limit reached",
+        "computed_auth": "AuthContextError: unknown auth context",
+        "leaky_auth": "AuthContextError",
+        "proxy": "ProxyError",
+        "invalid_url": "InvalidURL",
+        "plain": "ValueError: plain message",
+    }
+
+
+class _BrokenTlsProxy:
+    """An HttpProxy whose inspection CA cannot be loaded: the error quotes its path."""
+
+    proxy_url = "http://bug15user:bug15-tls-SECRET@proxy.test:8080"
+
+    def client_ssl_context(self) -> ssl.SSLContext:
+        raise FileNotFoundError(2, "No such file", "/srv/bug15-ca-SECRET.pem")
+
+
+class _BrokenUrlProxy:
+    """An HttpProxy whose URL property itself fails with the URL in its message."""
+
+    @property
+    def proxy_url(self) -> str:
+        raise ValueError("bad proxy http://bug15user:bug15-url-SECRET@proxy.test")
+
+    def client_ssl_context(self) -> ssl.SSLContext:
+        return ssl.create_default_context()
+
+
+def _raising_proxy_source() -> str:
+    raise RuntimeError("proxy lookup failed for http://bug15user:bug15-source-SECRET@proxy.test")
+
+
+@pytest.mark.parametrize("proxy", [
+    _raising_proxy_source,
+    lambda: _BrokenTlsProxy(),
+    lambda: _BrokenUrlProxy(),
+    _BrokenTlsProxy(),
+], ids=["source_raises", "tls_context_raises", "proxy_url_raises", "instance_tls_raises"])
+def test_proxy_resolution_and_tls_setup_failures_are_the_fixed_error(proxy: Any) -> None:
+    """BUG-15 Astra 6.2 re-review: proxy resolution and the inspection TLS context ran before
+    the fixed error handler, so their exceptions escaped with raw text (a proxy credential or
+    CA path). Both now end as HTTP_CLIENT_CONFIGURATION_INVALID, before the network request
+    budget is reserved."""
+    store, budget = TransactionStore(), NetworkRequestBudget(1)
+    request = http_tools(store, ToolLimits(), proxy=proxy, network_budget=budget)[0]
+    output = request.handler({"url": "http://localhost/"}, ToolContext("run", "c1"))
+    record = store.get("run", "c1")
+    assert output.is_error
+    assert record["execution"]["error"] == "HTTP_CLIENT_CONFIGURATION_INVALID"
+    assert record["response"] is None
+    text = json.dumps(record) + output.content
+    for part in ("bug15user", "SECRET", "proxy.test", "/srv/"):
+        assert part not in text
+    # Nothing was spent: the one http_tool request is still available.
+    assert budget.reserve("http_tool")
+
+
+def test_working_proxy_configuration_is_not_reported_as_invalid() -> None:
+    """Paired allow case: a proxy that resolves and builds its TLS context reaches the
+    transport, so a refused connection is a transport error, not the configuration error."""
+
+    class _Proxy:
+        proxy_url = "http://127.0.0.1:1"
+
+        def client_ssl_context(self) -> ssl.SSLContext:
+            return ssl.create_default_context()
+
+    store = TransactionStore()
+    request = http_tools(store, ToolLimits(), proxy=lambda: _Proxy())[0]
+    output = request.handler({"url": "http://localhost/"}, ToolContext("run", "c1"))
+    error = store.get("run", "c1")["execution"]["error"]
+    assert output.is_error and error in {"ConnectError", "ProxyError", "ConnectTimeout"}
+
+
+def test_executor_shows_only_the_class_name_of_httpx_stream_errors() -> None:
+    """BUG-15 Astra 6.2 re-review: httpx.StreamError derives from RuntimeError, not
+    httpx.HTTPError, so its message reached the worker. Every stream error now shows only its
+    class name; an unrelated RuntimeError keeps `Type: message` (paired allow case)."""
+    from base_harness.config import PolicyConfig
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import ToolRegistry
+    from base_harness.tools.executor import DefaultToolExecutor
+    from base_harness.types import ToolCall
+
+    raised = {
+        "stream": httpx.StreamError("Authorization: Bearer bug15-stream-SECRET"),
+        "consumed": httpx.StreamConsumed(),
+        "closed": httpx.StreamClosed(),
+        "response_not_read": httpx.ResponseNotRead(),
+        "request_not_read": httpx.RequestNotRead(),
+        "runtime": RuntimeError("plain runtime message"),
+    }
+    registry = ToolRegistry()
+    for name, exc in raised.items():
+        def handler(_args: dict[str, Any], _context: ToolContext, exc: Exception = exc) -> str:
+            raise exc
+        registry.register(ToolSpec(name, name, {"type": "object"}, handler))
+    executor = DefaultToolExecutor(
+        registry, DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",))), ToolLimits()
+    )
+    contents = {
+        name: executor.execute(ToolCall(name, name, {}), ToolContext("run", name)).content
+        for name in raised
+    }
+    assert contents == {
+        "stream": "StreamError",
+        "consumed": "StreamConsumed",
+        "closed": "StreamClosed",
+        "response_not_read": "ResponseNotRead",
+        "request_not_read": "RequestNotRead",
+        "runtime": "RuntimeError: plain runtime message",
+    }
