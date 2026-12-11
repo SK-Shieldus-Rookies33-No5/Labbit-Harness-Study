@@ -134,6 +134,7 @@ class RunManager:
         max_concurrent_runs: int = 4,
         exporter: RunExporter | None = None,
         on_run_complete: CompletionHook | None = None,
+        summary_credentials: Callable[[], tuple[str, ...]] = tuple,
         update_report: Callable[..., Any] | None = None,
         revalidate: Callable[..., Any] | None = None,
         search_traffic: Callable[..., Any] | None = None,
@@ -163,6 +164,7 @@ class RunManager:
         self._archive_state = archive_state if read_only else None
         self._exporter = exporter
         self._on_run_complete = on_run_complete
+        self._summary_credentials = summary_credentials
         self._update_report = update_report
         self._revalidate = revalidate
         self._search_traffic = search_traffic
@@ -349,6 +351,11 @@ class RunManager:
             snapshots = [snap for snap in snapshots if snap.status is status]
         return tuple(snapshots)
 
+    def _publish_summary(self, entry: _ManagedRun, result: EngineRunResult) -> None:
+        RunDB(entry.events_path).publish_summary(
+            result, run_credentials=self._summary_credentials()
+        )
+
     def cancel_run(self, run_id: str, *, reason: str = "cancelled by caller") -> RunSnapshot:
         """Request cooperative cancellation while preserving any already-terminal status."""
         entry = self._require(run_id)
@@ -405,7 +412,7 @@ class RunManager:
                     ended_at=ended,
                     error=reason,
                 )
-                RunDB(entry.events_path).publish_summary(result)
+                self._publish_summary(entry, result)
                 return result, finish_event.seq
 
             if entry.future is not None and entry.future.cancel():
@@ -971,7 +978,7 @@ class RunManager:
                     reports, custom = self._on_run_complete(result, entry.run_dir)
                     events_path = custom or events_path
                 else:
-                    RunDB(entry.events_path).publish_summary(result)
+                    self._publish_summary(entry, result)
                     reports = {"run_db": str(entry.events_path)}
                 published = True
 
@@ -1135,7 +1142,7 @@ class RunManager:
                     error=entry.error,
                     assurance_policy=entry.assurance_policy,
                 )
-                RunDB(entry.events_path).publish_summary(entry.result)
+                self._publish_summary(entry, entry.result)
         finally:
             with entry.lock:
                 entry.engine_setup = None

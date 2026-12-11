@@ -5,14 +5,18 @@ import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 from test_engine import _decision_json
 from test_reporter import _sample_engine_result, _store, _tx
 
-from base_harness.app import Harness
+from base_harness.app import Harness, _write_engine_reports
+from base_harness.checklist_pdf import ChecklistCatalog, ChecklistItem
 from base_harness.config import CredentialReference, HarnessConfig
 from base_harness.model import ScriptedClient
+from base_harness.report.checklist_matrix import checklist_binding
+from base_harness.report.credentials import ReportRedactor
 from base_harness.report.exporter import DefaultRunExporter
 from base_harness.report.reporter import EvidenceBindingSpec, TrafficReporter
 from base_harness.report.revision_view import load_revision_view
@@ -93,6 +97,89 @@ def test_short_credentials_in_published_reports(tmp_path: Path, managed: bool) -
         assert published["state"]["decisions"][0]["stop_reason"] == "echo: [masked]/[masked]"
         assert published["objective"]["objective"] == "Compare 101 records with [masked]"
         assert "with 4821" not in meta and b"with 4821" not in raw and b"with 4821" not in markdown
+
+
+def test_managed_fallback_masks_queued_cancel_and_setup_failure(tmp_path: Path) -> None:
+    harness = Harness(
+        HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False),
+        model=ScriptedClient([]), tools=[],
+    )
+    manager = harness.create_manager(max_concurrent_runs=1)
+    started, release = Event(), Event()
+
+    def fail_setup(_engine):
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("private detail 4821")
+
+    try:
+        # Both secrets become known after manager creation. The second occurs in the
+        # default settlement reason, which is independent of the cancellation message.
+        harness._register_literal_secret("4821")
+        harness._register_literal_secret("criteria")
+        objective = ObjectiveSpec("Use 4821", metadata={"number": "4821"})
+        manager.start_run(objective, run_id="setup", background=True, engine_setup=fail_setup)
+        assert started.wait(5)
+        manager.start_run(objective, run_id="queued", background=True)
+        manager.cancel_run("queued", reason="Stop using 4821")
+    finally:
+        release.set()
+        manager.shutdown()
+
+    for run, status, error in (
+        ("queued", "cancelled", "Stop using [masked]"),
+        ("setup", "failed", "private engine setup failed"),
+    ):
+        detached = tmp_path / f"{run}.sqlite3"
+        RunDB(tmp_path / run / "run.sqlite3").backup(detached)
+        doc = json.loads(RunDB(detached).report(run, "json", 0))
+        assert doc["status"] == doc["settlement"]["status"] == status
+        assert doc["objective"]["objective"] == "Use [masked]"
+        assert doc["objective"]["metadata"]["number"] == "[masked]"
+        assert doc["error"] == error
+        assert doc["settlement"]["reason"] == "[masked]_unspecified"
+
+
+def test_short_pins_preserve_checklist_ids_across_revisions(tmp_path: Path) -> None:
+    pins = ("6", "8")
+    catalog = ChecklistCatalog(
+        "checklist.pdf", "a" * 64, 1, "web",
+        tuple(
+            ChecklistItem(f"I-{n}", "I", n, f"Item {n}", "", "", "", (1,), "common", True)
+            for n in pins
+        ),
+    )
+    result = replace(_sample_engine_result(), checklist=checklist_binding(catalog))
+    _write_engine_reports(result, tmp_path, provider_keys=pins)
+    TrafficReporter(None, run_credentials=pins)(result, out_dir=tmp_path)
+    detached = tmp_path / "detached.sqlite3"
+    RunDB(tmp_path / "run.sqlite3").backup(detached)
+    for revision in (0, 1):
+        doc = json.loads(RunDB(detached).report(result.run_id, "json", revision))
+        assert [row["item_id"] for row in doc["checklist_matrix"]["rows"]] == ["I-6", "I-8"]
+        items = doc["checklist"]["items"]
+        assert [item["number"] for item in items] == ["6", "8"]
+        assert [item["title"] for item in items] == ["Item [masked]", "Item [masked]"]
+
+
+def test_settlement_reason_and_existing_mask_are_redacted_once() -> None:
+    redactor = ReportRedactor(("masked", "6"))
+    text = "Already [masked], then masked and 6"
+    expected = "Already [masked], then [masked] and [masked]"
+    result = replace(_sample_engine_result(), settlement={"id": "decision-6", "reason": text})
+    public = redactor.mask(result)
+    assert public.settlement == {"id": "decision-6", "reason": expected}
+    assert redactor.mask(expected) == expected
+    assert redactor.public_offset(text, len(text)) == len(expected)
+    assert result.settlement["reason"] == text
+
+
+def test_mapping_references_stay_intact_beside_redacted_evidence() -> None:
+    refs = {"id": "A-6", "check": "check-6", "row_id": "I-6", "item_ids": ["I-6", "I-8"]}
+    row = {**refs, "summary": "Used 6", "evidence": {"reason": "Observed 8"}}
+    assert ReportRedactor(("6", "8")).mask(row) == {
+        **refs, "summary": "Used [masked]", "evidence": {"reason": "Observed [masked]"},
+    }
 
 
 def test_report_masking_keeps_explicit_quote_on_selected_occurrence(tmp_path: Path) -> None:

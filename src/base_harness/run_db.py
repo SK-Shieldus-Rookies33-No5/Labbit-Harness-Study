@@ -1647,15 +1647,16 @@ class RunDB:
         if updated.rowcount != 1:
             raise ValueError("report head changed; revision not staged")
 
-    def publish_summary(self, result):
+    def publish_summary(self, result, *, run_credentials=()):
         """Guaranteed public receipt when a custom report hook fails or execution never starts."""
         if active_connection(self.path) is None:
             self.path.stat()
         with publication(self.path):
-            self._publish_summary(result)
+            self._publish_summary(result, run_credentials=run_credentials)
 
-    def _publish_summary(self, result):
+    def _publish_summary(self, result, *, run_credentials=()):
         from base_harness.redaction import sanitize_output
+        from base_harness.report.credentials import ReportRedactor
         from base_harness.report.summary import public_token_usage, token_usage_rows
         from base_harness.types import to_jsonable
 
@@ -1688,6 +1689,7 @@ class RunDB:
                     "recorded_evidence_snapshots": recorded[1],
                 },
             }
+        redactor = ReportRedactor(run_credentials)
         doc = sanitize_output(
             {
                 "schema_version": "base-harness-export-1",
@@ -1696,8 +1698,8 @@ class RunDB:
                 "stop_reason": result.stop_reason.value,
                 **result.planner_diagnostics(),
                 "objective_outcome": result.objective_outcome.value,
-                "objective": to_jsonable(result.objective),
-                "settlement": to_jsonable(result.settlement),
+                "objective": to_jsonable(redactor.mask(result.objective)),
+                "settlement": to_jsonable(redactor.mask(result.settlement, settlement=True)),
                 "state": {"run_id": run},
                 "completed": result.completed,
                 "exit_code": result.exit_code,
@@ -1705,7 +1707,7 @@ class RunDB:
                 "evidence_snapshots": [],
                 "started_at": result.started_at,
                 "ended_at": result.ended_at,
-                "error": result.error,
+                "error": redactor.mask(result.error),
                 **tiered,
             }
         )

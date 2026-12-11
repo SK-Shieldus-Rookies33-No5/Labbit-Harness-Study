@@ -2220,14 +2220,14 @@ class Harness:
                 pop_cleanup=run_cleanup,
             )
 
+        def report_credentials() -> tuple[str, ...]:
+            return self._provider_keys(planner_model, worker_profile_models) + self._event_secrets()
+
         def on_complete(result: EngineRunResult, run_dir: Path) -> tuple[dict[str, str], str]:
             events_path = str(run_dir / NAME)
             reports = _write_engine_reports(
                 result, run_dir, events_path=events_path,
-                provider_keys=(
-                    self._provider_keys(planner_model, worker_profile_models)
-                    + self._event_secrets()
-                ),
+                provider_keys=report_credentials(),
             )
             return reports, events_path
 
@@ -2249,6 +2249,7 @@ class Harness:
             max_concurrent_runs=max_concurrent_runs,
             exporter=effective_exporter,
             on_run_complete=on_complete,
+            summary_credentials=report_credentials,
             update_report=self.update_report,
             revalidate=revalidate_cb,
             search_traffic=self.search_traffic,
