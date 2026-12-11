@@ -619,7 +619,8 @@ def _collect_json_secrets(value: Any, add_secret: Callable[[Any], None]) -> None
 # percent-decoded, RFC 2231 (continuations `name*0`/`name*1*` reassembled in index order first)
 # and RFC 2047, and the parameter text with its quotes stripped, so a name a server reads
 # differently from us (or a part with two names) is masked. Continuations are reassembled
-# within one unfolded header line only (a server never joins the parameters of two headers),
+# within one unfolded header line only (a server never joins the parameters of two headers;
+# a line ends at CRLF, LF or a bare CR, so a bare CR never joins two headers into one),
 # read with RFC 2045/5322 comments `(...)` kept, dropped and turned into a space; and each
 # header line is also read by Python's stdlib MIME parser, whose `name` is one more reading.
 # Secrets are harvested from each reading's own value span before the spans are joined for
@@ -646,7 +647,8 @@ _NAME_SECTION_RE = re.compile(
     r'(?:"((?:[^"\\\r\n]++|\\[^\r\n])*+)"?|([^;\r\n]*+))'
 )
 _FOLD_RE = re.compile(r"\r?\n[ \t]++")
-# The stdlib email parser ends a header line at CRLF, CR or LF; a lenient server at LF only.
+# A header line ends at CRLF, LF or a bare CR (as the stdlib email parser reads it), so the
+# segments of two headers split by a bare CR are never read as one header's.
 _ANY_FOLD_RE = re.compile(r"(?:\r\n|\r|\n)[ \t]++")
 _ANY_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 _HEADER_FIELD_RE = re.compile(
@@ -658,7 +660,8 @@ _NAME_WORD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])name")
 _OUTSIDE_COMMENT_RE = re.compile(r'"(?:[^"\\]++|\\.?)*+"?|[^"(]++|\(')
 _INSIDE_COMMENT_RE = re.compile(r"[^()\\]++|\\.?|[()]", re.DOTALL)
 # The stdlib parameter parser slows down quadratically with the number of segments of one
-# header (1 ms at 1 KiB, 1 s at 64 KiB); a longer line naming a parameter is masked unread.
+# header (1 ms at 1 KiB, 1 s at 64 KiB); an unfolded line (header name, colon and value) over
+# this many UTF-8 bytes that names a parameter is masked unread.
 _STDLIB_MAX_HEADER_LINE = 2048
 _BACKSLASH_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
 _BOUNDARY_PARAM_RE = re.compile(
@@ -727,14 +730,10 @@ def _continued_names(source: str) -> list[str]:
 
 
 def _header_lines(headers: str) -> list[str]:
-    """The unfolded header lines of a part that can hold a `name` parameter: as a lenient
-    server splits them (at LF) and as the stdlib email parser does (at CRLF, CR or LF)."""
-    lf_lines = (line.removesuffix("\r") for line in _FOLD_RE.sub(" ", headers).split("\n"))
-    any_lines = _ANY_LINE_BREAK_RE.split(_ANY_FOLD_RE.sub(" ", headers))
-    return [
-        line for line in dict.fromkeys(itertools.chain(lf_lines, any_lines))
-        if "name" in line.lower()
-    ]
+    """The unfolded header lines of a part that can hold a `name` parameter, split strictly
+    at CRLF, LF or a bare CR: continuation segments are never assembled across two headers."""
+    lines = _ANY_LINE_BREAK_RE.split(_ANY_FOLD_RE.sub(" ", headers))
+    return [line for line in dict.fromkeys(lines) if "name" in line.lower()]
 
 
 def _without_comments(line: str, replacement: str) -> str:
@@ -770,9 +769,9 @@ def _stdlib_names(line: str) -> list[str] | None:
     field = _HEADER_FIELD_RE.fullmatch(line)
     if field is None:
         return []
-    header, value = field[1], field[2]
-    if len(value) > _STDLIB_MAX_HEADER_LINE:
+    if len(line.encode("utf-8", "surrogatepass")) > _STDLIB_MAX_HEADER_LINE:
         return None
+    header, value = field[1], field[2]
     names: list[str] = []
     kind = "content-type" if header.lower() == "content-type" else "content-disposition"
     with suppress(Exception):  # a value the parser rejects (or recurses on) gives no name

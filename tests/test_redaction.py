@@ -475,3 +475,39 @@ def test_header_line_too_long_for_the_stdlib_reading_fails_closed():
         (f"Content-Disposition: form-data; name*0=t; {padding}", CONTENT),
     )
     assert _public_body(body) == body.replace(CONTENT, MASK)
+
+
+def test_rfc2231_segments_of_headers_split_by_a_bare_cr_are_not_joined():
+    # The allow control under a bare CR: the stdlib parser (and any server that ends a header
+    # line at CR) reads two headers here, so `pass` and `word` never form one name and the
+    # benign field is published. Read as one LF-ended line, the segments would join to
+    # `password` and mask the field.
+    headers = (
+        "Content-Type: text/plain; name*0=pass\r"
+        "Content-Disposition: form-data; name*0=x; name*1=word"
+    )
+    assert not any(is_sensitive_name(_stdlib_name(line)) for line in headers.split("\r"))
+    body = _raw_form((headers, TITLE), ('Content-Disposition: form-data; name="content"', CONTENT))
+    assert _public_body(body) == body
+    assert mask_text(body) == body
+
+
+def _disposition_line(size: int) -> str:
+    """A benign ASCII Content-Disposition line of exactly `size` bytes, header name included."""
+    head = 'Content-Disposition: form-data; name="title"; x="'
+    return head + "a" * (size - len(head) - 1) + '"'
+
+
+def test_header_line_byte_guard_counts_the_whole_unfolded_line():
+    # The 2 KiB guard measures the whole unfolded line (name, colon and value) in UTF-8 bytes:
+    # a 2,049-byte line fails closed although its value alone is under 2 KiB, and the same
+    # benign line at 2,048 bytes is read and published.
+    over, limit = _disposition_line(2049), _disposition_line(2048)
+    assert len(over.encode("utf-8")) == 2049
+    assert len(over.partition(":")[2].encode("utf-8")) < 2048
+    assert not is_sensitive_name(_stdlib_name(over))
+    title = ('Content-Disposition: form-data; name="title"', TITLE)
+    over_body = _raw_form(title, (over, CONTENT))
+    assert _public_body(over_body) == over_body.replace(CONTENT, MASK)
+    limit_body = _raw_form(title, (limit, CONTENT))
+    assert _public_body(limit_body) == limit_body
