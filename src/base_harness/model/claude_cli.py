@@ -94,6 +94,8 @@ _ISOLATION_ARGS: tuple[str, ...] = (
     "--output-format",
     "stream-json",
     "--verbose",
+    # Mythos 5.2 and Opus 5.5 omit summary text by default, even in verbose streams.
+    "--thinking-display=summarized",
     "--tools",
     "",
     "--safe-mode",
@@ -780,7 +782,7 @@ def _bounded(text: str) -> str:
 
 
 def _extract_thinking(events: Sequence[Any]) -> str:
-    """Concatenate thinking blocks emitted by stream-json assistant events, if any."""
+    """Join visible summaries in event order. Empty or redacted blocks have no summary."""
     parts: list[str] = []
     for event in events:
         if not isinstance(event, dict) or event.get("type") != "assistant":

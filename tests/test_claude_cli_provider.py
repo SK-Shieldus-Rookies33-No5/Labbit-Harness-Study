@@ -283,6 +283,79 @@ def test_reasoning_effort_is_sent_only_when_the_cli_has_that_level(cli: FakeCli)
     assert not [arg for arg in second["argv"] if arg.startswith("--effort")]
 
 
+def test_stream_json_requests_and_captures_redacted_thinking_summaries(
+    cli: FakeCli, tmp_path: Path
+) -> None:
+    secret = "private-weather-token"
+    events = [
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "assistant",
+            "thinking_duration_ms": 240,
+            "message": {
+                "content": [
+                    {"type": "thinking", "thinking": " Check the city. ", "signature": "sig1"}
+                ]
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {"type": "thinking", "thinking": f"Use {secret}.", "signature": "sig2"},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "StructuredOutput",
+                        "input": RECORDED_RESULT["structured_output"],
+                    },
+                ]
+            },
+        },
+        RECORDED_RESULT,
+    ]
+    cli.script({"stdout": "\n".join(json.dumps(event) for event in events) + "\n"})
+    run_dir = tmp_path / "run"
+    capture = ExchangeCapture(run_dir)
+    capture.add_keys([secret])
+    raw = cli.client(capture_transport=True)
+    try:
+        response = ExchangeCapture.bind(raw, capture).complete(
+            [Message("user", "Weather?")], [WEATHER_TOOL]
+        )
+        assert response.reasoning == f"Check the city.\n\nUse {secret}."
+        assert response.message.tool_calls[0].name == "get_weather"
+        (row,) = read_exchanges(run_dir)
+        normalized = json.loads(base64.b64decode(row["normalized_response"]))
+        assert normalized["reasoning"] == "Check the city.\n\nUse [redacted]."
+        assert secret.encode() not in base64.b64decode(row["response_body"])
+        (seen,) = cli.invocations
+        assert "--thinking-display=summarized" in seen["argv"]
+    finally:
+        raw.close()
+
+
+def test_stream_json_without_visible_thinking_returns_empty_reasoning(cli: FakeCli) -> None:
+    events = [
+        {
+            "type": "assistant",
+            "thinking_duration_ms": 130,
+            "message": {
+                "content": [
+                    {"type": "thinking", "thinking": "", "signature": "signature-only"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "Paris."},
+                ]
+            },
+        },
+        text_result("Paris."),
+    ]
+    cli.script({"stdout": "\n".join(json.dumps(event) for event in events)})
+    response = cli.client().complete([Message("user", "Name a city.")], [])
+    assert response.reasoning == ""
+    assert response.message.content == "Paris."
+
+
 def test_stop_reasons_map_to_length_and_refusal(cli: FakeCli) -> None:
     cli.script(
         {"result": text_result("cut", stop_reason="max_tokens")},
