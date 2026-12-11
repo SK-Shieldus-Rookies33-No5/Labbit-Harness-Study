@@ -70,11 +70,18 @@ from base_harness.verdict_tiers import (
     _HEADER_FIELD,
     ABSENCE_COLLECTION_NOT_CITED,
     ABSENCE_PASS_NOT_ADMISSIBLE,
+    COMPARISON_NOT_SUPPORTED,
     EVIDENCE_NOT_LINKED,
+    FAMILY_AMBIGUOUS,
     HTTP_ANCHOR_TOOLS,
+    LLM_VERDICT_NOT_ADMITTED,
     MISSING_EVIDENCE_DECLARED,
+    PASS_NOT_ADMISSIBLE_FOR_FAMILY,
+    PRODUCER_NOT_ADMITTED,
+    PRODUCER_OUTPUT_UNSUCCESSFUL,
     SUBJECT_MISMATCH,
     SUBJECT_UNRESOLVED,
+    VERIFIER_REQUIRED,
     WITNESS_NOT_ADMISSIBLE,
     _body_complete,
     _redacted,
@@ -84,8 +91,9 @@ from base_harness.verdict_tiers import (
     effective_finding,
     is_artifact_digest,
     owned_http_anchor,
+    resolve_family,
 )
-from base_harness.worker_profiles import HOST_VERIFIER_TOOLS
+from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, VERIFIER_GATES
 
 # 핸들러가 실제로 실행되어 대상의 데이터가 섞였을 수 있는 결과 상태.
 _UNTRUSTED_STATUSES = frozenset({ToolStatus.OK, ToolStatus.ERROR})
@@ -186,6 +194,39 @@ _CODE_HINTS = {
         "target names another origin than the cited captures; set target to the URL you "
         "actually requested"
     ),
+}
+
+# BUG-16: the host's admission of a model PASS/FAIL, returned with the report call's own result
+# so the worker sees a demotion when it reports, not only in the published ledger. The note is
+# written by the host outside the untrusted-output fence and follows the gate's rule above: only
+# host-generated values (finding ordinal, report tool name, verdict and tier enums, reason code,
+# evidence positions, capture ordinals, specialist family and verifier tool names) and fixed host
+# wording. It is conversation only: no event, finding, assessment or tool result content changes.
+_ADMISSION_NOTE = "[host admission]"
+_ADMISSION_MAX_HINTS = 4
+# Codes no rewording or citation of existing captures can fix (VERIFIER_REQUIRED is worded per
+# family in _admission_note).
+_POLICY_HINTS = {
+    FAMILY_AMBIGUOUS: (
+        "the check names a different specialist family than the assigned work, or several; "
+        "report the assigned check, or REVIEW"
+    ),
+    PASS_NOT_ADMISSIBLE_FOR_FAMILY: (
+        "a model PASS is not admitted for a specialist family; report FAIL with a response "
+        "witness, or REVIEW"
+    ),
+    PRODUCER_NOT_ADMITTED: (
+        "this run's contract policy admits no worker-authored PASS/FAIL; it stays REVIEW"
+    ),
+    LLM_VERDICT_NOT_ADMITTED: (
+        "this run's Strict Mode admits no model PASS/FAIL, only a deterministic verifier's; "
+        "it stays REVIEW whatever it cites"
+    ),
+    COMPARISON_NOT_SUPPORTED: (
+        "a BOLA claim needs the same resource (method, origin, path, query) observed under two "
+        "distinct host-recorded auth contexts; cite both captures, or report REVIEW"
+    ),
+    PRODUCER_OUTPUT_UNSUCCESSFUL: "the report call did not succeed; report it again",
 }
 
 
@@ -485,6 +526,8 @@ class _RunState:
     pre_exit_gate_defects: tuple[_GateDefect, ...] = ()
     pre_exit_final_text: str = ""
     pre_exit_rejected_calls: int = 0
+    # BUG-16: host admission notes by call ID, written into that call's tool message.
+    admission_notes: dict[str, list[str]] = field(default_factory=dict)
 
     def record_usage(self, usage: Mapping[str, int]) -> dict[str, int]:
         """Keep the provider counts for the event and worker report, and sum engine counts."""
@@ -1499,10 +1542,77 @@ class AgentLoop:
                     assessment = replace(assessment, claim_digest=claim_digest(finding))
                 state.assessments.append(assessment)
                 published = effective_finding(finding, assessment)
+                note = self._admission_note(state, proposed, assessment)
+                if note:
+                    state.admission_notes.setdefault(call.id, []).append(note)
             self._keep_verifier_subject(state, call, result)
             state.findings.append(finding)
             self._sink.emit(EventType.FINDING, call_id=call.id, finding=published)
         return result
+
+    def _admission_note(
+        self, state: _RunState, finding: Finding, assessment: FindingAssessment
+    ) -> str:
+        """BUG-16: what the host makes of a model PASS/FAIL right now, in host words only.
+
+        Empty for a REVIEW, a non-report producer (a verifier's or rule's outcome is not the
+        worker's wording to repair) and a run that is not tier-aware. The verdict is the one the
+        worker proposed, before any contract rewrite; the tier and code are this assessment's.
+        An admitted row is a candidate: engine finalization can keep or lower it, never raise."""
+        lookup = self._evidence_lookup
+        if (
+            lookup is None
+            or assessment.producer_tool not in _MODEL_REPORT_TOOLS
+            or finding.verdict not in (Verdict.PASS, Verdict.FAIL)
+        ):
+            return ""
+        verdict = finding.verdict.value
+        code = assessment.reason_code
+        head = (
+            f"{_ADMISSION_NOTE} finding {assessment.finding_index + 1} "
+            f"({assessment.producer_tool}, {verdict})"
+        )
+        if assessment.assurance_tier != "unassessed":
+            return (
+                f"{head} -> admissible now as {verdict} ({assessment.assurance_tier}, {code}). "
+                "Final settlement can keep or lower it, never raise it."
+            )
+        captures = _capture_ordinals(state)
+        if code in _REPAIRABLE_CODES:
+            hints = _defect_hints(
+                finding, code, state.successful_tool_names, lookup, state.run_id, captures
+            )[:_ADMISSION_MAX_HINTS]
+            action = (
+                "To fix it, call report_finding again with the corrected finding (same check and "
+                "target); this record stays REVIEW and is not edited. If the evidence cannot show "
+                "the claim, report REVIEW and list what is missing in missing_evidence."
+            )
+        elif code == VERIFIER_REQUIRED:
+            family, _ = resolve_family(finding.check, state.scan_check, state.host_family)
+            tools = sorted(VERIFIER_GATES[family][1]) if family in VERIFIER_GATES else []
+            hints = [
+                f"PASS/FAIL of the {family} family is reserved for a deterministic verifier in "
+                "this run" + (f" ({', '.join(tools)})" if tools else "")
+            ]
+            action = (
+                "Run that verifier if this worker has it; otherwise report REVIEW and name the "
+                "verifier in next_checks."
+            )
+        else:
+            hints = [_POLICY_HINTS.get(code, "the host does not admit this claim as reported")]
+            action = ""
+        if any("HTTP capture" in hint for hint in hints):
+            hints.append(
+                "HTTP capture n is your n-th successful http_request/http_send call, in call order"
+            )
+        return " ".join(
+            part
+            for part in (
+                f"{head} -> would be published as REVIEW ({code}): " + "; ".join(hints) + ".",
+                action,
+            )
+            if part
+        )
 
     @staticmethod
     def _keep_verifier_subject(state: _RunState, call: ToolCall, result: ToolResult) -> None:
@@ -1939,6 +2049,8 @@ class AgentLoop:
         감싸지 않는다.
         """
         lines = [f"[call_id={call.id} status={result.status.value}]"]
+        # Host-written (BUG-16), so it sits beside the header, outside the untrusted fence.
+        admission = state.admission_notes.pop(call.id, [])
         if result.status in _UNTRUSTED_STATUSES:
             notes: list[str] = []
             signals = state.flagged.get(call.id)
@@ -1951,8 +2063,10 @@ class AgentLoop:
                 notes.append(f"approval_remaining={result.approval_remaining}")
             if notes:
                 lines.append(f"[warning: {' '.join(notes)}]")
+            lines.extend(admission)
             lines.append(fence_untrusted(result.content, state.boundary))
         else:
+            lines.extend(admission)
             lines.append(result.content)
             if result.approval_remaining is not None:
                 lines.append(f"[warning: approval_remaining={result.approval_remaining}]")

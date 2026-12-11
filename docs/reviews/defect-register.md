@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-12 08:35 KST (UTC+09:00)
+수정 일시: 2026-12-12 08:51 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2535,6 +2535,14 @@ Linux, CPython 3.12.14에서 `uv run --locked pytest tests/test_ui_job_edit_guar
 요약 화면은 같은 실행의 결과를 3초 뒤 다시 조회하고 간격을 최대 15초까지 늘린다. Judge 실행 예산 15분과 게시 여유 1분을 기준으로 재시도 기간을 제한했다. 대기 중에는 Markdown에서 읽은 기존 표시를 유지하고 결과나 실패가 확인되면 조회를 멈춘다. 실행을 바꾸거나 화면을 닫으면 예약한 조회와 진행 중인 요청을 취소한다.
 
 Linux, Node.js 26.15.0, `artex-web/`에서 단일 조회를 분리한 뒤 `node --test src/lib/published-report.test.mjs`로 5건의 실패를 재현했다. 수정 후 `node --test src/lib/published-report.test.mjs src/lib/harness-report.test.mjs src/lib/harness-read/report-view.test.mjs` 34건과 `node_modules/.bin/tsc --noEmit --incremental false`가 통과했다. 오프라인 Chromium 159에서 모의 응답으로 판정 7건 자동 표시, 완료 후 조회 중단, 실행 전환과 화면 종료 시 정리를 확인했다. 실제 서버·제공자 연동과 Python 판정 경로는 검증 범위에서 제외했다.
+
+### 12월 12일 — BUG-16 · `report_finding`이 기록한 PASS/FAIL이 공개 시 조용히 REVIEW로 내려감
+
+`97e0918`까지 `report_finding`은 모델이 제안한 FAIL을 `finding recorded: ...`로만 돌려주었다. `AgentLoop._execute`는 같은 호출에서 `assess_finding`으로 등급과 사유 코드(`WITNESS_NOT_ADMISSIBLE`, `EVIDENCE_NOT_LINKED`, `VERIFIER_REQUIRED` 등)를 이미 계산했지만, 그 결과는 이벤트·정산·보고서에만 남았다. 워커는 ENH-07 종료 전 점검에서 고칠 수 있는 코드에 한해 종료 직전에야 알았고, `VERIFIER_REQUIRED`·Strict Mode처럼 고칠 수 없는 코드는 끝까지 알지 못했다.
+
+이제 등급 평가 실행(`assurance_policy`와 `evidence_lookup`이 모두 있는 루프)에서 `AgentLoop._admission_note`가 모델 보고 도구(`report_finding`·`report_review`)의 PASS/FAIL마다 한 줄을 만든다. 같은 호출의 tool 메시지 머리글 바로 아래, 비신뢰 출력 경계 밖에 `[host admission]`으로 기록되고, 워커 모델이 다음 요청에서 읽는다. 승인된 항목은 등급과 `EVIDENCE_ADMITTED`를, 강등될 항목은 사유 코드와 안내를 적는다. 안내는 고칠 수 있는 코드면 ENH-07의 `_defect_hints`(증거 위치·캡처 순번·고정 필드 문구)를, `VERIFIER_REQUIRED`면 계열 이름과 `VERIFIER_GATES`의 검증기 도구 이름을, 나머지 정책 코드면 고정 문구를 쓴다. 모델이 쓴 call ID·인용·check·target과 응답 내용은 넣지 않는다. 도구 결과 `content`, `TOOL_RESULT`·`FINDING` 이벤트, 저장된 finding과 assessment는 바뀌지 않으므로 공개 보고서 바이트도 그대로다. REVIEW, 검증기·규칙 도구의 결과, 등급 평가를 하지 않는 기존 루프에는 줄을 붙이지 않는다. 엔진 최종화는 승인을 유지하거나 낮출 수만 있어 승인 안내에도 그렇게 적었다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 `uv run --locked pytest tests/test_report_finding_admission.py`를 수정 전 `agent_loop.py`로 돌리면 11건 실패·3건 통과(안내가 없어야 하는 대조 사례), 수정 후 14건 통과했다. `report_finding`·`verdict_tiers`·`pre_exit_format_gate`를 참조하는 Python 테스트 51개 파일은 수정 전후 모두 같은 19건이 실패했다(`test_architecture.py`의 기존 의존 위반, `test_intent_lineage_*`의 기준 트리 비교, `test_scan.py`의 파생 증거 링크 등, 이번 변경과 무관). Ruff 0.17.5 검사는 변경한 두 Python 파일에서 통과했다. 스크립트 모델과 가짜 실행기로 확인했으며 실제 `report_finding` 핸들러·트랜잭션 저장소·엔진 최종화를 거치는 실행과 실제 제공자 호출은 검증하지 않았다.
 
 ## 나중에 고칠 항목
 
