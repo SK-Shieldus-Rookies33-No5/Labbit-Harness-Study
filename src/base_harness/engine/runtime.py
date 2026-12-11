@@ -149,6 +149,7 @@ from base_harness.retry_requests import (
 from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
+from base_harness.supersession import SUPERSESSION_RULE
 from base_harness.types import (
     CONTEXT_MODE_INTENT_LINEAGE,
     AssurancePolicy,
@@ -2575,6 +2576,12 @@ class ExplorationEngine:
                 }
             ),
         )
+        supersession = ()
+        if (lineage_finalize_ready and lineage_store is not None
+                and self._assurance_policy is not None and len(acc.vulnerabilities) >= 2):
+            exclusion = self._sweep_exclusion(effective_run_id)
+            if exclusion is not None:
+                supersession = acc.report_supersession(lineage_store, exclusion)
         result = EngineRunResult(
             run_id=effective_run_id,
             objective=objective_spec,
@@ -2599,6 +2606,7 @@ class ExplorationEngine:
             assurance_policy=self._assurance_policy,
             checklist=self._checklist,
             token_usage=acc.token_usage.report(),
+            supersession=supersession,
         )
         with publication(settlement_store.path):
             file_download_goal = any(
@@ -2676,6 +2684,11 @@ class ExplorationEngine:
             result = replace(result, settlement=decision)
             if publish_result is not None:
                 publish_result(result)
+            for link in result.supersession:
+                if link.relation == "settled":
+                    emit(EventType.FINDING_SUPERSEDED.value, superseded=link.superseded_id,
+                         by=link.by_id, relation=link.relation, match=link.match,
+                         rule=SUPERSESSION_RULE)
             emit(
                 EngineEventType.ENGINE_RUN_FINISHED,
                 status=final_status,

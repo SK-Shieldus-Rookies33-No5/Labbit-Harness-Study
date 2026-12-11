@@ -640,6 +640,7 @@ class EventType(StrEnum):
     FINDING = "finding"
     GUARD = "guard"  # 루프 가드 개입(반복 호출, 한도 도달, 잘린 응답, 인젝션 의심)
     RUN_END = "run_end"
+    FINDING_SUPERSEDED = "finding_superseded"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2272,6 +2273,16 @@ class RunOperationResult:
     revision: Any | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SupersessionLink:
+    """Public report relation between two occurrence IDs in the same run."""
+
+    superseded_id: str
+    by_id: str
+    relation: str
+    match: str
+
+
 @dataclass(frozen=True)
 class EngineRunResult:
     """반복 탐색 엔진 실행 전체 결과."""
@@ -2309,6 +2320,9 @@ class EngineRunResult:
     # LLM token counts the engine observed (planner / workers / total); None when the model
     # clients reported none, so results and reports of such runs keep their bytes.
     token_usage: Mapping[str, Any] | None = dc_field(default=None, metadata={"omit_default": True})
+    supersession: tuple[SupersessionLink, ...] = dc_field(
+        default=(), metadata={"omit_default": True}
+    )
 
     def __post_init__(self) -> None:
         if self.token_usage is not None:

@@ -11,6 +11,8 @@ from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from base_harness.intent_context import (
+    ExclusionState,
+    IntentContextStore,
     LineageContractError,
     RejectionCode,
     RoundMembership,
@@ -22,6 +24,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.settlement import clean_tool_activities, specialist_proof_accepted
+from base_harness.supersession import links_for_records
 from base_harness.types import (
     ActivityRecord,
     AssurancePolicy,
@@ -40,6 +43,7 @@ from base_harness.types import (
     ObjectiveSpec,
     PlannerDecision,
     StopReason,
+    SupersessionLink,
     SynthesisStatus,
     ToolStatus,
     Verdict,
@@ -1081,6 +1085,30 @@ class _RunAccumulator:
             created.append(record)
         self._public_worker_findings[(intent.id, artifact.worker_run_id)] = tuple(finalized)
         return created
+
+    def report_supersession(
+        self, store: IntentContextStore, exclusion: ExclusionState,
+    ) -> tuple[SupersessionLink, ...]:
+        """Read the final sealed membership once, after execution and before publication."""
+        if self.assurance_policy is None or self.lineage_journal is None:
+            return ()
+        try:
+            snapshot = store.issue_round_input(
+                for_round=self.round_index + 1, exclusion=exclusion, accounts=None,
+            ).snapshot
+        except LineageContractError:
+            return ()
+        visible = {(r.intent_id, r.worker_run_id) for r in snapshot.records if not r.redacted}
+        tasks = {
+            e.intent_id: e.task for e in self.lineage_entries(self.round_index)
+            if e.state is EntryState.EXECUTED and e.task is not None and not e.id_suppressed
+            and 0 <= e.summary_index < len(self.summaries)
+            and (e.intent_id, self.summaries[e.summary_index].worker_run_id) in visible
+        }
+        rows = [row for row in self.vulnerabilities if row.intent_id in tasks
+                and (row.intent_id, row.worker_run_id) in visible
+                and not exclusion.excluded_identifier(row.vulnerability_id)]
+        return links_for_records(rows, tasks)
 
     def public_worker_findings(self, intent_id: str, worker_run_id: str) -> tuple[Finding, ...]:
         """Finalized findings of one worker; empty until its findings were recorded."""

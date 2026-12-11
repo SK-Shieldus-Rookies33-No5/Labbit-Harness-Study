@@ -1517,6 +1517,12 @@ def _binding_digest(doc: Mapping[str, Any]) -> str:
         "summary_findings": summary_findings,
         "summary": {key: summary.get(key) for key in _BOUND_SUMMARY_KEYS},
     }
+    if "supersession" in summary:
+        canonical["supersession"] = [
+            summary["supersession"], summary.get("open_review_findings"),
+            [(row["vulnerability_id"], row["supersession"])
+             for row in doc["vulnerabilities"] if "supersession" in row],
+        ]
     encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -1552,6 +1558,11 @@ def validate_public_assurance(
     rows = rows if isinstance(rows, (list, tuple)) else ()
     summary = doc.get("summary")
     summary = summary if isinstance(summary, Mapping) else {}
+    if ("supersession" in doc or "supersession" in summary or "open_review_findings" in summary
+            or any(isinstance(row, Mapping) and "supersession" in row for row in rows)):
+        from base_harness.supersession import validate_report_links
+
+        validate_report_links(doc, rows, summary)
     if policy is None:
         if (
             BINDING_KEY in doc

@@ -1,0 +1,356 @@
+"""Chronological links between host-assessed finding occurrences in a report."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
+
+from base_harness.types import IntentTask, SupersessionLink, VulnerabilityRecord
+from base_harness.verdict_tiers import _words, host_family_for_intent, resolve_family
+from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SQLMAP_SCAN_TOOL, XSS_STORED_FLOW_TOOL
+
+SUPERSESSION_RULE = "supersession-1"
+_STAMP_TOOLS = frozenset(
+    {
+        PENTEST_ORACLE_TOOL,
+        SQLMAP_SCAN_TOOL,
+        "bola_verify_case",
+        XSS_STORED_FLOW_TOOL,
+        "xss_verify_reflected",
+        "xss_verify_dom",
+        "xss_verify_stored",
+        "xss_verify_stored_generic",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SubjectKey:
+    family: str
+    origin: str
+    route: str
+    parameters: frozenset[str] | None
+    authenticated: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class Occurrence:
+    index: int
+    vulnerability_id: str
+    intent_id: str
+    worker_run_id: str
+    verdict: str
+    assurance_tier: str
+    producer_kind: str
+    proposed_verdict: str | None
+    disputed: bool
+    subject: SubjectKey | None
+    claim_key: tuple[str, str] | None
+    retry_chain: tuple[str, ...]
+
+
+def _url(target: str) -> SplitResult | None:
+    if not isinstance(target, str) or not target:
+        return None
+    if any(c.isspace() or ord(c) < 32 or c in '\\<>"' for c in target):
+        return None
+    if target.lower().count("://") != 1:
+        return None
+    try:
+        parts = urlsplit(target)
+        if (
+            parts.scheme not in ("https", "http")
+            or not parts.hostname
+            or parts.username is not None
+        ):
+            return None
+        # Reading port rejects malformed and out-of-range values.
+        if parts.port == 0:
+            return None
+    except ValueError:
+        return None
+    return parts._replace(netloc=parts.netloc.lower(), path=parts.path.rstrip("/"), fragment="")
+
+
+def subject_key(record: VulnerabilityRecord, *, host_family: str) -> SubjectKey | None:
+    finding, assessment = record.finding, record.assessment
+    if assessment is None or not isinstance(finding.check, str):
+        return None
+    family, ambiguous = resolve_family(finding.check, host_family=host_family)
+    if ambiguous or not _words(finding.check):
+        return None
+    if family is None:
+        family = (
+            finding.check.strip().lower()
+            if assessment.producer_kind == "verifier"
+            else "check:" + "".join(_words(finding.check))
+        )
+    collection = finding.collection
+    if (
+        assessment.producer_kind == "verifier"
+        and assessment.producer_tool in _STAMP_TOOLS
+        and isinstance(collection, Mapping)
+        and "subject" in collection
+    ):
+        stamp = collection["subject"]
+        if not isinstance(stamp, Mapping):
+            return None
+        origin, route = stamp.get("origin"), stamp.get("route")
+        parts = _url(origin) if isinstance(origin, str) else None
+        params, auth = stamp.get("parameters"), stamp.get("authenticated")
+        if (
+            not parts
+            or origin.lower().rstrip("/") != f"{parts.scheme}://{parts.netloc}"
+            or not isinstance(route, str)
+            or not route.startswith("/")
+            or any(c in route for c in "?#")
+            or _url(origin.rstrip("/") + route) is None
+            or (auth is not None and type(auth) is not bool)
+            or (
+                params is not None
+                and (
+                    not isinstance(params, (list, tuple, frozenset))
+                    or not all(isinstance(p, str) and p for p in params)
+                )
+            )
+        ):
+            return None
+        return SubjectKey(
+            family,
+            f"{parts.scheme}://{parts.netloc}",
+            route.rstrip("/"),
+            None if params is None else frozenset(params),
+            auth,
+        )
+    parts = _url(finding.target)
+    if not parts:
+        return None
+    names = frozenset(k for k, _ in parse_qsl(parts.query, keep_blank_values=True))
+    return SubjectKey(family, f"{parts.scheme}://{parts.netloc}", parts.path, names or None, None)
+
+
+def occurrence(
+    index: int, record: VulnerabilityRecord, *, host_family: str, retry_chain: tuple[str, ...]
+) -> Occurrence | None:
+    assessment = record.assessment
+    if assessment is None:
+        return None
+    parts = _url(record.finding.target)
+    return Occurrence(
+        index,
+        record.vulnerability_id,
+        record.intent_id,
+        record.worker_run_id,
+        record.finding.verdict.value,
+        assessment.assurance_tier,
+        assessment.producer_kind,
+        assessment.proposed_verdict,
+        record.revalidation_status in ("refuted", "inconclusive"),
+        subject_key(record, host_family=host_family),
+        (urlunsplit(parts), record.finding.check.strip().lower())
+        if parts and isinstance(record.finding.check, str) else None,
+        retry_chain,
+    )
+
+
+def _match(source: Occurrence, later: Occurrence, *, restated: bool) -> str | None:
+    left, right = source.subject, later.subject
+    if left is None or right is None:
+        return None
+    if (left.origin, left.route) != (right.origin, right.route):
+        return None
+    exact = source.claim_key is not None and source.claim_key == later.claim_key
+    same_family = left.family == right.family
+    # A general model claim and a non-specialist verifier check have distinct family
+    # namespaces. Only their identical URL and check (M3) can match across those namespaces.
+    if not same_family and (
+        not exact
+        or {left.family, right.family}
+        != {
+            source.claim_key[1],
+            "check:" + "".join(_words(source.claim_key[1])),
+        }
+    ):
+        return None
+    if later.verdict == "PASS" and left.authenticated is not False and right.authenticated is False:
+        return None
+    if left.parameters is not None and right.parameters is not None:
+        matches = (
+            left.parameters == right.parameters if restated else left.parameters <= right.parameters
+        )
+        # Exact URL and a retry reference cannot override contradictory host parameters.
+        if not matches:
+            return None
+        if same_family:
+            return "host_subject"
+    if same_family and not restated and source.intent_id in later.retry_chain:
+        return "answered_retry"
+    if exact:
+        return "exact_claim"
+    return None
+
+
+def build_links(occurrences: Sequence[Occurrence]) -> tuple[SupersessionLink, ...]:
+    """First eligible settlement wins. Fold remaining open reviews toward the newest one."""
+    # Walk backwards so that all later eligible rows are known. Keep separate subject buckets
+    # and do not fold an open concern under a review which has itself been settled.
+    settled = defaultdict(list)
+    reviews = defaultdict(list)
+    links = []
+    for row in reversed(occurrences):
+        subject = row.subject
+        if subject is None:
+            continue
+        key = (subject.origin, subject.route)
+        if row.verdict != "REVIEW":
+            if not row.disputed and (
+                (
+                    row.verdict == "FAIL"
+                    and row.assurance_tier in ("llm_assessed", "specialist_verifier")
+                )
+                or (row.verdict == "PASS" and row.assurance_tier == "specialist_verifier")
+            ):
+                settled[key].append(row)
+            continue
+        if row.assurance_tier != "unassessed":
+            continue
+        for later in reversed(settled[key]):
+            if later.index <= row.index or (
+                row.proposed_verdict == "FAIL" and later.verdict != "FAIL"
+            ):
+                continue
+            if match := _match(row, later, restated=False):
+                links.append(
+                    SupersessionLink(row.vulnerability_id, later.vulnerability_id, "settled", match)
+                )
+                break
+        else:
+            for later in reviews[key]:
+                if later.index > row.index and (match := _match(row, later, restated=True)):
+                    links.append(
+                        SupersessionLink(
+                            row.vulnerability_id, later.vulnerability_id, "restated", match
+                        )
+                    )
+                    break
+            else:
+                reviews[key].append(row)
+    return tuple(reversed(links))
+
+
+def links_for_records(
+    records: Sequence[VulnerabilityRecord],
+    tasks: Mapping[str, IntentTask],
+) -> tuple[SupersessionLink, ...]:
+    """Read reviewed occurrences in recording order, using the supplied host task identities."""
+    occurrences = []
+    for index, row in enumerate(records):
+        task = tasks.get(row.intent_id)
+        family = ""
+        chain = []
+        if task is not None:
+            family = host_family_for_intent(
+                profile_id=task.profile_id,
+                candidate_id=task.candidate_id,
+                bola_candidate_id=task.bola_candidate_id,
+                xss_chain=task.xss_chain,
+            )
+            parent = task.retry_of
+            while isinstance(parent, str) and parent in tasks and parent not in chain:
+                chain.append(parent)
+                parent = tasks[parent].retry_of
+        item = occurrence(index, row, host_family=family, retry_chain=tuple(chain))
+        if item is not None:
+            occurrences.append(item)
+    return build_links(occurrences)
+
+
+def validate_report_links(
+    doc: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    summary: Mapping[str, Any],
+) -> None:
+    """Validate link grammar, ordering, verdict direction and raw/open tallies on archive reads."""
+    objective = doc.get("objective")
+    constraints = objective.get("constraints") if isinstance(objective, Mapping) else None
+    if (
+        "supersession" in doc
+        or doc.get("assurance_policy") is None
+        or doc.get("finding_detail")
+        or not isinstance(constraints, Mapping)
+        or constraints.get("context_mode") != "intent_lineage"
+    ):
+        raise ValueError("supersession outside a detailed tier-aware intent_lineage report")
+    positions = {}
+    for i, row in enumerate(rows):
+        identifier = row.get("vulnerability_id") if isinstance(row, Mapping) else None
+        if not isinstance(identifier, str) or not identifier or identifier in positions:
+            raise ValueError("invalid supersession occurrence ID")
+        if (
+            row.get("run_id") != doc.get("run_id")
+            or not isinstance(row.get("assessment"), Mapping)
+            or not isinstance(row.get("finding"), Mapping)
+        ):
+            raise ValueError("invalid supersession occurrence owner or assessment")
+        positions[identifier] = i
+    settled = restated = reviews = 0
+    for i, row in enumerate(rows):
+        review = row["finding"].get("verdict") == "REVIEW"
+        reviews += review
+        if "supersession" not in row:
+            continue
+        link = row["supersession"]
+        if (
+            not review
+            or not isinstance(link, Mapping)
+            or set(link) != {"by", "relation", "match", "rule"}
+            or link["rule"] != SUPERSESSION_RULE
+            or not isinstance(link["by"], str)
+            or positions.get(link["by"], -1) <= i
+        ):
+            raise ValueError("invalid supersession link")
+        target = rows[positions[link["by"]]]
+        verdict = target["finding"].get("verdict")
+        if link["relation"] == "restated":
+            if (
+                verdict != "REVIEW"
+                or "supersession" in target
+                or link["match"] not in ("host_subject", "exact_claim")
+            ):
+                raise ValueError("invalid restated supersession link")
+            restated += 1
+        elif link["relation"] == "settled":
+            if (
+                verdict not in ("PASS", "FAIL")
+                or target.get("revalidation_status") in ("refuted", "inconclusive")
+                or link["match"] not in ("host_subject", "answered_retry", "exact_claim")
+                or verdict == "PASS"
+                and (
+                    target["assessment"].get("assurance_tier") != "specialist_verifier"
+                    or row["assessment"].get("proposed_verdict") == "FAIL"
+                )
+            ):
+                raise ValueError("invalid settled supersession link")
+            settled += 1
+        else:
+            raise ValueError("invalid supersession relation")
+    expected = {
+        "rule": SUPERSESSION_RULE,
+        "superseded_review_findings": settled,
+        "restated_review_findings": restated,
+        "open_review_findings": reviews - settled,
+    }
+    actual = summary.get("supersession")
+    if (
+        not (settled or restated)
+        or actual != expected
+        or any(type(actual[k]) is not int for k in expected if k != "rule")
+        or type(summary.get("review_findings")) is not int
+        or summary["review_findings"] != reviews
+        or type(summary.get("open_review_findings")) is not int
+        or summary["open_review_findings"] != reviews - settled
+    ):
+        raise ValueError("supersession counts do not match finding rows")

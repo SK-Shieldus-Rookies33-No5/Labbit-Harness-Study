@@ -64,21 +64,25 @@ from .summary import (
     assurance_badge,
     assurance_header_rows,
     assurance_tally,
+    current_target_summary_lines,
     denied_sqli_qualifier,
     detail_unavailable,
     fail_revalidation_summary,
     impact_lines,
     impact_scope,
     linked_http_evidence,
+    markdown_findings,
     owned_snapshot,
     owned_snapshot_transaction,
     planner_diagnostic_rows,
     public_token_usage,
+    publish_supersession,
+    report_links,
+    review_count_text,
     sqli_finding_evidence_notes,
     summarize_findings,
     token_usage_rows,
 )
-from .target_summary import target_summary_lines
 
 REPORT_REVISION_SCHEMA_VERSION = "base-harness-report-rev-1"
 REPORT_HISTORY_SCHEMA_VERSION = 1
@@ -662,7 +666,7 @@ def _render_revision_json(
     original_evidence: dict,
 ) -> str:
     base_payload = to_jsonable(result)
-    for key in ("worker_artifacts", "reports", "exports", "events_path"):
+    for key in ("worker_artifacts", "reports", "exports", "events_path", "supersession"):
         base_payload.pop(key, None)
     if base_payload.get("contract", None) is None:
         # Legacy and non-contract runs keep their revision bytes: no "contract": null line.
@@ -772,6 +776,7 @@ def _render_revision_json(
         # summaries, finding rows and the nested keys of each assessment are allowlisted.
         payload["state"] = public_state_view(payload["state"])
         payload["vulnerabilities"] = public_vulnerabilities_view(payload["vulnerabilities"])
+        publish_supersession(result, payload)
         bind_public_assurance(payload)
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
@@ -879,7 +884,9 @@ def _render_revision_markdown(
             if (reval_summary := fail_revalidation_summary(result))
             else []
         ),
-        f"| 추가 확인 필요 (REVIEW) | {shown(findings_summary.review_findings)} |",
+        "| 추가 확인 필요 (REVIEW) | "
+        + review_count_text(result, findings_summary.review_findings,
+                            shown(findings_summary.review_findings)) + " |",
         f"| 증거 스냅샷 | {shown(len(result.evidence_snapshots))} |",
     ]
     tally = assurance_tally(result)
@@ -898,7 +905,7 @@ def _render_revision_markdown(
     if result.error:
         lines.append(f"| 오류 | {_cell(result.error)} |")
 
-    lines.extend(target_summary_lines(result))
+    lines.extend(current_target_summary_lines(result))
     lines.extend(["", "## 요약", "", "| 분류 | 항목 | 개수 |", "| --- | --- | --- |"])
     for verdict in Verdict:
         count = findings_summary.verdict_counts[verdict.value]
@@ -944,7 +951,8 @@ def _render_revision_markdown(
     elif not result.vulnerabilities:
         lines.append("기록된 취약점이 없습니다.")
     else:
-        for vuln in result.vulnerabilities:
+        for before, vuln, after in markdown_findings(result, _cell):
+            lines.extend(before)
             finding = vuln.finding
             badge = assurance_badge(vuln, show_tier=tally is not None)
             lines.extend(
@@ -1066,6 +1074,7 @@ def _render_revision_markdown(
                         f"(새 스냅샷=`{fresh_id}`): {_cell(rev_entry.detail)}"
                     )
             lines.append("")
+            lines.extend(after)
 
     if binding_outcomes:
         lines.extend(
@@ -1763,6 +1772,8 @@ class TrafficReporter:
             vulnerabilities=tuple(updated_vulns),
             evidence_snapshots=tuple(all_snapshots),
         )
+        if updated_result.supersession:
+            updated_result = replace(updated_result, supersession=report_links(updated_result))
 
         verify_snapshot = getattr(self._store, "verify_snapshot", None)
         if verify_snapshot is not None:
