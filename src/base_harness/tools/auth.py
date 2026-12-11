@@ -611,6 +611,14 @@ class AuthContextStore:
         with self._lock:
             return self._account_key_locked(run_id, origin, account_ref)[2]
 
+    def account_label(self, run_id: str, origin: str, account_id: str) -> str:
+        """Model-visible label for a private account ID (or alias): the display alias of a
+        credential-reference login, else the ID itself. Use it before echoing a receipt's
+        `account_id` to a model."""
+        with self._lock:
+            key = self._account_key_locked(run_id, origin, account_id)
+            return self._planner_account_aliases.get(key, key[2])
+
     def acquire_account(self, run_id: str, origin: str, account_id: str) -> str:
         """Fresh context for a private account ID. Display aliases are not resolved here:
         callers record `account_id` on receipts and must hold the private ID (see

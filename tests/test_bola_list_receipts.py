@@ -39,6 +39,12 @@ def approved_grants(owner_url, requester_url):
 
 
 class Auth:
+    def resolve_account_id(self, run: str, origin: str, account: str) -> str:
+        return account
+
+    def account_label(self, run: str, origin: str, account: str) -> str:
+        return account
+
     def acquire_account(self, run_id, origin, account_id):
         assert run_id == "run" and origin == ORIGIN
         return "ctx-" + account_id

@@ -190,6 +190,7 @@ from base_harness.tools.builtin.bola.normal_capture import (
     NormalRequestPreview,
     NormalRequestPreviewRegistry,
     browser_observe_normal_request_tool,
+    normal_flow_account_id,
 )
 from base_harness.tools.builtin.bola.observed_post import (
     CrossPostPreview,
@@ -1046,6 +1047,28 @@ class PlanOutput:
         )
 
 
+
+
+def _discovery_phase_account(
+    auth_store: AuthContextStore, run_id: str, phase: dict[str, Any], account_ref: object,
+) -> str | None:
+    """Private account ID of a stage account the model named, else None.
+
+    Planner prompts show credential-reference logins only by display alias, so a worker
+    names the stage account by that alias. Receipts record and acquire by the private ID,
+    so the gate compares and hands on private IDs only."""
+    if not isinstance(account_ref, str) or not account_ref:
+        return None
+    origin = phase["origin"]
+    try:
+        account_id = auth_store.resolve_account_id(run_id, origin, account_ref)
+        allowed = {
+            auth_store.resolve_account_id(run_id, origin, account)
+            for account in phase["accounts"]
+        }
+    except (KeyError, TypeError, ValueError):
+        return None
+    return account_id if account_id in allowed else None
 
 
 def _write_bola_operator_review_packet(
@@ -3110,11 +3133,15 @@ class Harness:
             if (binding is None or binding[0] != run_dir.name
                     or phase is None or phase["phase"] != "list"
                     or binding[1] != phase["intent_id"]
-                    or args.get("account_id") not in phase["accounts"]
                     or args.get("js_source_worker_run_id")
                     != phase["lead"].source_worker_run_id
                     or args.get("js_transaction_id")
                     != phase["lead"].source_transaction_id):
+                return None
+            account_id = _discovery_phase_account(
+                run_auth_store, binding[0], phase, args.get("account_id"),
+            )
+            if account_id is None:
                 return None
             origin = phase["origin"]
             refs = {}
@@ -3128,7 +3155,7 @@ class Harness:
             try:
                 return ApprovedSeedList(
                     root_run_id=binding[0], worker_run_id=context.run_id,
-                    account_id=args["account_id"],
+                    account_id=account_id,
                     auth_context_id=args["auth_context_id"],
                     js_source_worker_run_id=args["js_source_worker_run_id"],
                     js_transaction_id=args["js_transaction_id"],
@@ -3201,11 +3228,15 @@ class Harness:
             if (binding is None or binding[0] != run_dir.name
                     or phase is None or phase["phase"] != "inquiry_list"
                     or binding[1] != phase["intent_id"]
-                    or args.get("account_id") not in phase["accounts"]
                     or args.get("js_source_worker_run_id")
                     != phase["lead"].source_worker_run_id
                     or args.get("js_transaction_id")
                     != phase["lead"].source_transaction_id):
+                return None
+            account_id = _discovery_phase_account(
+                run_auth_store, binding[0], phase, args.get("account_id"),
+            )
+            if account_id is None:
                 return None
             origin = phase["origin"]
             refs = {}
@@ -3219,7 +3250,7 @@ class Harness:
             try:
                 return ApprovedSeedList(
                     root_run_id=binding[0], worker_run_id=context.run_id,
-                    account_id=args["account_id"],
+                    account_id=account_id,
                     auth_context_id=args["auth_context_id"],
                     js_source_worker_run_id=args["js_source_worker_run_id"],
                     js_transaction_id=args["js_transaction_id"],
@@ -3317,10 +3348,16 @@ class Harness:
                         effective_user_id = self._config.login_credentials[
                             args["credential_id"]
                         ].user_id
+                    credential_id = args.get("credential_id")
                     if (
                         binding is None or binding[0] != run_dir.name
                         or not effective_user_id
-                        or effective_user_id != args.get("account_id")
+                        or normal_flow_account_id(
+                            run_auth_store, binding[0], args.get("login_url"),
+                            args.get("account_id"), effective_user_id,
+                            credential_id if isinstance(credential_id, str)
+                            and credential_id in self._config.login_credentials else None,
+                        ) is None
                     ):
                         return ToolOutput(
                             "Trusted worker and account login binding required",

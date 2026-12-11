@@ -57,6 +57,12 @@ def _capture(worker: str, tx: str, url: str, body: object) -> dict:
 
 
 class _Auth:
+    def resolve_account_id(self, run: str, origin: str, account: str) -> str:
+        return account
+
+    def account_label(self, run: str, origin: str, account: str) -> str:
+        return account
+
     def acquire_account(self, run: str, origin: str, account: str) -> str:
         assert (run, origin, account) == (ROOT, ORIGIN, "test-a")
         return CONTEXT
