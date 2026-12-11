@@ -1,5 +1,5 @@
 # Model-driven task planner
-수정 일시: 2026-12-10 20:20 KST (UTC+09:00)
+수정 일시: 2026-12-11 11:00 KST (UTC+09:00)
 
 `Harness.run_planned(objective)` asks a model to assign independent specialist tasks,
 validates the entire plan, then creates a fresh `AgentLoop` for each task in plan order.
@@ -624,6 +624,65 @@ as before, with no `prompt_cache_key`.
   | One `prompt_cache_key` per planner let two runs share a client scope | Conversation and key are per run |
   | `round_update.md` said earlier guidance still applies after its field was removed | Text corrected; a removed guidance field forces a snapshot |
   | The conversation advanced on a decision the engine might not record as made; a routine rebase left the old transcript | Continued only when the engine's record matches; superseded sessions are released |
+
+## Worker retry requests and the bounded retry queue (ENH-01, Iteration 37)
+
+One module owns the contract: `src/base_harness/retry_requests.py`. It is pure; every user
+below calls it and none re-implements a rule.
+
+- **Why.** A worker's `REVIEW` covered two outcomes: a blocker no retry changes (a WAF block, a
+  missing capability) and work a changed condition would finish (budget ran out before the
+  baseline, wrong profile, expired session, missing precondition). The planner had to read the
+  difference from prose and often left the second kind unfinished.
+- **Who records the request.** The worker, through `report_review` or `report_finding` with
+  verdict `REVIEW`: `retry_requested=true`, `retry_reason` (`budget_exhausted`,
+  `wrong_profile`, `auth_expired`, `precondition_missing`) and an optional `retry_hint`
+  (`recommended_profile`, `min_tool_calls` 1..1000, `min_steps` 1..200, `precondition`; closed
+  identifiers and bounded integers only, so a hint cannot carry a secret or free text). The
+  tool refuses invalid metadata and records nothing. A request is recorded as a
+  `types.RetryRequestFinding`, a subclass that adds the three fields; a report without a
+  request stays a plain `Finding`. `Finding` itself gains no field because verifier tools and
+  the loop compare `dataclasses.asdict(finding)` with stored bytes. The fields are not part of
+  the public report-v2 finding (`report/json_reporter.PUBLIC_FINDING_FIELDS`); they appear in
+  the worker `finding` event and in the planner's `findings`.
+- **Who derives the queue.** `build_retry_ledger(state.decisions, state.summaries, caps)`
+  recomputes the ledger from the recorded decisions and worker summaries each time it is
+  needed; nothing is stored. A request is `active`, `retried` (an intent whose `retry_of`
+  names it has run), `resolved` (a later worker recorded PASS or FAIL for the same target and
+  check) or `cap_exhausted`. A retry that was scheduled but never ran spends nothing.
+- **Caps.** `budgets.max_retries_per_reason` (default 1) and `budgets.max_retries_per_target`
+  (default 3), each 0..10, counted per logical key `(target, check)`. A retry inherits the key
+  of its source, so a chain `wrong_profile -> budget_exhausted -> auth_expired` counts against
+  one key even when a worker words the target differently. Once a cap is spent the request is
+  a terminal `REVIEW` and leaves the planner's list.
+- **What the planner reads.** In `context_mode="intent_lineage"`, once any worker has asked,
+  `LineagePayloadBuilder` adds `retry_requests`, `retry_requests_total` and
+  `retry_requests_omitted` to `lineage_unresolved`. A row is `{source_intent_id, check,
+  retry_reason, retry_hint, retries_left: {reason, target}}`. Only active requests are listed;
+  a row is omitted and counted when its source is not a visible record of the round's snapshot
+  or an identifier is excluded. A run in which no worker asked keeps the earlier four keys, so
+  its payload bytes are unchanged. Legacy mode has no projection.
+- **`retry_of` versus a follow-up intent.** `IntentTask.retry_of` (lineage decision schema
+  only; the intent ID is still new) means the same target and check again under a changed
+  condition. `check_retries` refuses it unless it names an active request, a cap remains, the
+  target is unchanged and the condition the reason names changed: a larger `max_tool_calls` or
+  `max_steps` for `budget_exhausted` (compared after the `min_intent_*` floor), another
+  `profile_id` for `wrong_profile`, a different `depends_on`, `prior_intent_refs` (a reference
+  to the source alone does not count), `discovery_ids` or candidate for `auth_expired` and
+  `precondition_missing`. Work that must first produce a precondition is an ordinary intent
+  linked by `depends_on` / `prior_intent_refs`; it carries no `retry_of` and spends no retry.
+- **Who enforces.** `validate_decision_payload` reports a refusal by position and code
+  (`retry_of rejected for intents[<i>]: <code>. <hint>`), so the planner model can correct the
+  decision in the same round. The engine applies the same check to every planner
+  (`without_rejected_retries` in `engine/runtime.py`): a refused retry is skipped with reason
+  `input_unavailable` and `incomplete_work.detail = retry_of:<code>`; two consecutive rounds
+  that proposed only refused retries end the run as an incomplete planner completion. An
+  admitted retry carries `retry_of` in its `intent_scheduled` event.
+- **Not done.** The published report still lists the source intent's interim `REVIEW` next to
+  the retry's outcome; settlement is unchanged. The aggregate budget fit
+  (`fit_intents_to_budget`) may still clamp an admitted retry below the budget its request
+  asked for. Verified with scripted models and a scripted worker only
+  (`tests/test_retry_requests.py`); no provider run has exercised the fields.
 
 ## Backend extensions added after d3ea043 (2026-11-17)
 

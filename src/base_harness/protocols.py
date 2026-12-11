@@ -19,6 +19,7 @@ from base_harness.intent_context import (
     LineageRejection,
     LineageRoundInput,
 )
+from base_harness.retry_requests import RetryLedger
 from base_harness.types import (
     EngineRunResult,
     EventType,
@@ -412,18 +413,24 @@ class PayloadBuilder(Protocol):
     keys, `executed_intent_ids` and `prior_summaries_guidance` removed (section 6.1).
     `legacy_payload` is never mutated. `open_required_work` maps every still-open entry of
     `spec.required_work` to its listed intent IDs, in spec order (`_required_work_status`).
+
+    `retry_requests` (ENH-01) is the run's `retry_requests.RetryLedger`. The planner passes
+    it only once a worker has asked for a retry; the builder then adds the `retry_requests*`
+    keys to `lineage_unresolved`. A builder called without it returns the earlier shape.
     """
 
     def decide_payload(
         self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,
         handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
+        retry_requests: RetryLedger | None = None,
     ) -> dict[str, Any]: ...
 
     def finalize_payload(
         self, legacy_payload: Mapping[str, Any], round_input: LineageRoundInput,
         handoff: LineageHandoff, *, expected_run_id: str, round_index: int,
         expected_policy_id: str, open_required_work: Mapping[str, Sequence[str]],
+        retry_requests: RetryLedger | None = None,
     ) -> dict[str, Any]: ...
 
 

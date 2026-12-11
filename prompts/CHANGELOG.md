@@ -1,11 +1,22 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-10 20:12 KST (UTC+09:00)
+수정 일시: 2026-12-11 11:00 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-11 (Iter37, ENH-01) 워커의 명시적 재시도 요청과 플래너의 `retry_of`
+
+근거: Orca 작업 `task_2240777884e8`, `docs/engineering/known-issues.md`의 ENH-01. 겨냥한 실패는 조건을 바꾸면 끝낼 수 있는 `REVIEW`(예산 소진, 프로필 오배정, 세션 만료, 선행 조건 없음)가 종결성 `REVIEW`(WAF, 도구 부재)와 같은 모양이라 플래너가 산문 속 재시도 힌트를 놓치는 것이다. 이 작업에서 실행 기록으로 재현하지는 않았다. 레거시 `prompts/planner/*.md`(lineage 전용 파일 제외) 바이트는 그대로다. 스크립트 모델과 스크립트 워커(`tests/test_retry_requests.py`)로만 확인했고, 실제 제공자 모델이 새 필드를 쓰는지와 플래너가 `retry_of`를 올바로 내는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/intent_lineage_guidance.md` `lineage_unresolved` 항목 | `retry_requests` 행 읽는 법(`source_intent_id`, `check`, `retry_reason`, `retry_hint`, `retries_left`)과 응답 방법 추가: 새 ID·같은 대상·`retry_of`로 배정하고 사유가 가리키는 조건을 바꾼다. 선행 조건을 먼저 만들어야 하면 `retry_of` 없는 일반 intent로 배정하고 다음 라운드에 `prior_intent_refs`로 이어 재시도한다. 목록에서 사라진 재시도 요청 `REVIEW`는 최종으로 본다 | 플래너가 재시도 가능한 건과 종결 건을 구조화된 목록으로 구별하게 한다 |
+| 플래너 결정 스키마(코드, `planner/iterative.py`, lineage 모드만) | intent 항목에 선택 필드 `retry_of`(intent ID 패턴) 추가. 레거시 스키마는 그대로다 | 같은 검증의 재시도와 다른 이유의 후속 intent를 구별한다 |
+| 플래너 결정 거부 문장(코드) | `retry_of rejected for intents[<i>]: <코드>. <조치>`. 코드는 `retry_source_unknown`, `retry_not_requested`, `retry_not_active`, `retry_cap_exhausted`, `retry_duplicate`, `retry_target_changed`, `retry_unchanged`. 모델이 쓴 ID는 싣지 않는다 | 조건을 바꾸지 않은 재배정과 상한 초과를 같은 라운드에서 고치게 한다 |
+| `report_finding`·`report_review` 매개변수와 설명(코드, `tools/builtin/common/findings.py`) | 선택 필드 `retry_requested`(기본 false), `retry_reason`(네 값), `retry_hint`(`recommended_profile`, `min_tool_calls`, `min_steps`, `precondition`)와 각 설명 추가. `report_review` 설명 끝에 "조건이 바뀌면 끝낼 수 있을 때 `retry_requested=true`와 `retry_reason`을 쓰고, 재시도로 바뀌지 않는 차단에는 false로 둔다" 한 문장 추가. 기록 결과 문장에 `Retry requested (<사유>)` 추가 | 워커가 재시도 가능 여부를 산문이 아닌 필드로 남기게 한다 |
 
 ## 2026-12-10 (Iter35) 플래너 라운드 간 상태 갱신 메시지 `planner/round_update.md`
 

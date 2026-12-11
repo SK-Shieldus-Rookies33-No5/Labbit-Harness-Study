@@ -56,6 +56,7 @@ from base_harness.settlement import (
 from base_harness.types import (
     CONTEXT_MODES,
     CSV_COLUMNS,
+    MAX_RETRY_CAP,
     REQUIRED_WORK_UNSUPPORTED,
     EngineEvent,
     EngineRunResult,
@@ -100,6 +101,8 @@ _CONSTRAINT_NONNEG_INTS = (
     "min_intent_tool_calls",
     "max_permission_revisions",
     "max_consecutive_planner_errors",
+    "max_retries_per_reason",
+    "max_retries_per_target",
 )
 # 시간 예산(초). None 허용 여부는 RunConstraints와 같다.
 _CONSTRAINT_TIMES = {
@@ -543,6 +546,11 @@ def _parse_constraints(raw: Any) -> RunConstraints:
             "invalid_constraints",
             "max_consecutive_planner_errors must be in 0..10",
         )
+    for k in ("max_retries_per_reason", "max_retries_per_target"):
+        if kwargs.get(k, 0) > MAX_RETRY_CAP:
+            raise _HttpApiError(
+                HTTPStatus.BAD_REQUEST, "invalid_constraints", f"{k} must be in 0..{MAX_RETRY_CAP}"
+            )
     if "max_planner_tool_calls_per_round" in raw:
         v = raw["max_planner_tool_calls_per_round"]
         if type(v) is not int or v < 0:

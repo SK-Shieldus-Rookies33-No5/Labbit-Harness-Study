@@ -125,6 +125,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.redaction import mask_known_secrets, sanitize_output_text
+from base_harness.retry_requests import build_retry_ledger, without_rejected_retries
 from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
@@ -729,6 +730,7 @@ class ExplorationEngine:
         permission_round_handled = False
         xss_replans = 0
         unavailable_xss_decisions = 0
+        refused_retry_decisions = 0
         # The run catalog the planner validated against; the engine rechecks declared XSS
         # chains (including delayed_fire, which stamps no tools) against the same names.
         planner_catalog = getattr(self._planner, "catalog", None)
@@ -1466,6 +1468,42 @@ class ExplorationEngine:
                         EngineEventType.INTENT_SKIPPED,
                         round_index=round_index, intent_id=item.id, reason="input_unavailable",
                     )
+
+            if any(item.retry_of is not None for item in decision.intents):
+                # ENH-01: the retry caps are enforced here for every planner, whatever its own
+                # validation did. A refused retry is skipped; nothing else changes.
+                decision, refused_retries = without_rejected_retries(
+                    decision,
+                    build_retry_ledger(
+                        acc.decisions, acc.summaries,
+                        max_per_reason=constraints.max_retries_per_reason,
+                        max_per_target=constraints.max_retries_per_target,
+                    ),
+                )
+                for intent_id, code in refused_retries:
+                    acc.note_skipped(intent_id, round_index, "input_unavailable")
+                    acc.add_incomplete(
+                        intent_id, round_index, "input_unavailable", f"retry_of:{code.value}",
+                    )
+                    emit(
+                        EngineEventType.INTENT_SKIPPED,
+                        round_index=round_index, intent_id=intent_id,
+                        reason="input_unavailable",
+                    )
+                if refused_retries and not decision.intents:
+                    # Only refused retries were proposed. Like an unavailable XSS chain, one
+                    # such round is planner feedback; a second in a row ends the run as an
+                    # incomplete planner completion instead of a planner error.
+                    refused_retry_decisions += 1
+                    acc.record_decision(decision)
+                    notify_state()
+                    if refused_retry_decisions >= 2:
+                        final_status = RunLifecycleStatus.COMPLETED
+                        final_reason = EngineStopReason.PLANNER_COMPLETED
+                        planner_terminal_outcome = "incomplete"
+                        break
+                    continue
+            refused_retry_decisions = 0
 
             review_stopped = False
             gate_already_handled = False
@@ -3047,6 +3085,7 @@ class ExplorationEngine:
                     {"prior_intent_refs": list(item.prior_intent_refs)}
                     if item.prior_intent_refs else {}
                 ),
+                **({"retry_of": item.retry_of} if item.retry_of is not None else {}),
             )
 
         abort_remaining = Event()

@@ -1,5 +1,5 @@
 # 실행 한도 (Execution limits)
-수정 일시: 2026-12-08 13:14 KST (UTC+09:00)
+수정 일시: 2026-12-11 11:00 KST (UTC+09:00)
 
 이 문서는 실행 한도의 **정본**이다. 기본값과 의미는 여기서만 정의하고, 다른 문서는 링크한다.
 근거 코드는 `src/base_harness/` 아래 모듈이다. 값이 코드와 다르면 코드가 맞다.
@@ -52,6 +52,8 @@
 | `planner_round_timeout_s` | 300 | 플래너 결정 1회의 한도 (`None` = 비활성) |
 | `request_timeout_s` | `None` | 모델 호출 1회의 추가 상한 (`None`이면 provider `timeout_s`만 적용) |
 | `finalize_reserve_s` | 120 | 최종 합성용으로 `max_run_seconds`에서 떼어 두는 시간 |
+| `max_retries_per_reason` | 1 | 워커가 `retry_requested`로 요청한 재시도를 같은 `(target, check)`·같은 `retry_reason`에 대해 허용하는 횟수 (`0..10`, `0`이면 재시도 없음). 기본값은 직렬화한 제약에서 생략한다. [재시도 큐](planner.md#worker-retry-requests-and-the-bounded-retry-queue-enh-01-iteration-37) |
+| `max_retries_per_target` | 3 | 같은 `(target, check)`에 대해 사유를 통틀어 허용하는 재시도 횟수 (`0..10`). 기본값은 직렬화한 제약에서 생략한다 |
 | `max_consecutive_planner_errors` | 0 | 같은 라운드에서 연속으로 복구할 플래너 오류 수 (`0..10`, `0`이면 즉시 실패). 아래 "플래너 라운드 복구" 참고. 기본값 `0`은 직렬화한 제약에서 생략한다 |
 
 기본값 변경 기록: `max_run_seconds` 1800초는 이전에 시간 제한이 없던 라이브러리 호출자에게 새 동작이다. 30분을 넘는 실행은 `deadline_exceeded`로 끝난다. 무제한이 필요하면 `None`(실험 JSON은 `run_s: null`)을 쓴다. 플래너 라운드 상한 `max_planner_steps_per_round`·`max_planner_tool_calls_per_round`의 기본값은 예전 2/2에서 8/8로 바뀌었다. 2/2는 플래너 도구 사용을 사실상 막았다.

@@ -8,8 +8,22 @@ import json
 from dataclasses import replace
 from typing import Any
 
+from base_harness.retry_requests import (
+    RETRY_HINT_SCHEMA,
+    RETRY_REASONS,
+    normalize_retry_hint,
+    retry_metadata_problem,
+)
 from base_harness.tools.transactions import PointerError, TransactionStore, resolve_pointer
-from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
+from base_harness.types import (
+    EvidenceRef,
+    Finding,
+    RetryRequestFinding,
+    ToolContext,
+    ToolOutput,
+    ToolSpec,
+    Verdict,
+)
 from base_harness.verdict_tiers import is_bola_check as _is_bola_check
 from base_harness.verdict_tiers import is_file_download_check as _is_file_download_check
 from base_harness.verdict_tiers import is_xss_check as _is_xss_check
@@ -88,6 +102,13 @@ def report_finding_tool(
         )
         evidence, read_calls = _bind_read_calls(evidence, context.run_id, store)
         verdict = Verdict(arguments["verdict"])
+        retry_requested = arguments.get("retry_requested", False)
+        retry_problem = retry_metadata_problem(
+            verdict=verdict.value, retry_requested=retry_requested,
+            retry_reason=arguments.get("retry_reason"), retry_hint=arguments.get("retry_hint"),
+        )
+        if retry_problem:
+            return ToolOutput(retry_problem, is_error=True)
         if arguments.get("confirmed_impact") and (verdict is not Verdict.FAIL or not evidence):
             return ToolOutput(
                 "Confirmed impact requires a FAIL finding with evidence", is_error=True
@@ -106,7 +127,7 @@ def report_finding_tool(
                     failure = store.persist_reference(context.run_id, item.call_id)
                     if failure:
                         return ToolOutput(failure, is_error=True)
-        finding = Finding(
+        fields: dict[str, Any] = dict(
             check=arguments["check"],
             verdict=verdict,
             title=arguments["title"],
@@ -121,7 +142,21 @@ def report_finding_tool(
             limitations=tuple(arguments.get("limitations", [])),
             next_checks=tuple(arguments.get("next_checks", [])),
         )
+        # A plain Finding unless a retry is asked for: its serialized form does not change.
+        finding = (
+            RetryRequestFinding(
+                **fields, retry_requested=True, retry_reason=arguments["retry_reason"],
+                retry_hint=normalize_retry_hint(arguments.get("retry_hint")),
+            )
+            if retry_requested
+            else Finding(**fields)
+        )
         content = f"finding recorded: {finding.check} [{finding.verdict}] {finding.title}"
+        if retry_requested:
+            content += (
+                f". Retry requested ({arguments['retry_reason']}): the planner decides, within"
+                " the run's retry caps, whether a later worker repeats this check."
+            )
         if not evidence:
             content += ". The offline Judge has no anchor because no HTTP evidence was cited."
         elif store is None:
@@ -219,6 +254,29 @@ def report_finding_tool(
                 "limitations": _STRINGS,
                 "next_checks": _STRINGS,
                 "remediation": {"type": "string"},
+                "retry_requested": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "REVIEW only. true when this check would reach a verdict "
+                    "if it ran again under a changed condition named by retry_reason. Leave "
+                    "false for a blocker that a retry cannot change (WAF block, missing "
+                    "capability, incompatible response).",
+                },
+                "retry_reason": {
+                    "type": "string",
+                    "enum": list(RETRY_REASONS),
+                    "description": "Required with retry_requested=true. budget_exhausted: "
+                    "steps or tool calls ran out before the check finished. wrong_profile: "
+                    "this worker profile lacks the tool the check needs. auth_expired: the "
+                    "session or lease ended. precondition_missing: an input another intent "
+                    "must produce first.",
+                },
+                "retry_hint": {
+                    **RETRY_HINT_SCHEMA,
+                    "description": "Optional with retry_requested=true: recommended_profile, "
+                    "min_tool_calls, min_steps, precondition (a short identifier, never a "
+                    "value copied from a response).",
+                },
             },
             "required": ["check", "verdict", "title", "target", "rationale"],
             "additionalProperties": False,
@@ -262,7 +320,9 @@ def report_review_tool(store: TransactionStore | None = None) -> ToolSpec:
             "list in missing_evidence what a later worker needs. It cannot record PASS or "
             "FAIL, and it is not needed after a verifier or scan already recorded a finding "
             "for the same check and target. Evidence is optional and follows the "
-            "report_finding rules."
+            "report_finding rules. When a changed condition would let a later worker finish "
+            "the check, set retry_requested=true with retry_reason; leave it false for a "
+            "blocker a retry cannot change."
         ),
         parameters={**base.parameters, "properties": properties, "required": required},
         handler=handler,
