@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` / `ctype-lab/intent-context-lineage` (`f611a34`)
+- **기준 브랜치**: `main` / `ctype-lab/intent-context-lineage` (`755a6e9`)
 - **최종 갱신**: 2026-12-11
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -11,12 +11,11 @@
 | ID | 영역 / 심각도 | 증상 및 원인 | 위치 / 근거 | 상태 / 후속 조치 |
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-06** | 보안 / **Medium** | 4자 이하 짧은 작업 비밀번호가 `run.sqlite3` `public_reports` 및 발행 JSON/Markdown 보고서의 `planner_terminal`에 그대로 에코될 수 있음 (BUG-01 작업 중 Astra 6.2·Opus 5.5 교차 발견) | `src/base_harness/reports/` · `public_reports` | Open — 발행 보고서·`public_reports` 저장 경계에도 run credential redactor 적용 |
-| **BUG-07** | 플래너·예산 / **Medium** | `sqli_proof` 등 전문 검증 워커에 플래너가 8회 같은 작은 툴콜 예산을 배정하면 `prior_intent_refs` 조회만으로 예산이 소진돼 기준선 GET·`sqlmap`을 못 쏘고 `WORKER_BUDGET_EXHAUSTED_BEFORE_BASELINE` `REVIEW`로 종료됨 (`r9_sqli_consult_appno_v2` 실측) | `budgets.min_intent_tool_calls` · 플래너 가이던스 | Open — 전문 검증 프로필(`sqli_proof`, `bola_idor`, `xss_proof` 등) 최소 툴콜 하한을 16~20 이상으로 상향 |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **BUG-09** | XSS·병목 / **High** | 프리셋에 `repeat_safe_get_confirmed: true`가 켜져 있는데도 `xss_probe_plan`이 SPA 해시 라우트 `fragment_query`를 `XSS_GET_SIDE_EFFECT_UNKNOWN`으로 차단해 DOM XSS 프로브 생성이 멈춤 (`150a7e11` `r4_xss_faq_dom`·`r5_xss_faq_dom_retry` 실측) | `src/base_harness/tools/builtin/xss/` | Open — `repeat_safe_get_confirmed` 활성화 시 `fragment_query` DOM GET을 안전 경로로 인정하도록 수정 |
-| **BUG-10** | SQLi·병목 / **Medium** | 프리셋 `sqlmap_sqli_scan.max_requests: 200` 고정 상한 때문에 `groupBy` 등 SQLi 스캔이 `SCAN_REQUEST_BUDGET_EXCEEDED`로 결론 전 중단되며 재시도 시에도 예산 확대 불가 (`150a7e11` `r5_sqli_stats_groupby_retry` 실측) | `experiments/*.json` · `sqlmap` 설정 | Open (코드 반영, 실측 재검증 대기) — Iter39: 전역 상한(1–200) 제거, 작업별 `max_requests`(1 이상 정수, 기본 40)가 그 작업의 도구 스키마 `maximum`·게이트웨이 예산. 활성 full-checklist 5개 프리셋은 600. 재시도 시 예산 확장 경로와 `timeout_s`(≤600) 한도는 미검토 |
-| **BUG-11** | Download·병목 / **Medium** | `file_download_proof`가 `/etc/passwd` 고정 마커(`root:x:0:0:`)에만 의존해, 상담 첨부 `fileId` 등 실제 경로 탐색 표면을 찾아 프로브를 돌려도 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 (`150a7e11` `r9_file_download_proof` 실측) | `src/base_harness/tools/builtin/file_download/` | Open — 응답 차이·대상 파일 다중 마커/상대경로 검증 보강 |
-| **BUG-12** | Judge·병목 / **High** | 실행이 `planner_aborted`로 종료되면 사후 Layer 3 LLM Judge가 자동 실행되지 않아, 이미 증거와 함께 수집된 패시브 취약점(보안 헤더·CORS 반사·DB 에러 노출 등)이 `FAIL`로 승격되지 못함 (`150a7e11` 실측) | `src/base_harness/ui_jobs.py` · `judge` 실행 경로 | Open — `planner_aborted`(부분 완료) 종료 시에도 수집된 증거가 있으면 Layer 3 Judge 자동 실행 |
+| **BUG-11** | Download·병목 / **Medium** | `file_download_proof`가 `/etc/passwd` 고정 마커(`root:x:0:0:`)에만 의존하고 `auth_context_handoff` 도구도 없어, 인증된 상담 첨부 다운로드 검증이 0건으로 끝나거나 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 (`150a7e11`, `14f39847` 실측) | `src/base_harness/tools/builtin/file_download/` · `worker_profiles.py` | Open — `file_download_proof`에 `auth_context_handoff` 추가 및 응답 차이·다중 마커 검증 보강 |
+| **BUG-14** | SQLmap·런오염 / **Critical (P0)** | 예산 초과·타임아웃으로 중단된 `sqlmap` 스캔이 `traffic.har`를 남기지 않으면 런 전체 `secret_coverage_incomplete`가 켜져 이후 모든 `api_inventory`가 보류되고 플래너 `lineage` 카드 `subject`/`accounts`가 R5~R21 내내 공백화됨 (`14f39847` Mythos 5.2 포스트모템 실증) | `src/base_harness/tools/builtin/sqli/sqlmap.py` · `transactions.py` · `intent_context.py` | In Progress (Iter40) — 게이트웨이 요청 로그 기반 증명 + 커버리지 갭 워커 단위 한정 |
+| **BUG-15** | 인증·의존성 / **High (P0)** | `http.py:639-644`·`auth_handoff.py:149-153`이 모든 인증 실패를 단일 불투명 문자열로 축소, 미전송 요청에도 approval 차감, `depends_on`이 `tool_error_count == 0`을 요구해 회복된 에러 1건에도 후속 인텐트 전체 스킵 (`14f39847`·`b179fd4f` 실증) | `http.py` · `auth_handoff.py` · `intent_context.py` · `engine/runtime.py` | In Progress (Iter40) — 실원인 에러 전달 + `depends_on` 0-에러 게이트 완화 |
+| **BUG-16** | 판정·UI / **Medium (P1)** | (1) `report_finding`이 FAIL로 수리한 항목이 ledger에서 `WITNESS_NOT_ADMISSIBLE`로 조용히 REVIEW 강등(`#29`, `#33`); (2) 사후 Judge 실행 중 열려 있는 UI 보고서(`published-report.tsx:140`)가 1회만 조회해 완료된 Judge 요약을 자동 갱신하지 못함 | `findings.py` · `verdict_tiers.py` · `artex-web/.../published-report.tsx` | Open — `report_finding` 단계에서 승인 판정·부재 증거 안내 즉시 반환 및 UI 폴링 보강 |
 
 ---
 
@@ -35,6 +34,8 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **Iter39 (BUG-07/09/10/12)** | XSS SPA `fragment_query` 차단(`XSS_GET_SIDE_EFFECT_UNKNOWN`), `sqlmap` 전역 200 하드캡, UI 실행 및 `planner_aborted` 시 사후 Layer 3 Judge 누락, 전문 검증 프로필 8콜 예산 소진 | `_xss_http_get_scope_check` fragment 분리 + `:0` 포트 거부(`BUG-09`), 작업별 `sqlmap_sqli_scan.max_requests` 전역 상한 해제 + 전 판정/매니페스트 기록 + 5개 full-checklist 프리셋 600(`BUG-10`), CLI/UI 공통 `should_run_post_run_judge` 적격 판정(`BUG-12`), 전문 프로필 12/16 하한 및 라운드 헤드룸 배분(`BUG-07`) — 693/693 통합 테스트 통과, 교차 리뷰 전부 PASS | `f99be92`, `15f0d8d`, `e66e6d1`, `a940d14`, `21cb5fb`, `164dbb0`, `54a6c3b`, `9385b26`, `f82fb39`, `755a6e9` |
+| **BUG-13 (Spark vLLM)** | `responses.py`가 입력 메시지에 `"type": "message"`를 생략해 Spark vLLM `/v1/responses` 멀티턴 재시도 시 `HTTP 400 Cannot determine type of 'item'` 발생 (`f659e40f`) | `responses.py:88`에 `"type": "message"` 명시 + 회귀 테스트 추가 (실서버 프로브 400→200, `b179fd4f` R7까지 `http400: 0` 실증) | `11ad865` |
 | **Iter38 (ENH-02)** | 초반 라운드에서 미인증·시드 누락·예산 소진으로 `REVIEW`에 묻힌 항목들이 후반에 전제조건이 충족돼도 재검증 없이 Judge로 넘어감 | Pre-Judge 1회성 `COMPLETE` 래치 + `final_review_sweep`(`max_final_review_sweep_rounds` 0~2 기본 1), `retry_hint` 최소 예산 하한, 종속/권한복구 grant 회수 및 held `COMPLETE` 폴백 (235/235 통과, Astra 6.2 PASS) | `ea6f142`, `a28a603`, `f611a34` |
 | **Iter37 (ENH-01)** | 종결성 `REVIEW`와 조건 변경 시 해결 가능한 재시도 건이 섞여 플래너가 재시도를 놓침 | `retry_requests.py`, `RetryRequestFinding`, `IntentTask.retry_of`, `lineage_unresolved.retry_requests`, `max_retries_per_reason=1`/`max_retries_per_target=3`, grant 회수·키 섀도잉 방지 (143/143 통과, Mythos 5.2 + Astra 6.2 PASS) | `04c2b88`, `8ff9fba`, `661325e`, `6482a47`, `3663702`, `7f2271a` |
 | **Iter36 (BUG-01~05)** | `public_events` 요약 미마스킹, 플래너·BOLA·브라우저 세션 원본 `user_id` 노출, Claude CLI thinking 미캡처(`omitted`), 사전 실패 UI 테스트 8건 및 OAuth 편집 데이터 유실, PIN 오리진 미검증·`{{ENV:}}` 보간 | `mask_public_event_secrets` 재귀 마스킹(`engine_run_finished` `settlement` 보호), run-local 불투명 별칭(`account-<hmac>`) + BOLA 영수증/브라우저 세션 역조회·투영, `--thinking-display=summarized`, OAuth 제공자 보존 + 8개 테스트 수정, PIN `_ORIGIN` fail-closed + 실행 시점 검증 + `ExchangeCapture` JSON 값·인자키 마스킹 (Astra 6.2 통합 리뷰 PASS) | `cd02e54`, `7c96da5`..`30233f1`, `82a9680`, `052117c`, `c08d013`, `9964806`..`0a381ba` |
