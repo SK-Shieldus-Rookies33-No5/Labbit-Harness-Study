@@ -15,7 +15,7 @@ from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.prompts import load_prompt
 from base_harness.redaction import mask_url
-from base_harness.supersession import verifier_subject
+from base_harness.supersession import record_secrets, verifier_subject
 from base_harness.tools.auth import (
     AuthContextError,
     AuthContextStore,
@@ -334,9 +334,13 @@ def bola_case_tools(
                         "운영자 정책 근거가 이 사례에 결합됨; 요청 주체 독립 검증은 대기",
                     ),
                 )
-        if args["operation"] == "read":
-            finding = _with_read_subject(finding, records[2])
-        return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+        subject = (
+            _read_subject(records, store, context.run_id) if args["operation"] == "read" else None
+        )
+        return ToolOutput(
+            json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,),
+            verifier_subject=subject,
+        )
 
     spec = ToolSpec(
         "bola_verify_case",
@@ -389,29 +393,43 @@ def bola_case_tools(
     return [spec]
 
 
-def _with_read_subject(finding: Finding, cross: dict) -> Finding:
-    """Iter42 supersession stamp of a read case: the masked route of the cross-account request,
-    authenticated when the host injected the requester's auth context.
+def _read_subject(
+    records: list[dict], store: TransactionStore, worker_run_id: str,
+) -> dict[str, Any] | None:
+    """Iter42 supersession subject of a read case, for the host only
+    (`ToolOutput.verifier_subject`): the masked route of the cross-account request (the third
+    record), authenticated when the host injected the requester's auth context.
 
     A read case decides one object. With no query the object is in the route itself, so the
-    stamp covers that route (no parameters). With a query the object may be a query value,
-    which a subject does not hold, so the parameters are unknown and the stamp can never close
-    another object's REVIEW on the same route. A record without a usable URL stays unstamped."""
+    subject covers that route (no parameters). With a query the object may be a query value,
+    which a subject does not hold, so the parameters are unknown and the subject can never
+    close another object's REVIEW on the same route.
+
+    Fail closed on credentials: a route holding a value the case's records carry as a
+    credential, a recognized credential pattern (`supersession.carries_credential`), or a
+    fingerprinted run secret (also when the run's secret index cannot rule one out) gives no
+    subject. So do records that cannot be read for credentials and a record without a usable
+    URL."""
+    cross = records[2] if len(records) >= 3 else None
     request = cross.get("request") if isinstance(cross, dict) else None
     url = request.get("url") if isinstance(request, dict) else None
     if not isinstance(url, str):
-        return finding
+        return None
     masked = mask_url(url)
     try:
-        query = urlsplit(masked).query
+        parts = urlsplit(masked)
     except ValueError:
-        return finding
-    subject = verifier_subject(
-        masked, None if query else (), authenticated=bool(request.get("auth_context_id")),
+        return None
+    secrets = record_secrets(records)
+    if (
+        secrets is None
+        or store.candidate_contains_run_secret(worker_run_id, unquote(parts.path)) is not False
+    ):
+        return None
+    return verifier_subject(
+        masked, None if parts.query else (),
+        authenticated=bool(request.get("auth_context_id")), secrets=secrets,
     )
-    if subject is None:
-        return finding
-    return replace(finding, collection={**(finding.collection or {}), "subject": subject})
 
 
 def _read_claim_review() -> Finding:

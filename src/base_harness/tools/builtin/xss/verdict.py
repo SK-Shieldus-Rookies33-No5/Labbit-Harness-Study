@@ -383,27 +383,25 @@ def _same_http_context(record: Record, reference: Record) -> bool:
     )
 
 
+# Reason code of the REVIEW `bind_xss_scan_finding` returns when the planned check or target is
+# not what was collected (a published compatibility string).
+XSS_SCAN_SCOPE_MISMATCH = "XSS_SCAN_SCOPE_MISMATCH"
+
+
 def bind_xss_scan_finding(
     finding: Finding,
     context: ToolContext,
     *,
     variant: str,
     observed_targets: list[str],
-    subject: Mapping[str, Any] | None = None,
 ) -> Finding:
-    """Bind a verifier Finding to the operator's scan target only when evidence matches.
-
-    `subject` is the verifier's Iter42 supersession stamp (`supersession.verifier_subject`),
-    written to `collection["subject"]` of a finding that stays bound to what was collected.
-    A scope-mismatch REVIEW names the planned target instead, so it carries no stamp."""
+    """Bind a verifier Finding to the operator's scan target only when evidence matches."""
     if not context.scan_check and not context.scan_target:
-        return _with_subject(finding, subject)
+        return finding
     checks = {"xss", f"{variant}_xss"}
     targets = {_canonical_target(value) for value in observed_targets}
     if context.scan_check in checks and context.scan_target and context.scan_target in targets:
-        return _with_subject(
-            replace(finding, check=context.scan_check, target=context.scan_target), subject,
-        )
+        return replace(finding, check=context.scan_check, target=context.scan_target)
     return replace(
         finding,
         check=context.scan_check,
@@ -411,19 +409,13 @@ def bind_xss_scan_finding(
         remediation="",
         next_checks=(),
         verdict=Verdict.REVIEW,
-        reason_code="XSS_SCAN_SCOPE_MISMATCH",
+        reason_code=XSS_SCAN_SCOPE_MISMATCH,
         rationale="계획한 점검 항목·대상이 수집된 XSS 표시 경로와 연결되지 않았습니다.",
         missing_evidence=(
             *finding.missing_evidence,
             "점검 요청의 XSS 유형과 실제 HTTP·브라우저 표시 경로에 일치하는 대상 URL",
         ),
     )
-
-
-def _with_subject(finding: Finding, subject: Mapping[str, Any] | None) -> Finding:
-    if subject is None:
-        return finding
-    return replace(finding, collection={**(finding.collection or {}), "subject": dict(subject)})
 
 
 def _canonical_target(value: Any) -> str | None:

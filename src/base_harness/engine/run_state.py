@@ -38,6 +38,7 @@ from base_harness.types import (
     ExplorationNode,
     ExplorationState,
     Finding,
+    FindingAssessment,
     IncompleteWork,
     IntentExecutionSummary,
     IntentTask,
@@ -383,6 +384,10 @@ class _RunAccumulator:
         # Iter42 supersession as of the latest issued round input (planner and retry ledger
         # projections only); the published relation is `report_supersession`'s.
         self.supersession: tuple[SupersessionLink, ...] = ()
+        # Host-private verifier subjects by vulnerability ID (tier-aware runs only): what
+        # `supersession.subject_key` reads for a verifier row. Never part of a record, a
+        # finding or any public view.
+        self._verifier_subjects: dict[str, Mapping[str, Any]] = {}
 
         self._seen_assets: set[tuple[str, str]] = set()
         self.input_candidates: list[XssInputCandidate] = []
@@ -1088,6 +1093,9 @@ class _RunAccumulator:
                 record = replace(record, revalidation_status=reval.status)
             self.vulnerabilities.append(record)
             created.append(record)
+            subject = _verifier_subject(artifact, idx, assessment)
+            if subject is not None:
+                self._verifier_subjects[record.vulnerability_id] = subject
         self._public_worker_findings[(intent.id, artifact.worker_run_id)] = tuple(finalized)
         return created
 
@@ -1131,7 +1139,7 @@ class _RunAccumulator:
         rows = [row for row in self.vulnerabilities if row.intent_id in tasks
                 and (row.intent_id, row.worker_run_id) in visible
                 and not exclusion.excluded_identifier(row.vulnerability_id)]
-        return links_for_records(rows, tasks)
+        return links_for_records(rows, tasks, self._verifier_subjects)
 
     def superseded_finding_indexes(self) -> tuple[int, ...]:
         """Positions in `findings` (one per vulnerability record, same order) whose REVIEW a
@@ -1218,3 +1226,21 @@ class _RunAccumulator:
             assessed_outcome=self.assessed_outcome,
             superseded_finding_indexes=self.superseded_finding_indexes(),
         )
+
+
+def _verifier_subject(
+    artifact: WorkerExecutionArtifact, index: int, assessment: FindingAssessment | None,
+) -> Mapping[str, Any] | None:
+    """The loop-kept verifier subject of finding `index`, only when the host assessment says a
+    verifier call produced this very occurrence (same ordinal, same call). Legacy runs have no
+    assessment and keep none."""
+    if (
+        assessment is None
+        or assessment.producer_kind != "verifier"
+        or assessment.finding_index != index
+    ):
+        return None
+    for item in getattr(artifact.result, "verifier_subjects", ()):
+        if item.finding_index == index and item.verifier_call_id == assessment.producer_call_id:
+            return item.subject
+    return None

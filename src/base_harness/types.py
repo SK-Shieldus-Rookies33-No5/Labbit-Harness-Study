@@ -234,6 +234,10 @@ class ToolOutput:
     approval_ref: str = ""
     approval_remaining: int | None = None
     policy_blocked: bool = False
+    # Iter42 supersession subject of a registered host verifier's one finding
+    # (`supersession.verifier_subject`). The executor copies it and the loop keeps it in process
+    # (`RunResult.verifier_subjects`); it is never shown to the model or serialized.
+    verifier_subject: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +344,11 @@ class ToolResult:
     # event when it is set, so existing event bytes do not change.
     verifier_artifact_sha256: str = dc_field(
         default="", repr=False, compare=False, metadata={"serialize": False}
+    )
+    # ToolOutput.verifier_subject of a real handler execution (the executor copies it). Never
+    # serialized and never in the audit log: only the agent loop reads it.
+    verifier_subject: Mapping[str, Any] | None = dc_field(
+        default=None, repr=False, compare=False, metadata={"serialize": False}
     )
 
     @property
@@ -459,6 +468,21 @@ class HostVerifierAttestation:
     check: str  # the Finding.check this tool decided
     oracle_kind: str = ""  # "" for sqlmap_sqli_scan
     attestation_version: str = HOST_ATTESTATION_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierSubjectStamp:
+    """The Iter42 supersession subject a registered host verifier returned for one finding.
+
+    Written by the agent loop only, from the `ToolResult` of a real handler execution of the
+    call that produced the finding (never from tool content or model text). Read by the engine
+    (`engine/run_state`), which keeps it beside the occurrence for `supersession.subject_key`.
+    In process only: not serialized and in no public copy, so verifier findings, events and
+    reports keep the bytes they had before subjects existed."""
+
+    verifier_call_id: str
+    finding_index: int  # ordinal in the worker result
+    subject: Mapping[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,6 +644,11 @@ class RunResult:
     # existing usage field retains the provider's own keys and reported totals.
     engine_token_counts: Mapping[str, int] | None = dc_field(
         default=None, metadata={"serialize": False}
+    )
+    # Iter42 supersession subjects of registered host verifiers' findings
+    # (`VerifierSubjectStamp`); never public and never serialized.
+    verifier_subjects: tuple[VerifierSubjectStamp, ...] = dc_field(
+        default=(), metadata={"serialize": False}
     )
 
 

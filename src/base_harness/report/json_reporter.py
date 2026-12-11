@@ -8,7 +8,6 @@ attestations, loop-stage assessments, anything added later) never reaches report
 """
 
 import json
-from collections.abc import Mapping
 from typing import Any
 
 from base_harness.redaction import public_log_path, sanitize_output
@@ -53,16 +52,10 @@ def public_evidence(ref: EvidenceRef) -> dict[str, Any]:
 
 
 def public_finding(finding: Finding) -> dict[str, Any]:
-    """report-v2 finding object: empty impact texts and a missing collection are omitted.
-
-    The Iter42 supersession stamp (`collection["subject"]`) is host data for the engine's
-    run report; report-v2's `$defs.collection` has no place for it, so it is left out here and
-    a collection that held nothing else is omitted, as before the stamp existed."""
+    """report-v2 finding object: empty impact texts and a missing collection are omitted."""
     payload: dict[str, Any] = {}
     for name in PUBLIC_FINDING_FIELDS:
         value = getattr(finding, name)
-        if name == "collection" and isinstance(value, Mapping) and "subject" in value:
-            value = {key: item for key, item in value.items() if key != "subject"} or None
         omitted = (name in _OPTIONAL_TEXT and not value) or (
             name == "collection" and value is None
         )

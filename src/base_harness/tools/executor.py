@@ -334,6 +334,7 @@ class DefaultToolExecutor:
                 findings=output.findings,
                 synthetic=output.synthetic,
                 verifier_artifact_sha256=output.verifier_artifact_sha256,
+                verifier_subject=output.verifier_subject,
                 approval_ref=output.approval_ref if self_authorizing else "",
                 approval_remaining=output.approval_remaining if self_authorizing else None,
             )

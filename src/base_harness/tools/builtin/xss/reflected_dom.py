@@ -23,7 +23,7 @@ from base_harness.redaction import (
     public_record_digest,
     public_transaction,
 )
-from base_harness.supersession import verifier_subject
+from base_harness.supersession import record_secrets, verifier_subject
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
 from base_harness.types import EvidenceRef, Finding, ToolContext, ToolOutput, ToolSpec, Verdict
@@ -46,7 +46,7 @@ from .evidence_criteria import (
     is_verified_script_top_level_string_probe,
 )
 from .http_chain import _origin, _sent_at
-from .verdict import XssObservationStore, bind_xss_scan_finding
+from .verdict import XSS_SCAN_SCOPE_MISMATCH, XssObservationStore, bind_xss_scan_finding
 
 
 def _redacted(url: str) -> str:
@@ -55,13 +55,33 @@ def _redacted(url: str) -> str:
 
 
 def _xss_subject(probe: Record, arguments: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Iter42 supersession stamp of a reflected or DOM verdict: the probe's route and the one
-    input the call named; authenticated only when the probe carried a host auth context."""
+    """Iter42 supersession subject of a reflected or DOM verdict: the probe's route and the one
+    input the call named; authenticated only when the probe carried a host auth context.
+    Credential values observed in the probe record drop the subject (`verifier_subject`), and so
+    does a probe record that cannot be read for credentials."""
     parameter = arguments.get("parameter")
+    secrets = record_secrets([probe])
+    if secrets is None:
+        return None
     return verifier_subject(
         _redacted(probe["request"]["url"]),
         [parameter] if isinstance(parameter, str) else None,
         authenticated=bool(probe["request"].get("auth_context_id")),
+        secrets=secrets,
+    )
+
+
+def _verdict_output(finding: Finding, probe: Record, arguments: Mapping[str, Any]) -> ToolOutput:
+    """The verdict as the model sees it (unchanged bytes) and, beside it for the host only,
+    the supersession subject. A scope-mismatch REVIEW names the planned target, not what was
+    collected, so it has no subject."""
+    subject = (
+        None if finding.reason_code == XSS_SCAN_SCOPE_MISMATCH
+        else _xss_subject(probe, arguments)
+    )
+    return ToolOutput(
+        json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,),
+        verifier_subject=subject,
     )
 
 
@@ -1304,9 +1324,8 @@ def _verify_post_reflected(
     finding = bind_xss_scan_finding(
         finding, context, variant="reflected",
         observed_targets=[_redacted(probe["request"]["url"])],
-        subject=_xss_subject(probe, arguments),
     )
-    return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+    return _verdict_output(finding, probe, arguments)
 
 
 def _xss_verify_tool(
@@ -1467,9 +1486,8 @@ def _xss_verify_tool(
             context,
             variant=mode,
             observed_targets=[_redacted(probe["request"]["url"])],
-            subject=_xss_subject(probe, arguments),
         )
-        return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
+        return _verdict_output(finding, probe, arguments)
 
     return ToolSpec(
         name=f"xss_verify_{mode}",

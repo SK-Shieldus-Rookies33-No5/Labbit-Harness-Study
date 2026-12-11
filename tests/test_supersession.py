@@ -11,6 +11,7 @@ from base_harness.supersession import (
     SupersessionLink,
     build_links,
     occurrence,
+    reproducible_from_public_rows,
     settled_superseded_ids,
     subject_key,
     verifier_subject,
@@ -103,8 +104,8 @@ def test_open_restatements_point_to_newest_and_do_not_preempt_a_later_settlement
     )
 
 
-def _record(target, *, check="sqli", producer="model", tool="report_finding", subject=None):
-    finding = Finding(check, Verdict.REVIEW, "", target, "", collection={"subject": subject})
+def _record(target, *, check="sqli", producer="model", tool="report_finding", collection=None):
+    finding = Finding(check, Verdict.REVIEW, "", target, "", collection=collection)
     assessment = FindingAssessment("unassessed", "R", producer, tool, "call", "worker", 0, "")
     return VulnerabilityRecord(
         "v", "run", "i", "worker", finding, VulnerabilityStatus.REVIEW, assessment=assessment
@@ -118,28 +119,35 @@ def test_stamp_requires_both_host_producer_fields_and_a_well_formed_subject():
         "parameters": [],
         "authenticated": True,
     }
-    row = _record(
-        "https://other.test/log?x=", producer="verifier", tool="pentest_oracle", subject=stamp
-    )
-    assert subject_key(row, host_family="sqli") == SubjectKey(
+    row = _record("https://other.test/log?x=", producer="verifier", tool="pentest_oracle")
+    assert subject_key(row, host_family="sqli", stamp=stamp) == SubjectKey(
         "sqli", "https://example.test", "/account", frozenset(), True
     )
     fallback = SubjectKey("sqli", "https://other.test", "/log", frozenset({"x"}), None)
     for fields in ({"producer_kind": "model"}, {"producer_tool": "report_finding"}):
         altered = replace(row, assessment=replace(row.assessment, **fields))
-        assert subject_key(altered, host_family="sqli") == fallback
-    assert (
-        subject_key(replace(row, finding=replace(row.finding, collection=None)), host_family="sqli")
-        == fallback
-    )
+        assert subject_key(altered, host_family="sqli", stamp=stamp) == fallback
+    assert subject_key(row, host_family="sqli") == fallback
     for change in (
         {"parameters": "x"},
         {"authenticated": 1},
         {"route": "//x?y"},
         {"origin": "https://example.test/route"},
     ):
-        altered = replace(row, finding=replace(row.finding, collection={"subject": stamp | change}))
-        assert subject_key(altered, host_family="sqli") is None
+        assert subject_key(row, host_family="sqli", stamp=stamp | change) is None
+
+
+def test_a_subject_in_the_finding_collection_is_never_read():
+    """BLOCK 1 (Astra 6.2 on cf97f27): the subject is host-private. A `collection.subject`
+    (model-written, or left by an older build) neither narrows nor widens the key, also on a
+    verifier row of a registered stamping tool."""
+    planted = {"origin": "https://example.test", "route": "/account", "parameters": [],
+               "authenticated": True}
+    row = _record("https://other.test/log?x=", producer="verifier", tool="pentest_oracle",
+                  collection={"subject": planted})
+    assert subject_key(row, host_family="sqli") == SubjectKey(
+        "sqli", "https://other.test", "/log", frozenset({"x"}), None
+    )
 
 
 @pytest.mark.parametrize(
@@ -199,14 +207,13 @@ def test_a_stamp_survives_a_json_round_trip_and_reads_back_as_the_subject_key():
     stamp = json.loads(json.dumps(
         verifier_subject("https://shop.example/api/search?q=1", ["q"], authenticated=True)))
     row = _record("https://shop.example/elsewhere", producer="verifier",
-                  tool="sqlmap_sqli_scan", subject=stamp)
-    assert subject_key(row, host_family="") == SubjectKey(
+                  tool="sqlmap_sqli_scan")
+    assert subject_key(row, host_family="", stamp=stamp) == SubjectKey(
         "sqli", "https://shop.example", "/api/search", frozenset({"q"}), True)
 
 
-def _settled(target, stamp, *, vid):
-    finding = Finding("sqli", Verdict.FAIL, "", target, "",
-                      collection=None if stamp is None else {"subject": stamp})
+def _settled(target, *, vid):
+    finding = Finding("sqli", Verdict.FAIL, "", target, "")
     assessment = FindingAssessment(
         "specialist_verifier", "R", "verifier", "sqlmap_sqli_scan", "call", "worker", 0, "")
     return VulnerabilityRecord(
@@ -222,9 +229,9 @@ def test_a_verifier_stamp_narrows_the_subject_to_the_tested_parameter(stamped, l
     review = replace(_record("https://shop.example/search?q=1"), vulnerability_id="v1")
     scan_url = "https://shop.example/search?q=1&id=2"
     stamp = None if stamped is None else verifier_subject(scan_url, stamped, authenticated=False)
-    later = _settled(scan_url, stamp, vid="v2")
-    occurrences = [occurrence(i, row, host_family="", retry_chain=())
-                   for i, row in enumerate((review, later))]
+    later = _settled(scan_url, vid="v2")
+    occurrences = [occurrence(0, review, host_family="", retry_chain=()),
+                   occurrence(1, later, host_family="", retry_chain=(), stamp=stamp)]
     expected = (SupersessionLink("v1", "v2", "settled", "host_subject"),) if linked else ()
     assert build_links(occurrences) == expected
 
@@ -236,3 +243,68 @@ def test_only_settled_links_count_as_superseded():
     )
     assert settled_superseded_ids(links) == frozenset({"v1"})
     assert settled_superseded_ids(()) == frozenset()
+
+
+# --------------------------------------------------------------------------- credential guard
+# BLOCK 2 (Astra 6.2 on cf97f27): a subject never holds a credential. Each refused route is
+# paired with the same shape without the credential, so an implementation that drops every
+# subject fails too.
+
+CREDENTIAL_ROUTES = [
+    "/api/accounts/Bearer%20eyJhbGciOiJIUzI1NiJ9.e30.c2ln",   # auth scheme and token
+    "/share/access_token=sk-live-0123456789abcdef",            # credential key and value
+    "/cart;jsessionid=0123456789ABCDEF",                        # matrix session segment
+    "/files/%5Bmasked%5D",                                       # an already-redacted segment
+]
+
+
+@pytest.mark.parametrize("route", CREDENTIAL_ROUTES)
+def test_a_route_with_a_recognized_credential_gives_no_stamp_and_no_key(route):
+    assert verifier_subject("https://bank.test" + route, (), authenticated=True) is None
+    stamp = {"origin": "https://bank.test", "route": route, "parameters": [],
+             "authenticated": True}
+    row = _record("BOLA case", check="bola", producer="verifier", tool="bola_verify_case")
+    assert subject_key(row, host_family="bola", stamp=stamp) is None
+    # The same credential in a model row's target URL: no subject either.
+    assert subject_key(_record("https://bank.test" + route), host_family="sqli") is None
+
+
+def test_the_credential_free_twin_keeps_its_stamp_and_key():
+    stamp = verifier_subject("https://bank.test/api/accounts/A1", (), authenticated=True)
+    assert stamp == {"origin": "https://bank.test", "route": "/api/accounts/A1",
+                     "parameters": [], "authenticated": True}
+    row = _record("BOLA case", check="bola", producer="verifier", tool="bola_verify_case")
+    assert subject_key(row, host_family="bola", stamp=stamp) == SubjectKey(
+        "bola", "https://bank.test", "/api/accounts/A1", frozenset(), True)
+    assert subject_key(_record("https://bank.test/api/accounts/A1?q=1"), host_family="sqli") == (
+        SubjectKey("sqli", "https://bank.test", "/api/accounts/A1", frozenset({"q"}), None))
+
+
+def test_an_observed_credential_value_drops_the_stamp_only_when_the_caller_names_it():
+    url = "https://bank.test/api/accounts/session-token-for-bob"
+    assert verifier_subject(url, (), authenticated=True)["route"] == (
+        "/api/accounts/session-token-for-bob")
+    assert verifier_subject(url, (), authenticated=True,
+                            secrets=("session-token-for-bob",)) is None
+    # Percent-encoding does not hide it.
+    encoded = "https://bank.test/api/accounts/session%2Dtoken%2Dfor%2Dbob"
+    assert verifier_subject(encoded, (), authenticated=True,
+                            secrets=("session-token-for-bob",)) is None
+
+
+def test_a_parameter_name_carrying_a_credential_gives_no_stamp():
+    assert verifier_subject("https://s.test/a", ["token=abcdef0123"], authenticated=False) is None
+    assert verifier_subject("https://s.test/a", ["token"], authenticated=False)[
+        "parameters"] == ["token"]
+
+
+def test_only_runs_without_stamping_verifier_rows_recompute_from_public_rows():
+    """run_db warns on a restore whose public rows recompute other links. A stamping verifier's
+    subject is host-private, so such a run is not recomputable and must not warn; a model-only
+    run still is (the twin keeps the warning reachable)."""
+    model_row = _record("https://s.test/a")
+    verifier_row = _record("https://s.test/a", producer="verifier", tool="sqlmap_sqli_scan")
+    other_verifier = _record("https://s.test/a", producer="verifier", tool="sqli_verify")
+    assert reproducible_from_public_rows([model_row, other_verifier])
+    assert not reproducible_from_public_rows([model_row, verifier_row])
+    assert reproducible_from_public_rows([replace(verifier_row, assessment=None)])

@@ -1809,8 +1809,9 @@ _LEDGER_VERIFICATION_FIELDS = (
 
 
 # Host markers a verifier writes into `Finding.collection` for host readers only: the coverage
-# ledger's chain marker and the Iter42 supersession subject stamp.
-_HOST_COLLECTION_KEYS = frozenset({"chain_evaluation", "subject"})
+# ledger's chain marker. (The Iter42 supersession subject never enters a finding: it travels on
+# the host-private `ToolOutput.verifier_subject` channel.)
+_HOST_COLLECTION_KEYS = frozenset({"chain_evaluation"})
 
 
 def _planner_findings(findings: Any, superseded: Collection[int] = ()) -> Any:

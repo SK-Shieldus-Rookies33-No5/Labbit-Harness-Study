@@ -36,7 +36,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qsl, quote, unquote_plus, unquote_to_bytes, urlsplit, urlunsplit
 
 from base_harness.redaction import binds_recorded_context, harvest_record_secrets, is_sensitive_name
-from base_harness.supersession import verifier_subject
+from base_harness.supersession import record_secrets, verifier_subject
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin.common.refusal import (
     INPUT_REJECTION_STATUSES,
@@ -339,10 +339,8 @@ def sqlmap_scan_tool(
             if value and supplied.get(name) != value
             and len(str(value)) >= _MIN_AUTH_CREDENTIAL
         ]
-        finding = _finding(
-            arguments, result, records,
-            secrets=_sensitive_values(scan_arguments) + injected,
-        )
+        secrets = _sensitive_values(scan_arguments) + injected
+        finding = _finding(arguments, result, records, secrets=secrets)
         summary = {
             "verdict": finding.verdict,
             "reason_code": finding.reason_code,
@@ -365,6 +363,7 @@ def sqlmap_scan_tool(
             json.dumps(summary, ensure_ascii=False),
             findings=(finding,),
             verifier_artifact_sha256=result.manifest_sha256,
+            verifier_subject=_subject(arguments, records, secrets),
         )
 
     return ToolSpec(
@@ -2850,6 +2849,28 @@ def _option_summary(arguments: dict[str, Any]) -> str:
     return f"options={','.join(named)}; " if named else ""
 
 
+def _subject(
+    arguments: dict[str, Any], records: list[dict[str, Any]], secrets: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Iter42 supersession subject of a scan, for the host only (`ToolOutput.verifier_subject`):
+    the scanned route and the one named parameter (a path segment scan names none, so it is no
+    parameter-level subject); authenticated only when the host injected an auth context. The
+    call's own sensitive values and the credentials recorded in its traffic drop it, and so does
+    traffic that cannot be read for credentials."""
+    observed = record_secrets(records)
+    if observed is None:
+        return None
+    secrets = list(dict.fromkeys(
+        _sensitive_values(arguments) + list(secrets or ()) + list(observed)
+    ))
+    return verifier_subject(
+        _masked_url(arguments["url"], secrets),
+        [arguments["parameter"]] if isinstance(arguments.get("parameter"), str) else None,
+        authenticated="auth_context_id" in arguments,
+        secrets=secrets,
+    )
+
+
 def _finding(
     arguments: dict[str, Any],
     result: _ScanResult,
@@ -2859,14 +2880,6 @@ def _finding(
 ) -> Finding:
     evidence = _evidence(result.techniques, records, arguments["technique"])
     secrets = list(dict.fromkeys(_sensitive_values(arguments) + list(secrets or ())))
-    # Iter42 supersession subject: the scanned route and the one named parameter (a path
-    # segment scan names none, so it is no parameter-level subject); authenticated only when
-    # the host injected an auth context.
-    subject = verifier_subject(
-        _masked_url(arguments["url"], secrets),
-        [arguments["parameter"]] if isinstance(arguments.get("parameter"), str) else None,
-        authenticated="auth_context_id" in arguments,
-    )
     scope = (
         f"sqlmap {result.version}; technique={arguments['technique']}; "
         f"level={arguments.get('level', 1)}; risk={arguments.get('risk', 1)}; "
@@ -2908,7 +2921,6 @@ def _finding(
             ),
             missing_evidence=missing,
             next_checks=next_checks,
-            collection={"subject": subject} if subject is not None else None,
         )
 
     if result.budget_exceeded:

@@ -1,6 +1,6 @@
 # Iter42 Slice 1 — REVIEW 후속 판정과 반복 관측 보고
 작성 일시: 2026-12-12 00:15 KST (UTC+09:00)
-수정 일시: 2026-12-12 01:05 KST (UTC+09:00)
+수정 일시: 2026-12-12 01:35 KST (UTC+09:00)
 
 ## 인수 기준
 
@@ -51,7 +51,7 @@ git diff --cached --check
 
 - 후속 판정이 대체한 REVIEW(`settled` 관계만)에서 나온 재시도 요청은 아직 재시도되지 않았다면 `RESOLVED`가 된다. 그 요청은 `lineage_unresolved.retry_requests`와 최종 REVIEW 스윕 후보에서 빠진다. 과금, 상한, `settled_keys`, `work_sources`는 대체가 없는 같은 실행과 같다. 같은 의도의 다른 발견을 대체해도 요청은 열린 채로 남는다.
 - intent_lineage 모드의 플래너 입력 `findings`에서 대체된 행을 빼고, 뺀 행이 있을 때만 `findings` 바로 뒤에 `findings_superseded_count`를 둔다. 대체한 행은 남긴다. legacy 모드 입력은 바이트 단위로 같다. `restated`는 플래너 입력과 원장에 영향을 주지 않는다.
-- 등록된 호스트 검증기는 자기 `Finding.collection["subject"]`에 `{"origin", "route", "parameters", "authenticated"}`를 기록한다. `types.Finding`의 필드는 바뀌지 않는다. 기존 판정 집계와 과거 보증 해시도 바뀌지 않는다.
+- 등록된 호스트 검증기는 `{"origin", "route", "parameters", "authenticated"}` 주제를 만든다. `types.Finding`의 필드는 바뀌지 않는다. 기존 판정 집계와 과거 보증 해시도 바뀌지 않는다. (3차 변경에서 주제의 전달 경로를 `Finding.collection`에서 호스트 내부 채널로 옮겼다. 아래 "3차 변경" 참고.)
 
 ### 누가 무엇을 만들고 누가 읽는가
 
@@ -59,7 +59,7 @@ git diff --cached --check
 - **상태 투영.** `build_state()`는 `settled` 관계의 대체된 발생 ID를 같은 순서의 `findings` 위치로 바꿔 `ExplorationState.superseded_finding_indexes`(omit-default)에 담는다. 기록과 발견 개수가 다르면 위치를 만들지 않는다. `build_public_state()`는 이 값을 비운다. 따라서 게시 상태, 관찰자 스냅샷, 보관 보고서에는 나타나지 않는다. 게시용 관계는 1차 변경대로 `EngineRunResult.supersession`이 정본이다.
 - **재시도 원장.** `build_retry_ledger(..., superseded=...)`는 (의도 ID, 요약 안 발견 순번) 쌍을 받는다. 플래너 쪽 `iterative.retry_ledger()`와 엔진 쪽 두 호출(라운드 재시도 필터, 스윕 시작 판정)은 모두 `retry_requests.superseded_sources(summaries, len(findings), superseded_finding_indexes)`로 같은 입력을 만든다. 따라서 플래너에게 보여 준 요청과 엔진이 집행하는 요청이 같다. 요약들의 발견을 이어 붙인 수가 평면 `findings` 수와 다르면 빈 집합을 넘긴다(요청은 열린 채로 남음).
 - **플래너 입력.** `_findings_payload(state, lineage=...)`가 결정·종결 두 페이로드의 `findings` 항목을 만든다. `_planner_findings`는 기존 `chain_evaluation`과 함께 `subject` 스탬프도 플래너 입력에서 지운다. 그래서 legacy 입력은 스탬프가 생기기 전과 같다.
-- **검증기 스탬프.** 생성자는 아래 표의 도구이고, `supersession.verifier_subject`가 문법을 소유한다. `subject_key`는 `producer_kind == "verifier"`이고 `producer_tool`이 `_STAMP_TOOLS`에 있는 행에서만 스탬프를 읽는다. `authenticated`는 호스트가 인증 문맥을 주입했을 때만 `true`다. 그 밖에는 `false`이며, 이 값은 PASS 연결을 막는 방향으로만 작용한다.
+- **검증기 스탬프.** 생성자는 아래 표의 도구이고, `supersession.verifier_subject`가 문법을 소유한다. `subject_key`는 `producer_kind == "verifier"`이고 `producer_tool`이 `_STAMP_TOOLS`에 있는 행에서만 스탬프를 읽는다. 3차 변경 이후 스탬프는 `Finding.collection`이 아니라 `ToolOutput.verifier_subject`로 전달된다. `authenticated`는 호스트가 인증 문맥을 주입했을 때만 `true`다. 그 밖에는 `false`이며, 이 값은 PASS 연결을 막는 방향으로만 작용한다.
 
 | 도구 | route 출처 | parameters | authenticated |
 |------|-----------|------------|---------------|
@@ -68,14 +68,14 @@ git diff --cached --check
 | `bola_verify_case`(read) | 교차 요청 URL(`mask_url`) | 쿼리가 없으면 `[]`(경로가 객체를 지정), 있으면 `null` | 교차 요청의 `auth_context_id` 유무 |
 | `xss_verify_reflected`, `xss_verify_dom`(GET·POST) | 프로브 URL의 경로 | `[parameter]` | 프로브의 `auth_context_id` 유무 |
 
-- XSS 스탬프는 `bind_xss_scan_finding(subject=...)`이 붙인다. 점검 범위 불일치로 REVIEW가 된 발견에는 붙이지 않는다. 그 발견의 대상은 계획한 대상이기 때문이다.
-- report-v2(`json_reporter.public_finding`)는 스탬프를 빼고 게시한다. 스탬프만 있던 `collection`은 생략한다. report-v2의 `$defs.collection`에는 스탬프를 둘 자리가 없기 때문이다. `claim_digest`는 `collection`을 포함하지 않으므로 보증 해시는 바뀌지 않는다. 엔진 실행 보고서(`verdict_tiers.PUBLIC_FINDING_FIELDS`)는 스탬프를 그대로 게시한다. 복원 시 재계산도 같은 행을 읽는다.
+- XSS 스탬프는 점검 범위 불일치로 REVIEW가 된 발견에는 붙이지 않는다. 그 발견의 대상은 계획한 대상이기 때문이다.
+- (2차 변경 당시) report-v2는 스탬프를 빼고 게시했고 엔진 실행 보고서는 그대로 게시했다. 3차 변경에서 스탬프가 발견에 들어가지 않게 되어 `json_reporter.py`는 `f11462a`로 되돌렸다.
 
 ### 브리프와 다른 점
 
 - 브리프의 `superseded: Set[str]`(취약점 ID)를 `Set[tuple[str, int]]`(의도 ID, 발견 순번)로 바꿨다. 원장은 결정과 요약만 읽고 `vulnerability_id`를 알지 못한다. 요청의 원 발견은 요약 안 순번으로만 식별된다. 호출자가 ID 형식(`vuln-{run8}-{n}`)을 원장 안에서 다시 만드는 결합을 피하려고 변환을 `superseded_sources` 한 곳에 두었다.
-- `tests/test_bola_coverage_e2e.py`의 `collection` 정확 비교에 스탬프를 추가했다. 의도된 추가 필드다.
-- `report/json_reporter.py`를 변경했다. 범위 표에는 없지만, 스탬프가 report-v2 스키마 계약을 깨지 않게 하려면 필요했다.
+- `tests/test_bola_coverage_e2e.py`의 `collection` 정확 비교에 스탬프를 추가했다. 의도된 추가 필드였다. 3차 변경에서 `f11462a` 내용으로 되돌렸다.
+- `report/json_reporter.py`를 변경했다. 범위 표에는 없지만, 스탬프가 report-v2 스키마 계약을 깨지 않게 하려면 필요했다. 3차 변경에서 `f11462a` 내용으로 되돌렸다.
 
 ### `f7b1666` 점검
 
@@ -113,3 +113,53 @@ uv run --locked pytest -q tests/test_supersession.py tests/test_retry_requests.p
 5. **실행 중 관계 이벤트.** 실행 중 처음 생긴 `settled` 관계를 별도 이벤트로 남기면, 플래너가 행을 보지 않게 된 시점을 감사할 수 있다.
 6. **"같은 작업" 키 통합(RFC S-1).** 재시도 원장의 `(target, check)` 키와 `SubjectKey`가 여전히 따로 있다. 원장의 반복 과금도 `SubjectKey`로 옮기면 세 규칙이 하나가 된다.
 7. **legacy 바이트 기준선 복구.** 기준 트리에서도 실패하는 I1 계열 테스트의 기준선을 갱신해야 legacy 바이트 보존 계약이 다시 기존 테스트로 보호된다.
+
+## 3차 변경: 독립 검토 BLOCK 반영
+
+기준 커밋은 `cf97f27`이다. 검토자는 Astra 6.2다. 이 검토는 설계 BLOCK 1건과 구현 BLOCK 1건을 지적했고, 두 건 모두 반영했다. 설계 방향(호스트 내부 채널, 선택지 A)은 Orca 코디네이터가 승인했다. 이번 변경에 대한 독립 구현 검토는 아직 대기 중이다.
+
+| 지적 | 위치(`cf97f27`) | 반영 |
+|------|------------------|------|
+| 설계: 무조건 기록한 `collection["subject"]`가 legacy·비등급 실행의 공개 발견·이벤트·보고서 바이트를 바꾼다(RFC 1.5 불변식 위반) | `bola/case.py:338`, `run_state.py:1159` | 스탬프를 발견 밖의 호스트 내부 채널로 옮겼다. 도구 출력, 발견, 이벤트, 보고서는 `f11462a`와 같은 바이트다. |
+| 구현: 오프라인 BOLA 사례가 인식 가능한 합성 bearer 자격 증명을 `subject.route`에 담았다 | `bola/case.py:404`, `supersession.py:101` | 주제를 만들 때와 읽을 때 모두 자격 증명 검사를 한다. 걸리면 주제 전체를 버린다. |
+
+### 인수 기준
+
+- 주제가 있는 실행과 없는 실행은 같은 워커 실행이어도 감사 이벤트, 도구 결과 본문, 직렬화된 `RunResult`가 바이트 단위로 같다. legacy와 등급 인식 실행 모두 해당한다.
+- 주제는 `Finding.collection`, 도구 본문, 이벤트, 보고서, run_db 어디에도 기록되지 않는다. `subject_key`는 `collection.subject`를 읽지 않는다.
+- 주제의 origin, route, 매개변수 이름 중 하나라도 자격 증명을 담으면 주제를 만들지 않는다. 대상 URL로 대체한 `SubjectKey`도 같다. 자격 증명은 공유 리댁터가 인식하는 형태, 이미 마스킹된 표식, 호출한 쪽이 관측한 비밀 값을 뜻한다. 마스킹한 경로로 대체하지 않는다. 대체하면 서로 다른 자격 증명이 같은 주제가 되어 무관한 행이 연결될 수 있다.
+
+### 누가 무엇을 만들고 누가 읽는가
+
+- **생성(검증기 도구).** `sqlmap_sqli_scan`, `pentest_oracle`, `bola_verify_case`(read), `xss_verify_reflected`/`xss_verify_dom`이 `supersession.verifier_subject(..., secrets=...)`로 주제를 만든다. 결과는 `ToolOutput.verifier_subject`에 담는다. `secrets`에는 도구 자신이 관측한 값을 넘긴다. sqlmap은 호출 인자의 민감 값, 주입된 인증 값, 기록된 트래픽을 넘긴다. oracle은 `_Run.secrets()`를 넘긴다. BOLA와 XSS는 자기 거래 기록에서 `supersession.record_secrets`(`redaction.harvest_record_secrets`)로 수집한 값을 넘긴다. BOLA는 추가로 `TransactionStore.candidate_contains_run_secret`로 경로를 실행 비밀 색인과 대조한다. 결과가 `True` 또는 `None`(색인이 불완전)이면 주제를 만들지 않는다. 비밀 수집이 실패하면(예: 너무 깊게 중첩된 JSON 본문) 주제를 만들지 않는다.
+- **전달(실행기·루프).** `DefaultToolExecutor`는 `ToolOutput.verifier_subject`를 `ToolResult.verifier_subject`(`serialize=False`, `repr=False`)로 복사한다. `AgentLoop._keep_verifier_subject`는 발견을 추가하기 직전에 주제를 `VerifierSubjectStamp(verifier_call_id, finding_index, subject)`로 보관한다. 조건은 실제 핸들러 실행(`dispatched_spec`), 같은 호출, OK 상태, 비합성 출력, 발견 1건이다. 이 값은 `RunResult.verifier_subjects`(`serialize=False`)로 나간다. 모델 입력과 감사 로그에는 들어가지 않는다.
+- **보관(엔진).** `_RunAccumulator.record_findings_and_snapshots`는 호스트 평가가 `producer_kind == "verifier"`이고, 평가의 `finding_index`와 `producer_call_id`가 기록과 일치할 때만 주제를 비공개 맵 `_verifier_subjects`(취약점 ID → 주제)에 넣는다. legacy 실행에는 평가가 없으므로 보관하지 않는다.
+- **조회(supersession).** `links_for_records(rows, tasks, subjects)`가 맵을 받는다. `subject_key(..., stamp=...)`는 등록된 검증기 행에서만 맵의 주제를 신뢰한다.
+- **복원(run_db).** 공개 행에는 주제가 없다. 그래서 `supersession.reproducible_from_public_rows`가 참일 때만, 즉 등록된 검증기 행이 없는 실행에서만 재계산 불일치 경고를 낸다. 게시된 리비전이 정본이라는 점은 그대로다.
+- **플래너.** `_HOST_COLLECTION_KEYS`에서 `subject`를 뺐다. 모델이 `collection.subject`를 쓰면 `f11462a`처럼 그대로 전달된다.
+
+### 오프라인 검증(3차)
+
+`cf97f27` 위 작업 트리에서 CPython 3.12.14, Ruff, 작업 트리의 `.venv`로 실행했다.
+
+```sh
+uv run --locked pytest -q tests/test_supersession.py tests/test_supersession_projection.py \
+  tests/test_retry_requests.py tests/test_final_review_sweep.py tests/test_contracts.py \
+  tests/test_engine.py tests/test_bola_coverage_e2e.py
+uv run --locked ruff check <변경한 Python 파일>
+```
+
+- 위 7개 파일이 모두 통과했다. `tests/test_bola_coverage_e2e.py`는 `f11462a` 내용으로 되돌렸고 수정 없이 통과한다.
+- 기준 바이트 대조: 실제 `pentest_oracle` 도구, 실행기, 루프(`oracle_support.run_in_loop`, 등급 인식)로 네 종류를 실행했다. 직렬화된 `RunResult`와 감사 이벤트 전체를 비교했고, 실행마다 바뀌는 `duration_ms`, 시각, 산출물 해시만 정규화했다. HEAD와 `f11462a`의 SHA-256은 네 종류 모두 같았다. `cf97f27`은 네 종류 모두 달랐다. 따라서 이 대조는 회귀를 구별한다.
+- 새 테스트 `test_a_verifier_subject_changes_no_event_or_result_byte`(legacy·등급 인식)는 주제가 있는 실행과 없는 실행의 바이트가 같은지 확인한다. 주제를 모두 버리는 구현도 잡도록, 주제가 있는 쪽이 `verifier_subjects`를 유지하는지 함께 확인한다.
+- 자격 증명 누출: `cf97f27`의 `_with_read_subject`에 합성 bearer 값, `Bearer%20<JWT>`, `access_token=...`, `;jsessionid=` 경로를 넣으면 앞의 세 값이 `subject.route`에 그대로 남았다. 네 번째는 `[masked]` 경로가 되었다. 변경 후에는 네 경우 모두 주제가 없다. 자격 증명이 없는 쌍둥이 경로는 주제를 유지한다. 새 테스트 파일은 `cf97f27`에서 수집 단계에 `ImportError`로 실패한다.
+- 전체 테스트 파일을 파일별 프로세스로 실행했고, `cf97f27` 분리 작업 트리의 FAILED 집합과 비교했다. 첫 비교에서 `test_bola_read_attestation.py`의 너무 깊은 본문 사례 4건이 새로 실패했다. 원인은 `harvest_record_secrets`의 `RecursionError`였다. 수집 실패 시 주제를 버리도록 고쳤고, 이 사례들은 다시 통과한다. 최종 비교에서 HEAD에만 있는 실패는 0건이다(HEAD 74건, 기준 75건). 기준에만 있는 1건은 앞서 적은 `tests/test_proxy.py`의 소켓 시간 의존 실패다.
+
+미검증 범위: 실제 모델 제공자와 점검 대상, 실제 sqlmap 실행에서 주제가 붙는 비율, 실제 실행 비밀 색인이 불완전할 때(`None`) BOLA 주제가 빠지는 빈도.
+
+### 후속 제안(3차)
+
+1. **`redaction._collect_body_secrets`의 재귀 한도.** `json.loads`의 `RecursionError`를 잡지 않는다. 깊게 중첩된 응답 본문 하나가 `harvest_record_secrets`를 호출하는 모든 경로를 예외로 끝낼 수 있다. 이번 변경은 호출부에서 실패 시 닫히게만 처리했다. 리댁터 자체를 고치는 것이 근본 수정이다.
+2. **`app.py` 문서 워커 경로.** 발견을 비울 때 `host_attestations` 등은 비우지만 `verifier_subjects`는 남긴다. 발견이 없으므로 읽히지 않지만, 같은 줄에 `verifier_subjects=()`를 추가하면 비공개 기록이 일관된다(slice 1 밖 파일이라 이번에는 건드리지 않았다).
+3. **JWT 형태 인식.** 공유 리댁터는 `Bearer <token>`과 키=값 형태를 인식하지만, 경로 세그먼트에 단독으로 있는 JWT(`eyJ...`)는 인식하지 않는다. 호출자가 관측한 값과 실행 비밀 색인이 이를 보완한다. 리댁터에 JWT 패턴을 추가하면 모든 공개 경로가 함께 좋아진다.
+4. **복원 재계산.** 검증기 행이 있는 실행은 공개 행만으로 관계를 재계산할 수 없다. 주제를 비공개로 SQLite에 저장하고 복원 검사에만 쓰는 방안이 있지만, 저장 계약이 바뀐다.

@@ -1667,7 +1667,7 @@ def _superseding(monkeypatch):
     covered in test_supersession.py); everything after the link is the real engine path."""
     from base_harness.engine import run_state
 
-    def links(rows, tasks):
+    def links(rows, tasks, subjects=None):
         a1 = [row.vulnerability_id for row in rows if row.intent_id == "a1"]
         b1 = [row.vulnerability_id for row in rows if row.intent_id == "b1"]
         return (SupersessionLink(a1[0], b1[0], "settled", "host_subject"),) if a1 and b1 else ()

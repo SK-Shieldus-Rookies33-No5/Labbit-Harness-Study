@@ -1176,10 +1176,14 @@ def _decode_public_run_result(doc, run, path):
     if result.supersession:
         import logging
 
-        from base_harness.supersession import links_for_records
+        from base_harness.supersession import links_for_records, reproducible_from_public_rows
 
         tasks = {t.id: t for d in result.state.decisions for t in d.intents}
-        if links_for_records(result.vulnerabilities, tasks) != result.supersession:
+        # Verifier subjects are host-private, so only a run without stamping-verifier rows can
+        # be recomputed from its public rows; the published revision stays canonical either way.
+        if reproducible_from_public_rows(result.vulnerabilities) and (
+            links_for_records(result.vulnerabilities, tasks) != result.supersession
+        ):
             logging.getLogger(__name__).warning(
                 "Public rows recompute different supersession links; using the published revision"
             )

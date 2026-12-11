@@ -6,8 +6,9 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit, urlunsplit
 
+from base_harness.redaction import MASK, harvest_record_secrets, mask_url, sanitize_output_text
 from base_harness.types import IntentTask, SupersessionLink, VulnerabilityRecord
 from base_harness.verdict_tiers import _words, host_family_for_intent, resolve_family
 from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SQLMAP_SCAN_TOOL, XSS_STORED_FLOW_TOOL
@@ -75,18 +76,63 @@ def _url(target: str) -> SplitResult | None:
     return parts._replace(netloc=parts.netloc.lower(), path=parts.path.rstrip("/"), fragment="")
 
 
+def carries_credential(text: object, secrets: Iterable[str] = ()) -> bool:
+    """Whether a subject component (origin, route, parameter name) holds a credential.
+
+    Fail closed: a non-string, text the shared redactor (`redaction.sanitize_output_text`,
+    `redaction.mask_url` for matrix session segments) would change, text already holding the
+    redaction marker, and text containing one of `secrets` (values the caller observed, such
+    as harvested credential headers) all count, both as written and percent-decoded. A subject
+    with such a component is dropped whole, never masked: a masked route would let two
+    different credentials share one subject and link unrelated rows."""
+    if not isinstance(text, str):
+        return True
+    known = [s for s in secrets if isinstance(s, str) and s]
+    for form in dict.fromkeys((text, unquote(text))):
+        if (
+            MASK in form
+            or sanitize_output_text(form, redact_paths=False) != form
+            or mask_url("https://subject.invalid" + form) != "https://subject.invalid" + form
+            or any(secret in form for secret in known)
+        ):
+            return True
+    return False
+
+
+def record_secrets(records: Iterable[Mapping[str, Any]]) -> tuple[str, ...] | None:
+    """Credential values the verifier's own records carry (`redaction.harvest_record_secrets`),
+    for `verifier_subject(secrets=...)`. None when the records cannot be read (a body nested
+    too deep to parse, say): the caller then gives no subject rather than an unchecked one."""
+    try:
+        return harvest_record_secrets(
+            [record for record in records if isinstance(record, Mapping)], min_length=4,
+        )
+    except (RecursionError, ValueError, TypeError):
+        return None
+
+
 def verifier_subject(
-    url: object, parameters: Iterable[str] | None, *, authenticated: bool | None,
+    url: object,
+    parameters: Iterable[str] | None,
+    *,
+    authenticated: bool | None,
+    secrets: Iterable[str] = (),
 ) -> dict[str, Any] | None:
-    """The `collection["subject"]` stamp a registered host verifier writes on its finding.
+    """The supersession subject a registered host verifier returns beside its finding.
+
+    The verifier hands it to the host as `ToolOutput.verifier_subject`, an in-process channel
+    (the executor and the agent loop carry it to `RunResult.verifier_subjects`, the engine
+    keeps it in private run state). It is never written to `Finding.collection`, the tool
+    content, an event or a report, so a run's public bytes are what they were before stamps.
 
     `url` is the (masked) URL the verifier tested; only its origin and path are kept.
     `parameters` names the inputs the verifier tested: None when the call does not identify
     them (a path segment, a whole request), an empty iterable for the whole route. Pass
     `authenticated=True` only when the verifier's requests carried a host auth context and
     False otherwise; a PASS stamped False never closes a REVIEW that may be authenticated.
-    None when the URL is not one absolute http(s) URL: the finding then has no stamp and
-    `subject_key` falls back to its target."""
+    None when the URL is not one absolute http(s) URL, or when the origin, the route or a
+    parameter name carries a credential (`carries_credential` with the caller's `secrets`):
+    the finding then has no stamp and `subject_key` falls back to its target."""
     parts = _url(url) if isinstance(url, str) else None
     if parts is None:
         return None
@@ -96,12 +142,28 @@ def verifier_subject(
         if not all(isinstance(p, str) and p for p in given):
             return None
         names = sorted(set(given))
+    origin, route = f"{parts.scheme}://{parts.netloc}", parts.path or "/"
+    secrets = tuple(secrets)
+    if any(carries_credential(part, secrets) for part in (origin, route, *(names or ()))):
+        return None
     return {
-        "origin": f"{parts.scheme}://{parts.netloc}",
-        "route": parts.path or "/",
+        "origin": origin,
+        "route": route,
         "parameters": names,
         "authenticated": authenticated if type(authenticated) is bool else None,
     }
+
+
+def reproducible_from_public_rows(records: Iterable[VulnerabilityRecord]) -> bool:
+    """Whether public rows alone recompute a run's links. Not when a row came from a registered
+    stamping verifier: its subject was host-private (never published), so a reader of public
+    rows falls back to the row's target and may link differently, though nothing is wrong."""
+    return not any(
+        row.assessment is not None
+        and row.assessment.producer_kind == "verifier"
+        and row.assessment.producer_tool in _STAMP_TOOLS
+        for row in records
+    )
 
 
 def settled_superseded_ids(links: Iterable[SupersessionLink]) -> frozenset[str]:
@@ -110,7 +172,13 @@ def settled_superseded_ids(links: Iterable[SupersessionLink]) -> frozenset[str]:
     return frozenset(link.superseded_id for link in links if link.relation == "settled")
 
 
-def subject_key(record: VulnerabilityRecord, *, host_family: str) -> SubjectKey | None:
+def subject_key(
+    record: VulnerabilityRecord, *, host_family: str, stamp: Mapping[str, Any] | None = None,
+) -> SubjectKey | None:
+    """The row's subject. `stamp` is the host-private verifier subject the engine kept for
+    this occurrence (`verifier_subject`); it is trusted only on a verifier row of a registered
+    stamping tool. `Finding.collection` is never read: a `subject` there is model or legacy
+    data. No key carries a credential (`carries_credential`): such a row has no subject."""
     finding, assessment = record.finding, record.assessment
     if assessment is None or not isinstance(finding.check, str):
         return None
@@ -123,14 +191,11 @@ def subject_key(record: VulnerabilityRecord, *, host_family: str) -> SubjectKey 
             if assessment.producer_kind == "verifier"
             else "check:" + "".join(_words(finding.check))
         )
-    collection = finding.collection
     if (
-        assessment.producer_kind == "verifier"
+        stamp is not None
+        and assessment.producer_kind == "verifier"
         and assessment.producer_tool in _STAMP_TOOLS
-        and isinstance(collection, Mapping)
-        and "subject" in collection
     ):
-        stamp = collection["subject"]
         if not isinstance(stamp, Mapping):
             return None
         origin, route = stamp.get("origin"), stamp.get("route")
@@ -151,6 +216,7 @@ def subject_key(record: VulnerabilityRecord, *, host_family: str) -> SubjectKey 
                     or not all(isinstance(p, str) and p for p in params)
                 )
             )
+            or any(carries_credential(part) for part in (origin, route, *(params or ())))
         ):
             return None
         return SubjectKey(
@@ -164,11 +230,19 @@ def subject_key(record: VulnerabilityRecord, *, host_family: str) -> SubjectKey 
     if not parts:
         return None
     names = frozenset(k for k, _ in parse_qsl(parts.query, keep_blank_values=True))
-    return SubjectKey(family, f"{parts.scheme}://{parts.netloc}", parts.path, names or None, None)
+    origin = f"{parts.scheme}://{parts.netloc}"
+    if any(carries_credential(part) for part in (origin, parts.path, *names)):
+        return None
+    return SubjectKey(family, origin, parts.path, names or None, None)
 
 
 def occurrence(
-    index: int, record: VulnerabilityRecord, *, host_family: str, retry_chain: tuple[str, ...]
+    index: int,
+    record: VulnerabilityRecord,
+    *,
+    host_family: str,
+    retry_chain: tuple[str, ...],
+    stamp: Mapping[str, Any] | None = None,
 ) -> Occurrence | None:
     assessment = record.assessment
     if assessment is None:
@@ -184,7 +258,7 @@ def occurrence(
         assessment.producer_kind,
         assessment.proposed_verdict,
         record.revalidation_status in ("refuted", "inconclusive"),
-        subject_key(record, host_family=host_family),
+        subject_key(record, host_family=host_family, stamp=stamp),
         (urlunsplit(parts), record.finding.check.strip().lower())
         if parts and isinstance(record.finding.check, str) else None,
         retry_chain,
@@ -279,8 +353,13 @@ def build_links(occurrences: Sequence[Occurrence]) -> tuple[SupersessionLink, ..
 def links_for_records(
     records: Sequence[VulnerabilityRecord],
     tasks: Mapping[str, IntentTask],
+    subjects: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[SupersessionLink, ...]:
-    """Read reviewed occurrences in recording order, using the supplied host task identities."""
+    """Read reviewed occurrences in recording order, using the supplied host task identities.
+
+    `subjects` maps a vulnerability ID to the host-private verifier subject the engine kept
+    for it. A reader of public rows (restore) has none and passes nothing."""
+    subjects = subjects or {}
     occurrences = []
     for index, row in enumerate(records):
         task = tasks.get(row.intent_id)
@@ -297,7 +376,10 @@ def links_for_records(
             while isinstance(parent, str) and parent in tasks and parent not in chain:
                 chain.append(parent)
                 parent = tasks[parent].retry_of
-        item = occurrence(index, row, host_family=family, retry_chain=tuple(chain))
+        item = occurrence(
+            index, row, host_family=family, retry_chain=tuple(chain),
+            stamp=subjects.get(row.vulnerability_id),
+        )
         if item is not None:
             occurrences.append(item)
     return build_links(occurrences)
