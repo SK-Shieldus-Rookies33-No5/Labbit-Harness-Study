@@ -18,6 +18,7 @@
 | **BUG-06** | 보안 / **Medium** | 4자 이하 짧은 작업 비밀번호가 `run.sqlite3` `public_reports` 및 발행 JSON/Markdown 보고서의 `planner_terminal`에 그대로 에코될 수 있음 (BUG-01 작업 중 Astra 6.2·Opus 5.5 교차 발견) | `src/base_harness/reports/` · `public_reports` | Open — 발행 보고서·`public_reports` 저장 경계에도 run credential redactor 적용 |
 | **BUG-07** | 플래너·예산 / **Medium** | `sqli_proof` 등 전문 검증 워커에 플래너가 8회 같은 작은 툴콜 예산을 배정하면 `prior_intent_refs` 조회만으로 예산이 소진돼 기준선 GET·`sqlmap`을 못 쏘고 `WORKER_BUDGET_EXHAUSTED_BEFORE_BASELINE` `REVIEW`로 종료됨 (`r9_sqli_consult_appno_v2` 실측) | `budgets.min_intent_tool_calls` · 플래너 가이던스 | Open — 전문 검증 프로필(`sqli_proof`, `bola_idor`, `xss_proof` 등) 최소 툴콜 하한을 16~20 이상으로 상향 |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
+| **ENH-01** | 아키텍처·재시도 / **Medium** | 종결성 `REVIEW`(WAF·도구 부재)와 조건 변경 시 해결 가능한 재시도 건(예산 소진·프로필 오배정·세션 만료)이 모두 동일 `REVIEW`로 섞여 플래너가 재시도를 놓칠 수 있음 | `report_review` · `lineage_unresolved` | Open — 워커에 명시적 `retry_requested` + `retry_reason`/`retry_hint` 플래그 추가, 엔진이 `lineage_unresolved.retry_requests`에 노출(동일 대상당 최대 1회 하드 상한) |
 
 ---
 
