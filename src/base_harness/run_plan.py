@@ -968,8 +968,10 @@ def _validate_experiment(
             raise r.fail(f"{prefix}.methods", "only unique GET and POST are supported")
         private_sqlmap = PrivateSqlmapConfig(
             executable=executable,
+            # Per-job cap with no global ceiling, as for max_calls: the job's value is the scan
+            # tool's schema maximum and gateway request budget for every call in this run.
             max_requests=r.integer(raw_scan.get("max_requests", 40),
-                                   f"{prefix}.max_requests", 1, 200),
+                                   f"{prefix}.max_requests", 1, None),
             timeout_s=r.number(raw_scan.get("timeout_s", 540),
                                f"{prefix}.timeout_s", 0, 600),
             approval_url=approval_url,

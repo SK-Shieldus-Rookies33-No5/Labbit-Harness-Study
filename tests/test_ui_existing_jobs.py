@@ -1838,6 +1838,80 @@ def test_provider_and_full_experiment_crud_roundtrip(tmp_path: Path, monkeypatch
         svc.close()
 
 
+def test_job_sqlmap_request_cap_is_per_job_on_create_read_and_update(tmp_path: Path) -> None:
+    # BUG-10: each UI job keeps its own sqlmap max_requests with no global ceiling (was 200);
+    # a non-positive or non-integer value is refused and leaves the stored job untouched.
+    exp_dir = tmp_path / "experiments"
+    sqlmap = tmp_path / ".local-tools" / "sqlmap" / "sqlmap.py"
+    sqlmap.parent.mkdir(parents=True)
+    sqlmap.write_text("# stub\n", encoding="utf-8")
+    scan = {"approval_url": "http://127.0.0.1:18080/*", "methods": ["GET", "POST"]}
+    target = {"base_url": "http://127.0.0.1:18080/", "allowed_hosts": ["127.0.0.1:18080"]}
+    base = {"objective": "Inspect {base_url}.", "target": target}
+    svc = UiJobService(
+        experiments_dir=exp_dir, providers_dir=tmp_path / "providers",
+        out_dir=tmp_path / "runs", model_factory=lambda _cfg: _ScriptedModel(),
+    )
+
+    def stored(job_id: str) -> dict[str, Any]:
+        return json.loads((exp_dir / f"{job_id}.json").read_text(encoding="utf-8"))
+
+    def cap(job_id: str) -> int:
+        return stored(job_id)["private_tools"]["sqlmap_sqli_scan"].get("max_requests", 40)
+
+    try:
+        with UiJobServer(svc, port=0) as srv:
+            for job_id, declared in (("small", 40), ("full", 600), ("default", None)):
+                body = {
+                    "job_id": job_id, "objective": "Inspect {base_url}.", "target": target,
+                    "private_tools": {"sqlmap_sqli_scan": {**scan, "max_requests": declared}},
+                }
+                status, created = _http_json(f"{srv.url}/jobs", method="POST", body=body)
+                assert status == 201, created
+                expected = 40 if declared is None else declared
+                assert created["private_tools"]["sqlmap_sqli_scan"]["max_requests"] == expected
+                status, read = _http_json(f"{srv.url}/jobs/{job_id}")
+                assert status == 200
+                assert read["private_tools"]["sqlmap_sqli_scan"]["max_requests"] == expected
+                assert load_experiment(exp_dir / f"{job_id}.json").private_sqlmap.max_requests \
+                    == expected
+            assert "max_requests" not in stored("default")["private_tools"]["sqlmap_sqli_scan"]
+
+            for value in (2000, 5000):
+                status, updated = _http_json(
+                    f"{srv.url}/jobs/full", method="PUT",
+                    body={**base,
+                          "private_tools": {"sqlmap_sqli_scan": {**scan, "max_requests": value}}},
+                )
+                assert status == 200, updated
+                assert updated["private_tools"]["sqlmap_sqli_scan"]["max_requests"] == value
+                assert cap("full") == value
+            # Another job's cap is not touched by this job's update.
+            assert (cap("small"), cap("default")) == (40, 40)
+
+            before = (exp_dir / "full.json").read_bytes()
+            for invalid in (0, -5, True, 600.5, "600"):
+                status, refused = _http_json(
+                    f"{srv.url}/jobs/full", method="PUT",
+                    body={**base,
+                          "private_tools": {"sqlmap_sqli_scan": {**scan, "max_requests": invalid}}},
+                )
+                assert (status, refused["error"]["code"]) == (400, "invalid_job_config"), invalid
+                assert "sqlmap_sqli_scan.max_requests" in refused["error"]["message"]
+                assert (exp_dir / "full.json").read_bytes() == before
+
+            # An edit that omits private_tools keeps the stored per-job cap.
+            status, kept = _http_json(
+                f"{srv.url}/jobs/full", method="PUT",
+                body={**base, "objective": "Audit {base_url}."},
+            )
+            assert status == 200, kept
+            assert kept["private_tools"]["sqlmap_sqli_scan"]["max_requests"] == 5000
+            assert cap("full") == 5000
+    finally:
+        svc.close()
+
+
 def test_job_auto_criteria_crud_and_start_roundtrip(tmp_path: Path) -> None:
     exp_dir = tmp_path / "experiments"
     prov_dir = tmp_path / "providers"

@@ -206,8 +206,10 @@ def sqlmap_scan_tool(
 ) -> ToolSpec:
     """승인된 단일 요청을 오류·불리언·UNION 기반으로 검사하는 ToolSpec을 만든다."""
 
-    if max_request_cap < 1:
-        raise ValueError("max_request_cap must be positive")
+    # The job's own cap (`private_tools.sqlmap_sqli_scan.max_requests`): no global ceiling, so
+    # each job sizes its budget. It is the schema `maximum` and the gateway's request budget.
+    if type(max_request_cap) is not int or max_request_cap < 1:
+        raise ValueError("max_request_cap must be a positive integer")
 
     def resolve(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         resolved = _resolve_request(store, arguments, context)

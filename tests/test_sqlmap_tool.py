@@ -342,6 +342,48 @@ def test_request_budget_terminates_scanner_and_records_review(tmp_path):
     )
 
 
+@pytest.mark.parametrize("cap", [1, 40, 200, 600, 2000, 5000])
+def test_job_request_cap_is_the_schema_maximum_without_global_ceiling(tmp_path, cap):
+    tool = sqlmap_scan_tool(
+        TransactionStore(), executable=tmp_path / "sqlmap.py",
+        artifact_root=tmp_path / "artifacts", max_request_cap=cap,
+    )
+    assert tool.parameters["properties"]["max_requests"] == {
+        "type": "integer", "minimum": 1, "maximum": cap,
+    }
+
+
+@pytest.mark.parametrize("cap", [0, -1, True, 600.0, "600", None])
+def test_non_positive_or_non_integer_request_cap_is_refused(tmp_path, cap):
+    with pytest.raises(ValueError, match="max_request_cap must be a positive integer"):
+        sqlmap_scan_tool(
+            TransactionStore(), executable=tmp_path / "sqlmap.py",
+            artifact_root=tmp_path / "artifacts", max_request_cap=cap,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cap", "asked", "allowed"),
+    # Over the job cap (a call that bypassed the schema) is clamped to the cap; under it, the
+    # call's own value is the budget. Both are recorded in the summary and the manifest.
+    [(3, 50, 3), (5, 2, 2)],
+)
+def test_runtime_clamps_and_records_the_job_request_cap(tmp_path, cap, asked, allowed):
+    tool = sqlmap_scan_tool(
+        TransactionStore(),
+        executable=fake_scanner(tmp_path, budget_loop=True),
+        artifact_root=tmp_path / "artifacts",
+        max_request_cap=cap,
+    )
+    output = tool.handler(dict(ARGS, max_requests=asked), ToolContext("run", "clamp", timeout_s=3))
+    assert output.findings[0].reason_code == "SCAN_REQUEST_BUDGET_EXCEEDED"
+    summary = json.loads(output.content)
+    assert (summary["max_requests_allowed"], summary["max_requests_cap"]) == (allowed, cap)
+    manifest = json.loads((tmp_path / "artifacts/run/clamp/manifest.json").read_text())
+    assert (manifest["request_limit"], manifest["request_count"]) == (allowed, allowed)
+    assert manifest["budget_exceeded"] is True
+
+
 def test_header_injection_and_multi_parameter_scope_are_rejected(tmp_path):
     tool = sqlmap_scan_tool(
         TransactionStore(),
