@@ -424,6 +424,7 @@ def _budget(summary: dict, manifest: dict) -> tuple:
     return (
         summary["max_requests_allowed"], summary["max_requests_cap"], summary["request_count"],
         manifest["request_limit"], manifest["max_requests_cap"], manifest["request_count"],
+        manifest["max_requests_allowed"],
     )
 
 
@@ -437,7 +438,7 @@ def test_every_outcome_records_its_request_budget(tmp_path):
     assert output.findings[0].verdict is Verdict.FAIL
     summary = json.loads(output.content)
     manifest = json.loads((tmp_path / "artifacts/run/fail/manifest.json").read_text())
-    assert _budget(summary, manifest) == (20, 50, 3, 20, 50, 3)
+    assert _budget(summary, manifest) == (20, 50, 3, 20, 50, 3, 20)
     assert summary["requests"] == 3
     assert "missing_evidence" not in summary
 
@@ -451,7 +452,7 @@ def test_every_outcome_records_its_request_budget(tmp_path):
     assert output.findings[0].verdict is Verdict.REVIEW
     summary = json.loads(output.content)
     manifest = json.loads((tmp_path / "artifacts/run/review/manifest.json").read_text())
-    assert _budget(summary, manifest) == (4, 4, 4, 4, 4, 4)
+    assert _budget(summary, manifest) == (4, 4, 4, 4, 4, 4, 4)
 
     # PASS: a clean negative against a loopback target.
     upstream = _Upstream(lambda value: (200, b'{"items":[1]}'))
@@ -472,7 +473,7 @@ def test_every_outcome_records_its_request_budget(tmp_path):
     summary = json.loads(output.content)
     manifest = json.loads((tmp_path / "artifacts/run/pass/manifest.json").read_text())
     requests = len(PAYLOADS) + 1
-    assert _budget(summary, manifest) == (10, 30, requests, 10, 30, requests)
+    assert _budget(summary, manifest) == (10, 30, requests, 10, 30, requests, 10)
 
 
 def test_header_injection_and_multi_parameter_scope_are_rejected(tmp_path):

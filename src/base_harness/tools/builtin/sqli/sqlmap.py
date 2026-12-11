@@ -910,6 +910,7 @@ def _run_scan(
         "call_id": context.call_id,
         "technique": arguments["technique"],
         "request_limit": request_limit,
+        "max_requests_allowed": request_limit,
         "request_count": request_count,
         "return_code": return_code,
         "timed_out": timed_out,
