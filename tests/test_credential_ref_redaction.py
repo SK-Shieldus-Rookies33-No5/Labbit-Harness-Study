@@ -580,3 +580,39 @@ def test_numeric_pin_never_corrupts_normalized_response_json(tmp_path: Path) -> 
     assert normalized["message"]["content"] == "done"
     # One span per echo in the reasoning; the three numbers contribute none.
     assert len(json.loads(positions)) == 3
+
+
+def test_credential_sage_never_renames_normalized_response_keys(tmp_path: Path) -> None:
+    # "sage" occurs inside the keys "message" and "usage"; keys are the reader's schema and
+    # stay intact, while the credential inside string values is redacted.
+    from base_harness.model.exchanges import LogicalCall
+
+    secret = "sage"
+    config = HarnessConfig(
+        model=ModelConfig(),
+        policy=PolicyConfig(allowed_hosts=("bank.test",)),
+        credentials={"pin1": secret},
+        credential_origins={"pin1": "https://bank.test"},
+        enable_labbit_e2e_login=True,
+        capture_model_exchanges=True,
+    )
+    harness = Harness(config, model=ScriptedClient([]))
+    exchange_dir = tmp_path / "exchanges"
+    capture = ExchangeCapture(exchange_dir)
+    harness._bind_literal_capture(capture)
+    call = LogicalCall(capture, "worker", "call-1")
+    call.request(b'{"messages": []}')
+    call.response("received", 200, None, b'{"choices": []}')
+    call.normalized(ModelResponse(
+        Message("assistant", f"the code is {secret}"), FinishReason.STOP,
+        usage={"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7},
+        reasoning=f"echoed {secret}",
+    ))
+    with sqlite3.connect(exchange_dir / "private" / "model_exchanges.sqlite3") as db:
+        (stored,) = db.execute("SELECT normalized_response FROM attempts").fetchone()
+    normalized = json.loads(stored)
+    assert "message" in normalized and "usage" in normalized
+    assert normalized["usage"] == {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    assert normalized["message"]["content"] == "the code is [redacted]"
+    assert normalized["reasoning"] == "echoed [redacted]"
+    assert b'"message"' in stored and b'"usage"' in stored

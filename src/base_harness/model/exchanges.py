@@ -462,6 +462,9 @@ def _redact_json_strings(document: bytes, keys: tuple[str, ...]) -> tuple[bytes,
     escaped body is redacted as `_redact` would (raw, escaped, percent and base64 forms); if
     that would split an escape sequence, the whole string body is redacted instead, so the
     result always parses. Positions refer to the original document, as in `_redact`.
+
+    Object keys are left as they are: they are the reader's schema (`message`, `usage`),
+    and a credential such as "sage" must not rename them. Only string values are redacted.
     """
     if not keys:
         return document, "[]"
@@ -469,6 +472,8 @@ def _redact_json_strings(document: bytes, keys: tuple[str, ...]) -> tuple[bytes,
     positions: list[dict[str, int]] = []
     cursor = 0
     for match in _JSON_STRING_TOKEN.finditer(document):
+        if document[match.end():].lstrip()[:1] == b":":
+            continue  # an object key
         start, end = match.start() + 1, match.end() - 1
         inner = document[start:end]
         safe, spans = _redact(inner, keys)
