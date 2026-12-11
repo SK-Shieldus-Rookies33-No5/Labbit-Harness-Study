@@ -23,7 +23,12 @@ from base_harness.redaction import (
     public_record_digest,
     public_transaction,
 )
-from base_harness.supersession import REJECTED_SUBJECT, record_secrets, verifier_subject
+from base_harness.supersession import (
+    REJECTED_SUBJECT,
+    carries_credential,
+    record_secrets,
+    verifier_subject,
+)
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.transactions import REFERENCE_KEY, Record, TransactionStore
 from base_harness.types import (
@@ -70,13 +75,18 @@ def _xss_subject(
     Credential values observed in the probe record (any length) reject the subject
     (`verifier_subject`), and so does a probe record that cannot be read for credentials. A
     rejection is explicit (`REJECTED_SUBJECT`, not None): the finding's target is the same
-    redacted probe route, so falling back to it would rebuild the refused subject."""
+    redacted probe route, so falling back to it would rebuild the refused subject.
+
+    The raw probe URL, query and fragment included, is checked before `_redacted` discards
+    them: a credential the probe carried in its query (a recognized credential value, or one
+    of the record's own credentials echoed under any name) rejects the subject too."""
     parameter = arguments.get("parameter")
     secrets = record_secrets([probe])
-    if secrets is None:
+    raw_url = probe["request"]["url"]
+    if secrets is None or carries_credential(raw_url, secrets):
         return REJECTED_SUBJECT
     return verifier_subject(
-        _redacted(probe["request"]["url"]),
+        _redacted(raw_url),
         [parameter] if isinstance(parameter, str) else None,
         authenticated=bool(probe["request"].get("auth_context_id")),
         secrets=secrets,

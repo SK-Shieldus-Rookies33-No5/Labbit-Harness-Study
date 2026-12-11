@@ -78,16 +78,22 @@ class _RunSecretIndex:
     def add_values(self, secrets: Iterable[str]) -> None:
         """Index every new fingerprint that fits; record one capacity gap if any did not.
 
+        Each anchor is indexed as written and case-folded, so a caller that also probes the
+        case-folded text (`bola.case._run_secret_probes`) catches a lower-cased, upper-cased
+        or host-normalized form of a mixed-case secret. Folding only adds matches (the safe
+        direction); it can double a secret's fingerprints toward the capacity bound.
+
         Encoding errors propagate before anything is inserted so the caller can code the gap.
         """
         new: dict[tuple[int, bytes], None] = {}
         for secret in secrets:
             anchor = secret_anchor(secret)
-            fingerprint = (
-                len(anchor), hmac.digest(self.key, anchor.encode("utf-8"), "sha256")
-            )
-            if fingerprint not in self.fingerprints:
-                new[fingerprint] = None
+            for form in dict.fromkeys((anchor, anchor.casefold())):
+                fingerprint = (
+                    len(form), hmac.digest(self.key, form.encode("utf-8"), "sha256")
+                )
+                if fingerprint not in self.fingerprints:
+                    new[fingerprint] = None
         room = max(_MAX_INDEXED_SECRETS - len(self.fingerprints), 0)
         for fingerprint in list(new)[:room]:
             self.fingerprints.add(fingerprint)

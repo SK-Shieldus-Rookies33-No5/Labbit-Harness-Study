@@ -378,3 +378,21 @@ def test_record_secrets_keep_short_observed_values():
     ]}, "response": {"headers": [{"name": "Set-Cookie", "value": "t=ab; HttpOnly"}]}}
     secrets = record_secrets([record])
     assert {"k9", "dark", "Q", "ab", "z1"} <= set(secrets)
+
+
+@pytest.mark.parametrize("header", [
+    {"name": "Cookie", "value": 'theme=dark; session="quoted-cookie-value-42"'},
+    {"name": "Set-Cookie", "value": 'session="quoted-cookie-value-42"; HttpOnly'},
+])
+def test_a_quoted_cookie_value_is_harvested_without_its_quotes(header):
+    # Astra 6.2 on e1f57c8: the quoted value kept its quotes, so the bare value in a route
+    # or a host went unmatched.
+    section = "response" if header["name"] == "Set-Cookie" else "request"
+    record = {section: {"headers": [header]}}
+    secrets = record_secrets([record])
+    assert "quoted-cookie-value-42" in secrets
+    for url in ("https://bank.test/u/quoted-cookie-value-42/a",
+                "https://QUOTED-COOKIE-VALUE-42.bank.test/a"):
+        assert verifier_subject(url, (), authenticated=True, secrets=secrets) == REJECTED_SUBJECT
+    assert verifier_subject("https://bank.test/u/11/a", (), authenticated=True,
+                            secrets=secrets)["route"] == "/u/11/a"

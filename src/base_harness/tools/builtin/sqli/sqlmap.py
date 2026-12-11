@@ -377,7 +377,11 @@ def sqlmap_scan_tool(
             json.dumps(summary, ensure_ascii=False),
             findings=(finding,),
             verifier_artifact_sha256=result.manifest_sha256,
-            verifier_subject=_subject(arguments, records, secrets),
+            # The imported records are sanitized: the credentials harvested from the raw HAR or
+            # gateway log before sanitizing are what still names them.
+            verifier_subject=_subject(
+                arguments, records, secrets + list(result.raw_secrets or ()),
+            ),
         )
 
     return ToolSpec(

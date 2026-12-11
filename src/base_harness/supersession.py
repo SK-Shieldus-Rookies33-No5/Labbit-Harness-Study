@@ -148,6 +148,13 @@ def _record_values(record: Mapping[str, Any]) -> list[str]:
         if isinstance(value, str) and value and value != MASK:
             found.append(value)
 
+    def add_cookie(value: str) -> None:
+        # A quoted cookie value (`sid="abc"`, RFC 6265 cookie-value) is sent and echoed bare
+        # too: harvest it as written and without its double quotes.
+        add(value)
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            add(value[1:-1].strip())
+
     for section_name in ("request", "response"):
         section = record.get(section_name)
         if not isinstance(section, Mapping):
@@ -161,10 +168,10 @@ def _record_values(record: Mapping[str, Any]) -> list[str]:
                 continue
             if name == "cookie":
                 for pair in value.split(";"):
-                    add(pair.strip().partition("=")[2].strip())
+                    add_cookie(pair.strip().partition("=")[2].strip())
                 add(value)
             elif name == "set-cookie":
-                add(value.split(";", 1)[0].partition("=")[2].strip())
+                add_cookie(value.split(";", 1)[0].partition("=")[2].strip())
             elif name in _SECRET_HEADERS or is_sensitive_name(name):
                 if value.lower().startswith(("bearer ", "basic ")):
                     add(value.partition(" ")[2].strip())

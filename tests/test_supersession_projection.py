@@ -237,6 +237,77 @@ def test_xss_subject_and_output_leave_a_scope_mismatch_unstamped():
     assert _verdict_output(mismatch, probe, {"parameter": "q"}).verifier_subject is None
 
 
+# --------------------------------------------------------------------------- Astra 6.2 integrated
+# review on e1f57c8: four credential-filter gaps. Each refusal has a credential-free twin.
+
+MIXED_RUN_SECRET = "MiXeD-Case-Run-Secret-42"
+
+
+def test_bola_read_subject_catches_a_case_folded_form_of_a_mixed_case_run_secret():
+    store = TransactionStore()
+    store.register_run_secrets("run", MIXED_RUN_SECRET)
+    for written in (MIXED_RUN_SECRET, MIXED_RUN_SECRET.lower(), MIXED_RUN_SECRET.upper()):
+        cross = _cross(f"https://bank.example/api/accounts/{written}")
+        assert _read_subject([{}, {}, cross], store, "run") == REJECTED_SUBJECT, written
+    twin = _read_subject([{}, {}, _cross("https://bank.example/api/accounts/11")], store, "run")
+    assert twin["route"] == "/api/accounts/11"
+
+
+@pytest.mark.parametrize("query", [
+    # A value the probe record carries as a cookie, echoed under a non-credential name.
+    "q=probe&next=opaque-cookie-0123456",
+    # A credential query value the shared redactor recognizes.
+    "q=probe&access_token=sk-live-0123456789abcdef",
+])
+def test_xss_subject_checks_the_raw_query_before_it_is_discarded(query):
+    cookie = [{"name": "Cookie", "value": "sid=opaque-cookie-0123456"}]
+    probe = {"request": {"url": f"https://site.test/page?{query}", "headers": cookie}}
+    assert _xss_subject(probe, {"parameter": "q"}) == REJECTED_SUBJECT
+    twin = {"request": {"url": "https://site.test/page?q=probe&next=1", "headers": cookie}}
+    assert _xss_subject(twin, {"parameter": "q"}) == {
+        "origin": "https://site.test", "route": "/page", "parameters": ["q"],
+        "authenticated": False,
+    }
+
+
+RAW_RESPONSE_SECRET = "raw-response-session-0123456789"
+
+
+@pytest.mark.parametrize(("raw_secrets", "rejected"), [
+    ((RAW_RESPONSE_SECRET,), True),
+    (("unrelated-raw-value-987654",), False),
+])
+def test_sqlmap_subject_checks_the_raw_credentials_harvested_before_sanitizing(
+    tmp_path, monkeypatch, raw_secrets, rejected,
+):
+    import base_harness.tools.builtin.sqli.sqlmap as module
+
+    def scan(_arguments, _context, **_kwargs):
+        # Sanitized traffic (no HAR left to read) cannot show the value; only the raw harvest
+        # taken before sanitizing still knows it.
+        return _ScanResult(
+            report={"success": True, "meta": {"sqlmap_version": "fake/1"},
+                    "error": ["all tested parameters do not appear to be injectable"]},
+            console="clean negative", har=None, request_count=3, return_code=0,
+            timed_out=False, budget_exceeded=False, scope_violation="",
+            transport_mismatch=False, techniques=[], version="fake/1", directory=tmp_path,
+            raw_secrets=raw_secrets,
+        )
+
+    monkeypatch.setattr(module, "_run_scan", scan)
+    arguments = {**SQLMAP_ARGS, "url": f"http://127.0.0.1:9/u/{RAW_RESPONSE_SECRET}/login",
+                 "headers": {}}
+    output = module.sqlmap_scan_tool(
+        TransactionStore(), executable=tmp_path / "sqlmap.py",
+        artifact_root=tmp_path / "artifacts",
+    ).handler(arguments, ToolContext("run", "scan"))
+    # The verdict (a REVIEW here: no imported traffic) is beside the point; the subject is not.
+    assert len(output.findings) == 1
+    if rejected:
+        assert output.verifier_subject == REJECTED_SUBJECT
+    else:
+        assert output.verifier_subject["route"] == f"/u/{RAW_RESPONSE_SECRET}/login"
+
 # --------------------------------------------------------------------------- planner projection
 
 

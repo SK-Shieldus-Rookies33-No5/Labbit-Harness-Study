@@ -444,9 +444,11 @@ def _read_subject(
 
 def _run_secret_probes(raw: Any) -> tuple[str, ...]:
     """The texts of a raw cross-account URL to look up in the run-secret index: host, path,
-    query and fragment, each as recorded, percent-decoded and case-folded (the index holds
-    exact-case fingerprints; folding catches a lower-case secret written in upper case, as a
-    host may be). Each part stays within the index's 512-character bound on its own."""
+    query and fragment, each as recorded, percent-decoded and case-folded. The index holds each
+    secret as written and case-folded (`secret_index._RunSecretIndex.add_values`), so the
+    folded probe catches a secret written in any case, as a host may be, including the
+    lower-cased form of a mixed-case secret. Each part stays within the index's 512-character
+    bound on its own."""
     probes: dict[str, None] = {}
     for part in (raw.netloc, raw.path, raw.query, raw.fragment):
         for form in (part, unquote(part)):
