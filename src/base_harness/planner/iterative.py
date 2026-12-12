@@ -127,6 +127,7 @@ from base_harness.types import FILE_DOWNLOAD_METADATA_KEY as _FILE_DOWNLOAD_META
 from base_harness.types import FILE_DOWNLOAD_METADATA_VALUE as _FILE_DOWNLOAD_METADATA_VALUE
 from base_harness.worker_profiles import (
     HOST_VERIFIER_TOOLS,
+    PASSIVE_HTTP_VERIFY_TOOL,
     PENTEST_ORACLE_TOOL,
     CapabilitySnapshot,
     effective_tools,
@@ -514,6 +515,20 @@ def configured_credential_ids(
                 if isinstance(value, str) and value and value not in seen:
                     seen.append(value)
     return tuple(seen)
+
+
+def enabled_passive_checks(catalog: ToolCatalog, capability: CapabilitySnapshot) -> tuple[str, ...]:
+    """Read the check enum only when a run profile can use the passive verifier."""
+    tool = catalog.get(PASSIVE_HTTP_VERIFY_TOOL)
+    if tool is None or not any(
+        tool.name in names for names in profile_tool_names(capability, catalog).values()
+    ):
+        return ()
+    check = tool.parameters.get("properties", {}).get("check")
+    values = check.get("enum") if isinstance(check, Mapping) else None
+    if not isinstance(values, list):
+        return ()
+    return tuple(value for value in values if isinstance(value, str) and value)
 
 
 XSS_CHAINS = (
@@ -1339,6 +1354,7 @@ def build_decision_messages(
     )
     capability = snapshot or load_snapshot()
     credential_ids = configured_credential_ids(catalog, capability)
+    passive_checks = enabled_passive_checks(catalog, capability)
     # A declared coverage ledger the run cannot close is rejected at the run boundary; a direct
     # caller that skips it gets an error here rather than an obligation no worker can meet.
     missing_coverage = undispatchable_coverage(spec, capability.profiles)
@@ -1597,6 +1613,7 @@ def build_decision_messages(
         **(
             {"configured_credential_ids": list(credential_ids)} if credential_ids else {}
         ),
+        **({"enabled_passive_checks": list(passive_checks)} if passive_checks else {}),
         # Keep the largest append-only history (`prior_summaries`) immediately
         # after the run-invariant fields and before per-round volatile fields
         # (`round_index`, `remaining_budgets`, `prior_decisions`) so consecutive

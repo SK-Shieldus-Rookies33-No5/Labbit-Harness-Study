@@ -16,14 +16,17 @@ Contracts protected here (docs/engineering/coverage-unlock-rfc.md Rev 2):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any
 
 import pytest
 
 from base_harness.app import Harness, _profile_instructions, write_policy_account_ids
-from base_harness.config import CredentialReference, HarnessConfig, PolicyConfig
+from base_harness.config import CredentialReference, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.model import ScriptedClient
+from base_harness.planner.iterative import build_decision_messages
 from base_harness.supersession import (
     REJECTED_SUBJECT,
     SupersessionLink,
@@ -31,11 +34,14 @@ from base_harness.supersession import (
     reproducible_from_public_rows,
     verifier_subject,
 )
+from base_harness.tools import ToolRegistry
 from base_harness.tools.adapters.skill import SkillDefinition
 from base_harness.types import (
+    ExplorationState,
     Finding,
     FindingAssessment,
     ObjectiveSpec,
+    ToolSpec,
     Verdict,
     VulnerabilityRecord,
     VulnerabilityStatus,
@@ -273,3 +279,26 @@ def test_no_other_profile_lists_a_coverage_verifier():
         AUTH_TOKEN_TAMPER_TOOL: [AUTH_TAMPER_PROFILE_ID],
     }
 
+
+
+def test_passive_manifest_preserves_default_bytes_and_reports_schema_order():
+    registry = ToolRegistry()
+
+    def payload():
+        return build_decision_messages(
+            ObjectiveSpec("check"), ExplorationState("run"), registry, LoopLimits(),
+            1, (1, 2, 3, 4),
+        )[1].content
+
+    # Captured from the same inputs on c6bc5fd, before the manifest was added.
+    assert hashlib.sha256(payload().encode()).hexdigest() == (
+        "fbf7b6b36f2f181adcecf76ee4fad7c02a71a76d0354a37b46444f50b277e62a"
+    )
+    assert "enabled_passive_checks" not in json.loads(payload())
+    checks = ["missing_hsts", "missing_csp"]
+    registry.register_all([ToolSpec(
+        PASSIVE_HTTP_VERIFY_TOOL, "Passive verifier",
+        {"type": "object", "properties": {"check": {"type": "string", "enum": checks}}},
+        lambda args, ctx: "ok",
+    )])
+    assert json.loads(payload())["enabled_passive_checks"] == checks
