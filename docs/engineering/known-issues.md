@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (`b5a0b4e` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, Iter44 라이브 런 종료 후 동기화 예정)
+- **기준 브랜치**: `main` (`89d751f` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, 동기화 대기)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -11,8 +11,7 @@
 | ID | 영역 / 심각도 | 증상 및 원인 | 위치 / 근거 | 상태 / 후속 조치 |
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **BUG-21** | 오라클·로컬모델 / **High (Iter44)** | `pentest_oracle`이 Opus 3콜(0% 에러) 대비 Qwen 65콜(에러 40.0%, 35.6s) 소모 — 입력/기준선 프로토콜이 로컬 모델에 과도한 부담 | `src/base_harness/tools/builtin/oracle/` | Reviewing (`193cd21`, `89d751f`, `ctx_2e57f0dd0cf4`) — 로컬 모델 친화적 입력 계약·자동 기준선 연동 |
-| **ENH-04** | 컨텍스트·대용량 / **High (Iter43)** | `api_inventory` 첫 호출 20,000자 절단, `http_extract` 22.1%(Opus)/13.0%(Qwen) 재조회 루프, `intent_lineage` 고정 상한(`2,242B`/`11,247B`/`150건`)으로 `truncated` 반복 | `intent_lineage` · `http_extract` · `api_inventory` | Designing (Iter43 — Mythos 5.2 RFC rev6 마감 중) |
+| **ENH-04** | 컨텍스트·대용량 / **High (Iter43)** | `api_inventory` 첫 호출 20,000자 절단, `http_extract` 22.1%(Opus)/13.0%(Qwen) 재조회 루프, `intent_lineage` 고정 상한(`2,242B`/`11,247B`/`150건`)으로 `truncated` 반복 | `intent_lineage` · `http_extract` · `api_inventory` | In Progress (`Iter43 Slice 0` `fb8ff2d` 리뷰 중; `iter43-rfc.md` DESIGN PASS) |
 | **ENH-05** | 프로토콜·파이프라인 / **Medium (Iter44)** | `file_download`(4단계), `xss`(4~5단계), `blind_sqli`(2단계, Qwen `blind_sqli_verify` 3/3 100%·`sqli_review_captures` 4/6 66.7% 실패) 등 도메인별 직렬 체인이 다수 턴을 소모 | `src/base_harness/tools/builtin/{file_download,xss,sqli}/` | Open (Iter44 편입) — 도메인별 복합 검증 파사드(계획+검증 결합) |
 | **ENH-06** | 영속성·복구 / **High (Iter43-B)** | `RunState`와 `RunManager`/`_ManagedRun`이 인메모리에만 유지돼 서버 재기동·중단 시 마지막 완료 라운드부터 복구·재개 불가 (`run.sqlite3` WAL에 `public_events`/`traffic_entries`는 이미 영구 저장됨) | `run_db.py` · `engine/run_state.py` · `engine/runtime.py` · `engine/manager.py` · `ui_jobs.py` | Designing (Iter43-B — Mythos 5.2 RFC rev3 정합 작성 중) |
 | **ENH-08** | 커버리지·쓰기 / **High (Coverage Unlock)** | `73611f85` 전체 2,199건 트래픽 중 `GET: 2,198`, `OPTIONS: 1`, **`POST/PUT/PATCH/DELETE: 0건`** — 저장형 XSS·CSRF·업로드·비즈니스 로직·POST SQLi/BOLA 미도달 | `experiments/*.json` · `policy` · `permission` | Open (Coverage Unlock) — 테스트 계정·비파괴 엔드포인트 범위 `POST/PUT/PATCH/DELETE` 안전 허용 정책 |
@@ -37,6 +36,7 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **BUG-21 (`pentest_oracle` 로컬모델 40% 에러 수정)** | `27b5430f` Qwen 65콜 중 26건 실패(40.0%)의 20건이 `source_worker_run_id`에 플래너 인텐트 라벨을 전달해 기준선 조회 실패→최대 9회 루프 발생, 기존 `re` 임포트가 `test_oracle_catalog` 순수 모듈 가드 깨뜨림 | `oracle/{baseline,adapter}.py`에서 동일 런·스코프·마스킹·모호성·인증 바인딩 유지 하에 정확 일치 인텐트 라벨 허용 + `BASELINE_NOT_FOUND`/`TARGET_PARAM_NOT_FOUND`/`AUTH_CONTEXT_UNAVAILABLE` 복구 안내 추가 + `re` 제거 순수 파서 치환(69.9만 건 차분 퍼징 0불일치) — **833/833 통과, Ruff clean, 독립 Opus 5.5 PASS (0 P0/P1)** | `193cd21`, `89d751f` |
 | **BUG-11 (`file_download_proof` 다중 파일 시그니처 보강)** | `FAIL` 확증이 운영자 마커 2개 이상(`root:x:0:0:` + `daemon:x:`) 동시 매치를 요구해 distroless `/etc/passwd`나 단일 마커·타 대상 파일에서 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 | `file_download/{signatures,observed}.py`에 호스트 소유 고정 앵커 시그니처 카탈로그(`passwd`, `group`, `hosts`, `/proc/version`, `win.ini`, `WEB-INF/web.xml`, `package.json`)를 기존 모든 게이트(플랜·복원·절단·상태·인증) 하에 추가 — **171/171 통과, Ruff clean, 독립 Opus 5.5 PASS (0 BLOCK)** | `b5a0b4e` |
 | **BUG-22 (BOLA 파이프라인 실패 수정)** | `auth_context_handoff ensure` 리스 재검증 시 저장되는 `/api/users/me` identity GET을 `bola_verify_case` 인접성 게이트가 간섭 요청으로 오판해 Qwen `verify_case` 75% 탈락, `register_inventory`(미설정)·`seed_account_list`(미오픈 스테이지) 에러 불투명 | `bola/{case,inventory,discovery_seed}.py`에서 읽기 케이스에 한해 해당 컨텍스트 최초 인용 전 호스트 identity GET(`/api/users/me`, 무쿼리·무바디·same-origin)만 좁게 허용(정산 독립 검증 유지), 게이트별 코드·위치·케이스 양식 안내 및 미설정/스테이지 사전 명시 — **신규 21케이스 전원 통과, Ruff clean, 독립 Opus 5.5 PASS (0 BLOCK)** | `f9a8f76` |
 | **BUG-20 (`report_finding`/`report_review` 증거 인용 정규화·에러 복구)** | `660f5810` Qwen 런에서 `report_finding`/`report_review` 44% 거절(46건 전부 출력 상태줄·헤더줄·`/response/body` 별칭·`[body: 0 bytes]`·인용 불가 ID 등 인용 형식 불일치) | `src/base_harness/tools/builtin/common/findings.py`에서 저장 HTTP 레코드가 모든 부분을 엄격히 증명할 때만 무손실 정규화(헤더 값 정확 일치 `stored == value` 강제) + 거절 항목 일괄 안내·인용 가능 ID 목록 반환(승인·검증기 게이트·저장 스키마 불변; 실로그 리플레이 수락 0→17건) — **372/372 통과, Ruff clean, 독립 Opus 5.5 최종 PASS** | `50e411a`, `32d4692` |
