@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-12 19:15 KST (UTC+09:00)
+수정 일시: 2026-12-12 19:19 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2546,9 +2546,13 @@ Linux, Python 3.12.14, pytest 9.2.0에서 `uv run --locked pytest tests/test_rep
 
 ### 12월 12일 — BUG-26 · UI 작업 편집 시 검증 설정 유실
 
-`7ff123b`에서 작업 편집 API로 목표만 바꾸면 저장된 실험 JSON의 `passive_http_verify` 설정이 사라졌다. 이제 편집 API는 해당 값을 원본 JSON에서 복사한다. 회귀 테스트는 활성화·명시적 비활성화·미선언을 구분하고, 기존 `frontier_coverage_gate` 및 `private_tools.auth_token_tamper_verify` 선언도 저장과 재로딩을 거쳐 보존되는지 확인한다. 작업 시작 API의 HTTP 400 `write_policy_unsupported` 응답과 실행 디렉터리가 생성되지 않는 것도 검증했다. BUG-26의 UI 실행 옵션 전달과 CLI·UI 실행 인자 비교는 미완료다.
+`7ff123b`에서 작업 편집 API로 목표만 바꾸면 저장된 실험 JSON의 `passive_http_verify` 설정이 사라졌다. 이제 편집 API는 해당 값을 원본 JSON에서 복사한다. 회귀 테스트는 활성화·명시적 비활성화·미선언을 구분하고, 기존 `frontier_coverage_gate` 및 `private_tools.auth_token_tamper_verify` 선언도 저장과 재로딩을 거쳐 보존되는지 확인한다. 작업 시작 API의 HTTP 400 `write_policy_unsupported` 응답과 실행 디렉터리가 생성되지 않는 것도 검증했다. BUG-26의 UI 실행 옵션 전달과 CLI·UI 실행 인자 비교는 아래 후속 커밋에서 마쳤다.
 
 Linux, Python 3.12.14, pytest 9.2.0에서 신규 편집 테스트는 수정 전 활성화·비활성화 두 사례에서 실패했고 미선언 사례는 통과했다. 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_ui_jobs*.py tests/test_run_plan*.py tests/test_server*.py tests/test_ui_job_edit_guards.py`는 106건 통과, 1건 건너뜀, 1건 실패였다. 실패한 CLI 설정 검사는 `docs/Labbit점검기준표.pdf`가 없어 `checklist_pdf_invalid_path`를 반환했고, `7ff123b`의 아카이브에서도 동일하게 실패했다. `.venv/bin/ruff check src/base_harness/ui_job_config.py tests/test_ui_jobs_verification_config.py`는 Ruff 0.17.5에서 통과했다.
+
+후속 커밋에서 작업 서버(`UiJobService._prepare_run`)가 만드는 `Harness`에 `frontier_coverage_gate`, `passive_http_verify`, `auth_token_tamper`를 `run-plan`과 같은 값으로 넘긴다. 이전에는 실험 파일에 선언해도 UI 시작·복구 실행에 플래너 게이트와 두 검증 도구가 빠졌다. 두 검증 도구의 산출물 폴더는 `Harness`가 실행 폴더 아래에 정하므로 별도 인자는 없다. 새 회귀 테스트는 실제 시작 API로 실행한 뒤 같은 실행의 `experiment.effective.json`으로 복구 재구성(`_rebuild_for_recovery`)을 거쳐, 두 경로의 전달 인자와 생성된 `Harness` 보유값이 실험 파일을 읽은 값과 같은지 확인한다(선언·미선언 대조). 또 `run_plan.py`와 `ui_jobs.py`의 `Harness(...)`·`PolicyConfig(...)` 키워드를 AST로 비교해, CLI 키워드는 UI가 전달하거나 사유가 적힌 미지원 목록(CLI 전용 플래그, `contract_checks_unsupported`, `checklist_pdf_unsupported`, 정책의 `write_policy_unsupported`)에 있어야 한다. `write_policy` 거부는 바꾸지 않았다.
+
+같은 환경에서 신규 테스트 3건은 `ui_jobs.py` 수정 전 실패, 수정 후 통과했다. `.venv/bin/python -m pytest -o addopts='' -q tests/test_ui_jobs*.py tests/test_run_plan*.py tests/test_server*.py tests/test_ui_job_edit_guards.py tests/test_oracle_ui_jobs.py tests/test_ui_recovery.py tests/test_enh06_recovery.py`는 169건 통과, 1건 건너뜀, 1건 실패(위와 같은 `checklist_pdf_invalid_path`)였다. Ruff는 테스트 파일에서 통과했고 `ui_jobs.py`의 E501 26건은 수정 전과 같으며 변경 줄에는 없다. 스크립트 모델로 확인했으며 실제 제공자 호출과, 검증 도구가 대상에 실제 요청을 보내는 실행은 검증하지 않았다.
 
 ## 나중에 고칠 항목
 

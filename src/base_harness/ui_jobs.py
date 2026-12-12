@@ -1754,6 +1754,10 @@ class UiJobService:
                 ),
                 private_oracle=cfg.oracle_settings(),
                 llm_admission=cfg.llm_admission,
+                # BUG-26: same Coverage Unlock verifiers as run-plan. The Harness derives each
+                # verifier's artifact root from the run directory, so the flag is the wiring.
+                passive_http_verify=cfg.passive_http_verify,
+                auth_token_tamper=cfg.auth_token_tamper,
                 worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
                 worker_auth_header=worker_auth,
                 xss_browser_observer=(
@@ -1761,6 +1765,7 @@ class UiJobService:
                 ),
                 # Built in (default on); an explicit `"bola_read_attestation": false` turns it off.
                 bola_read_attestation=cfg.bola_read_attestation,
+                frontier_coverage_gate=cfg.frontier_coverage_gate,
             )
             spec = ObjectiveSpec(
                 objective=objective,
