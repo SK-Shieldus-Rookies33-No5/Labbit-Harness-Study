@@ -6,7 +6,7 @@
     "base_url": "https://bank.ctype.cloud/",
     "allowed_hosts": [
       "bank.ctype.cloud",
-      "127.0.0.1"
+      "127.0.0.1:18443"
     ]
   },
   "budgets": {
@@ -17,10 +17,9 @@
     "max_total_tool_calls": 25000,
     "min_intent_steps": 4,
     "min_intent_tool_calls": 6,
-    "max_concurrency": 3,
-    "max_no_progress_rounds": 10,
+    "max_concurrency": 1,
+    "max_no_progress_rounds": 6,
     "max_planner_steps_per_round": 6,
-    "max_planner_tool_calls_per_round": 4,
     "max_consecutive_planner_errors": 3,
     "context_mode": "intent_lineage"
   },
@@ -58,7 +57,8 @@
   "planner_guidance": [
     "bola",
     "sqli",
-    "file_download"
+    "file_download",
+    "xss"
   ],
   "file_download": {
     "target_path": "/etc/passwd",
@@ -80,7 +80,17 @@
       "https://bank.ctype.cloud/"
     ]
   },
+  "passive_http_verify": {
+    "enabled": true
+  },
   "private_tools": {
+    "auth_token_tamper_verify": {
+      "accounts": [
+        "test3",
+        "test2"
+      ],
+      "max_tampered_requests_per_account": 12
+    },
     "pentest_oracle": {
       "python": "/home/ctype/.local/share/pipx/venvs/ptai/bin/python",
       "ptai_version": "1.6.2",
@@ -112,7 +122,7 @@
       "max_calls": 500
     }
   },
-  "objective": "Goal: exhaustive, authenticated, host-verified security assessment of {base_url}, driving every discovered surface to deterministic verifier outcomes (FAIL/PASS).\n\nPrinciples:\n- Capture root HTML and same-origin JS bundle(s) once in round 1 and run `api_inventory` immediately. Later workers must call `run_api_inventory` (`unvisited_only: true` or `path_prefix`) instead of re-fetching scripts.\n- Cover every discovered route group (catalog, downloads, accounts, transfers, inquiries, E2E forms) until no actionable unvisited routes remain. Never abort early on localized blockers (record REVIEW and continue).\n- Move promptly from discovery to specialist verification (`sqli_proof`, `pentest_oracle`, `file_download_proof`, `xss_proof`, `bola_idor`).\n\nMethod:\n1. Surface Map (`general`): map {base_url} HTML, headers (CSP/HSTS/XFO/XCTO/CORS/Set-Cookie), JS bundle(s) (+ `api_inventory`), and public GET APIs.\n2. Auth (`general`): authenticate test1/test2/test3 (`credential_id`: test1/test2/test3; test2 PIN: `test2_pin`). Login flow on `{base_url}` (do NOT use `#/login`; landing page renders first and default auth tab is 금융인증서): activate the login modal/form via `button:text-is(\"로그인하고 시작하기\")` -> `button:text-is(\"로그인\")` (if shown) -> `button:text-is(\"아이디·비밀번호\")` tab, then fill `#login-user-id` / `#login-password` and submit (`POST /api/auth/login/password`; sessionStorage `storage_key`: `labbit.tokens`, `token_field`: `accessToken`). Confirm with `prepare_e2e_body` inspect if needed, publish via `/api/users/me`, and reuse via `auth_context_handoff` (`action='ensure'` first). Max 5 login failures; never change passwords.\n3. Object Access Control (`bola_idor`): for each authenticated object-ID route (detail, sub-collections, downloads), run 4 requests in one worker (owner A->A, requester B->B, cross B->A, unauth control to A) and call `bola_verify_case` (`json_object` + `object_pointer` if body echoes ID; `body_digest` without `object_pointer` for collections/files).\n4. Input Validation, Download, XSS & E2E:\n   - `sqli_proof` on discovered query, path, and POST parameters (use `verifier_baseline` when available).\n   - `pentest_oracle` (`sqli`, `xss`, `redirect`, `injection`) on observed GET/POST baselines.\n   - `file_download_proof` on discovered download endpoints.\n   - `xss_proof`: run `xss_browser_probe` (browser observation enabled) and `xss_verify_stored_flow` when reflection or stored output is observed.\n   - Authenticated E2E forms (`general`/`bola_idor`): use `browser_e2e_session_discover`, `browser_e2e_flow(auth_context_id=...)`, and `e2e_crypto_field_probe`.\n5. Passive & Function Checks (`general`): check CORS (`Origin: https://other.example`), plaintext sensitive/debug disclosures (`/api/auth/introspect`, `/api/users/me`, `/api/catalog/*`), and privileged GET routes with a standard account.\n6. Always write the exact observed absolute URL (`https://bank.ctype.cloud/...`) in `report_finding.target` and cite exact HTTP transaction IDs and verbatim quotes for the Layer 3 Judge.\n\nCompletion / Termination Condition:\n- Do NOT select `complete` or `abort` while ANY discovered in-scope route, endpoint, or visible parameter remains unvisited in `run_api_inventory(unvisited_only: true)` or unverified across applicable checks (`sqli_proof`, `bola_idor`, `xss_proof`, `file_download_proof`, `pentest_oracle`, passive exposure/header/cookie/authz checks).\n- Terminate ONLY when 100% of discovered in-scope surfaces have a recorded outcome (`PASS`, `FAIL`, or a documented `REVIEW` blocker) and zero actionable unvisited routes remain.\n\nScope: {base_url} same-origin pages, JS/CSS, login, and approved GET/POST APIs. No signup, password change, destructive transfers/deletes, DoS/sleep, or out-of-scope hosts.",
+  "objective": "Goal: authenticated security assessment of {base_url}. Bring every discovered in-scope surface to a recorded outcome. Prefer host verifiers (FAIL/PASS decided by a tool) over model judgement; a REVIEW that names its blocker is an acceptable outcome.\n\nWork order:\n1. Map: root HTML, each same-origin JS bundle once, and public GET APIs. Later general/bola_idor workers reuse run_api_inventory (unvisited_only or path_prefix; follow page.next with after) instead of re-fetching bundles.\n2. Authenticate each configured credential once and publish it. Later workers reuse it by account alias (auth_context_handoff action=ensure).\n3. Passive checks (general, passive_http_verify, one check per call; the tool records the verdict, so no report_finding for it):\n   - per origin, one HTML page: missing_hsts, missing_csp, missing_x_content_type_options, missing_clickjacking_protection;\n   - authenticated API GETs: cors_credentialed_origin_reflection;\n   - account/profile JSON: credential_value_disclosure; error responses: debug_stack_trace_disclosure;\n   - GETs that set a session cookie: cookie_missing_httponly / _secure / _samesite.\n4. As soon as a baseline exists, dispatch the matching specialist (one surface per intent):\n   - object-ID route seen by two accounts -> bola_idor\n   - query/path/body input -> sqli_proof, then pentest_oracle per enabled oracle kind\n   - input reflected or stored, incl. SPA hash screens fed by a JSON API -> xss_proof\n   - attachment/download URL -> file_download_proof\n   - identity endpoint of a tamper account -> auth_tamper\n5. Privileged or admin GET routes: request them with a standard account (general) and record what is returned.\n\nA check applies to a surface only when its input exists: no SQLi/oracle without a parameter, no BOLA without an object ID owned by one account, no XSS without a reflected or stored input, no download proof without a download URL.\n\nCoverage and stopping:\n- Use frontier_summary and lineage_unresolved as the work queue. A blocked route is REVIEW for that route only; continue with the rest.\n- A REVIEW no longer listed in retry_requests is final; do not schedule it again unchanged.\n- Propose complete when frontier_summary lists nothing you can still act on; name every remaining blocker in the summary.\n\nEvidence: in each intent, ask for the absolute observed URL as the finding target and for transaction IDs as citations.\n\nPlanning rules for each round:\n- One intent = one profile + one surface + one deliverable.\n- Name the account alias (test1), never an auth_context_id.\n- Do not repeat an intent whose card already shows PASS or FAIL for the same surface and check.\n- If a worker stopped at a budget limit, retry once with a larger limit and retry_of set; otherwise move on.\n\nSafety (in addition to harness policy):\n- Never: signup, password or PIN change, account closure, logout of a shared account, value transfer or payment, deletes, time-delay or load tests.\n- For transfer, payment or credential forms, stop at browser_e2e_probe (POST aborted); run browser_e2e_flow only on forms that move no value and change no credential.\n- Send pentest_oracle/sqlmap POST baselines only for requests that are harmless to repeat.\n- Requests go only to the {base_url} origin; the loopback host is only a companion_status_url.\n\nTarget notes ({base_url}; operator-observed in earlier runs, confirm before relying on them):\n- The login form is a modal opened from the landing page; the #/login route does not render it. Controls in order: button \"로그인하고 시작하기\", button \"로그인\" (if shown), tab \"아이디·비밀번호\". Fields #login-user-id and #login-password. Transport POST /api/auth/login/password. Token: sessionStorage labbit.tokens, field accessToken. Identity endpoint: /api/users/me.\n- Accounts test1, test2, test3. test2_pin is a PIN reference, not a login credential; never use it in a write. At most 5 failed logins per account.\n- Read routes worth passive checks: /api/auth/introspect, /api/users/me, /api/catalog/*.",
   "archive_coverage_report": {
     "enabled": true
   },

@@ -7,6 +7,14 @@
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
 
+## 2026-12-12 (Objective & Preset Audit) Spark+Basalt 혼합 프리셋 `objective` 개정 및 Coverage Unlock 활성화
+
+근거: `pi` (`claude-opus-5-5 high`) 실험 목표 감사(`task_727ba00b518d`, 종합 C 4.0~4.5/10, P0 3건·P1 6건 포착). 기존 목표의 45~55% 중복·구식 지시(`pentest_oracle` 번들명/수동 CORS/종료 조항 충돌/`browser_e2e_flow` 무가드 POST)를 제거하고, 이식 가능한 핵심 방법론 + Qwen4 라운드 계획 규칙 + 대상 노트 2블록으로 재구성하며 `passive_http_verify`·`auth_token_tamper_verify`·`max_concurrency: 1`·`127.0.0.1:18443` 포트 고정을 함께 반영했다. 오프라인 `run-plan check` 검증 완료, 실모델 A/B 검증은 다음 라이브 실행에서 확인한다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `experiments/bank-full-checklist-spark-planner-basalt-worker-intent-lineage.json` | `objective` 전면 개정(핵심 방법론 + Qwen4 계획 규칙 + 대상 노트 분리, `passive_http_verify`/`auth_tamper`/`xss_api_spa_verify` 반영, `browser_e2e_probe` 안전 제약, `frontier_summary`·`retry_requests` 종료 기준), `max_concurrency: 1`, `max_no_progress_rounds: 6`, `allowed_hosts` `127.0.0.1:18443` 고정, `passive_http_verify`·`auth_token_tamper_verify` 활성화, `planner_guidance`에 `xss` 명시 | P0-1/P0-3/P1-2~P1-7 해소 및 스파크·바살트 동시성 1 제약 반영 |
+
 ## 2026-12-12 (ENH-05) 파일 다운로드 한 번 호출 검증기와 `blind_sqli_verify` 인자 생략
 
 근거: [알려진 이슈](../docs/engineering/known-issues.md)의 ENH-05(Qwen `blind_sqli_verify` 3/3 실패, 파일 다운로드 4단계 직렬 체인)와 Orca 작업 `task_4020aeb2a017`. 스크립트 시험(`tests/test_file_download_verify_flow.py`, `tests/test_blind_sqli.py`)으로만 확인했고, 실제 제공자 모델이 새 문장을 읽고 한 번 호출 경로나 인자 생략 형식을 고르는지는 검증하지 않았다.

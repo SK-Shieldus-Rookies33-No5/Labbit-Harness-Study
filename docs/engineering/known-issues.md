@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (Coverage Unlock `ENH-08/09/10` + Quick Wins 리팩토링 완료) / `ctype-lab/intent-context-lineage` (`8d60948`, 리팩토링 완료 후 동기화 예정)
+- **기준 브랜치**: `main` (Coverage Unlock `ENH-08/09/10` + 대규모 리팩토링 + `BUG-08/26` + `ENH-05` + `http.py` 추상화 완료 — **0 Open Issues**) / `ctype-lab/intent-context-lineage` (동기화)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -10,8 +10,7 @@
 
 | ID | 영역 / 심각도 | 증상 및 원인 | 위치 / 근거 | 상태 / 후속 조치 |
 | :--- | :--- | :--- | :--- | :--- |
-| **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **ENH-05** | 프로토콜·파이프라인 / **Medium (Iter44)** | `file_download`(4단계), `xss`(4~5단계), `blind_sqli`(2단계, Qwen `blind_sqli_verify` 3/3 100%·`sqli_review_captures` 4/6 66.7% 실패) 등 도메인별 직렬 체인이 다수 턴을 소모 | `src/base_harness/tools/builtin/{file_download,xss,sqli}/` | In progress (`ctype-lab/enh05-composite-verifiers`) — `file_download_verify_flow`(관찰 다운로드 한 번 호출: 계획+호스트 GET+같은 검증기, 실행 기록·정산 대조 포함)와 `blind_sqli_verify` 인자 생략 형식·구조화 오류(이 실행의 시도 ID·다음 행동) 구현, 스크립트 시험만 통과. `xss` 파사드와 실제 제공자(Qwen) 재측정은 남음 |
+| *(없음 — 0 Open Issues)* | — | 현재 미해결 버그·이슈 없음 (`BUG-08`·`BUG-26`·`ENH-05` 모두 교차 리뷰 PASS 및 `main` 머지 완료) | — | 다음 라이브 실험(`Qwen4 Spark+Basalt`) 실주행 검증 대기 |
 
 ---
 
@@ -30,6 +29,11 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **ENH-05 (복합 검증 파사드 · SQLi 인체공학 개선)** | `file_download` 4단계 직렬 체인 턴 소모, Qwen `blind_sqli_verify` 3/3(100%)·`sqli_review_captures` 4/6(66.7%) 실패 | `file_download_verify_flow` 1-call 복합 파사드(`flow.py`·`HostGetSender` 인증 헤더 보존·중간 거부 즉시 `incomplete_download_plan` 중단·`AgentLoop` 증명·`settlement` per-reference 스냅샷 정합 검증), `blind_sqli_verify` `transaction_ids` 선택 인자화·구조화 오류, `sqli_review_captures`/`blind_sqli_verify`/`file_download_verify_flow` `ALWAYS_QUIET_SCHEMA_TOOLS` 등록 (`gpt-6.2-sol` + `pi` Opus 5.5 구현, `gpt-6.2-astra high` 3차 교차 리뷰 최종 **PASS**, 1,043+ 테스트·Ruff clean) | `c693898`, `b0ba9e2`, `8476334`, `9c5fdae`, `46eeacb` |
+| **`http.py` 추상화 (`CapturedRecord` + `DisplayRedactor`)** | `http.py` 내 비정형 `Record` 딕셔너리 조회 및 `_summary`/`http_extract`/`http_compare` 간 시크릿 마스킹 순서 중복 | `CapturedRecord`(성공/실패 타입 분리) + `DisplayRedactor`(단일 마스킹·JSON 이스케이프·절단 끝 보호·2건 비교 경계) 도입 (`gpt-6.2-astra medium` 구현, `pi` Opus 5.5 high 교차 리뷰 + 4,000쌍 무작위 차분 퍼징 100% 바이트 일치 **PASS**, 320 통과·Ruff clean) | `c585490` |
+| **BUG-26 (UI 작업 서버 설정 무음 누락 수정)** | `ui_jobs.py:1743`에서 `Harness(...)`에 `frontier_coverage_gate`·`passive_http_verify`·`auth_token_tamper` 미전달(무음 누락) 및 `ui_job_config.py` 편집 저장 시 `passive_http_verify`·`auth_token_tamper`·`write_policy` 누락 가능 | `ui_jobs.py` 시작·복구 경로 3개 키 CLI 패리티 전달(`write_policy_unsupported` 유지), `ui_job_config.py` 4개 읽기 전용 키 딥카피 보존, CLI-vs-UI AST 패리티 회귀 테스트 추가 (`gpt-6.2-sol` + `pi` Opus 5.5 + `gpt-6.3-astra` 구현, `gpt-6.2-astra high` 교차 리뷰 **PASS**, 169 통과·Ruff clean) | `e502bae`, `966bf2a`, `0446c3b` |
+| **BUG-08 (비비밀 일회용 조회 키 가이던스)** | 워커가 `applicationNo`·`checkCode` 등 합성 테스트 조회 키를 시크릿으로 오인해 `http_extract` 재파싱 반복 | `prompts/worker/layers/web_common.md`·`skills/sqli-prove/SKILL.md`에 실제 시크릿과 비비밀 조회 키 구분 규칙 추가 + `tests/test_nonsecret_lookup_key_guidance.py` 12건 (`pi` Opus 5.5 구현, `gpt-6.3-astra high` 교차 리뷰 **PASS**, 12/12·Ruff clean) | `7ff123b` |
+| **아키텍처 압축 · 모놀리스 분리 (`Q1~Q3`, `M1~M4`, `R1~R5`, `Tier 4`)** | 상위 4개 모놀리스(`app.py`, `ui_jobs.py`, `run_plan.py`, `engine/runtime.py`) 20,855 LOC 비대화 | 26개 집중 모듈 분리로 20,855→12,797 LOC(-8,058줄, `experiment.effective.json`·SHA-256 바이트 일치, 교차 리뷰 전원 **PASS**, Ruff 53→30) | `05637ad`, `847e769`, `0afc5a2`, `c78f52e` |
 | **Coverage Unlock (`ENH-08` · `ENH-09` · `ENH-10` 전체 완료)** | (1) `POST/PUT/PATCH/DELETE` 0건으로 쓰기 경로 미도달(`ENH-08`); (2) JWT/쿠키/세션 변조 불가(`ENH-09`); (3) 보안 헤더·CORS·쿠키 플래그·에러/PIN 노출의 결정적 검증기 부재(`ENH-10`) | **Slice 0 Seam**(`a64f62d`..`e93ad65`), **Slice 1 `ENH-10`**(`passive_http_verify` 10종·M1~M4·`TrafficStore.register_credentials` 4자리 PIN 영구저장 마스킹 `2e3904b`..`d150210`), **Slice 2 `ENH-08`**(`WritePolicy`·`WritePolicyLedger`·W1~W9·프록시 단일사용 티켓 `ae036f5`·`346ee83`), **Slice 3 `ENH-09`**(`AuthContextStore.inject_variant` R7/T1/T2 + `auth_token_tamper_verify` `c6642dd`·`beb0e6f`), **통합 배선**(`app.py` W7 `account_ids`, `supersession._STAMP_TOOLS` + URL 해시 스코프, `auth_tamper`/`general` 프로필·스킬·README 계약표 `9ec07ed`·`f673860`) — **교차 계열 리뷰 전원 통과, 630+ 통합 테스트 통과, Ruff 신규 0건** | `e93ad65`, `d150210`, `346ee83`, `beb0e6f`, `f673860` |
 | **BUG-25 (`{{ENV:NAME}}` objective 시크릿 등록)** | `run_plan._runtime_objective`가 치환한 `{{ENV:NAME}}` 값이 `_event_secrets()`·리포트 마스킹에 등록되지 않아 공개 `run.sqlite3`·`report.md`·체크포인트에 평문 노출 | `run_plan.py`에서 치환값 수집 + `app.py`/`manager.py`/`redaction.py`/`report/credentials.py`/`run_db.py`에서 이벤트·공개 보고서·수정본·폴백 요약·체크포인트(`AT-05(h)`) 전 경로 리터럴 마스킹(단어 내부 짧은 3자 값 포함, 인용 오프셋·체크리스트 ID·`settlement` 무결성·정적 텍스트 보존 — `gpt-6.3-astra medium` 구현 + `gpt-6.2-sol high` 독립 교차 리뷰 **PASS**, Ruff clean) | `fe70a1a`, `bcf2df8` |
 | **ENH-06 (SQLite 라운드 체크포인트 · 크래시 복구 — CLI + UI 서버 완료)** | `RunState`와 `RunManager`/`_ManagedRun`이 인메모리에만 유지돼 프로세스 중단·재기동 시 마지막 완료 라운드부터 복구·재개 불가 | `run_checkpoint.py`·`private_files.py`·`run_lock.py`·`engine/{checkpoint,recovery}.py`·`ui_jobs.py`·`server/api.py`로 private SQLite 라운드 체크포인트·`flock` 단일 admission·fail-closed 종료(`checkpoint_closed` witness + `AT-27(d5)`)·실제 `SIGKILL` CLI/UI 복구·`AT-08` 비관리 UI/CLI 중단 감지·`GET /runs/{id}/recovery`·`POST /runs/{id}/recover`·`Iter43 Slice C` `J-1..J-8` 연동 완료 (CLI `pi` + `gpt-6.1-sol` PASS, UI `gpt-6.2-sol high` PASS, 86/86 + 107/107 통과·Ruff 신규 0건) | `3a4a506`, `9367d21`, `94621f1`, `4613729`, `32a229b`, `854399e`, `da612b3` |
