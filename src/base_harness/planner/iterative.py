@@ -242,6 +242,7 @@ def repair_decision_data(
 ) -> tuple[Any, tuple[str, ...]]:
     """Apply lossless, security-neutral repairs to parsed decision intents.
 
+    Supplies an empty list when a terminal action omits `intents`.
     Fills a missing/blank `task` from `intent` (or the first line of `instructions`), a
     missing/blank `intent` from `task`, and clamps an integer `max_steps`/`max_tool_calls`
     above the per-intent loop limit down to that limit. Nothing else changes: permissions,
@@ -254,6 +255,8 @@ def repair_decision_data(
     lineage = context_mode == CONTEXT_MODE_INTENT_LINEAGE
     if not isinstance(data, dict):
         return data, ()
+    if "intents" not in data and data.get("action") in ("complete", "abort"):
+        return {**data, "intents": []}, ("intents<-[]",)
     raw_intents = data.get("intents")
     if not isinstance(raw_intents, list):
         return data, ()

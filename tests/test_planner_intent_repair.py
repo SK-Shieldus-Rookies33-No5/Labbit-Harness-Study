@@ -99,6 +99,27 @@ def _guards(log, kind):
 # --------------------------------------------------------------------------- Stage 1
 
 
+@pytest.mark.parametrize("action", ["complete", "abort"])
+def test_terminal_omitted_intents(action):
+    payload = {"action": action, "summary": "done", "proposed_outcome": "incomplete"}
+    decision, repairs = _parse(payload)
+    assert decision.intents == ()
+    assert repairs == ["intents<-[]"]
+
+
+def test_continue_requires_intents():
+    with pytest.raises(PlannerError, match="intents"):
+        _parse({"action": "continue", "summary": "next"})
+
+
+@pytest.mark.parametrize("action", ["complete", "abort"])
+@pytest.mark.parametrize("intents", [[_intent("a")], None, {}])
+def test_terminal_explicit_invalid_intents(action, intents):
+    with pytest.raises(PlannerError, match="intents"):
+        _parse({"action": action, "summary": "done", "proposed_outcome": "incomplete",
+                "intents": intents})
+
+
 def test_missing_task_is_filled_from_intent_and_recorded():
     """The round-16 shape: intent and instructions present, task omitted."""
     decision, repairs = _parse(_decision([
