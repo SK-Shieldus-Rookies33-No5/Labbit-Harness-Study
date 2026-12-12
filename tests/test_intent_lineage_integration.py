@@ -1995,7 +1995,7 @@ REFERENCE_HEADER = (
 @pytest.fixture(scope="module")
 def ae12(tmp_path_factory):
     """One assembled lineage run (default tools, durable traffic sink, real http_extract)."""
-    import base_harness.engine.runtime as runtime_module
+    import base_harness.engine.run_finalization as runtime_module
 
     server = _TargetServer()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -2781,7 +2781,7 @@ class _PublishSpy:
     def __init__(self, monkeypatch) -> None:
         self.published: list[tuple[str, int, bytes, bytes]] = []
         self.accepted: list[list[str]] = []
-        from base_harness.engine import runtime as runtime_module
+        from base_harness.engine import run_finalization as runtime_module
 
         original = RunDB.publish
         original_accepted = runtime_module.accepted_evidence_ids
