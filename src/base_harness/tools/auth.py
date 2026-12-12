@@ -275,6 +275,57 @@ class SessionSnapshot:
 _INACTIVE_SESSION = SessionSnapshot(active=False)
 _MAX_SESSION_CONTEXT_ID = 128
 
+# Coverage Unlock Slice 0 seam (docs/engineering/coverage-unlock-rfc.md section 3.5, R1): the
+# opaque host handle a host verifier passes through `HostGetSender.get` and `send_recorded` to
+# `AuthContextStore.inject_variant`. It names which credential carrier a request carries and
+# how; it never holds a credential value. Logged strings (carrier, mode, mutation) are a
+# compatibility contract.
+CREDENTIAL_VARIANT_CARRIERS = frozenset({"bearer", "cookie"})
+# owner: the real carrier alone; absent: no credential; tampered: the mutated carrier alone.
+CREDENTIAL_VARIANT_MODES = frozenset({"owner", "absent", "tampered"})
+CREDENTIAL_VARIANT_MUTATIONS = frozenset({
+    "jwt_alg_none", "jwt_sig_strip", "jwt_sig_corrupt", "jwt_claim_swap", "cookie_value_corrupt",
+})
+# The fixed reason every credential-variant refusal of the seam raises (public, BUG-15).
+CREDENTIAL_VARIANT_UNAVAILABLE = "credential variant is unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialVariant:
+    """Which credential carrier one host-sent request carries, and how (seam handle).
+
+    `mutation` is set exactly for `mode="tampered"`; `claim` / `claim_value_from` only for
+    `jwt_claim_swap` (the claim name and `account:<id>` or `literal:<value>`). Neither claim
+    field is ever shown (`repr=False`); `label` is the only public projection."""
+
+    carrier: str
+    mode: str
+    mutation: str = ""
+    claim: str = field(default="", repr=False)
+    claim_value_from: str = field(default="", repr=False)
+
+    def __post_init__(self) -> None:
+        if self.carrier not in CREDENTIAL_VARIANT_CARRIERS:
+            raise ValueError("unknown credential variant carrier")
+        if self.mode not in CREDENTIAL_VARIANT_MODES:
+            raise ValueError("unknown credential variant mode")
+        if (self.mode == "tampered") != bool(self.mutation):
+            raise ValueError("a mutation is required for, and only for, a tampered variant")
+        if self.mutation and self.mutation not in CREDENTIAL_VARIANT_MUTATIONS:
+            raise ValueError("unknown credential variant mutation")
+        if self.mutation and (self.carrier == "cookie") != (
+            self.mutation == "cookie_value_corrupt"
+        ):
+            raise ValueError("mutation does not fit the credential carrier")
+        if (self.mutation == "jwt_claim_swap") != bool(self.claim and self.claim_value_from):
+            raise ValueError("a claim and its value source are required for, and only for, "
+                             "jwt_claim_swap")
+
+    @property
+    def label(self) -> str:
+        """`carrier:mode[:mutation]`, the public record of the variant (no value, no claim)."""
+        return ":".join(part for part in (self.carrier, self.mode, self.mutation) if part)
+
 
 class AuthContextStore:
     """Harness 인스턴스가 소유하는 메모리 전용 인증 컨텍스트 저장소."""
@@ -1554,6 +1605,26 @@ class AuthContextStore:
                 merged["Cookie"] = request.headers["Cookie"]
         return merged
 
+    def inject_variant(
+        self, context_id: str, url: str, headers: dict[str, str], variant: CredentialVariant,
+        *, method: str = "GET", register_secrets: Callable[[Sequence[str]], None],
+    ) -> dict[str, str]:
+        """The headers of one request carrying `variant` of this context's credential.
+
+        Seam signature (Coverage Unlock Slice 0); the body is Slice 3 (ENH-09). Contract for the
+        body, fixed here: build the credential part from the variant's carrier alone (T1), keep
+        the context's non-credential headers, refuse a caller header `inject` would refuse, and
+        pass every forged or mutated credential value to `register_secrets` **before**
+        returning (R2), so `send_recorded` has registered it in the run's secret index before
+        the request is sent. It never changes the stored context: no cookie update, lease,
+        identity attempt or invalidation (R3); `send_recorded` itself skips all of those for a
+        variant request. Every refusal raises `AuthContextError` with a public reason.
+
+        Until the body lands every variant is refused, so nothing is sent."""
+        del context_id, url, headers, variant, method, register_secrets
+        # A literal, as tests/test_auth_context_store.py reads every raised reason from source.
+        raise AuthContextError("credential variant is unavailable")
+
     def cookie_auth_possible(self, context_id: str) -> bool:
         """False only for a header-authenticated context no cookie may authenticate.
 
@@ -1668,6 +1739,7 @@ PUBLIC_AUTH_REASONS = frozenset({
     "auth context origin does not match request origin",
     "Auth context registration changed",
     "auth context was invalidated",
+    CREDENTIAL_VARIANT_UNAVAILABLE,
     "Duplicate auth context",
     "Expected a bare HTTP origin",
     "fresh identity check is required",
@@ -1742,11 +1814,13 @@ def public_auth_reason(exc: BaseException) -> str:
     return ""
 
 __all__ = (
+    "CREDENTIAL_VARIANT_UNAVAILABLE",
     "OPERATOR_PHP_AUTH_CONTEXT_ID",
     "PUBLIC_AUTH_REASONS",
     "PUBLIC_AUTH_REASON_PREFIXES",
     "AuthContextError",
     "AuthContextStore",
+    "CredentialVariant",
     "canonical_http_origin",
     "is_session_like_set_cookie",
     "public_auth_reason",

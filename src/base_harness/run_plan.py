@@ -95,6 +95,12 @@ from base_harness.planner.iterative import (
     FILE_DOWNLOAD_METADATA_KEY,
     FILE_DOWNLOAD_METADATA_VALUE,
 )
+from base_harness.policy.write_policy import (
+    WritePolicy,
+    WritePolicyError,
+    check_write_policy_accounts,
+    parse_write_policy,
+)
 from base_harness.protocols import ModelClient
 from base_harness.redaction import is_sensitive_name
 from base_harness.run_db import NAME, RunDB
@@ -122,6 +128,10 @@ from base_harness.settlement import (
     validate_coverage_scope,
 )
 from base_harness.tools.auth import AuthContextError, AuthContextStore
+from base_harness.tools.builtin.auth.token_tamper import (
+    MAX_TAMPERED_REQUESTS_PER_ACCOUNT,
+    AuthTokenTamperSettings,
+)
 from base_harness.tools.builtin.file_download.observed import TraversalProfile
 from base_harness.tools.builtin.oracle.catalog import (
     ORACLE_BUNDLES,
@@ -155,6 +165,8 @@ from base_harness.types import (
     objective_exit_code,
 )
 from base_harness.worker_profiles import (
+    AUTH_TAMPER_PROFILE_ID,
+    AUTH_TOKEN_TAMPER_TOOL,
     GROUP_PROVIDER_PREFIX,
     HOST_VERIFIER_TOOLS,
     PENTEST_ORACLE_TOOL,
@@ -367,6 +379,14 @@ class ExperimentConfig:
     bola_read_attestation: bool = dataclasses.field(default=True, kw_only=True)
     # Declared checklist PDF (syntax only); None when not declared. Bound by `bind_checklist`.
     checklist_pdf: ChecklistPdfSpec | None = dataclasses.field(default=None, kw_only=True)
+    # Coverage Unlock (docs/engineering/coverage-unlock-rfc.md), each absent by default:
+    # `$.write_policy` (ENH-08, frozen into PolicyConfig), `$.passive_http_verify.enabled`
+    # (ENH-10) and `$.private_tools.auth_token_tamper_verify` (ENH-09).
+    write_policy: WritePolicy | None = dataclasses.field(default=None, kw_only=True)
+    passive_http_verify: bool = dataclasses.field(default=False, kw_only=True)
+    auth_token_tamper: AuthTokenTamperSettings | None = dataclasses.field(
+        default=None, kw_only=True
+    )
     # `$.worker_profile_provider_files` as declared (leaf and `group:<id>` keys, resolved
     # paths); None when it holds no group key, in which case the leaf map above is the
     # declaration itself. `to_dict` writes this form back so a reload expands it again.
@@ -573,6 +593,14 @@ class ExperimentConfig:
                 "max_requests": settings.max_requests, "timeout_s": settings.timeout_s,
                 "max_calls": oracle.max_calls,
             }
+        if self.auth_token_tamper is not None:
+            result.setdefault("private_tools", {})[AUTH_TOKEN_TAMPER_TOOL] = (
+                self.auth_token_tamper.to_json()
+            )
+        if self.write_policy is not None:
+            result["write_policy"] = self.write_policy.to_json()
+        if self.passive_http_verify:
+            result["passive_http_verify"] = {"enabled": True}
         if self.llm_admission_declared is not None:
             result["llm_admission"] = self.llm_admission_declared
         if self.auth_header is not None:
@@ -898,6 +926,8 @@ def _validate_experiment(
             "scan_profiles",
             "planner_guidance",
             "xss_browser",
+            "write_policy",
+            "passive_http_verify",
         ),
     )
     if top["schema_version"] != SCHEMA_VERSION:
@@ -929,12 +959,29 @@ def _validate_experiment(
     private: dict[str, Any] = {}
     if "private_tools" in top:
         private = r.obj(top["private_tools"], "$.private_tools",
-                        optional=("sqlmap_sqli_scan", PENTEST_ORACLE_TOOL))
+                        optional=("sqlmap_sqli_scan", PENTEST_ORACLE_TOOL,
+                                  AUTH_TOKEN_TAMPER_TOOL))
         if not private:
             raise r.fail(
                 "$.private_tools",
-                f"must declare sqlmap_sqli_scan or {PENTEST_ORACLE_TOOL} (or both)",
+                f"must declare sqlmap_sqli_scan or {PENTEST_ORACLE_TOOL} (or both), or "
+                f"{AUTH_TOKEN_TAMPER_TOOL}",
             )
+    auth_token_tamper = (
+        _load_auth_token_tamper(r, private[AUTH_TOKEN_TAMPER_TOOL])
+        if AUTH_TOKEN_TAMPER_TOOL in private else None
+    )
+    passive_http_verify = False
+    if "passive_http_verify" in top:
+        raw_passive = r.obj(top["passive_http_verify"], "$.passive_http_verify",
+                            required=("enabled",))
+        passive_http_verify = r.boolean(raw_passive["enabled"], "$.passive_http_verify.enabled")
+    write_policy = None
+    if "write_policy" in top:
+        try:
+            write_policy = parse_write_policy(top["write_policy"], target_base_url=target.base_url)
+        except WritePolicyError as exc:
+            raise r.fail(exc.path, exc.why) from None
     if PENTEST_ORACLE_TOOL in private:
         private_oracle = _load_private_oracle(
             r, private[PENTEST_ORACLE_TOOL], target, pentest_oracle_python
@@ -1158,6 +1205,13 @@ def _validate_experiment(
         if (xss_browser is not None and selected_profiles is not None
                 and "xss_proof" not in selected_profiles):
             raise r.fail("$.xss_browser", "requires xss_proof in worker_profiles")
+        # The tamper tool is served to its bound profile only (HOST_VERIFIER_TOOLS).
+        if (auth_token_tamper is not None and selected_profiles is not None
+                and AUTH_TAMPER_PROFILE_ID not in selected_profiles):
+            raise r.fail(
+                f"$.private_tools.{AUTH_TOKEN_TAMPER_TOOL}",
+                f"requires {AUTH_TAMPER_PROFILE_ID} in worker_profiles",
+            )
         # Only an explicit `true` is a declaration; the built-in default needs no bola_idor.
         if (top.get("bola_read_attestation") is True and selected_profiles is not None
                 and "bola_idor" not in selected_profiles):
@@ -1228,6 +1282,29 @@ def _validate_experiment(
         planner_guidance=planner_guidance,
         contract_checks=contract_checks,
         checklist_pdf=checklist_pdf,
+        write_policy=write_policy,
+        passive_http_verify=passive_http_verify,
+        auth_token_tamper=auth_token_tamper,
+    )
+
+
+def _load_auth_token_tamper(r: _Reader, raw: Any) -> AuthTokenTamperSettings:
+    """`$.private_tools.auth_token_tamper_verify` (Coverage Unlock RFC section 3.1). Shape only;
+    the tool checks each account against the run's declared logins."""
+    prefix = f"$.private_tools.{AUTH_TOKEN_TAMPER_TOOL}"
+    fields = r.obj(raw, prefix, required=("accounts",),
+                   optional=("max_tampered_requests_per_account",))
+    accounts = r.strings(fields["accounts"], f"{prefix}.accounts")
+    if not accounts or len(set(accounts)) != len(accounts) or not all(
+        item.strip() for item in accounts
+    ):
+        raise r.fail(f"{prefix}.accounts", "must list unique, nonblank account ids")
+    cap = r.integer(
+        fields.get("max_tampered_requests_per_account", MAX_TAMPERED_REQUESTS_PER_ACCOUNT),
+        f"{prefix}.max_tampered_requests_per_account", 1, MAX_TAMPERED_REQUESTS_PER_ACCOUNT,
+    )
+    return AuthTokenTamperSettings(
+        accounts=tuple(accounts), max_tampered_requests_per_account=cap,
     )
 
 
@@ -1450,7 +1527,12 @@ def unknown_selected_profile_ids(cfg: ExperimentConfig) -> tuple[str, ...]:
 
 
 def require_oracle_profile(cfg: ExperimentConfig) -> None:
-    """Refuse a pentest_oracle declaration when the profile it is registered for is missing."""
+    """Refuse a private host verifier declaration (pentest_oracle, auth_token_tamper_verify)
+    when the profile it is registered for is missing."""
+    if cfg.auth_token_tamper is not None:
+        _require_installed_profile(
+            cfg, AUTH_TAMPER_PROFILE_ID, f"$.private_tools.{AUTH_TOKEN_TAMPER_TOOL}"
+        )
     if cfg.private_oracle is None:
         return
     try:
@@ -1464,6 +1546,19 @@ def require_oracle_profile(cfg: ExperimentConfig) -> None:
         raise ExperimentError(
             f"{cfg.source}: $.private_tools.{PENTEST_ORACLE_TOOL}: "
             f"worker profile {ORACLE_PROFILE_ID} is not installed"
+        )
+
+
+def _require_installed_profile(cfg: ExperimentConfig, profile_id: str, where: str) -> None:
+    try:
+        known = worker_profiles.load_snapshot().profiles
+    except (OSError, ValueError) as exc:
+        raise ExperimentError(
+            f"{cfg.source}: {where}: cannot load worker profiles: {exc}"
+        ) from exc
+    if profile_id not in known:
+        raise ExperimentError(
+            f"{cfg.source}: {where}: worker profile {profile_id} is not installed"
         )
 
 
@@ -2661,12 +2756,22 @@ def run_experiment(
         )
 
     base_url, hosts = cfg.target.base_url.rstrip("/"), cfg.target.allowed_hosts
+    if cfg.write_policy is not None:
+        # The declared accounts are known only now, from the run's login credentials.
+        try:
+            check_write_policy_accounts(
+                cfg.write_policy, target_base_url=cfg.target.base_url,
+                account_origins=base_config.credential_origins,
+            )
+        except WritePolicyError as exc:
+            raise ExperimentError(f"{cfg.source}: {exc}") from None
     harness_config = dataclasses.replace(
         base_config,
         loop=cfg.loop,
         tools=dataclasses.replace(base_config.tools, timeout_s=cfg.tool_timeout_s),
         policy=PolicyConfig(
-            allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals)
+            allowed_hosts=hosts, approvals=(*sqlmap_approvals, *oracle_approvals),
+            write_policy=cfg.write_policy,
         ),
         log_dir=base_dir,
         file_download_profile=(
@@ -2684,6 +2789,8 @@ def run_experiment(
         ),
         private_oracle=cfg.oracle_settings(),
         llm_admission=cfg.llm_admission,
+        passive_http_verify=cfg.passive_http_verify,
+        auth_token_tamper=cfg.auth_token_tamper,
         # A scan-only selection is applied through spec metadata (scoped snapshot) instead.
         worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
         worker_auth_header=worker_auth,

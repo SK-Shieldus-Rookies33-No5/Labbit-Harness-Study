@@ -15,6 +15,7 @@ from .approvals import (
     interactive_permission_url_matches,
 )
 from .rules import path_scope, url_scope
+from .write_policy import WritePolicyLedger
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
 
@@ -39,8 +40,12 @@ class DefaultPolicyGuard:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         require_http_permissions: bool = False,
+        write_ledger: WritePolicyLedger | None = None,
     ) -> None:
         self._clock = clock
+        # Coverage Unlock seam (RFC section 2.3, L1): the run's write-policy ledger. Stored and
+        # unused until the write-policy rule exists; without one that rule can never allow.
+        self._write_ledger = write_ledger
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
         self._permission_intents: dict[str, str] = {}
@@ -55,6 +60,11 @@ class DefaultPolicyGuard:
             ("path_scope", partial(path_scope, config=config)),
             ("approval", self._ledger.check),
         )
+
+    @property
+    def write_ledger(self) -> WritePolicyLedger | None:
+        """The run's write-policy ledger this guard was built with (None: none injected)."""
+        return self._write_ledger
 
     def grant_approval(self, approval: Approval, *, intent_id: str = "") -> None:
         self._ledger.grant(approval)
@@ -141,7 +151,11 @@ class DefaultPolicyGuard:
 
     def check(
         self, spec: ToolSpec, arguments: dict[str, Any], *, worker_run_id: str = "",
+        call_id: str = "",
     ) -> PolicyDecision:
+        # `call_id` (Coverage Unlock seam, RFC P2): the executor's call, or the proxy's
+        # consumed ticket transaction; accepted and unused until the write-policy rule.
+        del call_id
         matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""
         approval_remaining: int | None = None

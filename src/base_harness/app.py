@@ -89,6 +89,7 @@ from base_harness.planner import (
     RestrictedExecutor,
 )
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.policy.write_policy import WritePolicyLedger
 from base_harness.prompts import compose_worker_layers, load_prompt
 from base_harness.protocols import (
     IntentWorker,
@@ -179,6 +180,7 @@ from base_harness.tools.builtin import (
     report_finding_tool,
     sqlmap_scan_tool,
 )
+from base_harness.tools.builtin.auth.token_tamper import AuthTokenTamperSettings
 from base_harness.tools.builtin.bola.candidates import record_candidates
 from base_harness.tools.builtin.bola.discovery_seed import (
     AccountDiscoverySeedRegistry,
@@ -312,7 +314,10 @@ from base_harness.verdict_tiers import (
     rebind_host_attestations,
 )
 from base_harness.worker_profiles import (
+    AUTH_TOKEN_TAMPER_TOOL,
+    COVERAGE_VERIFIER_TOOLS,
     HOST_VERIFIER_TOOLS,
+    PASSIVE_HTTP_VERIFY_TOOL,
     PENTEST_ORACLE_TOOL,
     XSS_STORED_FLOW_TOOL,
     CapabilitySnapshot,
@@ -987,6 +992,13 @@ def _task_tooling(
         if derive_from_profile
         else profile.tools_for(names)
     )
+    # Coverage Unlock: its host verifiers are served only to the profile HOST_VERIFIER_TOOLS
+    # binds them to, whatever a profile or a task lists.
+    assigned = tuple(
+        name for name in assigned
+        if name not in COVERAGE_VERIFIER_TOOLS
+        or HOST_VERIFIER_TOOLS[name].profile_id == profile.id
+    )
     # auth_context_handoff is granted like any other tool: by the profile (an empty, derived
     # tool list) or by the task's own list. A task or stage list that omits it excluded it,
     # and nothing here adds it back (BUG-15).
@@ -1292,6 +1304,8 @@ class Harness:
         checklist_catalog: ChecklistCatalog | None = None,
         frontier_coverage_gate: FrontierCoverageGate | None = None,
         bola_read_attestation: bool = True,
+        passive_http_verify: bool = False,
+        auth_token_tamper: AuthTokenTamperSettings | None = None,
     ) -> None:
         """`model`과 `tools`를 주면 기본 구현 대신 쓴다(테스트, 점검 항목별 도구 구성).
 
@@ -1339,6 +1353,10 @@ class Harness:
         # Built-in host-attested GET read verdicts of bola_verify_case (experiment
         # `bola_read_attestation`, default on); an explicit off keeps every BOLA read case REVIEW.
         self._bola_read_attestation = bola_read_attestation
+        # Coverage Unlock host verifiers (experiment `passive_http_verify` and
+        # `private_tools.auth_token_tamper_verify`); off by default, registered per engine run.
+        self._passive_http_verify = passive_http_verify
+        self._auth_token_tamper = auth_token_tamper
         self._checklist_binding = (
             checklist_binding(checklist_catalog) if checklist_catalog is not None else None
         )
@@ -1482,7 +1500,7 @@ class Harness:
             if config.xss_fire_public_base_url else None
         )
         self._registry = ToolRegistry()
-        base_guard = DefaultPolicyGuard(config.policy)
+        base_guard = _build_guard(config.policy)
         # The exact sqli_verify spec bound to this harness's store is the trust anchor (D-6).
         self._sqli_binding = bind_sqli_verifier(self._store) if tools is None else None
         self._registry.register_all(
@@ -1743,12 +1761,13 @@ class Harness:
             run_id = uuid4().hex
             traffic_store = self.open_traffic_store(target_dir / f"{run_id}.traffic.sqlite3")
             proxy_policy = _proxy_policy(self._config.policy)
+            write_ledger = _run_write_ledger(self._config.policy, run_id)
             proxy: HttpForwardProxy | None = None
             try:
                 proxy = HttpForwardProxy(
                     traffic_store,
                     policy=proxy_policy,
-                    guard=DefaultPolicyGuard(proxy_policy),
+                    guard=_build_guard(proxy_policy, write_ledger=write_ledger),
                     run_id=run_id,
                     config=self._proxy_config,
                     bola_post_gate=self._bola_post_gate,
@@ -1782,7 +1801,7 @@ class Harness:
                     run_registry,
                     DefaultToolExecutor(
                         run_registry,
-                        DefaultPolicyGuard(self._config.policy),
+                        _build_guard(self._config.policy, write_ledger=write_ledger),
                         self._config.tools,
                         extra_secrets=self._literal_secrets,
                     ),
@@ -1809,6 +1828,7 @@ class Harness:
                     if proxy is not None:
                         proxy.close()
                 finally:
+                    _close_write_ledger(write_ledger)
                     traffic_store.close()
 
         catalog, executor = _selection_tooling(
@@ -2154,7 +2174,7 @@ class Harness:
         scoped_policy = _scoped_policy(self._config.policy, objective_spec.scope)
         scoped_executor = DefaultToolExecutor(
             self._registry,
-            DefaultPolicyGuard(scoped_policy),
+            _build_guard(scoped_policy),
             self._config.tools,
             extra_secrets=self._literal_secrets,
         )
@@ -2467,7 +2487,7 @@ class Harness:
                         traffic_store,
                         policy=proxy_policy,
                         scope=result.objective.scope,
-                        guard=DefaultPolicyGuard(proxy_policy),
+                        guard=_build_guard(proxy_policy),
                         config=effective_proxy_cfg,
                         bola_post_gate=self._bola_post_gate,
                     ).start()
@@ -2488,7 +2508,7 @@ class Harness:
                         xss_fire_store=self._xss_fire_store,
                     )
                 )
-                reval_guard = DefaultPolicyGuard(scoped_policy)
+                reval_guard = _build_guard(scoped_policy)
                 reval_executor = DefaultToolExecutor(
                     reval_registry,
                     reval_guard,
@@ -3132,11 +3152,14 @@ class Harness:
                 ),
             )
 
+            custom_write_ledger = _run_write_ledger(scoped_policy, run_dir.name)
+
             def close_custom_resources() -> None:
                 # First: a store without an index would otherwise answer "complete, zero".
                 custom_release.close()
                 run_store.cookie_sessions.discard(run_dir.name)
                 run_store.clear_run_secret_index(run_dir.name)
+                _close_write_ledger(custom_write_ledger)
 
             run_registry = ToolRegistry(allow_run_archive=True)
             # record_discovery is a host tool: its reply must name what the run's ledger holds,
@@ -3147,8 +3170,9 @@ class Harness:
                 for tool in self._custom_tools
             )
             run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
-            run_guard = DefaultPolicyGuard(
-                scoped_policy, require_http_permissions=permission_reviewer is not None
+            run_guard = _build_guard(
+                scoped_policy, write_ledger=custom_write_ledger,
+                require_http_permissions=permission_reviewer is not None,
             )
             run_guard.set_worker_intent_resolver(
                 lambda worker_run_id: (
@@ -3600,8 +3624,12 @@ class Harness:
                 proxy=proxy_url_source,
             )
 
-        run_guard = DefaultPolicyGuard(
-            scoped_policy, require_http_permissions=permission_reviewer is not None
+        # One write-policy ledger per engine run (L1), shared by every guard of this run and
+        # closed with the run's resources; None when the policy declares no write policy.
+        run_write_ledger = _run_write_ledger(scoped_policy, run_dir.name)
+        run_guard = _build_guard(
+            scoped_policy, write_ledger=run_write_ledger,
+            require_http_permissions=permission_reviewer is not None,
         )
         run_guard.set_worker_intent_resolver(
             lambda worker_run_id: (
@@ -3703,6 +3731,15 @@ class Harness:
                 ),
                 param_discover_url_check=xss_http_get_check,
                 param_discover_secrets=self._literal_secrets,
+                passive_http_verify_artifact_root=(
+                    run_dir / PASSIVE_HTTP_VERIFY_TOOL if self._passive_http_verify else None
+                ),
+                passive_http_verify_secrets=self._literal_secrets,
+                auth_token_tamper=self._auth_token_tamper,
+                auth_token_tamper_artifact_root=(
+                    run_dir / AUTH_TOKEN_TAMPER_TOOL
+                    if self._auth_token_tamper is not None else None
+                ),
             )
         )
         run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
@@ -3772,6 +3809,10 @@ class Harness:
             ) if self._private_sqlmap else None),
             private_oracle_tool=oracle_tool,
             xss_stored_flow_tool=run_registry.get(XSS_STORED_FLOW_TOOL),
+            coverage_verifier_tools=tuple(
+                tool for name in sorted(COVERAGE_VERIFIER_TOOLS)
+                if (tool := run_registry.get(name)) is not None
+            ),
             bola_read_verifier_tool=(
                 run_registry.get("bola_verify_case") if self._bola_read_attestation else None
             ),
@@ -3828,7 +3869,7 @@ class Harness:
                 run_store.set_durable_sink(traffic_store)
                 if effective_proxy:
                     proxy_policy = _proxy_policy(scoped_policy)
-                    proxy_guard = DefaultPolicyGuard(proxy_policy)
+                    proxy_guard = _build_guard(proxy_policy, write_ledger=run_write_ledger)
                     proxy_guard.set_worker_intent_resolver(
                         lambda worker_run_id: (
                             binding[1] if (binding := run_store.get_worker_binding(
@@ -3871,6 +3912,7 @@ class Harness:
                 run_store.cookie_sessions.discard(run_dir.name)
                 run_store.clear_run_secret_index(run_dir.name)
                 run_auth_store.clear()
+                _close_write_ledger(run_write_ledger)
                 try:
                     if proxy_server is not None:
                         proxy_server.close()
@@ -3961,6 +4003,33 @@ def _param_discover_authorize(
         return guard.check(spec, {"method": method, "url": url}, worker_run_id=worker_run_id)
 
     return authorize
+
+
+def _build_guard(
+    policy: PolicyConfig,
+    *,
+    write_ledger: WritePolicyLedger | None = None,
+    require_http_permissions: bool = False,
+) -> DefaultPolicyGuard:
+    """The one way app.py builds a policy guard (Coverage Unlock RFC section 2.3, L1).
+
+    `write_ledger` is the run's write-policy ledger; a guard built without one (the harness
+    base guard, the planner's `decide`, revalidation) can never allow a policy write."""
+    return DefaultPolicyGuard(
+        policy, require_http_permissions=require_http_permissions, write_ledger=write_ledger,
+    )
+
+
+def _run_write_ledger(policy: PolicyConfig, engine_run_id: str) -> WritePolicyLedger | None:
+    """A new write-policy ledger for one engine run, or None when the policy declares none."""
+    if policy.write_policy is None:
+        return None
+    return WritePolicyLedger(engine_run_id, policy.write_policy)
+
+
+def _close_write_ledger(ledger: WritePolicyLedger | None) -> None:
+    if ledger is not None:
+        ledger.close()
 
 
 def _proxy_policy(policy: PolicyConfig) -> PolicyConfig:
@@ -5109,6 +5178,7 @@ class _LoopIntentWorker:
         private_sqlmap_tool: ToolSpec | None = None,
         private_oracle_tool: ToolSpec | None = None,
         xss_stored_flow_tool: ToolSpec | None = None,
+        coverage_verifier_tools: tuple[ToolSpec, ...] = (),
         bola_read_verifier_tool: ToolSpec | None = None,
         document_hashes: Mapping[str, str] | None = None,
         experiment_auth_name: str | None = None,
@@ -5145,6 +5215,10 @@ class _LoopIntentWorker:
         # The run-registry spec of xss_verify_stored_flow (None when the run has none): a
         # public tool of the xss_proof profile, trusted for host attestation by identity.
         self._xss_stored_flow_tool = xss_stored_flow_tool
+        # The run-registry specs of the Coverage Unlock host verifiers this run registered
+        # (none unless a preset enables one): public tools of their bound profile, trusted for
+        # host attestation by identity like xss_verify_stored_flow.
+        self._coverage_verifier_tools = coverage_verifier_tools
         # The run-registry spec of bola_verify_case; None when `bola_read_attestation` is off.
         self._bola_read_verifier_tool = bola_read_verifier_tool
         self._model = model
@@ -5404,7 +5478,7 @@ class _LoopIntentWorker:
                         tool.name: tool
                         for tool in (
                             self._private_sqlmap_tool, self._private_oracle_tool,
-                            self._xss_stored_flow_tool,
+                            self._xss_stored_flow_tool, *self._coverage_verifier_tools,
                         )
                         if tool is not None
                     } or None,

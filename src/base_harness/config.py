@@ -20,13 +20,17 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import unquote, urlsplit
 
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
 from base_harness.types import REVIEW_PROFILE_ID, WORKER_PROFILE_ID_RE
+
+if TYPE_CHECKING:
+    # Type only: `base_harness.policy` imports this module.
+    from base_harness.policy.write_policy import WritePolicy
 
 logger = logging.getLogger(__name__)
 
@@ -520,6 +524,9 @@ class PolicyConfig:
     allowed_paths: tuple[str, ...] = ()  # 읽기를 허용할 디렉터리(절대 경로로 해석)
     repeat_safe_get_targets: tuple[str, ...] = ()  # 상태를 바꾸지 않는 정확한 GET 경로
     approvals: tuple[Approval, ...] = ()  # 상태 변경 도구는 일치하는 기록이 있을 때만 실행
+    # ENH-08 (Coverage Unlock): frozen `$.write_policy`; None (absent) is today's behaviour.
+    # Keyword-only and last, so positional construction is unchanged; `replace` keeps it.
+    write_policy: WritePolicy | None = field(default=None, kw_only=True)
 
     def url_scope_error(self, name: str, value: object) -> str | None:
         """Return the scope rejection for a named URL argument, or None if allowed."""

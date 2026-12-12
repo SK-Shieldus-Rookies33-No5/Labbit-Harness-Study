@@ -3315,6 +3315,13 @@ class UiJobService:
                     HTTPStatus.BAD_REQUEST, "checklist_pdf_unsupported",
                     _CHECKLIST_START_REFUSAL,
                 )
+            if cfg.write_policy is not None:
+                # Coverage Unlock RFC 2.4 (F3): this start path builds its own PolicyConfig and
+                # does not carry the write policy, so it refuses instead of dropping the key.
+                raise UiJobApiError(
+                    HTTPStatus.BAD_REQUEST, "write_policy_unsupported",
+                    "jobs with write_policy start from run-plan, not the jobs server",
+                )
             cfg = apply_coverage_checks(cfg)
             cfg, auto_criteria = apply_auto_criteria(cfg)
             criteria_approval = auto_criteria_approval(cfg, auto_criteria)

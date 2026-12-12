@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+import re
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from threading import Lock
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 from weakref import WeakKeyDictionary
 
@@ -26,6 +27,7 @@ from base_harness.tools.auth import (
     PUBLIC_AUTH_REASONS,
     AuthContextError,
     AuthContextStore,
+    CredentialVariant,
     canonical_http_origin,
     public_auth_reason,
 )
@@ -94,6 +96,20 @@ CALL_TIME_EXHAUSTED = (
     "not started: this tool call has no time left for another request; nothing was sent"
 )
 MIN_REQUEST_SECONDS = 0.5
+# Coverage Unlock seam (RFC section 5): the only header a host tool may add to a host GET, and
+# its one value shape (an http(s) origin; the CORS probe uses a per-run name under .invalid).
+# Both refusals are checked before any gate, grant or request. Fixed text.
+HOST_GET_EXTRA_HEADERS = frozenset({"origin"})
+HOST_GET_HEADER_REFUSED = (
+    "blocked: a host GET may add only one Origin header holding an http(s) origin; nothing "
+    "was sent"
+)
+HOST_GET_VARIANT_REFUSED = (
+    "blocked: a credential variant needs the auth_context_id it varies; nothing was sent"
+)
+_HOST_ORIGIN_VALUE = re.compile(
+    r"https?://[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::\d{1,5})?"
+)
 # What an ensure's identity GET showed (EnsureOutcome.identity; browser_login reports the
 # two failures as `identity_check`). Logged strings: a compatibility contract.
 IDENTITY_VERIFIED = "verified"
@@ -215,9 +231,17 @@ def _verified_principal(
     return principal_id
 
 
-# Sends one GET through `send_recorded` with the composition root's HTTP bindings; the third
-# argument is the producer call ID written to the record when it differs from the transaction.
-SendRecordedGet = Callable[[dict[str, Any], ToolContext, str], dict[str, Any]]
+class SendRecordedGet(Protocol):
+    """Sends one GET through `send_recorded` with the composition root's HTTP bindings.
+
+    The third argument is the producer call ID written to the record when it differs from the
+    transaction. `credential_variant` is passed (as a keyword) only when a host verifier asked
+    for one, so a sender written before the Coverage Unlock seam keeps working unchanged."""
+
+    def __call__(
+        self, arguments: dict[str, Any], context: ToolContext, producer_call_id: str = "", /,
+        *, credential_variant: CredentialVariant | None = None,
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,11 +336,27 @@ class HostGetSender:
     def get(
         self, url: str, context: ToolContext, *, transaction_id: str,
         auth_context_id: str | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+        credential_variant: CredentialVariant | None = None,
     ) -> HostGet:
         """Gate, authorize (one grant call when the run needs one), then send one GET stored
         under `transaction_id` in this worker. No retry and no redirect is followed, and no
         request starts once the call is out of time, also when the authorization itself took
-        that time (the deadline is checked again after the guard answers)."""
+        that time (the deadline is checked again after the guard answers).
+
+        Coverage Unlock seam (RFC section 5), both host-only and absent from every model
+        schema; with neither given the request is exactly the one sent before the seam:
+
+        - `extra_headers`: at most one `Origin` (any case) whose value is an http(s) origin,
+          added after the worker's own http_request resolved the GET (the CORS probe of
+          ENH-10). Any other name or value is refused before any gate: nothing is spent or sent.
+        - `credential_variant`: an opaque `CredentialVariant` handed to `send_recorded`,
+          which builds the credential through `AuthContextStore.inject_variant` (ENH-09). It
+          needs `auth_context_id`; without one it is refused before any gate. The guard sees
+          the same GET as for the context's own credential."""
+        refusal = _seam_refusal(extra_headers, auth_context_id, credential_variant)
+        if refusal:
+            return HostGet(refusal=refusal)
         scope = current_scope()
         if scope is None:
             return _blocked(HTTP_REQUEST_UNAVAILABLE_BLOCK)
@@ -329,9 +369,18 @@ class HostGetSender:
         if isinstance(decided, HostGet):
             return decided
         decision, request = decided
+        if extra_headers:
+            request = _with_extra_headers(request, extra_headers)
         producer = context.call_id if transaction_id != context.call_id else ""
         try:
-            record = self.send(request, replace(context, call_id=transaction_id), producer)
+            sent_context = replace(context, call_id=transaction_id)
+            record = (
+                self.send(request, sent_context, producer)
+                if credential_variant is None
+                else self.send(
+                    request, sent_context, producer, credential_variant=credential_variant,
+                )
+            )
         except RecordedSendRefused:
             return HostGet(
                 refusal=ENSURE_BUSY_MESSAGE, approval_ref=decision.approval_ref,
@@ -375,6 +424,40 @@ class HostGetSender:
                 approval_remaining=decision.approval_remaining,
             )
         return decision, request
+
+
+def _seam_refusal(
+    extra_headers: Mapping[str, str] | None, auth_context_id: str | None,
+    credential_variant: CredentialVariant | None,
+) -> str:
+    """The fixed refusal of a malformed seam argument, or "" when the request may proceed."""
+    if extra_headers and (
+        not isinstance(extra_headers, Mapping)
+        or len(extra_headers) != 1
+        or not all(
+            isinstance(name, str) and name.lower() in HOST_GET_EXTRA_HEADERS
+            and isinstance(value, str) and _HOST_ORIGIN_VALUE.fullmatch(value) is not None
+            for name, value in extra_headers.items()
+        )
+    ):
+        return HOST_GET_HEADER_REFUSED
+    if credential_variant is not None and (
+        not isinstance(credential_variant, CredentialVariant) or not auth_context_id
+    ):
+        return HOST_GET_VARIANT_REFUSED
+    return ""
+
+
+def _with_extra_headers(request: dict[str, Any], extra: Mapping[str, str]) -> dict[str, Any]:
+    """The resolved GET with the host's checked headers; a resolver-added header of the same
+    name (any case) is replaced, never sent twice."""
+    names = {name.lower() for name in extra}
+    headers = {
+        name: value for name, value in dict(request.get("headers") or {}).items()
+        if name.lower() not in names
+    }
+    headers.update(extra)
+    return {**request, "headers": headers}
 
 
 def _blocked(refusal: str) -> HostGet:

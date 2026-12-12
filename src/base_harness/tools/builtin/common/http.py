@@ -43,7 +43,13 @@ from base_harness.redaction import (
     mask_text,
     mask_url,
 )
-from base_harness.tools.auth import AuthContextError, AuthContextStore, public_auth_reason
+from base_harness.tools.auth import (
+    CREDENTIAL_VARIANT_UNAVAILABLE,
+    AuthContextError,
+    AuthContextStore,
+    CredentialVariant,
+    public_auth_reason,
+)
 from base_harness.tools.transactions import (
     REFERENCE_KEY,
     SCHEMA_VERSION,
@@ -335,6 +341,7 @@ def send_recorded(
     producer_call_id: str = "",
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
+    credential_variant: CredentialVariant | None = None,
 ) -> Record:
     """Send one request and store its record under `context.call_id`; the one sending path.
 
@@ -348,6 +355,14 @@ def send_recorded(
     request, which may differ from the transaction ID. Raises :class:`RecordedSendRefused`
     before anything is sent when the transaction ID was already used or is in progress in this
     run, or when the auth context is busy.
+
+    `credential_variant` (Coverage Unlock seam, host verifiers only): None sends exactly what
+    it always did. A variant needs `auth_context_id` and no `session_id`; the credential is
+    then built by `AuthContextStore.inject_variant`, which registers every forged value in
+    this run's secret index before the send, and the exchange never touches the stored context
+    (no cookie update, identity attempt or invalidation). Its record carries the variant's
+    public label under `request.credential_variant` instead of `request.auth_context_id`, so
+    no reader can take it for a capture made with the context's own credential.
     """
     key = (store, context.run_id, context.call_id)
     auth_key = (
@@ -379,6 +394,7 @@ def send_recorded(
             network_budget=network_budget,
             bola_post_gate=bola_post_gate,
             bola_read_gate=bola_read_gate,
+            credential_variant=credential_variant,
         )
         if producer_call_id:
             record["producer_call_id"] = producer_call_id
@@ -505,6 +521,7 @@ def _exchange(
     network_budget: NetworkRequestBudget | None = None,
     bola_post_gate: BolaPostGate | None = None,
     bola_read_gate: BolaReadGate | None = None,
+    credential_variant: CredentialVariant | None = None,
 ) -> Record:
     """요청 1건을 보내고 결과(실패 포함)를 트랜잭션 레코드로 만든다."""
     method = arguments.get("method", "GET")
@@ -593,7 +610,24 @@ def _exchange(
     try:
         if client_configuration_failed:
             raise _ClientConfigurationInvalid()
-        if auth_context_id is not None:
+        if credential_variant is not None:
+            # Seam (Coverage Unlock R1-R3): the variant's credential, its forged values
+            # registered before the send; no identity attempt is reserved for it.
+            if (
+                auth_context_id is None or session_id is not None or auth_store is None
+                or store is None
+            ):
+                raise AuthContextError(CREDENTIAL_VARIANT_UNAVAILABLE)
+            # Recorded first, so a refused variant is never read as the context's own capture.
+            record["request"]["credential_variant"] = credential_variant.label
+            secret_store = store
+            headers = auth_store.inject_variant(
+                auth_context_id, url, headers, credential_variant, method=method,
+                register_secrets=lambda values: secret_store.register_run_secrets(
+                    context.run_id, *values
+                ),
+            )
+        elif auth_context_id is not None:
             if auth_store is None:
                 raise AuthContextError(_AUTH_NOT_CONFIGURED)
             headers = auth_store.inject(
@@ -601,6 +635,7 @@ def _exchange(
                 identity_proof_id=f"{context.run_id}:{context.call_id}",
             )
             identity_check = method == "GET" and auth_store.is_identity_url(auth_context_id, url)
+        if auth_context_id is not None:
             wire_headers.update(
                 {
                     name: value
@@ -609,7 +644,8 @@ def _exchange(
                     and not name.lower().startswith("x-base-harness-")
                 }
             )
-            record["request"]["auth_context_id"] = auth_context_id
+            if credential_variant is None:
+                record["request"]["auth_context_id"] = auth_context_id
         session_scope = (
             store.cookie_sessions.use(store.cookie_run_id(context.run_id), session_id)
             if session_id is not None and store is not None
@@ -671,7 +707,7 @@ def _exchange(
                 }
                 if session is not None:
                     _update_session_cookies(session.cookies, session_jar, response)
-                if auth_context_id is not None:
+                if auth_context_id is not None and credential_variant is None:
                     auth_store.update_cookies(auth_context_id, url, response)
     except _NetworkRequestBudgetExceeded:
         record["execution"]["error"] = "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED"

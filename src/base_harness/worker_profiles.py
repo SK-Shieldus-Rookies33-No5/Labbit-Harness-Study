@@ -426,6 +426,30 @@ PENTEST_ORACLE_TOOL = "pentest_oracle"
 # it is a run-registry tool the profile lists; like them its PASS/FAIL counts only under the
 # loop's host attestation of that exact call.
 XSS_STORED_FLOW_TOOL = "xss_verify_stored_flow"
+# Coverage Unlock (docs/engineering/coverage-unlock-rfc.md, D1): two host verifier bindings and
+# no VERIFIER_GATES family. Tool names and check strings are report contracts. ENH-10: one
+# host-sent read graded by the host, served to `general`. ENH-09: host-side credential
+# tampering, served only to `auth_tamper`.
+PASSIVE_HTTP_VERIFY_TOOL = "passive_http_verify"
+PASSIVE_HTTP_CHECKS = frozenset({
+    "missing_hsts",
+    "missing_csp",
+    "missing_x_content_type_options",
+    "missing_clickjacking_protection",
+    "cors_credentialed_origin_reflection",
+    "cookie_missing_httponly",
+    "cookie_missing_secure",
+    "cookie_missing_samesite",
+    "debug_stack_trace_disclosure",
+    "credential_value_disclosure",
+})
+AUTH_TOKEN_TAMPER_TOOL = "auth_token_tamper_verify"
+AUTH_TAMPER_PROFILE_ID = "auth_tamper"
+AUTH_TOKEN_TAMPER_CHECKS = frozenset({
+    "jwt_signature_validation",
+    "jwt_claim_integrity",
+    "session_cookie_integrity",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -450,7 +474,16 @@ HOST_VERIFIER_TOOLS: Mapping[str, HostVerifierBinding] = MappingProxyType({
     XSS_STORED_FLOW_TOOL: HostVerifierBinding(
         XSS_STORED_FLOW_TOOL, "xss_proof", frozenset({"xss", "stored_xss"})
     ),
+    PASSIVE_HTTP_VERIFY_TOOL: HostVerifierBinding(
+        PASSIVE_HTTP_VERIFY_TOOL, "general", PASSIVE_HTTP_CHECKS
+    ),
+    AUTH_TOKEN_TAMPER_TOOL: HostVerifierBinding(
+        AUTH_TOKEN_TAMPER_TOOL, AUTH_TAMPER_PROFILE_ID, AUTH_TOKEN_TAMPER_CHECKS
+    ),
 })
+# The Coverage Unlock bindings above: served only to their bound profile (app.py
+# `_task_tooling`), whatever a profile or task lists.
+COVERAGE_VERIFIER_TOOLS = frozenset({PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL})
 
 
 @dataclass(frozen=True, slots=True)

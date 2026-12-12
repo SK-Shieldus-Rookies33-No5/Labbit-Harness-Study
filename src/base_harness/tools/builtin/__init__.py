@@ -10,13 +10,14 @@ from base_harness.bola_post_gate import BolaPostGate
 from base_harness.bola_read_gate import BolaReadGate
 from base_harness.config import CredentialReference, PolicyConfig, ToolLimits
 from base_harness.protocols import OracleAuthorize, PolicyGuard
-from base_harness.tools.auth import AuthContextStore
+from base_harness.tools.auth import AuthContextStore, CredentialVariant
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolSpec
 from base_harness.worker_profiles import VerifierRequirements
 from base_harness.xss_workflow import XssFireStoreProtocol
 
 from .auth.e2e_login import e2e_encrypt_login_password_tool
+from .auth.token_tamper import AuthTokenTamperSettings, auth_token_tamper_verify_tool
 from .bola.access_plan import bola_plan_tool
 from .bola.candidates import bola_find_candidates_tool
 from .bola.case import bola_case_tools
@@ -77,6 +78,7 @@ from .file_download.observed import TraversalProfile
 from .file_download.plan import DownloadPlans, file_download_plan_tool
 from .file_download.surface import file_download_find_candidates_tool
 from .file_download.verify import file_download_verify_tool
+from .passive import passive_http_verify_tool
 from .sqli import SqliVerifierBinding, sqli_tools
 from .sqli.blind_sqli import blind_sqli_tools
 from .sqli.capture_review import sqli_review_captures_tool
@@ -257,8 +259,16 @@ def default_tools(
     param_discover_secrets: Callable[[], Sequence[str]] | None = None,
     browser_e2e_sessions: "BrowserSessions | None" = None,
     discovery_ledger: "DiscoveryLedger | None" = None,
+    passive_http_verify_artifact_root: Path | None = None,
+    passive_http_verify_secrets: Callable[[], Sequence[str]] | None = None,
+    auth_token_tamper: AuthTokenTamperSettings | None = None,
+    auth_token_tamper_artifact_root: Path | None = None,
 ) -> list[ToolSpec]:
-    """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
+    """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다.
+
+    Coverage Unlock (opt-in, absent by default): `passive_http_verify` is registered only with
+    an artifact root, and `auth_token_tamper_verify` only with its settings and an artifact
+    root; both need the host GET binding (`param_discover_authorize_for`)."""
     if sqli_binding is not None and sqli_binding.store is not store:
         raise ValueError("sqli_binding was built for a different transaction store")
     observations = xss_observations if xss_observations is not None else XssObservationStore()
@@ -294,15 +304,18 @@ def default_tools(
         http_get_authorize = param_discover_authorize_for(by_name["http_request"])
 
         def send_get(
-            arguments: dict[str, Any], context: ToolContext, producer_call_id: str = "",
+            arguments: dict[str, Any], context: ToolContext, producer_call_id: str = "", /,
+            *, credential_variant: CredentialVariant | None = None,
         ) -> dict[str, Any]:
-            # Exactly the bindings http_tools received above (the parity invariant).
+            # Exactly the bindings http_tools received above (the parity invariant); the
+            # variant handle (Coverage Unlock seam) is forwarded as given.
             return send_recorded(
                 arguments, None, context,
                 store=store, limits=limits, transport=transport, proxy=proxy,
                 auth_store=auth_store, network_budget=xss_network_budget,
                 producer_call_id=producer_call_id,
                 bola_post_gate=bola_post_gate, bola_read_gate=bola_read_gate,
+                credential_variant=credential_variant,
             )
 
         host_get = HostGetSender(
@@ -378,6 +391,23 @@ def default_tools(
             if auth_store is not None else []
         ),
         *([verifier_baseline_tool(auth_store, store, host_get)] if host_get is not None else []),
+        *(
+            [passive_http_verify_tool(
+                store, host_get, auth_store=auth_store,
+                declared_secrets=passive_http_verify_secrets or (lambda: ()),
+                artifact_root=passive_http_verify_artifact_root,
+            )]
+            if host_get is not None and passive_http_verify_artifact_root is not None else []
+        ),
+        *(
+            [auth_token_tamper_verify_tool(
+                store, auth_store, host_get, settings=auth_token_tamper,
+                artifact_root=auth_token_tamper_artifact_root,
+            )]
+            if host_get is not None and auth_store is not None
+            and auth_token_tamper is not None and auth_token_tamper_artifact_root is not None
+            else []
+        ),
         *(
             [browser_e2e_discover_tool(
                 browser_login_policy, browser_e2e_guard, store,

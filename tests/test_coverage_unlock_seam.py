@@ -1,0 +1,597 @@
+"""Coverage Unlock Slice 0: the seam commit (docs/engineering/coverage-unlock-rfc.md section 5).
+
+Contracts protected here, each owned by the seam and relied on by Slices 1-3:
+
+- `HostGetSender.get`: with no `extra_headers` and no `credential_variant` the request is the
+  one sent before the seam; `extra_headers` admits only one Origin with an http(s) origin; a
+  refused seam argument sends nothing and spends nothing.
+- `send_recorded` with a `CredentialVariant`: the credential comes only from
+  `AuthContextStore.inject_variant`, forged values are registered in the run's secret index
+  before the request leaves, and the stored context is never touched (R1-R3, sign-off note 1).
+  Without the Slice 3 body every variant is refused with 0 transport calls.
+- Write policy: the guard and ledger signatures exist and change no decision; every
+  `$.write_policy` declaration is refused until write-policy-1 exists (fail closed).
+- Experiment keys, tool registration, profile serving and checklist attribution of the two new
+  host verifier bindings; all absent by default.
+
+Expected values come from the RFC, not from the implementation. HTTP stays in MockTransport.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import Any
+
+import httpx
+import pytest
+
+import base_harness.tools.builtin as builtin_module
+from base_harness.app import _build_guard, _proxy_policy, _run_write_ledger, _task_tooling
+from base_harness.config import Approval, PolicyConfig, ToolLimits
+from base_harness.policy import DefaultPolicyGuard
+from base_harness.policy.write_policy import (
+    WRITE_POLICY_RULESET,
+    WritePolicy,
+    WritePolicyEntry,
+    WritePolicyError,
+    WritePolicyLedger,
+    check_write_policy_accounts,
+    parse_write_policy,
+)
+from base_harness.report.checklist_matrix import verifier_attributions
+from base_harness.run_plan import (
+    ExperimentError,
+    load_experiment,
+    require_oracle_profile,
+)
+from base_harness.tools import DefaultToolExecutor, ToolRegistry
+from base_harness.tools.auth import (
+    CREDENTIAL_VARIANT_UNAVAILABLE,
+    PUBLIC_AUTH_REASONS,
+    AuthContextError,
+    AuthContextStore,
+    CredentialVariant,
+    public_auth_reason,
+)
+from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin.auth.token_tamper import (
+    AUTH_TOKEN_TAMPER_UNAVAILABLE,
+    AuthTokenTamperSettings,
+)
+from base_harness.tools.builtin.common.auth_handoff import (
+    HOST_GET_HEADER_REFUSED,
+    HOST_GET_VARIANT_REFUSED,
+    HostGetSender,
+)
+from base_harness.tools.builtin.passive.verify import PASSIVE_HTTP_VERIFY_UNAVAILABLE
+from base_harness.tools.transactions import TransactionStore
+from base_harness.types import ToolContext, ToolOutput, ToolSpec, ToolStatus
+from base_harness.verdict_tiers import VERIFIER_TOOLS
+from base_harness.worker_profiles import (
+    AUTH_TAMPER_PROFILE_ID,
+    AUTH_TOKEN_TAMPER_TOOL,
+    HOST_VERIFIER_TOOLS,
+    PASSIVE_HTTP_VERIFY_TOOL,
+    load_snapshot,
+)
+from tests.test_auth_ensure import ORIGIN, Kit
+from tests.test_checklist_pdf_wiring import catalog
+from tests.test_experiment import mutated, write
+from tests.test_oracle_checklist import attested, bound
+
+WORKER = "seam-worker"
+ITEMS = ORIGIN + "/api/items"
+CONTEXT = "operator-ctx"
+OPERATOR_TOKEN = "OPERATOR-TOKEN-4e1d"
+FORGED = "FORGED-TOKEN-9b77"
+PROBE_ORIGIN = "https://probe-31f0.invalid"
+
+
+# --------------------------------------------------------------------------- HostGetSender
+
+
+class _SeamKit:
+    """The Iter42 kit (real stores, real default_tools wiring, real executor and guard), with
+    the run's own `HostGetSender` captured from `default_tools` and a host probe tool that
+    calls it as a Slice 1 or Slice 3 verifier will."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, **options: Any) -> None:
+        senders: list[HostGetSender] = []
+        original = builtin_module.verifier_baseline_tool
+
+        def capture(auth: Any, store: Any, sender: HostGetSender) -> ToolSpec:
+            senders.append(sender)
+            return original(auth, store, sender)
+
+        monkeypatch.setattr(builtin_module, "verifier_baseline_tool", capture)
+        self.kit = Kit(**options)
+        (self.sender,) = senders
+        self.request: dict[str, Any] = {}
+        self.outcomes: list[Any] = []
+
+        def probe(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
+            outcome = self.sender.get(
+                self.request.get("url", ITEMS), context, transaction_id=context.call_id,
+                **{key: value for key, value in self.request.items() if key != "url"},
+            )
+            self.outcomes.append(outcome)
+            return ToolOutput(json.dumps({"refusal": outcome.refusal}))
+
+        self.kit.registry.register(ToolSpec(
+            name="seam_probe", description="host GET probe",
+            parameters={"type": "object", "additionalProperties": False},
+            handler=probe, self_authorizing=True,
+        ))
+        self.kit.auth.register(
+            CONTEXT, origin=ORIGIN, headers={"Authorization": f"Bearer {OPERATOR_TOKEN}"},
+        )
+
+    def probe(self, call_id: str, **request: Any):
+        self.request = request
+        result = self.kit.call(WORKER, "seam_probe", {}, call_id)
+        assert result.status is ToolStatus.OK, result.content
+        return self.outcomes[-1]
+
+    def sent(self) -> list[httpx.Request]:
+        return [r for r in self.kit.target.requests if r.url.path == "/api/items"]
+
+
+def _answer_items(kit: Kit, **headers: str) -> None:
+    kit.target.paths["/api/items"] = lambda request: httpx.Response(
+        200, json={"items": []}, headers=headers,
+    )
+
+
+def _wire(request: httpx.Request) -> list[tuple[str, str]]:
+    return [(name.lower(), value) for name, value in request.headers.multi_items()]
+
+
+@pytest.mark.parametrize("auth_context_id", [None, CONTEXT])
+def test_defaults_send_exactly_the_worker_http_request_get(monkeypatch, auth_context_id):
+    seam = _SeamKit(monkeypatch)
+    _answer_items(seam.kit)
+    arguments: dict[str, Any] = {"url": ITEMS}
+    if auth_context_id is not None:
+        arguments["auth_context_id"] = auth_context_id
+    direct = seam.kit.call(WORKER, "http_request", arguments, "direct")
+    assert direct.status is ToolStatus.OK, direct.content
+    plain = seam.probe("plain", auth_context_id=auth_context_id)
+    empty = seam.probe("empty", auth_context_id=auth_context_id, extra_headers={})
+    assert plain.refusal == empty.refusal == ""
+    first, second, third = seam.sent()
+    assert (first.method, str(first.url)) == (second.method, str(second.url)) == ("GET", ITEMS)
+    assert _wire(first) == _wire(second) == _wire(third)
+    record = seam.kit.traffic.get(WORKER, "plain")
+    assert "producer_call_id" not in record  # the probe sends under its own call ID
+    assert "credential_variant" not in record["request"]
+    assert ("auth_context_id" in record["request"]) is (auth_context_id is not None)
+
+
+@pytest.mark.parametrize("name", ["Origin", "origin", "ORIGIN"])
+def test_one_origin_header_is_added_to_the_same_get(monkeypatch, name):
+    seam = _SeamKit(monkeypatch)
+    _answer_items(seam.kit)
+    baseline = seam.probe("baseline")
+    probed = seam.probe("probed", extra_headers={name: PROBE_ORIGIN})
+    assert baseline.refusal == probed.refusal == ""
+    plain, with_origin = seam.sent()
+    assert with_origin.headers.get_list("origin") == [PROBE_ORIGIN]
+    assert [item for item in _wire(with_origin) if item[0] != "origin"] == _wire(plain)
+    assert str(with_origin.url) == ITEMS and with_origin.method == "GET"
+
+
+@pytest.mark.parametrize("extra", [
+    {"X-Probe": "1"},
+    {"Cookie": "sid=attacker"},
+    {"Authorization": "Bearer x"},
+    {"Origin": "null"},
+    {"Origin": "https://probe.invalid/path"},
+    {"Origin": "https://probe.invalid\r\nX-Injected: 1"},
+    {"Origin": "ftp://probe.invalid"},
+    {"Origin": PROBE_ORIGIN, "origin": PROBE_ORIGIN},
+])
+def test_any_other_host_header_is_refused_before_any_gate(monkeypatch, extra):
+    # Interactive grants are required, so a spent grant would be visible as an approval_ref.
+    seam = _SeamKit(monkeypatch, require_permissions=True)
+    seam.kit.guard.grant_http_permission(
+        Approval("APR-read", "http_request", "GET", ITEMS, 5),
+    )
+    outcome = seam.probe("refused", extra_headers=extra)
+    assert outcome.refusal == HOST_GET_HEADER_REFUSED
+    assert (outcome.record, outcome.approval_ref, outcome.policy_blocked) == (None, "", False)
+    assert seam.kit.target.requests == []
+    assert seam.kit.traffic.get(WORKER, "refused") is None
+    # Paired allowed call: the same grant pays for an Origin-only probe.
+    allowed = seam.probe("allowed", extra_headers={"Origin": PROBE_ORIGIN})
+    assert (allowed.refusal, allowed.approval_ref) == ("", "APR-read")
+    assert len(seam.kit.target.requests) == 1
+
+
+def test_a_variant_without_its_context_is_refused_before_any_gate(monkeypatch):
+    seam = _SeamKit(monkeypatch)
+    outcome = seam.probe(
+        "no-context", credential_variant=CredentialVariant("bearer", "owner"),
+    )
+    assert outcome.refusal == HOST_GET_VARIANT_REFUSED and outcome.record is None
+    assert seam.kit.target.requests == []
+    assert seam.kit.traffic.get(WORKER, "no-context") is None
+
+
+@pytest.mark.parametrize("variant", [
+    CredentialVariant("bearer", "owner"),
+    CredentialVariant("bearer", "absent"),
+    CredentialVariant("bearer", "tampered", "jwt_alg_none"),
+    CredentialVariant("cookie", "tampered", "cookie_value_corrupt"),
+])
+def test_without_the_slice3_body_every_variant_sends_nothing(monkeypatch, variant):
+    seam = _SeamKit(monkeypatch)
+    _answer_items(seam.kit, **{"Set-Cookie": "sid=fresh; Path=/"})
+    before = seam.kit.auth.metadata(CONTEXT)
+    outcome = seam.probe("variant", auth_context_id=CONTEXT, credential_variant=variant)
+    assert seam.kit.target.requests == []
+    record = outcome.record
+    assert record["response"] is None
+    assert record["execution"]["error"] == f"AuthContextError: {CREDENTIAL_VARIANT_UNAVAILABLE}"
+    assert record["request"]["credential_variant"] == variant.label
+    assert "auth_context_id" not in record["request"]
+    assert seam.kit.auth.metadata(CONTEXT) == before
+    # Paired: the context's own credential still works through the same sender.
+    owned = seam.probe("owned", auth_context_id=CONTEXT)
+    assert owned.record["response"]["status"] == 200
+    assert seam.sent()[0].headers["Authorization"] == f"Bearer {OPERATOR_TOKEN}"
+
+
+def test_forged_values_are_registered_before_the_send_and_the_context_is_untouched(
+    monkeypatch,
+):
+    """Sign-off note (1) / R2-R3, with a stand-in for the Slice 3 body."""
+    seam = _SeamKit(monkeypatch)
+    order: list[str] = []
+    registered: list[tuple[str, ...]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        order.append("sent")
+        return httpx.Response(
+            200, json={"echo": request.headers.get("Authorization", "")},
+            headers={"Set-Cookie": "sid=server-set; Path=/"},
+        )
+
+    seam.kit.target.paths["/api/items"] = respond
+    seen: dict[str, Any] = {}
+
+    def inject_variant(context_id, url, headers, variant, *, method, register_secrets):
+        seen.update(context_id=context_id, url=url, variant=variant, method=method)
+        register_secrets((FORGED,))
+        registered.append((FORGED,))
+        order.append("registered")
+        return {**headers, "Authorization": f"Bearer {FORGED}"}
+
+    monkeypatch.setattr(seam.kit.auth, "inject_variant", inject_variant)
+    real_register = seam.kit.traffic.register_run_secrets
+    monkeypatch.setattr(
+        seam.kit.traffic, "register_run_secrets",
+        lambda worker, *values: (order.append("indexed"), real_register(worker, *values))[1],
+    )
+    before = seam.kit.auth.metadata(CONTEXT)
+    variant = CredentialVariant("bearer", "tampered", "jwt_sig_strip")
+    outcome = seam.probe("tampered", auth_context_id=CONTEXT, credential_variant=variant)
+
+    assert order == ["indexed", "registered", "sent"]
+    assert seen == {"context_id": CONTEXT, "url": ITEMS, "variant": variant, "method": "GET"}
+    (sent,) = seam.sent()
+    assert sent.headers.get_list("authorization") == [f"Bearer {FORGED}"]
+    assert outcome.record["response"]["status"] == 200
+    assert outcome.record["request"]["credential_variant"] == "bearer:tampered:jwt_sig_strip"
+    assert "auth_context_id" not in outcome.record["request"]
+    # R3: the response's Set-Cookie never reaches the stored context.
+    assert seam.kit.auth.metadata(CONTEXT) == before
+    # The forged value is a run secret: the public copy of the record masks it.
+    public = json.dumps(seam.kit.traffic.record(WORKER, "tampered"))
+    assert FORGED not in public
+
+
+def test_a_sender_written_before_the_seam_still_works(monkeypatch):
+    """A three-argument `send` (test doubles, older wiring) gets no new keyword."""
+    seam = _SeamKit(monkeypatch)
+    calls: list[tuple] = []
+    real = seam.sender.send
+
+    def legacy(arguments, context, producer=""):
+        calls.append((arguments["url"], producer))
+        return real(arguments, context, producer)
+
+    seam.sender = replace(seam.sender, send=legacy)
+    _answer_items(seam.kit)
+    assert seam.probe("legacy", extra_headers={"Origin": PROBE_ORIGIN}).refusal == ""
+    assert calls == [(ITEMS, "")]
+
+
+# --------------------------------------------------------------------------- CredentialVariant
+
+
+def test_credential_variant_is_a_closed_vocabulary_whose_label_hides_claims():
+    claim = CredentialVariant(
+        "bearer", "tampered", "jwt_claim_swap", claim="sub", claim_value_from="literal:admin",
+    )
+    assert claim.label == "bearer:tampered:jwt_claim_swap"
+    assert "admin" not in repr(claim) and "sub" not in repr(claim).replace("jwt_claim_swap", "")
+    assert CredentialVariant("cookie", "absent").label == "cookie:absent"
+    for bad in (
+        dict(carrier="basic", mode="owner"),
+        dict(carrier="bearer", mode="replay"),
+        dict(carrier="bearer", mode="tampered"),
+        dict(carrier="bearer", mode="owner", mutation="jwt_alg_none"),
+        dict(carrier="bearer", mode="tampered", mutation="cookie_value_corrupt"),
+        dict(carrier="cookie", mode="tampered", mutation="jwt_sig_strip"),
+        dict(carrier="bearer", mode="tampered", mutation="jwt_claim_swap"),
+        dict(carrier="bearer", mode="tampered", mutation="jwt_alg_none", claim="sub",
+             claim_value_from="literal:x"),
+    ):
+        with pytest.raises(ValueError):
+            CredentialVariant(**bad)
+
+
+def test_inject_variant_stub_refuses_with_a_public_reason_and_reads_nothing():
+    store = AuthContextStore()
+    store.register(CONTEXT, origin=ORIGIN, headers={"Authorization": f"Bearer {OPERATOR_TOKEN}"})
+    registered: list[Any] = []
+    with pytest.raises(AuthContextError) as refused:
+        store.inject_variant(
+            CONTEXT, ITEMS, {}, CredentialVariant("bearer", "owner"),
+            register_secrets=registered.append,
+        )
+    assert CREDENTIAL_VARIANT_UNAVAILABLE in PUBLIC_AUTH_REASONS
+    assert public_auth_reason(refused.value) == CREDENTIAL_VARIANT_UNAVAILABLE
+    assert OPERATOR_TOKEN not in str(refused.value) and registered == []
+
+
+# --------------------------------------------------------------------------- write policy
+
+
+POLICY = WritePolicy(
+    mode="test_account", lab_confirmed=True, accounts=("test1",),
+    allow=(WritePolicyEntry("/api/inquiries/**", ("POST",)),),
+)
+
+
+def test_policy_config_carries_the_write_policy_through_every_copy():
+    assert PolicyConfig().write_policy is None
+    base = PolicyConfig(
+        allowed_hosts=("bank.test",),
+        approvals=(Approval("APR-1", "http_send", "POST", ORIGIN + "/api/x", 1),),
+        write_policy=POLICY,
+    )
+    assert _proxy_policy(base).write_policy is POLICY
+    assert replace(base, approvals=()).write_policy is POLICY
+    assert POLICY.to_json()["ruleset"] == WRITE_POLICY_RULESET == "write-policy-1"
+    assert POLICY.to_json()["allow"] == [{"path": "/api/inquiries/**", "methods": ["POST"]}]
+
+
+def test_guard_accepts_the_ledger_and_call_id_and_decides_as_before():
+    spec_get = ToolSpec("http_request", "", {"type": "object"}, lambda a, c: ToolOutput(""))
+    spec_send = replace(spec_get, name="http_send", mutating=True)
+    policy = PolicyConfig(
+        allowed_hosts=("bank.test",),
+        approvals=(Approval("APR-1", "http_send", "POST", ORIGIN + "/api/ok", 1),),
+    )
+    ledger = WritePolicyLedger("engine-run", POLICY)
+    cases = [
+        (spec_get, {"method": "GET", "url": ITEMS}),
+        (spec_get, {"method": "GET", "url": "https://elsewhere.test/"}),
+        (spec_send, {"method": "POST", "url": ORIGIN + "/api/ok"}),
+        (spec_send, {"method": "POST", "url": ORIGIN + "/api/inquiries/1"}),
+    ]
+    plain, seamed = DefaultPolicyGuard(policy), DefaultPolicyGuard(policy, write_ledger=ledger)
+    assert plain.write_ledger is None and seamed.write_ledger is ledger
+    for spec, arguments in cases:
+        expected = plain.check(spec, dict(arguments), worker_run_id="w")
+        assert seamed.check(spec, dict(arguments), worker_run_id="w", call_id="c-1") == expected
+    # The seam guard spent the one approval exactly as the plain guard did.
+    assert not seamed.check(spec_send, {"method": "POST", "url": ORIGIN + "/api/ok"}).allowed
+
+
+def test_ledger_shell_refuses_and_misses_and_build_guard_injects_it():
+    ledger = WritePolicyLedger("engine-run", POLICY)
+    assert (ledger.engine_run_id, ledger.policy) == ("engine-run", POLICY)
+    assert ledger.reserve("w", "c", "POST", ORIGIN + "/api/inquiries/1", 0) is False
+    assert ledger.redeem("w", "c", "POST", ORIGIN + "/api/inquiries/1") is None
+    assert not ledger.closed
+    ledger.close()
+    assert ledger.closed
+    with pytest.raises(ValueError):
+        WritePolicyLedger(" ", POLICY)
+    assert _run_write_ledger(PolicyConfig(), "run") is None
+    created = _run_write_ledger(PolicyConfig(write_policy=POLICY), "run")
+    assert isinstance(created, WritePolicyLedger) and created.engine_run_id == "run"
+    assert _build_guard(PolicyConfig(), write_ledger=created).write_ledger is created
+    assert _build_guard(PolicyConfig()).write_ledger is None
+
+
+def test_every_write_policy_declaration_is_refused_until_write_policy_1_exists(tmp_path):
+    raw = {"mode": "test_account", "lab_confirmed": True, "accounts": ["test1"],
+           "allow": [{"path": "/api/inquiries/**", "methods": ["POST"]}]}
+    with pytest.raises(WritePolicyError) as parsed:
+        parse_write_policy(raw, target_base_url="http://127.0.0.1:9/")
+    assert parsed.value.path == "$.write_policy"
+    with pytest.raises(WritePolicyError):
+        check_write_policy_accounts(
+            POLICY, target_base_url="http://127.0.0.1:9/", account_origins={},
+        )
+    for declared in (raw, {"mode": "off"}):
+        with pytest.raises(ExperimentError, match=r"\$\.write_policy: write_policy_unavailable"):
+            load_experiment(write(tmp_path, mutated(write_policy=declared)))
+
+
+# --------------------------------------------------------------------------- experiment keys
+
+
+def test_absent_keys_keep_the_effective_config_unchanged(tmp_path):
+    cfg = load_experiment(write(tmp_path, mutated()))
+    assert (cfg.write_policy, cfg.passive_http_verify, cfg.auth_token_tamper) == (
+        None, False, None)
+    record = cfg.to_dict()
+    assert not {"write_policy", "passive_http_verify", "private_tools"} & set(record)
+
+
+def test_passive_http_verify_key_round_trips(tmp_path):
+    cfg = load_experiment(write(tmp_path, mutated(passive_http_verify={"enabled": True})))
+    assert cfg.passive_http_verify is True
+    assert cfg.to_dict()["passive_http_verify"] == {"enabled": True}
+    off = load_experiment(write(tmp_path, mutated(passive_http_verify={"enabled": False}), "o"))
+    assert off.passive_http_verify is False and "passive_http_verify" not in off.to_dict()
+    for bad in ({}, {"enabled": "yes"}, {"enabled": True, "extra": 1}, True):
+        with pytest.raises(ExperimentError, match=r"\$\.passive_http_verify"):
+            load_experiment(write(tmp_path, mutated(passive_http_verify=bad), "bad.json"))
+
+
+def test_auth_token_tamper_key_parses_round_trips_and_needs_its_profile(tmp_path):
+    declared = {"accounts": ["test1", "test2"], "max_tampered_requests_per_account": 5}
+    cfg = load_experiment(write(
+        tmp_path, mutated(private_tools={AUTH_TOKEN_TAMPER_TOOL: declared}),
+    ))
+    assert cfg.auth_token_tamper == AuthTokenTamperSettings(("test1", "test2"), 5)
+    assert cfg.to_dict()["private_tools"] == {AUTH_TOKEN_TAMPER_TOOL: declared}
+    default = load_experiment(write(tmp_path, mutated(
+        private_tools={AUTH_TOKEN_TAMPER_TOOL: {"accounts": ["test1"]}}), "d.json"))
+    assert default.auth_token_tamper.max_tampered_requests_per_account == 12
+    for bad in (
+        {"accounts": []}, {"accounts": ["a", "a"]}, {"accounts": [" "]},
+        {"accounts": ["a"], "max_tampered_requests_per_account": 13},
+        {"accounts": ["a"], "max_tampered_requests_per_account": 0},
+        {"accounts": ["a"], "token": "x"},
+    ):
+        with pytest.raises(ExperimentError, match=AUTH_TOKEN_TAMPER_TOOL):
+            load_experiment(write(tmp_path, mutated(
+                private_tools={AUTH_TOKEN_TAMPER_TOOL: bad}), "bad.json"))
+    with pytest.raises(ExperimentError, match=f"requires {AUTH_TAMPER_PROFILE_ID}"):
+        load_experiment(write(tmp_path, mutated(
+            worker_profiles=["general"],
+            private_tools={AUTH_TOKEN_TAMPER_TOOL: {"accounts": ["a"]}}), "sel.json"))
+    # The bound profile ships with Slice 3: until then the run refuses to start.
+    if AUTH_TAMPER_PROFILE_ID not in load_snapshot().profiles:
+        with pytest.raises(ExperimentError, match="is not installed"):
+            require_oracle_profile(cfg)
+
+
+# --------------------------------------------------------------------------- registration
+
+
+def _names(**options: Any) -> list[str]:
+    store, auth = TransactionStore(), AuthContextStore()
+    return [spec.name for spec in default_tools(
+        store, ToolLimits(), auth_store=auth,
+        param_discover_authorize_for=lambda spec: (lambda method, url, worker: None),
+        **options,
+    )]
+
+
+def test_tools_are_registered_only_when_declared(tmp_path):
+    base = _names()
+    assert PASSIVE_HTTP_VERIFY_TOOL not in base and AUTH_TOKEN_TAMPER_TOOL not in base
+    passive = _names(passive_http_verify_artifact_root=tmp_path / "p")
+    assert [name for name in passive if name not in base] == [PASSIVE_HTTP_VERIFY_TOOL]
+    tamper = _names(
+        auth_token_tamper=AuthTokenTamperSettings(("test1",)),
+        auth_token_tamper_artifact_root=tmp_path / "t",
+    )
+    assert [name for name in tamper if name not in base] == [AUTH_TOKEN_TAMPER_TOOL]
+    # Settings without an artifact root (or the reverse) register nothing.
+    assert _names(auth_token_tamper=AuthTokenTamperSettings(("test1",))) == base
+
+
+def test_stub_tools_refuse_with_nothing_sent(tmp_path):
+    sent: list[httpx.Request] = []
+    store, auth = TransactionStore(), AuthContextStore()
+    specs = {spec.name: spec for spec in default_tools(
+        store, ToolLimits(), auth_store=auth,
+        transport=httpx.MockTransport(lambda r: (sent.append(r), httpx.Response(200))[1]),
+        param_discover_authorize_for=lambda spec: (lambda method, url, worker: None),
+        passive_http_verify_artifact_root=tmp_path / "p",
+        auth_token_tamper=AuthTokenTamperSettings(("test1",)),
+        auth_token_tamper_artifact_root=tmp_path / "t",
+    )}
+    passive = specs[PASSIVE_HTTP_VERIFY_TOOL].handler(
+        {"check": "missing_hsts", "url": ITEMS}, ToolContext(WORKER, "p-1"))
+    tamper = specs[AUTH_TOKEN_TAMPER_TOOL].handler(
+        {"baseline_call_id": "b", "mutation": "jwt_alg_none"}, ToolContext(WORKER, "t-1"))
+    assert (passive.is_error, passive.content) == (True, PASSIVE_HTTP_VERIFY_UNAVAILABLE)
+    assert (tamper.is_error, tamper.content) == (True, AUTH_TOKEN_TAMPER_UNAVAILABLE)
+    assert sent == [] and store.ids(WORKER) == []
+    assert not any(tmp_path.iterdir())
+
+
+def test_coverage_verifiers_are_served_only_to_their_bound_profile(tmp_path):
+    store, auth = TransactionStore(), AuthContextStore()
+    registry = ToolRegistry()
+    registry.register_all(default_tools(
+        store, ToolLimits(), auth_store=auth,
+        param_discover_authorize_for=lambda spec: (lambda method, url, worker: None),
+        passive_http_verify_artifact_root=tmp_path / "p",
+        auth_token_tamper=AuthTokenTamperSettings(("test1",)),
+        auth_token_tamper_artifact_root=tmp_path / "t",
+    ))
+    executor = DefaultToolExecutor(registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    snapshot = load_snapshot()
+    general = snapshot.profiles["general"]
+    both = (PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL)
+    # A profile listing both gets only the one bound to it, whatever the task asks for.
+    listing = replace(general, allowed_tools=(*general.allowed_tools, *both))
+    for derive in (True, False):
+        catalog_, _ = _task_tooling(
+            snapshot, listing, () if derive else both, 5, registry, executor,
+            derive_from_profile=derive,
+        )
+        names = set(catalog_.names())
+        assert PASSIVE_HTTP_VERIFY_TOOL in names and AUTH_TOKEN_TAMPER_TOOL not in names
+    tamper_profile = replace(general, id=AUTH_TAMPER_PROFILE_ID, allowed_tools=both)
+    catalog_, _ = _task_tooling(
+        snapshot, tamper_profile, (), 5, registry, executor, derive_from_profile=True,
+    )
+    assert set(catalog_.names()) == {AUTH_TOKEN_TAMPER_TOOL}
+
+
+# --------------------------------------------------------------------------- report wiring
+
+
+def test_bindings_are_verifier_producers_of_their_one_profile():
+    passive, tamper = HOST_VERIFIER_TOOLS[PASSIVE_HTTP_VERIFY_TOOL], (
+        HOST_VERIFIER_TOOLS[AUTH_TOKEN_TAMPER_TOOL])
+    assert (passive.profile_id, tamper.profile_id) == ("general", AUTH_TAMPER_PROFILE_ID)
+    assert {PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL} <= VERIFIER_TOOLS
+    assert len(passive.checks) == 10 and "open_redirect" not in passive.checks
+    assert tamper.checks == {
+        "jwt_signature_validation", "jwt_claim_integrity", "session_cookie_integrity"}
+
+
+TITLES = (
+    "SQL Injection",
+    "쿠키변조",
+    "화면 내 중요정보평문노출 방지",
+    "시스템 운영정보노출 방지",
+    "세션 관리",
+)
+
+
+@pytest.mark.parametrize(("tool", "check", "item"), [
+    (PASSIVE_HTTP_VERIFY_TOOL, "debug_stack_trace_disclosure", "I-4"),
+    (PASSIVE_HTTP_VERIFY_TOOL, "cors_credentialed_origin_reflection", "I-4"),
+    (PASSIVE_HTTP_VERIFY_TOOL, "credential_value_disclosure", "I-3"),
+    (AUTH_TOKEN_TAMPER_TOOL, "session_cookie_integrity", "I-2"),
+])
+def test_coverage_verifier_fail_fails_its_one_checklist_item(tool, check, item):
+    result = bound(attested("v1", check, tool=tool), titles=TITLES)
+    assert verifier_attributions(result, catalog(TITLES)) == {"v1": (item,)}
+
+
+@pytest.mark.parametrize(("tool", "check"), [
+    (PASSIVE_HTTP_VERIFY_TOOL, "missing_hsts"),  # no item names it
+    (PASSIVE_HTTP_VERIFY_TOOL, "cookie_missing_httponly"),  # a flag is not cookie tampering
+    (AUTH_TOKEN_TAMPER_TOOL, "jwt_signature_validation"),
+    (AUTH_TOKEN_TAMPER_TOOL, "debug_stack_trace_disclosure"),  # outside its binding
+    ("http_request", "debug_stack_trace_disclosure"),  # not a verifier
+    ("pentest_oracle", "credential_value_disclosure"),  # another binding's tool
+])
+def test_other_checks_and_producers_fail_no_item(tool, check):
+    result = bound(attested("v1", check, tool=tool), titles=TITLES)
+    assert verifier_attributions(result, catalog(TITLES)) == {}

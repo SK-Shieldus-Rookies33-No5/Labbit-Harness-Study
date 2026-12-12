@@ -141,6 +141,7 @@ from base_harness.verdict_tiers import (
     bind_public_assurance,
     claim_digest,
     effective_finding,
+    families_of,
     finalize_assessment,
     host_family_for_intent,
     impact_digest,
@@ -152,7 +153,13 @@ from base_harness.verdict_tiers import (
     read_assurance_tier,
     validate_public_assurance,
 )
-from base_harness.worker_profiles import VERIFIER_GATES, VerifierRequirements
+from base_harness.worker_profiles import (
+    AUTH_TOKEN_TAMPER_TOOL,
+    HOST_VERIFIER_TOOLS,
+    PASSIVE_HTTP_VERIFY_TOOL,
+    VERIFIER_GATES,
+    VerifierRequirements,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = "worker-1"
@@ -3724,3 +3731,34 @@ def test_closed_archive_keeps_tiers_across_published_revisions(tmp_path: Path) -
                        (json.dumps(doc).encode(), revision))
         with pytest.raises(ValueError, match=refusal):
             RunDB(tampered).result(run_id)
+
+
+# --------------------------------------------------------------------------- Coverage Unlock
+
+
+COVERAGE_BINDINGS = (PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL)
+
+
+@pytest.mark.parametrize("tool", COVERAGE_BINDINGS)
+def test_coverage_unlock_bindings_reserve_no_family(tool: str) -> None:
+    """Coverage Unlock RFC D1 / N6: the ENH-09 and ENH-10 bindings are host verifier producers
+    and reserve nothing. No check string belongs to a family, neither tool is a gate tool, and
+    the reserved families of a fully gated run are exactly those of the gates."""
+    binding = HOST_VERIFIER_TOOLS[tool]
+    assert binding.tool == tool and tool in VERIFIER_TOOLS
+    assert binding.checks and all(families_of(check) == frozenset() for check in binding.checks)
+    assert all(tool not in tools for _, tools in VERIFIER_GATES.values())
+    assert set(ALL_RESERVED.reserved_families) == set(VERIFIER_GATES)
+
+
+@pytest.mark.parametrize("tool", COVERAGE_BINDINGS)
+def test_model_reports_of_coverage_checks_stay_llm_assessed(tool: str) -> None:
+    """Model-authored header, CORS or tamper findings are admitted as today (D1): the new
+    bindings reserve no family, so a fully gated run decides them exactly as a run with no
+    reserved family, and never as VERIFIER_REQUIRED."""
+    for check in sorted(HOST_VERIFIER_TOOLS[tool].checks):
+        gated = _assess(_finding(check=check), policy=ALL_RESERVED)
+        ungated = _assess(_finding(check=check), policy=GENERAL)
+        assert (gated.assurance_tier, gated.reason_code) == (
+            ungated.assurance_tier, ungated.reason_code), check
+        assert gated.reason_code != VERIFIER_REQUIRED

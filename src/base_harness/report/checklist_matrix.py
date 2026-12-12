@@ -43,7 +43,13 @@ from base_harness.checklist_pdf import (
 )
 from base_harness.types import EngineRunResult, RevalidationStatus, VulnerabilityRecord
 from base_harness.verdict_tiers import public_scope, read_assurance_tier
-from base_harness.worker_profiles import HOST_VERIFIER_TOOLS, VERIFIER_GATES
+from base_harness.worker_profiles import (
+    AUTH_TOKEN_TAMPER_TOOL,
+    HOST_VERIFIER_TOOLS,
+    PASSIVE_HTTP_VERIFY_TOOL,
+    VERIFIER_GATES,
+    HostVerifierBinding,
+)
 
 from .summary import detail_unavailable
 from .target_summary import AI_CANDIDATE, is_ai_candidate
@@ -125,6 +131,26 @@ _CONTRACT_FAIL_ATTRIBUTION: Mapping[str, re.Pattern[str]] = {
     "cors_credentials": re.compile(r"^시스템운영정보노출"),
 }
 CONTRACT_FINDING_PREFIX = "contract:"
+
+# Coverage Unlock host verifiers (RFC sections 3.6 and 4.3): (producer tool, exact check) -> the
+# title of the one item its `specialist_verifier` FAIL fails. Like `_READ_FAIL_ATTRIBUTION` it
+# names the item directly and adds no family to `_BINDINGS`, so the display placement of every
+# existing finding is unchanged. The rows follow the passive contract rules above: a disclosed
+# stack trace or a credentialed CORS reflection is operational information, a disclosed
+# password or PIN is sensitive data on screen, and a forged session cookie the server accepts
+# is cookie tampering. Header and cookie-flag checks, and the two JWT checks, fail no item: no
+# catalog title names them exactly.
+_COVERAGE_FAIL_ATTRIBUTION: Mapping[tuple[str, str], re.Pattern[str]] = {
+    (PASSIVE_HTTP_VERIFY_TOOL, "debug_stack_trace_disclosure"): re.compile(r"^시스템운영정보노출"),
+    (PASSIVE_HTTP_VERIFY_TOOL, "cors_credentialed_origin_reflection"): re.compile(
+        r"^시스템운영정보노출"
+    ),
+    (PASSIVE_HTTP_VERIFY_TOOL, "credential_value_disclosure"): re.compile(
+        r"^화면내중요정보평문노출"
+    ),
+    (AUTH_TOKEN_TAMPER_TOOL, "session_cookie_integrity"): re.compile(r"^쿠키변조"),
+}
+_NO_BINDING = HostVerifierBinding("", "", frozenset())
 
 
 def strip_control_format(text: str) -> str:
@@ -390,6 +416,10 @@ def verifier_attributions(
         read_title = _READ_FAIL_ATTRIBUTION.get(
             (assessment.producer_tool, check, vuln.finding.reason_code)
         )
+        if read_title is None and check in HOST_VERIFIER_TOOLS.get(
+            assessment.producer_tool, _NO_BINDING
+        ).checks:
+            read_title = _COVERAGE_FAIL_ATTRIBUTION.get((assessment.producer_tool, check))
         if read_title is not None:
             item_id = _titled(catalog, read_title)
             if item_id is not None:
