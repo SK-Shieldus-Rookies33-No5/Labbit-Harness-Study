@@ -1,11 +1,22 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-12 10:47 KST (UTC+09:00)
+수정 일시: 2026-12-12 13:32 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-12 (Coverage Unlock Close) `auth-tamper` 스킬과 `auth_tamper` 프로필 카드, `passive-verify` 스킬 초안
+
+근거: [커버리지 확장 RFC 2판](../docs/engineering/coverage-unlock-rfc.md) 3.1·4.1·5절과 Orca 작업 `task_0e91b8863de3`. Slice 1·3이 도구 설명만 넣고 남긴 프로필·스킬 배선을 통합 단계에서 마쳤다. 스크립트 시험(`tests/test_coverage_unlock_integration.py`, `tests/test_capability_consistency.py`, `tests/test_prompts.py`)으로만 확인했고, 실제 제공자 모델이 새 스킬을 읽고 검증기를 고르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `skills/passive-verify/SKILL.md`(새 파일, 아직 어느 프로필에도 연결하지 않음) | 도구가 배정된 실행에서만 따르는 3단계 절차(대상 고르기, 한 호출에 한 `check`, 판정 전달)와 주요 `REVIEW` 사유별 다음 행동 | `general`의 `skill_paths`에 넣으면 도구가 없는 실행까지 모든 `general` 워커의 프롬프트가 바뀌어 기본 프롬프트 동일성(TA-6)이 깨진다. 지금은 모델에 전달되지 않고, 사용 안내는 도구 설명이 맡는다. 도구가 등록된 실행에만 스킬을 붙이는 방식은 후속 결정으로 남긴다 |
+| `skills/auth-tamper/SKILL.md`(새 파일, `auth_tamper` 프로필) | 계정 문맥 `ensure`→신원 경로 기준 GET→변조 호출→판정 전달의 4단계와 거부·`REVIEW` 사유별 다음 행동 | 기준 GET을 이 워커가 직접 기록해야 하고 동적 본문은 `REVIEW`라는 도구 계약을 미리 알린다 |
+| `profiles/workers/auth_tamper.json`(새 파일) | 선택 카드 4문장. 전체 카탈로그를 쓰는 실행의 플래너 `profile_id` 목록에 `auth_tamper`가 더해진다 | 플래너가 변조 점검을 이 프로필에 위임하게 한다 |
+| `profiles/workers/general.json` | `allowed_tools`에 `passive_http_verify`. `skill_paths`는 그대로 비어 있다 | 검증기 배정(RFC 4.1). 도구는 실험이 켠 실행에만 등록되고, 선택 카드에는 도구 이름이 없으므로 끈 실행의 프롬프트 바이트는 그대로다 |
 
 ## 2026-12-12 (Iter43 slice C) `record_discovery` 거부 사유 두 문장
 

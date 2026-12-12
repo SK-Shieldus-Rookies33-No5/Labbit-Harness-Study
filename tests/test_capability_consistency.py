@@ -25,6 +25,7 @@ from base_harness.scan_selection import scoped_snapshot
 from base_harness.tools import ToolRegistry
 from base_harness.tools.auth import AuthContextStore
 from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin.auth.token_tamper import AuthTokenTamperSettings
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import (
     INTERACTIVE_HTTP_GUARD_TOOLS,
@@ -52,6 +53,7 @@ _SKILL_MENTION_EXCEPTIONS = {
     ("sqli_proof", "sqlmap_sqli_scan"),
     ("xss_proof", "xss_browser_fixture"),  # offline synthetic fixture, never target evidence
 }
+_UNUSED_ARTIFACT_ROOT = Path("/nonexistent/capability-consistency")
 _TOOL_TOKEN = re.compile(r"\b(?:xss|http|bola)_[a-z0-9_]*[a-z0-9]\b")
 
 
@@ -70,6 +72,11 @@ def _builtin_specs() -> list[ToolSpec]:
                 spec, {"method": method, "url": url}, worker_run_id=worker_run_id,
             )
         ),
+        # Coverage Unlock host verifiers (general, auth_tamper). Building the specs writes
+        # nothing; no call runs here, so the artifact roots are never created.
+        passive_http_verify_artifact_root=_UNUSED_ARTIFACT_ROOT / "passive",
+        auth_token_tamper=AuthTokenTamperSettings(("test",)),
+        auth_token_tamper_artifact_root=_UNUSED_ARTIFACT_ROOT / "tamper",
     )
 
 

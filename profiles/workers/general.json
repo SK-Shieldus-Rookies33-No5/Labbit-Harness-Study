@@ -33,7 +33,8 @@
     "api_verify_lifecycle",
     "param_discover",
     "param_discover_post",
-    "verifier_baseline"
+    "verifier_baseline",
+    "passive_http_verify"
   ],
   "skill_paths": [],
   "selection": {
