@@ -1034,6 +1034,16 @@ def _browser_login(
 _PUBLISH_MIN_S = 2.0
 _PUBLISH_MAX_S = 15.0
 LOGIN_PUBLISH_NO_TIME = "no time was left in this call to publish; call auth_context_handoff ensure"
+# Run 11023254: a retry login after a login that had in fact succeeded got the store's
+# acquire-only hint, and the worker then mixed acquire, its own identity GET and publish.
+# With ensure wired the one next step is ensure. Keeps the store reason's lead-in. Fixed text.
+LOGIN_CONTEXT_EXISTS_ENSURE = (
+    "account context already exists; an earlier login of this account in this run is still "
+    "usable, so do not log in again: call auth_context_handoff with action='ensure' (origin "
+    "and this account_id), which returns its fresh lease, or itself sends the one identity "
+    "GET and publishes it"
+)
+_STORE_CONTEXT_EXISTS = "account context already exists;"
 LOGIN_PUBLISH_DESCRIPTION = (
     " After a successful login the host also publishes the context for this account itself "
     "(published=true, identity_transaction_id). published=false leaves the login valid: call "
@@ -1154,7 +1164,10 @@ def browser_login_tool(
                 auth_store.begin_account_login(run_id, origin, account_id)
                 login_reserved = True
             except AuthContextError as exc:
-                return ToolOutput(str(exc), is_error=True)
+                reason = str(exc)
+                if publish is not None and reason.startswith(_STORE_CONTEXT_EXISTS):
+                    reason = LOGIN_CONTEXT_EXISTS_ENSURE
+                return ToolOutput(reason, is_error=True)
         diagnostic: dict[str, Any] = {}
 
         def observe_cookie_header(raw: str | None) -> None:

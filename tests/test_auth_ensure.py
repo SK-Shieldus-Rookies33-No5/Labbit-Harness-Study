@@ -1197,3 +1197,186 @@ def test_context_invalidated_right_after_publication_claims_no_context(
     assert payload["identity_check"] == "invalidated"
     assert "auth_context_id" not in payload and context_id not in result.content
     assert kit.state("alice") == "invalidated"
+
+
+# --------------------------------------------------------------------------- Iter45 (run 11023254)
+# Live run bank-full-checklist-basalt-qwen4-c1-coverage-11023254: R5 retried a login that had
+# in fact succeeded, R12 called ensure after its own revalidate + identity GET (the grant was
+# spent on a GET inject refused as pending), and R13's ensure hit PERMISSION_OTHER_INTENT
+# although the planner mapped the shared /api/users/me grant to that intent.
+
+INTENTS = {
+    LOGIN_WORKER: "intent-login", "w-old": "intent-old", "w-peer": "intent-peer",
+    "w-out": "intent-out",
+}
+
+
+def _intent_kit() -> Kit:
+    kit = Kit(require_permissions=True)
+    kit.guard.set_worker_intent_resolver(INTENTS.get)
+    # An older round's identity grant bound to another intent (R12 publish_test2_context).
+    kit.guard.grant_http_permission(
+        Approval("APR-old", "http_request", "GET", ME, 2), intent_id="intent-old",
+    )
+    # This round's grant shared by two intents (R13 permission_intents {"0": [a, b]}).
+    kit.guard.grant_http_permission(
+        Approval("APR-shared", "http_request", "GET", ME, 4),
+        intent_ids=("intent-login", "intent-peer"),
+    )
+    return kit
+
+
+def test_shared_identity_grant_serves_every_mapped_intent_despite_an_older_bound_grant():
+    kit = _intent_kit()
+    kit.login("alice")
+    result = kit.ensure(LOGIN_WORKER, "alice", "ens")
+    assert _ok(result)["state"] == "published"
+    # The shared grant was spent, never the older grant of the other intent.
+    assert (result.approval_ref, result.approval_remaining) == ("APR-shared", 3)
+    spec = kit.registry.get("http_request")
+    peer = kit.guard.check(spec, {"method": "GET", "url": ME}, worker_run_id="w-peer")
+    assert peer.allowed and peer.approval_ref == "APR-shared"
+    old = kit.guard.check(spec, {"method": "GET", "url": ME}, worker_run_id="w-old")
+    assert old.allowed and old.approval_ref == "APR-old"
+
+
+def test_shared_identity_grant_is_not_widened_to_unmapped_intents():
+    kit = _intent_kit()
+    kit.login("alice", worker="w-out")
+    refused = kit.ensure("w-out", "alice", "ens")
+    assert refused.status is ToolStatus.BLOCKED
+    # The block code prefix stays intact; the fixed remediation names permission_intents and
+    # never the other intents' grants or URL.
+    assert refused.content.startswith(
+        "blocked by policy [permission:PERMISSION_OTHER_INTENT]: "
+    )
+    assert refused.content.endswith(auth_handoff.ENSURE_PERMISSION_HINT)
+    assert "permission_intents" in refused.content
+    assert "APR-" not in refused.content and ME not in refused.content
+    assert kit.target.requests == [] and kit.state("alice") == "unpublished"
+    unbound = kit.guard.check(
+        kit.registry.get("http_request"), {"method": "GET", "url": ME}, worker_run_id="",
+    )
+    assert unbound.code == "PERMISSION_OTHER_INTENT"
+
+
+def test_ensure_hint_is_only_added_to_missing_grant_refusals():
+    kit = Kit(policy=PolicyConfig(allowed_hosts=("other.test",)))
+    kit.login("alice")
+    scoped = kit.ensure(LOGIN_WORKER, "alice")
+    assert scoped.status is ToolStatus.BLOCKED
+    assert auth_handoff.ENSURE_PERMISSION_HINT not in scoped.content
+    missing = Kit(require_permissions=True)
+    missing.login("alice")
+    denied = missing.ensure(LOGIN_WORKER, "alice")
+    assert denied.content.startswith(
+        "blocked by policy [permission:PERMISSION_NOT_GRANTED]: "
+    )
+    assert denied.content.endswith(auth_handoff.ENSURE_PERMISSION_HINT)
+
+
+def _revalidate_and_get(kit: Kit, worker: str, call_id: str) -> None:
+    assert kit.call(worker, "auth_context_handoff",
+                    {"action": "revalidate", "origin": ORIGIN, "account_id": "alice"}).ok
+    assert kit.call(worker, "http_request", {"url": ME, "auth_context_id": "ctx-alice"},
+                    call_id).ok
+
+
+def test_ensure_publishes_its_own_completed_identity_get_without_a_new_one(clock):
+    """R12: revalidate, own identity GET, then ensure (instead of publish). Before the fix
+    ensure spent the last grant call on a second GET that inject refused as pending."""
+    kit = Kit(require_permissions=True)
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 2))
+    kit.login("alice")
+    _ok(kit.ensure(LOGIN_WORKER, "alice"))
+    clock(301)
+    _revalidate_and_get(kit, "w2", "own-identity")  # spends the last grant call
+    assert kit.target.identity_count() == 2
+    result = kit.ensure("w2", "alice", "ens-after")
+    payload = _ok(result)
+    assert payload["state"] == "revalidated"
+    assert payload["identity_transaction_id"] == "own-identity"
+    assert result.approval_ref == ""  # no grant asked for
+    assert kit.target.identity_count() == 2
+    assert kit.state("alice") == "lease_fresh"
+    assert kit.traffic.get("w2", "ens-after") is None
+
+
+def test_ensure_waits_for_another_workers_pending_identity_get(clock):
+    kit = Kit(require_permissions=True)
+    kit.guard.grant_http_permission(Approval("APR-me", "http_request", "GET", ME, 3))
+    kit.login("alice")
+    _ok(kit.ensure(LOGIN_WORKER, "alice"))
+    clock(301)
+    _revalidate_and_get(kit, "w2", "own-identity")
+    used = kit.guard._permission_used["APR-me"]
+    waiting = kit.ensure("w3", "alice")
+    assert waiting.status is ToolStatus.ERROR
+    assert waiting.content == auth_handoff.ENSURE_IDENTITY_PENDING_MESSAGE
+    assert waiting.content.startswith(f"{NO_CONTEXT_MESSAGE}: identity attempt is pending")
+    assert kit.guard._permission_used["APR-me"] == used  # nothing spent
+    assert kit.target.identity_count() == 2  # nothing sent
+    # Allowed twin: the owner publishes its own GET, then w3 gets the fresh lease.
+    assert kit.call("w2", "auth_context_handoff", {
+        "action": "publish", "origin": ORIGIN, "account_id": "alice",
+        "auth_context_id": "ctx-alice", "transaction_id": "own-identity",
+        "identity_field": "id",
+    }).ok
+    assert _ok(kit.ensure("w3", "alice"))["state"] == "fresh"
+
+
+def test_adopted_identity_get_is_validated_like_publish(clock):
+    kit = Kit()
+    kit.login("alice")
+    _ok(kit.ensure(LOGIN_WORKER, "alice"))
+    clock(301)
+    kit.target.answers["alice"] = _json(json.dumps({"id": principal("mallory")}))
+    _revalidate_and_get(kit, "w2", "own-identity")
+    refused = kit.ensure("w2", "alice")
+    assert refused.content == f"{NO_CONTEXT_MESSAGE}: identity principal changed"
+    assert kit.state("alice") == "revalidation_pending"
+    # The slot was released, so a corrected answer revalidates with a new GET.
+    kit.target.answers.clear()
+    assert _ok(kit.ensure("w2", "alice"))["state"] == "revalidated"
+    assert kit.target.identity_count() == 3
+
+
+def test_publish_of_a_fresh_context_says_no_publish_is_needed():
+    """R5: ensure said fresh, the worker sent its own GET and published it anyway and got
+    "identity transaction was not the scoped check"."""
+    kit = Kit()
+    kit.login("alice")
+    _ok(kit.ensure(LOGIN_WORKER, "alice"))
+    before = _store_fields(kit, "ctx-alice")
+    assert kit.call("w2", "http_request", {"url": ME, "auth_context_id": "ctx-alice"},
+                    "late-identity").ok
+    result = kit.call("w2", "auth_context_handoff", {
+        "action": "publish", "origin": ORIGIN, "account_id": "alice",
+        "auth_context_id": "ctx-alice", "transaction_id": "late-identity",
+        "identity_field": "id",
+    })
+    assert result.status is ToolStatus.ERROR
+    assert result.content == auth_handoff.PUBLISH_LEASE_FRESH_MESSAGE
+    assert _store_fields(kit, "ctx-alice") == before
+
+
+def test_relogin_of_a_usable_account_points_to_ensure(fake_browser):
+    kit = Kit(login_policy=True)
+    assert json.loads(_login_result(kit).content)["published"] is True
+    again = kit.call("retry-worker", "browser_login", _login_args("alice") | {
+        "context_id": "alice-retry",
+    })
+    assert again.status is ToolStatus.ERROR
+    assert again.content == browser_login.LOGIN_CONTEXT_EXISTS_ENSURE
+    assert again.content.startswith("account context already exists;")
+    assert "action='ensure'" in again.content
+    _no_secret(again.content, "alice")
+    # Unwired twin: the store's acquire hint is unchanged.
+    legacy = Kit(login_policy=True, wired=False)
+    _login_result(legacy)
+    old = legacy.call("retry-worker", "browser_login", _login_args("alice") | {
+        "context_id": "alice-retry",
+    })
+    assert old.content.startswith(
+        "account context already exists; use auth_context_handoff with action='acquire'"
+    )

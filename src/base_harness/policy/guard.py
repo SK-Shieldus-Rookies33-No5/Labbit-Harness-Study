@@ -1,6 +1,6 @@
 """규칙을 순서대로 적용하고 검사 실패 시 실행을 거부한다."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
 from threading import Lock
@@ -65,7 +65,9 @@ class DefaultPolicyGuard:
         self._write_policy = config.write_policy
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
-        self._permission_intents: dict[str, str] = {}
+        # approval_ref -> the intents it is bound to (one, or every intent of a shared grant).
+        # An unbound ref (no planner mapping) is absent.
+        self._permission_intents: dict[str, frozenset[str]] = {}
         self._worker_intent_resolver: Callable[[str], str | None] | None = None
         self._permission_used: dict[str, int] = {}
         self._permission_lock = Lock()
@@ -91,9 +93,16 @@ class DefaultPolicyGuard:
         """The run's auth-context store this guard was built with (None: none injected)."""
         return self._auth_store
 
-    def grant_approval(self, approval: Approval, *, intent_id: str = "") -> None:
+    def grant_approval(
+        self, approval: Approval, *, intent_id: str = "", intent_ids: Iterable[str] = (),
+    ) -> None:
         self._ledger.grant(approval)
-        self.grant_http_permission(approval, intent_id=intent_id)
+        self.grant_http_permission(approval, intent_id=intent_id, intent_ids=intent_ids)
+
+    def _bound_to(self, approval_ref: str, intent_id: str | None) -> bool:
+        """Whether a bound grant belongs to this worker's intent (caller holds the lock)."""
+        owners = self._permission_intents.get(approval_ref)
+        return bool(intent_id) and owners is not None and intent_id in owners
 
     def has_available_approval(
         self, tool: str, method: str, url: str, *, worker_run_id: str = "",
@@ -112,7 +121,7 @@ class DefaultPolicyGuard:
                 )
                 allowed_refs = frozenset(
                     item.approval_ref for item in matching
-                    if intent_id and self._permission_intents.get(item.approval_ref) == intent_id
+                    if self._bound_to(item.approval_ref, intent_id)
                 )
             else:
                 allowed_refs = None
@@ -127,12 +136,22 @@ class DefaultPolicyGuard:
         self._worker_intent_resolver = resolver
 
     def grant_http_permission(
-        self, permission: Approval, *, intent_id: str = "",
+        self, permission: Approval, *, intent_id: str = "", intent_ids: Iterable[str] = (),
     ) -> None:
+        """Grant one interactive permission, bound to the intents the planner mapped it to.
+
+        `intent_id` binds one intent; `intent_ids` binds every intent of a shared grant (one
+        allowance spent by any of them, usable by no other intent). A grant with neither is
+        unbound. A shared grant used to be left unbound, so an older grant of the same URL
+        bound to another intent shadowed it and a mapped worker got PERMISSION_OTHER_INTENT
+        (run 11023254, round 13): binding the whole set fixes that without widening it."""
+        owners = frozenset(
+            item for item in (intent_id, *intent_ids) if isinstance(item, str) and item
+        )
         with self._permission_lock:
             self._http_permissions = (*self._http_permissions, permission)
-            if intent_id:
-                self._permission_intents[permission.approval_ref] = intent_id
+            if owners:
+                self._permission_intents[permission.approval_ref] = owners
 
     def revoke_permission(self, approval_ref: str) -> tuple[int, int]:
         """Withdraw a grant made during this run (RFC v6, section 5.5): (max_calls, used).
@@ -219,9 +238,7 @@ class DefaultPolicyGuard:
                                 )
                                 matching_permissions = tuple(
                                     item for item in matching
-                                    if intent_id and self._permission_intents.get(
-                                        item.approval_ref
-                                    ) == intent_id
+                                    if self._bound_to(item.approval_ref, intent_id)
                                 )
                             else:
                                 matching_permissions = matching
@@ -346,7 +363,10 @@ class DefaultPolicyGuard:
                 candidates = tuple(
                     item for item in self._http_permissions
                     if item.tool == tool and item.method == method
-                    and self._permission_intents.get(item.approval_ref, intent_id) == intent_id
+                    and (
+                        item.approval_ref not in self._permission_intents
+                        or self._bound_to(item.approval_ref, intent_id)
+                    )
                 )
             for item in candidates:
                 try:
