@@ -14,15 +14,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from _thread import LockType
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from base_harness.deadline import Deadline
 from base_harness.discovery_release import export_release_checkpoint, restore_release_checkpoint
 from base_harness.run_checkpoint import (
     FORMAT_VERSION,
     USER_VERSION,
     CheckpointCorrupt,
+    CheckpointSupport,
+    CheckpointWriter,
     CloseReason,
     ParticipantState,
     QuiescenceError,
@@ -37,12 +41,18 @@ from base_harness.run_checkpoint import (
 from base_harness.types import (
     EngineEventType,
     IncompleteWork,
+    IntentTask,
     ObjectiveSpec,
     PlannerDecision,
     RunLifecycleStatus,
     SynthesisStatus,
     to_jsonable,
 )
+
+from .pause import PauseControl
+from .permissions import CancellationToken
+from .round_state import RoundLoopState
+from .run_state import _RunAccumulator
 
 ACCUMULATOR = "accumulator"
 LOOP = "loop"
@@ -136,6 +146,8 @@ ACCUMULATOR_CLASSES: Mapping[str, str] = {
 # Every name `ExplorationEngine.run` assigns at its top level before the round loop (2.2). "-"
 # marks a name that is not run state (a lock, a callable, a configuration value). AT-17 fails on
 # a name without a row.
+# RoundLoopState fields and the runner's setup bindings share this census. The event and
+# pause controllers own their internal locks and bookkeeping.
 LOOP_CLASSES: Mapping[str, str] = {
     "objective_spec": "D",
     "run_profile_ids": "D",
@@ -143,11 +155,11 @@ LOOP_CLASSES: Mapping[str, str] = {
     "effective_run_id": "bind",
     "token": "-",
     "started_at": "C",
-    "event_lock": "-",
-    "seq_counter": "R",
-    "settled": "-",
+    "state": "-",
     "acc": "-",
-    "state_lock": "-",
+    "events": "-",
+    "emit": "-",
+    "notify_state": "-",
     "lineage_store": "Z",
     "lineage_ops": "-",
     "lineage_host": "-",
@@ -187,15 +199,15 @@ LOOP_CLASSES: Mapping[str, str] = {
     "last_bola_pending": "C",
     "coverage_scope": "D",
     "sqli_declared_scope": "D",
-    "deadline_credit_lock": "-",
+    "pause": "-",
     "consecutive_planner_errors": "C",
     "rounds": "R",
     # ENH-06's own names: the writer wiring, the work budget a commit measures elapsed time
-    # against, the first round a recovered run plans, and the restored loop scalars.
+    # against, the first round a recovered run plans, and the round commit adapter.
     "checkpoint_support": "-",
     "work_budget_s": "D",
     "first_round": "R",
-    "loop_state": "-",
+    "round_checkpoint": "-",
     # The scratch directory of a run without a settlement store (it returns before the loop).
     "directory": "-",
 }
@@ -345,12 +357,131 @@ def check_loop_quiescent(values: Mapping[str, Any]) -> None:
         raise QuiescenceError(CloseReason.STATE_NOT_QUIESCENT, "loop state")
 
 
+class RoundCheckpoint:
+    """Checkpoint calls at round boundaries, sharing the emitter's event lock."""
+
+    def __init__(
+        self,
+        writer: CheckpointWriter,
+        *,
+        support: CheckpointSupport | None,
+        acc: _RunAccumulator,
+        state: RoundLoopState,
+        event_lock: LockType,
+        token: CancellationToken,
+        pause_control: PauseControl | None,
+        work_deadline: Deadline,
+        work_budget_s: float | None,
+        first_round: int,
+    ) -> None:
+        self._writer = writer
+        self._support = support
+        self._acc = acc
+        self._state = state
+        self._event_lock = event_lock
+        self._token = token
+        self._pause_control = pause_control
+        self._work_deadline = work_deadline
+        self._work_budget_s = work_budget_s
+        self._first_round = first_round
+
+    def export(self) -> dict[str, ParticipantState]:
+        """Every participant at a round commit (2.1, 2.2); raises on class Z state."""
+        state = self._state
+        remaining = self._work_deadline.remaining()
+        values = {
+            "started_at": state.started_at,
+            "rejected_only_decisions": state.rejected_only_decisions,
+            "rounds_started": state.rounds_started,
+            "permission_round_handled": state.permission_round_handled,
+            "consecutive_planner_errors": state.consecutive_planner_errors,
+            "work_elapsed_s": (
+                0.0 if self._work_budget_s is None or remaining is None
+                else max(0.0, self._work_budget_s - remaining)
+            ),
+            "xss_replans": state.xss_replans,
+            "unavailable_xss_decisions": state.unavailable_xss_decisions,
+            "refused_retry_decisions": state.refused_retry_decisions,
+            "bola_replans": state.bola_replans,
+            "blocked_bola_decisions": state.blocked_bola_decisions,
+            "sweep_latched": state.sweep_latched,
+            "sweep_rounds_total": state.sweep_rounds_total,
+            "sweep_rounds_left": state.sweep_rounds_left,
+            "sweep_open": state.sweep_open,
+            "sweep_held_outcome": state.sweep_held_outcome,
+            "last_bola_pending": state.last_bola_pending,
+            "final_status": state.final_status,
+            "final_reason": state.final_reason,
+            "final_error": state.final_error,
+            "planner_terminal_outcome": state.planner_terminal_outcome,
+            "planner_failure": state.planner_failure,
+            "cancel_emitted": state.cancel_emitted,
+            "lineage_round_input": state.lineage_round_input,
+            "lineage_handoff": state.lineage_handoff,
+        }
+        check_loop_quiescent(values)
+        return {
+            ACCUMULATOR: export_accumulator(self._acc),
+            LOOP: export_loop(values),
+            PAUSE: export_pause(
+                self._pause_control.total_paused_seconds if self._pause_control is not None else 0.0
+            ),
+            AUTH_BUDGET: export_auth_budget(
+                self._support.login_floor() if self._support is not None else 0
+            ),
+        }
+
+    def _boundary(self) -> None:
+        """After a commit site or dispatch record, with no lock held (3.5, Locks rule 1)."""
+        cancel_reason = self._writer.boundary()
+        if cancel_reason is not None:
+            self._token.cancel(cancel_reason)
+
+    def commit(self, round_index: int) -> None:
+        """Call site 1 and 2 of 3.5: commit the previous iteration (J-3)."""
+        self._acc.refresh_release()  # H6, before event_lock: a refresh may emit
+        with self._event_lock:
+            self._writer.commit_round(
+                round_index - 1, self.export, first=round_index == self._first_round
+            )
+        self._boundary()
+
+    def record_dispatch(self, round_index: int, intents: tuple[IntentTask, ...]) -> bool:
+        """Call site 3: a dispatch generation before the first intent_scheduled."""
+        latest = self._acc.decisions[-1] if self._acc.decisions else None
+        decision = latest if latest is not None and latest.round_index == round_index else None
+        with self._event_lock:
+            self._writer.record_dispatch(round_index, intents, decision)
+        self._boundary()
+        return not self._token.is_cancelled()
+
+
 # --------------------------------------------------------------------------- restore
 @dataclass(frozen=True)
 class RestoredParticipant:
     version: int
     scalars: Mapping[str, Any]
     collections: Mapping[str, list[Any]]
+
+
+def restore_round_loop(state: RoundLoopState, stored: RestoredParticipant) -> None:
+    """Restore the saved round values. The runner rebuilds the work deadline."""
+    loop_state = stored.scalars
+    state.rejected_only_decisions = int(loop_state["rejected_only_decisions"])
+    state.rounds_started = int(loop_state["rounds_started"])
+    state.permission_round_handled = bool(loop_state["permission_round_handled"])
+    state.consecutive_planner_errors = int(loop_state["consecutive_planner_errors"])
+    state.xss_replans = int(loop_state["xss_replans"])
+    state.unavailable_xss_decisions = int(loop_state["unavailable_xss_decisions"])
+    state.refused_retry_decisions = int(loop_state["refused_retry_decisions"])
+    state.bola_replans = int(loop_state["bola_replans"])
+    state.blocked_bola_decisions = int(loop_state["blocked_bola_decisions"])
+    state.sweep_latched = bool(loop_state["sweep_latched"])
+    state.sweep_rounds_total = int(loop_state["sweep_rounds_total"])
+    state.sweep_rounds_left = int(loop_state["sweep_rounds_left"])
+    state.sweep_open = bool(loop_state["sweep_open"])
+    (state.sweep_held_outcome,) = stored.collections["sweep_held_outcome"]
+    (state.last_bola_pending,) = stored.collections["last_bola_pending"]
 
 
 def restore_accumulator(acc: Any, state: RestoredParticipant) -> None:
@@ -378,8 +509,6 @@ def restore_accumulator(acc: Any, state: RestoredParticipant) -> None:
 def seeded_scope_matches(spec: ObjectiveSpec, run_id: str, restored_assets: Sequence[Any]) -> bool:
     """The scope seeding the constructor makes from the rebuilt spec must open the stored assets
     (2.1, scope seeding); built on a throwaway accumulator, which does no I/O."""
-    from base_harness.engine.run_state import _RunAccumulator
-
     fresh = _RunAccumulator(run_id, spec)
     seeded = list(fresh.assets)
     return list(restored_assets[: len(seeded)]) == seeded

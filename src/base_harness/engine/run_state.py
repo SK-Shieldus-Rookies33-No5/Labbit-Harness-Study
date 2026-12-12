@@ -19,6 +19,7 @@ from base_harness.discovery_release import (
     withhold_all_discoveries,
     withhold_matching,
 )
+from base_harness.discovery_release import SnapshotObserver as SnapshotObserver
 from base_harness.intent_context import (
     ExclusionState,
     IntentContextSnapshot,
@@ -35,6 +36,7 @@ from base_harness.protocols import (
     VulnerabilityRevalidator,
 )
 from base_harness.settlement import clean_tool_activities, specialist_proof_accepted
+from base_harness.supersession import SUPERSESSION_RULE as SUPERSESSION_RULE
 from base_harness.supersession import links_for_records, settled_superseded_ids
 from base_harness.types import (
     ActivityRecord,

@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import inspect
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext, suppress
 from contextvars import ContextVar
@@ -67,7 +67,7 @@ from base_harness.bola_coverage import (
     post_lead_matches_source,
     post_lead_skip_reason,
 )
-from base_harness.contracts import ContractEvaluation, ContractRunner
+from base_harness.contracts import ContractRunner
 from base_harness.coverage import (
     BOLA_ARTIFACT,
     BOLA_CHECK,
@@ -158,10 +158,8 @@ from base_harness.run_checkpoint import (
     CheckpointWriter,
     CloseReason,
 )
-from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
-from base_harness.supersession import SUPERSESSION_RULE
 from base_harness.types import (
     CONTEXT_MODE_INTENT_LINEAGE,
     AssurancePolicy,
@@ -174,28 +172,23 @@ from base_harness.types import (
     ExplorationState,
     IntentExecutionSummary,
     IntentTask,
-    ObjectiveOutcome,
     ObjectiveSpec,
     PlannerAction,
     PlannerDecision,
-    PlannerFinalization,
     PlannerRoundFailure,
     PlannerRoundLimitSource,
     RunLifecycleStatus,
     StopReason,
-    SynthesisStatus,
     ToolStatus,
     VulnerabilityRecord,
     WorkerExecutionArtifact,
     declared_planner_guidance,
     fit_intents_to_budget,
-    needs_auth_assessment,
     planner_guidance_dispatchable,
     redact_event_data,
     require_dispatchable_coverage,
     to_jsonable,
 )
-from base_harness.verdict_tiers import accepted_evidence_ids
 from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import without_unavailable_xss_chains, xss_workflow_issue
 
@@ -205,13 +198,10 @@ from .checkpoint import (
     LOOP,
     PAUSE,
     ResumePlan,
+    RoundCheckpoint,
     apply_tail,
-    check_loop_quiescent,
-    export_accumulator,
-    export_auth_budget,
-    export_loop,
-    export_pause,
     restore_accumulator,
+    restore_round_loop,
 )
 from .lineage import (
     LINEAGE_OPS,
@@ -233,7 +223,10 @@ from .permissions import (
 )
 from .permissions import PermissionWindow as PermissionWindow
 from .permissions import _ReviewedPermission as _ReviewedPermission
-from .run_state import TokenUsageLedger
+from .round_state import RoundLoopState, RoundPause
+from .run_events import RunEvents, _PlannerEventAdapter
+from .run_events import mask_public_event_secrets as mask_public_event_secrets
+from .run_finalization import finalize_run, finalize_synthesis, restore_sweep_outcome
 from .run_state import _RunAccumulator as _RunAccumulator
 from .run_state import unconfirmed_required_work as unconfirmed_required_work
 
@@ -247,18 +240,6 @@ def _expired_at(deadline: Deadline, returned_at: float) -> bool:
 
 
 _POLL_S = 0.02  # engine-side polling period while waiting on a bounded thread (real seconds)
-# Limits on which a run that held its COMPLETE for the final REVIEW sweep keeps that COMPLETE's
-# outcome, when the sweep spent what the closing planner round needed (ENH-02 review BLOCK 3).
-_SWEEP_FALLBACK_REASONS = frozenset({
-    EngineStopReason.MAX_TOTAL_INTENTS, EngineStopReason.MAX_TOTAL_STEPS,
-    EngineStopReason.MAX_TOTAL_TOOL_CALLS, EngineStopReason.MAX_ROUNDS,
-})
-# The same, for a sweep round that went through permission recovery: recovery ends the run
-# after its waves, whether they ran, were denied or did not finish (a deadline or failure
-# still ends the run on its own cause).
-_SWEEP_RECOVERY_FALLBACK_REASONS = frozenset({
-    EngineStopReason.PERMISSION_RECOVERY_COMPLETED, EngineStopReason.PERMISSION_DENIED,
-})
 _PLANNER_RETRY_BASE_S = 15.0  # first recovery cooldown; doubles per consecutive failure
 _PLANNER_RETRY_MAX_S = 60.0
 _PLANNER_RETRY_ERROR_CHARS = 300
@@ -401,163 +382,6 @@ def _accepts_keyword(fn: Callable[..., Any], name: str) -> bool:
     )
 
 
-class _PlannerEventAdapter:
-    """Adapts planner EventSink calls into ordered EngineEvent records."""
-
-    def __init__(
-        self,
-        emit_fn: Callable[..., EngineEvent],
-        round_index: int,
-        token_usage: TokenUsageLedger | None = None,
-    ) -> None:
-        self._emit = emit_fn
-        self._round_index = round_index
-        self._closed = Event()
-        self._usage_lock = Lock()
-        self._steps = 0
-        self._tool_calls = 0
-        self._token_usage = token_usage
-
-    def _record_planner_usage(self, usage: Any) -> None:
-        """Count the token usage of one planner model response.
-
-        Unlike the step cost this is not frozen by close(): tokens of a response that arrived
-        after the engine stopped waiting for the round were still spent.
-        """
-        if self._token_usage is not None:
-            self._token_usage.add("planner", usage)
-
-    def _record_planner_cost(self, *, steps: int = 0, tool_calls: int = 0) -> None:
-        with self._usage_lock:
-            if not self._closed.is_set():
-                self._steps += steps
-                self._tool_calls += tool_calls
-
-    def close(self) -> tuple[int, int]:
-        """Freeze observable cost and drop subsequent events from the planner thread."""
-        with self._usage_lock:
-            self._closed.set()
-            return self._steps, self._tool_calls
-
-    def emit(self, event: EventType, **data: Any) -> None:
-        if self._closed.is_set():
-            return
-        if event is EventType.TOOL_CALL:
-            kind = EngineEventType.PLANNER_TOOL_CALL.value
-        elif event in {EventType.TOOL_RESULT, EventType.POLICY_BLOCK}:
-            kind = EngineEventType.PLANNER_TOOL_RESULT.value
-        else:
-            kind = event.value
-        self._emit(kind, round_index=self._round_index, **data)
-
-
-# Public engine event redaction (`public_event_data`). Short run credentials (UI passwords,
-# PINs) are masked in free text at every depth, but never inside structured identifiers and
-# enums, where a 4-character PIN such as "comp" or "pass" would rewrite "complete" or
-# "passed" and break the log/report enum contract.
-_EVENT_FREE_TEXT_KEYS = frozenset({
-    "summary", "text", "detail", "details", "error", "errors", "reason", "reasons",
-    "objective", "scope", "intent", "target", "content", "arguments", "signals", "message",
-    "messages", "rationale", "explanation", "description", "rejection_reason", "hint",
-    "note", "notes", "title", "output",
-})
-# Values of these keys are identifiers or enums at any depth: masked only by the run's long
-# (>= _MIN_STRUCTURED_SECRET_CHARS) secrets, never by a short one.
-_EVENT_STRUCTURED_KEYS = frozenset({
-    "status", "action", "stop_reason", "verdict", "event", "kind", "phase", "state",
-    "intent_id", "intent_ids", "worker_run_id", "run_id", "call_id", "id", "ids", "kept_ids",
-    "dropped_ids", "clamped_ids", "vulnerability_id", "code", "codes", "outcome",
-    "proposed_outcome", "objective_outcome", "disposition", "name", "tool", "profile_id",
-    "check", "severity", "auth_mode", "lost_reason", "finish_reason", "type", "decision",
-})
-# Events whose top-level `reason` is a host-assigned code (`budget`, `input_unavailable`,
-# ...), not model text.
-_EVENT_ENUM_REASON = frozenset({EngineEventType.INTENT_SKIPPED.value})
-# The host finish event's published settlement decision: its `reason`/`reasons` are enum
-# codes at every depth (`planner_reported_incomplete`, `required_work_unfinished`, ...).
-# Only that top-level key of that event: a `settlement` elsewhere (a worker event's data,
-# a nested payload) is not host-built and keeps free-text reasons.
-_EVENT_ENUM_REASON_SUBTREE = (EngineEventType.ENGINE_RUN_FINISHED.value, "settlement")
-_EVENT_REASON_KEYS = frozenset({"reason", "reasons"})
-_MIN_STRUCTURED_SECRET_CHARS = 8
-
-
-def mask_public_event_secrets(
-    name: str,
-    payload: Mapping[str, Any],
-    text_secrets: Sequence[str],
-    capture_secrets: Sequence[str],
-) -> dict[str, Any]:
-    """Mask run secrets in one public event payload without corrupting its structure.
-
-    Every string under a free-text key (`_EVENT_FREE_TEXT_KEYS`), at any nesting depth and
-    including a nested planner rejection's `reason`/`message`, is masked with
-    `text_secrets`, which holds short credentials too. A free-text subtree is text all the
-    way down. Outside free text, structured keys (`_EVENT_STRUCTURED_KEYS`) keep their
-    values unless a long secret occurs there, and other strings take the mode of the nearest
-    enclosing key: the payload's top level is structured, a worker event's `data` is text.
-    `stop_reason` is model text on a planner decision and `reason` is a code on a skip and
-    anywhere inside the finish event's settlement (`_EVENT_ENUM_REASON_SUBTREE`).
-    """
-    long_secrets = tuple(
-        secret for secret in capture_secrets if len(secret) >= _MIN_STRUCTURED_SECRET_CHARS
-    )
-    top_text_keys = set(_EVENT_FREE_TEXT_KEYS)
-    top_structured_keys = set(_EVENT_STRUCTURED_KEYS)
-    if name == EngineEventType.PLANNER_DECISION:
-        top_structured_keys.discard("stop_reason")
-        top_text_keys.add("stop_reason")  # model text here, an enum on the finish event
-    if name in _EVENT_ENUM_REASON:
-        top_text_keys.discard("reason")
-
-    def walk(value: Any, text: bool, forced: bool, enum_reason: bool = False) -> Any:
-        if isinstance(value, Mapping):
-            return {
-                key: walk_key(str(key), item, text, forced, enum_reason=enum_reason)
-                for key, item in value.items()
-            }
-        if isinstance(value, (list, tuple)):
-            return [walk(item, text, forced, enum_reason) for item in value]
-        if isinstance(value, str):
-            return mask_known_secrets(value, text_secrets if text else long_secrets)
-        return value
-
-    def walk_key(
-        key: str, item: Any, text: bool, forced: bool,
-        text_keys: frozenset[str] | set[str] = _EVENT_FREE_TEXT_KEYS,
-        structured_keys: frozenset[str] | set[str] = _EVENT_STRUCTURED_KEYS,
-        enum_reason: bool = False,
-    ) -> Any:
-        if forced:
-            return walk(item, True, True)  # free text all the way down
-        if enum_reason and key in _EVENT_REASON_KEYS:
-            return walk(item, False, False, True)
-        if key in text_keys:
-            return walk(item, True, True)
-        if key in structured_keys:
-            return walk(item, False, False, enum_reason)
-        return walk(item, text, False, enum_reason)
-
-    out: dict[str, Any] = {}
-    for key, value in payload.items():
-        if key == "worker_event" and isinstance(value, Mapping):
-            # Envelope fields are structured; the worker's `data` defaults to text, with its
-            # structured keys (status, verdict, ...) still preserved.
-            out[key] = {
-                str(inner): walk(item, inner == "data", False)
-                if str(inner) not in _EVENT_STRUCTURED_KEYS else walk(item, False, False)
-                for inner, item in value.items()
-            }
-        elif (name, key) == _EVENT_ENUM_REASON_SUBTREE:
-            out[key] = walk(value, False, False, True)
-        else:
-            out[key] = walk_key(
-                key, value, False, False,
-                text_keys=top_text_keys, structured_keys=top_structured_keys,
-            )
-    return out
-
-
 # ENH-06: the dispatch record of the run executing on this thread (set by `run`, read at the top
 # of `_execute_round_intents`). It returns False when the wave must not start.
 _DISPATCH_RECORDER: ContextVar[Callable[[int, tuple[IntentTask, ...]], bool] | None] = ContextVar(
@@ -648,6 +472,9 @@ class ExplorationEngine:
         self._document_reader = document_reader
         self._permission_approval_mode = permission_approval_mode
         self._clock = clock
+
+    def _capture_keys(self) -> tuple[str, ...]:
+        return tuple(self._model_capture.keys) if self._model_capture is not None else ()
 
     def _cooldown_sleep(self, seconds: float) -> None:
         (self._sleep_override or _cooldown_sleep)(seconds)
@@ -859,71 +686,25 @@ class ExplorationEngine:
         started_at = self._timestamp()
         if resume is not None:
             started_at = str(resume.states[LOOP].scalars["started_at"])
-
-        event_lock = Lock()
-        # A recovered run continues the archive's sequence, which already holds run_recovered.
-        seq_counter = resume.archive_max_seq if resume is not None else 0
-        settled = Event()  # set once ENGINE_RUN_FINISHED was emitted; later emits are dropped
-
-        def capture_keys() -> tuple[str, ...]:
-            return tuple(self._model_capture.keys) if self._model_capture is not None else ()
-
-        def public_event_data(name: str, data: dict[str, Any]) -> dict[str, Any]:
-            payload = to_jsonable(data)
-            capture_secrets = capture_keys()
-            if self._event_secrets is None:
-                return redact_event_data(mask_known_secrets(payload, capture_secrets))
-
-            text_secrets = sorted(
-                set(self._event_secrets()).union(capture_secrets), key=len, reverse=True
-            )
-            return redact_event_data(
-                mask_public_event_secrets(name, payload, text_secrets, capture_secrets)
-            )
-
-        def emit(
-            event: EngineEventType | str,
-            *,
-            round_index: int = 0,
-            intent_id: str = "",
-            worker_run_id: str = "",
-            **data: Any,
-        ) -> EngineEvent:
-            """Assign sequence and deliver callbacks synchronously in that same order.
-
-            The callback runs under event_lock by design. Moving it outside the lock
-            would let concurrent planner and worker threads deliver events out of order.
-            A slow callback therefore applies backpressure to event producers.
-            """
-            nonlocal seq_counter
-            name = event.value if isinstance(event, EngineEventType) else str(event)
-            with event_lock:
-                if settled.is_set():
-                    acc.late_events_dropped += 1
-                    return EngineEvent(
-                        seq=0, ts=self._timestamp(), run_id=effective_run_id, event=name
-                    )
-                seq_counter += 1
-                record = EngineEvent(
-                    seq=seq_counter,
-                    ts=self._timestamp(),
-                    run_id=effective_run_id,
-                    event=name,
-                    round_index=round_index,
-                    intent_id=intent_id,
-                    worker_run_id=worker_run_id,
-                    data=public_event_data(name, data),
-                )
-                if on_event is not None:
-                    on_event(record)
-                if checkpoint is not None:
-                    checkpoint.note_event(record.seq, name)
-                return record
+        state = RoundLoopState(started_at)
 
         acc = _RunAccumulator(
             effective_run_id, objective_spec, self._assurance_policy,
             discovery_release=self._discovery_release,
         )
+        events = RunEvents(
+            run_id=effective_run_id,
+            archive_max_seq=resume.archive_max_seq if resume is not None else 0,
+            acc=acc,
+            observer=observer,
+            timestamp=self._timestamp,
+            capture_keys=self._capture_keys,
+            event_secrets=self._event_secrets,
+            on_event=on_event,
+            note_event=checkpoint.note_event if checkpoint is not None else None,
+        )
+        emit = events.emit
+        notify_state = events.notify_state
         # A refresh that newly withholds or suspends: counts per reason code, no value, no ID.
         acc.release.listener = lambda counts: emit(
             EngineEventType.DISCOVERY_RELEASE_CHANGED, round_index=acc.round_index,
@@ -946,7 +727,6 @@ class ExplorationEngine:
                 pause_control.restore_total_paused(
                     float(resume.states[PAUSE].scalars["total_paused_s"])
                 )
-        state_lock = Lock()
         lineage_store: IntentContextStore | None = None
         if lineage_mode:
             acc.enable_lineage()
@@ -956,30 +736,6 @@ class ExplorationEngine:
         lineage_ops = self._lineage_ops
         lineage_host = self._lineage_host
         lineage_origins = tuple(objective_spec.scope.target_urls)
-        lineage_round_input: Any = None
-        lineage_handoff: Any = None
-        rejected_only_decisions = 0
-
-        def notify_state(final: bool = False) -> None:
-            if observer.closed:
-                # After the seal nothing is built or installed (an abandoned worker thread).
-                acc.late_events_dropped += 1
-                return
-            if not observer.has_target:
-                if final:
-                    observer.close()
-                return
-            with state_lock:
-                # Numbered inside the hold that builds it, with the H2 refresh in the same
-                # hold: a higher number never carries an older release state.
-                number = observer.number()
-                # Observers get the public view: finalized findings only.
-                snapshot_state = acc.build_public_state()
-                vulns = tuple(acc.vulnerabilities)
-                snaps = tuple(acc.snapshots)
-                active = tuple(sorted(acc.active_intent_ids))
-            observer.install(number, (snapshot_state, vulns, snaps, active), final=final)
-
         if checkpoint is not None:
             checkpoint.bind_emit(emit)
         if resume is None:
@@ -1009,29 +765,6 @@ class ExplorationEngine:
             label="run",
             request_timeout_s=constraints.request_timeout_s,
         )
-        final_status = RunLifecycleStatus.COMPLETED
-        final_reason = EngineStopReason.MAX_ROUNDS
-        planner_terminal_outcome: str | None = None  # proposed_outcome of an accepted COMPLETE
-        final_error = ""
-        rounds_started = 0
-        planner_failure: PlannerRoundFailure | None = None
-        cancel_emitted = False
-        permission_round_handled = False
-        xss_replans = 0
-        unavailable_xss_decisions = 0
-        refused_retry_decisions = 0
-        # ENH-02, the pre-Judge final REVIEW sweep. `sweep_latched` is the one-shot latch: the
-        # first COMPLETE that finds a resolvable retry request sets it. `sweep_rounds_left`
-        # counts the retry-only rounds still owed; `sweep_open` is True from the start event
-        # until the finish event.
-        sweep_latched = False
-        sweep_rounds_total = 0
-        sweep_rounds_left = 0
-        sweep_open = False
-        # The proposed outcome of the COMPLETE that started the sweep, until a round outside
-        # the sweep continues the run. If the run then stops on a limit before the planner can
-        # declare complete again, this outcome is the run's (ENH-02 review BLOCK 3).
-        sweep_held_outcome: str | None = None
         # The planner's per-intent schema maxima cap a budget retry's hint floor; a planner
         # that exposes none leaves the hint uncapped (retry_requests.budget_floor).
         planner_limits = getattr(self._planner, "loop_limits", None)
@@ -1047,15 +780,14 @@ class ExplorationEngine:
         planner_takes_sweep = _accepts_keyword(self._planner.decide, "final_review_sweep")
 
         def end_sweep(outcome: str, round_index: int) -> None:
-            nonlocal sweep_open, sweep_rounds_left
-            if not sweep_open:
+            if not state.sweep_open:
                 return
-            sweep_open = False
+            state.sweep_open = False
             emit(
                 EngineEventType.FINAL_REVIEW_SWEEP_FINISHED, round_index=round_index,
-                outcome=outcome, rounds_used=sweep_rounds_total - sweep_rounds_left,
+                outcome=outcome, rounds_used=state.sweep_rounds_total - state.sweep_rounds_left,
             )
-            sweep_rounds_left = 0
+            state.sweep_rounds_left = 0
 
         # The run catalog the planner validated against; the engine rechecks declared XSS
         # chains (including delayed_fire, which stamps no tools) against the same names.
@@ -1065,130 +797,26 @@ class ExplorationEngine:
             if planner_catalog is not None and callable(getattr(planner_catalog, "names", None))
             else None
         )
-        bola_replans = 0
-        blocked_bola_decisions = 0
-        last_bola_pending: tuple[str, ...] = ()
         # None for a run that declares no BOLA coverage; such a run takes none of the ledger paths.
         coverage_scope = bola_scope(objective_spec)
         # The SQLi query-parameter ledger is independent of the BOLA variables above.
         sqli_declared_scope = sqli_scope(objective_spec)
 
         def capture_failed() -> bool:
-            nonlocal final_status, final_reason, final_error
             if self._model_capture is None or not self._model_capture.failed:
                 return False
-            final_status = RunLifecycleStatus.FAILED
-            final_reason = EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
-            final_error = ModelExchangeCaptureError.code
+            state.final_status = RunLifecycleStatus.FAILED
+            state.final_reason = EngineStopReason.MODEL_EXCHANGE_CAPTURE_FAILED
+            state.final_error = ModelExchangeCaptureError.code
             return True
 
         def handle_cancel() -> None:
-            nonlocal final_status, final_reason, final_error, cancel_emitted
-            final_status = RunLifecycleStatus.CANCELLED
-            final_reason = EngineStopReason.CANCELLED
-            final_error = token.reason or "cancelled"
-            if not cancel_emitted:
-                cancel_emitted = True
-                emit(EngineEventType.CANCEL_REQUESTED, reason=final_error)
-
-        # Serializes run-deadline updates: the engine thread and parked workers credit it.
-        deadline_credit_lock = Lock()
-
-        def credit_pause(gate: PauseControl) -> tuple[float, bool]:
-            """Add unclaimed paused time to the run deadline once.
-
-            Returns (credited seconds, pause cap reached). Concurrent parkers share one park:
-            only the first to wake claims its time, the others claim 0. The extension reaches
-            every linked child of the work deadline (the permission-review window) as well.
-            """
-            with deadline_credit_lock:
-                credit = gate.claim_paused_credit()
-                limit_reached = gate.limit_reached
-                if limit_reached:
-                    # The pause allowance is spent: stop on the run deadline (deadline_exceeded,
-                    # remaining intents skipped as timeout) instead of extending it further.
-                    work_deadline.expire()
-                else:
-                    work_deadline.extend(credit)
-                return credit, limit_reached
-
-        def pause_adjusted_remaining(deadline: Deadline) -> float | None:
-            """Time left on `deadline`, counting paused time not yet credited to it.
-
-            A deadline watcher (the round wait) must not see a parked run as timed out. The
-            paused seconds live in the gate until the waking thread moves them into the deadline
-            (`credit_pause`), so both sides are read under the lock that serializes that move:
-            a watcher never sees them in neither place (after the claim, before the extension).
-            """
-            with deadline_credit_lock:
-                remaining = deadline.remaining()
-                if remaining is None or pause_control is None:
-                    return remaining
-                return remaining + pause_control.unclaimed_paused_seconds
-
-        def park(
-            round_index: int, checkpoint: str, intent_id: str = "", **where: Any
-        ) -> bool:
-            """Park this thread while a pause is requested; True when it actually parked."""
-            if pause_control is None:
-                return False
-            # run_paused is emitted only once the gate has actually parked this thread; a
-            # resume that wins the race leaves no events and credits no time.
-            paused_s = pause_control.wait_while_paused(
-                token.is_cancelled,
-                lambda: emit(
-                    EngineEventType.RUN_PAUSED,
-                    round_index=round_index,
-                    intent_id=intent_id,
-                    checkpoint=checkpoint,
-                    **where,
-                ),
-            )
-            if paused_s is None:
-                return False
-            credited_s, limit_reached = credit_pause(pause_control)
-            emit(
-                EngineEventType.RUN_RESUMED,
-                round_index=round_index,
-                intent_id=intent_id,
-                checkpoint=checkpoint,
-                **where,
-                # The shared park's paused time as this thread saw it (every parker reports the
-                # whole park) and this thread's claim: credited_seconds summed over all
-                # run_resumed events equals the deadline extension and snapshot paused_seconds.
-                paused_seconds=round(paused_s, 3),
-                credited_seconds=round(credited_s, 3),
-                cancelled=token.is_cancelled(),
-                pause_limit_reached=limit_reached,
-            )
-            return True
-
-        def pause_checkpoint(round_index: int, checkpoint: str) -> None:
-            """Park the engine thread at a safe checkpoint while a pause is requested.
-
-            Called only where no planner call, worker or publication is in flight. The time
-            spent parked is added back to the run deadline, so a pause neither burns the time
-            budget nor counts as a no-progress round; cancellation wakes the gate at once.
-            """
-            park(round_index, checkpoint)
-
-        def worker_pause_checkpoint(
-            round_index: int, item: IntentTask
-        ) -> WorkerPauseCheckpoint | None:
-            """The checkpoint a worker's step loop calls right before each model call.
-
-            The worker parks between two steps (never inside a model or tool call) and stops
-            when the run was cancelled while it was parked; a cancellation that finds it running
-            keeps the existing path (the cancellable model client refuses the next call).
-            """
-            if pause_control is None:
-                return None
-
-            def checkpoint(step: int) -> bool:
-                parked = park(round_index, "before_worker_step", item.id, step=step)
-                return parked and token.is_cancelled()
-
-            return checkpoint
+            state.final_status = RunLifecycleStatus.CANCELLED
+            state.final_reason = EngineStopReason.CANCELLED
+            state.final_error = token.reason or "cancelled"
+            if not state.cancel_emitted:
+                state.cancel_emitted = True
+                emit(EngineEventType.CANCEL_REQUESTED, reason=state.final_error)
 
         def defer_xss_decision(
             decision: PlannerDecision, issue: tuple[str, str, str], round_index: int
@@ -1197,7 +825,6 @@ class ExplorationEngine:
 
             Return true for one bounded follow-up planner round, otherwise settle as REVIEW.
             """
-            nonlocal final_reason, xss_replans
             issue_id, reason, detail = issue
             acc.record_decision(
                 replace(decision, intents=(), permission_requests=(), permission_intents={})
@@ -1220,10 +847,10 @@ class ExplorationEngine:
                 )
             notify_state()
             can_replan = constraints.max_rounds == 0 or round_index < constraints.max_rounds
-            if xss_replans < 1 and can_replan:
-                xss_replans += 1
+            if state.xss_replans < 1 and can_replan:
+                state.xss_replans += 1
                 return True
-            final_reason = EngineStopReason.XSS_REVIEW
+            state.final_reason = EngineStopReason.XSS_REVIEW
             return False
 
         if self._model_capture is not None:
@@ -1231,130 +858,59 @@ class ExplorationEngine:
                 self._model_capture.prepare()
             except ModelExchangeCaptureError:
                 capture_failed()
-        consecutive_planner_errors = 0
         # ENH-06: the work budget a round commit measures elapsed time against.
         work_budget_s = None if run_seconds is None else run_seconds - reserve_s
         first_round = 1
         if resume is not None:
-            loop_state = resume.states[LOOP].scalars
-            rejected_only_decisions = int(loop_state["rejected_only_decisions"])
-            rounds_started = int(loop_state["rounds_started"])
-            permission_round_handled = bool(loop_state["permission_round_handled"])
-            consecutive_planner_errors = int(loop_state["consecutive_planner_errors"])
-            xss_replans = int(loop_state["xss_replans"])
-            unavailable_xss_decisions = int(loop_state["unavailable_xss_decisions"])
-            refused_retry_decisions = int(loop_state["refused_retry_decisions"])
-            bola_replans = int(loop_state["bola_replans"])
-            blocked_bola_decisions = int(loop_state["blocked_bola_decisions"])
-            sweep_latched = bool(loop_state["sweep_latched"])
-            sweep_rounds_total = int(loop_state["sweep_rounds_total"])
-            sweep_rounds_left = int(loop_state["sweep_rounds_left"])
-            sweep_open = bool(loop_state["sweep_open"])
-            (sweep_held_outcome,) = resume.states[LOOP].collections["sweep_held_outcome"]
-            (last_bola_pending,) = resume.states[LOOP].collections["last_bola_pending"]
+            restore_round_loop(state, resume.states[LOOP])
             if work_budget_s is not None:
                 # Time while the run was dead is not charged.
                 work_deadline = Deadline.after(
-                    max(0.0, work_budget_s - float(loop_state["work_elapsed_s"])),
+                    max(0.0, work_budget_s - float(resume.states[LOOP].scalars["work_elapsed_s"])),
                     clock=self._monotonic,
                     label="run",
                     request_timeout_s=constraints.request_timeout_s,
                 )
             first_round = resume.resume_round
 
-        def export_checkpoint() -> dict[str, Any]:
-            """Every participant at a round commit (2.1, 2.2); raises on class Z state."""
-            remaining = work_deadline.remaining()
-            values = {
-                "started_at": started_at,
-                "rejected_only_decisions": rejected_only_decisions,
-                "rounds_started": rounds_started,
-                "permission_round_handled": permission_round_handled,
-                "consecutive_planner_errors": consecutive_planner_errors,
-                "work_elapsed_s": (
-                    0.0 if work_budget_s is None or remaining is None
-                    else max(0.0, work_budget_s - remaining)
-                ),
-                "xss_replans": xss_replans,
-                "unavailable_xss_decisions": unavailable_xss_decisions,
-                "refused_retry_decisions": refused_retry_decisions,
-                "bola_replans": bola_replans,
-                "blocked_bola_decisions": blocked_bola_decisions,
-                "sweep_latched": sweep_latched,
-                "sweep_rounds_total": sweep_rounds_total,
-                "sweep_rounds_left": sweep_rounds_left,
-                "sweep_open": sweep_open,
-                "sweep_held_outcome": sweep_held_outcome,
-                "last_bola_pending": last_bola_pending,
-                "final_status": final_status,
-                "final_reason": final_reason,
-                "final_error": final_error,
-                "planner_terminal_outcome": planner_terminal_outcome,
-                "planner_failure": planner_failure,
-                "cancel_emitted": cancel_emitted,
-                "lineage_round_input": lineage_round_input,
-                "lineage_handoff": lineage_handoff,
-            }
-            check_loop_quiescent(values)
-            return {
-                ACCUMULATOR: export_accumulator(acc),
-                LOOP: export_loop(values),
-                PAUSE: export_pause(
-                    pause_control.total_paused_seconds if pause_control is not None else 0.0
-                ),
-                AUTH_BUDGET: export_auth_budget(
-                    checkpoint_support.login_floor() if checkpoint_support is not None else 0
-                ),
-            }
-
-        def checkpoint_boundary() -> None:
-            """After a commit site or dispatch record, with no lock held (3.5, Locks rule 1)."""
-            assert checkpoint is not None
-            cancel_reason = checkpoint.boundary()
-            if cancel_reason is not None:
-                token.cancel(cancel_reason)
-
-        def checkpoint_commit(round_index: int) -> None:
-            """Call site 1 and 2 of 3.5: commit the previous iteration (J-3)."""
-            assert checkpoint is not None
-            acc.refresh_release()  # H6, before event_lock: a refresh may emit
-            with event_lock:
-                checkpoint.commit_round(
-                    round_index - 1, export_checkpoint, first=round_index == first_round
-                )
-            checkpoint_boundary()
-
-        def record_dispatch(round_index: int, intents: tuple[IntentTask, ...]) -> bool:
-            """Call site 3: a dispatch generation before the first intent_scheduled."""
-            assert checkpoint is not None
-            latest = acc.decisions[-1] if acc.decisions else None
-            decision = latest if latest is not None and latest.round_index == round_index else None
-            with event_lock:
-                checkpoint.record_dispatch(round_index, intents, decision)
-            checkpoint_boundary()
-            return not token.is_cancelled()
-
-        _DISPATCH_RECORDER.set(record_dispatch if checkpoint is not None else None)
+        pause = RoundPause(pause_control, token, work_deadline, emit)
+        round_checkpoint = (
+            None if checkpoint is None else RoundCheckpoint(
+                checkpoint,
+                support=checkpoint_support,
+                acc=acc,
+                state=state,
+                event_lock=events.event_lock,
+                token=token,
+                pause_control=pause_control,
+                work_deadline=work_deadline,
+                work_budget_s=work_budget_s,
+                first_round=first_round,
+            )
+        )
+        _DISPATCH_RECORDER.set(
+            round_checkpoint.record_dispatch if round_checkpoint is not None else None
+        )
         rounds = (
             count(first_round) if constraints.max_rounds == 0
             else range(first_round, constraints.max_rounds + 1)
         )
         for round_index in rounds:
-            if checkpoint is not None:
+            if round_checkpoint is not None:
                 # First statement of an iteration (J-3): before the sweep bookkeeping, the pause
                 # gate and planner_round_started, so the head's watermark holds no event of this
                 # round and a parked run has its last round on disk.
-                checkpoint_commit(round_index)
+                round_checkpoint.commit(round_index)
             # A recoverable planner error retries the same round after a cooldown (bounded by
             # max_consecutive_planner_errors); every other path leaves this loop to stop the run.
             planner_retry: dict[str, Any] | None = None
             round_decided = False
             # A sweep round is spent when it starts, whatever the planner then decides.
             sweep_round: dict[str, Any] | None = None
-            if sweep_rounds_left > 0:
-                sweep_rounds_left -= 1
+            if state.sweep_rounds_left > 0:
+                state.sweep_rounds_left -= 1
                 sweep_round = sweep_marker(
-                    sweep_rounds_total - sweep_rounds_left, sweep_rounds_left,
+                    state.sweep_rounds_total - state.sweep_rounds_left, state.sweep_rounds_left,
                 )
             else:
                 end_sweep(SWEEP_END_ROUNDS, round_index)
@@ -1364,15 +920,15 @@ class ExplorationEngine:
                 if token.is_cancelled():
                     handle_cancel()
                     break
-                pause_checkpoint(round_index, "before_planner_round")
+                pause.pause_checkpoint(round_index, "before_planner_round")
                 if token.is_cancelled():
                     handle_cancel()
                     break
                 if work_deadline.insufficient():
-                    final_reason = EngineStopReason.DEADLINE_EXCEEDED
-                    final_error = f"time budget exhausted before planner round {round_index}"
+                    state.final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                    state.final_error = f"time budget exhausted before planner round {round_index}"
                     acc.add_incomplete(
-                        f"planner-round-{round_index}", round_index, "timeout", final_error
+                        f"planner-round-{round_index}", round_index, "timeout", state.final_error
                     )
                     break
 
@@ -1384,17 +940,17 @@ class ExplorationEngine:
                     constraints.max_total_tool_calls - acc.tool_calls_used - acc.reserved_tool_calls
                 )
                 if rem_intents <= 0:
-                    final_reason = EngineStopReason.MAX_TOTAL_INTENTS
+                    state.final_reason = EngineStopReason.MAX_TOTAL_INTENTS
                     break
                 if rem_steps <= 0:
-                    final_reason = EngineStopReason.MAX_TOTAL_STEPS
+                    state.final_reason = EngineStopReason.MAX_TOTAL_STEPS
                     break
                 if rem_tools <= 0 and acc.tool_calls_used > 0:
-                    final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
+                    state.final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
                     break
 
                 if planner_retry is None:
-                    rounds_started += 1
+                    state.rounds_started += 1
                     emit(
                         EngineEventType.PLANNER_ROUND_STARTED,
                         round_index=round_index,
@@ -1408,19 +964,19 @@ class ExplorationEngine:
                     try:
                         lineage_ops.seal_round(
                             lineage_store, acc, through_round=round_index - 1,
-                            host=lineage_host, known_secrets=capture_keys(),
+                            host=lineage_host, known_secrets=self._capture_keys(),
                             cancelled=token.is_cancelled(),
                         )
-                        lineage_round_input, lineage_handoff = lineage_ops.issue_round(
+                        state.lineage_round_input, state.lineage_handoff = lineage_ops.issue_round(
                             lineage_store, acc, round_index=round_index, host=lineage_host,
                             origins=lineage_origins,
                         )
                         # Iter42: the links this round's planner input and retry ledger read.
-                        acc.refresh_supersession(lineage_round_input)
+                        acc.refresh_supersession(state.lineage_round_input)
                     except (LineageContractError, IntentContextConflict) as exc:
-                        final_status = RunLifecycleStatus.FAILED
-                        final_reason = EngineStopReason.PLANNER_ERROR
-                        final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
+                        state.final_status = RunLifecycleStatus.FAILED
+                        state.final_reason = EngineStopReason.PLANNER_ERROR
+                        state.final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
                         break
                 # H4: the planner's discoveries, frontier and input queue read this refresh.
                 acc.refresh_release()
@@ -1460,7 +1016,10 @@ class ExplorationEngine:
                     remaining_tool_calls=max(0, rem_tools - planner_max_tools),
                     executor=self._planner_executor, event_sink=sink, run_id=effective_run_id,
                     **(
-                        {"intent_context": lineage_round_input, "lineage_handoff": lineage_handoff}
+                        {
+                            "intent_context": state.lineage_round_input,
+                            "lineage_handoff": state.lineage_handoff,
+                        }
                         if lineage_store is not None else {}
                     ),
                     **(
@@ -1499,19 +1058,19 @@ class ExplorationEngine:
                     )
                     if timed_out_round:
                         round_expired = outcome == "timeout" or round_expired
-                        final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                        state.final_reason = EngineStopReason.DEADLINE_EXCEEDED
                         if whole_run:
                             detail = "run time budget exhausted"
                         elif round_expired:
                             detail = f"round timeout ({constraints.planner_round_timeout_s:g}s)"
                         else:  # a model call refused to start/retry: the round time is not used up
                             detail = f"time budget refused the model call ({payload})"
-                        final_error = f"planner round {round_index} stopped: {detail}"
+                        state.final_error = f"planner round {round_index} stopped: {detail}"
                         acc.add_incomplete(
                             f"planner-round-{round_index}",
                             round_index,
                             "timeout" if whole_run else "round_timeout",
-                            final_error,
+                            state.final_error,
                         )
                         emit(
                             EngineEventType.PLANNER_ROUND_TIMEOUT,
@@ -1532,26 +1091,26 @@ class ExplorationEngine:
                             break
                         error_text = str(payload) or type(payload).__name__
                         if (
-                            consecutive_planner_errors
+                            state.consecutive_planner_errors
                             >= constraints.max_consecutive_planner_errors
                         ):
-                            final_status = RunLifecycleStatus.FAILED
-                            final_reason = EngineStopReason.PLANNER_ERROR
-                            final_error = (
+                            state.final_status = RunLifecycleStatus.FAILED
+                            state.final_reason = EngineStopReason.PLANNER_ERROR
+                            state.final_error = (
                                 f"{error_text} (planner round {round_index} still failing after "
-                                f"{consecutive_planner_errors} consecutive recovery attempts)"
+                                f"{state.consecutive_planner_errors} consecutive recovery attempts)"
                             )
                             break
-                        consecutive_planner_errors += 1
+                        state.consecutive_planner_errors += 1
                         cooldown_s = min(
-                            _PLANNER_RETRY_BASE_S * (2 ** (consecutive_planner_errors - 1)),
+                            _PLANNER_RETRY_BASE_S * (2 ** (state.consecutive_planner_errors - 1)),
                             _PLANNER_RETRY_MAX_S,
                         )
                         remaining = work_deadline.remaining()
                         if remaining is not None and remaining < cooldown_s + MIN_PHASE_SECONDS:
-                            final_status = RunLifecycleStatus.FAILED
-                            final_reason = EngineStopReason.PLANNER_ERROR
-                            final_error = (
+                            state.final_status = RunLifecycleStatus.FAILED
+                            state.final_reason = EngineStopReason.PLANNER_ERROR
+                            state.final_error = (
                                 f"{error_text} (recovery cooldown {cooldown_s:g}s exceeds the "
                                 f"remaining run time)"
                             )
@@ -1572,14 +1131,14 @@ class ExplorationEngine:
                         if interrupted:
                             break
                         planner_retry = {
-                            "attempt": consecutive_planner_errors,
+                            "attempt": state.consecutive_planner_errors,
                             "cooldown_s": cooldown_s,
                             "error": error_text[:_PLANNER_RETRY_ERROR_CHARS],
                         }
                         continue
                     if isinstance(payload, XssWorkflowPlanError):
-                        final_status = RunLifecycleStatus.COMPLETED
-                        final_reason = EngineStopReason.XSS_REVIEW
+                        state.final_status = RunLifecycleStatus.COMPLETED
+                        state.final_reason = EngineStopReason.XSS_REVIEW
                         acc.add_incomplete(
                             f"planner-round-{round_index}", round_index,
                             "xss_workflow_plan", str(payload),
@@ -1587,7 +1146,7 @@ class ExplorationEngine:
                         notify_state()
                     else:
                         if isinstance(exhaustion, PlannerRoundBudgetExhausted):
-                            final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
+                            state.final_reason = EngineStopReason.PLANNER_ROUND_BUDGET
                             acc.add_incomplete(
                                 f"planner-round-{round_index}", round_index, "budget",
                                 f"{exhaustion.steps} planner steps, "
@@ -1595,7 +1154,7 @@ class ExplorationEngine:
                             )
                             configured_limit = constraints.max_planner_steps_per_round
                             effective_limit = round_spec.constraints.max_planner_steps_per_round
-                            planner_failure = PlannerRoundFailure(
+                            state.planner_failure = PlannerRoundFailure(
                                 round_index=round_index,
                                 configured_limit=configured_limit,
                                 effective_limit=effective_limit,
@@ -1608,12 +1167,12 @@ class ExplorationEngine:
                             )
                             notify_state()
                         else:
-                            final_status = RunLifecycleStatus.FAILED
-                            final_reason = EngineStopReason.PLANNER_ERROR
+                            state.final_status = RunLifecycleStatus.FAILED
+                            state.final_reason = EngineStopReason.PLANNER_ERROR
                             fault = _lineage_fault_cause(payload)
                             # A host lineage fault reports its fixed fault text, as the seal and
                             # issue faults of this loop do; any other failure keeps its own text.
-                            final_error = (
+                            state.final_error = (
                                 LINEAGE_UNAVAILABLE + fault.fault.value
                                 if fault is not None
                                 else str(payload) or type(payload).__name__
@@ -1626,7 +1185,7 @@ class ExplorationEngine:
                     except ModelExchangeCaptureError:
                         capture_failed()
                         break
-                consecutive_planner_errors = 0
+                state.consecutive_planner_errors = 0
                 round_decided = True
                 break
             if not round_decided:
@@ -1640,8 +1199,8 @@ class ExplorationEngine:
                 # G0 (section 5.5): every intent is journaled before any branch can leave the
                 # round; from here on the engine works on the working decision only.
                 decision, admission = lineage_ops.receive_decision(
-                    decision, round_index=round_index, round_input=lineage_round_input,
-                    handoff=lineage_handoff, final_ids=acc.lineage_final_ids(), journal=acc,
+                    decision, round_index=round_index, round_input=state.lineage_round_input,
+                    handoff=state.lineage_handoff, final_ids=acc.lineage_final_ids(), journal=acc,
                     store=lineage_store, origins=lineage_origins,
                 )
                 decision_intent_ids = [receipt.public_id for receipt in admission.receipts]
@@ -1691,11 +1250,10 @@ class ExplorationEngine:
                 admission: RoundAdmission | None = admission,
                 round_index: int = round_index,
             ) -> None:
-                nonlocal final_status, final_reason, final_error
                 _abort_lineage_round(acc, emit, admission, round_index, self._grant_fence)
-                final_status = RunLifecycleStatus.FAILED
-                final_reason = EngineStopReason.PLANNER_ERROR
-                final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
+                state.final_status = RunLifecycleStatus.FAILED
+                state.final_reason = EngineStopReason.PLANNER_ERROR
+                state.final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
                 notify_state()
 
             if token.is_cancelled():
@@ -1741,8 +1299,12 @@ class ExplorationEngine:
                 )
                 can_replan = (
                     open_work
-                    and bola_replans < max(10, len(acc.bola_candidates) + len(inventory_pending))
-                    and (not last_bola_pending or progress_signature != last_bola_pending)
+                    and state.bola_replans < max(
+                        10, len(acc.bola_candidates) + len(inventory_pending)
+                    )
+                    and (
+                        not state.last_bola_pending or progress_signature != state.last_bola_pending
+                    )
                     and (constraints.max_rounds == 0 or round_index < constraints.max_rounds)
                     and constraints.max_total_intents - acc.intents_executed > 0
                     and work_step_limit - acc.steps_used > 1
@@ -1750,8 +1312,8 @@ class ExplorationEngine:
                     and not work_deadline.insufficient()
                 )
                 if can_replan:
-                    bola_replans += 1
-                    last_bola_pending = progress_signature
+                    state.bola_replans += 1
+                    state.last_bola_pending = progress_signature
                     # A continue carries no proposed_outcome (planning.py keeps the same invariant).
                     acc.record_decision(replace(
                         decision, action=PlannerAction.CONTINUE, proposed_outcome=None,
@@ -1766,7 +1328,7 @@ class ExplorationEngine:
                 # limit instead. A sweep round's budget fit keeps the same reserve.
                 sweep_rounds = (
                     constraints.max_final_review_sweep_rounds
-                    if lineage_mode and admission is not None and not sweep_latched else 0
+                    if lineage_mode and admission is not None and not state.sweep_latched else 0
                 )
                 if constraints.max_rounds:
                     sweep_rounds = min(sweep_rounds, constraints.max_rounds - round_index - 1)
@@ -1806,9 +1368,9 @@ class ExplorationEngine:
                         excluded=current.excluded_identifier,
                     ) if current is not None else ()
                     if candidates:
-                        sweep_latched = sweep_open = True
-                        sweep_held_outcome = decision.proposed_outcome
-                        sweep_rounds_total = sweep_rounds_left = sweep_rounds
+                        state.sweep_latched = state.sweep_open = True
+                        state.sweep_held_outcome = decision.proposed_outcome
+                        state.sweep_rounds_total = state.sweep_rounds_left = sweep_rounds
                         # Not terminal: the outcome of the run is the COMPLETE after the sweep.
                         acc.record_decision(replace(
                             decision, action=PlannerAction.CONTINUE, proposed_outcome=None,
@@ -1822,20 +1384,20 @@ class ExplorationEngine:
                         continue
                 acc.record_decision(decision)
                 end_sweep(SWEEP_END_COMPLETED, round_index)
-                final_status = RunLifecycleStatus.COMPLETED
-                final_reason = EngineStopReason.PLANNER_COMPLETED
-                planner_terminal_outcome = decision.proposed_outcome
+                state.final_status = RunLifecycleStatus.COMPLETED
+                state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                state.planner_terminal_outcome = decision.proposed_outcome
                 break
             if decision.action is PlannerAction.ABORT:
                 acc.record_decision(decision)
-                final_status = RunLifecycleStatus.FAILED
-                final_reason = EngineStopReason.PLANNER_ABORTED
-                final_error = decision.stop_reason or decision.summary
+                state.final_status = RunLifecycleStatus.FAILED
+                state.final_reason = EngineStopReason.PLANNER_ABORTED
+                state.final_error = decision.stop_reason or decision.summary
                 break
             if sweep_round is None:
                 # The planner continued outside the sweep: the COMPLETE that started it no
                 # longer stands for the run.
-                sweep_held_outcome = None
+                state.sweep_held_outcome = None
 
             blocked_routes = {
                 candidate_id for candidate_id, count in
@@ -1880,18 +1442,18 @@ class ExplorationEngine:
                         reason="bola_candidate_route_mismatch",
                     )
                 if not active_intents:
-                    blocked_bola_decisions += 1
+                    state.blocked_bola_decisions += 1
                     acc.record_decision(decision)
-                    if blocked_bola_decisions >= 2:
+                    if state.blocked_bola_decisions >= 2:
                         # The engine ends the run because the only work left is blocked, so the
                         # planner completion it records is an incomplete one.
-                        final_status = RunLifecycleStatus.COMPLETED
-                        final_reason = EngineStopReason.PLANNER_COMPLETED
-                        planner_terminal_outcome = "incomplete"
+                        state.final_status = RunLifecycleStatus.COMPLETED
+                        state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                        state.planner_terminal_outcome = "incomplete"
                         break
                     notify_state()
                     continue
-            blocked_bola_decisions = 0
+            state.blocked_bola_decisions = 0
 
             if objective_spec.metadata.get("goal_kind") != "xss_execution":
                 # Outside an XSS objective an unavailable xss_chain drops only its own intent;
@@ -1908,20 +1470,20 @@ class ExplorationEngine:
                         reason="xss_chain_unavailable",
                     )
                 if unavailable and not decision.intents:
-                    unavailable_xss_decisions += 1
+                    state.unavailable_xss_decisions += 1
                     acc.record_decision(decision)
                     notify_state()
-                    if unavailable_xss_decisions >= 2:
+                    if state.unavailable_xss_decisions >= 2:
                         # Only unschedulable XSS work is left; like a blocked BOLA decision,
                         # the run ends as an incomplete planner completion, not XSS review.
-                        final_status = RunLifecycleStatus.COMPLETED
-                        final_reason = EngineStopReason.PLANNER_COMPLETED
-                        planner_terminal_outcome = "incomplete"
+                        state.final_status = RunLifecycleStatus.COMPLETED
+                        state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                        state.planner_terminal_outcome = "incomplete"
                         break
                     continue
                 # Schedulable work remains: only consecutive unavailable-only decisions count,
                 # as blocked_bola_decisions above.
-                unavailable_xss_decisions = 0
+                state.unavailable_xss_decisions = 0
 
             # Reject an XSS verifier that would be clipped below its complete evidence chain.
             # The preview precedes the permission gate so a one-GET or underbudget proposal
@@ -1965,12 +1527,12 @@ class ExplorationEngine:
                 ):
                     # Rejected-only decision: the blocked-BOLA pattern, with its own counter.
                     acc.record_decision(replace(decision, intents=()))
-                    rejected_only_decisions += 1
+                    state.rejected_only_decisions += 1
                     notify_state()
-                    if rejected_only_decisions >= 2:
-                        final_status = RunLifecycleStatus.COMPLETED
-                        final_reason = EngineStopReason.PLANNER_COMPLETED
-                        planner_terminal_outcome = "incomplete"
+                    if state.rejected_only_decisions >= 2:
+                        state.final_status = RunLifecycleStatus.COMPLETED
+                        state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                        state.planner_terminal_outcome = "incomplete"
                         break
                     continue
                 # The counter is updated once the whole decision's outcome is known: G2 may
@@ -2052,19 +1614,19 @@ class ExplorationEngine:
                     # such round is planner feedback; a second in a row ends the run as an
                     # incomplete planner completion instead of a planner error. In the final
                     # REVIEW sweep it also ends the phase: the planner has no retry to offer.
-                    refused_retry_decisions += 1
+                    state.refused_retry_decisions += 1
                     acc.record_decision(decision)
                     end_sweep(SWEEP_END_REFUSED, round_index)
                     notify_state()
-                    if refused_retry_decisions >= 2:
-                        final_status = RunLifecycleStatus.COMPLETED
-                        final_reason = EngineStopReason.PLANNER_COMPLETED
-                        planner_terminal_outcome = "incomplete"
+                    if state.refused_retry_decisions >= 2:
+                        state.final_status = RunLifecycleStatus.COMPLETED
+                        state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                        state.planner_terminal_outcome = "incomplete"
                         break
                     continue
             # A post-fit refusal (below) of every fitted intent continues this streak.
-            refused_retry_streak = refused_retry_decisions
-            refused_retry_decisions = 0
+            refused_retry_streak = state.refused_retry_decisions
+            state.refused_retry_decisions = 0
 
             review_stopped = False
             gate_already_handled = False
@@ -2162,7 +1724,7 @@ class ExplorationEngine:
                         notify_state()
                         if admission is not None:
                             # Denied, not rejected-only: the decision's outcome is known.
-                            rejected_only_decisions = 0
+                            state.rejected_only_decisions = 0
                         continue
             if decision.permission_requests and not gate_already_handled:
                 permitted, diagnostic, review_stopped = self._initial_permission(
@@ -2202,8 +1764,10 @@ class ExplorationEngine:
                     handle_cancel()
                     break
                 if permitted is False:
-                    permission_round_handled = True
-                    final_status, final_reason, final_error = self._handle_permission_denial(
+                    state.permission_round_handled = True
+                    (
+                        state.final_status, state.final_reason, state.final_error,
+                    ) = self._handle_permission_denial(
                         decision=decision,
                         spec=objective_spec,
                         acc=acc,
@@ -2215,7 +1779,7 @@ class ExplorationEngine:
                         work_step_limit=work_step_limit,
                         token=token,
                         emit=emit,
-                        state_lock=state_lock,
+                        state_lock=events.state_lock,
                         notify_state=notify_state,
                         permission_window=permission_window,
                         admission=admission,
@@ -2224,9 +1788,9 @@ class ExplorationEngine:
                         **(
                             {
                                 "pause_gate": pause_control,
-                                "pause_adjusted_remaining": pause_adjusted_remaining,
+                                "pause_adjusted_remaining": pause.pause_adjusted_remaining,
                                 "worker_checkpoint": partial(
-                                    worker_pause_checkpoint, round_index
+                                    pause.worker_pause_checkpoint, round_index
                                 ),
                             }
                             if pause_control is not None else {}
@@ -2247,8 +1811,8 @@ class ExplorationEngine:
                         intent_id=pending.id,
                         reason="timeout",
                     )
-                final_reason = EngineStopReason.DEADLINE_EXCEEDED
-                final_error = f"time budget exhausted after planner round {round_index}"
+                state.final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                state.final_error = f"time budget exhausted after planner round {round_index}"
                 notify_state()
                 break
 
@@ -2262,9 +1826,9 @@ class ExplorationEngine:
             planned_intents = len(decision.intents)
             if planned_intents == 0:
                 acc.record_decision(replace(decision, intents=()))
-                final_status = RunLifecycleStatus.FAILED
-                final_reason = EngineStopReason.PLANNER_ERROR
-                final_error = "planner continue decision scheduled no intents"
+                state.final_status = RunLifecycleStatus.FAILED
+                state.final_reason = EngineStopReason.PLANNER_ERROR
+                state.final_error = "planner continue decision scheduled no intents"
                 break
 
             # Intent COUNT is fitted too: first N within the per-round cap / remaining intents.
@@ -2365,14 +1929,14 @@ class ExplorationEngine:
                             EngineEventType.INTENT_SKIPPED,
                             round_index=round_index, intent_id=dropped.id, reason="budget",
                         )
-                    refused_retry_decisions = refused_retry_streak + 1
+                    state.refused_retry_decisions = refused_retry_streak + 1
                     acc.record_decision(replace(decision, intents=()))
                     end_sweep(SWEEP_END_REFUSED, round_index)
                     notify_state()
-                    if refused_retry_decisions >= 2:
-                        final_status = RunLifecycleStatus.COMPLETED
-                        final_reason = EngineStopReason.PLANNER_COMPLETED
-                        planner_terminal_outcome = "incomplete"
+                    if state.refused_retry_decisions >= 2:
+                        state.final_status = RunLifecycleStatus.COMPLETED
+                        state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                        state.planner_terminal_outcome = "incomplete"
                         break
                     continue
             g2_emptied = False
@@ -2410,7 +1974,7 @@ class ExplorationEngine:
                     )
                 if not g2_emptied:
                     # The whole decision (G1 and G2) left work: not rejected-only.
-                    rejected_only_decisions = 0
+                    state.rejected_only_decisions = 0
             xss_issue = xss_workflow_issue(
                 objective_spec, decision, fitted_intents=fit.kept,
                 state=acc.build_state(), available_tools=available_tools,
@@ -2452,12 +2016,12 @@ class ExplorationEngine:
             if g2_emptied:
                 # Main-path G2 rejected every fitted intent: the rejected-only branch, not the
                 # budget stop. `effective` was recorded once above, with no intents.
-                rejected_only_decisions += 1
+                state.rejected_only_decisions += 1
                 notify_state()
-                if rejected_only_decisions >= 2:
-                    final_status = RunLifecycleStatus.COMPLETED
-                    final_reason = EngineStopReason.PLANNER_COMPLETED
-                    planner_terminal_outcome = "incomplete"
+                if state.rejected_only_decisions >= 2:
+                    state.final_status = RunLifecycleStatus.COMPLETED
+                    state.final_reason = EngineStopReason.PLANNER_COMPLETED
+                    state.planner_terminal_outcome = "incomplete"
                     break
                 continue
             if not fit.kept and sweep_round is not None and post_rem_intents > 0:
@@ -2477,13 +2041,13 @@ class ExplorationEngine:
                 notify_state()
                 continue
             if not fit.kept:
-                final_status = RunLifecycleStatus.COMPLETED
+                state.final_status = RunLifecycleStatus.COMPLETED
                 if post_rem_intents < 1:
-                    final_reason = EngineStopReason.MAX_TOTAL_INTENTS
+                    state.final_reason = EngineStopReason.MAX_TOTAL_INTENTS
                 elif post_rem_steps < 1:
-                    final_reason = EngineStopReason.MAX_TOTAL_STEPS
+                    state.final_reason = EngineStopReason.MAX_TOTAL_STEPS
                 else:
-                    final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
+                    state.final_reason = EngineStopReason.MAX_TOTAL_TOOL_CALLS
                 notify_state()
                 break
 
@@ -2511,15 +2075,17 @@ class ExplorationEngine:
                 stop_on_worker_failure=constraints.stop_on_worker_failure,
                 token=token,
                 emit=emit,
-                state_lock=state_lock,
+                state_lock=events.state_lock,
                 notify_state=notify_state,
                 deadline=work_deadline,
             )
             if pause_control is not None:
                 # Only a pausable run passes these, so engines/test doubles without them work.
                 round_kwargs["pause_gate"] = pause_control
-                round_kwargs["pause_adjusted_remaining"] = pause_adjusted_remaining
-                round_kwargs["worker_checkpoint"] = partial(worker_pause_checkpoint, round_index)
+                round_kwargs["pause_adjusted_remaining"] = pause.pause_adjusted_remaining
+                round_kwargs["worker_checkpoint"] = partial(
+                    pause.worker_pause_checkpoint, round_index
+                )
             if ordered:
                 round_kwargs["spec"] = objective_spec
                 if admission is not None:
@@ -2547,7 +2113,7 @@ class ExplorationEngine:
                         if item.discovery_ids or admission.blocks(item.id)
                     }
             # Workers see the cancellation (if any) and skip their intents as cancelled.
-            pause_checkpoint(round_index, "before_intent_dispatch")
+            pause.pause_checkpoint(round_index, "before_intent_dispatch")
             round_outcome = execute_round(**round_kwargs)
 
             if capture_failed():
@@ -2558,15 +2124,15 @@ class ExplorationEngine:
                 break
 
             if round_outcome.worker_failed:
-                final_status = RunLifecycleStatus.FAILED
-                final_reason = EngineStopReason.WORKER_FAILED
-                final_error = round_outcome.failure_detail
+                state.final_status = RunLifecycleStatus.FAILED
+                state.final_reason = EngineStopReason.WORKER_FAILED
+                state.final_error = round_outcome.failure_detail
                 notify_state()
                 break
 
             if round_outcome.timed_out:
-                final_reason = EngineStopReason.DEADLINE_EXCEEDED
-                final_error = f"time budget exhausted during round {round_index}"
+                state.final_reason = EngineStopReason.DEADLINE_EXCEEDED
+                state.final_error = f"time budget exhausted during round {round_index}"
                 notify_state()
                 break
 
@@ -2578,8 +2144,8 @@ class ExplorationEngine:
                     effective_run_id, acc.worker_artifacts, acc.snapshots
                 )
             ):
-                final_status = RunLifecycleStatus.COMPLETED
-                final_reason = EngineStopReason.VERIFIED_GOAL_ACHIEVED
+                state.final_status = RunLifecycleStatus.COMPLETED
+                state.final_reason = EngineStopReason.VERIFIED_GOAL_ACHIEVED
                 notify_state()
                 break
 
@@ -2606,8 +2172,8 @@ class ExplorationEngine:
                     "Two consecutive API inventories lacked complete run-wide secret coverage; "
                     "further route disclosure is blocked",
                 )
-                final_status = RunLifecycleStatus.COMPLETED
-                final_reason = EngineStopReason.NO_PROGRESS
+                state.final_status = RunLifecycleStatus.COMPLETED
+                state.final_reason = EngineStopReason.NO_PROGRESS
                 notify_state()
                 break
 
@@ -2645,8 +2211,8 @@ class ExplorationEngine:
                     acc.no_progress_rounds = 1
                     acc.last_no_progress_candidates = candidate_key
                 if acc.no_progress_rounds >= constraints.max_no_progress_rounds:
-                    final_status = RunLifecycleStatus.COMPLETED
-                    final_reason = EngineStopReason.NO_PROGRESS
+                    state.final_status = RunLifecycleStatus.COMPLETED
+                    state.final_reason = EngineStopReason.NO_PROGRESS
                     notify_state()
                     break
 
@@ -2661,31 +2227,17 @@ class ExplorationEngine:
         # stopped inside it.
         end_sweep(
             SWEEP_END_ROUNDS
-            if sweep_rounds_left == 0 and final_reason is EngineStopReason.MAX_ROUNDS
+            if state.sweep_rounds_left == 0 and state.final_reason is EngineStopReason.MAX_ROUNDS
             else SWEEP_END_STOPPED,
             acc.round_index,
         )
-        if (
-            sweep_held_outcome is not None and planner_terminal_outcome is None
-            and final_status is RunLifecycleStatus.COMPLETED
-            and final_reason in (
-                _SWEEP_FALLBACK_REASONS | _SWEEP_RECOVERY_FALLBACK_REASONS
-                if permission_round_handled else _SWEEP_FALLBACK_REASONS
-            )
-        ):
-            # BLOCK 3 (ENH-02 review): the sweep spent a limit the closing round needed, or a
-            # sweep round went through permission recovery (which ends the run), so the
-            # planner could not declare complete again. Without the sweep the run would have
-            # ended on the COMPLETE that started it; that decision stays the run's outcome
-            # instead of being lost. final_error keeps the recovery's own diagnostic.
-            final_reason = EngineStopReason.PLANNER_COMPLETED
-            planner_terminal_outcome = sweep_held_outcome
+        restore_sweep_outcome(state)
         if pause_control is not None:
             # Finalization and settlement have begun: later pause requests are refused.
             pause_control.wake()
         if (
             checkpoint is not None and checkpoint.loop_exit_check()
-            and final_status is RunLifecycleStatus.COMPLETED
+            and state.final_status is RunLifecycleStatus.COMPLETED
         ):
             # ENH-06 loop-exit check (3.5): a close recorded nowhere stops a run that would go
             # on to the synthesis; the check below settles it CANCELLED without a planner call.
@@ -2695,298 +2247,50 @@ class ExplorationEngine:
         coverage_ledger: BolaLedger | None = None
         if coverage_scope is None:
             _record_bola_omissions(
-                acc, objective_spec, acc.round_index, final_reason.value, run_profile_ids
+                acc, objective_spec, acc.round_index, state.final_reason.value, run_profile_ids
             )
         else:
             # The legacy candidate-level gate is not consulted for a declared run: it knows no
             # scope and would count an out-of-scope POST lead as unfinished.
             coverage_ledger = _coverage_ledger(acc, coverage_scope)
-            _record_coverage_open(acc, coverage_ledger, acc.round_index, final_reason.value)
+            _record_coverage_open(acc, coverage_ledger, acc.round_index, state.final_reason.value)
         sqli_ledger: SqliLedger | None = None
         if sqli_declared_scope is not None:
             sqli_ledger = _sqli_ledger(acc, sqli_declared_scope, objective_spec)
             _record_coverage_open(
-                acc, sqli_ledger, acc.round_index, final_reason.value, SQLI_CHECK
+                acc, sqli_ledger, acc.round_index, state.final_reason.value, SQLI_CHECK
             )
-        lineage_finalize_ready = False
-        lineage_unavailable = LINEAGE_UNAVAILABLE + SnapshotFault.MISSING.value
-        if lineage_store is not None:
-            # Section 5.6: once after the loop, whatever ended it. A fault makes lineage
-            # unavailable for finalize; it is recorded under its name and alters no settlement.
-            try:
-                lineage_ops.seal_round(
-                    lineage_store, acc, through_round=acc.round_index, host=lineage_host,
-                    known_secrets=capture_keys(), cancelled=token.is_cancelled(),
-                )
-                lineage_finalize_ready = True
-            except (LineageContractError, IntentContextConflict) as exc:
-                text = LINEAGE_UNAVAILABLE + fault_name(exc)
-                final_error = f"{final_error}; {text}" if final_error else text
-                lineage_unavailable = text
-
-        def finalize_lineage() -> dict[str, Any] | str:
-            """Seal (a no-op after the post-loop seal) and issue the finalize input. A string is
-            the lineage fault text: the finalize input is unavailable, so is the synthesis."""
-            nonlocal final_error
-            if lineage_store is None:
-                return {}
-            if not lineage_finalize_ready:
-                return lineage_unavailable
-            try:
-                lineage_ops.seal_round(
-                    lineage_store, acc, through_round=acc.round_index, host=lineage_host,
-                    known_secrets=capture_keys(), cancelled=token.is_cancelled(),
-                )
-                round_input, handoff = lineage_ops.issue_round(
-                    lineage_store, acc, round_index=acc.round_index + 1, host=lineage_host,
-                    origins=lineage_origins,
-                )
-                acc.refresh_supersession(round_input)
-            except (LineageContractError, IntentContextConflict) as exc:
-                text = LINEAGE_UNAVAILABLE + fault_name(exc)
-                final_error = f"{final_error}; {text}" if final_error else text
-                return text
-            return {"intent_context": round_input, "lineage_handoff": handoff}
-
-        if final_status is RunLifecycleStatus.COMPLETED:
-            acc.review_required_work(objective_spec)
-        if (
-            final_status is RunLifecycleStatus.COMPLETED
-            and not permission_round_handled
-            and final_reason
-            not in {
-                EngineStopReason.PERMISSION_DENIED,
-                EngineStopReason.PERMISSION_RECOVERY_COMPLETED,
-                EngineStopReason.VERIFIED_GOAL_ACHIEVED,
-                EngineStopReason.PLANNER_ROUND_BUDGET,
-            }
-            and (
-                final_reason is not EngineStopReason.PLANNER_COMPLETED
-                or needs_auth_assessment(acc.incomplete_work)
-            )
-        ):
-            # The synthesis gets the full reserve carved out of the overall deadline, even when
-            # workers used all of the remaining work time (total run <= max_run + abandon grace).
-            finalize_deadline = Deadline.after(
-                None if run_seconds is None else reserve_s,
-                clock=self._monotonic,
-                label="finalize",
-                request_timeout_s=constraints.request_timeout_s,
-            )
-            self._finalize_synthesis(
-                acc=acc,
-                objective_spec=objective_spec,
-                run_id=effective_run_id,
-                emit=emit,
-                sink=_PlannerEventAdapter(emit, acc.round_index, acc.token_usage),
-                stop_reason=final_reason,
-                deadline=finalize_deadline,
-                token=token,
-                **({"lineage": finalize_lineage} if lineage_store is not None else {}),
-            )
-            notify_state()
-
-        if token._close_for_settlement(capture_failed):
-            handle_cancel()
-        final_state = acc.build_state()
-        ended_at = self._timestamp()
-        if permission_window is not None:
-            permission_window.close()
-        contract_declared = any(
-            rule.producer == CONTRACT_PRODUCER for rule in objective_spec.criteria.rules
-        )
-        contract_evaluation: ContractEvaluation | None = None
-        contract_payload: Mapping[str, Any] | None = None
-        if contract_declared and self._contract_runner is not None:
-            # Graded once, after every worker ended and before settlement pins its cutoff, from
-            # the persisted traffic rows only. A reader failure leaves the receipts unwritten,
-            # so the settlement marks the contract rules unverified (never a silent pass).
-            try:
-                evaluation = self._contract_runner.evaluate(effective_run_id)
-                evaluation.receipts()  # the receipt budget is checked before anything is kept
-                contract_payload = evaluation.public()
-                contract_evaluation = evaluation
-            except Exception:
-                contract_evaluation = None
-                contract_payload = {
-                    "catalog_id": self._contract_runner.catalog.catalog_id,
-                    "catalog_sha256": self._contract_runner.catalog.sha256,
-                    "planner_claim": self._contract_runner.catalog.planner_claim,
-                    "error": "contract_evaluation_unavailable",
-                    "item_count": len(self._contract_runner.catalog.items),
-                    "summary": {},
-                    "items": [],
-                }
-        settlement_store.collect_outputs(
-            effective_run_id, objective_spec.criteria, acc.worker_artifacts, acc.snapshots,
-            # Tier-aware runs pin the evidence inventory to the accepted collection, so a
-            # report-only finding row cannot add to or remove from a settlement receipt.
-            evidence_membership=(
-                None if self._assurance_policy is None
-                else accepted_evidence_ids(acc.worker_artifacts)
-            ),
-            contract=(
-                None if contract_evaluation is None else {
-                    artifact: (contract_evaluation.catalog.sha256, rows)
-                    for artifact, rows in contract_evaluation.receipts().items()
-                }
-            ),
-            coverage=(
-                None if coverage_ledger is None and sqli_ledger is None else {
-                    **(
-                        {} if coverage_ledger is None else {
-                            BOLA_ARTIFACT: (
-                                coverage_scope_hash(objective_spec), coverage_ledger.rows()
-                            ),
-                        }
-                    ),
-                    **(
-                        {} if sqli_ledger is None else {
-                            SQLI_ARTIFACT: (
-                                coverage_scope_hash(objective_spec), sqli_ledger.rows()
-                            ),
-                        }
-                    ),
-                }
-            ),
-        )
-        supersession = ()
-        if (lineage_finalize_ready and lineage_store is not None
-                and self._assurance_policy is not None and len(acc.vulnerabilities) >= 2):
-            exclusion = self._sweep_exclusion(effective_run_id)
-            if exclusion is not None:
-                supersession = acc.report_supersession(lineage_store, exclusion)
-        # The seal: one decision for the result state, its artifacts, its error, the finish
-        # event and the last snapshot. FAILED, a suspended refresh or a closed policy give the
-        # failure projection (Iter43 3.3).
-        final_error = acc.seal_release(final_status, final_error).error
-        result = EngineRunResult(
-            run_id=effective_run_id,
-            objective=objective_spec,
-            status=final_status,
-            stop_reason=final_reason,
-            # Published views carry finalized findings only; the workers' own findings stayed
-            # with the accumulator as the private settlement input.
-            state=acc.build_public_state(),
-            vulnerabilities=tuple(acc.vulnerabilities),
-            evidence_snapshots=tuple(acc.snapshots),
-            worker_artifacts=acc.public_worker_artifacts(),
-            skipped_intent_ids=tuple(acc.skipped_intent_ids),
-            started_at=started_at,
-            ended_at=ended_at,
-            error=final_error,
-            rounds_started=rounds_started,
-            rounds_decided=len(acc.decisions),
-            planner_failure=(
-                planner_failure if final_reason is EngineStopReason.PLANNER_ROUND_BUDGET else None
-            ),
-            contract=contract_payload,
+        return finalize_run(
+            state=state,
+            acc=acc,
+            objective_spec=objective_spec,
+            effective_run_id=effective_run_id,
+            token=token,
+            events=events,
+            permission_window=permission_window,
+            publish_result=publish_result,
+            settlement_store=settlement_store,
+            synthesize=self._finalize_synthesis,
+            timestamp=self._timestamp,
+            monotonic=self._monotonic,
+            capture_failed=capture_failed,
+            capture_keys=self._capture_keys,
+            handle_cancel=handle_cancel,
+            sweep_exclusion=self._sweep_exclusion,
+            lineage_store=lineage_store,
+            lineage_ops=lineage_ops,
+            lineage_host=lineage_host,
+            lineage_origins=lineage_origins,
             assurance_policy=self._assurance_policy,
+            contract_runner=self._contract_runner,
             checklist=self._checklist,
-            token_usage=acc.token_usage.report(),
-            supersession=supersession,
+            coverage_receipts=partial(
+                _coverage_receipts, objective_spec, coverage_ledger, sqli_ledger
+            ),
+            coverage_settlement=partial(
+                _coverage_settlement, objective_spec, run_profile_ids, coverage_ledger, sqli_ledger,
+            ),
         )
-        with publication(settlement_store.path):
-            file_download_goal = any(
-                rule.producer == "file_download_verifier"
-                for rule in objective_spec.criteria.rules
-            )
-            decision = settlement_store.settle(
-                effective_run_id,
-                final_status.value,
-                final_reason.value,
-                planner_outcome=(
-                    planner_terminal_outcome
-                    if final_reason is EngineStopReason.PLANNER_COMPLETED
-                    else None
-                ),
-                unfinished=[
-                    w.intent_id
-                    for w in final_state.incomplete_work
-                    if w.reason == "required_work_unfinished"
-                ],
-                # A file-download goal is unmet while any work is incomplete; this is not
-                # required_work, so it settles under its own reason.
-                file_download_unfinished=[
-                    w.intent_id
-                    for w in final_state.incomplete_work
-                    if file_download_goal and w.reason != "required_work_unfinished"
-                ],
-                # Invariant of a declared run: the ledger receipt is closed exactly when this
-                # list holds no `bola:` entry. Both come from the same ledger.
-                coverage_unfinished=[*(list(coverage_ledger.open_items())
-                if coverage_ledger is not None else [
-                    w.intent_id
-                    for w in final_state.incomplete_work
-                    if _selected_bola_assessment_active(
-                        objective_spec, final_state, run_profile_ids
-                    )
-                    and w.reason in {
-                        "bola_candidate_unassessed",
-                        "bola_post_lead_review",
-                        "bola_inventory_unfinished",
-                        "bola_inventory_partial",
-                        "bola_candidate_limit",
-                        "bola_inventory_secret_blocked",
-                    }
-                ]), *(() if sqli_ledger is None else sqli_ledger.open_items())],
-                coverage_counts=(
-                    None if coverage_ledger is None and sqli_ledger is None else {
-                        **(
-                            {} if coverage_ledger is None
-                            else {BOLA_CHECK: coverage_ledger.counts()}
-                        ),
-                        **({} if sqli_ledger is None else {SQLI_CHECK: sqli_ledger.counts()}),
-                    }
-                ),
-                **(
-                    {
-                        # The engine's values are checked against settlement's own replay of the
-                        # receipts; they never replace it.
-                        "contract_unfinished": (
-                            contract_evaluation.unfinished()
-                            if contract_evaluation is not None else None
-                        ),
-                        "contract_planner_claim": (
-                            self._contract_runner.catalog.planner_claim
-                            if self._contract_runner is not None else None
-                        ),
-                        "contract_counts": (
-                            contract_evaluation.summary()
-                            if contract_evaluation is not None else None
-                        ),
-                    }
-                    if contract_declared else {}
-                ),
-            )
-            result = replace(result, settlement=decision)
-            if publish_result is not None:
-                publish_result(result)
-            for link in result.supersession:
-                if link.relation == "settled":
-                    emit(EventType.FINDING_SUPERSEDED.value, superseded=link.superseded_id,
-                         by=link.by_id, relation=link.relation, match=link.match,
-                         rule=SUPERSESSION_RULE)
-            emit(
-                EngineEventType.ENGINE_RUN_FINISHED,
-                status=final_status,
-                stop_reason=final_reason,
-                objective_outcome=decision["objective_outcome"],
-                settlement=decision,
-                incomplete_work=len(final_state.incomplete_work),
-                synthesis_status=final_state.synthesis_status,
-                rounds=final_state.round_index,
-                intents_executed=final_state.intents_executed,
-                steps_used=final_state.steps_used,
-                tool_calls_used=final_state.tool_calls_used,
-                vulnerabilities=len(acc.vulnerabilities),
-                abandoned_intents=acc.abandoned_intents,
-                error=final_error,
-                **result.planner_diagnostics(),
-            )
-        settled.set()
-        notify_state(final=True)
-        return result
 
     def _sweep_exclusion(self, run_id: str) -> ExclusionState | None:
         """The host's exclusion state as it is now, for the final REVIEW sweep trigger (ENH-02
@@ -3674,77 +2978,19 @@ class ExplorationEngine:
 
         The planner may repeat a synthesis that was cut off at the output limit once, while a
         step remains; it reports that extra call through the sink and it is metered too."""
-        # Lineage mode: seal first (section 5.6), then the finalize input; {} in legacy mode. A
-        # string is the lineage fault: the finalizer is neither invoked nor charged.
-        lineage_kwargs = lineage() if lineage is not None else {}
-        constraints = objective_spec.constraints
-        rem_steps = constraints.max_total_steps - acc.steps_used - acc.reserved_steps
-        finalize = getattr(self._planner, "finalize", None)
-        status = SynthesisStatus.UNAVAILABLE
-        text = ""
-        detail = ""
-        if isinstance(lineage_kwargs, str):
-            detail = lineage_kwargs
-        elif not callable(finalize):
-            detail = "planner does not support finalize"
-        elif constraints.max_total_steps == 1:
-            detail = "one-step budget allows only a planner decision"
-        elif rem_steps < 1:
-            detail = "no step budget remaining"
-        else:
-            bound = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
-            state_now = acc.build_state()
-
-            def assess() -> tuple[str, ObjectiveOutcome | None]:
-                result = finalize(
-                    objective_spec,
-                    state_now,
-                    remaining_steps=rem_steps - 1,
-                    event_sink=sink,
-                    run_id=run_id,
-                    **lineage_kwargs,
-                )
-                # Older custom finalizers may supply only text.
-                summary = result if isinstance(result, str) else getattr(result, "text", None)
-                assessment = (
-                    result.objective_outcome if isinstance(result, PlannerFinalization) else None
-                )
-                return summary.strip() if isinstance(summary, str) else "", assessment
-
-            acc.record_planner_cost(1, 0)
-            outcome, payload, _ = self._call_bounded(assess, bound, token)
-            status = SynthesisStatus.FAILED
-            if isinstance(sink, _PlannerEventAdapter):
-                # Steps beyond the one charged above: a length-truncation retry.
-                acc.record_planner_cost(sink.close()[0], 0)
-            if outcome == "cancelled" or (token is not None and token.is_cancelled()):
-                detail = "final synthesis stopped after cancellation"
-            elif outcome == "timeout" or isinstance(payload, DeadlineExceeded) or bound.expired():
-                detail = "final synthesis timed out (reserved time exhausted)"
-            elif outcome == "error":
-                detail = str(payload) or type(payload).__name__
-            else:
-                text, assessment = payload
-                if text:
-                    status = SynthesisStatus.COMPLETED
-                    if (
-                        assessment is ObjectiveOutcome.ACHIEVED
-                        or assessment is ObjectiveOutcome.INCOMPLETE
-                    ):
-                        acc.assessed_outcome = assessment
-                else:
-                    detail = "final synthesis must contain a nonblank summary"
-        acc.final_synthesis = text
-        acc.synthesis_status = status
-        emit(
-            EngineEventType.FINAL_SYNTHESIS,
-            round_index=acc.round_index,
-            status=status,
+        finalize_synthesis(
+            planner=self._planner,
+            monotonic=self._monotonic,
+            call_bounded=self._call_bounded,
+            acc=acc,
+            objective_spec=objective_spec,
+            run_id=run_id,
+            emit=emit,
+            sink=sink,
             stop_reason=stop_reason,
-            chars=len(text),
-            detail=detail,
-            text=text,
-            assessed_outcome=acc.assessed_outcome,
+            deadline=deadline,
+            token=token,
+            lineage=lineage,
         )
 
     def _execute_ordered_round_intents(
@@ -4582,6 +3828,69 @@ def _record_bola_omissions(
                 f"{summary.bola_candidate_omitted_count} distinct observed API route leads "
                 f"omitted by the 50-candidate limit ({blocker})",
             )
+
+
+def _coverage_receipts(
+    objective_spec: ObjectiveSpec,
+    coverage_ledger: BolaLedger | None,
+    sqli_ledger: SqliLedger | None,
+) -> dict[str, Any] | None:
+    return (
+        None if coverage_ledger is None and sqli_ledger is None else {
+            **(
+                {} if coverage_ledger is None else {
+                    BOLA_ARTIFACT: (
+                        coverage_scope_hash(objective_spec), coverage_ledger.rows()
+                    ),
+                }
+            ),
+            **(
+                {} if sqli_ledger is None else {
+                    SQLI_ARTIFACT: (
+                        coverage_scope_hash(objective_spec), sqli_ledger.rows()
+                    ),
+                }
+            ),
+        }
+    )
+
+
+def _coverage_settlement(
+    objective_spec: ObjectiveSpec,
+    run_profile_ids: frozenset[str] | None,
+    coverage_ledger: BolaLedger | None,
+    sqli_ledger: SqliLedger | None,
+    final_state: ExplorationState,
+) -> dict[str, Any]:
+    return dict(
+        # Invariant of a declared run: the ledger receipt is closed exactly when this
+        # list holds no `bola:` entry. Both come from the same ledger.
+        coverage_unfinished=[*(list(coverage_ledger.open_items())
+        if coverage_ledger is not None else [
+            w.intent_id
+            for w in final_state.incomplete_work
+            if _selected_bola_assessment_active(
+                objective_spec, final_state, run_profile_ids
+            )
+            and w.reason in {
+                "bola_candidate_unassessed",
+                "bola_post_lead_review",
+                "bola_inventory_unfinished",
+                "bola_inventory_partial",
+                "bola_candidate_limit",
+                "bola_inventory_secret_blocked",
+            }
+        ]), *(() if sqli_ledger is None else sqli_ledger.open_items())],
+        coverage_counts=(
+            None if coverage_ledger is None and sqli_ledger is None else {
+                **(
+                    {} if coverage_ledger is None
+                    else {BOLA_CHECK: coverage_ledger.counts()}
+                ),
+                **({} if sqli_ledger is None else {SQLI_CHECK: sqli_ledger.counts()}),
+            }
+        ),
+    )
 
 
 def _candidate_text(value: str, intent_id: str) -> str:
