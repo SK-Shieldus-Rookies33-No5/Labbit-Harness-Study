@@ -27,7 +27,7 @@ def passive_http_verify_tool(
     sender: HostGetSender,
     *,
     auth_store: AuthContextStore | None,
-    declared_secrets: Callable[[], Sequence[str]],
+    declared_secrets: Callable[[str], Sequence[str]],
     artifact_root: Path,
 ) -> ToolSpec:
     """The ENH-10 host verifier over this run's store and its `http_request` sending seam.
@@ -37,7 +37,8 @@ def passive_http_verify_tool(
     - `sender`: the run's one `HostGetSender` (gate parity); the CORS probe passes
       `extra_headers={"Origin": ...}`;
     - `auth_store`: resolves an optional `account_id` to its context (None: no account reads);
-    - `declared_secrets`: the declared test accounts' passwords and PINs (section 4.2 M2);
+    - `declared_secrets`: original declared passwords and PINs scoped to the supplied URL's
+      origin (section 4.2 M2);
     - `artifact_root`: where each call's manifest is written (attestation, F8)."""
     del store, sender, auth_store, declared_secrets, artifact_root
 

@@ -657,16 +657,17 @@ def _exchange(
                 client_kwargs["cookies"] = session_jar
             if network_budget is not None and not network_budget.reserve("http_tool"):
                 raise _NetworkRequestBudgetExceeded()
+            identity_context_id = auth_context_id if credential_variant is None else None
             snapshot_id = (
-                auth_store.snapshot_id(auth_context_id, url)
-                if auth_context_id is not None and auth_store is not None else ""
+                auth_store.snapshot_id(identity_context_id, url)
+                if identity_context_id is not None and auth_store is not None else ""
             )
             with (
                 _client(client_kwargs) as client,
                 closing(_send_prepared(
                     client, method, url, wire_headers, body, bola_post_gate,
                     context.run_id, context.call_id, auth_context_id or "", snapshot_id,
-                    auth_store.principal_id(auth_context_id) if auth_context_id is not None
+                    auth_store.principal_id(identity_context_id) if identity_context_id is not None
                     and auth_store is not None else "", record,
                     bola_read_gate=bola_read_gate,
                     require_read_proxy_attestation=bool(proxy_url),

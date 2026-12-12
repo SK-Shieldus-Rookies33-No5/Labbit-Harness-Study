@@ -2761,7 +2761,10 @@ def run_experiment(
         try:
             check_write_policy_accounts(
                 cfg.write_policy, target_base_url=cfg.target.base_url,
-                account_origins=base_config.credential_origins,
+                account_origins={
+                    credential_id: reference.origin
+                    for credential_id, reference in base_config.login_credentials.items()
+                },
             )
         except WritePolicyError as exc:
             raise ExperimentError(f"{cfg.source}: {exc}") from None

@@ -21,14 +21,23 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any
 
 import httpx
 import pytest
 
+import base_harness.run_plan as run_plan_module
 import base_harness.tools.builtin as builtin_module
 from base_harness.app import _build_guard, _proxy_policy, _run_write_ledger, _task_tooling
-from base_harness.config import Approval, PolicyConfig, ToolLimits
+from base_harness.config import (
+    Approval,
+    CredentialReference,
+    HarnessConfig,
+    PolicyConfig,
+    ToolLimits,
+)
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.policy.write_policy import (
     WRITE_POLICY_RULESET,
@@ -44,6 +53,7 @@ from base_harness.run_plan import (
     ExperimentError,
     load_experiment,
     require_oracle_profile,
+    run_experiment,
 )
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.auth import (
@@ -77,7 +87,7 @@ from base_harness.worker_profiles import (
 )
 from tests.test_auth_ensure import ORIGIN, Kit
 from tests.test_checklist_pdf_wiring import catalog
-from tests.test_experiment import mutated, write
+from tests.test_experiment import Scripted, mutated, write
 from tests.test_oracle_checklist import attested, bound
 
 WORKER = "seam-worker"
@@ -291,6 +301,47 @@ def test_forged_values_are_registered_before_the_send_and_the_context_is_untouch
     assert FORGED not in public
 
 
+@pytest.mark.parametrize("pending", [False, True], ids=["expired", "revalidation-pending"])
+def test_variant_send_preserves_stored_trust(monkeypatch, pending):
+    seam = _SeamKit(monkeypatch)
+    _answer_items(seam.kit)
+    auth = seam.kit.auth
+    stored = auth._contexts[CONTEXT]
+    stored.run_id = "engine-run"
+    stored.account_id = "test1"
+    auth._account_contexts[(stored.run_id, stored.origin, stored.account_id)] = CONTEXT
+    stored.principal_id = "stored-principal"
+    stored.trusted_snapshot_id = "stored-snapshot"
+    stored.verified_until = monotonic() + 60
+    stored.trusted_until = datetime.now(UTC) + timedelta(minutes=5 if pending else -5)
+    stored.revalidation_pending = pending
+    stored.reviewed_roster_digest = "stored-roster"
+    inventory = object()
+    stored.reviewed_inventories["items"] = inventory
+    expected = replace(stored, reviewed_inventories={"items": inventory})
+    monkeypatch.setattr(auth, "inject_variant", lambda context_id, url, headers, *a, **k: headers)
+    snapshot_lookups = []
+    snapshot_id = auth.snapshot_id
+
+    def observe_snapshot(context_id, url):
+        snapshot_lookups.append((context_id, url))
+        return snapshot_id(context_id, url)
+
+    monkeypatch.setattr(auth, "snapshot_id", observe_snapshot)
+    outcome = seam.probe(
+        "without-credential", auth_context_id=CONTEXT,
+        credential_variant=CredentialVariant("bearer", "absent"),
+    )
+
+    assert outcome.record["response"]["status"] == 200
+    (sent,) = seam.sent()
+    assert "Authorization" not in sent.headers
+    assert stored == expected
+    assert snapshot_lookups == []
+    assert "auth_context_id" not in outcome.record["request"]
+    assert "auth_snapshot_id" not in outcome.record["execution"]
+
+
 def test_a_sender_written_before_the_seam_still_works(monkeypatch):
     """A three-argument `send` (test doubles, older wiring) gets no new keyword."""
     seam = _SeamKit(monkeypatch)
@@ -399,6 +450,8 @@ def test_ledger_shell_refuses_and_misses_and_build_guard_injects_it():
     assert not ledger.closed
     ledger.close()
     assert ledger.closed
+    assert ledger.reserve("w", "after-close", "POST", ORIGIN + "/api/inquiries/1", 0) is False
+    assert ledger.redeem("w", "after-close", "POST", ORIGIN + "/api/inquiries/1") is None
     with pytest.raises(ValueError):
         WritePolicyLedger(" ", POLICY)
     assert _run_write_ledger(PolicyConfig(), "run") is None
@@ -421,6 +474,30 @@ def test_every_write_policy_declaration_is_refused_until_write_policy_1_exists(t
     for declared in (raw, {"mode": "off"}):
         with pytest.raises(ExperimentError, match=r"\$\.write_policy: write_policy_unavailable"):
             load_experiment(write(tmp_path, mutated(write_policy=declared)))
+
+
+def test_write_policy_account_validation_receives_only_login_reference_origins(
+    tmp_path, monkeypatch,
+):
+    cfg = replace(load_experiment(write(tmp_path, mutated())), write_policy=POLICY)
+    config = HarnessConfig(
+        credentials={"test1": "example-password", "pin": "4761"},
+        credential_origins={"test1": "https://other.test", "pin": ORIGIN},
+        login_credentials={
+            "test1": CredentialReference("test1", "example-user", "example-password", ORIGIN),
+        },
+    )
+    monkeypatch.setattr(run_plan_module, "HarnessConfig", lambda: config)
+
+    def reject(policy, *, target_base_url, account_origins):
+        assert policy is POLICY
+        assert target_base_url == cfg.target.base_url
+        assert account_origins == {"test1": ORIGIN}
+        raise WritePolicyError("$.write_policy.accounts", "seam test refusal")
+
+    monkeypatch.setattr(run_plan_module, "check_write_policy_accounts", reject)
+    with pytest.raises(ExperimentError, match="seam test refusal"):
+        run_experiment(cfg, model=Scripted(), out_dir=tmp_path / "output")
 
 
 # --------------------------------------------------------------------------- experiment keys
@@ -498,6 +575,35 @@ def test_tools_are_registered_only_when_declared(tmp_path):
     assert [name for name in tamper if name not in base] == [AUTH_TOKEN_TAMPER_TOOL]
     # Settings without an artifact root (or the reverse) register nothing.
     assert _names(auth_token_tamper=AuthTokenTamperSettings(("test1",))) == base
+
+
+def test_passive_verifier_receives_original_declared_secrets_by_origin(tmp_path, monkeypatch):
+    cfg = load_experiment(write(tmp_path, mutated(passive_http_verify={"enabled": True})))
+    pin, other_pin, password = "4761", "8206", "synthetic:pass word"
+    config = HarnessConfig(
+        credentials={"pin": pin, "other-pin": other_pin, "unbound": "unbound-secret"},
+        credential_origins={"pin": ORIGIN, "other-pin": "https://other.test", "unbound": None},
+        login_credentials={"test1": CredentialReference("test1", "example", password, ORIGIN)},
+    )
+    monkeypatch.setattr(run_plan_module, "HarnessConfig", lambda: config)
+    seen = []
+    original = builtin_module.passive_http_verify_tool
+
+    def capture(*args, declared_secrets, **kwargs):
+        seen.append(declared_secrets)
+        return original(*args, declared_secrets=declared_secrets, **kwargs)
+
+    monkeypatch.setattr(builtin_module, "passive_http_verify_tool", capture)
+    run_experiment(
+        cfg, model=Scripted(), out_dir=tmp_path / "output", capture_model_exchanges=False,
+    )
+    (declared_secrets,) = seen
+
+    assert declared_secrets(ITEMS) == (pin, password)
+    assert declared_secrets("https://other.test/path") == (other_pin,)
+    assert declared_secrets("https://unknown.test/") == ()
+    assert declared_secrets("invalid") == ()
+    assert pin not in declared_secrets.__self__._literal_secrets()
 
 
 def test_stub_tools_refuse_with_nothing_sent(tmp_path):

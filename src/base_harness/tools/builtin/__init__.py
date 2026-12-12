@@ -260,7 +260,7 @@ def default_tools(
     browser_e2e_sessions: "BrowserSessions | None" = None,
     discovery_ledger: "DiscoveryLedger | None" = None,
     passive_http_verify_artifact_root: Path | None = None,
-    passive_http_verify_secrets: Callable[[], Sequence[str]] | None = None,
+    passive_http_verify_secrets: Callable[[str], Sequence[str]] | None = None,
     auth_token_tamper: AuthTokenTamperSettings | None = None,
     auth_token_tamper_artifact_root: Path | None = None,
 ) -> list[ToolSpec]:
@@ -394,7 +394,7 @@ def default_tools(
         *(
             [passive_http_verify_tool(
                 store, host_get, auth_store=auth_store,
-                declared_secrets=passive_http_verify_secrets or (lambda: ()),
+                declared_secrets=passive_http_verify_secrets or (lambda url: ()),
                 artifact_root=passive_http_verify_artifact_root,
             )]
             if host_get is not None and passive_http_verify_artifact_root is not None else []

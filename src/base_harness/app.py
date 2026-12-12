@@ -43,6 +43,7 @@ from base_harness.config import (
     ModelConfig,
     PentestOracleSettings,
     PolicyConfig,
+    normalize_origin_from_url,
     ui_xss_local_signer_status_enabled,
     url_path_is_ambiguous,
 )
@@ -1554,6 +1555,23 @@ class Harness:
     def _literal_secrets(self) -> tuple[str, ...]:
         with self._literal_secret_lock:
             return self._literal_secret_cache
+
+    def _passive_http_declared_secrets(self, url: str) -> tuple[str, ...]:
+        """Return the original passwords and PINs explicitly scoped to this URL's origin."""
+        origin = normalize_origin_from_url(url)
+        if origin is None:
+            return ()
+        config = self._config
+        values = [
+            value for credential_id, value in config.credentials.items()
+            if value and config.credential_origins.get(credential_id) == origin
+        ]
+        values.extend(
+            reference.password for reference in (
+                *config.login_credentials.values(), *config.xss_login_credentials.values()
+            ) if reference.password and reference.origin == origin
+        )
+        return tuple(dict.fromkeys(values))
 
     def _event_secrets(self) -> tuple[str, ...]:
         # Public events and reports also mask short UI passwords and PINs.
@@ -3734,7 +3752,7 @@ class Harness:
                 passive_http_verify_artifact_root=(
                     run_dir / PASSIVE_HTTP_VERIFY_TOOL if self._passive_http_verify else None
                 ),
-                passive_http_verify_secrets=self._literal_secrets,
+                passive_http_verify_secrets=self._passive_http_declared_secrets,
                 auth_token_tamper=self._auth_token_tamper,
                 auth_token_tamper_artifact_root=(
                     run_dir / AUTH_TOKEN_TAMPER_TOOL
@@ -5264,8 +5282,6 @@ class _LoopIntentWorker:
 
         A configured credential reference and a direct user_id name the same account, so the
         reference is resolved to its user first. Only the hash leaves this method."""
-        from base_harness.config import normalize_origin_from_url
-
         url = arguments.get("url")
         origin = normalize_origin_from_url(url, require_origin_only=False) if isinstance(
             url, str
