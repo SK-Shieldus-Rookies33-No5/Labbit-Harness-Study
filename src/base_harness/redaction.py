@@ -958,17 +958,15 @@ def _unmerged_spans(text: str, content_types: Sequence[str] = ()) -> Iterator[_S
     return itertools.chain(*readers, _loose_spans(text))
 
 
-def _multipart_spans(
-    text: str, content_types: Sequence[str] = (), *, plain: bool = True,
-) -> list[_Span]:
-    """Sorted, non-overlapping value spans of the form fields in `text`, if it is a form.
+def _merge_multipart_spans(spans: Iterable[_Span], *, plain: bool = True) -> list[_Span]:
+    """Sort and merge form field spans into non-overlapping intervals.
 
     Sensitive spans are all kept. Other field values (`plain`) are kept, for masking as bodies
     of their own, up to `_MULTIPART_MAX_PLAIN`: past that the whole text is still masked as
     free text, and the memory stays bounded whatever the number of parts."""
     sensitive: list[int] = []  # start << 32 | end: one int a span, the memory a span count needs
     others: list[_Span] = []
-    for span in _unmerged_spans(text, content_types):
+    for span in spans:
         if span[2]:
             sensitive.append(span[0] << 32 | span[1])
         elif plain and len(others) < _MULTIPART_MAX_PLAIN:
@@ -1006,7 +1004,7 @@ def _mask_multipart(
 
     With `secrets` (a request or response body), every other field value is masked as a body
     of its own part Content-Type, to a bounded depth; without (free text), it is kept."""
-    spans = _multipart_spans(text, content_types, plain=secrets is not None)
+    spans = _merge_multipart_spans(_unmerged_spans(text, content_types), plain=secrets is not None)
     if not spans:
         return None
     out = io.StringIO()
@@ -1029,19 +1027,22 @@ def _mask_multipart(
 def _collect_multipart_secrets(
     text: str, add_secret: Callable[[Any], None], content_types: Sequence[str], depth: int,
 ) -> bool:
-    spans = _multipart_spans(text, content_types)
-    if not spans:
-        return False
-    # Secrets come from each reading's own span, before the spans are joined for masking: a
-    # joined span (a malformed part read two ways) can hold more than the value, and only the
-    # value itself matches where a response echoes it on its own.
-    harvested: set[int] = set()
-    for start, end, sensitive, _content_type in _unmerged_spans(text, content_types):
-        if sensitive and (start << 32 | end) not in harvested:
-            harvested.add(start << 32 | end)
-            value = text[start:end]
-            add_secret(value)
-            add_secret(value.strip())
+    def collect_spans() -> Iterator[_Span]:
+        # Harvest before merging so a value echoed alone still matches. The offset set
+        # lives only until the merge consumes the last span.
+        harvested: set[int] = set()
+        for span in _unmerged_spans(text, content_types):
+            start, end, sensitive, _ = span
+            if sensitive:
+                packed = start << 32 | end
+                if packed not in harvested:
+                    harvested.add(packed)
+                    value = text[start:end]
+                    add_secret(value)
+                    add_secret(value.strip())
+            yield span
+
+    spans = _merge_multipart_spans(collect_spans())
     for start, end, sensitive, content_type in spans:
         if sensitive:
             continue  # harvested above, reading by reading
