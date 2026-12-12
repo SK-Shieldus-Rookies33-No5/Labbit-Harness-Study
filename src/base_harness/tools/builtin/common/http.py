@@ -53,7 +53,7 @@ from base_harness.tools.transactions import (
     TransactionStore,
     resolve_pointer,
 )
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import PublicBound, ToolContext, ToolOutput, ToolSpec
 
 from .request_budget import NetworkRequestBudget
 
@@ -71,6 +71,23 @@ SEARCH_MAX_CONTEXT = 400
 SEARCH_MATCH_PREVIEW = 300
 SEARCH_COUNT_CAP = 1000  # matches counted past the shown ones before reporting "N+"
 REGEX_TIMEOUT_S = 2.0  # wall-clock cap of the isolated regex scan (catastrophic backtracking)
+
+# Iter43 B-fix (RFC revision 6, section 5). The executor applies these bounds after its own
+# masking, so every cut is made on the text that actually leaves the host (rule 2.1).
+JSON_PART_MAX_BYTES = 16_000
+EXTRACT_ERROR_MAX_BYTES = 4_800
+MAX_LABEL_CHARS = 800
+MAX_ERROR_MESSAGE_CHARS = 300
+LOOKUP_LISTED_IDS = 20
+JSON_OVERFLOW = (
+    "[json value could not be shown within the output bound; use a deeper pointer]"
+)
+EXTRACT_ERROR_OVERFLOW = (
+    "[extract failed; the error text could not be shown within the output bound]"
+)
+_EXTRACT_FAILED = "extract failed: "
+# The fixed first clause of a reference label, without any identifier.
+_REFERENCE_CLAUSE = "[read-only reference to an earlier capture; NO HTTP request was sent]"
 
 _HEADERS_SCHEMA = {"type": "object", "additionalProperties": {"type": "string"}}
 _AUTH_SCHEMA = {
@@ -1102,17 +1119,31 @@ def _extract_tool(store: TransactionStore) -> ToolSpec:
             arguments.get("source_worker_run_id"),
         )
         if record is None:
-            return ToolOutput(error, is_error=True)
+            # The message is already bounded by `_stored_record`; the bound checks it again
+            # after the executor's masking.
+            return ToolOutput(error, is_error=True, public_bound=_LOOKUP_ERROR_BOUND)
         # The host remembers which transaction this call read, so a finding that cites this
         # call can be bound to the capture itself (report_finding).
         store.note_read_call(context.run_id, context.call_id, arguments["transaction_id"])
         label = _reference_label(record)
         secrets = _display_secrets(record)
+        response = _display_response(record["response"], secrets)
         try:
-            text = _extract(_display_response(record["response"], secrets), arguments)
+            if arguments["part"] == "json":
+                # Serialized whole; the cut is the bound's projection, after the last masking.
+                text, shape = _extract_json(response, arguments)
+                return ToolOutput(
+                    f"{label}{mask_known_secrets(text, secrets)}",
+                    public_bound=PublicBound(
+                        JSON_PART_MAX_BYTES, JSON_OVERFLOW, project=fit_json_part(shape)
+                    ),
+                )
+            text = _extract(response, arguments)
         except (PointerError, ValueError, re.error) as exc:
             return ToolOutput(
-                mask_known_secrets(f"{label}extract failed: {exc}", secrets), is_error=True
+                mask_known_secrets(f"{label}{_EXTRACT_FAILED}{exc}", secrets),
+                is_error=True,
+                public_bound=_EXTRACT_ERROR_BOUND,
             )
         return ToolOutput(f"{label}{mask_known_secrets(text, secrets)}")
 
@@ -1192,12 +1223,102 @@ def _stored_record(
     if record is None:
         record, error = store.resolve_reference(run_id, transaction_id, source_worker_run_id)
         if record is None:
-            local = ", ".join(store.ids(run_id)) or "none"
-            return None, f"{error}; stored: {local}"
+            return None, _lookup_failure(error, store.ids(run_id))
     if record["response"] is None:
         error = mask_text(str(record["execution"]["error"]), _display_secrets(record))
         return None, f"transaction {transaction_id} has no response: {error}"
     return record, ""
+
+
+def _cut_chars(text: str, limit: int) -> str:
+    """At most `limit` chars; a cut ends with `…` inside the limit."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _lookup_failure(error: str, local_ids: list[str]) -> str:
+    """The resolver's reason and the most recently stored local IDs, both bounded.
+
+    Listing every ID a worker holds grew without limit (RFC 6 section 5). The newest
+    `LOOKUP_LISTED_IDS` are listed in storage order; the rest are only counted.
+    """
+    shown = local_ids[-LOOKUP_LISTED_IDS:]
+    listing = ", ".join(shown) or "none"
+    hidden = len(local_ids) - len(shown)
+    more = f"; {hidden} more not listed" if hidden else ""
+    return f"{_cut_chars(error, MAX_ERROR_MESSAGE_CHARS)}; stored: {listing}{more}"
+
+
+def _fit_label(label: str) -> str:
+    """A label line of at most `MAX_LABEL_CHARS`, else its fixed clause without identifiers."""
+    if len(label) <= MAX_LABEL_CHARS:
+        return label
+    return _REFERENCE_CLAUSE + "\n"
+
+
+def json_shape(value: Any) -> str:
+    """Host-made shape line of a parsed JSON value: its type and, for containers, its size."""
+    if isinstance(value, dict):
+        return f"[json shape: object with {len(value)} members]"
+    if isinstance(value, list):
+        return f"[json shape: array with {len(value)} items]"
+    if isinstance(value, bool):
+        return "[json shape: boolean]"
+    if isinstance(value, (int, float)):
+        return "[json shape: number]"
+    if value is None:
+        return "[json shape: null]"
+    return "[json shape: string]"
+
+
+def _json_cut_marker(shown: int, total: int) -> str:
+    return f"[json value cut: {shown} of {total} chars shown; use a deeper pointer]"
+
+
+def fit_json_part(shape: str) -> Callable[[str], str]:
+    """Projection of a masked `http_extract part=json` result: `label + value`.
+
+    Runs inside the executor's rule 2.1, after its masking. The value is one line (JSON
+    escapes every newline), so the label is everything up to the last newline. The value is
+    kept whole when it has at most `MAX_SLICE_CHARS` chars and the text fits
+    `JSON_PART_MAX_BYTES`; otherwise its longest prefix that satisfies both is kept, followed
+    by a marker line naming the shown and the full size and by the shape line. Steps 2 to 4
+    of the rule then check the cut text.
+    """
+
+    def project(text: str) -> str:
+        head, newline, value = text.rpartition("\n")
+        label = _fit_label(head + newline)
+        full = label + value
+        if len(value) <= MAX_SLICE_CHARS and len(full.encode("utf-8")) <= JSON_PART_MAX_BYTES:
+            return full
+        # The marker for K = N is the longest one this value can get.
+        tail = f"\n{_json_cut_marker(len(value), len(value))}\n{shape}"
+        budget = JSON_PART_MAX_BYTES - len((label + tail).encode("utf-8"))
+        prefix = value[:MAX_SLICE_CHARS]
+        encoded = prefix.encode("utf-8")
+        if len(encoded) > budget:
+            # Cut on a character boundary: drop a partial trailing UTF-8 sequence.
+            prefix = encoded[: max(budget, 0)].decode("utf-8", errors="ignore")
+        return f"{label}{prefix}\n{_json_cut_marker(len(prefix), len(value))}\n{shape}"
+
+    return project
+
+
+def _fit_extract_error(text: str) -> str:
+    """Projection of a masked extraction error: label, fixed prefix, 300 chars of message."""
+    at = text.find(_EXTRACT_FAILED)
+    if at < 0:
+        # Masking rewrote the fixed prefix; the overflow text is emitted instead.
+        raise ValueError("extract error prefix not found")
+    label, message = text[:at], text[at + len(_EXTRACT_FAILED) :]
+    return f"{_fit_label(label)}{_EXTRACT_FAILED}{_cut_chars(message, MAX_ERROR_MESSAGE_CHARS)}"
+
+
+_EXTRACT_ERROR_BOUND = PublicBound(
+    EXTRACT_ERROR_MAX_BYTES, EXTRACT_ERROR_OVERFLOW, project=_fit_extract_error
+)
+# A lookup failure has no label and no prefix: `_stored_record` composes it within bounds.
+_LOOKUP_ERROR_BOUND = PublicBound(EXTRACT_ERROR_MAX_BYTES, EXTRACT_ERROR_OVERFLOW)
 
 
 def _reference_label(record: Record) -> str:
@@ -1211,6 +1332,16 @@ def _reference_label(record: Record) -> str:
         f"intent_id={mask_text(str(ref['source_intent_id']))} "
         f"transaction_id={mask_text(str(ref['source_transaction_id']))}]\n"
     )
+
+
+def _extract_json(response: Record, arguments: dict[str, Any]) -> tuple[str, str]:
+    """The whole serialized value at `pointer` and its shape line. Never cut here."""
+    try:
+        document = json.loads(response["body"]["text"])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"response body is not JSON: {exc.msg}") from exc
+    value = resolve_pointer(document, _required(arguments, "pointer"))
+    return json.dumps(value, ensure_ascii=False), json_shape(value)
 
 
 def _extract(response: Record, arguments: dict[str, Any]) -> str:
@@ -1233,12 +1364,7 @@ def _extract(response: Record, arguments: dict[str, Any]) -> str:
         chunk = text[offset : offset + arguments.get("length", PREVIEW_CHARS)]
         return f"[chars {offset}-{offset + len(chunk)} of {len(text)}]\n{chunk}"
     if part == "json":
-        try:
-            document = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"response body is not JSON: {exc.msg}") from exc
-        value = resolve_pointer(document, _required(arguments, "pointer"))
-        return json.dumps(value, ensure_ascii=False)[:MAX_SLICE_CHARS]
+        return _extract_json(response, arguments)[0]
     if part == "search":
         return _search(text, arguments)
     spans, total, capped = _regex_spans(_required(arguments, "pattern"), 0, text, 0, MAX_MATCHES)
