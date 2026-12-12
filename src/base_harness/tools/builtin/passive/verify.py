@@ -449,8 +449,11 @@ def passive_http_verify_tool(
                 missing_evidence=("이 호출의 산출물 매니페스트",),
                 remediation="",
             )
+        # The check grades the whole response of the route, not one input: an empty
+        # parameter set ("the whole route"), so a later result on the same subject settles an
+        # earlier REVIEW by host subject (None would need an exact claim or a retry).
         subject = verifier_subject(
-            origin + "/" if check in HEADER_CHECKS else url, None,
+            origin + "/" if check in HEADER_CHECKS else url, (),
             authenticated=auth_context_id is not None, secrets=masking,
         )
         response = record.get("response") if isinstance(record, Mapping) else None

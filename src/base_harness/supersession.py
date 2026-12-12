@@ -26,7 +26,13 @@ from base_harness.types import (
     VulnerabilityRecord,
 )
 from base_harness.verdict_tiers import _words, host_family_for_intent, resolve_family
-from base_harness.worker_profiles import PENTEST_ORACLE_TOOL, SQLMAP_SCAN_TOOL, XSS_STORED_FLOW_TOOL
+from base_harness.worker_profiles import (
+    AUTH_TOKEN_TAMPER_TOOL,
+    PASSIVE_HTTP_VERIFY_TOOL,
+    PENTEST_ORACLE_TOOL,
+    SQLMAP_SCAN_TOOL,
+    XSS_STORED_FLOW_TOOL,
+)
 
 SUPERSESSION_RULE = "supersession-1"
 # A verifier's explicit refusal of its subject (`types.VerifierSubjectRejection`): unlike None,
@@ -46,6 +52,8 @@ _STAMP_TOOLS = frozenset(
         "xss_verify_dom",
         "xss_verify_stored",
         "xss_verify_stored_generic",
+        PASSIVE_HTTP_VERIFY_TOOL,
+        AUTH_TOKEN_TAMPER_TOOL,
     }
 )
 

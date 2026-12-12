@@ -562,6 +562,9 @@ def test_header_fail_is_one_host_read_with_attestable_evidence(make_kit):
     assert json.loads(result.content)["evidence_call_ids"] == ["pv-1.read"]
     # Header checks are origin-level subjects (section 4.3).
     assert result.verifier_subject["route"] == "/"
+    # The whole response is graded: an empty parameter set, so a later result on the same
+    # origin settles an earlier REVIEW by host subject (supersession `_STAMP_TOOLS`).
+    assert result.verifier_subject["parameters"] == []
 
 
 def test_cors_probe_adds_only_the_host_origin_and_grades_the_reflection(make_kit):
