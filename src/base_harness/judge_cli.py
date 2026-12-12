@@ -122,36 +122,16 @@ class _RetryNotSent(DeadlineExceeded):
 class _FormatRetryModel:
     """One judge item's model: at most one bounded format-repair retry (ENH-07).
 
-    The retry runs in the same detached call as the first answer, so evaluate_judge_packet's
-    item timeout and run deadline bound both. It resends the item's own messages plus a fixed
-    reminder, through a second capture-bound client with its own logical call ID (an audited
-    client is reserved for one logical call).
+    The retry has its own capture-bound client and call ID within the same item deadline.
+    After preparation, the lock protects retry admission, each observed SDK send and the
+    final handoff check inside ExchangeHTTPClient's selected transport. Clients without
+    that hook still use the send gate if observable, otherwise only preflight checks apply.
 
-    The retry is admitted under the lock, after the retry client is bound and its messages are
-    built: close() and the item deadline are checked there, and an admitted retry gets its own
-    window, a deadline no later than the item's. The retry runs only inside that window, which
-    is checked once more right before the call and by the provider client's deadline preflight
-    (effective_timeout). Neither check is the send itself: close() or the deadline can land
-    after them, while the SDK request is still being built. So each send is gated twice through
-    the client's send observer (observe_model_sends):
-
-    - its SDK call runs inside a gate (a send in flight), entered under the lock only while the
-      window is open; close() expires the window under the same lock and then waits for a send
-      already in flight to leave its gate, at most until the item deadline;
-    - the HTTP send wrapper calls the gate's handoff check inside the selected transport, right
-      before the request is handed over (after the transport was selected and the request was
-      built and recorded); under the lock it refuses the request once close() has been called
-      or the window has expired, and nothing reaches the transport.
-
-    So no retry request is admitted to the transport once close() has been called, nor after
-    the window expired; retry_call_id no longer changes either. A refused retry sent nothing:
-    the first answer keeps the outcome. A retry already handed over stays bounded by the window
-    (its transport timeout is clipped to it); close() waits for it to leave the gate, but never
-    past the item deadline, so a transport that holds the request cannot hold close() longer.
-
-    A provider client that cannot report its sends (no observe_sends) keeps only the checks
-    before the call and its own deadline preflight; one whose HTTP client does not run the
-    handoff check (not ExchangeHTTPClient) keeps the gate, so close() still waits for it."""
+    Under the same lock close() freezes retry_call_id and expires the retry window. It
+    then waits for other threads' gated sends until the item deadline, indefinitely if
+    there is none. Closing cannot cancel an admitted handoff. A refusal preserves the
+    first answer only if no attempt was sent.
+    """
 
     def __init__(self, first, bind_retry, packet):
         self._first = first
@@ -169,13 +149,6 @@ class _FormatRetryModel:
         self.retry_call_id = None
 
     def close(self):
-        """End the item's window: no retry request is handed to the transport after this call.
-
-        A send already in flight (inside its gate) is waited for, at most for what is left of
-        the item deadline: it is refused at its handoff or was already handed over. A transport
-        that holds a handed-over request past the item deadline does not hold close() with it
-        (the request was admitted inside the window). Not waited for from the sending thread
-        itself."""
         with self._lock:
             self._closed = True
             if self._window is not None:
@@ -199,25 +172,26 @@ class _FormatRetryModel:
 
     @contextmanager
     def _send_gate(self):
-        """One send in flight; yields the handoff check its HTTP send wrapper runs."""
         with self._lock:
             self._refuse_unless_open("was sent")
             self._in_flight += 1
             self._sender = get_ident()
             self._settled.clear()
-            # Counted as sent unless its handoff is refused before anything was handed over.
+            # Clients without a handoff hook count as sent at gate entry.
             self._sent += 1
-        handed = []
+        handed = False
 
         def hand_off():
+            nonlocal handed
             with self._lock:
                 if self._closed or self._window.expired():
+                    # Undo only this attempt's provisional count, before its first handoff.
                     if not handed:
                         self._sent -= 1
                     raise _RetryNotSent(
                         "judge-retry window closed before the retry reached the transport"
                     )
-                handed.append(True)
+                handed = True
 
         try:
             yield hand_off
