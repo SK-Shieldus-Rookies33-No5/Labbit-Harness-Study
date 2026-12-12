@@ -41,6 +41,13 @@ from base_harness.context_compaction import (
 )
 from base_harness.coverage import planner_ledger, planner_sqli_ledger
 from base_harness.deadline import DeadlineExceeded, current_deadline
+from base_harness.discovery_release import (
+    PLANNER_FOLLOWERS,
+    PLANNER_VALUE_CHARS,
+    unreleased_records,
+    withhold_matching,
+)
+from base_harness.discovery_release import withheld_count as discovery_withheld_count
 from base_harness.errors import (
     ModelContextLimitError,
     ModelError,
@@ -92,6 +99,7 @@ from base_harness.types import (
     PERMISSION_REQUEST_TOOLS,
     PLANNER_GUIDANCE_METADATA_KEY,
     PLANNER_GUIDANCE_PROFILE,
+    Discovery,
     EventType,
     ExplorationState,
     FinishReason,
@@ -1576,6 +1584,7 @@ def build_decision_messages(
         and summary.intent_id in assigned
     ]
 
+    unreleased = unreleased_records(state)
     user_payload = {
         "objective": spec.objective,
         **({"required_work": to_jsonable(spec.required_work)} if spec.required_work else {}),
@@ -1594,7 +1603,8 @@ def build_decision_messages(
             {
                 "round_index": d.round_index,
                 "action": d.action.value,
-                "summary": d.summary,
+                # Rule D (Iter43 6.2): a summary quoting an unreleased record is withheld.
+                "summary": withhold_matching(d.summary, unreleased),
                 "intent_ids": [i.id for i in d.intents],
             }
             for d in state.decisions
@@ -1854,36 +1864,66 @@ _MAX_PLANNER_DISCOVERIES = 100
 _MAX_INTENT_DISCOVERIES = 10
 
 
+_MAX_PLANNER_DISCOVERY_CHARS = 64_000
+
+
+def _planner_discovery_item(item: Discovery, followers: tuple[str, ...]) -> dict[str, Any]:
+    """One released record (Iter43 3.3): value cut at 300 chars, the 8 most recent followers."""
+    row: dict[str, Any] = {
+        "discovery_id": item.discovery_id,
+        "kind": item.kind,
+        "value": item.value[:PLANNER_VALUE_CHARS],
+    }
+    if len(item.value) > PLANNER_VALUE_CHARS:
+        row["value_chars"] = len(item.value)
+    row.update(
+        in_scope=item.in_scope,
+        source_intent_id=item.source_intent_id,
+        source_call_id=item.source_call_id,
+        followed_by_intent_ids=list(followers[-PLANNER_FOLLOWERS:]),
+    )
+    if len(followers) > PLANNER_FOLLOWERS:
+        row["followed_by_count"] = len(followers)
+    return row
+
+
 def _planner_discoveries(state: ExplorationState) -> dict[str, Any]:
-    """Recorded discoveries as structured fields only; worker notes stay out of planner input."""
+    """Released discoveries as structured fields only; worker notes stay out of planner input.
+
+    Items are taken newest first while the list stays within 64,000 chars and 100 items and
+    are shown oldest first; the rest is counted. Unreleased records are only counted."""
     records = discovery_records(state)
+    withheld = discovery_withheld_count(state)
     if not records:
-        return {}
+        return {"discovery_withheld_count": withheld} if withheld else {}
     followers = discovery_followers(state)
     unfollowed = [
         item for item in records
         if item.in_scope is not False and item.discovery_id not in followers
     ]
-    shown = records[-_MAX_PLANNER_DISCOVERIES:]
-    return {
-        "discoveries": [
-            {
-                "discovery_id": item.discovery_id,
-                "kind": item.kind,
-                "value": item.value,
-                "in_scope": item.in_scope,
-                "source_intent_id": item.source_intent_id,
-                "source_call_id": item.source_call_id,
-                "followed_by_intent_ids": list(followers.get(item.discovery_id, ())),
-            }
-            for item in shown
-        ],
+    shown: list[dict[str, Any]] = []
+    size = 2  # the brackets of the serialized list
+    for item in reversed(records):
+        if len(shown) >= _MAX_PLANNER_DISCOVERIES:
+            break
+        row = _planner_discovery_item(item, followers.get(item.discovery_id, ()))
+        cost = len(json.dumps(row, ensure_ascii=False)) + (2 if shown else 0)
+        if size + cost > _MAX_PLANNER_DISCOVERY_CHARS:
+            break
+        size += cost
+        shown.append(row)
+    shown.reverse()
+    payload: dict[str, Any] = {
+        "discoveries": shown,
         "discovery_omitted_count": len(records) - len(shown),
         "unfollowed_discovery_ids": [
             item.discovery_id for item in unfollowed[-_MAX_PLANNER_DISCOVERIES:]
         ],
         "unfollowed_discovery_count": len(unfollowed),
     }
+    if withheld:
+        payload["discovery_withheld_count"] = withheld
+    return payload
 
 
 # What one worker summary contributes to the planner's prior_summaries, in payload order

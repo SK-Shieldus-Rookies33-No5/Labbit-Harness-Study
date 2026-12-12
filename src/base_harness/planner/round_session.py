@@ -118,6 +118,8 @@ class _Base:
     delta_rounds: int
     decision: object  # what the engine must have recorded for the round (`RoundTurn.accept`)
     instructions: tuple[Message, ...] = ()  # the round's briefs after its state (`start`)
+    # Iter43 rule R: `(withdrawals, scrubbed)` of the request this base was built from.
+    release_stamp: tuple[int, frozenset[int]] = (0, frozenset())
 
 
 @dataclass(slots=True)
@@ -208,6 +210,7 @@ class RoundTurn:
         self._delta_rounds = 0
         self._accepted: _Base | None = None
         self._instructions: tuple[Message, ...] = ()
+        self._release_stamp: tuple[int, frozenset[int]] = (0, frozenset())
 
     @property
     def continued(self) -> bool:
@@ -243,6 +246,7 @@ class RoundTurn:
         fits: Callable[[Sequence[Message], float], bool],
         recorded: object = None,
         instructions: Sequence[Message] = (),
+        release_stamp: tuple[int, frozenset[int]] = (0, frozenset()),
     ) -> list[Message]:
         """The messages this round sends first: `snapshot` itself, or a continued list.
 
@@ -256,8 +260,12 @@ class RoundTurn:
         tool list and reply mode within a round).
         `recorded` describes the decision the engine recorded for the previous round; the
         round is continued only when it equals what `accept` was given for that round.
+        `release_stamp` is Iter43's `(withdrawals, scrubbed)` (rule R): the round is continued
+        only when it equals the stamp of the base, so no earlier message that showed a
+        withdrawn record or a summary rule D now withholds is sent again.
         """
         self._instructions = tuple(instructions)
+        self._release_stamp = (int(release_stamp[0]), frozenset(release_stamp[1]))
         whole = [*snapshot, *self._instructions] if self._instructions else snapshot
         self.messages = whole
         run = self._run
@@ -303,6 +311,7 @@ class RoundTurn:
             or base.delta_rounds >= self._session.max_delta_rounds
             or not model_holds_session(self._session._model, run.cache_key)
             or _brief_keys(base.instructions) - _brief_keys(self._instructions)
+            or base.release_stamp != self._release_stamp
         ):
             return None
         changes = _state_changes(base, state)
@@ -356,6 +365,7 @@ class RoundTurn:
             self._accepted = _Base(
                 self._round_index, (*self.messages, Message("assistant", content)),
                 self._state, self._delta_rounds, decision, self._instructions,
+                self._release_stamp,
             )
 
     def close(self) -> None:

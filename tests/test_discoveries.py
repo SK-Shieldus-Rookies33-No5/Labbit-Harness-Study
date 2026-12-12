@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 
 import pytest
 from test_planner_conditional_guidance import NEUTRAL, _decision, _payload, _state, _summary
@@ -12,7 +11,7 @@ from test_planner_worker_tool_catalog import _default_registry
 
 from base_harness.app import _worker_discoveries
 from base_harness.config import PolicyConfig
-from base_harness.engine.runtime import _prerequisite_outputs_for
+from base_harness.engine.runtime import _prerequisite_outputs_for, _routed_discovery_items
 from base_harness.model import ScriptedClient
 from base_harness.planner import Planner, PlannerError
 from base_harness.tools import ToolRegistry
@@ -21,10 +20,8 @@ from base_harness.types import (
     Discovery,
     IntentTask,
     ObjectiveSpec,
-    ToolActivitySummary,
     ToolContext,
     ToolSpec,
-    ToolStatus,
     discovery_id,
 )
 
@@ -81,33 +78,34 @@ def test_tool_rejects_unsourced_or_malformed_records(arguments):
     assert _call(arguments).is_error
 
 
-def _activity(call_id, name, status=ToolStatus.OK):
-    return ToolActivitySummary(call_id=call_id, tool_name=name, status=status)
+def test_worker_summary_keeps_only_admitted_records_and_judges_scope():
+    """The summary takes the ledger's records in call order (Iter43 3.3) and only computes
+    `in_scope`; a call the ledger refused contributes nothing."""
+    from base_harness.discovery_release import DiscoveryReleasePolicy
+    from base_harness.tools.transactions import TransactionStore
 
-
-def test_worker_summary_keeps_only_accepted_records_and_judges_scope():
-    calls = {
-        "d1": {"kind": "url", "value": "https://t.test/admin", "source_call_id": "c1",
-               "note": "footer link"},
-        "d2": {"kind": "host", "value": "other.test", "source_call_id": "c1"},
-        "d3": {"kind": "path", "value": "/api/v2", "source_call_id": "c1"},
-        "d4": {"kind": "url", "value": "https://t.test/late", "source_call_id": "c5"},
-        "d5": {"kind": "url", "value": "https://t.test/failed", "source_call_id": "c1"},
-        "d6": {"kind": "url", "value": "https://t.test/admin", "source_call_id": "c1"},
-    }
-    activities = [
-        _activity("c1", "http_request"),
-        _activity("d1", "record_discovery"),
-        _activity("d2", "record_discovery"),
-        _activity("d3", "record_discovery"),
-        _activity("d4", "record_discovery"),  # cites a call that has not happened yet
-        _activity("d5", "record_discovery", ToolStatus.ERROR),
-        _activity("d6", "record_discovery"),  # duplicate of d1
-        _activity("c5", "http_request"),
+    store = TransactionStore()
+    store.bind_worker("w1", "run", "i1")
+    ledger = DiscoveryReleasePolicy(store, "run").ledger
+    tool = record_discovery_tool(ledger)
+    calls = [
+        ({"kind": "url", "value": "https://t.test/admin", "source_call_id": "c1",
+          "note": "footer link"}, ("c1",)),
+        ({"kind": "host", "value": "other.test", "source_call_id": "c1"}, ("c1",)),
+        ({"kind": "path", "value": "/api/v2", "source_call_id": "c1"}, ("c1",)),
+        # cites a call that has not happened yet
+        ({"kind": "url", "value": "https://t.test/late", "source_call_id": "c5"}, ("c1",)),
+        # the same ID with another note: refused, the first record stays
+        ({"kind": "url", "value": "https://t.test/admin", "source_call_id": "c1"}, ("c1",)),
     ]
+    replies = [
+        tool.handler(arguments, ToolContext("w1", f"d{n}", evidence_ids=frozenset(evidence)))
+        for n, (arguments, evidence) in enumerate(calls)
+    ]
+    assert [r.is_error for r in replies] == [False, False, False, True, True]
+    admitted = ledger.take("w1")
     found = _worker_discoveries(
-        intent_id="i1", worker_run_id="w1", activities=activities,
-        discovery_calls=calls, policy=POLICY,
+        intent_id="i1", worker_run_id="w1", admitted=admitted, policy=POLICY,
     )
     assert [(d.kind, d.value, d.in_scope) for d in found] == [
         ("url", "https://t.test/admin", True),
@@ -116,8 +114,7 @@ def test_worker_summary_keeps_only_accepted_records_and_judges_scope():
     ]
     assert found[0] == replace(IN, note="footer link")
     unjudged = _worker_discoveries(
-        intent_id="i1", worker_run_id="w1", activities=activities[:2],
-        discovery_calls=calls, policy=None,
+        intent_id="i1", worker_run_id="w1", admitted=admitted[:1], policy=None,
     )
     assert unjudged[0].in_scope is None
 
@@ -172,18 +169,33 @@ def test_planner_may_follow_only_known_in_scope_discoveries():
         _parse(state, OUT.discovery_id)
 
 
-def test_following_worker_receives_the_record_as_a_prerequisite():
-    summary = replace(_summary("http_request"), discoveries=(IN,))
-    acc = SimpleNamespace(summaries=[summary], worker_artifacts={})
+def test_following_worker_receives_the_record_at_delivery():
+    """Built at delivery from the release state of that moment (Iter43 H5)."""
+    from base_harness.discovery_release import DiscoveryReleasePolicy
+    from base_harness.engine.run_state import _RunAccumulator
+    from base_harness.tools.transactions import TransactionStore
+
+    acc = _RunAccumulator(
+        "run", ObjectiveSpec("x"), discovery_release=DiscoveryReleasePolicy(
+            TransactionStore(), "run",
+        ),
+    )
+    acc.record_summary(
+        IntentTask(id="i1", intent="w", task="w", instructions="d", tools=(), max_steps=1,
+                   max_tool_calls=1),
+        replace(_summary("http_request"), discoveries=(IN,)),
+    )
     intent = IntentTask(
         id="i2", intent="follow", task="follow", instructions="do", tools=(), max_steps=2,
         max_tool_calls=2, discovery_ids=(IN.discovery_id, "disc_000000000000"),
     )
-    outputs = _prerequisite_outputs_for(intent, acc)
+    outputs = _routed_discovery_items(intent, acc)
     assert [label for label, _ in outputs] == [f"discovery:{IN.discovery_id}"]
     assert json.loads(outputs[0][1]) == {
         "kind": "url", "value": "https://t.test/admin", "note": "linked from the footer",
         "source_intent_id": "i1", "source_worker_run_id": "w1", "source_call_id": "c1",
     }
     plain = replace(intent, discovery_ids=())
-    assert _prerequisite_outputs_for(plain, acc) == ()
+    assert _routed_discovery_items(plain, acc) == ()
+    # Upstream prose is still prebuilt; discovery items no longer are.
+    assert _prerequisite_outputs_for(intent, acc) == ()

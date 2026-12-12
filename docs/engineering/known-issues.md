@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (`564f371` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, 동기화 대기)
+- **기준 브랜치**: `main` (`468ebf1` Iter43 완료) / `ctype-lab/intent-context-lineage` (`8d60948`, 동기화 대기)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -11,7 +11,6 @@
 | ID | 영역 / 심각도 | 증상 및 원인 | 위치 / 근거 | 상태 / 후속 조치 |
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **ENH-04** | 컨텍스트·대용량 / **High (Iter43)** | `api_inventory` 첫 호출 20,000자 절단, `http_extract` 22.1%(Opus)/13.0%(Qwen) 재조회 루프, `intent_lineage` 고정 상한(`2,242B`/`11,247B`/`150건`)으로 `truncated` 반복 | `intent_lineage` · `http_extract` · `api_inventory` | In Progress (`Iter43 Slice 0` `fb8ff2d` 리뷰 중; `iter43-rfc.md` DESIGN PASS) |
 | **ENH-05** | 프로토콜·파이프라인 / **Medium (Iter44)** | `file_download`(4단계), `xss`(4~5단계), `blind_sqli`(2단계, Qwen `blind_sqli_verify` 3/3 100%·`sqli_review_captures` 4/6 66.7% 실패) 등 도메인별 직렬 체인이 다수 턴을 소모 | `src/base_harness/tools/builtin/{file_download,xss,sqli}/` | Open (Iter44 편입) — 도메인별 복합 검증 파사드(계획+검증 결합) |
 | **ENH-06** | 영속성·복구 / **High (Iter43-B)** | `RunState`와 `RunManager`/`_ManagedRun`이 인메모리에만 유지돼 서버 재기동·중단 시 마지막 완료 라운드부터 복구·재개 불가 (`run.sqlite3` WAL에 `public_events`/`traffic_entries`는 이미 영구 저장됨) | `run_db.py` · `engine/run_state.py` · `engine/runtime.py` · `engine/manager.py` · `ui_jobs.py` | Designing (Iter43-B — Mythos 5.2 RFC rev3 정합 작성 중) |
 | **ENH-08** | 커버리지·쓰기 / **High (Coverage Unlock)** | `73611f85` 전체 2,199건 트래픽 중 `GET: 2,198`, `OPTIONS: 1`, **`POST/PUT/PATCH/DELETE: 0건`** — 저장형 XSS·CSRF·업로드·비즈니스 로직·POST SQLi/BOLA 미도달 | `experiments/*.json` · `policy` · `permission` | Open (Coverage Unlock) — 테스트 계정·비파괴 엔드포인트 범위 `POST/PUT/PATCH/DELETE` 안전 허용 정책 |
@@ -35,6 +34,7 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **ENH-04 (Iter43 전체 — Slice 0 · B-fix · Slice A · Slice C)** | `api_inventory` 20,000자 절단으로 깨진 JSON 전달, `http_extract` 조회 실패 시 전체 로컬 ID 유출·16KB 초과, 240자 이벤트 프리뷰 절단으로 `record_discovery` ID 불일치 6건 및 보류 레코드 플래너·UI 트레이스 노출 위험 | **Slice 0** (`fb8ff2d`→`e84ea5a`, Astra 6.3 구현·Opus 5.5 PASS): UTF-8 바이트 상한·`PublicBound`·`run_secret_coverage`·`synthetic` 제외; **B-fix** (`1939093`→`61b3dec`, Opus 5.5 PASS): `http_extract` 마스킹 후 16KB JSON 투영·조회 실패 20 ID 상한; **Slice A** (`cc700af`·`5ce6d4a`→`07bbae3`, Opus 5.5 PASS): `run_api_inventory` v2 ≤16KB 페이지네이션·불투명 `after` 커서·폐쇄 키 검증·LRU 캐시; **Slice C** (`c74a1cd`·`468ebf1`, `pi` 구현·Opus 5.5 PASS, 39개 기존 아카이브 바이트 불변): `DiscoveryReleasePolicy`·Rule D·H1–H7·단일 실(`FAILED` 무노출)·5-key UI 트레이스 투영(`receipt` 제한 보호 포함) | `fb8ff2d`, `1939093`, `cc700af`, `c74a1cd`, `468ebf1` |
 | **ENH-11 (모델 페일오버 체인)** | 단일 프로바이더 타임아웃(`ab8c323f` R9 Spark 600s 타임아웃)·429·5xx·연결 오류 시 장시간 런 전체가 중단됨 | `provider-1`에 `fallback_provider_files`·`failover_cooldown_s` 도입, `FailoverModelClient` (`model/failover.py`)로 타임아웃·408/429/쿼터·5xx·연결오류 자동 페일오버(400/401/403/404·만료 데드라인·취소 제외), 쿨다운 서킷브레이커, 전환 시 이전 프로바이더 세션 해제, `app.py`/`judge_cli.py`/`exchanges.py` 전 체인 API 키 마스킹·UI 편집 보존 연동 — **1,058건 통과(신규 60건+), Ruff clean, 독립 Opus 5.5 최종 PASS** | `f855be6`, `564f371` |
 | **BUG-21 (`pentest_oracle` 로컬모델 40% 에러 수정)** | `27b5430f` Qwen 65콜 중 26건 실패(40.0%)의 20건이 `source_worker_run_id`에 플래너 인텐트 라벨을 전달해 기준선 조회 실패→최대 9회 루프 발생, 기존 `re` 임포트가 `test_oracle_catalog` 순수 모듈 가드 깨뜨림 | `oracle/{baseline,adapter}.py`에서 동일 런·스코프·마스킹·모호성·인증 바인딩 유지 하에 정확 일치 인텐트 라벨 허용 + `BASELINE_NOT_FOUND`/`TARGET_PARAM_NOT_FOUND`/`AUTH_CONTEXT_UNAVAILABLE` 복구 안내 추가 + `re` 제거 순수 파서 치환(69.9만 건 차분 퍼징 0불일치) — **833/833 통과, Ruff clean, 독립 Opus 5.5 PASS (0 P0/P1)** | `193cd21`, `89d751f` |
 | **BUG-11 (`file_download_proof` 다중 파일 시그니처 보강)** | `FAIL` 확증이 운영자 마커 2개 이상(`root:x:0:0:` + `daemon:x:`) 동시 매치를 요구해 distroless `/etc/passwd`나 단일 마커·타 대상 파일에서 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 | `file_download/{signatures,observed}.py`에 호스트 소유 고정 앵커 시그니처 카탈로그(`passwd`, `group`, `hosts`, `/proc/version`, `win.ini`, `WEB-INF/web.xml`, `package.json`)를 기존 모든 게이트(플랜·복원·절단·상태·인증) 하에 추가 — **171/171 통과, Ruff clean, 독립 Opus 5.5 PASS (0 BLOCK)** | `b5a0b4e` |

@@ -42,7 +42,6 @@ finalize gets a fresh finalize_reserve_s after work stops (see RunConstraints).
 from __future__ import annotations
 
 import inspect
-import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -89,6 +88,11 @@ from base_harness.deadline import (
     Deadline,
     DeadlineExceeded,
     deadline_scope,
+)
+from base_harness.discovery_release import (
+    DiscoveryReleasePolicy,
+    SnapshotObserver,
+    routed_item_text,
 )
 from base_harness.errors import (
     ModelContextLimitError,
@@ -310,7 +314,11 @@ def _prerequisite_outputs_for(
     *,
     known_secrets: tuple[str, ...] = (),
 ) -> tuple[tuple[str, str], ...]:
-    outputs = [
+    """Upstream worker prose of `depends_on`, built when the wave is prepared.
+
+    Discovery items are not built here (Iter43 H5): `_routed_discovery_items` builds them at
+    delivery, from the release state of that moment."""
+    return tuple(
         (
             dep,
             _bound_prerequisite_text(
@@ -319,36 +327,40 @@ def _prerequisite_outputs_for(
             ),
         )
         for dep in item.depends_on
-    ]
-    if item.discovery_ids:
-        recorded = {
-            discovery.discovery_id: discovery
-            for summary in acc.summaries
-            for discovery in reversed(summary.discoveries)
-        }
-        for identifier in item.discovery_ids:
-            discovery = recorded.get(identifier)
-            if discovery is None:
-                continue
-            outputs.append(
-                (
-                    f"discovery:{identifier}",
-                    _bound_prerequisite_text(
-                        json.dumps(
-                            {
-                                "kind": discovery.kind,
-                                "value": discovery.value,
-                                "note": discovery.note,
-                                "source_intent_id": discovery.source_intent_id,
-                                "source_worker_run_id": discovery.source_worker_run_id,
-                                "source_call_id": discovery.source_call_id,
-                            },
-                            ensure_ascii=False,
-                        ),
-                        known_secrets=known_secrets,
-                    ),
-                )
-            )
+    )
+
+
+_MAX_ROUTED_DISCOVERIES = 10
+
+
+def _routed_discovery_items(
+    item: IntentTask,
+    acc: _RunAccumulator,
+    *,
+    known_secrets: tuple[str, ...] = (),
+) -> tuple[tuple[str, str], ...]:
+    """H5: the bounded discovery items of a routed worker, built immediately before it starts.
+
+    Only a record whose ID is released at this refresh yields an item; an item that the
+    existing masking would change is not emitted (RFC 3.3, "What a routed worker sees")."""
+    if not item.discovery_ids:
+        return ()
+    acc.refresh_release()
+    released = acc.released_discovery_ids()
+    recorded: dict[str, Any] = {}
+    for discovery in acc.discovery_records():
+        recorded.setdefault(discovery.discovery_id, discovery)
+    outputs: list[tuple[str, str]] = []
+    for identifier in item.discovery_ids[:_MAX_ROUTED_DISCOVERIES]:
+        discovery = recorded.get(identifier)
+        if discovery is None or identifier not in released:
+            continue
+        text = routed_item_text(
+            discovery,
+            lambda raw: _bound_prerequisite_text(raw, known_secrets=known_secrets),
+        )
+        if text is not None:
+            outputs.append((f"discovery:{identifier}", text))
     return tuple(outputs)
 
 
@@ -567,7 +579,10 @@ class ExplorationEngine:
         grant_fence: GrantFence | None = None,
         lineage_ops: LineageOps | None = None,
         lineage_policy: DisclosurePolicy | None = None,
+        discovery_release: DiscoveryReleasePolicy | None = None,
     ) -> None:
+        # Iter43 slice C: the host's discovery release policy. None releases nothing.
+        self._discovery_release = discovery_release
         # Intent-lineage mode only (RFC v6, sections 5.5 and 5.6): the host's exclusion inputs,
         # the assembly layer's grant fence and the `lineage_ops` seam. A legacy run reads none.
         self._lineage_host = lineage_host
@@ -726,7 +741,37 @@ class ExplorationEngine:
         ]
         | None = None,
     ) -> EngineRunResult:
-        """Run bounded iterative planning and execution until completion, limit, or cancel."""
+        """Run bounded iterative planning and execution until completion, limit, or cancel.
+
+        Live snapshots reach `on_state` through one `SnapshotObserver` (Iter43 3.3): in build
+        order, and nothing after the seal. When the loop or the finalization raises, the last
+        installed snapshot is replaced by its failure projection before the exception leaves.
+        """
+        observer = SnapshotObserver(on_state)
+        try:
+            return self._run_observed(
+                spec, run_id=run_id, settlement_store=settlement_store,
+                publish_result=publish_result, cancel_token=cancel_token,
+                pause_control=pause_control, permission_window=permission_window,
+                on_event=on_event, observer=observer,
+            )
+        except BaseException:
+            observer.fail()
+            raise
+
+    def _run_observed(
+        self,
+        spec: ObjectiveSpec | str,
+        *,
+        run_id: str | None,
+        settlement_store: SettlementStore | None,
+        publish_result: Callable[[EngineRunResult], None] | None,
+        cancel_token: CancellationToken | None,
+        pause_control: PauseControl | None,
+        permission_window: PermissionWindow | None,
+        on_event: Callable[[EngineEvent], None] | None,
+        observer: SnapshotObserver,
+    ) -> EngineRunResult:
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         run_profile_ids = _planner_profile_ids(self._planner)
         # Capability ceiling at the run boundary, before any planning or settlement: a declared
@@ -741,7 +786,7 @@ class ExplorationEngine:
         if settlement_store is None:
             # Low-level callers without an output directory receive an immutable result snapshot.
             with TemporaryDirectory() as directory:
-                return ExplorationEngine.run(
+                return ExplorationEngine._run_observed(
                     self,
                     spec,
                     run_id=run_id,
@@ -749,7 +794,7 @@ class ExplorationEngine:
                     pause_control=pause_control,
                     on_event=on_event,
                     publish_result=publish_result,
-                    on_state=on_state,
+                    observer=observer,
                     permission_window=permission_window,
                     settlement_store=SettlementStore(Path(directory) / "settlement.sqlite3"),
                 )
@@ -825,7 +870,15 @@ class ExplorationEngine:
                     on_event(record)
                 return record
 
-        acc = _RunAccumulator(effective_run_id, objective_spec, self._assurance_policy)
+        acc = _RunAccumulator(
+            effective_run_id, objective_spec, self._assurance_policy,
+            discovery_release=self._discovery_release,
+        )
+        # A refresh that newly withholds or suspends: counts per reason code, no value, no ID.
+        acc.release.listener = lambda counts: emit(
+            EngineEventType.DISCOVERY_RELEASE_CHANGED, round_index=acc.round_index,
+            counts=dict(counts),
+        )
         state_lock = Lock()
         lineage_store: IntentContextStore | None = None
         if lineage_mode:
@@ -840,15 +893,25 @@ class ExplorationEngine:
         lineage_handoff: Any = None
         rejected_only_decisions = 0
 
-        def notify_state() -> None:
-            if on_state is not None:
-                with state_lock:
-                    # Observers get the public view: finalized findings only.
-                    snapshot_state = acc.build_public_state()
-                    vulns = tuple(acc.vulnerabilities)
-                    snaps = tuple(acc.snapshots)
-                    active = tuple(sorted(acc.active_intent_ids))
-                on_state(snapshot_state, vulns, snaps, active)
+        def notify_state(final: bool = False) -> None:
+            if observer.closed:
+                # After the seal nothing is built or installed (an abandoned worker thread).
+                acc.late_events_dropped += 1
+                return
+            if not observer.has_target:
+                if final:
+                    observer.close()
+                return
+            with state_lock:
+                # Numbered inside the hold that builds it, with the H2 refresh in the same
+                # hold: a higher number never carries an older release state.
+                number = observer.number()
+                # Observers get the public view: finalized findings only.
+                snapshot_state = acc.build_public_state()
+                vulns = tuple(acc.vulnerabilities)
+                snaps = tuple(acc.snapshots)
+                active = tuple(sorted(acc.active_intent_ids))
+            observer.install(number, (snapshot_state, vulns, snaps, active), final=final)
 
         emit(
             EngineEventType.ENGINE_RUN_STARTED,
@@ -1175,6 +1238,8 @@ class ExplorationEngine:
                         final_reason = EngineStopReason.PLANNER_ERROR
                         final_error = LINEAGE_UNAVAILABLE + fault_name(exc)
                         break
+                # H4: the planner's discoveries, frontier and input queue read this refresh.
+                acc.refresh_release()
                 current_state = acc.build_state()
                 sink = _PlannerEventAdapter(emit, round_index, acc.token_usage)
                 round_spec = replace(
@@ -1396,14 +1461,17 @@ class ExplorationEngine:
                     store=lineage_store, origins=lineage_origins,
                 )
                 decision_intent_ids = [receipt.public_id for receipt in admission.receipts]
+            # H7: the event's decision texts pass rule D (every record for an ABORT).
+            acc.refresh_release()
+            public_summary, public_stop_reason = acc.public_decision_texts(decision)
             emit(
                 EngineEventType.PLANNER_DECISION,
                 round_index=round_index,
                 action=decision.action,
                 proposed_outcome=decision.proposed_outcome,
-                summary=decision.summary,
+                summary=public_summary,
                 intent_ids=decision_intent_ids,
-                stop_reason=decision.stop_reason,
+                stop_reason=public_stop_reason,
                 planner_steps=decision.planner_steps,
                 planner_tool_calls=decision.planner_tool_calls,
             )
@@ -2592,6 +2660,10 @@ class ExplorationEngine:
             exclusion = self._sweep_exclusion(effective_run_id)
             if exclusion is not None:
                 supersession = acc.report_supersession(lineage_store, exclusion)
+        # The seal: one decision for the result state, its artifacts, its error, the finish
+        # event and the last snapshot. FAILED, a suspended refresh or a closed policy give the
+        # failure projection (Iter43 3.3).
+        final_error = acc.seal_release(final_status, final_error).error
         result = EngineRunResult(
             run_id=effective_run_id,
             objective=objective_spec,
@@ -2717,7 +2789,7 @@ class ExplorationEngine:
                 **result.planner_diagnostics(),
             )
         settled.set()
-        notify_state()
+        notify_state(final=True)
         return result
 
     def _sweep_exclusion(self, run_id: str) -> ExclusionState | None:
@@ -3760,8 +3832,26 @@ class ExplorationEngine:
                     # The worker's step loop parks here between steps while the run is paused.
                     worker_pause_scope(
                         worker_checkpoint(item) if worker_checkpoint is not None else None
-                    ),
+                    ) as checkpoint,
                 ):
+                    if item.discovery_ids:
+                        # H5 at delivery: a pending pause is waited out first (a paused run
+                        # binds no text), then the items are built from this refresh and
+                        # placed after the upstream prose, before the lineage blocks.
+                        if checkpoint is not None:
+                            checkpoint(0)
+                        routed = _routed_discovery_items(
+                            item, acc,
+                            known_secrets=(
+                                tuple(self._model_capture.keys)
+                                if self._model_capture is not None else ()
+                            ),
+                        )
+                        if routed:
+                            deps = len(item.depends_on)
+                            extra["prerequisite_outputs"] = (
+                                *prereqs[:deps], *routed, *prereqs[deps:],
+                            )
                     artifact = self._worker.execute_intent(
                         item,
                         run_id=run_id,

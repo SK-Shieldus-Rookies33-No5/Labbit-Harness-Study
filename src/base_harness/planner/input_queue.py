@@ -35,7 +35,7 @@ from typing import Any
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from base_harness.planner.frontier import normalize, safe_parameter_name, summary_context
-from base_harness.types import ExplorationState, ScopeSpec, ToolStatus
+from base_harness.types import ExplorationState, ScopeSpec, ToolStatus, released_discoveries
 
 SCOPE_SENTENCE = "inputs observed in this run; tested is per path template, not per parameter"
 DEFAULT_LIMIT = 20
@@ -410,7 +410,8 @@ def build_sqli_input_queue(
                 builder.query(context, activity.target, "request")
         for asset in summary.discovered_assets:
             builder.query(context, asset, "request")
-        for item in summary.discoveries:
+        # Released records only (Iter43 H4): an unreleased value never reaches the planner.
+        for item in released_discoveries(state, summary):
             if item.in_scope is not False:
                 builder.query(context, item.value, "discovery")
         for candidate in summary.discovered_input_candidates:

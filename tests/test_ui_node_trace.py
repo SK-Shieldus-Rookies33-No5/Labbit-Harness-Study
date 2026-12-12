@@ -22,6 +22,7 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -374,3 +375,93 @@ def test_http_routes_validate_queries_and_owners(run_root, tmp_path):
             assert status == 400
     finally:
         service.close()
+
+
+# --------------------------------------------------------------- Iter43: rule D in the trace
+#
+# Contract owner: `ui_node_trace.read_node_trace(..., public_state=)` with
+# `discovery_release.trace_decision_content`, and the one hunk of `get_node_trace` that reads
+# the run's public state (RFC revision 6, section 6.2, "Rule D in the planner trace"). What a
+# user would observe if it broke: the owner's trace shows a planner decision text that every
+# other surface withheld, or a clean run's trace loses its decision texts.
+
+_DECISION = {"action": "continue", "intents": [{"id": _INTENT}]}
+
+
+def _archive_state(monkeypatch, state: Any) -> None:
+    """The archive's published result as `get_state` reads it for a CLI run."""
+
+    def result(self, run, **_kwargs):
+        if isinstance(state, Exception):
+            raise state
+        return SimpleNamespace(state=state)
+
+    monkeypatch.setattr(RunDB, "result", result)
+
+
+def _planner_turn(service: UiJobService, monkeypatch, state: Any) -> dict[str, Any]:
+    _archive_state(monkeypatch, state)
+    (turn,) = service.get_node_trace("local", _RUN, scope="planner")["planner"]["turns"]
+    return turn
+
+
+def test_planner_turns_keep_their_bytes_while_the_public_state_withholds_nothing(
+    run_root, tmp_path, monkeypatch,
+):
+    _write_exchanges(run_root / _RUN)
+    service = _service(tmp_path, run_root)
+    try:
+        turn = _planner_turn(service, monkeypatch, {
+            "run_id": _RUN, "decisions": [{"round_index": 1, "summary": "헤더 점검 예약"}],
+        })
+    finally:
+        service.close()
+    assert turn["content"] == json.dumps(_DECISION)
+    assert turn["round_index"] == 1
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"run_id": _RUN, "decisions": [{"round_index": 1}], "discovery_withheld_count": 1},
+        None,
+        RuntimeError("archive unreadable"),
+        # The manager's failure receipt: a state without decisions cannot vouch for a text.
+        {"run_id": _RUN},
+    ],
+    ids=["withheld", "missing", "lookup_failed", "receipt"],
+)
+def test_planner_turns_are_a_closed_projection_otherwise(
+    run_root, tmp_path, monkeypatch, state,
+):
+    _write_exchanges(run_root / _RUN)
+    service = _service(tmp_path, run_root)
+    try:
+        turn = _planner_turn(service, monkeypatch, state)
+    finally:
+        service.close()
+    # Five keys at most; no intent and no ID; the round is still matched from the private row.
+    assert json.loads(turn["content"]) == {"action": "continue", "intent_count": 1}
+    assert _INTENT not in turn["content"]
+    assert (turn["phase"], turn["round_index"], turn["reasoning"]) == (
+        "planner_decision", 1, "plan why",
+    )
+
+
+def test_worker_turns_are_not_projected(run_root, tmp_path, monkeypatch):
+    _write_exchanges(run_root / _RUN)
+    _write_worker_log(run_root / _RUN)
+    service = _service(tmp_path, run_root)
+    _archive_state(monkeypatch, None)
+    try:
+        trace = service.get_node_trace("local", _RUN, intent_id=_INTENT)
+    finally:
+        service.close()
+    assert trace["workers"][0]["turns"][-1]["content"] == "헤더 2개 누락"
+
+
+def test_read_node_trace_requires_the_public_state_keyword(run_root):
+    from base_harness.ui_node_trace import read_node_trace
+
+    with pytest.raises(TypeError):
+        read_node_trace(run_root / _RUN, _RUN, [], scope="planner")  # type: ignore[call-arg]

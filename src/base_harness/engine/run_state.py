@@ -10,6 +10,15 @@ from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
+from base_harness.discovery_release import (
+    DiscoveryReleasePolicy,
+    ReleaseController,
+    SealedRelease,
+    public_artifacts,
+    release_public_state,
+    withhold_all_discoveries,
+    withhold_matching,
+)
 from base_harness.intent_context import (
     ExclusionState,
     IntentContextSnapshot,
@@ -32,6 +41,7 @@ from base_harness.types import (
     AssurancePolicy,
     BolaApiCandidate,
     DiscoveredAsset,
+    Discovery,
     E2EObservation,
     EvidenceSnapshot,
     ExplorationEdge,
@@ -44,7 +54,9 @@ from base_harness.types import (
     IntentTask,
     ObjectiveOutcome,
     ObjectiveSpec,
+    PlannerAction,
     PlannerDecision,
+    RunLifecycleStatus,
     StopReason,
     SupersessionLink,
     SynthesisStatus,
@@ -330,9 +342,12 @@ class _RunAccumulator:
     """Owns incremental ExplorationState, VulnerabilityRecord, and EvidenceSnapshot updates."""
 
     def __init__(
-        self, run_id: str, spec: ObjectiveSpec, assurance_policy: AssurancePolicy | None = None
+        self, run_id: str, spec: ObjectiveSpec, assurance_policy: AssurancePolicy | None = None,
+        discovery_release: DiscoveryReleasePolicy | None = None,
     ) -> None:
         self.run_id = run_id
+        # Iter43 slice C: the discovery release state. Without a policy it releases nothing.
+        self.release = ReleaseController(discovery_release)
         # Tier-aware run when set: every finding occurrence is finalized here before it is
         # recorded, and the public state carries only finalized findings. None is the legacy
         # engine, which publishes worker findings as they are and no tier data.
@@ -711,12 +726,60 @@ class _RunAccumulator:
                 )
         return frozenset(final)
 
+    def discovery_records(
+        self, extra: tuple[IntentExecutionSummary, ...] = ()
+    ) -> tuple[Discovery, ...]:
+        """Every recorded discovery, released or not (private)."""
+        return tuple(
+            record for summary in (*self.summaries, *extra) for record in summary.discoveries
+        )
+
+    def refresh_release(self) -> None:
+        """A release handoff (H2 to H7): decide every record not yet withheld."""
+        self.release.refresh(self.discovery_records())
+
+    def seal_release(self, final_status: RunLifecycleStatus, final_error: str) -> SealedRelease:
+        """The one sealed decision of the run's end (failure projection for FAILED)."""
+        return self.release.seal(
+            self.discovery_records(),
+            failed=final_status is RunLifecycleStatus.FAILED,
+            error=final_error,
+        )
+
+    def released_discovery_ids(self) -> frozenset[str]:
+        """IDs the current (or sealed) release state releases."""
+        sealed = self.release.sealed
+        release = self.release.state
+        if (sealed is not None and sealed.failure) or release.suspended:
+            return frozenset()
+        return frozenset(
+            r.discovery_id for r in self.discovery_records()
+            if r.discovery_id not in release.withheld_ids
+        )
+
+    def public_decision_texts(self, decision: PlannerDecision) -> tuple[str, str]:
+        """`summary` and `stop_reason` as a public event may carry them (rule D, H7).
+
+        An ABORT ends the run FAILED and the seal withholds every record moments later, so
+        its texts are checked against every record; any other decision against the records
+        that are not released now."""
+        records = self.discovery_records()
+        if decision.action is not PlannerAction.ABORT:
+            released = self.released_discovery_ids()
+            records = tuple(r for r in records if r.discovery_id not in released)
+        return (
+            withhold_matching(decision.summary, records),
+            withhold_matching(decision.stop_reason, records),
+        )
+
     def record_summary(
         self,
         intent: IntentTask,
         summary: IntentExecutionSummary,
         masked_transactions: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> bool:
+        # H1: the incoming records are decided before any reader can see them.
+        self.release.refresh(self.discovery_records((summary,)))
         self.steps_used += summary.steps
         self.tool_calls_used += summary.tool_calls
         self.intents_executed += 1
@@ -765,7 +828,9 @@ class _RunAccumulator:
                 ExplorationNode(
                     node_id=discovery_node,
                     kind="discovery",
-                    label=f"{discovery.kind} {discovery.value}"[:200],
+                    # Written once: the kind only. The public projection labels a released
+                    # node `kind value` (cut at 200 chars).
+                    label=discovery.kind,
                     metadata={"in_scope": discovery.in_scope},
                 )
             )
@@ -1164,7 +1229,19 @@ class _RunAccumulator:
         A tier-aware run publishes finalized findings only: `findings` and each summary's
         `findings` are the same occurrences as the vulnerability records. A summary finding
         that is not a finding of its worker's result is not published. A legacy run publishes
-        `build_state()` unchanged."""
+        `build_state()` unchanged. Discoveries pass the release projection (Iter43 H2)."""
+        if self.release.sealed is None:
+            self.refresh_release()
+        self.release.snapshot_built = True
+        return self._project_release(self._build_tier_public_state())
+
+    def _project_release(self, state: ExplorationState) -> ExplorationState:
+        sealed = self.release.sealed
+        if sealed is not None and sealed.failure:
+            return withhold_all_discoveries(state)
+        return release_public_state(state)
+
+    def _build_tier_public_state(self) -> ExplorationState:
         state = self.build_state()
         if self.assurance_policy is None:
             return state
@@ -1185,7 +1262,13 @@ class _RunAccumulator:
     def public_worker_artifacts(self) -> dict[str, WorkerExecutionArtifact]:
         """Worker artifacts as published with the result: finalized findings only.
 
-        The private artifacts (the settlement input) are left as they are."""
+        The private artifacts (the settlement input) are left as they are. Discoveries pass
+        the release state (Iter43 H3, or the seal)."""
+        if self.release.sealed is None:
+            self.refresh_release()
+        return public_artifacts(self._tier_public_artifacts(), self.released_discovery_ids())
+
+    def _tier_public_artifacts(self) -> dict[str, WorkerExecutionArtifact]:
         if self.assurance_policy is None:
             return dict(self.worker_artifacts)
         published: dict[str, WorkerExecutionArtifact] = {}
@@ -1227,6 +1310,7 @@ class _RunAccumulator:
             synthesis_status=self.synthesis_status,
             assessed_outcome=self.assessed_outcome,
             superseded_finding_indexes=self.superseded_finding_indexes(),
+            discovery_release=self.release.state,
         )
 
 
