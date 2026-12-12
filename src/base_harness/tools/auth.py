@@ -820,6 +820,23 @@ class AuthContextStore:
             context.identity_proof_id = ""
             context.identity_ready = False
 
+    def pending_identity_proof(self, context_id: str) -> tuple[str, bool] | None:
+        """`(proof_id, ready)` of the identity GET still reserved on this context, else None.
+
+        `inject` refuses another identity GET while one is reserved ("identity attempt is
+        pending", for 60 s); `ready` is True once that GET completed with a 200 and waits for
+        publication. Host-side only: `auth_context_handoff` `ensure` reads it before asking
+        the guard, so it never spends an approval on a GET `inject` would refuse, and can
+        publish the calling worker's own completed GET instead of sending another one."""
+        with self._lock:
+            context = self._get(context_id)
+            if (
+                not context.identity_proof_id or context.invalidated
+                or time.monotonic() - context.identity_reserved_at > 60
+            ):
+                return None
+            return context.identity_proof_id, context.identity_ready
+
     def finish_identity_attempt(
         self, context_id: str, proof_id: str, *, complete: bool
     ) -> None:

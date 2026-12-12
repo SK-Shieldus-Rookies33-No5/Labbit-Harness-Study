@@ -441,6 +441,65 @@ def test_t15_items_with_sqlite_error_is_mismatch_not_fail():
     assert f.verdict == "REVIEW" and f.reason_code == "PROFILE_CONTRACT_MISMATCH"
 
 
+@pytest.mark.parametrize("key", ["items", "groups", "relatedInquiries"])
+def test_t15b_stable_mismatch_routes_to_sqlmap_and_keeps_the_retrospective_prefix(key):
+    """Run 11023254: four sqli_proof workers stopped at PROFILE_CONTRACT_MISMATCH on
+    items/groups/relatedInquiries endpoints without calling sqlmap_sqli_scan."""
+    from base_harness.report import retrospective_findings as retro
+    from base_harness.tools.builtin import sqli
+
+    lab = Lab()
+    lab.normal = {key: [{"id": 1}]}
+    lab.mode = "sql_failed"
+    f = finding(run_flow(lab, mode="sql_failed")[3])
+    assert (f.verdict, f.reason_code) == ("REVIEW", "PROFILE_CONTRACT_MISMATCH")
+    # The retrospective diagnoser matches these exact prefixes (compatibility contract).
+    assert sqli.MISMATCH_STABLE == retro._MISMATCH_STABLE
+    assert sqli.MISMATCH_UNSTABLE == retro._MISMATCH_UNSTABLE
+    assert f.rationale.startswith(retro._MISMATCH_STABLE)
+    assert f.next_checks[0] == sqli.SQLMAP_ROUTE_CHECK
+    for word in ("sqlmap_sqli_scan", "baseline_call_id", "rows", "items", "groups",
+                 "relatedInquiries"):
+        assert word in f.next_checks[0]
+    assert len(f.next_checks) == 2  # the earlier profile/source check is kept
+
+
+def test_t15c_unstable_mismatch_routes_to_sqlmap_and_keeps_the_retrospective_prefix():
+    from base_harness.report import retrospective_findings as retro
+    from base_harness.tools.builtin import sqli
+
+    lab = Lab()
+    lab.normal = lambda n: {"items": [{"id": 1}]} if n == 0 else ROWS
+    f = finding(run_flow(lab)[3])
+    assert f.reason_code == "PROFILE_CONTRACT_MISMATCH"
+    assert f.rationale.startswith(retro._MISMATCH_UNSTABLE)
+    assert not f.rationale.startswith(retro._MISMATCH_STABLE)
+    assert f.next_checks == (
+        sqli.SQLMAP_ROUTE_CHECK, "기준 응답 형태가 일관된지 새 계획으로 다시 확인",
+    )
+
+
+def test_t15d_rows_baseline_gets_no_sqlmap_route():
+    """Allowed twin: a rows endpoint is decided by sqli_verify and is not rerouted."""
+    from base_harness.tools.builtin import sqli
+
+    f = finding(run_flow(Lab())[3])
+    assert f.reason_code != "PROFILE_CONTRACT_MISMATCH"
+    assert sqli.SQLMAP_ROUTE_CHECK not in f.next_checks
+
+
+def test_t15e_worker_guidance_routes_non_rows_json_to_sqlmap():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    skill = (root / "skills/sqli-prove/SKILL.md").read_text(encoding="utf-8")
+    verdict = (root / "prompts/tools/sqli/verdict.md").read_text(encoding="utf-8")
+    for text in (skill, verdict):
+        assert "relatedInquiries" in text and "`groups`" in text
+        assert "PROFILE_CONTRACT_MISMATCH" in text
+        assert "`baseline_call_id`" in text and "`sqlmap_sqli_scan`" in text
+
+
 def test_t16_empty_rows_is_incomplete():
     lab = Lab()
     lab.normal = {"rows": []}

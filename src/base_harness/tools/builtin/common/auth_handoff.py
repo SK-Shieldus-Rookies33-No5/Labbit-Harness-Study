@@ -68,6 +68,12 @@ LEASE_FRESH_MESSAGE = (
     "Account context lease is still fresh and needs no revalidation; call "
     "auth_context_handoff with action='acquire'"
 )
+# publish of the account's own context while its lease is fresh: nothing to publish (no
+# identity GET was reserved, so verify_account would only say "not the scoped check").
+PUBLISH_LEASE_FRESH_MESSAGE = (
+    "Account context is already published and its lease is still fresh; no publish is "
+    "needed: use this auth_context_id as is, or acquire it again later (not browser_login)"
+)
 # `ensure` (Iter42 slice 2): fixed text only, like every other refusal of this tool.
 ENSURE_UNAVAILABLE_MESSAGE = (
     "action='ensure' is unavailable in this run; use acquire, revalidate and publish"
@@ -80,6 +86,25 @@ ENSURE_BUSY_MESSAGE = (
     "Account context is busy with another identity check; retry auth_context_handoff with "
     "action='ensure' shortly (not browser_login)"
 )
+# The identity GET ensure would send is already reserved on the context by another call (a
+# GET still in flight, or another worker's completed GET awaiting its own publish). Nothing
+# was sent or spent. Fixed text.
+ENSURE_IDENTITY_PENDING_MESSAGE = (
+    f"{NO_CONTEXT_MESSAGE}: identity attempt is pending; another identity "
+    "GET of this account is awaiting publication, so nothing was sent and no approval was "
+    "spent. Retry auth_context_handoff with action='ensure' shortly or acquire (not "
+    "browser_login)"
+)
+# Appended to a guard refusal of ensure's identity GET for a missing or other-intent grant.
+# The block code prefix (`blocked by policy [permission:CODE]`) is kept intact. Fixed text:
+# never the other intent's grant, URL or reference.
+ENSURE_PERMISSION_HINT = (
+    " (ensure sends this account's identity GET as your own http_request GET, so it needs "
+    "an http_request GET approval of the identity endpoint mapped to your intent in "
+    "permission_intents; tell the planner to map this intent to that approval. Do not log "
+    "in again)"
+)
+_ENSURE_PERMISSION_CODES = ("PERMISSION_OTHER_INTENT", "PERMISSION_NOT_GRANTED")
 # The same text the executor returns when it blocks a direct http_request call.
 XSS_GET_SCOPE_BLOCK = "blocked by XSS exact GET scope"
 BOLA_READ_CLAIM_BLOCK = "blocked by BOLA read case grant"
@@ -155,6 +180,14 @@ _PUBLIC_PUBLISH_REASONS = frozenset({
     "unknown handoff action",
     "identity request was not answered",
 })
+
+
+def _ensure_refusal(refusal: str) -> str:
+    """A host GET refusal of ensure's identity GET, with the permission_intents remediation
+    when the guard found no grant of this worker's intent for it."""
+    if any(f"[permission:{code}]" in refusal for code in _ENSURE_PERMISSION_CODES):
+        return refusal + ENSURE_PERMISSION_HINT
+    return refusal
 
 
 def _no_context(state: str) -> str:
@@ -670,15 +703,33 @@ def ensure_account_context_outcome(
                 candidate, outcome = chosen
                 url = auth.identity_url(candidate)
                 identity_field = auth.identity_field(candidate, url)
-            transaction_id = identity_call_id or context.call_id
-            sent = sender.get(url, context, transaction_id=transaction_id,
-                              auth_context_id=candidate)
-            if sent.record is None:
-                return EnsureOutcome(_with_approval(
-                    ToolOutput(sent.refusal, is_error=True, policy_blocked=sent.policy_blocked),
-                    sent,
-                ))
-            proof_id = f"{context.run_id}:{transaction_id}"
+                pending = auth.pending_identity_proof(candidate)
+            own_prefix = f"{context.run_id}:"
+            if pending is not None:
+                # `inject` would refuse a second identity GET ("identity attempt is pending")
+                # only after the guard spent an approval on it (run 11023254), so decide here,
+                # before asking the guard. This worker's own completed GET (for example its
+                # http_request after `revalidate`) is published as `publish` would, through
+                # the same validator; any other pending GET is waited for. Nothing is sent.
+                pending_proof, ready = pending
+                if not (ready and pending_proof.startswith(own_prefix)):
+                    return EnsureOutcome(
+                        ToolOutput(ENSURE_IDENTITY_PENDING_MESSAGE, is_error=True)
+                    )
+                transaction_id = pending_proof.removeprefix(own_prefix)
+            else:
+                transaction_id = identity_call_id or context.call_id
+                sent = sender.get(url, context, transaction_id=transaction_id,
+                                  auth_context_id=candidate)
+                if sent.record is None:
+                    return EnsureOutcome(_with_approval(
+                        ToolOutput(
+                            _ensure_refusal(sent.refusal), is_error=True,
+                            policy_blocked=sent.policy_blocked,
+                        ),
+                        sent,
+                    ))
+            proof_id = f"{own_prefix}{transaction_id}"
             record = traffic.get(context.run_id, transaction_id)
             if record is None:
                 raise ValueError("identity transaction is not in this worker")
@@ -705,7 +756,7 @@ def ensure_account_context_outcome(
             with suppress(AuthContextError):
                 auth.finish_identity_attempt(candidate, proof_id, complete=False)
         identity = ""
-        if candidate and sent is not None and sent.record is not None:
+        if candidate and (sent is not None and sent.record is not None or answered):
             # The identity GET went out, yet no verified context: a 401 invalidated it (also
             # one whose body could not be read, item 5), or the answer did not prove this
             # account. A2 must then not claim an authenticated login.
@@ -874,14 +925,27 @@ def auth_context_handoff_tool(
                     record, auth=auth, origin=origin, context_id=context_id,
                     identity_field=args["identity_field"],
                 )
-                auth.verify_account(
-                    run_id,
-                    origin,
-                    account_id,
-                    context_id,
-                    principal_id=principal_id,
-                    proof_id=proof_id,
-                )
+                try:
+                    auth.verify_account(
+                        run_id,
+                        origin,
+                        account_id,
+                        context_id,
+                        principal_id=principal_id,
+                        proof_id=proof_id,
+                    )
+                except AuthContextError as exc:
+                    # Run 11023254: a worker re-published a context ensure had just
+                    # reported fresh. No identity GET is reserved while the lease is fresh,
+                    # so a valid answer only fails as "not the scoped check"; name the
+                    # actual state. Every other refusal (a replayed proof among them) stays.
+                    fresh, _state = auth.acquire_account_or_state(run_id, origin, account_id)
+                    if (
+                        exc.args == ("identity transaction was not the scoped check",)
+                        and fresh is not None and fresh == context_id
+                    ):
+                        return ToolOutput(PUBLISH_LEASE_FRESH_MESSAGE, is_error=True)
+                    raise
             else:
                 raise ValueError("unknown handoff action")
             display = auth.describe_handoff_context_id(run_id, origin, context_id)

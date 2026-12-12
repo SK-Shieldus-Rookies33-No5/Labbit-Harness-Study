@@ -7,6 +7,8 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 승인 범위 안에서 입력 하나를 검증한다. 데이터 노출 평가는 `sqli-exposure`가 맡는다. 도구 목록에 `sqlmap_sqli_scan`이 있으면 아래 1차 경로를 쓰고, 없을 때만 대체 경로를 쓴다. 한 입력에 두 경로를 섞지 않는다.
 
+**응답 계약으로 경로를 고르지 않는다**: `sqli_plan`/`sqli_verify`는 정상 기준 응답이 JSON `rows` 배열인 엔드포인트에만 적용된다. 기준 응답이 `items`, `groups`, `data`, `relatedInquiries`처럼 다른 키를 쓰거나 `sqli_verify`가 `PROFILE_CONTRACT_MISMATCH`를 돌려줬더라도, 도구 목록에 `sqlmap_sqli_scan`이 있으면 거기서 멈추거나 `report_review`로 마치지 않는다. 관찰한 정상 기준 거래를 `baseline_call_id`로 넘겨 같은 입력에 `sqlmap_sqli_scan`을 한 번 호출한다. 실행 시작 시 주어진 도구 목록에 `sqlmap_sqli_scan`이 있는지 직접 확인하고, 있으면 없다고 보고하지 않는다.
+
 ## 1차 경로: `sqlmap_sqli_scan`
 
 호스트가 승인된 요청 하나로 sqlmap을 실행하고 `PASS / FAIL / REVIEW` 판정 하나를 직접 기록한다. 입력 하나당 한 번 호출이 기본이며, `sqli_plan` 절차나 `report_finding`을 덧붙이지 않는다. `sqlmap_sqli_scan`이 도구 목록에 있는 동안에는 `blind_sqli_plan`/`blind_sqli_verify`나 수동 `http_request` 비교로 판정을 대신하지 않는다. 스캔이 `REVIEW`로 끝나도 마찬가지다.
@@ -78,7 +80,7 @@ description: Black-box-first verification of one SQL injection input. The host-r
 
 1. **기준선 확인**: 승인된 정상 요청의 응답 형태로 프로필을 고른다. JSON `rows` GET 쿼리는 `sqli_plan`, Boolean 응답 오라클이 관찰된 입력은 `blind_sqli_plan`이다. 이 워커의 기존 정상 캡처는 `sqli_review_captures`로 살핀다(요청 없음).
 2. **계획된 요청**: 계획이 반환한 요청만 순서대로 `http_request`(blind는 `http_send`도 가능)로 보낸다. 한 워커 실행에서 두 프로필을 섞지 않는다.
-3. **검증기 1회 호출**: `sqli_verify` 또는 `blind_sqli_verify`의 판정을 그대로 보고한다. 맞는 프로필이 없으면 깨끗한 기준선·비교 캡처와 관찰한 응답 형태를 남기고 재시도 없이 `REVIEW`로 마친다.
+3. **검증기 1회 호출**: `sqli_verify` 또는 `blind_sqli_verify`의 판정을 그대로 보고한다. 맞는 프로필이 없으면 깨끗한 기준선·비교 캡처와 관찰한 응답 형태를 남기고 재시도 없이 `REVIEW`로 마친다. 기준 응답에 `rows` 배열이 없는 JSON(`items`, `groups`, `data`, `relatedInquiries` 등)은 `sqli_plan`의 대상이 아니다. 이 대체 경로는 `sqlmap_sqli_scan`이 없을 때만 쓰며, 있으면 위 1차 경로로 그 기준 거래를 스캔한다.
 
 ## 소스가 제공된 경우
 

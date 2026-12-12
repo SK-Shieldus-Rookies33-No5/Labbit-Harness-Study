@@ -1,13 +1,18 @@
 """규칙을 순서대로 적용하고 검사 실패 시 실행을 거부한다."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from base_harness.config import Approval, PolicyConfig
-from base_harness.types import INTERACTIVE_HTTP_GUARD_TOOLS, PolicyDecision, ToolSpec
+from base_harness.types import (
+    INTERACTIVE_HTTP_GUARD_TOOLS,
+    PERMISSION_REQUEST_TOOLS,
+    PolicyDecision,
+    ToolSpec,
+)
 
 from .approvals import (
     ApprovalLedger,
@@ -65,7 +70,9 @@ class DefaultPolicyGuard:
         self._write_policy = config.write_policy
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
-        self._permission_intents: dict[str, str] = {}
+        # approval_ref -> the intents it is bound to (one, or every intent of a shared grant).
+        # An unbound ref (no planner mapping) is absent.
+        self._permission_intents: dict[str, frozenset[str]] = {}
         self._worker_intent_resolver: Callable[[str], str | None] | None = None
         self._permission_used: dict[str, int] = {}
         self._permission_lock = Lock()
@@ -91,9 +98,37 @@ class DefaultPolicyGuard:
         """The run's auth-context store this guard was built with (None: none injected)."""
         return self._auth_store
 
-    def grant_approval(self, approval: Approval, *, intent_id: str = "") -> None:
-        self._ledger.grant(approval)
-        self.grant_http_permission(approval, intent_id=intent_id)
+    def grant_approval(
+        self, approval: Approval, *, intent_id: str = "", intent_ids: Iterable[str] = (),
+    ) -> None:
+        """Grant a spendable ledger approval and its guard entry as one atomic publication.
+
+        The intent binding and guard entry are recorded before the ledger approval becomes
+        spendable, all under `_permission_lock` (lock order: guard, then ledger), and `check`
+        selects owners and spends the ledger in one acquisition of the same lock. So no check
+        can observe a bound grant as unbound and spend it with `allowed_refs=None` (P1, 9e6b693:
+        the ledger used to be published first, outside the lock)."""
+        owners = self._owners(intent_id, intent_ids)
+        with self._permission_lock:
+            self._publish_permission_locked(approval, owners)
+            self._ledger.grant(approval)
+
+    @staticmethod
+    def _owners(intent_id: str, intent_ids: Iterable[str]) -> frozenset[str]:
+        return frozenset(
+            item for item in (intent_id, *intent_ids) if isinstance(item, str) and item
+        )
+
+    def _publish_permission_locked(self, permission: Approval, owners: frozenset[str]) -> None:
+        """Bind first, then publish the guard entry (caller holds `_permission_lock`)."""
+        if owners:
+            self._permission_intents[permission.approval_ref] = owners
+        self._http_permissions = (*self._http_permissions, permission)
+
+    def _bound_to(self, approval_ref: str, intent_id: str | None) -> bool:
+        """Whether a bound grant belongs to this worker's intent (caller holds the lock)."""
+        owners = self._permission_intents.get(approval_ref)
+        return bool(intent_id) and owners is not None and intent_id in owners
 
     def has_available_approval(
         self, tool: str, method: str, url: str, *, worker_run_id: str = "",
@@ -112,13 +147,14 @@ class DefaultPolicyGuard:
                 )
                 allowed_refs = frozenset(
                     item.approval_ref for item in matching
-                    if intent_id and self._permission_intents.get(item.approval_ref) == intent_id
+                    if self._bound_to(item.approval_ref, intent_id)
                 )
             else:
                 allowed_refs = None
-        return self._ledger.has_available(
-            tool, method, url, allowed_refs=allowed_refs,
-        )
+            # Same acquisition as the selection, so a grant cannot land in between.
+            return self._ledger.has_available(
+                tool, method, url, allowed_refs=allowed_refs,
+            )
 
     def set_worker_intent_resolver(
         self, resolver: Callable[[str], str | None],
@@ -127,12 +163,18 @@ class DefaultPolicyGuard:
         self._worker_intent_resolver = resolver
 
     def grant_http_permission(
-        self, permission: Approval, *, intent_id: str = "",
+        self, permission: Approval, *, intent_id: str = "", intent_ids: Iterable[str] = (),
     ) -> None:
+        """Grant one interactive permission, bound to the intents the planner mapped it to.
+
+        `intent_id` binds one intent; `intent_ids` binds every intent of a shared grant (one
+        allowance spent by any of them, usable by no other intent). A grant with neither is
+        unbound. A shared grant used to be left unbound, so an older grant of the same URL
+        bound to another intent shadowed it and a mapped worker got PERMISSION_OTHER_INTENT
+        (run 11023254, round 13): binding the whole set fixes that without widening it."""
+        owners = self._owners(intent_id, intent_ids)
         with self._permission_lock:
-            self._http_permissions = (*self._http_permissions, permission)
-            if intent_id:
-                self._permission_intents[permission.approval_ref] = intent_id
+            self._publish_permission_locked(permission, owners)
 
     def revoke_permission(self, approval_ref: str) -> tuple[int, int]:
         """Withdraw a grant made during this run (RFC v6, section 5.5): (max_calls, used).
@@ -194,14 +236,24 @@ class DefaultPolicyGuard:
                 continue
             allowed_refs: frozenset[str] | None = None
             interactive_tool = spec.name in INTERACTIVE_HTTP_GUARD_TOOLS
-            if name == "approval" and (interactive_tool or spec.name == "http_proxy"):
-                try:
-                    method = str(arguments.get("method", "GET")).upper()
-                    url = arguments.get("url", "")
-                    bound = False
-                    matching: tuple[Approval, ...] = ()
-                    if isinstance(url, str):
-                        with self._permission_lock:
+            # Owner filtering covers every grantable tool, not only those that require an
+            # interactive grant: the login tools are ledger-only (configured approvals work
+            # without a grant) but a grant the planner mapped to intents binds them too, or
+            # the ledger gets allowed_refs=None and an outsider spends it (P1, 37d2410).
+            owner_scoped = spec.name in PERMISSION_REQUEST_TOOLS or spec.name == "http_proxy"
+            decision: PolicyDecision | None = None
+            if name == "approval" and (interactive_tool or owner_scoped):
+                method = str(arguments.get("method", "GET")).upper()
+                url = arguments.get("url", "")
+                bound = False
+                missing = False
+                matching: tuple[Approval, ...] = ()
+                # One acquisition covers owner selection and the ledger spend: a grant (bound
+                # before it is spendable, see `grant_approval`) lands wholly before or after,
+                # never between them, so an outsider never spends it as unbound (P1, 9e6b693).
+                with self._permission_lock:
+                    try:
+                        if isinstance(url, str):
                             matching = tuple(
                                 item for item in self._http_permissions
                                 if item.tool == spec.name
@@ -219,33 +271,42 @@ class DefaultPolicyGuard:
                                 )
                                 matching_permissions = tuple(
                                     item for item in matching
-                                    if intent_id and self._permission_intents.get(
-                                        item.approval_ref
-                                    ) == intent_id
+                                    if self._bound_to(item.approval_ref, intent_id)
+                                )
+                                allowed_refs = frozenset(
+                                    item.approval_ref for item in matching_permissions
                                 )
                             else:
                                 matching_permissions = matching
-                        if bound:
-                            allowed_refs = frozenset(
-                                item.approval_ref for item in matching_permissions
+                    except Exception as exc:
+                        return PolicyDecision.deny(
+                            "permission", f"{type(exc).__name__}: {exc}",
+                        )
+                    missing = (
+                        (self._require_http_permissions and interactive_tool) or bound
+                    ) and not matching_permissions
+                    if not missing:
+                        try:
+                            decision = self._ledger.check(
+                                spec, arguments, allowed_refs=allowed_refs,
                             )
-                except Exception as exc:
-                    return PolicyDecision.deny("permission", f"{type(exc).__name__}: {exc}")
-                if (
-                    (self._require_http_permissions and interactive_tool) or bound
-                ) and not matching_permissions:
+                        except Exception as exc:
+                            return PolicyDecision.deny(name, f"{type(exc).__name__}: {exc}")
+                if missing:
+                    # Outside the lock: `_missing_permission` takes it itself.
                     code, reason = self._missing_permission(
                         spec.name, method, url, matching, worker_run_id
                     )
                     return PolicyDecision.deny("permission", reason, code)
-            try:
-                decision = (
-                    self._ledger.check(spec, arguments, allowed_refs=allowed_refs)
-                    if name == "approval" and spec.mutating
-                    else rule(spec, arguments)
-                )
-            except Exception as exc:
-                return PolicyDecision.deny(name, f"{type(exc).__name__}: {exc}")
+            else:
+                try:
+                    decision = (
+                        self._ledger.check(spec, arguments, allowed_refs=allowed_refs)
+                        if name == "approval" and spec.mutating
+                        else rule(spec, arguments)
+                    )
+                except Exception as exc:
+                    return PolicyDecision.deny(name, f"{type(exc).__name__}: {exc}")
             if decision is None:
                 continue
             if not decision.allowed:
@@ -346,7 +407,10 @@ class DefaultPolicyGuard:
                 candidates = tuple(
                     item for item in self._http_permissions
                     if item.tool == tool and item.method == method
-                    and self._permission_intents.get(item.approval_ref, intent_id) == intent_id
+                    and (
+                        item.approval_ref not in self._permission_intents
+                        or self._bound_to(item.approval_ref, intent_id)
+                    )
                 )
             for item in candidates:
                 try:

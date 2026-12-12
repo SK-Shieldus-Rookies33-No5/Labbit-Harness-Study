@@ -1,11 +1,23 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-12 19:55 KST (UTC+09:00)
+수정 일시: 2026-12-13 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-13 (Iter45) `ensure` 권한 매핑 안내와 비-`rows` SQLi 엔드포인트의 `sqlmap_sqli_scan` 경로
+
+근거: 실행 `bank-full-checklist-basalt-qwen4-c1-coverage-11023254`와 Orca 작업 `task_ee23b9d49319`. (1) 13라운드 `test2_context_publish`의 `ensure`가 `/api/users/me` 승인이 두 의도에 공유 매핑됐는데도 `PERMISSION_OTHER_INTENT`로 막혔다(공유 승인이 묶이지 않은 채 남아 다른 의도에 묶인 이전 승인에 가려진 코드 결함, 이번에 함께 고쳤다). 5라운드 `login_test2_retry`는 4라운드 로그인이 실제로 성공했는데 `account context already exists` 다음에 `acquire`·직접 신원 GET·`publish`를 섞었다. (2) `sqli_proof` 워커 4개가 `items`·`groups`·`relatedInquiries` 응답에서 `PROFILE_CONTRACT_MISMATCH`로 멈추고 `sqlmap_sqli_scan`을 부르지 않았다. 스크립트 시험(`tests/test_auth_ensure.py`, `tests/test_sqli_scope.py`)으로만 확인했고 실제 제공자 모델이 새 문장을 따르는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/planner/login_guidance.md` | `ensure`와 `browser_login`의 게시는 그 워커 자신의 `http_request` 신원 GET을 쓰므로, 로그인하거나 `ensure`를 부르는 모든 의도를 그 승인의 `permission_intents`에 매핑하라는 항목, `PERMISSION_OTHER_INTENT` 보고 시 다시 로그인시키지 말고 매핑을 고치라는 문장, `account context already exists`는 앞선 로그인이 성공했다는 뜻이니 `ensure`를 배정하라는 문장 | 플래너가 신원 GET 승인을 한 의도에만 묶어 다음 의도의 `ensure`가 막혔다 |
+| `auth_context_handoff` `ensure` 거부 문구(코드) | 신원 GET이 `PERMISSION_OTHER_INTENT`·`PERMISSION_NOT_GRANTED`로 막히면 `blocked by policy [permission:CODE]: ...` 뒤에 `permission_intents` 매핑을 플래너에 요청하고 다시 로그인하지 말라는 고정 문장을 덧붙인다. 같은 계정의 신원 GET이 이미 예약돼 있으면 승인을 쓰기 전에 `identity attempt is pending` 고정 문장으로 거부하고, 이 워커가 직접 보낸 완료된 신원 GET이면 새 GET 없이 그 거래를 게시한다. 리스가 유효한 자기 문맥을 `publish`하면 "이미 게시됨, 그대로 쓰라"는 고정 문장을 준다 | 워커가 거부 사유만 보고 다음 행동을 고르게 한다 |
+| `browser_login` 거부 문구(코드, `ensure` 배선 시) | 계정 문맥이 이미 있으면 `account context already exists;` 접두사를 유지한 채 `ensure` 한 번을 안내한다 | `acquire`·직접 GET·`publish`를 섞던 재시도를 한 호출로 줄인다 |
+| `skills/sqli-prove/SKILL.md` 머리말·대체 경로 3단계, `prompts/tools/sqli/verdict.md` 1단계 | `sqli_verify`는 JSON `rows` 엔드포인트 전용이고, 다른 키 응답이거나 `PROFILE_CONTRACT_MISMATCH`를 받았어도 `sqlmap_sqli_scan`이 도구 목록에 있으면 관찰한 기준 거래를 `baseline_call_id`로 넘겨 한 번 스캔하라는 문장 | 계약 불일치에서 멈추고 1차 검증기를 쓰지 않았다 |
+| `sqli_verify` `PROFILE_CONTRACT_MISMATCH` `next_checks`(코드) | 두 불일치 판정 모두 첫 항목으로 같은 `sqlmap_sqli_scan` 경로를 준다. 판정 근거의 `MISMATCH_STABLE`·`MISMATCH_UNSTABLE` 접두사는 그대로다 | 회고 진단기의 접두사 대조 계약을 지킨다 |
 
 ## 2026-12-12 (Objective & Preset Audit) Spark+Basalt 혼합 프리셋 `objective` 개정 및 Coverage Unlock 활성화
 

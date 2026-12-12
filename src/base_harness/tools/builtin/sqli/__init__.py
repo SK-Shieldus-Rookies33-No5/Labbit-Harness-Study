@@ -670,6 +670,17 @@ MISMATCH_UNSTABLE = (
 )
 
 
+# 실행 11023254: items·groups·relatedInquiries 응답 엔드포인트 4곳에서 워커가 이 REVIEW에서
+# 멈추고 sqlmap_sqli_scan을 부르지 않았다. 두 불일치 판정 모두 첫 next_check로 이 경로를 준다.
+# 판정 근거(rationale)의 MISMATCH_STABLE·MISMATCH_UNSTABLE 접두사는 바꾸지 않는다.
+SQLMAP_ROUTE_CHECK = (
+    "sqli_verify는 정상 기준 응답이 JSON rows 배열인 엔드포인트에만 적용된다. 기준 응답이 "
+    "다른 키(items, groups, data, relatedInquiries 등)를 쓰고 도구 목록에 sqlmap_sqli_scan이 "
+    "있으면 이 계획을 다시 돌리지 말고, 관찰한 정상 기준 거래를 baseline_call_id로 넘겨 같은 "
+    "입력에 sqlmap_sqli_scan을 한 번 호출"
+)
+
+
 def _contract_mismatch(records: list[dict], docs: list[dict], result) -> Finding:
     """정상 기준 응답이 rows 계약과 다를 때. 안정적 불일치와 일관되지 않은 첫 기준을 구분한다."""
     keys, omitted = summary_keys(docs[0])
@@ -689,6 +700,7 @@ def _contract_mismatch(records: list[dict], docs: list[dict], result) -> Finding
             "PROFILE_CONTRACT_MISMATCH",
             f"{MISMATCH_STABLE}({observed}). 같은 프로필을 표본만 바꿔 다시 실행하지 않는다.",
             next_checks=(
+                SQLMAP_ROUTE_CHECK,
                 "응답 계약이 맞는 프로필의 자체 계획·원본 거래, 또는 출처가 검증되는 서버 측 "
                 "실행 근거로 확인",
             ),
@@ -702,5 +714,5 @@ def _contract_mismatch(records: list[dict], docs: list[dict], result) -> Finding
         "PROFILE_CONTRACT_MISMATCH",
         f"{MISMATCH_UNSTABLE}(6건 중 rows 배열 없는 HTTP 200 응답 {mismatched}건; {observed}): "
         "안정적인 계약 불일치로 확정하지 않음",
-        next_checks=("기준 응답 형태가 일관된지 새 계획으로 다시 확인",),
+        next_checks=(SQLMAP_ROUTE_CHECK, "기준 응답 형태가 일관된지 새 계획으로 다시 확인"),
     )

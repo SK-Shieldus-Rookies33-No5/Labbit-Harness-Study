@@ -2665,12 +2665,14 @@ class Harness:
                         permission_intents.get(approval_index, ())
                         if permission_intents is not None else ()
                     )
-                    bound_intent = mapped_intents[0] if len(mapped_intents) == 1 else ""
+                    # Bound to every mapped intent: a shared grant is one allowance usable
+                    # only by the intents the planner listed for it.
+                    bound_intents = tuple(mapped_intents)
                     if approval.tool in MUTATING_PERMISSION_TOOLS:
-                        guard.grant_approval(approval, intent_id=bound_intent)
+                        guard.grant_approval(approval, intent_ids=bound_intents)
                     else:
                         guard.grant_http_permission(
-                            approval, intent_id=bound_intent,
+                            approval, intent_ids=bound_intents,
                         )
                     if grant_index is not None:
                         grant_index.record(
@@ -2705,7 +2707,7 @@ class Harness:
                                 2 if approval.tool == "bola_send_normal_post_preview"
                                 else approval.max_calls
                             ),
-                        ), intent_id=bound_intent)
+                        ), intent_ids=bound_intents)
                         if grant_index is not None:
                             grant_index.record(
                                 grant_commit, requests, approval_index, proxy_guard,
