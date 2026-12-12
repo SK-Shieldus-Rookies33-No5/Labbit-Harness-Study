@@ -1408,6 +1408,10 @@ class AgentLoop:
                 result = self._executor.execute(call, context)
         except Exception as exc:
             result = ToolResult(call.id, call.name, ToolStatus.ERROR, str(exc))
+        if result.ok and call.name == "record_discovery":
+            # Only a host-generated acknowledgement. The summary rebuilds its evidence
+            # from TOOL_RESULT, so both consumers need the same non-observation marker.
+            result = replace(result, synthetic=True)
         capture_result = getattr(self._sink, "capture_tool_result", None)
         if callable(capture_result):
             capture_result(result, context, call)
@@ -1428,6 +1432,11 @@ class AgentLoop:
                 if result.verifier_artifact_sha256 else {}
             ),
         )
+        if result.truncated:
+            self._sink.emit(
+                EventType.GUARD, kind="tool_output_cut", step=state.steps,
+                call_id=call.id, name=call.name,
+            )
         # 판정 기록 호출 자체는 증거가 아니다. 판정이 다른 판정을 근거로 삼지 못하게 한다.
         if result.ok and not result.findings and not result.synthetic:
             state.evidence_ids.add(call.id)

@@ -647,6 +647,36 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
 - `EventType`, `ToolStatus`, `StopReason`, `EngineStopReason`, `Verdict`의 값은 로그와 보고서에 그대로 쓰인다.
   기존 값의 문자열은 바꾸지 않는다.
 
+### Iter43 공개 출력과 발견 기록
+
+[RFC 6판](docs/engineering/iter43-rfc.md)의 첫 단계에서 다음 계약을 추가한다.
+
+- `ToolSpec.public_bound`와 `ToolOutput.public_bound`는 호스트 전용이며 직렬화하지 않는다.
+  실행기는 실제 결과의 개별 설정을 우선하고, 없으면 성공한 호출에만 도구 설정을 적용한다.
+  마스킹한 공개 사본을 변환한 뒤 재마스킹 안정성, 형식, UTF-8 바이트 수를 확인한다.
+  실패하면 검증해 둔 512바이트 이하의 고정 문구를 쓴다. 설정 한도가 512 미만이면
+  이 문구도 기존 문자 단위 절단 대상이다.
+- 루프는 결과가 잘리면 `GUARD`에 `kind=tool_output_cut`, `step`, `call_id`, `name`을 한 번 남긴다.
+  `record_discovery`의 성공 응답은 기록 확인이므로 `TOOL_RESULT`에서 `synthetic=true`로 표시해
+  다음 호출과 워커 요약의 증거에서 제외한다. 이 도구와 `run_api_inventory`의 스키마 오류는
+  입력값을 인용하지 않는다.
+- `ExplorationState.discovery_release`는 비공개다. 보류한 ID와 중지 여부로 조회를 제한하며
+  기본 상태에서는 이 필드와 0인 `discovery_withheld_count`를 생략한다.
+  `TransactionStore.run_secret_coverage`는 색인 누락, 영구 저장소 조회 오류, 건수 불일치를
+  각각 `index_gap`, `count_failed`, `count_mismatch`로 구분한다. 검증 성공 시 사유는 빈 문자열이다.
+  빈 실행에서는 검증 성공과 색인 존재 여부를 따로 확인한다.
+
+후속 단계에 예약한 계약은 다음과 같다. 이 단계에서는 소비자의 출력을 전환하지 않는다.
+
+- [A 단계](docs/engineering/iter43-rfc.md#22-run_api_inventory-output-version-2)의 두 목록은
+  버전 2를 쓰며 한도 초과 시 각각 §2.2와 §2.3의 고정 JSON을 반환한다.
+  `http_extract`의 고정 문구 두 개는 [§5](docs/engineering/iter43-rfc.md#5-bounds)에 명시한다.
+- C 단계에서 엔진은 `discovery_release_changed`에 `sanitizer_alters`, `secret_match`,
+  `context_reference`, `identifier_excluded`, `coverage_unverified`별 건수만 남긴다.
+  공개 상태에는 양수인 `discovery_withheld_count`만 추가한다. 잘못된 종류는 `<invalid>`로,
+  공개할 수 없는 결정문과 `planner_decision`의 해당 문구, 결과의 `error`는 `[withheld]`로 표시한다.
+  제한된 플래너 추적 화면도 같은 문구와 `intent_count`를 쓰며 스키마 이름은 `node-trace-1`이다.
+
 ### 정산 게시·오프라인 평가의 제안 계약
 
 아래 표는 정산 통합 제안을 추적한다. 별도로 등록한 평가 초기화의 저장 계약은 구현했다. [정산 통합 제안](docs/reviews/settlement-refactoring.md)

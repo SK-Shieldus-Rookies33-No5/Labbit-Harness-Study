@@ -287,6 +287,28 @@ class TransactionStore:
             index = self._run_secret_indices.get(run_id)
             return (index.complete, index.capture_count) if index is not None else (True, 0)
 
+    def run_secret_coverage(self, run_id: str) -> SecretCoverage:
+        """Reconcile a run's index with durable captures under the same store lock."""
+        with self._lock:
+            binding = self._worker_bindings.get(run_id)
+            if binding is not None:
+                run_id = binding[0]
+            index = self._run_secret_indices.get(run_id)
+            if index is not None and not index.complete:
+                return SecretCoverage(False, True, "index_gap")
+            sink = self._durable_sink
+            if sink is not None:
+                try:
+                    total = sink.count(run_id=run_id)
+                    references = sink.count(run_id=run_id, source=REFERENCE_SOURCE)
+                    captures = total - references
+                except Exception:
+                    return SecretCoverage(False, index is not None, "count_failed")
+                if captures != (index.capture_count if index is not None else 0):
+                    return SecretCoverage(False, index is not None, "count_mismatch")
+            # An empty run can be complete without a live index. Proofs need both flags.
+            return SecretCoverage(True, index is not None, "")
+
     def candidate_contains_run_secret(self, worker_run_id: str, decoded_path: str) -> bool | None:
         """Check a bounded public path without releasing prior-worker secret values or digests."""
         if len(decoded_path) > 512:
@@ -999,6 +1021,15 @@ class TransactionStore:
         return ""
 
 
+@dataclass(frozen=True, slots=True)
+class SecretCoverage:
+    """Run-wide coverage only. A worker's local capture completeness is separate."""
+
+    verified: bool
+    index_present: bool
+    reason: Literal["", "index_gap", "count_failed", "count_mismatch"]
+
+
 __all__ = [
     "MASK",
     "PointerError",
@@ -1007,6 +1038,7 @@ __all__ = [
     "Record",
     "ScopeCheck",
     "SCHEMA_VERSION",
+    "SecretCoverage",
     "TIMING_DEFINITION",
     "TransactionStore",
     "mask_record",

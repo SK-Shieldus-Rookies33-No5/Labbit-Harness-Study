@@ -217,6 +217,23 @@ class ToolStatus(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class PublicBound:
+    """Host-only policy for the final masked text of a tool result."""
+
+    max_bytes: int
+    overflow: str
+    project: Callable[[str], str] | None = None
+    validate: Callable[[str], bool] | None = None
+
+    def __post_init__(self) -> None:
+        # Check at construction for both registered specs and per-result policies.
+        if len(self.overflow.encode("utf-8")) > 512:
+            raise ValueError("public overflow exceeds 512 bytes")
+        if self.validate is not None and not self.validate(self.overflow):
+            raise ValueError("public overflow failed validation")
+
+
+@dataclass(frozen=True, slots=True)
 class ToolOutput:
     """핸들러가 문자열 대신 반환할 수 있는 구조화 결과."""
 
@@ -240,6 +257,9 @@ class ToolOutput:
     # verifier names no subject (the row's target may stand in). A `VerifierSubjectRejection`:
     # the verifier refused its subject (a credential, unreadable records), so nothing may.
     verifier_subject: Mapping[str, Any] | VerifierSubjectRejection | None = None
+    public_bound: PublicBound | None = dc_field(
+        default=None, repr=False, compare=False, metadata={"serialize": False}
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,6 +321,9 @@ class ToolSpec:
     # guard, so the guard and the handler both see the resolved arguments. It only reads; an
     # exception ends the call as invalid arguments with nothing checked, spent or sent.
     resolve_arguments: Callable[[dict[str, Any], ToolContext], dict[str, Any]] | None = None
+    public_bound: PublicBound | None = dc_field(
+        default=None, repr=False, compare=False, metadata={"serialize": False}
+    )
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""
@@ -1941,6 +1964,15 @@ def fit_intents_to_budget(
 
 
 @dataclass(frozen=True, slots=True)
+class DiscoveryReleaseState:
+    """Private run snapshot. Suspension is temporary, individual withdrawals persist."""
+
+    withheld_ids: frozenset[str] = frozenset()
+    suspended: bool = False
+    withdrawals: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class ExplorationState:
     """반복 탐색 누적 상태: 그래프·자산·활동·결정·워커 요약."""
 
@@ -1975,13 +2007,29 @@ class ExplorationState:
     superseded_finding_indexes: tuple[int, ...] = dc_field(
         default=(), metadata={"omit_default": True}
     )
+    discovery_release: DiscoveryReleaseState | None = dc_field(
+        default=None, repr=False, metadata={"omit_default": True}
+    )
+    discovery_withheld_count: int = dc_field(default=0, metadata={"omit_default": True})
+
+
+def released_discoveries(
+    state: ExplorationState, summary: IntentExecutionSummary
+) -> tuple[Discovery, ...]:
+    """Return only records allowed by this snapshot, preserving worker order."""
+    release = state.discovery_release
+    if release is None:
+        return summary.discoveries
+    if release.suspended:
+        return ()
+    return tuple(d for d in summary.discoveries if d.discovery_id not in release.withheld_ids)
 
 
 def discovery_records(state: ExplorationState) -> tuple[Discovery, ...]:
-    """Every recorded discovery of the run, first record of each ID, in recording order."""
+    """First released record of each ID, in recording order."""
     seen: dict[str, Discovery] = {}
     for summary in state.summaries:
-        for item in summary.discoveries:
+        for item in released_discoveries(state, summary):
             seen.setdefault(item.discovery_id, item)
     return tuple(seen.values())
 
@@ -2217,6 +2265,7 @@ class EngineEventType(StrEnum):
     # ENH-02: the planner's COMPLETE was held back for retry-only rounds, and why they ended.
     FINAL_REVIEW_SWEEP_STARTED = "final_review_sweep_started"
     FINAL_REVIEW_SWEEP_FINISHED = "final_review_sweep_finished"
+    DISCOVERY_RELEASE_CHANGED = "discovery_release_changed"
 
 
 @dataclass(frozen=True, slots=True)
