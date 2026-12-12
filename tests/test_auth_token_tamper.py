@@ -67,6 +67,7 @@ from base_harness.tools.builtin.auth.token_tamper import (
     Grading,
     Observation,
     grade,
+    observe,
 )
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import TrafficStore
@@ -403,8 +404,10 @@ def test_peer_swap_off_the_identity_url_sends_no_peer_control(tmp_path):
     (Grading(Observation(200, True, "a"), Observation(401), Observation(401, True, "b")),
      (Verdict.PASS, "TAMPERED_CREDENTIAL_REJECTED")),
     (Grading(Observation(200, True, "a"), Observation(302, location_same_origin=True),
-             Observation(302, location_same_origin=True)),
+             Observation(302, True, location_same_origin=True)),
      (Verdict.PASS, "TAMPERED_CREDENTIAL_REJECTED")),
+    (Grading(Observation(200, True, "a"), Observation(401), Observation(401, False)),
+     (Verdict.REVIEW, "TAMPER_OUTCOME_UNCLASSIFIED")),
     # A redirect elsewhere is no recognizable rejection.
     (Grading(Observation(200, True, "a"), Observation(302), Observation(302)),
      (Verdict.REVIEW, "CONTROLS_NOT_DISCRIMINATING")),
@@ -558,6 +561,25 @@ def test_every_variant_mode_builds_its_carrier_alone():
     assert set(corrupted) == {*expected_kept, "Cookie"}
     sid = corrupted["Cookie"].removeprefix("sid=")
     assert sid == "t3ss-test1-c0ffee42" and sid in secrets and corrupted["Cookie"] in secrets
+
+
+@pytest.mark.parametrize("root_value", ["Other", "Bpath"])
+def test_path_scoped_cookie_values_are_isolated(root_value):
+    auth, ctx = _bound_store()
+    response = httpx.Response(200, request=httpx.Request("GET", ITEMS), headers=[
+        ("Set-Cookie", f"sid={root_value}; Path=/"),
+        ("Set-Cookie", "sid=Apath; Path=/api"),
+    ])
+    auth.update_cookies(ctx, ITEMS, response)
+    variant = CredentialVariant("cookie", "tampered", "cookie_value_corrupt")
+    if root_value == "Bpath":
+        # The longer path's changed value collides with the root cookie's original value.
+        assert auth.credential_variant_facts(ctx, ITEMS, variant).reason == TAMPER_NOT_ISOLATED
+        with pytest.raises(AuthContextError):
+            _variant(auth, variant)
+    else:
+        headers, _ = _variant(auth, variant)
+        assert headers["Cookie"] == "sid=Bpath; sid=Pther"
 
 
 def test_cookie_corruption_changes_the_first_character_of_each_segment():
@@ -766,11 +788,19 @@ def test_the_thirteenth_tampered_request_of_an_account_is_refused(tmp_path):
         Verdict.PASS)
 
 
-def test_a_disturbed_session_closes_the_account(tmp_path):
-    kit = TamperKit(tmp_path, Server(revoke_on_tamper=True))
+@pytest.mark.parametrize("accepted", [False, True])
+def test_a_disturbed_session_closes_the_account(tmp_path, accepted):
+    kit = TamperKit(tmp_path, Server(jwt_mode="ignore_sig" if accepted else "strict",
+                                    revoke_on_tamper=True))
     kit.login("test1")
     kit.baseline("test1", ITEMS)
+    if accepted:
+        def revoke_at_session_check(request):
+            if request.url.path == "/api/users/me":
+                kit.server.revoked.add("test1")
+        kit.server.on_request = revoke_at_session_check
     result = kit.tamper("jwt_sig_corrupt")
+    assert json.loads(result.content)["body_equal_owner"] is accepted
     assert outcome(result) == (Verdict.REVIEW, "SESSION_DISTURBED")
     assert json.loads(result.content)["session_check"] == "disturbed"
     before = len(kit.server.requests)
@@ -779,6 +809,37 @@ def test_a_disturbed_session_closes_the_account(tmp_path):
 
 
 # --------------------------------------------------------------------------- redaction
+
+
+def test_missing_claim_never_publishes_session_cookie(tmp_path):
+    kit = TamperKit(tmp_path)
+    kit.login("test1", cookie=True)
+    kit.baseline("test1")
+    before = len(kit.server.requests)
+    cookie = session_value("test1")
+    result = kit.tamper("jwt_claim_swap", claim={"name": cookie, "value_from": "literal:test"})
+    assert outcome(result) == (Verdict.REVIEW, VARIANT_CLAIM_NOT_PRESENT)
+    assert len(kit.server.requests) == before
+    assert cookie not in repr(result)
+    assert cookie not in next(kit.artifacts.rglob("manifest.json")).read_text()
+
+
+def test_distinct_binary_bodies_with_identical_replacement_text():
+    def capture(raw, *, keep_bytes):
+        body = {"state": "captured", "text": raw.decode("utf-8", errors="replace")}
+        if keep_bytes:
+            body["raw_bytes"] = raw
+        return observe({"execution": {}, "response": {"status": 200, "body": body}}, ITEMS)
+
+    first, second = b"\x80", b"\x81"
+    for keep_bytes in (True, False):
+        owner, comparison = (capture(raw, keep_bytes=keep_bytes) for raw in (first, second))
+        if keep_bytes:
+            assert [owner.body_sha256, comparison.body_sha256] == [
+                hashlib.sha256(raw).hexdigest() for raw in (first, second)]
+        else:
+            assert not owner.body_sha256 and not comparison.body_sha256
+        assert grade(Grading(owner, Observation(401), comparison))[0] is Verdict.REVIEW
 
 
 def _canaries(account: str, forged: list[str]) -> list[str]:

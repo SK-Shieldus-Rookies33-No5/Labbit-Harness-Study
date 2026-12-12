@@ -19,9 +19,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from email.message import Message
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -273,15 +275,15 @@ def grade(grading: Grading) -> tuple[Verdict, str]:
     if failed:
         return Verdict.REVIEW, failed
     owner, unauth, tampered = grading.owner, grading.unauth, grading.tampered
-    if tampered is None or tampered.status is None:
+    if tampered is None or tampered.status is None or not tampered.complete:
         return Verdict.REVIEW, TAMPER_OUTCOME_UNCLASSIFIED
     if grading.peer_swap and grading.identity_url and tampered.ok:
         if not _peer_witness(grading):
             return Verdict.REVIEW, IDENTITY_NOT_HOST_VERIFIED
         if tampered.identity == grading.peer_ref:
             return Verdict.FAIL, CLAIM_TAMPER_IDENTITY_CHANGED
-    if tampered.status == owner.status and tampered.complete:
-        if tampered.body_sha256 == owner.body_sha256:
+    if tampered.status == owner.status:
+        if tampered.body_sha256 and tampered.body_sha256 == owner.body_sha256:
             return Verdict.FAIL, TAMPERED_CREDENTIAL_ACCEPTED
         if grading.identity_url:
             if not _owner_witness(grading):
@@ -318,6 +320,34 @@ def _identity(text: str, field_name: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _body_digest(response: Mapping[str, Any], body: Mapping[str, Any]) -> str:
+    raw = body.get("raw_bytes")
+    if isinstance(raw, bytes):
+        return hashlib.sha256(raw).hexdigest()
+    digest = body.get("sha256")
+    if isinstance(digest, str) and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        return digest.lower()
+    # Older captures carry only decoded text. Re-encoding is byte-exact only
+    # for a lossless UTF-8 capture.
+    text = body.get("text")
+    if not isinstance(text, str) or "\ufffd" in text:
+        return ""
+    content_types = [
+        str(item.get("value", "")) for item in response.get("headers") or ()
+        if isinstance(item, Mapping) and str(item.get("name", "")).lower() == "content-type"
+    ]
+    if len(content_types) > 1:
+        return ""
+    content_type = Message()
+    content_type["Content-Type"] = next(iter(content_types), "")
+    if content_type.get_content_charset() not in (None, "utf-8", "utf8"):
+        return ""
+    encoded = text.encode("utf-8")
+    if body.get("bytes", len(encoded)) != len(encoded):
+        return ""
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def observe(record: Mapping[str, Any] | None, url: str, identity_field: str = "") -> Observation:
     """The host's reading of one stored replay (raw record, never shown)."""
     if not isinstance(record, Mapping):
@@ -334,9 +364,10 @@ def observe(record: Mapping[str, Any] | None, url: str, identity_field: str = ""
     text = body.get("text") if isinstance(body, Mapping) else None
     complete = (
         isinstance(body, Mapping) and body.get("state") == "captured"
-        and not body.get("truncated") and isinstance(text, str)
+        and not body.get("truncated")
     )
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest() if isinstance(text, str) else ""
+    digest = _body_digest(response, body) if complete else ""
+    complete = complete and bool(digest)
     location = _header(response, "location")
     try:
         same_origin = bool(location) and (
@@ -344,7 +375,10 @@ def observe(record: Mapping[str, Any] | None, url: str, identity_field: str = ""
         )
     except (AuthContextError, ValueError):
         same_origin = False
-    identity = _identity(text, identity_field) if complete and identity_field and text else ""
+    identity = (
+        _identity(text, identity_field)
+        if complete and identity_field and isinstance(text, str) and "\ufffd" not in text else ""
+    )
     return Observation(status, complete, digest, identity, same_origin)
 
 
@@ -553,8 +587,7 @@ def auth_token_tamper_verify_tool(
         if session == "disturbed":
             with ledger.lock:
                 ledger.closed.add(key)
-            if verdict is not Verdict.FAIL:
-                verdict, reason = Verdict.REVIEW, SESSION_DISTURBED
+            verdict, reason = Verdict.REVIEW, SESSION_DISTURBED
         return conclude(call, verdict, reason, grading, alg, session=session)
 
     def session_check(call: _Call, context_id: str) -> str:
@@ -590,7 +623,6 @@ def auth_token_tamper_verify_tool(
             public["request"]["url"] if isinstance(public, Mapping) else call.url
         )
         target = mask_known_secrets(_route(public_url), masked_secrets)
-        claim_name = mask_known_secrets(call.claim_name, masked_secrets)
         tampered = grading.tampered
         summary: dict[str, Any] = {
             "check": check,
@@ -621,8 +653,8 @@ def auth_token_tamper_verify_tool(
         }
         if call.carrier == "bearer":
             summary["jwt_alg"] = {"before": alg[0], "after": alg[1]}
-        if call.mutation == "jwt_claim_swap":
-            summary["claim_name"] = claim_name
+        if call.sent and call.mutation == "jwt_claim_swap" and call.claim_name in {"sub", "role"}:
+            summary["claim_name"] = mask_known_secrets(call.claim_name, masked_secrets)
         roles = dict((transaction_id, role) for role, transaction_id in call.sent)
         manifest = {
             "schema_version": MANIFEST_SCHEMA,

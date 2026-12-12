@@ -17,7 +17,7 @@ from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from secrets import token_bytes
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -2024,15 +2024,15 @@ class AuthContextStore:
             return _VariantBuild(prepared, (), CredentialVariantFacts(""))
         jar = httpx.Cookies()
         secrets: list[str] = []
-        effective = False
         for cookie in self._session_cookies(context):
             sent = copy(cookie)
             if variant.mode == "tampered":
                 value, changed = _corrupt_cookie_value(cookie.value)
-                if changed:
-                    effective = True
-                    sent.value = value
-                    secrets.append(value)
+                if not changed:
+                    return _VariantBuild({}, (), CredentialVariantFacts(
+                        VARIANT_MUTATION_NOT_EFFECTIVE))
+                sent.value = value
+                secrets.append(value)
             jar.jar.set_cookie(sent)
         request = httpx.Request("GET", url)
         jar.set_cookie_header(request)
@@ -2040,9 +2040,6 @@ class AuthContextStore:
         if not cookie_header:
             return _VariantBuild({}, (), CredentialVariantFacts(VARIANT_CARRIER_NOT_PRESENT))
         if variant.mode == "tampered":
-            if not effective:
-                return _VariantBuild({}, (), CredentialVariantFacts(
-                    VARIANT_MUTATION_NOT_EFFECTIVE))
             secrets.append(cookie_header)
         return _VariantBuild(
             {**prepared, "Cookie": cookie_header}, tuple(dict.fromkeys(secrets)),
@@ -2074,14 +2071,18 @@ class AuthContextStore:
                 if value in forbidden or token in forbidden:
                     return False
             elif lowered == "cookie":
-                parsed = SimpleCookie()
-                try:
-                    parsed.load(value)
-                except Exception:
-                    return False
-                if any(morsel.value in forbidden or morsel.coded_value in forbidden
-                       for morsel in parsed.values()):
-                    return False
+                # Parse one pair at a time: duplicate cookie names are valid on the wire.
+                for pair in value.split(";"):
+                    key, separator, coded = pair.strip().partition("=")
+                    parsed = SimpleCookie()
+                    try:
+                        parsed.load(pair.strip())
+                    except (CookieError, ValueError):
+                        return False
+                    morsel = parsed.get(key)
+                    if (not separator or morsel is None or morsel.coded_value != coded
+                            or coded in forbidden or morsel.value in forbidden):
+                        return False
             elif (
                 lowered in _SECRET or is_sensitive_name(name)
                 or any(len(secret) >= 4 and secret in value for secret in values)
