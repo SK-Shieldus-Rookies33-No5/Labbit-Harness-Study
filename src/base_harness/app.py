@@ -39,6 +39,7 @@ from base_harness.bola_read_gate import BolaReadGate
 from base_harness.checklist_pdf import ChecklistCatalog
 from base_harness.config import (
     Approval,
+    CredentialReference,
     HarnessConfig,
     LoopLimits,
     ModelConfig,
@@ -1792,7 +1793,9 @@ class Harness:
             run_id = uuid4().hex
             traffic_store = self.open_traffic_store(target_dir / f"{run_id}.traffic.sqlite3")
             proxy_policy = _proxy_policy(self._config.policy)
-            write_ledger = _run_write_ledger(self._config.policy, run_id)
+            write_ledger = _run_write_ledger(
+                self._config.policy, run_id, self._config.login_credentials
+            )
             proxy: HttpForwardProxy | None = None
             try:
                 proxy = HttpForwardProxy(
@@ -3218,7 +3221,9 @@ class Harness:
                 ),
             )
 
-            custom_write_ledger = _run_write_ledger(scoped_policy, run_dir.name)
+            custom_write_ledger = _run_write_ledger(
+                scoped_policy, run_dir.name, self._config.login_credentials
+            )
             self._remember_run_write_ledger(run_dir.name, custom_write_ledger)
 
             def close_custom_resources() -> None:
@@ -3693,7 +3698,9 @@ class Harness:
 
         # One write-policy ledger per engine run (L1), shared by every guard of this run and
         # closed with the run's resources; None when the policy declares no write policy.
-        run_write_ledger = _run_write_ledger(scoped_policy, run_dir.name)
+        run_write_ledger = _run_write_ledger(
+            scoped_policy, run_dir.name, self._config.login_credentials
+        )
         self._remember_run_write_ledger(run_dir.name, run_write_ledger)
         run_guard = _build_guard(
             scoped_policy, write_ledger=run_write_ledger, auth_store=run_auth_store,
@@ -4094,11 +4101,41 @@ def _build_guard(
     )
 
 
-def _run_write_ledger(policy: PolicyConfig, engine_run_id: str) -> WritePolicyLedger | None:
-    """A new write-policy ledger for one engine run, or None when the policy declares none."""
+def write_policy_account_ids(
+    login_credentials: Mapping[str, CredentialReference],
+) -> dict[str, str]:
+    """W7's authoritative `credential_id -> login user_id` mapping.
+
+    The login tool records the credential's configured `user_id` as the private account id in
+    the auth-context store, so that, not the credential id, is what W7 must match (for example
+    `test1 -> user_test1`). A credential without a nonempty configured `user_id` is left out,
+    so the ledger refuses it (fail closed). Only `login_credentials` count: XSS cookie-session
+    credentials and operator-static contexts never satisfy W7."""
+    mapping: dict[str, str] = {}
+    for credential_id, reference in login_credentials.items():
+        user_id = getattr(reference, "user_id", None)
+        if isinstance(user_id, str) and user_id.strip():
+            mapping[credential_id] = user_id
+    return mapping
+
+
+def _run_write_ledger(
+    policy: PolicyConfig,
+    engine_run_id: str,
+    login_credentials: Mapping[str, CredentialReference],
+) -> WritePolicyLedger | None:
+    """A new write-policy ledger for one engine run, or None when the policy declares none.
+
+    `login_credentials` (the harness's `HarnessConfig.login_credentials`) supplies W7's
+    account mapping (`write_policy_account_ids`). It is required so that no run entry point
+    can build a ledger that silently maps no account."""
     if policy.write_policy is None:
         return None
-    return WritePolicyLedger(engine_run_id, policy.write_policy)
+    return WritePolicyLedger(
+        engine_run_id,
+        policy.write_policy,
+        account_ids=write_policy_account_ids(login_credentials),
+    )
 
 
 def _close_write_ledger(ledger: WritePolicyLedger | None) -> None:

@@ -485,8 +485,8 @@ def test_ledger_reserves_once_redeems_once_and_build_guard_injects_it():
     assert ledger.redeem("w", "after-close", "POST", ORIGIN + "/api/inquiries/1") is None
     with pytest.raises(ValueError):
         WritePolicyLedger(" ", POLICY)
-    assert _run_write_ledger(PolicyConfig(), "run") is None
-    created = _run_write_ledger(PolicyConfig(write_policy=POLICY), "run")
+    assert _run_write_ledger(PolicyConfig(), "run", {}) is None
+    created = _run_write_ledger(PolicyConfig(write_policy=POLICY), "run", {})
     assert isinstance(created, WritePolicyLedger) and created.engine_run_id == "run"
     assert _build_guard(PolicyConfig(), write_ledger=created).write_ledger is created
     assert _build_guard(PolicyConfig()).write_ledger is None
@@ -686,8 +686,9 @@ def test_decide_rejects_another_runs_ledger_before_building_a_guard(tmp_path, mo
     run_a, run_b = tmp_path / "run-a", tmp_path / "run-b"
     run_a.mkdir()
     run_b.mkdir()
-    _engine(harness, run_a)
-    _engine(harness, run_b)
+    # Keep both engines alive: the harness holds run ledgers weakly, so a discarded engine's
+    # ledger may be collected at any GC pass.
+    engines = (_engine(harness, run_a), _engine(harness, run_b))
     ledger_a = harness._run_write_ledger_for("run-a")
     ledger_b = harness._run_write_ledger_for("run-b")
     assert ledger_a is not None and ledger_b is not None
@@ -706,6 +707,7 @@ def test_decide_rejects_another_runs_ledger_before_building_a_guard(tmp_path, mo
     with pytest.raises(_Stop):
         harness.decide("Check writes", run_dir=run_a, write_ledger=ledger_a)
     assert len(seen) == 1 and seen[0] is ledger_a
+    del engines  # alive until here
 
 
 def test_write_policy_1_parses_a_valid_declaration_and_refuses_an_invalid_one(tmp_path):
@@ -898,7 +900,9 @@ def test_coverage_verifiers_are_served_only_to_their_bound_profile(tmp_path):
     general = snapshot.profiles["general"]
     both = (PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL)
     # A profile listing both gets only the one bound to it, whatever the task asks for.
-    listing = replace(general, allowed_tools=(*general.allowed_tools, *both))
+    # general.json lists passive_http_verify itself (Slice 1); add each name once.
+    listing = replace(general, allowed_tools=(
+        *(name for name in general.allowed_tools if name not in both), *both))
     for derive in (True, False):
         catalog_, _ = _task_tooling(
             snapshot, listing, () if derive else both, 5, registry, executor,

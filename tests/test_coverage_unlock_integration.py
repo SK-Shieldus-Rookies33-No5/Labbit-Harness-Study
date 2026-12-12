@@ -1,0 +1,275 @@
+"""Coverage Unlock Close: integration wiring across ENH-08, ENH-09 and ENH-10.
+
+Contracts protected here (docs/engineering/coverage-unlock-rfc.md Rev 2):
+
+- W7 account mapping: the engine run's `WritePolicyLedger` maps each declared credential id
+  to the login `user_id` the auth-context store records (`HarnessConfig.login_credentials`),
+  so a policy write is allowed when `credential_id != user_id` and refused (no opinion, the
+  approval flow decides) for an unmapped account or an operator-static context.
+- Supersession: `passive_http_verify` and `auth_token_tamper_verify` are registered stamping
+  verifiers, so their host-private `verifier_subject` decides which earlier REVIEW a later
+  result settles. Each case is paired with the same rows from an unregistered tool.
+- Profiles and skills: `auth_tamper` loads with its skill; `general` lists the passive
+  verifier but keeps its default prompt (no skill on `skill_paths`); each coverage verifier is
+  listed only by its bound profile.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import pytest
+
+from base_harness.app import Harness, _profile_instructions, write_policy_account_ids
+from base_harness.config import CredentialReference, HarnessConfig, PolicyConfig
+from base_harness.model import ScriptedClient
+from base_harness.supersession import (
+    REJECTED_SUBJECT,
+    SupersessionLink,
+    links_for_records,
+    reproducible_from_public_rows,
+    verifier_subject,
+)
+from base_harness.tools.adapters.skill import SkillDefinition
+from base_harness.types import (
+    Finding,
+    FindingAssessment,
+    ObjectiveSpec,
+    Verdict,
+    VulnerabilityRecord,
+    VulnerabilityStatus,
+)
+from base_harness.worker_profiles import (
+    AUTH_TAMPER_PROFILE_ID,
+    AUTH_TOKEN_TAMPER_TOOL,
+    HOST_VERIFIER_TOOLS,
+    PASSIVE_HTTP_VERIFY_TOOL,
+    ROOT,
+    load_snapshot,
+)
+from tests.test_write_policy import (
+    CTX_OPERATOR,
+    INQUIRY,
+    ORIGIN,
+    SEND,
+    WORKER,
+    allowed_by_policy,
+    login,
+    policy,
+)
+
+# ------------------------------------------------------------------ W7 account mapping (app.py)
+
+
+def _credentials(**user_ids: str) -> dict[str, CredentialReference]:
+    return {
+        cid: CredentialReference(cid, user_id, f"pw-{cid}-0123456789", ORIGIN)
+        for cid, user_id in user_ids.items()
+    }
+
+
+def _engine_guard(tmp_path, credentials: dict[str, CredentialReference]):
+    """The worker guard of one real engine run built by `Harness._build_engine`."""
+    harness = Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",), write_policy=policy()),
+            login_credentials=credentials,
+        ),
+        model=ScriptedClient([]),
+    )
+    run_dir = tmp_path / "run-wiring"
+    run_dir.mkdir()
+    engine = harness._build_engine(
+        ObjectiveSpec("Check writes"), run_dir, planner_model=None,
+        revalidator=None, exporter=None,
+    )
+    guard = engine._worker._executor.guard
+    assert guard.write_ledger is not None and guard.auth_store is not None
+    return guard, run_dir.name
+
+
+def _send(guard, context: str, call_id: str):
+    arguments: dict[str, Any] = {
+        "method": "POST", "url": INQUIRY, "body": '{"title":"t"}',
+        "headers": {"Content-Type": "application/json"}, "auth_context_id": context,
+    }
+    return guard.check(SEND, arguments, worker_run_id=WORKER, call_id=call_id)
+
+
+def test_account_ids_map_credential_ids_to_their_configured_login_user_ids():
+    credentials = _credentials(test1="user_test1", test2="user_test2")
+    credentials["blank"] = CredentialReference("blank", "  ", "pw-blank-0123456789", ORIGIN)
+    # A credential without a configured user id is left out (the ledger refuses it).
+    assert write_policy_account_ids(credentials) == {
+        "test1": "user_test1", "test2": "user_test2",
+    }
+    assert write_policy_account_ids({}) == {}
+
+
+def test_engine_run_ledger_allows_a_mapped_login_user_id(tmp_path):
+    guard, run = _engine_guard(tmp_path, _credentials(test1="user_test1"))
+    store = guard.auth_store
+    login(store, "ctx-user-test1", "user_test1", run=run)  # credential test1's login
+    decision = _send(guard, "ctx-user-test1", "call-1")
+    assert allowed_by_policy(decision)
+    assert guard.write_ledger.usage()["total"] == 1
+
+
+def test_engine_run_ledger_refuses_unmapped_and_operator_static_contexts(tmp_path):
+    guard, run = _engine_guard(tmp_path, _credentials(test1="user_test1"))
+    store = guard.auth_store
+    # The credential id itself is not the login user id: the mapping, not the label, counts.
+    login(store, "ctx-label", "test1", run=run)
+    # A declared policy account (test2) with no configured login credential maps to nothing.
+    login(store, "ctx-user-test2", "user_test2", run=run)
+    store.register(
+        CTX_OPERATOR, origin=ORIGIN, headers={"Authorization": "Bearer OPERATOR"},
+        operator_static=True,
+    )
+    for index, context in enumerate(("ctx-label", "ctx-user-test2", CTX_OPERATOR)):
+        decision = _send(guard, context, f"refused-{index}")
+        # No opinion from the policy: the approval rule decides, and there is no approval.
+        assert not decision.allowed and decision.rule == "approval", context
+    assert guard.write_ledger.usage()["total"] == 0
+    # Paired allow on the same guard and ledger.
+    login(store, "ctx-user-test1", "user_test1", run=run)
+    assert allowed_by_policy(_send(guard, "ctx-user-test1", "allowed"))
+
+
+def test_engine_run_without_login_credentials_maps_no_account(tmp_path):
+    guard, run = _engine_guard(tmp_path, {})
+    login(guard.auth_store, "ctx-user-test1", "user_test1", run=run)
+    decision = _send(guard, "ctx-user-test1", "call-1")
+    assert not decision.allowed and decision.rule == "approval"
+    assert guard.write_ledger.usage()["total"] == 0
+
+
+# ------------------------------------------------------------------------------ supersession
+
+UNREGISTERED = "unregistered_verifier"
+
+
+def _row(vid: str, target: str, check: str, verdict: Verdict, tool: str) -> VulnerabilityRecord:
+    review = verdict is Verdict.REVIEW
+    assessment = FindingAssessment(
+        "unassessed" if review else "specialist_verifier", "R", "verifier", tool,
+        "call-" + vid, "worker", 0, "",
+    )
+    return VulnerabilityRecord(
+        vid, "run", "intent-" + vid, "worker", Finding(check, verdict, "", target, ""),
+        VulnerabilityStatus.REVIEW if review else VulnerabilityStatus.OPEN,
+        assessment=assessment,
+    )
+
+
+SETTLED = (SupersessionLink("v1", "v2", "settled", "host_subject"),)
+
+
+@pytest.mark.parametrize(("tool", "linked"), [
+    (PASSIVE_HTTP_VERIFY_TOOL, True), (UNREGISTERED, False),
+])
+def test_passive_header_stamp_settles_an_earlier_review_on_the_same_origin(tool, linked):
+    # Header checks are origin-level (RFC 4.3): the tool stamps the origin, whole route.
+    stamp = verifier_subject(ORIGIN + "/", (), authenticated=False)
+    rows = [
+        _row("v1", ORIGIN + "/login", "missing_hsts", Verdict.REVIEW, tool),
+        _row("v2", ORIGIN + "/account", "missing_hsts", Verdict.FAIL, tool),
+    ]
+    links = links_for_records(rows, {}, {"v1": stamp, "v2": stamp})
+    assert links == (SETTLED if linked else ())
+    assert reproducible_from_public_rows(rows) is not linked
+
+
+@pytest.mark.parametrize(("tool", "linked"), [
+    (AUTH_TOKEN_TAMPER_TOOL, True), (UNREGISTERED, False),
+])
+def test_tamper_stamp_settles_an_earlier_review_on_the_same_route(tool, linked):
+    earlier, later = ORIGIN + "/api/users/me?tab=1", ORIGIN + "/api/users/me"
+    rows = [
+        _row("v1", earlier, "jwt_signature_validation", Verdict.REVIEW, tool),
+        _row("v2", later, "jwt_signature_validation", Verdict.FAIL, tool),
+    ]
+    subjects = {
+        "v1": verifier_subject(earlier, (), authenticated=True),
+        "v2": verifier_subject(later, (), authenticated=True),
+    }
+    # Unregistered, the targets stand in: {tab} vs {} never match, so nothing is settled.
+    assert links_for_records(rows, {}, subjects) == (SETTLED if linked else ())
+
+
+def test_a_rejected_tamper_stamp_never_falls_back_to_the_target():
+    # token_tamper.py stamps REJECTED_SUBJECT when it cannot prove the subject secret-free.
+    target = ORIGIN + "/api/users/me"
+    rows = [
+        _row("v1", target, "jwt_signature_validation", Verdict.REVIEW, AUTH_TOKEN_TAMPER_TOOL),
+        _row("v2", target, "jwt_signature_validation", Verdict.FAIL, AUTH_TOKEN_TAMPER_TOOL),
+    ]
+    stamp = verifier_subject(target, (), authenticated=True)
+    assert links_for_records(rows, {}, {"v1": stamp, "v2": stamp}) == SETTLED
+    assert links_for_records(rows, {}, {"v1": stamp, "v2": REJECTED_SUBJECT}) == ()
+
+
+def test_a_tamper_pass_without_auth_never_settles_an_authenticated_review():
+    target = ORIGIN + "/api/users/me"
+    rows = [
+        _row("v1", target, "jwt_signature_validation", Verdict.REVIEW, AUTH_TOKEN_TAMPER_TOOL),
+        _row("v2", target, "jwt_signature_validation", Verdict.PASS, AUTH_TOKEN_TAMPER_TOOL),
+    ]
+    authed = verifier_subject(target, (), authenticated=True)
+    anon = verifier_subject(target, (), authenticated=False)
+    assert links_for_records(rows, {}, {"v1": authed, "v2": authed}) == SETTLED
+    assert links_for_records(rows, {}, {"v1": authed, "v2": anon}) == ()
+
+
+# ------------------------------------------------------------------------- profiles and skills
+
+
+def test_auth_tamper_profile_and_skill_load_with_the_bound_verifier():
+    snapshot = load_snapshot()
+    profile = snapshot.profiles[AUTH_TAMPER_PROFILE_ID]
+    assert profile.group == "authz_logic"
+    assert profile.allowed_tools == (
+        "http_request", "auth_context_handoff", AUTH_TOKEN_TAMPER_TOOL,
+    )  # RFC 3.1: no write tool and no report_finding (the verifier records the verdict)
+    assert HOST_VERIFIER_TOOLS[AUTH_TOKEN_TAMPER_TOOL].profile_id == profile.id
+    assert profile.skill_paths == ("auth-tamper/SKILL.md",)
+    assert "skills/auth-tamper/SKILL.md" in snapshot.prompt_assets
+    (skill,) = _profile_instructions(profile, snapshot)
+    assert "`auth_token_tamper_verify`" in skill and "`baseline_call_id`" in skill
+
+
+def test_general_profile_lists_the_passive_verifier_and_keeps_its_default_prompt():
+    snapshot = load_snapshot()
+    general = snapshot.profiles["general"]
+    assert PASSIVE_HTTP_VERIFY_TOOL in general.allowed_tools
+    assert AUTH_TOKEN_TAMPER_TOOL not in general.allowed_tools
+    assert HOST_VERIFIER_TOOLS[PASSIVE_HTTP_VERIFY_TOOL].profile_id == "general"
+    # general keeps DEFAULT_SYSTEM_PROMPT byte-identical in every run (TA-6), so the passive
+    # skill is not on its skill_paths: the tool description carries the usage instead.
+    assert general.skill_paths == ()
+
+
+def test_passive_verify_skill_parses_and_names_only_tools_general_holds():
+    root = (ROOT / "skills").resolve()
+    skill = SkillDefinition.from_file(root / "passive-verify" / "SKILL.md", skill_root=root)
+    assert skill.name == "passive-verify"
+    general = load_snapshot().profiles["general"]
+    named = set(re.findall(r"`([a-z][a-z0-9_]*)`", skill.instructions))
+    # Of the host verifiers it names only its own (open_redirect's oracle is not named).
+    assert named & set(HOST_VERIFIER_TOOLS) == {PASSIVE_HTTP_VERIFY_TOOL}
+    assert PASSIVE_HTTP_VERIFY_TOOL in general.allowed_tools
+
+
+def test_no_other_profile_lists_a_coverage_verifier():
+    holders = {
+        tool: sorted(pid for pid, p in load_snapshot().profiles.items()
+                     if tool in (p.allowed_tools or ()))
+        for tool in (PASSIVE_HTTP_VERIFY_TOOL, AUTH_TOKEN_TAMPER_TOOL)
+    }
+    assert holders == {
+        PASSIVE_HTTP_VERIFY_TOOL: ["general"],
+        AUTH_TOKEN_TAMPER_TOOL: [AUTH_TAMPER_PROFILE_ID],
+    }
+

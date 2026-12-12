@@ -449,8 +449,12 @@ def passive_http_verify_tool(
                 missing_evidence=("이 호출의 산출물 매니페스트",),
                 remediation="",
             )
+        # Header checks cover the origin. Other checks grade one URL: a singleton digest
+        # makes the subject subset test require equality, even for a URL without a query.
+        header_check = check in HEADER_CHECKS
         subject = verifier_subject(
-            origin + "/" if check in HEADER_CHECKS else url, None,
+            origin + "/" if header_check else url,
+            () if header_check else (hashlib.sha256(url.encode()).hexdigest(),),
             authenticated=auth_context_id is not None, secrets=masking,
         )
         response = record.get("response") if isinstance(record, Mapping) else None
