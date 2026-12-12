@@ -1452,3 +1452,86 @@ def test_configured_login_approval_stays_unbound(name):
         _login_spec(name), {"method": "POST", "url": LOGIN_URL}, worker_run_id="w-out",
     )
     assert allowed.allowed and allowed.approval_ref == "CFG-login"
+
+
+# --- P1 review (9e6b693): grant_approval published the spendable ledger entry before recording
+# its intent binding, and check selected owners under the guard lock but spent the ledger after
+# releasing it. An outsider check overlapping either window saw a bound grant as unbound
+# (allowed_refs=None), received the foreign approval_ref and debited the budget. Both
+# interleavings are forced deterministically: the hook runs the competing call on another thread
+# and waits a bounded time, which is enough for it to finish when nothing serializes the two.
+
+RACE_TOOLS = (*LOGIN_TOOLS, "http_send")
+_RACE_WAIT = 0.3
+
+
+def _race_guard() -> DefaultPolicyGuard:
+    guard = DefaultPolicyGuard(PolicyConfig(allowed_hosts=("bank.test",)))
+    guard.set_worker_intent_resolver(INTENTS.get)
+    return guard
+
+
+def _race_approval(name: str) -> Approval:
+    return Approval("APR-race", name, "POST", LOGIN_URL, 1)
+
+
+def _run_overlapping(target) -> tuple[threading.Thread, list[Any]]:
+    result: list[Any] = []
+    thread = threading.Thread(target=lambda: result.append(target()), daemon=True)
+    thread.start()
+    thread.join(_RACE_WAIT)  # finishes now unless the guard serializes it behind this call
+    return thread, result
+
+
+def _assert_outsider_refused(decision, guard: DefaultPolicyGuard) -> None:
+    assert not decision.allowed
+    assert decision.approval_ref == "" and "APR-race" not in decision.reason
+    assert guard._ledger._used.get("APR-race", 0) == 0
+
+
+@pytest.mark.parametrize("name", RACE_TOOLS)
+def test_outsider_overlapping_grant_publication_never_spends_a_bound_grant(name):
+    """Outsider check runs while grant_approval is publishing the ledger entry."""
+    guard = _race_guard()
+    arguments = {"method": "POST", "url": LOGIN_URL}
+    ledger_grant = guard._ledger.grant
+    overlap: dict[str, Any] = {}
+
+    def publishing(approval: Approval) -> None:
+        ledger_grant(approval)
+        overlap["thread"], overlap["result"] = _run_overlapping(
+            lambda: guard.check(_login_spec(name), arguments, worker_run_id="w-out"),
+        )
+
+    guard._ledger.grant = publishing  # type: ignore[method-assign]
+    guard.grant_approval(_race_approval(name), intent_ids=("intent-login",))
+    overlap["thread"].join(5)
+    assert not overlap["thread"].is_alive()
+    _assert_outsider_refused(overlap["result"][0], guard)
+    assert overlap["result"][0].code == "PERMISSION_OTHER_INTENT"
+    own = guard.check(_login_spec(name), arguments, worker_run_id=LOGIN_WORKER)
+    assert own.allowed and (own.approval_ref, own.approval_remaining) == ("APR-race", 0)
+
+
+@pytest.mark.parametrize("name", RACE_TOOLS)
+def test_grant_overlapping_an_outsider_spend_never_hands_it_the_bound_grant(name):
+    """Grant lands after the outsider's owner selection but before its ledger spend."""
+    guard = _race_guard()
+    arguments = {"method": "POST", "url": LOGIN_URL}
+    ledger_check = guard._ledger.check
+    overlap: dict[str, Any] = {}
+
+    def spending(spec, args, *, allowed_refs=None):
+        if "thread" not in overlap:
+            overlap["thread"], _ = _run_overlapping(
+                lambda: guard.grant_approval(_race_approval(name), intent_ids=("intent-login",)),
+            )
+        return ledger_check(spec, args, allowed_refs=allowed_refs)
+
+    guard._ledger.check = spending  # type: ignore[method-assign]
+    outsider = guard.check(_login_spec(name), arguments, worker_run_id="w-out")
+    overlap["thread"].join(5)
+    assert not overlap["thread"].is_alive()
+    _assert_outsider_refused(outsider, guard)
+    own = guard.check(_login_spec(name), arguments, worker_run_id=LOGIN_WORKER)
+    assert own.allowed and (own.approval_ref, own.approval_remaining) == ("APR-race", 0)
