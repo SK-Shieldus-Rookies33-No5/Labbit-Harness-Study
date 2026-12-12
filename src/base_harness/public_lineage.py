@@ -17,11 +17,15 @@ Discovery IDs never leave this module: a two-hop chain is collapsed into one int
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from base_harness.types import ExplorationState, StopReason
 
 FOLLOWED_BY = "followed_by"
 SCHEDULED = "scheduled"
 MAX_PRIOR_INTENT_REFS = 64
+MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _RECORDED = "recorded"
 _DISCOVERY_PREFIX = "discovery:"
 _INTENT_PREFIX = "intent:"
@@ -31,6 +35,45 @@ class _Edge(Protocol):
     source_id: str
     target_id: str
     relation: str
+
+
+def public_number(value: Any) -> int:
+    return value if type(value) is int and 0 <= value <= MAX_SAFE_INTEGER else 0
+
+
+def project_state_rows(
+    state: ExplorationState,
+    *,
+    public_id: Callable[[Any], str],
+    stop_reason: Callable[[StopReason], str],
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, Any]]]:
+    """Project a caller-validated state, retaining the first position of each node ID."""
+    objective = f"objective:{state.run_id}"
+    nodes: dict[str, dict[str, str]] = {}
+    for node in state.nodes:
+        is_objective = node.kind == "objective" and node.node_id == objective
+        is_intent = (
+            node.kind == "intent"
+            and node.node_id.startswith(_INTENT_PREFIX)
+            and bool(public_id(node.node_id.removeprefix(_INTENT_PREFIX)))
+        )
+        if is_objective or is_intent:
+            nodes[node.node_id] = {"node_id": node.node_id, "kind": node.kind}
+    edges = project_public_edges(state.edges, nodes, objective)
+    summaries: list[dict[str, Any]] = []
+    for summary in state.summaries:
+        intent = public_id(summary.intent_id)
+        worker = public_id(summary.worker_run_id)
+        if intent or worker:
+            summaries.append(
+                {
+                    "intent_id": intent,
+                    "worker_run_id": worker,
+                    "round_index": public_number(summary.round_index),
+                    "stop_reason": stop_reason(summary.stop_reason),
+                }
+            )
+    return list(nodes.values()), edges, summaries
 
 
 def project_public_edges(

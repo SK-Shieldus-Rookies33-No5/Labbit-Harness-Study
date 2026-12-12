@@ -65,7 +65,11 @@ from base_harness.planner.iterative import (
 )
 from base_harness.prompts import LEGACY_FULL, PromptError, normalize_prompt_layers
 from base_harness.protocols import ModelClient
-from base_harness.public_lineage import project_public_edges, public_event_data
+from base_harness.public_lineage import (
+    project_state_rows,
+    public_event_data,
+    public_number,
+)
 from base_harness.read_runs import _read_traffic
 from base_harness.redaction import sanitize_output, sanitize_output_text
 from base_harness.report.approval_revision_read import read_verified_approval_revision
@@ -196,7 +200,6 @@ _DEFAULT_PROVIDER_PROBES = {
     "https://api.openai.com/v1": "OPENAI_API_KEY",
     "https://basalt.ctype.cloud/v1": "BASALT_API_KEY",
 }
-_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -458,8 +461,9 @@ def _public_id(value: Any) -> str:
     return value if isinstance(value, str) and _VALID_PUBLIC_ID.fullmatch(value) else ""
 
 
-def _public_number(value: Any) -> int:
-    return value if type(value) is int and 0 <= value <= _MAX_SAFE_INTEGER else 0
+def _public_stop_reason(reason: Any) -> str:
+    raw = reason.value if hasattr(reason, "value") else str(reason)
+    return raw if raw in _PUBLIC_STOP_REASONS else ""
 
 
 def _project_public_state(state: ExplorationState, run_id: str) -> dict[str, Any]:
@@ -469,39 +473,12 @@ def _project_public_state(state: ExplorationState, run_id: str) -> dict[str, Any
             "state_identity_mismatch",
             "run state identity mismatch",
         )
-    objective = f"objective:{run_id}"
-    nodes: dict[str, dict[str, str]] = {}
-    for node in state.nodes:
-        is_objective = node.kind == "objective" and node.node_id == objective
-        is_intent = (
-            node.kind == "intent"
-            and node.node_id.startswith("intent:")
-            and bool(_public_id(node.node_id.removeprefix("intent:")))
-        )
-        if is_objective or is_intent:
-            nodes[node.node_id] = {"node_id": node.node_id, "kind": node.kind}
-    edges = project_public_edges(state.edges, nodes, objective)
-    summaries: list[dict[str, Any]] = []
-    for summary in state.summaries:
-        intent = _public_id(summary.intent_id)
-        worker = _public_id(summary.worker_run_id)
-        if intent or worker:
-            raw_reason = (
-                summary.stop_reason.value
-                if hasattr(summary.stop_reason, "value")
-                else str(summary.stop_reason)
-            )
-            summaries.append(
-                {
-                    "intent_id": intent,
-                    "worker_run_id": worker,
-                    "round_index": _public_number(summary.round_index),
-                    "stop_reason": raw_reason if raw_reason in _PUBLIC_STOP_REASONS else "",
-                }
-            )
+    nodes, edges, summaries = project_state_rows(
+        state, public_id=_public_id, stop_reason=_public_stop_reason
+    )
     return {
         "run_id": run_id,
-        "nodes": list(nodes.values()),
+        "nodes": nodes,
         "edges": edges,
         "summaries": summaries,
     }
@@ -4237,7 +4214,7 @@ class UiJobService:
                 timing = {
                     "started_at": started_at if isinstance(started_at, str) else None,
                     "ended_at": ended_at if isinstance(ended_at, str) else None,
-                    "last_event_seq": _public_number(last),
+                    "last_event_seq": public_number(last),
                 }
                 if head is not None:
                     status, stop_reason, outcome = self._read_published_run_verdict(

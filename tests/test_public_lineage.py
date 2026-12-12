@@ -16,6 +16,9 @@ Expected values come from the engine's own edge shapes (`engine/run_state.py`: `
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from test_artex_activity import publish_activity
@@ -24,16 +27,19 @@ from test_read_runs import read_service, request
 from base_harness.public_lineage import (
     MAX_PRIOR_INTENT_REFS,
     project_public_edges,
+    project_state_rows,
     public_event_data,
 )
 from base_harness.run_db import NAME, RunDB
+from base_harness.server.api import _HttpApiError
+from base_harness.server.readonly import _ReadOnlyRunHandler
 from base_harness.types import (
     EngineEvent,
     ExplorationEdge,
     ExplorationNode,
     ExplorationState,
 )
-from base_harness.ui_jobs import _project_public_state
+from base_harness.ui_jobs import UiJobApiError, _project_public_state
 from tests.test_ui_cli_runs import _service
 
 RUN = "lineage-run"
@@ -122,6 +128,49 @@ def _assert_public_graph(graph: dict) -> None:
 def test_ui_state_projection_derives_intent_lineage() -> None:
     graph = _project_public_state(_state(), RUN)
     _assert_public_graph(graph)
+
+
+def test_state_rows_keep_node_order_and_bound_rounds() -> None:
+    state = _state()
+    cap = 9_007_199_254_740_991
+    summaries = tuple(
+        SimpleNamespace(intent_id="parent", worker_run_id="!", round_index=index, stop_reason="ok")
+        for index in (True, -1, cap, cap + 1)
+    )
+    state = replace(state, nodes=(*state.nodes, state.nodes[1]), summaries=summaries)
+    nodes, edges, rows = project_state_rows(
+        state, public_id=lambda s: s if s.isalpha() else "", stop_reason=str.upper
+    )
+    assert nodes == EXPECTED_NODES
+    assert edges == EXPECTED_EDGES
+    assert rows == [
+        {"intent_id": "parent", "worker_run_id": "", "round_index": index, "stop_reason": "OK"}
+        for index in (0, 0, cap, 0)
+    ]
+    assert all(type(row["round_index"]) is int for row in rows)
+
+
+def test_state_callers_keep_stop_reason_and_identity_policies() -> None:
+    summary = SimpleNamespace(
+        intent_id="parent", worker_run_id="w", round_index=1,
+        stop_reason=SimpleNamespace(value="unknown"),
+    )
+    state = replace(_state(), summaries=(summary,))
+    handler = Mock()
+    handler.server.manager.get_state.return_value = state
+    _ReadOnlyRunHandler._handle_get_state(handler, RUN, {})
+    ui = _project_public_state(state, RUN)
+    assert ui["summaries"][0]["stop_reason"] == ""
+    ui["summaries"][0]["stop_reason"] = "unknown"
+    handler._send_json.assert_called_once_with(200, ui)
+
+    with pytest.raises(UiJobApiError, match="^run state identity mismatch$") as error:
+        _project_public_state(state, "other")
+    assert (error.value.status, error.value.code) == (422, "state_identity_mismatch")
+    with pytest.raises(_HttpApiError, match="^archive state identity mismatch$") as archive:
+        _ReadOnlyRunHandler._handle_get_state(handler, "other", {})
+    assert (archive.value.status, archive.value.code) == (500, "internal_error")
+    handler._send_json.assert_called_once()
 
 
 def test_scheduled_only_state_is_unchanged() -> None:
