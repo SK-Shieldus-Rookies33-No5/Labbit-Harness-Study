@@ -173,7 +173,8 @@ def test_large_inventory_reaches_candidates_before_public_truncation(tmp_path: P
         if row["event"] == EventType.TOOL_RESULT.value
         and row["data"].get("name") == "api_inventory"
     ][0]
-    assert public["truncated"] is True
+    # Iter43 A-7: the public result is the bounded version 2 projection, never the legacy cut.
+    assert public["truncated"] is False
     audit_text = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
     assert "internal_content" not in audit_text
     assert "internal_content_overflow" not in audit_text
@@ -182,8 +183,11 @@ def test_large_inventory_reaches_candidates_before_public_truncation(tmp_path: P
         if row["event"] == EventType.TOOL_RESULT.value
         and row["data"].get("name") == "api_inventory"
     )
-    assert audit_result["truncated"] is True
+    assert audit_result["truncated"] is False
     assert len(audit_result["content"]) < 21_000
+    projected = json.loads(audit_result["content"])
+    assert projected["v"] == 2 and len(audit_result["content"].encode("utf-8")) <= 16_000
+    assert projected["endpoints_omitted"] == 222 - len(projected["endpoints"]) > 0
     assert len(sink.api_inventories) == 1
     document = sink.api_inventories[0][1]
     assert len(json.dumps(document)) > 20_000
