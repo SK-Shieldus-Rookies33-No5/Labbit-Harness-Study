@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from base_harness.config import Approval, PolicyConfig
 from base_harness.types import INTERACTIVE_HTTP_GUARD_TOOLS, PolicyDecision, ToolSpec
@@ -16,6 +16,9 @@ from .approvals import (
 )
 from .rules import path_scope, url_scope
 from .write_policy import WritePolicyLedger
+
+if TYPE_CHECKING:
+    from base_harness.tools.auth import AuthContextStore
 
 Rule = Callable[[ToolSpec, dict[str, Any]], PolicyDecision | None]
 
@@ -41,11 +44,17 @@ class DefaultPolicyGuard:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         require_http_permissions: bool = False,
         write_ledger: WritePolicyLedger | None = None,
+        auth_store: "AuthContextStore | None" = None,
     ) -> None:
         self._clock = clock
         # Coverage Unlock seam (RFC section 2.3, L1): the run's write-policy ledger. Stored and
         # unused until the write-policy rule exists; without one that rule can never allow.
         self._write_ledger = write_ledger
+        # Coverage Unlock seam (RFC section 2.2, W7): the run's host-owned auth-context store, the
+        # only trusted source of an `auth_context_id`'s account. Stored and unused until the
+        # write-policy rule exists; a guard built without one can never resolve an account, so
+        # W7 has no opinion and no policy write can be allowed (fail closed).
+        self._auth_store = auth_store
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
         self._permission_intents: dict[str, str] = {}
@@ -65,6 +74,11 @@ class DefaultPolicyGuard:
     def write_ledger(self) -> WritePolicyLedger | None:
         """The run's write-policy ledger this guard was built with (None: none injected)."""
         return self._write_ledger
+
+    @property
+    def auth_store(self) -> "AuthContextStore | None":
+        """The run's auth-context store this guard was built with (None: none injected)."""
+        return self._auth_store
 
     def grant_approval(self, approval: Approval, *, intent_id: str = "") -> None:
         self._ledger.grant(approval)

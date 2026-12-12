@@ -11,6 +11,10 @@ Contracts protected here, each owned by the seam and relied on by Slices 1-3:
   Without the Slice 3 body every variant is refused with 0 transport calls.
 - Write policy: the guard and ledger signatures exist and change no decision; every
   `$.write_policy` declaration is refused until write-policy-1 exists (fail closed).
+- Run bindings (L1, W7): every guard of one engine run (worker executor, forward proxy) holds
+  that run's own `AuthContextStore` and `WritePolicyLedger`; a revalidation of the run and a
+  planner round given the run's ledger reuse that one instance, a closed one included, and never
+  create a fresh budget; standalone calls and the harness base guard get None (fail closed).
 - Experiment keys, tool registration, profile serving and checklist attribution of the two new
   host verifier bindings; all absent by default.
 
@@ -23,14 +27,22 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from time import monotonic
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+import base_harness.app as app_module
 import base_harness.run_plan as run_plan_module
 import base_harness.tools.builtin as builtin_module
-from base_harness.app import _build_guard, _proxy_policy, _run_write_ledger, _task_tooling
+from base_harness.app import (
+    Harness,
+    _build_guard,
+    _proxy_policy,
+    _run_write_ledger,
+    _task_tooling,
+)
 from base_harness.config import (
     Approval,
     CredentialReference,
@@ -38,6 +50,7 @@ from base_harness.config import (
     PolicyConfig,
     ToolLimits,
 )
+from base_harness.model import ScriptedClient
 from base_harness.policy import DefaultPolicyGuard
 from base_harness.policy.write_policy import (
     WRITE_POLICY_RULESET,
@@ -76,7 +89,7 @@ from base_harness.tools.builtin.common.auth_handoff import (
 )
 from base_harness.tools.builtin.passive.verify import PASSIVE_HTTP_VERIFY_UNAVAILABLE
 from base_harness.tools.transactions import TransactionStore
-from base_harness.types import ToolContext, ToolOutput, ToolSpec, ToolStatus
+from base_harness.types import ObjectiveSpec, ToolContext, ToolOutput, ToolSpec, ToolStatus
 from base_harness.verdict_tiers import VERIFIER_TOOLS
 from base_harness.worker_profiles import (
     AUTH_TAMPER_PROFILE_ID,
@@ -459,6 +472,195 @@ def test_ledger_shell_refuses_and_misses_and_build_guard_injects_it():
     assert isinstance(created, WritePolicyLedger) and created.engine_run_id == "run"
     assert _build_guard(PolicyConfig(), write_ledger=created).write_ledger is created
     assert _build_guard(PolicyConfig()).write_ledger is None
+
+
+# ----------------------------------------------------------------- run bindings (W7, L1)
+
+
+class _Stop(Exception):
+    """Ends a call right after the guard under test was built; nothing is sent."""
+
+
+class _FakeProxy:
+    """Stands in for `HttpForwardProxy`: records the guard it was given, listens on nothing."""
+
+    built: list[_FakeProxy] = []
+
+    def __init__(self, *_args: Any, guard: DefaultPolicyGuard, **_kwargs: Any) -> None:
+        self.guard = guard
+        _FakeProxy.built.append(self)
+
+    def start(self) -> _FakeProxy:
+        return self
+
+    def close(self) -> None:
+        pass
+
+
+def _fake_proxy(monkeypatch: pytest.MonkeyPatch) -> list[_FakeProxy]:
+    _FakeProxy.built = []
+    monkeypatch.setattr(app_module, "HttpForwardProxy", _FakeProxy)
+    return _FakeProxy.built
+
+
+def _harness(**options: Any) -> Harness:
+    return Harness(
+        HarnessConfig(
+            capture_model_exchanges=False,
+            policy=PolicyConfig(allowed_hosts=("bank.test",), write_policy=POLICY),
+        ),
+        model=ScriptedClient([]), **options,
+    )
+
+
+def _engine(harness: Harness, run_dir: Any) -> Any:
+    return harness._build_engine(
+        ObjectiveSpec("Check writes"), run_dir, planner_model=None,
+        revalidator=None, exporter=None,
+    )
+
+
+def test_guard_accepts_an_auth_store_and_decides_as_before():
+    spec_get = ToolSpec("http_request", "", {"type": "object"}, lambda a, c: ToolOutput(""))
+    spec_send = replace(spec_get, name="http_send", mutating=True)
+    policy = PolicyConfig(
+        allowed_hosts=("bank.test",),
+        approvals=(Approval("APR-1", "http_send", "POST", ORIGIN + "/api/ok", 1),),
+    )
+    store = AuthContextStore()
+    plain, bound = DefaultPolicyGuard(policy), DefaultPolicyGuard(policy, auth_store=store)
+    # Absent by default: no resolver, so W7 can never resolve an account (fail closed).
+    assert plain.auth_store is None and bound.auth_store is store
+    assert _build_guard(policy).auth_store is None
+    assert _build_guard(policy, auth_store=store).auth_store is store
+    for spec, arguments in (
+        (spec_get, {"method": "GET", "url": ITEMS}),
+        (spec_get, {"method": "GET", "url": "https://elsewhere.test/"}),
+        (spec_send, {"method": "POST", "url": ORIGIN + "/api/ok"}),
+        (spec_send, {"method": "POST", "url": ORIGIN + "/api/inquiries/1"}),
+    ):
+        assert bound.check(spec, dict(arguments), worker_run_id="w") == plain.check(
+            spec, dict(arguments), worker_run_id="w",
+        )
+
+
+def test_every_guard_of_one_engine_run_holds_its_auth_store_and_ledger(tmp_path, monkeypatch):
+    proxies = _fake_proxy(monkeypatch)
+    harness = _harness(use_http_proxy=True)
+    run_a, run_b = tmp_path / "run-a", tmp_path / "run-b"
+    run_a.mkdir()
+    run_b.mkdir()
+    engine_a, engine_b = _engine(harness, run_a), _engine(harness, run_b)
+    guard_a, guard_b = engine_a._worker._executor.guard, engine_b._worker._executor.guard
+    assert isinstance(guard_a.auth_store, AuthContextStore)
+    assert isinstance(guard_a.write_ledger, WritePolicyLedger)
+    assert guard_a.write_ledger.engine_run_id == "run-a"
+    # One store and one budget per run: never shared with another run's guard.
+    assert guard_b.auth_store is not guard_a.auth_store
+    assert guard_b.write_ledger is not guard_a.write_ledger
+    # The harness-level base guard has neither.
+    base_guard = harness._executor.guard
+    assert base_guard.auth_store is None and base_guard.write_ledger is None
+
+    close = engine_a._on_open_resources()
+    try:
+        (proxy,) = proxies
+        assert proxy.guard is not guard_a
+        assert proxy.guard.auth_store is guard_a.auth_store
+        assert proxy.guard.write_ledger is guard_a.write_ledger
+        assert harness._run_write_ledger_for("run-a") is guard_a.write_ledger
+    finally:
+        close()
+    # Closed with the run, and still the one instance a later revalidation receives.
+    assert guard_a.write_ledger.closed
+    assert harness._run_write_ledger_for("run-a") is guard_a.write_ledger
+    assert harness._run_write_ledger_for("run-unknown") is None
+
+
+def _revalidate(harness: Harness, run_dir: Any, monkeypatch: pytest.MonkeyPatch, **kwargs: Any):
+    """Run `revalidate_run` up to the revalidator; return the guards it was handed."""
+    guards: list[DefaultPolicyGuard] = []
+
+    def revalidator(*_args: Any, policy_guard: DefaultPolicyGuard, **_kwargs: Any) -> Any:
+        guards.append(policy_guard)
+        raise _Stop
+
+    def no_fresh_budget(*_args: Any) -> Any:
+        raise AssertionError("revalidation must never create a write-policy ledger")
+
+    monkeypatch.setattr(app_module, "SafeHttpVulnerabilityRevalidator", revalidator)
+    monkeypatch.setattr(app_module, "_run_write_ledger", no_fresh_budget)
+    proxies = _fake_proxy(monkeypatch)
+    result = SimpleNamespace(run_id=run_dir.name, objective=ObjectiveSpec("Check writes"))
+    with pytest.raises(_Stop):
+        harness.revalidate_run(result, run_dir, use_http_proxy=True, **kwargs)
+    (proxy,) = proxies
+    return guards[0], proxy.guard
+
+
+def test_revalidation_shares_the_runs_ledger_even_after_close(tmp_path, monkeypatch):
+    harness = _harness()
+    ledger = WritePolicyLedger(tmp_path.name, POLICY)
+    reval_guard, proxy_guard = _revalidate(harness, tmp_path, monkeypatch, write_ledger=ledger)
+    assert reval_guard.write_ledger is ledger and proxy_guard.write_ledger is ledger
+
+    ledger.close()
+    reval_guard, proxy_guard = _revalidate(harness, tmp_path, monkeypatch, write_ledger=ledger)
+    assert reval_guard.write_ledger is ledger and proxy_guard.write_ledger is ledger
+    assert ledger.reserve("w", "c", "POST", ORIGIN + "/api/inquiries/1", 0) is False
+
+    # Standalone (no engine run): no ledger at all, so no policy write can be allowed.
+    reval_guard, proxy_guard = _revalidate(harness, tmp_path, monkeypatch)
+    assert reval_guard.write_ledger is None and proxy_guard.write_ledger is None
+
+
+def test_revalidation_refuses_another_runs_ledger_before_building_anything(
+    tmp_path, monkeypatch,
+):
+    harness = _harness()
+    built: list[Any] = []
+    monkeypatch.setattr(app_module, "_build_guard", lambda *a, **k: built.append(k))
+    result = SimpleNamespace(run_id=tmp_path.name, objective=ObjectiveSpec("Check writes"))
+    with pytest.raises(ValueError, match="another engine run"):
+        harness.revalidate_run(
+            result, tmp_path, write_ledger=WritePolicyLedger("other-run", POLICY),
+        )
+    assert built == []
+
+
+def test_manager_revalidation_receives_the_engine_runs_own_ledger(tmp_path, monkeypatch):
+    harness = _harness()
+    run_dir = tmp_path / "run-m"
+    run_dir.mkdir()
+    engine = _engine(harness, run_dir)
+    run_ledger = engine._worker._executor.guard.write_ledger
+    received: list[Any] = []
+    monkeypatch.setattr(
+        harness, "revalidate_run",
+        lambda result, run_dir, **kwargs: received.append(kwargs.get("write_ledger")),
+    )
+    manager = harness.create_manager(out_dir=tmp_path)
+    result = SimpleNamespace(run_id="run-m", objective=ObjectiveSpec("Check writes"))
+    manager._revalidate(result, run_dir)
+    manager._revalidate(result, tmp_path / "never-run")
+    assert received[0] is run_ledger and received[1] is None
+
+
+def test_decide_builds_its_guard_with_the_given_ledger_or_none(monkeypatch):
+    seen: list[Any] = []
+
+    def spy(policy: PolicyConfig, **kwargs: Any) -> Any:
+        seen.append(kwargs.get("write_ledger"))
+        raise _Stop
+
+    harness = _harness()
+    monkeypatch.setattr(app_module, "_build_guard", spy)
+    ledger = WritePolicyLedger("run-d", POLICY)
+    ledger.close()
+    for kwargs in ({}, {"write_ledger": ledger}):
+        with pytest.raises(_Stop):
+            harness.decide("Check writes", **kwargs)
+    assert seen[0] is None and seen[1] is ledger and seen[1].closed
 
 
 def test_every_write_policy_declaration_is_refused_until_write_policy_1_exists(tmp_path):

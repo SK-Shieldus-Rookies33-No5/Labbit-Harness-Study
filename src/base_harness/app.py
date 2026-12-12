@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from base_harness import __version__ as HARNESS_VERSION
 from base_harness import worker_profiles
@@ -1395,6 +1396,13 @@ class Harness:
         # acquires only routes actually observed as POST candidates; no grant is
         # inferred from an HTTP response or from a model proposal.
         self._bola_post_gate = bola_post_gate or BolaPostGate(())
+        # Coverage Unlock L1: each engine run's write-policy ledger by engine run id, so a
+        # revalidation of that run shares its budget. Weak: the run's resources own the ledger;
+        # once they are gone a revalidation gets None, never a fresh budget (fail closed).
+        self._run_write_ledgers: WeakValueDictionary[str, WritePolicyLedger] = (
+            WeakValueDictionary()
+        )
+        self._run_write_ledgers_lock = Lock()
         self._observed_post_source_pinner = observed_post_source_pinner
         self._operator_read_proof_provider = operator_read_proof_provider
         self._operator_post_review_provider = operator_post_review_provider
@@ -2186,13 +2194,17 @@ class Harness:
         *,
         planner_model: ModelClient | None = None,
         run_dir: Path | None = None,
+        write_ledger: WritePolicyLedger | None = None,
     ) -> PlannerDecision:
-        """Plan one iterative round against current exploration state and validated scope."""
+        """Plan one iterative round against current exploration state and validated scope.
+
+        `write_ledger`: the engine run's own write-policy ledger when this round belongs to one
+        (never a new one: a closed ledger stays closed). Standalone: None, no policy write."""
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         scoped_policy = _scoped_policy(self._config.policy, objective_spec.scope)
         scoped_executor = DefaultToolExecutor(
             self._registry,
-            _build_guard(scoped_policy),
+            _build_guard(scoped_policy, write_ledger=write_ledger),
             self._config.tools,
             extra_secrets=self._literal_secrets,
         )
@@ -2364,6 +2376,7 @@ class Harness:
                 run_dir,
                 use_http_proxy=use_http_proxy,
                 proxy_config=proxy_config,
+                write_ledger=self._run_write_ledger_for(run_dir.name),
                 **options,
             )
 
@@ -2466,9 +2479,16 @@ class Harness:
         *,
         use_http_proxy: bool | None = None,
         proxy_config: ProxyConfig | None = None,
+        write_ledger: WritePolicyLedger | None = None,
         **options: Any,
     ) -> ReportRevisionResult:
-        """Perform fresh guarded revalidation, persist fresh evidence, and update report."""
+        """Perform fresh guarded revalidation, persist fresh evidence, and update report.
+
+        `write_ledger`: the engine run's own write-policy ledger (Coverage Unlock L1), shared
+        by both revalidation guards; it is never replaced by a fresh budget, so a ledger the
+        run already closed keeps refusing. Standalone: None, no policy write."""
+        if write_ledger is not None and write_ledger.engine_run_id != Path(run_dir).name:
+            raise ValueError("write_ledger belongs to another engine run")
         allowed_keys = {"required_headers", "note", "strict"}
         unknown = sorted(set(options) - allowed_keys)
         if unknown:
@@ -2505,7 +2525,7 @@ class Harness:
                         traffic_store,
                         policy=proxy_policy,
                         scope=result.objective.scope,
-                        guard=_build_guard(proxy_policy),
+                        guard=_build_guard(proxy_policy, write_ledger=write_ledger),
                         config=effective_proxy_cfg,
                         bola_post_gate=self._bola_post_gate,
                     ).start()
@@ -2526,7 +2546,7 @@ class Harness:
                         xss_fire_store=self._xss_fire_store,
                     )
                 )
-                reval_guard = _build_guard(scoped_policy)
+                reval_guard = _build_guard(scoped_policy, write_ledger=write_ledger)
                 reval_executor = DefaultToolExecutor(
                     reval_registry,
                     reval_guard,
@@ -2552,6 +2572,19 @@ class Harness:
         return self._audit_revision(
             revalidated_result, run_path, revalidation=reval_report, note=note, strict=strict
         )
+
+    def _remember_run_write_ledger(
+        self, engine_run_id: str, ledger: WritePolicyLedger | None,
+    ) -> None:
+        if ledger is None:
+            return
+        with self._run_write_ledgers_lock:
+            self._run_write_ledgers[engine_run_id] = ledger
+
+    def _run_write_ledger_for(self, engine_run_id: str) -> WritePolicyLedger | None:
+        """The engine run's own write-policy ledger (possibly closed), or None. Never new."""
+        with self._run_write_ledgers_lock:
+            return self._run_write_ledgers.get(engine_run_id)
 
     def _build_engine(
         self,
@@ -3171,6 +3204,7 @@ class Harness:
             )
 
             custom_write_ledger = _run_write_ledger(scoped_policy, run_dir.name)
+            self._remember_run_write_ledger(run_dir.name, custom_write_ledger)
 
             def close_custom_resources() -> None:
                 # First: a store without an index would otherwise answer "complete, zero".
@@ -3645,8 +3679,9 @@ class Harness:
         # One write-policy ledger per engine run (L1), shared by every guard of this run and
         # closed with the run's resources; None when the policy declares no write policy.
         run_write_ledger = _run_write_ledger(scoped_policy, run_dir.name)
+        self._remember_run_write_ledger(run_dir.name, run_write_ledger)
         run_guard = _build_guard(
-            scoped_policy, write_ledger=run_write_ledger,
+            scoped_policy, write_ledger=run_write_ledger, auth_store=run_auth_store,
             require_http_permissions=permission_reviewer is not None,
         )
         run_guard.set_worker_intent_resolver(
@@ -3887,7 +3922,9 @@ class Harness:
                 run_store.set_durable_sink(traffic_store)
                 if effective_proxy:
                     proxy_policy = _proxy_policy(scoped_policy)
-                    proxy_guard = _build_guard(proxy_policy, write_ledger=run_write_ledger)
+                    proxy_guard = _build_guard(
+                        proxy_policy, write_ledger=run_write_ledger, auth_store=run_auth_store,
+                    )
                     proxy_guard.set_worker_intent_resolver(
                         lambda worker_run_id: (
                             binding[1] if (binding := run_store.get_worker_binding(
@@ -4027,14 +4064,18 @@ def _build_guard(
     policy: PolicyConfig,
     *,
     write_ledger: WritePolicyLedger | None = None,
+    auth_store: AuthContextStore | None = None,
     require_http_permissions: bool = False,
 ) -> DefaultPolicyGuard:
     """The one way app.py builds a policy guard (Coverage Unlock RFC section 2.3, L1).
 
     `write_ledger` is the run's write-policy ledger; a guard built without one (the harness
-    base guard, the planner's `decide`, revalidation) can never allow a policy write."""
+    base guard, a standalone `decide` or revalidation) can never allow a policy write.
+    `auth_store` is the run's host-owned auth-context store (W7's trusted account resolver);
+    a guard built without one can never resolve an account and so can never allow one either."""
     return DefaultPolicyGuard(
         policy, require_http_permissions=require_http_permissions, write_ledger=write_ledger,
+        auth_store=auth_store,
     )
 
 
