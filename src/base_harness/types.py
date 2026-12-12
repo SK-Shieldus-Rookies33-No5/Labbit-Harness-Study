@@ -324,6 +324,12 @@ class ToolSpec:
     public_bound: PublicBound | None = dc_field(
         default=None, repr=False, compare=False, metadata={"serialize": False}
     )
+    # Host-declared, non-secret account reference IDs a planner may name for this tool (today
+    # only `auth_token_tamper_verify`). Never part of `function_schema()` or serialization, so
+    # the worker-facing schema bytes do not depend on it.
+    declared_accounts: tuple[str, ...] = dc_field(
+        default=(), repr=False, compare=False, metadata={"serialize": False}
+    )
 
     def function_schema(self) -> dict[str, Any]:
         """OpenAI `tools` 배열에 넣는 function schema."""

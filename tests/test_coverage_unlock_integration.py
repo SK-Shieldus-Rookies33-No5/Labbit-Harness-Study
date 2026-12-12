@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -26,7 +27,8 @@ import pytest
 from base_harness.app import Harness, _profile_instructions, write_policy_account_ids
 from base_harness.config import CredentialReference, HarnessConfig, LoopLimits, PolicyConfig
 from base_harness.model import ScriptedClient
-from base_harness.planner.iterative import build_decision_messages
+from base_harness.planner.iterative import build_decision_messages, configured_tamper_accounts
+from base_harness.scan_selection import scoped_snapshot
 from base_harness.supersession import (
     REJECTED_SUBJECT,
     SupersessionLink,
@@ -36,6 +38,10 @@ from base_harness.supersession import (
 )
 from base_harness.tools import ToolRegistry
 from base_harness.tools.adapters.skill import SkillDefinition
+from base_harness.tools.builtin.auth.token_tamper import (
+    AuthTokenTamperSettings,
+    auth_token_tamper_verify_tool,
+)
 from base_harness.types import (
     ExplorationState,
     Finding,
@@ -45,6 +51,7 @@ from base_harness.types import (
     Verdict,
     VulnerabilityRecord,
     VulnerabilityStatus,
+    to_jsonable,
 )
 from base_harness.worker_profiles import (
     AUTH_TAMPER_PROFILE_ID,
@@ -302,3 +309,55 @@ def test_passive_manifest_preserves_default_bytes_and_reports_schema_order():
         lambda args, ctx: "ok",
     )])
     assert json.loads(payload())["enabled_passive_checks"] == checks
+
+
+class _VariantStore:
+    """The only AuthContextStore call the tamper tool builder makes."""
+
+    def allow_credential_variants(self, accounts) -> None:
+        self.accounts = tuple(accounts)
+
+
+def _tamper_tool(accounts: tuple[str, ...]) -> ToolSpec:
+    return auth_token_tamper_verify_tool(
+        None, _VariantStore(), None,  # type: ignore[arg-type]
+        settings=AuthTokenTamperSettings(accounts), artifact_root=Path("unused"),
+    )
+
+
+def _decide_payload(registry: ToolRegistry, snapshot=None) -> str:
+    return build_decision_messages(
+        ObjectiveSpec("check"), ExplorationState("run"), registry, LoopLimits(),
+        1, (1, 2, 3, 4), snapshot=snapshot,
+    )[1].content
+
+
+def test_tamper_accounts_are_absent_and_bytes_unchanged_without_a_reachable_verifier():
+    empty = ToolRegistry()
+    # Same digest the passive-manifest test pins: the default payload is untouched.
+    assert hashlib.sha256(_decide_payload(empty).encode()).hexdigest() == (
+        "fbf7b6b36f2f181adcecf76ee4fad7c02a71a76d0354a37b46444f50b277e62a"
+    )
+    assert configured_tamper_accounts(empty, load_snapshot()) == ()
+    assert "configured_tamper_accounts" not in json.loads(_decide_payload(empty))
+    # Registered, but no run profile holds the verifier: nothing is advertised either.
+    registry = ToolRegistry()
+    registry.register_all([_tamper_tool(("user_a", "user_b"))])
+    scoped = scoped_snapshot(load_snapshot(), ("file_download_proof",))
+    assert configured_tamper_accounts(registry, scoped) == ()
+    assert "configured_tamper_accounts" not in json.loads(_decide_payload(registry, scoped))
+
+
+def test_tamper_accounts_carry_exactly_the_declared_ids_and_stay_off_the_wire():
+    registry = ToolRegistry()
+    tool = _tamper_tool(("user_b", "user_a"))
+    registry.register_all([tool])
+    assert configured_tamper_accounts(registry, load_snapshot()) == ("user_b", "user_a")
+    payload = json.loads(_decide_payload(registry))
+    assert payload["configured_tamper_accounts"] == ["user_b", "user_a"]
+    # Run-invariant prefix: before the append-only history and the per-round fields.
+    keys = list(payload)
+    assert keys.index("configured_tamper_accounts") < keys.index("prior_summaries")
+    # The worker-facing schema and the serialized spec never carry the declared accounts.
+    wire = json.dumps(tool.function_schema()) + json.dumps(to_jsonable(tool))
+    assert "user_a" not in wire and "declared_accounts" not in wire

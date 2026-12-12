@@ -126,6 +126,7 @@ from base_harness.types import (
 from base_harness.types import FILE_DOWNLOAD_METADATA_KEY as _FILE_DOWNLOAD_METADATA_KEY
 from base_harness.types import FILE_DOWNLOAD_METADATA_VALUE as _FILE_DOWNLOAD_METADATA_VALUE
 from base_harness.worker_profiles import (
+    AUTH_TOKEN_TAMPER_TOOL,
     HOST_VERIFIER_TOOLS,
     PASSIVE_HTTP_VERIFY_TOOL,
     PENTEST_ORACLE_TOOL,
@@ -529,6 +530,26 @@ def enabled_passive_checks(catalog: ToolCatalog, capability: CapabilitySnapshot)
     if not isinstance(values, list):
         return ()
     return tuple(value for value in values if isinstance(value, str) and value)
+
+
+def configured_tamper_accounts(
+    catalog: ToolCatalog, capability: CapabilitySnapshot
+) -> tuple[str, ...]:
+    """Declared tamper account IDs only when a run profile can use the tamper verifier.
+
+    The IDs come from the tool's host-side `declared_accounts` (login credential reference
+    IDs, never user IDs or secrets); the worker-facing schema does not carry them.
+    """
+    tool = catalog.get(AUTH_TOKEN_TAMPER_TOOL)
+    if tool is None or not any(
+        tool.name in names for names in profile_tool_names(capability, catalog).values()
+    ):
+        return ()
+    seen: list[str] = []
+    for value in tool.declared_accounts:
+        if isinstance(value, str) and value and value not in seen:
+            seen.append(value)
+    return tuple(seen)
 
 
 XSS_CHAINS = (
@@ -1355,6 +1376,7 @@ def build_decision_messages(
     capability = snapshot or load_snapshot()
     credential_ids = configured_credential_ids(catalog, capability)
     passive_checks = enabled_passive_checks(catalog, capability)
+    tamper_accounts = configured_tamper_accounts(catalog, capability)
     # A declared coverage ledger the run cannot close is rejected at the run boundary; a direct
     # caller that skips it gets an error here rather than an obligation no worker can meet.
     missing_coverage = undispatchable_coverage(spec, capability.profiles)
@@ -1614,6 +1636,9 @@ def build_decision_messages(
             {"configured_credential_ids": list(credential_ids)} if credential_ids else {}
         ),
         **({"enabled_passive_checks": list(passive_checks)} if passive_checks else {}),
+        **(
+            {"configured_tamper_accounts": list(tamper_accounts)} if tamper_accounts else {}
+        ),
         # Keep the largest append-only history (`prior_summaries`) immediately
         # after the run-invariant fields and before per-round volatile fields
         # (`round_index`, `remaining_budgets`, `prior_decisions`) so consecutive

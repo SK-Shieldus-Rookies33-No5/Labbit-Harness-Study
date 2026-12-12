@@ -778,6 +778,7 @@ def auth_token_tamper_verify_tool(
         },
         handler=handler,
         self_authorizing=True,
+        declared_accounts=tuple(settings.accounts),
     )
 
 
