@@ -12,7 +12,7 @@ from base_harness.prompts import load_prompt
 from base_harness.redaction import harvest_record_secrets, mask_text, mask_url
 from base_harness.tools.transactions import TransactionStore
 from base_harness.tools.urls import resolve_http_url
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import PublicBound, ToolContext, ToolOutput, ToolSpec
 
 from .endpoints import _candidates, _origin
 
@@ -62,6 +62,181 @@ _JS_DYNAMIC_GET = re.compile(
 _STATIC_SUFFIX = re.compile(r"\.(?:js|css|map|png|jpe?g|svg|ico|woff2?|ttf|webp|gif)$", re.I)
 _MAX_BODY_CHARS = 1_000_000
 _MAX_NEXT_FETCHES = 50
+
+# Iter43 slice A (RFC 2.3): what the model and the audit log see. The handler document above is
+# unchanged and stays the in-process copy (`internal_content`) that worker aggregation reads.
+PUBLIC_MAX_BYTES = 16_000
+_PUBLIC_MAX_FETCHES = 10
+_PUBLIC_FETCH_URL_BYTES = 300
+_PUBLIC_ROW_BYTES = 1_200
+API_INVENTORY_OVERFLOW = (
+    '{"v":2,"analysis_status":"partial","issues":["inventory result could not be shown within '
+    'the output bound"],"endpoints_omitted":null,"overflow":true}'
+)
+# One code per sentence of the handler's `limitations`; the sentences are the legend in
+# prompts/tools/api_inventory/description.md. Order and wording are the handler's.
+LIMITATION_CODES = {
+    "Only raw HTTP traffic and documents captured by this worker were examined.":
+        "current_worker_captures_only",
+    "Examined transaction IDs contain only captures at the requested origin; "
+    "other-origin and invalid-URL captures are listed as skipped.":
+        "examined_ids_requested_origin_only_others_skipped",
+    "Earlier-worker raw captures are not reexamined; a private run-wide "
+    "secret index filters current URLs, and incomplete secret coverage "
+    "withholds all URL output.":
+        "earlier_worker_captures_not_reexamined_secret_index_filters_urls",
+    "Unvisited authenticated flows, undisclosed server routes, and unprovided "
+    "API specifications may be missing.":
+        "unvisited_or_undisclosed_routes_may_be_missing",
+    "JavaScript strings and declared paths are candidates until requested "
+    "and verified.":
+        "js_candidates_unverified_until_requested",
+    "JavaScript GET templates outside the supported Q(...) request-call "
+    "shape are unassessed; API coverage is not guaranteed.":
+        "unsupported_js_get_templates_unassessed",
+}
+# Every top-level key the handler writes, always. A masked document with any other key set
+# (a key renamed by literal masking, or one missing) cannot be projected.
+HANDLER_KEYS = frozenset({
+    "origin", "endpoints", "transactions_examined", "examined_transaction_ids",
+    "skipped_out_of_origin_transaction_ids", "source_counts", "next_fetches", "truncated",
+    "analysis_status", "issues", "completeness", "limitations",
+})
+PUBLIC_KEYS = (
+    "v", "origin", "analysis_status", "truncated", "issues", "transactions_examined",
+    "source_counts", "completeness", "limitation_codes", "next_fetches",
+    "next_fetches_omitted", "endpoints", "endpoints_omitted", "examined_transaction_id_count",
+    "skipped_out_of_origin_transaction_id_count",
+)
+_OVERFLOW_KEYS = frozenset({"v", "analysis_status", "issues", "endpoints_omitted", "overflow"})
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def project_api_inventory(text: str) -> str:
+    """Version 2 public document from the masked handler document (RFC 2.3).
+
+    Reads the handler's keys by name and adds no string that was not in the masked text apart
+    from fixed key names and codes. Any surprise raises, and the executor then emits the
+    overflow document instead of a cut."""
+    doc = json.loads(text)
+    if not isinstance(doc, dict) or set(doc) != HANDLER_KEYS:
+        raise ValueError("unexpected inventory document")
+    examined = doc["examined_transaction_ids"]
+    skipped = doc["skipped_out_of_origin_transaction_ids"]
+    fetches = doc["next_fetches"]
+    rows = doc["endpoints"]
+    limitations = doc["limitations"]
+    if not all(isinstance(item, list) for item in (examined, skipped, fetches, rows, limitations)):
+        raise ValueError("unexpected inventory document")
+    codes = [LIMITATION_CODES[sentence] for sentence in limitations]
+    shown_fetches = [
+        fetch for fetch in fetches
+        if isinstance(fetch, dict) and isinstance(fetch.get("url"), str)
+        and _utf8_len(fetch["url"]) <= _PUBLIC_FETCH_URL_BYTES
+    ][:_PUBLIC_MAX_FETCHES]
+    public: dict[str, Any] = {
+        "v": 2,
+        "origin": doc["origin"],
+        "analysis_status": doc["analysis_status"],
+        "truncated": doc["truncated"],
+        "issues": doc["issues"],
+        "transactions_examined": doc["transactions_examined"],
+        "source_counts": doc["source_counts"],
+        "completeness": doc["completeness"],
+        "limitation_codes": codes,
+        "next_fetches": shown_fetches,
+        "next_fetches_omitted": len(fetches) - len(shown_fetches),
+        "endpoints": [],
+        # Sized with every row omitted: the count only shrinks as rows are added.
+        "endpoints_omitted": len(rows),
+        "examined_transaction_id_count": len(examined),
+        "skipped_out_of_origin_transaction_id_count": len(skipped),
+    }
+    used = _utf8_len(_compact(public))
+    if used > PUBLIC_MAX_BYTES:
+        public["next_fetches"] = []
+        public["next_fetches_omitted"] = len(fetches)
+        used = _utf8_len(_compact(public))
+        if used > PUBLIC_MAX_BYTES:
+            return API_INVENTORY_OVERFLOW
+    shown: list[Any] = []
+    for row in rows:
+        size = _utf8_len(_compact(row))
+        if size > _PUBLIC_ROW_BYTES:
+            continue
+        size += 1 if shown else 0
+        if used + size > PUBLIC_MAX_BYTES:
+            break
+        shown.append(row)
+        used += size
+    public["endpoints"] = shown
+    public["endpoints_omitted"] = len(rows) - len(shown)
+    return _compact(public)
+
+
+def is_api_inventory_v2(text: str) -> bool:
+    """Shape check of the public document: version 2 with its closed key set, or the overflow."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return False
+    if (
+        not isinstance(doc, dict) or type(doc.get("v")) is not int or doc["v"] != 2
+        or not isinstance(doc.get("analysis_status"), str)
+        or not isinstance(doc.get("issues"), list)
+    ):
+        return False
+    if doc.get("overflow") is True:
+        return set(doc) == _OVERFLOW_KEYS
+    return (
+        list(doc) == list(PUBLIC_KEYS)
+        and isinstance(doc["endpoints"], list)
+        and isinstance(doc["limitation_codes"], list)
+        and all(code in LIMITATION_CODES.values() for code in doc["limitation_codes"])
+    )
+
+
+API_INVENTORY_BOUND = PublicBound(
+    max_bytes=PUBLIC_MAX_BYTES,
+    overflow=API_INVENTORY_OVERFLOW,
+    project=project_api_inventory,
+    validate=is_api_inventory_v2,
+)
+
+
+def secret_coverage_unverified(
+    store: TransactionStore, context: ToolContext
+) -> tuple[bool, bool]:
+    """(coverage unverified, durable count failed) for an inventory call by `context.run_id`.
+
+    The run-wide half is `TransactionStore.run_secret_coverage` (RFC 3.3 row 1). Each inventory
+    tool keeps the per-worker term: the worker's durable non-reference captures may not exceed
+    its local ones, since an unpersisted proxy capture of this worker could hold a secret."""
+    coverage = store.run_secret_coverage(context.run_id)
+    count_failed = coverage.reason == "count_failed"
+    coverage_unknown = not coverage.verified
+    sink = store.durable_sink
+    if sink is not None and not count_failed:
+        binding = store.get_worker_binding(context.run_id)
+        durable_run_id = binding[0] if binding is not None else context.run_id
+        local_count = len(store.ids(context.run_id))
+        try:
+            current_count = sink.count(run_id=durable_run_id, worker_run_id=context.run_id)
+            current_reference_count = sink.count(
+                run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
+            )
+            coverage_unknown |= current_count - current_reference_count > local_count
+        except Exception:
+            count_failed = True
+            coverage_unknown = True
+    return coverage_unknown, count_failed
 
 
 def _js_q_api_prefix(body: str) -> bool:
@@ -198,31 +373,9 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
                         records.append((transaction_id, record))
                     else:
                         skipped_transaction_ids.append(transaction_id)
-        index_complete, indexed_count = store.run_secret_index_state(context.run_id)
-        secret_coverage_unknown = not index_complete
-        sink = store.durable_sink
-        if sink is not None:
-            binding = store.get_worker_binding(context.run_id)
-            durable_run_id = binding[0] if binding is not None else context.run_id
-            try:
-                total_count = sink.count(run_id=durable_run_id)
-                current_count = sink.count(
-                    run_id=durable_run_id, worker_run_id=context.run_id
-                )
-                reference_count = sink.count(run_id=durable_run_id, source="reference")
-                current_reference_count = sink.count(
-                    run_id=durable_run_id, worker_run_id=context.run_id, source="reference"
-                )
-                nonreference_count = total_count - reference_count
-                # A proxy-only or otherwise unindexed capture may have contained a secret.
-                # A complete keyed index covers prior worker captures without exposing them.
-                secret_coverage_unknown |= (
-                    nonreference_count != indexed_count
-                    or current_count - current_reference_count > local_count
-                )
-            except Exception:
-                secret_coverage_unknown = True
-                issues.append("durable capture coverage could not be verified")
+        secret_coverage_unknown, count_failed = secret_coverage_unverified(store, context)
+        if count_failed:
+            issues.append("durable capture coverage could not be verified")
         if capture_incomplete:
             # An omitted capture may contain a credential used in an earlier candidate path.
             # Keep count/status metadata, but do not release any endpoint or fetch URL.
@@ -435,4 +588,5 @@ def api_inventory_tool(store: TransactionStore) -> ToolSpec:
         },
         handler=handler,
         url_params=("origin",),
+        public_bound=API_INVENTORY_BOUND,
     )

@@ -441,6 +441,8 @@ JavaScript가 표시된다. 이를 확인하려면 별도의 `http_request` GET 
 `completeness: not_guaranteed`는 서버에만 있는 경로, 방문하지 않은 인증 화면,
 제공되지 않은 API 명세를 이 도구만으로 알 수 없다는 뜻이다. 완전성에 가까운
 인벤토리는 서버 라우트 목록·API 게이트웨이·명세와 실제 트래픽을 대조해야 한다.
+모델과 감사 로그가 받는 공개 결과는 위 문서를 그대로 옮긴 것이 아니라 아래
+"Iter43 공개 출력과 발견 기록"의 버전 2 요약이다. 워커 집계는 위 문서를 그대로 읽는다.
 
 `http_request`와 `http_send`에 선택적 `session_id`를 지정하면 같은 플래너 실행의
 요청들이 메모리 쿠키 저장소를 공유한다. 로그인 요청과 후속 요청에 같은 ID를 쓰고,
@@ -666,11 +668,34 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
   각각 `index_gap`, `count_failed`, `count_mismatch`로 구분한다. 검증 성공 시 사유는 빈 문자열이다.
   빈 실행에서는 검증 성공과 색인 존재 여부를 따로 확인한다.
 
-후속 단계에 예약한 계약은 다음과 같다. 이 단계에서는 소비자의 출력을 전환하지 않는다.
+[A 단계](docs/engineering/iter43-rfc.md#22-run_api_inventory-output-version-2)에서 두 목록 도구의
+공개 출력은 버전 2(`"v":2`)다. 키 이름과 고정 문서는 호환성 계약이다.
 
-- [A 단계](docs/engineering/iter43-rfc.md#22-run_api_inventory-output-version-2)의 두 목록은
-  버전 2를 쓰며 한도 초과 시 각각 §2.2와 §2.3의 고정 JSON을 반환한다.
-  `http_extract`의 고정 문구 두 개는 [§5](docs/engineering/iter43-rfc.md#5-bounds)에 명시한다.
+- `run_api_inventory`는 압축 JSON 한 페이지(UTF-8 16,000바이트 이하)를 낸다. 키 순서는
+  `v, origin, analysis_status, issues, summary, page, scan_truncated, cached_scripts,
+  unfetched_scripts, endpoints, note`이고 스크립트 배열은 첫 페이지에만 있다.
+  `page`는 `generation, next, complete, superseded`이며 `next`(`g`+16진수 12자리`:`순번)를
+  새 선택 인자 `after`로 넘기면 같은 스냅샷의 다음 행부터 읽는다. 커서는 호스트 식별자의
+  해시와 정수만 담는다. 알 수 없거나 밀려난 세대, 다른 실행의 세대, 다른 워커의 로컬 수집으로
+  만든 세대의 커서는 모두 같은 만료 문서(`page.expired=true`)를 받는다. 비밀 범위가 검증되지
+  않으면 기존 보류 문서를 압축·버전 표기하고 `page`(`next:null`)를 더해 반환한다.
+  실행기는 마스킹한 페이지를 닫힌 키 목록(`is_inventory_page_v2`)으로 검사하고, 마스킹 후
+  바뀌거나 형식이 깨지거나 한도를 넘으면 196바이트 고정 문서(`page.overflow=true`)를 낸다.
+  스냅샷 캐시는 8개(각 행 5,000개·2,000,000바이트), JavaScript 분석 캐시는 32개(각 후보
+  2,000개·600,000바이트)까지 보관하며 덜어 낸 빌드는 `issues`에 고정 문장을 넣고 `partial`이 된다.
+- `api_inventory`의 공개 결과는 마스킹한 핸들러 문서를 투영한 버전 2다. 키 순서는
+  `v, origin, analysis_status, truncated, issues, transactions_examined, source_counts,
+  completeness, limitation_codes, next_fetches, next_fetches_omitted, endpoints,
+  endpoints_omitted, examined_transaction_id_count, skipped_out_of_origin_transaction_id_count`이다.
+  여섯 제한 문장은 `limitation_codes`의 코드로 바뀐다. 마스킹으로 핸들러 키가 바뀌거나 빠지면,
+  또는 맞출 수 없으면 149바이트 고정 문서(`overflow:true`)를 낸다. 워커 집계용
+  `internal_content`는 투영 전에 복사하며 기존과 같다.
+- 두 도구의 비밀 범위 판정은 `TransactionStore.run_secret_coverage`에 워커별 조건(이 워커의
+  영구 비참조 수집 수가 로컬 수집 수를 넘지 않음)을 더한 `secret_coverage_unverified` 하나를 쓴다.
+
+후속 단계에 예약한 계약은 다음과 같다.
+
+- `http_extract`의 고정 문구 두 개는 [§5](docs/engineering/iter43-rfc.md#5-bounds)에 명시한다.
 - C 단계에서 엔진은 `discovery_release_changed`에 `sanitizer_alters`, `secret_match`,
   `context_reference`, `identifier_excluded`, `coverage_unverified`별 건수만 남긴다.
   공개 상태에는 양수인 `discovery_withheld_count`만 추가한다. 잘못된 종류는 `<invalid>`로,
