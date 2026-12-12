@@ -1869,7 +1869,11 @@ class IncompleteWork:
     `reason` is one of: tool_errors, no_progress (candidate produced no new evidence), budget,
     cancelled, worker_error, worker_stopped, model_refused, skipped, timeout (time budget
     exhausted before/while the intent ran), round_timeout (the planner round did not produce
-    a decision in time; `intent_id` is `planner-round-<n>`).
+    a decision in time; `intent_id` is `planner-round-<n>`), interrupted (ENH-06: the process
+    died while the intent, or the planner round `planner-round-<n>`, was in flight; its effect
+    on the target is possible) and result_lost (ENH-06: the archive records the intent's
+    completion, but its result was never checkpointed). An `interrupted` or `result_lost`
+    intent never counts as a clean completion.
     """
 
     intent_id: str
@@ -2266,6 +2270,10 @@ class EngineEventType(StrEnum):
     FINAL_REVIEW_SWEEP_STARTED = "final_review_sweep_started"
     FINAL_REVIEW_SWEEP_FINISHED = "final_review_sweep_finished"
     DISCOVERY_RELEASE_CHANGED = "discovery_release_changed"
+    # ENH-06: a recovery was admitted (the admission's witness), and a checkpoint store was
+    # closed (its witness; `reason` is a run_checkpoint.CloseReason value and nothing else).
+    RUN_RECOVERED = "run_recovered"
+    CHECKPOINT_CLOSED = "checkpoint_closed"
 
 
 @dataclass(frozen=True, slots=True)

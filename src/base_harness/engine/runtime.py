@@ -46,6 +46,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -151,6 +152,12 @@ from base_harness.retry_requests import (
     unchanged_retries,
     without_rejected_retries,
 )
+from base_harness.run_checkpoint import (
+    CANCEL_CLOSE_UNRECORDED,
+    CheckpointSupport,
+    CheckpointWriter,
+    CloseReason,
+)
 from base_harness.run_db import publication
 from base_harness.scan_selection import decode_scan_profiles
 from base_harness.settlement import CONTRACT_PRODUCER, SettlementStore, verified_xss_rows
@@ -192,6 +199,20 @@ from base_harness.verdict_tiers import accepted_evidence_ids
 from base_harness.worker_profiles import effective_tools
 from base_harness.xss_workflow import without_unavailable_xss_chains, xss_workflow_issue
 
+from .checkpoint import (
+    ACCUMULATOR,
+    AUTH_BUDGET,
+    LOOP,
+    PAUSE,
+    ResumePlan,
+    apply_tail,
+    check_loop_quiescent,
+    export_accumulator,
+    export_auth_budget,
+    export_loop,
+    export_pause,
+    restore_accumulator,
+)
 from .lineage import (
     LINEAGE_OPS,
     LINEAGE_UNAVAILABLE,
@@ -537,6 +558,13 @@ def mask_public_event_secrets(
     return out
 
 
+# ENH-06: the dispatch record of the run executing on this thread (set by `run`, read at the top
+# of `_execute_round_intents`). It returns False when the wave must not start.
+_DISPATCH_RECORDER: ContextVar[Callable[[int, tuple[IntentTask, ...]], bool] | None] = ContextVar(
+    "base_harness_checkpoint_dispatch", default=None
+)
+
+
 def _intent_budget(item: IntentTask) -> dict[str, Any]:
     return {"id": item.id, "max_steps": item.max_steps, "max_tool_calls": item.max_tool_calls}
 
@@ -549,6 +577,10 @@ class ExplorationEngine:
     the review and checking that the window is still open. The grant itself must
     be a short, non-blocking update to the run's in-memory approval ledger.
     """
+
+    # ENH-06: what the assembly layer wires for round checkpoints (the run's proof source, index
+    # initialization, late-secret observer, login floor). None: this engine cannot checkpoint.
+    checkpoint_support: CheckpointSupport | None = None
 
     def __init__(
         self,
@@ -740,6 +772,8 @@ class ExplorationEngine:
             None,
         ]
         | None = None,
+        checkpoint: CheckpointWriter | None = None,
+        resume: ResumePlan | None = None,
     ) -> EngineRunResult:
         """Run bounded iterative planning and execution until completion, limit, or cancel.
 
@@ -753,6 +787,7 @@ class ExplorationEngine:
                 spec, run_id=run_id, settlement_store=settlement_store,
                 publish_result=publish_result, cancel_token=cancel_token,
                 pause_control=pause_control, permission_window=permission_window,
+                checkpoint=checkpoint, resume=resume,
                 on_event=on_event, observer=observer,
             )
         except BaseException:
@@ -771,7 +806,11 @@ class ExplorationEngine:
         permission_window: PermissionWindow | None,
         on_event: Callable[[EngineEvent], None] | None,
         observer: SnapshotObserver,
+        checkpoint: CheckpointWriter | None,
+        resume: ResumePlan | None,
     ) -> EngineRunResult:
+        if resume is not None and checkpoint is not None:
+            raise ValueError("a recovered run writes no checkpoint")
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         run_profile_ids = _planner_profile_ids(self._planner)
         # Capability ceiling at the run boundary, before any planning or settlement: a declared
@@ -797,6 +836,8 @@ class ExplorationEngine:
                     observer=observer,
                     permission_window=permission_window,
                     settlement_store=SettlementStore(Path(directory) / "settlement.sqlite3"),
+                    checkpoint=checkpoint,
+                    resume=resume,
                 )
         effective_run_id = run_id if run_id is not None else uuid4().hex
         settlement_store.start(
@@ -812,9 +853,12 @@ class ExplorationEngine:
         )
         token = cancel_token if cancel_token is not None else CancellationToken()
         started_at = self._timestamp()
+        if resume is not None:
+            started_at = str(resume.states[LOOP].scalars["started_at"])
 
         event_lock = Lock()
-        seq_counter = 0
+        # A recovered run continues the archive's sequence, which already holds run_recovered.
+        seq_counter = resume.archive_max_seq if resume is not None else 0
         settled = Event()  # set once ENGINE_RUN_FINISHED was emitted; later emits are dropped
 
         def capture_keys() -> tuple[str, ...]:
@@ -868,6 +912,8 @@ class ExplorationEngine:
                 )
                 if on_event is not None:
                     on_event(record)
+                if checkpoint is not None:
+                    checkpoint.note_event(record.seq, name)
                 return record
 
         acc = _RunAccumulator(
@@ -879,6 +925,23 @@ class ExplorationEngine:
             EngineEventType.DISCOVERY_RELEASE_CHANGED, round_index=acc.round_index,
             counts=dict(counts),
         )
+        checkpoint_support = self.checkpoint_support
+        if resume is not None:
+            # J-5, in this order, before the first snapshot, planner state or prerequisite:
+            # coverage is marked incomplete, then the collections are restored (and, with
+            # Iter43 slice C, every restored discovery is withheld).
+            if checkpoint_support is None:
+                raise ValueError("this engine cannot recover a run")
+            checkpoint_support.mark_resumed()
+            restore_accumulator(acc, resume.states[ACCUMULATOR])
+            apply_tail(acc, resume)
+            checkpoint_support.restore_login_floor(
+                int(resume.states[AUTH_BUDGET].scalars["login_floor"])
+            )
+            if pause_control is not None:
+                pause_control.restore_total_paused(
+                    float(resume.states[PAUSE].scalars["total_paused_s"])
+                )
         state_lock = Lock()
         lineage_store: IntentContextStore | None = None
         if lineage_mode:
@@ -913,13 +976,19 @@ class ExplorationEngine:
                 active = tuple(sorted(acc.active_intent_ids))
             observer.install(number, (snapshot_state, vulns, snaps, active), final=final)
 
-        emit(
-            EngineEventType.ENGINE_RUN_STARTED,
-            **({"capability_digest": self._capability_digest} if self._capability_digest else {}),
-            objective=objective_spec.objective,
-            constraints=objective_spec.constraints,
-            scope=objective_spec.scope,
-        )
+        if checkpoint is not None:
+            checkpoint.bind_emit(emit)
+        if resume is None:
+            emit(
+                EngineEventType.ENGINE_RUN_STARTED,
+                **(
+                    {"capability_digest": self._capability_digest}
+                    if self._capability_digest else {}
+                ),
+                objective=objective_spec.objective,
+                constraints=objective_spec.constraints,
+                scope=objective_spec.scope,
+            )
         notify_state()
 
         constraints = objective_spec.constraints
@@ -1159,8 +1228,121 @@ class ExplorationEngine:
             except ModelExchangeCaptureError:
                 capture_failed()
         consecutive_planner_errors = 0
-        rounds = count(1) if constraints.max_rounds == 0 else range(1, constraints.max_rounds + 1)
+        # ENH-06: the work budget a round commit measures elapsed time against.
+        work_budget_s = None if run_seconds is None else run_seconds - reserve_s
+        first_round = 1
+        if resume is not None:
+            loop_state = resume.states[LOOP].scalars
+            rejected_only_decisions = int(loop_state["rejected_only_decisions"])
+            rounds_started = int(loop_state["rounds_started"])
+            permission_round_handled = bool(loop_state["permission_round_handled"])
+            consecutive_planner_errors = int(loop_state["consecutive_planner_errors"])
+            xss_replans = int(loop_state["xss_replans"])
+            unavailable_xss_decisions = int(loop_state["unavailable_xss_decisions"])
+            refused_retry_decisions = int(loop_state["refused_retry_decisions"])
+            bola_replans = int(loop_state["bola_replans"])
+            blocked_bola_decisions = int(loop_state["blocked_bola_decisions"])
+            sweep_latched = bool(loop_state["sweep_latched"])
+            sweep_rounds_total = int(loop_state["sweep_rounds_total"])
+            sweep_rounds_left = int(loop_state["sweep_rounds_left"])
+            sweep_open = bool(loop_state["sweep_open"])
+            (sweep_held_outcome,) = resume.states[LOOP].collections["sweep_held_outcome"]
+            (last_bola_pending,) = resume.states[LOOP].collections["last_bola_pending"]
+            if work_budget_s is not None:
+                # Time while the run was dead is not charged.
+                work_deadline = Deadline.after(
+                    max(0.0, work_budget_s - float(loop_state["work_elapsed_s"])),
+                    clock=self._monotonic,
+                    label="run",
+                    request_timeout_s=constraints.request_timeout_s,
+                )
+            first_round = resume.resume_round
+
+        def export_checkpoint() -> dict[str, Any]:
+            """Every participant at a round commit (2.1, 2.2); raises on class Z state."""
+            remaining = work_deadline.remaining()
+            values = {
+                "started_at": started_at,
+                "rejected_only_decisions": rejected_only_decisions,
+                "rounds_started": rounds_started,
+                "permission_round_handled": permission_round_handled,
+                "consecutive_planner_errors": consecutive_planner_errors,
+                "work_elapsed_s": (
+                    0.0 if work_budget_s is None or remaining is None
+                    else max(0.0, work_budget_s - remaining)
+                ),
+                "xss_replans": xss_replans,
+                "unavailable_xss_decisions": unavailable_xss_decisions,
+                "refused_retry_decisions": refused_retry_decisions,
+                "bola_replans": bola_replans,
+                "blocked_bola_decisions": blocked_bola_decisions,
+                "sweep_latched": sweep_latched,
+                "sweep_rounds_total": sweep_rounds_total,
+                "sweep_rounds_left": sweep_rounds_left,
+                "sweep_open": sweep_open,
+                "sweep_held_outcome": sweep_held_outcome,
+                "last_bola_pending": last_bola_pending,
+                "final_status": final_status,
+                "final_reason": final_reason,
+                "final_error": final_error,
+                "planner_terminal_outcome": planner_terminal_outcome,
+                "planner_failure": planner_failure,
+                "cancel_emitted": cancel_emitted,
+                "lineage_round_input": lineage_round_input,
+                "lineage_handoff": lineage_handoff,
+            }
+            check_loop_quiescent(values)
+            return {
+                ACCUMULATOR: export_accumulator(acc),
+                LOOP: export_loop(values),
+                PAUSE: export_pause(
+                    pause_control.total_paused_seconds if pause_control is not None else 0.0
+                ),
+                AUTH_BUDGET: export_auth_budget(
+                    checkpoint_support.login_floor() if checkpoint_support is not None else 0
+                ),
+            }
+
+        def checkpoint_boundary() -> None:
+            """After a commit site or dispatch record, with no lock held (3.5, Locks rule 1)."""
+            assert checkpoint is not None
+            cancel_reason = checkpoint.boundary()
+            if cancel_reason is not None:
+                token.cancel(cancel_reason)
+
+        def checkpoint_commit(round_index: int) -> None:
+            """Call site 1 and 2 of 3.5: commit the previous iteration (J-3)."""
+            assert checkpoint is not None
+            refresh = getattr(acc, "refresh_release", None)
+            if callable(refresh):
+                refresh()  # H6, before event_lock: a refresh may emit
+            with event_lock:
+                checkpoint.commit_round(
+                    round_index - 1, export_checkpoint, first=round_index == first_round
+                )
+            checkpoint_boundary()
+
+        def record_dispatch(round_index: int, intents: tuple[IntentTask, ...]) -> bool:
+            """Call site 3: a dispatch generation before the first intent_scheduled."""
+            assert checkpoint is not None
+            latest = acc.decisions[-1] if acc.decisions else None
+            decision = latest if latest is not None and latest.round_index == round_index else None
+            with event_lock:
+                checkpoint.record_dispatch(round_index, intents, decision)
+            checkpoint_boundary()
+            return not token.is_cancelled()
+
+        _DISPATCH_RECORDER.set(record_dispatch if checkpoint is not None else None)
+        rounds = (
+            count(first_round) if constraints.max_rounds == 0
+            else range(first_round, constraints.max_rounds + 1)
+        )
         for round_index in rounds:
+            if checkpoint is not None:
+                # First statement of an iteration (J-3): before the sweep bookkeeping, the pause
+                # gate and planner_round_started, so the head's watermark holds no event of this
+                # round and a parked run has its last round on disk.
+                checkpoint_commit(round_index)
             # A recoverable planner error retries the same round after a cooldown (bounded by
             # max_consecutive_planner_errors); every other path leaves this loop to stop the run.
             planner_retry: dict[str, Any] | None = None
@@ -2468,6 +2650,11 @@ class ExplorationEngine:
 
             notify_state()
 
+        _DISPATCH_RECORDER.set(None)
+        if checkpoint is not None:
+            # Call site 4: the store ends at loop exit, before finalization can call the planner.
+            checkpoint.close(CloseReason.LOOP_EXIT)
+            checkpoint.finish_close()
         # A sweep the loop left open: its last round ran (max_rounds reached) or the run
         # stopped inside it.
         end_sweep(
@@ -2494,6 +2681,13 @@ class ExplorationEngine:
         if pause_control is not None:
             # Finalization and settlement have begun: later pause requests are refused.
             pause_control.wake()
+        if (
+            checkpoint is not None and checkpoint.loop_exit_check()
+            and final_status is RunLifecycleStatus.COMPLETED
+        ):
+            # ENH-06 loop-exit check (3.5): a close recorded nowhere stops a run that would go
+            # on to the synthesis; the check below settles it CANCELLED without a planner call.
+            token.cancel(CANCEL_CLOSE_UNRECORDED)
         if not capture_failed() and token.is_cancelled():
             handle_cancel()  # cancel requested after the loop ended: no synthesis, settle CANCELLED
         coverage_ledger: BolaLedger | None = None
@@ -3723,6 +3917,11 @@ class ExplorationEngine:
         worker_checkpoint: Callable[[IntentTask], WorkerPauseCheckpoint | None] | None = None,
     ) -> _RoundOutcome:
         work_deadline = deadline if deadline is not None else Deadline(None, clock=self._monotonic)
+        recorder = _DISPATCH_RECORDER.get()
+        if recorder is not None:
+            # ENH-06 call site 3. A refused record (superseded store, or a close recorded
+            # nowhere) has cancelled the run: every worker below then skips as cancelled.
+            recorder(round_index, intents)
         for item in intents:
             emit(
                 EngineEventType.INTENT_SCHEDULED,

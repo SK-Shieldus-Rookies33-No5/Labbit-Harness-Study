@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
+import threading
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -46,6 +48,35 @@ TIMING_DEFINITION = (
 )
 
 Record = dict[str, Any]
+
+
+def _notifies_run_secret_observer(method: Callable[..., Any]) -> Callable[..., Any]:
+    """ENH-06: deliver the forms a capture method indexed to the run's late-secret observer.
+
+    The method queues forms while it holds the store lock; they are handed over here, after the
+    method returned and the lock was released, on the same thread. An observer that raises does
+    not reach the capture site.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        local = self._secret_forms
+        outer = getattr(local, "pending", None)
+        local.pending = [] if outer is None else outer
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            if outer is None:
+                pending, local.pending = local.pending, None
+                for run_id, forms in pending:
+                    with self._lock:
+                        callback = self._run_secret_observers.get(run_id)
+                    if callback is not None:
+                        # An observer's exception never reaches the capture site.
+                        with suppress(Exception):
+                            callback(forms)
+
+    return wrapper
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +181,10 @@ class TransactionStore:
         self._read_calls: dict[str, dict[str, str]] = {}
         self.cookie_sessions = CookieSessionStore()
         self._lock = Lock()
+        # ENH-06: per planner run, one late-secret observer. It receives the newly indexed
+        # forms in memory, after the store lock is released, on the capturing thread.
+        self._run_secret_observers: dict[str, Callable[[tuple[str, ...]], None]] = {}
+        self._secret_forms = threading.local()
 
     @property
     def durable_sink(self) -> Any | None:
@@ -349,6 +384,28 @@ class TransactionStore:
             index = self._run_secret_indices.get(run_id)
             return {str(reason): count for reason, count in index.gaps.items()} if index else {}
 
+    def set_run_secret_observer(
+        self, run_id: str, callback: Callable[[tuple[str, ...]], None] | None
+    ) -> None:
+        """ENH-06 (J-2): register the late-secret observer of planner run `run_id`, or remove it.
+
+        After new forms are indexed for the run and the store lock is released, the capturing
+        thread passes those forms to the callback. A callback that raises is ignored here: the
+        observer latches its own close on any exception of its own.
+        """
+        with self._lock:
+            if callback is None:
+                self._run_secret_observers.pop(run_id, None)
+            else:
+                self._run_secret_observers[run_id] = callback
+
+    def _queue_secret_forms(self, run_id: str, forms: tuple[str, ...]) -> None:
+        # Caller holds self._lock; the forms are delivered by _notifies_run_secret_observer.
+        if forms and run_id in self._run_secret_observers:
+            pending = getattr(self._secret_forms, "pending", None)
+            if pending is not None:
+                pending.append((run_id, forms))
+
     def clear_run_secret_index(self, run_id: str) -> None:
         """Discard private fingerprints and the per-run key when the planner run closes."""
         with self._lock:
@@ -359,6 +416,7 @@ class TransactionStore:
                 if capture.parent_run_id != run_id
             }
 
+    @_notifies_run_secret_observer
     def observe_proxy_secret_capture(
         self, parent_run_id: str, worker_run_id: str, record: Record
     ) -> None:
@@ -428,7 +486,7 @@ class TransactionStore:
                 ):
                     index.record_gap(CoverageGap.PROXY_IDENTITY_MISMATCH)
                     return
-                index.add(record)
+                self._queue_secret_forms(parent_run_id, index.add(record))
                 if (
                     response is None or execution.get("error") is not None
                     or response.get("body", {}).get("truncated") is not False
@@ -516,6 +574,7 @@ class TransactionStore:
             except (AttributeError, KeyError, TypeError, ValueError, UnicodeError):
                 return False
 
+    @_notifies_run_secret_observer
     def register_run_secrets(self, worker_run_id: str, *secrets: str) -> None:
         """Fingerprint browser-login credentials without retaining raw values or adding captures."""
         with self._lock:
@@ -528,7 +587,7 @@ class TransactionStore:
             try:
                 if any(not isinstance(secret, str) or not secret for secret in secrets):
                     raise ValueError("run secret must be a nonempty string")
-                index.add_values(secrets)
+                self._queue_secret_forms(run_id, index.add_values(secrets))
             except (TypeError, ValueError, RecursionError, UnicodeError):
                 index.record_gap(CoverageGap.INVALID_SECRET)
 
@@ -567,6 +626,7 @@ class TransactionStore:
         finally:
             self.unbind_worker(worker_run_id)
 
+    @_notifies_run_secret_observer
     def add(
         self,
         run_id: str,
@@ -637,7 +697,10 @@ class TransactionStore:
             if already_proxied and proxy_capture is not None:
                 if not pre_attested:
                     try:
-                        index.add_values(harvest_record_secrets((record,), min_length=4))
+                        self._queue_secret_forms(
+                            parent_run_id,
+                            index.add_values(harvest_record_secrets((record,), min_length=4)),
+                        )
                     except (TypeError, ValueError, RecursionError, UnicodeError):
                         index.record_gap(CoverageGap.HARVEST_ERROR)
                 request = record.get("request") or {}
@@ -656,7 +719,7 @@ class TransactionStore:
                 index.capture_count += 1
                 proxy_matches = False
             else:
-                index.add(record)
+                self._queue_secret_forms(parent_run_id, index.add(record))
                 proxy_matches = False
             if already_proxied and not proxy_matches:
                 # The proxy captured the actual wire request first. This tool record

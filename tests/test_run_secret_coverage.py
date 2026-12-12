@@ -73,6 +73,7 @@ def test_coverage_gap_values_are_the_log_contract() -> None:
         "proxy_capture_partial",
         "producer_unattested",
         "invalid_secret",
+        "resumed",
     ]
 
 

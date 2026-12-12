@@ -207,6 +207,29 @@ class PauseControl:
         return self._max_total
 
     @property
+    def total_paused_seconds(self) -> float:
+        """ENH-06: cumulative parked time of closed parks (what a checkpoint stores)."""
+        with self._cond:
+            return self._total_paused
+
+    def restore_total_paused(self, seconds: float) -> None:
+        """ENH-06: carry the cumulative pause time of a recovered run, so `max_total_pause_s`
+        spans the recovery. Only before the gate was used; the restored time is never credited
+        to the new run's deadline."""
+        if (
+            isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds) or seconds < 0
+        ):
+            raise ValueError("restored pause time must be a finite non-negative number")
+        with self._cond:
+            if self._parked_at is not None or self._total_paused or self._claimed:
+                raise RuntimeError("pause time can only be restored on an unused gate")
+            self._total_paused = float(seconds)
+            self._claimed = float(seconds)
+            if self._total_paused >= self._max_total:
+                self._limit_reached = True
+
+    @property
     def paused_seconds(self) -> float:
         """Cumulative parked time, including a park in progress."""
         with self._cond:

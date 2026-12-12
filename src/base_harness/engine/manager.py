@@ -6,6 +6,8 @@ import copy
 import json
 import logging
 import re
+import secrets
+import sqlite3
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -16,6 +18,7 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
+from base_harness import run_lock
 from base_harness.errors import (
     EngineError,
     PlanningError,
@@ -23,10 +26,23 @@ from base_harness.errors import (
     RunStateConflict,
     _CancellationClosed,
 )
+from base_harness.private_files import (
+    PathUntrusted,
+    PinnedRunDir,
+    PlatformUnsupported,
+    platform_supported,
+)
 from base_harness.protocols import RunExporter
 from base_harness.redaction import sanitize_output
+from base_harness.run_checkpoint import (
+    CheckpointStore,
+    CheckpointWriter,
+    CloseReason,
+    NoStoreReason,
+)
 from base_harness.run_db import NAME, RunDB, active_connection, publication
 from base_harness.types import (
+    CONTEXT_MODE_INTENT_LINEAGE,
     EngineEvent,
     EngineEventType,
     EngineRunResult,
@@ -47,6 +63,8 @@ from base_harness.types import (
 )
 from base_harness.types import RunOperationResult as RunOperationResult
 
+from . import recovery as _recovery
+from .checkpoint import RecoveryRefused, compat_document, spec_shape_digest
 from .managed_run import _ManagedRun as _ManagedRun
 from .pause import DEFAULT_MAX_TOTAL_PAUSE_S, PauseControl
 from .runtime import (
@@ -57,6 +75,9 @@ from .runtime import (
 )
 
 EngineFactory = Callable[[ObjectiveSpec, Path], ExplorationEngine]
+# ENH-06: the compatibility document, the capability digest and a configuration error code of
+# the engine the factory would build for a spec, computed without building it.
+EngineDescriber = Callable[[ObjectiveSpec], tuple[bytes, str, str]]
 CompletionHook = Callable[[EngineRunResult, Path], tuple[Mapping[str, str], str]]
 
 
@@ -147,7 +168,11 @@ class RunManager:
         archive_snapshot: Callable[[RunDB, str], RunSnapshot | None] | None = None,
         archive_state: Callable[[RunDB, str], ExplorationState | None] | None = None,
         max_total_pause_s: float = DEFAULT_MAX_TOTAL_PAUSE_S,
+        describe_engine: EngineDescriber | None = None,
     ) -> None:
+        # ENH-06: None means this manager cannot recover a run (rows 15 to 17 cannot be checked).
+        self._describe_engine = describe_engine
+        self._pending_bindings: dict[str, str] = {}
         if type(max_concurrent_runs) is not int or max_concurrent_runs < 1:
             raise ValueError("max_concurrent_runs must be a positive integer")
         PauseControl(max_total_pause_s=max_total_pause_s)  # validate once, up front
@@ -189,8 +214,20 @@ class RunManager:
         documents: Mapping[str, bytes] | None = None,
         engine_setup: Callable[[ExplorationEngine], None] | None = None,
         after_run: Callable[[EngineRunResult, Path], None] | None = None,
+        recovery_binding: str | None = None,
     ) -> RunSnapshot:
-        """Register and execute an isolated iterative run synchronously or in the background."""
+        """Register and execute an isolated iterative run synchronously or in the background.
+
+        ENH-06: `recovery_binding` is the SHA-256 of the effective record the entry point wrote
+        into the run directory. A run without one gets no checkpoint store (`unbound_source`).
+        """
+        if recovery_binding is None:
+            with self._table_lock:
+                recovery_binding = self._pending_bindings.pop(run_id or "", None)
+        if recovery_binding is not None and not (
+            isinstance(recovery_binding, str) and re.fullmatch(r"[0-9a-f]{64}", recovery_binding)
+        ):
+            raise ValueError("recovery_binding must be a SHA-256 hex digest")
         if self._read_only:
             raise EngineError("run creation is disabled for an archive reader")
         if engine_setup is not None and not callable(engine_setup):
@@ -232,6 +269,7 @@ class RunManager:
                 engine_setup=engine_setup,
                 pause_control=PauseControl(max_total_pause_s=self._max_total_pause_s),
             )
+            entry.recovery_binding = recovery_binding
             run_dir.mkdir(parents=True, exist_ok=True)
             if (
                 run_dir.is_symlink()
@@ -246,12 +284,19 @@ class RunManager:
                     for identifier, data in documents.items():
                         pin_document(run_dir, identifier, data)
                         pinned.append(identifier)
+                # ENH-06 (5.1): the writer lock is taken before run.sqlite3 exists, so no prober
+                # sees this archive without it. None (no flock, or a name already there): the run
+                # proceeds without a checkpoint store.
+                if not entry.events_path.exists():
+                    entry.run_lock = run_lock.acquire_new(run_dir)
                 # Reserve across manager processes. A restart reads the archived ledger;
                 # it does not schedule another job under an existing run identity.
                 entry.ledger.path.touch(mode=0o600, exist_ok=False)
                 entry.ledger.start(effective_run_id, objective_spec.criteria)
                 RunDB(entry.events_path).initialize(effective_run_id)
             except BaseException as exc:
+                if entry.run_lock is not None:
+                    entry.run_lock.release()
                 for identifier in pinned:
                     (run_dir / ".documents" / identifier).unlink(missing_ok=True)
                 if documents:
@@ -860,6 +905,223 @@ class RunManager:
                         self.cancel_run(entry.run_id, reason="manager shutdown while paused")
                 entry.pause_control.wake()
         self._pool.shutdown(wait=wait)
+        if wait:
+            for entry in entries:
+                # ENH-06: retry a scrub left pending (3.5, "after settlement and at shutdown").
+                self._end_checkpoint(entry)
+
+    # ------------------------------------------------------------------ ENH-06 checkpoints
+    def _no_store(self, entry: _ManagedRun, reason: NoStoreReason) -> None:
+        with entry.lock:
+            entry.no_store_reason = reason.value
+
+    def _open_checkpoint(
+        self, entry: _ManagedRun, engine: ExplorationEngine
+    ) -> CheckpointWriter | None:
+        """Create the run's private store and writer, or record why the run has none (4.1)."""
+        support = getattr(engine, "checkpoint_support", None)
+        if entry.objective.constraints.context_mode == CONTEXT_MODE_INTENT_LINEAGE:
+            return self._no_store(entry, NoStoreReason.CONTEXT_MODE)
+        if entry.recovery_binding is None:
+            return self._no_store(entry, NoStoreReason.UNBOUND_SOURCE)
+        if entry.run_lock is None:
+            return self._no_store(entry, NoStoreReason.NO_WRITER_LOCK)
+        if support is None or not _accepts_keyword(engine.run, "checkpoint"):
+            return self._no_store(entry, NoStoreReason.ENGINE_UNSUPPORTED)
+        if not platform_supported():
+            return self._no_store(entry, NoStoreReason.PLATFORM_UNSUPPORTED)
+        from base_harness import __version__
+        from base_harness.settlement import VERSION as SETTLEMENT_VERSION
+
+        from .recovery import criteria_digest
+
+        try:
+            pinned = PinnedRunDir(
+                entry.run_dir.parent, entry.run_dir.name, create_private=True
+            )
+        except (PathUntrusted, PlatformUnsupported, OSError):
+            return self._no_store(entry, NoStoreReason.PATH_UNTRUSTED)
+        token = secrets.token_bytes(16)
+        meta = {
+            "run_id": entry.run_id,
+            "writer_token": token,
+            "effective_sha256": entry.recovery_binding,
+            "spec_shape_sha256": spec_shape_digest(entry.objective),
+            "criteria_sha256": criteria_digest(entry.objective),
+            "capability_digest": getattr(engine, "_capability_digest", None) or "",
+            "compat_json": compat_document(
+                context_mode=entry.objective.constraints.context_mode,
+                assurance_policy=getattr(engine, "assurance_policy", None),
+                harness_version=__version__,
+                evaluator_version=SETTLEMENT_VERSION,
+            ),
+        }
+        try:
+            store = CheckpointStore.create(pinned, meta)
+        except (PathUntrusted, OSError, ValueError, sqlite3.Error):
+            pinned.close()
+            return self._no_store(entry, NoStoreReason.PATH_UNTRUSTED)
+        writer = CheckpointWriter(
+            entry.run_id, support, store=store, pinned=pinned, writer_token=token
+        )
+        with entry.lock:
+            entry.checkpoint = writer
+        return writer
+
+    def _end_checkpoint(self, entry: _ManagedRun) -> None:
+        """Close, scrub and release the writer; idempotent (retried at settlement and shutdown).
+
+        A run that raised before its loop exit never reached call site 4; its settlement already
+        makes it unrecoverable (row 4), so the store only has to go."""
+        writer = entry.checkpoint
+        if writer is None:
+            return
+        writer.close(CloseReason.LOOP_EXIT)
+        writer.finish_close()
+        if not writer.scrub_pending:
+            writer.shutdown()
+            with entry.lock:
+                entry.checkpoint = None
+            if writer.pinned is not None:
+                writer.pinned.close()
+
+    def bind_recovery(self, run_id: str, recovery_binding: str) -> None:
+        """ENH-06: the effective-record digest the next `start_run(run_id=...)` binds, for an
+        entry point that starts the run through a helper it does not own."""
+        if not re.fullmatch(r"[0-9a-f]{64}", recovery_binding or ""):
+            raise ValueError("recovery_binding must be a SHA-256 hex digest")
+        with self._table_lock:
+            self._pending_bindings[run_id] = recovery_binding
+
+    def recovery_status(self, run_id: str) -> dict[str, Any]:
+        """Closed-grammar recovery status of a live run (no value of the run)."""
+        entry = self._require(run_id)
+        with entry.lock:
+            writer = entry.checkpoint
+            status: dict[str, Any] = {
+                "store": "none" if writer is None else "active",
+                "reason": entry.no_store_reason,
+                "recovered": entry.resume_plan is not None,
+            }
+        if writer is not None:
+            status.update(writer.status())
+        return status
+
+    def _binding(self, run_id: str, spec: ObjectiveSpec, effective_sha256: str):
+        from .checkpoint import Binding
+
+        if self._describe_engine is None:
+            return Binding(spec, effective_sha256, None, "", "describe_unavailable")
+        try:
+            compat, digest, error = self._describe_engine(spec)
+        except Exception as exc:  # the description must be pure; any failure refuses
+            return Binding(spec, effective_sha256, None, "", type(exc).__name__)
+        return Binding(spec, effective_sha256, compat, digest, error)
+
+    def _recovery_target(self, run_id: str, out_dir: Path | None) -> Path:
+        if self._read_only:
+            raise RecoveryRefused("cli_run_read_only")
+        if not isinstance(run_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id
+        ):
+            raise RecoveryRefused("path_untrusted", "run_id")
+        with self._table_lock:
+            if self._closed:
+                raise EngineError("RunManager has been shut down")
+            if run_id in self._runs:
+                raise RecoveryRefused("run_active")
+        return Path(out_dir).resolve() if out_dir is not None else self._out_dir
+
+    def recovery_preflight(
+        self, run_id: str, spec: ObjectiveSpec, effective_sha256: str, *,
+        out_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Rows 1 to 17 of 5.4 with no write: what `GET /runs/{id}/recovery` and `--check` show."""
+        try:
+            base_dir = self._recovery_target(run_id, out_dir)
+            plan = _recovery.inspect_run(
+                base_dir, run_id, self._binding(run_id, spec, effective_sha256)
+            )
+        except RecoveryRefused as exc:
+            return {"recoverable": False, "code": exc.code}
+        return _recovery.describe(plan)
+
+    def recover_run(
+        self,
+        run_id: str,
+        spec: ObjectiveSpec,
+        effective_sha256: str,
+        *,
+        out_dir: Path | None = None,
+        background: bool = False,
+        after_run: Callable[[EngineRunResult, Path], None] | None = None,
+    ) -> RunSnapshot:
+        """Continue a crashed run from its last round commit (5.3). Raises RecoveryRefused with
+        the code of the first failing row; nothing is written before the admission (step 7)."""
+        base_dir = self._recovery_target(run_id, out_dir)
+        pinned, lock = _recovery.open_run(base_dir, run_id)
+        admitted = False
+        try:
+            plan, before = _recovery.preflight(
+                pinned, run_id, self._binding(run_id, spec, effective_sha256)
+            )
+            entry = _ManagedRun(
+                run_id=run_id,
+                objective=spec,
+                run_dir=base_dir / run_id,
+                cancel_token=CancellationToken(),
+                pause_control=PauseControl(max_total_pause_s=self._max_total_pause_s),
+            )
+            entry.run_lock = lock
+            entry.no_store_reason = NoStoreReason.RECOVERED.value
+            entry.status = RunLifecycleStatus.RUNNING
+            plan = self._admit(entry, pinned, plan, before)
+            admitted = True
+            entry.resume_plan = plan
+            if plan.start_paused:
+                entry.pause_control.request_pause()
+            with self._table_lock:
+                if self._closed or run_id in self._runs:
+                    raise EngineError("RunManager cannot take the recovered run")
+                self._runs[run_id] = entry
+                if background:
+                    entry.future = self._pool.submit(self._execute_run, entry, after_run)
+        except BaseException:
+            if not admitted:
+                lock.release()
+            raise
+        finally:
+            pinned.close()
+        if not background:
+            self._execute_run(entry, after_run)
+        return copy.deepcopy(entry.snapshot())
+
+    def _admit(self, entry: _ManagedRun, pinned: PinnedRunDir, plan, before):
+        """Step 7: (a) change check by file calls, (b) `run_recovered` in one archive
+        transaction that compares the archive with the plan, (c) the store is removed."""
+        from dataclasses import replace as _replace
+
+        from base_harness.run_checkpoint import JOURNAL_NAME, STORE_NAME, events_digest
+
+        if _recovery.Signatures.read(pinned) != before:
+            raise RecoveryRefused("checkpoint_changed")
+        ts = _utc_now_iso()
+        with publication(entry.events_path):
+            db = active_connection(entry.events_path)
+            rows = db.execute("SELECT seq, event FROM public_events ORDER BY seq").fetchall()
+            max_seq = rows[-1][0] if rows else 0
+            if max_seq != plan.archive_max_seq or events_digest(rows) != plan.events_sha256:
+                raise RecoveryRefused("checkpoint_changed")
+            seq = max_seq + 1
+            entry.record_events(EngineEvent(
+                seq=seq, ts=ts, run_id=entry.run_id,
+                event=EngineEventType.RUN_RECOVERED.value,
+                data=plan.recovered_event(),
+            ))
+        for name in (STORE_NAME, JOURNAL_NAME):
+            with suppress(OSError, PathUntrusted):
+                pinned.unlink(name)
+        return _replace(plan, archive_max_seq=seq)
 
     def _require(self, run_id: str) -> _ManagedRun:
         with self._table_lock:
@@ -986,6 +1248,14 @@ class RunManager:
                 {"pause_control": entry.pause_control}
                 if _accepts_keyword(engine.run, "pause_control") else {}
             )
+            if entry.resume_plan is not None:
+                if not _accepts_keyword(engine.run, "resume") or (
+                    getattr(engine, "checkpoint_support", None) is None
+                ):
+                    raise EngineError("this engine cannot continue a recovered run")
+                pause_kwargs["resume"] = entry.resume_plan
+            elif (writer := self._open_checkpoint(entry, engine)) is not None:
+                pause_kwargs["checkpoint"] = writer
             if not pause_kwargs:
                 # A custom engine without pause support never parks: refuse pause requests.
                 entry.pause_control.wake()
@@ -1169,4 +1439,10 @@ class RunManager:
                             "Post-run callback failed (%s)", type(exc).__name__
                         )
             finally:
-                entry.done_event.set()
+                try:
+                    self._end_checkpoint(entry)
+                finally:
+                    # After the run's last archive write (5.1): a prober now sees it ended.
+                    if entry.run_lock is not None:
+                        entry.run_lock.release()
+                    entry.done_event.set()

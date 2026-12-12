@@ -302,6 +302,9 @@ class AuthContextStore:
         # Reverse index of the above: (run, origin, display alias) -> private account ID.
         self._planner_alias_accounts: dict[tuple[str, str, str], str] = {}
         self._login_counts: dict[tuple[str, str, str], int] = {}
+        # ENH-06 (4.6): after a recovery every account starts at the highest login count any
+        # account had before the crash. One integer, no account ID.
+        self._login_floor = 0
         self._logins_in_progress: set[tuple[str, str, str]] = set()
         self._identity_proofs: set[tuple[str, str, str]] = set()
         self._trusted_bindings_used: set[tuple[str, str, str]] = set()
@@ -471,7 +474,8 @@ class AuthContextStore:
                     "action='acquire' (not browser_login); if acquire reports the context is "
                     "awaiting publication, retry acquire shortly"
                 )
-            if self._login_counts.get(key, 0) >= self._max_account_logins:
+            used = max(self._login_counts.get(key, 0), self._login_floor)
+            if used >= self._max_account_logins:
                 raise AuthContextError("account login refresh limit reached")
             self._logins_in_progress.add(key)
 
@@ -503,7 +507,22 @@ class AuthContextStore:
                     alias = "account-" + digest[:32]
                     self._planner_account_aliases[key] = alias
                     self._planner_alias_accounts[(key[0], key[1], alias)] = account_id
-                self._login_counts[key] = self._login_counts.get(key, 0) + 1
+                self._login_counts[key] = (
+                    max(self._login_counts.get(key, 0), self._login_floor) + 1
+                )
+
+    def login_floor(self) -> int:
+        """ENH-06: the highest completed login count of any account (and of the restored floor)."""
+        with self._lock:
+            return max((self._login_floor, *self._login_counts.values()))
+
+    def restore_login_floor(self, count: int) -> None:
+        """ENH-06: apply a recovered run's login floor to every account (stricter than the truth
+        for accounts that logged in less; stores no account name)."""
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("login floor must be a non-negative integer")
+        with self._lock:
+            self._login_floor = max(self._login_floor, count)
 
     def release_unpublished_worker_logins(self, worker_run_id: str) -> int:
         """Invalidate and release unpublished login contexts owned by a finished worker.

@@ -66,6 +66,13 @@ class _ManagedRun:
     # Frozen assurance policy of the engine built for this run (None before it is built and
     # for a legacy engine). Kept so a terminal summary still says the run is tier-aware.
     assurance_policy: Any | None = None
+    # ENH-06: the run's writer lock (run_lock.RunLock), the digest of the effective record the
+    # entry point bound, the checkpoint writer, a recovery plan, and why a run has no store.
+    run_lock: Any | None = field(default=None, repr=False)
+    recovery_binding: str | None = None
+    checkpoint: Any | None = field(default=None, repr=False)
+    resume_plan: Any | None = field(default=None, repr=False)
+    no_store_reason: str = ""
 
     def __post_init__(self) -> None:
         self.state = ExplorationState(run_id=self.run_id)

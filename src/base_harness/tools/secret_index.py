@@ -38,6 +38,8 @@ class CoverageGap(StrEnum):
     PROXY_CAPTURE_PARTIAL = "proxy_capture_partial"
     PRODUCER_UNATTESTED = "producer_unattested"
     INVALID_SECRET = "invalid_secret"
+    # ENH-06: the run was recovered in a new process; fingerprints harvested before are gone.
+    RESUMED = "resumed"
 
 
 def secret_anchor(secret: str) -> str:
@@ -68,14 +70,15 @@ class _RunSecretIndex:
         self.gaps[reason] = count + 1
         return count == 0
 
-    def add(self, record: Record) -> None:
+    def add(self, record: Record) -> tuple[str, ...]:
         self.capture_count += 1
         try:
-            self.add_values(harvest_record_secrets((record,), min_length=4))
+            return self.add_values(harvest_record_secrets((record,), min_length=4))
         except (TypeError, ValueError, RecursionError, UnicodeError):
             self.record_gap(CoverageGap.HARVEST_ERROR)
+            return ()
 
-    def add_values(self, secrets: Iterable[str]) -> None:
+    def add_values(self, secrets: Iterable[str]) -> tuple[str, ...]:
         """Index every new fingerprint that fits; record one capacity gap if any did not.
 
         Each anchor is indexed as written and case-folded, so a caller that also probes the
@@ -84,8 +87,11 @@ class _RunSecretIndex:
         direction); it can double a secret's fingerprints toward the capacity bound.
 
         Encoding errors propagate before anything is inserted so the caller can code the gap.
+
+        Returns the forms that were newly indexed (ENH-06: the caller hands them, in memory and
+        after releasing its lock, to a late-secret observer; they are never stored).
         """
-        new: dict[tuple[int, bytes], None] = {}
+        new: dict[tuple[int, bytes], str] = {}
         for secret in secrets:
             anchor = secret_anchor(secret)
             for form in dict.fromkeys((anchor, anchor.casefold())):
@@ -93,13 +99,16 @@ class _RunSecretIndex:
                     len(form), hmac.digest(self.key, form.encode("utf-8"), "sha256")
                 )
                 if fingerprint not in self.fingerprints:
-                    new[fingerprint] = None
+                    new.setdefault(fingerprint, form)
         room = max(_MAX_INDEXED_SECRETS - len(self.fingerprints), 0)
+        added: list[str] = []
         for fingerprint in list(new)[:room]:
             self.fingerprints.add(fingerprint)
             self.lengths.add(fingerprint[0])
+            added.append(new[fingerprint])
         if len(new) > room:
             self.record_gap(CoverageGap.CAPACITY)
+        return tuple(added)
 
     def contains(self, decoded_path: str) -> bool:
         for length in self.lengths:

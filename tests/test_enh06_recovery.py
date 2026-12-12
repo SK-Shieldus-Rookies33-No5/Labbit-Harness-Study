@@ -1,0 +1,439 @@
+"""ENH-06 crash recovery, end to end on real SQLite and a real process kill.
+
+Contracts protected here (RFC docs/engineering/enh06-sqlite-checkpoint-rfc.md, revision 5):
+- A bound run keeps a private round store while it runs and removes it at loop exit, recording
+  `checkpoint_closed{loop_exit}` (3.5); an unbound run gets no store (4.1, `unbound_source`).
+- A process killed with SIGKILL in round 2 is continued from its round-1 commit in a new process:
+  the burned round is recorded `interrupted`, `run_recovered` is appended once, the store is
+  removed at admission, coverage is marked `resumed`, and a second recovery is refused (5.3).
+- Every refusal row reached here (5.4) leaves the run directory byte-for-byte unchanged, and the
+  untouched twin of the same crash is still admitted (AT-24).
+- Before admission no SQLite connection opens the store or a sidecar-bearing archive in place;
+  a sidecar-free archive is opened immutable and read-only (AT-29).
+- A late secret matching a stored text latches the close and scrubs the store (3.4), and a close
+  that is recorded nowhere stops a run that would otherwise complete (3.5, loop-exit check).
+
+Scripted models only: no provider and no target is contacted. This is not a live-provider
+validation.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from base_harness import private_files, run_checkpoint, run_lock
+from base_harness.engine import recovery
+from base_harness.engine.checkpoint import RecoveryRefused
+from base_harness.run_checkpoint import STORE_NAME, CheckpointWriter
+from base_harness.types import Criteria, RunLifecycleStatus
+from tests import enh06_scenario as scenario
+
+pytestmark = pytest.mark.skipif(
+    not private_files.platform_supported(), reason="needs Linux /proc/self/fd and flock"
+)
+
+RUN = scenario.RUN_ID
+
+
+def _events(run_dir: Path) -> list[tuple[int, str, dict]]:
+    with closing(sqlite3.connect(run_dir / "run.sqlite3")) as db:
+        rows = db.execute("SELECT seq, event, body FROM public_events ORDER BY seq").fetchall()
+    return [(seq, name, json.loads(body)) for seq, name, body in rows]
+
+
+def _tree(root: Path) -> dict[str, tuple[int, str]]:
+    """Every file under a run directory: mode and content digest."""
+    out = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file():
+            out[str(path.relative_to(root))] = (
+                path.stat().st_mode, hashlib.sha256(path.read_bytes()).hexdigest()
+            )
+    return out
+
+
+def _manager(root: Path, **kwargs):
+    harness = scenario.build_harness(root, **kwargs)
+    return harness, harness.create_manager()
+
+
+# --------------------------------------------------------------------------- crashed run
+@pytest.fixture(scope="module")
+def crashed(tmp_path_factory) -> Path:
+    """One real crash: the child is SIGKILLed while round 2's intent is in flight."""
+    root = tmp_path_factory.mktemp("crashed")
+    script = Path(scenario.__file__)
+    proc = subprocess.Popen(
+        [sys.executable, str(script), str(root)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 90
+        while not (root / "marker").exists():
+            assert proc.poll() is None, "child ended before the crash point"
+            assert time.monotonic() < deadline, "child never reached the crash point"
+            time.sleep(0.05)
+        time.sleep(0.2)  # let the in-flight worker events land
+    finally:
+        proc.kill()
+        proc.wait(30)
+    assert proc.returncode == -9
+    assert (root / RUN / "private" / STORE_NAME).exists()
+    return root
+
+
+@pytest.fixture
+def twin(crashed: Path, tmp_path: Path) -> Path:
+    """A private copy of the crashed tree (modes kept); tests may change or recover it."""
+    root = tmp_path / "out"
+    root.mkdir()
+    shutil.copytree(crashed / RUN, root / RUN, symlinks=True)
+    return root
+
+
+# --------------------------------------------------------------------------- normal runs
+def test_bound_run_writes_round_store_and_removes_it_at_loop_exit(tmp_path: Path) -> None:
+    harness, manager = _manager(tmp_path)
+    seen: list[int] = []
+    original = CheckpointWriter.commit_round
+
+    def spy(self, round_index, export, *, first=False):
+        result = original(self, round_index, export, first=first)
+        seen.append(self.head_generation)
+        assert (tmp_path / RUN / "private" / STORE_NAME).exists()
+        return result
+
+    try:
+        CheckpointWriter.commit_round = spy
+        snapshot = manager.start_run(scenario.spec(), run_id=RUN, recovery_binding=scenario.BINDING)
+    finally:
+        CheckpointWriter.commit_round = original
+        manager.shutdown()
+        harness.close()
+    assert snapshot.status is RunLifecycleStatus.COMPLETED
+    # Round commits at the top of rounds 1..3 plus a dispatch generation before each wave.
+    assert seen == [1, 3, 5]
+    names = [name for _s, name, _b in _events(tmp_path / RUN)]
+    closed = [b for _s, n, b in _events(tmp_path / RUN) if n == "checkpoint_closed"]
+    assert [c["data"]["reason"] for c in closed] == ["loop_exit"]
+    assert names.index("checkpoint_closed") < names.index("engine_run_finished")
+    assert sorted(p.name for p in (tmp_path / RUN / "private").iterdir()) == ["checkpoint.log"]
+    assert stat_mode(tmp_path / RUN / "private") == 0o700
+
+
+def stat_mode(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def test_unbound_run_has_no_store_and_no_witness(tmp_path: Path) -> None:
+    harness, manager = _manager(tmp_path)
+    try:
+        snapshot = manager.start_run(scenario.spec(), run_id=RUN)
+        status = manager.recovery_status(RUN)
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert snapshot.status is RunLifecycleStatus.COMPLETED
+    assert status == {"store": "none", "reason": "unbound_source", "recovered": False}
+    assert not (tmp_path / RUN / "private").exists()
+    assert "checkpoint_closed" not in [n for _s, n, _b in _events(tmp_path / RUN)]
+    # The manager owns the liveness lock and released it after the last archive write.
+    assert run_lock.probe(tmp_path / RUN) == "terminated"
+
+
+# --------------------------------------------------------------------------- recovery
+def test_crashed_run_is_continued_once_from_its_last_round_commit(twin: Path) -> None:
+    run_dir = twin / RUN
+    before = _events(run_dir)
+    assert before[-1][1] != "engine_run_finished"
+    assert run_lock.probe(run_dir) == "terminated"
+    coverage: list = []
+
+    class Model(scenario.Model):
+        def complete(self, messages, tools):
+            if "iterative exploration planner" in messages[0].content:
+                coverage.append((
+                    harness._store.run_secret_coverage(RUN),
+                    harness._store.run_secret_coverage_gaps(RUN),
+                ))
+            return super().complete(messages, tools)
+
+    model = Model()
+    harness, manager = _manager(twin, model=model)
+    try:
+        check = manager.recovery_preflight(RUN, scenario.spec(), scenario.BINDING)
+        assert check == {
+            "recoverable": True, "code": "", "checkpoint_round": 1, "resume_round": 3,
+            "interrupted_intents": 1, "result_lost_intents": 0, "impact": "possible",
+        }
+        snapshot = manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+        result = manager.get_result(RUN)
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert snapshot.status is RunLifecycleStatus.COMPLETED
+    assert model.planner_rounds == [3]  # round 2 is burned, never planned again
+    after = _events(run_dir)
+    # The archive prefix is untouched; one run_recovered follows the crashed tail.
+    assert [(s, n) for s, n, _b in after[: len(before)]] == [(s, n) for s, n, _b in before]
+    recovered = [b for _s, n, b in after if n == "run_recovered"]
+    assert len(recovered) == 1
+    data = recovered[0]["data"]
+    assert data["checkpoint_round"] == 1 and data["resume_round"] == 3
+    assert data["interrupted_intents"] == ["w2"] and data["result_lost_intents"] == []
+    assert data["impact"] == "possible" and data["index_coverage"] == "incomplete"
+    assert after[len(before)][1] == "run_recovered"
+    assert "engine_run_started" not in [n for _s, n, _b in after[len(before):]]
+    assert [(w.intent_id, w.reason) for w in result.state.incomplete_work] == [
+        ("w2", "interrupted")
+    ]
+    assert result.state.round_index == 3
+    # J-5: coverage is incomplete (`resumed`) before the first planner call of the new process.
+    state, gaps = coverage[0]
+    assert state.verified is False and state.reason == "index_gap" and "resumed" in gaps
+    assert not (run_dir / "private" / STORE_NAME).exists()
+    # A second recovery, from a fresh process view, is refused and changes nothing.
+    tree = _tree(run_dir)
+    harness2, manager2 = _manager(twin)
+    try:
+        again = manager2.recovery_preflight(RUN, scenario.spec(), scenario.BINDING)
+        with pytest.raises(RecoveryRefused) as refused:
+            manager2.recover_run(RUN, scenario.spec(), scenario.BINDING)
+    finally:
+        manager2.shutdown()
+        harness2.close()
+    assert again["code"] == "run_settled"
+    assert refused.value.code == "run_settled"
+    assert _tree(run_dir) == tree
+
+
+def _append_event(run_dir: Path, name: str, *, round_index: int, data: dict | None = None) -> None:
+    with closing(sqlite3.connect(run_dir / "run.sqlite3")) as db, db:
+        (seq,) = db.execute("SELECT max(seq) FROM public_events").fetchone()
+        body = {
+            "seq": seq + 1, "ts": "2026-12-12T00:00:00+00:00", "run_id": RUN, "event": name,
+            "round_index": round_index, "intent_id": "", "worker_run_id": "", "data": data or {},
+        }
+        db.execute(
+            "INSERT INTO public_events VALUES(?,?,?,?)", (seq + 1, "", name, json.dumps(body))
+        )
+
+
+def _corrupt_store(run_dir: Path) -> None:
+    path = run_dir / "private" / STORE_NAME
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2 + 100] ^= 0xFF
+    path.write_bytes(bytes(data))
+
+
+def _hold_lock(run_dir: Path):
+    fd = os.open(run_dir / ".run.lock", os.O_RDWR)
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+REFUSALS = {
+    "run_ownership_unverifiable": lambda d: (d / ".run.lock").unlink(),
+    "path_untrusted": lambda d: os.chmod(d / "private", 0o755),
+    "archive_journal_present": lambda d: (d / "run.sqlite3-journal").write_bytes(b""),
+    "run_settled": lambda d: _append_event(d, "engine_run_finished", round_index=2),
+    "finalization_started": lambda d: _append_event(d, "final_synthesis", round_index=2),
+    "checkpoint_closed": lambda d: _append_event(
+        d, "checkpoint_closed", round_index=2, data={"reason": "late_secret"}
+    ),
+    "recovery_limit_reached": lambda d: _append_event(d, "run_recovered", round_index=0),
+    "cancel_pending": lambda d: _append_event(d, "cancel_requested", round_index=2),
+    "checkpoint_missing": lambda d: (d / "private" / STORE_NAME).unlink(),
+    "checkpoint_corrupt": _corrupt_store,
+    "tail_spans_rounds": lambda d: _append_event(d, "planner_round_started", round_index=3),
+    "tail_state_published": lambda d: _append_event(d, "vulnerability_recorded", round_index=2),
+    "tail_unclassified": lambda d: _append_event(d, "engine_run_started", round_index=2),
+}
+
+
+@pytest.mark.parametrize("code", sorted(REFUSALS))
+def test_refusal_rows_leave_the_tree_unchanged(twin: Path, code: str) -> None:
+    run_dir = twin / RUN
+    REFUSALS[code](run_dir)
+    tree = _tree(run_dir)
+    harness, manager = _manager(twin)
+    try:
+        check = manager.recovery_preflight(RUN, scenario.spec(), scenario.BINDING)
+        with pytest.raises(RecoveryRefused) as refused:
+            manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert check == {"recoverable": False, "code": code}
+    assert refused.value.code == code
+    assert _tree(run_dir) == tree
+
+
+def test_live_writer_is_refused_as_run_active(twin: Path) -> None:
+    run_dir = twin / RUN
+    fd = _hold_lock(run_dir)
+    try:
+        tree = _tree(run_dir)
+        harness, manager = _manager(twin)
+        try:
+            with pytest.raises(RecoveryRefused) as refused:
+                manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+        finally:
+            manager.shutdown()
+            harness.close()
+    finally:
+        os.close(fd)
+    assert refused.value.code == "run_active"
+    assert _tree(run_dir) == tree
+
+
+def _binding_variants():
+    other_criteria = Criteria.parse({"rules": [{
+        "artifact": "evidence_inventory", "kind": "csv", "required": True,
+        "allow_empty": False, "columns": ["snapshot_id"], "producer": "evidence_inventory",
+    }]})
+    return {
+        "checkpoint_spec_mismatch": dict(binding="0" * 64),
+        "checkpoint_spec_mismatch_shape": dict(spec=scenario.spec(max_rounds=6)),
+        "checkpoint_criteria_mismatch": dict(
+            spec=dataclasses.replace(scenario.spec(), criteria=other_criteria)
+        ),
+        "checkpoint_compat_mismatch": dict(describe=lambda d: (d[0] + b" ", d[1], d[2])),
+        "recovery_config_unavailable": dict(describe=lambda d: (d[0], d[1], "provider_unset")),
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_binding_variants()))
+def test_binding_rows_refuse_without_writing(twin: Path, case: str) -> None:
+    variant = _binding_variants()[case]
+    run_dir = twin / RUN
+    tree = _tree(run_dir)
+    harness, manager = _manager(twin)
+    if "describe" in variant:
+        real = manager._describe_engine
+        manager._describe_engine = lambda spec: variant["describe"](real(spec))
+    try:
+        with pytest.raises(RecoveryRefused) as refused:
+            manager.recover_run(
+                RUN, variant.get("spec", scenario.spec()), variant.get("binding", scenario.BINDING)
+            )
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert refused.value.code == case.removesuffix("_shape")
+    assert _tree(run_dir) == tree
+
+
+def test_no_in_place_sqlite_on_store_or_sidecar_archive_before_admission(twin: Path) -> None:
+    run_dir = twin / RUN
+    sidecars = [n for n in recovery.ARCHIVE_SIDECARS if (run_dir / n).exists()]
+    recovery.connections.clear()
+    harness, manager = _manager(twin)
+    try:
+        check = manager.recovery_preflight(RUN, scenario.spec(), scenario.BINDING)
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert check["recoverable"] is True
+    targets = list(recovery.connections)
+    assert targets, "the preflight read nothing"
+    for target, uri in targets:
+        assert STORE_NAME not in target or str(run_dir) not in target
+        assert "/private/" not in target
+        if uri:
+            assert target.endswith("?mode=ro&immutable=1")
+            assert not sidecars, "a sidecar-bearing archive must be copied, not opened"
+        else:
+            assert str(twin) not in target  # scratch copies only
+    # The sidecar-free variant: checkpoint the archive so no -wal/-shm remain.
+    with closing(sqlite3.connect(run_dir / "run.sqlite3")) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for name in recovery.ARCHIVE_SIDECARS:
+        (run_dir / name).unlink(missing_ok=True)
+    recovery.connections.clear()
+    harness, manager = _manager(twin)
+    try:
+        assert manager.recovery_preflight(RUN, scenario.spec(), scenario.BINDING)["recoverable"]
+    finally:
+        manager.shutdown()
+        harness.close()
+    archive_opens = [t for t, uri in recovery.connections if uri]
+    assert len(archive_opens) == 1 and archive_opens[0].endswith("?mode=ro&immutable=1")
+
+
+# --------------------------------------------------------------------------- closes
+def test_late_secret_latches_close_and_scrubs_store(tmp_path: Path) -> None:
+    holder: dict = {}
+
+    def probe(_args, _ctx) -> str:
+        holder["calls"] = holder.get("calls", 0) + 1
+        if holder["calls"] == 2:
+            # A value the round-1 commit already stored (the intent text) becomes a secret.
+            holder["harness"]._store.register_run_secrets(RUN, "Explore w1")
+            deadline = time.monotonic() + 5
+            while (tmp_path / RUN / "private" / STORE_NAME).exists():
+                assert time.monotonic() < deadline, "closer thread never scrubbed the store"
+                time.sleep(0.01)
+        return "probe ok"
+
+    harness = scenario.build_harness(tmp_path, probe=probe)
+    holder["harness"] = harness
+    manager = harness.create_manager()
+    try:
+        snapshot = manager.start_run(scenario.spec(), run_id=RUN, recovery_binding=scenario.BINDING)
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert snapshot.status is RunLifecycleStatus.COMPLETED
+    events = _events(tmp_path / RUN)
+    closed = [b["data"]["reason"] for _s, n, b in events if n == "checkpoint_closed"]
+    assert closed == ["late_secret"]
+    log = (tmp_path / RUN / "private" / "checkpoint.log").read_text()
+    assert "closed reason=late_secret" in log and "Explore" not in log
+
+
+def test_close_recorded_nowhere_cancels_a_run_that_would_complete(tmp_path, monkeypatch) -> None:
+    def fail() -> None:
+        raise OSError("injected")
+
+    monkeypatch.setitem(private_files._FAULTS, "checkpoint_empty_commit", fail)
+    monkeypatch.setitem(private_files._FAULTS, "checkpoint_unlink", fail)
+    monkeypatch.setattr(CheckpointWriter, "_witness", lambda self, reason: False)
+    holder: dict = {}
+
+    def probe(_args, _ctx) -> str:
+        holder["calls"] = holder.get("calls", 0) + 1
+        if holder["calls"] == 1:
+            writer = holder["manager"]._runs[RUN].checkpoint
+            writer.close(run_checkpoint.CloseReason.WRITE_FAILED)
+        return "probe ok"
+
+    harness = scenario.build_harness(tmp_path, probe=probe)
+    manager = harness.create_manager()
+    holder["manager"] = manager
+    try:
+        snapshot = manager.start_run(scenario.spec(), run_id=RUN, recovery_binding=scenario.BINDING)
+    finally:
+        monkeypatch.undo()
+        manager.shutdown()
+        harness.close()
+    assert snapshot.status is RunLifecycleStatus.CANCELLED
+    events = _events(tmp_path / RUN)
+    cancels = [b for _s, n, b in events if n == "cancel_requested"]
+    assert cancels and "checkpoint_close_unrecorded" in json.dumps(cancels[0])
+    assert "final_synthesis" not in [n for _s, n, _b in events]

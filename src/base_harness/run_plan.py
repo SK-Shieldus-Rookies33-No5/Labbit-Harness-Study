@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import math
@@ -81,6 +82,7 @@ from base_harness.config import (
     url_path_is_ambiguous,
 )
 from base_harness.contracts import ContractCatalog, ContractCatalogError, parse_catalog
+from base_harness.engine.checkpoint import RecoveryRefused
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError, _CancellationClosed
 from base_harness.planner.frontier import (
@@ -591,6 +593,8 @@ class ExperimentResult:
     reports: Mapping[str, str]
     target_base_url: str
     settlement: Mapping[str, Any] | None = None
+    # ENH-06 `--resume-check`: the closed-grammar preflight result (no write was made).
+    recovery: Mapping[str, Any] | None = None
 
 
 # --------------------------------------------------------------------------- 검증 도우미
@@ -2240,6 +2244,19 @@ def _run_lifecycle(
         spec, run_id=run_id, background=True,
         **({"documents": documents} if documents is not None else {}),
     )
+    return _await_lifecycle(manager, run_id, wait_timeout_s)
+
+
+def _recover_lifecycle(
+    manager: RunManager, spec: ObjectiveSpec, run_id: str, wait_timeout_s: float,
+    recovery_binding: str,
+) -> RunSnapshot:
+    """ENH-06: continue a crashed run (`--resume-run`), then wait like `_run_lifecycle`."""
+    manager.recover_run(run_id, spec, recovery_binding, background=True)
+    return _await_lifecycle(manager, run_id, wait_timeout_s)
+
+
+def _await_lifecycle(manager: RunManager, run_id: str, wait_timeout_s: float) -> RunSnapshot:
     try:
         return manager.wait(run_id, timeout_s=wait_timeout_s)
     except (TimeoutError, KeyboardInterrupt) as exc:
@@ -2410,12 +2427,25 @@ def run_experiment(
     bola_use_http_proxy: bool = False,
     bola_proxy_upstream_ca_file: str | Path | None = None,
     xss_browser_enabled: bool = False,
+    resume_run: str | None = None,
+    resume_check: bool = False,
 ) -> ExperimentResult:
     """실험을 끝까지 실행한다(매니저는 항상 finally에서 정리). 대상은 시작하지 않는다.
 
     모델은 provider JSON(`HarnessConfig.from_env(provider_file=...)`)에서만 온다. 모든 설정·
     provider 선택 검증은 어떤 스레드·네트워크 활동보다 먼저 끝난다.
     """
+    if resume_run is not None:
+        # ENH-06 (5.3): the same configuration, flags and environment rebuild the run; the
+        # effective record is rendered again and only its digest is compared (row 15).
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", resume_run):
+            raise ExperimentError("--resume-run needs a run identifier")
+        if documents or bola_operator_review_dir is not None:
+            raise ExperimentError(
+                "--resume-run does not take --document or --bola-operator-review-dir"
+            )
+    elif resume_check:
+        raise ExperimentError("--resume-check needs --resume-run")
     cfg = apply_coverage_checks(cfg)
     xss_observer = cli_xss_browser_observer(cfg, xss_browser_enabled)
     require_oracle_profile(cfg)
@@ -2565,7 +2595,7 @@ def run_experiment(
         raise ExperimentError("private pentest_oracle approval was not granted")
     # The only child process before the run: nothing is created when it fails.
     require_ptai_install(cfg)
-    run_id = f"{cfg.name}-{uuid4().hex[:8]}"
+    run_id = resume_run if resume_run is not None else f"{cfg.name}-{uuid4().hex[:8]}"
     run_dir = base_dir / run_id
     record = effective_config(
         cfg,
@@ -2593,6 +2623,12 @@ def run_experiment(
         record["criteria_approval"] = criteria_approval
     if model is None:
         backfill_provider_models(record, base_config)
+    effective_bytes = (
+        json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n"
+    ).encode("utf-8")
+    recovery_binding = hashlib.sha256(effective_bytes).hexdigest()
+    if resume_run is not None and not run_dir.is_dir():
+        raise ExperimentError(f"--resume-run: no run directory for {run_id}")
     # Owner-only whatever the umask: the run directory is where the archive and the judge
     # output are published, and nobody else may add or swap entries in it.
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2608,16 +2644,15 @@ def run_experiment(
         except (OSError, ValueError) as exc:
             raise ExperimentError(f"invalid BOLA operator review directory: {exc}") from exc
     effective_path = run_dir / EFFECTIVE_CONFIG_NAME
-    effective_path.write_text(
-        json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    if cfg.contract_checks is not None:
+    # A recovery writes nothing before its admission (5.3): the record and catalogs are there.
+    if resume_run is None:
+        effective_path.write_bytes(effective_bytes)
+    if cfg.contract_checks is not None and resume_run is None:
         # The canonical catalog text whose SHA-256 the contract rules pin, kept for replay.
         (run_dir / CONTRACT_CATALOG_FILE).write_text(
             cfg.contract_checks.canonical_text() + "\n", encoding="utf-8"
         )
-    if checklist is not None:
+    if checklist is not None and resume_run is None:
         # The parsed catalog whose digest the effective config records. The PDF is not copied.
         (run_dir / CHECKLIST_CATALOG_FILE).write_text(
             json.dumps(checklist.catalog.to_dict(), ensure_ascii=False, sort_keys=True,
@@ -2724,44 +2759,62 @@ def run_experiment(
         criteria=cfg.criteria,
     )
     reviewer = (lambda _requests: True) if auto_approve_in_scope else permission_reviewer
-    # Taken before the manager creates run.sqlite3, so the UI never sees this archive without
-    # its liveness lock; released once the archive is closed (the judge below only reads it).
-    run_lock = _acquire_run_lock(run_dir)
+    # ENH-06 (5.1): the manager owns the liveness lock now. It takes `.run.lock` before it
+    # creates run.sqlite3 and releases it after the run's last archive write.
+    manager = harness.create_manager(
+        out_dir=base_dir,
+        permission_reviewer=reviewer,
+        permission_approval_mode="auto_in_scope" if auto_approve_in_scope else "interactive",
+    )
     try:
-        manager = harness.create_manager(
-            out_dir=base_dir,
-            permission_reviewer=reviewer,
-            permission_approval_mode="auto_in_scope" if auto_approve_in_scope else "interactive",
-        )
-        try:
-            snapshot = _run_lifecycle(manager, spec, run_id, cfg.wait_timeout_s, documents)
-            result = manager.get_result(run_id)
-            outcome = result.objective_outcome if result is not None else None
-            artifacts = manager.get_artifacts(run_id)
-            reports = dict(artifacts.get("reports", {}) or {})
-            markdown_path = _materialize_markdown_report(run_dir, run_id)
-            if markdown_path is not None:
-                reports["markdown"] = str(markdown_path)
-            experiment = ExperimentResult(
-                run_id=run_id,
-                run_dir=run_dir,
-                objective_outcome=outcome,
-                exit_code=objective_exit_code(outcome),
-                status=snapshot.status.value,
-                stop_reason=result.stop_reason.value if result is not None else "",
-                effective_config_path=effective_path,
-                events_path=str(artifacts.get("events_path", "")),
-                reports=reports,
-                target_base_url=base_url,
-                settlement=result.settlement if result else None,
+        if resume_check:
+            check = manager.recovery_preflight(run_id, spec, recovery_binding)
+            return ExperimentResult(
+                run_id=run_id, run_dir=run_dir, objective_outcome=None,
+                exit_code=0 if check["recoverable"] else CONFIG_ERROR_EXIT,
+                status="recovery_check", stop_reason=str(check["code"]),
+                effective_config_path=effective_path, events_path="", reports={},
+                target_base_url=base_url, recovery=check,
             )
-        finally:
-            try:
-                manager.shutdown()
-            finally:
-                harness.close()
+        try:
+            if resume_run is not None:
+                snapshot = _recover_lifecycle(
+                    manager, spec, run_id, cfg.wait_timeout_s, recovery_binding
+                )
+            else:
+                # The effective record's digest binds the run's checkpoint store (3.6). A manager
+                # without the hook (a test double) starts the run without a store.
+                bind = getattr(manager, "bind_recovery", None)
+                if callable(bind):
+                    bind(run_id, recovery_binding)
+                snapshot = _run_lifecycle(manager, spec, run_id, cfg.wait_timeout_s, documents)
+        except RecoveryRefused as exc:
+            raise ExperimentError(f"recovery refused: {exc.code}") from None
+        result = manager.get_result(run_id)
+        outcome = result.objective_outcome if result is not None else None
+        artifacts = manager.get_artifacts(run_id)
+        reports = dict(artifacts.get("reports", {}) or {})
+        markdown_path = _materialize_markdown_report(run_dir, run_id)
+        if markdown_path is not None:
+            reports["markdown"] = str(markdown_path)
+        experiment = ExperimentResult(
+            run_id=run_id,
+            run_dir=run_dir,
+            objective_outcome=outcome,
+            exit_code=objective_exit_code(outcome),
+            status=snapshot.status.value,
+            stop_reason=result.stop_reason.value if result is not None else "",
+            effective_config_path=effective_path,
+            events_path=str(artifacts.get("events_path", "")),
+            reports=reports,
+            target_base_url=base_url,
+            settlement=result.settlement if result else None,
+        )
     finally:
-        _release_run_lock(run_lock)
+        try:
+            manager.shutdown()
+        finally:
+            harness.close()
     # Layer 3 is opt-in and post-commit: the archive is closed, and nothing below alters it,
     # the settlement, the outcome or the exit code.
     judge_provider = selections.judge[1]
@@ -2961,6 +3014,15 @@ def build_parser() -> argparse.ArgumentParser:
         )
         if name == "run":
             p.add_argument(
+                "--resume-run", default=None, metavar="RUN_ID",
+                help=("continue a crashed run from its last round checkpoint (ENH-06); the same "
+                      "config, flags and environment must rebuild the same effective record"),
+            )
+            p.add_argument(
+                "--resume-check", action="store_true",
+                help="with --resume-run: print whether the run is recoverable and write nothing",
+            )
+            p.add_argument(
                 "--document", action="append", default=[], metavar="ID=PATH",
                 help="pin UTF-8 input for document intents (max 20, 1 MiB each)",
             )
@@ -3121,10 +3183,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             bola_use_http_proxy=args.bola_use_http_proxy,
             bola_proxy_upstream_ca_file=args.bola_proxy_upstream_ca_file,
             xss_browser_enabled=args.enable_xss_browser,
+            resume_run=args.resume_run,
+            resume_check=args.resume_check,
         )
     except ConfigError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return CONFIG_ERROR_EXIT
+    if result.recovery is not None:
+        print(json.dumps(dict(result.recovery), ensure_ascii=True, sort_keys=True))
+        return result.exit_code
     outcome = result.objective_outcome.value if result.objective_outcome else "none"
     print(f"run_id={result.run_id} status={result.status} stop_reason={result.stop_reason}")
     print(f"objective_outcome={outcome} exit_code={result.exit_code}")

@@ -1,0 +1,855 @@
+"""Checkpoint participants, the recovery plan and the validator of a recovery (ENH-06, 4 and 5.4).
+
+A participant exports its state as class K scalars and named collections of items, and restores
+it from the store. The accumulator participant reads and replaces the collections of
+`_RunAccumulator` from outside; this module does not edit `engine/run_state.py` (J-2).
+
+The validator works on read-only snapshots only. It returns a `ResumePlan` or raises
+`RecoveryRefused` with the code of the first failing row of the refusal matrix (5.4). Rows 1 to 3a
+and 18 belong to the entry point and the manager, which own authorization, the lock and the
+admission.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from base_harness.run_checkpoint import (
+    FORMAT_VERSION,
+    USER_VERSION,
+    CheckpointCorrupt,
+    CloseReason,
+    ParticipantState,
+    QuiescenceError,
+    canonical,
+    decode,
+    encode,
+    events_digest,
+    generation_row_digest,
+    items_digest,
+    sha256_hex,
+)
+from base_harness.types import (
+    EngineEventType,
+    IncompleteWork,
+    ObjectiveSpec,
+    PlannerDecision,
+    RunLifecycleStatus,
+    SynthesisStatus,
+    to_jsonable,
+)
+
+ACCUMULATOR = "accumulator"
+LOOP = "loop"
+PAUSE = "pause"
+AUTH_BUDGET = "auth_budget"
+PARTICIPANT_VERSIONS: Mapping[str, int] = {ACCUMULATOR: 1, LOOP: 1, PAUSE: 1, AUTH_BUDGET: 1}
+
+# Fixed detail of the IncompleteWork entries a recovery records (no value of the run).
+INTERRUPTED_DETAIL = (
+    "process terminated while this work was in flight; its effect on the target is possible; "
+    "auth contexts were reset by the recovery"
+)
+RESULT_LOST_DETAIL = (
+    "the archive records completion, but the result was not checkpointed; auth contexts were "
+    "reset by the recovery"
+)
+
+
+class RecoveryRefused(Exception):
+    """A row of the refusal matrix (5.4). `code` is a logged string; `detail` names no value."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+# --------------------------------------------------------------------------- census tables
+# State class of every attribute `_RunAccumulator.__init__` assigns (2.1). C: written; R:
+# rebuilt; Z: at its default at a commit; D: derived from the spec or configuration; bind: must
+# equal the archive identity. AT-17 fails on an attribute without a row.
+ACCUMULATOR_CLASSES: Mapping[str, str] = {
+    "run_id": "bind",
+    "assurance_policy": "D",
+    "public_findings": "C",
+    "_public_worker_findings": "C",
+    "_xss_evidence_progress_only": "D",
+    "round_index": "C",
+    "steps_used": "C",
+    "tool_calls_used": "C",
+    "planner_steps_used": "C",
+    "planner_tool_calls_used": "C",
+    "token_usage": "C",
+    "intents_executed": "C",
+    "reserved_intents": "Z",
+    "reserved_steps": "Z",
+    "reserved_tool_calls": "Z",
+    "no_progress_rounds": "C",
+    "last_no_progress_candidates": "C",
+    "decisions": "C",
+    "summaries": "C",
+    "assets": "C",
+    "nodes": "C",
+    "edges": "C",
+    "activity": "C",
+    "findings": "C",
+    "vulnerabilities": "C",
+    "snapshots": "C",
+    "worker_artifacts": "C",
+    "skipped_intent_ids": "C",
+    "active_intent_ids": "Z",
+    "incomplete_work": "C",
+    "final_synthesis": "Z",
+    "synthesis_status": "Z",
+    "assessed_outcome": "Z",
+    "abandoned_intents": "C",
+    "late_results_discarded": "C",
+    "late_events_dropped": "C",
+    "lineage_journal": "Z",
+    "supersession": "R",
+    "_verifier_subjects": "C",
+    "_seen_assets": "C",
+    "input_candidates": "C",
+    "_seen_input_candidate_ids": "C",
+    "_seen_discovery_ids": "C",
+    "candidate_assessments": "C",
+    "bola_candidates": "C",
+    "_seen_bola_candidate_ids": "C",
+    "e2e_observations": "C",
+    "_seen_e2e_keys": "C",
+    "_seen_nodes": "C",
+    "_seen_edges": "C",
+    "_seen_text_signatures": "C",
+    "_seen_tool_observations": "C",
+    "_seen_transactions": "C",
+    "_seen_finding_signatures": "C",
+    # Iter43 slice C (J-6), once merged: withdrawals C, the rest Z/D/R through its functions.
+    "discovery_release": "C",
+}
+
+# Every name `ExplorationEngine.run` assigns at its top level before the round loop (2.2). "-"
+# marks a name that is not run state (a lock, a callable, a configuration value). AT-17 fails on
+# a name without a row.
+LOOP_CLASSES: Mapping[str, str] = {
+    "objective_spec": "D",
+    "run_profile_ids": "D",
+    "lineage_mode": "D",
+    "effective_run_id": "bind",
+    "token": "-",
+    "started_at": "C",
+    "event_lock": "-",
+    "seq_counter": "R",
+    "settled": "-",
+    "acc": "-",
+    "state_lock": "-",
+    "lineage_store": "Z",
+    "lineage_ops": "-",
+    "lineage_host": "-",
+    "lineage_origins": "D",
+    "lineage_round_input": "Z",
+    "lineage_handoff": "Z",
+    "rejected_only_decisions": "C",
+    "constraints": "D",
+    "assessment_steps": "D",
+    "work_step_limit": "D",
+    "run_seconds": "D",
+    "reserve_s": "D",
+    "work_deadline": "C",
+    "final_status": "Z",
+    "final_reason": "Z",
+    "planner_terminal_outcome": "Z",
+    "final_error": "Z",
+    "rounds_started": "C",
+    "planner_failure": "Z",
+    "cancel_emitted": "Z",
+    "permission_round_handled": "C",
+    "xss_replans": "C",
+    "unavailable_xss_decisions": "C",
+    "refused_retry_decisions": "C",
+    "sweep_latched": "C",
+    "sweep_rounds_total": "C",
+    "sweep_rounds_left": "C",
+    "sweep_open": "C",
+    "sweep_held_outcome": "C",
+    "planner_limits": "D",
+    "intent_caps": "D",
+    "planner_takes_sweep": "D",
+    "planner_catalog": "D",
+    "available_tools": "D",
+    "bola_replans": "C",
+    "blocked_bola_decisions": "C",
+    "last_bola_pending": "C",
+    "coverage_scope": "D",
+    "sqli_declared_scope": "D",
+    "deadline_credit_lock": "-",
+    "consecutive_planner_errors": "C",
+    "rounds": "R",
+    # ENH-06's own names: the writer wiring, the work budget a commit measures elapsed time
+    # against, the first round a recovered run plans, and the restored loop scalars.
+    "checkpoint_support": "-",
+    "work_budget_s": "D",
+    "first_round": "R",
+    "loop_state": "-",
+    # The scratch directory of a run without a settlement store (it returns before the loop).
+    "directory": "-",
+}
+
+# Loop scalars (class K) and loop collections (class A text) of the `loop` participant.
+LOOP_SCALARS = (
+    "started_at", "rejected_only_decisions", "rounds_started", "permission_round_handled",
+    "consecutive_planner_errors", "work_elapsed_s", "xss_replans", "unavailable_xss_decisions",
+    "refused_retry_decisions", "bola_replans", "blocked_bola_decisions", "sweep_latched",
+    "sweep_rounds_total", "sweep_rounds_left", "sweep_open",
+)
+LOOP_TEXTS = ("sweep_held_outcome", "last_bola_pending")
+
+# Tail classification (4.3): every EngineEventType member has a row. AT-17 fails otherwise.
+PLANNING = "planning"
+INTENT = "intent"
+COMPLETION = "completion"
+PAUSE_EVENT = "pause"
+RELEASE = "release"
+LATE = "late"
+TAIL_TABLE: Mapping[str, str] = {
+    EngineEventType.PLANNER_ROUND_STARTED.value: PLANNING,
+    EngineEventType.PLANNER_TOOL_CALL.value: PLANNING,
+    EngineEventType.PLANNER_TOOL_RESULT.value: PLANNING,
+    EngineEventType.PLANNER_DECISION.value: PLANNING,
+    EngineEventType.PLANNER_DECISION_ADJUSTED.value: PLANNING,
+    EngineEventType.PLANNER_ROUND_TIMEOUT.value: PLANNING,
+    EngineEventType.PLANNER_ROUND_RETRY.value: PLANNING,
+    EngineEventType.PERMISSION_DECISION.value: PLANNING,
+    EngineEventType.INTENT_SKIPPED.value: PLANNING,
+    EngineEventType.INTENT_SCHEDULED.value: INTENT,
+    EngineEventType.INTENT_STARTED.value: INTENT,
+    EngineEventType.WORKER_EVENT.value: INTENT,
+    EngineEventType.INTENT_COMPLETED.value: COMPLETION,
+    EngineEventType.RUN_PAUSED.value: PAUSE_EVENT,
+    EngineEventType.RUN_RESUMED.value: PAUSE_EVENT,
+    EngineEventType.DISCOVERY_RELEASE_CHANGED.value: RELEASE,
+    EngineEventType.LATE_RESULT_DISCARDED.value: LATE,
+    EngineEventType.VULNERABILITY_RECORDED.value: "refuse:tail_state_published",
+    EngineEventType.FINAL_REVIEW_SWEEP_STARTED.value: "refuse:tail_state_published",
+    EngineEventType.FINAL_REVIEW_SWEEP_FINISHED.value: "refuse:tail_state_published",
+    EngineEventType.REPORT_UPDATED.value: "refuse:tail_state_published",
+    EngineEventType.REVALIDATION_COMPLETED.value: "refuse:tail_state_published",
+    EngineEventType.FINAL_SYNTHESIS.value: "refuse:finalization_started",
+    EngineEventType.CHECKPOINT_CLOSED.value: "refuse:checkpoint_closed",
+    EngineEventType.CANCEL_REQUESTED.value: "refuse:cancel_pending",
+    EngineEventType.ENGINE_RUN_FINISHED.value: "refuse:run_settled",
+    EngineEventType.RUN_RECOVERED.value: "refuse:recovery_limit_reached",
+    EngineEventType.ENGINE_RUN_STARTED.value: "refuse:tail_unclassified",
+}
+
+
+# --------------------------------------------------------------------------- export
+def _sorted_set(values: Any) -> list[Any]:
+    return sorted(values, key=lambda v: canonical(encode(v, "A", [])))
+
+
+_ACC_SCALARS = (
+    "round_index", "steps_used", "tool_calls_used", "planner_steps_used",
+    "planner_tool_calls_used", "intents_executed", "no_progress_rounds", "abandoned_intents",
+    "late_results_discarded", "late_events_dropped",
+)
+_ACC_LISTS = (
+    "decisions", "summaries", "assets", "edges", "activity", "public_findings", "findings",
+    "vulnerabilities", "snapshots", "skipped_intent_ids", "incomplete_work", "input_candidates",
+    "candidate_assessments", "bola_candidates", "e2e_observations",
+)
+_ACC_DICTS = ("worker_artifacts", "_verifier_subjects", "_public_worker_findings")
+_ACC_SETS = (
+    "_seen_assets", "_seen_input_candidate_ids", "_seen_discovery_ids",
+    "_seen_bola_candidate_ids", "_seen_e2e_keys", "_seen_nodes", "_seen_edges",
+    "_seen_text_signatures", "_seen_tool_observations", "_seen_transactions",
+    "_seen_finding_signatures",
+)
+
+
+def _token_usage_counts(acc: Any) -> dict[str, dict[str, int]]:
+    ledger = acc.token_usage
+    with ledger._lock:
+        return {role: dict(counts) for role, counts in ledger._counts.items()}
+
+
+def export_accumulator(acc: Any) -> ParticipantState:
+    """Export `_RunAccumulator`; raises QuiescenceError when a class Z field is not at its
+    default, and ContractViolation-free values only reach the codec."""
+    if acc.reserved_intents or acc.reserved_steps or acc.reserved_tool_calls:
+        raise QuiescenceError(CloseReason.STATE_NOT_QUIESCENT, "reservation")
+    if acc.active_intent_ids:
+        raise QuiescenceError(CloseReason.STATE_NOT_QUIESCENT, "active intents")
+    if (
+        acc.final_synthesis or acc.synthesis_status is not SynthesisStatus.NOT_ATTEMPTED
+        or acc.assessed_outcome is not None or acc.lineage_journal is not None
+    ):
+        raise QuiescenceError(CloseReason.STATE_NOT_QUIESCENT, "finalization state")
+    release_withdrawals = _export_release(acc)
+    nodes = list(acc.nodes)
+    if not nodes or nodes[0].kind != "objective" or nodes[0].node_id != f"objective:{acc.run_id}":
+        raise QuiescenceError(CloseReason.CONTRACT_VIOLATION, "objective node")
+    if any(node.kind == "objective" for node in nodes[1:]):
+        raise QuiescenceError(CloseReason.CONTRACT_VIOLATION, "second objective node")
+    collections: dict[str, list[Any]] = {name: list(getattr(acc, name)) for name in _ACC_LISTS}
+    collections["nodes"] = nodes[1:]  # the objective node carries the resolved objective (X)
+    for name in _ACC_DICTS:
+        collections[name] = [[key, value] for key, value in getattr(acc, name).items()]
+    for name in _ACC_SETS:
+        collections[name] = _sorted_set(getattr(acc, name))
+    collections["last_no_progress_candidates"] = [acc.last_no_progress_candidates]
+    scalars: dict[str, Any] = {name: int(getattr(acc, name)) for name in _ACC_SCALARS}
+    scalars["token_usage"] = _token_usage_counts(acc)
+    scalars["release_withdrawals"] = release_withdrawals
+    return ParticipantState(PARTICIPANT_VERSIONS[ACCUMULATOR], scalars, collections)
+
+
+def _export_release(acc: Any) -> int:
+    """J-4/J-6 through Iter43's functions when slice C is merged; 0 for an engine without it."""
+    if getattr(acc, "discovery_release", None) is None:
+        return 0
+    try:
+        from base_harness.discovery_release import export_release_checkpoint  # type: ignore
+    except ImportError as exc:  # pragma: no cover - slice C ships both together
+        raise QuiescenceError(CloseReason.CONTRACT_VIOLATION, "release state") from exc
+    checkpoint = export_release_checkpoint(acc)
+    if not checkpoint.quiescent:
+        reason = CloseReason(checkpoint.reason or CloseReason.WITHHELD_STATE.value)
+        raise QuiescenceError(reason, "release state")
+    return int(checkpoint.withdrawals)
+
+
+def export_loop(values: Mapping[str, Any]) -> ParticipantState:
+    scalars = {name: values[name] for name in LOOP_SCALARS}
+    collections = {name: [values[name]] for name in LOOP_TEXTS}
+    return ParticipantState(PARTICIPANT_VERSIONS[LOOP], scalars, collections)
+
+
+def export_pause(total_paused_s: float) -> ParticipantState:
+    return ParticipantState(PARTICIPANT_VERSIONS[PAUSE], {"total_paused_s": float(total_paused_s)})
+
+
+def export_auth_budget(login_floor: int) -> ParticipantState:
+    return ParticipantState(PARTICIPANT_VERSIONS[AUTH_BUDGET], {"login_floor": int(login_floor)})
+
+
+def check_loop_quiescent(values: Mapping[str, Any]) -> None:
+    """Class Z loop state at a commit: no settlement decision taken yet, no lineage."""
+    from base_harness.types import EngineStopReason
+
+    if (
+        values["final_status"] is not RunLifecycleStatus.COMPLETED
+        or values["final_reason"] is not EngineStopReason.MAX_ROUNDS
+        or values["final_error"] or values["planner_terminal_outcome"] is not None
+        or values["planner_failure"] is not None or values["cancel_emitted"]
+        or values["lineage_round_input"] is not None or values["lineage_handoff"] is not None
+    ):
+        raise QuiescenceError(CloseReason.STATE_NOT_QUIESCENT, "loop state")
+
+
+# --------------------------------------------------------------------------- restore
+@dataclass(frozen=True)
+class RestoredParticipant:
+    version: int
+    scalars: Mapping[str, Any]
+    collections: Mapping[str, list[Any]]
+
+
+def restore_accumulator(acc: Any, state: RestoredParticipant) -> None:
+    """Replace the accumulator's collections from the store, keeping the objective node the
+    constructor built from the rebuilt spec (2.1). Release state: J-5 step 3 (when present)."""
+    col = state.collections
+    for name in _ACC_SCALARS:
+        setattr(acc, name, int(state.scalars[name]))
+    ledger = acc.token_usage
+    with ledger._lock:
+        ledger._counts = {
+            role: dict(counts) for role, counts in dict(state.scalars["token_usage"]).items()
+        }
+    for name in _ACC_LISTS:
+        setattr(acc, name, list(col.get(name, [])))
+    acc.nodes = [acc.nodes[0], *col.get("nodes", [])]
+    for name in _ACC_DICTS:
+        setattr(acc, name, {key: value for key, value in col.get(name, [])})
+    for name in _ACC_SETS:
+        setattr(acc, name, set(col.get(name, [])))
+    (acc.last_no_progress_candidates,) = col.get("last_no_progress_candidates", [None])
+    if getattr(acc, "discovery_release", None) is not None:
+        from base_harness.discovery_release import restore_release_checkpoint  # type: ignore
+
+        restore_release_checkpoint(acc, int(state.scalars.get("release_withdrawals", 0)))
+
+
+def seeded_scope_matches(spec: ObjectiveSpec, run_id: str, restored_assets: Sequence[Any]) -> bool:
+    """The scope seeding the constructor makes from the rebuilt spec must open the stored assets
+    (2.1, scope seeding); built on a throwaway accumulator, which does no I/O."""
+    from base_harness.engine.run_state import _RunAccumulator
+
+    fresh = _RunAccumulator(run_id, spec)
+    seeded = list(fresh.assets)
+    return list(restored_assets[: len(seeded)]) == seeded
+
+
+# --------------------------------------------------------------------------- the plan
+@dataclass(frozen=True)
+class ResumePlan:
+    """Built only by `validate_recovery`, from snapshots, before any write."""
+
+    run_id: str
+    checkpoint_round: int
+    resume_round: int
+    states: Mapping[str, RestoredParticipant]
+    interrupted: tuple[str, ...] = ()
+    result_lost: tuple[str, ...] = ()
+    planner_interrupted: bool = False
+    reserved: Mapping[str, tuple[int, int, int]] = field(default_factory=dict)
+    decision: PlannerDecision | None = None
+    tail_events: tuple[int, int] = (0, 0)
+    tail_traffic: tuple[int, int] = (0, 0)
+    start_paused: bool = False
+    impact_possible: bool = False
+    abandoned_before_checkpoint: bool = False
+    archive_max_seq: int = 0
+    events_sha256: str = ""
+
+    def recovered_event(self) -> dict[str, Any]:
+        """Data of the `run_recovered` witness: IDs in the form the tail already published."""
+        return {
+            "checkpoint_round": self.checkpoint_round,
+            "resume_round": self.resume_round,
+            "tail_events": list(self.tail_events),
+            "interrupted_intents": list(self.interrupted),
+            "result_lost_intents": list(self.result_lost),
+            "tail_traffic": list(self.tail_traffic),
+            "impact": "possible" if self.impact_possible else "none_observed",
+            "abandoned_before_checkpoint": self.abandoned_before_checkpoint,
+            "index_coverage": "incomplete",
+        }
+
+
+@dataclass(frozen=True)
+class Binding:
+    """What the entry point rebuilt: the spec, the digest of the effective record it read, and
+    what `describe_engine` computed without building the engine."""
+
+    spec: ObjectiveSpec
+    effective_sha256: str
+    compat_json: bytes | None
+    capability_digest: str
+    config_error: str = ""
+
+
+SPEC_SHAPE_METADATA_KEYS = ("scan_profiles", "goal_kind", "auth_header_status")
+
+
+def spec_shape_digest(spec: ObjectiveSpec) -> str:
+    """Canonical JSON of the closed parts of a spec; the objective text and free metadata are
+    not in it (3.6)."""
+    shape = {
+        "scope": to_jsonable(spec.scope),
+        "constraints": to_jsonable(spec.constraints),
+        "required_work": to_jsonable(spec.required_work),
+        "document_hashes": to_jsonable(spec.document_hashes),
+        "metadata": {
+            key: spec.metadata[key] for key in SPEC_SHAPE_METADATA_KEYS if key in spec.metadata
+        },
+    }
+    return sha256_hex(canonical(shape))
+
+
+def compat_document(
+    *, context_mode: str, assurance_policy: Any, harness_version: str, evaluator_version: str,
+) -> bytes:
+    """The closed-grammar compatibility document of 3.6."""
+    policy = None if assurance_policy is None else getattr(assurance_policy, "policy_version", "")
+    return canonical({
+        "format_version": FORMAT_VERSION,
+        "participants": dict(PARTICIPANT_VERSIONS),
+        "harness_version": harness_version,
+        "settlement_evaluator_version": evaluator_version,
+        "context_mode": context_mode,
+        "assurance_policy": policy,
+    })
+
+
+# --------------------------------------------------------------------------- validation
+def _events(archive: sqlite3.Connection) -> list[tuple[int, str, dict[str, Any]]]:
+    rows = archive.execute("SELECT seq, event, body FROM public_events ORDER BY seq").fetchall()
+    out = []
+    for seq, name, body in rows:
+        try:
+            parsed = json.loads(body)
+        except (TypeError, ValueError):
+            parsed = {}
+        out.append((int(seq), str(name), parsed if isinstance(parsed, dict) else {}))
+    return out
+
+
+def _table(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
+def check_archive(archive: sqlite3.Connection, run_id: str) -> list[tuple[int, str, dict]]:
+    """Rows 4 to 8: the archive state that decides before the store is looked at."""
+    events = _events(archive)
+    names = {name for _s, name, _b in events}
+    if _table(archive, "runs") and archive.execute(
+        "SELECT 1 FROM runs WHERE run=? AND current IS NOT NULL", (run_id,)
+    ).fetchone():
+        raise RecoveryRefused("run_settled")
+    if EngineEventType.ENGINE_RUN_FINISHED.value in names:
+        raise RecoveryRefused("run_settled")
+    if (
+        _table(archive, "receipts")
+        and archive.execute("SELECT 1 FROM receipts WHERE run=? LIMIT 1", (run_id,)).fetchone()
+    ) or EngineEventType.FINAL_SYNTHESIS.value in names:
+        raise RecoveryRefused("finalization_started")
+    for _seq, name, body in events:
+        if name == EngineEventType.CHECKPOINT_CLOSED.value:
+            reason = str((body.get("data") or {}).get("reason", ""))
+            raise RecoveryRefused("checkpoint_closed", reason if reason in CloseReason else "")
+    if EngineEventType.RUN_RECOVERED.value in names:
+        raise RecoveryRefused("recovery_limit_reached")
+    if EngineEventType.CANCEL_REQUESTED.value in names:
+        raise RecoveryRefused("cancel_pending")
+    for _seq, name, body in events:
+        if name == EngineEventType.ENGINE_RUN_STARTED.value:
+            constraints = (body.get("data") or {}).get("constraints") or {}
+            if constraints.get("context_mode") == "intent_lineage":
+                raise RecoveryRefused("resume_unsupported_context_mode")
+    return events
+
+
+@dataclass(frozen=True)
+class _Generation:
+    generation: int
+    kind: str
+    round_index: int
+    wave: int
+    event_seq: int
+    events_sha256: str
+    traffic_seq: int
+    items_sha256: str
+    body: bytes
+    row_sha256: str
+
+
+def read_store(store: sqlite3.Connection, run_id: str) -> tuple[dict[str, Any], list[_Generation],
+                                                                   dict[str, RestoredParticipant]]:
+    """Rows 10 to 12 on the scratch copy of the store."""
+    try:
+        (user_version,) = store.execute("PRAGMA user_version").fetchone()
+        if user_version != USER_VERSION:
+            raise RecoveryRefused("checkpoint_format_unsupported", "user_version")
+        meta_row = store.execute(
+            "SELECT run_id, format_version, writer_token, effective_sha256, spec_shape_sha256, "
+            "criteria_sha256, capability_digest, compat_json, compat_sha256, head_generation, "
+            "head_sha256 FROM checkpoint_meta WHERE singleton=1"
+        ).fetchone()
+    except sqlite3.Error as exc:
+        raise RecoveryRefused("checkpoint_corrupt", "meta") from exc
+    if meta_row is None:
+        raise RecoveryRefused("checkpoint_corrupt", "meta")
+    keys = (
+        "run_id", "format_version", "writer_token", "effective_sha256", "spec_shape_sha256",
+        "criteria_sha256", "capability_digest", "compat_json", "compat_sha256",
+        "head_generation", "head_sha256",
+    )
+    meta = dict(zip(keys, meta_row, strict=True))
+    if meta["format_version"] != FORMAT_VERSION:
+        raise RecoveryRefused("checkpoint_format_unsupported", "format_version")
+    if meta["head_generation"] == 0:
+        raise RecoveryRefused("checkpoint_empty")
+    try:
+        if store.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise RecoveryRefused("checkpoint_corrupt", "integrity")
+        rows = store.execute(
+            "SELECT generation, kind, round_index, wave, committed_at, event_seq, events_sha256, "
+            "traffic_seq, items_sha256, body, prev_sha256, row_sha256 FROM generations "
+            "ORDER BY generation"
+        ).fetchall()
+        items = store.execute(
+            "SELECT participant, collection, ordinal, body, body_sha256 FROM checkpoint_items"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise RecoveryRefused("checkpoint_corrupt", "read") from exc
+    generations: list[_Generation] = []
+    prev = ""
+    for expected, row in enumerate(rows, start=1):
+        names = (
+            "generation", "kind", "round_index", "wave", "committed_at", "event_seq",
+            "events_sha256", "traffic_seq", "items_sha256", "body", "prev_sha256", "row_sha256",
+        )
+        record = dict(zip(names, row, strict=True))
+        if record["generation"] != expected or record["prev_sha256"] != prev:
+            raise RecoveryRefused("checkpoint_corrupt", "chain")
+        if generation_row_digest(record) != record["row_sha256"]:
+            raise RecoveryRefused("checkpoint_corrupt", "row digest")
+        prev = record["row_sha256"]
+        generations.append(_Generation(
+            record["generation"], record["kind"], record["round_index"], record["wave"],
+            record["event_seq"], record["events_sha256"], record["traffic_seq"],
+            record["items_sha256"], bytes(record["body"]), record["row_sha256"],
+        ))
+    if not generations or generations[-1].generation != meta["head_generation"] or (
+        generations[-1].row_sha256 != meta["head_sha256"]
+    ):
+        raise RecoveryRefused("checkpoint_corrupt", "head")
+    if sha256_hex(bytes(meta["compat_json"])) != meta["compat_sha256"]:
+        raise RecoveryRefused("checkpoint_corrupt", "compat digest")
+    digest_rows = []
+    decoded: dict[tuple[str, str], dict[int, Any]] = {}
+    for participant, collection, ordinal, body, body_sha in items:
+        body = bytes(body)
+        if sha256_hex(body) != body_sha:
+            raise RecoveryRefused("checkpoint_corrupt", "item digest")
+        digest_rows.append((participant, collection, ordinal, body_sha))
+        try:
+            decoded.setdefault((participant, collection), {})[ordinal] = decode(json.loads(body))
+        except (CheckpointCorrupt, ValueError) as exc:
+            raise RecoveryRefused("checkpoint_corrupt", "item body") from exc
+    if items_digest(digest_rows) != generations[-1].items_sha256:
+        raise RecoveryRefused("checkpoint_corrupt", "items digest")
+    rounds = [g for g in generations if g.kind == "round"]
+    if not rounds:
+        raise RecoveryRefused("checkpoint_corrupt", "no round generation")
+    try:
+        heads = json.loads(rounds[-1].body)["participants"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RecoveryRefused("checkpoint_corrupt", "round body") from exc
+    if set(heads) != set(PARTICIPANT_VERSIONS):
+        raise RecoveryRefused("checkpoint_corrupt", "participants")
+    states: dict[str, RestoredParticipant] = {}
+    for name, head in heads.items():
+        if head.get("version") != PARTICIPANT_VERSIONS[name]:
+            raise RecoveryRefused("checkpoint_compat_mismatch", f"participant {name}")
+        try:
+            scalars = {key: decode(value) for key, value in head["scalars"].items()}
+        except CheckpointCorrupt as exc:
+            raise RecoveryRefused("checkpoint_corrupt", "scalars") from exc
+        collections: dict[str, list[Any]] = {}
+        for collection, count in head["counts"].items():
+            stored = decoded.pop((name, collection), {})
+            if sorted(stored) != list(range(count)):
+                raise RecoveryRefused("checkpoint_corrupt", "collection length")
+            collections[collection] = [stored[i] for i in range(count)]
+        states[name] = RestoredParticipant(head["version"], scalars, collections)
+    if decoded:
+        raise RecoveryRefused("checkpoint_corrupt", "unknown collection")
+    if meta["run_id"] != run_id:
+        raise RecoveryRefused("checkpoint_run_mismatch")
+    return meta, generations, states
+
+
+def _intent(body: Mapping[str, Any]) -> str:
+    return str(body.get("intent_id") or "")
+
+
+def _round(body: Mapping[str, Any]) -> int:
+    value = body.get("round_index", 0)
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1
+
+
+def validate_recovery(
+    *,
+    run_id: str,
+    archive: sqlite3.Connection,
+    store: sqlite3.Connection | None,
+    binding_check: Callable[[Mapping[str, Any], Mapping[str, RestoredParticipant]], None],
+) -> ResumePlan:
+    """Rows 4 to 17 on snapshots, in order; the first failing row decides the code."""
+    events = check_archive(archive, run_id)
+    if store is None:
+        raise RecoveryRefused("checkpoint_missing")
+    meta, generations, states = read_store(store, run_id)
+    head = generations[-1]
+    # Row 13: the archive must not be behind the store.
+    max_seq = events[-1][0] if events else 0
+    if max_seq < head.event_seq:
+        raise RecoveryRefused("archive_behind_checkpoint", "events")
+    pairs = [(seq, name) for seq, name, _b in events if seq <= head.event_seq]
+    if events_digest(pairs) != head.events_sha256:
+        raise RecoveryRefused("archive_behind_checkpoint", "events digest")
+    traffic_max = 0
+    if _table(archive, "traffic_entries"):
+        (traffic_max,) = archive.execute(
+            "SELECT coalesce(max(seq),0) FROM traffic_entries WHERE run_id=?", (run_id,)
+        ).fetchone()
+    if traffic_max < head.traffic_seq:
+        raise RecoveryRefused("archive_behind_checkpoint", "traffic")
+    plan = _classify_tail(run_id, meta, generations, states, events, traffic_max)
+    # Rows 15 to 17 belong to the entry point's rebuilt spec and description.
+    binding_check(meta, states)
+    return plan
+
+
+def _classify_tail(
+    run_id: str,
+    meta: Mapping[str, Any],
+    generations: list[_Generation],
+    states: Mapping[str, RestoredParticipant],
+    events: list[tuple[int, str, dict[str, Any]]],
+    traffic_max: int,
+) -> ResumePlan:
+    """Row 14: the default-deny tail table of 4.3."""
+    last_round = max(i for i, g in enumerate(generations) if g.kind == "round")
+    round_gen = generations[last_round]
+    n = round_gen.round_index
+    watermark = round_gen.event_seq
+    dispatches = generations[last_round + 1:]
+    for expected_wave, gen in enumerate(dispatches):
+        if gen.kind != "dispatch" or gen.round_index != n + 1 or gen.wave != expected_wave:
+            raise RecoveryRefused("checkpoint_corrupt", "dispatch after head")
+    named: dict[str, tuple[int, int, int]] = {}
+    decision: PlannerDecision | None = None
+    dispatch_intents: list[tuple[int, set[str]]] = []
+    for gen in dispatches:
+        try:
+            body = json.loads(gen.body)
+            ids = {str(decode(item["id"])) for item in body["intents"]}
+            for item in body["intents"]:
+                reserved = item["reserved"]
+                named[str(decode(item["id"]))] = (
+                    int(reserved[0]), int(reserved[1]), int(reserved[2])
+                )
+            if gen.wave == 0 and "decision" in body:
+                decision = decode(body["decision"])
+                if not isinstance(decision, PlannerDecision):
+                    raise CheckpointCorrupt("decision")
+        except (ValueError, KeyError, TypeError, CheckpointCorrupt) as exc:
+            raise RecoveryRefused("checkpoint_corrupt", "dispatch body") from exc
+        dispatch_intents.append((gen.event_seq, ids))
+    try:
+        compat = json.loads(bytes(meta["compat_json"]))
+    except ValueError as exc:
+        raise RecoveryRefused("checkpoint_corrupt", "compat") from exc
+    policy_named = bool(compat.get("assurance_policy"))
+    abandoned = int(states[ACCUMULATOR].scalars.get("abandoned_intents", 0)) > 0
+    tail = [(seq, name, body) for seq, name, body in events if seq > watermark]
+    planning = False
+    planner_tool = False
+    completed: dict[str, int] = {}
+    seen_intents: set[str] = set()
+    for seq, name, body in tail:
+        kind = TAIL_TABLE.get(name)
+        if kind is None:
+            raise RecoveryRefused("tail_unclassified", name if name in TAIL_TABLE else "")
+        if kind.startswith("refuse:"):
+            raise RecoveryRefused(kind.split(":", 1)[1])
+        if kind in (PAUSE_EVENT, RELEASE):
+            continue
+        round_index = _round(body)
+        if name == EngineEventType.WORKER_EVENT.value:
+            inner = ((body.get("data") or {}).get("worker_event") or {}).get("event")
+            if inner == "finding" and policy_named:
+                raise RecoveryRefused("tail_state_published", "finalized finding")
+            intent = _intent(body)
+            if intent in completed and seq > completed[intent]:
+                raise RecoveryRefused("tail_state_published", "after completion")
+        if kind == LATE or (name == EngineEventType.WORKER_EVENT.value and round_index <= n):
+            if round_index <= n and abandoned:
+                continue
+            if kind == LATE:
+                raise RecoveryRefused("tail_unclassified", name)
+        if round_index > n + 1:
+            raise RecoveryRefused("tail_spans_rounds")
+        if round_index != n + 1:
+            raise RecoveryRefused("tail_unclassified", name)
+        if kind == PLANNING:
+            planning = True
+            planner_tool |= name == EngineEventType.PLANNER_TOOL_CALL.value
+            continue
+        intent = _intent(body)
+        if intent not in named:
+            raise RecoveryRefused("tail_unaccounted")
+        seen_intents.add(intent)
+        if kind == COMPLETION:
+            completed[intent] = seq
+    for wave_seq, ids in dispatch_intents:
+        if not any(
+            seq > wave_seq and _intent(body) in ids
+            for seq, name, body in tail
+            if TAIL_TABLE.get(name) in (INTENT, COMPLETION)
+        ):
+            raise RecoveryRefused("tail_unbound")
+    dispatched = tuple(intent for intent in named if intent in seen_intents)
+    interrupted = tuple(i for i in named if i not in completed)
+    result_lost = tuple(i for i in named if i in completed)
+    nonempty = bool(named) or planning
+    pause_events = [name for _s, name, _b in events if TAIL_TABLE.get(name) == PAUSE_EVENT]
+    return ResumePlan(
+        run_id=run_id,
+        checkpoint_round=n,
+        resume_round=n + 2 if nonempty else n + 1,
+        states=states,
+        interrupted=interrupted,
+        result_lost=result_lost,
+        planner_interrupted=planning and not named,
+        reserved={intent: named[intent] for intent in named},
+        decision=decision,
+        tail_events=(tail[0][0], tail[-1][0]) if tail else (0, 0),
+        tail_traffic=(round_gen.traffic_seq + 1, traffic_max)
+        if traffic_max > round_gen.traffic_seq else (0, 0),
+        start_paused=bool(pause_events) and pause_events[-1] == EngineEventType.RUN_PAUSED.value,
+        impact_possible=bool(dispatched or named) or planner_tool,
+        abandoned_before_checkpoint=abandoned,
+        archive_max_seq=events[-1][0] if events else 0,
+        events_sha256=events_digest((seq, name) for seq, name, _b in events),
+    )
+
+
+def apply_tail(acc: Any, plan: ResumePlan) -> None:
+    """Effect of an accepted tail (4.3): the burned round is recorded, never dispatched again."""
+    burned = plan.checkpoint_round + 1
+    if plan.planner_interrupted:
+        acc.incomplete_work.append(IncompleteWork(
+            f"planner-round-{burned}", burned, "interrupted", INTERRUPTED_DETAIL,
+        ))
+    if plan.reserved:
+        if plan.decision is not None:
+            acc.record_decision(plan.decision)
+        for intent, (intents, steps, tools) in plan.reserved.items():
+            acc.intents_executed += intents
+            acc.steps_used += steps
+            acc.tool_calls_used += tools
+            if intent in plan.result_lost:
+                acc.incomplete_work.append(
+                    IncompleteWork(intent, burned, "result_lost", RESULT_LOST_DETAIL)
+                )
+            else:
+                acc.incomplete_work.append(
+                    IncompleteWork(intent, burned, "interrupted", INTERRUPTED_DETAIL)
+                )
+    if plan.resume_round > plan.checkpoint_round + 1:
+        acc.round_index = burned
+
+
+__all__ = [
+    "ACCUMULATOR_CLASSES",
+    "LOOP_CLASSES",
+    "PARTICIPANT_VERSIONS",
+    "TAIL_TABLE",
+    "Binding",
+    "RecoveryRefused",
+    "RestoredParticipant",
+    "ResumePlan",
+    "apply_tail",
+    "check_archive",
+    "check_loop_quiescent",
+    "compat_document",
+    "export_accumulator",
+    "export_auth_budget",
+    "export_loop",
+    "export_pause",
+    "read_store",
+    "restore_accumulator",
+    "seeded_scope_matches",
+    "spec_shape_digest",
+    "validate_recovery",
+]

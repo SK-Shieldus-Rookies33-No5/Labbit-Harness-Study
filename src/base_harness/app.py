@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import SplitResult, parse_qsl, urlsplit, urlunsplit
 from uuid import uuid4
 
+from base_harness import __version__ as HARNESS_VERSION
 from base_harness import worker_profiles
 from base_harness.audit import JsonlEventLog
 from base_harness.bola_coverage import observed_get_candidate_id, observed_post_candidate_id
@@ -55,6 +56,7 @@ from base_harness.discovery_release import (
 )
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
+from base_harness.engine.checkpoint import compat_document
 from base_harness.engine.permissions import NO_WITHDRAWAL, GrantFence, GrantWithdrawal
 from base_harness.engine.runtime import _ReviewedPermission
 from base_harness.errors import (
@@ -135,6 +137,7 @@ from base_harness.report.revision_view import load_revision_view
 from base_harness.report.scan import write_scan_report
 from base_harness.report.xss_document_link_leads import project_document_link_input_leads
 from base_harness.retry_requests import masked_retry_hint
+from base_harness.run_checkpoint import CheckpointSupport
 from base_harness.run_db import (
     NAME,
     REVIEW_OPERATIONS,
@@ -151,6 +154,7 @@ from base_harness.run_db import (
 )
 from base_harness.safety import PatternOutputGuard
 from base_harness.scan_selection import decode_scan_profiles, scoped_snapshot
+from base_harness.settlement import VERSION as SETTLEMENT_VERSION
 from base_harness.settlement import (
     SettlementStore,
     contract_traffic_high_water,
@@ -244,6 +248,7 @@ from base_harness.tools.builtin.xss.browser_runtime import (
     _approved_query_request,
     normalize_external_static_origin,
 )
+from base_harness.tools.secret_index import CoverageGap
 from base_harness.tools.transactions import TransactionStore
 from base_harness.traffic import HttpForwardProxy, ProxyConfig, TrafficEntry, TrafficStore
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
@@ -1541,6 +1546,72 @@ class Harness:
                 values.update(self._config.credentials.values())
             return tuple(values)
 
+    def _checkpoint_support(
+        self,
+        run_store: TransactionStore,
+        run_id: str,
+        *,
+        auth_store: AuthContextStore | None = None,
+        capture: ExchangeCapture | None = None,
+    ) -> CheckpointSupport:
+        """ENH-06: what a run's checkpoint writer needs, bound to this run's own stores.
+
+        The proof reads the run's secret index through the transaction store; the operator
+        credential set is the event secrets and the capture's redaction keys; the index is
+        created once, before generation 1, by registering no value under the run ID.
+        """
+
+        def credentials() -> tuple[str, ...]:
+            keys = tuple(capture.keys) if capture is not None else ()
+            return (*self._event_secrets(), *keys)
+
+        def traffic_seq() -> int:
+            last_seq = getattr(run_store.traffic_store, "last_seq", None)
+            return int(last_seq(run_id)) if callable(last_seq) else 0
+
+        return CheckpointSupport(
+            proof_source=run_store,
+            index_run_id=run_id,
+            credentials=credentials,
+            ensure_run_index=lambda: run_store.register_run_secrets(run_id),
+            set_observer=lambda callback: run_store.set_run_secret_observer(run_id, callback),
+            mark_resumed=lambda: run_store.mark_run_secret_coverage_incomplete(
+                run_id, CoverageGap.RESUMED
+            ),
+            login_floor=auth_store.login_floor if auth_store is not None else (lambda: 0),
+            restore_login_floor=(
+                auth_store.restore_login_floor if auth_store is not None else (lambda _n: None)
+            ),
+            traffic_seq=traffic_seq,
+        )
+
+    def describe_engine(self, spec: ObjectiveSpec) -> tuple[bytes, str, str]:
+        """ENH-06 (5.3 step 6): the compatibility document and capability digest of the engine
+        this harness would build for `spec`, computed from configuration alone (no store, no
+        file, no network). The third value is a configuration error code, empty when none."""
+        snapshot = self._capability_snapshot()
+        if "scan_profiles" in spec.metadata:
+            snapshot = scoped_snapshot(
+                snapshot, decode_scan_profiles(spec.metadata["scan_profiles"])
+            )
+        run_gates = verifier_requirements(
+            None
+            if self._worker_profile_ids is None and "scan_profiles" not in spec.metadata
+            else snapshot.profiles
+        )
+        policy = policy_from_requirements(
+            run_gates, contract_mode=self._contract_catalog is not None,
+            llm_admission=self._llm_admission,
+        )
+        error = "" if self._model is not None else "provider_unconfigured"
+        compat = compat_document(
+            context_mode=spec.constraints.context_mode,
+            assurance_policy=policy,
+            harness_version=HARNESS_VERSION,
+            evaluator_version=SETTLEMENT_VERSION,
+        )
+        return compat, snapshot.digest, error
+
     def _exchange_literal_secrets(self, values: Sequence[str] | None = None) -> tuple[str, ...]:
         if values is None:
             with self._literal_secret_lock:
@@ -2278,6 +2349,7 @@ class Harness:
                 export_report_revision, receipt_public_key=self._original_receipt_public_key
             ),
             on_run_cleanup=run_cleanup,
+            describe_engine=self.describe_engine,
         )
 
     def search_traffic(
@@ -3122,7 +3194,7 @@ class Harness:
                 worker_profile_models=bound_profile_models,
                 discovery_ledger=custom_release.ledger,
             )
-            return _ResourceScopedEngine(
+            engine = _ResourceScopedEngine(
                 planner=planner,
                 worker=worker,
                 assurance_policy=assurance_policy,
@@ -3147,6 +3219,10 @@ class Harness:
                 grant_fence=grant_index.fence if grant_index is not None else None,
                 discovery_release=custom_release,
             )
+            engine.checkpoint_support = self._checkpoint_support(
+                run_store, run_dir.name, capture=capture
+            )
+            return engine
 
         run_store = TransactionStore(extra_secrets=self._literal_secrets)
         run_sqli_binding = bind_sqli_verifier(run_store)
@@ -3812,7 +3888,7 @@ class Harness:
 
             return release_and_close
 
-        return _ResourceScopedEngine(
+        engine = _ResourceScopedEngine(
             planner=planner,
             worker=worker,
             model_capture=capture,
@@ -3843,6 +3919,10 @@ class Harness:
             grant_fence=grant_index.fence if grant_index is not None else None,
             discovery_release=release_policy,
         )
+        engine.checkpoint_support = self._checkpoint_support(
+            run_store, run_dir.name, auth_store=run_auth_store, capture=capture
+        )
+        return engine
 
 
 def _xss_stored_flow_authorize(

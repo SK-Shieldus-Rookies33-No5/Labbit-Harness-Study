@@ -233,6 +233,9 @@ _ASSET_OBSERVATIONS_RE = re.compile(
 )
 _RUN_CANCEL_RE = re.compile(r"^/runs/([^/]+)/cancel$")
 _RUN_PAUSE_RE = re.compile(r"^/runs/([^/]+)/(pause|resume)$")
+# ENH-06: crash recovery (`/resume` keeps its pause meaning).
+_RUN_RECOVERY_RE = re.compile(r"^/runs/([^/]+)/recovery$")
+_RUN_RECOVER_RE = re.compile(r"^/runs/([^/]+)/recover$")
 _ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
 _RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
 _RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
@@ -4392,6 +4395,42 @@ class UiJobService:
             raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "cancellation is closed") from exc
         return self._get_run_snapshot(rec)
 
+    def recovery_status(self, owner: str, run_id: str) -> dict[str, Any]:
+        """ENH-06 `GET /runs/{id}/recovery`: rows 1 to 17 of 5.4 with no write.
+
+        A CLI run is refused (row 1) before any file is opened. This server cannot rebuild a
+        run's spec from its job yet, so it never passes a recovery binding: a server run has no
+        checkpoint store (`checkpoint_missing`), and a run that passes rows 2 to 14 is refused
+        with `recovery_config_unavailable`. Codes only; no value of the run is returned.
+        """
+        rec = self._authorize_run(owner, run_id)
+        if rec.get("source") == _CLI_RUN_SOURCE:
+            return {"run_id": rec["run_id"], "recoverable": False, "code": "cli_run_read_only"}
+        if self._manager_for(rec["run_id"]) is not None:
+            return {"run_id": rec["run_id"], "recoverable": False, "code": "run_active"}
+        from base_harness.engine import recovery as _recovery
+        from base_harness.engine.checkpoint import RecoveryRefused
+
+        run_dir = Path(rec["run_dir"])
+        try:
+            plan = _recovery.inspect_run(
+                run_dir.parent.resolve(), run_dir.name,
+                _recovery.unbound("server_rebuild_unsupported"),
+            )
+        except RecoveryRefused as exc:
+            return {"run_id": rec["run_id"], "recoverable": False, "code": exc.code}
+        return {"run_id": rec["run_id"], **_recovery.describe(plan)}
+
+    def recover_run(self, owner: str, run_id: str) -> dict[str, Any]:
+        """ENH-06 `POST /runs/{id}/recover`: the same rows as the GET, then the admission.
+
+        Row 18 (`checkpoint_changed`) is POST-only. This server has no admission path yet
+        (see `recovery_status`), so every request ends in a 409 with the first failing code.
+        """
+        status = self.recovery_status(owner, run_id)
+        code = status["code"] or "recovery_config_unavailable"
+        raise UiJobApiError(HTTPStatus.CONFLICT, code, "run cannot be recovered here")
+
     def pause_run(self, owner: str, run_id: str) -> dict[str, Any]:
         return self._toggle_pause(owner, run_id, resume=False)
 
@@ -5151,6 +5190,10 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 return self._send_json(status, body)
             if path == "/runs":
                 return self._send_json(HTTPStatus.OK, svc.list_runs(owner))
+            if m := _RUN_RECOVERY_RE.fullmatch(path):
+                if "?" in self.path:
+                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
+                return self._send_json(HTTPStatus.OK, svc.recovery_status(owner, m.group(1)))
             if m := _ASSET_OBSERVATIONS_RE.fullmatch(path):
                 if (
                     self.requestline.split()[1] != path
@@ -5275,6 +5318,12 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                 if "?" in self.path or self._read_json_body(unique_keys=True):
                     raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required")
                 return self._send_json(HTTPStatus.OK, svc.cancel_run(owner, m.group(1)))
+            if m := _RUN_RECOVER_RE.fullmatch(path):
+                if "?" in self.path or self._read_json_body(unique_keys=True):
+                    raise UiJobApiError(
+                        HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required"
+                    )
+                return self._send_json(HTTPStatus.OK, svc.recover_run(owner, m.group(1)))
             if m := _RUN_PAUSE_RE.fullmatch(path):
                 if "?" in self.path or self._read_json_body(unique_keys=True):
                     raise UiJobApiError(
