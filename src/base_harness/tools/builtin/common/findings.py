@@ -431,7 +431,9 @@ def _normalize_citations(
       moved to `/response/status` only when it names the HTTP version.
     - `/response/headers` quoted as one printed header line ("content-length: 0"): kept as
       `/response/headers/<n>/value` of the first header with that name (names compare
-      case-insensitively, as in HTTP) whose stored value contains the quoted value.
+      case-insensitively, as in HTTP) whose stored value equals the quoted value. The
+      printed line shows the whole value (credentials are masked, never shortened), so a
+      value that is only part of the stored one ("store" of "no-store") was not printed.
     - `/response/body` with a quote: the body text is its only quotable string, so the field
       becomes `/response/body/text`.
 
@@ -518,7 +520,7 @@ def _header_citation(quote: str, response: dict[str, Any]) -> tuple[str, str] | 
             isinstance(header, dict)
             and str(header.get("name", "")).lower() == name
             and isinstance(stored := header.get("value"), str)
-            and value in stored
+            and stored == value
         ):
             return f"/response/headers/{index}/value", value
     return None

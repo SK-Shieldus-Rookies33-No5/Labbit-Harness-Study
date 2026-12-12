@@ -227,6 +227,39 @@ def test_a_header_line_the_record_does_not_prove_is_rejected(quote: str) -> None
     assert "/response/headers/<n>/value" in output.content
 
 
+# Shape of a 200 response whose content-length is 1024: a printed "content-length: 0" must
+# not be taken for it just because "0" occurs inside "1024".
+SIZED = _record(
+    "http1024", status=200, reason="OK", duration_ms=31,
+    url=f"{ORIGIN}/api/catalog/export",
+    body="x" * 1024,
+    headers=[{"name": "content-length", "value": "1024"}],
+)
+
+
+@pytest.mark.parametrize(
+    "call_id, quote",
+    [
+        ("http200", "cache-control: store"),    # "store" is only a substring of "no-store"
+        ("http200", "cache-control: no-"),      # a prefix is not the printed value either
+        ("http1024", "content-length: 0"),      # "0" is only a substring of "1024"
+        ("http1024", "content-length: 102"),
+    ],
+)
+def test_a_header_line_whose_value_is_only_part_of_the_stored_value_is_rejected(
+    call_id: str, quote: str
+) -> None:
+    # The printed line shows the whole stored value (only credentials are masked, never
+    # shortened), so a line whose value is part of it was not printed and proves nothing.
+    store = _store()
+    store.add(RUN, SIZED)
+    output = _report(_cite(call_id, "/response/headers", quote), store=store,
+                     context=_context("http1024"))
+    assert output.is_error and not output.findings
+    assert f"quote not found in /response/headers of call {call_id}" in output.content
+    assert "/response/headers/<n>/value" in output.content
+
+
 def test_the_header_list_without_a_quote_still_cites_the_whole_list() -> None:
     output = _report(_cite("http403", "/response/headers"), verdict="REVIEW")
     assert not output.is_error
