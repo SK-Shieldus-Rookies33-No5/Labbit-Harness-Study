@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (`4613729` ENH-06 완료) / `ctype-lab/intent-context-lineage` (`8d60948`, 동기화 대기)
+- **기준 브랜치**: `main` (`e93ad65` Slice 0 + `BUG-25` 완료) / `ctype-lab/intent-context-lineage` (`8d60948`, 동기화 대기)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -11,7 +11,6 @@
 | ID | 영역 / 심각도 | 증상 및 원인 | 위치 / 근거 | 상태 / 후속 조치 |
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **BUG-25** | 시크릿·마스킹 / **High** | `run_plan._runtime_objective`가 치환한 `{{ENV:NAME}}` 값이 `_event_secrets()`에 등록되지 않아 CLI 런에서 해석된 원문 값이 공개 `run.sqlite3`(`engine_run_started.objective`) 및 `report.md`에 기록됨 (`ENH-06` 크로스 리뷰 중 기존 결함 발견·재현) | `src/base_harness/run_plan.py` · `src/base_harness/app.py` | Open — `{{ENV:}}` 치환값을 리터럴 시크릿으로 등록해 공개 아카이브·보고서·체크포인트 노출 차단 |
 | **ENH-05** | 프로토콜·파이프라인 / **Medium (Iter44)** | `file_download`(4단계), `xss`(4~5단계), `blind_sqli`(2단계, Qwen `blind_sqli_verify` 3/3 100%·`sqli_review_captures` 4/6 66.7% 실패) 등 도메인별 직렬 체인이 다수 턴을 소모 | `src/base_harness/tools/builtin/{file_download,xss,sqli}/` | Open (Iter44 편입) — 도메인별 복합 검증 파사드(계획+검증 결합) |
 | **ENH-08** | 커버리지·쓰기 / **High (Coverage Unlock)** | `73611f85` 전체 2,199건 트래픽 중 `GET: 2,198`, `OPTIONS: 1`, **`POST/PUT/PATCH/DELETE: 0건`** — 저장형 XSS·CSRF·업로드·비즈니스 로직·POST SQLi/BOLA 미도달 | `experiments/*.json` · `policy` · `permission` | In Progress (RFC Rev 2 승인 `27b953a`, Slice 0 심 마감 후 Slice 2 착수) |
 | **ENH-09** | 커버리지·인증변조 / **High (Coverage Unlock)** | `http.py`의 `Set-Cookie`/`Authorization` 마스킹 및 `session_id`+`Cookie` 동시 금지로 JWT/쿠키/세션/권한상승 테스트 불가 | `src/base_harness/tools/builtin/common/http.py` · 신규 인증 변조 검증기 | In Progress (RFC Rev 2 승인 `27b953a`, Slice 0 심 마감 후 Slice 3 착수) |
@@ -34,6 +33,7 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **BUG-25 (`{{ENV:NAME}}` objective 시크릿 등록)** | `run_plan._runtime_objective`가 치환한 `{{ENV:NAME}}` 값이 `_event_secrets()`·리포트 마스킹에 등록되지 않아 공개 `run.sqlite3`·`report.md`·체크포인트에 평문 노출 | `run_plan.py`에서 치환값 수집 + `app.py`/`manager.py`/`redaction.py`/`report/credentials.py`/`run_db.py`에서 이벤트·공개 보고서·수정본·폴백 요약·체크포인트(`AT-05(h)`) 전 경로 리터럴 마스킹(단어 내부 짧은 3자 값 포함, 인용 오프셋·체크리스트 ID·`settlement` 무결성·정적 텍스트 보존 — `gpt-6.3-astra medium` 구현 + `gpt-6.2-sol high` 독립 교차 리뷰 **PASS**, Ruff clean) | `fe70a1a`, `bcf2df8` |
 | **ENH-06 (SQLite 라운드 체크포인트 · 크래시 복구)** | `RunState`와 `RunManager`/`_ManagedRun`이 인메모리에만 유지돼 프로세스 중단·재기동 시 마지막 완료 라운드부터 복구·재개 불가 | `run_checkpoint.py`·`private_files.py`·`run_lock.py`·`engine/{checkpoint,recovery}.py`로 private SQLite 라운드 체크포인트·`flock` 단일 admission·fail-closed 종료(`checkpoint_closed` witness + `AT-27(d5)` 루프 종료 검사)·실제 `SIGKILL` 복구 테스트·`Iter43 Slice C` `J-1..J-8`(`acc.release`·`test_recovery_discovery_handoff.py`) 연동 구현 (`pi` 크로스 리뷰 P1 2건 → `gpt-6.3-astra medium` 수정·리베이스 → `gpt-6.1-sol high` 델타 재리뷰 **PASS**, 107/107 통과·Ruff 신규 0건; UI 서버측 recovery binding은 Deviation #4 Phase-1 후속) | `3a4a506`, `9367d21`, `94621f1`, `4613729` |
 | **ENH-04 (Iter43 전체 — Slice 0 · B-fix · Slice A · Slice C)** | `api_inventory` 20,000자 절단으로 깨진 JSON 전달, `http_extract` 조회 실패 시 전체 로컬 ID 유출·16KB 초과, 240자 이벤트 프리뷰 절단으로 `record_discovery` ID 불일치 6건 및 보류 레코드 플래너·UI 트레이스 노출 위험 | **Slice 0** (`fb8ff2d`→`e84ea5a`, Astra 6.3 구현·Opus 5.5 PASS): UTF-8 바이트 상한·`PublicBound`·`run_secret_coverage`·`synthetic` 제외; **B-fix** (`1939093`→`61b3dec`, Opus 5.5 PASS): `http_extract` 마스킹 후 16KB JSON 투영·조회 실패 20 ID 상한; **Slice A** (`cc700af`·`5ce6d4a`→`07bbae3`, Opus 5.5 PASS): `run_api_inventory` v2 ≤16KB 페이지네이션·불투명 `after` 커서·폐쇄 키 검증·LRU 캐시; **Slice C** (`c74a1cd`·`468ebf1`, `pi` 구현·Opus 5.5 PASS, 39개 기존 아카이브 바이트 불변): `DiscoveryReleasePolicy`·Rule D·H1–H7·단일 실(`FAILED` 무노출)·5-key UI 트레이스 투영(`receipt` 제한 보호 포함) | `fb8ff2d`, `1939093`, `cc700af`, `c74a1cd`, `468ebf1` |
 | **ENH-11 (모델 페일오버 체인)** | 단일 프로바이더 타임아웃(`ab8c323f` R9 Spark 600s 타임아웃)·429·5xx·연결 오류 시 장시간 런 전체가 중단됨 | `provider-1`에 `fallback_provider_files`·`failover_cooldown_s` 도입, `FailoverModelClient` (`model/failover.py`)로 타임아웃·408/429/쿼터·5xx·연결오류 자동 페일오버(400/401/403/404·만료 데드라인·취소 제외), 쿨다운 서킷브레이커, 전환 시 이전 프로바이더 세션 해제, `app.py`/`judge_cli.py`/`exchanges.py` 전 체인 API 키 마스킹·UI 편집 보존 연동 — **1,058건 통과(신규 60건+), Ruff clean, 독립 Opus 5.5 최종 PASS** | `f855be6`, `564f371` |
