@@ -1,6 +1,6 @@
 # 설계 결함과 버그 기록
 작성 일시: 2026-11-24 14:15 KST (UTC+09:00)
-수정 일시: 2026-12-12 08:51 KST (UTC+09:00)
+수정 일시: 2026-12-12 19:15 KST (UTC+09:00)
 
 같은 증상이 다시 나타났을 때 무엇부터 대조할지 찾는 문서다. **주제를 먼저 나누고, 각 주제 안에서 확인 기록이 오래된 것부터** 적었다. 날짜는 최초 발생일이 아니라 실험·검토·커밋으로 확인할 수 있는 시점이다. 같은 날 순서를 확인할 수 없으면 선후를 추정하지 않았다. 운영자와 개발자는 아래 요약에서 해당 사건을 찾고, 연결된 원기록에서 실행 조건과 검증 범위를 확인할 수 있다.
 
@@ -2543,6 +2543,12 @@ Linux, Node.js 26.15.0, `artex-web/`에서 단일 조회를 분리한 뒤 `node 
 이제 등급 평가 실행(`assurance_policy`와 `evidence_lookup`이 모두 있는 루프)에서 `AgentLoop._admission_note`가 모델 보고 도구(`report_finding`·`report_review`)의 PASS/FAIL마다 한 줄을 만든다. 같은 호출의 tool 메시지 머리글 바로 아래, 비신뢰 출력 경계 밖에 `[host admission]`으로 기록되고, 워커 모델이 다음 요청에서 읽는다. 승인된 항목은 등급과 `EVIDENCE_ADMITTED`를, 강등될 항목은 사유 코드와 안내를 적는다. 안내는 고칠 수 있는 코드면 ENH-07의 `_defect_hints`(증거 위치·캡처 순번·고정 필드 문구)를, `VERIFIER_REQUIRED`면 계열 이름과 `VERIFIER_GATES`의 검증기 도구 이름을, 나머지 정책 코드면 고정 문구를 쓴다. 모델이 쓴 call ID·인용·check·target과 응답 내용은 넣지 않는다. 도구 결과 `content`, `TOOL_RESULT`·`FINDING` 이벤트, 저장된 finding과 assessment는 바뀌지 않으므로 공개 보고서 바이트도 그대로다. REVIEW, 검증기·규칙 도구의 결과, 등급 평가를 하지 않는 기존 루프에는 줄을 붙이지 않는다. 엔진 최종화는 승인을 유지하거나 낮출 수만 있어 승인 안내에도 그렇게 적었다.
 
 Linux, Python 3.12.14, pytest 9.2.0에서 `uv run --locked pytest tests/test_report_finding_admission.py`를 수정 전 `agent_loop.py`로 돌리면 11건 실패·3건 통과(안내가 없어야 하는 대조 사례), 수정 후 14건 통과했다. `report_finding`·`verdict_tiers`·`pre_exit_format_gate`를 참조하는 Python 테스트 51개 파일은 수정 전후 모두 같은 19건이 실패했다(`test_architecture.py`의 기존 의존 위반, `test_intent_lineage_*`의 기준 트리 비교, `test_scan.py`의 파생 증거 링크 등, 이번 변경과 무관). Ruff 0.17.5 검사는 변경한 두 Python 파일에서 통과했다. 스크립트 모델과 가짜 실행기로 확인했으며 실제 `report_finding` 핸들러·트랜잭션 저장소·엔진 최종화를 거치는 실행과 실제 제공자 호출은 검증하지 않았다.
+
+### 12월 12일 — BUG-26 · UI 작업 편집 시 검증 설정 유실
+
+`7ff123b`에서 작업 편집 API로 목표만 바꾸면 저장된 실험 JSON의 `passive_http_verify` 설정이 사라졌다. 이제 편집 API는 해당 값을 원본 JSON에서 복사한다. 회귀 테스트는 활성화·명시적 비활성화·미선언을 구분하고, 기존 `frontier_coverage_gate` 및 `private_tools.auth_token_tamper_verify` 선언도 저장과 재로딩을 거쳐 보존되는지 확인한다. 작업 시작 API의 HTTP 400 `write_policy_unsupported` 응답과 실행 디렉터리가 생성되지 않는 것도 검증했다. BUG-26의 UI 실행 옵션 전달과 CLI·UI 실행 인자 비교는 미완료다.
+
+Linux, Python 3.12.14, pytest 9.2.0에서 신규 편집 테스트는 수정 전 활성화·비활성화 두 사례에서 실패했고 미선언 사례는 통과했다. 수정 후 `.venv/bin/python -m pytest -o addopts='' -q tests/test_ui_jobs*.py tests/test_run_plan*.py tests/test_server*.py tests/test_ui_job_edit_guards.py`는 106건 통과, 1건 건너뜀, 1건 실패였다. 실패한 CLI 설정 검사는 `docs/Labbit점검기준표.pdf`가 없어 `checklist_pdf_invalid_path`를 반환했고, `7ff123b`의 아카이브에서도 동일하게 실패했다. `.venv/bin/ruff check src/base_harness/ui_job_config.py tests/test_ui_jobs_verification_config.py`는 Ruff 0.17.5에서 통과했다.
 
 ## 나중에 고칠 항목
 

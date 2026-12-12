@@ -781,9 +781,14 @@ def _save_job_locked(
     # cannot vouch for never reaches this line: `_enforce_edit_guards` refused it above.
     if not create_only and "checklist_pdf" in stored:
         doc["checklist_pdf"] = stored["checklist_pdf"]
-    # Opt-in verification switches are shown read-only (`verification_options`) and not in
-    # allowed_top. An unrelated edit keeps them as written instead of silently turning them off.
-    for key in ("bola_read_attestation", "archive_coverage_report", "frontier_coverage_gate"):
+    # These verification switches are authored in the experiment file. Keep the raw values
+    # on edits, including an explicit disabled value.
+    for key in (
+        "bola_read_attestation",
+        "archive_coverage_report",
+        "frontier_coverage_gate",
+        "passive_http_verify",
+    ):
         if not create_only and key in stored:
             doc[key] = stored[key]
 
