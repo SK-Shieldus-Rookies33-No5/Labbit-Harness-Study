@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (`da612b3` ENH-06 UI 복구 + Slice 0 + `BUG-25` 완료) / `ctype-lab/intent-context-lineage` (`8d60948`, 동기화 대기)
+- **기준 브랜치**: `main` (Coverage Unlock `ENH-08/09/10` + Quick Wins 리팩토링 완료) / `ctype-lab/intent-context-lineage` (`8d60948`, 리팩토링 완료 후 동기화 예정)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -12,9 +12,6 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
 | **ENH-05** | 프로토콜·파이프라인 / **Medium (Iter44)** | `file_download`(4단계), `xss`(4~5단계), `blind_sqli`(2단계, Qwen `blind_sqli_verify` 3/3 100%·`sqli_review_captures` 4/6 66.7% 실패) 등 도메인별 직렬 체인이 다수 턴을 소모 | `src/base_harness/tools/builtin/{file_download,xss,sqli}/` | Open (Iter44 편입) — 도메인별 복합 검증 파사드(계획+검증 결합) |
-| **ENH-08** | 커버리지·쓰기 / **High (Coverage Unlock)** | `73611f85` 전체 2,199건 트래픽 중 `GET: 2,198`, `OPTIONS: 1`, **`POST/PUT/PATCH/DELETE: 0건`** — 저장형 XSS·CSRF·업로드·비즈니스 로직·POST SQLi/BOLA 미도달 | `experiments/*.json` · `policy` · `permission` | In Progress (RFC Rev 2 승인 `27b953a`, Slice 0 심 마감 후 Slice 2 착수) |
-| **ENH-09** | 커버리지·인증변조 / **High (Coverage Unlock)** | `http.py`의 `Set-Cookie`/`Authorization` 마스킹 및 `session_id`+`Cookie` 동시 금지로 JWT/쿠키/세션/권한상승 테스트 불가 | `src/base_harness/tools/builtin/common/http.py` · 신규 인증 변조 검증기 | In Progress (RFC Rev 2 승인 `27b953a`, Slice 0 심 마감 후 Slice 3 착수) |
-| **ENH-10** | 커버리지·패시브검증 / **High (Coverage Unlock)** | 결정적 검증기가 SQLi·BOLA·XSS·Download 4종뿐이라 보안 헤더·CORS·PII 노출·오픈 리다이렉트·에러 노출이 `REVIEW` 강등 및 Judge 보류로 손실 | `verdict_tiers.py` · 신규 패시브 결정적 검증기 | In Progress (RFC Rev 2 승인 `27b953a`, Slice 0 심 마감 후 Slice 1 착수) |
 
 ---
 
@@ -33,6 +30,7 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **Coverage Unlock (`ENH-08` · `ENH-09` · `ENH-10` 전체 완료)** | (1) `POST/PUT/PATCH/DELETE` 0건으로 쓰기 경로 미도달(`ENH-08`); (2) JWT/쿠키/세션 변조 불가(`ENH-09`); (3) 보안 헤더·CORS·쿠키 플래그·에러/PIN 노출의 결정적 검증기 부재(`ENH-10`) | **Slice 0 Seam**(`a64f62d`..`e93ad65`), **Slice 1 `ENH-10`**(`passive_http_verify` 10종·M1~M4·`TrafficStore.register_credentials` 4자리 PIN 영구저장 마스킹 `2e3904b`..`d150210`), **Slice 2 `ENH-08`**(`WritePolicy`·`WritePolicyLedger`·W1~W9·프록시 단일사용 티켓 `ae036f5`·`346ee83`), **Slice 3 `ENH-09`**(`AuthContextStore.inject_variant` R7/T1/T2 + `auth_token_tamper_verify` `c6642dd`·`beb0e6f`), **통합 배선**(`app.py` W7 `account_ids`, `supersession._STAMP_TOOLS` + URL 해시 스코프, `auth_tamper`/`general` 프로필·스킬·README 계약표 `9ec07ed`·`f673860`) — **교차 계열 리뷰 전원 통과, 630+ 통합 테스트 통과, Ruff 신규 0건** | `e93ad65`, `d150210`, `346ee83`, `beb0e6f`, `f673860` |
 | **BUG-25 (`{{ENV:NAME}}` objective 시크릿 등록)** | `run_plan._runtime_objective`가 치환한 `{{ENV:NAME}}` 값이 `_event_secrets()`·리포트 마스킹에 등록되지 않아 공개 `run.sqlite3`·`report.md`·체크포인트에 평문 노출 | `run_plan.py`에서 치환값 수집 + `app.py`/`manager.py`/`redaction.py`/`report/credentials.py`/`run_db.py`에서 이벤트·공개 보고서·수정본·폴백 요약·체크포인트(`AT-05(h)`) 전 경로 리터럴 마스킹(단어 내부 짧은 3자 값 포함, 인용 오프셋·체크리스트 ID·`settlement` 무결성·정적 텍스트 보존 — `gpt-6.3-astra medium` 구현 + `gpt-6.2-sol high` 독립 교차 리뷰 **PASS**, Ruff clean) | `fe70a1a`, `bcf2df8` |
 | **ENH-06 (SQLite 라운드 체크포인트 · 크래시 복구 — CLI + UI 서버 완료)** | `RunState`와 `RunManager`/`_ManagedRun`이 인메모리에만 유지돼 프로세스 중단·재기동 시 마지막 완료 라운드부터 복구·재개 불가 | `run_checkpoint.py`·`private_files.py`·`run_lock.py`·`engine/{checkpoint,recovery}.py`·`ui_jobs.py`·`server/api.py`로 private SQLite 라운드 체크포인트·`flock` 단일 admission·fail-closed 종료(`checkpoint_closed` witness + `AT-27(d5)`)·실제 `SIGKILL` CLI/UI 복구·`AT-08` 비관리 UI/CLI 중단 감지·`GET /runs/{id}/recovery`·`POST /runs/{id}/recover`·`Iter43 Slice C` `J-1..J-8` 연동 완료 (CLI `pi` + `gpt-6.1-sol` PASS, UI `gpt-6.2-sol high` PASS, 86/86 + 107/107 통과·Ruff 신규 0건) | `3a4a506`, `9367d21`, `94621f1`, `4613729`, `32a229b`, `854399e`, `da612b3` |
 | **ENH-04 (Iter43 전체 — Slice 0 · B-fix · Slice A · Slice C)** | `api_inventory` 20,000자 절단으로 깨진 JSON 전달, `http_extract` 조회 실패 시 전체 로컬 ID 유출·16KB 초과, 240자 이벤트 프리뷰 절단으로 `record_discovery` ID 불일치 6건 및 보류 레코드 플래너·UI 트레이스 노출 위험 | **Slice 0** (`fb8ff2d`→`e84ea5a`, Astra 6.3 구현·Opus 5.5 PASS): UTF-8 바이트 상한·`PublicBound`·`run_secret_coverage`·`synthetic` 제외; **B-fix** (`1939093`→`61b3dec`, Opus 5.5 PASS): `http_extract` 마스킹 후 16KB JSON 투영·조회 실패 20 ID 상한; **Slice A** (`cc700af`·`5ce6d4a`→`07bbae3`, Opus 5.5 PASS): `run_api_inventory` v2 ≤16KB 페이지네이션·불투명 `after` 커서·폐쇄 키 검증·LRU 캐시; **Slice C** (`c74a1cd`·`468ebf1`, `pi` 구현·Opus 5.5 PASS, 39개 기존 아카이브 바이트 불변): `DiscoveryReleasePolicy`·Rule D·H1–H7·단일 실(`FAILED` 무노출)·5-key UI 트레이스 투영(`receipt` 제한 보호 포함) | `fb8ff2d`, `1939093`, `cc700af`, `c74a1cd`, `468ebf1` |
