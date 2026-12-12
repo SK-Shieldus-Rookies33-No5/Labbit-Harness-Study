@@ -16,6 +16,7 @@ from base_harness.xss_browser_evidence import browser_requests_complete
 from base_harness.xss_png_fixture import PNG_1X1_RGBA
 
 from .json_reporter import JsonReporter
+from .link_rows import browser_link_rows
 from .markdown_reporter import MarkdownReporter, _cell
 from .summary import FAIL_TALLY_LABEL
 from .writer import _stored_transactions
@@ -962,6 +963,16 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
             for i, record in enumerate(records, 1)
             if record.get("run_id") == result.run_id and record.get("transaction_id") == source_id
         ]
+
+        def append_browser_rows(valid: bool) -> None:
+            links.extend(browser_link_rows(
+                finding_index=finding_index, run_id=result.run_id, log_path=result.log_path,
+                call_id=cid, source_id=source_id, valid=valid, calls=calls, outcomes=outcomes,
+                source_calls=source_calls, source_results=source_results, http=http,
+                observations_path=observations_path, transactions=transactions,
+                observation_line=observation_line if len(matches) == 1 else None,
+            ))
+
         valid = (
             len(matches)
             == len(calls)
@@ -1028,25 +1039,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 and bool(approval["approval_ref"])
                 and source_results[0] < calls[0] < outcomes[0] < approval_lines[0]
             )
-            base = {
-                "finding_index": finding_index,
-                "run_id": result.run_id,
-                "call_id": cid,
-                "source_call_id": source_id if isinstance(source_id, str) else "",
-                "source_tool_call_line": source_calls[0] if len(source_calls) == 1 else None,
-                "source_tool_result_line": source_results[0] if len(source_results) == 1 else None,
-                "status": "linked" if valid else "unresolved",
-                "events_path": str(Path(result.log_path).resolve()),
-                "tool_call_line": calls[0] if len(calls) == 1 else None,
-                "tool_result_line": outcomes[0] if len(outcomes) == 1 else None,
-            }
-            for path, line in (
-                (observations_path, observation_line if len(matches) == 1 else None),
-                (transactions, http[0] if len(http) == 1 else None),
-            ):
-                links.append(
-                    {**base, "transactions_path": str(path.resolve()), "transaction_line": line}
-                )
+            append_browser_rows(valid)
             if not valid:
                 issues.append(f"POST 브라우저/HTTP/개별 승인 연결 불충분: {cid}")
             return True
@@ -1444,25 +1437,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                     < calls[0]
                     < outcomes[0]
                 )
-            base = {
-                "finding_index": finding_index,
-                "run_id": result.run_id,
-                "call_id": cid,
-                "source_call_id": source_id if isinstance(source_id, str) else "",
-                "source_tool_call_line": source_calls[0] if len(source_calls) == 1 else None,
-                "source_tool_result_line": source_results[0] if len(source_results) == 1 else None,
-                "status": "linked" if valid else "unresolved",
-                "events_path": str(Path(result.log_path).resolve()),
-                "tool_call_line": calls[0] if len(calls) == 1 else None,
-                "tool_result_line": outcomes[0] if len(outcomes) == 1 else None,
-            }
-            for path, line in (
-                (observations_path, observation_line if len(matches) == 1 else None),
-                (transactions, http[0] if len(http) == 1 else None),
-            ):
-                links.append(
-                    {**base, "transactions_path": str(path.resolve()), "transaction_line": line}
-                )
+            append_browser_rows(valid)
             if not valid:
                 issues.append(f"저장형 브라우저·HTTP·Tool 로그 연결 불충분: {cid}")
             return True
@@ -1491,25 +1466,7 @@ def evidence_links(result: RunResult, transactions: Path) -> tuple[list[dict], l
                 and source_result.get("synthetic") is not True
                 and source_calls[0] < source_results[0] < calls[0] < outcomes[0]
             )
-        base = {
-            "finding_index": finding_index,
-            "run_id": result.run_id,
-            "call_id": cid,
-            "source_call_id": source_id if isinstance(source_id, str) else "",
-            "source_tool_call_line": source_calls[0] if len(source_calls) == 1 else None,
-            "source_tool_result_line": source_results[0] if len(source_results) == 1 else None,
-            "status": "linked" if valid else "unresolved",
-            "events_path": str(Path(result.log_path).resolve()),
-            "tool_call_line": calls[0] if len(calls) == 1 else None,
-            "tool_result_line": outcomes[0] if len(outcomes) == 1 else None,
-        }
-        for path, line in (
-            (observations_path, observation_line if len(matches) == 1 else None),
-            (transactions, http[0] if len(http) == 1 else None),
-        ):
-            links.append(
-                {**base, "transactions_path": str(path.resolve()), "transaction_line": line}
-            )
+        append_browser_rows(valid)
         if not valid:
             issues.append(f"브라우저 관찰/HTTP/성공 Tool 로그 연결 불충분: {cid}")
         return True
