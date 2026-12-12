@@ -5,13 +5,15 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
 import json
 import math
 import re
 import time
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -326,6 +328,176 @@ class CredentialVariant:
         """`carrier:mode[:mutation]`, the public record of the variant (no value, no claim)."""
         return ":".join(part for part in (self.carrier, self.mode, self.mutation) if part)
 
+# Precondition codes of one credential variant (Coverage Unlock RFC sections 3.2-3.3). The
+# store names the first one a variant fails; `auth_token_tamper_verify` publishes it as its
+# reason code, so each string is a compatibility contract.
+VARIANT_CARRIER_NOT_PRESENT = "CARRIER_NOT_PRESENT"
+VARIANT_TOKEN_NOT_JWT = "TOKEN_NOT_JWT"
+VARIANT_CLAIM_NOT_PRESENT = "CLAIM_NOT_PRESENT"
+VARIANT_MUTATION_NOT_EFFECTIVE = "MUTATION_NOT_EFFECTIVE"
+VARIANT_NOT_ISOLATED = "TAMPER_NOT_ISOLATED"
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]*")
+_BASE64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+_HEX = re.compile(r"[0-9a-fA-F]+")
+_PUBLIC_ALG = re.compile(r"[A-Za-z0-9+_-]{1,16}")
+# Character classes a cookie value character is replaced inside (RFC 3.3, cookie_value_corrupt):
+# a replacement never leaves its class, so a base64 or hex value stays decodable.
+_ROTATIONS = (
+    "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789", "-_", "+/",
+)
+_HEX_ROTATIONS = ("0123456789abcdef", "0123456789ABCDEF")
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes | None:
+    """Strict unpadded base64url: its alphabet only, a possible length, and canonical (the bytes
+    re-encode to the same text), so a segment whose padding bits are set never decodes."""
+    if _BASE64URL.fullmatch(segment) is None or len(segment) % 4 == 1:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    return raw if _b64url_encode(raw) == segment else None
+
+
+def _json_object(raw: bytes) -> dict[str, object] | None:
+    """A duplicate-free JSON object, or None."""
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    try:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _json_segment(value: dict[str, object]) -> str:
+    return _b64url_encode(
+        json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Jwt:
+    """One strictly decoded JWS compact token (never shown: every field is `repr=False`)."""
+
+    segments: tuple[str, str, str] = field(repr=False)
+    header: dict[str, object] = field(repr=False)
+    payload: dict[str, object] = field(repr=False)
+    signature: bytes = field(repr=False)
+
+    @property
+    def alg(self) -> str:
+        alg = self.header.get("alg")
+        return alg if isinstance(alg, str) and _PUBLIC_ALG.fullmatch(alg) else "other"
+
+
+def _parse_jwt(token: str) -> _Jwt | None:
+    """RFC 3.3 precondition of every jwt_* mutation: three segments that decode strictly, a
+    JSON object header whose `alg` is a string other than `none`, a JSON object payload and
+    a non-empty signature."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    decoded = [_b64url_decode(part) for part in parts]
+    if any(item is None for item in decoded):
+        return None
+    header_raw, payload_raw, signature = decoded
+    assert header_raw is not None and payload_raw is not None and signature is not None
+    header, payload = _json_object(header_raw), _json_object(payload_raw)
+    alg = header.get("alg") if header is not None else None
+    if (
+        header is None or payload is None or not isinstance(alg, str)
+        or alg.strip().lower() == "none" or not signature
+    ):
+        return None
+    return _Jwt((parts[0], parts[1], parts[2]), header, payload, signature)
+
+
+def _literal_claim(text: str, old: object) -> object:
+    """A `literal:` claim value in the JSON type of the claim it replaces, where it fits."""
+    if isinstance(old, bool) and text in {"true", "false"}:
+        return text == "true"
+    if isinstance(old, int) and not isinstance(old, bool) and re.fullmatch(r"-?\d{1,18}", text):
+        return int(text)
+    return text
+
+
+def _segment_bytes(segment: str) -> tuple[bytes, ...]:
+    """Every strict decoding of one cookie value segment (hex, base64url, base64)."""
+    forms: list[bytes] = []
+    if _HEX.fullmatch(segment) and len(segment) % 2 == 0:
+        forms.append(bytes.fromhex(segment))
+    raw = _b64url_decode(segment.rstrip("="))
+    if raw is not None:
+        forms.append(raw)
+    if _BASE64.fullmatch(segment) and len(segment) % 4 == 0:
+        with suppress(binascii.Error, ValueError):
+            forms.append(base64.b64decode(segment, validate=True))
+    return tuple(forms)
+
+
+def _rotate(character: str, hex_only: bool) -> str:
+    for alphabet in _HEX_ROTATIONS if hex_only else _ROTATIONS:
+        index = alphabet.find(character)
+        if index >= 0:
+            return alphabet[(index + 1) % len(alphabet)]
+    return character
+
+
+def _corrupt_cookie_value(value: str) -> tuple[str, bool]:
+    """RFC 3.3 cookie_value_corrupt on one value: the first character of the value and of each
+    `.`-separated segment replaced inside its alphabet class (the first base64 character holds
+    data bits only). Returns the new value and whether it is effective (T2): some character
+    changed, and no changed segment that decodes as hex or base64 decodes to the same bytes."""
+    quoted = len(value) >= 2 and value[0] == value[-1] == '"'
+    inner = value[1:-1] if quoted else value
+    segments = inner.split(".")
+    changed = False
+    effective = True
+    out: list[str] = []
+    for segment in segments:
+        if not segment:
+            out.append(segment)
+            continue
+        hex_only = _HEX.fullmatch(segment) is not None
+        new = _rotate(segment[0], hex_only) + segment[1:]
+        if new != segment:
+            changed = True
+            old_forms, new_forms = _segment_bytes(segment), _segment_bytes(new)
+            if any(form in new_forms for form in old_forms):
+                effective = False
+        out.append(new)
+    text = ".".join(out)
+    return (f'"{text}"' if quoted else text), changed and effective
+
+
+@dataclass(frozen=True, slots=True)
+class CredentialVariantFacts:
+    """What the host may publish about one prepared variant: the first failed precondition
+    (`reason`, "" when it can be sent) and the JWT `alg` before and after the mutation
+    (an allow-listed token or `other`). No credential value, segment or claim value."""
+
+    reason: str
+    alg_before: str = ""
+    alg_after: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _VariantBuild:
+    headers: dict[str, str] = field(repr=False)
+    secrets: tuple[str, ...] = field(repr=False)
+    facts: CredentialVariantFacts
+
 
 class AuthContextStore:
     """Harness 인스턴스가 소유하는 메모리 전용 인증 컨텍스트 저장소."""
@@ -363,6 +535,10 @@ class AuthContextStore:
         self._xss_cookie_contexts: dict[tuple[str, str, str], str] = {}
         self._xss_login_counts: dict[tuple[str, str, str], int] = {}
         self._xss_logins_in_progress: set[tuple[str, str, str]] = set()
+        # ENH-09: the declared test accounts whose bound contexts may send a credential variant
+        # (`allow_credential_variants`). Empty until a tamper verifier is configured, so every
+        # variant is refused (fail closed).
+        self._variant_accounts: frozenset[str] = frozenset()
 
     def begin_xss_cookie_login(self, run_id: str, origin: str, credential_id: str) -> None:
         """Reserve a bounded XSS cookie login without changing bearer account state."""
@@ -1605,25 +1781,313 @@ class AuthContextStore:
                 merged["Cookie"] = request.headers["Cookie"]
         return merged
 
+    # ------------------------------------------------------------ credential variants (ENH-09)
+
+    def allow_credential_variants(self, accounts: Sequence[str]) -> None:
+        """Declare the test accounts (login credential ids) whose bound contexts may send a
+        credential variant: `$.private_tools.auth_token_tamper_verify.accounts`. Replaces the
+        previous set; an `operator_static` context is never eligible, whatever it names."""
+        allowed = frozenset(accounts)
+        if not all(isinstance(item, str) and item.strip() for item in allowed):
+            raise ValueError("accounts must be nonblank account ids")
+        with self._lock:
+            self._variant_accounts = allowed
+
+    def _variant_context_locked(self, context_id: object) -> _AuthContext | None:
+        """The context when it may send a credential variant (R7), else None: it exists, is no
+        operator-registered context, is not invalidated, is bound to a run account that still
+        maps to it, and that account is a declared tamper account. Caller holds `_lock`."""
+        if not isinstance(context_id, str):
+            return None
+        context = self._contexts.get(context_id)
+        if (
+            context is None or context.operator_static or context.invalidated
+            or not context.run_id or not context.account_id
+            or context.account_id not in self._variant_accounts
+            or self._account_contexts.get((context.run_id, context.origin, context.account_id))
+            != context_id
+        ):
+            return None
+        return context
+
+    def credential_variant_account(self, context_id: object) -> str:
+        """The account of a context that may send a credential variant, or "" (R7)."""
+        with self._lock:
+            context = self._variant_context_locked(context_id)
+            return context.account_id if context is not None else ""
+
+    def credential_variant_peer(self, context_id: str, account_id: str) -> str:
+        """The context of `account_id` in the same run and origin as `context_id`, when both
+        may send a credential variant and they are different accounts; else ""."""
+        with self._lock:
+            context = self._variant_context_locked(context_id)
+            if context is None or not account_id or account_id == context.account_id:
+                return ""
+            peer_id = self._account_contexts.get((context.run_id, context.origin, account_id))
+            return peer_id if self._variant_context_locked(peer_id) is not None else ""
+
+    def credential_variant_facts(
+        self, context_id: str, url: str, variant: CredentialVariant,
+    ) -> CredentialVariantFacts:
+        """Prepare `variant` for one GET of `url` without sending or registering anything and
+        say whether it can be sent: the first failed precondition (T1 isolation, T2 mutation)
+        and the JWT algorithm before and after. Raises `AuthContextError` for a context that
+        may not send a variant at all."""
+        return self._build_variant(context_id, url, {}, variant).facts
+
     def inject_variant(
         self, context_id: str, url: str, headers: dict[str, str], variant: CredentialVariant,
         *, method: str = "GET", register_secrets: Callable[[Sequence[str]], None],
     ) -> dict[str, str]:
         """The headers of one request carrying `variant` of this context's credential.
 
-        Seam signature (Coverage Unlock Slice 0); the body is Slice 3 (ENH-09). Contract for the
-        body, fixed here: build the credential part from the variant's carrier alone (T1), keep
-        the context's non-credential headers, refuse a caller header `inject` would refuse, and
-        pass every forged or mutated credential value to `register_secrets` **before**
-        returning (R2), so `send_recorded` has registered it in the run's secret index before
-        the request is sent. It never changes the stored context: no cookie update, lease,
-        identity attempt or invalidation (R3); `send_recorded` itself skips all of those for a
-        variant request. Every refusal raises `AuthContextError` with a public reason.
+        Coverage Unlock Slice 3 (ENH-09), RFC sections 3.2-3.5:
 
-        Until the body lands every variant is refused, so nothing is sent."""
-        del context_id, url, headers, variant, method, register_secrets
-        # A literal, as tests/test_auth_context_store.py reads every raised reason from source.
-        raise AuthContextError("credential variant is unavailable")
+        - R7: only a GET, from a context `credential_variant_account` accepts (never an
+          `operator_static` one, an unbound one or an undeclared account).
+        - T1: the credential part comes from the variant's carrier alone (bearer: the
+          `Authorization` header and no cookie; cookie: the session-like cookies and no
+          credential header); the context's non-credential headers are kept; a caller header
+          `inject` would refuse is refused. The prepared headers are checked against every
+          credential value of the context: an `owner` request carries only its carrier's
+          values, `absent` and `tampered` none of them unmodified.
+        - T2: a mutation is made on decoded bytes and must change them.
+        - R2 (sign-off note 1): every forged or derived value is passed to `register_secrets`
+          **before** the headers are returned, so the run's secret index holds it before the
+          request is sent.
+        - R3: the stored context is only read, never changed.
+
+        Every refusal raises `AuthContextError` with a public reason."""
+        if method != "GET":
+            raise AuthContextError("credential variant is unavailable")
+        built = self._build_variant(context_id, url, headers, variant)
+        if built.facts.reason:
+            raise AuthContextError("credential variant is unavailable")
+        register_secrets(built.secrets)
+        return built.headers
+
+    def _build_variant(
+        self, context_id: str, url: str, headers: dict[str, str], variant: CredentialVariant,
+    ) -> _VariantBuild:
+        if not isinstance(variant, CredentialVariant):
+            raise AuthContextError("credential variant is unavailable")
+        with self._lock:
+            context = self._variant_context_locked(context_id)
+            if context is None:
+                raise AuthContextError("credential variant is unavailable")
+            if _origin(url) != context.origin:
+                raise AuthContextError("auth context origin does not match request origin")
+            supplied = {name.lower() for name in headers}
+            protected = {name.lower() for name in context.headers} | _SECRET | _FORBIDDEN
+            conflict = supplied & protected
+            conflict.update(name for name in supplied if is_sensitive_name(name))
+            if conflict:
+                raise AuthContextError(
+                    "request must not override auth context headers: "
+                    + ", ".join(sorted(conflict))
+                )
+            prepared = {
+                name: value for name, value in context.headers.items()
+                if name.lower() not in _SECRET and not is_sensitive_name(name)
+            }
+            prepared.update(headers)
+            if variant.carrier == "bearer":
+                built = self._bearer_variant(context, url, prepared, variant)
+            else:
+                built = self._cookie_variant(context, url, prepared, variant)
+            if built.facts.reason:
+                return built
+            carrier = self._carrier_values(context, url, variant.carrier)
+            if not self._isolated(context, built.headers, carrier if variant.mode == "owner"
+                                  else frozenset()):
+                return _VariantBuild({}, (), CredentialVariantFacts(
+                    VARIANT_NOT_ISOLATED, built.facts.alg_before, built.facts.alg_after))
+            return built
+
+    @staticmethod
+    def _bearer_header(context: _AuthContext) -> tuple[str, str, str] | None:
+        """(header name, scheme, token) of the context's one bearer `Authorization` header."""
+        found = [
+            (name, value) for name, value in context.headers.items()
+            if name.lower() == "authorization"
+        ]
+        if len(found) != 1:
+            return None
+        name, value = found[0]
+        scheme, _, token = value.partition(" ")
+        token = token.strip()
+        if scheme.lower() != "bearer" or not token:
+            return None
+        return name, scheme, token
+
+    def _bearer_variant(
+        self, context: _AuthContext, url: str, prepared: dict[str, str],
+        variant: CredentialVariant,
+    ) -> _VariantBuild:
+        if variant.mode == "absent":
+            return _VariantBuild(prepared, (), CredentialVariantFacts(""))
+        bearer = self._bearer_header(context)
+        if bearer is None:
+            reason = VARIANT_TOKEN_NOT_JWT if variant.mode == "tampered" else (
+                VARIANT_CARRIER_NOT_PRESENT)
+            return _VariantBuild({}, (), CredentialVariantFacts(reason))
+        name, scheme, token = bearer
+        if variant.mode == "owner":
+            return _VariantBuild(
+                {**prepared, name: f"{scheme} {token}"}, (), CredentialVariantFacts(""),
+            )
+        jwt = _parse_jwt(token)
+        if jwt is None:
+            return _VariantBuild({}, (), CredentialVariantFacts(VARIANT_TOKEN_NOT_JWT))
+        head, body, signature = jwt.segments
+        alg_after = jwt.alg
+        # (old segment, new segment): each must decode to different bytes (T2).
+        changed: list[tuple[str, str]]
+        if variant.mutation == "jwt_alg_none":
+            new_head = _json_segment({**jwt.header, "alg": "none"})
+            forged, changed, alg_after = f"{new_head}.{body}.", [(head, new_head),
+                                                                  (signature, "")], "none"
+        elif variant.mutation == "jwt_sig_strip":
+            forged, changed = f"{head}.{body}.", [(signature, "")]
+        elif variant.mutation == "jwt_sig_corrupt":
+            corrupted = bytearray(jwt.signature)
+            corrupted[0] ^= 0x01
+            new_signature = _b64url_encode(bytes(corrupted))
+            forged, changed = f"{head}.{body}.{new_signature}", [(signature, new_signature)]
+        elif variant.mutation == "jwt_claim_swap":
+            if variant.claim not in jwt.payload:
+                return _VariantBuild({}, (), CredentialVariantFacts(
+                    VARIANT_CLAIM_NOT_PRESENT, jwt.alg, jwt.alg))
+            old = jwt.payload[variant.claim]
+            source, _, text = variant.claim_value_from.partition(":")
+            if source == "account":
+                peer = self._claim_from_peer(context, text, variant.claim)
+                if peer is None:
+                    return _VariantBuild({}, (), CredentialVariantFacts(
+                        VARIANT_CLAIM_NOT_PRESENT, jwt.alg, jwt.alg))
+                new_value = peer[0]
+            elif source == "literal" and text:
+                new_value = _literal_claim(text, old)
+            else:
+                raise AuthContextError("credential variant is unavailable")
+            if new_value == old and type(new_value) is type(old):
+                return _VariantBuild({}, (), CredentialVariantFacts(
+                    VARIANT_MUTATION_NOT_EFFECTIVE, jwt.alg, jwt.alg))
+            new_body = _json_segment({**jwt.payload, variant.claim: new_value})
+            forged, changed = f"{head}.{new_body}.{signature}", [(body, new_body)]
+        else:
+            raise AuthContextError("credential variant is unavailable")
+        for old_segment, new_segment in changed:
+            if _b64url_decode(old_segment) == _b64url_decode(new_segment):
+                return _VariantBuild({}, (), CredentialVariantFacts(
+                    VARIANT_MUTATION_NOT_EFFECTIVE, jwt.alg, alg_after))
+        header_value = f"{scheme} {forged}"
+        secrets = (
+            header_value, forged,
+            *(segment for segment in forged.split(".") if segment),
+            *(segment for segment in jwt.segments if segment),
+        )
+        return _VariantBuild(
+            {**prepared, name: header_value}, tuple(dict.fromkeys(secrets)),
+            CredentialVariantFacts("", jwt.alg, alg_after),
+        )
+
+    def _claim_from_peer(
+        self, context: _AuthContext, account_id: str, claim: str,
+    ) -> tuple[object] | None:
+        """The claim value of a declared peer account's own JWT (same run and origin)."""
+        if not account_id or account_id == context.account_id:
+            return None
+        peer = self._variant_context_locked(
+            self._account_contexts.get((context.run_id, context.origin, account_id))
+        )
+        bearer = self._bearer_header(peer) if peer is not None else None
+        jwt = _parse_jwt(bearer[2]) if bearer is not None else None
+        if jwt is None or claim not in jwt.payload:
+            return None
+        return (jwt.payload[claim],)
+
+    @staticmethod
+    def _session_cookies(context: _AuthContext) -> list[object]:
+        """The session-like cookies of the jar (the cookie carrier, T1)."""
+        return [
+            cookie for cookie in context.cookies.jar
+            if cookie.value is not None
+            and is_session_like_set_cookie(f"{cookie.name}={cookie.value}")
+        ]
+
+    def _cookie_variant(
+        self, context: _AuthContext, url: str, prepared: dict[str, str],
+        variant: CredentialVariant,
+    ) -> _VariantBuild:
+        if variant.mode == "absent":
+            return _VariantBuild(prepared, (), CredentialVariantFacts(""))
+        jar = httpx.Cookies()
+        secrets: list[str] = []
+        effective = False
+        for cookie in self._session_cookies(context):
+            sent = copy(cookie)
+            if variant.mode == "tampered":
+                value, changed = _corrupt_cookie_value(cookie.value)
+                if changed:
+                    effective = True
+                    sent.value = value
+                    secrets.append(value)
+            jar.jar.set_cookie(sent)
+        request = httpx.Request("GET", url)
+        jar.set_cookie_header(request)
+        cookie_header = request.headers.get("Cookie", "")
+        if not cookie_header:
+            return _VariantBuild({}, (), CredentialVariantFacts(VARIANT_CARRIER_NOT_PRESENT))
+        if variant.mode == "tampered":
+            if not effective:
+                return _VariantBuild({}, (), CredentialVariantFacts(
+                    VARIANT_MUTATION_NOT_EFFECTIVE))
+            secrets.append(cookie_header)
+        return _VariantBuild(
+            {**prepared, "Cookie": cookie_header}, tuple(dict.fromkeys(secrets)),
+            CredentialVariantFacts(""),
+        )
+
+    def _carrier_values(self, context: _AuthContext, url: str, carrier: str) -> frozenset[str]:
+        if carrier == "bearer":
+            bearer = self._bearer_header(context)
+            if bearer is None:
+                return frozenset()
+            name, scheme, token = bearer
+            return frozenset({context.headers[name], token, f"{scheme} {token}"})
+        return frozenset(str(cookie.value) for cookie in self._session_cookies(context))
+
+    @staticmethod
+    def _isolated(
+        context: _AuthContext, prepared: dict[str, str], allowed: frozenset[str],
+    ) -> bool:
+        """T1 check of prepared headers against every credential value of the context: a
+        credential header holds only allowed values (an owner's carrier) or values the context
+        does not hold (a forgery); no other header carries any credential value."""
+        values = set(_credential_values(context.headers, context.cookies))
+        forbidden = values - allowed
+        for name, value in prepared.items():
+            lowered = name.lower()
+            if lowered == "authorization":
+                token = value.partition(" ")[2].strip()
+                if value in forbidden or token in forbidden:
+                    return False
+            elif lowered == "cookie":
+                parsed = SimpleCookie()
+                try:
+                    parsed.load(value)
+                except Exception:
+                    return False
+                if any(morsel.value in forbidden or morsel.coded_value in forbidden
+                       for morsel in parsed.values()):
+                    return False
+            elif (
+                lowered in _SECRET or is_sensitive_name(name)
+                or any(len(secret) >= 4 and secret in value for secret in values)
+            ):
+                return False
+        return True
 
     def cookie_auth_possible(self, context_id: str) -> bool:
         """False only for a header-authenticated context no cookie may authenticate.
@@ -1815,12 +2279,18 @@ def public_auth_reason(exc: BaseException) -> str:
 
 __all__ = (
     "CREDENTIAL_VARIANT_UNAVAILABLE",
+    "VARIANT_CARRIER_NOT_PRESENT",
+    "VARIANT_CLAIM_NOT_PRESENT",
+    "VARIANT_MUTATION_NOT_EFFECTIVE",
+    "VARIANT_NOT_ISOLATED",
+    "VARIANT_TOKEN_NOT_JWT",
     "OPERATOR_PHP_AUTH_CONTEXT_ID",
     "PUBLIC_AUTH_REASONS",
     "PUBLIC_AUTH_REASON_PREFIXES",
     "AuthContextError",
     "AuthContextStore",
     "CredentialVariant",
+    "CredentialVariantFacts",
     "canonical_http_origin",
     "is_session_like_set_cookie",
     "public_auth_reason",
