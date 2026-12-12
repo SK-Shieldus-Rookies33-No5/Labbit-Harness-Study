@@ -5,6 +5,7 @@
 """
 
 import json
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -30,6 +31,20 @@ from base_harness.verdict_tiers import is_xss_check as _is_xss_check
 
 DEFAULT_QUOTE_FIELD = "/response/body/text"
 _STRINGS = {"type": "array", "items": {"type": "string"}, "default": []}
+# The status line http_request prints ("HTTP/1.1 403 Forbidden (24 ms)"). Every part a quote
+# gives is compared with the stored record before it is recorded as the bare status code.
+_STATUS_LINE = re.compile(
+    r"(?:(?P<version>HTTP/\d(?:\.\d)?)\s+)?(?P<code>\d{3})(?P<reason>[^()]*?)"
+    r"\s*(?:\((?P<ms>\d+) ms\))?"
+)
+# One header line as http_request prints it ("name: value"); the name is an RFC 9110 token.
+_HEADER_LINE = re.compile(r"(?P<name>[!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(?P<value>\S.*)")
+_CITABLE_FIELDS = (
+    "citable fields: /response/status, /response/body/text, /response/headers/<n>/value or "
+    "/response/headers/<n>/name (n = 0-based header position), and /response/headers without a "
+    "quote for the whole header list"
+)
+_CITABLE_ID_LIMIT = 16
 
 
 def report_finding_tool(
@@ -100,7 +115,10 @@ def report_finding_tool(
             )
             for item in arguments.get("evidence", [])
         )
-        evidence, read_calls = _bind_read_calls(evidence, context.run_id, store)
+        evidence, read_calls = _bind_read_calls(
+            evidence, context.run_id, store, context.evidence_ids
+        )
+        evidence, normalized = _normalize_citations(evidence, context.run_id, store)
         verdict = Verdict(arguments["verdict"])
         retry_requested = arguments.get("retry_requested", False)
         retry_problem = retry_metadata_problem(
@@ -111,7 +129,10 @@ def report_finding_tool(
             return ToolOutput(retry_problem, is_error=True)
         if arguments.get("confirmed_impact") and (verdict is not Verdict.FAIL or not evidence):
             return ToolOutput(
-                "Confirmed impact requires a FAIL finding with evidence", is_error=True
+                "Confirmed impact requires a FAIL finding with evidence: for "
+                f"{verdict.value}{'' if evidence else ' without evidence'} leave "
+                "confirmed_impact out and describe the possible harm in potential_impact",
+                is_error=True,
             )
         problem = _problem(verdict, evidence, context, store)
         if problem:
@@ -179,6 +200,8 @@ def report_finding_tool(
                 f" Evidence that cited a read-only http_extract call was recorded under the "
                 f"captured transaction that call read ({pairs})."
             )
+        if normalized:
+            content += " Citations recorded in canonical form: " + "; ".join(normalized) + "."
         if not evidence or unbound_calls:
             content += (
                 " An HTTP citation uses the original captured transaction ID in evidence[].call_id."
@@ -241,10 +264,16 @@ def report_finding_tool(
                             "note": {"type": "string"},
                             "field": {
                                 "type": "string",
-                                "description": "JSON Pointer into the transaction record, "
-                                "e.g. /response/status or /response/body/text",
+                                "description": "JSON Pointer into the transaction record: "
+                                "/response/status, /response/body/text or "
+                                "/response/headers/<n>/value (n = 0-based header position)",
                             },
-                            "quote": {"type": "string"},
+                            "quote": {
+                                "type": "string",
+                                "description": "Exact substring of that field's stored value: "
+                                "for /response/status only the code (\"403\"), for a header "
+                                "only its value; never a display line such as \"[body: 0 bytes]\"",
+                            },
                         },
                         "required": ["call_id"],
                         "additionalProperties": False,
@@ -330,16 +359,23 @@ def report_review_tool(store: TransactionStore | None = None) -> ToolSpec:
 
 
 def _bind_read_calls(
-    evidence: tuple[EvidenceRef, ...], run_id: str, store: TransactionStore | None
+    evidence: tuple[EvidenceRef, ...],
+    run_id: str,
+    store: TransactionStore | None,
+    citable: frozenset[str] = frozenset(),
 ) -> tuple[tuple[EvidenceRef, ...], dict[str, str]]:
     """Point a citation of a read-only http_extract call at the transaction that call read.
 
     The host recorded the pair when the call ran (TransactionStore.note_read_call); no model
     text is trusted. Such a call captured nothing, so a finding that cites it gets a snapshot
     without a transaction and never reaches the offline Judge. Rebinding applies only when
-    the cited call has no stored transaction of its own and the transaction it read is this
-    worker's capture or a reference this worker already read; field and quote are then
-    checked against that transaction like any other citation.
+    the cited call has no stored transaction of its own and the transaction it read is one this
+    worker may cite: a capture of one of its own successful calls (`citable`) or a reference
+    it already read. A transaction the host stored beside a call (a login's identity capture,
+    a verifier's capture) is not citable, so rebinding to it would only swap an admissible
+    citation for an inadmissible one (run 660f5810, login-test3-r15); the read call is then
+    kept as cited. Field and quote are checked against the bound transaction like any other
+    citation.
     """
     if store is None:
         return evidence, {}
@@ -353,7 +389,7 @@ def _bind_read_calls(
         ):
             target = store.read_call_transaction(run_id, item.call_id)
         if target is not None and (
-            store.get(run_id, target) is not None
+            (target in citable and store.get(run_id, target) is not None)
             or store.get_reference(run_id, target) is not None
         ):
             resolved[item.call_id] = target
@@ -362,13 +398,145 @@ def _bind_read_calls(
     return tuple(bound), resolved
 
 
+def _stored_record(
+    store: TransactionStore | None, run_id: str, call_id: str
+) -> dict[str, Any] | None:
+    """This worker's capture for `call_id`, else a reference it read, else None."""
+    if store is None:
+        return None
+    record = store.get(run_id, call_id)
+    if record is None:
+        record = store.get_reference(run_id, call_id)
+    return record
+
+
+def _quote_matches(value: Any, quote: str) -> bool:
+    if isinstance(value, str):
+        return quote in value or _in_json_strings(quote, value)
+    return quote.strip() == json.dumps(value, ensure_ascii=False)
+
+
+def _normalize_citations(
+    evidence: tuple[EvidenceRef, ...], run_id: str, store: TransactionStore | None
+) -> tuple[tuple[EvidenceRef, ...], list[str]]:
+    """Rewrite a quote that only misses because of http_request's display format.
+
+    Each rewrite is decided by the stored record alone, and every part of the model's quote
+    is compared with that record first, so the recorded citation says exactly what the quote
+    said and nothing else (run 660f5810):
+
+    - `/response/status` quoted as the printed status line ("HTTP/1.1 403  (24 ms)"):
+      version, code, reason and duration must all equal the stored values; the code is kept.
+      The same line cited under `/response/headers` (it is printed above the headers) is
+      moved to `/response/status` only when it names the HTTP version.
+    - `/response/headers` quoted as one printed header line ("content-length: 0"): kept as
+      `/response/headers/<n>/value` of the first header with that name (names compare
+      case-insensitively, as in HTTP) whose stored value contains the quoted value.
+    - `/response/body` with a quote: the body text is its only quotable string, so the field
+      becomes `/response/body/text`.
+
+    A quote that already matches, or that no rule fits exactly, is left untouched for the
+    ordinary check to accept or reject. Returns the evidence and one note per rewrite.
+    """
+    if store is None:
+        return evidence, []
+    result: list[EvidenceRef] = []
+    notes: list[str] = []
+    for position, item in enumerate(evidence, start=1):
+        fixed = None
+        record = _stored_record(store, run_id, item.call_id) if item.quote else None
+        if record is not None:
+            try:
+                matches = _quote_matches(resolve_pointer(record, item.field), item.quote)
+            except PointerError:
+                matches = False
+            if not matches:
+                fixed = _canonical_citation(item, record)
+        if fixed is not None:
+            notes.append(
+                f"evidence #{position} ({item.call_id}) as {fixed.field} quote {fixed.quote!r}"
+            )
+            item = fixed
+        result.append(item)
+    return tuple(result), notes
+
+
+def _canonical_citation(item: EvidenceRef, record: Any) -> EvidenceRef | None:
+    response = record.get("response") if isinstance(record, dict) else None
+    if not isinstance(response, dict):
+        return None
+    if item.field in {"/response/status", "/response/headers"}:
+        code = _status_line_code(
+            item.quote, record, require_version=item.field == "/response/headers"
+        )
+        if code is not None:
+            return replace(item, field="/response/status", quote=str(code))
+    if item.field == "/response/headers":
+        header = _header_citation(item.quote, response)
+        if header is not None:
+            pointer, value = header
+            return replace(item, field=pointer, quote=value)
+    if item.field == "/response/body":
+        body = response.get("body")
+        if (
+            isinstance(body, dict)
+            and isinstance(text := body.get("text"), str)
+            and _quote_matches(text, item.quote)
+        ):
+            return replace(item, field=DEFAULT_QUOTE_FIELD)
+    return None
+
+
+def _status_line_code(quote: str, record: dict[str, Any], *, require_version: bool) -> int | None:
+    """The stored status code when `quote` is that response's printed status line, else None."""
+    response = record["response"]
+    status = response.get("status")
+    match = _STATUS_LINE.fullmatch(quote.strip())
+    if type(status) is not int or match is None or int(match["code"]) != status:
+        return None
+    version, reason, duration = match["version"], match["reason"].strip(), match["ms"]
+    if require_version and not version:
+        return None
+    if version and version != response.get("http_version"):
+        return None
+    if reason and reason != str(response.get("reason") or "").strip():
+        return None
+    timing = record.get("timing")
+    if duration and (not isinstance(timing, dict) or timing.get("duration_ms") != int(duration)):
+        return None
+    return status
+
+
+def _header_citation(quote: str, response: dict[str, Any]) -> tuple[str, str] | None:
+    """(pointer, value quote) of the header a printed "name: value" line names, else None."""
+    match = _HEADER_LINE.fullmatch(quote.strip())
+    if match is None:
+        return None
+    name, value = match["name"].lower(), match["value"]
+    for index, header in enumerate(response.get("headers") or ()):
+        if (
+            isinstance(header, dict)
+            and str(header.get("name", "")).lower() == name
+            and isinstance(stored := header.get("value"), str)
+            and value in stored
+        ):
+            return f"/response/headers/{index}/value", value
+    return None
+
+
 def _problem(
     verdict: Verdict,
     evidence: tuple[EvidenceRef, ...],
     context: ToolContext,
     store: TransactionStore | None,
 ) -> str:
-    """판정을 받아들일 수 없는 이유. 문제가 없으면 빈 문자열."""
+    """판정을 받아들일 수 없는 이유. 문제가 없으면 빈 문자열.
+
+    Every rejected evidence item is named in one message, so the next call can fix all of
+    them at once instead of discovering them one call at a time.
+    """
+    problems: list[str] = []
+    unknown = False
     for item in evidence:
         referenced = (
             store is not None
@@ -376,43 +544,106 @@ def _problem(
             and store.get_reference(context.run_id, item.call_id) is not None
         )
         if item.call_id not in context.evidence_ids and not referenced:
-            return f"unknown evidence call_id: {item.call_id}; use a successful call from this run"
+            unknown = True
+            problems.append(_unknown_call_problem(item.call_id, context.run_id, store))
+            continue
         if item.field or item.quote:
             problem = _field_problem(item, context.run_id, store)
             if problem:
-                return problem
+                problems.append(problem)
+    if problems:
+        if len(problems) == 1:
+            message = problems[0]
+        else:
+            message = (
+                f"{len(problems)} evidence items were rejected and nothing was recorded; fix "
+                "them all in the next call: "
+                + " | ".join(f"({index}) {text}" for index, text in enumerate(problems, 1))
+            )
+        if unknown:
+            message += _citable_ids(context.evidence_ids)
+        return message
     if verdict in {Verdict.FAIL, Verdict.PASS} and not evidence:
         return f"{verdict} requires evidence; report an unverified finding as REVIEW"
     return ""
 
 
+def _unknown_call_problem(call_id: str, run_id: str, store: TransactionStore | None) -> str:
+    message = f"unknown evidence call_id: {call_id}; use a successful call from this run"
+    if store is not None and store.get(run_id, call_id) is not None:
+        return message + (
+            ". That ID names a transaction the host stored beside another call (for example "
+            "a login's identity capture or a verifier's own requests), not a call this worker "
+            "can cite: cite the call that produced it without a quote, or leave it out"
+        )
+    return message + (
+        ". A blocked, failed or errored call, a verifier or report call that recorded its own "
+        "finding, and another worker's call not read here with http_extract are not evidence: "
+        "name them in missing_evidence or limitations instead"
+    )
+
+
+def _citable_ids(evidence_ids: frozenset[str]) -> str:
+    if not evidence_ids:
+        return ". This worker has no citable call yet: record REVIEW without evidence"
+    ids = sorted(evidence_ids)
+    shown = ", ".join(ids[:_CITABLE_ID_LIMIT])
+    more = len(ids) - _CITABLE_ID_LIMIT
+    return f". Citable call_ids: {shown}" + (f" (+{more} more)" if more > 0 else "")
+
+
 def _field_problem(item: EvidenceRef, run_id: str, store: TransactionStore | None) -> str:
-    record = store.get(run_id, item.call_id) if store is not None else None
-    if record is None and store is not None:
-        record = store.get_reference(run_id, item.call_id)
+    record = _stored_record(store, run_id, item.call_id)
     if record is None:
         if not item.quote:
             return ""  # Activity-only references retain their original reporting contract.
         return (
             f"call {item.call_id} has no stored HTTP transaction, so its quote cannot be "
-            "verified; quote only from http_request/http_send calls or drop the quote"
+            "verified; quote only from http_request/http_send calls (or the transaction_id an "
+            "http_extract call read) or drop the quote"
         )
     try:
         value = resolve_pointer(record, item.field)
     except PointerError as exc:
-        return f"evidence field for call {item.call_id}: {exc}"
-    if not item.quote:
-        return ""
-    if isinstance(value, str):
-        found = item.quote in value or _in_json_strings(item.quote, value)
-    else:
-        found = item.quote.strip() == json.dumps(value, ensure_ascii=False)
-    if found:
+        return f"evidence field for call {item.call_id}: {exc}; {_CITABLE_FIELDS}"
+    if not item.quote or _quote_matches(value, item.quote):
         return ""
     return (
-        f"quote not found in {item.field} of call {item.call_id}; copy the exact text "
-        "(use http_extract to read it) instead of paraphrasing"
+        f"quote not found in {item.field} of call {item.call_id}; "
+        + _quote_hint(item, record, value)
     )
+
+
+def _quote_hint(item: EvidenceRef, record: dict[str, Any], value: Any) -> str:
+    """How to cite this field instead, from the stored record's shape (never its content,
+    except the integer status code the model was already shown)."""
+    response = record.get("response") if isinstance(record, dict) else None
+    if item.field == "/response/status" and type(value) is int:
+        return (
+            f"that field is the status code {value}: quote exactly {str(value)!r} (not the "
+            "printed status line) or omit the quote"
+        )
+    if item.field == "/response/headers":
+        return (
+            "that field is the whole header list: cite one header as field "
+            "/response/headers/<n>/value (n = its 0-based position in the printed header "
+            "list) with an exact substring of its value, or omit the quote to cite the whole "
+            "list"
+        )
+    body = response.get("body") if isinstance(response, dict) else None
+    if (
+        item.field == DEFAULT_QUOTE_FIELD
+        and isinstance(body, dict)
+        and (body.get("text") == "" or item.quote.strip().startswith("[body:"))
+    ):
+        return (
+            "a bracketed line such as '[body: 0 bytes]' is http_request's display note, not "
+            "response text"
+            + (", and this stored body is empty" if body.get("text") == "" else "")
+            + ": cite /response/status without a quote, or a header as "
+            "/response/headers/<n>/value"
+        )
+    return "copy the exact text (use http_extract to read it) instead of paraphrasing"
 
 
 def _in_json_strings(quote: str, text: str) -> bool:
