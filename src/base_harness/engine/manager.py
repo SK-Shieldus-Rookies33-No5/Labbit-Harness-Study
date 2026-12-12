@@ -156,6 +156,7 @@ class RunManager:
         exporter: RunExporter | None = None,
         on_run_complete: CompletionHook | None = None,
         summary_credentials: Callable[[], tuple[str, ...]] = tuple,
+        objective_secrets: tuple[str, ...] = (),
         update_report: Callable[..., Any] | None = None,
         revalidate: Callable[..., Any] | None = None,
         search_traffic: Callable[..., Any] | None = None,
@@ -190,6 +191,7 @@ class RunManager:
         self._exporter = exporter
         self._on_run_complete = on_run_complete
         self._summary_credentials = summary_credentials
+        self._objective_secrets = objective_secrets
         self._update_report = update_report
         self._revalidate = revalidate
         self._search_traffic = search_traffic
@@ -398,7 +400,8 @@ class RunManager:
 
     def _publish_summary(self, entry: _ManagedRun, result: EngineRunResult) -> None:
         RunDB(entry.events_path).publish_summary(
-            result, run_credentials=self._summary_credentials()
+            result, run_credentials=self._summary_credentials(),
+            objective_secrets=self._objective_secrets,
         )
 
     def cancel_run(self, run_id: str, *, reason: str = "cancelled by caller") -> RunSnapshot:

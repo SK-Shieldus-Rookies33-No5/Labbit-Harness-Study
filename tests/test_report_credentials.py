@@ -103,7 +103,7 @@ def test_short_credentials_in_published_reports(tmp_path: Path, managed: bool) -
 def test_managed_fallback_masks_queued_cancel_and_setup_failure(tmp_path: Path) -> None:
     harness = Harness(
         HarnessConfig(log_dir=tmp_path, capture_model_exchanges=False),
-        model=ScriptedClient([]), tools=[],
+        model=ScriptedClient([]), tools=[], objective_secrets=("Q7z", "crit"),
     )
     manager = harness.create_manager(max_concurrent_runs=1)
     started, release = Event(), Event()
@@ -117,7 +117,7 @@ def test_managed_fallback_masks_queued_cancel_and_setup_failure(tmp_path: Path) 
         # The second credential collides with a fixed ledger reason code.
         harness._register_literal_secret("4821")
         harness._register_literal_secret("criteria")
-        objective = ObjectiveSpec("Use 4821", metadata={"number": "4821"})
+        objective = ObjectiveSpec("Use 4821 preQ7zpost", metadata={"number": "4821"})
         manager.start_run(objective, run_id="setup", background=True, engine_setup=fail_setup)
         assert started.wait(5)
         manager.start_run(objective, run_id="queued", background=True)
@@ -138,7 +138,7 @@ def test_managed_fallback_masks_queued_cancel_and_setup_failure(tmp_path: Path) 
             decision = verified_revision_decision(db, run, 0, head, ruleset, doc)
         assert decision["reason"] == doc["settlement"]["reason"] == "criteria_unspecified"
         assert doc["status"] == doc["settlement"]["status"] == status
-        assert doc["objective"]["objective"] == "Use [masked]"
+        assert doc["objective"]["objective"] == "Use [masked] pre[masked]post"
         assert doc["objective"]["metadata"]["number"] == "[masked]"
         assert doc["error"] == error
 
@@ -199,8 +199,8 @@ def test_short_pins_preserve_checklist_ids_across_revisions(tmp_path: Path) -> N
         ),
     )
     result = replace(_sample_engine_result(), checklist=checklist_binding(catalog))
-    _write_engine_reports(result, tmp_path, provider_keys=pins)
-    TrafficReporter(None, run_credentials=pins)(result, out_dir=tmp_path)
+    _write_engine_reports(result, tmp_path, provider_keys=pins, objective_secrets=("6",))
+    TrafficReporter(None, run_credentials=pins, objective_secrets=("6",))(result, out_dir=tmp_path)
     detached = tmp_path / "detached.sqlite3"
     RunDB(tmp_path / "run.sqlite3").backup(detached)
     for revision in (0, 1):
@@ -233,14 +233,16 @@ def test_mapping_references_stay_intact_beside_redacted_evidence() -> None:
 
 
 def test_report_masking_keeps_explicit_quote_on_selected_occurrence(tmp_path: Path) -> None:
-    body = "repeat comp repeat"
+    body = "repeat preQ7zpost comp repeat"
     traffic = _store(tmp_path)
     try:
         traffic.append(
             run_id="run-1", intent_id="intent-headers", worker_run_id="worker-a",
             record=_tx("tx-1", "/items", body),
         )
-        reporter = TrafficReporter(traffic, run_credentials=("comp", "1"))
+        reporter = TrafficReporter(
+            traffic, run_credentials=("comp", "1"), objective_secrets=("Q7z",),
+        )
         spec = EvidenceBindingSpec("tx-1", quote="repeat", quote_start=body.rindex("repeat"))
         revision = reporter(
             _sample_engine_result(), out_dir=tmp_path / "out",
@@ -256,7 +258,10 @@ def test_report_masking_keeps_explicit_quote_on_selected_occurrence(tmp_path: Pa
     doc = json.loads(RunDB(path).report("run-1", "json", 1))
     [published] = doc["evidence_snapshots"]
     assert published["masked_transaction"]["transaction_id"] == "tx-1"
-    assert published["masked_transaction"]["response"]["body"]["text"] == "repeat [masked] repeat"
+    expected = "repeat pre[masked]post [masked] repeat"
+    assert published["masked_transaction"]["response"]["body"]["text"] == expected
     [citation] = load_revision_view(path.parent, "run-1", 1, "vuln-1", False)["snapshots"]
     assert citation["quote_check"] == "verified"
-    assert citation["quote_span"] == {"start": 16, "end": 22, "unit": "codepoint"}
+    assert citation["quote_span"] == {
+        "start": expected.rindex("repeat"), "end": len(expected), "unit": "codepoint",
+    }

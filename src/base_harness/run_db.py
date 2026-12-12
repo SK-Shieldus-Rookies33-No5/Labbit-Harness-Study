@@ -1647,14 +1647,16 @@ class RunDB:
         if updated.rowcount != 1:
             raise ValueError("report head changed; revision not staged")
 
-    def publish_summary(self, result, *, run_credentials=()):
+    def publish_summary(self, result, *, run_credentials=(), objective_secrets=()):
         """Guaranteed public receipt when a custom report hook fails or execution never starts."""
         if active_connection(self.path) is None:
             self.path.stat()
         with publication(self.path):
-            self._publish_summary(result, run_credentials=run_credentials)
+            self._publish_summary(
+                result, run_credentials=run_credentials, objective_secrets=objective_secrets,
+            )
 
-    def _publish_summary(self, result, *, run_credentials=()):
+    def _publish_summary(self, result, *, run_credentials=(), objective_secrets=()):
         from base_harness.redaction import sanitize_output
         from base_harness.report.credentials import ReportRedactor
         from base_harness.report.summary import public_token_usage, token_usage_rows
@@ -1689,7 +1691,7 @@ class RunDB:
                     "recorded_evidence_snapshots": recorded[1],
                 },
             }
-        redactor = ReportRedactor(run_credentials)
+        redactor = ReportRedactor(run_credentials, objective_secrets=objective_secrets)
         doc = sanitize_output(
             {
                 "schema_version": "base-harness-export-1",
