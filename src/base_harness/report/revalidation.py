@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -206,24 +203,6 @@ def _get_path_lock(path: Path) -> RLock:
 
 def _utc_now_iso(clock: Callable[[], datetime]) -> str:
     return clock().astimezone(UTC).isoformat()
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Write a single file crash-safely via temporary file + fsync + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_name)
-        raise
 
 
 def _mask_target_or_text(value: str) -> str:

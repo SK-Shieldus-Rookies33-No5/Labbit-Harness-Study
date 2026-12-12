@@ -10,7 +10,12 @@ from urllib.parse import unquote_plus
 
 from base_harness.engine import RunManager
 from base_harness.errors import RevisionReadError, TrafficStoreBusy
-from base_harness.public_lineage import project_public_edges, public_event_data
+from base_harness.public_lineage import (
+    MAX_SAFE_INTEGER,
+    project_state_rows,
+    public_event_data,
+    public_number,
+)
 from base_harness.run_db import REVISION_DIRECTORY_READ_SUPPORTED, RunDB, RunReportNotPublished
 from base_harness.types import RunLifecycleStatus
 
@@ -26,7 +31,6 @@ _QUERY_KEYS = {
     "events/stream": frozenset({"after_seq"}),
     "traffic": frozenset({"limit", "offset", "as_of_seq", "text_query"}),
 }
-_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _UINT = re.compile(r"0|[1-9][0-9]{0,15}")
 _FORM_VALUE = re.compile(r"(?:[A-Za-z0-9*_.~+\-]|%[0-9A-Fa-f]{2}){1,2400}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -70,17 +74,13 @@ def _valid_query(query: str, resource: str | None) -> bool:
         elif key == "limit":
             if not 1 <= int(value) <= 500:
                 return False
-        elif int(value) > _MAX_SAFE_INTEGER:
+        elif int(value) > MAX_SAFE_INTEGER:
             return False
     return True
 
 
 def _public_id(value):
     return value if isinstance(value, str) and _RECORD_ID.fullmatch(value) else ""
-
-
-def _public_number(value):
-    return value if type(value) is int and 0 <= value <= _MAX_SAFE_INTEGER else 0
 
 
 def _archive_read(operation, *args):
@@ -223,43 +223,21 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
         state = _archive_read(self.server.manager.get_state, run_id)
         if state.run_id != run_id:
             raise _HttpApiError(500, "internal_error", "archive state identity mismatch")
-        objective = f"objective:{run_id}"
-        nodes = {}
-        for node in state.nodes:
-            is_objective = node.kind == "objective" and node.node_id == objective
-            is_intent = (
-                node.kind == "intent"
-                and node.node_id.startswith("intent:")
-                and _public_id(node.node_id.removeprefix("intent:"))
-            )
-            if is_objective or is_intent:
-                nodes[node.node_id] = {"node_id": node.node_id, "kind": node.kind}
-        edges = project_public_edges(state.edges, nodes, objective)
-        summaries = []
-        for summary in state.summaries:
-            intent = _public_id(summary.intent_id)
-            worker = _public_id(summary.worker_run_id)
-            if intent or worker:
-                summaries.append(
-                    {
-                        "intent_id": intent,
-                        "worker_run_id": worker,
-                        "round_index": _public_number(summary.round_index),
-                        "stop_reason": summary.stop_reason.value,
-                    }
-                )
+        nodes, edges, summaries = project_state_rows(
+            state, public_id=_public_id, stop_reason=lambda reason: reason.value
+        )
         self._send_json(
             200,
             {
                 "run_id": run_id,
-                "nodes": list(nodes.values()),
+                "nodes": nodes,
                 "edges": edges,
                 "summaries": summaries,
             },
         )
 
     def _event_payload(self, event, run_id):
-        if event.run_id != run_id or not _public_number(event.seq):
+        if event.run_id != run_id or not public_number(event.seq):
             raise _HttpApiError(500, "internal_error", "archive event identity mismatch")
         name = event.event
         if not isinstance(name, str) or not _EVENT_NAME.fullmatch(name) or name in _CONTROL_FRAMES:
@@ -269,7 +247,7 @@ class _ReadOnlyRunHandler(_RunHttpHandler):
             "ts": event.ts if isinstance(event.ts, str) and _EVENT_TIME.fullmatch(event.ts) else "",
             "run_id": run_id,
             "event": name,
-            "round_index": _public_number(event.round_index),
+            "round_index": public_number(event.round_index),
             "intent_id": _public_id(event.intent_id),
             "worker_run_id": _public_id(event.worker_run_id),
             **public_event_data(name, event.data, _public_id),
