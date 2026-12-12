@@ -1185,9 +1185,10 @@ class TrafficReporter:
         wait_reason: TrafficReadWait | None = None,
         original_receipt_public_key: bytes | None = None,
         run_credentials: Sequence[str] = (),
+        objective_secrets: Sequence[str] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        self._redactor = ReportRedactor(run_credentials)
+        self._redactor = ReportRedactor(run_credentials, objective_secrets=objective_secrets)
         self._original_receipt_public_key = original_receipt_public_key
         self._wait_reason = wait_reason
         self._storage = storage or ("available" if traffic_store is not None else "not_configured")

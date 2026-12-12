@@ -30,8 +30,11 @@ def _is_identifier(name: object) -> bool:
 
 
 class ReportRedactor:
-    def __init__(self, credentials: Sequence[str]) -> None:
-        self._pattern = run_credential_pattern(credentials)
+    def __init__(
+        self, credentials: Sequence[str], *, objective_secrets: Sequence[str] = (),
+    ) -> None:
+        # ENV placeholders can appear inside words. Use the same matches for citation offsets.
+        self._pattern = run_credential_pattern(credentials, literals=objective_secrets)
 
     def public_offset(self, text: str, start: int) -> int:
         """Translate a position in the source text without searching for another occurrence."""

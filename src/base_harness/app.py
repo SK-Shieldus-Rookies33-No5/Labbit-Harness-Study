@@ -2238,6 +2238,7 @@ class Harness:
                         self._provider_keys(planner_model, worker_profile_models)
                         + self._event_secrets()
                     ),
+                    objective_secrets=self._objective_secrets,
                 )
             ),
             run_id=run_id,
@@ -2320,6 +2321,7 @@ class Harness:
             reports = _write_engine_reports(
                 result, run_dir, events_path=events_path,
                 provider_keys=report_credentials(),
+                objective_secrets=self._objective_secrets,
             )
             return reports, events_path
 
@@ -2342,6 +2344,7 @@ class Harness:
             exporter=effective_exporter,
             on_run_complete=on_complete,
             summary_credentials=report_credentials,
+            objective_secrets=self._objective_secrets,
             update_report=self.update_report,
             revalidate=revalidate_cb,
             search_traffic=self.search_traffic,
@@ -2402,6 +2405,7 @@ class Harness:
                 storage=storage,
                 wait_reason=wait_reason,
                 run_credentials=self._event_secrets(),
+                objective_secrets=self._objective_secrets,
                 original_receipt_public_key=self._original_receipt_public_key,
             ).verify_and_bind(result, out_dir=run_dir, **options)
 
@@ -6818,6 +6822,7 @@ def _merge_revalidation_snapshots(result: EngineRunResult, reval_report: Any) ->
 def _write_engine_reports(
     result: EngineRunResult, run_dir: Path, *, events_path: str = "",
     provider_keys: Sequence[str] = (),
+    objective_secrets: Sequence[str] = (),
 ) -> dict[str, str]:
     run_dir.mkdir(parents=True, exist_ok=True)
     enriched = replace(
@@ -6826,7 +6831,7 @@ def _write_engine_reports(
     )
     archive = RunDB(run_dir / NAME)
     archive.initialize(result.run_id)
-    enriched = ReportRedactor(provider_keys).mask(enriched)
+    enriched = ReportRedactor(provider_keys, objective_secrets=objective_secrets).mask(enriched)
     report_json = render_report_json(enriched)
     report_md = sanitize_output_markdown(render_report_markdown(enriched), enriched)
     # Keep the pre-existing long-secret backstop for generated text and dynamic keys.

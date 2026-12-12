@@ -121,10 +121,12 @@ def test_resume_flags_are_validated_before_any_work(tmp_path: Path) -> None:
             "Audit {{ENV:TEST_AUDIT_USER}} with {{ENV:TEST_AUDIT_PIN}}.",
             "Audit [masked] with [masked].",
         ),
-        ("Audit static-user with static text.", "Audit static-user with static text."),
+        ("Audit account pre{{ENV:TEST_AUDIT_PIN}}post.", "Audit account pre[masked]post."),
+        ("Audit account preQ7zpost.", "Audit account preQ7zpost."),
     ],
 )
 def test_cli_objective_public_redaction(tmp_path, monkeypatch, template, expected):
+    from base_harness.run_db import RunDB, verified_revision_decision
     from tests.test_ui_existing_jobs import _ScriptedModel, _write_cli_job
 
     monkeypatch.setenv("TEST_AUDIT_USER", "private-fixture-user")
@@ -139,12 +141,25 @@ def test_cli_objective_public_redaction(tmp_path, monkeypatch, template, expecte
         (body,) = db.execute(
             "SELECT body FROM public_events WHERE event='engine_run_started'"
         ).fetchone()
+        markdown, raw = db.execute(
+            "SELECT markdown, json FROM public_reports WHERE revision=0"
+        ).fetchone()
     assert json.loads(body)["data"]["objective"] == expected
-    report = (result.run_dir / "report.md").read_text()
-    assert expected in report
-    for value in ("private-fixture-user", "Q7z"):
-        assert value.encode() not in archive.read_bytes()
-        assert value not in report
+    doc = json.loads(raw)
+    assert doc["objective"]["objective"] == expected
+    run = doc["run_id"]
+    with RunDB(archive).revision_snapshot(run) as (db, ruleset, head):
+        decision = verified_revision_decision(
+            db, run, 0, head, ruleset, doc, embedded_required=True,
+        )
+    assert decision is not None
+    report = (result.run_dir / "report.md").read_bytes()
+    assert expected.encode() in report
+    assert expected.encode() in markdown
+    if "{{ENV:" in template:
+        for payload in (report, markdown, raw, archive.read_bytes()):
+            assert b"private-fixture-user" not in payload
+            assert b"Q7z" not in payload
 
 
 @pytest.mark.parametrize("value", ["private-fixture-user", "Q7z"])
