@@ -7,7 +7,12 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from base_harness.config import Approval, PolicyConfig
-from base_harness.types import INTERACTIVE_HTTP_GUARD_TOOLS, PolicyDecision, ToolSpec
+from base_harness.types import (
+    INTERACTIVE_HTTP_GUARD_TOOLS,
+    PERMISSION_REQUEST_TOOLS,
+    PolicyDecision,
+    ToolSpec,
+)
 
 from .approvals import (
     ApprovalLedger,
@@ -213,7 +218,12 @@ class DefaultPolicyGuard:
                 continue
             allowed_refs: frozenset[str] | None = None
             interactive_tool = spec.name in INTERACTIVE_HTTP_GUARD_TOOLS
-            if name == "approval" and (interactive_tool or spec.name == "http_proxy"):
+            # Owner filtering covers every grantable tool, not only those that require an
+            # interactive grant: the login tools are ledger-only (configured approvals work
+            # without a grant) but a grant the planner mapped to intents binds them too, or
+            # the ledger gets allowed_refs=None and an outsider spends it (P1, 37d2410).
+            owner_scoped = spec.name in PERMISSION_REQUEST_TOOLS or spec.name == "http_proxy"
+            if name == "approval" and (interactive_tool or owner_scoped):
                 try:
                     method = str(arguments.get("method", "GET")).upper()
                     url = arguments.get("url", "")

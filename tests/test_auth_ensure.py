@@ -1380,3 +1380,75 @@ def test_relogin_of_a_usable_account_points_to_ensure(fake_browser):
     assert old.content.startswith(
         "account context already exists; use auth_context_handoff with action='acquire'"
     )
+
+
+# --- P1 review (37d2410): login tools are approval-ledger tools outside
+# INTERACTIVE_HTTP_GUARD_TOOLS, so the guard skipped owner filtering for them and the ledger got
+# allowed_refs=None: an outsider intent spent a grant mapped to other intents and got its ref.
+
+LOGIN_URL = ORIGIN + "/api/login"
+LOGIN_TOOLS = ("browser_login", "xss_browser_cookie_login")
+
+
+def _login_spec(name: str) -> ToolSpec:
+    return ToolSpec(name, name, {"type": "object"}, lambda args, ctx: "",
+                    mutating=True, url_params=("url",))
+
+
+def _login_guard(name: str, *, require: bool) -> DefaultPolicyGuard:
+    guard = DefaultPolicyGuard(
+        PolicyConfig(allowed_hosts=("bank.test",)), require_http_permissions=require,
+    )
+    guard.set_worker_intent_resolver(INTENTS.get)
+    guard.grant_approval(
+        Approval("APR-login", name, "POST", LOGIN_URL, 2),
+        intent_ids=("intent-login", "intent-peer"),
+    )
+    return guard
+
+
+@pytest.mark.parametrize("require", [True, False])
+@pytest.mark.parametrize("name", LOGIN_TOOLS)
+def test_mapped_login_grant_refuses_an_outsider_intent(name, require):
+    guard = _login_guard(name, require=require)
+    arguments = {"method": "POST", "url": LOGIN_URL}
+    for worker in ("w-out", ""):  # an unmapped intent, and a worker with no intent at all
+        refused = guard.check(_login_spec(name), arguments, worker_run_id=worker)
+        assert not refused.allowed
+        assert refused.code == "PERMISSION_OTHER_INTENT"
+        assert refused.approval_ref == "" and "APR-" not in refused.reason
+        assert LOGIN_URL not in refused.reason
+    assert guard._ledger._used.get("APR-login", 0) == 0  # budget unchanged
+    assert not guard.has_available_approval(name, "POST", LOGIN_URL, worker_run_id="w-out")
+
+
+@pytest.mark.parametrize("require", [True, False])
+@pytest.mark.parametrize("name", LOGIN_TOOLS)
+def test_mapped_login_grant_serves_its_bound_intents(name, require):
+    guard = _login_guard(name, require=require)
+    arguments = {"method": "POST", "url": LOGIN_URL}
+    own = guard.check(_login_spec(name), arguments, worker_run_id=LOGIN_WORKER)
+    assert own.allowed and (own.approval_ref, own.approval_remaining) == ("APR-login", 1)
+    peer = guard.check(_login_spec(name), arguments, worker_run_id="w-peer")
+    assert peer.allowed and (peer.approval_ref, peer.approval_remaining) == ("APR-login", 0)
+    assert guard._ledger._used["APR-login"] == 2
+    spent = guard.check(_login_spec(name), arguments, worker_run_id=LOGIN_WORKER)
+    assert not spent.allowed and "budget exhausted" in spent.reason
+
+
+@pytest.mark.parametrize("name", LOGIN_TOOLS)
+def test_configured_login_approval_stays_unbound(name):
+    """Twin: a configured (unmapped) login approval keeps working with permissions required,
+    so the fix does not make the login tools demand an interactive grant."""
+    guard = DefaultPolicyGuard(
+        PolicyConfig(
+            allowed_hosts=("bank.test",),
+            approvals=(Approval("CFG-login", name, "POST", LOGIN_URL, 1),),
+        ),
+        require_http_permissions=True,
+    )
+    guard.set_worker_intent_resolver(INTENTS.get)
+    allowed = guard.check(
+        _login_spec(name), {"method": "POST", "url": LOGIN_URL}, worker_run_id="w-out",
+    )
+    assert allowed.allowed and allowed.approval_ref == "CFG-login"
