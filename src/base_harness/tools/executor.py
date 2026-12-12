@@ -22,6 +22,7 @@ from base_harness.call_scope import (
 from base_harness.config import ToolLimits
 from base_harness.deadline import DeadlineExceeded, effective_timeout
 from base_harness.policy.guard import DefaultPolicyGuard
+from base_harness.policy.write_policy import WRITE_POLICY_REF_PREFIX
 from base_harness.protocols import PolicyGuard, ToolCatalog
 from base_harness.redaction import mask_known_secrets
 from base_harness.text_tools import PrivateTextCatalog
@@ -305,7 +306,9 @@ class DefaultToolExecutor:
             # 승인 소비 전에 대기 중인 데몬 스레드의 시작을 확인한다.
             Thread(target=run, daemon=True).start()
             decision = (
-                self.guard.check(spec, arguments, worker_run_id=context.run_id)
+                self.guard.check(
+                    spec, arguments, worker_run_id=context.run_id, call_id=context.call_id,
+                )
                 if isinstance(self.guard, DefaultPolicyGuard)
                 else self.guard.check(spec, arguments)
             )
@@ -334,6 +337,13 @@ class DefaultToolExecutor:
         else:
             # The handler returned or raised: everything it decided is recorded by now.
             recorded = scope.close()
+            if (
+                isinstance(self.guard, DefaultPolicyGuard)
+                and decision.approval_ref.startswith(WRITE_POLICY_REF_PREFIX)
+            ):
+                # ENH-08 (RFC 2.3): the call is over, so its write ticket can no longer be
+                # redeemed by a later proxy request (retry, redirect hop). Never refunded.
+                self.guard.release_write_ticket(context.run_id, context.call_id)
             outcome, bound = self._normalise(call, output, self_authorizing=spec.self_authorizing)
             if isinstance(output, (str, ToolOutput)):
                 # Only a handler that actually ran and returned output is attributable to this spec.

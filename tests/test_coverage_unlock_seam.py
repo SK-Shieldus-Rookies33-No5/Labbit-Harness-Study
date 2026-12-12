@@ -455,10 +455,13 @@ def test_guard_accepts_the_ledger_and_call_id_and_decides_as_before():
     assert not seamed.check(spec_send, {"method": "POST", "url": ORIGIN + "/api/ok"}).allowed
 
 
-def test_ledger_shell_refuses_and_misses_and_build_guard_injects_it():
+def test_ledger_reserves_once_redeems_once_and_build_guard_injects_it():
+    # Slice 2 replaced the seam shell: one reservation charges and issues one ticket, the
+    # ticket redeems once, and close() refuses everything afterwards (RFC 2.3, L3).
     ledger = WritePolicyLedger("engine-run", POLICY)
     assert (ledger.engine_run_id, ledger.policy) == ("engine-run", POLICY)
-    assert ledger.reserve("w", "c", "POST", ORIGIN + "/api/inquiries/1", 0) is False
+    assert ledger.reserve("w", "c", "POST", ORIGIN + "/api/inquiries/1", 0) is True
+    assert ledger.redeem("w", "c", "POST", ORIGIN + "/api/inquiries/1") == 0
     assert ledger.redeem("w", "c", "POST", ORIGIN + "/api/inquiries/1") is None
     assert not ledger.closed
     ledger.close()
@@ -690,19 +693,23 @@ def test_decide_rejects_another_runs_ledger_before_building_a_guard(tmp_path, mo
     assert len(seen) == 1 and seen[0] is ledger_a
 
 
-def test_every_write_policy_declaration_is_refused_until_write_policy_1_exists(tmp_path):
+def test_write_policy_1_parses_a_valid_declaration_and_refuses_an_invalid_one(tmp_path):
+    # Slice 2 replaced the seam's blanket refusal with the write-policy-1 parser; the full
+    # parser matrix lives in tests/test_write_policy.py.
     raw = {"mode": "test_account", "lab_confirmed": True, "accounts": ["test1"],
            "allow": [{"path": "/api/inquiries/**", "methods": ["POST"]}]}
-    with pytest.raises(WritePolicyError) as parsed:
-        parse_write_policy(raw, target_base_url="http://127.0.0.1:9/")
-    assert parsed.value.path == "$.write_policy"
-    with pytest.raises(WritePolicyError):
+    parsed = parse_write_policy(raw, target_base_url="http://127.0.0.1:9/")
+    assert parsed.to_json() == POLICY.to_json()
+    with pytest.raises(WritePolicyError) as unknown:
         check_write_policy_accounts(
             POLICY, target_base_url="http://127.0.0.1:9/", account_origins={},
         )
+    assert unknown.value.path == "$.write_policy.accounts[0]"
     for declared in (raw, {"mode": "off"}):
-        with pytest.raises(ExperimentError, match=r"\$\.write_policy: write_policy_unavailable"):
-            load_experiment(write(tmp_path, mutated(write_policy=declared)))
+        cfg = load_experiment(write(tmp_path, mutated(write_policy=declared)))
+        assert cfg.write_policy is not None and cfg.write_policy.mode == declared["mode"]
+    with pytest.raises(ExperimentError, match=r"\$\.write_policy\.lab_confirmed"):
+        load_experiment(write(tmp_path, mutated(write_policy={**raw, "lab_confirmed": False})))
 
 
 def test_write_policy_account_validation_receives_only_login_reference_origins(
