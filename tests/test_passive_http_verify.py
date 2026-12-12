@@ -24,6 +24,10 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import re
+import shutil
+import sqlite3
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -32,21 +36,26 @@ import httpx
 import pytest
 
 import tests.test_auth_ensure as ensure_module
+from base_harness.auth_contract import AuthContextError
 from base_harness.config import Approval, LoopLimits
 from base_harness.contracts import ContractRule, ContractSample, _passive_grade
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
 from base_harness.tools.builtin import default_tools
+from base_harness.tools.builtin.common.auth_handoff import XSS_GET_SCOPE_BLOCK
 from base_harness.tools.builtin.passive import PassiveReason
+from base_harness.tools.builtin.passive import verify as verify_module
 from base_harness.tools.builtin.passive.checks import TRACE_PATTERN, RunInputs, grade
 from base_harness.tools.builtin.passive.verify import (
+    ACCOUNT_CONTEXT_INVALID,
     ARGUMENTS_INVALID,
     MANIFEST_SCHEMA,
     SOURCE_NOT_A_READ,
     SOURCE_UNKNOWN,
     URL_INVALID,
 )
+from base_harness.traffic.store import TrafficStore
 from base_harness.types import (
     FinishReason,
     IntentExecutionSummary,
@@ -449,6 +458,32 @@ def test_truncated_or_failed_reads_are_unclassified_for_every_check():
                        secrets=SECRETS) == (Verdict.REVIEW, R.RESPONSE_UNCLASSIFIED)
 
 
+def test_hsts_max_age_digit_runs_are_bounded():
+    """Review P1-5: a max-age past the int() string limit (4300 digits) is REVIEW, never a
+    ValueError out of the grader; paired with the longest accepted value as a PASS."""
+    for digits in ("9" * 5000, "1" * 13):
+        rec = record(200, {"Strict-Transport-Security": f"max-age={digits}"})
+        assert outcome("missing_hsts", rec) == (Verdict.REVIEW, R.RESPONSE_UNCLASSIFIED)
+    longest = record(200, {"Strict-Transport-Security": "max-age=" + "9" * 12})
+    assert outcome("missing_hsts", longest) == (Verdict.PASS, R.HSTS_PRESENT)
+
+
+@pytest.mark.parametrize("check", ["cookie_missing_httponly", "cookie_missing_secure"])
+def test_a_clearing_header_never_turns_a_missing_flag_into_pass(check):
+    """Review P1-4: one live flagless session cookie plus a `Max-Age=0` header of the same
+    name on another path. The contract grader withholds its FAIL (it counts both headers),
+    so the row is REVIEW, not PASS COOKIE_ATTRIBUTE_PRESENT."""
+    clearing = ("Set-Cookie", "sid=deleted; Path=/old; Max-Age=0")
+    mixed = record(200, [("Set-Cookie", "sid=abc123; Path=/"), clearing])
+    assert outcome(check, mixed) == (Verdict.REVIEW, R.COOKIE_CLEARED)
+    # Paired: the live cookie alone FAILs, and carrying both flags it PASSes next to the
+    # same clearing header.
+    alone = record(200, [("Set-Cookie", "sid=abc123; Path=/")])
+    assert outcome(check, alone) == (Verdict.FAIL, R.COOKIE_ATTRIBUTE_MISSING)
+    flagged = record(200, [("Set-Cookie", "sid=abc123; Path=/; HttpOnly; Secure"), clearing])
+    assert outcome(check, flagged) == (Verdict.PASS, R.COOKIE_ATTRIBUTE_PRESENT)
+
+
 def test_no_check_string_names_a_specialist_family():
     """Item 5 / D1: the binding reserves no family, so model findings stay llm_assessed."""
     assert all(families_of(check) == frozenset() for check in PASSIVE_HTTP_CHECKS)
@@ -557,14 +592,60 @@ def test_cors_probe_adds_only_the_host_origin_and_grades_the_reflection(make_kit
     assert kit.target.requests[1].headers["origin"] == probe[0]
 
 
-def test_declared_pin_is_registered_first_and_never_published(make_kit, monkeypatch):
+def _attach_sink(kit: Kit, directory: Path) -> TrafficStore:
+    """The run's durable traffic sink on a real SQLite file, as app.py attaches one."""
+    directory.mkdir(parents=True)
+    sink = TrafficStore(directory / "run.sqlite3")
+    kit.traffic.set_durable_sink(sink)
+    return sink
+
+
+def _persisted_rows(sink: TrafficStore, separate: Path) -> list[str]:
+    """Close the sink, copy the closed run.sqlite3 into another folder and read every
+    persisted traffic row there (not through the store that wrote it)."""
+    source = Path(sink.path)
+    sink.close()
+    separate.mkdir(parents=True)
+    for suffix in ("", "-wal", "-shm"):
+        if Path(f"{source}{suffix}").exists():
+            shutil.copyfile(f"{source}{suffix}", separate / f"run.sqlite3{suffix}")
+    with closing(sqlite3.connect(f"file:{separate / 'run.sqlite3'}?mode=ro", uri=True)) as db:
+        return [row[0] for row in db.execute(
+            "SELECT record_json FROM traffic_entries ORDER BY seq")]
+
+
+def _token(value: str) -> re.Pattern[str]:
+    return re.compile(rf"(?<![0-9A-Za-z]){re.escape(value)}(?![0-9A-Za-z])")
+
+
+PIN_BODY = {"name": "test1", "pin": PIN, "balance": int(PIN + "00")}
+
+
+def test_unregistered_sink_would_persist_the_raw_pin(make_kit, tmp_path):
+    """Control for the P0 regression below: the sink's own masking keeps a 4-digit PIN (it
+    drops values under 8 characters and `pin` is not a sensitive key), so the persisted-bytes
+    assertion of the next test can fail."""
     kit = make_kit()
-    _respond(kit, "/api/me", json={"name": "test1", "pin": PIN})
-    order: list[tuple[str, bool]] = []
+    sink = _attach_sink(kit, tmp_path / "sink")
+    _respond(kit, "/api/me", json=PIN_BODY)
+    assert kit.call(WORKER, "http_request", {"url": ORIGIN + "/api/me"}, "direct").status is (
+        ToolStatus.OK)
+    (row,) = _persisted_rows(sink, tmp_path / "separate")
+    assert _token(PIN).search(row)
+
+
+def test_declared_pin_is_registered_before_the_send_and_never_persisted(
+    make_kit, monkeypatch, tmp_path,
+):
+    kit = make_kit()
+    sink = _attach_sink(kit, tmp_path / "sink")
+    _respond(kit, "/api/me", json=PIN_BODY)
+    order: list[tuple[str, int, bool]] = []
     register = kit.traffic.register_run_secrets
 
     def spy(worker_run_id: str, *values: str) -> None:
-        order.append((worker_run_id, (kit.root / WORKER / "pv-1").exists()))
+        order.append((
+            worker_run_id, len(kit.target.requests), (kit.root / WORKER / "pv-1").exists()))
         register(worker_run_id, *values)
 
     monkeypatch.setattr(kit.traffic, "register_run_secrets", spy)
@@ -572,8 +653,8 @@ def test_declared_pin_is_registered_first_and_never_published(make_kit, monkeypa
 
     (finding,) = result.findings
     assert (finding.verdict, finding.reason_code) == (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED")
-    # Registered before any artifact existed, in this run's secret index.
-    assert order == [(WORKER, False)]
+    # Registered in this run's secret index before anything was sent (and again as matched).
+    assert order[0] == (WORKER, 0, False)
     assert kit.traffic.run_text_contains_secret(RUN, f"pin {PIN}") is True
     published = [
         result.content, json.dumps(asdict(finding), ensure_ascii=False),
@@ -581,13 +662,18 @@ def test_declared_pin_is_registered_first_and_never_published(make_kit, monkeypa
     ]
     for text in published:
         assert PIN not in text and PASSWORD not in text
-    # Paired: a number that merely contains the PIN registers nothing and passes.
+    # Paired: a number that merely contains the PIN is no hit and passes.
     _respond(kit, "/api/me", json={"name": "test1", "balance": int(PIN + "00")})
-    order.clear()
     clean = _verify(kit, "pv-2", check="credential_value_disclosure", url=ORIGIN + "/api/me")
     assert [(f.verdict, f.reason_code) for f in clean.findings] == [
         (Verdict.PASS, "CREDENTIAL_VALUE_ABSENT")]
-    assert order == []
+    # S1 on the archive itself: the captures the findings cite, read from a closed copy of
+    # run.sqlite3 in another folder, hold no whole-token PIN; numbers containing it survive.
+    rows = _persisted_rows(sink, tmp_path / "separate")
+    assert [json.loads(row)["transaction_id"] for row in rows] == ["pv-1.read", "pv-2.read"]
+    for row in rows:
+        assert not _token(PIN).search(row) and PASSWORD not in row
+        assert PIN + "00" in row
 
 
 def _store_write(kit: Kit, call_id: str, url: str, body: dict[str, Any]) -> None:
@@ -607,8 +693,9 @@ def _store_write(kit: Kit, call_id: str, url: str, body: dict[str, Any]) -> None
     })
 
 
-def test_password_another_worker_wrote_is_reflected_paired_with_a_login(make_kit):
+def test_password_another_worker_wrote_is_reflected_paired_with_a_login(make_kit, tmp_path):
     kit = make_kit()
+    _attach_sink(kit, tmp_path / "reflected")
     _respond(kit, "/api/memo", json={"memo": PASSWORD})
     _store_write(kit, "w-1", ORIGIN + "/api/memo", {"memo": PASSWORD})
     reflected = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
@@ -616,11 +703,48 @@ def test_password_another_worker_wrote_is_reflected_paired_with_a_login(make_kit
         (Verdict.REVIEW, "REFLECTED_RUN_INPUT")]
 
     paired = make_kit()
+    _attach_sink(paired, tmp_path / "paired")
     _respond(paired, "/api/memo", json={"memo": PASSWORD})
     _store_write(paired, "w-1", ORIGIN + "/login", {"username": "test1", "password": PASSWORD})
     echoed = _verify(paired, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
     assert [(f.verdict, f.reason_code) for f in echoed.findings] == [
         (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED")]
+
+
+def test_a_finished_worker_whose_records_are_gone_never_attests_a_disclosure(make_kit, tmp_path):
+    """M3 (review P1-2): a worker that wrote the password under `memo` and then finished is
+    unbound and its raw records are discarded (app.py worker lifecycle). The readback must not
+    FAIL as a fresh disclosure: the run's input history cannot be shown complete."""
+    with_sink = make_kit()
+    _attach_sink(with_sink, tmp_path / "finished")
+    without_sink = make_kit()
+    for kit in (with_sink, without_sink):
+        _respond(kit, "/api/memo", json={"memo": PASSWORD})
+        _store_write(kit, "w-1", ORIGIN + "/api/memo", {"memo": PASSWORD})
+        kit.traffic.unbind_worker(WRITER)
+        kit.traffic.discard(WRITER)
+        result = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+        assert [(f.verdict, f.reason_code) for f in result.findings] == [
+            (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
+        assert result.verifier_artifact_sha256  # graded and recorded, but no FAIL
+    # Paired: the same readback in a run whose only capturing worker is this one is a FAIL.
+    alone = make_kit()
+    _attach_sink(alone, tmp_path / "alone")
+    _respond(alone, "/api/memo", json={"memo": PASSWORD})
+    fresh = _verify(alone, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+    assert [(f.verdict, f.reason_code) for f in fresh.findings] == [
+        (Verdict.FAIL, "CREDENTIAL_VALUE_DISCLOSED")]
+
+
+def test_several_live_workers_without_a_countable_sink_are_incomplete(make_kit):
+    """Without a durable sink to count rows, a run with another capturing worker cannot show
+    that no finished worker existed; a login-shaped write is not proof of completeness."""
+    kit = make_kit()
+    _respond(kit, "/api/memo", json={"memo": PASSWORD})
+    _store_write(kit, "w-1", ORIGIN + "/login", {"username": "test1", "password": PASSWORD})
+    result = _verify(kit, check="credential_value_disclosure", url=ORIGIN + "/api/memo")
+    assert [(f.verdict, f.reason_code) for f in result.findings] == [
+        (Verdict.REVIEW, "RUN_INPUT_UNAVAILABLE")]
 
 
 def test_stack_trace_and_cookie_rows_through_the_tool(make_kit):
@@ -667,6 +791,10 @@ def test_source_call_id_replays_the_recorded_read_with_its_context(make_kit):
     ({"check": "missing_csp", "url": "ftp://bank.test/page"}, URL_INVALID),
     ({"check": "missing_csp", "url": "/page"}, URL_INVALID),
     ({"check": "missing_csp", "url": ORIGIN + "/[masked]"}, URL_INVALID),
+    # Review P1-5: port 0 passes urlsplit but not the strict origin; a controlled refusal.
+    ({"check": "missing_csp", "url": "https://bank.test:0/page"}, URL_INVALID),
+    ({"check": "missing_csp", "url": "https://bank.test:0/page", "account_id": "alice"},
+     URL_INVALID),
     ({"check": "missing_csp", "source_call_id": "never-recorded"}, SOURCE_UNKNOWN),
 ])
 def test_malformed_calls_are_refused_with_nothing_sent(make_kit, arguments, refusal):
@@ -675,6 +803,65 @@ def test_malformed_calls_are_refused_with_nothing_sent(make_kit, arguments, refu
     assert result.status is not ToolStatus.OK and result.content == refusal
     assert result.findings == () and kit.target.requests == []
     assert kit.traffic.ids(WORKER) == [] and not kit.root.exists()
+
+
+@pytest.mark.parametrize("method", ["HEAD", "OPTIONS", "POST"])
+def test_a_recorded_non_get_is_not_replayed_as_a_get(make_kit, method):
+    """Review P1-3: the tool sends only GET, so a recorded HEAD or OPTIONS is refused rather
+    than silently attested as the GET it would send."""
+    kit = make_kit()
+    kit.bind(WORKER)
+    rec = record(200, HTML)
+    rec["transaction_id"] = "src"
+    rec["request"]["method"] = method
+    kit.traffic.add(WORKER, rec)
+    result = _verify(kit, check="missing_csp", source_call_id="src")
+    assert result.content == SOURCE_NOT_A_READ and result.findings == ()
+    assert kit.target.requests == [] and not kit.root.exists()
+    # Paired: the same recorded read as a GET is replayed (one GET).
+    get = record(200, HTML)
+    get["transaction_id"] = "src-get"
+    kit.traffic.add(WORKER, get)
+    _respond(kit, "/page", headers=HTML, text="<html></html>")
+    replayed = _verify(kit, "pv-2", check="missing_csp", source_call_id="src-get")
+    assert [(f.verdict, f.reason_code) for f in replayed.findings] == [
+        (Verdict.FAIL, "CSP_MISSING")]
+    assert [request.method for request in kit.target.requests] == ["GET"]
+
+
+def _blocked_path(url: str) -> bool:
+    return not url.endswith("/blocked")
+
+
+def test_out_of_scope_url_sends_no_identity_get_for_an_account(make_kit):
+    """Review P1-3: with account_id, the selected URL meets the gates that spend nothing before
+    `ensure` may send an identity GET for it (here the exact-GET scope check)."""
+    kit = make_kit(url_check=_blocked_path)
+    kit.login("alice", worker=WORKER)  # this worker's own unpublished login: ensure would send
+    refused = _verify(kit, check="missing_csp", url=ORIGIN + "/blocked", account_id="alice")
+    assert refused.status is ToolStatus.BLOCKED and refused.content == XSS_GET_SCOPE_BLOCK
+    assert kit.target.requests == [] and kit.target.identity_count() == 0
+    assert kit.state("alice") != "lease_fresh" and not kit.root.exists()
+    # Paired: an in-scope URL publishes the account with one identity GET, then reads it.
+    _respond(kit, "/page", headers=HTML, text="<html></html>")
+    allowed = _verify(kit, "pv-2", check="missing_csp", url=PAGE, account_id="alice")
+    assert [(f.verdict, f.reason_code) for f in allowed.findings] == [
+        (Verdict.FAIL, "CSP_MISSING")]
+    assert kit.target.identity_count() == 1 and len(kit.target.requests) == 2
+
+
+def test_auth_context_error_in_ensure_is_a_controlled_refusal(make_kit, monkeypatch):
+    """Review P1-5: an AuthContextError raised while resolving account_id is a fixed refusal,
+    not an exception out of the tool; nothing is sent."""
+    kit = make_kit()
+
+    def broken(*_args, **_kwargs):
+        raise AuthContextError("Invalid HTTP origin")
+
+    monkeypatch.setattr(verify_module, "ensure_account_context", broken)
+    result = _verify(kit, check="missing_csp", url=PAGE, account_id="alice")
+    assert result.content == ACCOUNT_CONTEXT_INVALID and result.findings == ()
+    assert kit.target.requests == [] and not kit.root.exists()
 
 
 def test_a_recorded_write_is_not_replayed(make_kit):

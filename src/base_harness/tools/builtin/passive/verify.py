@@ -7,9 +7,11 @@ fresh capture, read raw from the worker's `TransactionStore`, and returns exactl
 whose only evidence is that capture (`producer_call_id` = this call), plus the SHA-256 of
 the artifact manifest it wrote: what `AgentLoop._attest_host_verifier` needs (RFC F8).
 
-Secrets (M2, S1): a declared password or PIN, or a password hash, that the grader matched is
-registered in the run secret index before anything is written or returned, and no matched
-value, body excerpt or cookie value ever reaches the tool output, the finding or the artifacts.
+Secrets (M2, S1): every declared password and PIN of the URL's origin is registered in the run
+secret index and with the durable traffic sink (`TrafficStore.register_credentials`) before any
+read is sent, so the persisted capture the finding cites holds none raw; a password hash the
+grader matched is registered as soon as it is matched. No matched value, body excerpt or cookie
+value ever reaches the tool output, the finding or the artifacts.
 """
 
 from __future__ import annotations
@@ -65,8 +67,8 @@ SOURCE_UNKNOWN = (
     "passive_http_verify: source_call_id is not a recorded read of this run; nothing was sent"
 )
 SOURCE_NOT_A_READ = (
-    "passive_http_verify: source_call_id must name a recorded GET, HEAD or OPTIONS request "
-    "with a plain URL; nothing was sent"
+    "passive_http_verify: source_call_id must name a recorded GET request with a plain URL "
+    "(this tool sends only GET); nothing was sent"
 )
 SOURCE_CONTEXT_UNAVAILABLE = (
     "passive_http_verify: the cited read used an auth context this call cannot reuse; pass "
@@ -75,6 +77,17 @@ SOURCE_CONTEXT_UNAVAILABLE = (
 NO_AUTH = (
     "passive_http_verify: account_id needs account contexts, which this run does not have; "
     "nothing was sent"
+)
+ACCOUNT_CONTEXT_INVALID = (
+    "passive_http_verify: account_id could not be resolved to a usable account context; the "
+    "read was not sent"
+)
+OUT_OF_SCOPE = (
+    "passive_http_verify: url is outside this worker's assessment scope; nothing was sent"
+)
+CREDENTIALS_UNMASKABLE = (
+    "passive_http_verify: this run's traffic store cannot mask declared credentials before "
+    "it persists a capture; nothing was sent"
 )
 ARTIFACT_CONFLICT = (
     "passive_http_verify: artifacts of this call ID already exist or cannot be created; "
@@ -167,6 +180,9 @@ def _plain_url(value: Any) -> str | None:
     try:
         parts = urlsplit(value)
         parts.port  # noqa: B018 - raises ValueError on a malformed port
+        # The strict origin the handler derives (port 0 and other forms it refuses raise
+        # AuthContextError, a ValueError): refused here, inside the controlled refusal path.
+        canonical_http_origin(value)
     except ValueError:
         return None
     if (
@@ -180,24 +196,79 @@ def _plain_url(value: Any) -> str | None:
     return value
 
 
+def _in_worker_scope(store: TransactionStore, worker_run_id: str, url: str) -> bool:
+    """The worker's bound objective scope check (`TransactionStore.bind_worker`) for `url`;
+    True when none is bound. Read from the store's private map, as `run_requests` reads."""
+    lock = getattr(store, "_lock", None)
+    scopes = getattr(store, "_worker_scopes", None)
+    if lock is None or not isinstance(scopes, dict):
+        return True
+    with lock:
+        scope_check = scopes.get(worker_run_id)
+    if scope_check is None:
+        return True
+    try:
+        allowed, _reason = scope_check(url)
+    except (TypeError, ValueError):
+        return False
+    return allowed is True
+
+
+def _history_complete(
+    store: TransactionStore, parent: str, workers: set[str], resident: set[str],
+    first_worker: str, multiple: bool,
+) -> bool:
+    """Whether the raw requests of `resident` workers are every capture of this run (M3).
+
+    A worker that finished is unbound and its raw records are discarded, but the store still
+    remembers the run's first capturing worker and whether another one captured. If the first
+    is gone, or several workers captured and the durable sink holds rows of a worker that is
+    no longer bound, the run's input history is incomplete. With several capturing workers and
+    no sink that can count rows, completeness cannot be shown, so the answer is False."""
+    if first_worker and first_worker not in resident:
+        return False
+    if not multiple:
+        return True
+    count = getattr(store.durable_sink, "count", None)
+    if not callable(count):
+        return False
+    try:
+        total = count(run_id=parent)
+        covered = sum(count(run_id=parent, worker_run_id=worker) for worker in workers)
+    except Exception:  # any sink failure only makes the history incomplete (fail closed)
+        return False
+    return type(total) is int and total == covered
+
+
 def run_requests(store: TransactionStore, worker_run_id: str, origin: str):
     """Raw requests every worker of this worker's engine run stored for `origin` (M3).
 
     Returns (requests, complete). The store has no public raw cross-worker reader, so this
     reads its private maps under its own lock; when they are not there (a store this code
-    does not know) it answers incomplete, and no content row can FAIL."""
+    does not know) it answers incomplete, and no content row can FAIL. It also answers
+    incomplete when a worker of the run that captured has finished and its raw records were
+    discarded (`_history_complete`): its requests cannot be ruled out as the source."""
     lock = getattr(store, "_lock", None)
     runs = getattr(store, "_runs", None)
     bindings = getattr(store, "_worker_bindings", None)
-    if lock is None or not isinstance(runs, dict) or not isinstance(bindings, dict):
+    captures = getattr(store, "_run_capture_workers", None)
+    if (
+        lock is None
+        or not isinstance(runs, dict)
+        or not isinstance(bindings, dict)
+        or not isinstance(captures, dict)
+    ):
         return [], False
     with lock:
         parent = bindings.get(worker_run_id, (worker_run_id, ""))[0]
         workers = {worker for worker, binding in bindings.items() if binding[0] == parent}
         workers.update({worker_run_id, parent})
+        resident = {worker for worker in workers if runs.get(worker)}
         records = [
             record for worker in workers for record in dict(runs.get(worker, {})).values()
         ]
+        first_worker, multiple = captures.get(parent, ("", False))
+    complete = _history_complete(store, parent, workers, resident, first_worker, multiple)
     requests = []
     for record in records:
         request = record.get("request") if isinstance(record, Mapping) else None
@@ -208,7 +279,7 @@ def run_requests(store: TransactionStore, worker_run_id: str, origin: str):
             same = False
         if same:
             requests.append(request)
-    return requests, True
+    return requests, complete
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,7 +323,9 @@ def passive_http_verify_tool(
         if not isinstance(request, Mapping):
             return SOURCE_UNKNOWN
         url = _plain_url(request.get("url"))
-        if url is None or request.get("method") not in ("GET", "HEAD", "OPTIONS"):
+        # The tool sends only GET: a HEAD, OPTIONS or any other recorded method is not replayed
+        # as a GET, whose headers and behaviour may differ.
+        if url is None or request.get("method") != "GET":
             return SOURCE_NOT_A_READ
         context_id = request.get("auth_context_id")
         if context_id is None and not request.get("context_ref"):
@@ -284,16 +357,42 @@ def passive_http_verify_tool(
         if directory.exists():
             return ToolOutput(ARTIFACT_CONFLICT, is_error=True)
         url = target.url
-        origin = canonical_http_origin(url)
+        origin = canonical_http_origin(url)  # _plain_url already accepted this origin
         auth_context_id = target.auth_context_id
         account_id = arguments.get("account_id")
+        if account_id is not None and auth_store is None:
+            return ToolOutput(NO_AUTH, is_error=True)
+        # M2/S1: every declared password and PIN of this origin is in the run secret index and
+        # masked by the durable traffic sink BEFORE any read (identity or graded) is sent, so
+        # the persisted capture the finding cites never holds one raw. The sink's own literal
+        # masking drops values shorter than 8 characters (every PIN).
+        declared = tuple(s for s in declared_secrets(url) if isinstance(s, str) and s)
+        if declared:
+            sink = store.durable_sink
+            register_credentials = getattr(sink, "register_credentials", None)
+            if sink is not None and not callable(register_credentials):
+                return ToolOutput(CREDENTIALS_UNMASKABLE, is_error=True)
+            store.register_run_secrets(context.run_id, *declared)
+            if callable(register_credentials):
+                register_credentials(*declared)
         if account_id is not None:
-            if auth_store is None:
-                return ToolOutput(NO_AUTH, is_error=True)
-            ensured = ensure_account_context(
-                auth_store, store, sender, context, origin, account_id,
-                identity_call_id=context.call_id + IDENTITY_SUFFIX,
-            )
+            # The selected URL passes every gate that spends nothing (the http_request schema
+            # and narrowing, the exact-GET scope check, the worker's objective scope) before an
+            # identity GET may be sent for it.
+            if not _in_worker_scope(store, context.run_id, url):
+                return ToolOutput(OUT_OF_SCOPE, is_error=True, policy_blocked=True)
+            blocked = sender.precheck(url, context, auth_context_id=auth_context_id)
+            if blocked is not None:
+                return ToolOutput(
+                    blocked.refusal, is_error=True, policy_blocked=blocked.policy_blocked,
+                )
+            try:
+                ensured = ensure_account_context(
+                    auth_store, store, sender, context, origin, account_id,
+                    identity_call_id=context.call_id + IDENTITY_SUFFIX,
+                )
+            except ValueError:  # AuthContextError included
+                return ToolOutput(ACCOUNT_CONTEXT_INVALID, is_error=True)
             if ensured.is_error:
                 return ensured
             auth_context_id = json.loads(ensured.content)["auth_context_id"]
@@ -312,19 +411,18 @@ def passive_http_verify_tool(
             )
         # The raw fresh capture (the public copy is masked; F6).
         record = store.get(context.run_id, transaction_id) or sent.record
-        declared = (
-            tuple(declared_secrets(url)) if check == "credential_value_disclosure" else ()
-        )
+        graded_secrets = declared if check == "credential_value_disclosure" else ()
 
         def inputs() -> RunInputs:
             requests, complete = run_requests(store, context.run_id, origin)
             return RunInputs.from_requests(requests, complete=complete)
 
         graded = grade(
-            check, record, url=url, probe_origin=probe_origin, secrets=declared,
+            check, record, url=url, probe_origin=probe_origin, secrets=graded_secrets,
             inputs=inputs,
         )
-        # M2: matched values enter the run secret index before anything is written or shown.
+        # M2: matched values (hashes too, which are not declared) enter the run secret index
+        # before anything is written or shown.
         if graded.matched_secrets:
             store.register_run_secrets(context.run_id, *graded.matched_secrets)
         masking = tuple(sorted(

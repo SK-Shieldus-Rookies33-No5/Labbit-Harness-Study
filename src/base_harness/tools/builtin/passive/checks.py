@@ -121,6 +121,9 @@ SHORT_SECRET_LENGTH = 8
 _CAMEL = re.compile(r"([a-z0-9])([A-Z])")
 _SPLIT = re.compile(r"[^A-Za-z0-9]+")
 _MAX_AGE = re.compile(r'\s*max-age\s*=\s*"?(\d+)"?\s*', re.IGNORECASE)
+# Longest HSTS max-age converted with int() (as the cookie Max-Age guard); a longer digit run
+# is REVIEW, never an int() past Python's integer string limit.
+_MAX_AGE_DIGITS = 12
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,7 +382,7 @@ def grade_hsts(record: Mapping[str, Any], url: str) -> Grade:
             return Grade(Verdict.FAIL, R.HSTS_MISSING, facts)
         return _review(R.STATUS_NOT_APPLICABLE, **facts)
     ages = [m.group(1) for d in values[0].split(";") if (m := _MAX_AGE.fullmatch(d))]
-    if len(ages) != 1:
+    if len(ages) != 1 or len(ages[0]) > _MAX_AGE_DIGITS:
         return _review(R.RESPONSE_UNCLASSIFIED, **facts)
     facts["max_age"] = int(ages[0])
     if int(ages[0]) == 0:
@@ -628,6 +631,16 @@ def grade_cookie(record: Mapping[str, Any], check: str, url: str) -> Grade:
     if missing:
         facts["missing_on"] = missing
         return Grade(Verdict.FAIL, R.COOKIE_ATTRIBUTE_MISSING, facts)
+    # M4 withheld the FAIL of a live cookie that does lack the flag (the contract grader also
+    # counted another header of that name, such as a clearing one): never a PASS.
+    withheld = sorted(
+        name for name, cookie in unique.items() if not _has_attribute(cookie, attribute)
+    )
+    if withheld:
+        facts["withheld_on"] = withheld
+        cleared = {cookie.name for cookie in cookies if not cookie.live and cookie.flag is None}
+        reason = R.COOKIE_CLEARED if cleared & set(withheld) else R.RESPONSE_UNCLASSIFIED
+        return _review(reason, **facts)
     flags = [cookie.flag for cookie in cookies if cookie.flag is not None]
     if flags:
         return _review(flags[0], **facts)
@@ -700,11 +713,12 @@ def grade_stack_trace(record: Mapping[str, Any], inputs: RunInputs) -> Grade:
     facts["error_shaped"] = len(shaped)
     if not shaped:
         return _review(R.TRACE_IN_CONTENT, **facts)
-    if not inputs.complete:
-        return _review(R.RUN_INPUT_UNAVAILABLE, **facts)
     witnesses = [m for m in shaped if not inputs.contains_text(m[0])]
     if not witnesses:
         return _review(R.REFLECTED_RUN_INPUT, **facts)
+    # Known run input explains no witness; with history missing, neither can be ruled out.
+    if not inputs.complete:
+        return _review(R.RUN_INPUT_UNAVAILABLE, **facts)
     facts["pointers"] = sorted({pointer for _, pointer, _ in witnesses if pointer})
     facts["kind"] = sorted(
         {"python" if text.startswith("Traceback") else "java" for text, _, _ in witnesses}
@@ -779,9 +793,9 @@ def grade_credential(
     }
     matched_secrets = tuple(dict.fromkeys(matched))
     if fails:
-        if not inputs.complete:
-            return Grade(Verdict.REVIEW, R.RUN_INPUT_UNAVAILABLE, facts, matched_secrets)
         witnesses = [f for f in fails if not inputs.contains_secret(f[0])]
+        if witnesses and not inputs.complete:
+            return Grade(Verdict.REVIEW, R.RUN_INPUT_UNAVAILABLE, facts, matched_secrets)
         if witnesses:
             facts["pointers"] = sorted({pointer for _, _, pointer in witnesses if pointer})
             reason = (
