@@ -714,6 +714,20 @@ C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약�
 - 추적 화면은 공개 상태가 결정을 하나도 나열하지 않을 때도(관리자 예외 경로의 수령증)
   플래너 차례를 닫힌 투영으로 보여 준다.
 
+### ENH-06 라운드 체크포인트와 충돌 복구
+
+[RFC 5판](docs/engineering/enh06-sqlite-checkpoint-rfc.md)의 구현에서 다음 계약을 추가한다.
+구현 범위와 미검증 항목은 [구현 기록](docs/engineering/enh06-implementation-notes.md)에 있다.
+
+- `EngineEventType`에 `run_recovered`와 `checkpoint_closed`를 덧붙인다. `checkpoint_closed`의
+  데이터는 `reason`(`run_checkpoint.CloseReason` 값) 하나뿐이다. `run_recovered`는 라운드 번호,
+  꼬리 범위, 이미 공개된 인텐트 ID, `impact`(`possible`/`none_observed`)만 담는다.
+- `IncompleteWork.reason`에 `interrupted`, `result_lost`를 추가한다. 둘 다 깨끗한 완료로 세지 않는다.
+- `CoverageGap`에 `resumed`를 덧붙인다. 복구된 실행의 비밀 색인은 첫 계획 전에 불완전으로 표시된다.
+- 취소 사유 `checkpoint_close_unrecorded`, `checkpoint_superseded`와 5.4의 거부 코드는 로그 계약이다.
+- `RunManager.start_run(recovery_binding=...)`이 없는 실행은 저장소를 만들지 않는다(`unbound_source`).
+  `.run.lock`은 이제 매니저가 `run.sqlite3`보다 먼저 만들고 마지막 아카이브 쓰기 뒤에 놓는다.
+
 ### 정산 게시·오프라인 평가의 제안 계약
 
 아래 표는 정산 통합 제안을 추적한다. 별도로 등록한 평가 초기화의 저장 계약은 구현했다. [정산 통합 제안](docs/reviews/settlement-refactoring.md)
