@@ -1,10 +1,10 @@
 """ENH-06 checkpoint contracts that hold without running an engine.
 
 Protected contracts (RFC docs/engineering/enh06-sqlite-checkpoint-rfc.md, revision 5):
-- AT-17 census: each `_RunAccumulator.__init__` attribute, every name `_run_observed()` binds
-  before its round loop, and every `EngineEventType` member has a row; every field of every
-  stored dataclass is classed K or A. A new attribute, local, event or field fails here until
-  someone classes it, instead of being silently stored or silently dropped.
+- AT-17 census: each `_RunAccumulator.__init__` attribute, every `RoundLoopState` field,
+  every name `_run_observed()` binds before its round loop, and every `EngineEventType`
+  member has a row. Each stored dataclass field is classed K or A. A new attribute, local,
+  event or field fails here until someone classes it.
 - The codec keeps container types, refuses a class K text outside its grammar and a type
   outside the table, and collects every class A text for the proof (2.3).
 - The proof (3.4) refuses a text holding a registered run secret window, an operator credential,
@@ -28,6 +28,7 @@ from discovery_release_support import ScriptPlanner, ScriptWorker
 from base_harness import private_files, run_checkpoint
 from base_harness.engine import checkpoint, runtime
 from base_harness.engine.pause import PauseControl
+from base_harness.engine.round_state import RoundLoopState
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.run_checkpoint import (
     FIELD_TABLE,
@@ -121,9 +122,24 @@ def _loop_locals() -> tuple[set[str], set[str]]:
 
 def test_every_run_local_before_the_loop_has_a_state_class() -> None:
     names, functions = _loop_locals()
-    assert {"acc", "seq_counter", "rounds", "work_deadline"} <= names, "census read nothing"
+    assert {"acc", "events", "rounds", "state", "work_deadline"} <= names, "census read nothing"
+    round_fields = {field.name for field in fields(RoundLoopState)}
+    # started_at is read before constructing the state and stored through the state thereafter.
+    assert names & round_fields == {"started_at"}
     # Nested functions are code, not state; every other name needs a row (2.2).
-    assert names - functions == set(checkpoint.LOOP_CLASSES)
+    assert (names - functions) | round_fields == set(checkpoint.LOOP_CLASSES)
+    persisted = {name for name in round_fields if checkpoint.LOOP_CLASSES[name] == "C"}
+    assert persisted == (set(checkpoint.LOOP_SCALARS) | set(checkpoint.LOOP_TEXTS)) - {
+        "work_elapsed_s"
+    }
+    quiescent = {
+        node.slice.value
+        for node in ast.walk(ast.parse(inspect.getsource(checkpoint.check_loop_quiescent)))
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+        and node.value.id == "values" and isinstance(node.slice, ast.Constant)
+    }
+    assert round_fields - persisted == quiescent
+    assert all(checkpoint.LOOP_CLASSES[name] == "Z" for name in quiescent)
 
 
 def test_every_engine_event_has_a_tail_row() -> None:
