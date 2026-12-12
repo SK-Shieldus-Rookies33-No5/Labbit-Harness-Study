@@ -277,9 +277,11 @@ def sqli_review_captures_tool(store: TransactionStore) -> ToolSpec:
     return ToolSpec(
         name="sqli_review_captures",
         description=(
-            "Review existing HTTP captures for a SQLi source assessment. Takes one known normal "
-            "baseline transaction ID and summarizes same-endpoint attempts in collection order, "
-            "input names, and status/body comparisons. Opens no connections and records no verdict."
+            "Review existing HTTP captures for a SQLi source assessment. The only argument is "
+            "baseline_transaction_id, a required string of 1 to 256 characters identifying a "
+            "normal capture from the current worker. Summarizes same-endpoint attempts in "
+            "collection order, input names, and status/body comparisons. Opens no connections "
+            "and records no verdict."
         ),
         parameters={
             "type": "object",
