@@ -567,14 +567,14 @@ def test_js_account_discovery_denial_does_not_promote_candidate():
 
 
 def test_discovery_candidate_extraction_needs_private_marker(monkeypatch):
-    from base_harness import app as app_module
+    from base_harness import app_summary
     url = "https://bank.example/api/accounts/owner-id"
     record = {
         "request": {"method": "GET", "url": url},
         "response": {"status": 200, "body": {"state": "captured", "truncated": False}},
         "execution": {"prepared_request_sha256": "a" * 64, "error": None},
     }
-    monkeypatch.setattr(app_module, "record_candidates", lambda _record: [{
+    monkeypatch.setattr(app_summary, "record_candidates", lambda _record: [{
         "source": "request", "location": "path", "selector": {"path_index": 2},
         "value": "owner-id",
     }])
