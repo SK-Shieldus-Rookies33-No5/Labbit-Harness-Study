@@ -13,6 +13,7 @@ from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from base_harness.errors import HarnessError, TrafficReadWait
+from base_harness.json_strings import iter_json_strings
 from base_harness.original_receipts import reference_record
 from base_harness.redaction import (
     mask_record,
@@ -146,18 +147,7 @@ def _in_json_strings(quote: str, text: str) -> bool:
         document = json.loads(text)
     except json.JSONDecodeError:
         return False
-    pending: list[Any] = [document]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, str):
-            if quote in node:
-                return True
-        elif isinstance(node, Mapping):
-            pending.extend(node.keys())
-            pending.extend(node.values())
-        elif isinstance(node, list):
-            pending.extend(node)
-    return False
+    return any(quote in node for node in iter_json_strings(document))
 
 
 def verify_quote_in_value(value: Any, quote: str) -> bool:
