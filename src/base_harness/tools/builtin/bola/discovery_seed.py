@@ -356,11 +356,12 @@ class AccountDiscoverySeedRegistry:
             raise ValueError("invalid stage-one review")
         now = datetime.now(UTC)
         binding = self.store.get_worker_binding(review.worker_run_id)
+        if review.identity_transaction_id == review.list_transaction_id:
+            raise ValueError("identity and list transactions must differ")
         if (
             binding is None or binding[0] != review.root_run_id
             or not all((review.account_id, review.auth_context_id,
                         review.identity_approval_ref, review.list_approval_ref))
-            or review.identity_transaction_id == review.list_transaction_id
             or review.expires_at.tzinfo is None or not now < review.expires_at <= now + _TTL
         ):
             raise ValueError("invalid stage-one discovery scope")
@@ -688,15 +689,192 @@ class AccountDiscoverySeedRegistry:
 # The application's review provider answers "no" without a reason (it reads the planner's
 # pending discovery stage and the operator's approvals). The text names every condition it
 # checks so a worker stops guessing IDs; it echoes no argument and changes no check.
+# BUG-22: live planners named this tool in ordinary bola_idor intents, where no stage is open;
+# the text also says what such a worker can still do instead of only stopping it.
 STAGE_ONE_UNAVAILABLE = (
     "REVIEW: exact stage-one approval unavailable [stage_not_open]: this tool works only in "
     "the intent the planner opened as the list stage of an approved discovery case, for that "
     "stage's accounts, with the JavaScript source worker and transaction IDs assigned to "
     "that stage, and with one operator-approved GET each for the identity and list URLs "
     "bound to this intent. A task that only mentions this tool opens no stage. Do not retry "
-    "with other IDs; report REVIEW naming this reason."
+    "with other IDs; report REVIEW naming this reason. The identity and list GETs you "
+    "captured stay ordinary evidence: report their transaction IDs and whether each list "
+    "holds exactly one account. A read case needs no seed receipt: bola_verify_case takes "
+    "an owner baseline, a requester-own baseline and a cross GET sent back-to-back."
 )
+_STAGE_ONLY = (
+    " Works only in an intent the planner opened as this discovery stage (its tools are "
+    "http_request, auth_context_handoff and this tool); anywhere else it returns "
+    "stage_not_open and records nothing."
+)
+_NO_RETRY = "Do not retry with other IDs; report REVIEW naming this code."
+_CAPTURE_AGAIN = "Send the GET again under the stage approval and pin immediately."
+# Each pin rejection (a plain ValueError with one of these fixed texts) -> code and remedy.
+_SEED_REJECTIONS: dict[str, tuple[str, str]] = {
+    "identity and list transactions must differ": (
+        "same_transaction",
+        "identity_transaction_id is this worker's GET /api/users/me and list_transaction_id "
+        "its GET /api/accounts, sent with the same auth_context_id; cite two different "
+        "captures.",
+    ),
+    "invalid stage-one discovery scope": (
+        "scope_invalid", "The stage review is incomplete or expired. " + _NO_RETRY,
+    ),
+    "stage-one GETs must be captured by this worker": (
+        "capture_missing",
+        "Both IDs must be GETs this worker sent in this intent (an http_request "
+        "transaction_id, not an auth_context_handoff or another worker's ID).",
+    ),
+    "stage-one URL missing": ("capture_missing", "A cited capture has no request URL."),
+    "stage-one account or URL mismatch": (
+        "url_or_account_mismatch",
+        "The identity GET must be the exact queryless <origin>/api/users/me and the list GET "
+        "the exact queryless <origin>/api/accounts, both sent with the auth_context_id "
+        "currently acquired for account_id (use the account label the stage names).",
+    ),
+    "durable JS capture unavailable": (
+        "js_source_unusable",
+        "js_source_worker_run_id and js_transaction_id must be the stage's JavaScript lead "
+        "exactly as the planner assigned it. " + _NO_RETRY,
+    ),
+    "JS source is not an actual complete capture": (
+        "js_source_unusable",
+        "js_source_worker_run_id and js_transaction_id must be the stage's JavaScript lead "
+        "exactly as the planner assigned it. " + _NO_RETRY,
+    ),
+    "JS does not ground account list/detail routes": (
+        "js_source_unusable",
+        "js_source_worker_run_id and js_transaction_id must be the stage's JavaScript lead "
+        "exactly as the planner assigned it. " + _NO_RETRY,
+    ),
+    "incomplete, cached or mismatched GET": (
+        "capture_unusable",
+        "Each GET must be a complete, uncached HTTP 200 JSON response to the exact queryless "
+        "URL, sent with this auth_context_id, without a redirect, error or timeout, at most "
+        "32768 bytes.",
+    ),
+    "duplicate JSON key": ("capture_unusable", "A response repeats a JSON key. " + _NO_RETRY),
+    "stale or invalid capture time": (
+        "capture_stale",
+        "Every cited GET must have been sent in the last 5 minutes. " + _CAPTURE_AGAIN,
+    ),
+    "stage-one proxy attestation missing": (
+        "attestation_missing",
+        "Both GETs must be wire-attested captures this worker sent with http_request in this "
+        "intent. " + _CAPTURE_AGAIN,
+    ),
+    "identity evidence mismatch": (
+        "identity_mismatch",
+        "The id in the /api/users/me response is not the identity published for this "
+        "context. Acquire the context with auth_context_handoff action=ensure and send both "
+        "GETs with it.",
+    ),
+    "account list must contain exactly one object": (
+        "list_not_singleton",
+        "The /api/accounts response must hold exactly one account; this account lists none "
+        "or several. " + _NO_RETRY,
+    ),
+    "unsafe or ambiguous account ID": (
+        "object_id_unusable",
+        "The single account has no plain string id (letters, digits, '-' or '_', at most 64 "
+        "characters), or the id matches a secret of this run. " + _NO_RETRY,
+    ),
+    "stage-one auth snapshot mismatch": (
+        "session_changed",
+        "The session changed between or since the two GETs. Send both again under one "
+        "unchanged context, then pin.",
+    ),
+    "exact GET approval is unavailable": (
+        "approval_missing",
+        "Each GET must use this intent's operator-approved exact URL grant and be sent after "
+        "it was issued. " + _NO_RETRY,
+    ),
+    "stage-one sender/proxy response differs or predates approval": (
+        "proxy_mismatch",
+        "The proxy saw a different response, or the GET predates its approval. "
+        + _CAPTURE_AGAIN,
+    ),
+    "active discovery list already pinned": (
+        "duplicate_receipt",
+        "This account already holds an active list receipt in this run; use that receipt.",
+    ),
+    "stage-one receipt unavailable": (
+        "receipt_unavailable",
+        "receipt_id must be the active list receipt this stage names; receipts expire after 5 "
+        "minutes. " + _NO_RETRY,
+    ),
+    "stage-two worker is not bound to the same run": (
+        "scope_invalid", "The stage review is incomplete or expired. " + _NO_RETRY,
+    ),
+    "transactions worker is not bound to the same run": (
+        "scope_invalid", "The stage review is incomplete or expired. " + _NO_RETRY,
+    ),
+    "detail must be captured by this worker": (
+        "capture_missing",
+        "detail_transaction_id must be an http_request GET this worker sent in this intent.",
+    ),
+    "transactions GET must be captured by this worker": (
+        "capture_missing",
+        "detail_transaction_id must be an http_request GET this worker sent in this intent.",
+    ),
+    "detail evidence or auth snapshot mismatch": (
+        "detail_mismatch",
+        "The GET must be the receipt's exact detail URL, sent with the receipt's context "
+        "under an unchanged session, and return the receipt's object id.",
+    ),
+    "transactions response or auth snapshot mismatch": (
+        "detail_mismatch",
+        "The GET must be the receipt's exact transactions URL, sent with the receipt's "
+        "context under an unchanged session, and return one JSON page with exactly items, "
+        "nextCursor and totalCount.",
+    ),
+    "detail approval must follow list ID discovery": (
+        "approval_order",
+        "The detail GET's approval must be issued after the list receipt. " + _NO_RETRY,
+    ),
+    "transactions approval must follow list ID discovery": (
+        "approval_order",
+        "The transactions GET's approval must be issued after the list receipt. " + _NO_RETRY,
+    ),
+    "detail sender/proxy response differs or predates approval": (
+        "proxy_mismatch",
+        "The proxy saw a different response, or the GET predates its approval. "
+        + _CAPTURE_AGAIN,
+    ),
+    "transactions sender/proxy response differs or predates approval": (
+        "proxy_mismatch",
+        "The proxy saw a different response, or the GET predates its approval. "
+        + _CAPTURE_AGAIN,
+    ),
+    "detail request digest missing": (
+        "durable_capture_missing", "The GET has no durable proxy capture. " + _CAPTURE_AGAIN,
+    ),
+    "transactions request digest missing": (
+        "durable_capture_missing", "The GET has no durable proxy capture. " + _CAPTURE_AGAIN,
+    ),
+    "durable detail capture unavailable": (
+        "durable_capture_missing", "The GET has no durable proxy capture. " + _CAPTURE_AGAIN,
+    ),
+    "durable transactions capture unavailable": (
+        "durable_capture_missing", "The GET has no durable proxy capture. " + _CAPTURE_AGAIN,
+    ),
+    "detail source is already registered": (
+        "duplicate_source", "This capture is already a registered source; use its receipt.",
+    ),
+    "transactions source is already registered": (
+        "duplicate_source", "This capture is already a registered source; use its receipt.",
+    ),
+}
 
+
+def seed_rejection_text(prefix: str, exc: Exception) -> str:
+    """Model-visible text of one pin rejection: a stable code and its remedy, or the bare
+    prefix for a rejection without a fixed text (an auth store error, say)."""
+    known = _SEED_REJECTIONS.get(str(exc)) if type(exc) is ValueError else None
+    if known is None:
+        return prefix
+    code, remedy = known
+    return f"{prefix} [{code}]: {remedy}"
 
 def bola_discovery_seed_tools(
     registry: AccountDiscoverySeedRegistry,
@@ -715,8 +893,10 @@ def bola_discovery_seed_tools(
             label = registry.auth.account_label(
                 receipt.root_run_id, receipt.origin, receipt.account_id,
             )
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return ToolOutput("REVIEW: account list discovery evidence incomplete", is_error=True)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            return ToolOutput(seed_rejection_text(
+                "REVIEW: account list discovery evidence incomplete", exc,
+            ), is_error=True)
         return ToolOutput(json.dumps({
             "receipt_id": receipt.receipt_id, "account_id": label,
             "object_id": receipt.object_id, "detail_url": receipt.detail_url,
@@ -729,10 +909,10 @@ def bola_discovery_seed_tools(
             return ToolOutput("REVIEW: exact stage-two approval unavailable", is_error=True)
         try:
             seed = registry.pin_detail(review)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return ToolOutput(
-                "REVIEW: approved detail discovery evidence incomplete", is_error=True
-            )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            return ToolOutput(seed_rejection_text(
+                "REVIEW: approved detail discovery evidence incomplete", exc,
+            ), is_error=True)
         return ToolOutput(json.dumps({
             "source_kind": seed.source_kind, "transaction_id": seed.transaction_id,
             "receipt_id": seed.receipt_id,
@@ -744,10 +924,10 @@ def bola_discovery_seed_tools(
             return ToolOutput("REVIEW: exact transactions approval unavailable", is_error=True)
         try:
             seed = registry.pin_transactions(review)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return ToolOutput(
-                "REVIEW: approved transactions discovery evidence incomplete", is_error=True
-            )
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            return ToolOutput(seed_rejection_text(
+                "REVIEW: approved transactions discovery evidence incomplete", exc,
+            ), is_error=True)
         return ToolOutput(json.dumps({
             "source_kind": seed.source_kind, "transaction_id": seed.transaction_id,
             "receipt_id": seed.receipt_id,
@@ -757,7 +937,7 @@ def bola_discovery_seed_tools(
         name="bola_seed_account_list",
         description=(
             "Pin exact approved identity and singleton account list GET evidence; "
-            "no ownership claim."
+            "no ownership claim." + _STAGE_ONLY
         ),
         parameters={"type": "object", "properties": {
             "account_id": {"type": "string"},
@@ -776,7 +956,7 @@ def bola_discovery_seed_tools(
         name="bola_seed_account_detail",
         description=(
             "Pin exact approved own-detail GET from an earlier list receipt; "
-            "no ownership claim."
+            "no ownership claim." + _STAGE_ONLY
         ),
         parameters={"type": "object", "properties": {
             "receipt_id": {"type": "string"},
@@ -791,6 +971,7 @@ def bola_discovery_seed_tools(
         description=(
             "Pin exact approved own transactions GET from an earlier account-list "
             "receipt; this records request provenance and makes no ownership claim."
+            + _STAGE_ONLY
         ),
         parameters={"type": "object", "properties": {
             "receipt_id": {"type": "string"},
