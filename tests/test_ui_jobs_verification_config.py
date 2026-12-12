@@ -47,9 +47,18 @@ def test_unrelated_edit_preserves_verification_declarations(tmp_path, passive_en
     assert reloaded.passive_http_verify is (passive_enabled is True)
 
 
-def test_ui_start_still_refuses_a_declared_write_policy(tmp_path):
-    _output_fixture(tmp_path, "j", None, write_policy={"mode": "off"})
+@pytest.mark.parametrize("edit", [False, True], ids=["original", "after-objective-edit"])
+def test_ui_start_still_refuses_a_declared_write_policy(tmp_path, edit):
+    policy = {"mode": "off"}
+    _output_fixture(tmp_path, "j", None, write_policy=policy)
     with _server(tmp_path) as (_svc, server):
+        if edit:
+            status, result = _put(server, "j", _sheet_edit(tmp_path, _get(server, "j")))
+            assert status == 200, result
+            stored = _stored(tmp_path, "j")
+            assert stored["objective"].endswith("Edited.")
+            assert stored["write_policy"] == policy
+
         status, result = _http_json(
             f"{server.url}/jobs/j/start", method="POST",
             body={"start_request_id": "req-write-policy-0001"},

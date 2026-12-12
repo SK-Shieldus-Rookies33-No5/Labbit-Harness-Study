@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import fcntl
 import hashlib
@@ -781,16 +782,16 @@ def _save_job_locked(
     # cannot vouch for never reaches this line: `_enforce_edit_guards` refused it above.
     if not create_only and "checklist_pdf" in stored:
         doc["checklist_pdf"] = stored["checklist_pdf"]
-    # These verification switches are authored in the experiment file. Keep the raw values
-    # on edits, including an explicit disabled value.
+    # Preserve file-only settings even when disabled. Any declared write_policy blocks UI start.
     for key in (
         "bola_read_attestation",
         "archive_coverage_report",
         "frontier_coverage_gate",
         "passive_http_verify",
+        "write_policy",
     ):
         if not create_only and key in stored:
-            doc[key] = stored[key]
+            doc[key] = copy.deepcopy(stored[key])
 
     for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
         relpath = _resolve_ui_provider_relpath(
