@@ -272,6 +272,31 @@ def test_late_secret_on_a_stored_text_latches_and_empties_the_file(tmp_path: Pat
         pinned.close()
 
 
+@pytest.mark.parametrize("dispatch", [False, True])
+def test_returning_text_requires_fresh_proof(tmp_path: Path, dispatch: bool) -> None:
+    """AT-05(g'): the observer cannot cover a value absent at registration."""
+    writer, pinned, txs = _writer(tmp_path)
+    secret = "tok-ZZ123456789"
+    text = f"pending {secret}"
+    path = tmp_path / "run" / "private" / STORE_NAME
+    try:
+        assert writer.commit_round(0, _export(text), first=True) is None
+        assert writer.commit_round(1, _export("pending nothing")) is None
+        txs.register_run_secrets("run", secret)
+        assert not writer.latched
+        if dispatch:
+            task = IntentTask(text, "work", "task", "do", (), 3, 2)
+            reason = writer.record_dispatch(2, [task], None)
+        else:
+            reason = writer.commit_round(2, _export(text))
+        assert reason is CloseReason.UNPROVEN_TEXT
+        assert writer.latched and writer.head_generation == 2
+        assert secret.encode() not in path.read_bytes()
+    finally:
+        writer.shutdown()
+        pinned.close()
+
+
 def test_a_secret_unrelated_to_stored_text_keeps_the_store(tmp_path: Path) -> None:
     writer, pinned, txs = _writer(tmp_path)
     try:

@@ -729,7 +729,6 @@ class CheckpointWriter:
         self._mirror: dict[tuple[str, str, int], tuple[str, ...]] = {}
         self._mirror_generations: dict[int, tuple[str, ...]] = {}
         self._mirror_pending: tuple[str, ...] = ()
-        self._proven: set[str] = set()
         self._head_generation = 0
         self._head_sha = ""
         self._event_hasher = hashlib.sha256()
@@ -1035,8 +1034,9 @@ class CheckpointWriter:
         return heads, rows
 
     def _prove(self, texts: Iterable[str]) -> CloseReason | None:
-        # Only new or changed text is proven; coverage is verified at every commit regardless.
-        fresh = [t for t in dict.fromkeys(texts) if t not in self._proven]
+        # Verify coverage even when there are no changed rows.
+        # Row digests already exclude unchanged rows. A returning text may now be a secret.
+        fresh = list(dict.fromkeys(texts))
         try:
             credentials = tuple(self.support.credentials())
         except Exception:
@@ -1091,7 +1091,6 @@ class CheckpointWriter:
                 )
                 if reason is None:
                     self._digests = {key: row[1] for key, row in rows.items()}
-                    self._proven.update(new_texts)
                 return None
             if reason is not None:
                 return self._latch(reason)
@@ -1103,7 +1102,6 @@ class CheckpointWriter:
                 all_rows={key: row[1] for key, row in rows.items()},
                 mirror={key: row[2] for key, row in rows.items()},
                 generation_texts=(),
-                proven=new_texts,
             )
         finally:
             with self._flag:
@@ -1149,7 +1147,6 @@ class CheckpointWriter:
                 kind="dispatch", round_index=round_index, wave=wave, body=body,
                 upserts={}, deletes=[], all_rows=dict(self._digests),
                 mirror=dict(self._mirror), generation_texts=tuple(strings),
-                proven=strings,
             )
             if result is None:
                 self._next_wave = wave + 1
@@ -1175,7 +1172,6 @@ class CheckpointWriter:
         all_rows: Mapping[tuple[str, str, int], str],
         mirror: Mapping[tuple[str, str, int], tuple[str, ...]],
         generation_texts: tuple[str, ...],
-        proven: Iterable[str],
     ) -> CloseReason | None:
         assert self.store is not None
         generation = self._head_generation + 1
@@ -1253,7 +1249,6 @@ class CheckpointWriter:
             self._mirror = dict(mirror)
             if generation_texts:
                 self._mirror_generations[generation] = generation_texts
-        self._proven.update(proven)
         return None
 
     @property
