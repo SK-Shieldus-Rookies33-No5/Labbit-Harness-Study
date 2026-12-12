@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -337,13 +336,71 @@ def _joined_field_value(value: str) -> bool:
     return quoted
 
 
-_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
-# RFC 9110 5.6.4: qdtext and quoted-pair, obs-text included.
-_QUOTED_STRING = r'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
-_MEDIA_PARAMETER = re.compile(
-    rf"[ \t]*;[ \t]*(?:(?P<name>{_TOKEN})=(?P<value>{_TOKEN}|{_QUOTED_STRING}))?[ \t]*"
+# RFC 9110 5.6.2 tchar.
+_TCHARS = frozenset(
+    "!#$%&'*+.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-"
 )
-_QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _is_qdtext(ch: str) -> bool:
+    """RFC 9110 5.6.4 qdtext, obs-text included: HTAB, SP, ! and %x23-5B, %x5D-7E, %x80-FF."""
+    return (
+        ch in "\t !" or "\x23" <= ch <= "\x5b" or "\x5d" <= ch <= "\x7e"
+        or "\x80" <= ch <= "\xff"
+    )
+
+
+def _is_quotable(ch: str) -> bool:
+    """The character after a backslash in a quoted-pair: HTAB, SP, VCHAR, obs-text."""
+    return ch in "\t " or "\x21" <= ch <= "\x7e" or "\x80" <= ch <= "\xff"
+
+
+def _token_end(text: str, start: int) -> int:
+    end = start
+    while end < len(text) and text[end] in _TCHARS:
+        end += 1
+    return end
+
+
+def _quoted_string_end(text: str, start: int) -> int | None:
+    """The index after the quoted-string that opens at `start`, else None (none opens there,
+    or it is left open or holds a character a quoted-string cannot)."""
+    if start >= len(text) or text[start] != '"':
+        return None
+    position = start + 1
+    while position < len(text):
+        ch = text[position]
+        if ch == '"':
+            return position + 1
+        if ch == "\\":
+            if position + 1 < len(text) and _is_quotable(text[position + 1]):
+                position += 2
+                continue
+            return None
+        if not _is_qdtext(ch):
+            return None
+        position += 1
+    return None
+
+
+def _unquoted(inner: str) -> str:
+    """The text of a quoted-string's inside with each quoted-pair replaced by its character."""
+    out: list[str] = []
+    position = 0
+    while position < len(inner):
+        if inner[position] == "\\" and position + 1 < len(inner):
+            out.append(inner[position + 1])
+            position += 2
+        else:
+            out.append(inner[position])
+            position += 1
+    return "".join(out)
+
+
+def _blank_end(text: str, start: int) -> int:
+    while start < len(text) and text[start] in " \t":
+        start += 1
+    return start
 
 
 def _media_type_parameters(text: str) -> list[tuple[str, str]] | None:
@@ -353,19 +410,29 @@ def _media_type_parameters(text: str) -> list[tuple[str, str]] | None:
     so a ";" or "," inside quotes is part of a value, never a delimiter. A quote inside a
     token, text after a closing quote, an open quoted-string or a name with no value reads
     as None: where a value ends has no single reading there, so a charset could hide.
+    Plain Python, not `re`: this module's import allowlist (tests/test_oracle_catalog.py).
     """
     parameters: list[tuple[str, str]] = []
     position = 0
     while position < len(text):
-        match = _MEDIA_PARAMETER.match(text, position)
-        if match is None or match.end() == position:
+        # Each step reads [ \t]* ";" [ \t]* (name "=" value)? [ \t]*.
+        position = _blank_end(text, position)
+        if position >= len(text) or text[position] != ";":
             return None
-        position = match.end()
-        name, value = match.group("name"), match.group("value")
-        if name is not None:
-            if value.startswith('"'):
-                value = _QUOTED_PAIR.sub(r"\1", value[1:-1])
-            parameters.append((name, value))
+        position = _blank_end(text, position + 1)
+        name_end = _token_end(text, position)
+        if name_end > position and name_end < len(text) and text[name_end] == "=":
+            value_start = name_end + 1
+            value_end: int | None = _token_end(text, value_start)
+            if value_end == value_start:
+                value_end = _quoted_string_end(text, value_start)
+            if value_end is not None:
+                value = text[value_start:value_end]
+                if value.startswith('"'):
+                    value = _unquoted(value[1:-1])
+                parameters.append((text[position:name_end], value))
+                position = value_end
+        position = _blank_end(text, position)
     return parameters
 
 
@@ -380,6 +447,51 @@ def _header(headers: Any, name: str) -> str:
         ):
             return item["value"]
     return ""
+
+
+_OUTSIDE_SCOPE = "outside this run's objective scope"
+# Appended to every BASELINE_NOT_FOUND (BUG-21): a model told only "unknown transaction_id"
+# went on to try other transaction IDs, when the argument it had wrong was the selector.
+_BASELINE_ID_HINT = (
+    "baseline_call_id is the transaction_id a recording tool printed (http_request, "
+    "verifier_baseline), never a worker run ID; source_worker_run_id is optional, needed only "
+    "for another worker's recording, and names that worker run or the intent label it ran as"
+)
+
+
+def _reference(
+    store: TransactionStore, context: ToolContext, call_id: str, source: Any,
+) -> tuple[Mapping[str, Any] | None, str]:
+    """Another worker's record of this run, read through the store, or why there is none.
+
+    The store selects by the capturing worker run. A planner hands a worker the capturing
+    *intent* (`prior_intent_refs`: "sqli_terms_r11"), and a model puts that label in
+    `source_worker_run_id` (BUG-21, run 27b5430f: 20 of 26 errors). So when the selector
+    finds nothing, the unselected lookup runs, and its one record is taken only when the
+    selector is exactly the intent that record was captured under. Same run, objective scope
+    and masking are the store's in both lookups; a transaction several workers captured stays
+    ambiguous, and one captured under another intent is refused with the selector to use."""
+    record, reason = store.resolve_reference(context.run_id, call_id, source)
+    if (
+        record is not None or not isinstance(source, str) or not source
+        or reason.startswith("ambiguous") or _OUTSIDE_SCOPE in reason
+    ):
+        return record, reason
+    found, found_reason = store.resolve_reference(context.run_id, call_id, None)
+    if found is None:
+        named = found_reason.startswith("ambiguous") or _OUTSIDE_SCOPE in found_reason
+        return None, found_reason if named else reason
+    provenance = found.get(REFERENCE_KEY)
+    provenance = provenance if isinstance(provenance, Mapping) else {}
+    worker = _text(provenance.get("source_worker_run_id"))
+    intent = _text(provenance.get("source_intent_id"))
+    if intent and source == intent:
+        return found, ""
+    return None, (
+        f"transaction_id {call_id!r} was recorded by worker run {mask_text(worker)!r} "
+        f"(intent {mask_text(intent)!r}), not by {mask_text(source)[:64]!r}; pass "
+        f"source_worker_run_id {mask_text(worker)!r} or leave it out"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,13 +521,13 @@ def _recorded_exchange(
     record: Mapping[str, Any] | None = store.get(context.run_id, call_id)
     owned = record is not None
     if record is None:
-        record, reason = store.resolve_reference(context.run_id, call_id, source_worker_run_id)
+        record, reason = _reference(store, context, call_id, source_worker_run_id)
         if record is None:
             if reason.startswith("ambiguous"):
                 return BaselineError(BASELINE_AMBIGUOUS, reason)
-            if "outside this run's objective scope" in reason:
+            if _OUTSIDE_SCOPE in reason:
                 return BaselineError(BASELINE_OUT_OF_SCOPE, reason)
-            return BaselineError(BASELINE_NOT_FOUND, reason)
+            return BaselineError(BASELINE_NOT_FOUND, f"{reason}; {_BASELINE_ID_HINT}")
     owned = owned and REFERENCE_KEY not in record
 
     request, response = record.get("request"), record.get("response")
@@ -622,8 +734,10 @@ def resolve_baseline(
     if not found:
         return BaselineError(
             TARGET_PARAM_NOT_FOUND,
-            "target_param is not a query parameter of the baseline" if where == "query"
-            else "target_param is not a top-level field of the baseline body",
+            _missing_target_detail(
+                target_param, [name for name, _ in (query if where == "query" else body)],
+                where, exchange.method,
+            ),
         )
     if len(found) > 1:
         return BaselineError(
@@ -643,6 +757,42 @@ def resolve_baseline(
         )
     return _baseline_request(
         exchange, context, location, query, body_content_type, body, body_raw
+    )
+
+
+_LISTED_NAMES = 20
+
+
+def _missing_target_detail(target_param: str, names: Sequence[str], where: str, method: str) -> str:
+    """TARGET_PARAM_NOT_FOUND with what the baseline does hold and the next step (BUG-21).
+
+    Live runs named a baseline recorded without the parameter (`GET /api/terms` for
+    `context`, `.../stats` for `groupBy`) and retried it or gave up. The recorded names are
+    listed (masked, bounded); values never are. The host does not add the parameter itself: a
+    baseline is a request the target answered as recorded, never one the host composed."""
+    shown = list(dict.fromkeys(mask_text(name)[:64] for name in names))
+    listing = ", ".join(shown[:_LISTED_NAMES]) + (", ..." if len(shown) > _LISTED_NAMES else "")
+    near = [
+        name for name in shown
+        if name != target_param and name.casefold() == target_param.casefold()
+    ]
+    if where == "query":
+        head = (
+            f"target_param is not a query parameter of the baseline {method} "
+            f"(its recorded query parameters: {listing or 'none'})"
+        )
+        carry = "whose recorded URL carries that parameter with a normal value"
+    else:
+        head = (
+            "target_param is not a top-level field of the baseline body "
+            f"(its recorded fields: {listing or 'none'})"
+        )
+        carry = "whose recorded body has that field"
+    return (
+        head
+        + (f"; did you mean {near[0]!r}?" if len(near) == 1 else "")
+        + f"; pass one of those names, or name a recorded request {carry} (record one "
+        "first with verifier_baseline or http_request if none exists)"
     )
 
 

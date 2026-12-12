@@ -1,11 +1,22 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-12 00:45 KST (UTC+09:00)
+수정 일시: 2026-12-12 09:50 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-12 (Iter44, BUG-21) `pentest_oracle` 기준선 지정과 오류 복구 문장
+
+근거: Orca 작업 `task_b97a4207bde1`, 실행 `27b5430f`(Qwen 65콜·오류 26건 40.0%), `660f5810`, `19751271`의 워커 이벤트 로그. 오류 30건 중 20건이 `source_worker_run_id`에 플래너가 준 의도 라벨(`sqli_terms_r11`)을 넣은 경우였고, 거래는 그 의도 아래 실제로 있었는데 "unknown transaction_id"만 받은 모델이 다른 거래 ID를 바꿔 가며 반복했다(최대 9회). 스크립트 시험(`tests/test_oracle_local_model_recovery.py`)으로만 확인했고, 실제 제공자 모델이 새 문장을 읽고 한 번에 복구하는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `pentest_oracle` 설명(`prompts/tools/pentest_oracle/description.md`) | "baseline_call_id는 기록 도구가 출력한 transaction_id, 다른 워커의 기록이면 그 워커의 실행 ID나 의도 라벨을 source_worker_run_id로" 한 문장 추가 | 워커 실행 ID를 baseline_call_id로 넣거나 라벨을 실행 ID로 착각하는 일을 줄인다 |
+| `BASELINE_NOT_FOUND` 상세(코드) | 두 인자의 뜻을 덧붙이고, 다른 워커가 기록한 거래면 그 워커 실행 ID·의도와 넘길 값을 적는다 | 틀린 쪽이 선택자임을 알려 거래 ID 순회를 끊는다 |
+| `TARGET_PARAM_NOT_FOUND` 상세(코드) | 기준선의 메서드와 기록된 파라미터·필드 이름(값 제외, 마스킹, 20개 상한), 대소문자만 다른 이름 제안, "그 파라미터가 있는 요청을 기록해 넘기라"는 다음 단계 | 파라미터 없는 기준선(`/api/terms`, `.../stats`)을 다시 넘기거나 포기하던 일을 줄인다 |
+| `AUTH_CONTEXT_UNAVAILABLE` 상세(코드) | 이 워커에서 가진 문맥으로 기준선을 다시 기록해 함께 넘기라는 복구 절차, acquire·revalidate로 바뀐 문맥은 이전 기준선을 재생하지 못한다는 설명 | 기록된 문맥 ID는 여전히 밝히지 않는다 |
 
 ## 2026-12-12 (Iter42 slice 2) 계정 문맥 `ensure`와 기준선 도우미 `verifier_baseline`
 

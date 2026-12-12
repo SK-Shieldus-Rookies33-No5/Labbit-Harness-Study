@@ -1165,7 +1165,8 @@ def test_iter42_baseline_helper_is_on_exactly_the_checker_and_general_profiles()
 
 def test_iter42_changelog_records_the_prompt_changes_first():
     changelog = _repo_text("prompts/CHANGELOG.md")
-    first = changelog.index("\n## ")
+    # Newer entries go above it (the changelog's own rule), so the section is found by name.
+    first = changelog.index("\n## 2026-12-12 (Iter42 slice 2)")
     head = changelog[first:changelog.index("\n## ", first + 1)]
     assert "Iter42 slice 2" in head
     for name in ("`ensure`", "`verifier_baseline`", "login_guidance.md", "bola_guidance.md",

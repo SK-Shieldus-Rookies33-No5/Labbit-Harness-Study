@@ -111,6 +111,18 @@ ORACLE_ARTIFACT_CONFLICT = "ORACLE_ARTIFACT_CONFLICT"
 AUTH_CONTEXT_UNAVAILABLE = "AUTH_CONTEXT_UNAVAILABLE"
 ORACLE_KIND_UNSUPPORTED = "ORACLE_KIND_UNSUPPORTED"
 
+# Recovery steps the AUTH_CONTEXT_UNAVAILABLE details end with (BUG-21). None names the
+# recorded id or relaxes the binding: the fix is always a baseline sent under the caller's own
+# current context, which the host then binds exactly as before.
+_AUTH_ID_SOURCE = (
+    "pass the auth_context_id value auth_context_handoff returned in this worker, unchanged"
+)
+_RERECORD = (
+    "to use the auth context you hold, record the baseline again in this worker with it "
+    "(verifier_baseline with account_id, or http_request with auth_context_id) and pass that "
+    "new baseline_call_id together with the same auth_context_id"
+)
+
 _SOURCE_ROOT = Path(__file__).resolve().parents[5]
 _RUNNER_NAME = "ptai_replay_runner.py"
 
@@ -229,7 +241,10 @@ def pentest_oracle_tool(
         target_param = arguments["target_param"]
         auth_id = arguments.get("auth_context_id")
         if auth_id is not None and (auth_store is None or not auth_store.exists(auth_id)):
-            return _error(AUTH_CONTEXT_UNAVAILABLE, "auth_context_id is not a known auth context")
+            return _error(
+                AUTH_CONTEXT_UNAVAILABLE,
+                f"auth_context_id is not a known auth context; {_AUTH_ID_SOURCE}",
+            )
         baseline = resolve_baseline(
             store, context, arguments, spec, approval_url=approval_url, methods=methods
         )
@@ -315,14 +330,17 @@ def pentest_oracle_tool(
             if auth_id is None:
                 return (
                     "the baseline was sent with an auth context; pass the auth_context_id it "
-                    "was sent with"
+                    f"was sent with, or {_RERECORD}"
                 )
             recorded = {
                 "auth_context_id": baseline.auth_context_id,
                 "context_ref": baseline.context_ref,
             }
             if not binds_recorded_context(recorded, auth_id, baseline.context_scope):
-                return "auth_context_id is not the auth context the baseline was sent with"
+                return (
+                    "auth_context_id is not the auth context the baseline was sent with "
+                    f"(a baseline is replayed only under its own context); {_RERECORD}"
+                )
         if auth_id is not None and (
             auth_store is None
             or not auth_store.usable_for(
@@ -331,7 +349,8 @@ def pentest_oracle_tool(
         ):
             return (
                 "auth_context_id is not usable for this run and the baseline origin "
-                "(another run or origin, or invalidated)"
+                "(another run or origin, or invalidated: a context replaced by acquire or "
+                f"revalidate no longer replays what was sent under it); {_RERECORD}"
             )
         return None
 
