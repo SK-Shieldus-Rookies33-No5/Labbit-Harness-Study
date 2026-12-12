@@ -37,6 +37,7 @@ SHARED = {
     "context_compaction",
     "contracts",
     "checklist_pdf",
+    "pdf_process",
     "judge",
     "check_families",
     "verdict_tiers",
