@@ -2431,6 +2431,11 @@ class EngineRunResult:
     supersession: tuple[SupersessionLink, ...] = dc_field(
         default=(), metadata={"omit_default": True}
     )
+    # Loop stop that yielded to a held COMPLETE at finalization.
+    physical_stop_reason: EngineStopReason | None = dc_field(
+        default=None, metadata={"omit_default": True}
+    )
+    supersession_unavailable: bool = dc_field(default=False, metadata={"omit_default": True})
 
     def __post_init__(self) -> None:
         if self.token_usage is not None:
@@ -2458,6 +2463,7 @@ class EngineRunResult:
                 ("rounds_started", self.rounds_started),
                 ("rounds_decided", self.rounds_decided),
                 ("planner_failure", self.planner_failure),
+                ("physical_stop_reason", self.physical_stop_reason),
             )
             if value is not None
         }

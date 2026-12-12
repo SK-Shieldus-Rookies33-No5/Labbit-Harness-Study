@@ -1170,16 +1170,16 @@ class _RunAccumulator:
 
     def report_supersession(
         self, store: IntentContextStore, exclusion: ExclusionState,
-    ) -> tuple[SupersessionLink, ...]:
-        """Read the final sealed membership once, after execution and before publication."""
+    ) -> tuple[SupersessionLink, ...] | None:
+        """Read sealed membership for publication. None means it could not be read."""
         if self.assurance_policy is None or self.lineage_journal is None:
-            return ()
+            return None
         try:
             snapshot = store.issue_round_input(
                 for_round=self.round_index + 1, exclusion=exclusion, accounts=None,
             ).snapshot
         except LineageContractError:
-            return ()
+            return None
         return self._visible_links(snapshot, exclusion, through_round=self.round_index)
 
     def refresh_supersession(self, round_input: LineageRoundInput) -> None:

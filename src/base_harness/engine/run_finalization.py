@@ -55,7 +55,7 @@ _SWEEP_RECOVERY_FALLBACK_REASONS = frozenset({
 })
 
 
-def restore_sweep_outcome(state: RoundLoopState) -> None:
+def restore_sweep_outcome(state: RoundLoopState) -> EngineStopReason | None:
     """Carry forward the opening COMPLETE when the sweep consumed the closing round."""
     if (
         state.sweep_held_outcome is not None and state.planner_terminal_outcome is None
@@ -70,13 +70,17 @@ def restore_sweep_outcome(state: RoundLoopState) -> None:
         # planner could not declare complete again. Without the sweep the run would have
         # ended on the COMPLETE that started it; that decision stays the run's outcome
         # instead of being lost. final_error keeps the recovery's own diagnostic.
+        physical_stop_reason = state.final_reason
         state.final_reason = EngineStopReason.PLANNER_COMPLETED
         state.planner_terminal_outcome = state.sweep_held_outcome
+        return physical_stop_reason
+    return None
 
 
 def finalize_run(
     *,
     state: RoundLoopState,
+    physical_stop_reason: EngineStopReason | None,
     acc: _RunAccumulator,
     objective_spec: ObjectiveSpec,
     effective_run_id: str,
@@ -232,11 +236,11 @@ def finalize_run(
         coverage=coverage_receipts(),
     )
     supersession = ()
-    if (lineage_finalize_ready and lineage_store is not None
-            and assurance_policy is not None and len(acc.vulnerabilities) >= 2):
-        exclusion = sweep_exclusion(effective_run_id)
-        if exclusion is not None:
-            supersession = acc.report_supersession(lineage_store, exclusion)
+    if lineage_store is not None and assurance_policy is not None and len(acc.vulnerabilities) >= 2:
+        exclusion = sweep_exclusion(effective_run_id) if lineage_finalize_ready else None
+        supersession = (
+            acc.report_supersession(lineage_store, exclusion) if exclusion is not None else None
+        )
     # The seal: one decision for the result state, its artifacts, its error, the finish
     # event and the last snapshot. FAILED, a suspended refresh or a closed policy give the
     # failure projection (Iter43 3.3).
@@ -266,7 +270,12 @@ def finalize_run(
         assurance_policy=assurance_policy,
         checklist=checklist,
         token_usage=acc.token_usage.report(),
-        supersession=supersession,
+        supersession=supersession or (),
+        supersession_unavailable=supersession is None,
+        physical_stop_reason=(
+            physical_stop_reason
+            if state.final_reason is EngineStopReason.PLANNER_COMPLETED else None
+        ),
     )
     with publication(settlement_store.path):
         file_download_goal = any(

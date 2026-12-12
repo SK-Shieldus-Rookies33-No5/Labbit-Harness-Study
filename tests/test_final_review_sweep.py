@@ -720,6 +720,10 @@ def test_a_complete_inside_the_sweep_ends_the_run_with_its_own_outcome(settled):
     ]
     assert _actions(run)[-1] == (3, "complete", "incomplete", [])
     assert 4 not in run.model.payloads
+    (finished,) = run.events_of("engine_run_finished")
+    assert "physical_stop_reason" not in finished.data
+    assert "physical_stop_reason" not in to_jsonable(run.result)
+    assert "physical_stop_reason" not in api._serialize_result(run.result)
     assert (_outcome(run), settled) == (("completed", "planner_completed"), ["incomplete"])
 
 
@@ -974,6 +978,11 @@ def test_block3_a_limit_the_sweep_spent_keeps_the_held_complete(settled):
     assert worker.started == ["a1", "a3"]
     assert 4 not in run.model.payloads
     assert _sweep_events(run)[-1][2]["outcome"] == "rounds_exhausted"
+    (finished,) = run.events_of("engine_run_finished")
+    assert finished.data["physical_stop_reason"] == "max_total_tool_calls"
+    assert api._serialize_result(run.result)["physical_stop_reason"] == "max_total_tool_calls"
+    assert finished.data["stop_reason"] == "planner_completed"
+    assert run.result.objective_outcome.value == "incomplete"
     assert (_outcome(run), settled) == (("completed", "planner_completed"), ["achieved"])
 
 

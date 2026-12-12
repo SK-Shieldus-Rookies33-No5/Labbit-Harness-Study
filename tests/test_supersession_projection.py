@@ -22,10 +22,13 @@ from urllib.parse import urlsplit
 import pytest
 from oracle_support import Kit, Target, safe
 from test_bola_case import stored_case  # noqa: F401  (fixture)
+from test_intent_lineage_integration import Outcome, ScriptWorker, _engine_run, _intent
 
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
+from base_harness.engine import ExplorationEngine
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.engine.run_state import _verifier_subject as run_state_verifier_subject
+from base_harness.intent_context import IntentContextStore, LineageContractError
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
 from base_harness.planner.iterative import (
@@ -35,6 +38,9 @@ from base_harness.planner.iterative import (
     compute_budgets,
 )
 from base_harness.policy import DefaultPolicyGuard
+from base_harness.public_result_codec import _decode_public_run_result
+from base_harness.report.exporter import render_report_json
+from base_harness.run_db import RunDB
 from base_harness.supersession import REJECTED_SUBJECT, links_for_records
 from base_harness.tools import DefaultToolExecutor, ToolRegistry
 from base_harness.tools.builtin.bola.case import _read_subject
@@ -374,6 +380,49 @@ def test_settled_links_become_state_positions_and_never_reach_public_state():
     # Records and findings that no longer line up cannot be attributed: nothing is dropped.
     acc.findings.pop()
     assert acc.superseded_finding_indexes() == ()
+
+
+@pytest.mark.parametrize("fault", [None, "missing_exclusion", "snapshot_error"])
+def test_final_supersession_availability_on_two_unrelated_reviews(tmp_path, monkeypatch, fault):
+    if fault == "missing_exclusion":
+        monkeypatch.setattr(ExplorationEngine, "_sweep_exclusion", lambda self, run_id: None)
+    elif fault == "snapshot_error":
+        issue = IntentContextStore.issue_round_input
+
+        def fail_terminal_snapshot(store, *, for_round, **kwargs):
+            if for_round == 3:
+                raise LineageContractError("private-terminal-snapshot")
+            return issue(store, for_round=for_round, **kwargs)
+
+        monkeypatch.setattr(IntentContextStore, "issue_round_input", fail_terminal_snapshot)
+    run = _engine_run(
+        {1: [_intent("a1")], 2: {"action": "complete", "proposed_outcome": "incomplete",
+                                  "intents": []}},
+        ScriptWorker({"a1": Outcome(findings=(REVIEW, OTHER))}), assurance=True,
+    )
+    report = render_report_json(run.result)
+    doc = json.loads(report)
+    assert doc["summary"]["review_findings"] == 2
+    assert "supersession" not in doc["summary"]
+    assert run.result.supersession == ()
+    if fault:
+        assert doc["supersession_unavailable"] is True
+    else:
+        assert "supersession_unavailable" not in doc
+    assert "private-terminal-snapshot" not in report
+
+    run_id = run.result.run_id
+    database = RunDB(tmp_path / "run.sqlite3")
+    database.initialize(run_id)
+    database.publish(run_id, 0, {"run_id": run_id, "revision": 0},
+                     report.encode(), b"", previous=None)
+    copy = RunDB(tmp_path / "copy" / "run.sqlite3")
+    copy.path.parent.mkdir()
+    database.backup(copy.path)
+    archived = copy.report(run_id, "json", 0)
+    assert archived == report.encode()
+    restored = _decode_public_run_result(json.loads(archived), run_id, copy.path)
+    assert restored.supersession_unavailable is (fault is not None)
 
 
 def test_refresh_keeps_no_links_without_an_assurance_policy_or_lineage():

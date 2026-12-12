@@ -300,6 +300,9 @@ def report_links(result: EngineRunResult) -> tuple[SupersessionLink, ...]:
 
 
 def publish_supersession(result: EngineRunResult, payload: dict[str, Any]) -> None:
+    if result.supersession_unavailable:
+        payload["supersession_unavailable"] = True
+        return
     links = report_links(result)
     if not links:
         return

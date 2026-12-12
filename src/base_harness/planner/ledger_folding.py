@@ -67,6 +67,11 @@ _NOTE = (
     " fail and review here are totals over all folded rows. Folded is not the same as not"
     " performed: do not assign the same work again only because its detail is not shown."
 )
+_ATTEMPTS_NOTE = (
+    "Compact rows represent folded historical attempts. The count includes skipped and unfinished"
+    " attempts. Individual rows retain their id, end and any skip reason. A rollup row represents"
+    " the number of attempts in its count. Pass, fail and review are recorded outcome totals."
+)
 _MINIMAL_NOTE = (
     " This is a reduced view of the same run state: every card is folded and the detail of"
     " earlier work is omitted. Plan from the objective, the listed accounts, the queues and the"
@@ -303,6 +308,9 @@ def fold_planner_ledger(
         _drop_overlay(out, planning_round)
         _minimal_history(out)
     rounds = [row["round"] for row in folding.values()]
+    note = _NOTE
+    if any(row.get("skip") or row["end"] != "completed" for row in folding.values()):
+        note = _ATTEMPTS_NOTE
     summary: dict[str, Any] = {
         "count": len(folding),
         "rounds": [min(rounds), max(rounds)] if rounds else [],
@@ -311,7 +319,7 @@ def fold_planner_ledger(
         "review": sum(row.get("review", 0) for row in folding.values()),
         "full_rounds": 0 if minimal else window,
         "minimal": minimal,
-        "note": _NOTE + (_MINIMAL_NOTE if minimal else ""),
+        "note": note + (_MINIMAL_NOTE if minimal else ""),
     }
     ordered: dict[str, Any] = {}
     for key, value in out.items():

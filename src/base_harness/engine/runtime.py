@@ -2231,7 +2231,7 @@ class ExplorationEngine:
             else SWEEP_END_STOPPED,
             acc.round_index,
         )
-        restore_sweep_outcome(state)
+        physical_stop_reason = restore_sweep_outcome(state)
         if pause_control is not None:
             # Finalization and settlement have begun: later pause requests are refused.
             pause_control.wake()
@@ -2262,6 +2262,7 @@ class ExplorationEngine:
             )
         return finalize_run(
             state=state,
+            physical_stop_reason=physical_stop_reason,
             acc=acc,
             objective_spec=objective_spec,
             effective_run_id=effective_run_id,

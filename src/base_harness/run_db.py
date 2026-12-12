@@ -1633,6 +1633,8 @@ class RunDB:
                 **tiered,
             }
         )
+        if result.supersession_unavailable:
+            doc["supersession_unavailable"] = True
         if (usage := public_token_usage(result)) is not None:
             doc["token_usage"] = usage
         if tiered:

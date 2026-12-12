@@ -1301,7 +1301,7 @@ PUBLIC_RESULT_FIELDS: tuple[str, ...] = (
     "evidence_snapshots", "worker_artifacts", "skipped_intent_ids", "events_path", "reports",
     "exports", "started_at", "ended_at", "error", "settlement", "rounds_started",
     "rounds_decided", "planner_failure", "contract", "assurance_policy", "finding_detail",
-    "token_usage",
+    "token_usage", "physical_stop_reason", "supersession_unavailable",
 )
 
 
@@ -1547,6 +1547,8 @@ def _binding_digest(doc: Mapping[str, Any]) -> str:
         "summary_findings": summary_findings,
         "summary": {key: summary.get(key) for key in _BOUND_SUMMARY_KEYS},
     }
+    if "supersession_unavailable" in doc:
+        canonical["supersession_unavailable"] = doc["supersession_unavailable"]
     if "supersession" in summary:
         canonical["supersession"] = [
             summary["supersession"], summary.get("open_review_findings"),
@@ -1593,6 +1595,10 @@ def validate_public_assurance(
         from base_harness.supersession import validate_report_links
 
         validate_report_links(doc, rows, summary)
+    if "supersession_unavailable" in doc and (
+        doc["supersession_unavailable"] is not True or policy is None or "supersession" in summary
+    ):
+        raise ValueError("invalid supersession availability")
     if policy is None:
         if (
             BINDING_KEY in doc

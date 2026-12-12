@@ -346,6 +346,15 @@ def test_rows_past_the_cap_merge_into_one_rollup_row_that_keeps_the_total():
     assert max(row["round"] for row in _rows(payload, is_folded=True)) == 95
 
 
+def test_minimal_rollup_counts_skipped_and_unfinished_attempts():
+    payload = folded(long_run(40), 41, minimal=True)
+    rollup, *individual = payload["intent_ledger"]
+    assert rollup["rollup"] and rollup["skipped"] == 1
+    assert rollup["end_counts"]["max_steps"] == 1
+    assert rollup["count"] + len(individual) == payload[FOLDED_SUMMARY_KEY]["count"] == 200
+    assert "count includes skipped and unfinished attempts" in payload[FOLDED_SUMMARY_KEY]["note"]
+
+
 def test_compaction_ladder_reads_a_folded_ledger_and_keeps_its_identity():
     """The hard bound merges compact rows into a rollup row: FAIL counts survive the merge."""
     records = long_run(24)
@@ -420,6 +429,10 @@ def test_minimal_mode_folds_every_card_and_keeps_objective_accounts_queues_and_b
     rows = {row["id"]: row for row in _rows(payload, is_folded=True)}
     assert rows[NOT_CLEAN]["vis"] == "not_clean" and rows[NOT_CLEAN]["end"] == "max_steps"
     assert rows[SKIPPED]["skip"] and rows[REVIEW_OPEN]["review"] == 1
+    summary = payload[FOLDED_SUMMARY_KEY]
+    assert summary["count"] == 120
+    assert "count includes skipped and unfinished attempts" in summary["note"]
+    assert "That work ran" not in summary["note"]
     # The overlay moves to its omitted counts; its total is not rewritten.
     assert before["active_intent_contexts"] and payload["active_intent_contexts"] == []
     omitted = payload["active_intent_contexts_omitted"]
