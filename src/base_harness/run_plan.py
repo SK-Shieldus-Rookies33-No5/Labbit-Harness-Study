@@ -2005,6 +2005,14 @@ def harness_config_for_selections(
     return HarnessConfig.from_env(**provider_args)
 
 
+def _record_model(entry: dict[str, Any], model_cfg: ModelConfig) -> None:
+    """Fill one selection entry; a failover chain adds its fallback models, in order."""
+    entry["model"] = model_cfg.model
+    entry["file"] = model_cfg.provider_file or entry["file"]
+    if model_cfg.fallbacks:
+        entry["fallback_models"] = [fallback.model for fallback in model_cfg.fallbacks]
+
+
 def backfill_provider_models(record: dict[str, Any], base_config: HarnessConfig) -> None:
     """실행 시점에 확정된 모델·파일을 두 역할 항목에 채우고 레거시 키를 worker와 맞춘다."""
     selections = record["provider_selections"]
@@ -2013,23 +2021,20 @@ def backfill_provider_models(record: dict[str, Any], base_config: HarnessConfig)
         ("worker", base_config.model),
     ):
         entry = selections[role]
-        entry["model"] = model_cfg.model
-        entry["file"] = model_cfg.provider_file or entry["file"]
+        _record_model(entry, model_cfg)
     record["provider_selection"] = dict(selections["worker"])
     record["provider_file"] = selections["worker"]["file"]
     record["planner_provider_file"] = selections["planner"]["file"]
     record["worker_provider_file"] = selections["worker"]["file"]
     judge_entry = selections.get("judge")
     if judge_entry is not None and base_config.judge_model is not None:
-        judge_entry["model"] = base_config.judge_model.model
-        judge_entry["file"] = base_config.judge_model.provider_file or judge_entry["file"]
+        _record_model(judge_entry, base_config.judge_model)
         record["judge_provider_file"] = judge_entry["file"]
     for profile_id, entry in record["worker_profile_provider_selections"].items():
         model_cfg = base_config.worker_profile_models.get(profile_id)
         if model_cfg is None:  # e.g. a substituted from_env: never guess a value
             continue
-        entry["model"] = model_cfg.model
-        entry["file"] = model_cfg.provider_file or entry["file"]
+        _record_model(entry, model_cfg)
         record["worker_profile_provider_files"][profile_id] = entry["file"]
 
 

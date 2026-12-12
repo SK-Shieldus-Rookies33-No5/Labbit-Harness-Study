@@ -16,7 +16,7 @@ import math
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -191,6 +191,24 @@ def _bounded_number(prefix: str, key: str, value: object) -> float:
 CROSS_ROUND_DELTA_ROUNDS_DEFAULT = 4
 CROSS_ROUND_DELTA_ROUNDS_MAX = 8
 
+# Model failover chain (ENH-11): provider-1 `fallback_provider_files` and `failover_cooldown_s`.
+FAILOVER_MAX_FALLBACKS = 4
+FAILOVER_COOLDOWN_DEFAULT_S = 60.0
+FAILOVER_COOLDOWN_MAX_S = 86_400.0
+
+
+def _failover_cooldown(prefix: str, value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0 <= value <= FAILOVER_COOLDOWN_MAX_S
+    ):
+        raise ConfigError(
+            f"{prefix}failover_cooldown_s must be a number from 0 to {FAILOVER_COOLDOWN_MAX_S:g}"
+        )
+    return float(value)
+
 
 def _cross_round_delta_rounds(prefix: str, value: object) -> int:
     if type(value) is not int or not 1 <= value <= CROSS_ROUND_DELTA_ROUNDS_MAX:
@@ -255,6 +273,12 @@ class ModelConfig:
     cross_round_delta: bool = False
     # cross_round_delta가 켜졌을 때 한 스냅샷 위에 이어 붙일 수 있는 라운드 수(1..8).
     cross_round_delta_rounds: int = CROSS_ROUND_DELTA_ROUNDS_DEFAULT
+    # Ordered failover chain (provider-1 `fallback_provider_files`): providers tried in order
+    # when this one fails transiently (timeout, 429/quota, 5xx, connection error); see
+    # `base_harness.model.failover`. A fallback has no fallbacks of its own. Empty: no failover.
+    fallbacks: tuple[ModelConfig, ...] = ()
+    # Seconds a provider of the chain that failed transiently is skipped before it is retried.
+    failover_cooldown_s: float = FAILOVER_COOLDOWN_DEFAULT_S
 
     def __post_init__(self) -> None:
         if type(self.max_output_tokens) is int and self.max_output_tokens == 0:
@@ -334,6 +358,15 @@ class ModelConfig:
             validate_prompt_cache_key(self.prompt_cache_key, where=where)
             if self.api_key and self.prompt_cache_key == self.api_key:
                 raise ConfigError(f"{where}prompt_cache_key must not be a secret")
+        _failover_cooldown(where, self.failover_cooldown_s)
+        if type(self.fallbacks) is not tuple or not all(
+            isinstance(fallback, ModelConfig) for fallback in self.fallbacks
+        ):
+            raise ConfigError(f"{where}fallbacks must be a tuple of ModelConfig")
+        if len(self.fallbacks) > FAILOVER_MAX_FALLBACKS:
+            raise ConfigError(f"{where}fallbacks allows at most {FAILOVER_MAX_FALLBACKS} providers")
+        if any(fallback.fallbacks for fallback in self.fallbacks):
+            raise ConfigError(f"{where}a fallback provider must not have fallbacks of its own")
 
         window = self.context_window_tokens
         reserve = self.context_output_reserve_tokens
@@ -1122,6 +1155,8 @@ _PROVIDER_OPTIONAL = frozenset(
         "access_programs",
         "cross_round_delta",
         "cross_round_delta_rounds",
+        "fallback_provider_files",
+        "failover_cooldown_s",
     }
 )
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -1138,6 +1173,8 @@ _CLAUDE_CLI_OPTIONAL = frozenset(
         "max_retries",
         "retry_backoff_base_s",
         "retry_backoff_max_s",
+        "fallback_provider_files",
+        "failover_cooldown_s",
     }
 )
 
@@ -1165,8 +1202,21 @@ def load_model_config(
     *,
     api_key_override: str | None = None,
 ) -> ModelConfig:
-    """유일한 strict provider-1 파서. 비밀값은 실행 override 또는 env에서 읽는다."""
-    path = str(provider_file)
+    """유일한 strict provider-1 파서. 비밀값은 실행 override 또는 env에서 읽는다.
+
+    `fallback_provider_files` are loaded too (relative to this file); a key override applies to
+    this provider only, each fallback reads the key its own `api_key_env` names.
+    """
+    return _load_provider(str(provider_file), env, api_key_override, fallbacks_allowed=True)
+
+
+def _load_provider(
+    path: str,
+    env: Mapping[str, str],
+    api_key_override: str | None,
+    *,
+    fallbacks_allowed: bool,
+) -> ModelConfig:
     where = f"provider file {path}"
     try:
         text = Path(path).read_text(encoding="utf-8")
@@ -1174,7 +1224,9 @@ def load_model_config(
         raise ConfigError(f"{where} not found") from exc
     except (OSError, UnicodeError) as exc:
         raise ConfigError(f"{where} cannot be read: {exc}") from exc
-    return parse_model_config(text, env, source=path, api_key_override=api_key_override)
+    return _parse_provider(
+        text, env, path, api_key_override, fallbacks_allowed=fallbacks_allowed
+    )
 
 
 def parse_model_config(
@@ -1185,6 +1237,17 @@ def parse_model_config(
     api_key_override: str | None = None,
 ) -> ModelConfig:
     """Validate provider-1 contents already obtained by the caller."""
+    return _parse_provider(text, env, source, api_key_override, fallbacks_allowed=True)
+
+
+def _parse_provider(
+    text: str,
+    env: Mapping[str, str],
+    source: str,
+    api_key_override: str | None,
+    *,
+    fallbacks_allowed: bool,
+) -> ModelConfig:
     where = f"provider file {source}"
     try:
         document = json.loads(
@@ -1200,8 +1263,15 @@ def parse_model_config(
         raise ConfigError(f"{where} must contain one JSON object")
     if "api_key" in document:
         raise ConfigError(f"{where} field 'api_key' is forbidden; use 'api_key_env' instead")
+    fallbacks, failover_cooldown_s = _provider_fallbacks(
+        document, where, source, env, allowed=fallbacks_allowed
+    )
     if document.get("api_format") == "claude_cli":
-        return _parse_claude_cli_config(document, where, source)
+        return replace(
+            _parse_claude_cli_config(document, where, source),
+            fallbacks=fallbacks,
+            failover_cooldown_s=failover_cooldown_s,
+        )
     auth_mode = document.get("auth_mode", "api_key")
     if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
         raise ConfigError(f"{where} auth_mode must be one of {sorted(AUTH_MODES)}")
@@ -1346,7 +1416,53 @@ def parse_model_config(
         access_programs_cyber=access_programs_cyber,
         cross_round_delta=cross_round_delta,
         cross_round_delta_rounds=cross_round_delta_rounds,
+        fallbacks=fallbacks,
+        failover_cooldown_s=failover_cooldown_s,
     )
+
+
+def _provider_fallbacks(
+    document: Mapping[str, object],
+    where: str,
+    source: str,
+    env: Mapping[str, str],
+    *,
+    allowed: bool,
+) -> tuple[tuple[ModelConfig, ...], float]:
+    """The `fallback_provider_files` chain (paths relative to `source`) and its cooldown."""
+    if "fallback_provider_files" not in document:
+        if "failover_cooldown_s" in document:
+            raise ConfigError(f"{where} failover_cooldown_s requires fallback_provider_files")
+        return (), FAILOVER_COOLDOWN_DEFAULT_S
+    if not allowed:
+        # One level only: no nested chains, so no cycles to detect.
+        raise ConfigError(
+            f"{where} is a fallback provider and must not declare fallback_provider_files"
+        )
+    entries = document["fallback_provider_files"]
+    if (
+        not isinstance(entries, list)
+        or not 1 <= len(entries) <= FAILOVER_MAX_FALLBACKS
+        or not all(isinstance(entry, str) and entry.strip() for entry in entries)
+    ):
+        raise ConfigError(
+            f"{where} fallback_provider_files must be a list of 1 to "
+            f"{FAILOVER_MAX_FALLBACKS} nonempty paths"
+        )
+    base = Path(source).parent
+    paths = [os.path.normpath(base / entry) for entry in entries]
+    resolved = [os.path.abspath(path) for path in paths]
+    if len(set(resolved)) != len(resolved) or os.path.abspath(source) in resolved:
+        raise ConfigError(
+            f"{where} fallback_provider_files must name distinct files other than this one"
+        )
+    cooldown = _failover_cooldown(
+        f"{where} ", document.get("failover_cooldown_s", FAILOVER_COOLDOWN_DEFAULT_S)
+    )
+    fallbacks = tuple(
+        _load_provider(path, env, None, fallbacks_allowed=False) for path in paths
+    )
+    return fallbacks, cooldown
 
 
 def _parse_claude_cli_config(

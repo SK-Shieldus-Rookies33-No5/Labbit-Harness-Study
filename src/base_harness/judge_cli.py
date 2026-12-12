@@ -1251,7 +1251,7 @@ def run(args):
     reaching = _round_robin(selected)
     order = [i for i, p in enumerate(selected) if not packet_reaches_model(p)] + reaching
     graded = {}
-    with closing(build_model_client(config, capture_transport=True)) as client:
+    with closing(build_model_client(config, capture_transport=True, role="judge")) as client:
         end = time.monotonic() + args.timeout_s
         for index in order:
             packet = selected[index]

@@ -69,6 +69,7 @@ from base_harness.lineage_capabilities import (
 from base_harness.loop import DEFAULT_SYSTEM_PROMPT, AgentLoop
 from base_harness.model import AnthropicClient, OpenAICompatClient, build_model_client
 from base_harness.model.exchanges import ExchangeCapture
+from base_harness.model.failover import model_members
 from base_harness.planner import (
     FrontierCoverageGate,
     Plan,
@@ -1407,25 +1408,33 @@ class Harness:
         # `config.worker_profile_models` are ignored (no client is created for profiles).
         # Otherwise the worker uses `config.model` and the planner uses
         # `config.effective_planner_model` (a separate client when it differs).
+        planner_cfg = config.effective_planner_model
+        # Planner decisions are JSON documents, while worker replies may be ordinary
+        # text or tool calls. Keep the format hint on a separate client so it cannot
+        # constrain worker output. Unknown OpenAI-compatible endpoints retain the
+        # prompt-only path and the same strict local decision validation. The hint is chosen
+        # per provider of a failover chain.
+        needs_json = any(
+            _planner_response_format(member) is not None
+            for member in (planner_cfg, *planner_cfg.fallbacks)
+        )
+        shared_planner = planner_cfg == config.model and not needs_json
         self._model = model if model is not None else build_model_client(
-            config.model, capture_transport=config.capture_model_exchanges
+            config.model,
+            capture_transport=config.capture_model_exchanges,
+            role="planner+worker" if shared_planner else "worker",
         )
         if model is not None:
             self._planner_model = self._model
         else:
-            planner_cfg = config.effective_planner_model
-            # Planner decisions are JSON documents, while worker replies may be ordinary
-            # text or tool calls. Keep the format hint on a separate client so it cannot
-            # constrain worker output. Unknown OpenAI-compatible endpoints retain the
-            # prompt-only path and the same strict local decision validation.
-            needs_json = planner_cfg.base_url.rstrip("/") == "https://api.openai.com/v1"
             self._planner_model = (
                 self._model
-                if planner_cfg == config.model and not needs_json
+                if shared_planner
                 else build_model_client(
                     planner_cfg,
                     capture_transport=config.capture_model_exchanges,
-                    **({"response_format": {"type": "json_object"}} if needs_json else {}),
+                    role="planner",
+                    response_format=_planner_response_format,
                 )
             )
         profile_clients: dict[str, ModelClient] = {}
@@ -1437,7 +1446,7 @@ class Harness:
                 client = worker_pool.get(profile_cfg)
                 if client is None:
                     client = build_model_client(
-                        profile_cfg, capture_transport=config.capture_model_exchanges
+                        profile_cfg, capture_transport=config.capture_model_exchanges, role="worker"
                     )
                     worker_pool[profile_cfg] = client
                 profile_clients[profile_id] = client
@@ -2163,7 +2172,7 @@ class Harness:
         if not self._config.capture_model_exchanges:
             return ()
         return tuple({
-            model.exchange_api_key
+            member.exchange_api_key
             for model in (
                 self._model,
                 self._planner_model,
@@ -2171,8 +2180,9 @@ class Harness:
                 *self._worker_profile_models.values(),
                 *(worker_profile_models or {}).values(),
             )
-            if type(model) in (OpenAICompatClient, AnthropicClient)
-            and model.can_capture_exchanges
+            for member in model_members(model)
+            if type(member) in (OpenAICompatClient, AnthropicClient)
+            and member.can_capture_exchanges
         })
 
     def create_manager(
@@ -4554,6 +4564,13 @@ def _run_xss_browser_configuration(
         return observer(bounded)
 
     return browser_policy, bounded_observer
+
+
+def _planner_response_format(config: ModelConfig) -> Mapping[str, Any] | None:
+    """JSON output hint for planner decisions, only where the endpoint is known to accept it."""
+    if config.base_url.rstrip("/") == "https://api.openai.com/v1":
+        return {"type": "json_object"}
+    return None
 
 
 class _CancellableModelClient:

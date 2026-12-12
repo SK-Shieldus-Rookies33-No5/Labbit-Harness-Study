@@ -47,6 +47,8 @@ OPTIONAL_VALUES: dict[str, Any] = {
 OAUTH_VALUES = {"auth_mode": "openai_oauth", "access_programs": {"cyber": "daybreak_blue"}}
 # Planner transcript replay (Iter42): an OpenAI Responses-only opt-in kept in the file alone.
 REPLAY_VALUES = {"cross_round_delta": True, "cross_round_delta_rounds": 2}
+# Model failover chain (ENH-11): file-only as well; the fallback names its own key variable.
+FAILOVER_VALUES = {"fallback_provider_files": ["fallback.json"], "failover_cooldown_s": 30}
 CATALOG = Path(__file__).resolve().parents[1] / "providers"
 
 
@@ -62,9 +64,28 @@ def _edit(providers: Path, payload: dict[str, Any], provider_id: str = "sample")
 
 
 def test_every_optional_provider_field_has_a_fixture_value() -> None:
-    assert set(OPTIONAL_VALUES) | set(OAUTH_VALUES) | set(REPLAY_VALUES) == set(
-        config._PROVIDER_OPTIONAL
-    )
+    assert set(OPTIONAL_VALUES) | set(OAUTH_VALUES) | set(REPLAY_VALUES) | set(
+        FAILOVER_VALUES
+    ) == set(config._PROVIDER_OPTIONAL)
+
+
+def test_unrelated_provider_edit_preserves_the_stored_failover_chain(tmp_path: Path) -> None:
+    _write(tmp_path, {**REQUIRED, "api_key_env": "FALLBACK_MODEL_KEY"}, "fallback")
+    path = _write(tmp_path, {**REQUIRED, **FAILOVER_VALUES})
+
+    # Saved although FALLBACK_MODEL_KEY is unset here: validation needs no real key.
+    _edit(tmp_path, {**REQUIRED, "model": "edited"})
+    assert json.loads(path.read_text()) == {**REQUIRED, **FAILOVER_VALUES, "model": "edited"}
+    loaded = load_model_config(path, {**ENV, "FALLBACK_MODEL_KEY": "fallback-key"})
+    assert [f.api_key for f in loaded.fallbacks] == ["fallback-key"]
+    assert loaded.failover_cooldown_s == 30.0
+
+    saved = path.read_bytes()
+    for key, value in FAILOVER_VALUES.items():
+        with pytest.raises(ui_jobs.UiJobApiError) as rejected:
+            _edit(tmp_path, {**REQUIRED, key: value})
+        assert rejected.value.code == "invalid_provider_config"
+        assert path.read_bytes() == saved
 
 
 def test_unrelated_provider_edit_preserves_the_stored_replay_opt_in(tmp_path: Path) -> None:
