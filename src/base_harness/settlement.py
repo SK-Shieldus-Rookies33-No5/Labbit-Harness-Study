@@ -1485,27 +1485,99 @@ def _file_download_proofs(run, workers, snapshots):
                 or record.get("response") is None
                 or (record.get("execution") or {}).get("error")
                 or (record.get("execution") or {}).get("timeout")
+                or (flow and not _flow_capture_valid(
+                    record, call_id, artifact.worker_run_id, proof.verifier_call_id,
+                    position, len(ids),
+                ))
                 for position, (call_id, record) in enumerate(zip(ids, records, strict=True))
             ):
+                continue
+            if flow and not any(_flow_probe_disclosure(record) for record in records[2:-1]):
                 continue
             urls = [record["request"]["url"] for record in records]
             if urls[0] != urls[-1] or all(url == urls[0] for url in urls[1:-1]):
                 continue
-            if not all(
-                any(
-                    snap.run_id == run
+            # ENH-05: a flow chain is also checked on the immutable snapshot copies the
+            # vulnerability record keeps: each must be the same capture (worker, transaction,
+            # GET of the same URL, the flow call as producer of every later capture) with a
+            # valid captured body, and one probe snapshot must carry the disclosed body.
+            matching = [
+                [
+                    snap for snap in snapshots
+                    if snap.run_id == run
                     and snap.worker_run_id == artifact.worker_run_id
                     and snap.intent_id == artifact.intent_id
                     and snap.call_id == call_id
                     and snap.finding_check == finding.check
                     and snap.finding_target == finding.target
-                    for snap in snapshots
-                )
-                for call_id in ids
+                    and (
+                        not flow
+                        or (
+                            snap.transaction_id == call_id
+                            and _flow_capture_valid(
+                                snap.masked_transaction, call_id, artifact.worker_run_id,
+                                proof.verifier_call_id, position, len(ids),
+                            )
+                            and snap.masked_transaction["request"].get("url") == urls[position]
+                        )
+                    )
+                ]
+                for position, call_id in enumerate(ids)
+            ]
+            if not all(matching):
+                continue
+            if flow and not any(
+                _flow_probe_disclosure(snap.masked_transaction)
+                for found in matching[2:-1] for snap in found
             ):
                 continue
             rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
     return rows
+
+
+def _flow_body_text(record):
+    """The captured, untruncated response body text of a flow chain capture, else None."""
+    response = record.get("response") if isinstance(record, Mapping) else None
+    body = response.get("body") if isinstance(response, Mapping) else None
+    if (
+        not isinstance(body, Mapping)
+        or body.get("state") != "captured"
+        or body.get("truncated") is not False
+        or not isinstance(body.get("text"), str)
+    ):
+        return None
+    return body["text"]
+
+
+def _flow_capture_valid(record, call_id, worker, verifier_call_id, position, count):
+    """One capture of a file_download_verify_flow chain as file_download_verify grades it: a
+    direct live capture of this worker (`owned_http_anchor`), a GET, every capture after the
+    observed one produced by the flow call itself, and a captured untruncated body that is
+    non-empty for the observed, normal and restoration downloads (positions 0, 1 and last)."""
+    from base_harness.verdict_tiers import owned_http_anchor
+
+    if not owned_http_anchor(record, call_id=call_id, worker_run_id=worker):
+        return False
+    request = record.get("request")
+    if not isinstance(request, Mapping) or request.get("method") != "GET":
+        return False
+    if position > 0 and record.get("producer_call_id") != verifier_call_id:
+        return False
+    text = _flow_body_text(record)
+    if text is None:
+        return False
+    return bool(text) or position not in {0, 1, count - 1}
+
+
+def _flow_probe_disclosure(record):
+    """Whether one probe capture of a flow chain (between the normal re-request and the
+    restoration) is a 200 with a non-empty captured body, as a FAIL's disclosure must be."""
+    return (
+        isinstance(record, Mapping)
+        and isinstance(record.get("response"), Mapping)
+        and record["response"].get("status") == 200
+        and bool(_flow_body_text(record))
+    )
 
 
 def _flow_capture_mismatch(call_id, record, by_id, verifier_call_id):

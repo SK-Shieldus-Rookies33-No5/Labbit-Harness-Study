@@ -660,3 +660,48 @@ def test_executor_accepts_the_no_argument_verify_call():
         ToolCall("v1", "blind_sqli_verify", {}), ToolContext("run", "v1", ids)
     )
     assert result.status is ToolStatus.OK and result.findings[0].verdict == Verdict.FAIL
+
+
+@pytest.mark.parametrize(
+    ("arguments", "diagnostic"),
+    [
+        ({"transaction_ids": "CANARY-ID-VALUE"}, "transaction_ids: type"),
+        ({"transaction_ids": ["CANARY-ID-VALUE", "CANARY-ID-VALUE"]},
+         "transaction_ids: uniqueItems"),
+        ({"transaction_ids": [""]}, "transaction_ids.0: minLength"),
+        ({"transaction_ids": [{"CANARY-KEY": "CANARY-VALUE"}]}, "transaction_ids.0: type"),
+        ({"CANARY-KEY": "CANARY-VALUE"}, "unexpected property"),
+    ],
+)
+def test_invalid_verify_arguments_never_echo_submitted_values_through_the_executor(
+    arguments, diagnostic,
+):
+    """The real executor's schema errors for blind_sqli_verify name the schema rule only: no
+    submitted value or undeclared key (a canary) reaches the model or the audit log."""
+    from base_harness.config import PolicyConfig, ToolLimits
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor, ToolRegistry
+    from base_harness.types import ToolCall, ToolStatus
+
+    case = case_for()
+    rows = records_for(case)
+    store = TransactionStore()
+    for row in rows:
+        store.add("run", copy.deepcopy(row))
+    registry = ToolRegistry()
+    registry.register_all(blind_sqli_tools(store))
+    executor = DefaultToolExecutor(registry, DefaultPolicyGuard(PolicyConfig()), ToolLimits())
+    assert not registry.get("blind_sqli_plan").handler(case, ToolContext("run", "plan")).is_error
+    ids = frozenset(row["transaction_id"] for row in rows)
+
+    rejected = executor.execute(
+        ToolCall("v0", "blind_sqli_verify", arguments), ToolContext("run", "v0", ids),
+    )
+    assert rejected.status is ToolStatus.INVALID_ARGS and not rejected.findings
+    assert "CANARY" not in rejected.content
+    assert diagnostic in rejected.content
+    # Paired: the valid call through the same executor still verifies.
+    accepted = executor.execute(
+        ToolCall("v1", "blind_sqli_verify", {}), ToolContext("run", "v1", ids),
+    )
+    assert accepted.status is ToolStatus.OK and accepted.findings

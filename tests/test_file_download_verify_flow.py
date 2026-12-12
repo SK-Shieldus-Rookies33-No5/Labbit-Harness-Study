@@ -28,8 +28,10 @@ from base_harness.loop import AgentLoop
 from base_harness.settlement import _file_download_proofs
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.common.auth_handoff import HostGet
+from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.builtin.file_download.flow import (
     ALREADY_RECORDED,
+    CREDENTIAL_NOT_REPLAYABLE,
     DIFFERENT_PLAN,
     FILE_DOWNLOAD_VERIFY_FLOW_TOOL,
     file_download_verify_flow_tool,
@@ -497,33 +499,52 @@ def _flow_artifact(*, activities=None, evidence_ids=("base",), records=None):
         tool_activities=tuple(ToolActivitySummary(c, n, ToolStatus.OK) for c, n in activities),
         findings=(finding,), evidence_ids=tuple(evidence_ids), progressed=True,
     )
-    urls = {"base": URL, "flow.fd1": URL, "flow.fd2": PROBE_URL, "flow.fd3": URL}
-    transactions = records or {
-        cid: {
-            "run_id": WORKER, "transaction_id": cid,
-            "request": {"method": "GET", "url": urls[cid]},
-            "response": {"status": 200}, "execution": {},
-            **({"producer_call_id": "flow"} if cid != "base" else {}),
-        }
-        for cid in FLOW_IDS
-    }
+    transactions = records or _flow_records()
     return WorkerExecutionArtifact(
         "intent-1", WORKER, result, "", "", summary=summary, masked_transactions=transactions,
     )
 
 
-def _flow_snapshots():
+def _flow_records() -> dict[str, dict[str, Any]]:
+    """Masked flow chain captures as send_recorded stores them: the observed download, the
+    normal re-request, the disclosing probe and the restoration."""
+    urls = {"base": URL, "flow.fd1": URL, "flow.fd2": PROBE_URL, "flow.fd3": URL}
+    return {
+        cid: {
+            "run_id": WORKER, "transaction_id": cid,
+            "request": {"method": "GET", "url": urls[cid]},
+            "response": {
+                "status": 200,
+                "body": {
+                    "state": "captured", "truncated": False,
+                    "text": PASSWD if cid == "flow.fd2" else "%PDF-1.4 report",
+                },
+            },
+            "execution": {"error": None, "timeout": False},
+            **({"producer_call_id": "flow"} if cid != "base" else {}),
+        }
+        for cid in FLOW_IDS
+    }
+
+
+def _flow_snapshots(**changed: dict[str, Any]):
+    """One snapshot per chain capture, each holding its masked copy (as run_state builds
+    them); `changed` replaces fields of the copy kept for one capture."""
     finding = _flow_finding()
+    records = _flow_records()
     return tuple(
         EvidenceSnapshot(
             f"snap-{cid}", RUN, "intent-1", WORKER, cid, cid, finding.check, finding.target,
+            masked_transaction={**records[cid], **changed.get(cid, {})},
         )
         for cid in FLOW_IDS
     )
 
 
-def _rows(artifact) -> set:
-    return _file_download_proofs(RUN, {artifact.intent_id: artifact}, _flow_snapshots())
+def _rows(artifact, snapshots=None) -> set:
+    return _file_download_proofs(
+        RUN, {artifact.intent_id: artifact}, snapshots or _flow_snapshots(),
+    )
 
 
 def test_settlement_accepts_a_flow_chain_of_host_produced_captures():
@@ -574,3 +595,250 @@ def test_settlement_flow_rows_need_snapshots_of_this_finding():
     snaps = tuple(replace(snap, worker_run_id="other") for snap in _flow_snapshots())
     artifact = _flow_artifact()
     assert _file_download_proofs(RUN, {artifact.intent_id: artifact}, snaps) == set()
+
+
+# ------------------------------------------------------------ independent review P1 fixes
+
+
+@pytest.mark.parametrize("header", ["Authorization", "Cookie"])
+def test_observed_credential_header_is_sent_on_every_planned_get_and_never_shown(
+    make_kit, header,
+):
+    """P1: an observed GET sent with the worker's own credential header (no auth context) is
+    an authenticated baseline; every planned GET carries the same header, through the
+    worker's own http_request headers argument, and the value never reaches the output."""
+    kit = make_kit()
+    _serve(kit)
+    value = f"Bearer {TOKEN}" if header == "Authorization" else f"sid={TOKEN}"
+    _observe(kit, headers={header: value})
+
+    result = _flow(kit)
+
+    assert result.status is ToolStatus.OK, result.content
+    (finding,) = result.findings
+    assert finding.verdict is Verdict.FAIL
+    assert len(kit.target.requests) == 7
+    assert all(r.headers.get(header) == value for r in kit.target.requests)
+    assert TOKEN not in result.content
+    for index in range(1, 7):
+        stored = kit.traffic.get(WORKER, flow_transaction_id("flow", index))
+        assert {"name": header.lower(), "value": value} in stored["request"]["headers"]
+        assert "auth_context_id" not in stored["request"]
+
+
+def test_an_unauthenticated_observed_get_sends_no_credential_header(make_kit):
+    """Paired: without a credential on the observed GET none is added to the planned GETs."""
+    kit = make_kit()
+    _serve(kit)
+    _observe(kit)
+    assert _flow(kit).status is ToolStatus.OK
+    assert not any(
+        r.headers.get("authorization") or r.headers.get("cookie") for r in kit.target.requests
+    )
+
+
+def test_a_credential_header_the_workers_http_request_refuses_sends_nothing(make_kit):
+    """Parity: the replayed header passes the worker's own http_request schema; a narrowed
+    spec that takes no headers refuses every planned GET before anything is sent."""
+    kit = make_kit()
+    _serve(kit)
+    _observe(kit, headers={"Authorization": f"Bearer {TOKEN}"})
+    http = kit.registry.get("http_request")
+    narrowed = replace(http, parameters={
+        **http.parameters,
+        "properties": {
+            k: v for k, v in http.parameters["properties"].items() if k != "headers"
+        },
+    })
+    executor = kit.worker(FILE_DOWNLOAD_VERIFY_FLOW_TOOL, extra=(narrowed,))
+    result = executor.execute(
+        ToolCall("flow", FILE_DOWNLOAD_VERIFY_FLOW_TOOL, SELECTOR),
+        ToolContext(WORKER, "flow", evidence_ids=frozenset({"base"})),
+    )
+    assert result.status is ToolStatus.BLOCKED and result.findings == ()
+    assert len(kit.target.requests) == 1
+    assert TOKEN not in result.content
+
+
+def test_a_repeated_observed_credential_header_refuses_before_anything_is_sent():
+    store = TransactionStore()
+    record = _download_record("base", URL)
+    record["request"]["headers"] = [
+        {"name": "Authorization", "value": "Bearer a"},
+        {"name": "authorization", "value": "Bearer b"},
+    ]
+    store.add(WORKER, record)
+    sender = _Sender(store, 99, blocked=False)
+    spec = file_download_verify_flow_tool(store, sender, plans=DownloadPlans(), profile=PROFILE)
+    output = spec.handler(SELECTOR, ToolContext(WORKER, "flow", frozenset({"base"})))
+    assert output.is_error and output.findings == ()
+    assert output.content == CREDENTIAL_NOT_REPLAYABLE
+    assert sender.sent == 0 and "Bearer" not in output.content
+
+
+def test_network_budget_refusal_mid_sequence_stops_spending_and_records_nothing(make_kit):
+    """P1: the network budget refuses GET 4 inside the send (a record without a response).
+    The flow stops there: no later GET is sent or spends the approval, and no finding (not
+    even REVIEW) is recorded."""
+    kit = make_kit(require_permissions=True, budget=NetworkRequestBudget(4))
+    kit.guard.grant_http_permission(Approval("APR-dl", "http_request", "GET", ORIGIN + PATH, 7))
+    _serve(kit)
+    _observe(kit)  # budget 1 of 4, approval 1 of 7
+
+    result = _flow(kit)
+
+    assert result.status is ToolStatus.ERROR and result.findings == ()
+    document = json.loads(result.content)
+    assert document["error"] == "incomplete_download_plan"
+    assert document["stopped_at_planned_request"] == 4
+    assert document["sent_transaction_ids"] == [
+        flow_transaction_id("flow", index) for index in (1, 2, 3)
+    ]
+    assert document["failed_transaction_id"] == flow_transaction_id("flow", 4)
+    assert "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED" in document["refusal"]
+    assert len(kit.target.requests) == 4  # the observed GET and three planned GETs
+    # One approval call per GET attempted (observed + 4), the remaining two untouched.
+    assert (result.approval_ref, result.approval_remaining) == ("APR-dl", 2)
+    for index in (5, 6):
+        assert kit.traffic.get(WORKER, flow_transaction_id("flow", index)) is None
+    # Nothing was recorded: a later chain verifier call still may not grade the run either.
+    again = _flow(kit, "flow-2")
+    assert again.findings == () and len(kit.target.requests) == 4
+
+
+class _FailingSender(_Sender):
+    """GET number `refuse_at` is stored without a response, as send_recorded stores a
+    budget, gate, auth context or transport refusal."""
+
+    def __init__(self, store, fail_at, error):
+        super().__init__(store, 0, blocked=False)  # the base never refuses
+        self.fail_at, self.error, self.calls = fail_at, error, 0
+
+    def get(self, url, context, *, transaction_id, auth_context_id=None):
+        self.calls += 1
+        if self.calls != self.fail_at:
+            return super().get(url, context, transaction_id=transaction_id)
+        record = _download_record(transaction_id, url)
+        record["response"] = None
+        record["execution"] = {"error": self.error, "timeout": self.error == "ReadTimeout"}
+        record["producer_call_id"] = context.call_id
+        self.store.add(context.run_id, record)
+        return HostGet(record=record, approval_ref="APR", approval_remaining=3)
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED", "BOLA_READ_EXACT_GRANT_REQUIRED",
+     "AuthContextError", "ConnectError", "ReadTimeout"],
+)
+@pytest.mark.parametrize("refuse_at", [1, 3, 6])
+def test_a_stored_refusal_at_any_position_stops_the_flow_with_no_finding(refuse_at, error):
+    store = TransactionStore()
+    store.add(WORKER, _download_record("base", URL))
+    plans = DownloadPlans()
+    sender = _FailingSender(store, refuse_at, error)
+    spec = file_download_verify_flow_tool(store, sender, plans=plans, profile=PROFILE)
+    output = spec.handler(SELECTOR, ToolContext(WORKER, "flow", frozenset({"base"})))
+    assert output.is_error and output.findings == ()
+    assert not output.policy_blocked
+    document = json.loads(output.content)
+    assert document["error"] == "incomplete_download_plan"
+    assert document["stopped_at_planned_request"] == refuse_at
+    assert error in document["refusal"]
+    assert sender.calls == refuse_at  # nothing after the refusal is attempted
+    assert not plans.recorded(WORKER)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "diagnostic"),
+    [
+        ({**SELECTOR, "CANARY-KEY": "CANARY-VALUE"}, "$: oneOf"),
+        ({**SELECTOR, "baseline_transaction_id": {"CANARY-KEY": "CANARY-VALUE"}}, "$: oneOf"),
+        ({**SELECTOR, "mutation_location": "CANARY-LOCATION"}, "$: oneOf"),
+        ({"CANARY-KEY": "CANARY-VALUE"}, "$: oneOf"),
+    ],
+)
+def test_invalid_flow_arguments_never_echo_submitted_values_through_the_executor(
+    make_kit, arguments, diagnostic,
+):
+    """P1: the real executor's schema errors for file_download_verify_flow name schema rules
+    only, never a submitted value or undeclared key, and send nothing."""
+    kit = make_kit()
+    _serve(kit)
+    _observe(kit)
+    rejected = _call(kit, FILE_DOWNLOAD_VERIFY_FLOW_TOOL, arguments, "flow", "base")
+    assert rejected.status is ToolStatus.INVALID_ARGS and rejected.findings == ()
+    assert "CANARY" not in rejected.content
+    assert diagnostic in rejected.content
+    assert len(kit.target.requests) == 1
+    # Paired: the valid call through the same executor runs.
+    assert _flow(kit, "flow-ok").status is ToolStatus.OK
+
+
+@pytest.mark.parametrize(
+    "snapshots",
+    [
+        pytest.param({"flow.fd2": {"producer_call_id": "someone-else"}}, id="foreign-producer"),
+        pytest.param({"flow.fd1": {"producer_call_id": "someone-else"}}, id="foreign-normal"),
+        pytest.param({"flow.fd2": {"producer_call_id": None}}, id="no-producer"),
+        pytest.param({"flow.fd2": {"run_id": "other-worker"}}, id="cross-worker"),
+        pytest.param({"flow.fd2": {"request": {"method": "GET", "url": URL}}}, id="other-url"),
+        pytest.param({"flow.fd2": {"response": {"status": 200, "body": {
+            "state": "captured", "text": "", "truncated": False}}}}, id="empty-probe-body"),
+        pytest.param({"flow.fd2": {"response": {"status": 200}}}, id="no-probe-body"),
+        pytest.param({"flow.fd1": {"response": {"status": 200, "body": {
+            "state": "captured", "text": "", "truncated": False}}}}, id="empty-normal-body"),
+        pytest.param({"flow.fd3": {"response": {"status": 200, "body": {
+            "state": "captured", "text": "%PDF", "truncated": True}}}}, id="truncated"),
+        pytest.param({"base": {"response": {"status": 200, "body": {
+            "state": "not_applicable", "text": "", "truncated": False}}}}, id="no-baseline-body"),
+        pytest.param({"flow.fd2": {"response": None}}, id="no-response"),
+    ],
+)
+def test_settlement_rejects_a_flow_snapshot_that_is_not_the_flows_own_capture(snapshots):
+    """P1: settlement checks the immutable snapshot copies too, so a probe snapshot with a
+    foreign producer or an empty body is no proof even when the artifact record is fine."""
+    assert _rows(_flow_artifact(), _flow_snapshots(**snapshots)) == set()
+
+
+@pytest.mark.parametrize(
+    "cid",
+    ["flow.fd2", "flow.fd1", "base"],
+)
+def test_settlement_rejects_a_flow_record_with_an_empty_body(cid):
+    """P1: the artifact records need the captured body file_download_verify grades: a
+    non-empty download for the observed, normal and restoration GETs, and a disclosing probe."""
+    response = {"status": 200, "body": {"state": "captured", "text": "", "truncated": False}}
+    artifact = _with_record(cid, response=response)
+    snaps = _flow_snapshots(**{cid: {"response": response}})
+    assert _rows(artifact, snaps) == set()
+    assert _rows(artifact) == set()
+
+
+def test_settlement_accepts_an_empty_body_only_on_a_non_disclosing_extra_probe():
+    """Paired: an empty-body probe beside the disclosing one is a valid chain capture."""
+    ids = ("base", "flow.fd1", "flow.fd2", "flow.fd3", "flow.fd4")
+    records = _flow_records()
+    records["flow.fd4"] = records.pop("flow.fd3") | {"transaction_id": "flow.fd4"}
+    records["flow.fd3"] = {
+        **records["flow.fd2"], "transaction_id": "flow.fd3",
+        "request": {"method": "GET", "url": PROBE_URL + "x"},
+        "response": {"status": 404, "body": {
+            "state": "captured", "text": "", "truncated": False}},
+    }
+    finding = replace(_flow_finding(), evidence=tuple(EvidenceRef(cid) for cid in ids))
+    base = _flow_artifact(records=records)
+    result = replace(
+        base.result, findings=(finding,),
+        verified_file_download_executions=(VerifiedFileDownloadExecution("flow", 0, ids),),
+    )
+    artifact = replace(base, result=result)
+    snaps = tuple(
+        EvidenceSnapshot(
+            f"snap-{cid}", RUN, "intent-1", WORKER, cid, cid, finding.check, finding.target,
+            masked_transaction=records[cid],
+        )
+        for cid in ids
+    )
+    assert _file_download_proofs(RUN, {artifact.intent_id: artifact}, snaps) == {
+        (WORKER, "flow", 0)}

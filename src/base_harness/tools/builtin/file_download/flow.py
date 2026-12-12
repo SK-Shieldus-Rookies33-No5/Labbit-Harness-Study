@@ -14,8 +14,11 @@ A facade over the existing three-step chain, not a second verifier. One call:
    passes the worker's `http_request` schema and narrowing, the exact-GET scope check, the BOLA
    read gate and the policy guard, and spends one call of the worker's own `http_request`
    grant. The observed request's `auth_context_id` is reused as the worker would pass it, so
-   auth injection, leases and the identity attempt budget stay in `send_recorded`. No retry,
-   no redirect, no other URL, method or header the plan does not name;
+   auth injection, leases and the identity attempt budget stay in `send_recorded`; an observed
+   GET sent without one but with the worker's own Authorization / Cookie header gets that
+   header again on every planned GET, as the worker's `http_request` `headers` argument (never
+   shown in the output; an ambiguous or masked one refuses with nothing sent). No retry, no
+   redirect, no other URL, method or header the plan does not name;
 4. collects the endpoint records with the chain verifier's own reader (`endpoint_records`) and
    grades them with the same `evaluate_observed`; the only difference is which records count
    as evidence: a worker-cited capture, or a capture this very call produced
@@ -23,8 +26,11 @@ A facade over the existing three-step chain, not a second verifier. One call:
 5. records the run's one finding through the shared `DownloadPlans` and marks coverage as
    `file_download_verify` does.
 
-The model supplies no verdict, URL or transaction ID of a probe. A refusal mid-sequence returns
-`incomplete_download_plan` and records no finding (a partial sequence is never graded). The
+The model supplies no verdict, URL or transaction ID of a probe. A refusal mid-sequence (by a
+gate before the send, or inside it: the network budget, the auth context, a transport failure
+that leaves the stored capture without a response) returns `incomplete_download_plan` at once:
+no later GET is sent or spends the approval, and no finding is recorded (a partial sequence is
+never graded). The
 captures it sent are stored under `<call_id>.fd<n>` with `producer_call_id` = this call, which
 is what the loop's attestation (`AgentLoop._verified_file_download_flow_execution`) and
 settlement (`settlement._file_download_proofs`) check before a PASS/FAIL counts.
@@ -37,6 +43,7 @@ from dataclasses import asdict
 from typing import Any
 
 from base_harness.prompts import load_prompt
+from base_harness.redaction import MASK
 from base_harness.tools.builtin.common.auth_handoff import HostGet, HostGetSender
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ToolContext, ToolOutput, ToolSpec
@@ -57,6 +64,15 @@ ALREADY_RECORDED = RECORDED + "; nothing was sent"
 DIFFERENT_PLAN = "This run already has a different download plan; nothing was sent"
 SEND_FAILED = "the host GET could not be sent"
 INVALID_EVIDENCE = "Invalid stored HTTP evidence"
+CREDENTIAL_NOT_REPLAYABLE = (
+    "The observed GET carries a credential header the host cannot replay exactly; nothing was "
+    "sent. Record the observed download once with auth_context_id (or one Authorization / "
+    "Cookie header) and call file_download_verify_flow again"
+)
+# Credential headers a worker may send on its own http_request GET without an auth context.
+# The flow replays exactly these from the observed request, so every planned GET carries the
+# same credential as the observed one (an auth context is reused by ID instead).
+REPLAYED_CREDENTIAL_HEADERS = frozenset({"authorization", "cookie"})
 _RETRY = (
     "No finding was recorded. Start a fresh proof worker whose http_request approval covers "
     "planned_send_count GET calls on this endpoint and call file_download_verify_flow once."
@@ -79,6 +95,47 @@ def _profile_description(profile: TraversalProfile) -> str:
         "them. When a directory-shaped query selector has exactly one filename-shaped "
         "sibling, the probes also set that sibling to the target file name."
     )
+
+
+def observed_credential_headers(record: dict[str, Any]) -> dict[str, str] | None:
+    """The credential headers of the observed GET to send again on every planned GET, or None
+    when they cannot be replayed exactly (a repeated or malformed one, a masked value).
+
+    With an auth context the context injects its own credential on each GET, so nothing is
+    copied. The values stay in the host: they are passed as the worker's own http_request
+    `headers` argument and never written to the tool output."""
+    request = record["request"]
+    if request.get("auth_context_id") is not None:
+        return {}
+    found: dict[str, str] = {}
+    for item in request.get("headers") or ():
+        if not isinstance(item, dict):
+            return None
+        name, value = item.get("name"), item.get("value")
+        if not isinstance(name, str) or not isinstance(value, str):
+            return None
+        if name.lower() not in REPLAYED_CREDENTIAL_HEADERS:
+            continue
+        if any(seen.lower() == name.lower() for seen in found) or MASK in value:
+            return None
+        found[name] = value
+    return found
+
+
+def _send_failure(record: dict[str, Any]) -> str:
+    """Why a stored host GET is no usable capture ("" when it is one): the network budget,
+    a gate inside the send, an auth context refusal or a transport failure left it without a
+    response. Execution errors are fixed texts or class names, never request text."""
+    execution = record.get("execution")
+    execution = execution if isinstance(execution, dict) else {}
+    error = execution.get("error")
+    if error:
+        return str(error)
+    if execution.get("timeout"):
+        return "timeout"
+    if not isinstance(record.get("response"), dict):
+        return "no response"
+    return ""
 
 
 def _error(document: dict[str, Any], **fields: Any) -> ToolOutput:
@@ -134,11 +191,21 @@ def file_download_verify_flow_tool(
                     "file_download_verify_flow."
                 ),
             })
+        try:
+            credentials = observed_credential_headers(
+                store.get(run_id, selected.baseline_transaction_id) or {},
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return ToolOutput(INVALID_EVIDENCE, is_error=True)
+        if credentials is None:
+            return ToolOutput(CREDENTIAL_NOT_REPLAYABLE, is_error=True)
+        # Passed only when present, so a GET without one is exactly the call made before.
+        auth: dict[str, Any] = {"auth_context_id": selected.auth_context_id}
+        if credentials:
+            auth["headers"] = credentials
         # Every gate that spends nothing, for every planned GET, before the first one spends.
         for request in planned:
-            blocked = sender.precheck(
-                request["url"], context, auth_context_id=selected.auth_context_id,
-            )
+            blocked = sender.precheck(request["url"], context, **auth)
             if blocked is not None:
                 return ToolOutput(
                     f"{blocked.refusal}; nothing was sent",
@@ -154,8 +221,7 @@ def file_download_verify_flow_tool(
             transaction_id = flow_transaction_id(context.call_id, index)
             try:
                 got = sender.get(
-                    request["url"], context, transaction_id=transaction_id,
-                    auth_context_id=selected.auth_context_id,
+                    request["url"], context, transaction_id=transaction_id, **auth,
                 )
             except Exception as exc:  # never echo the exception text (it may quote a URL)
                 got = HostGet(refusal=f"{SEND_FAILED} ({type(exc).__name__})")
@@ -164,14 +230,20 @@ def file_download_verify_flow_tool(
                     "approval_ref": got.approval_ref,
                     "approval_remaining": got.approval_remaining,
                 }
-            if got.record is None:
+            # A refusal inside the send (the network budget, a gate, the auth context) or a
+            # transport failure stores a record without a usable response: the sequence is
+            # incomplete either way, so nothing more is sent or spent and nothing is graded.
+            failure = _send_failure(got.record) if got.record is not None else ""
+            if got.record is None or failure:
                 return _error(
                     {
                         "error": "incomplete_download_plan",
                         "stopped_at_planned_request": index,
                         "planned_send_count": len(planned),
                         "sent_transaction_ids": sent_ids,
-                        "refusal": got.refusal,
+                        **({"failed_transaction_id": transaction_id} if failure else {}),
+                        "refusal": got.refusal if got.record is None
+                        else f"{SEND_FAILED} ({failure})",
                         "next_action": _RETRY,
                     },
                     # A BLOCKED result means nothing ran; after a sent GET it is an error.
@@ -226,8 +298,11 @@ def file_download_verify_flow_tool(
 
 
 __all__ = [
+    "CREDENTIAL_NOT_REPLAYABLE",
     "FILE_DOWNLOAD_VERIFY_FLOW_TOOL",
+    "REPLAYED_CREDENTIAL_HEADERS",
     "TRANSACTION_SUFFIX",
     "file_download_verify_flow_tool",
     "flow_transaction_id",
+    "observed_credential_headers",
 ]
