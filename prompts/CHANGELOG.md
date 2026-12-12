@@ -13,16 +13,7 @@
 
 | 위치 | 변경 | 이유 |
 |---|---|---|
-| `run_api_inventory` 스키마(코드) | 선택 인자 `after`(패턴 `^g[0-9a-f]{12}:[0-9]{1,6}# 프롬프트 변경 기록
-
-작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-12 10:23 KST (UTC+09:00)
-
-모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
-`experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
-근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
-
-, 설명 "page.next of the previous page, to continue that snapshot") 추가. 결과 `note`에 "page.next를 after로 넘기면 같은 스냅샷의 다음 페이지" 문장 추가 | 마지막 행 뒤를 이어 읽을 방법이 없었다 |
+| `run_api_inventory` 스키마(코드) | 선택 인자 `after`(패턴 `^g[0-9a-f]{12}:[0-9]{1,6}$`, 설명 "page.next of the previous page, to continue that snapshot") 추가. 결과 `note`에 "page.next를 after로 넘기면 같은 스냅샷의 다음 페이지" 문장 추가 | 마지막 행 뒤를 이어 읽을 방법이 없었다 |
 | `api_inventory` 설명(`prompts/tools/api_inventory/description.md`) | 끝에 "결과는 한도가 있고 `endpoints_omitted`·`next_fetches_omitted`는 보이지 않은 행 수이며, `run_api_inventory`의 `path_prefix` 목록은 이 목록의 나머지가 아니라 다른·더 큰 집합이다. `limitation_codes`는 위 설명의 제한을 가리킨다" 한 문장 추가 | 공개 결과가 여섯 문장 대신 코드를 싣는다. RFC는 여섯 문장을 범례로 옮기라 했지만 그대로 옮기면 K2의 400자 상한을 넘어 코드와 짧은 범례만 두었다(검증 기록 참조) |
 
 ## 2026-12-12 (Iter44, BUG-21) `pentest_oracle` 기준선 지정과 오류 복구 문장
