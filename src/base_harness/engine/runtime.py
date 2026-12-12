@@ -4411,15 +4411,6 @@ def _with_tool_error_count(summary: IntentExecutionSummary) -> IntentExecutionSu
     return replace(summary, tool_error_count=count)
 
 
-def _only_tool_errors(summary: IntentExecutionSummary) -> bool:
-    """Tool activity happened, at least one tool errored, and nothing useful came out."""
-    return (
-        summary.tool_error_count > 0
-        and not summary.findings
-        and not any(act.status is ToolStatus.OK for act in summary.tool_activities)
-    )
-
-
 def _planner_profile_ids(planner: Any) -> frozenset[str] | None:
     """Profile IDs of the run's capability snapshot; None when the planner exposes none."""
     profiles = getattr(getattr(planner, "snapshot", None), "profiles", None)

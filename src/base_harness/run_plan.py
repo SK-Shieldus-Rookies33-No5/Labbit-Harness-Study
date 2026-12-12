@@ -61,11 +61,6 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-try:  # POSIX only; on other platforms a run simply publishes no liveness lock.
-    import fcntl
-except ImportError:  # pragma: no cover - exercised only off POSIX
-    fcntl = None  # type: ignore[assignment]
-
 from base_harness import worker_profiles
 from base_harness.app import Harness
 from base_harness.auth_contract import canonical_http_origin
@@ -2452,59 +2447,6 @@ def cli_xss_browser_observer(
     from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
 
     return playwright_browser_observer
-
-
-# Liveness marker for the jobs UI (`run-jobs-server --cli-runs-dir`). While a run-plan process
-# is alive it holds an exclusive flock on `<run_dir>/.run.lock`; the kernel drops the lock when
-# the process exits for any reason (SIGKILL included), so a reader that can take the lock knows
-# the writer is gone without PID files or PID-reuse races. The file itself is left in place.
-RUN_LOCK_NAME = ".run.lock"
-
-
-def _acquire_run_lock(run_dir: Path) -> int | None:
-    """Hold the run's liveness lock; None when this platform or filesystem cannot provide one.
-
-    The lock is taken on a private temporary name and only then hard-linked to `.run.lock`, so
-    the published name never exists unlocked while the writer lives, and it is never unlinked
-    or replaced: unlinking or swapping an flock file breaks inode identity for anyone holding
-    or probing it. A lock that cannot be taken never fails the run; no `.run.lock` appears
-    and the UI falls back to its legacy freshness check. An existing `.run.lock` (or anything
-    else at that name) is left untouched.
-    """
-    if fcntl is None:
-        return None
-    path = run_dir / RUN_LOCK_NAME
-    temp = run_dir / f"{RUN_LOCK_NAME}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
-    flags = (
-        os.O_RDWR | os.O_CREAT | os.O_EXCL
-        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(temp, flags, 0o600)
-    except OSError:
-        return None
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.link(temp, path)  # EEXIST: never clobber another lock file's identity
-        except OSError:
-            os.close(fd)
-            return None
-        return fd
-    finally:
-        # Only the private name goes; the published name keeps the same (locked) inode.
-        with suppress(OSError):
-            temp.unlink()
-
-
-def _release_run_lock(fd: int | None) -> None:
-    if fd is None:
-        return
-    # Unlock and close only: the 0-byte `.run.lock` stays, so its inode identity never changes.
-    with suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    with suppress(OSError):
-        os.close(fd)
 
 
 def run_experiment(

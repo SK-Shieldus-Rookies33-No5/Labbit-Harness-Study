@@ -1,7 +1,7 @@
 """Read-only writer liveness for CLI runs and UI runs after service restart.
 
 Contract owner: `UiJobService._read_run_snapshot` (`src/base_harness/ui_jobs.py`), with the
-liveness lock written by `run_experiment` (`src/base_harness/run_plan.py`). A CLI `run-plan`
+liveness lock held by `RunManager` via `run_lock.acquire_new`. A CLI `run-plan`
 killed before it wrote `archive.ended_at` leaves an archive that reads as running forever. What
 a user would observe if this broke:
 
@@ -91,9 +91,9 @@ def _archive_state(run_dir: Path) -> dict[str, tuple[int, int, bytes]]:
 _HOLDER = """
 import sys
 from pathlib import Path
-from base_harness import run_plan
-fd = run_plan._acquire_run_lock(Path(sys.argv[1]))
-print("locked" if fd is not None else "unlocked", flush=True)
+from base_harness import run_lock
+held = run_lock.acquire_new(Path(sys.argv[1]))
+print("locked" if held is not None else "unlocked", flush=True)
 sys.stdin.read()
 """
 
@@ -180,12 +180,12 @@ def test_live_writer_keeps_running_and_sigkill_turns_it_interrupted(open_run) ->
 
 def test_lock_held_in_process_then_released(open_run) -> None:
     run_dir, service = open_run["run_dir"], open_run["service"]
-    fd = run_plan._acquire_run_lock(run_dir)
-    assert fd is not None
+    held = run_lock.acquire_new(run_dir)
+    assert held is not None
     try:
         assert _verdict(service) == {**_RUNNING, "liveness": "live"}
     finally:
-        run_plan._release_run_lock(fd)
+        held.release()
     # The lock file decides even for a freshly written archive: a released lock is a dead writer.
     assert _verdict(service) == {**_INTERRUPTED, "liveness": "terminated"}
 
@@ -265,16 +265,33 @@ def test_probe_error_keeps_prior_status(open_run, monkeypatch) -> None:
 def test_writer_never_unlinks_or_replaces_the_lock_file(tmp_path, monkeypatch) -> None:
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    fd = run_plan._acquire_run_lock(run_dir)
-    assert fd is not None
     lock = run_dir / _LOCK
-    inode = lock.stat().st_ino
-    # Only the published name is left: the private name the lock was taken on is gone.
-    assert sorted(p.name for p in run_dir.iterdir()) == [_LOCK]
-    run_plan._release_run_lock(fd)
+    before = run_lock.acquisitions
+    link = os.link
+    published_inode = None
+
+    def publish(temp, path):
+        nonlocal published_inode
+        published_inode = temp.stat().st_ino
+        with temp.open("rb") as reader, pytest.raises(BlockingIOError):
+            run_lock.fcntl.flock(reader, run_lock.fcntl.LOCK_SH | run_lock.fcntl.LOCK_NB)
+        link(temp, path)
+
+    monkeypatch.setattr(run_lock.os, "link", publish)
+    held = run_lock.acquire_new(run_dir)
+    assert held is not None
+    try:
+        assert run_lock.acquisitions == before + 1
+        assert lock.stat().st_mode & 0o777 == 0o600
+        inode = lock.stat().st_ino
+        assert inode == published_inode
+        assert sorted(p.name for p in run_dir.iterdir()) == [_LOCK]
+    finally:
+        held.release()
     assert lock.is_file() and lock.stat().st_ino == inode and lock.stat().st_size == 0
     # A second writer in the same folder neither swaps nor removes the existing lock file.
-    assert run_plan._acquire_run_lock(run_dir) is None
+    assert run_lock.acquire_new(run_dir) is None
+    assert run_lock.acquisitions == before + 1
     assert lock.stat().st_ino == inode
     assert sorted(p.name for p in run_dir.iterdir()) == [_LOCK]
 
@@ -286,8 +303,8 @@ def test_writer_without_working_flock_publishes_no_lock(tmp_path, monkeypatch) -
     def no_locks(fd, op):
         raise OSError(37, "No locks available")
 
-    monkeypatch.setattr(run_plan.fcntl, "flock", no_locks)
-    assert run_plan._acquire_run_lock(run_dir) is None
+    monkeypatch.setattr(run_lock.fcntl, "flock", no_locks)
+    assert run_lock.acquire_new(run_dir) is None
     # No unlocked .run.lock that would read as "process gone"; no temp file either.
     assert list(run_dir.iterdir()) == []
 
@@ -298,7 +315,7 @@ def test_writer_refuses_a_planted_lock_symlink(tmp_path) -> None:
     target = tmp_path / "victim"
     target.write_bytes(b"keep")
     (run_dir / _LOCK).symlink_to(target)
-    assert run_plan._acquire_run_lock(run_dir) is None
+    assert run_lock.acquire_new(run_dir) is None
     assert target.read_bytes() == b"keep" and (run_dir / _LOCK).is_symlink()
 
 
