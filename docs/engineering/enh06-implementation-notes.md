@@ -1,7 +1,7 @@
 # ENH-06 라운드 체크포인트·충돌 복구 구현 기록
 
 작성 일시: 2026-12-12 10:57 KST (UTC+09:00)
-수정 일시: 2026-12-12 11:24 KST (UTC+09:00)
+수정 일시: 2026-12-12 12:05 KST (UTC+09:00)
 
 [RFC 5판](enh06-sqlite-checkpoint-rfc.md)(설계 승인)을 `ctype-lab/enh06-sqlite-checkpoints`
 브랜치에 구현한 기록이다. Claude Opus 5.5의 독립 구현 검토(`60bccb7..17adcd1`)에서
@@ -92,7 +92,7 @@ uv run --locked ruff check $(git diff --name-only 047dd01 94621f1 -- '*.py')
 
 | 검증함 | 일부만 | 검증하지 않음 |
 |---|---|---|
-| AT-05(g'), 06, 11, 17, 24, 25, 27(d5), 30, 32 | AT-02, 03(라운드·일시정지 시간), 05, 07, 09(아카이브 접두부 불변), 13(`resumed` 공백), 16, 19(CLI 거부·점검만), 20, 21, 22, 27, 29 | AT-01, 04, 08, 10, 12, 14, 15, 18, 23, 26, 28, 31 |
+| AT-05(g'), 06, 08, 11, 17, 24, 25, 27(d5), 30, 32 | AT-02, 03(라운드·일시정지 시간), 05, 07, 09(아카이브 접두부 불변), 13(`resumed` 공백), 16, 19(CLI 거부·점검만), 20, 21, 22, 27, 29 | AT-01, 04, 10, 12, 14, 15, 18, 23, 26, 28, 31 |
 
 - AT-05(g')에서 저장소를 떠난 뒤 비밀로 등록된 문자열은 라운드·디스패치 모두 수정 전에는
   기록됐고 수정 후에는 거부됐다. AT-05(h)와 비공개·임시 파일 전체 검사는 남았다.
@@ -102,10 +102,28 @@ uv run --locked ruff check $(git diff --name-only 047dd01 94621f1 -- '*.py')
   (a)~(c)는 미검증이다. AT-02의 `result_lost`와 단일 요청, AT-07 동시성, AT-21 획득·디스패치
   차단 검사, AT-29의 활성 저널과 `checkpoint_changed` 결함 주입도 남았다.
 
+### 서버 시작 시 실행 상태 조회 (AT-08)
+
+`UiJobService`는 매니저가 없는 UI·CLI 실행의 공개 아카이브와 작성기 잠금을 조회한다. UI 실행의
+정산이 없으면 서비스 재시작 후 `terminated`는 `interrupted` / `process_terminated`, 다른
+프로세스의 잠금은 `live` / `running`, 잠금이 없는 경우는 `unknown`과 기존 상태로 표시한다.
+기존 CLI 실행의 잠금이 없을 때는 종전의 아카이브 갱신 시각 판정을 유지한다.
+
+`main` `59f0afb`에서는 추가한 AT-08 사례 3개가 실패했다. 변경 후에는 세 사례 모두 실행
+디렉터리의 경로 목록과 파일 SHA-256이 조회 전후에 일치했다. 비공개 저널의 테스트 데이터도
+비교에 포함했다. 아래 회귀 테스트는 Linux, Python 3.12.14, `UV_OFFLINE=1`에서 129개가
+통과했다. Ruff는 `main`과 동일한 `ui_jobs.py`의 기존 `E501` 47건을 보고했다.
+
+```sh
+uv run --locked pytest tests/test_enh06_checkpoint_contract.py tests/test_enh06_recovery.py \
+  tests/test_enh06_entry_points.py tests/test_ui_cli_runs.py tests/test_ui_cli_run_liveness.py \
+  tests/test_manager_operations.py --basetemp=.pytest_cache/enh06-verification
+uv run --locked ruff check src/base_harness/ui_jobs.py tests/test_ui_cli_run_liveness.py
+```
+
 ## 5. 남은 일
 
 - 서버 복구 승인 경로와 서버 실행의 바인딩(작업 스냅샷에서 스펙 재구성).
-- `ui_jobs`의 생존 판정을 모든 출처로 확장(현재는 CLI 출처만 `.run.lock`을 본다).
 - 위 표의 미검증 AT, 특히 AT-01(같은 판정), AT-12(lineage 거부 행), AT-18(저장소 충돌 일관성),
   AT-26(shadow 모드 배선과 N1 측정).
 - 수정본 독립 구현 재검토.
