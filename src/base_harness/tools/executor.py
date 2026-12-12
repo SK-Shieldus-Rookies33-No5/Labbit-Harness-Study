@@ -34,7 +34,7 @@ if TYPE_CHECKING:
     from jsonschema import ValidationError
 
     from base_harness.bola_read_gate import BolaReadGate
-    from base_harness.types import ToolSpec
+    from base_harness.types import PublicBound, ToolSpec
 
 # Schema keywords a quiet error may name; anything else prints as "invalid".
 _QUIET_KEYWORDS = frozenset({
@@ -44,10 +44,27 @@ _QUIET_KEYWORDS = frozenset({
     "oneOf", "anyOf", "allOf", "not", "items", "prefixItems", "contains", "dependentRequired",
     "propertyNames", "unevaluatedProperties", "if", "then", "else",
 })
-# Tools whose schema errors are always quiet, whatever the run opts into: their arguments can
-# carry a URL with credentials or a free-form name (Iter42 verifier_baseline, a new tool, so no
-# legacy message bytes change).
-ALWAYS_QUIET_SCHEMA_TOOLS = frozenset({"verifier_baseline"})
+# Never echo submitted values or undeclared keys in these tools' validation messages.
+ALWAYS_QUIET_SCHEMA_TOOLS = frozenset({
+    "verifier_baseline", "run_api_inventory", "record_discovery",
+})
+
+
+def _bounded_text(content: str, bound: PublicBound, secrets: Sequence[str], cap: int) -> str:
+    """Project masked text once. A projection can reassemble a secret or break the schema."""
+    try:
+        text = bound.project(content) if bound.project is not None else content
+        if (
+            isinstance(text, str)
+            and mask_known_secrets(text, secrets) == text
+            and (bound.validate is None or bound.validate(text))
+            and len(text.encode("utf-8")) <= min(bound.max_bytes, cap)
+        ):
+            return text
+    except Exception:
+        # A failing projector or validator may include private input in its exception.
+        pass
+    return bound.overflow
 
 
 def _exception_text(exc: BaseException) -> str:
@@ -152,16 +169,20 @@ class DefaultToolExecutor:
     def execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
         started = monotonic()
         try:
-            result = self._execute(call, context)
+            result, bound = self._execute(call, context)
         except Exception as exc:
             result = ToolResult(call.id, call.name, ToolStatus.ERROR, _exception_text(exc))
+            bound = None
+        if result.synthetic:
+            bound = None
+        elif bound is None and result.ok and result.dispatched_spec is not None:
+            bound = result.dispatched_spec.public_bound
         content = result.content
-        if self._extra_secrets is not None:
-            secrets = self._extra_secrets()
-            if secrets:
-                content = mask_known_secrets(content, secrets)
-                result = replace(result, content=content)
-        if isinstance(self.catalog, PrivateTextCatalog) and result.ok:
+        secrets = tuple(self._extra_secrets()) if self._extra_secrets is not None else ()
+        if secrets:
+            content = mask_known_secrets(content, secrets)
+            result = replace(result, content=content)
+        if bound is None and isinstance(self.catalog, PrivateTextCatalog) and result.ok:
             result = self.catalog.limit_output(result, self.limits.max_output_chars)
             return replace(result, duration_ms=int((monotonic() - started) * 1000))
         if call.name == "api_inventory" and result.ok and not result.synthetic:
@@ -172,6 +193,8 @@ class DefaultToolExecutor:
             else:
                 result = replace(result, internal_content_overflow=True)
         cap = self.limits.public_output_chars
+        if bound is not None:
+            content = _bounded_text(content, bound, secrets, cap)
         truncated = len(content) > cap
         if truncated:
             dropped = len(content) - cap
@@ -183,9 +206,11 @@ class DefaultToolExecutor:
             duration_ms=int((monotonic() - started) * 1000),
         )
 
-    def _execute(self, call: ToolCall, context: ToolContext) -> ToolResult:
-        def result(status: ToolStatus, content: str) -> ToolResult:
-            return ToolResult(call.id, call.name, status, content)
+    def _execute(
+        self, call: ToolCall, context: ToolContext
+    ) -> tuple[ToolResult, PublicBound | None]:
+        def result(status: ToolStatus, content: str) -> tuple[ToolResult, None]:
+            return ToolResult(call.id, call.name, status, content), None
 
         spec = self.catalog.get(call.name)
         if spec is None:
@@ -305,11 +330,11 @@ class DefaultToolExecutor:
             # it is deciding right now (gate, guard, grant spend) is waited for, so the grant it
             # spends is in this snapshot; once closed, no further decision is made.
             recorded = scope.close()
-            outcome = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
+            outcome, bound = result(ToolStatus.TIMEOUT, f"tool timed out after {timeout:g}s")
         else:
             # The handler returned or raised: everything it decided is recorded by now.
             recorded = scope.close()
-            outcome = self._normalise(call, output, self_authorizing=spec.self_authorizing)
+            outcome, bound = self._normalise(call, output, self_authorizing=spec.self_authorizing)
             if isinstance(output, (str, ToolOutput)):
                 # Only a handler that actually ran and returned output is attributable to this spec.
                 outcome = replace(outcome, dispatched_spec=spec)
@@ -326,7 +351,7 @@ class DefaultToolExecutor:
             deliver_host_policy_events(_not_carried(
                 recorded, outcome, outcome.approval_ref, outcome.approval_remaining,
             ))
-            return outcome
+            return outcome, bound
         # 승인으로 허용된 호출은 결과와 무관하게(타임아웃 포함) 승인 기록을 남긴다.
         final = replace(
             outcome,
@@ -334,12 +359,12 @@ class DefaultToolExecutor:
             approval_remaining=remaining,
         )
         deliver_host_policy_events(_not_carried(recorded, final, ""))
-        return final
+        return final, bound
 
     @staticmethod
     def _normalise(
         call: ToolCall, output: object, *, self_authorizing: bool = False
-    ) -> ToolResult:
+    ) -> tuple[ToolResult, PublicBound | None]:
         if isinstance(output, BaseException):
             status, content = ToolStatus.ERROR, _exception_text(output)
         elif isinstance(output, str):
@@ -347,7 +372,9 @@ class DefaultToolExecutor:
         elif isinstance(output, ToolOutput):
             if output.policy_blocked and self_authorizing:
                 # Denied by the guard inside the handler: nothing ran, nothing is carried.
-                return ToolResult(call.id, call.name, ToolStatus.BLOCKED, output.content)
+                return ToolResult(
+                    call.id, call.name, ToolStatus.BLOCKED, output.content
+                ), output.public_bound
             # Approval fields count only from a spec declared to ask the guard itself. Any
             # other handler that fills them cannot make the loop record an approval use or a
             # policy block that the guard never decided.
@@ -362,11 +389,11 @@ class DefaultToolExecutor:
                 verifier_subject=output.verifier_subject,
                 approval_ref=output.approval_ref if self_authorizing else "",
                 approval_remaining=output.approval_remaining if self_authorizing else None,
-            )
+            ), output.public_bound
         else:
             status = ToolStatus.ERROR
             content = f"invalid handler return type: {type(output).__name__}"
-        return ToolResult(call.id, call.name, status, content)
+        return ToolResult(call.id, call.name, status, content), None
 
 
 def _not_carried(
