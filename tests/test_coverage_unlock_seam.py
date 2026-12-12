@@ -79,7 +79,7 @@ from base_harness.tools.auth import (
 )
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.auth.token_tamper import (
-    AUTH_TOKEN_TAMPER_UNAVAILABLE,
+    BASELINE_NOT_ELIGIBLE,
     AuthTokenTamperSettings,
 )
 from base_harness.tools.builtin.common.auth_handoff import (
@@ -241,26 +241,41 @@ def test_a_variant_without_its_context_is_refused_before_any_gate(monkeypatch):
     assert seam.kit.traffic.get(WORKER, "no-context") is None
 
 
+@pytest.mark.parametrize("operator_static", [False, True], ids=["unbound", "operator-static"])
 @pytest.mark.parametrize("variant", [
     CredentialVariant("bearer", "owner"),
     CredentialVariant("bearer", "absent"),
     CredentialVariant("bearer", "tampered", "jwt_alg_none"),
     CredentialVariant("cookie", "tampered", "cookie_value_corrupt"),
 ])
-def test_without_the_slice3_body_every_variant_sends_nothing(monkeypatch, variant):
+def test_a_context_outside_the_tamper_accounts_sends_no_variant(
+    monkeypatch, variant, operator_static,
+):
+    """R7 with the Slice 3 body: an operator-registered or unbound context (no run account,
+    no declared tamper account) is refused every variant, with nothing sent. The Slice 3 suite
+    (tests/test_auth_token_tamper.py) holds the accepted twins of bound declared accounts."""
     seam = _SeamKit(monkeypatch)
+    if operator_static:
+        seam.kit.auth.register(
+            "static-ctx", origin=ORIGIN, operator_static=True,
+            headers={"Authorization": f"Bearer {OPERATOR_TOKEN}"},
+        )
+        context_id = "static-ctx"
+    else:
+        context_id = CONTEXT
+    seam.kit.auth.allow_credential_variants(("test1",))
     _answer_items(seam.kit, **{"Set-Cookie": "sid=fresh; Path=/"})
-    before = seam.kit.auth.metadata(CONTEXT)
-    outcome = seam.probe("variant", auth_context_id=CONTEXT, credential_variant=variant)
+    before = seam.kit.auth.metadata(context_id)
+    outcome = seam.probe("variant", auth_context_id=context_id, credential_variant=variant)
     assert seam.kit.target.requests == []
     record = outcome.record
     assert record["response"] is None
     assert record["execution"]["error"] == f"AuthContextError: {CREDENTIAL_VARIANT_UNAVAILABLE}"
     assert record["request"]["credential_variant"] == variant.label
     assert "auth_context_id" not in record["request"]
-    assert seam.kit.auth.metadata(CONTEXT) == before
+    assert seam.kit.auth.metadata(context_id) == before
     # Paired: the context's own credential still works through the same sender.
-    owned = seam.probe("owned", auth_context_id=CONTEXT)
+    owned = seam.probe("owned", auth_context_id=context_id)
     assert owned.record["response"]["status"] == 200
     assert seam.sent()[0].headers["Authorization"] == f"Bearer {OPERATOR_TOKEN}"
 
@@ -842,10 +857,10 @@ def test_passive_verifier_receives_original_declared_secrets_by_origin(tmp_path,
     assert pin not in declared_secrets.__self__._literal_secrets()
 
 
-def test_tools_outside_a_call_scope_send_nothing(tmp_path):
+def test_tools_outside_a_call_scope_or_unknown_baseline_send_nothing(tmp_path):
     # Slice 1 replaced the passive stub: with no executor scope its one host GET is refused
-    # by HostGetSender (gate parity), so nothing is sent, stored or written. The tamper tool
-    # is still the Slice 0 stub.
+    # by HostGetSender (gate parity), so nothing is sent, stored or written.
+    # Slice 3 filled the tamper handler: an unknown baseline is refused before anything is read.
     sent: list[httpx.Request] = []
     store, auth = TransactionStore(), AuthContextStore()
     specs = {spec.name: spec for spec in default_tools(
@@ -863,7 +878,7 @@ def test_tools_outside_a_call_scope_send_nothing(tmp_path):
     assert (passive.is_error, passive.policy_blocked, passive.content) == (
         True, True, HTTP_REQUEST_UNAVAILABLE_BLOCK)
     assert passive.findings == ()
-    assert (tamper.is_error, tamper.content) == (True, AUTH_TOKEN_TAMPER_UNAVAILABLE)
+    assert tamper.is_error and json.loads(tamper.content)["refused"] == BASELINE_NOT_ELIGIBLE
     assert sent == [] and store.ids(WORKER) == []
     assert not any(tmp_path.iterdir())
 
