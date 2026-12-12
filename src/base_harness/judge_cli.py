@@ -358,7 +358,20 @@ class _ItemProjection:
         ]
 
 
-def _project(source, api_key):
+def _chain_keys(config):
+    """Every non-empty API key of the judge's failover chain, the primary first.
+
+    The fallbacks' keys are as secret as the primary's: any of them can be echoed in the
+    archived evidence or by the provider that ends up serving the request.
+    """
+    keys = []
+    for member in (config, *config.fallbacks):
+        if member.api_key and member.api_key not in keys:
+            keys.append(member.api_key)
+    return tuple(keys)
+
+
+def _project(source, *api_keys):
     # The verified reader permits a worker ID in the inner run field. Bind that
     # legacy shape to its verified outer owner for projection only.
     rows = []
@@ -373,9 +386,9 @@ def _project(source, api_key):
         elif row.kind == "worker_summary":
             row = replace(row, data=canonical(_summary_slice(json.loads(row.data))).encode())
         rows.append(row)
-    declared = (api_key,) if len(api_key) >= 8 else ()
+    declared = tuple(key for key in api_keys if len(key) >= 8)
     projection = _ItemProjection(source, tuple(rows), declared)
-    return projection, tuple(sorted(projection.registry | {api_key}, key=len, reverse=True))
+    return projection, tuple(sorted(projection.registry | set(api_keys), key=len, reverse=True))
 
 
 def _request_url(row):
@@ -1207,7 +1220,7 @@ def run(args):
     config = getattr(args, "judge_model", None) or load_model_config(
         args.judge_provider_file, _ProviderSecrets(),
     )
-    projection, secrets = _project(source, config.api_key)
+    projection, secrets = _project(source, *_chain_keys(config))
     if "worker_summary" in source.omitted_kinds and not source.contract_run:
         raise JudgeSummaryUnavailable()
     packets = list(_packets(source, projection, args.max_transactions_per_item))
@@ -1225,7 +1238,7 @@ def run(args):
     reaching = _round_robin(selected)
     order = [i for i, p in enumerate(selected) if not packet_reaches_model(p)] + reaching
     graded = {}
-    with closing(build_model_client(config, capture_transport=True)) as client:
+    with closing(build_model_client(config, capture_transport=True, role="judge")) as client:
         end = time.monotonic() + args.timeout_s
         for index in order:
             packet = selected[index]

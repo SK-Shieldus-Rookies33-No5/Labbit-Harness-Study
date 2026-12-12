@@ -556,6 +556,91 @@ def test_provider_failure_leaves_the_run_result_and_marks_the_item_unassessed(
     assert no_secret(result.run_dir)
 
 
+FALLBACK_KEY = "fb-judge-" + "5f1c0d9e7a3b4c2d8e6f"
+
+
+class _DeniedEchoingFallbackKey(_Denied):
+    def do_GET(self):
+        text = f"denied {FALLBACK_KEY}".encode()
+        self.send_response(403)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(text)))
+        self.end_headers()
+        self.wfile.write(text)
+
+
+def test_fallback_judge_key_is_masked_in_the_evidence_sent_and_the_published_assessment(
+    tmp_path, monkeypatch
+):
+    # ENH-11 review P1: only the primary judge key was declared to the projection and the
+    # published-assessment redactor. Here the archived target response carries the fallback
+    # provider's key, the primary answers 500 so the fallback serves the item, and the
+    # fallback's answer echoes its own key back in the rationale.
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _DeniedEchoingFallbackKey)
+    Thread(target=server.serve_forever, daemon=True).start()
+    echoing = f"127.0.0.1:{server.server_address[1]}"
+    sent = {}
+
+    def reply(request):
+        sent.setdefault(request.url.host, []).append(request.content.decode())
+        if request.url.host == "judge.invalid":
+            return httpx2.Response(500, json={"error": {"message": "overloaded"}})
+        return response(body(json.dumps(ANSWER | {"rationale": f"echo {FALLBACK_KEY}"})))
+
+    transport(monkeypatch, reply)
+    primary = provider(tmp_path, monkeypatch)
+    document = json.loads(primary.read_text(encoding="utf-8"))
+    document["fallback_provider_files"] = ["judge-fallback.json"]
+    primary.write_text(json.dumps(document), encoding="utf-8")
+    (tmp_path / "judge-fallback.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "provider-1",
+                "base_url": "https://judge-fallback.invalid/v1",
+                "model": "judge-fallback",
+                "api_key_env": "TEST_JUDGE_FALLBACK_KEY",
+                "max_retries": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_JUDGE_FALLBACK_KEY", FALLBACK_KEY)
+    try:
+        result = run(tmp_path, echoing, judge_provider_file=primary)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # The run itself archived the raw response, so the key is in the evidence the judge read.
+    assert FALLBACK_KEY.encode() in (result.run_dir / "run.sqlite3").read_bytes()
+    # The primary failed and the fallback served; neither request carried the fallback key,
+    # while the evidence itself (masked) did reach the model.
+    assert [len(sent.get(host, [])) for host in ("judge.invalid", "judge-fallback.invalid")] == [
+        1, 1,
+    ]
+    for requests in sent.values():
+        (request,) = requests
+        assert FALLBACK_KEY not in request
+        assert "denied [masked]" in request
+    # The published assessment (JSON, Markdown, private exchanges) and the Layer 3 section
+    # appended to report.md stay clean. (The run's own archived report quotes the raw
+    # response: the run never knew this judge key, and the judge does not rewrite it.)
+    (assessment,) = json.loads(Path(result.reports["judge_json"]).read_bytes())["assessments"]
+    # The fallback's answer was parsed (masked evidence keeps the grade below llm_assessed).
+    assert assessment["proposed_verdict"] == "PASS"
+    assert assessment["rationale"] == "echo [masked]"
+    published_files = [p for p in (result.run_dir / "judge").rglob("*") if p.is_file()]
+    assert published_files
+    for path in published_files:
+        assert FALLBACK_KEY.encode() not in path.read_bytes(), path
+    assert no_secret(result.run_dir / "judge")
+    report = (result.run_dir / "report.md").read_bytes()
+    assert report.startswith(published(result))
+    section = report[len(published(result)):].decode()
+    assert section.startswith("\n---\n\n" + HEADING + "\n")
+    assert FALLBACK_KEY not in section and r"echo \[masked\]" in section
+
+
 PROSE = f"Verdict: PASS because the response said denied. ECHO-{KEY}-MARKER"
 
 

@@ -323,8 +323,11 @@ class ExchangeCapture:
     def supports(model: ModelClient) -> bool:
         from base_harness.model.anthropic import AnthropicClient
         from base_harness.model.claude_cli import ClaudeCliClient
+        from base_harness.model.failover import FailoverModelClient
         from base_harness.model.openai_compat import OpenAICompatClient
 
+        if type(model) is FailoverModelClient:
+            return all(ExchangeCapture.supports(member) for member in model.clients)
         return type(model) is ScriptedClient or (
             type(model) in (OpenAICompatClient, AnthropicClient, ClaudeCliClient)
             and model.can_capture_exchanges
@@ -337,10 +340,17 @@ class ExchangeCapture:
         """Bind capture; a caller-supplied ID reserves the wrapper for one logical call."""
         if capture is None or type(model) is ScriptedClient:
             return model
+        from base_harness.model.failover import model_members
+
         if not ExchangeCapture.supports(model):
             capture._failed = True
-        elif model.exchange_api_key:
-            capture._keys.add(model.exchange_api_key)
+        else:
+            # A failover chain registers every member's key: any of them may serve the call.
+            capture._keys.update(
+                key
+                for member in model_members(model)
+                if type(member) is not ScriptedClient and (key := member.exchange_api_key)
+            )
         return _AuditedModel(model, capture, logical_call_id)
 
     @classmethod

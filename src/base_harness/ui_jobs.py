@@ -736,6 +736,19 @@ def _provider_models(
 # Planner transcript replay (ModelConfig.cross_round_delta): set by editing the provider file
 # only; the editor form neither shows nor sends it, and an unrelated edit keeps it.
 _FILE_ONLY_REPLAY = ("cross_round_delta", "cross_round_delta_rounds")
+# Model failover chain (ModelConfig.fallbacks): file-only as well, kept by an unrelated edit.
+_FILE_ONLY_FAILOVER = ("fallback_provider_files", "failover_cooldown_s")
+
+
+class _ValidationEnv(dict[str, str]):
+    """Validation environment in which every key variable reads as set.
+
+    A provider's fallback files name their own `api_key_env`; their keys are not needed to
+    validate the document, only to run it.
+    """
+
+    def get(self, key: str, default: str | None = None) -> str:  # type: ignore[override]
+        return "validation-placeholder"
 
 
 def save_provider(
@@ -836,7 +849,13 @@ def save_provider(
             ) from exc
         # Auth mode, access programs and the planner replay opt-in can only come from the
         # existing provider file.
-        for key in (*omitted_preserved_keys, "auth_mode", "access_programs", *_FILE_ONLY_REPLAY):
+        for key in (
+            *omitted_preserved_keys,
+            "auth_mode",
+            "access_programs",
+            *_FILE_ONLY_REPLAY,
+            *_FILE_ONLY_FAILOVER,
+        ):
             if key in existing:
                 doc[key] = existing[key]
     for key in preserved_keys:
@@ -861,8 +880,7 @@ def save_provider(
             stream.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
             stream.flush()
         env_name = doc.get("api_key_env")
-        placeholder = {env_name: "validation-placeholder"} if isinstance(env_name, str) else {}
-        validated = load_model_config(tmp_path, placeholder)
+        validated = load_model_config(tmp_path, _ValidationEnv())
         if validated.api_key_env != env_name:
             raise ConfigError("provider environment variable name changed during validation")
         os.chmod(tmp_path, 0o600)
