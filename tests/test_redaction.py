@@ -495,6 +495,14 @@ def test_oversized_header_without_one_clear_name_fails_closed(parameters):
     assert _public_body(body) == body.replace(SECRET, MASK)
 
 
+@pytest.mark.parametrize("padding_size", [0, 8192])
+def test_sensitive_continued_name_inside_filename_is_masked(padding_size):
+    padding = "a" * padding_size
+    parameters = f'name="title"; filename="x; name*0=pass; name*1=word; {padding}"'
+    body = _form((parameters, SECRET), ('name="title"', TITLE))
+    assert _public_body(body) == body.replace(SECRET, MASK)
+
+
 def test_header_line_too_long_for_the_stdlib_reading_fails_closed():
     # The stdlib parameter parser is quadratic in the number of segments of one header.
     padding = "; ".join(f"name*{index}=a" for index in range(1, 800))

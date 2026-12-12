@@ -852,6 +852,7 @@ def _multipart_field_is_sensitive(headers: str) -> bool:
             if name is None:
                 return True
             raws.append(name)
+            raws.extend(_continued_names(line))
             continue
         raws.extend(stdlib)
         variants = [line]
