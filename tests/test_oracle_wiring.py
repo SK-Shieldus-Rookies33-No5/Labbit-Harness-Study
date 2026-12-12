@@ -37,7 +37,7 @@ from oracle_support import (
     vulnerable,
 )
 
-from base_harness import app as app_module
+from base_harness import app_worker
 from base_harness.app import Harness, _task_tooling
 from base_harness.config import (
     Approval,
@@ -338,7 +338,7 @@ def test_experiment_run_hands_the_oracle_to_its_profile_under_the_stated_policy(
                          catalog.get(TOOL)))
             super().__init__(model, catalog, *args, **kwargs)
 
-    monkeypatch.setattr(app_module, "AgentLoop", RecordingLoop)
+    monkeypatch.setattr(app_worker, "AgentLoop", RecordingLoop)
     guidance: list[Any] = []
     echoed: list[str] = []
     data = mutated(

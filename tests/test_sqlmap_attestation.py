@@ -29,7 +29,7 @@ from pathlib import Path
 
 import pytest
 
-from base_harness import app as app_module
+from base_harness import app_worker
 from base_harness.app import _mask_worker_result
 from base_harness.config import LoopLimits, PolicyConfig, ToolLimits
 from base_harness.engine.run_state import _RunAccumulator
@@ -733,7 +733,7 @@ def test_engine_worker_trusts_exactly_the_private_scan_spec_it_dispatches(
                          catalog.get(TOOL)))
             super().__init__(model, catalog, *args, **kwargs)
 
-    monkeypatch.setattr(app_module, "AgentLoop", RecordingLoop)
+    monkeypatch.setattr(app_worker, "AgentLoop", RecordingLoop)
     (tmp_path / "sqlmap.py").write_text("# fixture\n")
     data = mutated(private_tools={TOOL: {
         "executable": "sqlmap.py", "approval_url": "http://127.0.0.1:9/*", "methods": ["GET"],
