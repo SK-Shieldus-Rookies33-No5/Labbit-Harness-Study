@@ -677,6 +677,18 @@ HARNESS_APPROVALS_FILE=approvals/approvals.example.json \
   공개할 수 없는 결정문과 `planner_decision`의 해당 문구, 결과의 `error`는 `[withheld]`로 표시한다.
   제한된 플래너 추적 화면도 같은 문구와 `intent_count`를 쓰며 스키마 이름은 `node-trace-1`이다.
 
+C 단계([검증 기록](docs/engineering/iter43-c.md))에서 위 예약 계약을 구현하고 다음을 더했다.
+
+- `discovery_release_changed`의 데이터는 `counts` 하나다. 값은 위 다섯 사유 코드별 건수이며
+  값·메모·ID는 담지 않는다.
+- 공개 워커 이벤트의 `record_discovery` 미리보기는 `discovery recorded`, 고정 거부 문장, 또는
+  `discovery not recorded` 중 하나다. 거부 문장은 `discovery_release.REFUSAL_TEXTS`가 정본이다.
+- 플래너 입력의 `discoveries` 항목은 값이 300자를 넘을 때만 `value_chars`를, 후속 의도가
+  8개를 넘을 때만 `followed_by_count`를 갖는다. 라우팅된 항목은 필요할 때만 `note_omitted`와
+  `value_chars`를 갖는다.
+- 추적 화면은 공개 상태가 결정을 하나도 나열하지 않을 때도(관리자 예외 경로의 수령증)
+  플래너 차례를 닫힌 투영으로 보여 준다.
+
 ### 정산 게시·오프라인 평가의 제안 계약
 
 아래 표는 정산 통합 제안을 추적한다. 별도로 등록한 평가 초기화의 저장 계약은 구현했다. [정산 통합 제안](docs/reviews/settlement-refactoring.md)

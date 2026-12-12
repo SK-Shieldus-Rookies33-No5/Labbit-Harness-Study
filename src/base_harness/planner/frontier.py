@@ -27,7 +27,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from base_harness.redaction import is_sensitive_name
-from base_harness.types import ExplorationState, ScopeSpec, ToolStatus
+from base_harness.types import ExplorationState, ScopeSpec, ToolStatus, released_discoveries
 
 STATES = ("discovered", "visited", "assessed", "blocked")
 DEFAULT_TOP_K = 20
@@ -423,7 +423,8 @@ def build_frontier(
     for summary in summaries:
         context = contexts[summary.intent_id]
         add = builder.add
-        for item in summary.discoveries:
+        # Released records only (Iter43 H4): an unreleased value never reaches the planner.
+        for item in released_discoveries(state, summary):
             if item.in_scope is not False:
                 add(context, "GET", item.value, "discovered")
         for value in summary.discovered_assets:

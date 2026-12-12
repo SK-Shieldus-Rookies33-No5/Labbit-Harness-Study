@@ -40,6 +40,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from base_harness.discovery_release import trace_decision_content, trace_restricted
 from base_harness.model.exchanges import (
     ExchangeArchiveNotClosedError,
     ExchangeSchemaError,
@@ -425,10 +426,20 @@ def _planner_round(response: Mapping[str, Any], rounds: list[dict[str, Any]]) ->
     return matches[0] if len(matches) == 1 else None
 
 
+def _restricted_response(response: Mapping[str, Any], public_state: Any) -> Mapping[str, Any]:
+    """The response with its decision text replaced by the closed projection (Iter43 6.2)."""
+    content = trace_decision_content(_content(response), public_state)
+    message = response.get("message")
+    if isinstance(message, Mapping):
+        return {**response, "message": {**message, "content": content}}
+    return {**response, "content": content}
+
+
 def _planner_trace(
     public_events: list[Mapping[str, Any]],
     exchanges: list[dict[str, Any]],
     budget: _Budget,
+    public_state: Any,
 ) -> dict[str, Any]:
     rounds = []
     for event in public_events:
@@ -444,9 +455,14 @@ def _planner_trace(
             "intent_ids": [i for i in ids if isinstance(i, str) and PUBLIC_ID_RE.fullmatch(i)],
         })
     planner = [row for row in exchanges if row["phase"].startswith("planner_")]
+    # Rule D is not decided again here: while the run's public state reports a withheld
+    # discovery, or cannot be read, a decision text is shown only where that state shows it.
+    restricted = trace_restricted(public_state)
     turns = [
         _turn(
-            row["response"], source="model_exchanges", results={}, budget=budget,
+            _restricted_response(row["response"], public_state) if restricted
+            else row["response"],
+            source="model_exchanges", results={}, budget=budget,
             extra={
                 "phase": row["phase"],
                 "attempt": row["attempt"],
@@ -467,12 +483,18 @@ def read_node_trace(
     intent_id: str | None = None,
     worker_run_id: str | None = None,
     scope: str = "worker",
+    public_state: Any,
 ) -> dict[str, Any]:
     """Trace of one Intent Graph node: the planner (objective node), an intent or a worker.
 
     `public_events` are the run's public events (`event`, `intent_id`, `worker_run_id`,
     `round_index`, `ts`, `data`). An id the public events do not record for this run is
     `node_not_found`: ids name files below run_dir only after they matched a recorded node.
+
+    `public_state` is the run's public state (the manager's last installed snapshot or the
+    archive's result), or None when it is missing or unreadable. It has no default: a planner
+    turn's decision text is shown as written only while that state reports no withheld
+    discovery (Iter43 6.2, "Rule D in the planner trace").
     """
     if scope not in ("worker", "planner"):
         raise TraceReadError("invalid_query_param", "scope must be worker or planner")
@@ -521,7 +543,7 @@ def read_node_trace(
         "workers": [],
     }
     if scope == "planner":
-        planner = _planner_trace(public_events, exchanges, budget)
+        planner = _planner_trace(public_events, exchanges, budget, public_state)
         result["planner"] = planner
         result["truncated"] = (
             budget.exhausted

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from base_harness.prompts import load_prompt
 from base_harness.types import (
     DISCOVERY_KINDS,
@@ -10,6 +12,9 @@ from base_harness.types import (
     ToolSpec,
     discovery_id,
 )
+
+if TYPE_CHECKING:
+    from base_harness.discovery_release import DiscoveryLedger
 
 MAX_DISCOVERY_VALUE_CHARS = 2000
 MAX_DISCOVERY_NOTE_CHARS = 300
@@ -39,8 +44,13 @@ def discovery_arguments_problem(arguments: dict, evidence_ids: frozenset[str]) -
     return ""
 
 
-def record_discovery_tool() -> ToolSpec:
+def record_discovery_tool(ledger: DiscoveryLedger | None = None) -> ToolSpec:
+    """The worker tool. With the run's ledger (Iter43 3.3) the reply is given exactly for the
+    records the ledger holds; without one (a catalog or a direct test) it only validates."""
+
     def handler(arguments: dict, context: ToolContext) -> ToolOutput:
+        if ledger is not None:
+            return ledger.admit(arguments, context)
         problem = discovery_arguments_problem(arguments, context.evidence_ids)
         if problem:
             return ToolOutput(problem, is_error=True)

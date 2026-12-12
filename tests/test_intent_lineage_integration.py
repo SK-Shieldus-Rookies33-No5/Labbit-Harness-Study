@@ -57,6 +57,7 @@ import pytest
 
 from base_harness.app import Harness
 from base_harness.config import HarnessConfig, ModelConfig, PolicyConfig, ToolLimits
+from base_harness.discovery_release import DiscoveryReleasePolicy
 from base_harness.documents import pin_document
 from base_harness.engine import ExplorationEngine
 from base_harness.engine.lineage import LINEAGE_OPS, EngineLineageOps
@@ -301,6 +302,9 @@ def _engine_run(
         planner, worker, lineage_host=host, document_reader=lambda _id, _digest: "doc text",
         assurance_policy=AssurancePolicy() if assurance else None,
         permission_gate=gate, permission_recovery_gate=recovery_gate,
+        # Iter43 3.3: an engine without a release policy releases no discovery; these runs
+        # route recorded discoveries, so they get a policy over a clean in-memory store.
+        discovery_release=DiscoveryReleasePolicy(TransactionStore(), RUN),
     )
     values: dict[str, Any] = dict(
         max_rounds=max(rounds, default=0) + 1, max_total_steps=400, max_total_intents=200,

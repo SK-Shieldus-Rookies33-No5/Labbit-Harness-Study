@@ -4620,6 +4620,19 @@ class UiJobService:
         """Reasoning and tool calls of one Intent Graph node (see `ui_node_trace`). Read-only."""
         rec = self._authorize_run(owner, run_id)
         events = self._trace_public_events(rec, run_id)
+        # Iter43 6.2: the run's public state as `get_state` reads it; any failure is None,
+        # which restricts the planner turns and never fails the trace.
+        public_state: Any = None
+        try:
+            manager = self._manager_for(run_id)
+            if manager is not None:
+                public_state = manager.get_state(run_id)
+            else:
+                db_path = Path(rec["run_dir"]) / RUN_DB_NAME
+                if db_path.is_file():
+                    public_state = RunDB(db_path).result(run_id).state
+        except Exception:
+            public_state = None
         try:
             return read_node_trace(
                 Path(rec["run_dir"]),
@@ -4628,6 +4641,7 @@ class UiJobService:
                 intent_id=intent_id,
                 worker_run_id=worker_run_id,
                 scope=scope,
+                public_state=public_state,
             )
         except TraceReadError as exc:
             status = (

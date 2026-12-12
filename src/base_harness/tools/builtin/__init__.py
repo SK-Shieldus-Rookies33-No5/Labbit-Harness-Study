@@ -123,6 +123,7 @@ from .xss.verdict import XssObservationStore, xss_verify_stored_tool
 from .xss.xss_context import xss_reflection_context_tool
 
 if TYPE_CHECKING:
+    from base_harness.discovery_release import DiscoveryLedger
     from base_harness.tools.browser_session import BrowserSessions
 
 __all__ = [
@@ -255,6 +256,7 @@ def default_tools(
     param_discover_url_check: Callable[[str], bool] | None = None,
     param_discover_secrets: Callable[[], Sequence[str]] | None = None,
     browser_e2e_sessions: "BrowserSessions | None" = None,
+    discovery_ledger: "DiscoveryLedger | None" = None,
 ) -> list[ToolSpec]:
     """기본 제공 도구를 등록 순서대로 반환한다. 모두 같은 트랜잭션 저장소를 쓴다."""
     if sqli_binding is not None and sqli_binding.store is not store:
@@ -649,7 +651,7 @@ def default_tools(
             if xss_live_browser
             else []
         ),
-        record_discovery_tool(),
+        record_discovery_tool(discovery_ledger),
         report_finding_tool(
             store,
             require_sqli_verifier=gates.sqli,

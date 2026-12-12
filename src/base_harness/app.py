@@ -46,6 +46,13 @@ from base_harness.config import (
     url_path_is_ambiguous,
 )
 from base_harness.contracts import ContractCatalog, ContractRunner, ContractTraffic
+from base_harness.discovery_release import (
+    DiscoveryLedger,
+    DiscoveryReleasePolicy,
+    LedgerRecord,
+    display_discovery_arguments,
+    display_discovery_result,
+)
 from base_harness.documents import read_document
 from base_harness.engine import CancellationToken, ExplorationEngine, RunManager
 from base_harness.engine.permissions import NO_WITHDRAWAL, GrantFence, GrantWithdrawal
@@ -163,6 +170,7 @@ from base_harness.tools.browser_session import BrowserSessions
 from base_harness.tools.builtin import (
     XssObservationStore,
     default_tools,
+    record_discovery_tool,
     report_finding_tool,
     sqlmap_scan_tool,
 )
@@ -224,7 +232,6 @@ from base_harness.tools.builtin.bola.target_routes import (
     inquiry_list_url,
 )
 from base_harness.tools.builtin.common.credential_refs import CREDENTIAL_GUIDANCE_SUFFIX
-from base_harness.tools.builtin.common.discoveries import discovery_arguments_problem
 from base_harness.tools.builtin.oracle import OracleProcesses, pentest_oracle_tool
 from base_harness.tools.builtin.run_archive import run_archive_tools
 from base_harness.tools.builtin.sqli import SqliVerifierBinding, bind_sqli_verifier, probe_urls
@@ -287,7 +294,6 @@ from base_harness.types import (
     WorkerExecutionArtifact,
     XssDocumentLinkLead,
     XssInputCandidate,
-    discovery_id,
     redact_event_data,
     require_dispatchable_coverage,
     to_jsonable,
@@ -3035,13 +3041,29 @@ class Harness:
 
         if self._custom_tools is not None:
             run_store = self._store
+            # Iter43 3.3: the run's discovery release policy, bound to the engine's run ID. A
+            # custom `record_discovery` without its ledger contributes no discovery.
+            custom_release = DiscoveryReleasePolicy(
+                run_store, run_dir.name,
+                known_secrets=lambda: (
+                    *self._event_secrets(), *(capture.keys if capture is not None else ()),
+                ),
+            )
 
             def close_custom_resources() -> None:
+                # First: a store without an index would otherwise answer "complete, zero".
+                custom_release.close()
                 run_store.cookie_sessions.discard(run_dir.name)
                 run_store.clear_run_secret_index(run_dir.name)
 
             run_registry = ToolRegistry(allow_run_archive=True)
-            run_registry.register_all(self._custom_tools)
+            # record_discovery is a host tool: its reply must name what the run's ledger holds,
+            # so a custom catalog's copy is rebound to this run's ledger.
+            run_registry.register_all(
+                record_discovery_tool(custom_release.ledger)
+                if tool.name == "record_discovery" else tool
+                for tool in self._custom_tools
+            )
             run_registry.register_all(run_archive_tools(run_dir / NAME, run_dir.name))
             run_guard = DefaultPolicyGuard(
                 scoped_policy, require_http_permissions=permission_reviewer is not None
@@ -3088,6 +3110,7 @@ class Harness:
                 provider_keys=capture.keys if capture is not None else (),
                 extra_secrets=self._literal_secrets,
                 worker_profile_models=bound_profile_models,
+                discovery_ledger=custom_release.ledger,
             )
             return _ResourceScopedEngine(
                 planner=planner,
@@ -3112,6 +3135,7 @@ class Harness:
                 on_open_resources=lambda: close_custom_resources,
                 lineage_host=_RunLineageHost(None, run_store, run_dir.name),
                 grant_fence=grant_index.fence if grant_index is not None else None,
+                discovery_release=custom_release,
             )
 
         run_store = TransactionStore(extra_secrets=self._literal_secrets)
@@ -3514,11 +3538,21 @@ class Harness:
                 eligible_profiles=session_eligible_profiles(snapshot),
             ) if session_reuse else None
         )
+        # Iter43 3.3: one release policy per run, next to the lineage host: the same stores, the
+        # run's known secrets, bound to the engine's run ID. Its ledger admits record_discovery.
+        release_policy = DiscoveryReleasePolicy(
+            run_store, run_dir.name,
+            context_ids=run_auth_store.ever_registered_context_ids,
+            known_secrets=lambda: (
+                *self._event_secrets(), *(capture.keys if capture is not None else ()),
+            ),
+        )
         run_registry = ToolRegistry(allow_run_archive=True)
         run_registry.register_all(
             default_tools(
                 run_store,
                 self._config.tools,
+                discovery_ledger=release_policy.ledger,
                 browser_e2e_sessions=browser_sessions,
                 sqli_binding=run_sqli_binding,
                 verifier_requirements=run_gates,
@@ -3656,6 +3690,7 @@ class Harness:
                 run_registry.get("bola_verify_case") if self._bola_read_attestation else None
             ),
             document_hashes=spec.document_hashes,
+            discovery_ledger=release_policy.ledger,
             provider_keys=capture.keys if capture is not None else (),
             extra_secrets=self._literal_secrets,
             worker_profile_models=bound_profile_models,
@@ -3736,6 +3771,9 @@ class Harness:
 
             def close_resources() -> None:
                 nonlocal active_proxy_url, closed_flag
+                # Iter43 3.3: the policy closes before the sink is detached and the index
+                # cleared; a closed policy releases nothing.
+                release_policy.close()
                 with close_lock:
                     if closed_flag:
                         return
@@ -3793,6 +3831,7 @@ class Harness:
             checklist=self._checklist_binding,
             lineage_host=_RunLineageHost(run_auth_store, run_store, run_dir.name),
             grant_fence=grant_index.fence if grant_index is not None else None,
+            discovery_release=release_policy,
         )
 
 
@@ -4001,6 +4040,7 @@ class _ResourceScopedEngine(ExplorationEngine):
         checklist: Mapping[str, Any] | None = None,
         lineage_host: _RunLineageHost | None = None,
         grant_fence: GrantFence | None = None,
+        discovery_release: DiscoveryReleasePolicy | None = None,
     ) -> None:
         if not isinstance(assurance_policy, AssurancePolicy):
             # Every engine the application assembles is tier-aware; there is no legacy default.
@@ -4023,6 +4063,7 @@ class _ResourceScopedEngine(ExplorationEngine):
             checklist=checklist,
             lineage_host=lineage_host,
             grant_fence=grant_fence,
+            discovery_release=discovery_release,
         )
         self._on_open_resources = on_open_resources
         self._default_planner_tools = default_planner_tools
@@ -4851,8 +4892,28 @@ class _ForwardingEventSink:
                 "synthetic": raw_data.get("synthetic", False),
                 "duration_ms": raw_data.get("duration_ms"),
                 "truncated": raw_data.get("truncated"),
-                "preview": redact_event_data(str(raw_data.get("content", "")), max_str_chars=240),
+                "preview": (
+                    # Iter43 3.3: a fixed text, never the ID, the value or the note.
+                    display_discovery_result(
+                        raw_data.get("status") == ToolStatus.OK.value,
+                        raw_data.get("content"),
+                    )
+                    if raw_data.get("name") == "record_discovery"
+                    else redact_event_data(
+                        str(raw_data.get("content", "")), max_str_chars=240
+                    )
+                ),
             }
+        elif (
+            event is EventType.TOOL_CALL and isinstance(raw_data, dict)
+            and raw_data.get("name") == "record_discovery"
+        ):
+            # Emitted before the executor validates anything: the projection checks `kind`
+            # itself and shows nothing else (Iter43 3.3, display records).
+            raw_data = redact_event_data(
+                {**raw_data, "arguments": display_discovery_arguments(raw_data.get("arguments"))},
+                max_str_chars=240,
+            )
         else:
             raw_data = redact_event_data(raw_data, max_str_chars=240)
         payload = {
@@ -4972,9 +5033,12 @@ class _LoopIntentWorker:
         sqli_binding: SqliVerifierBinding | None = None,
         auth_store: AuthContextStore | None = None,
         browser_sessions: BrowserSessions | None = None,
+        discovery_ledger: DiscoveryLedger | None = None,
     ) -> None:
         if sqli_binding is not None and sqli_binding.store is not store:
             raise ValueError("sqli_binding was built for a different transaction store")
+        # Iter43 3.3: the run's admitted discoveries; a worker's summary takes them from here.
+        self._discovery_ledger = discovery_ledger
         # `system_prompt` keeps its historical name; it is an override of the static layers.
         self._snapshot = snapshot
         self._scope = scope
@@ -5295,6 +5359,12 @@ class _LoopIntentWorker:
                 if self._bola_discovery_registry is not None else frozenset()
             )
         finally:
+            # The worker's admitted discoveries leave the ledger whether or not a summary is
+            # built from them: a worker without a summary contributes no discovery.
+            admitted = (
+                self._discovery_ledger.take(worker_run_id)
+                if self._discovery_ledger is not None else ()
+            )
             if self._auth_store is not None:
                 self._auth_store.release_unpublished_worker_logins(worker_run_id)
             if self._bola_list_registry is not None:
@@ -5325,6 +5395,7 @@ class _LoopIntentWorker:
             sink.records.clear()
             sqli_chain_records = ()
             sqli_review_records = ()
+            admitted = ()
         result = replace(result, log_path=str(log_path))
         summary = _summarize_worker(
             intent=intent,
@@ -5346,6 +5417,7 @@ class _LoopIntentWorker:
             login_results=sink.login_results,
             sqli_chain_records=sqli_chain_records,
             sqli_review_records=sqli_review_records,
+            admitted_discoveries=admitted,
         )
         if self._observed_post_gate is not None:
             for candidate in summary.discovered_bola_candidates:
@@ -6210,40 +6282,27 @@ def _worker_discoveries(
     *,
     intent_id: str,
     worker_run_id: str,
-    activities: Sequence[ToolActivitySummary],
-    discovery_calls: Mapping[str, Mapping[str, Any]],
+    admitted: Sequence[LedgerRecord],
     policy: PolicyConfig | None,
 ) -> tuple[Discovery, ...]:
-    """Discoveries this worker recorded with an accepted record_discovery call.
+    """The records the run's ledger admitted for this worker, in call order (Iter43 3.3).
 
-    The handler already checked the arguments; they are checked again here because this
-    summary, not the tool reply, is what the run keeps.
+    The stored value and note are the submitted text and the ID is the one the reply named:
+    nothing is rebuilt from display records. Only `in_scope` is computed here.
     """
-    ok_before: set[str] = set()
-    found: dict[str, Discovery] = {}
-    for activity in activities:
-        if activity.status is not ToolStatus.OK:
-            continue
-        args = discovery_calls.get(activity.call_id)
-        if activity.tool_name != "record_discovery" or args is None:
-            ok_before.add(activity.call_id)
-            continue
-        if discovery_arguments_problem(dict(args), frozenset(ok_before)):
-            continue
-        identifier = discovery_id(args["kind"], args["value"])
-        if identifier in found or len(found) >= _MAX_WORKER_DISCOVERIES:
-            continue
-        found[identifier] = Discovery(
-            discovery_id=identifier,
-            kind=args["kind"],
-            value=args["value"],
+    return tuple(
+        Discovery(
+            discovery_id=record.discovery_id,
+            kind=record.kind,
+            value=record.value,
             source_intent_id=intent_id,
             source_worker_run_id=worker_run_id,
-            source_call_id=args["source_call_id"],
-            note=str(redact_event_data(args.get("note", ""), max_str_chars=300)),
-            in_scope=_discovery_in_scope(args["kind"], args["value"], policy),
+            source_call_id=record.source_call_id,
+            note=record.note,
+            in_scope=_discovery_in_scope(record.kind, record.value, policy),
         )
-    return tuple(found.values())
+        for record in admitted[:_MAX_WORKER_DISCOVERIES]
+    )
 
 
 def _sqli_trust_anchor(
@@ -6359,17 +6418,18 @@ def _summarize_worker(
     login_results: Sequence[LoginResult] = (),
     sqli_chain_records: tuple[SqliChainRecord, ...] = (),
     sqli_review_records: tuple[SqliReviewRecord, ...] = (),
+    admitted_discoveries: Sequence[LedgerRecord] = (),
 ) -> IntentExecutionSummary:
     call_targets: dict[str, str] = {}
     finding_calls: set[str] = set()
-    discovery_calls: dict[str, dict[str, Any]] = {}
+    record_calls: set[str] = set()
     for rec in records:
         if rec["event"] == EventType.TOOL_CALL.value:
             data = rec["data"]
             args = data.get("arguments") or {}
             target = ""
-            if data.get("name") == "record_discovery" and isinstance(args, dict):
-                discovery_calls[str(data.get("call_id", ""))] = args
+            if data.get("name") == "record_discovery":
+                record_calls.add(str(data.get("call_id", "")))
             if isinstance(args, dict):
                 for key in ("url", "path", "target"):
                     val = args.get(key)
@@ -6407,7 +6467,11 @@ def _summarize_worker(
                 preview=str(redact_event_data(raw_content, max_str_chars=300)),
             )
         )
-        if status is ToolStatus.OK and call_id not in finding_calls and not data.get("synthetic"):
+        if (
+            status is ToolStatus.OK and call_id not in finding_calls
+            and call_id not in record_calls and not data.get("synthetic")
+        ):
+            # A record call is not an observation (Iter43 4.4), matching the loop.
             evidence_ids.append(call_id)
             if target:
                 add_asset(target)
@@ -6430,8 +6494,7 @@ def _summarize_worker(
     discoveries = _worker_discoveries(
         intent_id=intent.id,
         worker_run_id=worker_run_id,
-        activities=activities,
-        discovery_calls=discovery_calls,
+        admitted=admitted_discoveries,
         policy=candidate_policy,
     )
 

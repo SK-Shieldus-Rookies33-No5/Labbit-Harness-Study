@@ -30,6 +30,7 @@ from base_harness.context_compaction import (
 )
 from base_harness.coverage import planner_ledger
 from base_harness.deadline import DeadlineExceeded
+from base_harness.discovery_release import planner_release_stamp
 from base_harness.errors import (
     ModelError,
     PlannerError,
@@ -1541,6 +1542,9 @@ class Planner:
                 estimate_client_input_tokens(self._model, candidate, []) <= input_budget * share
             ),
             instructions=briefs,
+            # Iter43 rule R: a withdrawal or a newly matching decision summary makes the
+            # round a snapshot, so no earlier message carries the withheld text.
+            release_stamp=planner_release_stamp(normalized_state),
         )
         context_recovery = PlannerContextRecovery(
             prompt_cache_key=turn.prompt_cache_key,

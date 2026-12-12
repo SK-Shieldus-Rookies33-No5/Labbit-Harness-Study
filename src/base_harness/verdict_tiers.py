@@ -1289,6 +1289,8 @@ PUBLIC_STATE_FIELDS: tuple[str, ...] = (
     "summaries", "assets", "nodes", "edges", "activity", "findings", "incomplete_work",
     "final_synthesis", "synthesis_status", "assessed_outcome", "input_candidates",
     "candidate_assessments", "bola_candidates", "e2e_observations",
+    # Iter43: present only when a recorded discovery is not released (never zero).
+    "discovery_withheld_count",
 )
 PUBLIC_ARTIFACT_FIELDS: tuple[str, ...] = (
     "intent_id", "worker_run_id", "result", "log_path", "transactions_path", "reports",
