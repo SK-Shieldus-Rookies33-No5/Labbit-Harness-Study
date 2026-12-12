@@ -1,11 +1,20 @@
 # 프롬프트 변경 기록
 
 작성 일시: 2026-12-02 15:45 KST (UTC+09:00)
-수정 일시: 2026-12-12 13:32 KST (UTC+09:00)
+수정 일시: 2026-12-12 18:37 KST (UTC+09:00)
 
 모델에 전달되는 문장을 바꾼 내역을 적는다. 대상은 `prompts/` 의 지시문, `skills/` 의 스킬 문서,
 `experiments/*.json` 의 `objective` 다. 새 항목은 위에 추가하고, 항목마다 무엇을 왜 바꿨는지와
 근거가 된 실행 기록을 적는다. 코드 변경은 커밋 기록에 맡기고 여기에는 모델이 읽는 문장의 변화만 남긴다.
+
+## 2026-12-12 (BUG-08) 비밀과 일회용 테스트 레코드 조회 키 구분
+
+근거: [알려진 이슈](../docs/engineering/known-issues.md) BUG-08과 Orca 작업 `task_a6112cfc935e`. 워커가 앞선 워커가 만든 합성 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 자격 증명으로 오인해 기준선 GET `http_request`에 넣기를 주저하고 `http_extract`로 같은 값을 거듭 다시 읽느라 도구 호출을 썼다. 하네스 마스킹(`redaction.is_sensitive_name`)은 이 이름들을 비밀로 보지 않는다. 스크립트 시험(`tests/test_nonsecret_lookup_key_guidance.py`)으로만 확인했고 실제 제공자 모델이 재추출을 줄이는지는 검증하지 않았다.
+
+| 위치 | 변경 | 이유 |
+|---|---|---|
+| `prompts/worker/layers/web_common.md` | 끝 무렵에 한 항목 추가: 비밀번호·PIN·세션 쿠키·Authorization Bearer/JWT 토큰·API 키는 비밀이라 그대로 옮기거나 추출하지 않고 자격 증명 참조나 `auth_context_id`로만 준다. 이 실행에서 앞서 만든 합성 레코드의 조회 키는 비밀이 아니며, 지시·선행 정보·도구 결과에 가려지지 않은 채 보이면 승인된 읽기 기준선 GET `http_request`에 그대로 넣고 다시 읽으려고 `http_extract`를 부르지 않는다. `[masked]` 값은 계속 비밀이며 추측·복원하지 않는다 | `web_common`을 쓰는 모든 HTTP 프로필(`bola_idor`, `xss_proof`, `file_download_proof`, `sqli_proof`, `pentest_oracle`)과 기본 프롬프트에 같은 구분을 준다. 문서 프로필은 HTTP를 쓰지 않아 바뀌지 않는다. 기존 `base_head`·`base_output`의 비밀 규칙 문장은 그대로다 |
+| `skills/sqli-prove/SKILL.md` 1절 "요청 지정" | `인증` 항목 앞에 "조회 키는 비밀이 아니다" 항목 추가(같은 내용, `verifier_baseline` URL 포함) | `sqli_proof` 워커가 기준선을 기록할 때 같은 재추출 반복이 관찰됐다 |
 
 ## 2026-12-12 (Coverage Unlock Close) `auth-tamper` 스킬과 `auth_tamper` 프로필 카드, `passive-verify` 스킬 초안
 

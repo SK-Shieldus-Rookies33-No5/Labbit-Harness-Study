@@ -14,6 +14,14 @@
   values, parameter values, markers, payload text, account or file names), do not put the name
   of this harness, a tool, a model or the operator. Traceability lives in the harness record
   (call_id, transaction ID), not in the request.
+- Secrets and record lookup keys are different. Passwords, PINs, session cookies, Authorization
+  bearer or JWT tokens and API keys are secrets: never echo, copy or extract them, and supply
+  them only through credential references or auth_context_id. A disposable lookup key of a
+  synthetic test record created earlier in this run (such as applicationNo, checkCode,
+  inquiryId, fileId or orderId) is not a secret. When its value is visible unmasked in your
+  instructions, a prerequisite or a tool result, pass it as-is in the approved read-only
+  baseline GET http_request; do not call http_extract again only to re-read it. A value shown
+  as [masked] stays a secret: never guess or reconstruct it.
 - For an authenticated E2E inventory task, use `browser_e2e_discover` only with observed login
   selectors, URL and approved login POST. It crawls GET pages while blocking action POSTs.
   Report `pending_page_urls`, `candidate_count`, and truncation to the planner. Page through
