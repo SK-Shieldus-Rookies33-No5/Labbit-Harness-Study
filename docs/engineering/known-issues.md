@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (`54998cd` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, Iter44 라이브 런 종료 후 동기화 예정)
+- **기준 브랜치**: `main` (`32d4692` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, Iter44 라이브 런 종료 후 동기화 예정)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -12,7 +12,6 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
 | **BUG-11** | Download·병목 / **Medium** | `file_download_proof`가 `/etc/passwd` 고정 마커(`root:x:0:0:`)에만 의존해, 상담 첨부 `fileId` 등 실제 경로 탐색 표면을 찾아 프로브를 돌려도 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 (`150a7e11` 실측; `auth_context_handoff` 누락은 Iter40 BUG-15에서 해결) | `src/base_harness/tools/builtin/file_download/` | Open — 응답 차이·대상 파일 다중 마커/상대경로 검증 보강 |
-| **BUG-20** | 프로토콜·로컬모델 / **High (Iter44)** | `report_finding`(Qwen 99콜, 에러 43.4%) + `report_review`(17콜, 에러 47.1%) 합계 116콜 중 44% 실패 — 엄격한 스키마/증거 필드 불일치로 반복 재시도 | `src/base_harness/tools/builtin/report/` · `findings.py` | Open (Iter44 편입) — 에러 복구 가이드·필드 계약 단순화 |
 | **BUG-21** | 오라클·로컬모델 / **High (Iter44)** | `pentest_oracle`이 Opus 3콜(0% 에러) 대비 Qwen 65콜(에러 40.0%, 35.6s) 소모 — 입력/기준선 프로토콜이 로컬 모델에 과도한 부담 | `src/base_harness/tools/builtin/oracle/` | Open (Iter44 편입) — 로컬 모델 친화적 입력 계약·자동 기준선 연동 |
 | **BUG-22** | BOLA·프로토콜 / **High (Iter44)** | BOLA 4단계 수동 파이프라인(`register_inventory`→`seed_account_list`→`find_candidates`→`verify_case`)에서 Opus `register_inventory` 4/4(100%), Qwen `seed_account_list` 3/3(100%)·`verify_case` 6/8(75%) 실패 | `src/base_harness/tools/builtin/bola/` | Open (Iter44 편입) — BOLA 시드 자동화 및 복합 검증 파사드 |
 | **ENH-04** | 컨텍스트·대용량 / **High (Iter43)** | `api_inventory` 첫 호출 20,000자 절단, `http_extract` 22.1%(Opus)/13.0%(Qwen) 재조회 루프, `intent_lineage` 고정 상한(`2,242B`/`11,247B`/`150건`)으로 `truncated` 반복 | `intent_lineage` · `http_extract` · `api_inventory` | Designing (Iter43 — Mythos 5.2 RFC rev5 마감 중) |
@@ -39,6 +38,7 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **BUG-20 (`report_finding`/`report_review` 증거 인용 정규화·에러 복구)** | `660f5810` Qwen 런에서 `report_finding`/`report_review` 44% 거절(46건 전부 출력 상태줄·헤더줄·`/response/body` 별칭·`[body: 0 bytes]`·인용 불가 ID 등 인용 형식 불일치) | `src/base_harness/tools/builtin/common/findings.py`에서 저장 HTTP 레코드가 모든 부분을 엄격히 증명할 때만 무손실 정규화(헤더 값 정확 일치 `stored == value` 강제) + 거절 항목 일괄 안내·인용 가능 ID 목록 반환(승인·검증기 게이트·저장 스키마 불변; 실로그 리플레이 수락 0→17건) — **372/372 통과, Ruff clean, 독립 Opus 5.5 최종 PASS** | `50e411a`, `32d4692` |
 | **BUG-23 (`browser_e2e_discover` 100% 실패 수정)** | 로그인 모드에서 SPA 정적 서브리소스(script/style/image/font/media)마다 개별 GET grant 요구로 폼 미렌더링 → 10초 타임아웃(`failed: TimeoutError`), 거부 페이지 불투명 `failed: Error`, `url`≠`login_url` 불일치로 grant 소모 (`73611f85` 2/2·`660f5810` 3/3 100% 실패) | `src/base_harness/tools/builtin/common/browser_e2e_discover.py`에서 `browser_login`보다 엄격한 경계로 same-origin·in-scope·비부작용 정적 서브리소스만 무grant 로드, 단계별 비비밀 진단/`blocked_get_urls` 반환, `resolve_arguments` 사전 `url`/`method` 채움 및 불일치 사전 거부 — **신규 실-Chromium 5건 포함 17/17 통과, Ruff clean, 독립 Opus 5.5 코드 리뷰 PASS** | `54998cd` |
 | **BUG-16 (UI Judge 자동 갱신 + `report_finding` 즉시 승인 안내)** | (1) `report_finding`이 `FAIL` 수리 후 정산에서 `WITNESS_NOT_ADMISSIBLE` 등으로 조용히 `REVIEW` 강등; (2) 사후 Judge 실행 중 열려 있는 UI 보고서(`published-report.tsx`)가 1회만 조회해 완료된 Judge 요약을 자동 갱신하지 못함 | UI: `published-report.tsx`·`harness-report.ts` 사후 Judge 완료까지 자동 폴링 및 런 전환/언마운트 정리(**Astra 6.3 구현 `97e0918`, Opus 5.5 PASS, 34/34 테스트·tsc·Chromium**); 백엔드: `agent_loop.py` `report_finding`/`report_review` 응답에 호스트 작성 `[host admission]` 즉시 진단 라인 추가(저장 파인딩·퍼블릭 바이트 불변, `SUBJECT_*` 게이트 정합 — **Opus 5.5 구현 `eaa9d27`·`d27466a`, Astra 6.3 PASS, 336/336 통과, Ruff clean**) | `97e0918`, `eaa9d27`, `d27466a` |
 | **BUG-06 (짧은 비밀번호 보고서/`public_reports` 마스킹)** | 4자 이하 짧은 작업 비밀번호·PIN이 `run.sqlite3` `public_reports`, 발행 JSON/Markdown 보고서의 `planner_terminal`, 취소/실패 managed 런 폴백 요약(`_publish_summary`)에 그대로 에코될 수 있음 | `ReportRedactor` (`report/credentials.py`) 도입으로 인용 오프셋·체크리스트 구조 ID·embedded `settlement` 무결성(`verified_revision_decision`)을 보존하면서 JSON/Markdown·`_publish_summary` 발행 경계 및 `SettlementStore.correct` 입력 시점 마스킹 적용 (`[masked]` 재마스킹 방지 포함) — **Astra 6.3 구현, Opus 5.5 최종 PASS, 89/89 통과, Ruff clean** | `fce9fce`, `218dc4b`, `da1ada6` |
