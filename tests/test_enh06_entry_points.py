@@ -112,3 +112,65 @@ def test_resume_flags_are_validated_before_any_work(tmp_path: Path) -> None:
     parser = run_plan.build_parser()
     args = parser.parse_args(["run", "x.json", "--resume-run", "r1", "--resume-check"])
     assert args.resume_run == "r1" and args.resume_check is True
+
+
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        (
+            "Audit {{ENV:TEST_AUDIT_USER}} with {{ENV:TEST_AUDIT_PIN}}.",
+            "Audit [masked] with [masked].",
+        ),
+        ("Audit static-user with static text.", "Audit static-user with static text."),
+    ],
+)
+def test_cli_objective_public_redaction(tmp_path, monkeypatch, template, expected):
+    from tests.test_ui_existing_jobs import _ScriptedModel, _write_cli_job
+
+    monkeypatch.setenv("TEST_AUDIT_USER", "private-fixture-user")
+    monkeypatch.setenv("TEST_AUDIT_PIN", "Q7z")
+    job = _write_cli_job(tmp_path / "experiments", objective=template)
+    result = run_plan.run_experiment(
+        run_plan.load_experiment(job), model=_ScriptedModel(), out_dir=tmp_path / "runs",
+        capture_model_exchanges=False,
+    )
+    archive = result.run_dir / "run.sqlite3"
+    with closing(sqlite3.connect(archive)) as db:
+        (body,) = db.execute(
+            "SELECT body FROM public_events WHERE event='engine_run_started'"
+        ).fetchone()
+    assert json.loads(body)["data"]["objective"] == expected
+    report = (result.run_dir / "report.md").read_text()
+    assert expected in report
+    for value in ("private-fixture-user", "Q7z"):
+        assert value.encode() not in archive.read_bytes()
+        assert value not in report
+
+
+@pytest.mark.parametrize("value", ["private-fixture-user", "Q7z"])
+def test_cli_checkpoint_refuses_objective_env_in_summary(tmp_path, monkeypatch, value):
+    from base_harness.run_checkpoint import CheckpointWriter, CloseReason
+    from tests.test_enh06_checkpoint_contract import _export
+    from tests.test_ui_existing_jobs import _ScriptedModel, _write_cli_job
+
+    monkeypatch.setenv("TEST_AUDIT_USER", value)
+    job = _write_cli_job(tmp_path / "experiments", objective="Audit {{ENV:TEST_AUDIT_USER}}.")
+    commit = CheckpointWriter.commit_round
+    attempts = []
+
+    def inject_summary(writer, round_index, export, *, first=False):
+        support = writer.support
+        assert value in support.credentials()
+        assert support.proof_source.run_text_contains_secret(support.index_run_id, value) is True
+        reason = commit(writer, round_index, _export(f"Observed {value}."), first=first)
+        attempts.append((reason, writer.head_generation))
+        return reason
+
+    monkeypatch.setattr(CheckpointWriter, "commit_round", inject_summary)
+    result = run_plan.run_experiment(
+        run_plan.load_experiment(job), model=_ScriptedModel(), out_dir=tmp_path / "runs",
+        capture_model_exchanges=False,
+    )
+    assert attempts == [(CloseReason.UNPROVEN_TEXT, 0)]
+    assert _closed_reasons(result.run_dir) == ["unproven_text"]
+    assert not (result.run_dir / "private" / "run_checkpoint.sqlite3").exists()

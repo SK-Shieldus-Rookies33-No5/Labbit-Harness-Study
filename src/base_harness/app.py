@@ -1237,6 +1237,7 @@ class Harness:
         llm_admission: str = "admit",
         worker_profile_ids: tuple[str, ...] | None = None,
         worker_auth_header: tuple[str, str, str] | None = None,
+        objective_secrets: tuple[str, ...] = (),
         xss_browser_observer: BrowserObserver | None = None,
         bola_post_gate: BolaPostGate | None = None,
         observed_post_cases: tuple[ObservedPostCase, ...] = (),
@@ -1396,12 +1397,14 @@ class Harness:
             )
         )
         self._config = config
+        self._objective_secrets = objective_secrets
         self._literal_secret_lock = Lock()
         self._literal_secret_raw: list[str] = [
             ref.password for ref in (
                 *config.login_credentials.values(), *config.xss_login_credentials.values()
             )
         ]
+        self._literal_secret_raw.extend(objective_secrets)
         self._literal_secret_cache: tuple[str, ...] = expand_literal_secrets(
             self._literal_secret_raw
         )
@@ -1557,9 +1560,11 @@ class Harness:
         """ENH-06: what a run's checkpoint writer needs, bound to this run's own stores.
 
         The proof reads the run's secret index through the transaction store; the operator
-        credential set is the event secrets and the capture's redaction keys; the index is
-        created once, before generation 1, by registering no value under the run ID.
+        credential set is the event secrets and the capture's redaction keys.
         """
+        # Seed the index before engine_run_started, including runs without checkpoints.
+        if self._objective_secrets:
+            run_store.register_run_secrets(run_id, *self._objective_secrets)
 
         def credentials() -> tuple[str, ...]:
             keys = tuple(capture.keys) if capture is not None else ()

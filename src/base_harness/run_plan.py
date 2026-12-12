@@ -1631,13 +1631,17 @@ def _resolve(base: Path, value: str) -> Path:
     return p if p.is_absolute() else (base / p).resolve()
 
 
-def _runtime_objective(cfg: ExperimentConfig, base_url: str) -> str:
+def _runtime_objective(
+    cfg: ExperimentConfig, base_url: str, *, secrets: set[str] | None = None,
+) -> str:
     """Resolve named secrets only for the model input, never for the effective config."""
     def replace(match: re.Match[str]) -> str:
         name = match.group(1)
         value = read_experiment_env(name)
         if not value:
             raise ExperimentError(f"{cfg.source}: objective environment variable {name} is missing")
+        if secrets is not None:
+            secrets.add(value)
         return value
 
     objective = _ENV_PLACEHOLDER.sub(replace, cfg.objective.replace(_PLACEHOLDER, base_url))
@@ -2578,7 +2582,10 @@ def run_experiment(
         base_config = dataclasses.replace(
             base_config, capture_model_exchanges=capture_model_exchanges
         )
-    objective = _runtime_objective(cfg, cfg.target.base_url.rstrip("/"))
+    objective_secrets: set[str] = set()
+    objective = _runtime_objective(
+        cfg, cfg.target.base_url.rstrip("/"), secrets=objective_secrets,
+    )
     sqlmap_approvals = tuple(
         Approval(
             approval_ref=f"EXPERIMENT-SQLMAP-{method}", tool="sqlmap_sqli_scan",
@@ -2687,6 +2694,7 @@ def run_experiment(
         # A scan-only selection is applied through spec metadata (scoped snapshot) instead.
         worker_profile_ids=cfg.worker_profiles if cfg.scan_profiles is None else None,
         worker_auth_header=worker_auth,
+        objective_secrets=tuple(objective_secrets),
         operator_read_proof_provider=(
             review_session.read_proof if review_session is not None else None
         ),
