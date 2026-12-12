@@ -664,8 +664,10 @@ class _ProxyState:
 
     def check_target_allowed(
         self, method: str, target_url: str, hostname: str, port: int,
-        worker_run_id: str = "",
+        worker_run_id: str = "", transaction_id: str = "",
     ) -> str | None:
+        """`worker_run_id` and `transaction_id` are trusted only from a consumed binding
+        ticket (F12, RFC P3); the guard redeems a write-policy ticket by that key alone."""
         upper_method = method.upper()
         if self.has_host_allowlist and not _host_covered_by(
             hostname.lower(), port, self.allowed_hosts
@@ -684,7 +686,7 @@ class _ProxyState:
             decision = (
                 self.guard.check(
                     spec, {"url": target_url, "method": upper_method},
-                    worker_run_id=worker_run_id,
+                    worker_run_id=worker_run_id, call_id=transaction_id,
                 )
                 if isinstance(self.guard, DefaultPolicyGuard)
                 else self.guard.check(spec, {"url": target_url, "method": upper_method})
@@ -1080,6 +1082,7 @@ class _ProxyRequestHandler(http.server.BaseHTTPRequestHandler):
         deny_reason = state.check_target_allowed(
             method, normalized_target_url, target_host, target_port,
             worker_run_id=policy_worker_run_id,
+            transaction_id=transaction_id if policy_worker_run_id else "",
         )
         if deny_reason is not None:
             self._send_json_error(403, deny_reason)

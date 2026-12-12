@@ -15,7 +15,14 @@ from .approvals import (
     interactive_permission_url_matches,
 )
 from .rules import path_scope, url_scope
-from .write_policy import WritePolicyLedger
+from .write_policy import (
+    WRITE_POLICY_BUDGET_EXHAUSTED,
+    WRITE_POLICY_RULE,
+    WritePolicyLedger,
+    resolve_write_account,
+    screen_write,
+    write_ref,
+)
 
 if TYPE_CHECKING:
     from base_harness.tools.auth import AuthContextStore
@@ -47,14 +54,15 @@ class DefaultPolicyGuard:
         auth_store: "AuthContextStore | None" = None,
     ) -> None:
         self._clock = clock
-        # Coverage Unlock seam (RFC section 2.3, L1): the run's write-policy ledger. Stored and
-        # unused until the write-policy rule exists; without one that rule can never allow.
+        # ENH-08 (RFC section 2.3, L1): the run's write-policy ledger, the only owner of the
+        # write budget and tickets. Without one (or with another policy's) W8 has no opinion,
+        # so W9 is unreachable; W1-W5 still refuse.
         self._write_ledger = write_ledger
-        # Coverage Unlock seam (RFC section 2.2, W7): the run's host-owned auth-context store, the
-        # only trusted source of an `auth_context_id`'s account. Stored and unused until the
-        # write-policy rule exists; a guard built without one can never resolve an account, so
-        # W7 has no opinion and no policy write can be allowed (fail closed).
+        # ENH-08 (RFC section 2.2, W7): the run's host-owned auth-context store, the only trusted
+        # source of an `auth_context_id`'s account. A guard built without one can never resolve
+        # an account, so W7 has no opinion and no policy write can be allowed (fail closed).
         self._auth_store = auth_store
+        self._write_policy = config.write_policy
         self._require_http_permissions = require_http_permissions
         self._http_permissions: tuple[Approval, ...] = ()
         self._permission_intents: dict[str, str] = {}
@@ -67,6 +75,9 @@ class DefaultPolicyGuard:
         self._rules: tuple[tuple[str, Rule], ...] = (
             ("url_scope", partial(url_scope, config=config)),
             ("path_scope", partial(path_scope, config=config)),
+            # ENH-08 W0-W9; decided in `check` (it needs the worker run and call id). An allow
+            # here is terminal (I6): the approval rule and interactive grants are skipped.
+            (WRITE_POLICY_RULE, lambda _spec, _arguments: None),
             ("approval", self._ledger.check),
         )
 
@@ -167,13 +178,20 @@ class DefaultPolicyGuard:
         self, spec: ToolSpec, arguments: dict[str, Any], *, worker_run_id: str = "",
         call_id: str = "",
     ) -> PolicyDecision:
-        # `call_id` (Coverage Unlock seam, RFC P2): the executor's call, or the proxy's
-        # consumed ticket transaction; accepted and unused until the write-policy rule.
-        del call_id
+        # `call_id` (RFC P2/P3): the executor's call id, or the transaction id of the binding
+        # ticket the proxy consumed; the write-policy ticket key with `worker_run_id`.
         matching_permissions: tuple[Approval, ...] = ()
         approval_ref = ""
         approval_remaining: int | None = None
         for name, rule in self._rules:
+            if name == WRITE_POLICY_RULE:
+                try:
+                    verdict = self._write_policy_check(spec, arguments, worker_run_id, call_id)
+                except Exception as exc:
+                    return PolicyDecision.deny(name, f"{type(exc).__name__}: {exc}")
+                if verdict is not None:
+                    return verdict  # a deny, or the terminal allow of W9 / a redeemed ticket
+                continue
             allowed_refs: frozenset[str] | None = None
             interactive_tool = spec.name in INTERACTIVE_HTTP_GUARD_TOOLS
             if name == "approval" and (interactive_tool or spec.name == "http_proxy"):
@@ -244,6 +262,64 @@ class DefaultPolicyGuard:
             approval_ref=approval_ref,
             approval_remaining=approval_remaining,
         )
+
+    def _write_policy_check(
+        self, spec: ToolSpec, arguments: dict[str, Any], worker_run_id: str, call_id: str,
+    ) -> PolicyDecision | None:
+        """ENH-08 W0-W9 for `http_send` and the redeem-only proxy path (RFC 2.2, 2.3).
+
+        None is no opinion: the rules after this one decide exactly as without a policy."""
+        policy = self._write_policy
+        if policy is None or not policy.active:
+            return None  # W0
+        ledger = self._write_ledger
+        usable_ledger = ledger is not None and ledger.policy == policy
+        method = str(arguments.get("method", "")).upper()
+        url = arguments.get("url", "")
+        if spec.name == "http_proxy":
+            # P1/P4/P5: the proxy evaluates no W-rule; it only redeems a decision the tool guard
+            # already made and charged, by the trusted key of a consumed binding ticket.
+            if (
+                not spec.mutating or not usable_ledger or not worker_run_id or not call_id
+                or not isinstance(url, str)
+            ):
+                return None
+            entry = ledger.redeem(worker_run_id, call_id, method, url)
+            return None if entry is None else PolicyDecision.allow(approval_ref=write_ref(entry))
+        if spec.name != "http_send":
+            return None  # I5: every other tool keeps today's flow
+        screened = screen_write(policy, arguments)  # W1-W6
+        if screened is None or isinstance(screened, PolicyDecision):
+            return screened
+        # W7: a declared, run-owned, verified login account; never operator_static or session_id.
+        store = self._auth_store
+        if (
+            not usable_ledger or store is None or "session_id" in arguments
+            or not worker_run_id or not call_id or not isinstance(url, str)
+        ):
+            return None
+        account = resolve_write_account(
+            store, run_id=ledger.engine_run_id, origin=policy.target_origin,
+            context_id=arguments.get("auth_context_id"),
+        )
+        if account is None or not ledger.account_allowed(account):
+            return None
+        if not ledger.reserve(worker_run_id, call_id, method, url, screened):  # W8
+            return PolicyDecision.deny(
+                WRITE_POLICY_RULE,
+                "write policy budget is exhausted for this run, path or entry; do not retry — "
+                "report the write as not attempted",
+                WRITE_POLICY_BUDGET_EXHAUSTED,
+            )
+        return PolicyDecision.allow(  # W9: terminal allow, charged once with one ticket
+            approval_ref=write_ref(screened),
+            approval_remaining=ledger.remaining(url, screened),
+        )
+
+    def release_write_ticket(self, worker_run_id: str, call_id: str) -> None:
+        """Drop the call's unredeemed write ticket once the call is over (no refund, I2)."""
+        if self._write_ledger is not None and worker_run_id and call_id:
+            self._write_ledger.release(worker_run_id, call_id)
 
     def _missing_permission(
         self,
