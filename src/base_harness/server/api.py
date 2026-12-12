@@ -15,7 +15,7 @@ import stat
 import threading
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,6 +26,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from base_harness.documents import encode_documents
 from base_harness.engine import RunManager
+from base_harness.engine.checkpoint import RecoveryRefused
 from base_harness.errors import (
     EngineError,
     HarnessError,
@@ -147,6 +148,11 @@ class RunManagerProtocol(Protocol):
     def revalidate_run(self, run_id: str, **options: Any) -> EngineRunResult: ...
     def export_run(self, run_id: str, fmt: ExportFormat) -> ExportArtifact: ...
     def shutdown(self, *, wait: bool = True) -> None: ...
+
+
+# ENH-06 (3.6): rebuilds a run's spec and the SHA-256 of its effective record for crash
+# recovery. Raises `LookupError` for an unknown run or `RecoveryRefused` with a code of 5.4.
+RecoveryLoader = Callable[[str], tuple[ObjectiveSpec, str]]
 
 
 class ServerError(HarnessError):
@@ -804,8 +810,10 @@ class _BoundedHTTPServer(ThreadingHTTPServer):
         config: ServerConfig,
         exporter: RunExporter | None,
         stop_event: threading.Event,
+        recovery_loader: RecoveryLoader | None = None,
     ) -> None:
         self.manager = manager
+        self.recovery_loader = recovery_loader
         self.config = config
         self.exporter = exporter
         self.stop_event = stop_event
@@ -953,6 +961,9 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
                     ("cancel",): ("POST", lambda: self._handle_cancel_run(run_id, query)),
                     ("pause",): ("POST", lambda: self._handle_pause_run(run_id, query, False)),
                     ("resume",): ("POST", lambda: self._handle_pause_run(run_id, query, True)),
+                    # ENH-06 (5.3): crash recovery; `/resume` keeps its pause meaning.
+                    ("recovery",): ("GET", lambda: self._handle_recovery_status(run_id, query)),
+                    ("recover",): ("POST", lambda: self._handle_recover_run(run_id, query)),
                     ("result",): ("GET", lambda: self._handle_get_result(run_id, query)),
                     ("results",): ("GET", lambda: self._handle_get_result(run_id, query)),
                     ("state",): ("GET", lambda: self._handle_get_state(run_id, query)),
@@ -1249,6 +1260,58 @@ class _RunHttpHandler(BaseHTTPRequestHandler):
         if not callable(toggle):
             raise NotImplementedError(f"{name} is not supported by this manager")
         self._send_json(HTTPStatus.OK, _serialize_snapshot(toggle(run_id)))
+
+    def _recovery_inputs(self, run_id: str) -> tuple[ObjectiveSpec, str]:
+        """ENH-06 (3.6): the spec and effective-record digest the server's loader rebuilt.
+
+        Raises `RecoveryRefused` with a code of 5.4, or `_HttpApiError` 404 for a run the
+        loader does not know. A server without a loader serves hand-built specs, which have no
+        checkpoint store (`unbound_source`): a run this manager holds is `run_active`, any
+        other run is unknown here.
+        """
+        loader = self.server.recovery_loader
+        if loader is None:
+            self.server.manager.get_snapshot(run_id)  # EngineError: unknown run (404)
+            raise RecoveryRefused("run_active")
+        try:
+            return loader(run_id)
+        except LookupError:
+            raise _HttpApiError(HTTPStatus.NOT_FOUND, "run_not_found", "run not found") from None
+
+    def _recovery_method(self, name: str) -> Callable[..., Any]:
+        method = getattr(self.server.manager, name, None)
+        if not callable(method):
+            raise NotImplementedError(f"{name} is not supported by this manager")
+        return method
+
+    def _handle_recovery_status(self, run_id: str, query: dict[str, list[str]]) -> None:
+        """`GET /runs/{id}/recovery`: the preflight (steps 0 to 6 of 5.3), no write."""
+        self._require_query(query)
+        try:
+            spec, effective_sha256 = self._recovery_inputs(run_id)
+            check = self._recovery_method("recovery_preflight")(run_id, spec, effective_sha256)
+        except RecoveryRefused as exc:
+            check = {"recoverable": False, "code": exc.code}
+        state = "available" if check.get("recoverable") else "unavailable"
+        self._send_json(HTTPStatus.OK, {"run_id": run_id, "state": state, **check})
+
+    def _handle_recover_run(self, run_id: str, query: dict[str, list[str]]) -> None:
+        """`POST /runs/{id}/recover`: 202 with the snapshot, 404, or 409 with a code of 5.4."""
+        self._require_query(query)
+        self._require_same_origin()
+        payload = self._read_optional_json_object()
+        _check_keys(payload, set(), "recover")
+        self._require_not_shutting_down()
+        try:
+            spec, effective_sha256 = self._recovery_inputs(run_id)
+            snap = self._recovery_method("recover_run")(
+                run_id, spec, effective_sha256, background=True
+            )
+        except RecoveryRefused as exc:
+            raise _HttpApiError(
+                HTTPStatus.CONFLICT, exc.code, "run cannot be recovered"
+            ) from None
+        self._send_json(HTTPStatus.ACCEPTED, _serialize_snapshot(snap))
 
     def _handle_get_result(self, run_id: str, query: dict[str, list[str]]) -> None:
         self._require_query(query)
@@ -2095,6 +2158,7 @@ class LocalRunServer:
         *,
         exporter: RunExporter | None = None,
         owns_manager: bool | None = None,
+        recovery_loader: RecoveryLoader | None = None,
     ) -> None:
         if not isinstance(manager, (RunManager, RunManagerProtocol)):
             raise TypeError("manager must satisfy RunManagerProtocol")
@@ -2108,6 +2172,7 @@ class LocalRunServer:
         self._manager = manager
         self._config = cfg
         self._exporter = exporter
+        self._recovery_loader = recovery_loader
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._httpd: _BoundedHTTPServer | None = None
@@ -2154,6 +2219,7 @@ class LocalRunServer:
                 config=self._config,
                 exporter=self._exporter,
                 stop_event=self._stop_event,
+                recovery_loader=self._recovery_loader,
             )
             thread = threading.Thread(
                 target=httpd.serve_forever,

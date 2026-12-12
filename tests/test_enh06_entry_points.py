@@ -69,7 +69,10 @@ def test_cli_run_is_bound_and_resume_check_writes_nothing(tmp_path: Path) -> Non
             service.recover_run("local", result.run_id)
     finally:
         service.close()
-    assert status == {"run_id": result.run_id, "recoverable": False, "code": "cli_run_read_only"}
+    assert status == {
+        "run_id": result.run_id, "state": "unavailable", "recoverable": False,
+        "code": "cli_run_read_only",
+    }
     assert refused.value.status == 409 and refused.value.code == "cli_run_read_only"
     assert _tree(run_dir) == tree
 
