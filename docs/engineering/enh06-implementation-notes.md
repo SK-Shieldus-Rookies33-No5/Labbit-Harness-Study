@@ -1,7 +1,7 @@
 # ENH-06 라운드 체크포인트·충돌 복구 구현 기록
 
 작성 일시: 2026-12-12 10:57 KST (UTC+09:00)
-수정 일시: 2026-12-12 12:05 KST (UTC+09:00)
+수정 일시: 2026-12-12 12:25 KST (UTC+09:00)
 
 [RFC 5판](enh06-sqlite-checkpoint-rfc.md)(설계 승인)을 `ctype-lab/enh06-sqlite-checkpoints`
 브랜치에 구현한 기록이다. Claude Opus 5.5의 독립 구현 검토(`60bccb7..17adcd1`)에서
@@ -18,7 +18,7 @@
 | 닫힘 증인 `checkpoint_closed{reason}` | 작성기 `finish_close` | 공개 아카이브 `run.sqlite3`의 `public_events` | 사전 점검 5.4 행 7, UI·감사 |
 | 복구 증인 `run_recovered` | `RunManager._admit`(한 아카이브 트랜잭션) | `public_events` | 두 번째 복구 거부(행 8) |
 | 작성기 잠금 `.run.lock` | `RunManager.start_run`(`run_lock.acquire_new`) | 실행 디렉터리 | 복구(`acquire_existing`), UI 생존 확인 |
-| 유효 설정 다이제스트 | 진입점(`run_plan.run_experiment`) | 저장소 `checkpoint_meta.effective_sha256` | 복구 시 같은 설정으로 다시 렌더링한 바이트의 다이제스트와 비교(행 15) |
+| 유효 설정 다이제스트 | 진입점(`run_plan.run_experiment`, UI `UiJobService._start_job`) | 저장소 `checkpoint_meta.effective_sha256` | 복구 시 같은 설정으로 다시 렌더링한 바이트의 다이제스트와 비교(행 15) |
 | 비공개 로그 | 작성기 | `private/checkpoint.log` (닫힘 사유·shadow 결과만, 값 없음) | 운영자 |
 
 ## 2. 구현 범위
@@ -30,8 +30,9 @@
   확인(`COMPLETED`인 실행만 `checkpoint_close_unrecorded`로 취소), 복구 분기(J-5 순서).
 - 참여자·검증기: `engine/checkpoint.py`(상태 분류 표, 꼬리 표, 5.4 행 4–17), 사전 점검
   `engine/recovery.py`, 승인·재개 `RunManager.recover_run`/`recovery_preflight`.
-- 진입점: `run-plan run <config> --resume-run RUN_ID [--resume-check]`, 서버
-  `GET /runs/{id}/recovery`, `POST /runs/{id}/recover`(`/resume`은 일시정지 의미 유지).
+- 진입점: `run-plan run <config> --resume-run RUN_ID [--resume-check]`, UI 작업 서버와
+  `server/api.py`의 `GET /runs/{id}/recovery`, `POST /runs/{id}/recover`(`/resume`은 일시정지
+  의미 유지).
 
 ## 3. RFC와 다르게 한 부분
 
@@ -44,10 +45,34 @@
 3. **유효 설정 로더.** 기록을 다시 읽어 설정을 복원하는 로더 대신, 같은 설정·플래그·환경으로 기록을
    다시 렌더링해 그 다이제스트를 비교한다. 무엇이든 달라지면 `checkpoint_spec_mismatch`(RFC가 정한
    안전한 실패)다.
-4. **서버 복구.** 서버는 작업(job)에서 스펙을 다시 만드는 경로가 아직 없어 바인딩을 넘기지 않는다.
-   그래서 서버 실행에는 저장소가 없고(`unbound_source`), 두 경로는 코드만 답한다. CLI 실행은
-   `cli_run_read_only`(행 1), 행 2–14를 통과한 서버 실행은 `recovery_config_unavailable`이다.
-   서버에서의 승인(POST 성공)은 구현하지 않았다.
+4. **서버 복구 — 해소.** 이전에는 UI 서버가 바인딩을 넘기지 않아 서버 실행에 저장소가 없었고
+   두 경로는 코드만 답했다. 이제 다음과 같이 동작한다.
+   - **바인딩.** `UiJobService._prepare_run`(시작 준비를 분리한 함수)이 `experiment.effective.json`
+     바이트를 만들고, `_start_job`이 그 바이트를 쓴 뒤 `RunManager.bind_recovery`로 다이제스트를
+     넘긴다. UI 실행도 `.run.lock`을 잡고 `private/run_checkpoint.sqlite3`에 라운드를 커밋한다.
+     일회용 UI 키와 다른 비밀은 기록에 들어가지 않는다(키는 모델 입력에만 해석된다).
+   - **로더.** 복구는 기록을 경계 있는 no-follow 리더(`_read_bounded_sidecar`)로 읽고,
+     `_config_from_effective_record`가 기록에서 설정을 복원한다(파생 키 제거, `config` 출처
+     provider 경로만 되돌림, `env` 출처는 현재 환경). 같은 `_prepare_run`으로 기록을 다시 렌더링해
+     **읽은 바이트와 같아야** 하며, 그 다이제스트와 재구성한 스펙의 형태·기준 다이제스트를 저장소가
+     비교한다. 키는 현재 프로세스(환경 변수, 캐시된 카탈로그 키)에서만 온다. CLI의 3번(작업 파일을
+     다시 렌더링)과 달리 UI는 RFC 3.6대로 기록에서 복원한다.
+   - **실패 시.** 기록이 없거나 읽을 수 없거나(심볼릭 링크 포함) 다시 렌더링한 바이트와 다르면 행 15
+     `checkpoint_spec_mismatch`, provider·키·오라클·XSS 관찰기 준비가 실패하면
+     `recovery_config_unavailable`이다. 두 경우 모두 실패하는 바인딩을 사전 점검에 넘겨 행 2–14가
+     먼저 판정한다.
+   - **승인 단계.** 단계 0은 소유자 기록(없으면 404, 다른 소유자는 403)과 CLI 실행 거부
+     (`cli_run_read_only`)다. 이 서비스의 매니저가 아직 실행 중이면 `run_active`다. GET은 운영자
+     승인을 묻지 않고 `describe_engine`까지 평가한 뒤 하네스를 닫는다. POST는 시작과 같이 승인을
+     다시 묻고 `RunManager.recover_run`에 위임한다. 성공은 202와 스냅샷, 거부는 409와 5.4 코드이며
+     거부는 서비스 상태 DB의 `start_audit`에 `recovery_refused`로 남는다.
+   - **`server/api.py`.** `LocalRunServer(recovery_loader=...)`가 `(spec, effective_sha256)`을
+     돌려주면 같은 두 경로가 `recovery_preflight`/`recover_run`을 부른다. 로더가 없는 서버는 손으로
+     만든 스펙만 받으므로(저장소 없음) 모르는 실행은 404, 이 매니저가 가진 실행은 `run_active`다.
+     POST는 `/pause`·`/resume`·`/cancel`과 같은 교차 사이트 검사를 거친다.
+   - **RFC와 남은 차이.** provider 준비 실패는 행 15의 비교보다 먼저 `recovery_config_unavailable`로
+     답한다(행 17이 행 15보다 앞선다). 사전 점검의 임시 디렉터리는 RFC가 정한 서비스 상태 디렉터리가
+     아니라 시스템 임시 디렉터리다(실행 디렉터리 밖이라는 조건은 지킨다).
 5. **Iter43 C 연동 완료.** 보류된 ID가 있거나 공개가 중단되면 커밋을 거부한다. 공개 상태 중
    `withdrawals`만 저장한다. 복구 시 첫 스냅샷 전에 복원한 모든 발견 ID를 보류한다.
 6. **`_run_lifecycle` 시그니처 유지.** 기존 테스트가 위치 인자로 대체하므로 바꾸지 않았다. 바인딩은
@@ -121,9 +146,43 @@ uv run --locked pytest tests/test_enh06_checkpoint_contract.py tests/test_enh06_
 uv run --locked ruff check src/base_harness/ui_jobs.py tests/test_ui_cli_run_liveness.py
 ```
 
+### UI 서버 복구 (3절 4번)
+
+`32a229b`에서는 새 테스트 14개가 모두 실패했다. UI 실행에 저장소가 없어 픽스처의 전제가 깨지고,
+응답에 `state`가 없고, `LocalRunServer`에 `recovery_loader`가 없었다. 변경 후에는 모두 통과했다.
+충돌 픽스처(`tests/enh06_ui_scenario.py`)는 `UiJobService.start_job`으로 시작한 자식 프로세스를
+라운드 2 진행 중 SIGKILL로 죽인다. 복구는 새 서비스에서 라운드 3부터 계획하고 완료되며,
+`run_recovered`는 한 번 기록되고 저장소는 지워진다. 실행 중 두 번째 POST는 `run_active`, 완료 뒤
+GET·POST는 `run_settled`다. 거부 사례(`run_active`, `run_settled`, `recovery_limit_reached`,
+`checkpoint_missing`, 변조·심볼릭 링크·삭제된 기록의 `checkpoint_spec_mismatch`)마다 GET 코드와
+POST 코드가 같고, 실행 디렉터리의 모든 파일 모드와 SHA-256이 호출 전후에 같았다. UI 키 문자열은 기록과
+실행 디렉터리의 어떤 파일에도 없었다. 기존 `test_enh06_entry_points.py`의 기대값은 응답에 추가된
+`state` 필드만 반영했다.
+
+Linux, Python 3.12.14, `UV_OFFLINE=1`, 스크립트 모델만 사용했다. 서버는 테스트 안에서 루프백 임시
+포트로만 띄웠다.
+
+```sh
+uv run --locked pytest tests/test_enh06_checkpoint_contract.py tests/test_enh06_recovery.py \
+  tests/test_enh06_entry_points.py tests/test_ui_cli_runs.py tests/test_ui_cli_run_liveness.py \
+  tests/test_manager_operations.py tests/test_ui_recovery.py -n0     # 143 passed
+uv run --locked pytest tests/test_ui_*.py tests/test_oracle_ui_jobs.py tests/test_server.py \
+  tests/test_run_api_inventory.py tests/test_run_pause_resume.py \
+  tests/test_recovery_discovery_handoff.py tests/test_backend_e2e.py \
+  tests/test_judge_provider_config.py tests/test_assets_ui.py tests/test_asset_observations.py -n0
+  # 565 passed, 4 skipped
+uv run --locked ruff check src/base_harness/ui_jobs.py src/base_harness/server/api.py \
+  tests/test_ui_recovery.py tests/enh06_ui_scenario.py tests/test_enh06_entry_points.py
+```
+
+Ruff는 `ui_jobs.py`의 기존 `E501` 47건만 보고했다(`main`과 같은 건수). 미검증: 실제 provider
+키로 시작한 UI 실행의 복구, `config` 출처 provider 파일과 캐시된 카탈로그 키를 쓰는 작업의 복구,
+첨부(PDF)가 있는 실행의 복구, 판사(judge)를 켠 실행의 복구 후 게시, 두 POST의 진짜 동시 경합.
+
 ## 5. 남은 일
 
-- 서버 복구 승인 경로와 서버 실행의 바인딩(작업 스냅샷에서 스펙 재구성).
+- 위 미검증 항목. 특히 캐시된 카탈로그 키: 복원한 설정의 provider 경로가 절대 경로라서
+  `_declared_key_for`의 경로 검사가 키를 주지 않으면 환경 변수 키만 남는다.
 - 위 표의 미검증 AT, 특히 AT-01(같은 판정), AT-12(lineage 거부 행), AT-18(저장소 충돌 일관성),
   AT-26(shadow 모드 배선과 N1 측정).
 - 수정본 독립 구현 재검토.
@@ -134,7 +193,14 @@ uv run --locked ruff check src/base_harness/ui_jobs.py tests/test_ui_cli_run_liv
    지키지만, 루프 상태를 데이터 클래스로 묶으면 내보내기·복원이 이름 목록 대신 필드가 된다.
 2. 첫 커밋 전에 이미 정해진 종료(`final_status`가 기본값이 아님)는 커밋 대신 `loop_exit`로 닫는 편이
    증인 사유를 정확하게 남긴다.
-3. 서버 `_start_job`은 스펙 구성, 키 해석, 예약 기록을 한 함수에서 한다. "준비"와 "시작"을 나누면
-   복구가 같은 준비 단계를 재사용할 수 있다.
+3. 서버 `_start_job`의 준비 단계는 `_prepare_run`으로 나눴다(3절 4번). 그래도 `_prepare_run` 자체가
+   300줄이 넘는다. provider 키 해석, 자격 증명 범위 필터, 스펙 메타데이터 구성을 각각 함수로 빼면
+   복구와 시작의 차이(승인 질문 여부, 첨부 검증)가 인자 하나로 드러난다.
 4. `_RunAccumulator`의 비공개 컬렉션을 참여자가 밖에서 바꾼다(J-2 때문). 누적기에 내보내기·복원
    메서드를 두는 소유권 조정을 다음 계약 변경에서 검토할 만하다.
+5. UI 실행 디렉터리는 판사가 꺼져 있으면 `0o777`(umask 적용)로 만든다. umask가 그룹 쓰기를
+   허용하면(예: `002`) 경로 신뢰 검사가 실패해 그 실행에는 저장소가 없다(`path_untrusted`). CLI처럼
+   항상 `0o700`으로 만들지 결정이 필요하다.
+6. 유효 설정 기록은 출력 디렉터리와 작업 파일의 절대 경로를 담는다. 상태·출력 디렉터리를 옮기면 기록을
+   다시 렌더링한 바이트가 달라져 복구가 `checkpoint_spec_mismatch`로 거부된다(안전한 실패). 옮길
+   수 있어야 한다면 기록의 경로를 루트 기준 상대 경로로 바꾸는 계약 변경이 필요하다.
