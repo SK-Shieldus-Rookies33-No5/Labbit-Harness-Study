@@ -16,12 +16,13 @@ from base_harness.tools.builtin.common import http as http_common
 from base_harness.tools.builtin.common.request_budget import NetworkRequestBudget
 from base_harness.tools.transactions import (
     MASK,
+    REFERENCE_KEY,
     PointerError,
     TransactionStore,
     mask_record,
     resolve_pointer,
 )
-from base_harness.types import ToolContext, ToolOutput, ToolSpec
+from base_harness.types import ToolCall, ToolContext, ToolOutput, ToolResult, ToolSpec, ToolStatus
 
 Respond = Callable[[httpx.Request], httpx.Response]
 
@@ -1022,3 +1023,299 @@ def test_executor_shows_only_the_class_name_of_httpx_stream_errors() -> None:
         "request_not_read": "RequestNotRead",
         "runtime": "RuntimeError: plain runtime message",
     }
+
+
+# --------------------------------------------------------------------------- Iter43 B-fix
+# RFC revision 6, sections 5 and 9 (B-1 to B-5). Every bound is asserted on the result of
+# `DefaultToolExecutor.execute`, which masks with its own secret list before rule 2.1 cuts.
+
+
+def _bfix_executor(kit: Kit, secrets: tuple[str, ...] = ()) -> Any:
+    from base_harness.config import PolicyConfig
+    from base_harness.policy import DefaultPolicyGuard
+    from base_harness.tools import DefaultToolExecutor, ToolRegistry
+
+    registry = ToolRegistry()
+    for spec in kit.tools.values():
+        registry.register(spec)
+    return DefaultToolExecutor(
+        registry,
+        DefaultPolicyGuard(PolicyConfig(allowed_hosts=("localhost",))),
+        ToolLimits(),
+        extra_secrets=lambda: secrets,
+    )
+
+
+def _emit(executor: Any, call_id: str, tool: str = "http_extract", **arguments: Any) -> ToolResult:
+    return executor.execute(ToolCall(call_id, tool, arguments), ToolContext("run", call_id))
+
+
+def _as_reference(kit: Kit, transaction_id: str = "c1", source: str = "w-src") -> str:
+    """Turn a stored capture into a labelled read-only reference and return its label."""
+    kit.store.get("run", transaction_id)[REFERENCE_KEY] = {
+        "kind": "read_only_reference",
+        "source_worker_run_id": source,
+        "source_intent_id": "i-src",
+        "source_transaction_id": transaction_id,
+    }
+    return http_common._reference_label(kit.store.get("run", transaction_id))
+
+
+def _captured(payload: Any, authorization: str | None = None) -> Kit:
+    kit = Kit(lambda r: json_response(payload))
+    headers = {"Authorization": authorization} if authorization else {}
+    assert not kit.call("http_request", url="http://localhost/data", headers=headers).is_error
+    return kit
+
+
+_MARKER_RE = (
+    r"\n\[json value cut: (\d+) of (\d+) chars shown; use a deeper pointer\]"
+    r"\n(\[json shape: [^\]]+\])$"
+)
+
+
+def _cut(content: str) -> tuple[str, int, int, str]:
+    """(shown prefix, K, N, shape line) of a cut json result; fails when there is no marker."""
+    import re as regex
+
+    match = regex.search(_MARKER_RE, content)
+    assert match, content[-300:]
+    return content[: match.start()], int(match[1]), int(match[2]), match[3]
+
+
+def _within_bound(content: str, max_bytes: int) -> None:
+    assert len(content.encode("utf-8")) <= max_bytes
+
+
+def test_bfix1_oversized_json_value_is_cut_with_marker_and_shape() -> None:
+    """B-1. On base the value is cut at 8,000 chars with no marker (this test fails there)."""
+    payload = {"rows": [{"id": i, "name": f"row-{i:04d}"} for i in range(600)]}
+    kit = _captured(payload)
+    executor = _bfix_executor(kit)
+    full = json.dumps(payload["rows"], ensure_ascii=False)
+    assert len(full) > http_common.MAX_SLICE_CHARS
+
+    result = _emit(executor, "c2", transaction_id="c1", part="json", pointer="/rows")
+    assert result.ok and not result.truncated
+    _within_bound(result.content, http_common.JSON_PART_MAX_BYTES)
+    shown, k, n, shape = _cut(result.content)
+    assert (k, n) == (len(shown), len(full)) and k == http_common.MAX_SLICE_CHARS
+    assert shown == full[:k]
+    assert shape == "[json shape: array with 600 items]"
+
+    deeper = _emit(executor, "c3", transaction_id="c1", part="json", pointer="/rows/599")
+    assert deeper.ok and json.loads(deeper.content) == {"id": 599, "name": "row-0599"}
+    # A value that fits is emitted whole, without marker or shape line.
+    small = _emit(executor, "c4", transaction_id="c1", part="json", pointer="/rows/0")
+    assert small.content == '{"id": 0, "name": "row-0000"}'
+
+
+def test_bfix1_label_over_limit_is_replaced_by_its_fixed_clause() -> None:
+    """A label over 800 chars keeps only the clause without identifiers; a short one stays."""
+    payload = {"v": "x" * 10}
+    long_kit = _captured(payload)
+    long_label = _as_reference(long_kit, source="w" * 900)
+    assert len(long_label) > http_common.MAX_LABEL_CHARS
+    executor = _bfix_executor(long_kit)
+    ok = _emit(executor, "c2", transaction_id="c1", part="json", pointer="/v")
+    assert ok.content == http_common._REFERENCE_CLAUSE + '\n"xxxxxxxxxx"'
+    failed = _emit(executor, "c3", transaction_id="c1", part="json", pointer="/missing")
+    assert failed.status is ToolStatus.ERROR
+    assert failed.content.startswith(http_common._REFERENCE_CLAUSE + "\nextract failed: ")
+    assert "w" * 20 not in failed.content
+
+    short_kit = _captured(payload)
+    label = _as_reference(short_kit)
+    emitted = _emit(_bfix_executor(short_kit), "c2", transaction_id="c1", part="json", pointer="/v")
+    assert emitted.content == label + '"xxxxxxxxxx"'
+
+
+def _check_bounded_json(result: ToolResult, label: str, secret: str) -> tuple[str, int, int]:
+    content = result.content
+    assert result.ok and not result.truncated
+    _within_bound(content, http_common.JSON_PART_MAX_BYTES)
+    assert content.count("[read-only reference") == 1 and content.startswith(label)
+    assert mask_known_secrets(content, (secret,)) == content
+    shown, k, n, _shape = _cut(content)
+    assert k <= http_common.MAX_SLICE_CHARS
+    return shown[len(label) :], k, n
+
+
+@pytest.mark.parametrize("known_to", ["display", "executor"])
+def test_bfix2_one_char_secret_repeated_is_bounded_after_the_last_masking(known_to: str) -> None:
+    """B-2. Masking 2,000 one-char secrets grows the value eightfold after the handler."""
+    secret = "Q"
+    display = known_to == "display"
+    kit = _captured({"v": secret * 2000}, authorization=secret if display else None)
+    label = _as_reference(kit)
+    executor = _bfix_executor(kit, () if display else (secret,))
+    result = _emit(executor, "c2", transaction_id="c1", part="json", pointer="/v")
+    shown, k, n = _check_bounded_json(result, label, secret)
+    masked_value = json.dumps(MASK * 2000)
+    assert n == len(masked_value) and shown == masked_value[:k]
+    assert secret not in result.content
+
+
+def test_bfix2_four_byte_characters_are_cut_on_a_character_boundary() -> None:
+    value = "\U0001F600" * 6000
+    kit = _captured({"v": value})
+    label = _as_reference(kit)
+    result = _emit(_bfix_executor(kit), "c2", transaction_id="c1", part="json", pointer="/v")
+    shown, k, n = _check_bounded_json(result, label, "\U0001F600\U0001F600\U0001F601")
+    full = json.dumps(value, ensure_ascii=False)
+    assert n == len(full) and shown == full[:k]
+    # Fewer than 8,000 chars fit in the bytes; the marker says how many.
+    assert k < http_common.MAX_SLICE_CHARS
+
+
+def test_bfix2_executor_secret_straddling_the_cut_leaves_no_fragment() -> None:
+    """On base the handler cut at char 8,000 first and kept the secret's head."""
+    secret = "ZXCVBNMLKJHGFDS"
+    filler = "a" * 7990  # the serialized value starts with a quote: secret at chars 7991-8005
+    kit = _captured({"v": filler + secret + "b" * 3000})
+    executor = _bfix_executor(kit, (secret,))
+    result = _emit(executor, "c2", transaction_id="c1", part="json", pointer="/v")
+    assert result.ok
+    _within_bound(result.content, http_common.JSON_PART_MAX_BYTES)
+    for size in range(3, len(secret) + 1):
+        for start in range(len(secret) - size + 1):
+            assert secret[start : start + size] not in result.content
+    _cut(result.content)
+
+
+@pytest.mark.parametrize("word", ["deeper", "chars", "shape"])
+def test_bfix2_secret_equal_to_a_marker_word_gives_the_overflow_text(word: str) -> None:
+    kit = _captured({"v": "x" * 9000})
+    arguments = {"transaction_id": "c1", "part": "json", "pointer": "/v"}
+    result = _emit(_bfix_executor(kit, (word,)), "c2", **arguments)
+    assert result.ok and not result.truncated
+    assert result.content == http_common.JSON_OVERFLOW
+    # Twin: a secret that is not in the marker leaves the cut result.
+    twin = _emit(_bfix_executor(kit, ("zzz",)), "c3", **arguments)
+    _cut(twin.content)
+
+
+def test_bfix3_overlong_pointer_error_is_bounded() -> None:
+    """B-3. The echo of a 50,000-char pointer keeps 300 chars of message and drops its tail."""
+    kit = _captured({"a": 1})
+    label = _as_reference(kit)
+    executor = _bfix_executor(kit)
+    pointer = "/" + "x" * 49_990 + "TAILMARK"
+    result = _emit(executor, "c2", transaction_id="c1", part="json", pointer=pointer)
+    assert result.status is ToolStatus.ERROR and not result.truncated
+    _within_bound(result.content, http_common.EXTRACT_ERROR_MAX_BYTES)
+    prefix = label + "extract failed: "
+    assert result.content.startswith(prefix) and result.content.endswith("…")
+    assert len(result.content) == len(prefix) + http_common.MAX_ERROR_MESSAGE_CHARS
+    assert "TAILMARK" not in result.content
+
+    short = _emit(executor, "c3", transaction_id="c1", part="json", pointer="/missing")
+    assert short.content == f"{prefix}no value at '/missing' (stopped at 'missing')"
+    regex = _emit(executor, "c4", transaction_id="c1", part="regex", pattern="(")
+    assert regex.status is ToolStatus.ERROR and regex.content.startswith(prefix)
+    assert not regex.content.endswith("…")
+
+
+def test_bfix3_error_prefix_rewritten_by_masking_gives_the_overflow_text() -> None:
+    kit = _captured({"a": 1})
+    result = _emit(
+        _bfix_executor(kit, ("failed",)), "c2", transaction_id="c1", part="json", pointer="/b"
+    )
+    assert result.status is ToolStatus.ERROR
+    assert result.content == http_common.EXTRACT_ERROR_OVERFLOW
+
+
+def test_bfix4_reflected_credential_is_masked_and_clean_body_is_shown() -> None:
+    """B-4. The handler still masks with the record's display secrets."""
+    token = "tok-bfix4-SECRET-9f1c"
+    reflected = _captured({"echo": {"authorization": f"Bearer {token}", "user": "alice"}},
+                          authorization=f"Bearer {token}")
+    result = _emit(_bfix_executor(reflected), "c2", transaction_id="c1", part="json",
+                   pointer="/echo")
+    assert result.ok and token not in result.content and MASK in result.content
+    assert json.loads(result.content)["user"] == "alice"
+
+    clean = _captured({"echo": {"user": "alice"}}, authorization=f"Bearer {token}")
+    twin = _emit(_bfix_executor(clean), "c2", transaction_id="c1", part="json", pointer="/echo")
+    assert twin.ok and json.loads(twin.content) == {"user": "alice"}
+
+
+def _kit_with_transactions(count: int, prefix: str = "tx-") -> Kit:
+    kit = Kit(lambda r: json_response({"ok": True}))
+    for i in range(count):
+        kit.call("http_request", f"{prefix}{i:04d}", url="http://localhost/")
+    assert len(kit.store.ids("run")) == count
+    return kit
+
+
+def test_bfix5_lookup_failure_lists_the_newest_twenty_ids() -> None:
+    """B-5. On base the message listed all 500 IDs (this test fails there)."""
+    kit = _kit_with_transactions(500)
+    result = _emit(_bfix_executor(kit), "c-x", transaction_id="nope", part="status")
+    assert result.status is ToolStatus.ERROR and not result.truncated
+    _within_bound(result.content, http_common.EXTRACT_ERROR_MAX_BYTES)
+    listed = ", ".join(f"tx-{i:04d}" for i in range(480, 500))
+    assert result.content == (
+        "unknown transaction_id 'nope' (no earlier-round traffic is available to this worker); "
+        f"stored: {listed}; 480 more not listed"
+    )
+    assert not any(f"tx-{i:04d}" in result.content for i in range(480))
+
+    # The two other callers of _stored_record give the same bounded message.
+    for arguments in ({"baseline_id": "nope", "test_id": "tx-0000"},
+                      {"baseline_id": "tx-0000", "test_id": "nope"}):
+        compared = kit.call("http_compare", "c-y", **arguments)
+        assert compared.is_error and compared.content == result.content
+
+
+def test_bfix5_lookup_failure_with_few_ids_is_unchanged() -> None:
+    kit = _kit_with_transactions(3)
+    result = _emit(_bfix_executor(kit), "c-x", transaction_id="nope", part="status")
+    assert result.content == (
+        "unknown transaction_id 'nope' (no earlier-round traffic is available to this worker); "
+        "stored: tx-0000, tx-0001, tx-0002"
+    )
+
+
+def test_bfix5_resolver_text_is_kept_to_300_chars() -> None:
+    kit = _kit_with_transactions(1)
+    unknown = "n" * 1000 + "TAILMARK"
+    result = _emit(_bfix_executor(kit), "c-x", transaction_id=unknown, part="status")
+    reason, _, stored = result.content.partition("; stored: ")
+    assert len(reason) == http_common.MAX_ERROR_MESSAGE_CHARS and reason.endswith("…")
+    assert stored == "tx-0000" and "TAILMARK" not in result.content
+
+
+def test_bfix_lookup_bound_overflows_when_masking_breaks_the_size() -> None:
+    """The lookup message is checked after the executor's masking like the other errors."""
+    kit = _kit_with_transactions(20, prefix="y" * 40)
+    # Each "y" grows into an 8-char token: 20 IDs of 44 chars no longer fit 4,800 bytes once
+    # the executor has masked the message.
+    result = _emit(_bfix_executor(kit, ("y",)), "c-x", transaction_id="n", part="status")
+    assert result.status is ToolStatus.ERROR and not result.truncated
+    assert result.content == http_common.EXTRACT_ERROR_OVERFLOW
+    # Twin: without the secret the same message fits and lists all 20 IDs.
+    twin = _emit(_bfix_executor(kit), "c-x", transaction_id="n", part="status")
+    assert twin.content.endswith("y" * 40 + "0019") and "more not listed" not in twin.content
+
+
+def test_bfix_overflow_texts_are_constants_under_512_bytes() -> None:
+    for text in (http_common.JSON_OVERFLOW, http_common.EXTRACT_ERROR_OVERFLOW):
+        assert len(text.encode("utf-8")) < 512
+    assert http_common.JSON_OVERFLOW == (
+        "[json value could not be shown within the output bound; use a deeper pointer]"
+    )
+    assert http_common.EXTRACT_ERROR_OVERFLOW == (
+        "[extract failed; the error text could not be shown within the output bound]"
+    )
+
+
+def test_bfix_other_parts_keep_their_results_unbounded_by_the_rule() -> None:
+    """Successful results of other parts carry no bound of their own (RFC 5, item 6)."""
+    kit = _captured({"a": 1})
+    for arguments in ({"part": "status"}, {"part": "body"}, {"part": "headers"}):
+        output = kit.call("http_extract", "c2", transaction_id="c1", **arguments)
+        assert output.public_bound is None and not output.is_error
+    json_output = kit.call("http_extract", "c3", transaction_id="c1", part="json", pointer="")
+    assert json_output.public_bound is not None
+    assert json_output.public_bound.max_bytes == http_common.JSON_PART_MAX_BYTES
