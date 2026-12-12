@@ -1,10 +1,14 @@
 # ENH-06 라운드 체크포인트·충돌 복구 구현 기록
 
 작성 일시: 2026-12-12 10:57 KST (UTC+09:00)
+수정 일시: 2026-12-12 11:24 KST (UTC+09:00)
 
 [RFC 5판](enh06-sqlite-checkpoint-rfc.md)(설계 승인)을 `ctype-lab/enh06-sqlite-checkpoints`
-브랜치(기준 `main` `60bccb7`)에 구현한 기록이다. 구현자는 Opus 5.5 워커다.
-**독립 구현 검토는 아직 받지 않았다.** 설계 승인만으로 구현을 검토 완료로 표시하지 않는다.
+브랜치에 구현한 기록이다. Claude Opus 5.5의 독립 구현 검토(`60bccb7..17adcd1`)에서
+비밀 재증명 누락과 Iter43 C 연동 누락으로 병합이 보류됐다. `main` `047dd01`로 리베이스한 뒤
+재등장한 텍스트는 변경 행과 디스패치마다 다시 증명하고(`9367d21`), 발견 기록은 J-4~J-6에 따라
+내보내고 복원한다(`3a4a506`). 복구 파일 검사, 닫기 시도 집계와 디스패치 기록기 수명도
+수정했다(`94621f1`). **수정본의 독립 구현 재검토는 아직 받지 않았다.**
 
 ## 1. 정보 흐름
 
@@ -21,7 +25,7 @@
 
 - 저장소·작성기·증명·닫힘 절차: `run_checkpoint.py`, 경로 신뢰 `private_files.py`, 잠금
   `run_lock.py`. 늦은 비밀은 `TransactionStore.set_run_secret_observer`로 받는다(잠금 해제 후 전달).
-- 엔진(`runtime.py`): 호출 지점 1·2(루프 반복의 첫 문장, H6 `refresh_release`는 존재할 때만),
+- 엔진(`runtime.py`): 호출 지점 1·2(루프 반복의 첫 문장, H6 `refresh_release` 후 커밋),
   3(`_execute_round_intents` 상단 디스패치 기록), 4(루프 종료 직후 `loop_exit` 닫힘), 루프 종료
   확인(`COMPLETED`인 실행만 `checkpoint_close_unrecorded`로 취소), 복구 분기(J-5 순서).
 - 참여자·검증기: `engine/checkpoint.py`(상태 분류 표, 꼬리 표, 5.4 행 4–17), 사전 점검
@@ -44,8 +48,8 @@
    그래서 서버 실행에는 저장소가 없고(`unbound_source`), 두 경로는 코드만 답한다. CLI 실행은
    `cli_run_read_only`(행 1), 행 2–14를 통과한 서버 실행은 `recovery_config_unavailable`이다.
    서버에서의 승인(POST 성공)은 구현하지 않았다.
-5. **Iter43 C 단계 부재.** `discovery_release`·`refresh_release`는 존재할 때만 호출한다. 현재
-   `main`에는 없으므로 해당 상태는 정지 상태로 본다. AT-25는 검증하지 않았다.
+5. **Iter43 C 연동 완료.** 보류된 ID가 있거나 공개가 중단되면 커밋을 거부한다. 공개 상태 중
+   `withdrawals`만 저장한다. 복구 시 첫 스냅샷 전에 복원한 모든 발견 ID를 보류한다.
 6. **`_run_lifecycle` 시그니처 유지.** 기존 테스트가 위치 인자로 대체하므로 바꾸지 않았다. 바인딩은
    `RunManager.bind_recovery(run_id, digest)`로 넘기고, 복구는 `_recover_lifecycle`을 쓴다.
    `run_plan._acquire_run_lock`은 더 이상 `run_experiment`가 부르지 않는다(매니저가 소유).
@@ -55,13 +59,30 @@
 
 ## 4. 검증
 
-환경: Linux, Python(uv 잠금), 스크립트 모델만 사용. 실제 제공자·대상은 호출하지 않았다.
+Linux, Python 3.12.14, `UV_OFFLINE=1`, 코드 기준 `94621f1`. 스크립트 모델만 사용했다.
+실제 제공자·대상은 호출하지 않았다.
 
-| 명령 | 결과 |
-|---|---|
-| `uv run --locked pytest -q tests/test_enh06_checkpoint_contract.py tests/test_enh06_recovery.py tests/test_enh06_entry_points.py tests/test_run_secret_coverage.py tests/test_run_secret_coverage_rule.py` | 전부 통과 |
-| `uv run --locked ruff check` (변경·신규 파일) | 새 지적 없음. `run_plan.py` 3건, `ui_jobs.py`의 기존 지적은 `HEAD`에도 있다 |
-| 관련 기존 테스트 파일 60개를 파일별로 실행 | 회귀 없음. 실패 5건(`test_bola_coverage_ledger`, `test_checklist_pdf_wiring`, `test_claude_cli_provider`, `test_experiment::test_private_sqlmap_reaches_only_sqli_proof_worker`, `test_planner_terminal_boundaries` 2건)은 `HEAD` 내보내기에서도 같게 실패한다 |
+```sh
+uv run --locked pytest \
+  tests/test_enh06_checkpoint_contract.py \
+  tests/test_enh06_recovery.py \
+  tests/test_enh06_entry_points.py \
+  tests/test_recovery_discovery_handoff.py \
+  tests/test_discovery_release.py \
+  tests/test_run_secret_coverage.py \
+  tests/test_run_secret_coverage_rule.py \
+  tests/test_auth_context_handoff*.py \
+  tests/test_manager_operations.py \
+  tests/test_run_pause_resume.py \
+  tests/test_ui_cli_runs.py \
+  tests/test_ui_cli_run_liveness.py \
+  tests/test_run_api_inventory.py --tb=short -ra
+uv run --locked ruff check $(git diff --name-only e8d0f3e 94621f1 -- '*.py')
+uv run --locked ruff check $(git diff --name-only 047dd01 94621f1 -- '*.py')
+```
+
+테스트 246개가 통과했다. 수정한 Python 파일 7개의 Ruff 지적은 없다. 브랜치 전체에서는
+`run_plan.py` 3건, `ui_jobs.py` 47건이 남았다. `047dd01` 두 파일의 규칙별 건수와 같다.
 
 `test_enh06_recovery.py`의 충돌 픽스처는 자식 프로세스를 실제 SIGKILL로 죽인다(라운드 2 진행 중).
 복구는 새 매니저에서 라운드 3부터 이어 가고, `w2`를 `interrupted`로 기록하며, 두 번째 복구를
@@ -71,7 +92,15 @@
 
 | 검증함 | 일부만 | 검증하지 않음 |
 |---|---|---|
-| AT-02, 05, 06, 07, 11, 17, 24, 27, 29, 30, 32 | AT-03(라운드·일시정지 시간), 09(아카이브 접두부 불변), 13(`resumed` 공백), 16, 19(CLI 거부·점검만), 20, 21, 22 | AT-01, 04, 08, 10, 12, 14, 15, 18, 23, 25, 26(shadow 모드는 작성기에만 있고 배선 안 함), 28, 31 |
+| AT-05(g'), 06, 11, 17, 24, 25, 27(d5), 30, 32 | AT-02, 03(라운드·일시정지 시간), 05, 07, 09(아카이브 접두부 불변), 13(`resumed` 공백), 16, 19(CLI 거부·점검만), 20, 21, 22, 27, 29 | AT-01, 04, 08, 10, 12, 14, 15, 18, 23, 26, 28, 31 |
+
+- AT-05(g')에서 저장소를 떠난 뒤 비밀로 등록된 문자열은 라운드·디스패치 모두 수정 전에는
+  기록됐고 수정 후에는 거부됐다. AT-05(h)와 비공개·임시 파일 전체 검사는 남았다.
+- AT-25는 보류·중단 시 저장 거부, 정상 실행과 SQLite 백업 복원의 첫 스냅샷·플래너 요청·워커
+  전달값 차이, 복원 후 철회 횟수를 확인한다. 복구 계획은 테스트가 백업에서 직접 구성한다.
+- AT-27(d5)는 루프 종료 시 비우기·증인·삭제가 전부 실패하면 합성 전에 취소됨을 확인한다.
+  (a)~(c)는 미검증이다. AT-02의 `result_lost`와 단일 요청, AT-07 동시성, AT-21 획득·디스패치
+  차단 검사, AT-29의 활성 저널과 `checkpoint_changed` 결함 주입도 남았다.
 
 ## 5. 남은 일
 
@@ -79,11 +108,11 @@
 - `ui_jobs`의 생존 판정을 모든 출처로 확장(현재는 CLI 출처만 `.run.lock`을 본다).
 - 위 표의 미검증 AT, 특히 AT-01(같은 판정), AT-12(lineage 거부 행), AT-18(저장소 충돌 일관성),
   AT-26(shadow 모드 배선과 N1 측정).
-- 독립 구현 검토(설계와 구현을 따로 평가).
+- 수정본 독립 구현 재검토.
 
 ## 6. 개선 제안
 
-1. `ExplorationEngine.run`은 루프 전 지역 변수 58개를 가진 함수다. AT-17 조사가 이를 기계적으로
+1. `ExplorationEngine._run_observed`는 루프 전 지역 변수가 많다. AT-17 조사가 이를 기계적으로
    지키지만, 루프 상태를 데이터 클래스로 묶으면 내보내기·복원이 이름 목록 대신 필드가 된다.
 2. 첫 커밋 전에 이미 정해진 종료(`final_status`가 기본값이 아님)는 커밋 대신 `loop_exit`로 닫는 편이
    증인 사유를 정확하게 남긴다.
