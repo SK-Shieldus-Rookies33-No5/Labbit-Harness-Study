@@ -133,6 +133,41 @@ def side_effect_url(url: str) -> bool:
 _ROUTE_GROUP = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 _MAX_SELECTOR = 200
 
+# Rendering subresources of a document (BUG-23). A single-page app renders its login form and
+# its pages only after its script and style bundles load, and their hashed URLs cannot be
+# approved in advance (routing also disables the browser cache, so every page reloads them).
+# In login mode they are fetched as `browser_login` fetches them: GET, the exact login origin,
+# in policy scope, never a side-effect URL. Documents, XHR/fetch and every other request type
+# still spend an http_request GET grant.
+STATIC_SUBRESOURCE_TYPES = frozenset({
+    "script", "stylesheet", "image", "font", "media", "manifest", "texttrack",
+})
+_MAX_BLOCKED_GET_SAMPLES = 10
+# Fixed recovery guidance per login-mode failure stage; no page text or selector is echoed.
+_STAGE_HINTS = {
+    "login_page": (
+        "the login page did not load; login_page_url needs an http_request GET approval and "
+        "must answer 200 without a redirect"
+    ),
+    "login_activation": (
+        "a login_activations selector was not visible and unique in time; re-inspect the "
+        "rendered login page"
+    ),
+    "login_fields": (
+        "user_selector, password_selector or login_submit_selector was not visible and unique "
+        "in time, or the password field is not type=password; re-inspect the rendered form"
+    ),
+    "login_submit": (
+        "the submit click did not produce exactly one 2xx response from login_url; check that "
+        "login_url is the POST the form really sends"
+    ),
+    "login_success": (
+        "login_success_selector did not appear, or the page kept loading; omit it or use one "
+        "observed after a successful login"
+    ),
+    "deadline": "the call ran out of time; lower max_pages or resume from pending_page_urls",
+}
+
 
 def _clean_inventory(data: Any, secrets: tuple[str, ...]) -> dict[str, Any]:
     """Bound raw DOM metadata before it is stored or returned.
@@ -627,7 +662,7 @@ def _discover_runner(
                     "127.0.0.1", "localhost", "::1",
                 }:
                     raise E2EPreparationError("scope", "HTTPS or loopback required")
-                if args["url"] != args["login_url"]:
+                if args.get("url", args["login_url"]) != args["login_url"]:
                     raise E2EPreparationError("scope", "approval URL must be login URL")
                 urls = [args["login_page_url"], args["login_url"], *args["seed_urls"]]
                 if any(
@@ -644,8 +679,15 @@ def _discover_runner(
                     login_url=args["login_url"], page_url=args["login_page_url"],
                 )
             except (E2EPreparationError, CredentialResolutionError, TypeError, ValueError) as exc:
-                return ToolOutput(f"Browser E2E discovery rejected: {type(exc).__name__}",
-                                  is_error=True)
+                # Both error types carry fixed, non-secret reasons; anything else is named only.
+                detail = (
+                    f" at {exc.stage}: {exc}" if isinstance(exc, E2EPreparationError)
+                    else f": {exc}" if isinstance(exc, CredentialResolutionError) else ""
+                )
+                return ToolOutput(
+                    f"Browser E2E discovery rejected: {type(exc).__name__}{detail}",
+                    is_error=True,
+                )
 
         run_id = store.cookie_run_id(context.run_id)
         attempt_key: tuple[Any, ...] = (
@@ -662,6 +704,7 @@ def _discover_runner(
         observed: dict[str, Any] = {
             "phase": "login" if gate is None else "crawl", "login_posts": 0, "requests": 0,
             "redirects_blocked": 0, "skipped_side_effect_links": 0,
+            "stage": "browser", "static_subresources": 0, "blocked_get_urls": [],
         }
         pages: list[dict[str, Any]] = []
         blocked_pages: set[str] = set()
@@ -697,6 +740,21 @@ def _discover_runner(
             except (E2EPreparationError, TypeError, ValueError):
                 return False
 
+        def note_blocked_get(url: str) -> None:
+            """Login mode: keep a bounded, sanitized sample of refused GETs for recovery."""
+            if gate is not None:
+                return
+            samples = observed["blocked_get_urls"]
+            try:
+                shown = (
+                    sanitize_url_metadata(urldefrag(url).url, secrets)
+                    if _origin(url) == origin else "[outside-origin]"
+                )
+            except (E2EPreparationError, TypeError, ValueError):
+                shown = "[invalid-url]"
+            if shown not in samples and len(samples) < _MAX_BLOCKED_GET_SAMPLES:
+                samples.append(shown)
+
         def read_allowed(url: str) -> bool:
             allowed = spend(url, lambda: guard_check(
                 guard, read_request_spec(), {"method": "GET", "url": url}, context.run_id,
@@ -704,7 +762,18 @@ def _discover_runner(
             if not allowed and (gate is None or not gate.lost_reason):
                 observed["blocked_get_count"] = observed.get("blocked_get_count", 0) + 1
                 observed["page_blocked_gets"] = observed.get("page_blocked_gets", 0) + 1
+                note_blocked_get(url)
             return allowed
+
+        def static_subresource(request: Any) -> bool:
+            """Login mode only: a rendering subresource that needs no GET grant (BUG-23)."""
+            if gate is not None:
+                return False
+            try:
+                resource_type = str(request.resource_type)
+            except Exception:
+                return False
+            return resource_type in STATIC_SUBRESOURCE_TYPES and not side_effect_url(request.url)
 
         def redirect_hop_allowed(url: str) -> bool:
             observed["requests"] += 1
@@ -743,7 +812,13 @@ def _discover_runner(
             if _companion(route):
                 return
             if not safe_url(request.url, allow_query=True, allow_hash=False):
+                if request.method == "GET":
+                    note_blocked_get(request.url)
                 route.abort()
+            elif request.method == "GET" and static_subresource(request):
+                observed["static_subresources"] += 1
+                if forward(route, redirect_hop_allowed) == "redirect_blocked":
+                    observed["redirects_blocked"] += 1
             elif request.method == "GET":
                 if read_allowed(request.url):
                     if forward(route, redirect_hop_allowed) == "redirect_blocked":
@@ -785,10 +860,13 @@ def _discover_runner(
                     if gate is not None:
                         gate.install(browser_context, page)
                     if gate is None:
+                        observed["stage"] = "login_page"
                         page.goto(args["login_page_url"], wait_until="domcontentloaded",
                                   timeout=remaining_ms())
+                        observed["stage"] = "login_activation"
                         for selector in args.get("login_activations", []):
                             visible_unique(selector).click(timeout=remaining_ms())
+                        observed["stage"] = "login_fields"
                         user = visible_unique(args["user_selector"])
                         password = visible_unique(args["password_selector"])
                         submit = visible_unique(args["login_submit_selector"])
@@ -798,16 +876,17 @@ def _discover_runner(
                             )
                         user.fill(resolved.user_id, timeout=remaining_ms())
                         password.fill(resolved.password, timeout=remaining_ms())
+                        observed["stage"] = "login_submit"
                         with page.expect_response(
                             lambda response: response.url == args["login_url"]
                             and response.request.method == "POST", timeout=remaining_ms(),
                         ) as pending_login:
                             submit.click(timeout=remaining_ms())
+                        observed["login_status"] = pending_login.value.status
                         if observed["login_posts"] != 1 or not (
                             200 <= pending_login.value.status < 300
                         ):
                             raise E2EPreparationError("login", "login did not succeed")
-                        observed["login_status"] = pending_login.value.status
                         login_body = pending_login.value.request.post_data or ""
                         try:
                             login_json = json.loads(login_body)
@@ -828,6 +907,7 @@ def _discover_runner(
                         observed["login_ciphertext_field_present"] = any(
                             "ciphertext" in name or "encrypted" in name for name in names
                         )
+                        observed["stage"] = "login_success"
                         if args.get("login_success_selector"):
                             visible_unique(args["login_success_selector"])
                         else:
@@ -838,6 +918,7 @@ def _discover_runner(
                             and len(fragment.split("/", 2)) > 1 else ""
                         )
                         observed["phase"] = "crawl"
+                        observed["stage"] = "crawl"
                         if safe_url(page.url) and page.url != args["login_page_url"]:
                             queue.append(page.url)
                             queued.add(page.url)
@@ -1080,8 +1161,12 @@ def _discover_runner(
                         gate.abort_inflight(strict=False)
                     browser.close()
         except E2EPreparationError as exc:
+            if gate is None:
+                return _login_mode_failure(observed, exc)
             return ToolOutput(f"Browser E2E discovery failed at {exc.stage}", is_error=True)
         except Exception as exc:
+            if gate is None:
+                return _login_mode_failure(observed, exc)
             return ToolOutput(f"Browser E2E discovery failed: {type(exc).__name__}",
                               is_error=True)
 
@@ -1119,6 +1204,8 @@ def _discover_runner(
                 route_group if _ROUTE_GROUP.fullmatch(route_group or "") else ""
             ),
             "blocked_get_count": observed.get("blocked_get_count", 0),
+            "blocked_get_urls": observed["blocked_get_urls"],
+            "static_subresource_count": observed["static_subresources"],
             "redirects_blocked": observed["redirects_blocked"],
             "skipped_side_effect_link_count": observed["skipped_side_effect_links"],
             "session_lost": bool(observed.get("session_lost")),
@@ -1127,6 +1214,42 @@ def _discover_runner(
         }))
 
     return run, credential_ids
+
+
+def _login_mode_failure(observed: Mapping[str, Any], exc: BaseException) -> ToolOutput:
+    """Actionable login-mode failure (BUG-23): the stage reached, a fixed cause and bounded,
+    sanitized request counters. A Playwright message (selectors, call log, page text) is never
+    echoed; `blocked_get_urls` was sanitized when it was recorded."""
+    stage = str(observed.get("stage") or "browser")
+    if isinstance(exc, E2EPreparationError):
+        cause = str(exc)  # fixed internal reasons only
+        if exc.stage in {"deadline", "browser", "input_validation"}:
+            stage = exc.stage
+    else:
+        cause = type(exc).__name__
+    hint = _STAGE_HINTS.get(stage, "")
+    blocked = list(observed.get("blocked_get_urls", []))
+    if blocked:
+        hint += (
+            "; GETs refused by policy are sampled in blocked_get_urls: request http_request GET "
+            "approvals for the ones the page needs, or report the gap"
+        )
+    diagnostic = {
+        "stage": stage,
+        "cause": cause,
+        "login_post_sent": bool(observed.get("login_posts")),
+        "login_status": int(observed.get("login_status", 0) or 0),
+        "blocked_get_count": int(observed.get("blocked_get_count", 0) or 0),
+        "blocked_get_urls": blocked,
+        "static_subresource_count": int(observed.get("static_subresources", 0) or 0),
+        "redirects_blocked": int(observed.get("redirects_blocked", 0) or 0),
+        "hint": hint.lstrip("; "),
+    }
+    return ToolOutput(
+        f"Browser E2E discovery failed at {stage}: {cause}; diagnostic: "
+        + json.dumps(diagnostic, sort_keys=True),
+        is_error=True,
+    )
 
 
 def _remember(
@@ -1261,15 +1384,29 @@ def browser_e2e_discover_tool(
             "After an approved login, crawl bounded same-origin GET pages in one isolated "
             "browser session and inventory visible form fields, submit controls, and links. "
             "Action POSTs and WebSockets are blocked. Resume pending pages in later calls. "
-            "Declared form actions are unverified leads. No session token format is assumed."
+            "Declared form actions are unverified leads. No session token format is assumed. "
+            "The approval is the login POST: url defaults to login_url. Each page document "
+            "and XHR/fetch GET spends an http_request GET grant; the page's own same-origin "
+            "scripts, styles, images and fonts load without one. A failure names its stage "
+            "and lists refused GETs in blocked_get_urls."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "method": {"const": "POST"},
-                "url": {"type": "string"},
-                "login_url": {"type": "string"},
-                "login_page_url": {"type": "string"},
+                "url": {
+                    "type": "string",
+                    "description": "Optional; the approved login POST URL, always equal to "
+                                   "login_url. Omit it to use login_url.",
+                },
+                "login_url": {
+                    "type": "string",
+                    "description": "The POST URL the login form really sends (observed).",
+                },
+                "login_page_url": {
+                    "type": "string",
+                    "description": "The page that renders the login form; needs a GET grant.",
+                },
                 "companion_status_url": {"type": "string"},
                 "seed_urls": {"type": "array", "items": {"type": "string"},
                               "minItems": 1, "maxItems": 10},
@@ -1282,7 +1419,7 @@ def browser_e2e_discover_tool(
                 "login_success_selector": {"type": "string"},
                 "max_pages": {"type": "integer", "minimum": 1, "maximum": 30},
             },
-            "required": ["method", "url", "login_url", "login_page_url", "seed_urls",
+            "required": ["login_url", "login_page_url", "seed_urls",
                          "credential_id", "user_selector", "password_selector",
                          "login_submit_selector"],
             "additionalProperties": False,
@@ -1291,7 +1428,27 @@ def browser_e2e_discover_tool(
         mutating=True,
         url_params=("url", "login_url", "login_page_url", "companion_status_url"),
         timeout_s=90,
+        resolve_arguments=resolve_login_mode_arguments,
     )
+
+
+def resolve_login_mode_arguments(args: dict[str, Any], _context: ToolContext) -> dict[str, Any]:
+    """`ToolSpec.resolve_arguments` of `browser_e2e_discover` (BUG-23).
+
+    The only POST this tool sends is the login POST, so the approved `url` is `login_url`.
+    An omitted `url`/`method` is filled before the policy guard checks the call; a `url`
+    naming anything else is refused here, before any grant is spent, instead of reaching the
+    guard as an unapproved POST to some page."""
+    login_url = args.get("login_url")
+    if "url" not in args:
+        args["url"] = login_url
+    elif args["url"] != login_url:
+        raise ValueError(
+            "url is the approved login POST and must equal login_url; omit url or set it "
+            "to login_url"
+        )
+    args.setdefault("method", "POST")
+    return args
 
 
 SESSION_DISCOVER_TOOL = "browser_e2e_session_discover"
