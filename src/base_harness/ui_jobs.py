@@ -106,6 +106,7 @@ from base_harness.run_plan import (  # noqa: PLC2701
     xss_browser_metadata,
 )
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
+from base_harness.settlement import COVERAGE_PRODUCER
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
@@ -372,6 +373,37 @@ _EFFECTIVE_DERIVED_KEYS = frozenset({
 })
 
 
+def _drop_generated_criteria(document: dict[str, Any]) -> None:
+    """Remove the criterion rules a start generated, so `_prepare_run` generates them again.
+
+    A start applies `coverage_checks` (one `coverage_ledger` rule per check) and
+    `auto_criteria` (the whole criterion) before it writes the record, but the declaration
+    validator refuses both in a declared `criteria`. Nothing is trusted by this step: the
+    caller renders the record again from the regenerated configuration and compares bytes,
+    and the store compares the effective, spec-shape and criteria digests, so a changed
+    `criteria` still refuses. Rules of any other producer stay declared criteria.
+    """
+    criteria = document.get("criteria")
+    if not isinstance(criteria, dict):
+        return
+    if document.get("auto_criteria") is True:
+        # `auto_criteria` cannot be declared with `criteria`: the whole criterion is generated.
+        del document["criteria"]
+        return
+    rules = criteria.get("rules")
+    if "coverage_checks" not in document or not isinstance(rules, list):
+        return
+    kept = [
+        rule for rule in rules
+        if not (isinstance(rule, dict) and rule.get("producer") == COVERAGE_PRODUCER)
+    ]
+    if kept or set(criteria) - {"rules", "selection"} or criteria.get("selection") != "unique":
+        document["criteria"] = {**criteria, "rules": kept}
+    else:
+        # No declared rule and the default selection: the job declared no `criteria`.
+        del document["criteria"]
+
+
 def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentConfig, Any]:
     """ENH-06 (3.6): the configuration a UI run started with, rebuilt from its effective record.
 
@@ -397,6 +429,7 @@ def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentCo
         document["judge_provider_file"] = data["judge_provider_file"]
     if data.get("worker_profile_provider_files"):
         document["worker_profile_provider_files"] = data["worker_profile_provider_files"]
+    _drop_generated_criteria(document)
     raw_document = json.loads(json.dumps(document))
     return _validate_experiment(Path(source), document), raw_document
 

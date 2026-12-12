@@ -65,9 +65,9 @@ def _append_event(run_dir: Path, run_id: str, name: str, *, round_index: int) ->
         )
 
 
-def _crash(root: Path, script: Path) -> subprocess.Popen:
+def _crash(root: Path, script: Path, *args: str) -> subprocess.Popen:
     proc = subprocess.Popen(
-        [sys.executable, str(script), str(root)], cwd=REPO,
+        [sys.executable, str(script), str(root), *args], cwd=REPO,
         env={**os.environ, "PYTHONPATH": str(REPO)},
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -96,6 +96,29 @@ def crashed_ui(tmp_path: Path) -> tuple[Path, str, Path]:
     assert (run_dir / "private" / STORE_NAME).exists()
     assert (run_dir / ".run.lock").exists()
     return tmp_path, run_id, run_dir
+
+
+# Jobs whose start generates criteria before it writes the effective record (P1, sol62).
+GENERATED_CRITERIA = {
+    "auto_criteria": {"auto_criteria": True},
+    "coverage_checks": {"coverage_checks": {"bola": {"methods": ["GET"]}}},
+}
+
+
+@pytest.fixture(params=sorted(GENERATED_CRITERIA))
+def crashed_generated(request, tmp_path: Path) -> tuple[Path, str, Path, str]:
+    """`crashed_ui` for a job whose criteria the start generated."""
+    case = request.param
+    _crash(tmp_path, Path(ui.__file__), json.dumps(GENERATED_CRITERIA[case]))
+    run_id = (tmp_path / "run_id").read_text()
+    assert not run_id.startswith("error"), run_id
+    run_dir = tmp_path / "ui-out" / run_id
+    assert (run_dir / "private" / STORE_NAME).exists()
+    record = json.loads((run_dir / "experiment.effective.json").read_text(encoding="utf-8"))
+    # The record holds the generated rules next to the declaration that generated them.
+    assert record["criteria"]["rules"]
+    assert set(GENERATED_CRITERIA[case]) <= set(record)
+    return tmp_path, run_id, run_dir, case
 
 
 def _http(url: str, method: str = "GET", headers: dict[str, str] | None = None):
@@ -372,3 +395,66 @@ def test_local_run_server_without_loader_has_nothing_to_recover(tmp_path: Path) 
         manager.shutdown(wait=True)
         harness.close()
 
+
+# --------------------------------------------------------------------------- generated criteria
+def test_generated_criteria_run_recovers_and_completes(crashed_generated) -> None:
+    """P1 (sol62): a valid checkpoint of a job with `auto_criteria` or `coverage_checks` is
+    available and recovers; the rebuild regenerates the criteria the start generated."""
+    root, run_id, run_dir, _case = crashed_generated
+    model = ui.Model()
+    service = ui.service(root, model)
+    try:
+        with UiJobServer(service, port=0) as server:
+            before = _tree(run_dir)
+            status, check = _http(f"{server.url}/runs/{run_id}/recovery")
+            assert status == 200, check
+            assert (check["state"], check["recoverable"]) == ("available", True), check
+            assert (check["checkpoint_round"], check["resume_round"]) == (1, 3)
+            assert _tree(run_dir) == before
+
+            status, snap = _http(f"{server.url}/runs/{run_id}/recover", "POST")
+            assert status == 202, snap
+            result = service.wait_run(run_id, 60)
+            assert result is not None and result.status.value == "completed"
+            # Resumed at round 3; the coverage gate may hold the run open for one more round.
+            assert model.planner_rounds[0] == 3 and min(model.planner_rounds) == 3
+            assert _events(run_dir).count("run_recovered") == 1
+            assert not (run_dir / "private" / STORE_NAME).exists()
+    finally:
+        service.close()
+
+
+def _tamper_criteria(path: Path) -> None:
+    """Change one serialized rule; the record is otherwise a valid UI record."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rules = data["criteria"]["rules"]
+    rules[0]["required"] = not rules[0]["required"]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _drop_criteria(path: Path) -> None:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["criteria"]
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("tamper", [_tamper_criteria, _drop_criteria], ids=["changed", "dropped"])
+def test_tampered_generated_criteria_are_still_refused(crashed_generated, tamper) -> None:
+    """The rebuild drops generated rules only to regenerate them: a changed or removed
+    `criteria` in the record still refuses, and nothing in the run directory changes."""
+    root, run_id, run_dir, _case = crashed_generated
+    tamper(run_dir / "experiment.effective.json")
+    model = ui.Model()
+    service = ui.service(root, model)
+    try:
+        before = _tree(run_dir)
+        check = service.recovery_status(ui.OWNER, run_id)
+        assert (check["state"], check["recoverable"]) == ("unavailable", False)
+        assert check["code"] in {"checkpoint_spec_mismatch", "checkpoint_criteria_mismatch"}
+        with pytest.raises(UiJobApiError) as refused:
+            service.recover_run(ui.OWNER, run_id)
+        assert (refused.value.status, refused.value.code) == (409, check["code"])
+        assert _tree(run_dir) == before
+        assert model.planner_rounds == []
+    finally:
+        service.close()

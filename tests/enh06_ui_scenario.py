@@ -24,7 +24,8 @@ OWNER = "local"
 UI_SECRET = "sk-enh06-ui-one-time-key-0123456789"
 
 
-def write_job(experiments_dir: Path) -> Path:
+def write_job(experiments_dir: Path, extra: dict[str, Any] | None = None) -> Path:
+    """The job file; `extra` adds top-level fields (`auto_criteria`, `coverage_checks`)."""
     experiments_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "schema_version": "experiment-1",
@@ -42,6 +43,7 @@ def write_job(experiments_dir: Path) -> Path:
             "run_s": 120, "planner_round_s": 60, "request_s": 5, "finalize_reserve_s": 5,
             "tool_s": 5,
         },
+        **(extra or {}),
     }
     path = experiments_dir / f"{JOB_ID}.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -112,7 +114,7 @@ def service(root: Path, model: Model):
 
 if __name__ == "__main__":  # the child process the crash tests kill
     out = Path(sys.argv[1])
-    write_job(out / "experiments")
+    write_job(out / "experiments", json.loads(sys.argv[2]) if len(sys.argv) > 2 else None)
     svc = service(out, Model(crash_root=out))
     status, body = svc.start_job(OWNER, JOB_ID, START_REQUEST_ID, api_key=UI_SECRET)
     (out / "run_id").write_text(body["run_id"] if status == 201 else f"error {body}")
