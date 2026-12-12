@@ -30,7 +30,9 @@ The model supplies no verdict, URL or transaction ID of a probe. A refusal mid-s
 gate before the send, or inside it: the network budget, the auth context, a transport failure
 that leaves the stored capture without a response) returns `incomplete_download_plan` at once:
 no later GET is sent or spends the approval, and no finding is recorded (a partial sequence is
-never graded). The
+never graded). Its `failed_transaction_id` names the record stored for the stopped GET, or is
+null with `refused_before_send: true` when a gate or the policy guard (an exhausted approval
+included) refused it before anything was stored. The
 captures it sent are stored under `<call_id>.fd<n>` with `producer_call_id` = this call, which
 is what the loop's attestation (`AgentLoop._verified_file_download_flow_execution`) and
 settlement (`settlement._file_download_proofs`) check before a PASS/FAIL counts.
@@ -138,6 +140,20 @@ def _send_failure(record: dict[str, Any]) -> str:
     return ""
 
 
+def _stored_by_this_call(
+    store: TransactionStore, run_id: str, transaction_id: str,
+) -> bool:
+    """Whether a record of this call's GET is stored although the sender returned none (an
+    exception raised after `send_recorded` stored it). Unreadable evidence counts as stored,
+    so the diagnostic never claims a clean pre-send refusal it cannot confirm."""
+    try:
+        record = store.get(run_id, transaction_id)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return True
+    # `<call_id>.fd<n>` names only this call's GET, so any record under it is that GET's.
+    return record is not None
+
+
 def _error(document: dict[str, Any], **fields: Any) -> ToolOutput:
     return ToolOutput(json.dumps(document, ensure_ascii=False), is_error=True, **fields)
 
@@ -235,13 +251,20 @@ def file_download_verify_flow_tool(
             # incomplete either way, so nothing more is sent or spent and nothing is graded.
             failure = _send_failure(got.record) if got.record is not None else ""
             if got.record is None or failure:
+                stored = got.record is not None or _stored_by_this_call(
+                    store, run_id, transaction_id,
+                )
                 return _error(
                     {
                         "error": "incomplete_download_plan",
                         "stopped_at_planned_request": index,
                         "planned_send_count": len(planned),
                         "sent_transaction_ids": sent_ids,
-                        **({"failed_transaction_id": transaction_id} if failure else {}),
+                        # Always present: the ID of the record stored for the stopped GET,
+                        # or null when the refusal came before anything was stored (a gate
+                        # or the policy guard, e.g. an exhausted approval, refused it).
+                        "failed_transaction_id": transaction_id if stored else None,
+                        "refused_before_send": not stored,
                         "refusal": got.refusal if got.record is None
                         else f"{SEND_FAILED} ({failure})",
                         "next_action": _RETRY,

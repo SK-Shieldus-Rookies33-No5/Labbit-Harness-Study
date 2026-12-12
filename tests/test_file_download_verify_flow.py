@@ -49,6 +49,7 @@ from base_harness.types import (
     EvidenceSnapshot,
     Finding,
     IntentExecutionSummary,
+    PolicyDecision,
     RunResult,
     StopReason,
     ToolActivitySummary,
@@ -311,6 +312,11 @@ def test_each_get_spends_the_workers_http_request_approval_and_exhaustion_record
         flow_transaction_id("flow", index) for index in (1, 2, 3)
     ]
     assert "blocked by policy" in document["refusal"]
+    # The guard refused GET 4 before the send, so no record exists for it: the diagnostic
+    # says so instead of omitting the field.
+    assert document["failed_transaction_id"] is None
+    assert document["refused_before_send"] is True
+    assert kit.traffic.get(WORKER, flow_transaction_id("flow", 4)) is None
     assert len(kit.target.requests) == 4  # never past the approval
     assert result.approval_ref == "APR-dl"
     # A partial sequence is never graded: the run holds no finding, and the chain verifier
@@ -477,8 +483,17 @@ def _flow_finding() -> Finding:
     return Finding(
         check="file-download-path-traversal", verdict=Verdict.FAIL, title="Download",
         target=URL, rationale="markers",
-        evidence=tuple(EvidenceRef(cid) for cid in FLOW_IDS),
+        evidence=_flow_evidence(FLOW_IDS),
         reason_code="TRAVERSAL_TARGET_CONTENT_OBSERVED",
+    )
+
+
+def _flow_evidence(ids, disclosing: str = "flow.fd2") -> tuple[EvidenceRef, ...]:
+    """The references `evaluate_observed` writes for a FAIL: a status per capture and the
+    disclosing probe's body markers."""
+    return tuple(EvidenceRef(cid, field="/response/status") for cid in ids) + tuple(
+        EvidenceRef(disclosing, field="/response/body/text", quote=marker)
+        for marker in ("root:", ":0:0:")
     )
 
 
@@ -695,6 +710,8 @@ def test_network_budget_refusal_mid_sequence_stops_spending_and_records_nothing(
         flow_transaction_id("flow", index) for index in (1, 2, 3)
     ]
     assert document["failed_transaction_id"] == flow_transaction_id("flow", 4)
+    assert document["refused_before_send"] is False
+    assert kit.traffic.get(WORKER, flow_transaction_id("flow", 4)) is not None
     assert "XSS_NETWORK_REQUEST_BUDGET_EXHAUSTED" in document["refusal"]
     assert len(kit.target.requests) == 4  # the observed GET and three planned GETs
     # One approval call per GET attempted (observed + 4), the remaining two untouched.
@@ -745,7 +762,76 @@ def test_a_stored_refusal_at_any_position_stops_the_flow_with_no_finding(refuse_
     assert document["error"] == "incomplete_download_plan"
     assert document["stopped_at_planned_request"] == refuse_at
     assert error in document["refusal"]
+    assert document["failed_transaction_id"] == flow_transaction_id("flow", refuse_at)
+    assert document["refused_before_send"] is False
     assert sender.calls == refuse_at  # nothing after the refusal is attempted
+    assert not plans.recorded(WORKER)
+
+
+def test_policy_guard_denial_at_planned_request_4_names_the_stopped_get(make_kit):
+    """P1 (delta re-review): the run's policy guard denies planned GET 4 (an out-of-scope
+    rule, not an exhausted approval) after three planned GETs ran. The flow stops with no
+    finding, and the diagnostic always carries `failed_transaction_id`: null with
+    `refused_before_send` because the guard refused before anything was stored."""
+    kit = make_kit()
+    _serve(kit)
+    _observe(kit)
+    denied = _planned_urls(kit)[3]
+    real = kit.guard.check
+
+    def check(spec, arguments, **kwargs):
+        if spec.name == "http_request" and arguments.get("url") == denied:
+            return PolicyDecision.deny("scope", "denied", code="DENIED_FOR_TEST")
+        return real(spec, arguments, **kwargs)
+
+    kit.guard.check = check  # the host GET binding asks this guard for every planned GET
+    result = _flow(kit)
+
+    assert result.status is ToolStatus.ERROR and result.findings == ()
+    document = json.loads(result.content)
+    assert document["error"] == "incomplete_download_plan"
+    assert document["stopped_at_planned_request"] == 4
+    assert document["sent_transaction_ids"] == [
+        flow_transaction_id("flow", index) for index in (1, 2, 3)
+    ]
+    assert "blocked by policy [scope:DENIED_FOR_TEST]" in document["refusal"]
+    assert document["failed_transaction_id"] is None
+    assert document["refused_before_send"] is True
+    assert kit.traffic.get(WORKER, flow_transaction_id("flow", 4)) is None
+    assert len(kit.target.requests) == 4  # the observed GET and three planned GETs
+
+
+class _StoreThenRaiseSender(_Sender):
+    """GET number `fail_at` is stored by the send, which then raises (no HostGet record)."""
+
+    def __init__(self, store, fail_at):
+        super().__init__(store, 0, blocked=False)
+        self.fail_at, self.calls = fail_at, 0
+
+    def get(self, url, context, *, transaction_id, auth_context_id=None):
+        self.calls += 1
+        if self.calls != self.fail_at:
+            return super().get(url, context, transaction_id=transaction_id)
+        record = _download_record(transaction_id, url)
+        record["producer_call_id"] = context.call_id
+        self.store.add(context.run_id, record)
+        raise RuntimeError("after the store wrote " + url)
+
+
+def test_a_send_that_raises_after_storing_names_the_stored_record():
+    store = TransactionStore()
+    store.add(WORKER, _download_record("base", URL))
+    plans = DownloadPlans()
+    spec = file_download_verify_flow_tool(
+        store, _StoreThenRaiseSender(store, 4), plans=plans, profile=PROFILE,
+    )
+    output = spec.handler(SELECTOR, ToolContext(WORKER, "flow", frozenset({"base"})))
+    document = json.loads(output.content)
+    assert output.is_error and output.findings == ()
+    assert document["stopped_at_planned_request"] == 4
+    assert document["failed_transaction_id"] == flow_transaction_id("flow", 4)
+    assert document["refused_before_send"] is False
+    assert "RuntimeError" in document["refusal"] and URL not in output.content
     assert not plans.recorded(WORKER)
 
 
@@ -815,9 +901,12 @@ def test_settlement_rejects_a_flow_record_with_an_empty_body(cid):
     assert _rows(artifact) == set()
 
 
-def test_settlement_accepts_an_empty_body_only_on_a_non_disclosing_extra_probe():
-    """Paired: an empty-body probe beside the disclosing one is a valid chain capture."""
-    ids = ("base", "flow.fd1", "flow.fd2", "flow.fd3", "flow.fd4")
+EXTRA_IDS = ("base", "flow.fd1", "flow.fd2", "flow.fd3", "flow.fd4")
+
+
+def _extra_probe_records() -> dict[str, dict[str, Any]]:
+    """A five-capture chain: the disclosing probe flow.fd2 (200, passwd body) beside a
+    non-disclosing probe flow.fd3 (404, empty body) on its own URL."""
     records = _flow_records()
     records["flow.fd4"] = records.pop("flow.fd3") | {"transaction_id": "flow.fd4"}
     records["flow.fd3"] = {
@@ -826,19 +915,79 @@ def test_settlement_accepts_an_empty_body_only_on_a_non_disclosing_extra_probe()
         "response": {"status": 404, "body": {
             "state": "captured", "text": "", "truncated": False}},
     }
-    finding = replace(_flow_finding(), evidence=tuple(EvidenceRef(cid) for cid in ids))
+    return records
+
+
+def _extra_probe_rows(
+    records: dict[str, dict[str, Any]],
+    snapshot_records: dict[str, dict[str, Any]] | None = None,
+    *,
+    evidence: tuple[EvidenceRef, ...] | None = None,
+) -> set:
+    finding = replace(_flow_finding(), evidence=evidence or _flow_evidence(EXTRA_IDS))
     base = _flow_artifact(records=records)
     result = replace(
         base.result, findings=(finding,),
-        verified_file_download_executions=(VerifiedFileDownloadExecution("flow", 0, ids),),
+        verified_file_download_executions=(
+            VerifiedFileDownloadExecution("flow", 0, EXTRA_IDS),
+        ),
     )
     artifact = replace(base, result=result)
+    kept = snapshot_records or records
     snaps = tuple(
         EvidenceSnapshot(
             f"snap-{cid}", RUN, "intent-1", WORKER, cid, cid, finding.check, finding.target,
-            masked_transaction=records[cid],
+            masked_transaction=kept[cid],
         )
-        for cid in ids
+        for cid in EXTRA_IDS
     )
-    assert _file_download_proofs(RUN, {artifact.intent_id: artifact}, snaps) == {
-        (WORKER, "flow", 0)}
+    return _file_download_proofs(RUN, {artifact.intent_id: artifact}, snaps)
+
+
+def _swap_responses(records, first: str, second: str) -> dict[str, dict[str, Any]]:
+    swapped = dict(records)
+    swapped[first] = {**records[first], "response": records[second]["response"]}
+    swapped[second] = {**records[second], "response": records[first]["response"]}
+    return swapped
+
+
+def test_settlement_accepts_an_empty_body_only_on_a_non_disclosing_extra_probe():
+    """Paired: an empty-body probe beside the disclosing one is a valid chain capture."""
+    assert _extra_probe_rows(_extra_probe_records()) == {(WORKER, "flow", 0)}
+
+
+def test_settlement_rejects_probe_snapshots_that_swapped_their_responses():
+    """P1 (delta re-review): the artifact records are intact, but the stored snapshots of the
+    two probes traded responses, so the cited probe's snapshot holds the empty 404 and the
+    other probe's snapshot holds the disclosed body. Before the fix settlement accepted the
+    row because *some* probe snapshot was a 200 with a body; now each snapshot must carry its
+    own capture's response and the cited probe's must disclose."""
+    records = _extra_probe_records()
+    swapped = _swap_responses(records, "flow.fd2", "flow.fd3")
+    assert _extra_probe_rows(records, swapped) == set()
+
+
+def test_settlement_rejects_probe_records_that_swapped_their_responses():
+    """The same swap in the artifact records and their snapshots alike: the finding still
+    cites flow.fd2 for the disclosed body, which now holds the empty 404."""
+    swapped = _swap_responses(_extra_probe_records(), "flow.fd2", "flow.fd3")
+    assert _extra_probe_rows(swapped) == set()
+    # Paired: when the finding cites the probe that does hold the disclosed body, it settles.
+    evidence = _flow_evidence(EXTRA_IDS, disclosing="flow.fd3")
+    assert _extra_probe_rows(swapped, evidence=evidence) == {(WORKER, "flow", 0)}
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        pytest.param(tuple(EvidenceRef(cid) for cid in EXTRA_IDS), id="no-body-citation"),
+        pytest.param(_flow_evidence(EXTRA_IDS, disclosing="flow.fd3"), id="cites-empty-probe"),
+        pytest.param(_flow_evidence(EXTRA_IDS, disclosing="flow.fd1"), id="cites-normal"),
+        pytest.param(
+            _flow_evidence(EXTRA_IDS) + _flow_evidence((), disclosing="flow.fd3"),
+            id="cites-two-probes",
+        ),
+    ],
+)
+def test_settlement_binds_the_disclosure_to_the_one_cited_probe(evidence):
+    assert _extra_probe_rows(_extra_probe_records(), evidence=evidence) == set()

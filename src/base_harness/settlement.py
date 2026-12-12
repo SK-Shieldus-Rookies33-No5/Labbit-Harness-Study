@@ -1492,7 +1492,12 @@ def _file_download_proofs(run, workers, snapshots):
                 for position, (call_id, record) in enumerate(zip(ids, records, strict=True))
             ):
                 continue
-            if flow and not any(_flow_probe_disclosure(record) for record in records[2:-1]):
+            # ENH-05: the disclosure is bound to the one probe the finding cites for its body
+            # (`/response/body/text`), never to whichever probe happens to be a 200 with a body.
+            disclosed = _flow_cited_probe(finding, ids) if flow else None
+            if flow and (
+                disclosed is None or not _flow_probe_disclosure(records[disclosed])
+            ):
                 continue
             urls = [record["request"]["url"] for record in records]
             if urls[0] != urls[-1] or all(url == urls[0] for url in urls[1:-1]):
@@ -1519,6 +1524,10 @@ def _file_download_proofs(run, workers, snapshots):
                                 proof.verifier_call_id, position, len(ids),
                             )
                             and snap.masked_transaction["request"].get("url") == urls[position]
+                            # Each snapshot is the copy of its own capture: the same status
+                            # and body, so no two snapshots can trade responses.
+                            and _flow_response_fingerprint(snap.masked_transaction)
+                            == _flow_response_fingerprint(records[position])
                         )
                     )
                 ]
@@ -1526,9 +1535,8 @@ def _file_download_proofs(run, workers, snapshots):
             ]
             if not all(matching):
                 continue
-            if flow and not any(
-                _flow_probe_disclosure(snap.masked_transaction)
-                for found in matching[2:-1] for snap in found
+            if flow and not all(
+                _flow_probe_disclosure(snap.masked_transaction) for snap in matching[disclosed]
             ):
                 continue
             rows.add((artifact.worker_run_id, proof.verifier_call_id, index))
@@ -1577,6 +1585,32 @@ def _flow_probe_disclosure(record):
         and isinstance(record.get("response"), Mapping)
         and record["response"].get("status") == 200
         and bool(_flow_body_text(record))
+    )
+
+
+def _flow_cited_probe(finding, ids):
+    """The chain position of the one probe a flow FAIL cites for its disclosed body (the
+    `/response/body/text` references `_content_observed` writes), or None when the finding
+    cites no probe body, several captures, or a capture that is not a probe (the observed,
+    normal and restoration downloads are positions 0, 1 and last)."""
+    cited = {ref.call_id for ref in finding.evidence if ref.field == "/response/body/text"}
+    if len(cited) != 1:
+        return None
+    (call_id,) = cited
+    position = ids.index(call_id) if call_id in ids else -1
+    return position if 2 <= position < len(ids) - 1 else None
+
+
+def _flow_response_fingerprint(record):
+    """The status and captured body of one flow chain capture, as settlement compares an
+    artifact record with its snapshot copy (None for anything unreadable)."""
+    response = record.get("response") if isinstance(record, Mapping) else None
+    if not isinstance(response, Mapping):
+        return None
+    body = response.get("body")
+    body = body if isinstance(body, Mapping) else {}
+    return (
+        response.get("status"), body.get("state"), body.get("truncated"), body.get("text"),
     )
 
 
