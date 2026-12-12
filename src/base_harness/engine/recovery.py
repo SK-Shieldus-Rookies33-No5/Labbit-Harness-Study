@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from base_harness.private_files import PinnedRunDir, copy_from, file_signature
+from base_harness.private_files import PathUntrusted, PinnedRunDir, copy_from, file_signature
 from base_harness.run_checkpoint import JOURNAL_NAME, STORE_NAME
 from base_harness.run_db import NAME as ARCHIVE_NAME
 from base_harness.types import ObjectiveSpec
@@ -53,11 +53,16 @@ class Signatures:
 
     @classmethod
     def read(cls, pinned: PinnedRunDir) -> Signatures:
-        run = {name: file_signature(pinned.run_fd, name) for name in RUN_FILES}
-        private = (
-            {name: file_signature(pinned.private_fd, name) for name in PRIVATE_FILES}
-            if pinned.private_fd >= 0 else {name: None for name in PRIVATE_FILES}
-        )
+        try:
+            run = {name: file_signature(pinned.run_fd, name) for name in RUN_FILES}
+            private = {}
+            for name in PRIVATE_FILES:
+                private[name] = (
+                    file_signature(pinned.private_fd, name)
+                    if pinned.private_fd >= 0 and pinned.check_file(name) is not None else None
+                )
+        except (PathUntrusted, OSError) as exc:
+            raise RecoveryRefused("path_untrusted", getattr(exc, "reason", "")) from exc
         return cls(run, private)
 
 
@@ -103,8 +108,12 @@ def preflight(pinned: PinnedRunDir, run_id: str, binding: Binding) -> tuple[Resu
         scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bh-recovery-")))
         store_db: sqlite3.Connection | None = None
         if pinned.private_fd >= 0 and before.private[STORE_NAME] is not None:
-            copy_from(pinned.private_fd, STORE_NAME, scratch / STORE_NAME)
-            copy_from(pinned.private_fd, JOURNAL_NAME, scratch / JOURNAL_NAME)
+            try:
+                for name in PRIVATE_FILES:
+                    if before.private[name] is not None:
+                        copy_from(pinned.private_fd, name, scratch / name)
+            except (PathUntrusted, OSError) as exc:
+                raise RecoveryRefused("path_untrusted", getattr(exc, "reason", "")) from exc
             store_db = stack.enter_context(closing(_connect(str(scratch / STORE_NAME))))
         if any(before.run[name] is not None for name in ARCHIVE_SIDECARS):
             copy_from(pinned.run_fd, ARCHIVE_NAME, scratch / ARCHIVE_NAME)
@@ -126,7 +135,7 @@ def preflight(pinned: PinnedRunDir, run_id: str, binding: Binding) -> tuple[Resu
 def open_run(base_dir: Path, run_id: str) -> tuple[PinnedRunDir, Any]:
     """Rows 2 and 3: path trust, then the existing writer lock (taken, never created)."""
     from base_harness import run_lock
-    from base_harness.private_files import PathUntrusted, PlatformUnsupported, check_trusted_root
+    from base_harness.private_files import PlatformUnsupported, check_trusted_root
 
     try:
         check_trusted_root(base_dir)

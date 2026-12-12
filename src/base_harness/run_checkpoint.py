@@ -897,14 +897,18 @@ class CheckpointWriter:
             if not self._latched or self._reason is CloseReason.SUPERSEDED or self.shadow:
                 return
             reason = self._reason
+        claimed = False
         if self._claim("empty"):
+            claimed = True
             self._settle("empty", self._empty())
         if self._claim("witness"):
+            claimed = True
             self._settle("witness", self._witness(reason))
         if self._claim("unlink"):
+            claimed = True
             self._settle("unlink", self._unlink(reason))
         with self._flag:
-            if not self._recorded_any():
+            if claimed and not self._recorded_any():
                 self._attempts += 1
 
     def _empty(self) -> bool:

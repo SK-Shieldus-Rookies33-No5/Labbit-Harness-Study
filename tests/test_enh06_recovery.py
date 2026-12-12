@@ -284,6 +284,34 @@ def test_refusal_rows_leave_the_tree_unchanged(twin: Path, code: str) -> None:
     assert _tree(run_dir) == tree
 
 
+@pytest.mark.parametrize("name", [STORE_NAME, run_checkpoint.JOURNAL_NAME])
+@pytest.mark.parametrize("fault", ["mode", "hardlink", "symlink"])
+def test_untrusted_checkpoint_files_refused_before_copy(twin, name, fault):
+    directory = twin / RUN / "private"
+    path = directory / name
+    path.touch(mode=0o600)
+    if fault == "mode":
+        path.chmod(0o644)
+    elif fault == "hardlink":
+        os.link(path, directory / "alias")
+    else:
+        path.rename(directory / "original")
+        path.symlink_to("original")
+    tree = _tree(twin / RUN)
+    harness, manager = _manager(twin)
+    try:
+        assert manager.recovery_preflight(RUN, scenario.spec(), scenario.BINDING) == {
+            "recoverable": False, "code": "path_untrusted",
+        }
+        with pytest.raises(RecoveryRefused) as refused:
+            manager.recover_run(RUN, scenario.spec(), scenario.BINDING)
+        assert refused.value.code == "path_untrusted"
+    finally:
+        manager.shutdown()
+        harness.close()
+    assert _tree(twin / RUN) == tree
+
+
 def test_live_writer_is_refused_as_run_active(twin: Path) -> None:
     run_dir = twin / RUN
     fd = _hold_lock(run_dir)
@@ -407,7 +435,10 @@ def test_late_secret_latches_close_and_scrubs_store(tmp_path: Path) -> None:
     assert "closed reason=late_secret" in log and "Explore" not in log
 
 
-def test_close_recorded_nowhere_cancels_a_run_that_would_complete(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("in_loop", [True, False], ids=["boundary", "loop-exit-d5"])
+def test_close_recorded_nowhere_cancels_a_run_that_would_complete(
+    tmp_path, monkeypatch, in_loop
+) -> None:
     def fail() -> None:
         raise OSError("injected")
 
@@ -418,9 +449,9 @@ def test_close_recorded_nowhere_cancels_a_run_that_would_complete(tmp_path, monk
 
     def probe(_args, _ctx) -> str:
         holder["calls"] = holder.get("calls", 0) + 1
-        if holder["calls"] == 1:
-            writer = holder["manager"]._runs[RUN].checkpoint
-            writer.close(run_checkpoint.CloseReason.WRITE_FAILED)
+        holder["writer"] = holder["manager"]._runs[RUN].checkpoint
+        if in_loop and holder["calls"] == 1:
+            holder["writer"].close(run_checkpoint.CloseReason.WRITE_FAILED)
         return "probe ok"
 
     harness = scenario.build_harness(tmp_path, probe=probe)
@@ -432,6 +463,8 @@ def test_close_recorded_nowhere_cancels_a_run_that_would_complete(tmp_path, monk
         monkeypatch.undo()
         manager.shutdown()
         harness.close()
+    if not in_loop:
+        assert holder["writer"].reason is run_checkpoint.CloseReason.LOOP_EXIT
     assert snapshot.status is RunLifecycleStatus.CANCELLED
     events = _events(tmp_path / RUN)
     cancels = [b for _s, n, b in events if n == "cancel_requested"]

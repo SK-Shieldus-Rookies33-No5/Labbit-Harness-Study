@@ -782,6 +782,8 @@ class ExplorationEngine:
         installed snapshot is replaced by its failure projection before the exception leaves.
         """
         observer = SnapshotObserver(on_state)
+        # Scope every recorder change in _run_observed to this call, including nested runs.
+        recorder_token = _DISPATCH_RECORDER.set(None)
         try:
             return self._run_observed(
                 spec, run_id=run_id, settlement_store=settlement_store,
@@ -793,6 +795,8 @@ class ExplorationEngine:
         except BaseException:
             observer.fail()
             raise
+        finally:
+            _DISPATCH_RECORDER.reset(recorder_token)
 
     def _run_observed(
         self,

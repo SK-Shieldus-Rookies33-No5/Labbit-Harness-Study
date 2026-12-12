@@ -23,6 +23,7 @@ from dataclasses import fields
 from pathlib import Path
 
 import pytest
+from discovery_release_support import ScriptPlanner, ScriptWorker
 
 from base_harness import private_files, run_checkpoint
 from base_harness.engine import checkpoint, runtime
@@ -233,6 +234,43 @@ def _export(text: str):
     return lambda: {
         checkpoint.ACCUMULATOR: ParticipantState(1, {"n": 1}, {"summaries": [text]}),
     }
+
+
+def test_busy_close_steps_do_not_count_as_a_failed_attempt(tmp_path):
+    writer, pinned, _ = _writer(tmp_path)
+    try:
+        writer.close(CloseReason.LOOP_EXIT)
+        for step in ("empty", "witness", "unlink"):
+            assert writer._claim(step)
+        assert not writer.loop_exit_check()
+        assert not writer.close_unrecorded
+    finally:
+        writer.shutdown()
+        pinned.close()
+
+
+def test_exception_in_loop_restores_outer_dispatch_recorder(tmp_path, monkeypatch):
+    writer, pinned, _ = _writer(tmp_path)
+
+    def fail(*args, **kwargs):
+        assert callable(runtime._DISPATCH_RECORDER.get())
+        assert runtime._DISPATCH_RECORDER.get() is not outer
+        raise RuntimeError("injected commit failure")
+
+    def outer(index, intents):
+        return True
+
+    monkeypatch.setattr(writer, "commit_round", fail)
+    token = runtime._DISPATCH_RECORDER.set(outer)
+    try:
+        engine = runtime.ExplorationEngine(ScriptPlanner([]), ScriptWorker())
+        with pytest.raises(RuntimeError, match="injected commit failure"):
+            engine.run("work", run_id="run", checkpoint=writer)
+        assert runtime._DISPATCH_RECORDER.get() is outer
+    finally:
+        runtime._DISPATCH_RECORDER.reset(token)
+        writer.shutdown()
+        pinned.close()
 
 
 def test_store_replaced_under_the_writer_is_superseded_without_witness(tmp_path: Path) -> None:
