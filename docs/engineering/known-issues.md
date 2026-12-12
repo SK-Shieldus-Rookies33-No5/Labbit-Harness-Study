@@ -1,6 +1,6 @@
 # base-harness 버그 · 이슈 트래커
 
-- **기준 브랜치**: `main` (`f9a8f76` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, Iter44 라이브 런 종료 후 동기화 예정)
+- **기준 브랜치**: `main` (`b5a0b4e` 머지) / `ctype-lab/intent-context-lineage` (`8d60948`, Iter44 라이브 런 종료 후 동기화 예정)
 - **최종 갱신**: 2026-12-12
 - **Notion 원본**: [base-harness 버그 · 이슈 트래커](https://app.notion.com/p/4331fd9f0c6681378addf14559329e70) (`LLM 인사이트 정리(웹팀)` 하위 페이지)
 
@@ -11,8 +11,7 @@
 | ID | 영역 / 심각도 | 증상 및 원인 | 위치 / 근거 | 상태 / 후속 조치 |
 | :--- | :--- | :--- | :--- | :--- |
 | **BUG-08** | 워커·가이던스 / **Low** | 이전 워커가 생성한 익명 테스트 레코드의 조회 키(`applicationNo`, `checkCode` 등)를 워커가 비밀 값으로 오인해 `http_request` 전달을 주저하고 매번 `http_extract`로 재파싱하느라 툴콜을 소모함 | `prompts/` · `sqli-prove` 스킬 | Open — 비밀번호·세션 토큰과 비비밀 일회용 테스트 레코드 조회 키를 명확히 구분해 기준선 GET 즉시 실행 허용 |
-| **BUG-11** | Download·병목 / **Medium** | `file_download_proof`가 `/etc/passwd` 고정 마커(`root:x:0:0:`)에만 의존해, 상담 첨부 `fileId` 등 실제 경로 탐색 표면을 찾아 프로브를 돌려도 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 (`150a7e11` 실측; `auth_context_handoff` 누락은 Iter40 BUG-15에서 해결) | `src/base_harness/tools/builtin/file_download/` | Open — 응답 차이·대상 파일 다중 마커/상대경로 검증 보강 |
-| **BUG-21** | 오라클·로컬모델 / **High (Iter44)** | `pentest_oracle`이 Opus 3콜(0% 에러) 대비 Qwen 65콜(에러 40.0%, 35.6s) 소모 — 입력/기준선 프로토콜이 로컬 모델에 과도한 부담 | `src/base_harness/tools/builtin/oracle/` | In Progress (`ctx_e4660ffbc9e7`) — 로컬 모델 친화적 입력 계약·자동 기준선 연동 |
+| **BUG-21** | 오라클·로컬모델 / **High (Iter44)** | `pentest_oracle`이 Opus 3콜(0% 에러) 대비 Qwen 65콜(에러 40.0%, 35.6s) 소모 — 입력/기준선 프로토콜이 로컬 모델에 과도한 부담 | `src/base_harness/tools/builtin/oracle/` | Reviewing (`193cd21`, `89d751f`, `ctx_2e57f0dd0cf4`) — 로컬 모델 친화적 입력 계약·자동 기준선 연동 |
 | **ENH-04** | 컨텍스트·대용량 / **High (Iter43)** | `api_inventory` 첫 호출 20,000자 절단, `http_extract` 22.1%(Opus)/13.0%(Qwen) 재조회 루프, `intent_lineage` 고정 상한(`2,242B`/`11,247B`/`150건`)으로 `truncated` 반복 | `intent_lineage` · `http_extract` · `api_inventory` | Designing (Iter43 — Mythos 5.2 RFC rev6 마감 중) |
 | **ENH-05** | 프로토콜·파이프라인 / **Medium (Iter44)** | `file_download`(4단계), `xss`(4~5단계), `blind_sqli`(2단계, Qwen `blind_sqli_verify` 3/3 100%·`sqli_review_captures` 4/6 66.7% 실패) 등 도메인별 직렬 체인이 다수 턴을 소모 | `src/base_harness/tools/builtin/{file_download,xss,sqli}/` | Open (Iter44 편입) — 도메인별 복합 검증 파사드(계획+검증 결합) |
 | **ENH-06** | 영속성·복구 / **High (Iter43-B)** | `RunState`와 `RunManager`/`_ManagedRun`이 인메모리에만 유지돼 서버 재기동·중단 시 마지막 완료 라운드부터 복구·재개 불가 (`run.sqlite3` WAL에 `public_events`/`traffic_entries`는 이미 영구 저장됨) | `run_db.py` · `engine/run_state.py` · `engine/runtime.py` · `engine/manager.py` · `ui_jobs.py` | Designing (Iter43-B — Mythos 5.2 RFC rev3 정합 작성 중) |
@@ -38,6 +37,7 @@
 
 | 구분 | 증상 및 원인 | 해결 내용 | 커밋 |
 | :--- | :--- | :--- | :--- |
+| **BUG-11 (`file_download_proof` 다중 파일 시그니처 보강)** | `FAIL` 확증이 운영자 마커 2개 이상(`root:x:0:0:` + `daemon:x:`) 동시 매치를 요구해 distroless `/etc/passwd`나 단일 마커·타 대상 파일에서 `TRAVERSAL_CONTENT_INCONCLUSIVE` `REVIEW`에 묶임 | `file_download/{signatures,observed}.py`에 호스트 소유 고정 앵커 시그니처 카탈로그(`passwd`, `group`, `hosts`, `/proc/version`, `win.ini`, `WEB-INF/web.xml`, `package.json`)를 기존 모든 게이트(플랜·복원·절단·상태·인증) 하에 추가 — **171/171 통과, Ruff clean, 독립 Opus 5.5 PASS (0 BLOCK)** | `b5a0b4e` |
 | **BUG-22 (BOLA 파이프라인 실패 수정)** | `auth_context_handoff ensure` 리스 재검증 시 저장되는 `/api/users/me` identity GET을 `bola_verify_case` 인접성 게이트가 간섭 요청으로 오판해 Qwen `verify_case` 75% 탈락, `register_inventory`(미설정)·`seed_account_list`(미오픈 스테이지) 에러 불투명 | `bola/{case,inventory,discovery_seed}.py`에서 읽기 케이스에 한해 해당 컨텍스트 최초 인용 전 호스트 identity GET(`/api/users/me`, 무쿼리·무바디·same-origin)만 좁게 허용(정산 독립 검증 유지), 게이트별 코드·위치·케이스 양식 안내 및 미설정/스테이지 사전 명시 — **신규 21케이스 전원 통과, Ruff clean, 독립 Opus 5.5 PASS (0 BLOCK)** | `f9a8f76` |
 | **BUG-20 (`report_finding`/`report_review` 증거 인용 정규화·에러 복구)** | `660f5810` Qwen 런에서 `report_finding`/`report_review` 44% 거절(46건 전부 출력 상태줄·헤더줄·`/response/body` 별칭·`[body: 0 bytes]`·인용 불가 ID 등 인용 형식 불일치) | `src/base_harness/tools/builtin/common/findings.py`에서 저장 HTTP 레코드가 모든 부분을 엄격히 증명할 때만 무손실 정규화(헤더 값 정확 일치 `stored == value` 강제) + 거절 항목 일괄 안내·인용 가능 ID 목록 반환(승인·검증기 게이트·저장 스키마 불변; 실로그 리플레이 수락 0→17건) — **372/372 통과, Ruff clean, 독립 Opus 5.5 최종 PASS** | `50e411a`, `32d4692` |
 | **BUG-23 (`browser_e2e_discover` 100% 실패 수정)** | 로그인 모드에서 SPA 정적 서브리소스(script/style/image/font/media)마다 개별 GET grant 요구로 폼 미렌더링 → 10초 타임아웃(`failed: TimeoutError`), 거부 페이지 불투명 `failed: Error`, `url`≠`login_url` 불일치로 grant 소모 (`73611f85` 2/2·`660f5810` 3/3 100% 실패) | `src/base_harness/tools/builtin/common/browser_e2e_discover.py`에서 `browser_login`보다 엄격한 경계로 same-origin·in-scope·비부작용 정적 서브리소스만 무grant 로드, 단계별 비비밀 진단/`blocked_get_urls` 반환, `resolve_arguments` 사전 `url`/`method` 채움 및 불일치 사전 거부 — **신규 실-Chromium 5건 포함 17/17 통과, Ruff clean, 독립 Opus 5.5 코드 리뷰 PASS** | `54998cd` |
