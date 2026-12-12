@@ -21,18 +21,23 @@ from collections.abc import Callable, Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx as httpx
 
-from base_harness import run_lock, ui_providers, worker_profiles
+from base_harness import (
+    run_lock,
+    ui_http,
+    ui_job_config,
+    ui_providers,
+    ui_publications,
+    worker_profiles,
+)
 from base_harness.app import Harness
-from base_harness.checklist_pdf import ChecklistPdfError
 from base_harness.config import (
     Approval,
     CredentialReference,
@@ -65,31 +70,20 @@ from base_harness.protocols import ModelClient
 from base_harness.public_lineage import project_public_edges, public_event_data
 from base_harness.read_runs import _read_traffic
 from base_harness.redaction import sanitize_output, sanitize_output_text
-from base_harness.report.approval_revision_read import read_verified_approval_revision
-from base_harness.report.publication_markdown import validate_v2_publication_markdown
-from base_harness.report.reporter import REPORT_REVISION_SCHEMA_VERSION
-from base_harness.report.revision_view import verified_archive_report
+from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import (
-    APPROVAL_WORKFLOW_VERSION,
-    MAX_EVENT,
-    MAX_REPORT,
     RunDB,
     RunReportNotPublished,
     verified_revision_decision,
 )
-from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_plan import (  # noqa: PLC2701
-    CHECKLIST_TARGET_KINDS,
     EFFECTIVE_CONFIG_NAME,
     ExperimentConfig,
-    ExperimentError,
-    _parse_experiment_json,
     _validate_experiment,
     apply_auto_criteria,
     apply_coverage_checks,
     auto_criteria_approval,
     backfill_provider_models,
-    checklist_path_parts,
     coverage_metadata,
     effective_config,
     harness_config_for_selections,
@@ -102,7 +96,7 @@ from base_harness.run_plan import (  # noqa: PLC2701
     unknown_worker_profile_ids,
     xss_browser_metadata,
 )
-from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
+from base_harness.scan_selection import encode_scan_profiles, selected_objective
 from base_harness.settlement import COVERAGE_PRODUCER
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
@@ -110,13 +104,8 @@ from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
 from base_harness.traffic.asset_observations import project_observations
 from base_harness.traffic.page_snapshot import TrafficPageSnapshots
 from base_harness.types import (
-    CONTEXT_MODE_LEGACY,
-    CONTEXT_MODES,
     PLANNER_GUIDANCE_METADATA_KEY,
-    REQUIRED_WORK_UNSUPPORTED,
     REVIEW_PROFILE_ID,
-    WORKER_PROFILE_ID_RE,
-    EngineStopReason,
     ExplorationState,
     ObjectiveOutcome,
     ObjectiveSpec,
@@ -125,11 +114,7 @@ from base_harness.types import (
     ScopeSpec,
     StopReason,
 )
-from base_harness.types import (
-    PLANNER_GUIDANCE_PROFILE as _GUIDANCE_PROFILE_OF,
-)
 from base_harness.ui_attachments import (
-    MAX_START_BYTES,
     NO_ATTACHMENTS,
     AttachmentReservation,
     Attachments,
@@ -139,14 +124,109 @@ from base_harness.ui_config_files import _ID_RE, UiJobApiError, _validate_id, st
 from base_harness.ui_document_analysis import DocumentAnalysis, load_analysis_provider
 from base_harness.ui_node_trace import TraceReadError, read_judge_summary, read_node_trace
 from base_harness.ui_pdf import (
-    MAX_ANALYSIS_REQUEST_BYTES,
     PdfAnalysisError,
     PdfParser,
     pdf_start_error,
 )
+from base_harness.ui_publications import _MAX_EXPORT_BYTES as _MAX_EXPORT_BYTES
 from base_harness.ui_start_store import _now_iso as _now_iso
 from base_harness.ui_start_store import _StartStore as _StartStore
-from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
+
+# Compatibility exports for the original UI module.
+BaseHTTPRequestHandler = ui_http.BaseHTTPRequestHandler
+MAX_ANALYSIS_REQUEST_BYTES = ui_http.MAX_ANALYSIS_REQUEST_BYTES
+MAX_START_BYTES = ui_http.MAX_START_BYTES
+ThreadingHTTPServer = ui_http.ThreadingHTTPServer
+_ANALYZE_RE = ui_http._ANALYZE_RE
+_ASSET_OBSERVATIONS_RE = ui_http._ASSET_OBSERVATIONS_RE
+_CLIENT_GONE = ui_http._CLIENT_GONE
+_JOB_DETAIL_RE = ui_http._JOB_DETAIL_RE
+_JOB_START_RE = ui_http._JOB_START_RE
+_MAX_BODY_BYTES = ui_http._MAX_BODY_BYTES
+_PROVIDER_DETAIL_RE = ui_http._PROVIDER_DETAIL_RE
+_PROVIDER_KEY_RE = ui_http._PROVIDER_KEY_RE
+_RUN_CANCEL_RE = ui_http._RUN_CANCEL_RE
+_RUN_DETAIL_RE = ui_http._RUN_DETAIL_RE
+_RUN_EVENTS_RE = ui_http._RUN_EVENTS_RE
+_RUN_JUDGE_SUMMARY_RE = ui_http._RUN_JUDGE_SUMMARY_RE
+_RUN_NODE_TRACE_RE = ui_http._RUN_NODE_TRACE_RE
+_RUN_PAUSE_RE = ui_http._RUN_PAUSE_RE
+_RUN_PERMS_RE = ui_http._RUN_PERMS_RE
+_RUN_PUBLISHED_RE = ui_http._RUN_PUBLISHED_RE
+_RUN_RECOVERY_RE = ui_http._RUN_RECOVERY_RE
+_RUN_RECOVER_RE = ui_http._RUN_RECOVER_RE
+_RUN_REVISIONS_RE = ui_http._RUN_REVISIONS_RE
+_RUN_STATE_RE = ui_http._RUN_STATE_RE
+_START_LOOKUP_RE = ui_http._START_LOOKUP_RE
+_UiJobHTTPServer = ui_http._UiJobHTTPServer
+_UiJobHandler = ui_http._UiJobHandler
+_WORKER_PROFILE_DETAIL_RE = ui_http._WORKER_PROFILE_DETAIL_RE
+_XSS_ARTIFACT_RE = ui_http._XSS_ARTIFACT_RE
+_XSS_CREDENTIALS_RE = ui_http._XSS_CREDENTIALS_RE
+_XSS_CREDENTIAL_RE = ui_http._XSS_CREDENTIAL_RE
+_XSS_FIRES_RE = ui_http._XSS_FIRES_RE
+_XSS_FIRE_ID = ui_http._XSS_FIRE_ID
+_XSS_FIRE_RE = ui_http._XSS_FIRE_RE
+_XSS_PROBES_RE = ui_http._XSS_PROBES_RE
+_XSS_RUN_ID = ui_http._XSS_RUN_ID
+_unique_json_object = ui_http._unique_json_object
+parse_qs = ui_http.parse_qs
+
+CHECKLIST_TARGET_KINDS = ui_job_config.CHECKLIST_TARGET_KINDS
+CONTEXT_MODES = ui_job_config.CONTEXT_MODES
+CONTEXT_MODE_LEGACY = ui_job_config.CONTEXT_MODE_LEGACY
+ChecklistPdfError = ui_job_config.ChecklistPdfError
+ExperimentError = ui_job_config.ExperimentError
+MASKED_PATH = ui_job_config.MASKED_PATH
+PENTEST_ORACLE_TOOL = ui_job_config.PENTEST_ORACLE_TOOL
+REQUIRED_WORK_UNSUPPORTED = ui_job_config.REQUIRED_WORK_UNSUPPORTED
+SCAN_PROFILE_IDS = ui_job_config.SCAN_PROFILE_IDS
+WORKER_PROFILE_ID_RE = ui_job_config.WORKER_PROFILE_ID_RE
+_CHECKLIST_START_REFUSAL = ui_job_config._CHECKLIST_START_REFUSAL
+_DECLARATION_FIELDS = ui_job_config._DECLARATION_FIELDS
+_EXPERIMENT_TOP_FIELDS = ui_job_config._EXPERIMENT_TOP_FIELDS
+_GUIDANCE_PROFILE_OF = ui_job_config._GUIDANCE_PROFILE_OF
+_INVALID_DEFINITION_MESSAGE = ui_job_config._INVALID_DEFINITION_MESSAGE
+_JOB_LOCK_POLL_S = ui_job_config._JOB_LOCK_POLL_S
+_JOB_LOCK_WAIT_S = ui_job_config._JOB_LOCK_WAIT_S
+_JSON_PATH_TOP_RE = ui_job_config._JSON_PATH_TOP_RE
+_MASKED_MARKER_RE = ui_job_config._MASKED_MARKER_RE
+_REQUIRES_FOR_DECLARATION_RE = ui_job_config._REQUIRES_FOR_DECLARATION_RE
+_REQUIRES_FOR_GUIDANCE_RE = ui_job_config._REQUIRES_FOR_GUIDANCE_RE
+_ROUTE_FIELDS = ui_job_config._ROUTE_FIELDS
+_SHA256_HEX_RE = ui_job_config._SHA256_HEX_RE
+_SQLMAP_SCAN_KEYS = ui_job_config._SQLMAP_SCAN_KEYS
+_UNREADABLE_DEFINITION_MESSAGE = ui_job_config._UNREADABLE_DEFINITION_MESSAGE
+_checklist_issue = ui_job_config._checklist_issue
+_default_sqlmap_path = ui_job_config._default_sqlmap_path
+_edit_guards = ui_job_config._edit_guards
+_enforce_edit_guards = ui_job_config._enforce_edit_guards
+_invalid_job = ui_job_config._invalid_job
+_job_revision = ui_job_config._job_revision
+_merge_context_mode = ui_job_config._merge_context_mode
+_merge_coverage_checks = ui_job_config._merge_coverage_checks
+_merge_file_download = ui_job_config._merge_file_download
+_merge_judge_provider = ui_job_config._merge_judge_provider
+_merge_worker_scope = ui_job_config._merge_worker_scope
+_output_is_custom = ui_job_config._output_is_custom
+_parse_experiment_json = ui_job_config._parse_experiment_json
+_private_tools_is_custom = ui_job_config._private_tools_is_custom
+_public_config_error = ui_job_config._public_config_error
+_reject_masked_strings = ui_job_config._reject_masked_strings
+_resolve_stored_path = ui_job_config._resolve_stored_path
+_route_issue = ui_job_config._route_issue
+_scope_is_checkbox_representable = ui_job_config._scope_is_checkbox_representable
+checklist_path_parts = ui_job_config.checklist_path_parts
+public_job_summary = ui_job_config.public_job_summary
+
+APPROVAL_WORKFLOW_VERSION = ui_publications.APPROVAL_WORKFLOW_VERSION
+EngineStopReason = ui_publications.EngineStopReason
+MAX_EVENT = ui_publications.MAX_EVENT
+MAX_REPORT = ui_publications.MAX_REPORT
+REPORT_REVISION_SCHEMA_VERSION = ui_publications.REPORT_REVISION_SCHEMA_VERSION
+read_verified_approval_revision = ui_publications.read_verified_approval_revision
+validate_v2_publication_markdown = ui_publications.validate_v2_publication_markdown
+verified_archive_report = ui_publications.verified_archive_report
 
 # Read-only discovery of CLI runs (`run-jobs-server --cli-runs-dir`). Only the "local" principal
 # sees them; every scanned directory level is capped so a huge or hostile tree cannot stall a read.
@@ -180,8 +260,6 @@ _EFFECTIVE_CONFIG_MAX_BYTES = 256 * 1024
 _PERMISSION_REVIEW_NAME = ".permission-review.jsonl"
 _PERMISSION_REVIEW_MAX_BYTES = 2 * 1024 * 1024
 _START_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$")
-_MAX_BODY_BYTES = 65_536
-_MAX_EXPORT_BYTES = MAX_REPORT
 _MAX_PERMISSION_EVENTS = 5_000
 _MAX_TRACE_EVENTS = 20_000
 _MAX_RUN_API_KEY_BYTES = 4_096
@@ -189,14 +267,8 @@ _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
-_PROVIDER_DETAIL_RE = re.compile(r"^/providers/([^/]+)$")
-_PROVIDER_KEY_RE = re.compile(r"^/providers/([^/]+)/key$")
-_XSS_CREDENTIALS_RE = re.compile(r"^/jobs/([^/]+)/xss-credentials$")
-_XSS_CREDENTIAL_RE = re.compile(r"^/jobs/([^/]+)/xss-credentials/([^/]+)$")
 _XSS_CREDENTIAL_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _MAX_XSS_CREDENTIALS_PER_JOB = 4
-_JOB_DETAIL_RE = re.compile(r"^/jobs/([^/]+)$")
-_WORKER_PROFILE_DETAIL_RE = re.compile(r"^/worker-profiles/([A-Za-z0-9_-]{1,64})$")
 _RUNTIME_PROFILE_IDS = frozenset({
     "general", "bola_idor", "sqli_proof", "sqli_exposure", "capture_graph_review",
     "document_summary", "document_comparison", "file_download_proof", "xss_proof",
@@ -209,35 +281,6 @@ _IMMUTABLE_PROFILE_IDS = frozenset({
     "bola_idor", "sqli_proof", "capture_graph_review", "document_summary", "document_comparison",
     "xss_proof", "general",
 })
-_JOB_START_RE = re.compile(r"^/jobs/([^/]+)/start$")
-_START_LOOKUP_RE = re.compile(r"^/starts/([^/]+)$")
-_RUN_DETAIL_RE = re.compile(r"^/runs/([^/]+)$")
-_ASSET_OBSERVATIONS_RE = re.compile(
-    r"^/runs/([A-Za-z0-9][A-Za-z0-9._-]{0,127})/asset-observations$"
-)
-_RUN_CANCEL_RE = re.compile(r"^/runs/([^/]+)/cancel$")
-_RUN_PAUSE_RE = re.compile(r"^/runs/([^/]+)/(pause|resume)$")
-# ENH-06: crash recovery (`/resume` keeps its pause meaning).
-_RUN_RECOVERY_RE = re.compile(r"^/runs/([^/]+)/recovery$")
-_RUN_RECOVER_RE = re.compile(r"^/runs/([^/]+)/recover$")
-_ANALYZE_RE = re.compile(r"^/runs/([^/]+)/documents/(d(?:0[1-9]|1[0-9]|20))/analyze$")
-_RUN_STATE_RE = re.compile(r"^/runs/([^/]+)/state$")
-_RUN_EVENTS_RE = re.compile(r"^/runs/([^/]+)/events$")
-_RUN_PERMS_RE = re.compile(r"^/runs/([^/]+)/permissions$")
-_RUN_REVISIONS_RE = re.compile(r"^/runs/([^/]+)/report/revisions$")
-_RUN_NODE_TRACE_RE = re.compile(r"^/runs/([^/]+)/node-trace$")
-_RUN_JUDGE_SUMMARY_RE = re.compile(r"^/runs/([^/]+)/judge-summary$")
-_RUN_PUBLISHED_RE = re.compile(
-    r"^/runs/([^/]+)/report/revisions/(0|[1-9][0-9]{0,3})/published/(json|markdown)$"
-)
-_XSS_RUN_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
-_XSS_FIRE_ID = r"[a-f0-9]{32}"
-_XSS_PROBES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/probes$")
-_XSS_FIRES_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires$")
-_XSS_FIRE_RE = re.compile(rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})$")
-_XSS_ARTIFACT_RE = re.compile(
-    rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})/artifact/(dom|cookies|screenshot)$"
-)
 _MAX_XSS_ARTIFACT_RESPONSE = 16 * 1024 * 1024
 
 
@@ -413,13 +456,6 @@ def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentCo
     return _validate_experiment(Path(source), document), raw_document
 
 
-def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("duplicate JSON member")
-    return result
-
-
 _PUBLIC_STOP_REASONS = frozenset(reason.value for reason in StopReason)
 
 
@@ -574,631 +610,34 @@ def save_provider(
     )
 
 
-def public_job_summary(
-    job_id: str,
-    cfg: ExperimentConfig,
-    *,
-    providers_dir: Path | None = None,
-    edit_guards: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Project an `ExperimentConfig` into a secret-free, host-path-free UI summary.
-
-    `edit_guards` (from `_edit_guards`) is attached as is: it names only fields, profile IDs and
-    reason codes, never a path.
-    """
-    eff = effective_config(cfg)
-
-    def _declared_id(declared: Path | None) -> str | None:
-        if declared is None or providers_dir is None:
-            return None
-        resolved_p = Path(declared).resolve()
-        if resolved_p.parent == providers_dir.resolve() and resolved_p.suffix == ".json":
-            return resolved_p.stem
-        return None
-
-    def _resolved_summary(role: str) -> dict[str, Any]:
-        source, path = getattr(resolved_selections, role)
-        return {
-            "source": source,
-            "file_name": path.name if path else None,
-            "exists": path.is_file() if path else None,
-        }
-
-    resolved_selections = resolve_provider_selections(cfg)
-    output_subdir = cfg.output_dir.name if cfg.output_dir else cfg.name
-    summary: dict[str, Any] = {
-        "job_id": job_id,
-        "name": cfg.name,
-        "schema_version": eff["schema_version"],
-        "objective": cfg.objective,
-        "target": eff["target"],
-        "budgets": eff["budgets"],
-        "loop": eff["loop"],
-        "timeouts": eff["timeouts"],
-        "has_criteria": bool(cfg.criteria.rules),
-        "criteria": dataclasses.asdict(cfg.criteria) if cfg.criteria.rules else None,
-        "auto_criteria": cfg.auto_criteria,
-        # The declared list (it may hold `group:<id>` selectors) is what an untouched save
-        # keeps; the leaf ids it resolves to are a read-only companion for the editor.
-        **(
-            {"worker_profiles": list(cfg.declared_worker_profiles)}
-            if cfg.declared_worker_profiles is not None else {}
-        ),
-        **(
-            {"worker_profiles_resolved": list(cfg.worker_profiles)}
-            if cfg.worker_profiles_declared is not None and cfg.worker_profiles is not None
-            else {}
-        ),
-        **(
-            {"planner_guidance": list(cfg.planner_guidance)}
-            if cfg.planner_guidance else {}
-        ),
-        "coverage_checks": eff.get("coverage_checks"),
-        **(
-            {
-                # Read-only in the UI: the catalog is authored offline and kept on edits.
-                "contract_checks": {
-                    "read_only": True,
-                    "catalog_id": cfg.contract_checks.catalog_id,
-                    "catalog_sha256": cfg.contract_checks.sha256,
-                    "planner_claim": cfg.contract_checks.planner_claim,
-                    "items": len(cfg.contract_checks.items),
-                }
-            }
-            if cfg.contract_checks is not None else {}
-        ),
-        **(
-            {
-                # Read-only in the UI: bound by run-plan, kept as written on edits. Listings
-                # neither open nor hash the file; only its name is shown.
-                "checklist_pdf": {
-                    "read_only": True,
-                    "file_name": cfg.checklist_pdf.declared.rsplit("/", 1)[-1],
-                    "target_kind": cfg.checklist_pdf.target_kind,
-                }
-            }
-            if cfg.checklist_pdf is not None else {}
-        ),
-        "output_subdir": output_subdir,
-        "provider_id": _declared_id(cfg.provider_file),
-        "planner_provider_id": _declared_id(cfg.planner_provider_file),
-        "worker_provider_id": _declared_id(cfg.worker_provider_file),
-        "judge_provider_id": _declared_id(cfg.judge_provider_file),
-        "provider": _resolved_summary("worker"),
-        "planner_provider": _resolved_summary("planner"),
-        "worker_provider": _resolved_summary("worker"),
-        "judge_provider": _resolved_summary("judge"),
-        "auth_header": (
-            {"name": cfg.auth_header.name, "value_env": cfg.auth_header.value_env}
-            if cfg.auth_header is not None
-            else None
-        ),
-        "file_download": eff.get("file_download"),
-        "xss_browser": eff.get("xss_browser"),
-        # Read-only opt-in verification switches of the experiment file (shown, never edited here).
-        "verification_options": {
-            "bola_read_attestation": cfg.bola_read_attestation,
-            "archive_coverage_report": cfg.archive_coverage_report,
-            "frontier_coverage_gate": (
-                {
-                    "max_stagnant_rounds": cfg.frontier_coverage_gate.max_stagnant_rounds,
-                    "top_k": cfg.frontier_coverage_gate.top_k,
-                }
-                if cfg.frontier_coverage_gate is not None
-                else None
-            ),
-        },
-        "private_tools": (
-            {
-                **(
-                    {
-                        "sqlmap_sqli_scan": {
-                            "max_requests": cfg.private_sqlmap.max_requests,
-                            "timeout_s": cfg.private_sqlmap.timeout_s,
-                            "approval_url": cfg.private_sqlmap.approval_url,
-                            "methods": list(cfg.private_sqlmap.methods),
-                            "max_calls": cfg.private_sqlmap.max_calls,
-                        }
-                    }
-                    if cfg.private_sqlmap is not None
-                    else {}
-                ),
-                # The interpreter path stays out of the summary, like the sqlmap executable.
-                **(
-                    {
-                        PENTEST_ORACLE_TOOL: {
-                            "ptai_version": cfg.private_oracle.settings.ptai_version,
-                            "approval_url": cfg.private_oracle.approval_url,
-                            "methods": list(cfg.private_oracle.methods),
-                            "bundles": list(cfg.private_oracle.settings.bundles),
-                            "intensity": cfg.private_oracle.settings.intensity,
-                            "max_requests": cfg.private_oracle.settings.max_requests,
-                            "timeout_s": cfg.private_oracle.settings.timeout_s,
-                            "max_calls": cfg.private_oracle.max_calls,
-                        }
-                    }
-                    if cfg.private_oracle is not None
-                    else {}
-                ),
-            }
-            if cfg.private_sqlmap is not None or cfg.private_oracle is not None
-            else None
-        ),
-    }
-    if cfg.llm_admission_declared is not None:
-        summary["llm_admission"] = cfg.llm_admission_declared
-    sanitized = sanitize_output(summary)
-    if cfg.xss_browser is not None:
-        # These are validated URL paths, not local filesystem paths. Preserve
-        # editability while retaining the normal credential masking rules.
-        sanitized["xss_browser"] = sanitize_output(
-            eff["xss_browser"], redact_paths=False
-        )
-    if cfg.auth_header is not None:
-        sanitized["auth_header"] = {
-            "name": sanitize_output_text(cfg.auth_header.name),
-            "value_env": sanitize_output_text(cfg.auth_header.value_env),
-        }
-    # 프로필 ID(session_fixation 등)가 마스킹되지 않도록 sanitize 이후에 주입한다.
-    declared_ids: dict[str, str] = {}
-    declared_profile_files = (
-        cfg.worker_profile_provider_declared
-        if cfg.worker_profile_provider_declared is not None
-        else cfg.worker_profile_provider_files
-    )
-    for pid, declared_path in declared_profile_files.items():
-        declared = _declared_id(declared_path)
-        if declared is not None:
-            declared_ids[pid] = declared
-    sanitized["worker_profile_provider_ids"] = declared_ids
-    sanitized["worker_profile_providers"] = {
-        pid: {
-            "source": source,
-            "file_name": sanitize_output_text(path.name),
-            "exists": path.is_file(),
-        }
-        for pid, (source, path) in resolved_selections.worker_profiles.items()
-    }
-    # The structured target path is never shown, whatever its shape: the narrative sanitizer only
-    # recognizes some path prefixes, so a fixed placeholder replaces it on every public summary.
-    public_fd = sanitized.get("file_download")
-    if isinstance(public_fd, dict) and "target_path" in public_fd:
-        public_fd["target_path"] = MASKED_PATH
-    if edit_guards is not None:
-        sanitized["edit_guards"] = dict(edit_guards)
-        # A route the editor cannot round-trip (e.g. an external alias resolving into the
-        # catalog) must not be offered as a catalog ID either.
-        for issue in edit_guards.get("routes", ()):
-            field = issue.get("field")
-            if field in _ROUTE_FIELDS:
-                sanitized[field.replace("_file", "_id")] = None
-            elif field == "worker_profile_provider_files" and issue.get("profile_id"):
-                sanitized["worker_profile_provider_ids"].pop(issue["profile_id"], None)
-    return sanitized
-
-
-# ------------------------------------------------------------------ edit guards
-#
-# The editable summary cannot represent every stored declaration. These guards are derived on the
-# server from the STORED document and the current provider catalog, never from client input, so an
-# unrelated edit cannot silently rewrite what the editor cannot show.
-
-_ROUTE_FIELDS = (
-    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file"
-)
-MASKED_PATH = "[path]"
-_SQLMAP_SCAN_KEYS = frozenset(
-    {"executable", "max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
-)
-
-
 def provider_catalog_ids(providers_dir: Path) -> frozenset[str]:
     """IDs the jobs catalog offers (the same validation as `list_providers`)."""
     return frozenset(item["provider_id"] for item in list_providers(providers_dir))
 
 
-def _resolve_stored_path(exp_root: Path, value: Any) -> Path | None:
-    """Resolve a stored relative path the way `run_plan._resolve` does; None if not a string."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    candidate = Path(value).expanduser()
-    return candidate if candidate.is_absolute() else (exp_root / candidate).resolve()
-
-
-def _route_issue(
-    exp_root: Path, value: Any, providers_dir: Path, catalog: frozenset[str]
-) -> str | None:
-    """Why a stored provider reference cannot round-trip through a catalog ID, or None."""
-    path = _resolve_stored_path(exp_root, value)
-    if path is None:
-        return "external"
-    # The DECLARED path must itself name `<providers>/<id>.json`: an alias (a symlink outside, or
-    # a symlinked entry inside, the provider folder) resolving into the catalog would be rewritten
-    # to the catalog file on save and stop following the alias.
-    candidate = Path(value).expanduser()
-    prov_root = providers_dir.resolve()
-    prov_spellings = {prov_root, Path(os.path.normpath(providers_dir.absolute()))}
-    # Walk the raw components before normpath collapses anything: `dir/..` is only canonical as a
-    # leading climb out of the experiment folder, and every traversed directory below that must be
-    # a real directory (or the provider folder itself), so `providers/<symlink>/../id.json` and
-    # similar spellings that pass through an alias are not mistaken for a catalog file.
-    walked = Path(candidate.anchor) if candidate.is_absolute() else exp_root
-    climbing = not candidate.is_absolute()
-    for part in candidate.parts[1:] if candidate.is_absolute() else candidate.parts:
-        if part == "..":
-            if not climbing:
-                return "external"
-            walked = walked / part
-            continue
-        climbing = False
-        walked = walked / part
-        if Path(os.path.normpath(walked)) in prov_spellings:
-            continue
-        if not candidate.is_absolute() and walked.is_symlink():
-            return "external"
-    lexical = Path(os.path.normpath(candidate if candidate.is_absolute() else exp_root / candidate))
-    if lexical.parent not in prov_spellings or lexical.suffix != ".json" or lexical.is_symlink():
-        return "external"
-    resolved = path.resolve()
-    if resolved.parent != prov_root:
-        return "external"
-    if not resolved.is_file():
-        return "missing"
-    if resolved.stem not in catalog:
-        return "unavailable"
-    return None
-
-
-_CHECKLIST_START_REFUSAL = "jobs with checklist_pdf start from run-plan, not the jobs server"
-
-
-def _checklist_issue(exp_root: Path, value: Any) -> str | None:
-    """Why a stored `checklist_pdf` cannot be kept by an edit, or None. No read, no parse.
-
-    The lexical rule is run-plan's, applied to the spelling as written. The path is then walked
-    with `lstat` from its containment root (the experiment folder, or its parent after one
-    leading `..`): `external` for an absolute path, any other `..` or a symlink at any
-    component; `invalid` for a malformed declaration; `missing` for an absent file or
-    directory; `not_regular` when the name is not a regular file.
-    """
-    declared = value
-    if isinstance(value, Mapping):
-        kind = value.get("target_kind", "web")
-        if (
-            "path" not in value
-            or set(value) - {"path", "target_kind"}
-            or not isinstance(kind, str)
-            or kind not in CHECKLIST_TARGET_KINDS
-        ):
-            return "invalid"
-        declared = value["path"]
-    try:
-        climbs, parts = checklist_path_parts(declared)
-    except ChecklistPdfError as exc:
-        return "external" if exc.code == "checklist_pdf_path_escape" else "invalid"
-    walked = exp_root.parent if climbs else exp_root
-    for index, part in enumerate(parts):
-        walked = walked / part
-        try:
-            mode = os.lstat(walked).st_mode
-        except (OSError, ValueError):
-            return "missing"
-        if stat.S_ISLNK(mode):
-            return "external"
-        if index < len(parts) - 1:
-            if not stat.S_ISDIR(mode):
-                return "missing"
-        elif not stat.S_ISREG(mode):
-            return "not_regular"
-    return None
-
-
-def _output_is_custom(exp_root: Path, raw_doc: Mapping[str, Any]) -> bool:
-    """True when `output.dir` is not `<experiments>/../runs/experiments/<safe name>`."""
-    output = raw_doc.get("output")
-    if output is None:
-        return False
-    if not isinstance(output, Mapping) or set(output) - {"dir"}:
-        return True
-    if "dir" not in output:
-        return False
-    path = _resolve_stored_path(exp_root, output["dir"])
-    if path is None:
-        return True
-    resolved = path.resolve()
-    name = resolved.name
-    return (
-        resolved.parent != (exp_root.parent / "runs" / "experiments").resolve()
-        or ".." in name
-        or _ID_RE.fullmatch(name) is None
-    )
-
-
-def _default_sqlmap_path(exp_root: Path) -> Path:
-    return (exp_root.parent / ".local-tools" / "sqlmap" / "sqlmap.py").resolve()
-
-
-def _private_tools_is_custom(exp_root: Path, raw_doc: Mapping[str, Any]) -> bool:
-    """True when the editor's fixed sqlmap reconstruction would change the stored declaration."""
-    private = raw_doc.get("private_tools")
-    if private is None:
-        return False
-    if not isinstance(private, Mapping) or set(private) != {"sqlmap_sqli_scan"}:
-        return True
-    scan = private["sqlmap_sqli_scan"]
-    if not isinstance(scan, Mapping) or set(scan) - _SQLMAP_SCAN_KEYS:
-        return True
-    path = _resolve_stored_path(exp_root, scan.get("executable"))
-    return path is None or path.resolve() != _default_sqlmap_path(exp_root)
-
-
-def _edit_guards(
-    raw_doc: Mapping[str, Any], exp_root: Path, providers_dir: Path, catalog: frozenset[str]
-) -> dict[str, Any]:
-    """Server-derived editability of a stored experiment document (no paths disclosed)."""
-    routes: list[dict[str, str]] = []
-    for field in _ROUTE_FIELDS:
-        if field in raw_doc and raw_doc[field] is not None:
-            reason = _route_issue(exp_root, raw_doc[field], providers_dir, catalog)
-            if reason is not None:
-                routes.append({"field": field, "reason": reason})
-    profile_files = raw_doc.get("worker_profile_provider_files")
-    if isinstance(profile_files, Mapping):
-        for pid in sorted(profile_files, key=str):
-            reason = _route_issue(exp_root, profile_files[pid], providers_dir, catalog)
-            if reason is not None:
-                shown = str(pid)
-                if WORKER_PROFILE_ID_RE.fullmatch(shown) is None:
-                    shown = sanitize_output_text(shown[:64])
-                routes.append({
-                    "field": "worker_profile_provider_files",
-                    "profile_id": shown,
-                    "reason": reason,
-                })
-    elif profile_files is not None:
-        routes.append({"field": "worker_profile_provider_files", "reason": "external"})
-    guards: dict[str, Any] = {
-        "routes": routes,
-        "output_custom": _output_is_custom(exp_root, raw_doc),
-        "private_tools_custom": _private_tools_is_custom(exp_root, raw_doc),
-    }
-    if "checklist_pdf" in raw_doc:
-        # Present only for a job whose stored checklist reference has an issue, so the guards
-        # of every other job keep their shape. A reason code only, never the path.
-        reason = _checklist_issue(exp_root, raw_doc["checklist_pdf"])
-        if reason is not None:
-            guards["checklist"] = {"reason": reason}
-    return guards
-
-
-def _scope_is_checkbox_representable(value: Any) -> bool:
-    """A non-empty, duplicate-free subset of the four scan families (the sheet's checkboxes)."""
-    return (
-        isinstance(value, list)
-        and bool(value)
-        and len(set(map(str, value))) == len(value)
-        and all(isinstance(item, str) and item in SCAN_PROFILE_IDS for item in value)
-    )
-
-
-# Top-level fields of the experiment-1 schema (run_plan._validate_experiment); only these names
-# may be echoed back in a diagnostic.
-_EXPERIMENT_TOP_FIELDS = frozenset({
-    "schema_version", "name", "objective", "target", "budgets", "loop", "timeouts",
-    "provider_file", "planner_provider_file", "worker_provider_file", "judge_provider_file",
-    "worker_profile_provider_files", "output", "file_download", "auth_header", "criteria",
-    "auto_criteria", "coverage_checks", "contract_checks", "checklist_pdf", "private_tools",
-    "worker_profiles",
-    "scan_profiles", "planner_guidance", "required_work",
-})
-_INVALID_DEFINITION_MESSAGE = "definition does not pass the current experiment validation"
-_UNREADABLE_DEFINITION_MESSAGE = "definition is not readable experiment JSON"
-_JSON_PATH_TOP_RE = re.compile(r"\$\.([a-z_]{1,64})(?=$|[.\[])")
-_REQUIRES_FOR_GUIDANCE_RE = re.compile(
-    r"must include ([a-z_]{1,64}) because planner_guidance includes ([a-z_]{1,32})"
-)
-_REQUIRES_FOR_DECLARATION_RE = re.compile(
-    r"must include ([a-z_]{1,64}) because ([a-z_.]{1,64}) is declared"
-)
-_DECLARATION_FIELDS = frozenset({
-    "coverage_checks.bola", "coverage_checks.sqli", "private_tools.sqlmap_sqli_scan",
-    "file_download",
-})
-
-
-def _public_config_error(path: Path, exc: BaseException) -> dict[str, str | None]:
-    """A structured, input-free diagnostic for an invalid stored definition.
-
-    Loader messages may quote stored values (e.g. an invalid `schema_version`), so nothing from
-    the message is echoed except a top-level JSON field name of the experiment schema and, for
-    the profile-requirement rule, IDs checked against the code's own fixed vocabulary.
-    """
-    if not isinstance(exc, ExperimentError):
-        return {"field": None, "reason": "unreadable", "error": _UNREADABLE_DEFINITION_MESSAGE}
-    text = str(exc)
-    for shown in sorted({str(path.resolve()), str(path)}, key=len, reverse=True):
-        if text.startswith(f"{shown}: "):
-            text = text[len(shown) + 2:]
-            break
-    json_path, _sep, why = text.partition(": ")
-    if not json_path.startswith("$"):
-        return {"field": None, "reason": "unreadable", "error": _UNREADABLE_DEFINITION_MESSAGE}
-    top = _JSON_PATH_TOP_RE.match(json_path)
-    field = f"$.{top.group(1)}" if top and top.group(1) in _EXPERIMENT_TOP_FIELDS else None
-    guidance = _REQUIRES_FOR_GUIDANCE_RE.fullmatch(why)
-    if (
-        field == "$.worker_profiles"
-        and guidance
-        and guidance.group(2) in _GUIDANCE_PROFILE_OF
-        and _GUIDANCE_PROFILE_OF[guidance.group(2)] == guidance.group(1)
-    ):
-        return {"field": field, "reason": "requires_profile", "error": guidance.group(0)}
-    declared = _REQUIRES_FOR_DECLARATION_RE.fullmatch(why)
-    if (
-        field == "$.worker_profiles"
-        and declared
-        and declared.group(1) in _GUIDANCE_PROFILE_OF.values()
-        and declared.group(2) in _DECLARATION_FIELDS
-    ):
-        return {"field": field, "reason": "requires_profile", "error": declared.group(0)}
-    message = f"{field}: {_INVALID_DEFINITION_MESSAGE}" if field else _INVALID_DEFINITION_MESSAGE
-    return {"field": field, "reason": "invalid_definition", "error": message}
-
-
-# Longest wait for another writer of the same job before the save is refused with 409 job_busy.
-_JOB_LOCK_WAIT_S = 5.0
-_JOB_LOCK_POLL_S = 0.005
-_MASKED_MARKER_RE = re.compile(r"\[(?:path|masked|redacted)\]", re.IGNORECASE)
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-@contextmanager
 def _job_lock(experiments_dir: Path, job_id: str):
-    """Exclusive per-job write lock shared by threads and processes (flock, bounded wait).
-
-    The lock file lives in `<experiments>/.locks/<job_id>.lock` (mode 0600), which is neither a
-    `*.json` file nor a regular entry of the listing. Guarantee: it serializes every writer that
-    goes through `save_job`. A person editing the JSON by hand is outside the lock; the
-    `expected_revision` check inside the lock still rejects a hand edit made before it.
-    """
-    lock_dir = experiments_dir / ".locks"
-    lock_dir.mkdir(mode=0o700, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(lock_dir / f"{job_id}.lock", flags, 0o600)
-    except OSError as exc:
-        raise UiJobApiError(
-            HTTPStatus.FORBIDDEN, "unsafe_path", "job lock file is not usable"
-        ) from exc
-    try:
-        deadline = time.monotonic() + _JOB_LOCK_WAIT_S
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise UiJobApiError(
-                        HTTPStatus.CONFLICT, "job_busy", "job definition is being edited"
-                    ) from None
-                time.sleep(_JOB_LOCK_POLL_S)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def _job_revision(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
+    return ui_job_config._job_lock(experiments_dir, job_id, wait_s=_JOB_LOCK_WAIT_S)
 
 
 def read_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentConfig, str]:
-    """Return `(config, revision)` derived from ONE read of the stored file's bytes.
-
-    The revision is the SHA-256 of exactly the bytes the configuration was parsed from, so a
-    concurrent replace can never pair old content with a new token (or the reverse).
-    """
-    cfg, revision, _doc = _read_job_snapshot_doc(experiments_dir, job_id)
-    return cfg, revision
+    return ui_job_config.read_job_snapshot(experiments_dir, job_id, read_doc=_read_job_snapshot_doc)
 
 
 def _read_job_snapshot_doc(
     experiments_dir: Path, job_id: str
 ) -> tuple[ExperimentConfig, str, dict[str, Any]]:
-    safe_id = _validate_id(job_id, _ID_RE, "job_id")
-    root = experiments_dir.resolve()
-    path = root / f"{safe_id}.json"
-    if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
-        raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
-    try:
-        return _snapshot_with_doc(path)
-    except (ConfigError, OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_job_config", "job definition is invalid"
-        ) from exc
+    return ui_job_config._read_job_snapshot_doc(
+        experiments_dir, job_id, snapshot=_snapshot_with_doc
+    )
 
 
 def _snapshot_of(path: Path) -> tuple[ExperimentConfig, str]:
-    """Read `path` once; the config and the revision both come from those bytes."""
-    cfg, revision, _doc = _snapshot_with_doc(path)
-    return cfg, revision
+    return ui_job_config._snapshot_of(path, snapshot=_snapshot_with_doc)
 
 
 def _snapshot_with_doc(path: Path) -> tuple[ExperimentConfig, str, dict[str, Any]]:
     """Like `_snapshot_of`, plus the raw stored document parsed from the same bytes."""
-    raw = path.read_bytes()
-    parsed = _parse_experiment_json(path, raw.decode("utf-8"))
-    cfg = _validate_experiment(path.resolve(), parsed)
-    return cfg, _job_revision(raw), parsed if isinstance(parsed, dict) else {}
-
-
-def _invalid_job(message: str) -> UiJobApiError:
-    return UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_job_config", message)
-
-
-def _reject_masked_strings(value: Any, *, field: str = "coverage_checks") -> None:
-    if isinstance(value, str):
-        if _MASKED_MARKER_RE.search(value):
-            raise _invalid_job(
-                f"{field} contains a masked value; send the real declaration, "
-                "not a value copied from a job summary"
-            )
-    elif isinstance(value, Mapping):
-        for key, item in value.items():
-            _reject_masked_strings(key, field=field)
-            _reject_masked_strings(item, field=field)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            _reject_masked_strings(item, field=field)
-
-
-def _merge_coverage_checks(
-    payload: Mapping[str, Any], raw_doc: Mapping[str, Any] | None, *, create_only: bool
-) -> tuple[bool, Any]:
-    """Return `(present, value)` of the merged `coverage_checks` for the document to write.
-
-    Update semantics (`create_only=False`): key absent keeps the stored RAW value; `null` deletes
-    the declaration; an object replaces/deletes(null)/keeps(unmentioned) check by check on top
-    of the stored RAW value. `create_only=True` takes the payload value as is.
-    """
-    if create_only:
-        value = payload.get("coverage_checks")
-        merged = value
-        present = value is not None
-    elif "coverage_checks" not in payload:
-        if raw_doc is None:
-            raise UiJobApiError(
-                HTTPStatus.UNPROCESSABLE_ENTITY,
-                "invalid_job_config",
-                "stored job definition is unreadable",
-            )
-        present = "coverage_checks" in raw_doc
-        merged = raw_doc.get("coverage_checks")
-    elif payload["coverage_checks"] is None:
-        present, merged = False, None
-    else:
-        patch = payload["coverage_checks"]
-        if not isinstance(patch, Mapping):
-            raise _invalid_job("coverage_checks must be an object or null")
-        if raw_doc is None:
-            raise UiJobApiError(
-                HTTPStatus.UNPROCESSABLE_ENTITY,
-                "invalid_job_config",
-                "stored job definition is unreadable",
-            )
-        stored = raw_doc.get("coverage_checks")
-        checks: dict[str, Any] = dict(stored) if isinstance(stored, Mapping) else {}
-        for check, value in patch.items():
-            if value is None:
-                checks.pop(check, None)
-            else:
-                checks[check] = value
-        present, merged = bool(checks), checks
-    if present:
-        _reject_masked_strings(merged)
-    return present, merged
+    return ui_job_config._snapshot_with_doc(path, validate=_validate_experiment)
 
 
 def save_job(
@@ -1209,33 +648,10 @@ def save_job(
     *,
     create_only: bool,
 ) -> dict[str, Any]:
-    """Validate and atomically write an `experiment-1` CLI JSON file via `load_experiment`.
-
-    The whole read -> merge -> temp write -> `load_experiment` -> replace sequence runs under the
-    job's exclusive lock (409 `job_busy` after a bounded wait). An update may carry
-    `expected_revision`: it is compared inside the lock to the hash of the bytes just read and a
-    mismatch is 409 `job_conflict` with the file untouched.
-
-    Update semantics of the sections the editor cannot always represent (`file_download`,
-    `worker_profiles`/`scan_profiles`, `output_subdir` -> `output`, `private_tools`): an absent
-    key keeps the stored RAW section, `null` removes it, a value replaces it. An explicit
-    `file_download` replacement may not carry a redaction marker (400). Under the same lock the
-    stored definition's `_edit_guards` refuse, with the file untouched, any update of a job whose
-    model routes are outside the current catalog (409 `job_route_unrepresentable`), a change of an
-    explicit scope the checkboxes cannot represent (409 `job_scope_unrepresentable`), and a
-    rewrite of a custom output location or private tool (409 `job_output_unrepresentable`,
-    `job_private_tools_unrepresentable`). Create keeps the payload-as-is semantics.
-    """
-    safe_id = _validate_id(job_id, _ID_RE, "job_id")
-    exp_root = experiments_dir.resolve()
-    exp_root.mkdir(parents=True, exist_ok=True)
-    target = exp_root / f"{safe_id}.json"
-    if target.is_symlink():
-        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
-    with _job_lock(exp_root, safe_id):
-        return _save_job_locked(
-            exp_root, providers_dir, safe_id, target, payload, create_only=create_only
-        )
+    return ui_job_config.save_job(
+        experiments_dir, providers_dir, job_id, payload, create_only=create_only,
+        lock=_job_lock, save_locked=_save_job_locked,
+    )
 
 
 def _save_job_locked(
@@ -1247,352 +663,10 @@ def _save_job_locked(
     *,
     create_only: bool,
 ) -> dict[str, Any]:
-    if target.is_symlink():
-        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
-    exists = target.is_file()
-    if create_only and exists:
-        raise UiJobApiError(HTTPStatus.CONFLICT, "job_exists", "job definition already exists")
-    if not create_only and not exists:
-        raise UiJobApiError(HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found")
-
-    allowed_top = {
-        "schema_version",
-        "name",
-        "objective",
-        "target",
-        "budgets",
-        "loop",
-        "timeouts",
-        "provider_id",
-        "planner_provider_id",
-        "worker_provider_id",
-        "judge_provider_id",
-        "output_subdir",
-        "file_download",
-        "auth_header",
-        "criteria",
-        "auto_criteria",
-        "coverage_checks",
-        "private_tools",
-        "llm_admission",
-        "worker_profiles",
-        "scan_profiles",  # legacy name of worker_profiles
-        "planner_guidance",
-        "xss_browser",
-        "worker_profile_provider_ids",
-        "expected_revision",
-    }
-    if "required_work" in payload:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_job_config", REQUIRED_WORK_UNSUPPORTED
-        )
-    unknown = sorted(set(payload) - allowed_top)
-    if unknown:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown field(s): {unknown}"
-        )
-    if payload.get("schema_version") not in (None, "experiment-1"):
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_job_config", "schema_version must be 'experiment-1'"
-        )
-
-    expected_revision = payload.get("expected_revision")
-    if expected_revision is not None:
-        if create_only:
-            raise _invalid_job("expected_revision is not valid when creating a job")
-        if (
-            not isinstance(expected_revision, str)
-            or _SHA256_HEX_RE.fullmatch(expected_revision) is None
-        ):
-            raise _invalid_job("expected_revision must be a SHA-256 hex digest")
-    raw_doc: dict[str, Any] | None = None
-    if not create_only:
-        try:
-            raw_bytes = target.read_bytes()
-        except OSError as exc:
-            raise UiJobApiError(
-                HTTPStatus.NOT_FOUND, "job_not_found", "job definition not found"
-            ) from exc
-        if expected_revision is not None and _job_revision(raw_bytes) != expected_revision:
-            raise UiJobApiError(
-                HTTPStatus.CONFLICT,
-                "job_conflict",
-                "job definition changed since it was loaded; reload and retry",
-            )
-        try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
-            raw_doc = parsed if isinstance(parsed, dict) else None
-        except (ValueError, RecursionError):
-            raw_doc = None
-    has_coverage, coverage_value = _merge_coverage_checks(
-        payload, raw_doc, create_only=create_only
+    return ui_job_config._save_job_locked(
+        exp_root, providers_dir, safe_id, target, payload, create_only=create_only,
+        load_config=load_experiment, catalog_ids=provider_catalog_ids,
     )
-    stored: Mapping[str, Any] = {}
-    if not create_only:
-        # An unparseable stored file has no section to keep; a full payload may repair it (the
-        # coverage merge above still answers 422 when it needs the stored declaration).
-        stored = raw_doc if raw_doc is not None else {}
-        _enforce_edit_guards(payload, stored, exp_root, providers_dir)
-
-    doc: dict[str, Any] = {
-        "schema_version": "experiment-1",
-        "name": payload.get("name") or safe_id,
-        "objective": payload.get("objective"),
-        "target": payload.get("target"),
-    }
-    for key in (
-        "budgets",
-        "loop",
-        "timeouts",
-        "auth_header",
-        "criteria",
-        "auto_criteria",
-        "planner_guidance",
-    ):
-        val = payload.get(key)
-        if val is not None:
-            doc[key] = val
-    # Update: an absent key keeps the stored RAW section, null removes it, a value replaces it.
-    # Create keeps its original semantics (the payload value as is).
-    _merge_file_download(doc, payload, stored, create_only=create_only)
-    _merge_worker_scope(doc, payload, stored, create_only=create_only)
-    _merge_context_mode(doc, payload, stored, create_only=create_only)
-    if "xss_browser" in payload:
-        if payload["xss_browser"] is not None:
-            doc["xss_browser"] = payload["xss_browser"]
-    elif not create_only and "xss_browser" in stored:
-        doc["xss_browser"] = stored["xss_browser"]
-    if has_coverage:
-        doc["coverage_checks"] = coverage_value
-    # The contract catalog is not editable here (it is not in allowed_top, so a payload carrying
-    # it is refused above). An update keeps the stored raw section byte for byte.
-    if not create_only and "contract_checks" in stored:
-        doc["contract_checks"] = stored["contract_checks"]
-    # The checklist PDF reference is not editable either (not in allowed_top). An update keeps
-    # the stored raw value, string or object form, exactly as written. A reference the guard
-    # cannot vouch for never reaches this line: `_enforce_edit_guards` refused it above.
-    if not create_only and "checklist_pdf" in stored:
-        doc["checklist_pdf"] = stored["checklist_pdf"]
-    # Opt-in verification switches are shown read-only (`verification_options`) and not in
-    # allowed_top. An unrelated edit keeps them as written instead of silently turning them off.
-    for key in ("bola_read_attestation", "archive_coverage_report", "frontier_coverage_gate"):
-        if not create_only and key in stored:
-            doc[key] = stored[key]
-
-    for field in ("provider_id", "planner_provider_id", "worker_provider_id"):
-        relpath = _resolve_ui_provider_relpath(
-            providers_dir, exp_root, payload.get(field), field
-        )
-        if relpath is not None:
-            doc[field.replace("_id", "_file")] = relpath
-    _merge_judge_provider(doc, payload, stored, providers_dir, exp_root, create_only=create_only)
-
-    profile_files = _resolve_worker_profile_provider_files(
-        providers_dir, exp_root, payload.get("worker_profile_provider_ids")
-    )
-    if profile_files:
-        doc["worker_profile_provider_files"] = profile_files
-
-    raw_out = payload.get("output_subdir")
-    if not create_only and "output_subdir" not in payload:
-        if "output" in stored:
-            doc["output"] = stored["output"]
-    elif isinstance(raw_out, str) and raw_out.strip():
-        safe_out = _validate_id(raw_out.strip(), _ID_RE, "output_subdir")
-        doc["output"] = {"dir": f"../runs/experiments/{safe_out}"}
-
-    raw_private = payload.get("private_tools")
-    if not create_only and "private_tools" not in payload:
-        if "private_tools" in stored:
-            doc["private_tools"] = stored["private_tools"]
-    elif raw_private is not None:
-        # pentest_oracle is refused here with every other key: its interpreter path decides
-        # which program this host starts, so the operator writes it in the experiment file. An
-        # update keeps a stored declaration (omit private_tools); no request sets or replaces it.
-        if not isinstance(raw_private, Mapping) or set(raw_private) != {"sqlmap_sqli_scan"}:
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_job_config",
-                f"private_tools must contain only sqlmap_sqli_scan ({PENTEST_ORACLE_TOOL} is "
-                "declared in the experiment file, not through the UI)",
-            )
-        scan = raw_private["sqlmap_sqli_scan"]
-        if not isinstance(scan, Mapping):
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_job_config", "sqlmap_sqli_scan must be an object"
-            )
-        sqlmap_path = _default_sqlmap_path(exp_root)
-        scan_doc = {
-            k: v
-            for k, v in scan.items()
-            if k in {"max_requests", "timeout_s", "approval_url", "methods", "max_calls"}
-            and v is not None
-        }
-        scan_doc["executable"] = os.path.relpath(sqlmap_path, exp_root)
-        doc["private_tools"] = {"sqlmap_sqli_scan": scan_doc}
-
-    # Absent keeps the stored value, null removes it, a value replaces it. The loader below
-    # refuses a job that declares pentest_oracle without it (llm_admission_required).
-    if "llm_admission" in payload:
-        if payload["llm_admission"] is not None:
-            doc["llm_admission"] = payload["llm_admission"]
-    elif not create_only and "llm_admission" in stored:
-        doc["llm_admission"] = stored["llm_admission"]
-
-    content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    stage = staged_json(target, content)
-    try:
-        with stage as tmp_path:
-            cfg = load_experiment(tmp_path)
-    except (ConfigError, OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_job_config", sanitize_output_text(str(exc))
-        ) from exc
-    guards = _edit_guards(doc, exp_root, providers_dir, provider_catalog_ids(providers_dir))
-    summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir, edit_guards=guards)
-    summary["revision"] = _job_revision(content)
-    return summary
-
-
-def _enforce_edit_guards(
-    payload: Mapping[str, Any], stored: Mapping[str, Any], exp_root: Path, providers_dir: Path
-) -> None:
-    """Refuse (409, file untouched) an update that would rewrite what the editor cannot show."""
-    guards = _edit_guards(stored, exp_root, providers_dir, provider_catalog_ids(providers_dir))
-    if guards["routes"]:
-        raise UiJobApiError(
-            HTTPStatus.CONFLICT,
-            "job_route_unrepresentable",
-            "job declares a model provider route outside the current provider catalog; "
-            "edit the experiment file directly",
-        )
-    if guards.get("checklist") is not None:
-        raise UiJobApiError(
-            HTTPStatus.CONFLICT,
-            "job_checklist_unrepresentable",
-            "job declares a checklist_pdf that is missing, malformed, a symlink or outside "
-            "the experiment folder; edit the experiment file directly",
-        )
-    if guards["output_custom"] and "output_subdir" in payload:
-        raise UiJobApiError(
-            HTTPStatus.CONFLICT,
-            "job_output_unrepresentable",
-            "job declares a custom output.dir; omit output_subdir or edit the file directly",
-        )
-    if guards["private_tools_custom"] and "private_tools" in payload:
-        raise UiJobApiError(
-            HTTPStatus.CONFLICT,
-            "job_private_tools_unrepresentable",
-            "job declares a custom private tool; omit private_tools or edit the file directly",
-        )
-    scope_keys = {"worker_profiles", "scan_profiles"} & set(payload)
-    stored_key = next((key for key in ("worker_profiles", "scan_profiles") if key in stored), None)
-    if scope_keys and stored_key is not None:
-        current = stored[stored_key]
-        if not _scope_is_checkbox_representable(current) and any(
-            payload[key] != current for key in scope_keys
-        ):
-            raise UiJobApiError(
-                HTTPStatus.CONFLICT,
-                "job_scope_unrepresentable",
-                "job declares an explicit worker_profiles list the editor cannot represent; "
-                "omit worker_profiles to keep it or edit the file directly",
-            )
-
-
-def _merge_judge_provider(
-    doc: dict[str, Any],
-    payload: Mapping[str, Any],
-    stored: Mapping[str, Any],
-    providers_dir: Path,
-    exp_root: Path,
-    *,
-    create_only: bool,
-) -> None:
-    """The opt-in judge route: an absent key keeps the stored RAW value on update (no silent
-    removal), null or "" clears it, and a catalog id replaces it. Create uses the payload as is.
-
-    A stored route the editor cannot represent never reaches here: `_enforce_edit_guards`
-    already refused the whole update with 409 and left the bytes unchanged.
-    """
-    if not create_only and "judge_provider_id" not in payload:
-        if stored.get("judge_provider_file") is not None:
-            doc["judge_provider_file"] = stored["judge_provider_file"]
-        return
-    raw = payload.get("judge_provider_id")
-    if raw is not None and not isinstance(raw, str):
-        raise _invalid_job("judge_provider_id must be a string or null")
-    relpath = _resolve_ui_provider_relpath(providers_dir, exp_root, raw, "judge_provider_id")
-    if relpath is None:
-        return
-    # A newly chosen id must be in the current VALIDATED catalog, not merely an existing file:
-    # persisting a stale choice whose provider no longer validates would store an `unavailable`
-    # route that the edit guard then refuses to change (409). Refuse it here, before the write.
-    safe_pid = Path(relpath).stem
-    if safe_pid not in provider_catalog_ids(providers_dir):
-        raise _invalid_job(f"unavailable judge_provider_id: {safe_pid}")
-    doc["judge_provider_file"] = relpath
-
-
-def _merge_file_download(
-    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
-) -> None:
-    if not create_only and "file_download" not in payload:
-        if "file_download" in stored:
-            doc["file_download"] = stored["file_download"]
-        return
-    value = payload.get("file_download")
-    if value is None:
-        return
-    if not create_only:
-        _reject_masked_strings(value, field="file_download")
-    doc["file_download"] = value
-
-
-def _merge_context_mode(
-    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
-) -> None:
-    """`budgets.context_mode` (RFC v6 section 8): a value replaces, an absent key keeps it.
-
-    Only the two enum strings pass (fixed message, the value is never echoed), the same check as
-    `run_plan` and `server/api.py`. `"legacy"` is the default and is written by omitting the
-    key, so a legacy job keeps the file shape it had before the field existed. An update whose
-    `budgets` do not name the key keeps the stored mode: a client that predates the field cannot
-    silently switch a lineage job back to legacy; it sends `"legacy"` to do so.
-    """
-    budgets = doc.get("budgets")
-    if budgets is not None and not isinstance(budgets, Mapping):
-        return  # not an object: the loader refuses it with its own JSON path
-    if budgets is not None and "context_mode" in budgets:
-        value = budgets["context_mode"]
-        if type(value) is not str or value not in CONTEXT_MODES:
-            raise _invalid_job("budgets.context_mode must be one of " + ", ".join(CONTEXT_MODES))
-        if value == CONTEXT_MODE_LEGACY:
-            doc["budgets"] = {k: v for k, v in budgets.items() if k != "context_mode"}
-        return
-    if create_only:
-        return
-    stored_budgets = stored.get("budgets")
-    if not isinstance(stored_budgets, Mapping) or "context_mode" not in stored_budgets:
-        return
-    kept = stored_budgets["context_mode"]
-    if kept != CONTEXT_MODE_LEGACY:
-        # A malformed stored value is carried as is and refused by the loader (fail closed).
-        doc["budgets"] = {**(budgets or {}), "context_mode": kept}
-
-
-def _merge_worker_scope(
-    doc: dict[str, Any], payload: Mapping[str, Any], stored: Mapping[str, Any], *, create_only: bool
-) -> None:
-    keys = [key for key in ("worker_profiles", "scan_profiles") if key in payload]
-    if not create_only and not keys:
-        for key in ("worker_profiles", "scan_profiles"):
-            if key in stored:
-                doc[key] = stored[key]
-        return
-    for key in keys:
-        if payload[key] is not None or create_only:
-            doc[key] = payload[key]
 
 
 def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
@@ -4116,46 +3190,9 @@ class UiJobService:
 
     def list_report_revisions(self, owner: str, run_id: str) -> dict[str, Any]:
         rec = self._authorize_run(owner, run_id)
-        db_path = Path(rec["run_dir"]) / RUN_DB_NAME
-        if not db_path.is_file():
-            if self._manager_for(run_id) is not None:
-                return {"run_id": run_id, "published": False, "revisions": []}
-            raise UiJobApiError(
-                HTTPStatus.UNPROCESSABLE_ENTITY, "archive_missing", "run archive is missing"
-            )
-        archive = RunDB(db_path)
-        try:
-            with self._cli_archive_errors(rec), archive.revision_snapshot(
-                run_id, consider_legacy=False
-            ) as (db, _ruleset, head):
-                if head is None:
-                    return {"run_id": run_id, "published": False, "revisions": []}
-                rows = db.execute(
-                    "SELECT revision, meta FROM main.public_reports ORDER BY revision DESC"
-                ).fetchall()
-                revisions: list[dict[str, Any]] = []
-                for rev_num, raw_meta in rows:
-                    meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
-                    if meta.get("run_id") != run_id or meta.get("revision") != rev_num:
-                        raise RevisionReadError(409, "revision_identity_mismatch")
-                    revisions.append(
-                        sanitize_output(
-                            {
-                                "run_id": run_id,
-                                "revision": rev_num,
-                                "registered": True,
-                                "created_at": meta.get("created_at", ""),
-                                "note": meta.get("note", ""),
-                            }
-                        )
-                    )
-                return {"run_id": run_id, "published": True, "revisions": revisions}
-        except RevisionReadError as exc:
-            raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
-        except (sqlite3.Error, ValueError, TypeError) as exc:
-            raise UiJobApiError(
-                HTTPStatus.UNPROCESSABLE_ENTITY, "revision_unreadable", "archive is unreadable"
-            ) from exc
+        return ui_publications.list_report_revisions(
+            run_id, rec, self._cli_archive_errors, self._manager_for
+        )
 
     def _verify_v2_settlement(
         self,
@@ -4167,19 +3204,10 @@ class UiJobService:
         raw_meta: bytes | None,
         json_blob: bytes,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        if raw_meta is None or len(raw_meta) > MAX_EVENT or len(json_blob) > MAX_REPORT:
-            raise RevisionReadError(422, "revision_unreadable")
-        report, _ = verified_archive_report(
-            json_blob, raw_meta, run_id, revision, self._receipt_public_key
+        return ui_publications._verify_v2_settlement(
+            db, run_id, revision, head, ruleset, raw_meta, json_blob,
+            receipt_public_key=self._receipt_public_key, verify_decision=verified_revision_decision,
         )
-        decision = verified_revision_decision(
-            db, run_id, revision, head, ruleset, report, embedded_required=True
-        )
-        if decision is None:
-            # Owned UI publications require a ledger. Plain reports still use
-            # their existing report-view and export paths.
-            raise RevisionReadError(500, "internal_error")
-        return report, decision
 
     def _read_published_run_verdict(
         self,
@@ -4188,575 +3216,20 @@ class UiJobService:
         run_id: str,
         head: int,
     ) -> tuple[str, str, str]:
-        try:
-            if ruleset == APPROVAL_WORKFLOW_VERSION:
-                _, document, _ = read_verified_approval_revision(db, run_id, head)
-                decision = document["settlement"]
-            else:
-                row = db.execute(
-                    "SELECT CAST(meta AS BLOB), json FROM main.public_reports WHERE revision=?",
-                    (head,),
-                ).fetchone()
-                if row is None or not isinstance(row[1], bytes):
-                    raise RevisionReadError(422, "revision_unreadable")
-                _, decision = self._verify_v2_settlement(db, run_id, head, head, ruleset, *row)
-            status = RunLifecycleStatus(decision["status"])
-            stop_reason = EngineStopReason(decision["stop_reason"])
-            outcome = ObjectiveOutcome(decision["objective_outcome"])
-        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
-            raise RevisionReadError(422, "revision_unreadable") from exc
-        if not status.is_terminal:
-            raise RevisionReadError(422, "revision_unreadable")
-        return status.value, stop_reason.value, outcome.value
+        return ui_publications._read_published_run_verdict(
+            db, ruleset, run_id, head, verify_settlement=self._verify_v2_settlement
+        )
 
     def get_published_report(
         self, owner: str, run_id: str, revision: int, fmt: str
     ) -> tuple[bytes, str, str]:
         rec = self._authorize_run(owner, run_id)
-        if not 0 <= revision <= 9999 or fmt not in ("json", "markdown"):
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_query_param", "invalid revision/format"
-            )
-        db_path = Path(rec["run_dir"]) / RUN_DB_NAME
-        if not db_path.is_file():
-            raise UiJobApiError(HTTPStatus.NOT_FOUND, "revision_not_found", "report not published")
-        archive = RunDB(db_path)
-        try:
-            with self._cli_archive_errors(rec), archive.revision_snapshot(
-                run_id, consider_legacy=False
-            ) as (db, ruleset, head):
-                if head is None or revision > head:
-                    raise RevisionReadError(404, "revision_not_found")
-                if ruleset == APPROVAL_WORKFLOW_VERSION:
-                    _, document, _ = read_verified_approval_revision(db, run_id, revision)
-                    row = db.execute(
-                        f"SELECT {fmt} FROM main.public_reports WHERE revision=?", (revision,)
-                    ).fetchone()
-                    if row is None or not isinstance(row[0], bytes):
-                        raise RevisionReadError(422, "revision_unreadable")
-                    content = row[0]
-                    if fmt == "json" and sanitize_output(document) != document:
-                        raise RevisionReadError(500, "invalid_export")
-                    if fmt == "markdown":
-                        text = content.decode("utf-8")
-                        if sanitize_output_text(text) != text:
-                            raise RevisionReadError(500, "invalid_export")
-                else:
-                    row = db.execute(
-                        "SELECT CAST(meta AS BLOB), json, markdown "
-                        "FROM main.public_reports WHERE revision=?",
-                        (revision,),
-                    ).fetchone()
-                    if row is None:
-                        raise RevisionReadError(404, "revision_not_found")
-                    raw_meta, json_blob, md_blob = row
-                    if not isinstance(json_blob, bytes) or (
-                        fmt == "markdown" and not isinstance(md_blob, bytes)
-                    ):
-                        raise RevisionReadError(422, "revision_unreadable")
-                    if len(json_blob) > _MAX_EXPORT_BYTES or (
-                        isinstance(md_blob, bytes) and len(md_blob) > _MAX_EXPORT_BYTES
-                    ):
-                        raise RevisionReadError(413, "export_too_large")
-                    report, _ = self._verify_v2_settlement(
-                        db, run_id, revision, head, ruleset, raw_meta, json_blob
-                    )
-                    detailed = report.get("schema_version") == REPORT_REVISION_SCHEMA_VERSION
-                    has_correction = "operator_correction" in report
-                    corrected = has_correction or (not detailed and revision > 0)
-                    if fmt == "markdown":
-                        validate_v2_publication_markdown(
-                            md_blob,
-                            run_id,
-                            revision,
-                            detailed=detailed,
-                            correction=report["settlement"] if corrected else None,
-                        )
-                        content = md_blob
-                    else:
-                        content = json_blob
-        except RevisionReadError as exc:
-            raise UiJobApiError(exc.status, exc.code, str(exc)) from exc
-        except (sqlite3.Error, ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
-            raise UiJobApiError(
-                HTTPStatus.UNPROCESSABLE_ENTITY,
-                "revision_unreadable",
-                "report verification failed",
-            ) from exc
-
-        mime = (
-            "application/json; charset=utf-8" if fmt == "json" else "text/markdown; charset=utf-8"
+        return ui_publications.get_published_report(
+            run_id, revision, fmt, rec, self._cli_archive_errors, self._verify_v2_settlement
         )
-        suffix = "json" if fmt == "json" else "md"
-        filename = f"{run_id}.rev-{revision:04d}.{suffix}"
-        return content, mime, filename
 
     def audit_rows(self) -> list[dict[str, Any]]:
         return self._store.audit_rows()
-
-
-class _UiJobHTTPServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        handler_class: type[BaseHTTPRequestHandler],
-        *,
-        service: UiJobService,
-        token_principals: Mapping[str, str] | None = None,
-    ) -> None:
-        super().__init__(server_address, handler_class)
-        self.service = service
-        self.token_principals = dict(token_principals) if token_principals is not None else None
-
-
-# A write that failed because the client closed its end (a proxy that aborts a response, a
-# closed browser tab). Nothing more can reach that socket, an error reply least of all.
-_CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
-
-
-class _UiJobHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-
-    def parse_request(self) -> bool:
-        if not super().parse_request():
-            return False
-        if self.command != "GET" and _ASSET_OBSERVATIONS_RE.fullmatch(self.path.partition("?")[0]):
-            self.close_connection = True
-            if self._check_host() and self._authenticate() is not None:
-                self._send_error_json(405, "method_not_allowed", "GET required")
-            return False
-        return True
-
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        return
-
-    def _send_json(self, status: int, payload: Any) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self._finish_response(body if self.command != "HEAD" else None)
-
-    def _finish_response(self, body: bytes | None) -> None:
-        """End the headers and write the body; every response of this handler ends here.
-
-        Only these writes are treated as a client disconnect: the same exception raised while
-        a response is being produced still reaches the caller's `except Exception` as a 500.
-        Swallowing it here keeps that handler from writing an error JSON to the dead socket,
-        which raised a second, unhandled BrokenPipeError."""
-        try:
-            self.end_headers()
-            if body is not None:
-                self.wfile.write(body)
-        except _CLIENT_GONE:
-            self.close_connection = True
-
-    def send_error(
-        self, code: int, message: str | None = None, explain: str | None = None,
-    ) -> None:
-        # BaseHTTPRequestHandler otherwise uses an HTML response for unknown methods.
-        path = getattr(self, "path", "").partition("?")[0]
-        if code == HTTPStatus.NOT_IMPLEMENTED and _ANALYZE_RE.fullmatch(path):
-            if self._check_host() and self._authenticate() is not None:
-                self._send_error_json(405, "method_not_allowed", "analysis requires POST")
-            return
-        try:
-            super().send_error(code, message, explain)
-        except _CLIENT_GONE:
-            self.close_connection = True
-
-    def _send_attachment(
-        self, content: bytes, content_type: str, filename: str, *, sandbox: bool = False
-    ) -> None:
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if sandbox:
-            self.send_header("Content-Security-Policy", "sandbox")
-        self.send_header("Connection", "close")
-        self._finish_response(content)
-
-    def _send_error_json(self, status: int, code: str, message: str) -> None:
-        self._send_json(status, {"error": {"code": code, "message": message}})
-
-    def _check_host(self) -> bool:
-        port = self.server.server_port
-        expected = "127.0.0.1" if port == 80 else f"127.0.0.1:{port}"
-        if self.headers.get_all("Host") != [expected]:
-            self._send_error_json(HTTPStatus.FORBIDDEN, "invalid_host", "loopback Host required")
-            return False
-        return True
-
-    def _authenticate(self) -> str | None:
-        principals = self.server.token_principals
-        if principals is None:
-            return "local"
-        auth = self.headers.get("Authorization", "")
-        if not auth.startswith("Bearer "):
-            self._send_error_json(HTTPStatus.UNAUTHORIZED, "unauthorized", "bearer token required")
-            return None
-        token = auth.removeprefix("Bearer ").strip()
-        owner = principals.get(token)
-        if not owner:
-            self._send_error_json(HTTPStatus.UNAUTHORIZED, "unauthorized", "invalid bearer token")
-            return None
-        return owner
-
-    def _read_json_body(
-        self, *, max_bytes: int = _MAX_BODY_BYTES, unique_keys: bool = False
-    ) -> dict[str, Any]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None or not raw_len.isdigit():
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_request", "Content-Length required"
-            )
-        length = int(raw_len)
-        if length > max_bytes:
-            raise UiJobApiError(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "payload_too_large", "body too large"
-            )
-        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        if ctype != "application/json":
-            raise UiJobApiError(
-                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                "unsupported_media_type",
-                "application/json required",
-            )
-        raw = self.rfile.read(length)
-        try:
-            obj = json.loads(
-                raw.decode("utf-8"), object_pairs_hook=_unique_json_object if unique_keys else None
-            )
-        except (ValueError, RecursionError) as exc:
-            if isinstance(exc, RecursionError) and not unique_keys:
-                raise
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_json", "malformed JSON body"
-            ) from exc
-        if not isinstance(obj, dict):
-            raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_json", "JSON object required")
-        return obj
-
-    def _require_empty_xss_get(self, path: str) -> None:
-        if (
-            self.requestline.split()[1] != path
-            or self.headers.get_all("Transfer-Encoding")
-            or self.headers.get_all("Content-Length", []) not in ([], ["0"])
-        ):
-            self.close_connection = True
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST, "invalid_request", "query and body are not allowed"
-            )
-
-    def do_GET(self) -> None:  # noqa: N802
-        if not self._check_host():
-            return
-        owner = self._authenticate()
-        if owner is None:
-            return
-        path, _, query = self.path.partition("?")
-        svc: UiJobService = self.server.service
-        try:
-            if path == "/providers":
-                return self._send_json(HTTPStatus.OK, svc.list_providers())
-            if m := _PROVIDER_DETAIL_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.get_provider(m.group(1)))
-            if path == "/jobs":
-                return self._send_json(HTTPStatus.OK, svc.list_jobs())
-            if m := _XSS_CREDENTIALS_RE.fullmatch(path):
-                self._require_empty_xss_get(path)
-                return self._send_json(
-                    HTTPStatus.OK, svc.list_xss_credentials(owner, m.group(1))
-                )
-            if path == "/skills":
-                return self._send_json(HTTPStatus.OK, svc.list_skills())
-            if path == "/worker-profiles":
-                if query:
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
-                    )
-                return self._send_json(HTTPStatus.OK, svc.list_worker_profiles())
-            if m := _JOB_DETAIL_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.get_job(m.group(1)))
-            if m := _START_LOOKUP_RE.fullmatch(path):
-                status, body = svc.lookup_start(owner, m.group(1))
-                return self._send_json(status, body)
-            if path == "/runs":
-                return self._send_json(HTTPStatus.OK, svc.list_runs(owner))
-            if m := _RUN_RECOVERY_RE.fullmatch(path):
-                if "?" in self.path:
-                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
-                return self._send_json(HTTPStatus.OK, svc.recovery_status(owner, m.group(1)))
-            if m := _ASSET_OBSERVATIONS_RE.fullmatch(path):
-                if (
-                    self.requestline.split()[1] != path
-                    or self.headers.get_all("Transfer-Encoding")
-                    or self.headers.get_all("Content-Length", []) not in ([], ["0"])
-                ):
-                    self.close_connection = True
-                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
-                return self._send_json(HTTPStatus.OK, svc.asset_observations(owner, m.group(1)))
-            if m := _XSS_PROBES_RE.fullmatch(path):
-                self._require_empty_xss_get(path)
-                return self._send_json(HTTPStatus.OK, svc.list_xss_probes(owner, m.group(1)))
-            if m := _XSS_FIRES_RE.fullmatch(path):
-                self._require_empty_xss_get(path)
-                return self._send_json(HTTPStatus.OK, svc.list_xss_fires(owner, m.group(1)))
-            if m := _XSS_FIRE_RE.fullmatch(path):
-                self._require_empty_xss_get(path)
-                return self._send_json(
-                    HTTPStatus.OK, svc.get_xss_fire(owner, m.group(1), m.group(2))
-                )
-            if m := _XSS_ARTIFACT_RE.fullmatch(path):
-                self._require_empty_xss_get(path)
-                content, ctype, filename = svc.get_xss_fire_artifact(
-                    owner, m.group(1), m.group(2), m.group(3)
-                )
-                return self._send_attachment(content, ctype, filename, sandbox=True)
-            if m := _RUN_DETAIL_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.get_run_detail(owner, m.group(1)))
-            if m := _RUN_STATE_RE.fullmatch(path):
-                if query:
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
-                    )
-                return self._send_json(HTTPStatus.OK, svc.get_state(owner, m.group(1)))
-            if m := _RUN_EVENTS_RE.fullmatch(path):
-                qs = parse_qs(query, keep_blank_values=True)
-                if set(qs) - {"after_seq", "limit"}:
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
-                    )
-                after_seq = int(qs["after_seq"][0]) if "after_seq" in qs else 0
-                limit = int(qs["limit"][0]) if "limit" in qs else 100
-                return self._send_json(
-                    HTTPStatus.OK,
-                    svc.get_events(owner, m.group(1), after_seq=after_seq, limit=limit),
-                )
-            if m := _RUN_PERMS_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.get_permissions(owner, m.group(1)))
-            if m := _RUN_NODE_TRACE_RE.fullmatch(path):
-                qs = parse_qs(query, keep_blank_values=True)
-                if set(qs) - {"intent_id", "worker_run_id", "scope"} or any(
-                    len(values) != 1 for values in qs.values()
-                ):
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
-                    )
-                return self._send_json(
-                    HTTPStatus.OK,
-                    svc.get_node_trace(
-                        owner,
-                        m.group(1),
-                        intent_id=qs["intent_id"][0] if "intent_id" in qs else None,
-                        worker_run_id=qs["worker_run_id"][0] if "worker_run_id" in qs else None,
-                        scope=qs["scope"][0] if "scope" in qs else "worker",
-                    ),
-                )
-            if m := _RUN_JUDGE_SUMMARY_RE.fullmatch(path):
-                if query:
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_query_param", "unexpected query"
-                    )
-                return self._send_json(HTTPStatus.OK, svc.get_judge_summary(owner, m.group(1)))
-            if m := _RUN_REVISIONS_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.list_report_revisions(owner, m.group(1)))
-            if m := _RUN_PUBLISHED_RE.fullmatch(path):
-                content, ctype, filename = svc.get_published_report(
-                    owner, m.group(1), int(m.group(2)), m.group(3)
-                )
-                return self._send_attachment(content, ctype, filename)
-            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
-        except UiJobApiError as exc:
-            self._send_error_json(exc.status, exc.code, exc.message)
-        except ValueError as exc:
-            self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_query_param", str(exc))
-        except Exception:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
-            )
-
-    def do_POST(self) -> None:  # noqa: N802
-        if not self._check_host():
-            return
-        owner = self._authenticate()
-        if owner is None:
-            return
-        path, _, _ = self.path.partition("?")
-        svc: UiJobService = self.server.service
-        try:
-            if path == "/worker-profiles":
-                if "?" in self.path:
-                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
-                body = self._read_json_body(unique_keys=True)
-                profile_id = body.get("id")
-                if not isinstance(profile_id, str):
-                    raise UiJobApiError(400, "invalid_profile", "Profile id is required.")
-                return self._send_json(HTTPStatus.CREATED, svc.save_worker_profile(profile_id, body, create=True))
-            if path == "/provider-models":
-                body = self._read_json_body(max_bytes=4096, unique_keys=True)
-                return self._send_json(HTTPStatus.OK, svc.probe_provider_models(body))
-            if path == "/provider-models/approve":
-                body = self._read_json_body(max_bytes=4096, unique_keys=True)
-                return self._send_json(HTTPStatus.OK, svc.approve_provider_probe(body))
-            if path == "/providers":
-                body = self._read_json_body()
-                created = svc.create_provider(body)
-                return self._send_json(HTTPStatus.CREATED, created)
-            if path == "/jobs":
-                body = self._read_json_body()
-                created = svc.create_job(body)
-                return self._send_json(HTTPStatus.CREATED, created)
-            if m := _RUN_CANCEL_RE.fullmatch(path):
-                if "?" in self.path or self._read_json_body(unique_keys=True):
-                    raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required")
-                return self._send_json(HTTPStatus.OK, svc.cancel_run(owner, m.group(1)))
-            if m := _RUN_RECOVER_RE.fullmatch(path):
-                if "?" in self.path or self._read_json_body(unique_keys=True):
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required"
-                    )
-                return self._send_json(HTTPStatus.ACCEPTED, svc.recover_run(owner, m.group(1)))
-            if m := _RUN_PAUSE_RE.fullmatch(path):
-                if "?" in self.path or self._read_json_body(unique_keys=True):
-                    raise UiJobApiError(
-                        HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required"
-                    )
-                run, action = m.groups()
-                toggle = svc.resume_run if action == "resume" else svc.pause_run
-                return self._send_json(HTTPStatus.OK, toggle(owner, run))
-            analysis = _ANALYZE_RE.fullmatch(path)
-            if analysis is not None:
-                if "?" in self.path:
-                    raise UiJobApiError(
-                        400, "invalid_query_param", "query parameter is not allowed"
-                    )
-                body = self._read_json_body(max_bytes=MAX_ANALYSIS_REQUEST_BYTES, unique_keys=True)
-                result = svc.analyze_document(owner, *analysis.groups(), body)
-                return self._send_json(HTTPStatus.OK, result)
-            m = _JOB_START_RE.fullmatch(path)
-            if m is None:
-                self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
-                return
-            body = self._read_json_body(max_bytes=MAX_START_BYTES, unique_keys=True)
-            if (
-                set(body) - {"start_request_id", "attachments", "api_key"}
-                or not isinstance(body.get("start_request_id"), str)
-                or ("api_key" in body and not isinstance(body["api_key"], str))
-            ):
-                raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST,
-                    "invalid_request",
-                    "string start_request_id is required; attachments and api_key are optional",
-                )
-            try:
-                attachments = (
-                    Attachments.parse(body["attachments"]) if "attachments" in body else None
-                )
-            except ValueError as exc:
-                raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST, "invalid_attachments", "invalid attachments"
-                ) from exc
-            status, payload = svc.start_job(
-                owner, m.group(1), body["start_request_id"], attachments,
-                api_key=body.get("api_key"),
-            )
-            self._send_json(status, payload)
-        except PdfAnalysisError as exc:
-            self._send_json(exc.status, exc.payload())
-        except UiJobApiError as exc:
-            self._send_error_json(exc.status, exc.code, exc.message)
-        except Exception:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
-            )
-
-    def do_PUT(self) -> None:  # noqa: N802
-        if not self._check_host():
-            return
-        owner = self._authenticate()
-        if owner is None:
-            return
-        path, _, _ = self.path.partition("?")
-        svc: UiJobService = self.server.service
-        try:
-            if m := _WORKER_PROFILE_DETAIL_RE.fullmatch(path):
-                if "?" in self.path:
-                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
-                body = self._read_json_body(unique_keys=True)
-                return self._send_json(HTTPStatus.OK, svc.save_worker_profile(m.group(1), body, create=False))
-            if m := _PROVIDER_KEY_RE.fullmatch(path):
-                if "?" in self.path:
-                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
-                body = self._read_json_body(max_bytes=8192, unique_keys=True)
-                return self._send_json(HTTPStatus.OK, svc.set_provider_key(m.group(1), body))
-            if m := _XSS_CREDENTIAL_RE.fullmatch(path):
-                if "?" in self.path:
-                    raise UiJobApiError(400, "invalid_query_param", "unexpected query")
-                body = self._read_json_body(max_bytes=8192, unique_keys=True)
-                return self._send_json(
-                    HTTPStatus.OK,
-                    svc.set_xss_credential(owner, m.group(1), m.group(2), body),
-                )
-            if m := _PROVIDER_DETAIL_RE.fullmatch(path):
-                body = self._read_json_body()
-                return self._send_json(HTTPStatus.OK, svc.update_provider(m.group(1), body))
-            if m := _JOB_DETAIL_RE.fullmatch(path):
-                body = self._read_json_body()
-                return self._send_json(HTTPStatus.OK, svc.update_job(m.group(1), body))
-            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
-        except UiJobApiError as exc:
-            self._send_error_json(exc.status, exc.code, exc.message)
-        except Exception:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
-            )
-
-    def do_DELETE(self) -> None:  # noqa: N802
-        if not self._check_host():
-            return
-        owner = self._authenticate()
-        if owner is None:
-            return
-        path, _, _ = self.path.partition("?")
-        svc: UiJobService = self.server.service
-        try:
-            if m := _WORKER_PROFILE_DETAIL_RE.fullmatch(path):
-                if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
-                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
-                return self._send_json(HTTPStatus.OK, svc.delete_worker_profile(m.group(1)))
-            if m := _PROVIDER_KEY_RE.fullmatch(path):
-                if "?" in self.path or self.headers.get_all("Transfer-Encoding") or self.headers.get_all("Content-Length", []) not in ([], ["0"]):
-                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
-                return self._send_json(HTTPStatus.OK, svc.clear_provider_key(m.group(1)))
-            if m := _XSS_CREDENTIAL_RE.fullmatch(path):
-                if (
-                    "?" in self.path
-                    or self.headers.get_all("Transfer-Encoding")
-                    or self.headers.get_all("Content-Length", []) not in ([], ["0"])
-                ):
-                    raise UiJobApiError(400, "invalid_request", "query and body are not allowed")
-                return self._send_json(
-                    HTTPStatus.OK,
-                    svc.clear_xss_credential(owner, m.group(1), m.group(2)),
-                )
-            if m := _PROVIDER_DETAIL_RE.fullmatch(path):
-                return self._send_json(HTTPStatus.OK, svc.delete_provider(m.group(1)))
-            self._send_error_json(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
-        except UiJobApiError as exc:
-            self._send_error_json(exc.status, exc.code, exc.message)
-        except Exception:
-            self._send_error_json(
-                HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"
-            )
 
 
 class UiJobServer:
