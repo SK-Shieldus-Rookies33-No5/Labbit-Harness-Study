@@ -27,6 +27,7 @@ SHARED = {
     "traffic_schema",
     "publication_fields",
     "revision_json",
+    "json_pairs",
     "capture_generation",
     "documents",
     "auth_contract",

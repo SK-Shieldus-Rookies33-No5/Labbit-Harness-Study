@@ -26,6 +26,7 @@ from urllib.parse import unquote, urlsplit
 from dotenv import load_dotenv
 
 from base_harness.errors import ConfigError
+from base_harness.json_pairs import unique_object
 from base_harness.types import REVIEW_PROFILE_ID, WORKER_PROFILE_ID_RE
 
 if TYPE_CHECKING:
@@ -1191,12 +1192,7 @@ class _StrictJSONError(ValueError):
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    document: dict[str, object] = {}
-    for key, value in pairs:
-        if key in document:
-            raise _StrictJSONError(f"duplicate field {key!r}")
-        document[key] = value
-    return document
+    return unique_object(pairs, lambda key: _StrictJSONError(f"duplicate field {key!r}"))
 
 
 def _invalid_json_constant(value: str) -> object:

@@ -38,6 +38,7 @@ from base_harness.errors import (
     TrafficStoreBusy,
     TrafficStoreUnreadable,
 )
+from base_harness.json_pairs import unique_object
 from base_harness.original_receipts import reference_record
 from base_harness.protocols import RunExporter
 from base_harness.redaction import (
@@ -396,14 +397,12 @@ def _serialize_event(event: EngineEvent) -> dict[str, Any]:
 
 
 def _no_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    obj: dict[str, Any] = {}
-    for key, val in pairs:
-        if key in obj:
-            raise _HttpApiError(
-                HTTPStatus.BAD_REQUEST, "duplicate_json_key", f"duplicate key: {key!r}"
-            )
-        obj[key] = val
-    return obj
+    return unique_object(
+        pairs,
+        lambda key: _HttpApiError(
+            HTTPStatus.BAD_REQUEST, "duplicate_json_key", f"duplicate key: {key!r}"
+        ),
+    )
 
 
 def _parse_json_object(raw: bytes) -> dict[str, Any]:

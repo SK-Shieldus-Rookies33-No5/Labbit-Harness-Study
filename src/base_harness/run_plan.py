@@ -85,6 +85,7 @@ from base_harness.contracts import ContractCatalog, ContractCatalogError, parse_
 from base_harness.engine.checkpoint import RecoveryRefused
 from base_harness.engine.manager import RunManager
 from base_harness.errors import ConfigError, _CancellationClosed
+from base_harness.json_pairs import unique_object
 from base_harness.planner.frontier import (
     DEFAULT_TOP_K,
     MAX_STAGNANT_ROUNDS,
@@ -698,12 +699,7 @@ def _kind(value: Any) -> str:
 
 
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate key {key!r}")
-        result[key] = value
-    return result
+    return unique_object(pairs, lambda key: ValueError(f"duplicate key {key!r}"))
 
 
 def _reject_constant(name: str) -> Any:
