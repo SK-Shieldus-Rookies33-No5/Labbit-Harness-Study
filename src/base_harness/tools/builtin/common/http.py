@@ -17,6 +17,7 @@ import zlib
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
 from copy import copy
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.cookiejar import eff_request_host
 from threading import Lock
@@ -1051,23 +1052,109 @@ def _query(url: str) -> list[dict[str, Any]]:
     return query
 
 
+@dataclass(frozen=True)
+class CapturedRecord:
+    """A display view of the persisted dictionary, classified by response availability."""
+
+    raw: Record
+
+    @staticmethod
+    def from_record(record: Record) -> _ResponseCapture | _FailedCapture:
+        response = record["response"]
+        if response is None:
+            return _FailedCapture(record, record["execution"]["error"])
+        return _ResponseCapture(record, response)
+
+    @property
+    def reference_label(self) -> str:
+        return _reference_label(self.raw)
+
+
+@dataclass(frozen=True)
+class _FailedCapture(CapturedRecord):
+    error: str | None
+
+
+@dataclass(frozen=True)
+class _ResponseCapture(CapturedRecord):
+    response: Record
+
+    @property
+    def duration_ms(self) -> int:
+        return self.raw["timing"]["duration_ms"]
+
+    @property
+    def body_text(self) -> str:
+        return self.response["body"]["text"]
+
+
+@dataclass(frozen=True)
+class DisplayRedactor:
+    """Credential masking shared by all display operations on the selected records."""
+
+    secrets: tuple[str, ...]
+
+    @classmethod
+    def from_records(cls, *records: Record) -> DisplayRedactor:
+        secrets = set(harvest_record_secrets(records, min_length=1))
+        # Report-oriented harvesting skips short tokens. HTTP reflection has no minimum.
+        for record in records:
+            for part in ("request", "response"):
+                for h in (record.get(part) or {}).get("headers", ()):
+                    name, value = h["name"].lower(), h["value"]
+                    if name in {"cookie", "set-cookie"}:
+                        pairs = value.split(";") if name == "cookie" else [value.partition(";")[0]]
+                        for pair in pairs:
+                            token = pair.partition("=")[2].strip()
+                            secrets.update((token, token.strip('"')))
+                    elif is_sensitive_name(name):
+                        secrets.add(value)
+                        if value.lower().startswith(("basic ", "bearer ")):
+                            secrets.add(value.partition(" ")[2].strip())
+        return cls(tuple(sorted(secrets - {"", MASK}, key=len, reverse=True)))
+
+    def mask(self, text: str) -> str:
+        return mask_known_secrets(text, self.secrets)
+
+    def display_response(self, response: Record) -> Record:
+        secrets = self.secrets
+        body = response["body"]
+        text = body["text"]
+        if secrets and "\\" in text:
+            # JSON can represent reflected credentials with escapes.
+            try:
+                document = json.loads(text)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                decoded = json.dumps(document, ensure_ascii=False)
+                encoded = tuple(json.dumps(secret, ensure_ascii=False)[1:-1] for secret in secrets)
+                masked = mask_known_secrets(decoded, encoded)
+                if masked != decoded:
+                    text = masked
+        text = self.mask(text)
+        if secrets and body.get("truncated"):
+            # Complete matches must be removed before cutting off a possible partial token.
+            tail = len(secrets[0]) - 1
+            if tail:
+                text = text[: max(0, len(text) - tail)]
+        return {**response, "body": {**body, "text": text}}
+
+    @classmethod
+    def compare(cls, baseline: _ResponseCapture, test: _ResponseCapture) -> str:
+        redactor = cls.from_records(baseline.raw, test.raw)
+        raw_equal = baseline.body_text == test.body_text
+        comparison = _compare(
+            redactor.display_response(baseline.response),
+            redactor.display_response(test.response),
+            [baseline.duration_ms, test.duration_ms],
+            raw_equal,
+        )
+        return redactor.mask(comparison)
+
+
 def _display_secrets(*records: Record) -> tuple[str, ...]:
-    secrets = set(harvest_record_secrets(records, min_length=1))
-    # Report-oriented harvesting skips short tokens. HTTP reflection has no minimum.
-    for record in records:
-        for part in ("request", "response"):
-            for h in (record.get(part) or {}).get("headers", ()):
-                name, value = h["name"].lower(), h["value"]
-                if name in {"cookie", "set-cookie"}:
-                    pairs = value.split(";") if name == "cookie" else [value.partition(";")[0]]
-                    for pair in pairs:
-                        token = pair.partition("=")[2].strip()
-                        secrets.update((token, token.strip('"')))
-                elif is_sensitive_name(name):
-                    secrets.add(value)
-                    if value.lower().startswith(("basic ", "bearer ")):
-                        secrets.add(value.partition(" ")[2].strip())
-    return tuple(sorted(secrets - {"", MASK}, key=len, reverse=True))
+    return DisplayRedactor.from_records(*records).secrets
 
 
 def display_secrets(*records: Record) -> tuple[str, ...]:
@@ -1085,47 +1172,28 @@ def display_body_text(record: Record, secrets: tuple[str, ...]) -> str:
 
 
 def _display_response(response: Record, secrets: tuple[str, ...]) -> Record:
-    body = response["body"]
-    text = body["text"]
-    if secrets and "\\" in text:
-        # JSON can represent reflected credentials with escapes.
-        try:
-            document = json.loads(text)
-        except (ValueError, RecursionError):
-            pass
-        else:
-            decoded = json.dumps(document, ensure_ascii=False)
-            encoded = tuple(json.dumps(secret, ensure_ascii=False)[1:-1] for secret in secrets)
-            masked = mask_known_secrets(decoded, encoded)
-            if masked != decoded:
-                text = masked
-    text = mask_known_secrets(text, secrets)
-    if secrets and body.get("truncated"):
-        # Complete matches must be removed before cutting off a possible partial token.
-        tail = len(secrets[0]) - 1
-        if tail:
-            text = text[: max(0, len(text) - tail)]
-    return {**response, "body": {**body, "text": text}}
+    return DisplayRedactor(secrets).display_response(response)
 
 
 def _summary(record: Record) -> str:
-    request, response = record["request"], record["response"]
-    secrets = _display_secrets(record)
+    capture = CapturedRecord.from_record(record)
+    request = record["request"]
+    redactor = DisplayRedactor.from_records(record)
     lines = [
         f"transaction_id: {record['transaction_id']}",
-        f"{request['method']} {mask_known_secrets(mask_url(request['url']), secrets)}",
+        f"{request['method']} {redactor.mask(mask_url(request['url']))}",
     ]
-    if response is None:
-        lines.append(f"request failed: {record['execution']['error']}")
-        return mask_known_secrets("\n".join(lines), secrets)
-    response = _display_response(response, secrets)
+    if isinstance(capture, _FailedCapture):
+        lines.append(f"request failed: {capture.error}")
+        return redactor.mask("\n".join(lines))
+    response = redactor.display_response(capture.response)
     body = response["body"]
-    reason = mask_known_secrets(response["reason"], secrets)
+    reason = redactor.mask(response["reason"])
     lines.append(
         f"{response['http_version']} {response['status']} {reason} "
-        f"({record['timing']['duration_ms']} ms)"
+        f"({capture.duration_ms} ms)"
     )
-    lines.extend(mask_known_secrets(line, secrets) for line in _header_lines(response))
+    lines.extend(redactor.mask(line) for line in _header_lines(response))
     lines.extend(["", body["text"][:PREVIEW_CHARS]])
     notes = [f"body: {body['bytes']} bytes"]
     if body["truncated"]:
@@ -1149,28 +1217,28 @@ def _header_lines(response: Record) -> list[str]:
 
 def _extract_tool(store: TransactionStore) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        record, error = _stored_record(
+        record, error = _stored_capture(
             store,
             context.run_id,
             arguments["transaction_id"],
             arguments.get("source_worker_run_id"),
         )
         if record is None:
-            # The message is already bounded by `_stored_record`; the bound checks it again
+            # The message is already bounded by `_stored_capture`; the bound checks it again
             # after the executor's masking.
             return ToolOutput(error, is_error=True, public_bound=_LOOKUP_ERROR_BOUND)
         # The host remembers which transaction this call read, so a finding that cites this
         # call can be bound to the capture itself (report_finding).
         store.note_read_call(context.run_id, context.call_id, arguments["transaction_id"])
-        label = _reference_label(record)
-        secrets = _display_secrets(record)
-        response = _display_response(record["response"], secrets)
+        label = record.reference_label
+        redactor = DisplayRedactor.from_records(record.raw)
+        response = redactor.display_response(record.response)
         try:
             if arguments["part"] == "json":
                 # Serialized whole; the cut is the bound's projection, after the last masking.
                 text, shape = _extract_json(response, arguments)
                 return ToolOutput(
-                    f"{label}{mask_known_secrets(text, secrets)}",
+                    f"{label}{redactor.mask(text)}",
                     public_bound=PublicBound(
                         JSON_PART_MAX_BYTES, JSON_OVERFLOW, project=fit_json_part(shape)
                     ),
@@ -1178,11 +1246,11 @@ def _extract_tool(store: TransactionStore) -> ToolSpec:
             text = _extract(response, arguments)
         except (PointerError, ValueError, re.error) as exc:
             return ToolOutput(
-                mask_known_secrets(f"{label}{_EXTRACT_FAILED}{exc}", secrets),
+                redactor.mask(f"{label}{_EXTRACT_FAILED}{exc}"),
                 is_error=True,
                 public_bound=_EXTRACT_ERROR_BOUND,
             )
-        return ToolOutput(f"{label}{mask_known_secrets(text, secrets)}")
+        return ToolOutput(f"{label}{redactor.mask(text)}")
 
     return ToolSpec(
         name="http_extract",
@@ -1252,6 +1320,16 @@ def _stored_record(
     transaction_id: str,
     source_worker_run_id: str | None = None,
 ) -> tuple[Record | None, str]:
+    capture, error = _stored_capture(store, run_id, transaction_id, source_worker_run_id)
+    return (capture.raw if capture is not None else None), error
+
+
+def _stored_capture(
+    store: TransactionStore,
+    run_id: str,
+    transaction_id: str,
+    source_worker_run_id: str | None = None,
+) -> tuple[_ResponseCapture | None, str]:
     """워커 로컬 → (미스 시) 같은 실행의 이전 워커 참조 순으로 응답이 있는 레코드를 찾는다.
 
     선택자(`source_worker_run_id`)가 있으면 로컬을 건너뛰지 않되, 로컬 hit는 로컬이 우선한다.
@@ -1261,10 +1339,11 @@ def _stored_record(
         record, error = store.resolve_reference(run_id, transaction_id, source_worker_run_id)
         if record is None:
             return None, _lookup_failure(error, store.ids(run_id))
-    if record["response"] is None:
-        error = mask_text(str(record["execution"]["error"]), _display_secrets(record))
+    capture = CapturedRecord.from_record(record)
+    if isinstance(capture, _FailedCapture):
+        error = mask_text(str(capture.error), DisplayRedactor.from_records(record).secrets)
         return None, f"transaction {transaction_id} has no response: {error}"
-    return record, ""
+    return capture, ""
 
 
 def _cut_chars(text: str, limit: int) -> str:
@@ -1354,7 +1433,7 @@ def _fit_extract_error(text: str) -> str:
 _EXTRACT_ERROR_BOUND = PublicBound(
     EXTRACT_ERROR_MAX_BYTES, EXTRACT_ERROR_OVERFLOW, project=_fit_extract_error
 )
-# A lookup failure has no label and no prefix: `_stored_record` composes it within bounds.
+# A lookup failure has no label and no prefix: `_stored_capture` composes it within bounds.
 _LOOKUP_ERROR_BOUND = PublicBound(EXTRACT_ERROR_MAX_BYTES, EXTRACT_ERROR_OVERFLOW)
 
 
@@ -1591,7 +1670,7 @@ def _required(arguments: dict[str, Any], key: str) -> str:
 
 def _compare_tool(store: TransactionStore) -> ToolSpec:
     def handler(arguments: dict[str, Any], context: ToolContext) -> ToolOutput:
-        baseline_rec, error = _stored_record(
+        baseline_rec, error = _stored_capture(
             store,
             context.run_id,
             arguments["baseline_id"],
@@ -1599,7 +1678,7 @@ def _compare_tool(store: TransactionStore) -> ToolSpec:
         )
         if baseline_rec is None:
             return ToolOutput(error, is_error=True)
-        test_rec, error = _stored_record(
+        test_rec, error = _stored_capture(
             store,
             context.run_id,
             arguments["test_id"],
@@ -1607,19 +1686,12 @@ def _compare_tool(store: TransactionStore) -> ToolSpec:
         )
         if test_rec is None:
             return ToolOutput(error, is_error=True)
-        baseline, test = baseline_rec["response"], test_rec["response"]
-        timing = [baseline_rec["timing"]["duration_ms"], test_rec["timing"]["duration_ms"]]
-        labels = [f"baseline: {label}" for label in (_reference_label(baseline_rec),) if label] + [
-            f"test: {label}" for label in (_reference_label(test_rec),) if label
-        ]
-        prefix = "".join(labels)
-        secrets = _display_secrets(baseline_rec, test_rec)
-        raw_equal = baseline["body"]["text"] == test["body"]["text"]
-        baseline = _display_response(baseline, secrets)
-        test = _display_response(test, secrets)
-        return ToolOutput(
-            prefix + mask_known_secrets(_compare(baseline, test, timing, raw_equal), secrets)
-        )
+        prefix = ""
+        if label := baseline_rec.reference_label:
+            prefix += f"baseline: {label}"
+        if label := test_rec.reference_label:
+            prefix += f"test: {label}"
+        return ToolOutput(prefix + DisplayRedactor.compare(baseline_rec, test_rec))
 
     return ToolSpec(
         name="http_compare",
