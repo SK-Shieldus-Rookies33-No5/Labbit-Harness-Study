@@ -1,4 +1,4 @@
-"""CLI runs whose process died show as interrupted, live ones keep running (jobs UI).
+"""Read-only writer liveness for CLI runs and UI runs after service restart.
 
 Contract owner: `UiJobService._read_run_snapshot` (`src/base_harness/ui_jobs.py`), with the
 liveness lock written by `run_experiment` (`src/base_harness/run_plan.py`). A CLI `run-plan`
@@ -21,12 +21,14 @@ import os
 import subprocess
 import sys
 import time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from base_harness import run_plan
+from base_harness import run_lock, run_plan
+from base_harness.engine import RunManager
 from base_harness.run_db import NAME as RUN_DB_NAME
 from base_harness.run_db import RunDB
 from base_harness.ui_jobs import UiJobService
@@ -60,14 +62,15 @@ def open_run(tmp_path) -> dict[str, Any]:
     service.close()
 
 
-def _verdict(service: UiJobService) -> dict[str, Any]:
+def _verdict(service: UiJobService, *, source: str | None = "cli") -> dict[str, Any]:
     (listed,) = service.list_runs("local")["runs"]
     detail = service.get_run("local", _RUN)
-    keys = ("status", "is_terminal", "stop_reason", "objective_outcome")
-    picked = {key: listed[key] for key in keys}
+    keys = ("status", "is_terminal", "stop_reason", "objective_outcome", "liveness")
+    picked = {key: listed.get(key) for key in keys}
     # The list and the run endpoint classify through the same snapshot.
-    assert {key: detail[key] for key in keys} == picked
-    assert listed["source"] == "cli" and listed["ended_at"] in (None, "")
+    assert {key: detail.get(key) for key in keys} == picked
+    assert listed.get("recovery") == detail.get("recovery") == {"state": "unknown"}
+    assert listed.get("source") == source and listed["ended_at"] in (None, "")
     return picked
 
 
@@ -95,6 +98,61 @@ sys.stdin.read()
 """
 
 
+@pytest.mark.parametrize("lock_state", ["terminated", "live", "unknown"])
+def test_ui_run_liveness_after_service_restart(tmp_path, lock_state) -> None:
+    out_dir = tmp_path / "ui-out"
+    run_dir = out_dir / _RUN
+    service = _service(tmp_path, cli_runs_dir=None)
+    try:
+        service._store.reserve_start("local", "request-ui", "fixture-job", _RUN)
+        run_dir.mkdir()
+        RunDB(run_dir / RUN_DB_NAME).initialize(_RUN)
+        service._store.mark_started("local", "request-ui", "fixture-job", _RUN, run_dir, "fixture")
+    finally:
+        service.close()
+
+    private = run_dir / "private"
+    private.mkdir()
+    (private / "run_checkpoint.sqlite3-journal").write_bytes(b"unread private fixture")
+    _age(run_dir, 3 * 3600)
+    if lock_state != "unknown":
+        holder = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER, str(run_dir)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+    else:
+        holder = None
+
+    def tree() -> dict[str, str | None]:
+        return {
+            str(path.relative_to(run_dir)): sha256(path.read_bytes()).hexdigest()
+            if path.is_file() else None
+            for path in run_dir.rglob("*")
+        }
+
+    try:
+        if holder is not None:
+            assert holder.stdout.readline().strip() == "locked"
+            if lock_state == "terminated":
+                holder.kill()
+                holder.wait(timeout=10)
+        before = tree()
+        restarted = _service(tmp_path, cli_runs_dir=None)
+        try:
+            expected = _INTERRUPTED if lock_state == "terminated" else _RUNNING
+            assert _verdict(restarted, source=None) == {**expected, "liveness": lock_state}
+            assert tree() == before
+        finally:
+            restarted.close()
+    finally:
+        if holder is not None:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait(timeout=10)
+            holder.stdout.close()
+            holder.stdin.close()
+
+
 def test_live_writer_keeps_running_and_sigkill_turns_it_interrupted(open_run) -> None:
     run_dir, service = open_run["run_dir"], open_run["service"]
     # The archive is old enough that only the lock can keep it "running".
@@ -105,9 +163,9 @@ def test_live_writer_keeps_running_and_sigkill_turns_it_interrupted(open_run) ->
     )
     try:
         assert holder.stdout.readline().strip() == "locked"
-        assert _verdict(service) == _RUNNING
+        assert _verdict(service) == {**_RUNNING, "liveness": "live"}
         # Repeated probes never steal or break the writer's lock.
-        assert _verdict(service) == _RUNNING
+        assert _verdict(service) == {**_RUNNING, "liveness": "live"}
         holder.kill()  # SIGKILL: no finally, no atexit; only the kernel releases the lock
         holder.wait(timeout=10)
     finally:
@@ -117,7 +175,7 @@ def test_live_writer_keeps_running_and_sigkill_turns_it_interrupted(open_run) ->
         holder.stdout.close()
         holder.stdin.close()
     assert (run_dir / _LOCK).is_file()
-    assert _verdict(service) == _INTERRUPTED
+    assert _verdict(service) == {**_INTERRUPTED, "liveness": "terminated"}
 
 
 def test_lock_held_in_process_then_released(open_run) -> None:
@@ -125,20 +183,20 @@ def test_lock_held_in_process_then_released(open_run) -> None:
     fd = run_plan._acquire_run_lock(run_dir)
     assert fd is not None
     try:
-        assert _verdict(service) == _RUNNING
+        assert _verdict(service) == {**_RUNNING, "liveness": "live"}
     finally:
         run_plan._release_run_lock(fd)
     # The lock file decides even for a freshly written archive: a released lock is a dead writer.
-    assert _verdict(service) == _INTERRUPTED
+    assert _verdict(service) == {**_INTERRUPTED, "liveness": "terminated"}
 
 
 def test_legacy_run_without_lock_and_stale_archive_is_interrupted(open_run) -> None:
     run_dir, service = open_run["run_dir"], open_run["service"]
     _age(run_dir, 1800 + 120)
     before = _archive_state(run_dir)
-    assert _verdict(service) == _INTERRUPTED
+    assert _verdict(service) == {**_INTERRUPTED, "liveness": "unknown"}
     # Reading must not touch the archive, or the next read would see it as fresh again.
-    assert _verdict(service) == _INTERRUPTED
+    assert _verdict(service) == {**_INTERRUPTED, "liveness": "unknown"}
     assert _archive_state(run_dir) == before
     assert not (run_dir / _LOCK).exists()
 
@@ -146,7 +204,7 @@ def test_legacy_run_without_lock_and_stale_archive_is_interrupted(open_run) -> N
 def test_legacy_run_without_lock_and_fresh_archive_keeps_running(open_run) -> None:
     run_dir, service = open_run["run_dir"], open_run["service"]
     _age(run_dir, 1800 - 120)
-    assert _verdict(service) == _RUNNING
+    assert _verdict(service) == {**_RUNNING, "liveness": "unknown"}
 
 
 def test_any_recent_archive_file_keeps_a_legacy_run_running(open_run) -> None:
@@ -157,9 +215,9 @@ def test_any_recent_archive_file_keeps_a_legacy_run_running(open_run) -> None:
     if created:
         wal.write_bytes(b"")
     try:
-        assert _verdict(service) == _RUNNING  # the WAL was written just now
+        assert _verdict(service) == {**_RUNNING, "liveness": "unknown"}
         _age(run_dir, 3 * 3600)
-        assert _verdict(service) == _INTERRUPTED
+        assert _verdict(service) == {**_INTERRUPTED, "liveness": "unknown"}
     finally:
         if created:
             wal.unlink()
@@ -168,7 +226,7 @@ def test_any_recent_archive_file_keeps_a_legacy_run_running(open_run) -> None:
 @pytest.mark.parametrize("kind", ["symlink_to_unlocked_file", "dangling_symlink", "directory"])
 def test_unusual_lock_path_never_declares_a_run_dead(open_run, tmp_path, kind) -> None:
     run_dir, service = open_run["run_dir"], open_run["service"]
-    # Stale archive: falling back to the legacy check would say "interrupted".
+    # Even an old archive stays running when the existing lock path cannot be trusted.
     _age(run_dir, 3 * 3600)
     lock = run_dir / _LOCK
     outside = tmp_path / "outside.lock"
@@ -179,16 +237,29 @@ def test_unusual_lock_path_never_declares_a_run_dead(open_run, tmp_path, kind) -
         lock.symlink_to(tmp_path / "missing.lock")
     else:
         lock.mkdir()
-    assert _verdict(service) == _RUNNING
+    assert _verdict(service) == {**_RUNNING, "liveness": "unknown"}
     # Paired case: the same stale run with a plain, unlocked lock file is interrupted.
     if lock.is_symlink():
         lock.unlink()
     else:
         lock.rmdir()
-    lock.write_bytes(b"")
-    assert _verdict(service) == _INTERRUPTED
+    lock.touch(mode=0o600)
+    assert _verdict(service) == {**_INTERRUPTED, "liveness": "terminated"}
     if kind == "symlink_to_unlocked_file":
         assert outside.read_bytes() == b""
+
+
+def test_probe_error_keeps_prior_status(open_run, monkeypatch) -> None:
+    run_dir, service = open_run["run_dir"], open_run["service"]
+    (run_dir / _LOCK).touch(mode=0o600)
+    _age(run_dir, 3 * 3600)
+
+    def fail_probe(path: Path) -> run_lock.Liveness:
+        assert path == run_dir
+        raise OSError("probe failed")
+
+    monkeypatch.setattr(run_lock, "probe", fail_probe)
+    assert _verdict(service) == {**_RUNNING, "liveness": "unknown"}
 
 
 def test_writer_never_unlinks_or_replaces_the_lock_file(tmp_path, monkeypatch) -> None:
@@ -237,24 +308,23 @@ def test_real_cli_run_holds_the_lock_while_running_and_stays_settled_after(
     from tests.test_ui_existing_jobs import _ScriptedModel, _write_cli_job
 
     observed: dict[str, Any] = {}
-    real_lifecycle = run_plan._run_lifecycle
+    execute = RunManager._execute_run
 
-    def spying_lifecycle(manager, spec, run_id, *args, **kwargs):
-        run_dir = tmp_path / "runs" / run_id
-        observed["alive_during_run"] = UiJobService._cli_run_alive(run_dir)
-        return real_lifecycle(manager, spec, run_id, *args, **kwargs)
+    def observe_lock(manager, entry, after_run):
+        observed["liveness_during_run"] = run_lock.probe(entry.run_dir)
+        return execute(manager, entry, after_run)
 
-    monkeypatch.setattr(run_plan, "_run_lifecycle", spying_lifecycle)
+    monkeypatch.setattr(RunManager, "_execute_run", observe_lock)
     job = _write_cli_job(tmp_path / "experiments", name="lock-exp")
     result = run_plan.run_experiment(
         run_plan.load_experiment(job), model=_ScriptedModel(), out_dir=tmp_path / "runs"
     )
     run_dir = Path(result.run_dir)
-    assert observed == {"alive_during_run": True}
+    assert observed == {"liveness_during_run": "live"}
     lock = run_dir / _LOCK
     assert lock.is_file() and not lock.is_symlink()
     assert lock.stat().st_mode & 0o777 == 0o600
-    assert UiJobService._cli_run_alive(run_dir) is False  # released when the run returned
+    assert run_lock.probe(run_dir) == "terminated"  # released when the run returned
     service = _service(tmp_path, cli_runs_dir=tmp_path / "runs")
     try:
         (listed,) = service.list_runs("local")["runs"]
@@ -270,11 +340,11 @@ def test_run_finishing_between_read_and_probe_shows_its_real_verdict(
 ) -> None:
     """The writer settles the archive, then drops its lock, between the UI's read and probe."""
     run_dir, service = open_run["run_dir"], open_run["service"]
-    (run_dir / _LOCK).write_bytes(b"")  # released by the time the probe looks
+    (run_dir / _LOCK).touch(mode=0o600)  # released by the time the probe looks
     probes: list[Path] = []
-    real_probe = UiJobService._cli_run_alive
+    real_probe = run_lock.probe
 
-    def writer_finishes_then_probe(path: Path) -> bool:
+    def writer_finishes_then_probe(path: Path) -> run_lock.Liveness:
         probes.append(path)
         if len(probes) == 1:
             # What the engine commits when a run ends: engine_run_finished sets ended_at.
@@ -286,7 +356,7 @@ def test_run_finishing_between_read_and_probe_shows_its_real_verdict(
             }])
         return real_probe(path)
 
-    monkeypatch.setattr(UiJobService, "_cli_run_alive", staticmethod(writer_finishes_then_probe))
+    monkeypatch.setattr(run_lock, "probe", writer_finishes_then_probe)
     raced = service.list_runs("local")["runs"][0]
     assert probes == [run_dir]
     # Expected: what a reader that did not race sees in the same settled archive.

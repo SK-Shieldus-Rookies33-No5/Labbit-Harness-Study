@@ -33,7 +33,7 @@ from uuid import uuid4
 import httpx
 from dotenv import dotenv_values
 
-from base_harness import worker_profiles
+from base_harness import run_lock, worker_profiles
 from base_harness.app import Harness
 from base_harness.checklist_pdf import ChecklistPdfError
 from base_harness.config import (
@@ -106,6 +106,7 @@ from base_harness.run_plan import (  # noqa: PLC2701
     xss_browser_metadata,
 )
 from base_harness.scan_selection import SCAN_PROFILE_IDS, encode_scan_profiles, selected_objective
+from base_harness.settlement import COVERAGE_PRODUCER
 from base_harness.tools.auth import AuthContextError, AuthContextStore
 from base_harness.tools.builtin.xss.browser_runtime import playwright_browser_observer
 from base_harness.traffic.asset_observations import LIMIT as ASSET_ROW_LIMIT
@@ -155,19 +156,13 @@ _CLI_RUN_SOURCE = "cli"
 _CLI_EXPERIMENTS_DIR = "experiments"
 _CLI_SCAN_ENTRY_LIMIT = 2048
 _CLI_RUN_LIMIT = 1000
-# A CLI run whose writer process is gone without settling the archive (SIGKILL, crash, Ctrl-C
-# before `ended_at`) is shown as interrupted instead of running forever. These strings are a
-# UI read-model classification only: the engine's RunLifecycleStatus is not extended, because
-# no engine ever reaches this state, it is inferred by the reader.
-_CLI_RUN_LOCK_NAME = ".run.lock"  # held by `run-plan` (see run_plan.RUN_LOCK_NAME)
-_CLI_INTERRUPTED_STATUS = "interrupted"
-_CLI_INTERRUPTED_STOP_REASON = "process_terminated"
-# Runs started before the lock existed have no liveness signal; an archive untouched for this
-# long is treated as abandoned. Conservative on purpose: a live run writes far more often.
+# Interrupted is inferred by the reader when a writer exits without settling the archive.
+_INTERRUPTED_STATUS = "interrupted"
+_INTERRUPTED_STOP_REASON = "process_terminated"
+# Preserve the legacy CLI display for archives created before the writer lock existed.
 _CLI_STALE_SECONDS = 1800
 _CLI_ARCHIVE_FILES = ("", "-wal", "-shm")
-# Statuses an engine reports while its run is still open. A CLI archive stuck in one of these
-# with a dead writer is the case the interruption check exists for.
+# Statuses an engine reports while its run is still open.
 _ACTIVE_LIFECYCLE = frozenset({
     RunLifecycleStatus.QUEUED.value,
     RunLifecycleStatus.RUNNING.value,
@@ -179,7 +174,7 @@ _TERMINAL_SNAPSHOT_STATUSES = frozenset({
     RunLifecycleStatus.COMPLETED.value,
     RunLifecycleStatus.CANCELLED.value,
     RunLifecycleStatus.FAILED.value,
-    _CLI_INTERRUPTED_STATUS,
+    _INTERRUPTED_STATUS,
 })
 _EFFECTIVE_CONFIG_MAX_BYTES = 256 * 1024
 # The permission-review sidecar of any run (UI-registered or CLI) is read at most this large.
@@ -329,6 +324,114 @@ def _read_effective_objective(run_dir: Path) -> str:
         return ""
     objective = data.get("objective") if isinstance(data, dict) else None
     return objective if isinstance(objective, str) else ""
+
+
+class _RunDenied(Exception):
+    """The start authorizer or an operator refused the run (HTTP 403 with `code`)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.message = message
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreparedRun:
+    """What `UiJobService._prepare_run` built; nothing of it is on disk yet."""
+
+    cfg: ExperimentConfig
+    spec: ObjectiveSpec
+    harness: Harness
+    model: Any
+    judge_model: Any
+    effective_bytes: bytes
+
+    @property
+    def effective_sha256(self) -> str:
+        return hashlib.sha256(self.effective_bytes).hexdigest()
+
+
+def _judge_after_run(judge_model: Any) -> dict[str, Any]:
+    """The `after_run` keyword that publishes the opt-in post-run judge, or none."""
+    if judge_model is None:
+        return {}
+
+    def judge_published_run(result, directory):
+        if should_run_post_run_judge(result, judge_model):
+            publish_post_run_judge(directory, result.run_id, judge_model)
+
+    return {"after_run": judge_published_run}
+
+
+# Keys `effective_config` derives from the configuration (resolved provider routes, output
+# directory, the source path, approval modes); everything else is `ExperimentConfig.to_dict()`.
+_EFFECTIVE_DERIVED_KEYS = frozenset({
+    "output", "source", "run_id", "permission_approval", "criteria_approval",
+    "provider_selections", "provider_selection", "provider_file", "planner_provider_file",
+    "worker_provider_file", "judge_provider_file", "worker_profile_provider_files",
+    "worker_profile_provider_selections", "worker_profile_provider_overridden_by_cli",
+})
+
+
+def _drop_generated_criteria(document: dict[str, Any]) -> None:
+    """Remove the criterion rules a start generated, so `_prepare_run` generates them again.
+
+    A start applies `coverage_checks` (one `coverage_ledger` rule per check) and
+    `auto_criteria` (the whole criterion) before it writes the record, but the declaration
+    validator refuses both in a declared `criteria`. Nothing is trusted by this step: the
+    caller renders the record again from the regenerated configuration and compares bytes,
+    and the store compares the effective, spec-shape and criteria digests, so a changed
+    `criteria` still refuses. Rules of any other producer stay declared criteria.
+    """
+    criteria = document.get("criteria")
+    if not isinstance(criteria, dict):
+        return
+    if document.get("auto_criteria") is True:
+        # `auto_criteria` cannot be declared with `criteria`: the whole criterion is generated.
+        del document["criteria"]
+        return
+    rules = criteria.get("rules")
+    if "coverage_checks" not in document or not isinstance(rules, list):
+        return
+    kept = [
+        rule for rule in rules
+        if not (isinstance(rule, dict) and rule.get("producer") == COVERAGE_PRODUCER)
+    ]
+    if kept or set(criteria) - {"rules", "selection"} or criteria.get("selection") != "unique":
+        document["criteria"] = {**criteria, "rules": kept}
+    else:
+        # No declared rule and the default selection: the job declared no `criteria`.
+        del document["criteria"]
+
+
+def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentConfig, Any]:
+    """ENH-06 (3.6): the configuration a UI run started with, rebuilt from its effective record.
+
+    The record is non-secret, so no key comes from it. Provider routes are taken back as the
+    resolved files the record names for its `config` selections; an `env` selection stays
+    with the environment of this process. The caller proves the rebuild by rendering the record
+    again and comparing bytes. Raises `ValueError` or `ConfigError` for a record that is not
+    a UI run's record.
+    """
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or data.get("run_id") != run_id:
+        raise ValueError("effective record does not belong to this run")
+    source = data.get("source")
+    if not isinstance(source, str) or not source:
+        raise ValueError("effective record has no source")
+    document = {k: v for k, v in data.items() if k not in _EFFECTIVE_DERIVED_KEYS}
+    selections = data.get("provider_selections")
+    for role in ("planner", "worker"):
+        entry = selections.get(role) if isinstance(selections, dict) else None
+        if isinstance(entry, dict) and entry.get("source") == "config" and entry.get("file"):
+            document[f"{role}_provider_file"] = entry["file"]
+    if data.get("judge_provider_file") is not None:
+        document["judge_provider_file"] = data["judge_provider_file"]
+    if data.get("worker_profile_provider_files"):
+        document["worker_profile_provider_files"] = data["worker_profile_provider_files"]
+    _drop_generated_criteria(document)
+    raw_document = json.loads(json.dumps(document))
+    return _validate_experiment(Path(source), document), raw_document
 
 
 def _now_iso() -> str:
@@ -3275,32 +3378,34 @@ class UiJobService:
                 return self._start_job(owner, safe_job, safe_req, attachments, api_key)
         return self._start_job(owner, safe_job, safe_req, None, api_key)
 
-    def _start_job(
+    def _prepare_run(
         self,
         owner: str,
         safe_job: str,
-        safe_req: str,
-        attachments: Attachments | None,
+        run_id: str,
         api_key: str | None,
-    ) -> tuple[int, dict[str, Any]]:
-        prefix = safe_job[:55].rstrip("._-") or "run"
-        provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
+        *,
+        attachments: Attachments | None = None,
+        snapshot: tuple[ExperimentConfig, Any] | None = None,
+        review: bool = True,
+    ) -> _PreparedRun:
+        """Everything a run needs before its directory exists: configuration, keys, harness,
+        spec and the bytes of `experiment.effective.json`.
 
-        state, row = self._store.reserve_start(
-            owner, safe_req, safe_job, provisional_run_id, attachments
-        )
-        if state == "existing":
-            return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
-
-        run_id = row["run_id"] or provisional_run_id
-        reservation = (
-            AttachmentReservation.from_row(self._out_dir, row) if attachments is not None else None
-        )
+        A fresh start reads the job file; a recovery (ENH-06, 3.6) passes `snapshot`, rebuilt
+        from the run's effective record. Keys always come from this process (the environment,
+        cached catalog keys, `api_key`), never from disk. `review=False` (the recovery
+        preflight) asks no operator for approvals. Writes nothing; a refusal by the start
+        authorizer or an operator raises `_RunDenied`. On failure the harness is closed.
+        """
         harness: Harness | None = None
         try:
             # One read: the raw declarations used for cached-key checks below come from the same
             # snapshot as the validated configuration this run starts with.
-            cfg, raw_job = load_job_snapshot(self._experiments_dir, safe_job)
+            cfg, raw_job = (
+                snapshot if snapshot is not None
+                else load_job_snapshot(self._experiments_dir, safe_job)
+            )
             if cfg.contract_checks is not None:
                 # Contract runs start from run-plan only in Phase 1; this start path does not
                 # wire the host evaluator, so it refuses instead of silently ignoring the catalog.
@@ -3328,11 +3433,9 @@ class UiJobService:
             if self._start_authorizer is not None:
                 allowed, reason_code = self._start_authorizer(owner, safe_job, cfg)
                 if not allowed:
-                    code = reason_code or "start_permission_denied"
-                    self._store.mark_denied(owner, safe_req, safe_job, code)
-                    return HTTPStatus.FORBIDDEN, {
-                        "error": {"code": code, "message": "start request denied"}
-                    }
+                    raise _RunDenied(
+                        reason_code or "start_permission_denied", "start request denied"
+                    )
 
             sqlmap_approvals = (
                 tuple(
@@ -3349,40 +3452,35 @@ class UiJobService:
                 else ()
             )
             if (
-                sqlmap_approvals
+                review
+                and sqlmap_approvals
                 and not self._auto_approve_in_scope
                 and (
                     self._permission_reviewer is None
                     or not self._permission_reviewer(sqlmap_approvals)
                 )
             ):
-                self._store.mark_denied(owner, safe_req, safe_job, "sqlmap_approval_denied")
-                return HTTPStatus.FORBIDDEN, {
-                    "error": {
-                        "code": "sqlmap_approval_denied",
-                        "message": "private sqlmap approval was not granted",
-                    }
-                }
+                raise _RunDenied(
+                    "sqlmap_approval_denied", "private sqlmap approval was not granted"
+                )
 
             if attachments is not None and attachments.pdf_ids:
                 self._pdf_parser.validate(attachments.pins[key] for key in attachments.pdf_ids)
 
             oracle_approvals = cfg.oracle_approvals()
             if (
-                oracle_approvals
+                review
+                and oracle_approvals
                 and not self._auto_approve_in_scope
                 and (
                     self._permission_reviewer is None
                     or not self._permission_reviewer(oracle_approvals)
                 )
             ):
-                self._store.mark_denied(owner, safe_req, safe_job, "oracle_approval_denied")
-                return HTTPStatus.FORBIDDEN, {
-                    "error": {
-                        "code": "oracle_approval_denied",
-                        "message": "private pentest_oracle approval was not granted",
-                    }
-                }
+                raise _RunDenied(
+                    "oracle_approval_denied",
+                    "private pentest_oracle approval was not granted",
+                )
             try:
                 # The profile the tool is registered for, then the one child process before
                 # the run: the configured interpreter must have the pinned ptai.
@@ -3621,10 +3719,6 @@ class UiJobService:
                 criteria=cfg.criteria,
             )
 
-            run_dir = self._out_dir / run_id
-            # Detached publication requires an owner-writable-only directory under any umask.
-            judge_model = base_config.judge_model
-            run_dir.mkdir(mode=0o700 if judge_model else 0o777, parents=True, exist_ok=False)
             record = effective_config(cfg, out_dir=self._out_dir)
             if criteria_approval:
                 record["criteria_approval"] = criteria_approval
@@ -3637,26 +3731,64 @@ class UiJobService:
             )
             if model is None:
                 backfill_provider_models(record, base_config)
-            (run_dir / EFFECTIVE_CONFIG_NAME).write_text(
-                json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
+            # Non-secret by contract (3.6): keys are resolved for the model input only.
+            effective_bytes = (
+                json.dumps({**record, "run_id": run_id}, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+        except BaseException:
+            self._close_unregistered_harness(harness)
+            raise
+        return _PreparedRun(
+            cfg=cfg,
+            spec=spec,
+            harness=harness,
+            model=model,
+            judge_model=base_config.judge_model,
+            effective_bytes=effective_bytes,
+        )
+
+    def _start_job(
+        self,
+        owner: str,
+        safe_job: str,
+        safe_req: str,
+        attachments: Attachments | None,
+        api_key: str | None,
+    ) -> tuple[int, dict[str, Any]]:
+        prefix = safe_job[:55].rstrip("._-") or "run"
+        provisional_run_id = f"{prefix}-{uuid4().hex[:8]}"
+
+        state, row = self._store.reserve_start(
+            owner, safe_req, safe_job, provisional_run_id, attachments
+        )
+        if state == "existing":
+            return self._handle_existing_start(owner, safe_job, safe_req, row, attachments)
+
+        run_id = row["run_id"] or provisional_run_id
+        reservation = (
+            AttachmentReservation.from_row(self._out_dir, row) if attachments is not None else None
+        )
+        harness: Harness | None = None
+        try:
+            prepared = self._prepare_run(
+                owner, safe_job, run_id, api_key, attachments=attachments
             )
+            harness, cfg = prepared.harness, prepared.cfg
+            spec, model, judge_model = prepared.spec, prepared.model, prepared.judge_model
+            run_dir = self._out_dir / run_id
+            # Detached publication requires an owner-writable-only directory under any umask.
+            run_dir.mkdir(mode=0o700 if judge_model else 0o777, parents=True, exist_ok=False)
+            (run_dir / EFFECTIVE_CONFIG_NAME).write_bytes(prepared.effective_bytes)
             if reservation is not None:
                 self._store.set_pending_objective(row, cfg.objective)
 
-            reviewer = (
-                (lambda _requests: True)
-                if self._auto_approve_in_scope
-                else self._permission_reviewer
-            )
-            manager = harness.create_manager(
-                planner_model=model,
-                out_dir=self._out_dir,
-                permission_reviewer=reviewer,
-                permission_approval_mode=(
-                    "auto_in_scope" if self._auto_approve_in_scope else "interactive"
-                ),
-            )
+            manager = self._create_run_manager(harness, model)
+            # ENH-06 (3.6): the record's digest binds the run's checkpoint store, so this run
+            # writes round commits under `private/` and holds `.run.lock` like a CLI run. A
+            # manager without the hook (a test double) starts the run without a store.
+            bind = getattr(manager, "bind_recovery", None)
+            if callable(bind):
+                bind(run_id, prepared.effective_sha256)
             with self._lock:
                 if self._closed:
                     manager.shutdown(wait=False)
@@ -3667,6 +3799,10 @@ class UiJobService:
                     )
                 self._managers[run_id] = manager
                 self._harnesses[run_id] = harness
+        except _RunDenied as exc:
+            self._close_unregistered_harness(harness)
+            self._store.mark_denied(owner, safe_req, safe_job, exc.code)
+            return HTTPStatus.FORBIDDEN, {"error": {"code": exc.code, "message": exc.message}}
         except PdfAnalysisError as exc:
             self._close_unregistered_harness(harness)
             self._store.mark_failed_before_start(owner, safe_req, safe_job, exc.code)
@@ -3690,13 +3826,8 @@ class UiJobService:
             if reservation is not None:
                 reservation.write(attachments)
 
-            def judge_published_run(result, directory):
-                if should_run_post_run_judge(result, judge_model):
-                    publish_post_run_judge(directory, result.run_id, judge_model)
-
             snap = manager.start_run(
-                spec, run_id=run_id, background=True,
-                **({"after_run": judge_published_run} if judge_model is not None else {}),
+                spec, run_id=run_id, background=True, **_judge_after_run(judge_model)
             )
         except Exception as exc:
             with self._lock:
@@ -4070,23 +4201,20 @@ class UiJobService:
         )
 
     def _read_run_snapshot(
-        self, owner_record: dict[str, Any], *, _writer_gone: bool = False
+        self, owner_record: dict[str, Any], *, _second_read: bool = False
     ) -> dict[str, Any]:
         """One public snapshot of a run.
 
-        A CLI archive that still reads as active is checked against its writer's liveness
-        only after the read snapshot is closed. When the writer is gone, the archive is read
-        again: a writer settles the archive before it releases its lock, so a run that
-        finished between the first read and the probe shows its real verdict, and only an
-        archive that is still unsettled on the second read is reported as interrupted.
-        `_writer_gone` marks that second read.
+        Probe unmanaged runs after closing the read snapshot. Before reporting an interruption,
+        read the archive again because a writer can settle it just before releasing the lock.
         """
         run_id = owner_record["run_id"]
         job_id = owner_record["job_id"]
         manager = self._manager_for(run_id)
-        archive = RunDB(Path(owner_record["run_dir"]) / RUN_DB_NAME)
+        run_dir = Path(owner_record["run_dir"])
+        archive = RunDB(run_dir / RUN_DB_NAME)
         timing: dict[str, Any] = {}
-        unsettled_cli = False
+        unmanaged_active = False
         try:
             with archive.revision_snapshot(
                 run_id, _defer_unpublished_approval=manager is not None
@@ -4121,16 +4249,9 @@ class UiJobService:
                     if verdict is None:
                         return self._run_read_error(owner_record, **timing)
                     status, stop_reason, outcome, settlement_missing = verdict
-                    unsettled_cli = (
-                        manager is None
-                        and owner_record.get("source") == _CLI_RUN_SOURCE
-                        and not ended_at
-                        and status in _ACTIVE_LIFECYCLE
+                    unmanaged_active = (
+                        manager is None and not ended_at and status in _ACTIVE_LIFECYCLE
                     )
-                    if unsettled_cli and _writer_gone:
-                        status = _CLI_INTERRUPTED_STATUS
-                        stop_reason = _CLI_INTERRUPTED_STOP_REASON
-                        outcome = _CLI_INTERRUPTED_STATUS
         except RevisionReadError as exc:
             if exc.code == "run_not_found":
                 if manager is None:
@@ -4150,13 +4271,25 @@ class UiJobService:
                 return self._run_read_error(owner_record, **timing)
             raise
 
-        # Probed outside the read snapshot, then re-read: see the docstring.
-        if (
-            unsettled_cli
-            and not _writer_gone
-            and not self._cli_run_alive(Path(owner_record["run_dir"]))
-        ):
-            return self._read_run_snapshot(owner_record, _writer_gone=True)
+        liveness_fields: dict[str, Any] = {}
+        if unmanaged_active:
+            liveness: run_lock.Liveness = "unknown"
+            with suppress(OSError):
+                liveness = run_lock.probe(run_dir)
+            liveness_fields = {"liveness": liveness, "recovery": {"state": "unknown"}}
+            legacy_cli_stale = (
+                liveness == "unknown"
+                and owner_record.get("source") == _CLI_RUN_SOURCE
+                and self._legacy_cli_archive_is_stale(run_dir)
+            )
+            if liveness == "terminated" or legacy_cli_stale:
+                if not _second_read:
+                    return self._read_run_snapshot(owner_record, _second_read=True)
+                status = _INTERRUPTED_STATUS
+                stop_reason = _INTERRUPTED_STOP_REASON
+                outcome = _INTERRUPTED_STATUS
+            elif liveness == "live":
+                status = RunLifecycleStatus.RUNNING.value
 
         return sanitize_output(
             {
@@ -4168,49 +4301,23 @@ class UiJobService:
                 "objective_outcome": outcome,
                 "settlement_missing": settlement_missing,
                 "objective": sanitize_output_text(self._public_objective_for(owner_record)),
+                **liveness_fields,
                 **timing,
             }
         )
 
     @staticmethod
-    def _cli_run_alive(run_dir: Path) -> bool:
-        """Whether a CLI run's writer may still be running; False only on positive evidence.
-
-        With `.run.lock` present, the answer is the kernel's: the writer holds an exclusive
-        flock for as long as it lives. Without it (runs older than the lock), an archive that
-        nobody has written for `_CLI_STALE_SECONDS` is taken as abandoned. A lock path that is
-        not a plain file, or any error while probing, keeps the run "alive": the reader never
-        declares a run dead on evidence it could not check.
-        """
-        lock_path = run_dir / _CLI_RUN_LOCK_NAME
+    def _legacy_cli_archive_is_stale(run_dir: Path) -> bool:
+        """Apply the legacy CLI freshness rule only when the lock file is absent."""
         try:
-            lock_stat = lock_path.lstat()
+            (run_dir / run_lock.LOCK_NAME).lstat()
         except FileNotFoundError:
-            return UiJobService._cli_archive_recently_written(run_dir)
+            pass
         except OSError:
-            return True
-        if not stat.S_ISREG(lock_stat.st_mode):
-            return True
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        try:
-            fd = os.open(lock_path, flags)
-        except OSError:
-            return True
-        try:
-            if not os.path.samestat(lock_stat, os.fstat(fd)):
-                return True
-            try:
-                # Shared, so concurrent UI probes never mistake each other for the writer.
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except OSError:  # BlockingIOError: the writer holds it; anything else: unknown
-                return True
-            fcntl.flock(fd, fcntl.LOCK_UN)
             return False
-        finally:
-            os.close(fd)
+        else:
+            return False
 
-    @staticmethod
-    def _cli_archive_recently_written(run_dir: Path) -> bool:
         latest: float | None = None
         for suffix in _CLI_ARCHIVE_FILES:
             try:
@@ -4218,11 +4325,9 @@ class UiJobService:
             except FileNotFoundError:
                 continue
             except OSError:
-                return True
+                return False
             latest = mtime if latest is None else max(latest, mtime)
-        if latest is None:
-            return True
-        return time.time() - latest < _CLI_STALE_SECONDS
+        return latest is not None and time.time() - latest >= _CLI_STALE_SECONDS
 
     @staticmethod
     def _read_unpublished_run_verdict(
@@ -4402,41 +4507,197 @@ class UiJobService:
             raise UiJobApiError(HTTPStatus.CONFLICT, "run_not_active", "cancellation is closed") from exc
         return self._get_run_snapshot(rec)
 
-    def recovery_status(self, owner: str, run_id: str) -> dict[str, Any]:
-        """ENH-06 `GET /runs/{id}/recovery`: rows 1 to 17 of 5.4 with no write.
+    def _create_run_manager(self, harness: Harness, model: Any) -> RunManager:
+        """The run's own manager, with this service's permission mode (start and recovery)."""
+        reviewer = (
+            (lambda _requests: True)
+            if self._auto_approve_in_scope
+            else self._permission_reviewer
+        )
+        return harness.create_manager(
+            planner_model=model,
+            out_dir=self._out_dir,
+            permission_reviewer=reviewer,
+            permission_approval_mode=(
+                "auto_in_scope" if self._auto_approve_in_scope else "interactive"
+            ),
+        )
 
-        A CLI run is refused (row 1) before any file is opened. This server cannot rebuild a
-        run's spec from its job yet, so it never passes a recovery binding: a server run has no
-        checkpoint store (`checkpoint_missing`), and a run that passes rows 2 to 14 is refused
-        with `recovery_config_unavailable`. Codes only; no value of the run is returned.
+    def _runs_here(self, run_id: str) -> bool:
+        """A manager of this service still runs it (row 3, `run_active`). A finished run's
+        manager stays registered for reads; its archive answers the rows instead."""
+        manager = self._manager_for(run_id)
+        if manager is None:
+            return False
+        try:
+            return not manager.managed_status(run_id).is_terminal
+        except Exception:  # an unknown or unreadable entry is treated as live
+            return True
+
+    def _rebuild_for_recovery(
+        self, owner: str, rec: dict[str, Any], *, review: bool
+    ) -> tuple[_PreparedRun | None, Any]:
+        """ENH-06 (3.6, 5.3 step 5): the run's spec rebuilt from its effective record.
+
+        Returns `(prepared, None)`, or `(None, binding)` with a binding that fails closed at
+        row 15 or 17 once rows 2 to 14 have passed, so the first failing row still decides the
+        code. The record is read through the bounded no-follow reader and its bytes must equal
+        the record rendered again from the rebuilt configuration; the store compares their
+        digest with the one it was bound to. A start authorizer or operator refusal raises.
         """
-        rec = self._authorize_run(owner, run_id)
-        if rec.get("source") == _CLI_RUN_SOURCE:
-            return {"run_id": rec["run_id"], "recoverable": False, "code": "cli_run_read_only"}
-        if self._manager_for(rec["run_id"]) is not None:
-            return {"run_id": rec["run_id"], "recoverable": False, "code": "run_active"}
         from base_harness.engine import recovery as _recovery
-        from base_harness.engine.checkpoint import RecoveryRefused
+        from base_harness.engine.checkpoint import Binding
+
+        def mismatch(reason: str) -> Binding:
+            # No store is bound to this digest, so row 15 answers `checkpoint_spec_mismatch`.
+            return Binding(ObjectiveSpec("unbound"), "0" * 64, None, "", reason)
 
         run_dir = Path(rec["run_dir"])
         try:
-            plan = _recovery.inspect_run(
-                run_dir.parent.resolve(), run_dir.name,
-                _recovery.unbound("server_rebuild_unsupported"),
+            raw = _read_bounded_sidecar(run_dir, EFFECTIVE_CONFIG_NAME, _EFFECTIVE_CONFIG_MAX_BYTES)
+        except _SidecarUnreadable:
+            raw = None
+        if raw is None:
+            return None, mismatch("effective_record_unreadable")
+        try:
+            snapshot = _config_from_effective_record(raw, rec["run_id"])
+        except (ConfigError, ValueError, TypeError, RecursionError):
+            return None, mismatch("effective_record_invalid")
+        try:
+            prepared = self._prepare_run(
+                owner, rec["job_id"], rec["run_id"], None, snapshot=snapshot, review=review
             )
+        except _RunDenied as exc:
+            raise UiJobApiError(HTTPStatus.FORBIDDEN, exc.code, exc.message) from exc
+        except UiJobApiError as exc:
+            # Providers, keys, the oracle interpreter or the XSS observer of this process.
+            return None, _recovery.unbound(exc.code)
+        except Exception as exc:  # the rebuild must not leak a value; the type names it
+            return None, _recovery.unbound(type(exc).__name__)
+        if prepared.effective_bytes != raw:
+            self._close_unregistered_harness(prepared.harness)
+            return None, mismatch("effective_record_differs")
+        return prepared, None
+
+    def _recovery_refusal(
+        self, owner: str, rec: dict[str, Any], code: str, *, admitted: bool = False
+    ) -> None:
+        # 5.4: the refusal is recorded in the caller's own sink, the service state database.
+        with suppress(Exception):
+            self._store.record_audit(
+                owner, rec.get("job_id") or "", "",
+                "recovered" if admitted else "recovery_refused",
+                run_id=rec["run_id"], reason_code=None if admitted else code,
+            )
+
+    def recovery_status(self, owner: str, run_id: str) -> dict[str, Any]:
+        """ENH-06 `GET /runs/{id}/recovery`: steps 0 to 6 of 5.3 (rows 1 to 17), no write.
+
+        Step 0 (the owner record, then CLI runs, `cli_run_read_only`) comes before any file
+        is opened. The spec is rebuilt from the run's effective record and the keys of this
+        process; no operator is asked for approvals. Every file of the run directory is left
+        byte-identical (G6). Codes and counts only; no value of the run is returned.
+        """
+        rec = self._authorize_run(owner, run_id)
+
+        def unavailable(code: str) -> dict[str, Any]:
+            return {
+                "run_id": rec["run_id"], "state": "unavailable", "recoverable": False,
+                "code": code,
+            }
+
+        if rec.get("source") == _CLI_RUN_SOURCE:
+            return unavailable("cli_run_read_only")
+        if self._runs_here(rec["run_id"]):
+            return unavailable("run_active")
+        from base_harness.engine import recovery as _recovery
+        from base_harness.engine.checkpoint import Binding, RecoveryRefused
+
+        prepared, binding = self._rebuild_for_recovery(owner, rec, review=False)
+        try:
+            if prepared is not None:
+                try:
+                    compat, digest, error = prepared.harness.describe_engine(prepared.spec)
+                except Exception as exc:  # pure by contract; any failure refuses (row 16/17)
+                    compat, digest, error = None, "", type(exc).__name__
+                binding = Binding(
+                    prepared.spec, prepared.effective_sha256, compat, digest, error
+                )
+            run_dir = Path(rec["run_dir"])
+            plan = _recovery.inspect_run(run_dir.parent.resolve(), run_dir.name, binding)
         except RecoveryRefused as exc:
-            return {"run_id": rec["run_id"], "recoverable": False, "code": exc.code}
-        return {"run_id": rec["run_id"], **_recovery.describe(plan)}
+            return unavailable(exc.code)
+        finally:
+            if prepared is not None:
+                self._close_unregistered_harness(prepared.harness)
+        return {"run_id": rec["run_id"], "state": "available", **_recovery.describe(plan)}
 
     def recover_run(self, owner: str, run_id: str) -> dict[str, Any]:
-        """ENH-06 `POST /runs/{id}/recover`: the same rows as the GET, then the admission.
+        """ENH-06 `POST /runs/{id}/recover`: continue an interrupted UI run (5.3).
 
-        Row 18 (`checkpoint_changed`) is POST-only. This server has no admission path yet
-        (see `recovery_status`), so every request ends in a 409 with the first failing code.
+        The same rows as the GET, then `RunManager.recover_run` admits the run (row 18,
+        `checkpoint_changed`, is POST-only) and continues it in the background from its last
+        round commit under a new manager of this service. Approvals are asked again as at a
+        start. A refusal is a 409 with the first failing code and writes nothing in the run
+        directory. `/resume` keeps its pause meaning.
         """
-        status = self.recovery_status(owner, run_id)
-        code = status["code"] or "recovery_config_unavailable"
-        raise UiJobApiError(HTTPStatus.CONFLICT, code, "run cannot be recovered here")
+        rec = self._authorize_run(owner, run_id)
+        self._refuse_cli_run(rec)
+        from base_harness.engine import recovery as _recovery
+        from base_harness.engine.checkpoint import RecoveryRefused
+
+        def refuse(code: str) -> UiJobApiError:
+            self._recovery_refusal(owner, rec, code)
+            return UiJobApiError(HTTPStatus.CONFLICT, code, "run cannot be recovered")
+
+        if self._runs_here(rec["run_id"]):
+            raise refuse("run_active")
+        run_dir = Path(rec["run_dir"])
+        prepared, binding = self._rebuild_for_recovery(owner, rec, review=True)
+        if prepared is None:
+            try:
+                _recovery.inspect_run(run_dir.parent.resolve(), run_dir.name, binding)
+            except RecoveryRefused as exc:
+                raise refuse(exc.code) from None
+            raise refuse("recovery_config_unavailable")  # unreachable: the binding refuses
+        harness = prepared.harness
+        manager: RunManager | None = None
+        try:
+            with self._lock:
+                if self._closed:
+                    raise UiJobApiError(
+                        HTTPStatus.SERVICE_UNAVAILABLE, "service_closing",
+                        "service is shutting down",
+                    )
+            manager = self._create_run_manager(harness, prepared.model)
+            manager.recover_run(
+                rec["run_id"], prepared.spec, prepared.effective_sha256,
+                out_dir=run_dir.parent.resolve(), background=True,
+                **_judge_after_run(prepared.judge_model),
+            )
+        except RecoveryRefused as exc:
+            if manager is not None:
+                manager.shutdown(wait=False)
+            self._close_unregistered_harness(harness)
+            raise refuse(exc.code) from None
+        except UiJobApiError:
+            if manager is not None:
+                manager.shutdown(wait=False)
+            self._close_unregistered_harness(harness)
+            raise
+        except Exception as exc:
+            # Steps 8 and 9 (5.3): an attempt that failed after its admission stays spent.
+            if manager is not None:
+                manager.shutdown(wait=False)
+            self._close_unregistered_harness(harness)
+            raise UiJobApiError(
+                HTTPStatus.INTERNAL_SERVER_ERROR, "recovery_failed", "failed to recover run"
+            ) from exc
+        with self._lock:
+            self._managers[rec["run_id"]] = manager
+            self._harnesses[rec["run_id"]] = harness
+        self._recovery_refusal(owner, rec, "", admitted=True)
+        return self._get_run_snapshot(rec)
 
     def pause_run(self, owner: str, run_id: str) -> dict[str, Any]:
         return self._toggle_pause(owner, run_id, resume=False)
@@ -5330,7 +5591,7 @@ class _UiJobHandler(BaseHTTPRequestHandler):
                     raise UiJobApiError(
                         HTTPStatus.BAD_REQUEST, "invalid_request", "empty JSON body required"
                     )
-                return self._send_json(HTTPStatus.OK, svc.recover_run(owner, m.group(1)))
+                return self._send_json(HTTPStatus.ACCEPTED, svc.recover_run(owner, m.group(1)))
             if m := _RUN_PAUSE_RE.fullmatch(path):
                 if "?" in self.path or self._read_json_body(unique_keys=True):
                     raise UiJobApiError(
