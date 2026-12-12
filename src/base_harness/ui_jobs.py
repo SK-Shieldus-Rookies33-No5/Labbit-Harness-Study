@@ -10,13 +10,11 @@ import ipaddress
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import sqlite3
 import stat
 import tempfile
-import termios
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -30,10 +28,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-import httpx
-from dotenv import dotenv_values
+import httpx as httpx
 
-from base_harness import run_lock, worker_profiles
+from base_harness import run_lock, ui_providers, worker_profiles
 from base_harness.app import Harness
 from base_harness.checklist_pdf import ChecklistPdfError
 from base_harness.config import (
@@ -138,6 +135,7 @@ from base_harness.ui_attachments import (
     Attachments,
     is_pdf_fingerprint,
 )
+from base_harness.ui_config_files import _ID_RE, UiJobApiError, _validate_id, staged_json
 from base_harness.ui_document_analysis import DocumentAnalysis, load_analysis_provider
 from base_harness.ui_node_trace import TraceReadError, read_judge_summary, read_node_trace
 from base_harness.ui_pdf import (
@@ -146,9 +144,10 @@ from base_harness.ui_pdf import (
     PdfParser,
     pdf_start_error,
 )
+from base_harness.ui_start_store import _now_iso as _now_iso
+from base_harness.ui_start_store import _StartStore as _StartStore
 from base_harness.worker_profiles import PENTEST_ORACLE_TOOL
 
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # Read-only discovery of CLI runs (`run-jobs-server --cli-runs-dir`). Only the "local" principal
 # sees them; every scanned directory level is capped so a huge or hostile tree cannot stall a read.
 _CLI_RUN_OWNER = "local"
@@ -185,17 +184,7 @@ _MAX_BODY_BYTES = 65_536
 _MAX_EXPORT_BYTES = MAX_REPORT
 _MAX_PERMISSION_EVENTS = 5_000
 _MAX_TRACE_EVENTS = 20_000
-_MAX_PROVIDER_APPROVAL_BYTES = 65_536
 _MAX_RUN_API_KEY_BYTES = 4_096
-_PRIVATE_PROVIDER_NETWORKS = tuple(
-    ipaddress.ip_network(network)
-    # Tailscale IPv4 uses shared address space; an exact URL/key approval still applies.
-    for network in ("10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
-)
-_DEFAULT_PROVIDER_PROBES = {
-    "https://api.openai.com/v1": "OPENAI_API_KEY",
-    "https://basalt.ctype.cloud/v1": "BASALT_API_KEY",
-}
 _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 _VALID_PUBLIC_ID = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
 _VALID_EVENT_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -250,16 +239,6 @@ _XSS_ARTIFACT_RE = re.compile(
     rf"^/runs/({_XSS_RUN_ID})/xss/fires/({_XSS_FIRE_ID})/artifact/(dom|cookies|screenshot)$"
 )
 _MAX_XSS_ARTIFACT_RESPONSE = 16 * 1024 * 1024
-
-
-class UiJobApiError(HarnessError):
-    """Structured HTTP API error for UI job operations."""
-
-    def __init__(self, status: int, code: str, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-        self.code = code
-        self.message = message
 
 
 class _SidecarUnreadable(Exception):
@@ -434,16 +413,6 @@ def _config_from_effective_record(raw: bytes, run_id: str) -> tuple[ExperimentCo
     return _validate_experiment(Path(source), document), raw_document
 
 
-def _now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _validate_id(value: str, pattern: re.Pattern[str], label: str) -> str:
-    if not isinstance(value, str) or ".." in value or pattern.fullmatch(value) is None:
-        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_identifier", f"invalid {label}")
-    return value
-
-
 def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -547,314 +516,48 @@ def load_job_snapshot(experiments_dir: Path, job_id: str) -> tuple[ExperimentCon
         ) from exc
 
 
-def _atomic_write_json(target: Path, document: Mapping[str, Any], *, max_bytes: int) -> None:
-    content = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    if len(content) > max_bytes:
-        raise UiJobApiError(
-            HTTPStatus.CONFLICT, "provider_approval_limit", "The provider approval file is full."
-        )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
+# Keep the original provider import surface.
+_DEFAULT_PROVIDER_PROBES = ui_providers._DEFAULT_PROVIDER_PROBES
+_FILE_ONLY_FAILOVER = ui_providers._FILE_ONLY_FAILOVER
+_FILE_ONLY_REPLAY = ui_providers._FILE_ONLY_REPLAY
+_MAX_PROVIDER_APPROVAL_BYTES = ui_providers._MAX_PROVIDER_APPROVAL_BYTES
+_PRIVATE_PROVIDER_NETWORKS = ui_providers._PRIVATE_PROVIDER_NETWORKS
+_atomic_write_json = ui_providers._atomic_write_json
+_catalog_key_env = ui_providers._catalog_key_env
+_check_private_file = ui_providers._check_private_file
+_confirm_provider_probe = ui_providers._confirm_provider_probe
+_provider_probe_approvals = ui_providers._provider_probe_approvals
+_provider_probe_pair = ui_providers._provider_probe_pair
+_provider_summary = ui_providers._provider_summary
+_resolve_ui_provider_relpath = ui_providers._resolve_ui_provider_relpath
+_resolve_worker_profile_provider_files = ui_providers._resolve_worker_profile_provider_files
+_ValidationEnv = ui_providers._ValidationEnv
+delete_provider = ui_providers.delete_provider
 
 
-def _provider_summary(
-    provider_id: str, raw: Mapping[str, Any], api_key_env: str, max_output_tokens: int | None
-) -> dict[str, Any]:
-    reasoning = raw.get("reasoning")
-    summary: dict[str, Any] = {
-        "provider_id": provider_id,
-        "schema_version": "provider-1",
-        "base_url": str(raw.get("base_url", "")),
-        "model": str(raw["model"]),
-        "api_key_env": api_key_env,
-        "env_configured": bool(read_experiment_env(api_key_env)),
-        "timeout_s": raw.get("timeout_s"),
-        "temperature": raw.get("temperature"),
-        "max_output_tokens": max_output_tokens,
-        "context_window_tokens": raw.get("context_window_tokens"),
-        "context_output_reserve_tokens": raw.get("context_output_reserve_tokens"),
-        "prompt_cache_key": raw.get("prompt_cache_key"),
-        "supports_tool_choice_none": bool(raw.get("supports_tool_choice_none", False)),
-        "api_format": raw.get("api_format", "openai_responses"),
-        "anthropic_version": raw.get("anthropic_version"),
-        "prompt_cache_ttl": raw.get("prompt_cache_ttl"),
-        "reasoning_effort": (reasoning.get("effort") if isinstance(reasoning, Mapping) else None),
-        "max_retries": raw.get("max_retries"),
-        "retry_backoff_base_s": raw.get("retry_backoff_base_s"),
-        "retry_backoff_max_s": raw.get("retry_backoff_max_s"),
-    }
-    public = sanitize_output(summary)
-    public["api_key_env"] = api_key_env
-    return public
-
-
-def _catalog_key_env(raw: Mapping[str, Any]) -> str | None:
-    """The key variable a provider-1 document names, or None when it names none.
-
-    A `claude_cli` document has no key (the CLI holds its own sign-in), so it yields "".
-    """
-    if raw.get("api_format") == "claude_cli":
-        return ""
-    api_key_env = raw.get("api_key_env")
-    return api_key_env if isinstance(api_key_env, str) and api_key_env.strip() else None
-
-
+# Resolve the existing UI hooks at call time for callers that override them.
 def list_providers(providers_dir: Path) -> list[dict[str, Any]]:
-    """Return secret-free summaries of all valid provider-1 files in `providers_dir`."""
-    root = providers_dir.resolve()
-    if not root.is_dir():
-        return []
-    items: list[dict[str, Any]] = []
-    for path in sorted(root.iterdir()):
-        if path.is_symlink() or not path.is_file() or path.suffix != ".json":
-            continue
-        provider_id = path.stem
-        if ".." in provider_id or _ID_RE.fullmatch(provider_id) is None:
-            continue
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("schema_version") != "provider-1":
-                continue
-            api_key_env = _catalog_key_env(raw)
-            if api_key_env is None:
-                continue
-            validated = load_model_config(
-                path, {api_key_env: "validation-placeholder"} if api_key_env else {}
-            )
-            if validated.api_key_env != api_key_env:
-                continue
-        except (ConfigError, OSError, ValueError):
-            continue
-        items.append(
-            _provider_summary(provider_id, raw, validated.api_key_env, validated.max_output_tokens)
-        )
-    return items
+    return ui_providers.list_providers(
+        providers_dir, read_env=read_experiment_env, load_config=load_model_config
+    )
 
 
 def get_provider(providers_dir: Path, provider_id: str) -> dict[str, Any]:
-    """Read and validate a single provider-1 JSON file without exposing secrets."""
-    safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
-    root = providers_dir.resolve()
-    path = root / f"{safe_id}.json"
-    if path.is_symlink() or not path.is_file() or path.parent.resolve() != root:
-        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ConfigError("invalid provider-1 document")
-        keyless = raw.get("api_format") == "claude_cli"
-        if not keyless and not isinstance(raw.get("api_key_env"), str):
-            raise ConfigError("invalid provider-1 document")
-        api_key_env = "" if keyless else raw["api_key_env"]
-        validated = load_model_config(
-            path, {} if keyless else {api_key_env: "validation-placeholder"}
-        )
-        if validated.api_key_env != api_key_env:
-            raise ConfigError("provider environment variable name changed during validation")
-    except (ConfigError, OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.UNPROCESSABLE_ENTITY, "invalid_provider_config", "provider is invalid"
-        ) from exc
-    return _provider_summary(safe_id, raw, validated.api_key_env, validated.max_output_tokens)
-
-
-def _provider_probe_pair(payload: Mapping[str, Any]) -> tuple[str, str]:
-    base_url = payload.get("base_url")
-    api_key_env = payload.get("api_key_env")
-    if (
-        set(payload) != {"base_url", "api_key_env"}
-        or not isinstance(base_url, str)
-        or not isinstance(api_key_env, str)
-        or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", api_key_env) is None
-    ):
-        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_provider_probe", "Invalid provider settings.")
-    base_url = base_url.rstrip("/")
-    try:
-        url = urlsplit(base_url)
-        host = url.hostname
-        private_http = host == "localhost"
-        if url.scheme == "http" and host and not private_http:
-            with suppress(ValueError):
-                address = ipaddress.ip_address(host)
-                private_http = address.is_loopback or any(address in network for network in _PRIVATE_PROVIDER_NETWORKS)
-        if (
-            not host or url.username is not None or "?" in base_url or "#" in base_url
-            or "\\" in base_url or any(char.isspace() or not char.isprintable() for char in base_url)
-            or (url.scheme != "https" and not (url.scheme == "http" and private_http))
-        ):
-            raise ValueError("invalid URL")
-    except ValueError as exc:
-        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_probe_url", "Invalid provider URL.") from exc
-    return base_url, api_key_env
-
-
-def _check_private_file(fd: int) -> None:
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
-        raise ValueError("not an operator-owned regular file")
-
-
-def _provider_probe_approvals(path: Path) -> dict[str, str]:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            _check_private_file(stream.fileno())
-            raw = stream.read(_MAX_PROVIDER_APPROVAL_BYTES + 1)
-        if len(raw) > _MAX_PROVIDER_APPROVAL_BYTES:
-            raise ValueError("approval file too large")
-        data = json.loads(raw)
-        if not isinstance(data, dict) or not all(isinstance(value, str) for value in data.values()):
-            raise ValueError("expected URL-to-key-name mapping")
-        return data
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.SERVICE_UNAVAILABLE, "invalid_probe_configuration", "Invalid server probe allowlist."
-        ) from exc
-
-
-def _confirm_provider_probe(base_url: str, api_key_env: str) -> bool:
-    challenge = uuid4().hex[:8]
-    try:
-        fd = os.open("/dev/tty", os.O_RDWR | os.O_NONBLOCK)
-        try:
-            if not os.isatty(fd) or os.tcgetpgrp(fd) != os.getpgrp():
-                return False
-            original_mode = termios.tcgetattr(fd)
-            line_mode = original_mode.copy()
-            line_mode[0] = (line_mode[0] & ~(termios.IGNCR | termios.INLCR)) | termios.ICRNL
-            line_mode[3] |= termios.ICANON
-            prompt = (
-                f"\nLLM key destination approval (expires in 25 seconds)\n"
-                f"  Destination: {ascii(base_url + '/models')}\n"
-                f"  Key variable: {api_key_env}\n"
-                f"This saves or replaces approval for this URL. Type {challenge} to approve, or press Enter to deny: "
-            )
-            termios.tcsetattr(fd, termios.TCSAFLUSH, line_mode)
-            try:
-                os.write(fd, prompt.encode("ascii"))
-                ready, _, _ = select.select([fd], [], [], 25)
-                return bool(ready) and os.read(fd, 256).decode("ascii", errors="replace").strip() == challenge
-            finally:
-                termios.tcsetattr(fd, termios.TCSANOW, original_mode)
-        finally:
-            os.close(fd)
-    except (OSError, termios.error):
-        return False
+    return ui_providers.get_provider(
+        providers_dir, provider_id, read_env=read_experiment_env, load_config=load_model_config
+    )
 
 
 def _approve_provider_probe(payload: Mapping[str, Any], path: Path) -> dict[str, bool]:
-    base_url, api_key_env = _provider_probe_pair(payload)
-    if _DEFAULT_PROVIDER_PROBES.get(base_url) == api_key_env:
-        return {"approved": True}
-    try:
-        fd = os.open(path.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        try:
-            _check_private_file(fd)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise UiJobApiError(
-                    HTTPStatus.CONFLICT, "provider_approval_pending", "An operator approval is already pending."
-                ) from exc
-            allowed = _provider_probe_approvals(path)
-            if allowed.get(base_url) == api_key_env:
-                return {"approved": True}
-            if not _confirm_provider_probe(base_url, api_key_env):
-                raise UiJobApiError(
-                    HTTPStatus.FORBIDDEN, "provider_approval_denied", "No local operator confirmation was received."
-                )
-            _atomic_write_json(path, {**allowed, base_url: api_key_env}, max_bytes=_MAX_PROVIDER_APPROVAL_BYTES)
-            return {"approved": True}
-        finally:
-            os.close(fd)
-    except (OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.SERVICE_UNAVAILABLE, "invalid_probe_configuration", "Could not save server probe approval."
-        ) from exc
+    return ui_providers._approve_provider_probe(payload, path, confirm=_confirm_provider_probe)
 
 
 def _provider_models(
     payload: Mapping[str, Any], approvals_file: Path, *, key_override: str | None = None,
 ) -> dict[str, list[str]]:
-    base_url, api_key_env = _provider_probe_pair(payload)
-    if (
-        _DEFAULT_PROVIDER_PROBES.get(base_url) != api_key_env
-        and _provider_probe_approvals(approvals_file).get(base_url) != api_key_env
-    ):
-        raise UiJobApiError(
-            HTTPStatus.FORBIDDEN, "provider_probe_not_allowed", "Base URL and key name are not enabled for probing."
-        )
-    key = key_override or read_experiment_env(api_key_env) or dotenv_values(
-        approvals_file.parent / ".env", interpolate=False,
-    ).get(api_key_env)
-    if not key:
-        raise UiJobApiError(
-            HTTPStatus.UNPROCESSABLE_ENTITY, "provider_probe_key_missing", "The server key is not configured."
-        )
-    # Reuse the OpenAI-compatible list endpoint; do not send a generation request.
-    deadline = time.monotonic() + 10
-    try:
-        with httpx.stream(
-            "GET", f"{base_url}/models", headers={"Authorization": f"Bearer {key}"},
-            timeout=5, follow_redirects=False, trust_env=False,
-        ) as response:
-            if response.status_code in (401, 403):
-                raise UiJobApiError(
-                    HTTPStatus.BAD_GATEWAY, "provider_probe_auth_failed", "The provider rejected the key."
-                )
-            response.raise_for_status()
-            body = bytearray()
-            for chunk in response.iter_bytes():
-                body.extend(chunk)
-                if len(body) > 1_048_576 or time.monotonic() > deadline:
-                    raise ValueError("model list exceeded the response size or time limit")
-        rows = json.loads(body)["data"]
-        if not isinstance(rows, list):
-            raise ValueError("invalid model list")
-        models = {
-            model for row in rows if isinstance(row, dict)
-            and isinstance(model := row.get("id"), str)
-            and 0 < len(model) <= 256 and model.isprintable() and key not in model
-        }
-        if rows and not models:
-            raise ValueError("no valid model IDs")
-    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, TypeError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.BAD_GATEWAY, "provider_probe_failed", "The provider model list could not be retrieved."
-        ) from exc
-    return {"models": sorted(models)}
-
-
-# Planner transcript replay (ModelConfig.cross_round_delta): set by editing the provider file
-# only; the editor form neither shows nor sends it, and an unrelated edit keeps it.
-_FILE_ONLY_REPLAY = ("cross_round_delta", "cross_round_delta_rounds")
-# Model failover chain (ModelConfig.fallbacks): file-only as well, kept by an unrelated edit.
-_FILE_ONLY_FAILOVER = ("fallback_provider_files", "failover_cooldown_s")
-
-
-class _ValidationEnv(dict[str, str]):
-    """Validation environment in which every key variable reads as set.
-
-    A provider's fallback files name their own `api_key_env`; their keys are not needed to
-    validate the document, only to run it.
-    """
-
-    def get(self, key: str, default: str | None = None) -> str:  # type: ignore[override]
-        return "validation-placeholder"
+    return ui_providers._provider_models(
+        payload, approvals_file, key_override=key_override, read_env=read_experiment_env
+    )
 
 
 def save_provider(
@@ -865,251 +568,10 @@ def save_provider(
     create_only: bool,
 ) -> dict[str, Any]:
     """Validate and atomically write a strict provider-1 JSON file (no secret values)."""
-    safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
-    root = providers_dir.resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    target = root / f"{safe_id}.json"
-    if target.is_symlink():
-        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
-    exists = target.is_file()
-    if create_only and exists:
-        raise UiJobApiError(HTTPStatus.CONFLICT, "provider_exists", "provider already exists")
-    if not create_only and not exists:
-        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
-
-    if "api_key" in payload:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST,
-            "invalid_provider_config",
-            "field 'api_key' is forbidden; use 'api_key_env' instead",
-        )
-    # Editable optional fields an update keeps when the payload omits them.
-    preserved_keys = (
-        "context_window_tokens",
-        "context_output_reserve_tokens",
-        "retry_backoff_base_s",
-        "retry_backoff_max_s",
-        # The form sends "reasoning" only when the operator changes the effort: the summary
-        # carries a sanitized `reasoning_effort`, never the stored object, so a form that
-        # echoed it back would overwrite the raw value. Explicit null (or "") clears it.
-        "reasoning",
-        "prompt_cache_key",
-        "supports_tool_choice_none",
-        "api_format",
-        "anthropic_version",
-        "prompt_cache_ttl",
+    return ui_providers.save_provider(
+        providers_dir, provider_id, payload, create_only=create_only,
+        read_env=read_experiment_env, load_config=load_model_config,
     )
-    # Valid only with api_format "anthropic" (config.py rejects them otherwise).
-    anthropic_only_keys = ("anthropic_version", "prompt_cache_ttl")
-    allowed_keys = {
-        "schema_version",
-        "base_url",
-        "model",
-        "api_key_env",
-        "timeout_s",
-        "temperature",
-        "max_output_tokens",
-        *preserved_keys,
-        "max_retries",
-    }
-    unknown = sorted(set(payload) - allowed_keys)
-    if unknown:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST,
-            "invalid_provider_config",
-            f"unknown field(s): {unknown}",
-        )
-    doc: dict[str, Any] = {
-        "schema_version": "provider-1",
-        "base_url": payload.get("base_url"),
-        "model": payload.get("model"),
-        "api_key_env": payload.get("api_key_env"),
-    }
-    if payload.get("schema_version") not in (None, "provider-1"):
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_provider_config", "schema_version must be 'provider-1'"
-        )
-    for opt in ("timeout_s", "temperature", "max_retries"):
-        if opt in payload and payload[opt] is not None:
-            doc[opt] = payload[opt]
-    max_output_tokens = payload.get("max_output_tokens")
-    if (
-        max_output_tokens is not None
-        and max_output_tokens != ""
-        and not (type(max_output_tokens) is int and max_output_tokens == 0)
-    ):
-        doc["max_output_tokens"] = max_output_tokens
-
-    # Clients omit keys they did not change. Explicit null or an empty string clears a field.
-    omitted_preserved_keys = [key for key in preserved_keys if key not in payload]
-    if not create_only:
-        try:
-            existing = json.loads(target.read_text(encoding="utf-8"))
-            if not isinstance(existing, dict):
-                raise ValueError("provider must be a JSON object")
-        except (OSError, ValueError) as exc:
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_provider_config",
-                "existing provider could not be read",
-            ) from exc
-        # Auth mode, access programs and the planner replay opt-in can only come from the
-        # existing provider file.
-        for key in (
-            *omitted_preserved_keys,
-            "auth_mode",
-            "access_programs",
-            *_FILE_ONLY_REPLAY,
-            *_FILE_ONLY_FAILOVER,
-        ):
-            if key in existing:
-                doc[key] = existing[key]
-    for key in preserved_keys:
-        value = payload.get(key)
-        if value is not None and value != "":
-            doc[key] = value
-    if doc.get("api_format", "openai_responses") != "anthropic":
-        # Switching away from Anthropic drops carried-over Anthropic-only settings; an
-        # explicit value in the payload is kept so the strict validation below rejects it.
-        for key in anthropic_only_keys:
-            if key in omitted_preserved_keys:
-                doc.pop(key, None)
-    if doc.get("api_format", "openai_responses") != "openai_responses":
-        # The planner replay opt-in is valid only for the Responses client (config.py).
-        for key in _FILE_ONLY_REPLAY:
-            doc.pop(key, None)
-
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(root))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
-            stream.flush()
-        env_name = doc.get("api_key_env")
-        validated = load_model_config(tmp_path, _ValidationEnv())
-        if validated.api_key_env != env_name:
-            raise ConfigError("provider environment variable name changed during validation")
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
-    except (ConfigError, OverflowError, ValueError) as exc:
-        # ConfigError carries the validator's own message. OverflowError (an integer no float
-        # can hold, e.g. 10**400 in a numeric field) and ValueError (a document that cannot be
-        # serialized: a lone surrogate, an integer past the int-to-str digit limit) are bad
-        # input too, not server faults; they get a fixed message instead of interpreter text.
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        message = (
-            sanitize_output_text(str(exc))
-            if isinstance(exc, ConfigError)
-            else "provider contains a value that is out of range or cannot be stored"
-        )
-        raise UiJobApiError(HTTPStatus.BAD_REQUEST, "invalid_provider_config", message) from exc
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    return _provider_summary(safe_id, doc, validated.api_key_env, validated.max_output_tokens)
-
-
-def _resolve_ui_provider_relpath(
-    providers_dir: Path, exp_root: Path, raw_id: Any, field_name: str
-) -> str | None:
-    """Validate a UI provider id and return its path relative to the experiments root."""
-    if not (isinstance(raw_id, str) and raw_id.strip()):
-        return None
-    safe_pid = _validate_id(raw_id.strip(), _ID_RE, field_name)
-    prov_root = providers_dir.resolve()
-    prov_path = prov_root / f"{safe_pid}.json"
-    if (
-        prov_path.is_symlink()
-        or not prov_path.is_file()
-        or prov_path.parent.resolve() != prov_root
-    ):
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST, "invalid_job_config", f"unknown {field_name}: {safe_pid}"
-        )
-    return os.path.relpath(prov_path, exp_root)
-
-
-def _resolve_worker_profile_provider_files(
-    providers_dir: Path, exp_root: Path, raw: Any
-) -> dict[str, str]:
-    """`worker_profile_provider_ids` 입력을 검증해 `{profile_id: 상대경로}`로 바꾼다."""
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST,
-            "invalid_job_config",
-            "worker_profile_provider_ids must be an object",
-        )
-    # 빈 값은 키 검증 전에 제거한다(삭제된 프로필 정리 허용).
-    active = {
-        key: value
-        for key, value in raw.items()
-        if not (value is None or (isinstance(value, str) and not value.strip()))
-    }
-    if len(active) > 32:
-        raise UiJobApiError(
-            HTTPStatus.BAD_REQUEST,
-            "invalid_job_config",
-            "worker_profile_provider_ids must contain at most 32 entries",
-        )
-    if not active:
-        return {}
-    try:
-        snapshot = worker_profiles.load_snapshot()
-    except (OSError, ValueError) as exc:
-        raise UiJobApiError(
-            HTTPStatus.UNPROCESSABLE_ENTITY,
-            "invalid_worker_profiles",
-            "Worker profile configuration could not be loaded.",
-        ) from exc
-    known = snapshot.profiles
-    out: dict[str, str] = {}
-    for pid, raw_prov_id in active.items():
-        shown = sanitize_output_text(str(pid)[:64])
-        # `group:<id>` routes every selected leaf of a task-nature group (leaf keys win).
-        group_id = (
-            pid.removeprefix(worker_profiles.GROUP_PROVIDER_PREFIX)
-            if isinstance(pid, str) and pid.startswith(worker_profiles.GROUP_PROVIDER_PREFIX)
-            else None
-        )
-        if group_id is not None:
-            if group_id not in snapshot.groups:
-                raise UiJobApiError(
-                    HTTPStatus.BAD_REQUEST,
-                    "invalid_job_config",
-                    f"unknown worker group in worker_profile_provider_ids: {shown}",
-                )
-        elif not (
-            isinstance(pid, str)
-            and WORKER_PROFILE_ID_RE.fullmatch(pid)
-            and pid != REVIEW_PROFILE_ID
-            and pid in known
-        ):
-            raise UiJobApiError(
-                HTTPStatus.BAD_REQUEST,
-                "invalid_job_config",
-                f"invalid worker profile id in worker_profile_provider_ids: {shown}",
-            )
-        relpath = _resolve_ui_provider_relpath(
-            providers_dir, exp_root, raw_prov_id, f"worker_profile_provider_ids[{pid}]"
-        )
-        if relpath is not None:
-            out[pid] = relpath
-    return dict(sorted(out.items()))
-
-
-def delete_provider(providers_dir: Path, provider_id: str) -> None:
-    safe_id = _validate_id(provider_id, _ID_RE, "provider_id")
-    root = providers_dir.resolve()
-    target = root / f"{safe_id}.json"
-    if target.is_symlink():
-        raise UiJobApiError(HTTPStatus.FORBIDDEN, "unsafe_path", "symlink target is not allowed")
-    if not target.is_file() or target.parent.resolve() != root:
-        raise UiJobApiError(HTTPStatus.NOT_FOUND, "provider_not_found", "provider not found")
-    target.unlink()
 
 
 def public_job_summary(
@@ -1978,25 +1440,14 @@ def _save_job_locked(
         doc["llm_admission"] = stored["llm_admission"]
 
     content = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(exp_root))
-    tmp_path = Path(tmp_name)
+    stage = staged_json(target, content)
     try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(content)
-            stream.flush()
-        cfg = load_experiment(tmp_path)
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, target)
+        with stage as tmp_path:
+            cfg = load_experiment(tmp_path)
     except (ConfigError, OSError, ValueError) as exc:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
         raise UiJobApiError(
             HTTPStatus.BAD_REQUEST, "invalid_job_config", sanitize_output_text(str(exc))
         ) from exc
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
     guards = _edit_guards(doc, exp_root, providers_dir, provider_catalog_ids(providers_dir))
     summary = public_job_summary(safe_id, cfg, providers_dir=providers_dir, edit_guards=guards)
     summary["revision"] = _job_revision(content)
@@ -2142,416 +1593,6 @@ def _merge_worker_scope(
     for key in keys:
         if payload[key] is not None or create_only:
             doc[key] = payload[key]
-
-
-class _StartStore:
-    """Durable SQLite store for idempotent UI starts, run ownership, and start audits."""
-
-    def __init__(self, db_path: Path) -> None:
-        self.path = db_path.resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self._initialize()
-
-    @contextmanager
-    def _connect(self, *, write: bool = False):
-        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        try:
-            if write:
-                conn.execute("BEGIN IMMEDIATE")
-            yield conn
-            if write and conn.in_transaction:
-                conn.execute("COMMIT")
-        except BaseException:
-            if write and conn.in_transaction:
-                with suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-            raise
-        finally:
-            conn.close()
-
-    def _initialize(self) -> None:
-        with self._lock:
-            if not self.path.exists():
-                self.path.touch(mode=0o600, exist_ok=True)
-            with self._connect(write=True) as conn:
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS start_requests (
-                        owner TEXT NOT NULL,
-                        start_request_id TEXT NOT NULL,
-                        job_id TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        run_id TEXT,
-                        reason_code TEXT,
-                        public_objective TEXT NOT NULL DEFAULT '',
-                        created_at TEXT NOT NULL,
-                        PRIMARY KEY (owner, start_request_id)
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS run_owners (
-                        run_id TEXT PRIMARY KEY,
-                        owner TEXT NOT NULL,
-                        job_id TEXT NOT NULL,
-                        start_request_id TEXT NOT NULL,
-                        run_dir TEXT NOT NULL,
-                        public_objective TEXT NOT NULL DEFAULT '',
-                        created_at TEXT NOT NULL
-                    )
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS start_audit (
-                        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                        ts TEXT NOT NULL,
-                        owner TEXT NOT NULL,
-                        job_id TEXT NOT NULL,
-                        start_request_id TEXT NOT NULL,
-                        outcome TEXT NOT NULL,
-                        run_id TEXT,
-                        reason_code TEXT
-                    )
-                    """
-                )
-                for table in ("start_requests", "run_owners"):
-                    cols = {
-                        row["name"]
-                        for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
-                    }
-                    if "public_objective" not in cols:
-                        conn.execute(
-                            f"ALTER TABLE {table} "
-                            "ADD COLUMN public_objective TEXT NOT NULL DEFAULT ''"
-                        )
-                cols = {row["name"] for row in conn.execute("PRAGMA table_info(start_requests)")}
-                for name, declaration in (
-                    ("attachment_fingerprint", f"TEXT NOT NULL DEFAULT '{NO_ATTACHMENTS}'"),
-                    ("attachment_run_id", "TEXT"),
-                    ("attachment_nonce", "TEXT"),
-                    ("attachment_cleanup", "TEXT"),
-                ):
-                    if name not in cols:
-                        conn.execute(f"ALTER TABLE start_requests ADD COLUMN {name} {declaration}")
-            with suppress(OSError):
-                os.chmod(self.path, 0o600)
-
-    def reserve_start(
-        self,
-        owner: str,
-        start_request_id: str,
-        job_id: str,
-        run_id: str,
-        attachments: Attachments | None = None,
-    ) -> tuple[str, dict[str, Any]]:
-        """Atomically reserve `(owner, start_request_id)` as `pending` before side effects."""
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            row = conn.execute(
-                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
-                (owner, start_request_id),
-            ).fetchone()
-            if row is not None:
-                return "existing", dict(row)
-            nonce = os.urandom(16).hex() if attachments is not None else None
-            fingerprint = attachments.fingerprint(nonce) if nonce is not None else NO_ATTACHMENTS
-            conn.execute(
-                """
-                INSERT INTO start_requests(
-                    owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at,
-                    attachment_fingerprint, attachment_run_id, attachment_nonce
-                ) VALUES (?, ?, ?, 'pending', ?, NULL, '', ?, ?, ?, ?)
-                """,
-                (
-                    owner, start_request_id, job_id, run_id, now,
-                    fingerprint, run_id if nonce is not None else None, nonce,
-                ),
-            )
-            created = conn.execute(
-                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
-                (owner, start_request_id),
-            ).fetchone()
-            return "reserved", dict(created)
-
-    def mark_started(
-        self,
-        owner: str,
-        start_request_id: str,
-        job_id: str,
-        run_id: str,
-        run_dir: Path,
-        public_objective: str,
-        *,
-        reconciled: bool = False,
-    ) -> None:
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            cur = conn.execute(
-                """
-                UPDATE start_requests
-                   SET status='started', run_id=?, reason_code=NULL, public_objective=?
-                 WHERE owner=? AND start_request_id=? AND status='pending' AND run_id=?
-                """,
-                (run_id, public_objective, owner, start_request_id, run_id),
-            )
-            if cur.rowcount != 1:
-                raise UiJobApiError(
-                    HTTPStatus.CONFLICT,
-                    "start_state_changed",
-                    "start reservation state changed",
-                )
-            conn.execute(
-                """
-                INSERT INTO run_owners(
-                    run_id, owner, job_id, start_request_id, run_dir,
-                    public_objective, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (run_id, owner, job_id, start_request_id, str(run_dir), public_objective, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO start_audit(
-                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (
-                    now, owner, job_id, start_request_id,
-                    "reconciled_started" if reconciled else "started", run_id,
-                ),
-            )
-
-    def mark_denied(self, owner: str, start_request_id: str, job_id: str, reason_code: str) -> None:
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO start_requests(
-                    owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at
-                ) VALUES (?, ?, ?, 'denied', NULL, ?, '', ?)
-                ON CONFLICT(owner, start_request_id) DO UPDATE
-                    SET status='denied', run_id=NULL, reason_code=excluded.reason_code
-                """,
-                (owner, start_request_id, job_id, reason_code, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO start_audit(
-                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, ?, ?, 'denied', NULL, ?)
-                """,
-                (now, owner, job_id, start_request_id, reason_code),
-            )
-
-    def mark_failed_before_start(
-        self,
-        owner: str,
-        start_request_id: str,
-        job_id: str,
-        reason_code: str,
-        *,
-        cleanup: bool = False,
-        reconciled: bool = False,
-    ) -> None:
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO start_requests(
-                    owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at, attachment_cleanup
-                ) VALUES (?, ?, ?, 'failed_before_start', NULL, ?, '', ?, ?)
-                ON CONFLICT(owner, start_request_id) DO UPDATE
-                    SET status='failed_before_start', run_id=NULL, reason_code=excluded.reason_code,
-                        attachment_cleanup=excluded.attachment_cleanup
-                """,
-                (owner, start_request_id, job_id, reason_code, now, "pending" if cleanup else None),
-            )
-            conn.execute(
-                """
-                INSERT INTO start_audit(
-                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, ?, ?, ?, NULL, ?)
-                """,
-                (
-                    now, owner, job_id, start_request_id,
-                    "reconciled_failed" if reconciled else "failed", reason_code,
-                ),
-            )
-
-    def set_pending_objective(self, row: dict[str, Any], objective: str) -> None:
-        with self._lock, self._connect(write=True) as conn:
-            conn.execute(
-                "UPDATE start_requests SET public_objective=? "
-                "WHERE owner=? AND start_request_id=? AND status='pending'",
-                (objective, row["owner"], row["start_request_id"]),
-            )
-
-    def clear_attachment_cleanup(self, row: dict[str, Any]) -> None:
-        with self._lock, self._connect(write=True) as conn:
-            conn.execute(
-                "UPDATE start_requests SET attachment_cleanup=NULL "
-                "WHERE owner=? AND start_request_id=? AND attachment_nonce=?",
-                (row["owner"], row["start_request_id"], row["attachment_nonce"]),
-            )
-
-    def get_start(self, owner: str, start_request_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
-                (owner, start_request_id),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-    def interrupted_attachments(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            return [
-                dict(row)
-                for row in conn.execute(
-                    "SELECT * FROM start_requests WHERE attachment_cleanup='pending' "
-                    "OR (status='pending' AND attachment_fingerprint<>?)",
-                    (NO_ATTACHMENTS,),
-                )
-            ]
-
-    def lookup_or_fence_absent(self, owner: str, start_request_id: str) -> dict[str, Any] | None:
-        """Return existing start row, or insert an `abandoned` tombstone before returning None."""
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            row = conn.execute(
-                "SELECT * FROM start_requests WHERE owner=? AND start_request_id=?",
-                (owner, start_request_id),
-            ).fetchone()
-            if row is not None:
-                return dict(row)
-            conn.execute(
-                """
-                INSERT INTO start_requests(
-                    owner, start_request_id, job_id, status, run_id,
-                    reason_code, public_objective, created_at
-                ) VALUES (?, ?, '', 'abandoned', NULL, 'lookup_confirmed_absent', '', ?)
-                """,
-                (owner, start_request_id, now),
-            )
-            conn.execute(
-                """
-                INSERT INTO start_audit(
-                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, '', ?, 'abandoned', NULL, 'lookup_confirmed_absent')
-                """,
-                (now, owner, start_request_id),
-            )
-            return None
-
-    def reconcile_pending(self, out_dir: Path) -> None:
-        """Promote or fail any `pending` rows left by an interrupted process."""
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            pending_rows = conn.execute(
-                "SELECT * FROM start_requests WHERE status='pending' AND attachment_fingerprint=?",
-                (NO_ATTACHMENTS,),
-            ).fetchall()
-            for row in pending_rows:
-                run_id = row["run_id"]
-                run_dir = (out_dir / run_id) if run_id else None
-                if run_id and run_dir is not None and (run_dir / RUN_DB_NAME).is_file():
-                    conn.execute(
-                        "UPDATE start_requests SET status='started' "
-                        "WHERE owner=? AND start_request_id=?",
-                        (row["owner"], row["start_request_id"]),
-                    )
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO run_owners(
-                            run_id, owner, job_id, start_request_id, run_dir,
-                            public_objective, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            run_id,
-                            row["owner"],
-                            row["job_id"],
-                            row["start_request_id"],
-                            str(run_dir),
-                            row["public_objective"],
-                            now,
-                        ),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO start_audit(
-                            ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                        ) VALUES (?, ?, ?, ?, 'reconciled_started', ?, NULL)
-                        """,
-                        (now, row["owner"], row["job_id"], row["start_request_id"], run_id),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE start_requests
-                           SET status='failed_before_start', run_id=NULL,
-                               reason_code='interrupted_before_start'
-                         WHERE owner=? AND start_request_id=?
-                        """,
-                        (row["owner"], row["start_request_id"]),
-                    )
-                    conn.execute(
-                        """
-                        INSERT INTO start_audit(
-                            ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                        ) VALUES (?, ?, ?, ?, 'reconciled_failed', NULL, 'interrupted_before_start')
-                        """,
-                        (now, row["owner"], row["job_id"], row["start_request_id"]),
-                    )
-
-    def record_audit(
-        self,
-        owner: str,
-        job_id: str,
-        start_request_id: str,
-        outcome: str,
-        run_id: str | None = None,
-        reason_code: str | None = None,
-    ) -> None:
-        now = _now_iso()
-        with self._lock, self._connect(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO start_audit(
-                    ts, owner, job_id, start_request_id, outcome, run_id, reason_code
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (now, owner, job_id, start_request_id, outcome, run_id, reason_code),
-            )
-
-    def list_runs_for_owner(self, owner: str) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM run_owners WHERE owner=? ORDER BY created_at DESC, rowid DESC",
-                (owner,),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
-    def get_run_owner(self, run_id: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM run_owners WHERE run_id=?", (run_id,)).fetchone()
-            return dict(row) if row else None
-
-    def registered_run_ids(self) -> frozenset[str]:
-        """Every run id any owner registered; such ids are never shadowed by CLI discovery."""
-        with self._lock, self._connect() as conn:
-            return frozenset(row[0] for row in conn.execute("SELECT run_id FROM run_owners"))
-
-    def audit_rows(self) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM start_audit ORDER BY seq ASC").fetchall()
-            return [dict(r) for r in rows]
 
 
 def _resolve_runtime_objective(cfg: ExperimentConfig) -> str:
@@ -3287,17 +2328,9 @@ class UiJobService:
                 except (OSError, ValueError) as exc:
                     raise UiJobApiError(400, "invalid_profile", "Profile violates the capability contract.") from exc
             root.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(prefix=".profile-", suffix=".tmp", dir=root)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                    json.dump(document, stream, ensure_ascii=False, indent=2)
-                    stream.write("\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, target)
-            finally:
-                with suppress(OSError):
-                    os.unlink(temporary)
+            content = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            with staged_json(target, content, fsync=True, prefix=".profile-", suffix=".tmp"):
+                pass
         return {"id": profile_id}
 
     def delete_worker_profile(self, profile_id: str) -> dict[str, str]:
