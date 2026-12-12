@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from base_harness.types import EvidenceRef, Finding, Verdict
 
 from .case import decoded_input, url_key
+from .signatures import signature_for
 from .surface import MutationPoint, inspect_download_url
 from .verifier import CHECK, REMEDIATION
 
@@ -334,6 +335,45 @@ class ObservedDownloadCase:
         return tuple(dict.fromkeys(item["url"] for item in self.plan()))
 
 
+def _content_observed(
+    case: ObservedDownloadCase,
+    refs: list[EvidenceRef],
+    record: dict,
+    quotes: tuple[str, ...],
+    tested: str,
+    selector_limit: str,
+    reason: str,
+    note: str,
+    extra_limitations: tuple[str, ...],
+) -> Finding:
+    """FAIL for target-file content seen in one probe response only. `quotes` are operator
+    markers or a signature's fixed anchors, never text copied out of the response."""
+    return Finding(
+        check=CHECK,
+        verdict=Verdict.FAIL,
+        title="요청한 파일 내용 노출 확인",
+        target=case.baseline_url,
+        rationale=f"시험한 입력: {tested}. {reason}",
+        evidence=tuple(refs)
+        + tuple(
+            EvidenceRef(
+                call_id=record["transaction_id"],
+                note=note,
+                field="/response/body/text",
+                quote=quote,
+            )
+            for quote in quotes
+        ),
+        remediation=REMEDIATION,
+        reason_code="TRAVERSAL_TARGET_CONTENT_OBSERVED",
+        limitations=(
+            "설정한 대상 파일 및 관측한 다운로드 입력에 한정한다.",
+            selector_limit,
+            *extra_limitations,
+        ),
+    )
+
+
 def evaluate_observed(
     case: ObservedDownloadCase, records: list[dict], failed_attempts: int
 ) -> Finding:
@@ -383,7 +423,7 @@ def evaluate_observed(
     expected_urls = [case.baseline_url, *(item["url"] for item in case.plan())]
     actual_urls = [record["request"]["url"] for record in records]
     missing = [
-        "설정한 대상 파일의 내용 마커가 변형 응답에만 나타난 자료"
+        "설정한 대상 파일의 내용 마커나 내장 형식 서명이 변형 응답에만 나타난 자료"
         if case.profile else "허용 범위 밖 제어 파일 및 해당 파일 내용의 신뢰 가능한 확인 자료"
     ]
     if actual_urls != expected_urls or failed_attempts:
@@ -398,9 +438,15 @@ def evaluate_observed(
         url_key(url) not in {url_key(item) for item in case.allowed_urls} for url in actual_urls
     ):
         missing.append("계획한 다운로드 URL에 해당하는 증거")
+    markers = case.profile.expected_markers if case.profile is not None else ()
+    file_signature = signature_for(case.profile.target_path) if case.profile is not None else None
+    if case.profile is not None and file_signature is None and len(markers) < 2:
+        missing.append(
+            "내장 형식 서명이 없는 대상 파일은 서로 다른 내용 마커 2개 이상 설정 필요"
+        )
     if (
         case.profile is not None
-        and len(case.profile.expected_markers) >= 2
+        and (len(markers) >= 2 or file_signature is not None)
         and actual_urls == expected_urls
         and not failed_attempts
         and signatures[1] == signatures[-1]
@@ -411,48 +457,47 @@ def evaluate_observed(
             record["request"].get("auth_context_id") == case.auth_context_id for record in records
         )
     ):
-        normal = "".join(
-            record["response"]["body"].get("text") or ""
-            for record in (records[0], records[1], records[-1])
+        normals = (records[0], records[1], records[-1])
+        normal = "".join(record["response"]["body"].get("text") or "" for record in normals)
+        # Operator markers are substrings: the whole set must appear in a probe only, and never
+        # in a normal response or the probe URL (a reflection).
+        markers_usable = len(markers) >= 2 and not any(marker in normal for marker in markers)
+        # A built-in signature recognises the whole body by the target file's grammar, so no
+        # normal response may already be such a file (BUG-11).
+        signature_usable = file_signature is not None and all(
+            file_signature.match(record["response"]["body"].get("text")) is None
+            for record in normals
         )
-        markers = case.profile.expected_markers
-        if not any(marker in normal for marker in markers):
-            for record in records[2:-1]:
-                body = record["response"]["body"]
-                text = body.get("text") or ""
-                if (
-                    record["response"]["status"] == 200
-                    and body.get("state") == "captured"
-                    and all(marker in text for marker in markers)
-                    and not any(marker in record["request"]["url"] for marker in markers)
-                ):
-                    return Finding(
-                        check=CHECK,
-                        verdict=Verdict.FAIL,
-                        title="요청한 파일 내용 노출 확인",
-                        target=case.baseline_url,
-                        rationale=(
-                            f"시험한 입력: {tested}. "
-                            "변형 요청 응답에 설정된 내용 마커가 함께 있으며 "
-                            "정상 요청과 복원 요청에는 없다."
-                        ),
-                        evidence=tuple(refs)
-                        + tuple(
-                            EvidenceRef(
-                                call_id=record["transaction_id"],
-                                note="설정된 파일 내용 마커",
-                                field="/response/body/text",
-                                quote=marker,
-                            )
-                            for marker in markers
-                        ),
-                        remediation=REMEDIATION,
-                        reason_code="TRAVERSAL_TARGET_CONTENT_OBSERVED",
-                        limitations=(
-                            "설정한 대상 파일 및 관측한 다운로드 입력에 한정한다.",
-                            selector_limit,
-                        ),
-                    )
+        baseline_text = records[1]["response"]["body"].get("text")
+        for record in records[2:-1]:
+            body = record["response"]["body"]
+            text = body.get("text") or ""
+            if record["response"]["status"] != 200 or body.get("state") != "captured":
+                continue
+            if (
+                markers_usable
+                and all(marker in text for marker in markers)
+                and not any(marker in record["request"]["url"] for marker in markers)
+            ):
+                return _content_observed(
+                    case, refs, record, markers, tested, selector_limit,
+                    "변형 요청 응답에 설정된 내용 마커가 함께 있으며 "
+                    "정상 요청과 복원 요청에는 없다.",
+                    "설정된 파일 내용 마커",
+                    (),
+                )
+            anchors = file_signature.match(text) if signature_usable else None
+            if anchors is not None and text != baseline_text:
+                return _content_observed(
+                    case, refs, record, anchors, tested, selector_limit,
+                    f"변형 요청 응답 본문 전체가 설정한 대상 파일의 내장 형식 서명"
+                    f"({file_signature.label})과 일치하며 정상 요청과 복원 요청은 일치하지 않는다.",
+                    "내장 형식 서명의 고정 기준 문자열",
+                    (
+                        "내장 서명은 본문의 모든 줄이 대상 파일 형식인지 검사한다. "
+                        "증거 인용은 고정 기준 문자열만 쓰고 파일 내용은 옮기지 않는다.",
+                    ),
+                )
     return Finding(
         check=CHECK,
         verdict=Verdict.REVIEW,
@@ -461,7 +506,7 @@ def evaluate_observed(
         rationale=(
             f"시험한 입력: {tested}. "
             "수집 순서별 응답 메타데이터: " + "; ".join(summaries) + ". "
-            "설정한 내용 마커와 안정적인 정상 응답이 확인되지 않아 "
+            "설정한 내용 마커나 대상 파일 내장 형식 서명과 안정적인 정상 응답이 확인되지 않아 "
             "파일 노출이나 경로 차단을 확정할 수 없다."
         ),
         evidence=tuple(refs),
