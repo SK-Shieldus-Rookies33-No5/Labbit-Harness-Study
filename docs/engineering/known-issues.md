@@ -20,6 +20,7 @@
 | **ENH-08** | 커버리지·쓰기 / **High (Coverage Unlock)** | `73611f85` 전체 2,199건 트래픽 중 `GET: 2,198`, `OPTIONS: 1`, **`POST/PUT/PATCH/DELETE: 0건`** — 저장형 XSS·CSRF·업로드·비즈니스 로직·POST SQLi/BOLA 미도달 | `experiments/*.json` · `policy` · `permission` | Open (Coverage Unlock) — 테스트 계정·비파괴 엔드포인트 범위 `POST/PUT/PATCH/DELETE` 안전 허용 정책 |
 | **ENH-09** | 커버리지·인증변조 / **High (Coverage Unlock)** | `http.py`의 `Set-Cookie`/`Authorization` 마스킹 및 `session_id`+`Cookie` 동시 금지로 JWT/쿠키/세션/권한상승 테스트 불가 | `src/base_harness/tools/builtin/common/http.py` · 신규 인증 변조 검증기 | Open (Coverage Unlock) — 운영자 실비밀 보호 하에 테스트 계정 JWT·쿠키·클레임 변조 전용 검증 도구 |
 | **ENH-10** | 커버리지·패시브검증 / **High (Coverage Unlock)** | 결정적 검증기가 SQLi·BOLA·XSS·Download 4종뿐이라 보안 헤더·CORS·PII 노출·오픈 리다이렉트·에러 노출이 `REVIEW` 강등 및 Judge 보류로 손실 | `verdict_tiers.py` · 신규 패시브 결정적 검증기 | Open (Coverage Unlock) — 기록된 트랜잭션 기반 패시브/단일요청 결정적 검증기 확장 |
+| **ENH-11** | 복원력·모델 / **High (Resilience)** | 단일 프로바이더 타임아웃(`ab8c323f` R9 Spark 600s 타임아웃 종료)·429·5xx·연결 오류 시 런 전체가 중단됨 — 역할별(Planner/Worker/Judge) 페일오버 체인 부재 | `src/base_harness/model/` · `config.py` · `experiments/*.json` | Open (Resilience) — 역할별 `fallback_providers` 체인(타임아웃·429·5xx·연결오류 시 자동 전환 + 쿨다운 + `model_failover` 이벤트·세션 리셋) |
 
 ---
 
