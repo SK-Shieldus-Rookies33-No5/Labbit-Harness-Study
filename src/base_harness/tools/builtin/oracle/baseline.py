@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -337,13 +336,71 @@ def _joined_field_value(value: str) -> bool:
     return quoted
 
 
-_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
-# RFC 9110 5.6.4: qdtext and quoted-pair, obs-text included.
-_QUOTED_STRING = r'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
-_MEDIA_PARAMETER = re.compile(
-    rf"[ \t]*;[ \t]*(?:(?P<name>{_TOKEN})=(?P<value>{_TOKEN}|{_QUOTED_STRING}))?[ \t]*"
+# RFC 9110 5.6.2 tchar.
+_TCHARS = frozenset(
+    "!#$%&'*+.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-"
 )
-_QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _is_qdtext(ch: str) -> bool:
+    """RFC 9110 5.6.4 qdtext, obs-text included: HTAB, SP, ! and %x23-5B, %x5D-7E, %x80-FF."""
+    return (
+        ch in "\t !" or "\x23" <= ch <= "\x5b" or "\x5d" <= ch <= "\x7e"
+        or "\x80" <= ch <= "\xff"
+    )
+
+
+def _is_quotable(ch: str) -> bool:
+    """The character after a backslash in a quoted-pair: HTAB, SP, VCHAR, obs-text."""
+    return ch in "\t " or "\x21" <= ch <= "\x7e" or "\x80" <= ch <= "\xff"
+
+
+def _token_end(text: str, start: int) -> int:
+    end = start
+    while end < len(text) and text[end] in _TCHARS:
+        end += 1
+    return end
+
+
+def _quoted_string_end(text: str, start: int) -> int | None:
+    """The index after the quoted-string that opens at `start`, else None (none opens there,
+    or it is left open or holds a character a quoted-string cannot)."""
+    if start >= len(text) or text[start] != '"':
+        return None
+    position = start + 1
+    while position < len(text):
+        ch = text[position]
+        if ch == '"':
+            return position + 1
+        if ch == "\\":
+            if position + 1 < len(text) and _is_quotable(text[position + 1]):
+                position += 2
+                continue
+            return None
+        if not _is_qdtext(ch):
+            return None
+        position += 1
+    return None
+
+
+def _unquoted(inner: str) -> str:
+    """The text of a quoted-string's inside with each quoted-pair replaced by its character."""
+    out: list[str] = []
+    position = 0
+    while position < len(inner):
+        if inner[position] == "\\" and position + 1 < len(inner):
+            out.append(inner[position + 1])
+            position += 2
+        else:
+            out.append(inner[position])
+            position += 1
+    return "".join(out)
+
+
+def _blank_end(text: str, start: int) -> int:
+    while start < len(text) and text[start] in " \t":
+        start += 1
+    return start
 
 
 def _media_type_parameters(text: str) -> list[tuple[str, str]] | None:
@@ -353,19 +410,29 @@ def _media_type_parameters(text: str) -> list[tuple[str, str]] | None:
     so a ";" or "," inside quotes is part of a value, never a delimiter. A quote inside a
     token, text after a closing quote, an open quoted-string or a name with no value reads
     as None: where a value ends has no single reading there, so a charset could hide.
+    Plain Python, not `re`: this module's import allowlist (tests/test_oracle_catalog.py).
     """
     parameters: list[tuple[str, str]] = []
     position = 0
     while position < len(text):
-        match = _MEDIA_PARAMETER.match(text, position)
-        if match is None or match.end() == position:
+        # Each step reads [ \t]* ";" [ \t]* (name "=" value)? [ \t]*.
+        position = _blank_end(text, position)
+        if position >= len(text) or text[position] != ";":
             return None
-        position = match.end()
-        name, value = match.group("name"), match.group("value")
-        if name is not None:
-            if value.startswith('"'):
-                value = _QUOTED_PAIR.sub(r"\1", value[1:-1])
-            parameters.append((name, value))
+        position = _blank_end(text, position + 1)
+        name_end = _token_end(text, position)
+        if name_end > position and name_end < len(text) and text[name_end] == "=":
+            value_start = name_end + 1
+            value_end: int | None = _token_end(text, value_start)
+            if value_end == value_start:
+                value_end = _quoted_string_end(text, value_start)
+            if value_end is not None:
+                value = text[value_start:value_end]
+                if value.startswith('"'):
+                    value = _unquoted(value[1:-1])
+                parameters.append((text[position:name_end], value))
+                position = value_end
+        position = _blank_end(text, position)
     return parameters
 
 
