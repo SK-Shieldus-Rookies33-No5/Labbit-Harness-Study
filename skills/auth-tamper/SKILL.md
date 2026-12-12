@@ -14,7 +14,7 @@ description: Check whether the server rejects a tampered credential of one decla
 
 ## 거부와 REVIEW
 
-- 거부(`refused`, 전송 0건): `BASELINE_NOT_ELIGIBLE`은 기준을 이 워커에서 다시 기록하라는 뜻이고, `CONTEXT_NOT_ELIGIBLE`·`PEER_NOT_ELIGIBLE`은 선언된 계정의 문맥이 아니라는 뜻이다. `TAMPER_BUDGET_EXHAUSTED`·`ACCOUNT_CLOSED`면 그 계정의 변조 호출을 멈춘다.
+- 거부(`refused`, 변조 요청 전송 0건): `BASELINE_NOT_ELIGIBLE`은 기준을 이 워커에서 다시 기록하라는 뜻이고, `CONTEXT_NOT_ELIGIBLE`·`PEER_NOT_ELIGIBLE`은 선언된 계정의 문맥이 아니라는 뜻이다. `TAMPER_BUDGET_EXHAUSTED`·`ACCOUNT_CLOSED`면 그 계정의 변조 호출을 멈춘다. 예산은 대조 조회 전과 변조 요청 직전에 확인하므로, 같은 계정의 호출이 겹치면 대조 조회를 마친 뒤에도 `TAMPER_BUDGET_EXHAUSTED`가 나올 수 있다.
 - `TOKEN_NOT_JWT`, `CLAIM_NOT_PRESENT`, `MUTATION_NOT_EFFECTIVE`: 그 변조가 이 자격 증명에 맞지 않는다. 다른 종류를 한 번만 고른다.
 - `NOT_AUTH_GATED`, `OWNER_CONTROL_FAILED`, `CONTROLS_NOT_DISCRIMINATING`: 기준 경로가 인증 여부를 구별하지 않는다. 신원 확인 경로로 기준을 다시 잡는다.
 - `SESSION_DISTURBED`: 그 계정의 세션이 흔들렸다. 같은 계정으로 더 호출하지 않는다.

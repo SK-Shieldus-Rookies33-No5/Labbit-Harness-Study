@@ -42,6 +42,7 @@ from base_harness.contracts import ContractRule, ContractSample, _passive_grade
 from base_harness.engine.run_state import _RunAccumulator
 from base_harness.loop import AgentLoop
 from base_harness.model import ScriptedClient
+from base_harness.supersession import links_for_records
 from base_harness.tools.builtin import default_tools
 from base_harness.tools.builtin.common.auth_handoff import XSS_GET_SCOPE_BLOCK
 from base_harness.tools.builtin.passive import PassiveReason
@@ -57,6 +58,7 @@ from base_harness.tools.builtin.passive.verify import (
 )
 from base_harness.traffic.store import TrafficStore
 from base_harness.types import (
+    FindingAssessment,
     FinishReason,
     IntentExecutionSummary,
     IntentTask,
@@ -69,6 +71,8 @@ from base_harness.types import (
     ToolContext,
     ToolStatus,
     Verdict,
+    VulnerabilityRecord,
+    VulnerabilityStatus,
     WorkerExecutionArtifact,
 )
 from base_harness.verdict_tiers import (
@@ -783,6 +787,43 @@ def test_stack_trace_and_cookie_rows_through_the_tool(make_kit):
         result = _verify(kit, f"pv-{index}", check=check, url=ORIGIN + path)
         assert [(f.verdict, f.reason_code) for f in result.findings] == [expected], check
     assert "abc123" not in json.dumps([_artifacts(kit, f"pv-{i}") for i in (2, 3)], default=str)
+
+
+@pytest.mark.parametrize(("review_query", "other_query"), [
+    ("?detail=1", "?summary=1"),
+    ("?id=1", "?id=2"),
+    ("", "?summary=1"),
+    ("?view=private-detail", "?view=private-summary"),
+])
+def test_passive_review_settles_only_after_a_clean_read_of_the_same_url(
+    make_kit, review_query, other_query,
+):
+    kit = make_kit()
+    rows = []
+    subjects = {}
+    for call_id, query, body, verdict in (
+        ("review", review_query, PY_TRACE, Verdict.REVIEW),
+        ("other", other_query, "Summary", Verdict.PASS),
+        ("reread", review_query, "Clean", Verdict.PASS),
+    ):
+        _respond(kit, "/page", headers=HTML, text=f"<pre>{body}</pre>")
+        result = _verify(kit, call_id, check="debug_stack_trace_disclosure", url=PAGE + query)
+        (finding,) = result.findings
+        assert finding.verdict is verdict
+        reviewing = verdict is Verdict.REVIEW
+        rows.append(VulnerabilityRecord(
+            call_id, RUN, call_id, WORKER, finding,
+            VulnerabilityStatus.REVIEW if reviewing else VulnerabilityStatus.OPEN,
+            assessment=FindingAssessment(
+                "unassessed" if reviewing else "specialist_verifier", finding.reason_code,
+                "verifier", TOOL, call_id, WORKER, 0, "",
+            ),
+        ))
+        subjects[call_id] = result.verifier_subject
+        assert "private-" not in json.dumps(result.verifier_subject["parameters"])
+    assert links_for_records(rows[:2], {}, subjects) == ()
+    (link,) = links_for_records(rows, {}, subjects)
+    assert (link.superseded_id, link.by_id, link.relation) == ("review", "reread", "settled")
 
 
 def test_source_call_id_replays_the_recorded_read_with_its_context(make_kit):
