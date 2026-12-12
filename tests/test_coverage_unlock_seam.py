@@ -663,6 +663,33 @@ def test_decide_builds_its_guard_with_the_given_ledger_or_none(monkeypatch):
     assert seen[0] is None and seen[1] is ledger and seen[1].closed
 
 
+def test_decide_rejects_another_runs_ledger_before_building_a_guard(tmp_path, monkeypatch):
+    harness = _harness()
+    run_a, run_b = tmp_path / "run-a", tmp_path / "run-b"
+    run_a.mkdir()
+    run_b.mkdir()
+    _engine(harness, run_a)
+    _engine(harness, run_b)
+    ledger_a = harness._run_write_ledger_for("run-a")
+    ledger_b = harness._run_write_ledger_for("run-b")
+    assert ledger_a is not None and ledger_b is not None
+
+    seen: list[WritePolicyLedger | None] = []
+
+    def spy(policy: PolicyConfig, *, write_ledger: WritePolicyLedger | None = None) -> Any:
+        seen.append(write_ledger)
+        raise _Stop
+
+    monkeypatch.setattr(app_module, "_build_guard", spy)
+    with pytest.raises(ValueError, match="another engine run"):
+        harness.decide("Check writes", run_dir=run_a, write_ledger=ledger_b)
+    assert seen == []
+
+    with pytest.raises(_Stop):
+        harness.decide("Check writes", run_dir=run_a, write_ledger=ledger_a)
+    assert len(seen) == 1 and seen[0] is ledger_a
+
+
 def test_every_write_policy_declaration_is_refused_until_write_policy_1_exists(tmp_path):
     raw = {"mode": "test_account", "lab_confirmed": True, "accounts": ["test1"],
            "allow": [{"path": "/api/inquiries/**", "methods": ["POST"]}]}

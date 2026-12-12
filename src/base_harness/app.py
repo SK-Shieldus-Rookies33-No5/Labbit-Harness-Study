@@ -2200,6 +2200,12 @@ class Harness:
 
         `write_ledger`: the engine run's own write-policy ledger when this round belongs to one
         (never a new one: a closed ledger stays closed). Standalone: None, no policy write."""
+        if (
+            run_dir is not None
+            and write_ledger is not None
+            and write_ledger.engine_run_id != Path(run_dir).name
+        ):
+            raise ValueError("write_ledger belongs to another engine run")
         objective_spec = ObjectiveSpec(spec) if isinstance(spec, str) else spec
         scoped_policy = _scoped_policy(self._config.policy, objective_spec.scope)
         scoped_executor = DefaultToolExecutor(
