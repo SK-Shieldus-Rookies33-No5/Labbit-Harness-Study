@@ -634,6 +634,21 @@ def test_unregistered_sink_would_persist_the_raw_pin(make_kit, tmp_path):
     assert _token(PIN).search(row)
 
 
+def test_registered_pin_is_masked_in_persisted_header_and_query_names(tmp_path):
+    sink = TrafficStore(tmp_path / "run.sqlite3")
+    sink.register_credentials(PIN)
+    names = {f"x-{PIN}": "one", f"x-{PIN}00": "two"}
+    capture = record(headers=names, request_headers=names)
+    capture["request"]["query"] = _headers(names)
+    sink.append(run_id=RUN, worker_run_id=WORKER, record=capture)
+
+    (row,) = _persisted_rows(sink, tmp_path / "separate")
+    assert not _token(PIN).search(row)
+    stored = json.loads(row)
+    for section, key in (("request", "headers"), ("response", "headers"), ("request", "query")):
+        assert [item["name"] for item in stored[section][key]] == ["x-[masked]", f"x-{PIN}00"]
+
+
 def test_declared_pin_is_registered_before_the_send_and_never_persisted(
     make_kit, monkeypatch, tmp_path,
 ):

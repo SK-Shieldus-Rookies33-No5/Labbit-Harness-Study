@@ -236,8 +236,8 @@ def _is_sqlite_busy(error: BaseException | None) -> bool:
 
 
 def _mask_credentials(record: dict[str, Any], pattern: re.Pattern[str]) -> None:
-    """Mask registered credentials in a projected record's URL, header and query values, body
-    text, transport error and redirects (in place, before the row is serialized)."""
+    """Mask registered credentials in URLs, header and query names and values, body text,
+    transport errors and redirects in place before serialization."""
 
     def sub(value: Any) -> Any:
         return pattern.sub(MASK, value) if isinstance(value, str) else value
@@ -252,8 +252,10 @@ def _mask_credentials(record: dict[str, Any], pattern: re.Pattern[str]) -> None:
             items = section.get(key)
             if isinstance(items, list):
                 for item in items:
-                    if isinstance(item, dict) and "value" in item:
-                        item["value"] = sub(item["value"])
+                    if isinstance(item, dict):
+                        for field in ("name", "value"):
+                            if field in item:
+                                item[field] = sub(item[field])
         body = section.get("body")
         if isinstance(body, dict) and isinstance(body.get("text"), str):
             text = sub(body["text"])
