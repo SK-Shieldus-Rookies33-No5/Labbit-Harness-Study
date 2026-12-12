@@ -139,7 +139,9 @@ def bola_case_tools(
             return ToolOutput(json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,))
         if args["operation"] == "read" and len(ids) not in {3, 4}:
             return ToolOutput(
-                "read verification requires 3 transactions, or 4 with a bystander control",
+                "read verification requires 3 transactions, or 4 with a bystander control "
+                f"[transaction_count]: {READ_CASE_SHAPE}"
+                + _capture_listing(store, context.run_id, ids, args, auth_store),
                 is_error=True,
             )
         if args["operation"] == "write" and len(ids) not in {4, 6}:
@@ -197,29 +199,46 @@ def bola_case_tools(
                     return ToolOutput(
                         json.dumps(asdict(finding), ensure_ascii=False), findings=(finding,)
                     )
-        if any(
-            item not in context.evidence_ids
-            or record is None
-            or record.get("run_id") != context.run_id
-            or record.get("transaction_id") != item
-            or REFERENCE_KEY in record
-            for item, record in zip(ids, records, strict=True)
-        ):
-            return ToolOutput("Use successful HTTP transactions from this run only", is_error=True)
-        order = store.ids(context.run_id)
-        start = order.index(ids[0])
-        if ids != order[start : start + len(ids)]:
+        unusable = _unusable_citations(ids, records, context)
+        if unusable:
             return ToolOutput(
-                "Transactions must be supplied in consecutive collection order", is_error=True
+                "Use successful HTTP transactions from this run only [unusable_transaction]: "
+                + " ".join(unusable)
+                + (f" {READ_CASE_SHAPE}" if args["operation"] == "read" else "")
+                + _capture_listing(store, context.run_id, ids, args, auth_store),
+                is_error=True,
+            )
+        order = store.ids(context.run_id)
+        if not _in_collection_order(
+            order, ids, store, auth_store, context.run_id,
+            tolerate_identity_checks=args["operation"] == "read",
+        ):
+            return ToolOutput(
+                "Transactions must be supplied in consecutive collection order "
+                "[not_consecutive]: "
+                + _order_diagnosis(order, ids, store, auth_store, context.run_id, args),
+                is_error=True,
             )
         try:
             relation = auth_store.credential_relation(
                 args["owner_context_id"], args["requester_context_id"]
             )
             if relation == "same":
-                return ToolOutput("owner and requester credentials must be distinct", is_error=True)
+                return ToolOutput(
+                    "owner and requester credentials must be distinct [same_credentials]: "
+                    "owner_context_id and requester_context_id resolve to one login "
+                    "credential. Use the auth_context_id values auth_context_handoff returned "
+                    "for two different accounts.",
+                    is_error=True,
+                )
         except AuthContextError:
-            return ToolOutput("Unknown authentication context", is_error=True)
+            return ToolOutput(
+                "Unknown authentication context [unknown_context]: "
+                + _unknown_contexts(args, auth_store)
+                + " must be an auth_context_id value that auth_context_handoff or "
+                "browser_login returned in this run, not an account label or login name.",
+                is_error=True,
+            )
         try:
             finding = evaluate_case(records, args, auth_store)
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
@@ -399,6 +418,208 @@ def bola_case_tools(
     )
     validator = Draft202012Validator(spec.parameters)
     return [spec]
+
+
+# --- Recovery text of the citation gates (BUG-22) -----------------------------------------
+# Live workers met the gates below without learning which ID broke them or what the case
+# shape is, and retried blindly until their approvals ran out. The texts name a stable code,
+# the failing position and the remedy. They never echo a model-supplied string: an ID is
+# shown only when this worker's transaction store holds it (a host-issued call ID), and a
+# URL only as the masked public copy of that capture. No gate below is weaker for it.
+READ_CASE_SHAPE = (
+    "A read case cites 3 transaction IDs in collection order: (1) owner_baseline, a GET of "
+    "the owner's object sent with owner_context_id; (2) requester_own_baseline, a GET of the "
+    "requester's own object on the same route sent with requester_context_id; (3) "
+    "cross_read, a GET of the owner_baseline URL sent with requester_context_id; optionally "
+    "(4) a bystander read sent with bystander_context_id. Send them back-to-back in that "
+    "order; only an auth_context_handoff identity check (GET /api/users/me) of a context "
+    "that no earlier cited request used may come between them. Do not cite identity, list, "
+    "anonymous or failed requests: the host finds the anonymous control (the same URL sent "
+    "without auth_context_id) among this worker's other captures."
+)
+_LISTED_CAPTURES = 12
+
+
+def _unusable_citations(
+    ids: list[str], records: list[dict | None], context: ToolContext,
+) -> list[str]:
+    """Why each cited position is not a successful direct HTTP capture of this worker."""
+    problems = []
+    for index, (item, record) in enumerate(zip(ids, records, strict=True)):
+        if record is None:
+            reason = (
+                "is no HTTP capture of this worker: a blocked or refused call, a non-HTTP "
+                "tool call (for example an auth_context_handoff that sent nothing), another "
+                "worker's ID or a changed ID"
+            )
+        elif (
+            REFERENCE_KEY in record
+            or record.get("run_id") != context.run_id
+            or record.get("transaction_id") != item
+        ):
+            reason = "is a reference copy of another worker's capture; cite captures you sent"
+        elif item not in context.evidence_ids:
+            reason = "did not finish as a successful tool call (the request failed); send it again"
+        else:
+            continue
+        problems.append(f"transaction_ids[{index}] {reason}.")
+    return problems
+
+
+def _pre_use_identity_check(
+    record: dict | None, used_contexts: set[str], auth_store: AuthContextStore, run_id: str,
+) -> bool:
+    """A direct identity GET of an auth context that no earlier cited request used.
+
+    `auth_context_handoff` action=ensure sends one when it revalidates an expired lease, and
+    stores it in the calling worker. It addresses no object and comes before every cited
+    request of its context, so it cannot change what a cited response shows; each cited
+    request still carries its own credential snapshot, which the attested read compares.
+    """
+    if not isinstance(record, dict) or REFERENCE_KEY in record or record.get("run_id") != run_id:
+        return False
+    request = record.get("request")
+    if not isinstance(request, dict) or request.get("method") != "GET":
+        return False
+    body = request.get("body")
+    context_id = request.get("auth_context_id")
+    url = request.get("url")
+    if (
+        (isinstance(body, dict) and body.get("text"))
+        or not isinstance(context_id, str) or not context_id
+        or context_id in used_contexts
+        or not isinstance(url, str)
+    ):
+        return False
+    try:
+        return auth_store.is_identity_url(context_id, url)
+    except (AuthContextError, ValueError):
+        return False
+
+
+def _in_collection_order(
+    order: list[str], ids: list[str], store: TransactionStore, auth_store: AuthContextStore,
+    run_id: str, *, tolerate_identity_checks: bool,
+) -> bool:
+    """The cited IDs in collection order with nothing between them, except, for a read
+    case, pre-use identity checks (`_pre_use_identity_check`)."""
+    if any(item not in order for item in ids):
+        return False
+    positions = [order.index(item) for item in ids]
+    if positions != sorted(positions):
+        return False
+    cited = set(ids)
+    used: set[str] = set()
+    for item in order[positions[0]: positions[-1] + 1]:
+        record = store.get(run_id, item)
+        if item in cited:
+            request = (record or {}).get("request") or {}
+            context_id = request.get("auth_context_id")
+            if isinstance(context_id, str):
+                used.add(context_id)
+            continue
+        if not tolerate_identity_checks or not _pre_use_identity_check(
+            record, used, auth_store, run_id
+        ):
+            return False
+    return True
+
+
+def _capture_line(
+    store: TransactionStore, run_id: str, item: str, args: dict[str, Any],
+    auth_store: AuthContextStore | None = None,
+) -> str:
+    """One stored capture as the worker can recognize it: masked route, status, role."""
+    raw = store.get(run_id, item) or {}
+    public = store.record(run_id, item) or {}
+    request = public.get("request") if isinstance(public.get("request"), dict) else {}
+    response = public.get("response") if isinstance(public.get("response"), dict) else {}
+    url = request.get("url") if isinstance(request.get("url"), str) else ""
+    parts = urlsplit(mask_url(url)) if url else None
+    route = (parts.path + ("?" + parts.query if parts.query else "")) if parts else "?"
+    if len(route) > 100:
+        route = route[:97] + "..."
+    status = response.get("status") if isinstance(response, dict) else None
+    context_id = ((raw.get("request") or {}) if isinstance(raw, dict) else {}).get(
+        "auth_context_id"
+    )
+    roles = {
+        args.get("owner_context_id"): "owner_context",
+        args.get("requester_context_id"): "requester_context",
+        args.get("bystander_context_id"): "bystander_context",
+    }
+    role = roles.get(context_id, "other context") if context_id else "no auth context"
+    if context_id and auth_store is not None and url:
+        try:
+            if auth_store.is_identity_url(context_id, url):
+                role += ", identity check"
+        except (AuthContextError, ValueError):
+            pass
+    shown = status if type(status) is int else "no response"
+    return f"{item}: {request.get('method', '?')} {route} -> {shown} ({role})"
+
+
+def _capture_listing(
+    store: TransactionStore, run_id: str, ids: list[str], args: dict[str, Any],
+    auth_store: AuthContextStore | None = None,
+) -> str:
+    """This worker's latest captures in collection order, cited ones marked by position."""
+    order = store.ids(run_id)
+    if not order:
+        return " This worker holds no HTTP capture yet."
+    position = {item: index for index, item in enumerate(ids)}
+    shown = order[-_LISTED_CAPTURES:]
+    lines = [
+        (f"[cited #{position[item]}] " if item in position else "")
+        + _capture_line(store, run_id, item, args, auth_store)
+        for item in shown
+    ]
+    skipped = len(order) - len(shown)
+    return (
+        " This worker's captures in collection order"
+        + (f" (latest {len(shown)} of {len(order)})" if skipped else "")
+        + ": " + "; ".join(lines) + "."
+    )
+
+
+def _order_diagnosis(
+    order: list[str], ids: list[str], store: TransactionStore, auth_store: AuthContextStore,
+    run_id: str, args: dict[str, Any],
+) -> str:
+    """What broke the collection-order gate and the one remedy that fits."""
+    in_order = sorted(ids, key=order.index)
+    between = [
+        item for item in order[order.index(in_order[0]): order.index(in_order[-1]) + 1]
+        if item not in set(ids)
+    ]
+    if in_order != ids and _in_collection_order(
+        order, in_order, store, auth_store, run_id,
+        tolerate_identity_checks=args["operation"] == "read",
+    ):
+        advice = (
+            "these captures are back-to-back but listed out of collection order; roles are "
+            "assigned by collection order, which is " + json.dumps(in_order) + ". Resend in "
+            "that order only if it is owner_baseline, requester_own_baseline, cross_read; "
+            "otherwise send the missing GETs again in that order."
+        )
+    else:
+        advice = (
+            f"{len(between)} other capture(s) of this worker lie between the cited ones. "
+            "Send the case's GETs again back-to-back in role order (acquire every context with "
+            "auth_context_handoff first) and cite those."
+        )
+    shape = f" {READ_CASE_SHAPE}" if args["operation"] == "read" else ""
+    return advice + shape + _capture_listing(store, run_id, ids, args, auth_store)
+
+
+def _unknown_contexts(args: dict[str, Any], auth_store: AuthContextStore) -> str:
+    names = []
+    for key in ("owner_context_id", "requester_context_id"):
+        try:
+            auth_store.metadata(args[key])
+        except (AuthContextError, KeyError, TypeError, ValueError):
+            names.append(key)
+    return " and ".join(names) or "owner_context_id or requester_context_id"
 
 
 def _read_subject(
