@@ -85,9 +85,9 @@ from base_harness.tools.builtin.auth.token_tamper import (
 from base_harness.tools.builtin.common.auth_handoff import (
     HOST_GET_HEADER_REFUSED,
     HOST_GET_VARIANT_REFUSED,
+    HTTP_REQUEST_UNAVAILABLE_BLOCK,
     HostGetSender,
 )
-from base_harness.tools.builtin.passive.verify import PASSIVE_HTTP_VERIFY_UNAVAILABLE
 from base_harness.tools.transactions import TransactionStore
 from base_harness.types import ObjectiveSpec, ToolContext, ToolOutput, ToolSpec, ToolStatus
 from base_harness.verdict_tiers import VERIFIER_TOOLS
@@ -835,7 +835,10 @@ def test_passive_verifier_receives_original_declared_secrets_by_origin(tmp_path,
     assert pin not in declared_secrets.__self__._literal_secrets()
 
 
-def test_stub_tools_refuse_with_nothing_sent(tmp_path):
+def test_tools_outside_a_call_scope_send_nothing(tmp_path):
+    # Slice 1 replaced the passive stub: with no executor scope its one host GET is refused
+    # by HostGetSender (gate parity), so nothing is sent, stored or written. The tamper tool
+    # is still the Slice 0 stub.
     sent: list[httpx.Request] = []
     store, auth = TransactionStore(), AuthContextStore()
     specs = {spec.name: spec for spec in default_tools(
@@ -850,7 +853,9 @@ def test_stub_tools_refuse_with_nothing_sent(tmp_path):
         {"check": "missing_hsts", "url": ITEMS}, ToolContext(WORKER, "p-1"))
     tamper = specs[AUTH_TOKEN_TAMPER_TOOL].handler(
         {"baseline_call_id": "b", "mutation": "jwt_alg_none"}, ToolContext(WORKER, "t-1"))
-    assert (passive.is_error, passive.content) == (True, PASSIVE_HTTP_VERIFY_UNAVAILABLE)
+    assert (passive.is_error, passive.policy_blocked, passive.content) == (
+        True, True, HTTP_REQUEST_UNAVAILABLE_BLOCK)
+    assert passive.findings == ()
     assert (tamper.is_error, tamper.content) == (True, AUTH_TOKEN_TAMPER_UNAVAILABLE)
     assert sent == [] and store.ids(WORKER) == []
     assert not any(tmp_path.iterdir())

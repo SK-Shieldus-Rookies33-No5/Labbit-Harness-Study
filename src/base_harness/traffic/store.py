@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import stat
 import tempfile
@@ -22,6 +23,7 @@ from base_harness.redaction import (
     public_transaction,
     redact_traffic_record,
     resolve_context_scope,
+    run_credential_pattern,
 )
 from base_harness.sqlite_snapshot import (
     check_rollback_journal,
@@ -233,6 +235,42 @@ def _is_sqlite_busy(error: BaseException | None) -> bool:
     )
 
 
+def _mask_credentials(record: dict[str, Any], pattern: re.Pattern[str]) -> None:
+    """Mask registered credentials in URLs, header and query names and values, body text,
+    transport errors and redirects in place before serialization."""
+
+    def sub(value: Any) -> Any:
+        return pattern.sub(MASK, value) if isinstance(value, str) else value
+
+    for name in ("request", "response"):
+        section = record.get(name)
+        if not isinstance(section, dict):
+            continue
+        if "url" in section:
+            section["url"] = sub(section["url"])
+        for key in ("headers", "query"):
+            items = section.get(key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        for field in ("name", "value"):
+                            if field in item:
+                                item[field] = sub(item[field])
+        body = section.get("body")
+        if isinstance(body, dict) and isinstance(body.get("text"), str):
+            text = sub(body["text"])
+            if text != body["text"]:
+                body["text"] = text
+                if isinstance(body.get("bytes"), int):
+                    body["bytes"] = len(text.encode("utf-8"))
+    execution = record.get("execution")
+    if isinstance(execution, dict):
+        if "error" in execution:
+            execution["error"] = sub(execution["error"])
+        if isinstance(execution.get("redirects"), list):
+            execution["redirects"] = [sub(item) for item in execution["redirects"]]
+
+
 class TrafficStore:
     """Thread-safe SQLite durable store for masked, correlated, bounded HTTP traffic."""
 
@@ -268,6 +306,10 @@ class TrafficStore:
         self._pending_write = open_on_append
         self._read_only = read_only
         self._extra_secrets = extra_secrets
+        # Declared test-account credentials (short PINs included) masked with token boundaries
+        # in every row written after registration (register_credentials).
+        self._credentials: tuple[str, ...] = ()
+        self._credential_pattern: re.Pattern[str] | None = None
         if open_on_append and (read_only or self._is_memory):
             raise ValueError("open_on_append requires a writable disk destination")
         try:
@@ -413,6 +455,23 @@ class TrafficStore:
             copy_file=self._copy_snapshot_file,
             check_journal=TrafficStore._check_rollback_journal,
         )
+
+    def register_credentials(self, *values: str) -> None:
+        """Mask these declared credentials in every row appended from now on.
+
+        `extra_secrets` reaches persistence through `expand_literal_secrets`, which drops values
+        shorter than LITERAL_SECRET_MIN_LENGTH (every PIN), and `pin` is not a sensitive key.
+        A host tool that is about to send a read whose response may echo a declared password
+        or PIN registers it here first. Values are matched as `run_credential_pattern` matches
+        them (the report redactor's rule): a short value only as a whole token, so a number that
+        merely contains a PIN is left intact. Rows written before registration are unchanged."""
+        if any(not isinstance(value, str) or not value for value in values):
+            raise ValueError("credential must be a nonempty string")
+        with self._lock:
+            merged = tuple(dict.fromkeys([*self._credentials, *values]))
+            if merged != self._credentials:
+                self._credentials = merged
+                self._credential_pattern = run_credential_pattern(merged)
 
     def private_snapshot_info(self) -> tuple[Path, int] | None:
         """Bound the private DB, WAL and SQLite-created index retained between pages."""
@@ -564,6 +623,10 @@ class TrafficStore:
             max_body_bytes=self._max_body_bytes, reference_copy=source == "reference",
             extra_secrets=self.extra_secrets,
         )
+        with self._lock:
+            credential_pattern = getattr(self, "_credential_pattern", None)
+        if credential_pattern is not None:
+            _mask_credentials(masked, credential_pattern)
         raw_tx = masked.get("transaction_id") or masked.get("call_id")
         if not isinstance(raw_tx, str) or not raw_tx.strip():
             raise ValueError("record must contain a nonempty 'transaction_id'")
