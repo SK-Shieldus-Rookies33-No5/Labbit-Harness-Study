@@ -494,3 +494,170 @@ def test_catalog_status_transitions_preserve_probe_redaction():
         assert listing["candidates"][0]["observed_target_url"] == "[REDACTED]"
 
 
+
+
+# --- BUG-23: live runs 73611f85 (Opus 2/2) and 660f5810 (Qwen 3/3) all failed -------------
+# Root causes: (1) every SPA script/style GET needed its own http_request grant, so the login
+# form never rendered ("failed: TimeoutError" after 10 s, or "failed: Error" when the login
+# page itself was refused); (2) `url` set to a page instead of the login POST reached the
+# guard as an unapproved POST ("PERMISSION_NOT_GRANTED, do not retry").
+
+_SPA_LOGIN_JS = b"""const app = document.getElementById('app');
+app.innerHTML = '<button id=start>Start</button>';
+document.getElementById('start').onclick = () => {
+  app.innerHTML = '<form id=f><input id=user><input id=password type=password>'
+    + '<button id=login type=button>Log in</button></form>';
+  document.getElementById('login').onclick = () => fetch('/api/login', {method: 'POST',
+    headers: {'content-type': 'application/json'},
+    body: JSON.stringify({user: document.getElementById('user').value})});
+};"""
+_SPA_DASH_JS = b"""document.getElementById('app').innerHTML =
+  '<form action="/api/transfer" method="post"><input name=amount><button>Send</button></form>'
+  + '<a href="/unapproved">More</a>';"""
+_SPA_SHELL = (
+    b'<link rel=stylesheet href="/static/app.css"><div id=app></div>'
+    b'<script src="/static/SRC"></script>'
+)
+
+
+def _asset(content_type, body):
+    return lambda _handler, _body: (200, {"content-type": content_type}, body)
+
+
+def _spa_routes(dash_extra=b""):
+    return {
+        ("GET", "/login"): _SPA_SHELL.replace(b"SRC", b"login.js"),
+        ("GET", "/dashboard"): _SPA_SHELL.replace(b"SRC", b"dash.js?v=3"),
+        ("GET", "/static/login.js"): _asset("application/javascript", _SPA_LOGIN_JS),
+        ("GET", "/static/dash.js"): _asset("application/javascript", _SPA_DASH_JS + dash_extra),
+        ("GET", "/static/app.css"): _asset("text/css", b"body{margin:0}"),
+        ("POST", "/api/login"): _ok_json,
+    }
+
+
+def _spa_args(args):
+    """A model call as Opus and Qwen made it, minus the `url`/`method` friction."""
+    args = {key: value for key, value in args.items() if key not in {"url", "method"}}
+    args["login_activations"] = ["#start"]
+    return args
+
+
+def _execute(tool, guard, args, *, timeout_s=40):
+    from base_harness.config import ToolLimits
+    from base_harness.tools import DefaultToolExecutor, ToolRegistry
+    from base_harness.types import ToolCall
+
+    registry = ToolRegistry()
+    registry.register_all([tool])
+    executor = DefaultToolExecutor(registry, guard, ToolLimits())
+    return executor.execute(
+        ToolCall("c1", tool.name, args), ToolContext("run", "c1", timeout_s=timeout_s),
+    )
+
+
+def test_bug23_spa_login_renders_from_unapproved_static_bundles_and_is_inventoried():
+    from base_harness.types import ToolStatus
+
+    with _serve(_spa_routes()) as (origin, hits):
+        # Grants as the planner gave them live: the login POST and the page documents only.
+        tool, args, guard, catalog = _discover(origin, ("/login", "/dashboard"), max_pages=1)
+        result = _execute(tool, guard, _spa_args(args))
+        assert result.status is ToolStatus.OK, result.content
+        data = json.loads(result.content)
+        gets = {path for method, path, _ in hits if method == "GET"}
+        assert {"/static/login.js", "/static/dash.js?v=3", "/static/app.css"} <= gets
+        assert data["static_subresource_count"] >= 4  # login.js, dash.js, app.css twice
+        assert data["blocked_get_count"] == 0 and data["blocked_get_urls"] == []
+        assert data["login_status"] == 200
+        form = data["pages"][0]["forms"][0]
+        assert data["pages"][0]["page_url"] == origin + "/dashboard"
+        assert form["declared_action_url"] == origin + "/api/transfer"
+        assert catalog.list("run", pending_only=True, offset=0, limit=5)["pending_count"] == 1
+        assert _posts(hits) == ["/api/login"]  # the action POST is never sent
+
+
+def test_bug23_documents_xhr_cross_origin_and_side_effect_subresources_still_need_grants():
+    # Paired refusal: only same-origin rendering subresources skip the grant. An XHR read,
+    # an unapproved page, a side-effect-looking image and a cross-origin script stay blocked.
+    with _serve({("GET", "/x.js"): b"1"}) as (other, other_hits):
+        extra = (
+            b"\nfetch('/api/private-read').catch(() => {});"
+            b"\nnew Image().src = '/static/logout.png';"
+            b"\nconst s = document.createElement('script'); s.src = 'OTHER/x.js';"
+            b"\ndocument.head.appendChild(s);"
+        ).replace(b"OTHER", other.encode())
+        routes = _spa_routes(extra)
+        routes[("GET", "/api/private-read")] = _ok_json
+        routes[("GET", "/static/logout.png")] = _asset("image/png", b"")
+        routes[("GET", "/unapproved")] = b"<form><input name=z><button>Z</button></form>"
+        with _serve(routes) as (origin, hits):
+            tool, args, guard, _catalog = _discover(
+                origin, ("/login", "/dashboard"), extra_hosts=(urlsplit(other).netloc,),
+                max_pages=3,
+            )
+            result = _execute(tool, guard, _spa_args(args))
+            assert not result.content.startswith("Browser E2E discovery failed"), result.content
+            data = json.loads(result.content)
+            gets = {path.split("?")[0] for method, path, _ in hits if method == "GET"}
+            assert not {"/api/private-read", "/static/logout.png", "/unapproved"} & gets
+            assert other_hits == []
+            assert data["blocked_get_count"] >= 3
+            assert origin + "/api/private-read" in data["blocked_get_urls"]
+            assert origin + "/unapproved" in data["blocked_get_urls"]
+            assert "[outside-origin]" in data["blocked_get_urls"]
+            assert data["pages"][0]["forms"][0]["declared_action_url"] == origin + "/api/transfer"
+
+
+def test_bug23_refused_login_page_fails_at_login_page_with_its_url():
+    password = "pw-NeverEcho-23"
+    with _serve(_spa_routes()) as (origin, hits):
+        tool, args, guard, _catalog = _discover(origin, ("/dashboard",), password=password)
+        result = _execute(tool, guard, _spa_args(args))
+        assert result.content.startswith("Browser E2E discovery failed at login_page: Error;")
+        diagnostic = json.loads(result.content.split("; diagnostic: ", 1)[1])
+        assert diagnostic["blocked_get_urls"] == [origin + "/login"]
+        assert diagnostic["login_post_sent"] is False
+        assert "http_request GET approval" in diagnostic["hint"]
+        assert password not in result.content
+        assert hits == []  # nothing reached the server
+
+
+def test_bug23_missing_activation_control_names_the_stage_without_echoing_secrets():
+    password = "pw-NeverEcho-23"
+    with _serve(_spa_routes()) as (origin, hits):
+        tool, args, guard, _catalog = _discover(origin, ("/login",), password=password)
+        call = _spa_args(args) | {"login_activations": ["#start", "#no-such-tab"]}
+        started = time.monotonic()
+        result = _execute(tool, guard, call, timeout_s=6)
+        assert time.monotonic() - started < 15
+        assert result.content.startswith(
+            "Browser E2E discovery failed at login_activation: TimeoutError;"
+        ), result.content
+        diagnostic = json.loads(result.content.split("; diagnostic: ", 1)[1])
+        assert diagnostic["stage"] == "login_activation"
+        assert diagnostic["login_post_sent"] is False
+        assert diagnostic["static_subresource_count"] >= 2  # the form did render
+        assert "#no-such-tab" not in result.content and password not in result.content
+        assert _posts(hits) == []
+
+
+def test_bug23_url_defaults_to_login_url_and_a_page_url_is_refused_before_any_spend():
+    from base_harness.tools.builtin.common.browser_e2e_discover import (
+        resolve_login_mode_arguments,
+    )
+    from base_harness.types import ToolStatus
+
+    origin = "http://127.0.0.1:9"
+    login = origin + "/api/login"
+    resolved = resolve_login_mode_arguments({"login_url": login}, ToolContext("run", "c"))
+    assert resolved == {"login_url": login, "url": login, "method": "POST"}
+    tool, args, guard, _catalog = _discover(origin, ())
+    # The live Opus/Qwen mistake: url names the login page. Refused as invalid arguments,
+    # so no grant is spent and the fixed reason says how to fix the call.
+    wrong = _execute(tool, guard, args | {"url": origin + "/"})
+    assert wrong.status is ToolStatus.INVALID_ARGS
+    assert "must equal login_url" in wrong.content
+    assert wrong.approval_ref == ""
+    for _ in range(3):  # all three grants of the discover approval remain
+        assert guard.check(tool, args, worker_run_id="run").allowed
+    assert not guard.check(tool, args, worker_run_id="run").allowed
