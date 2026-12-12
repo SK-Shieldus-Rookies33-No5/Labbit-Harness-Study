@@ -166,6 +166,7 @@ class _PlannerEventAdapter:
             kind = EngineEventType.PLANNER_TOOL_RESULT.value
         else:
             kind = event.value
+        data.pop("round_index", None)
         self._emit(kind, round_index=self._round_index, **data)
 
 

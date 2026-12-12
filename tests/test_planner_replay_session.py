@@ -836,3 +836,28 @@ def test_continued_rounds_keep_at_least_three_quarters_of_the_request_in_the_sta
     for earlier, later, shape in zip(sent, sent[1:], shapes[1:], strict=False):
         if shape["mode"] == SHAPE_DELTA:
             assert later[: len(earlier)] == earlier
+
+
+def test_planner_event_adapter_handles_round_index_in_planner_round_shape():
+    from base_harness.engine.run_events import _PlannerEventAdapter
+
+    recorded: list[tuple[str, int, dict]] = []
+
+    def emit_fn(event, *, round_index=0, intent_id="", worker_run_id="", **data):
+        recorded.append((str(event), round_index, data))
+
+    adapter = _PlannerEventAdapter(emit_fn, round_index=3)
+    adapter.emit(
+        EventType.GUARD,
+        kind="planner_round_shape",
+        scope="planner",
+        round_index=3,
+        request=1,
+        mode="snapshot",
+    )
+    assert len(recorded) == 1
+    kind, round_index, data = recorded[0]
+    assert kind == EventType.GUARD.value
+    assert round_index == 3
+    assert data["kind"] == "planner_round_shape"
+    assert "round_index" not in data
