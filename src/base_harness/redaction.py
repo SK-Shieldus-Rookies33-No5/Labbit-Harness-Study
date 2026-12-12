@@ -669,15 +669,19 @@ _ANY_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 _HEADER_FIELD_RE = re.compile(
     r"[ \t]*+([!#$%&'*+.^_`|~0-9A-Za-z-]++)[ \t]*+:[ \t]*+(.*+)", re.DOTALL
 )
-_NAME_WORD_RE = re.compile(r"(?i)(?<![A-Za-z0-9_.-])name")
+# Read whole parameters in order so a quoted filename cannot supply a field name.
+_PLAIN_PARAM_RE = re.compile(
+    r";[ \t]*+([!#$%&'*+.^_`|~0-9A-Za-z-]++)[ \t]*+=[ \t]*+"
+    r"""(?:"((?:[^"\\]++|\\.)*+)"|([!#$%&'*+.^_`|~\w-]++))[ \t]*+"""
+)
 # Outside a comment: a quoted string (to its closing quote or the end), other text, or `(`.
 # Inside: text, a quoted-pair, or a nested `(` / `)`. An unclosed comment runs to the end.
 _OUTSIDE_COMMENT_RE = re.compile(r'"(?:[^"\\]++|\\.?)*+"?|[^"(]++|\(')
 _INSIDE_COMMENT_RE = re.compile(r"[^()\\]++|\\.?|[()]", re.DOTALL)
 # The stdlib parameter parser slows down quadratically with the number of segments of one
-# header (1 ms at 1 KiB, 1 s at 64 KiB); an unfolded line (header name, colon and value) over
-# this many UTF-8 bytes that names a parameter is masked unread.
-_STDLIB_MAX_HEADER_LINE = 2048
+# header (1 ms at 1 KiB, 1 s at 64 KiB). Above this UTF-8 byte limit on the unfolded
+# line (header name, colon and value), require one unambiguous plain name instead.
+_STDLIB_MAX_HEADER_LINE = 8192
 _BACKSLASH_PAIR_RE = re.compile(r"\\(.)", re.DOTALL)
 _BOUNDARY_PARAM_RE = re.compile(
     r'(?i);[ \t]*+boundary[ \t]*+=[ \t]*+(?:"((?:[^"\\]++|\\.)*+)"?|([^;]*+))'
@@ -744,11 +748,17 @@ def _continued_names(source: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _oversized_header(line: str) -> bool:
+    return len(line.encode("utf-8", "surrogatepass")) > _STDLIB_MAX_HEADER_LINE
+
+
 def _header_lines(headers: str) -> list[str]:
-    """The unfolded header lines of a part that can hold a `name` parameter, split strictly
-    at CRLF, LF or a bare CR: continuation segments are never assembled across two headers."""
+    """Unfolded lines with possible names, plus oversized lines even if the name is missing.
+    Split at CRLF, LF or a bare CR so continuations never span two headers."""
     lines = _ANY_LINE_BREAK_RE.split(_ANY_FOLD_RE.sub(" ", headers))
-    return [line for line in dict.fromkeys(lines) if "name" in line.lower()]
+    return [
+        line for line in dict.fromkeys(lines) if "name" in line.lower() or _oversized_header(line)
+    ]
 
 
 def _without_comments(line: str, replacement: str) -> str:
@@ -784,7 +794,7 @@ def _stdlib_names(line: str) -> list[str] | None:
     field = _HEADER_FIELD_RE.fullmatch(line)
     if field is None:
         return []
-    if len(line.encode("utf-8", "surrogatepass")) > _STDLIB_MAX_HEADER_LINE:
+    if _oversized_header(line):
         return None
     header, value = field[1], field[2]
     names: list[str] = []
@@ -802,6 +812,30 @@ def _stdlib_names(line: str) -> list[str] | None:
     return names
 
 
+def _plain_header_name(line: str) -> str | None:
+    """Return the single plain name on an oversized line, or None if ambiguous."""
+    if "(" in line or ")" in line or "=?" in line:
+        return None
+    head, separator, _ = line.partition(";")
+    if not separator or '"' in head or "=" in head:
+        return None
+    pos = len(head)
+    name = None
+    while pos < len(line):
+        param = _PLAIN_PARAM_RE.match(line, pos)
+        if param is None:
+            return None
+        key = param[1].lower()
+        if key.startswith("name*"):
+            return None
+        if key == "name":
+            if name is not None or (param[2] and "\\" in param[2]):
+                return None
+            name = param[2] if param[2] is not None else param[3]
+        pos = param.end()
+    return name or None
+
+
 def _multipart_field_is_sensitive(headers: str) -> bool:
     """Whether any reading of any `name` parameter in a part's header text is sensitive."""
     raws: list[str] = []
@@ -812,6 +846,15 @@ def _multipart_field_is_sensitive(headers: str) -> bool:
             match[1].strip(" \t\"'\\") for match in _LOOSE_NAME_PARAM_RE.finditer(source)
         )
     for line in _header_lines(headers):
+        stdlib = _stdlib_names(line)
+        if stdlib is None:
+            name = _plain_header_name(line)
+            if name is None:
+                return True
+            raws.append(name)
+            raws.extend(_continued_names(line))
+            continue
+        raws.extend(stdlib)
         variants = [line]
         if "(" in line:
             variants += [_without_comments(line, ""), _without_comments(line, " ")]
@@ -820,12 +863,6 @@ def _multipart_field_is_sensitive(headers: str) -> bool:
                 for match in _NAME_PARAM_RE.finditer(variant):
                     raws.append(match[1] if match[1] is not None else match[2].strip())
             raws.extend(_continued_names(variant))  # one header's segments, never two
-        stdlib = _stdlib_names(line)
-        if stdlib is None:
-            if _NAME_WORD_RE.search(line):
-                return True  # too long to read as the stdlib does: masked, not guessed
-            continue
-        raws.extend(stdlib)
     return any(is_sensitive_name(name) for raw in raws for name in _field_name_readings(raw))
 
 
@@ -958,17 +995,15 @@ def _unmerged_spans(text: str, content_types: Sequence[str] = ()) -> Iterator[_S
     return itertools.chain(*readers, _loose_spans(text))
 
 
-def _multipart_spans(
-    text: str, content_types: Sequence[str] = (), *, plain: bool = True,
-) -> list[_Span]:
-    """Sorted, non-overlapping value spans of the form fields in `text`, if it is a form.
+def _merge_multipart_spans(spans: Iterable[_Span], *, plain: bool = True) -> list[_Span]:
+    """Sort and merge form field spans into non-overlapping intervals.
 
     Sensitive spans are all kept. Other field values (`plain`) are kept, for masking as bodies
     of their own, up to `_MULTIPART_MAX_PLAIN`: past that the whole text is still masked as
     free text, and the memory stays bounded whatever the number of parts."""
     sensitive: list[int] = []  # start << 32 | end: one int a span, the memory a span count needs
     others: list[_Span] = []
-    for span in _unmerged_spans(text, content_types):
+    for span in spans:
         if span[2]:
             sensitive.append(span[0] << 32 | span[1])
         elif plain and len(others) < _MULTIPART_MAX_PLAIN:
@@ -1006,7 +1041,7 @@ def _mask_multipart(
 
     With `secrets` (a request or response body), every other field value is masked as a body
     of its own part Content-Type, to a bounded depth; without (free text), it is kept."""
-    spans = _multipart_spans(text, content_types, plain=secrets is not None)
+    spans = _merge_multipart_spans(_unmerged_spans(text, content_types), plain=secrets is not None)
     if not spans:
         return None
     out = io.StringIO()
@@ -1029,19 +1064,22 @@ def _mask_multipart(
 def _collect_multipart_secrets(
     text: str, add_secret: Callable[[Any], None], content_types: Sequence[str], depth: int,
 ) -> bool:
-    spans = _multipart_spans(text, content_types)
-    if not spans:
-        return False
-    # Secrets come from each reading's own span, before the spans are joined for masking: a
-    # joined span (a malformed part read two ways) can hold more than the value, and only the
-    # value itself matches where a response echoes it on its own.
-    harvested: set[int] = set()
-    for start, end, sensitive, _content_type in _unmerged_spans(text, content_types):
-        if sensitive and (start << 32 | end) not in harvested:
-            harvested.add(start << 32 | end)
-            value = text[start:end]
-            add_secret(value)
-            add_secret(value.strip())
+    def collect_spans() -> Iterator[_Span]:
+        # Harvest before merging so a value echoed alone still matches. The offset set
+        # lives only until the merge consumes the last span.
+        harvested: set[int] = set()
+        for span in _unmerged_spans(text, content_types):
+            start, end, sensitive, _ = span
+            if sensitive:
+                packed = start << 32 | end
+                if packed not in harvested:
+                    harvested.add(packed)
+                    value = text[start:end]
+                    add_secret(value)
+                    add_secret(value.strip())
+            yield span
+
+    spans = _merge_multipart_spans(collect_spans())
     for start, end, sensitive, content_type in spans:
         if sensitive:
             continue  # harvested above, reading by reading

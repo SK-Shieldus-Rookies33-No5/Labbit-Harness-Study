@@ -466,10 +466,46 @@ def test_rfc2231_segments_of_distinct_headers_are_not_joined():
     assert _public_body(body) == body
 
 
+def test_long_filename_keeps_plain_fields_and_masks_sensitive_fields():
+    filename = "a" * 8704
+    body = _form(
+        (f'name="title"; filename="{filename}"', TITLE),
+        (f'name="password"; filename="{filename}"', SECRET),
+        ("name=file; filename*=UTF-8''" + "%ED%95%9C" * 1000, CONTENT),
+    )
+    assert _public_body(body) == body.replace(SECRET, MASK)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        'name="title" (comment)',
+        'name="title"; name*0=fi; name*1=le',
+        'name="=?utf-8?Q?title?="',
+        'name="title"; NAME=file',
+        'name="title"extra',
+        'filename="file.txt"',
+        'filename="file; name=title; other.txt"',
+        "x=other",
+    ],
+)
+def test_oversized_header_without_one_clear_name_fails_closed(parameters):
+    padding = "a" * 8704
+    body = _form((f'{parameters}; x="{padding}"', SECRET), ('name="title"', TITLE))
+    assert _public_body(body) == body.replace(SECRET, MASK)
+
+
+@pytest.mark.parametrize("padding_size", [0, 8192])
+def test_sensitive_continued_name_inside_filename_is_masked(padding_size):
+    padding = "a" * padding_size
+    parameters = f'name="title"; filename="x; name*0=pass; name*1=word; {padding}"'
+    body = _form((parameters, SECRET), ('name="title"', TITLE))
+    assert _public_body(body) == body.replace(SECRET, MASK)
+
+
 def test_header_line_too_long_for_the_stdlib_reading_fails_closed():
-    # Past 2 KiB the stdlib parameter parser is not run (it is quadratic in the segments of one
-    # header), so a part whose long header names a parameter is masked rather than guessed.
-    padding = "; ".join(f"name*{index}=a" for index in range(1, 300))
+    # The stdlib parameter parser is quadratic in the number of segments of one header.
+    padding = "; ".join(f"name*{index}=a" for index in range(1, 800))
     body = _raw_form(
         ('Content-Disposition: form-data; name="title"', TITLE),
         (f"Content-Disposition: form-data; name*0=t; {padding}", CONTENT),
@@ -492,20 +528,15 @@ def test_rfc2231_segments_of_headers_split_by_a_bare_cr_are_not_joined():
     assert mask_text(body) == body
 
 
-def _disposition_line(size: int) -> str:
-    """A benign ASCII Content-Disposition line of exactly `size` bytes, header name included."""
-    head = 'Content-Disposition: form-data; name="title"; x="'
-    return head + "a" * (size - len(head) - 1) + '"'
-
-
 def test_header_line_byte_guard_counts_the_whole_unfolded_line():
-    # The 2 KiB guard measures the whole unfolded line (name, colon and value) in UTF-8 bytes:
-    # a 2,049-byte line fails closed although its value alone is under 2 KiB, and the same
-    # benign line at 2,048 bytes is read and published.
-    over, limit = _disposition_line(2049), _disposition_line(2048)
-    assert len(over.encode("utf-8")) == 2049
-    assert len(over.partition(":")[2].encode("utf-8")) < 2048
-    assert not is_sensitive_name(_stdlib_name(over))
+    # Only the stdlib reading can clear a commented name at the limit. Count the field
+    # and colon, count UTF-8 bytes, and unfold the continuation before measuring.
+    head = 'Content-Disposition: form-data; name="title" (comment); x="한'
+    padding = "a" * (8192 - len(head.encode("utf-8")) - 1)
+    limit = (head + padding + '"').replace("; x=", ";\r\n x=")
+    over = limit[:-1] + 'a"'
+    assert len(over.replace("\r\n", "").encode("utf-8")) == 8193
+    assert len(over.partition(":")[2].encode("utf-8")) < 8192
     title = ('Content-Disposition: form-data; name="title"', TITLE)
     over_body = _raw_form(title, (over, CONTENT))
     assert _public_body(over_body) == over_body.replace(CONTENT, MASK)

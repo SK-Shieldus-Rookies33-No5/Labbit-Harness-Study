@@ -7,7 +7,7 @@ import json
 import math
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from threading import Lock
 from typing import Any
@@ -408,23 +408,17 @@ class OpenAICompatClient:
         """Report the send to this client's observer and run it inside the observer's gate."""
         observer = _send_observer.get()
         gate = observer[1]() if observer is not None and observer[0] is self else None
-        if gate is None:
-            # This send runs no check, in particular not that of an enclosing send of another
-            # client (a nested client's request is never refused by the outer client's gate).
-            token = _handoff_check.set(None)
-            try:
-                yield
-            finally:
-                _handoff_check.reset(token)
-            return
-        with gate as check:
-            http_client = getattr(self._client, "_client", None)
+        with gate if gate is not None else nullcontext() as check:
+            # Bind None explicitly so a nested send never inherits the enclosing check.
+            http_client = getattr(self._client, "_client", None) if gate is not None else None
             token = _handoff_check.set(
                 (http_client, check) if callable(check) and http_client is not None else None
             )
             try:
                 yield
             except _HandoffRefused as refused:
+                if gate is None:
+                    raise
                 raise refused.reason from None
             finally:
                 _handoff_check.reset(token)

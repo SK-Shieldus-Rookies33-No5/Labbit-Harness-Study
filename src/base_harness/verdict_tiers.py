@@ -36,6 +36,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from base_harness.contracts import PRODUCER_NOT_ADMITTED, worker_verdict_admitted
+from base_harness.json_strings import iter_json_strings
 from base_harness.types import (
     ASSURANCE_NOT_RECORDED,
     ASSURANCE_POLICY_VERSION,
@@ -481,19 +482,10 @@ def _quote_found(quote: str, value: Any) -> bool:
         if quote in _unredacted(raw):
             return True
         try:
-            pending = [json.loads(value)]
+            document = json.loads(value)
         except ValueError:
             return False
-        while pending:
-            node = pending.pop()
-            if isinstance(node, str) and quote in _unredacted(node):
-                return True
-            if isinstance(node, dict):
-                pending.extend(node.keys())
-                pending.extend(node.values())
-            elif isinstance(node, list):
-                pending.extend(node)
-        return False
+        return any(quote in _unredacted(node) for node in iter_json_strings(document))
     return quote.strip() == json.dumps(value, ensure_ascii=False)
 
 

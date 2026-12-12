@@ -9,6 +9,7 @@ import re
 from dataclasses import replace
 from typing import Any
 
+from base_harness.json_strings import iter_json_strings
 from base_harness.retry_requests import (
     RETRY_HINT_SCHEMA,
     RETRY_REASONS,
@@ -658,15 +659,4 @@ def _in_json_strings(quote: str, text: str) -> bool:
         document = json.loads(text)
     except json.JSONDecodeError:
         return False
-    pending = [document]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, str):
-            if quote in node:
-                return True
-        elif isinstance(node, dict):
-            pending.extend(node.keys())
-            pending.extend(node.values())
-        elif isinstance(node, list):
-            pending.extend(node)
-    return False
+    return any(quote in node for node in iter_json_strings(document))

@@ -153,6 +153,10 @@ _REPAIRABLE_CODES = frozenset({
 })
 _PRE_EXIT_GATE = "pre_exit_format_gate"
 _PRE_EXIT_FEEDBACK = "[harness pre-exit check]"
+_CAPTURE_ORDINAL_DEFINITION = (
+    "HTTP capture n is your n-th successful http_request/http_send call, in call order"
+)
+_RECORD_UNCHANGED = "record stays REVIEW and is not edited."
 # The repair turn is exactly one model call: its report_finding / report_review calls run and the
 # worker then ends, so the grant needs one step and one tool call, never more.
 _PRE_EXIT_MIN_STEPS = 1
@@ -945,8 +949,8 @@ class AgentLoop:
         lines += [
             "To repair, call report_finding again with the corrected finding (same check and "
             "target; if the target itself is the problem, same check citing the same HTTP "
-            "capture); the earlier record stays REVIEW "
-            "and is not edited. A witness is field /response/status, or an exact quote from "
+            f"capture); the earlier {_RECORD_UNCHANGED} "
+            "A witness is field /response/status, or an exact quote from "
             "/response/body/text or /response/headers/<n>/name|value of an "
             "http_request/http_send call this worker made; an absence claim cites the complete "
             "container (/response/headers or /response/body/text) without a quote. If the "
@@ -954,8 +958,7 @@ class AgentLoop:
             "HTTP captures this worker can cite: "
             + (
                 ", ".join(str(n) for n in listed)
-                + " (HTTP capture n is your n-th successful http_request/http_send call, in "
-                "call order; cite it by the call_id it has in your history)"
+                + f" ({_CAPTURE_ORDINAL_DEFINITION}; cite it by the call_id it has in your history)"
                 if count
                 else "none"
             ),
@@ -1601,7 +1604,7 @@ class AgentLoop:
             )
             action = (
                 f"To fix it, call report_finding again with the corrected finding ({same}); this "
-                "record stays REVIEW and is not edited. If the evidence cannot show the claim, "
+                f"{_RECORD_UNCHANGED} If the evidence cannot show the claim, "
                 "report REVIEW and list what is missing in missing_evidence."
             )
         elif code == VERIFIER_REQUIRED:
@@ -1619,9 +1622,7 @@ class AgentLoop:
             hints = [_POLICY_HINTS.get(code, "the host does not admit this claim as reported")]
             action = ""
         if any("HTTP capture" in hint for hint in hints):
-            hints.append(
-                "HTTP capture n is your n-th successful http_request/http_send call, in call order"
-            )
+            hints.append(_CAPTURE_ORDINAL_DEFINITION)
         return " ".join(
             part
             for part in (
