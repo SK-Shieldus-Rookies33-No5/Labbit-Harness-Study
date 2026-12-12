@@ -1503,9 +1503,12 @@ def _file_download_proofs(run, workers, snapshots):
             if urls[0] != urls[-1] or all(url == urls[0] for url in urls[1:-1]):
                 continue
             # ENH-05: a flow chain is also checked on the immutable snapshot copies the
-            # vulnerability record keeps: each must be the same capture (worker, transaction,
-            # GET of the same URL, the flow call as producer of every later capture) with a
-            # valid captured body, and one probe snapshot must carry the disclosed body.
+            # vulnerability record keeps. run_state keeps one snapshot per evidence reference,
+            # so a capture has several copies (status, bytes, body markers). Every copy of a
+            # chain capture must be the same capture (worker, transaction, GET of the same URL,
+            # the flow call as producer of every later capture, a valid captured body, and the
+            # record's own status and body): one conflicting copy rejects the chain instead of
+            # being filtered out beside the copies that still agree.
             matching = [
                 [
                     snap for snap in snapshots
@@ -1515,25 +1518,17 @@ def _file_download_proofs(run, workers, snapshots):
                     and snap.call_id == call_id
                     and snap.finding_check == finding.check
                     and snap.finding_target == finding.target
-                    and (
-                        not flow
-                        or (
-                            snap.transaction_id == call_id
-                            and _flow_capture_valid(
-                                snap.masked_transaction, call_id, artifact.worker_run_id,
-                                proof.verifier_call_id, position, len(ids),
-                            )
-                            and snap.masked_transaction["request"].get("url") == urls[position]
-                            # Each snapshot is the copy of its own capture: the same status
-                            # and body, so no two snapshots can trade responses.
-                            and _flow_response_fingerprint(snap.masked_transaction)
-                            == _flow_response_fingerprint(records[position])
-                        )
-                    )
                 ]
-                for position, call_id in enumerate(ids)
+                for call_id in ids
             ]
             if not all(matching):
+                continue
+            if flow and not all(
+                _flow_snapshot_copy(snap, records[position], urls[position], call_id, artifact,
+                                    proof.verifier_call_id, position, len(ids))
+                for position, call_id in enumerate(ids)
+                for snap in matching[position]
+            ):
                 continue
             if flow and not all(
                 _flow_probe_disclosure(snap.masked_transaction) for snap in matching[disclosed]
@@ -1599,6 +1594,22 @@ def _flow_cited_probe(finding, ids):
     (call_id,) = cited
     position = ids.index(call_id) if call_id in ids else -1
     return position if 2 <= position < len(ids) - 1 else None
+
+
+def _flow_snapshot_copy(snap, record, url, call_id, artifact, verifier_call_id, position,
+                        count):
+    """Whether one snapshot copy of a flow chain capture is that very capture: its own
+    transaction, a valid flow capture of the same URL, and the artifact record's status and
+    body, so no copy can trade responses with another capture's copy."""
+    kept = snap.masked_transaction
+    return (
+        snap.transaction_id == call_id
+        and _flow_capture_valid(
+            kept, call_id, artifact.worker_run_id, verifier_call_id, position, count,
+        )
+        and kept["request"].get("url") == url
+        and _flow_response_fingerprint(kept) == _flow_response_fingerprint(record)
+    )
 
 
 def _flow_response_fingerprint(record):

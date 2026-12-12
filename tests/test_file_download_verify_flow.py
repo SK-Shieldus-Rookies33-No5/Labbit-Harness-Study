@@ -991,3 +991,54 @@ def test_settlement_rejects_probe_records_that_swapped_their_responses():
 )
 def test_settlement_binds_the_disclosure_to_the_one_cited_probe(evidence):
     assert _extra_probe_rows(_extra_probe_records(), evidence=evidence) == set()
+
+
+def _per_reference_rows(swap: tuple[int, int] | None = None) -> set:
+    """The five-capture chain with snapshots laid out as run_state's
+    `record_findings_and_snapshots` keeps them: one snapshot per evidence reference, each a
+    copy of its capture. The finding cites a status and a body size per capture (as
+    `evaluate_observed` writes them) and the disclosing probe's two body markers, so every
+    capture has several copies. `swap` trades the copies held by two references."""
+    records = _extra_probe_records()
+    for record in records.values():
+        record["response"]["body"]["bytes"] = len(record["response"]["body"]["text"])
+    evidence = tuple(
+        EvidenceRef(cid, field=field)
+        for cid in EXTRA_IDS for field in ("/response/status", "/response/body/bytes")
+    ) + _flow_evidence((), disclosing="flow.fd2")
+    finding = replace(_flow_finding(), evidence=evidence)
+    base = _flow_artifact(records=records)
+    result = replace(
+        base.result, findings=(finding,),
+        verified_file_download_executions=(VerifiedFileDownloadExecution("flow", 0, EXTRA_IDS),),
+    )
+    artifact = replace(base, result=result)
+    copies = [json.loads(json.dumps(records[ref.call_id])) for ref in evidence]
+    if swap is not None:
+        first, second = swap
+        copies[first], copies[second] = copies[second], copies[first]
+    snaps = tuple(
+        EvidenceSnapshot(
+            f"snap-{index}", RUN, "intent-1", WORKER, ref.call_id, ref.call_id,
+            finding.check, finding.target, field=ref.field, quote=ref.quote,
+            masked_transaction=copy,
+        )
+        for index, (ref, copy) in enumerate(zip(evidence, copies, strict=True))
+    )
+    return _file_download_proofs(RUN, {artifact.intent_id: artifact}, snaps)
+
+
+def test_settlement_rejects_a_conflicting_copy_in_the_per_reference_snapshot_layout():
+    """P1-4 (delta re-review): with one snapshot per evidence reference, swapping the cited
+    probe's body snapshot with the empty probe's status snapshot leaves each capture another
+    copy that still agrees. Before the fix the conflicting copies were filtered out and the
+    row settled on the rest; now any conflicting copy of a chain capture rejects the proof."""
+    evidence_fields = [
+        (cid, field)
+        for cid in EXTRA_IDS for field in ("/response/status", "/response/body/bytes")
+    ] + [("flow.fd2", "/response/body/text")] * 2
+    body = evidence_fields.index(("flow.fd2", "/response/body/text"))
+    status = evidence_fields.index(("flow.fd3", "/response/status"))
+    # Paired: the intact per-reference layout settles the one proof row.
+    assert _per_reference_rows() == {(WORKER, "flow", 0)}
+    assert _per_reference_rows(swap=(body, status)) == set()
